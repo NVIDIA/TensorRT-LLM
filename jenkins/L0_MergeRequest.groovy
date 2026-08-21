@@ -336,6 +336,8 @@ def TRTLLM_VERSION_OVERRIDE = "trtllm_version_override"
 @Field
 def RUN_MODE = "run_mode"
 @Field
+def CHANGED_FILE_LIST_FETCH_FAILED = "changed_file_list_fetch_failed"
+@Field
 def BUILD_BRANCH = "build_branch"
 @Field
 def MAINTENANCE_ENTRIES = "maintenance_entries"
@@ -409,6 +411,7 @@ def globalVars = [
     (TARGET_BRANCH): gitlabParamsFromBot.get('target_branch', 'main'),
     (TRTLLM_VERSION_OVERRIDE): null,
     (RUN_MODE): runMode,
+    (CHANGED_FILE_LIST_FETCH_FAILED): false,
     (MAINTENANCE_ENTRIES): [reason: "", patterns: []],
     (RELEASE_TARGET): runMode == "nightly_release" ?
         normalizeReleaseTargets(gitlabParamsFromBot.get(RELEASE_TARGET, null)) : [],
@@ -1317,7 +1320,7 @@ def getMergeRequestChangedFileList(pipeline, globalVars) {
     } catch (Exception e) {
         pipeline.echo("Get merge request changed file list failed. Error: ${e.toString()}")
         globalVars[CACHED_CHANGED_FILE_LIST] = []
-        globalVars["CHANGED_FILE_LIST_FETCH_FAILED"] = true
+        globalVars[CHANGED_FILE_LIST_FETCH_FAILED] = true
         return globalVars[CACHED_CHANGED_FILE_LIST]
     }
 }
@@ -2035,7 +2038,7 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
 
     def changedFileList = getMergeRequestChangedFileList(pipeline, globalVars)
     if (!changedFileList || changedFileList.isEmpty()) {
-        if (globalVars["CHANGED_FILE_LIST_FETCH_FAILED"]) {
+        if (globalVars[CHANGED_FILE_LIST_FETCH_FAILED]) {
             pipeline.echo("GitHub API failed. Conservatively enabling multi-GPU tests.")
             return true
         }
