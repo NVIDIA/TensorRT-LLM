@@ -145,6 +145,7 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/kimi_k31
   - unittest/test_startup.py
   - unittest/test_unified_cache.py
+  - unittest/test_profiler.py
   - unittest/_torch/disaggregation
   - unittest/_torch/peft
   - unittest/_torch/memory
