@@ -16,6 +16,7 @@
 #
 
 add_library(causalConv1d_src OBJECT causalConv1d.cu)
+target_link_libraries(causalConv1d_src PRIVATE tllm::common_environment)
 
 add_cuda_architectures(causalConv1d_src 89)
 
