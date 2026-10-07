@@ -95,6 +95,9 @@ target_link_libraries(
          ${CUDA_DRV_LIB}
          th_common
          pg_utils)
+target_link_libraries(
+  ${TRTLLM_NB_MODULE} PRIVATE tllm::kernel_stream
+                              tllm::kernel_speculative_decoding)
 target_compile_definitions(
   ${TRTLLM_NB_MODULE} PUBLIC TRTLLM_NB_MODULE=${TRTLLM_NB_MODULE}
                              PYBIND11_DETAILED_ERROR_MESSAGES=1)
