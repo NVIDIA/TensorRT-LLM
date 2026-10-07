@@ -70,15 +70,17 @@ if(${BUILD_PYT})
     tllm::torch_utils
     LABELS
     "unit;runtime;thop;gpu")
-  foreach(family Sequence VisualGen Decoding GemmQuant)
+  foreach(family Sequence VisualGen Decoding GemmQuant Attention)
     if(family STREQUAL "Sequence")
       set(family_target tllm::torch_sequence)
     elseif(family STREQUAL "VisualGen")
       set(family_target tllm::torch_visual_gen)
     elseif(family STREQUAL "Decoding")
       set(family_target tllm::torch_decoding)
-    else()
+    elseif(family STREQUAL "GemmQuant")
       set(family_target tllm::torch_gemm_quant)
+    else()
+      set(family_target tllm::torch_attention)
     endif()
     add_tllm_gtest(
       torch${family}RegistrationTest
@@ -91,6 +93,10 @@ if(${BUILD_PYT})
       ${TORCH_LIBRARIES}
       LABELS
       "unit;runtime;thop;host")
+    if(family STREQUAL "Attention" AND TARGET dspark_attention_h8_src)
+      target_compile_definitions(torch${family}RegistrationTest
+                                 PRIVATE TLLM_TEST_HAS_DSPARK_ATTENTION_H8)
+    endif()
     if(family STREQUAL "Decoding" AND TARGET dspark_markov_sm103_src)
       target_compile_definitions(torch${family}RegistrationTest
                                  PRIVATE TLLM_TEST_HAS_DSPARK_MARKOV)
