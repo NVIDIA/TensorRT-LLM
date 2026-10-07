@@ -226,6 +226,96 @@ def test_delegation_names_build_definition_outside_source_directory(tmp_path: Pa
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("shared_facade", [False, True])
+def test_generated_fmha_objects_survive_private_object_consumer(
+    tmp_path: Path, shared_facade: bool
+) -> None:
+    if not all(shutil.which(tool) for tool in ("cmake", "c++", "nm")):
+        pytest.skip("CMake, a C++ compiler, and nm are required")
+    backend = REPO_ROOT / "cpp/tensorrt_llm/kernels/contextFusedMultiHeadAttention/CMakeLists.txt"
+    arch_loop = backend.read_text().split("foreach(arch IN ITEMS", 1)[1]
+    generated = tmp_path / "generated/fmha_v2_cu"
+    generated.mkdir(parents=True)
+    (generated / "stub_sm80.cu").write_text("int generatedValue() { return 17; }\n")
+    (generated / "unused_sm80.cu").write_text("int unusedGeneratedValue() { return 23; }\n")
+    (generated / "unused_sm90.cu").write_text("int unusedArchitectureValue() { return 29; }\n")
+    (tmp_path / "context.cpp").write_text(
+        "int generatedValue(); int contextValue() { return generatedValue(); }\n"
+    )
+    (tmp_path / "packed_mask.cpp").write_text("int packedMask() { return 7; }\n")
+    (tmp_path / "orchestrator.cpp").write_text(
+        "int contextValue(); int orchestrate() { return contextValue(); }\n"
+    )
+    (tmp_path / "facade.cpp").write_text(
+        "int orchestrate(); int facade() { return orchestrate(); }\n"
+    )
+    entry = "facade" if shared_facade else "orchestrate"
+    (tmp_path / "family.cpp").write_text(
+        f"int {entry}(); int packedMask(); int family() {{ return {entry}() + packedMask(); }}\n"
+    )
+    (tmp_path / "main.cpp").write_text(
+        "int family(); int main() { return family() == 24 ? 0 : 1; }\n"
+    )
+    cmake = r"""
+cmake_minimum_required(VERSION 3.20)
+project(forwarded_fmha LANGUAGES CXX)
+set(CMAKE_CUDA_ARCHITECTURES_ORIG 80 90)
+set(CMAKE_CUDA_MIN_ARCHITECTURE_HAS_FAMILY 100)
+set(TRTLLM_FMHA_GEN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/generated")
+set_source_files_properties("${TRTLLM_FMHA_GEN_DIR}/fmha_v2_cu/stub_sm80.cu"
+                           "${TRTLLM_FMHA_GEN_DIR}/fmha_v2_cu/unused_sm80.cu"
+                           "${TRTLLM_FMHA_GEN_DIR}/fmha_v2_cu/unused_sm90.cu"
+                           PROPERTIES LANGUAGE CXX)
+function(set_cuda_architectures)
+endfunction()
+add_library(context_attention_src STATIC context.cpp packed_mask.cpp)
+set_target_properties(context_attention_src PROPERTIES POSITION_INDEPENDENT_CODE ON)
+@ARCH_LOOP@
+add_library(orchestrator STATIC orchestrator.cpp)
+set_target_properties(orchestrator PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(orchestrator PRIVATE context_attention_src)
+add_library(family OBJECT family.cpp)
+if(@SHARED_FACADE@)
+  add_library(facade SHARED facade.cpp)
+  target_link_libraries(facade PRIVATE orchestrator)
+  target_link_libraries(family PRIVATE facade context_attention_src)
+else()
+  target_link_libraries(family PRIVATE orchestrator context_attention_src)
+endif()
+add_executable(consumer main.cpp)
+target_link_libraries(consumer PRIVATE family)
+""".replace("@ARCH_LOOP@", "foreach(arch IN ITEMS" + arch_loop).replace(
+        "@SHARED_FACADE@", "TRUE" if shared_facade else "FALSE"
+    )
+    (tmp_path / "CMakeLists.txt").write_text(cmake)
+    build_dir = tmp_path / "build"
+    for command in (
+        ["cmake", "-S", str(tmp_path), "-B", str(build_dir)],
+        ["cmake", "--build", str(build_dir), "--target", "consumer"],
+        [str(build_dir / "consumer")],
+    ):
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        assert result.returncode == 0, result.stdout + result.stderr
+    consumer_symbols = subprocess.run(
+        ["nm", "-C", str(build_dir / "consumer")],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert "packedMask()" in consumer_symbols
+    assert "unusedGeneratedValue()" not in consumer_symbols
+    assert "unusedArchitectureValue()" not in consumer_symbols
+    if shared_facade:
+        facade = next(build_dir.glob("*facade.*"))
+        facade_symbols = subprocess.run(
+            ["nm", "-C", str(facade)], capture_output=True, text=True, check=True
+        ).stdout
+        assert "generatedValue()" in facade_symbols
+        assert "packedMask()" not in facade_symbols
+        assert "unusedGeneratedValue()" not in facade_symbols
+        assert "unusedArchitectureValue()" not in facade_symbols
+
+
 def test_extracted_kernel_families_preserve_product_archive_selection(tmp_path: Path) -> None:
     if not all(shutil.which(tool) for tool in ("cmake", "ninja", "c++", "nm")):
         pytest.skip("CMake, Ninja, a C++ compiler, and nm are required")
