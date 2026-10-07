@@ -57,6 +57,7 @@ constexpr TorchRegistration kRegistrations[] = {
     {"trtllm::fp4_gemm", c10::DispatchKey::CUDA, true}, {"trtllm::fp4_gemm_trtllmgen", c10::DispatchKey::CUDA, true},
     {"trtllm::fp4_quantize", c10::DispatchKey::CUDA, true},
     {"trtllm::fp4_quantize", c10::DispatchKey::CUDA, true, true, "sm_budget"},
+    {"trtllm::fp4_quantize", c10::DispatchKey::CUDA, true, true, "into"},
     {"trtllm::fp4_quantize_with_reorder_residual", c10::DispatchKey::CUDA, true},
     {"trtllm::fp4_quantize_with_residual", c10::DispatchKey::CUDA, true},
     {"trtllm::fp8_batched_quantize_1x128_permute102", c10::DispatchKey::CUDA, true},

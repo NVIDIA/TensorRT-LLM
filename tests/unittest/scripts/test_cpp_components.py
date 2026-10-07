@@ -317,6 +317,8 @@ target_link_libraries(consumer PRIVATE family)
 
 
 def test_extracted_kernel_families_preserve_product_archive_selection(tmp_path: Path) -> None:
+    if sys.platform == "linux" and not shutil.which("readelf"):
+        pytest.skip("readelf is required to inspect shared-library dependencies")
     if not all(shutil.which(tool) for tool in ("cmake", "ninja", "c++", "nm")):
         pytest.skip("CMake, Ninja, a C++ compiler, and nm are required")
     kernels = (REPO_ROOT / "cpp/tensorrt_llm/kernels/CMakeLists.txt").read_text()
@@ -324,7 +326,17 @@ def test_extracted_kernel_families_preserve_product_archive_selection(tmp_path: 
     facade = (REPO_ROOT / "cpp/tensorrt_llm/CMakeLists.txt").read_text()
     retention = "foreach(component IN LISTS TLLM_KERNEL_COMPONENT_TARGETS)"
     retention += facade.split(retention, 1)[1].split("endforeach()", 1)[0] + "endforeach()"
+    libraries = (
+        "set(TRTLLM_LINK_LIBS" + facade.split("set(TRTLLM_LINK_LIBS", 1)[1].split(")", 1)[0] + ")"
+    )
+    compatibility_link = "target_link_libraries("
+    compatibility_link += (
+        facade.split("# Link kernel_src", 1)[1].split(compatibility_link, 1)[1].split(")", 1)[0]
+        + ")"
+    )
     for name, source in {
+        "forced_backend": "int forcedBackend() { return 19; }",
+        "facade_consumer": "int product(); int main() { return product() == 7 ? 0 : 1; }",
         "explicit": "int explicitlyRetained() { return 1; }",
         "needed": "int neededKernel() { return 7; }",
         "unused": "int unusedKernel() { return 3; }",
@@ -340,11 +352,16 @@ set(TLLM_KERNEL_COMPONENT_TARGETS explicit_component)
     (tmp_path / "residualKernelComponents.cmake").write_text(
         "add_library(residual_component STATIC needed.cpp unused.cpp)\n"
         "list(APPEND TLLM_KERNEL_COMPONENT_TARGETS residual_component)\n"
+        'if(CMAKE_SYSTEM_NAME STREQUAL "Linux")\n'
+        "  target_link_libraries(residual_component INTERFACE\n"
+        "    -Wl,--no-as-needed forced_backend -Wl,--as-needed)\n"
+        "endif()\n"
     )
     (tmp_path / "CMakeLists.txt").write_text(
         f"""cmake_minimum_required(VERSION 3.27)
 project(kernel_retention LANGUAGES CXX)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+add_library(forced_backend SHARED forced_backend.cpp)
 function(configure_components)
 include(kernelComponents.cmake)
 {selection}
@@ -355,7 +372,16 @@ configure_components()
 set(SHARED_TARGET product)
 add_library(product SHARED product.cpp)
 {retention}
-target_link_libraries(product PRIVATE kernels_src)
+{libraries}
+foreach(library IN LISTS TRTLLM_LINK_LIBS)
+  if(NOT TARGET ${{library}})
+    add_library(${{library}} INTERFACE)
+  endif()
+endforeach()
+target_link_libraries(${{SHARED_TARGET}} PUBLIC ${{TRTLLM_LINK_LIBS}})
+{compatibility_link}
+add_executable(facade_consumer facade_consumer.cpp)
+target_link_libraries(facade_consumer PRIVATE product)
 add_executable(consumer consumer.cpp)
 target_link_libraries(consumer PRIVATE residual_component)
 """
@@ -380,3 +406,12 @@ target_link_libraries(consumer PRIVATE residual_component)
     assert "unusedKernel()" not in symbols
     executable = "consumer.exe" if sys.platform == "win32" else "consumer"
     subprocess.run([str(build_dir / executable)], check=True, timeout=30)
+    facade_executable = "facade_consumer.exe" if sys.platform == "win32" else "facade_consumer"
+    subprocess.run([str(build_dir / facade_executable)], check=True, timeout=30)
+    if sys.platform == "linux":
+
+        def needed(path: Path) -> str:
+            return subprocess.check_output(["readelf", "-d", str(path)], text=True, timeout=30)
+
+        assert "libforced_backend.so" in needed(product)
+        assert "libforced_backend.so" not in needed(build_dir / facade_executable)

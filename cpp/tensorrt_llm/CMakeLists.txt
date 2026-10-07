@@ -218,7 +218,6 @@ set(TRTLLM_LINK_LIBS
     ${CUBLASLT_LIB}
     ${CURAND_LIB}
     ${CMAKE_DL_LIBS}
-    kernels_src
     flash_mla_src
     context_attention_src
     decoder_attention_src
@@ -405,7 +404,10 @@ foreach(component IN LISTS TLLM_FACADE_COMPONENT_TARGETS)
 endforeach()
 
 # Link kernel_src and cutlass_src. static internal cutlass lib overridden.
-target_link_libraries(${SHARED_TARGET} PUBLIC kernels_src cutlass_src)
+target_link_libraries(
+  ${SHARED_TARGET}
+  PRIVATE kernels_src
+  PUBLIC cutlass_src)
 
 if(TARGET ${UCX_WRAPPER_TARGET})
   add_dependencies(${SHARED_TARGET} ${UCX_WRAPPER_TARGET})
