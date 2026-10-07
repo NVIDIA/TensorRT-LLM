@@ -70,11 +70,13 @@ if(${BUILD_PYT})
     tllm::torch_utils
     LABELS
     "unit;runtime;thop;gpu")
-  foreach(family Sequence VisualGen)
+  foreach(family Sequence VisualGen Decoding)
     if(family STREQUAL "Sequence")
       set(family_target tllm::torch_sequence)
-    else()
+    elseif(family STREQUAL "VisualGen")
       set(family_target tllm::torch_visual_gen)
+    else()
+      set(family_target tllm::torch_decoding)
     endif()
     add_tllm_gtest(
       torch${family}RegistrationTest
@@ -87,5 +89,9 @@ if(${BUILD_PYT})
       ${TORCH_LIBRARIES}
       LABELS
       "unit;runtime;thop;host")
+    if(family STREQUAL "Decoding" AND TARGET dspark_markov_sm103_src)
+      target_compile_definitions(torch${family}RegistrationTest
+                                 PRIVATE TLLM_TEST_HAS_DSPARK_MARKOV)
+    endif()
   endforeach()
 endif()
