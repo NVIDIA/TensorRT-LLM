@@ -89,6 +89,12 @@ target_link_libraries(
   PRIVATE tllm::common_environment tllm::executor_transfer_agent
           tllm::kernel_kv_cache_copy)
 
+if(BUILD_PYT)
+  target_link_libraries(tllm_kv_cache PRIVATE tllm::common_profiler_metadata)
+  target_link_libraries(tllm_kv_cache_legacy
+                        PRIVATE tllm::common_profiler_metadata)
+endif()
+
 add_library(tllm_batch_context_progress STATIC contextProgress.cpp)
 add_library(tllm::batch_context_progress ALIAS tllm_batch_context_progress)
 target_link_libraries(tllm_batch_context_progress PUBLIC tllm::common_cuda)
