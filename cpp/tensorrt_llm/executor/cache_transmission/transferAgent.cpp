@@ -170,7 +170,7 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
         "(data size=%zu)",
         numRegions, remainingBytes(), data.size());
     std::vector<VramRegionMeta> regions;
-    regions.reserve(numRegions);
+    TLLM_CHECK_WITH_INFO(numRegions <= regions.max_size(), "Invalid serialized VRAM region count");
     for (size_t i = 0; i < numRegions; ++i)
     {
         auto const baseAddr = su::deserialize<uintptr_t>(is);
