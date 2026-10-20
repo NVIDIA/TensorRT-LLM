@@ -1314,7 +1314,7 @@ def test_l0_wheel_sanity_tests_get_no_checkpoint_netrc() -> None:
     code = "\n".join(lines)
 
     # The step names its attempt before it starts the sanity tests, and no other step does.
-    withheld = "CHECKPOINT_NETRC_WITHHELD << (toStageName(values[1], key) + sanityPostTag)"
+    withheld = "CHECKPOINT_NETRC_WITHHELD << (toStageName(values[0], key) + sanityPostTag)"
     assert code.count("CHECKPOINT_NETRC_WITHHELD <<") == 1
     code.index(
         'runLLMTestlistOnPlatform(pipeline, gpu_type, "l0_sanity_check"', code.index(withheld)
