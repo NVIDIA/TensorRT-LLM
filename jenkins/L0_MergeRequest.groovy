@@ -2886,8 +2886,7 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
                 // and post-merge consumers; case-level narrowing happens later
                 // in L0_Test.groovy::launchTestJobs (Layer 2) and renderTestDB
                 // (Layer 3).
-                // Nightly publishes the PackageSanityCheck wheel, while this
-                // build still provides the source tar consumed by test runners.
+                // Build provides the source tarballs and release wheels consumed below.
                 def testStageName = "[Build-x86_64] Remote Run"
                 def buildInfraIncomplete = false
                 stage(testStageName) {

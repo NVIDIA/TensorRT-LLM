@@ -46,8 +46,9 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 BOLT_DIR = REPO_ROOT / "scripts" / "bolt"
 
 
-def _load(name: str):
+def _load(name: str) -> ModuleType:
     spec = importlib.util.spec_from_file_location(name, BOLT_DIR / f"{name}.py")
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     with patch.object(sys, "path", sys.path.copy()):
         spec.loader.exec_module(module)
@@ -355,6 +356,192 @@ def test_apply_repacks_tarball_as_gzip(
         ]
         assert tf.extractfile("TensorRT-LLM/README").read() == b"unchanged\n"
         assert tf.extractfile("TensorRT-LLM/lib/libfoo.so").read() == b"\x7fELF bolted"
+
+
+def _tar_apply_args(
+    tmp_path: Path, wheel_count: int = 1, loose: bool = False, dry_run: bool = False
+) -> argparse.Namespace:
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    (profiles / "libfoo.yaml").write_text("profile")
+    (profiles / "libloose.yaml").write_text("profile")
+    tree = tmp_path / "source" / "TensorRT-LLM"
+    tree.mkdir(parents=True)
+    for index in range(wheel_count):
+        wheel = tree / (f"tensorrt_llm-1.4.0rc{index + 1}-cp312-cp312-manylinux_2_39_aarch64.whl")
+        _build_wheel(
+            wheel,
+            {
+                "tensorrt_llm/libs/libfoo.so": (b"\x7fELF original", 0o644),
+                "tensorrt_llm-1.4.0rc1.dist-info/RECORD": (
+                    "tensorrt_llm/libs/libfoo.so,,\n",
+                    0o644,
+                ),
+            },
+        )
+    if loose:
+        (tree / "libloose.so").write_bytes(b"\x7fELF loose")
+    input_tar = tmp_path / "input.tar.gz"
+    with tarfile.open(input_tar, "w:gz") as archive:
+        archive.add(tree, arcname=tree.name)
+    return argparse.Namespace(
+        profiles=profiles,
+        wheel=None,
+        tarball=input_tar,
+        output=tmp_path / "output.tar.gz",
+        output_wheel=tmp_path
+        / "published-wheel"
+        / "tensorrt_llm-1.4.0rc1-cp312-cp312-manylinux_2_39_aarch64.whl",
+        strip=False,
+        dry_run=dry_run,
+        manifest=None,
+        strict=False,
+    )
+
+
+def _fake_bolt(elf: Path, _profile: Path, _flags: list[str], _strip: bool, dry_run: bool) -> None:
+    if not dry_run:
+        elf.write_bytes(elf.read_bytes() + b" optimized")
+
+
+def test_tar_exports_the_already_processed_wheel(
+    apply_bolt: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = _tar_apply_args(tmp_path)
+    original_tar = args.tarball.read_bytes()
+    monkeypatch.setattr(apply_bolt, "is_bolt_applicable", lambda _path: True)
+    monkeypatch.setattr(apply_bolt, "bolt_elf", _fake_bolt)
+    original_process = apply_bolt.process_wheel
+    processed = []
+
+    def process_once(
+        wheel: Path, profiles: Path, flags: list[str], strip: bool, dry_run: bool
+    ) -> int:
+        processed.append(wheel.name)
+        return original_process(wheel, profiles, flags, strip, dry_run)
+
+    monkeypatch.setattr(apply_bolt, "process_wheel", process_once)
+    assert apply_bolt._apply(args, tmp_path / "work") == 0
+    assert processed == [args.output_wheel.name]
+    assert args.tarball.read_bytes() == original_tar
+    with tarfile.open(args.output) as archive:
+        member = archive.extractfile(f"TensorRT-LLM/{args.output_wheel.name}")
+        assert member is not None
+        assert member.read() == args.output_wheel.read_bytes()
+    with zipfile.ZipFile(args.output_wheel) as archive:
+        assert archive.read("tensorrt_llm/libs/libfoo.so") == b"\x7fELF original optimized"
+
+
+def test_tar_export_requires_the_wheel_itself_to_be_bolted(
+    apply_bolt: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = _tar_apply_args(tmp_path, loose=True)
+    (args.profiles / "libfoo.yaml").unlink()
+    monkeypatch.setattr(apply_bolt, "is_bolt_applicable", lambda _path: True)
+    monkeypatch.setattr(apply_bolt, "bolt_elf", _fake_bolt)
+    args.output_wheel.parent.mkdir()
+    args.output_wheel.write_bytes(b"stale output")
+    assert apply_bolt._apply(args, tmp_path / "work") == 2
+    assert not args.output_wheel.exists()
+    assert not args.output.exists()
+
+
+@pytest.mark.parametrize("wheel_count", [0, 2])
+def test_tar_export_requires_one_release_wheel(
+    apply_bolt: ModuleType, tmp_path: Path, wheel_count: int
+) -> None:
+    args = _tar_apply_args(tmp_path, wheel_count=wheel_count, loose=True)
+    assert apply_bolt._apply(args, tmp_path / "work") == 2
+    assert not args.output_wheel.exists()
+
+
+def test_tar_export_preserves_the_release_filename(apply_bolt: ModuleType, tmp_path: Path) -> None:
+    args = _tar_apply_args(tmp_path)
+    args.output_wheel = args.output_wheel.with_name("retagged.whl")
+    assert apply_bolt._apply(args, tmp_path / "work") == 2
+    assert not args.output_wheel.exists()
+
+
+def test_tar_dry_run_does_not_export(
+    apply_bolt: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = _tar_apply_args(tmp_path, dry_run=True)
+    monkeypatch.setattr(apply_bolt, "is_bolt_applicable", lambda _path: True)
+    monkeypatch.setattr(apply_bolt, "bolt_elf", _fake_bolt)
+    assert apply_bolt._apply(args, tmp_path / "work") == 0
+    assert not args.output_wheel.exists()
+    assert not args.output.exists()
+
+
+def test_tar_repack_failure_does_not_leave_an_export(
+    apply_bolt: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = _tar_apply_args(tmp_path)
+    monkeypatch.setattr(apply_bolt, "is_bolt_applicable", lambda _path: True)
+    monkeypatch.setattr(apply_bolt, "bolt_elf", _fake_bolt)
+    original_run = apply_bolt.run
+
+    def fail_repack(command: list[str]) -> tuple[int, str]:
+        if "-cf" in command:
+            return 1, "repack failed"
+        return original_run(command)
+
+    monkeypatch.setattr(apply_bolt, "run", fail_repack)
+    assert apply_bolt._apply(args, tmp_path / "work") == 2
+    assert not args.output_wheel.exists()
+
+
+def test_standalone_mode_rejects_output_wheel_option(
+    apply_bolt: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "apply_bolt.py",
+            "--wheel",
+            str(tmp_path / "input.whl"),
+            "--profiles",
+            str(tmp_path),
+            "--output",
+            str(tmp_path / "output.whl"),
+            "--output-wheel",
+            str(tmp_path / "extra.whl"),
+        ],
+    )
+    with pytest.raises(SystemExit) as failure:
+        apply_bolt.main()
+    assert failure.value.code == 2
+
+
+@pytest.mark.parametrize("export_wheel", [False, True])
+def test_apply_latest_optional_wheel_argument(tmp_path: Path, export_wheel: bool) -> None:
+    toolkit = tmp_path / "bolt"
+    internal = toolkit / "internal"
+    internal.mkdir(parents=True)
+    script = internal / "apply_latest.sh"
+    shutil.copy2(BOLT_DIR / "internal" / "apply_latest.sh", script)
+    (internal / "stage_llvm_bolt.sh").write_text(":\n")
+    (internal / "artifactory.sh").write_text("exit 0\n")
+    captured = tmp_path / "arguments.txt"
+    (toolkit / "apply_bolt.py").write_text(
+        "import sys\nfrom pathlib import Path\n"
+        f"Path({str(captured)!r}).write_text('\\n'.join(sys.argv[1:]))\n"
+    )
+    input_tar = tmp_path / "input.tar.gz"
+    input_tar.touch()
+    command = ["bash", str(script), "main", "aarch64-linux-gnu", str(input_tar), "out.tar.gz"]
+    if export_wheel:
+        command.append("published-wheel/original.whl")
+    result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stdout + result.stderr
+    arguments = captured.read_text().splitlines()
+    assert arguments[:2] == ["--tarball", str(input_tar)]
+    if export_wheel:
+        index = arguments.index("--output-wheel")
+        assert arguments[index + 1] == "published-wheel/original.whl"
+    else:
+        assert "--output-wheel" not in arguments
 
 
 # --------------------------- check_a53_veneers.find_veneers ----------------------

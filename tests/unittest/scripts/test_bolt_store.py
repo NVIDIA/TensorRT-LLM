@@ -717,18 +717,9 @@ def test_apply_latest_removes_the_callers_netrc_before_it_stages_and_applies(
     assert applied.output.read_text() == "bolted\n"
 
 
-@pytest.mark.parametrize(
-    ("pipeline", "function"),
-    [
-        ("jenkins/Build.groovy", "def applyLatestBolt("),
-        ("jenkins/L0_Test.groovy", "def applyLatestBoltToWheel("),
-    ],
-)
-def test_pipeline_steps_that_apply_a_bundle_keep_the_credential_to_the_read(
-    pipeline: str, function: str
-) -> None:
-    text = (REPO_ROOT / pipeline).read_text(encoding="utf-8")
-    call = text.index("scripts/bolt/internal/apply_latest.sh \\\n", text.index(function))
+def test_build_keeps_the_profile_credential_to_the_read() -> None:
+    text = (REPO_ROOT / "jenkins/Build.groovy").read_text(encoding="utf-8")
+    call = text.index("scripts/bolt/internal/apply_latest.sh \\\n", text.index("def applyLatestBolt("))
     environment = text[text.rindex("withEnv([", 0, call) : call]
     script = text[text.rindex('"""', 0, call) : text.index('"""', call)]
 
@@ -737,6 +728,11 @@ def test_pipeline_steps_that_apply_a_bundle_keep_the_credential_to_the_read(
     assert f'"${{{REMOVE_AFTER_READ}:-}}" = 1' in APPLY_LATEST_SH.read_text(encoding="utf-8")
     # The step leaves the unpacked LLVM release off PATH, so the read runs none of its programs.
     assert "PATH" not in script
+
+
+def test_l0_consumes_wheels_without_applying_profiles() -> None:
+    text = (REPO_ROOT / "jenkins/L0_Test.groovy").read_text(encoding="utf-8")
+    assert "scripts/bolt/internal/apply_latest.sh" not in text
 
 
 @pytest.mark.parametrize("setting", [None, "", "0", "true"], ids=["unset", "empty", "0", "true"])
