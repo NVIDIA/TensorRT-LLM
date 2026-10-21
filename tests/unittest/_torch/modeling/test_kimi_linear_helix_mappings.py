@@ -259,6 +259,7 @@ def test_setup_helix_mappings_dual_mapping_swap_restore():
 
     class _MinimalInstanceHelix:
         _repurposed_tp_mapping = obj._repurposed_tp_mapping
+        _trunk_param_loader = loader_mod.KimiK3WeightLoaderMixin._trunk_param_loader
         model_config = SimpleNamespace(mapping=SimpleNamespace(tp_rank=0))
         model = SimpleNamespace(layers=[])
 
@@ -285,6 +286,7 @@ def test_setup_helix_mappings_dual_mapping_swap_restore():
 
     class _MinimalInstanceNoHelix:
         _repurposed_tp_mapping = None
+        _trunk_param_loader = loader_mod.KimiK3WeightLoaderMixin._trunk_param_loader
         model_config = SimpleNamespace(mapping=SimpleNamespace(tp_rank=0))
         model = SimpleNamespace(layers=[])
 

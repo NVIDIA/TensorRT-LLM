@@ -330,6 +330,14 @@ _MEDIA_PLACEHOLDER_TOKEN_ID = 163605
 # Default vocabulary size for K2.5
 _VOCAB_SIZE = 163840
 
+# Checkpoint name prefixes of the vision tower and of the projector, in the order
+# that `KimiK25VisionModel.load_weights()` tries them.
+_VISION_WEIGHT_PREFIXES = ("vision_tower.", "visual.", "vision_model.")
+_PROJECTOR_WEIGHT_PREFIXES = ("mm_projector.", "mlp1.")
+
+# Keys of a request's multimodal data that hold image or video input.
+_MEDIA_DATA_KEYS = ("image", "video", "multimodal_embedding")
+
 
 # ---------------------------------------------------------------------------
 # Native MoonViT3d Vision Encoder Components
@@ -941,14 +949,14 @@ class KimiK25VisionModel(nn.Module):
         mapped: Dict[str, torch.Tensor] = {}
 
         # Vision backbone: strip "vision_tower." prefix
-        vis_prefix = _detect_prefix(weights, ["vision_tower.", "visual.", "vision_model."])
+        vis_prefix = _detect_prefix(weights, _VISION_WEIGHT_PREFIXES)
         if vis_prefix:
             for k, v in weights.items():
                 if k.startswith(vis_prefix):
                     mapped[k[len(vis_prefix) :]] = v
 
         # Projector: strip "mm_projector." prefix and re-add our path
-        proj_prefix = _detect_prefix(weights, ["mm_projector.", "mlp1."])
+        proj_prefix = _detect_prefix(weights, _PROJECTOR_WEIGHT_PREFIXES)
         if proj_prefix:
             for k, v in weights.items():
                 if k.startswith(proj_prefix):
@@ -1062,13 +1070,13 @@ class KimiK25VisionModel(nn.Module):
 
 def _detect_prefix(
     weights: Dict[str, Any],
-    candidates: List[str],
+    candidates: Tuple[str, ...],
 ) -> Optional[str]:
     """Find which prefix is used in the weight dict.
 
     Args:
         weights: Weight name -> tensor mapping.
-        candidates: List of prefix strings to try, in priority order.
+        candidates: Prefix strings to try, in priority order.
 
     Returns:
         The first matching prefix, or None if no match.
@@ -1670,6 +1678,11 @@ class KimiK25ForConditionalGeneration(PreTrainedModel):
                     self.mm_encoder = mm_encoder
             except MetaInitException:
                 logger.info("Vision encoder deferred to load_weights() (MetaInitMode active)")
+        else:
+            logger.info(
+                f"{type(self).__name__}: multimodal encoder disabled "
+                "(disable_mm_encoder=True); serving text-only requests."
+            )
 
         text_model_config = copy.copy(model_config)
         assert hasattr(config, "text_config"), "Kimi K2.5 config must have text_config"
@@ -1765,19 +1778,14 @@ class KimiK25ForConditionalGeneration(PreTrainedModel):
         """
         return self._mm_token_ids
 
-    def load_weights(self, weights: Dict[str, torch.Tensor]) -> None:
-        """Load vision + projector + LLM weights from checkpoint.
+    def _ensure_mm_encoder(self) -> None:
+        """Build the vision encoder before its weights load, if it is missing.
 
-        Raises:
-            RuntimeError: Dense DWDP is active on the text model; nothing is loaded.
+        Under MetaInitMode, ``__init__`` defers the vision encoder or builds it
+        with meta tensors, so `load_weights()` and the Model Streamer plan of
+        Kimi K3 (``plan_model_streamer_load()``) call this first. The encoder
+        stays None when ``model_config.disable_mm_encoder`` is set.
         """
-        if getattr(getattr(self, "model", None), "_dense_dwdp_active", False):
-            # The text model's dense weights are views of dense DWDP staging slots that several
-            # layers share; refuse before the vision tower is rebuilt or loaded.
-            raise RuntimeError(
-                f"{type(self).__name__} load_weights is not supported while dense DWDP is "
-                "active: the dense weights live in staging slots shared across layers"
-            )
         # Create vision encoder if it was skipped during meta init.
         # Use the saved VLM config since model_config.pretrained_config
         # has been overwritten with text_config by __init__.
@@ -1791,6 +1799,21 @@ class KimiK25ForConditionalGeneration(PreTrainedModel):
             vision_model_config.pretrained_config = self._vlm_pretrained_config
             vision_model_config._frozen = True
             self.mm_encoder = self._VISION_MODEL_CLS(vision_model_config)
+
+    def load_weights(self, weights: Dict[str, torch.Tensor]) -> None:
+        """Load vision + projector + LLM weights from checkpoint.
+
+        Raises:
+            RuntimeError: Dense DWDP is active on the text model; nothing is loaded.
+        """
+        if getattr(getattr(self, "model", None), "_dense_dwdp_active", False):
+            # The text model's dense weights are views of dense DWDP staging slots that several
+            # layers share; refuse before the vision tower is rebuilt or loaded.
+            raise RuntimeError(
+                f"{type(self).__name__} load_weights is not supported while dense DWDP is "
+                "active: the dense weights live in staging slots shared across layers"
+            )
+        self._ensure_mm_encoder()
         if self.mm_encoder is not None:
             self.mm_encoder.load_weights(weights)
 
@@ -1807,6 +1830,24 @@ class KimiK25ForConditionalGeneration(PreTrainedModel):
 
     def infer_max_seq_len(self) -> int:
         return self.llm.infer_max_seq_len()
+
+    def validate_multimodal_request_data(self, mm_data: Dict[str, Any]) -> None:
+        """Reject a request with image or video input when ``disable_mm_encoder`` is set.
+
+        The executor calls this before it schedules the request, so only this
+        request fails. The same check in `forward()` fails the whole batch.
+
+        Raises:
+            ValueError: If ``disable_mm_encoder`` is set and ``mm_data`` holds media.
+        """
+        if not self.model_config.disable_mm_encoder:
+            return
+        media = [key for key in _MEDIA_DATA_KEYS if mm_data.get(key) is not None]
+        if media:
+            raise ValueError(
+                f"{type(self).__name__} does not accept {', '.join(media)} input: "
+                "disable_mm_encoder is set, so the model has no multimodal encoder"
+            )
 
     @torch.inference_mode()
     def forward(
