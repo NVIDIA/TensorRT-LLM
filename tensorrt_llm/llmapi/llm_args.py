@@ -9333,9 +9333,9 @@ class TorchLlmArgs(BaseLlmArgs):
         "of a multimodal checkpoint and serve it text-only. Saves the "
         "encoder's GPU memory (enlarging the KV cache pool) for workloads "
         "that never send image/video/audio inputs; such requests are "
-        "rejected. Only takes effect for model implementations that support "
-        "it (currently Mistral3 and the Qwen3-VL / Qwen3.5-VL family); a "
-        "no-op otherwise. "
+        "rejected. Only takes effect for model implementations that check "
+        "it, for example Kimi K2.5/K3, Mistral3, and the Qwen3-VL / "
+        "Qwen3.5-VL family; other models ignore it. "
         "Defaults to False.",
         status="prototype")
 

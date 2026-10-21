@@ -2,7 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check Kimi K3 checkpoint shards for one logical rank on a single GPU."""
 
+import itertools
 import math
+import random
+from collections.abc import Callable
 
 import pytest
 import torch
@@ -11,6 +14,9 @@ pytest.importorskip("fla")
 
 from tensorrt_llm._torch.configs.kimi_linear import KimiLinearConfig  # noqa: E402
 from tensorrt_llm._torch.model_config import ModelConfig  # noqa: E402
+from tensorrt_llm._torch.models.checkpoints.model_streamer import (  # noqa: E402
+    model_loading as model_streamer,
+)
 from tensorrt_llm._torch.models.modeling_kimi_linear import KimiLinearForCausalLM  # noqa: E402
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP  # noqa: E402
 from tensorrt_llm._utils import is_sm_100f  # noqa: E402
@@ -76,9 +82,24 @@ def load_mla_checkpoint(
     random_gate_up: bool = False,
 ) -> dict[str, torch.Tensor]:
     # Supply a synthetic one-layer checkpoint through the public model loader,
-    # and return it. Weights other than the given projections are zero, except
-    # that ``random_gate_up`` gives the dense MLP's gate_proj and up_proj
-    # different random values.
+    # and return it.
+    weights = mla_checkpoint(model, projections, prefix, random_gate_up=random_gate_up)
+    model.load_weights(weights)
+    return weights
+
+
+def mla_checkpoint(
+    model: KimiLinearForCausalLM,
+    projections: dict[str, torch.Tensor],
+    prefix: str,
+    *,
+    random_gate_up: bool = False,
+) -> dict[str, torch.Tensor]:
+    """Build a one-layer checkpoint: the given attention projections, other weights zero.
+
+    With ``random_gate_up``, the dense MLP's gate_proj and up_proj hold different
+    random values instead of zeros.
+    """
     name_map, _, _ = model.checkpoint_name_plan(prefix)
     config = model.model_config.pretrained_config
     assert config is not None
@@ -105,7 +126,6 @@ def load_mla_checkpoint(
     weights.update(
         {f"{prefix}model.layers.0.self_attn.{name}": value for name, value in projections.items()}
     )
-    model.load_weights(weights)
     return weights
 
 
@@ -250,3 +270,109 @@ def test_checkpoint_loads_fp8_mla_values(
                 (attention.v_b_proj_dequant, reference_v[v_start:v_end]),
             ):
                 torch.testing.assert_close(loaded.cpu(), expected.to(loaded.dtype))
+
+
+def zero_storage(model: torch.nn.Module) -> None:
+    """Zero every parameter and buffer, so elements that no loader writes compare equal."""
+    for tensor in itertools.chain(model.parameters(), model.buffers()):
+        data = tensor.data
+        (data.view(torch.uint8) if data.element_size() == 1 else data).zero_()
+
+
+def same_bytes(actual: torch.Tensor, expected: torch.Tensor) -> bool:
+    if actual.dtype != expected.dtype or actual.shape != expected.shape:
+        return False
+    return torch.equal(
+        actual.detach().contiguous().reshape(-1).view(torch.uint8),
+        expected.detach().contiguous().reshape(-1).view(torch.uint8),
+    )
+
+
+def assert_same_weights(actual: torch.nn.Module, expected: torch.nn.Module) -> None:
+    """Assert that two models have the same parameters and buffers, byte for byte."""
+    for kind, expected_tensors, actual_tensors in (
+        ("parameter", dict(expected.named_parameters()), dict(actual.named_parameters())),
+        ("buffer", dict(expected.named_buffers()), dict(actual.named_buffers())),
+    ):
+        assert actual_tensors.keys() == expected_tensors.keys(), kind
+        for name, value in expected_tensors.items():
+            assert same_bytes(actual_tensors[name], value), f"{kind} {name}"
+
+
+def model_streamer_load(
+    monkeypatch: pytest.MonkeyPatch, model: torch.nn.Module, weights: dict[str, torch.Tensor]
+) -> None:
+    """Load ``weights`` into ``model`` with `_run_model_streamer()` on one rank.
+
+    The tensors arrive out of checkpoint order, so the inputs of a group arrive apart.
+    """
+    shuffle = random.Random(0).shuffle
+
+    def stream(
+        weight_map: dict[str, str],
+        batches: list[set[str]],
+        consume: Callable[[str, torch.Tensor], None],
+        *,
+        is_distributed: bool,
+    ) -> dict[str, float | int]:
+        for batch in batches:
+            names = sorted(batch)
+            shuffle(names)
+            for name in names:
+                consume(name, weights[name].cuda())
+        return {}
+
+    monkeypatch.setattr(model_streamer, "_stream_batched_tensors", stream)
+    monkeypatch.setattr(
+        model_streamer,
+        "_get_weight_source_map",
+        lambda _: dict.fromkeys(weights, "model.safetensors"),
+    )
+    # This process stands in for one rank, so _run_model_streamer() gathers no other ranks.
+    model_streamer._run_model_streamer(model, "/checkpoint", rank=0, world_size=1)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("prefix", ["", "language_model."])
+@pytest.mark.parametrize(
+    "fp8,scale_name,cute_bmm",
+    [
+        (False, "weight_scale", True),
+        (True, "weight_scale_inv", True),
+        (True, "weight_scale", False),
+    ],
+)
+@pytest.mark.parametrize("tp", [1, 2])
+def test_model_streamer_matches_regular_loader(
+    monkeypatch: pytest.MonkeyPatch,
+    prefix: str,
+    fp8: bool,
+    scale_name: str,
+    cute_bmm: bool,
+    tp: int,
+) -> None:
+    mapping = Mapping(world_size=tp, tp_size=tp, rank=tp - 1)
+
+    def build() -> KimiLinearForCausalLM:
+        with torch.device("cuda"):
+            model = KimiLinearForCausalLM(
+                _config(fp8, mapping=mapping, prefix=prefix, deferred=False, cute_bmm=cute_bmm)
+            )
+        zero_storage(model)
+        return model
+
+    regular = build()
+    projections = _weights(fp8, scale_name=scale_name)
+    weights = mla_checkpoint(regular, projections, prefix)
+    # Give the zero placeholders distinct values so every loaded tensor is checked.
+    projection_keys = {f"{prefix}model.layers.0.self_attn.{name}" for name in projections}
+    generator = torch.Generator().manual_seed(7)
+    for key in sorted(weights.keys() - projection_keys):
+        value = weights[key]
+        weights[key] = torch.randn(value.shape, generator=generator).to(value.dtype)
+    regular.load_weights(dict(weights))
+
+    streamed = build()
+    model_streamer_load(monkeypatch, streamed, weights)
+
+    assert_same_weights(streamed, regular)
