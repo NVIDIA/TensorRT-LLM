@@ -42,6 +42,7 @@ from tensorrt_llm.sampling_params import EmbeddingBias, SamplingParams
 from .llm_test_utils import (check_logits_processor, global_kvcache_config,
                              prompts, run_llm_abort_request,
                              sampling_params_for_aborting_request,
+                             tinyllama_batched_logits_processor_test_harness,
                              tinyllama_logits_processor_test_harness)
 from .model_paths import llama_model_path
 
@@ -121,6 +122,11 @@ def _abort_request_llm(max_beam_width: int,
                                         use_beam_search=True)
     with _shared_llm(warm_up_params, **llm_kwargs) as llm:
         yield llm
+
+
+@force_ampere
+def test_tinyllama_batched_logits_processor():
+    tinyllama_batched_logits_processor_test_harness(backend="pytorch")
 
 
 @force_ampere
