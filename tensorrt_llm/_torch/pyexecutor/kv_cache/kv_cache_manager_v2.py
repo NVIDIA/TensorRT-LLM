@@ -54,6 +54,7 @@ from tensorrt_llm._torch.distributed.communicator import Distributed, ReduceOp
 from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled
 from tensorrt_llm._torch.model_config import ModelConfig as ModelConfigPython
 from tensorrt_llm._torch.model_config import _get_kv_cache_layer_specs
+from tensorrt_llm._torch.pyexecutor.kv_cache.memory_utils import get_integrated_gpu_free_memory
 from tensorrt_llm._torch.utils import helix_local_len, maybe_compile
 from tensorrt_llm._torch.virtual_memory import MemoryReleaseAbortedError, RestoreMode
 from tensorrt_llm._utils import (
@@ -1233,6 +1234,21 @@ def get_host_memory_limits(mapping: Mapping) -> HostMemoryLimits:
     except (ValueError, OSError):
         memlock_limit = float("inf")
     return HostMemoryLimits(local_ranks, mem_available, memlock_limit)
+
+
+def _get_available_memory_for_auto_host_tier(
+    shares_device_memory: bool, mem_available: float
+) -> float:
+    """Read available memory before allocating either cache tier.
+
+    Args:
+        shares_device_memory: Whether host and device allocations share RAM.
+        mem_available: Available host memory from ``get_host_memory_limits``.
+    """
+    if shares_device_memory:
+        cuda_free, cuda_total = torch.cuda.mem_get_info()
+        return get_integrated_gpu_free_memory(cuda_free, cuda_total)
+    return mem_available
 
 
 def _compute_auto_host_tier_quota(
@@ -4251,6 +4267,10 @@ class KVCacheManagerV2(BaseResourceManager):
                         mapping, remote_config, donation_started
                     )
             local_ranks, mem_available, memlock_limit = get_host_memory_limits(mapping)
+            shares_device_memory = is_device_integrated()
+            mem_available = _get_available_memory_for_auto_host_tier(
+                shares_device_memory, mem_available
+            )
             # Every rank on the node also pins its host-backed sparse pools, its
             # sparse Batch's staging copy, and what its KV connector pins once
             # this manager is built.
@@ -4288,7 +4308,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 local_ranks,
                 mem_available,
                 memlock_limit,
-                shares_device_memory=is_device_integrated(),
+                shares_device_memory=shares_device_memory,
                 pins_offloaded_history=(
                     self._sparse_kv_offload is not None or connector_pinned_bytes > 0
                 ),
