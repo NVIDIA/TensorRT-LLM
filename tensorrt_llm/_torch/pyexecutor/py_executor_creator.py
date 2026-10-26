@@ -1693,7 +1693,9 @@ def _create_py_executor(
             raise
 
     _adjust_torch_mem_fraction(
-        runtime_hooks_of(model_engine.model).torch_mem_safety_margin)
+        runtime_hooks_of(model_engine.model).torch_mem_safety_margin,
+        use_reclaimable_memory=kv_cache_creator is not None
+        and kv_cache_creator._is_kv_cache_manager_v2)
 
     if mapping.rank == 0:
         logger.info(f"LLM Args:\n{llm_args}")
