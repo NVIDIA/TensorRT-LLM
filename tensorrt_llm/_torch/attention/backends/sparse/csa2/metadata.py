@@ -1460,6 +1460,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         self.attention_cp_plan = plan
         self.attention_cp_group_seq_lens = self.seq_lens
         self._attention_cp_publishing = None
+        self._attention_cp_swa_exchange = None
+        self._attention_cp_swa_slots = {}
         entries = plan.local_entries
         self.seq_lens = torch.tensor([entry.length for entry in entries], dtype=torch.int)
         # A new list: the scheduler keeps the group counts it passed in.
@@ -1479,16 +1481,51 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             )
         return self._attention_cp_publishing
 
-    def attention_cp_query_keys(self, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """``(request, position)`` of this rank's first ``rows`` query rows; -1 for
-        rows another rank publishes."""
-        if rows > self.csa2_positions.numel():
+    def attention_cp_query_keys(self, rows: int, capacity: int) -> torch.Tensor:
+        """``[capacity, 2]`` ``(request, position)`` keys of this rank's first ``rows`` query
+        rows; -1 for rows another rank publishes and for the padding."""
+        from .attention_cp import query_keys
+
+        if rows > self.csa2_positions.numel() or rows > capacity:
             raise ValueError("Attention-CP query rows exceed the prepared query batch")
-        requests = self.csa2_token_requests[:rows]
-        publishing = self._attention_cp_publishing_entries()[requests]
-        return (
-            torch.where(publishing, requests, -1),
-            torch.where(publishing, self.csa2_positions[:rows], -1),
+        return query_keys(
+            capacity,
+            self.csa2_token_requests[:rows],
+            self.csa2_positions[:rows],
+            self._attention_cp_publishing_entries(),
+        )
+
+    def attention_cp_reused_swa_keys(
+        self, capacity: int, rows: int
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """``(local keys, group keys)`` an earlier SWA layer of this phase exchanged, if any.
+
+        A phase lies between Decoder replay boundaries, and its SWA layers publish the same
+        query rows. The test reads only the boundary count and the exchanged row count,
+        which every rank of the group sees alike, so all ranks reuse together and their
+        collectives keep the same tensors.
+        """
+        cached = self._attention_cp_swa_exchange
+        if cached is None or cached[0] != getattr(self, "csa2_replay_epoch", 0):
+            return None
+        if cached[1] != capacity:
+            return None
+        if cached[2] != rows:
+            raise RuntimeError(
+                f"Attention-CP SWA layers of one phase publish {cached[2]} and {rows} rows"
+            )
+        return cached[3], cached[4]
+
+    def remember_attention_cp_swa_keys(
+        self, capacity: int, rows: int, local_keys: torch.Tensor, keys: torch.Tensor
+    ) -> None:
+        """Keep this phase's exchanged SWA keys for its later SWA layers."""
+        self._attention_cp_swa_exchange = (
+            getattr(self, "csa2_replay_epoch", 0),
+            capacity,
+            rows,
+            local_keys,
+            keys,
         )
 
     def attention_cp_owner_keys(self, owner: int, rows: int, capacity: int) -> torch.Tensor:
@@ -1520,30 +1557,25 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
 
     def attention_cp_swa_slots(self, layer_idx: int, keys: torch.Tensor) -> torch.Tensor:
         """This rank's SWA write slots of ``(request, position)`` keys; -1 never writes."""
+        from .attention_cp import paged_slots
+
         pages = self._csa2_swa_page_tables[layer_idx]
-        block = self.kv_cache_manager.tokens_per_block
-        requests, positions = keys[:, 0].long(), keys[:, 1].long()
-        safe_requests = requests.clamp(0, pages.shape[0] - 1)
-        columns = positions.clamp_min(0) // block
-        physical = pages[safe_requests, columns.clamp(max=pages.shape[1] - 1)].long()
-        valid = (
-            (requests >= 0)
-            & (columns < pages.shape[1])
-            & (physical >= 0)
-            & (positions >= self.csa2_replay_start_positions[safe_requests])
-        )
-        return torch.where(valid, physical * block + positions % block, -1)
+        floors = self.csa2_replay_start_positions
+        # Layers sharing a page table resolve the same exchanged keys to the same slots.
+        cached = self._attention_cp_swa_slots.get(id(pages))
+        if cached is not None and cached[0] is pages and cached[1] is keys and cached[2] is floors:
+            return cached[3]
+        slots = paged_slots(keys, pages, self.kv_cache_manager.tokens_per_block, floors)
+        self._attention_cp_swa_slots[id(pages)] = (pages, keys, floors, slots)
+        return slots
 
     def attention_cp_owner_slots(self, owner: int, keys: torch.Tensor) -> torch.Tensor:
         """This rank's GLOBAL write slots of ``(request, compressed position)`` keys."""
-        pages = self.csa2_global_page_tables[owner]
-        page_size = self.csa2_global_page_sizes[owner]
-        requests, groups = keys[:, 0].long(), keys[:, 1].long()
-        safe_requests = requests.clamp(0, pages.shape[0] - 1)
-        columns = groups.clamp_min(0) // page_size
-        physical = pages[safe_requests, columns.clamp(max=pages.shape[1] - 1)].long()
-        valid = (requests >= 0) & (columns < pages.shape[1]) & (physical >= 0)
-        return torch.where(valid, physical * page_size + groups % page_size, -1)
+        from .attention_cp import paged_slots
+
+        return paged_slots(
+            keys, self.csa2_global_page_tables[owner], self.csa2_global_page_sizes[owner]
+        )
 
     def attention_cp_tail_state(self, owner: int) -> _AttentionCpTailState | None:
         """Replication of a ratio-2 owner's pending half-pair compressor state.

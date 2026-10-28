@@ -346,3 +346,65 @@ def _run_rank(ratio: int, min_split_tokens: int) -> bool:
 def test_attention_cp_matches_single_rank(ratio, min_split_tokens):
     with MPIPoolExecutor(max_workers=WORLD_SIZE) as executor:
         assert all(executor.map(_run_rank, [ratio] * WORLD_SIZE, [min_split_tokens] * WORLD_SIZE))
+
+
+def _reference_paged_slots(keys, pages, page_size, floors=None):
+    requests, positions = keys[:, 0].long(), keys[:, 1].long()
+    safe = requests.clamp(0, pages.shape[0] - 1)
+    columns = positions.clamp_min(0) // page_size
+    physical = pages[safe, columns.clamp(max=pages.shape[1] - 1)].long()
+    valid = (
+        (requests >= 0)
+        & (requests < pages.shape[0])
+        & (positions >= 0)
+        & (columns < pages.shape[1])
+        & (physical >= 0)
+    )
+    if floors is not None:
+        valid &= positions >= floors[safe]
+    return torch.where(valid, physical * page_size + positions % page_size, -1)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("with_floors", [False, True])
+def test_paged_slots_match_reference(with_floors):
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.attention_cp import paged_slots
+
+    torch.manual_seed(0)
+    device = "cuda"
+    page_size, requests, columns, rows = 128, 6, 9, 3000
+    table = torch.randint(-1, 500, (requests, columns + 3), dtype=torch.int32, device=device)
+    pages = table[:, :columns]  # A strided view, as the metadata binds it.
+    keys = torch.stack(
+        [
+            torch.randint(-1, requests + 1, (rows,), device=device),
+            torch.randint(-5, page_size * (columns + 1), (rows,), device=device),
+        ],
+        dim=1,
+    ).int()
+    floors = torch.randint(0, 3 * page_size, (requests,), device=device) if with_floors else None
+    torch.testing.assert_close(
+        paged_slots(keys, pages, page_size, floors),
+        _reference_paged_slots(keys, pages, page_size, floors),
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_query_keys_match_reference():
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.attention_cp import query_keys
+
+    torch.manual_seed(0)
+    device = "cuda"
+    requests, rows, capacity = 6, 2500, 3100
+    token_requests = torch.randint(0, requests, (rows,), device=device)
+    positions = torch.randint(0, 10_000, (rows,), dtype=torch.int32, device=device)
+    publishing = torch.rand(requests, device=device) < 0.5
+    keep = publishing[token_requests]
+    expected = torch.full((capacity, 2), -1, dtype=torch.int32, device=device)
+    expected[:rows, 0] = torch.where(keep, token_requests, -1).int()
+    expected[:rows, 1] = torch.where(keep, positions, -1)
+    torch.testing.assert_close(
+        query_keys(capacity, token_requests, positions, publishing), expected, rtol=0, atol=0
+    )
