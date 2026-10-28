@@ -320,6 +320,9 @@ ENABLE_INFRA_SCOPED_FAILFAST = env.ENABLE_INFRA_SCOPED_FAILFAST ? env.ENABLE_INF
 // to fail, we treat it as a timeout.
 SLURM_TIMEOUT_RETRY_FRACTION = 0.9
 
+// A Slurm job whose console/log shows no new output for this long is considered hung and cancelled.
+NO_LOG_TIMEOUT_SECONDS = 7200
+
 // SLURM states in which the job is still alive (no terminal verdict yet). When a
 // monitor/agent exception surfaces while the job is in one of these, the failure
 // is a transient infra blip (lost SSH/agent) -- not a test result -- so the stage
@@ -1655,7 +1658,9 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                 "PHASE_TIMELINE_LOGIN_HOST=${cluster?.host ?: ''}",
                 "PHASE_TIMELINE_SLURM_JOB_ID=${slurmJobID ?: ''}",
             ]) {
-                executeLLMTestOnSlurm(pipeline, platform, testList, config, stageName, splitId, splits, skipInstallWheel, slurmRunner, postTag, useClusterDurations, retryContext, classifySlurmFailure)
+                timeout(time: NO_LOG_TIMEOUT_SECONDS, unit: 'SECONDS', activity: true) {
+                    executeLLMTestOnSlurm(pipeline, platform, testList, config, stageName, splitId, splits, skipInstallWheel, slurmRunner, postTag, useClusterDurations, retryContext, classifySlurmFailure)
+                }
             }
         } catch (InterruptedException e) {
             throw e
@@ -3132,7 +3137,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     tail -n +1 -F -- "${slurmJobLogPath}" &
                     tailPid=\$!
 
-                    noLogTimeoutSecs=7200
+                    noLogTimeoutSecs=${NO_LOG_TIMEOUT_SECONDS}
                     lastLogSize=-1
                     lastLogChangeEpoch=\$(date +%s)
 
