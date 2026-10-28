@@ -744,13 +744,16 @@ class CSA2TrtllmAttention(TrtllmAttention):
             start, end = inputs.query_start, inputs.query_start + count
             if start == 0 and not state.rows_published:
                 source.enter_layer(layer)
-                # A SWA / Reuse layer writes only its SWA rows, always here (main_ready relies on
-                # it); a Full layer's also writes shared main / index rows and releases at its end.
-                state = self.publish_layer_rows(
-                    state,
-                    release_after_wait=release_after_wait
-                    and layer.mode in (CSA2Mode.SWA, CSA2Mode.REUSE),
-                )
+                # Attention CP already wrote this layer's rows of the whole group.
+                if not state.cache_rows_published:
+                    # A SWA / Reuse layer writes only its SWA rows, always here (main_ready
+                    # relies on it); a Full layer's also writes shared main / index rows and
+                    # releases at its end.
+                    state = self.publish_layer_rows(
+                        state,
+                        release_after_wait=release_after_wait
+                        and layer.mode in (CSA2Mode.SWA, CSA2Mode.REUSE),
+                    )
             logical = None
             if layer.mode in (CSA2Mode.FULL, CSA2Mode.REINDEX):
                 if state.index_q is None or state.index_weights is None:

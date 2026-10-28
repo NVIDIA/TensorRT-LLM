@@ -837,6 +837,42 @@ def test_rejection_sampling_allows_attention_dp(monkeypatch):
 
 
 @pytest.mark.cpu_only
+def test_attention_cp_defaults_expert_parallel_over_the_group():
+    args = TorchLlmArgs(model=llama_model_path,
+                        tensor_parallel_size=4,
+                        enable_attention_cp=True,
+                        cuda_graph_config=None,
+                        attention_cp_config=llm_args_mod.AttentionCpConfig(
+                            min_split_tokens=256))
+    assert args.moe_expert_parallel_size == 4
+    assert args.parallel_config.enable_attention_cp
+    assert args.attention_cp_config.min_split_tokens == 256
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("kwargs,match", [
+    (dict(cuda_graph_config=None,
+          enable_attention_dp=True), "enable_attention_dp"),
+    (dict(), "cuda_graph_config"),
+    (dict(cuda_graph_config=None,
+          tensor_parallel_size=1), "tensor_parallel_size > 1"),
+    (dict(cuda_graph_config=None,
+          bounded_replay_on_generation=True), "bounded_replay_on_generation"),
+])
+def test_attention_cp_rejects_unsupported_features(kwargs, match):
+    kwargs = {"tensor_parallel_size": 2, **kwargs}
+    with pytest.raises(ValueError, match=match):
+        TorchLlmArgs(model=llama_model_path, enable_attention_cp=True, **kwargs)
+
+
+@pytest.mark.cpu_only
+def test_attention_cp_config_requires_enable_attention_cp():
+    with pytest.raises(ValueError, match="requires enable_attention_cp"):
+        TorchLlmArgs(model=llama_model_path,
+                     attention_cp_config=llm_args_mod.AttentionCpConfig())
+
+
+@pytest.mark.cpu_only
 def test_rejection_sampling_still_gated_on_context_parallel():
     """Context parallelism remains an unsupported rejection combination.
 

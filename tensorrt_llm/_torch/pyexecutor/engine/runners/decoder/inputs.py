@@ -811,7 +811,7 @@ class DecoderInputPreparer:
         with the exact same requests (dummies included) in the same order.
         """
         cache = self._steady_gen_cache
-        if cache is None or is_dummy:
+        if cache is None or is_dummy or self._config.enable_attention_cp:
             return False
         if (
             new_tokens_device is None
@@ -1561,7 +1561,7 @@ class DecoderInputPreparer:
 
         if scheduled_requests.num_context_requests and (
             (
-                self._config.enable_attention_dp
+                (self._config.enable_attention_dp or self._config.enable_attention_cp)
                 and getattr(self.model, "prepare_adp_inputs", None) is not None
             )
             or uses_private_decoder_cache(getattr(self.model, "model", None), kv_cache_manager)
@@ -3128,6 +3128,13 @@ class DecoderInputPreparer:
         # pre-prepare counts so the steady-gen recording below stores values
         # that the per-step prepare() can re-clamp from scratch.
         num_cached_tokens_snapshot = list(num_cached_tokens_per_seq)
+        if self._config.enable_attention_cp:
+            # Narrow the group batch to this rank's slice of every context
+            # chunk; the token buffers keep the whole batch, which the model
+            # slices with the same plan.
+            self.model.prepare_attention_cp_inputs(attn_metadata, scheduled_requests)
+            if os.environ.get("TLLM_ATTENTION_CP_CONSISTENCY_CHECK", "0") == "1":
+                self._check_attention_cp_batch(attn_metadata)
         prepare_context_replay = getattr(attn_metadata, "prepare_context_replay", None)
         if prepare_context_replay is not None:
             prepare_context_replay(
@@ -3188,6 +3195,26 @@ class DecoderInputPreparer:
         attn_metadata.locality_domain_num_ctx_tokens = per_locality_domain_ctx_tokens
         attn_metadata.locality_domain_num_gen_tokens = per_locality_domain_gen_tokens
 
+    def _check_attention_cp_batch(self, attn_metadata: AttentionMetadata) -> None:
+        """Fail fast when attention-CP ranks scheduled different group batches.
+
+        Every rank must place the same requests and cached prefixes; a diverged
+        rank would otherwise publish KV rows into other requests' cache pages.
+        """
+        plan = attn_metadata.attention_cp_plan
+        signature = (
+            tuple(attn_metadata.request_ids),
+            plan.num_contexts,
+            plan.group_starts,
+            plan.group_lengths,
+        )
+        signatures = self.dist.tp_allgather(signature)
+        if any(other != signature for other in signatures):
+            raise RuntimeError(
+                "Attention-CP ranks scheduled different batches: "
+                + "; ".join(f"rank {rank}: {other}" for rank, other in enumerate(signatures))
+            )
+
     def _pad_inputs(
         self,
         host: HostInputs,
@@ -3221,9 +3248,10 @@ class DecoderInputPreparer:
             self._config.prefill_cuda_graph_backend == PrefillCudaGraphBackend.BREAKABLE
             and breakable_runner is not None
         )
-        if (
-            self._config.enable_attention_dp or breakable_prefill
-        ) and prepare_adp_inputs is not None:
+        # An attention-CP rank runs its own slice of the group batch, so it
+        # selects rows like attention DP.
+        per_rank_rows = self._config.enable_attention_dp or self._config.enable_attention_cp
+        if (per_rank_rows or breakable_prefill) and prepare_adp_inputs is not None:
             capture_context = (
                 enable_breakable_cuda_graph()
                 if breakable_prefill and breakable_runner.is_capturing
@@ -3247,6 +3275,15 @@ class DecoderInputPreparer:
         if spec_metadata is not None and self._config.enable_attention_dp:
             (attn_all_rank_num_tokens, spec_all_rank_counts) = (
                 self._get_all_rank_num_tokens_and_spec_counts(attn_metadata, spec_metadata)
+            )
+        if self._config.enable_attention_cp:
+            # Each rank runs its own slice of the group batch; exchange the
+            # per-rank row counts over the group as attention DP does.
+            attn_metadata.all_rank_num_tokens = get_all_rank_num_tokens(
+                attn_metadata,
+                enable_attention_dp=True,
+                mapping=self.mapping,
+                dist=self.dist,
             )
         breakable_eligible = True
         if breakable_prefill:

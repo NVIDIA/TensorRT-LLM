@@ -315,3 +315,32 @@ class TestMapping(unittest.TestCase):
         self.assertEqual(m.next_pp_rank(), 1)
         self.assertEqual(m.prev_cp_rank(), 8)
         self.assertEqual(m.next_cp_rank(), 10)
+
+    def test_attention_cp_model_view(self):
+        m = Mapping(world_size=4,
+                    rank=2,
+                    tp_size=4,
+                    moe_ep_size=4,
+                    enable_attention_cp=True)
+        self.assertTrue(m.enable_attention_cp)
+        self.assertFalse(m.enable_attention_dp)
+        view = m.attention_cp_model_view()
+        self.assertTrue(view.enable_attention_cp)
+        self.assertTrue(view.enable_attention_dp)
+        self.assertEqual(view.dp_size, 4)
+        self.assertEqual(view.tp_group, m.tp_group)
+        self.assertEqual(view.moe_ep_rank, m.moe_ep_rank)
+        # Both views share communicators and workspaces.
+        self.assertEqual(view, m)
+        self.assertEqual(hash(view), hash(m))
+        self.assertTrue(Mapping(**m.to_dict()).enable_attention_cp)
+
+    def test_attention_cp_rejects_unsupported_layouts(self):
+        for kwargs in (
+                dict(world_size=1, tp_size=1),
+                dict(world_size=4, tp_size=2, cp_size=2),
+                dict(world_size=4, tp_size=2, pp_size=2, moe_ep_size=2),
+                dict(world_size=4, tp_size=4),  # MoE TP instead of EP.
+        ):
+            with self.assertRaises(ValueError, msg=str(kwargs)):
+                Mapping(rank=0, enable_attention_cp=True, **kwargs)
