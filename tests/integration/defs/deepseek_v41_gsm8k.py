@@ -132,9 +132,14 @@ def evaluate_gsm8k(
 
 
 def evaluate_gsm8k_server(
-    server_url: str, model_path: str, tokenizer: "TokenizerBase", output_dir: Path
+    server_url: str,
+    model_path: str,
+    tokenizer: "TokenizerBase",
+    output_dir: Path,
+    *,
+    dspark: bool = True,
 ) -> None:
-    """Check GSM8K accuracy and DSpark AL over non-retrying HTTP completions."""
+    """Check GSM8K accuracy, and the DSpark AL if ``dspark``, over non-retrying HTTP completions."""
     from openai import OpenAI
 
     with OpenAI(
@@ -165,15 +170,16 @@ def evaluate_gsm8k_server(
             )
             tokens = response.usage.completion_tokens
             assert 0 < tokens <= GSM8K_MAX_OUTPUT_TOKENS
-            acceptance_length = getattr(choice, "avg_decoded_tokens_per_iter", None)
-            assert acceptance_length is not None, "Missing DSpark acceptance length"
-            assert math.isfinite(acceptance_length) and acceptance_length > 0
-            # With no stop strings, usage and AL count the same tokens, including EOS.
-            iterations = round(tokens / acceptance_length)
-            assert iterations > 0 and math.isclose(
-                tokens / iterations, acceptance_length, rel_tol=1e-6
-            ), (tokens, acceptance_length, iterations)
-            generation_stats.append((tokens, iterations))
+            if dspark:
+                acceptance_length = getattr(choice, "avg_decoded_tokens_per_iter", None)
+                assert acceptance_length is not None, "Missing DSpark acceptance length"
+                assert math.isfinite(acceptance_length) and acceptance_length > 0
+                # With no stop strings, usage and AL count the same tokens, including EOS.
+                iterations = round(tokens / acceptance_length)
+                assert iterations > 0 and math.isclose(
+                    tokens / iterations, acceptance_length, rel_tol=1e-6
+                ), (tokens, acceptance_length, iterations)
+                generation_stats.append((tokens, iterations))
             return SimpleNamespace(outputs=[SimpleNamespace(text=choice.text)])
 
         def generate_async(
@@ -186,13 +192,14 @@ def evaluate_gsm8k_server(
             evaluate_gsm8k(
                 SimpleNamespace(tokenizer=tokenizer, generate_async=generate_async), output_dir
             )
-            assert generation_stats
-            acceptance_length = sum(tokens for tokens, _ in generation_stats) / sum(
-                iterations for _, iterations in generation_stats
-            )
-            print(f"[AL] DS-V4.1 disagg acceptance_length = {acceptance_length:.3f}")
-            assert acceptance_length >= 3.0, (
-                f"DSpark acceptance length {acceptance_length:.3f} < 3.0"
-            )
+            if dspark:
+                assert generation_stats
+                acceptance_length = sum(tokens for tokens, _ in generation_stats) / sum(
+                    iterations for _, iterations in generation_stats
+                )
+                print(f"[AL] DS-V4.1 disagg acceptance_length = {acceptance_length:.3f}")
+                assert acceptance_length >= 3.0, (
+                    f"DSpark acceptance length {acceptance_length:.3f} < 3.0"
+                )
         finally:
             pool.shutdown(wait=False, cancel_futures=True)

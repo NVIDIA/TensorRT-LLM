@@ -181,6 +181,7 @@ def test_lm_head_layout_under_helix_attention_dp(tied):
         assert lm.lm_head.tp_mode == model.embed_tokens.tp_mode
         assert lm.lm_head.weight is model.embed_tokens.weight
     else:
+        assert lm.lm_head.tp_mode == TensorParallelMode.COLUMN
         assert lm.lm_head.tp_size == 2
 
 

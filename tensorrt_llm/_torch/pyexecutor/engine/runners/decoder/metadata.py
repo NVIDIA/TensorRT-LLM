@@ -116,7 +116,12 @@ class DecoderMetadata:
             max_beam_width=self._config.max_beam_width,
             attention_backend=self._config.attention_backend,
             attention_runtime_features=self._attention_runtime_features,
-            mapping=self.mapping,
+            # Attention-CP model code reads the per-rank-slice (attention-DP) view.
+            mapping=(
+                self.model.model_config.mapping
+                if self._config.enable_attention_cp
+                else self.mapping
+            ),
             cache_indirection=self._buffers.cache_indirection
             if self._config.attention_backend.Metadata is TrtllmAttentionMetadata
             else None,

@@ -352,6 +352,7 @@ def test_breakable_prefill_replays_multimodal_batches_only_with_staged_inputs(
     preparer = object.__new__(DecoderInputPreparer)
     preparer._config = SimpleNamespace(
         enable_attention_dp=False,
+        enable_attention_cp=False,
         prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
         prefill_cuda_graph_num_tokens=[8],
         use_mrope=False,

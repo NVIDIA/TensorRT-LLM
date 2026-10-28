@@ -38,6 +38,7 @@ from .params import (
 
 if TYPE_CHECKING:
     from .....pyexecutor.llm_request import LlmRequest
+    from ....attention_cp_plan import AttentionCpPlan
     from .decoder_replay import DecoderReplayPlan
 
 _SWA_TILE = 128
@@ -255,6 +256,61 @@ class _CoalescedUploads:
         self._bytes = 0
 
 
+class _AttentionCpTailState:
+    """Pending half-pair compressor states of one ratio-2 owner, for replication.
+
+    ``tails[rank]`` lists the ``(request, position)`` states written by ``rank``.
+    ``send`` holds this rank's FP32 ``[capacity, width]`` KV and score rows;
+    ``write`` stores the other ranks' gathered rows into this rank's state pages.
+    """
+
+    def __init__(self, metadata: CSA2TrtllmMetadata, compression, tails, capacity: int):
+        self._compression = compression
+        self._tails = tails
+        self._capacity = capacity
+        self._cp_rank = metadata.attention_cp_plan.cp_rank
+        self._device = metadata.kv_lens_cuda.device
+        kv = torch.zeros(
+            (capacity, compression.kv_state.shape[-1]), dtype=torch.float32, device=self._device
+        )
+        score = torch.zeros_like(kv)
+        local = tails[self._cp_rank]
+        if local:
+            keys = torch.tensor(local, dtype=torch.int64).to(self._device, non_blocking=True)
+            requests, positions = keys.unbind(1)
+            kv[: len(local)] = self._rows(
+                compression.kv_state, compression.kv_page_table, requests, positions
+            )
+            score[: len(local)] = self._rows(
+                compression.score_state, compression.score_page_table, requests, positions
+            )
+        self.send = [kv, score]
+
+    def _rows(self, state, pages, requests, positions) -> torch.Tensor:
+        block = self._compression.page_size
+        return state[pages[requests, positions // block].long(), positions % block]
+
+    def write(self, gathered: list[torch.Tensor]) -> None:
+        remote = [
+            (rank * self._capacity + index, request, position)
+            for rank, rank_tails in enumerate(self._tails)
+            if rank != self._cp_rank
+            for index, (request, position) in enumerate(rank_tails)
+        ]
+        if not remote:
+            return
+        keys = torch.tensor(remote, dtype=torch.int64).to(self._device, non_blocking=True)
+        rows, requests, positions = keys.unbind(1)
+        block = self._compression.page_size
+        compression = self._compression
+        for state, pages, source in zip(
+            (compression.kv_state, compression.score_state),
+            (compression.kv_page_table, compression.score_page_table),
+            gathered,
+        ):
+            state[pages[requests, positions // block].long(), positions % block] = source[rows]
+
+
 class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     """Manager-backed request metadata with bounded native query staging.
 
@@ -312,6 +368,11 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     # Unlike prompt_lens, these are not the current context chunk lengths.
     decoder_context_ends: tuple[int, ...] | None = None
     csa2_decoder_capture_lens: tuple[int, ...] | None = None
+    # Attention-CP placement of the current batch and the group batch's host
+    # sequence lengths; None without attention CP.
+    attention_cp_plan: AttentionCpPlan | None = None
+    attention_cp_group_seq_lens: torch.Tensor | None = None
+    _attention_cp_publishing: torch.Tensor | None = None
 
     def prepare_context_mla_with_cached_kv(
         self, cached_token_lens: torch.Tensor, kv_lens: torch.Tensor
@@ -1381,6 +1442,129 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 )
             )
 
+    def apply_attention_cp_plan(self, plan: AttentionCpPlan) -> None:
+        """Narrow the scheduled attention-CP group batch to this rank's entries.
+
+        Call after the scheduler fields describe the whole group batch, one
+        entry per request, and before ``prepare``. Entry ``i`` then queries this
+        rank's slice of request ``i``, possibly empty; ``publish_cache_rows``
+        writes the rows the other ranks compute into this rank's cache.
+        """
+        starts = tuple(self.kv_cache_params.num_cached_tokens_per_seq)
+        if (
+            plan.num_contexts != self.num_contexts
+            or tuple(self.seq_lens.tolist()) != plan.group_lengths
+            or starts != plan.group_starts
+        ):
+            raise ValueError("The attention-CP plan does not describe the scheduled batch")
+        self.attention_cp_plan = plan
+        self.attention_cp_group_seq_lens = self.seq_lens
+        self._attention_cp_publishing = None
+        entries = plan.local_entries
+        self.seq_lens = torch.tensor([entry.length for entry in entries], dtype=torch.int)
+        # A new list: the scheduler keeps the group counts it passed in.
+        self.kv_cache_params.num_cached_tokens_per_seq = [entry.start for entry in entries]
+
+    def _attention_cp_publishing_entries(self) -> torch.Tensor:
+        """Whether this rank publishes each entry's rows: contexts always, and the
+        replicated generation rows only on the rank that owns their logits."""
+        if self._attention_cp_publishing is None:
+            plan = self.attention_cp_plan
+            flags = [
+                request < plan.num_contexts or owner == plan.cp_rank
+                for request, owner in enumerate(plan.logits_owners)
+            ]
+            self._attention_cp_publishing = self._copy_csa2_tensor(
+                "attention_cp_publishing", torch.tensor(flags)
+            )
+        return self._attention_cp_publishing
+
+    def attention_cp_query_keys(self, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(request, position)`` of this rank's first ``rows`` query rows; -1 for
+        rows another rank publishes."""
+        if rows > self.csa2_positions.numel():
+            raise ValueError("Attention-CP query rows exceed the prepared query batch")
+        requests = self.csa2_token_requests[:rows]
+        publishing = self._attention_cp_publishing_entries()[requests]
+        return (
+            torch.where(publishing, requests, -1),
+            torch.where(publishing, self.csa2_positions[:rows], -1),
+        )
+
+    def attention_cp_owner_keys(self, owner: int, rows: int, capacity: int) -> torch.Tensor:
+        """``(request, compressed position)`` of a KV owner's output rows, padded with -1.
+
+        Mirrors ``_refresh_owner_slots``: output row ``k`` is the ``k``-th
+        compressed group of the packed source batch at the live KV ends.
+        """
+        keys = torch.full((capacity, 2), -1, dtype=torch.int32, device=self.kv_lens_cuda.device)
+        if rows == 0:
+            return keys
+        ratio = self.kv_cache_manager.layout.compress_ratios[owner]
+        source_base, source_lengths = self._csa2_source_geometry[owner]
+        lengths = self._csa2_query_lengths
+        starts = self.kv_lens_cuda[: lengths.numel()].int() - lengths
+        source_starts = source_base + (starts - self._csa2_query_base)
+        counts = (source_starts + source_lengths) // ratio - source_starts // ratio
+        cumulative = counts.cumsum(0).int()
+        offsets = torch.arange(rows, device=keys.device, dtype=torch.int32)
+        requests = torch.searchsorted(cumulative, offsets, right=True)
+        valid = requests < counts.numel()
+        requests = requests.clamp(max=counts.numel() - 1)
+        groups = source_starts[requests] // ratio + offsets - (cumulative - counts)[requests]
+        valid &= (groups >= 0) & (self.csa2_main_write_slots[owner][:rows] >= 0)
+        valid &= self._attention_cp_publishing_entries()[requests]
+        keys[:rows, 0] = torch.where(valid, requests.int(), -1)
+        keys[:rows, 1] = torch.where(valid, groups, -1)
+        return keys
+
+    def attention_cp_swa_slots(self, layer_idx: int, keys: torch.Tensor) -> torch.Tensor:
+        """This rank's SWA write slots of ``(request, position)`` keys; -1 never writes."""
+        pages = self._csa2_swa_page_tables[layer_idx]
+        block = self.kv_cache_manager.tokens_per_block
+        requests, positions = keys[:, 0].long(), keys[:, 1].long()
+        safe_requests = requests.clamp(0, pages.shape[0] - 1)
+        columns = positions.clamp_min(0) // block
+        physical = pages[safe_requests, columns.clamp(max=pages.shape[1] - 1)].long()
+        valid = (
+            (requests >= 0)
+            & (columns < pages.shape[1])
+            & (physical >= 0)
+            & (positions >= self.csa2_replay_start_positions[safe_requests])
+        )
+        return torch.where(valid, physical * block + positions % block, -1)
+
+    def attention_cp_owner_slots(self, owner: int, keys: torch.Tensor) -> torch.Tensor:
+        """This rank's GLOBAL write slots of ``(request, compressed position)`` keys."""
+        pages = self.csa2_global_page_tables[owner]
+        page_size = self.csa2_global_page_sizes[owner]
+        requests, groups = keys[:, 0].long(), keys[:, 1].long()
+        safe_requests = requests.clamp(0, pages.shape[0] - 1)
+        columns = groups.clamp_min(0) // page_size
+        physical = pages[safe_requests, columns.clamp(max=pages.shape[1] - 1)].long()
+        valid = (requests >= 0) & (columns < pages.shape[1]) & (physical >= 0)
+        return torch.where(valid, physical * page_size + groups % page_size, -1)
+
+    def attention_cp_tail_state(self, owner: int) -> _AttentionCpTailState | None:
+        """Replication of a ratio-2 owner's pending half-pair compressor state.
+
+        A context chunk that ends at an odd position leaves its last token's
+        FP32 state for the next chunk; only the rank computing that tail wrote
+        it. ``None`` when no request of the group leaves such a state.
+        """
+        plan = self.attention_cp_plan
+        if plan is None or self.kv_cache_manager.layout.compress_ratios[owner] != 2:
+            return None
+        tails = [[] for _ in range(plan.cp_size)]
+        for request in range(plan.num_contexts):
+            end = plan.group_starts[request] + plan.group_lengths[request]
+            if end % 2:
+                tails[plan.logits_owners[request]].append((request, end - 1))
+        capacity = max(len(rank_tails) for rank_tails in tails)
+        if capacity == 0:
+            return None
+        return _AttentionCpTailState(self, self._csa2_compression[owner], tails, capacity)
+
     def set_source_batch(self, seq_lengths: list[int], start_positions: list[int]) -> None:
         """Set encoder source rows independently of decoder query rows.
 
@@ -2349,6 +2533,16 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             and not external_source
             and getattr(self, "csa2_remote_tail_mode", None) is None
         )
+        # Attention CP writes the rows of the whole group batch into this replica, so the
+        # group intervals must be writable too.
+        plan = self.attention_cp_plan
+        group_intervals = None
+        if plan is not None and replay is None and not external_source:
+            group_starts = np.asarray(plan.group_starts, dtype=np.int64)
+            group_intervals = (
+                group_starts,
+                group_starts + np.asarray(plan.group_lengths, dtype=np.int64),
+            )
         owner_inputs = (
             request_ids,
             starts,
@@ -2357,6 +2551,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             source_lengths,
             ends,
             allocated_until,
+            group_intervals,
         )
         if not defer_owner_tables:
             self._prepare_owner_tables(copy, *owner_inputs)
@@ -2387,6 +2582,15 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         self._check_swa_write_pages(
             starts_np, lengths_np, replay_starts_np, allocated_until, page_count
         )
+        if group_intervals is not None and not first_layer:
+            group_starts, group_ends = group_intervals
+            self._check_swa_write_pages(
+                group_starts,
+                group_ends - group_starts,
+                replay_starts_np,
+                allocated_until,
+                page_count,
+            )
         if published_swa is None:
             layer_pages = [manager.batch_page_table(spec, page_count) for spec in swa_specs]
             device_views = (None,) * len(live_swa_layers)
@@ -2450,8 +2654,13 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         source_lengths,
         ends,
         allocated_until,
+        group_intervals=None,
     ) -> None:
-        """Every KV owner's GLOBAL page tables, compressor batches and write buffers."""
+        """Every KV owner's GLOBAL page tables, compressor batches and write buffers.
+
+        ``group_intervals`` are the attention-CP group's ``(starts, ends)`` written into
+        this replica, or None.
+        """
         from .cache_manager import CSA2CacheRole
         from .compressor import CSA2CompressionBatch
 
@@ -2470,6 +2679,9 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 "source_cu", np.cumsum(np.concatenate(([0], source_lengths)), dtype=np.int32)
             )
             self._check_owner_pages(owners, source_starts, ends, allocated_until, page_count)
+            if group_intervals is not None:
+                # Attention CP writes the rows of the whole group batch into this replica.
+                self._check_owner_pages(owners, *group_intervals, allocated_until, page_count)
         table_live = manager.batch_table_live()
         if self.num_contexts:
             # Reserve every currently addressable logical row, including

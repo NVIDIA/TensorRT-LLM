@@ -12,7 +12,7 @@ from ..sampling_params import GuidedDecodingParams, SamplingParams
 from ..scheduling_params import SchedulingParams
 from .llm import LLM, RequestOutput
 # yapf: disable
-from .llm_args import (AttentionDpConfig, AutoDecodingConfig,
+from .llm_args import (AttentionCpConfig, AttentionDpConfig, AutoDecodingConfig,
                        AutoTunerNvMMHConfig, BlockReuseConfig,
                        CacheTransceiverConfig, CalibConfig,
                        CapacitySchedulerPolicy, CheckpointIOPolicy,
@@ -101,6 +101,7 @@ __all__ = [
     'AutoTunerNvMMHConfig',
     'AttentionDpConfig',
     'LoraConfig',
+    'AttentionCpConfig',
     'LoRARequest',
     'SaveHiddenStatesDecodingConfig',
     'RocketSparseAttentionConfig',

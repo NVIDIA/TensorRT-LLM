@@ -57,6 +57,7 @@ class MappingBase:
             attn_cp_size=-1,
             enable_attention_dp=False,
             enable_lm_head_tp_in_adp=False,
+            enable_attention_cp=False,
             dwdp_size=0,
             dwdp_rank=0,
             helix_repurposed_cp_size=1):
@@ -201,6 +202,22 @@ class MappingBase:
         if enable_lm_head_tp_in_adp:
             assert enable_attention_dp, "enable_lm_head_tp_in_adp requires enable_attention_dp"
         self.enable_lm_head_tp_in_adp = enable_lm_head_tp_in_adp
+        if enable_attention_cp:
+            if tp_size < 2 or cp_size != 1 or pp_size != 1:
+                raise ValueError(
+                    "Attention context parallelism splits prefill tokens over the TP group; "
+                    "it requires tp_size > 1, cp_size == 1 and pp_size == 1, but got "
+                    f"tp_size={tp_size}, cp_size={cp_size}, pp_size={pp_size}.")
+            if moe_tp_size != 1 or moe_cluster_size != 1 or dwdp_size > 1:
+                raise ValueError(
+                    "Attention context parallelism requires MoE expert parallelism over "
+                    "the whole TP group (moe_tp_size == 1, no MoE cluster, no DWDP)."
+                )
+            if enable_lm_head_tp_in_adp:
+                raise ValueError(
+                    "Attention context parallelism does not support enable_lm_head_tp_in_adp."
+                )
+        self.enable_attention_cp = enable_attention_cp
         self.rank = rank
         self.gpus_per_node = gpus_per_node
 
@@ -485,6 +502,7 @@ class MappingBase:
             'cp_config': self.cp_config,
             'enable_attention_dp': self.enable_attention_dp,
             'enable_lm_head_tp_in_adp': self.enable_lm_head_tp_in_adp,
+            'enable_attention_cp': self.enable_attention_cp,
             'dwdp_size': self._dwdp_size,
             'dwdp_rank': self._dwdp_rank,
             'helix_repurposed_cp_size': self._helix_repurposed_cp_size,
@@ -612,6 +630,7 @@ class Mapping(MappingBase):
             attn_cp_size=-1,
             enable_attention_dp=False,
             enable_lm_head_tp_in_adp=False,
+            enable_attention_cp=False,
             dwdp_size=0,
             dwdp_rank=0,
             helix_repurposed_cp_size=1):
@@ -630,9 +649,23 @@ class Mapping(MappingBase):
                          attn_cp_size=attn_cp_size,
                          enable_attention_dp=enable_attention_dp,
                          enable_lm_head_tp_in_adp=enable_lm_head_tp_in_adp,
+                         enable_attention_cp=enable_attention_cp,
                          dwdp_size=dwdp_size,
                          dwdp_rank=dwdp_rank,
                          helix_repurposed_cp_size=helix_repurposed_cp_size)
+
+    def attention_cp_model_view(self) -> "Mapping":
+        """Return the mapping that model modules of an attention-CP instance use.
+
+        With ``enable_attention_cp`` the executor schedules the whole TP group
+        like attention TP, while every rank runs the model on its own slice of
+        the prefill tokens: attention weights are replicated and MoE dispatches
+        local tokens, exactly as under attention DP. The returned mapping keeps
+        the same groups (``__eq__`` and ``__hash__`` ignore both flags, so
+        communicators and workspaces are shared) and sets ``enable_attention_dp``.
+        """
+        assert self.enable_attention_cp, "attention_cp_model_view requires enable_attention_cp"
+        return Mapping(**{**self.to_dict(), "enable_attention_dp": True})
 
     def repurpose_helix_cp_to_tp(self):
         # In helix parallelism, CP is relevant only for the attention layer. These ranks are repurposed to TP
@@ -653,6 +686,7 @@ class Mapping(MappingBase):
             # attn_tp_size, attn_cp_size shall be set in the constructor of Mapping.
             enable_attention_dp=self.enable_attention_dp,
             enable_lm_head_tp_in_adp=self.enable_lm_head_tp_in_adp,
+            enable_attention_cp=self.enable_attention_cp,
             dwdp_size=self._dwdp_size,
             dwdp_rank=self._dwdp_rank,
             helix_repurposed_cp_size=self.cp_size)

@@ -138,6 +138,10 @@ methods:
         annotation: Optional[tensorrt_llm.llmapi.llm_args.AttentionDpConfig]
         default: null
         status: beta
+      attention_cp_config:
+        annotation: Optional[tensorrt_llm.llmapi.llm_args.AttentionCpConfig]
+        default: null
+        status: prototype
       dwdp_config:
         annotation: Optional[tensorrt_llm.llmapi.llm_args.DwdpConfig]
         default: null
@@ -355,6 +359,10 @@ methods:
         default: null
         status: prototype
       enable_lm_head_tp_in_adp:
+        annotation: bool
+        default: False
+        status: prototype
+      enable_attention_cp:
         annotation: bool
         default: False
         status: prototype

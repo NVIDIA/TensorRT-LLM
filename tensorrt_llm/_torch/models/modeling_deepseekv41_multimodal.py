@@ -142,6 +142,9 @@ class DeepseekV41ForConditionalGeneration(MultimodalModelMixin, PreTrainedModel)
             requests=requests,
         )
 
+    def prepare_attention_cp_inputs(self, attn_metadata, scheduled_requests) -> None:
+        self.llm.prepare_attention_cp_inputs(attn_metadata, scheduled_requests)
+
     def prepare_request_inputs(
         self, scheduled_requests, attn_metadata, promoted_context_request_ids=frozenset()
     ) -> None:
