@@ -16,6 +16,7 @@ local rows.
 
 from __future__ import annotations
 
+import functools
 import os
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -75,13 +76,112 @@ def _send_rows(
     return send
 
 
-def _keys(capacity: int, requests: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-    keys = torch.full((capacity, 2), -1, dtype=torch.int32, device=requests.device)
-    rows = requests.numel()
-    if rows:
-        keys[:rows, 0] = requests
-        keys[:rows, 1] = positions
+_BLOCK = 1024
+
+
+@functools.cache
+def _kernels():
+    """One launch per call instead of a chain of eager index and mask ops, per layer."""
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def query_keys_kernel(
+        requests_ptr, positions_ptr, publishing_ptr, keys_ptr, rows, capacity, BLOCK: tl.constexpr
+    ):
+        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        in_rows = offs < rows
+        requests = tl.load(requests_ptr + offs, mask=in_rows, other=-1)
+        publishing = tl.load(publishing_ptr + requests, mask=in_rows & (requests >= 0), other=0)
+        positions = tl.load(positions_ptr + offs, mask=in_rows, other=-1)
+        keep = in_rows & (publishing != 0)
+        mask = offs < capacity
+        tl.store(keys_ptr + 2 * offs, tl.where(keep, requests, -1).to(tl.int32), mask=mask)
+        tl.store(keys_ptr + 2 * offs + 1, tl.where(keep, positions, -1).to(tl.int32), mask=mask)
+
+    @triton.jit
+    def paged_slots_kernel(
+        keys_ptr,
+        pages_ptr,
+        pages_stride,
+        num_requests,
+        num_columns,
+        page_size,
+        floors_ptr,
+        slots_ptr,
+        n,
+        HAS_FLOORS: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n
+        requests = tl.load(keys_ptr + 2 * offs, mask=mask, other=-1).to(tl.int64)
+        positions = tl.load(keys_ptr + 2 * offs + 1, mask=mask, other=-1).to(tl.int64)
+        columns = tl.maximum(positions, 0) // page_size
+        valid = mask & (requests >= 0) & (requests < num_requests) & (positions >= 0)
+        valid &= columns < num_columns
+        physical = tl.load(pages_ptr + requests * pages_stride + columns, mask=valid, other=-1).to(
+            tl.int64
+        )
+        valid &= physical >= 0
+        if HAS_FLOORS:
+            valid &= positions >= tl.load(floors_ptr + requests, mask=valid, other=0)
+        slots = tl.where(valid, physical * page_size + positions % page_size, -1)
+        tl.store(slots_ptr + offs, slots, mask=mask)
+
+    return query_keys_kernel, paged_slots_kernel
+
+
+def query_keys(
+    capacity: int, requests: torch.Tensor, positions: torch.Tensor, publishing: torch.Tensor
+) -> torch.Tensor:
+    """``[capacity, 2]`` int32 ``(request, position)`` keys of the leading query rows.
+
+    Rows of entries this rank does not publish, and the padding, carry ``-1``.
+    """
+    keys = torch.empty((capacity, 2), dtype=torch.int32, device=requests.device)
+    if capacity:
+        _kernels()[0][(_grid(capacity),)](
+            requests, positions, publishing, keys, requests.numel(), capacity, BLOCK=_BLOCK
+        )
     return keys
+
+
+def paged_slots(
+    keys: torch.Tensor,
+    pages: torch.Tensor,
+    page_size: int,
+    floors: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """int64 cache slots of ``(request, position)`` keys through ``[requests, columns]`` pages.
+
+    A key is ``-1`` (never written) when its request or position is negative, its
+    request is outside the table, its page is beyond the table or unmapped, or its
+    position lies below the request's ``floors`` entry.
+    """
+    if pages.stride(1) != 1:
+        pages = pages.contiguous()
+    keys = keys.contiguous()
+    slots = torch.empty(keys.shape[0], dtype=torch.int64, device=keys.device)
+    if keys.shape[0]:
+        _kernels()[1][(_grid(keys.shape[0]),)](
+            keys,
+            pages,
+            pages.stride(0),
+            pages.shape[0],
+            pages.shape[1],
+            page_size,
+            pages if floors is None else floors,
+            slots,
+            keys.shape[0],
+            HAS_FLOORS=floors is not None,
+            BLOCK=_BLOCK,
+        )
+    return slots
+
+
+def _grid(n: int) -> int:
+    return (n + _BLOCK - 1) // _BLOCK
 
 
 def _consistency_check_enabled() -> bool:
@@ -156,9 +256,13 @@ def publish_cache_rows(
         if values.shape[0] > capacity:
             raise ValueError("Attention-CP rows exceed the exchanged group row count")
         tensors.append(_send_rows(send_slots, values, "swa", transform, jobs, _SWA_ROW_BYTES))
-        requests, positions = metadata.attention_cp_query_keys(values.shape[0])
-        swa_keys = _keys(capacity, requests, positions)
-        tensors.append(swa_keys)
+        # The SWA layers of one phase publish the same query rows: exchange their keys once.
+        reused = metadata.attention_cp_reused_swa_keys(capacity, values.shape[0])
+        if reused is None:
+            swa_keys = metadata.attention_cp_query_keys(values.shape[0], capacity)
+            tensors.append(swa_keys)
+        else:
+            swa_keys = reused[0]
     state = None
     if global_rows is not None:
         owner = global_rows.owner
@@ -209,8 +313,14 @@ def publish_cache_rows(
     check = _consistency_check_enabled()
     cursor = 0
     if swa is not None:
-        rows, keys = gathered[cursor], gathered[cursor + 1]
-        cursor += 2
+        rows = gathered[cursor]
+        cursor += 1
+        if reused is None:
+            keys = gathered[cursor]
+            cursor += 1
+            metadata.remember_attention_cp_swa_keys(capacity, values.shape[0], swa_keys, keys)
+        else:
+            keys = reused[1]
         pool = manager.get_swa_buffer(layer_idx)
         slots = metadata.attention_cp_swa_slots(layer_idx, keys)
         scatter_packed_rows(pool, slots, rows)
