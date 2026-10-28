@@ -2,19 +2,24 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import os
+import socket
+import sys
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Iterator
-from unittest.mock import MagicMock
+from typing import Any, Callable, Iterator
+from unittest.mock import ANY, MagicMock
 
 import pytest
 import torch
 from safetensors.torch import save_file
 
+from tensorrt_llm._torch.distributed import initialization as distributed_initialization
 from tensorrt_llm._torch.models import modeling_utils
-from tensorrt_llm._torch.models.checkpoints import base_checkpoint_loader, model_hooks
+from tensorrt_llm._torch.models.checkpoints import base_checkpoint_loader, memory_init, model_hooks
+from tensorrt_llm._torch.models.checkpoints.base_checkpoint_loader import BaseCheckpointLoader
 from tensorrt_llm._torch.models.checkpoints.checkpoint_catalog import (
     CheckpointCatalog,
     CheckpointTensor,
@@ -28,6 +33,17 @@ from tensorrt_llm._torch.models.checkpoints.hf.checkpoint_loader import (
 )
 from tensorrt_llm._torch.models.checkpoints.hf.weight_loader import HfWeightLoader
 from tensorrt_llm._torch.models.checkpoints.mistral.checkpoint_loader import MistralCheckpointLoader
+from tensorrt_llm._torch.models.checkpoints.model_streamer import (
+    model_loading as model_streamer_loading,
+)
+from tensorrt_llm._torch.models.checkpoints.model_streamer.model_loading import (
+    ModelStreamerMetricNames,
+    ModelStreamerPlan,
+    _decide_distributed_mode,
+    _gather_node_tensor_names,
+    _get_weight_source_map,
+    _stream_batched_tensors,
+)
 from tensorrt_llm._torch.models.checkpoints.mx.checkpoint_loader import MXCheckpointLoader
 from tensorrt_llm._torch.models.checkpoints.weight_load_plan import (
     WeightDemand,
@@ -127,7 +143,7 @@ def test_model_loader_snapshots_final_policy_before_draft_reset(
         model_config=object(),
         model=SimpleNamespace(load_weights=object(), load_draft_weights=object()),
         mapping=Mapping(),
-        llm_args=None,
+        llm_args=SimpleNamespace(checkpoint_io_policy=CheckpointIOPolicy.NATIVE),
         spec_config=SimpleNamespace(needs_separate_draft_weights=True, speculative_model="/draft"),
         source_identity=None,
         qualification=None,
@@ -414,6 +430,433 @@ def test_hf_reader_policy_error_shows_plain_values() -> None:
         ValueError, match=r"one of \('native', 'rank_striped_read_ahead'\), got 'auto'$"
     ):
         HfWeightLoader(checkpoint_io_policy=CheckpointIOPolicy.AUTO)
+
+
+def _model_streamer_load(
+    monkeypatch: pytest.MonkeyPatch, *, modules: tuple[Any, ...] = ()
+) -> tuple[ModelLoader, BaseCheckpointLoader, MagicMock, list[str]]:
+    """Prepare `ModelLoader.load()` for a Model Streamer load without CUDA or files.
+
+    The LLM model's plan is only to load one tensor.
+
+    _stream_batched_tensors is patched so no CUDA or actual Model Streamer streaming
+    is called.
+    """
+    model = MagicMock(name="model")
+    # The model reads its weights from the main checkpoint.
+    del model.llm_checkpoint_dir
+    model.modules.return_value = list(modules)
+    model.plan_model_streamer_load.return_value = ModelStreamerPlan(
+        groups=[({"weight"}, MagicMock(name="load_weight"))]
+    )
+    loader = ModelLoader(
+        llm_args=SimpleNamespace(
+            load_format=LoadFormat.AUTO,
+            lm_head_output_dtype="auto",
+            checkpoint_io_policy=CheckpointIOPolicy.MODEL_STREAMER,
+        ),
+        mapping=Mapping(),
+        spec_config=None,
+        sparse_attention_config=None,
+        max_num_tokens=128,
+        max_seq_len=128,
+    )
+    loader._load_and_validate_config = MagicMock(
+        return_value=SimpleNamespace(
+            pretrained_config=SimpleNamespace(
+                architectures=["KimiLinearForCausalLM"], model_type="kimi_k3"
+            )
+        )
+    )
+    monkeypatch.setattr(memory_init, "MetaInitMode", nullcontext)
+    monkeypatch.setattr(memory_init.AutoModelForCausalLM, "from_config", lambda _config: model)
+    monkeypatch.setattr(memory_init, "get_rank_model_storage", lambda _model: 0)
+    monkeypatch.setattr(
+        model_loader_module, "maybe_create_moe_load_balancer", lambda *_: nullcontext()
+    )
+    # The model is a mock, so skip matching it against the MX post-transform profiles.
+    monkeypatch.setattr(
+        model_loader_module.mx_loading,
+        "qualify_post_transform_profile",
+        lambda *_args, **_kwargs: SimpleNamespace(qualified=False),
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    # Keep this test independent of the installed runai-model-streamer.
+    monkeypatch.setattr(model_streamer_loading, "version", lambda _: "0.18.0")
+    monkeypatch.setattr(
+        model_streamer_loading,
+        "_get_weight_source_map",
+        lambda _: {"weight": "/checkpoint/model.safetensors"},
+    )
+    streamed = []
+
+    def stream(
+        weight_map: dict[str, str],
+        batches: list[set[str]],
+        consume: Callable[[str, torch.Tensor], None],
+        *,
+        is_distributed: bool,
+    ) -> dict[str, float | int]:
+        for batch in batches:
+            for name in sorted(batch):
+                streamed.append(name)
+                consume(name, torch.ones(1))
+        return {ModelStreamerMetricNames.SECONDS: 1.0}
+
+    monkeypatch.setattr(model_streamer_loading, "_stream_batched_tensors", stream)
+    checkpoint_loader = construct_checkpoint_loader(
+        None, "HF", checkpoint_io_policy=CheckpointIOPolicy.MODEL_STREAMER
+    )
+    return loader, checkpoint_loader, model, streamed
+
+
+def test_model_loader_streams_through_model_streamer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loader, checkpoint_loader, model, streamed = _model_streamer_load(monkeypatch)
+    get_weight_mapper = MagicMock()
+    monkeypatch.setattr(checkpoint_loader, "get_initialized_weight_mapper", get_weight_mapper)
+    released_dirs = []
+    monkeypatch.setattr(
+        model_loader_module,
+        "_release_checkpoint_page_cache",
+        lambda dirs: released_dirs.append(list(dirs)),
+    )
+
+    loaded_model, _ = loader.load("/checkpoint", checkpoint_loader)
+
+    assert loaded_model is model
+    # Model Streamer read the checkpoint, so the page-cache release covers it.
+    assert released_dirs == [["/checkpoint"]]
+    model.plan_model_streamer_load.assert_called_once_with({"weight"})
+    assert streamed == ["weight"]
+    [(_, load_weight)] = model.plan_model_streamer_load.return_value.groups
+    load_weight.assert_called_once()
+    model.load_weights.assert_not_called()
+    get_weight_mapper.assert_called_once()
+    assert loader.weight_mapper is get_weight_mapper.return_value
+    # The startup metrics keep their keys; the Model Streamer metrics are only logged.
+    assert not set(ModelStreamerMetricNames) & loader.metrics.keys()
+    assert "weight_population_seconds" in loader.metrics
+    assert loader.startup_metadata["checkpoint_loader_kind"] == "HfCheckpointLoader"
+    assert loader.startup_metadata["load_format"] == "auto"
+
+
+def test_weight_source_map_reads_the_index_or_the_shards(tmp_path: Path) -> None:
+    from safetensors.torch import save_file
+
+    shard1, shard2 = str(tmp_path / "model-1.safetensors"), str(tmp_path / "model-2.safetensors")
+    save_file({"a": torch.zeros(1), "b": torch.zeros(1)}, shard1)
+    save_file({"c": torch.zeros(1)}, shard2)
+    # As the native reader does, a consolidated file next to the shards is skipped.
+    save_file({"a": torch.zeros(1)}, str(tmp_path / "consolidated.safetensors"))
+    assert _get_weight_source_map(str(tmp_path)) == {"a": shard1, "b": shard1, "c": shard2}
+
+    # The index is the only source when it exists.
+    index = tmp_path / "model.safetensors.index.json"
+    index.write_text(json.dumps({"weight_map": {"a": "model-2.safetensors"}}))
+    assert _get_weight_source_map(str(tmp_path)) == {"a": shard2}
+
+    # Without an index, two shards that hold one name are an error.
+    index.unlink()
+    save_file({"c": torch.zeros(1)}, str(tmp_path / "model-3.safetensors"))
+    with pytest.raises(ValueError, match="Duplicate safetensors keys"):
+        _get_weight_source_map(str(tmp_path))
+
+
+@pytest.mark.parametrize("use_mpi", [True, False])
+def test_ranks_exchange_tensor_names_only_within_their_node(
+    monkeypatch: pytest.MonkeyPatch, use_mpi: bool
+) -> None:
+    import torch.distributed as dist
+
+    monkeypatch.setattr(model_streamer_loading, "mpi_disabled", lambda: not use_mpi)
+    monkeypatch.setattr(socket, "gethostname", lambda: "node0")
+    # This rank (rank 0) and rank 1 are on node0, and rank 2 is alone on node1.
+    # Each entry: hostname, node communicator size, planning error, Model Streamer settings.
+    peers = [("node0", 2, None, ("auto", 0)), ("node1", 1, None, ("auto", 0))]
+    world_sent = []
+    node_sent = []
+
+    def world_allgather(local: tuple[Any, ...]) -> list[Any]:
+        world_sent.append(local)
+        return [local, *peers]
+
+    def node_allgather(local: tuple[str, ...]) -> list[Any]:
+        node_sent.append(local)
+        return [local, ("layer1.expert3",)]
+
+    # Both launch modes use the node communicator that TRTLLM already has.
+    if use_mpi:
+        monkeypatch.setattr(
+            model_streamer_loading, "mpi_comm", lambda: SimpleNamespace(allgather=world_allgather)
+        )
+        monkeypatch.setattr(
+            model_streamer_loading,
+            "local_mpi_comm",
+            lambda: SimpleNamespace(allgather=node_allgather, Get_size=lambda: 2),
+        )
+    else:
+        node_group = object()
+
+        def all_gather_object(entries: list[Any], local: Any, *, group: object) -> None:
+            assert group is node_group
+            entries[:] = node_allgather(local)
+
+        monkeypatch.setattr(
+            model_streamer_loading,
+            "torch_comm",
+            lambda: SimpleNamespace(
+                allgather=world_allgather, local_comm=node_group, local_world_size=2
+            ),
+        )
+        monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+        monkeypatch.setattr(dist, "all_gather_object", all_gather_object)
+
+    assert _decide_distributed_mode(None, ("auto", 0), world_size=3)
+    # The all gather on all ranks carries no tensor names.
+    assert world_sent == [("node0", 2, None, ("auto", 0))]
+    assert _gather_node_tensor_names({"layer0.expert0"}) == {"layer0.expert0", "layer1.expert3"}
+    assert node_sent == [("layer0.expert0",)]
+
+    # A rank with RUNAI_STREAMER_DIST=0 would not join the distributed streaming,
+    # and the other ranks would wait for it, so all ranks raise.
+    peers[1] = ("node1", 1, None, ("0", 0))
+    with pytest.raises(RuntimeError, match="RUNAI_STREAMER_DIST differs.*rank 2 has '0'"):
+        _decide_distributed_mode(None, ("auto", 0), world_size=3)
+    # With RUNAI_STREAMER_DIST=0 on all ranks, no rank joins the distributed streaming.
+    peers[:] = [("node0", 2, None, ("0", 0)), ("node1", 1, None, ("0", 0))]
+    assert not _decide_distributed_mode(None, ("0", 0), world_size=3)
+
+    # TRTLLM's node communicator puts rank 1 alone, but its hostname is node0,
+    # so Model Streamer would put it with this rank, and all ranks raise.
+    peers[:] = [("node0", 1, None, ("auto", 0)), ("node1", 1, None, ("auto", 0))]
+    with pytest.raises(RuntimeError, match="Rank 1 has hostname 'node0', as 2 ranks do"):
+        _decide_distributed_mode(None, ("auto", 0), world_size=3)
+
+
+@pytest.mark.parametrize(
+    ("host_address", "error"),
+    [
+        # Ranks on other nodes reach rank 0 through its routable address.
+        ("10.0.0.7", None),
+        # A hostname label longer than 63 characters cannot be encoded, so rank 0
+        # hosts the store on loopback, which the ranks of its own node can reach.
+        (UnicodeError("label too long"), None),
+        # When rank 0 cannot host the store, it broadcasts the reason.
+        ("10.0.0.7", "address already in use"),
+    ],
+)
+def test_rank_zero_hosts_the_rendezvous_store(
+    monkeypatch: pytest.MonkeyPatch, host_address: str | Exception, error: str | None
+) -> None:
+    import torch.distributed as dist
+
+    from tensorrt_llm import _utils
+
+    monkeypatch.setenv("MASTER_ADDR", "10.9.9.9")
+    monkeypatch.setenv("MASTER_PORT", "1")
+    monkeypatch.setattr(_utils, "mpi_rank", lambda: 0)
+    monkeypatch.setattr(_utils, "mpi_world_size", lambda: 2)
+    monkeypatch.setattr(socket, "gethostname", lambda: "node0")
+
+    def gethostbyname(name: str) -> str:
+        if isinstance(host_address, Exception):
+            raise host_address
+        return host_address
+
+    monkeypatch.setattr(socket, "gethostbyname", gethostbyname)
+    broadcast = []
+
+    class Comm:
+        def bcast(self, value: tuple[Any, ...], root: int) -> tuple[Any, ...]:
+            broadcast.append(value)
+            return value
+
+        def allgather(self, local: str) -> list[str]:
+            # Only a loopback address needs the hostnames; both ranks are on node0.
+            return [local, local]
+
+    monkeypatch.setattr(_utils, "mpi_comm", lambda: Comm())
+    store = MagicMock(name="store", port=41234)
+    tcp_store = MagicMock(
+        return_value=store, side_effect=dist.DistNetworkError(error) if error else None
+    )
+    monkeypatch.setattr(dist, "TCPStore", tcp_store)
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    # The real defaults probe the GPU for NVLS support.
+    monkeypatch.setattr(distributed_initialization, "set_nccl_env_defaults", lambda: None)
+    initialized = []
+    monkeypatch.setattr(
+        distributed_initialization,
+        "init_torch_distributed",
+        lambda **kwargs: initialized.append(kwargs),
+    )
+    monkeypatch.setattr(dist, "destroy_process_group", lambda: None)
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+
+    if error is not None:
+        with pytest.raises(RuntimeError, match=error):
+            with distributed_initialization.model_streamer_torch_distributed(0, 2):
+                pass
+        # Rank 0 broadcast the reason, so the other rank raises too.
+        ((_, _, _, reason),) = broadcast
+        assert error in reason and initialized == []
+        return
+
+    with distributed_initialization.model_streamer_torch_distributed(0, 2):
+        pass
+    address = "127.0.0.1" if isinstance(host_address, Exception) else host_address
+    tcp_store.assert_called_once_with(
+        address, 0, 2, is_master=True, timeout=ANY, wait_for_workers=False
+    )
+    assert broadcast == [(address, 41234, address == "127.0.0.1", None)]
+    assert initialized == [{"backend": "nccl", "rank": 0, "world_size": 2, "store": store}]
+    assert os.environ["MASTER_ADDR"] == "10.9.9.9"
+    assert os.environ["MASTER_PORT"] == "1"
+
+
+def test_model_streamer_keeps_an_existing_process_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    import torch.distributed as dist
+
+    # A Ray worker or a MegaMoE bootstrap created this group, and it outlives the load.
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_rank", lambda: 1)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(dist, "get_backend_config", lambda: "cuda:nccl,cpu:gloo")
+    nccl_env_defaults = MagicMock()
+    monkeypatch.setattr(distributed_initialization, "set_nccl_env_defaults", nccl_env_defaults)
+    initialize, destroy = MagicMock(), MagicMock()
+    monkeypatch.setattr(dist, "init_process_group", initialize)
+    monkeypatch.setattr(dist, "destroy_process_group", destroy)
+
+    with distributed_initialization.model_streamer_torch_distributed(1, 2):
+        pass
+    # NCCL has already read its env vars for this group.
+    nccl_env_defaults.assert_not_called()
+    initialize.assert_not_called()
+    destroy.assert_not_called()
+
+    with pytest.raises(RuntimeError, match="does not match the TRT-LLM mapping"):
+        with distributed_initialization.model_streamer_torch_distributed(0, 2):
+            pass
+
+    # A group that does not send CUDA tensors through NCCL cannot use the distributed mode.
+    monkeypatch.setattr(dist, "get_backend_config", lambda: "cpu:gloo,cuda:gloo")
+    with pytest.raises(RuntimeError, match="only works with nccl"):
+        with distributed_initialization.model_streamer_torch_distributed(1, 2):
+            pass
+
+
+@pytest.mark.parametrize("use_mpi", [True, False])
+def test_stream_batches_share_one_session(monkeypatch: pytest.MonkeyPatch, use_mpi: bool) -> None:
+    import torch.distributed as dist
+
+    sessions = []
+    calls = []
+    fetched = []
+
+    class Streamer:
+        shares_reads = True
+
+        def __enter__(self) -> "Streamer":
+            sessions.append(self)
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def stream_files(
+            self,
+            paths: list[str],
+            *,
+            device: str,
+            is_distributed: bool,
+            tensor_names: set[str],
+            owned: bool,
+        ) -> None:
+            calls.append((paths, device, is_distributed, set(tensor_names), owned))
+            # Model Streamer sets this once and never removes it.
+            os.environ.setdefault("RUNAI_STREAMER_PROCESS_GROUP_SIZE", "2")
+            self.file_streamer = SimpleNamespace(
+                is_distributed=is_distributed and self.shares_reads
+            )
+            self.names = sorted(tensor_names)
+
+        def get_tensors(self) -> Iterator[tuple[str, torch.Tensor]]:
+            fetched.append(self.names)
+            for name in self.names:
+                yield name, torch.zeros(2)
+
+    monkeypatch.setitem(
+        sys.modules, "runai_model_streamer", SimpleNamespace(SafetensorsStreamer=Streamer)
+    )
+    monkeypatch.delenv("RUNAI_STREAMER_PROCESS_GROUP_SIZE", raising=False)
+
+    # This rank and one more rank are on this node. peer_shares holds whether the other
+    # rank joins the distributed streaming.
+    peer_shares = [True]
+    monkeypatch.setattr(model_streamer_loading, "mpi_disabled", lambda: not use_mpi)
+
+    class NodeComm:
+        def allgather(self, shares: bool) -> list[bool]:
+            assert use_mpi, "Ray workers have no MPI communicator"
+            return [shares, peer_shares[0]]
+
+    # Ray workers check over the node group of TRTLLM's TorchDist, whose gloo
+    # backend carries the objects on the CPU.
+    node_group = object()
+
+    def all_gather_object(entries: list[Any], shares: bool, *, group: object) -> None:
+        assert not use_mpi and group is node_group
+        entries[:] = [shares, peer_shares[0]]
+
+    monkeypatch.setattr(model_streamer_loading, "local_mpi_comm", lambda: NodeComm())
+    monkeypatch.setattr(
+        model_streamer_loading, "torch_comm", lambda: SimpleNamespace(local_comm=node_group)
+    )
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(dist, "all_gather_object", all_gather_object)
+    weight_map = {
+        "a": "/ckpt/1.safetensors",
+        "b": "/ckpt/2.safetensors",
+        "c": "/ckpt/2.safetensors",
+    }
+    consumed = []
+    metrics = _stream_batched_tensors(
+        weight_map,
+        [{"a"}, {"b", "c"}],
+        lambda name, tensor: consumed.append(name),
+        is_distributed=True,
+    )
+    assert len(sessions) == 1
+    # Each batch reads only the shards that hold its tensors.
+    assert calls == [
+        (["/ckpt/1.safetensors"], "cuda", True, {"a"}, False),
+        (["/ckpt/2.safetensors"], "cuda", True, {"b", "c"}, False),
+    ]
+    assert consumed == ["a", "b", "c"]
+    assert metrics[ModelStreamerMetricNames.BATCHES] == 2
+    assert metrics[ModelStreamerMetricNames.NODE_TENSORS] == 3
+    # A later load with another number of ranks per node counts them again.
+    assert "RUNAI_STREAMER_PROCESS_GROUP_SIZE" not in os.environ
+
+    # Another rank of the node reads alone, for example when its free GPU
+    # memory is short. This rank raises too, before it waits for that rank's
+    # share in get_tensors().
+    peer_shares[0] = False
+    fetched.clear()
+    with pytest.raises(RuntimeError, match="cannot enter distributed mode"):
+        _stream_batched_tensors(weight_map, [{"a"}], lambda name, tensor: None, is_distributed=True)
+    assert fetched == []
+
+    # The streamer can also read alone on this rank, for example when the free
+    # GPU memory of this rank is short.
+    peer_shares[0] = True
+    Streamer.shares_reads = False
+    with pytest.raises(RuntimeError, match="cannot enter distributed mode"):
+        _stream_batched_tensors(weight_map, [{"a"}], lambda name, tensor: None, is_distributed=True)
 
 
 @pytest.mark.parametrize(
@@ -704,7 +1147,7 @@ def test_target_mapper_is_initialized_before_checkpoint_read(
         model_config=object(),
         model=model,
         mapping=mapping,
-        llm_args=None,
+        llm_args=SimpleNamespace(checkpoint_io_policy=CheckpointIOPolicy.NATIVE),
         spec_config=None,
         source_identity=source_identity,
         qualification=None,
@@ -1002,7 +1445,7 @@ def test_draft_checkpoint_loads_after_target_with_its_own_mapper(
         model_config=object(),
         model=model,
         mapping=mapping,
-        llm_args=None,
+        llm_args=SimpleNamespace(checkpoint_io_policy=CheckpointIOPolicy.NATIVE),
         spec_config=SimpleNamespace(needs_separate_draft_weights=True, speculative_model="/draft"),
         source_identity=None,
         qualification=None,
@@ -1073,7 +1516,7 @@ def test_mtp_draft_reuses_target_mapper(
         model_config=object(),
         model=model,
         mapping=object(),
-        llm_args=None,
+        llm_args=SimpleNamespace(checkpoint_io_policy=CheckpointIOPolicy.NATIVE),
         spec_config=SimpleNamespace(needs_separate_draft_weights=True, speculative_model="/draft"),
         source_identity=None,
         qualification=None,
@@ -1204,7 +1647,7 @@ def test_draft_load_reads_only_the_shards_holding_draft_keys(
                 model_config=object(),
                 model=model,
                 mapping=Mapping(),
-                llm_args=None,
+                llm_args=SimpleNamespace(checkpoint_io_policy=CheckpointIOPolicy.NATIVE),
                 spec_config=SimpleNamespace(
                     needs_separate_draft_weights=True, speculative_model=str(checkpoint_dir)
                 ),

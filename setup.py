@@ -183,6 +183,12 @@ devel_deps, _ = parse_requirements(
     Path("requirements-dev-windows.txt"
          if on_windows else "requirements-dev.txt"))
 mx_deps = ["modelexpress>=0.5.1,<0.6.0"]
+# The model-streamer extra reuses the runai-model-streamer line of
+# requirements-dev.txt, so the version range is written in one place.
+model_streamer_deps = [
+    requirement for requirement in devel_deps
+    if requirement.startswith("runai-model-streamer")
+]
 # OpenEngine's private schema bindings ship in this wheel and use the base
 # grpcio dependency; its empty extra remains an install-compatible feature
 # marker. SMG still consumes its external generated package.
@@ -1276,10 +1282,12 @@ setup(
         'tensorrt_llm/llmapi/_llmapi_mpi_stop.py',
         'tensorrt_llm/serve/render/trtllm-render',
     ],
+    # Enables commands like: `pip install "tensorrt-llm[devel]"` to install optional deps together with TRTLLM
     extras_require={
         "devel": devel_deps + grpc_smg_deps,
         "openengine": [],
         "mx": mx_deps,
+        "model-streamer": model_streamer_deps,
         "grpc-smg": grpc_smg_deps,
     },
     zip_safe=True,

@@ -33,6 +33,9 @@ distro==1.9.0
 # (pyyaml issue #891).
 pyyaml>=6.0.1,<6.0.3
 requests>=2.32.4,<3
+# Optional lib to stream LLM weights efficiently.
+# setup.py will read this line for the extra dependency: `pip install "tensorrt-llm[model-streamer]"`
+runai-model-streamer>=0.18.0,<0.19
 boto3
 einops
 lpips
