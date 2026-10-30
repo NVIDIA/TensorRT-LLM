@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Pinned uploads remain correct while callers recycle pageable source storage."""
+"""Asynchronous uploads remain correct while callers reuse host storage."""
 
 from unittest.mock import Mock
 
@@ -11,6 +11,7 @@ import tensorrt_llm
 from tensorrt_llm._torch import host_staging
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.metadata import KVCacheParams
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
@@ -127,7 +128,7 @@ def _kv_cache_manager() -> KVCacheManager:
 
 
 def _metadata(
-    manager: KVCacheManager, uploader: host_staging.HostUploader | None
+    manager: KVCacheManager | None, uploader: host_staging.HostUploader | None
 ) -> TrtllmAttentionMetadata:
     metadata = TrtllmAttentionMetadata(
         max_num_requests=_REQUESTS,
@@ -137,6 +138,48 @@ def _metadata(
     )
     metadata.host_uploader = uploader
     return metadata
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("use_cache,use_copier", [(False, False), (True, False), (False, True)])
+def test_pending_prompt_length_upload(use_cache: bool, use_copier: bool) -> None:
+    """Each batch must see its own prompt length even if both uploads are pending."""
+    manager = _kv_cache_manager() if use_cache else None
+    try:
+        metadata = _metadata(manager, None)
+        if not metadata.prompt_lens_cpu.is_pinned():
+            pytest.skip("requires asynchronous copies from pinned memory")
+        metadata.max_seq_len = _MAX_SEQ_LEN
+        metadata.num_contexts = 1
+        metadata.request_ids = [0]
+        if use_cache:
+            metadata.kv_cache_params = KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[0])
+        copier = None
+        if use_copier:
+            copier = device_copy.DeviceCopier(
+                device_copy.CopyPlan(), metadata.prompt_lens_cuda.device
+            )
+
+        def prepare(length: int) -> torch.Tensor:
+            metadata.seq_lens = torch.tensor([length], dtype=torch.int32, pin_memory=True)
+            metadata.prompt_lens = [length]
+            metadata.prepare()
+            return metadata.prompt_lens_cuda_runtime.clone()
+
+        pending = torch.cuda.Event()
+        with device_copy.active(copier):
+            # First-use allocations can synchronize the stream.
+            prepare(3)
+            prepare(7)
+            torch.cuda.current_stream().synchronize()
+            torch.cuda._sleep(1_000_000_000)
+            pending.record()
+            observed = [prepare(3), prepare(7)]
+            assert not pending.query(), "stream drained before host buffer reuse"
+        assert [value.item() for value in observed] == [3, 7]
+    finally:
+        if manager is not None:
+            manager.shutdown()
 
 
 def _prepare(metadata: TrtllmAttentionMetadata, step: int, num_seqs: int) -> None:
@@ -172,7 +215,7 @@ def test_trtllm_metadata_uploads_match_plain_copies():
                 )
             )
     busy.synchronize()
-    # The plain copies read persistent host buffers, so they are prepared one step at a time.
+    # Serialize the reference so that no two preparations overlap.
     plain = _metadata(manager, None)
     for (step, num_seqs), (kv_lens, prompt_lens) in zip(steps, observed):
         _prepare(plain, step, num_seqs)

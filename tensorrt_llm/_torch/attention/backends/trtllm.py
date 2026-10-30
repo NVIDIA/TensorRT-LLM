@@ -2059,19 +2059,21 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         return True
 
     def _upload_prompt_lens_h2d(self) -> None:
+        # The next prepare() can refill the host buffer before an eager
+        # copy runs. A merged device copy already snapshots its inputs.
+        src = self.prompt_lens_cpu[:self.num_seqs]
+        dst = self.prompt_lens_cuda[:self.num_seqs]
         if device_copy.current() is not None:
             # The model declares a copy plan, which owns the engine's copies. Never
             # skipped: CUDA graph metadata of every graph key takes this buffer from
             # one pool, so no host record proves its device contents.
             device_copy.copy(CopySite.ATTN_PROMPT_LENS,
-                             self.prompt_lens_cuda[:self.num_seqs],
-                             self.prompt_lens_cpu[:self.num_seqs])
-        elif not self._upload_to_device(
-                "prompt_lens", self.prompt_lens_cuda[:self.num_seqs],
-                self.prompt_lens_cpu[:self.num_seqs], h2d_cache.enabled()):
-            copy_h2d_pool_shared(self.prompt_lens_cuda[:self.num_seqs],
-                                 self.prompt_lens_cpu[:self.num_seqs],
-                                 pack=True)
+                             dst,
+                             src,
+                             snapshot=device_copy.snapshot_host)
+        elif not self._upload_to_device("prompt_lens", dst, src,
+                                        h2d_cache.enabled()):
+            copy_h2d_pool_shared(dst, device_copy.snapshot_host(src), pack=True)
 
     def _upload_kv_lens_h2d(self, kv_lens: torch.Tensor) -> None:
         if device_copy.current() is not None:
