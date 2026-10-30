@@ -1,0 +1,138 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Ordered idle-request notification before the existing request collective."""
+
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .executor_request_queue import RequestQueueItem
+
+# A notice: (epoch, ready, the leader's request count or None).
+Notice = tuple[int, bool, int | None]
+
+
+class IdleRequestNotification:
+    """Coordinate a leader's blocking fetch with lossless follower wakeups.
+
+    The caller owns notification transport, socket lifetime and rank-wide
+    failure containment. All ranks must enter this protocol in the same order.
+
+    When the leader's request count fits ``max_inline_count``, its notice
+    carries the count, and every rank skips the resumed count collective.
+    Otherwise the notice carries ``None`` and every rank runs that collective.
+    Only the leader decides, and every follower receives the same notice, so
+    all ranks make the same collectives.
+    """
+
+    _WAIT_FOR_REQUEST = -1
+
+    def __init__(
+        self,
+        send_notice: Callable[[Notice], None],
+        receive_notice: Callable[[], Notice],
+        max_inline_count: int | None = None,
+        open_epoch: Callable[[int], None] | None = None,
+    ) -> None:
+        """Set the notice transport.
+
+        Args:
+            send_notice: Delivers a notice to every follower (leader only).
+            receive_notice: Waits for the leader's notice (followers only).
+            max_inline_count: The largest count the notice transport carries;
+                ``None`` never carries a count.
+            open_epoch: Called with the epoch on the leader right before it
+                blocks in its fetch, to seal the notice ahead. A failure there
+                fails the fetch.
+        """
+        self._send_notice = send_notice
+        self._receive_notice = receive_notice
+        self._max_inline_count = max_inline_count
+        self._open_epoch = open_epoch
+        self._epoch = 0
+
+    @property
+    def epoch(self) -> int:
+        """The epoch that the next notice carries."""
+        return self._epoch
+
+    def count(
+        self,
+        rank: int,
+        requests: list["RequestQueueItem"],
+        broadcast: Callable[[int], int],
+        fetch: Callable[[], list["RequestQueueItem"]] | None,
+        *,
+        inline: bool = True,
+        ready: Callable[[], bool] | None = None,
+    ) -> tuple[list["RequestQueueItem"], int]:
+        """Publish idle state, fetch on the leader, then resume the count.
+
+        Args:
+            inline: Whether ``broadcast`` carries the count alone, so that the
+                notice may replace it. Only the leader reads it.
+            ready: Whether the leader's deferred fetch would return at once
+                with what is queued, read without taking it. Only the leader
+                calls it, as the last step before its proposal: when it is
+                true, the fetch runs here and the count goes out as usual, so
+                no rank waits for a notice.
+        """
+        proposed = 0
+        if rank == 0:
+            if fetch is not None and not requests and ready is not None and ready():
+                try:
+                    requests = fetch()
+                    if not isinstance(requests, list):
+                        raise TypeError("The request queue must return its original request list")
+                except Exception:
+                    broadcast(self._WAIT_FOR_REQUEST)
+                    self._send_notice((self._epoch, False, None))
+                    raise
+                fetch = None
+            proposed = (
+                self._WAIT_FOR_REQUEST if fetch is not None and not requests else len(requests)
+            )
+        count = broadcast(proposed)
+        if type(count) is not int or count < self._WAIT_FOR_REQUEST:
+            raise ValueError("Invalid shared idle-request count")
+        if count == self._WAIT_FOR_REQUEST:
+            if rank == 0:
+                if fetch is None:
+                    raise ValueError("The idle leader must provide its queue fetch")
+                try:
+                    if self._open_epoch is not None:
+                        self._open_epoch(self._epoch)
+                    requests = fetch()
+                    if not isinstance(requests, list):
+                        raise TypeError("The request queue must return its original request list")
+                except Exception:
+                    self._send_notice((self._epoch, False, None))
+                    raise
+                notice_count = None
+                if (
+                    inline
+                    and self._max_inline_count is not None
+                    and len(requests) <= self._max_inline_count
+                ):
+                    notice_count = len(requests)
+                self._send_notice((self._epoch, True, notice_count))
+            else:
+                notice = self._receive_notice()
+                if type(notice) is not tuple or len(notice) != 3:
+                    raise ValueError("Invalid idle-request notification")
+                epoch, ready, notice_count = notice
+                if type(epoch) is not int or type(ready) is not bool or epoch != self._epoch:
+                    raise ValueError("Out-of-order idle-request notification")
+                if not ready:
+                    raise RuntimeError("Leader request fetch failed")
+                if notice_count is not None and (type(notice_count) is not int or notice_count < 0):
+                    raise ValueError("Invalid idle-request notification count")
+            if notice_count is None:
+                count = broadcast(len(requests) if rank == 0 else 0)
+                if type(count) is not int or count < 0:
+                    raise ValueError("Invalid post-notification request count")
+            else:
+                count = notice_count
+        self._epoch += 1
+        return requests, count

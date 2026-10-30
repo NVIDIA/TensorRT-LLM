@@ -6,7 +6,7 @@
 import dataclasses
 import os
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Optional, cast
 
 if TYPE_CHECKING:
@@ -24,6 +24,7 @@ from tensorrt_llm.mapping import CpType
 
 from ..distributed import Distributed
 from .hang_detector import HangDetector
+from .idle_notification import IdleRequestNotification
 from .llm_request import ExecutorRequest, LlmRequest, executor_request_to_llm_request
 from .sampler.penalties import has_occurrence_penalty
 
@@ -627,6 +628,7 @@ class RequestBroadcaster:
             _check_prompt_splice()
         self.prompts_to_owners = prompts_to_owners
         self._gen_skip_min_bytes = gen_skip_min_bytes
+        self.idle_notification: IdleRequestNotification | None = None
 
     def broadcast(
         self,
@@ -634,6 +636,8 @@ class RequestBroadcaster:
         *,
         known_nonempty: bool = False,
         prefer_cpu: bool = False,
+        idle_fetch: Callable[[], list["RequestQueueItem"]] | None = None,
+        idle_ready: Callable[[], bool] | None = None,
     ) -> list["RequestQueueItem"]:
         """Broadcast self-contained request envelopes across ranks.
 
@@ -653,9 +657,18 @@ class RequestBroadcaster:
                 probe broadcast is skipped and every rank enters the payload
                 broadcast directly. Must be passed with the same value on all
                 ranks.
+            idle_fetch: Leader-only blocking queue fetch, deferred until the
+                shared idle notification protocol has parked the followers.
+            idle_ready: Leader-only check, with ``idle_fetch``, that the request
+                queue already holds an item; read without taking it (see
+                IdleRequestNotification.count).
         """
         if self._gen_skip_min_bytes is not None and self.dist.rank == 0 and new_requests:
             new_requests = strip_for_gen_skip(new_requests, self._gen_skip_min_bytes)
+        if idle_fetch is not None and (
+            self.idle_notification is None or not prefer_cpu or known_nonempty
+        ):
+            raise ValueError("Deferred queue fetch requires the idle notification path")
         if not known_nonempty:
             if self._single_round(prefer_cpu):
                 return self._broadcast_single_round(new_requests)
@@ -663,7 +676,20 @@ class RequestBroadcaster:
             # Idle non-root ranks can wait here while rank 0 blocks in the
             # pause-wrapped request queue fetch, so keep the probe pause-wrapped too.
             with self.hang_detector.pause():
-                request_count = self._broadcast_request_count(request_count, prefer_cpu=prefer_cpu)
+                if prefer_cpu and self.idle_notification is not None:
+                    new_requests, request_count = self.idle_notification.count(
+                        self.dist.rank,
+                        new_requests,
+                        lambda count: self._broadcast_request_count(count, prefer_cpu=True),
+                        idle_fetch,
+                        # With sync_clock, the count collective also carries rank 0's clock.
+                        inline=not self.sync_clock,
+                        ready=idle_ready,
+                    )
+                else:
+                    request_count = self._broadcast_request_count(
+                        request_count, prefer_cpu=prefer_cpu
+                    )
 
             if request_count == 0:
                 return []

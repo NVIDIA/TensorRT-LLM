@@ -1,0 +1,529 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""CPU-only tests for the same-node wake group, on real futexes and shared memory.
+
+Each node-group test that depends on the implementation runs for both: ``python``
+and ``native``. The native cases need the helper library
+(``TLLM_NODE_WAKE_LIBRARY`` or TensorRT-LLM's ``libth_common.so``) and are skipped
+without it.
+"""
+
+import ctypes
+import multiprocessing
+import os
+import random
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from tensorrt_llm._torch.pyexecutor import cpu_wake
+from tensorrt_llm._torch.pyexecutor.cpu_wake import MAX_WAKE_VALUE, NodeWakeGroup
+
+pytestmark = pytest.mark.cpu_only
+needs_node_wake = pytest.mark.skipif(
+    not cpu_wake.node_wake_supported("python"), reason="needs Linux futexes and /dev/shm"
+)
+
+
+IMPLS = ["python", "native"]
+
+
+def _require(impl: str) -> None:
+    if not cpu_wake.node_wake_supported(impl):
+        pytest.skip(f"needs the {impl} node wake implementation")
+
+
+@pytest.fixture
+def make_group():
+    """Create groups with a given implementation; close them after the test."""
+    created = []
+
+    def make(impl: str) -> NodeWakeGroup:
+        _require(impl)
+        group = NodeWakeGroup.create(impl=impl)
+        created.append(group)
+        return group
+
+    yield make
+    for group in created:
+        group.close()
+
+
+@pytest.fixture
+def futex_calls(monkeypatch: pytest.MonkeyPatch):
+    """Return a function that counts this process's futex wait and wake system calls so far."""
+    ops: list[int] = []
+    futex = cpu_wake._futex
+
+    def counted(address, op, value, timeout):
+        ops.append(op)
+        return futex(address, op, value, timeout)
+
+    monkeypatch.setattr(cpu_wake, "_futex", counted)
+
+    def calls() -> dict[str, int]:
+        waits, wakes = ops.count(cpu_wake._FUTEX_WAIT), ops.count(cpu_wake._FUTEX_WAKE)
+        if cpu_wake.node_wake_supported("native"):
+            counters = cpu_wake._native_counters()
+            waits += counters["parks"]
+            wakes += counters["wake_calls"]
+        return {"wait": waits, "wake": wakes}
+
+    return calls
+
+
+def _delta(before: dict[str, int], after: dict[str, int]) -> dict[str, int]:
+    return {key: after[key] - before[key] for key in before}
+
+
+def _wait_until_parked(thread: threading.Thread) -> None:
+    """Return once ``thread`` sleeps in a system call."""
+    stat_path = f"/proc/{os.getpid()}/task/{thread.native_id}/stat"
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        with open(stat_path) as stat_file:
+            if stat_file.read().rsplit(")", 1)[1].split()[0] == "S":
+                return
+        time.sleep(0.001)
+    pytest.fail("The waiter did not park")
+
+
+@needs_node_wake
+@pytest.mark.parametrize("impl", IMPLS)
+def test_new_value_returns_without_a_system_call(make_group, futex_calls, impl) -> None:
+    group = make_group(impl)
+    follower = NodeWakeGroup.attach(group.name, group.nonce, impl=impl)
+    try:
+        group.publish(5)
+        before = futex_calls()
+        assert follower.wait(0) == 5
+        assert follower.wait(4) == 5
+        assert _delta(before, futex_calls()) == {"wait": 0, "wake": 0}
+    finally:
+        follower.close()
+
+
+@needs_node_wake
+@pytest.mark.parametrize("impl", IMPLS)
+def test_publish_with_nobody_parked(make_group, futex_calls, impl) -> None:
+    group = make_group(impl)
+    follower = NodeWakeGroup.attach(group.name, group.nonce, impl=impl)
+    try:
+        before = futex_calls()
+        group.publish(7)
+        # The Python implementation always makes the wake call; the native one
+        # makes none while no waiter is counted.
+        expected = 1 if impl == "python" else 0
+        assert _delta(before, futex_calls()) == {"wait": 0, "wake": expected}
+        assert follower.wait(0) == 7
+    finally:
+        follower.close()
+
+
+@needs_node_wake
+@pytest.mark.parametrize("impl", IMPLS)
+def test_publish_wakes_a_parked_waiter_once(make_group, futex_calls, impl) -> None:
+    group = make_group(impl)
+    follower = NodeWakeGroup.attach(group.name, group.nonce, impl=impl)
+    result = []
+    waiter = threading.Thread(target=lambda: result.append(follower.wait(0)))
+    try:
+        before = futex_calls()
+        waiter.start()
+        _wait_until_parked(waiter)
+        group.publish(9)
+        waiter.join(5)
+        assert not waiter.is_alive() and result == [9]
+        calls = _delta(before, futex_calls())
+        assert calls["wake"] == 1 and calls["wait"] >= 1
+        assert group._waiters.value == 0
+    finally:
+        follower.close()
+
+
+def _holds_the_gil(function) -> bool:
+    """Whether ctypes calls ``function`` with the GIL held, as it does a ``ctypes.PyDLL`` function."""
+    return bool(function._flags_ & ctypes._FUNCFLAG_PYTHONAPI)
+
+
+@needs_node_wake
+def test_futex_wake_holds_the_gil_and_futex_wait_releases_it(monkeypatch) -> None:
+    held = {}
+    syscall = cpu_wake._syscall
+
+    def recording(hold_gil=False):
+        function = syscall(hold_gil)
+
+        def call(number, address, op, *args):
+            held[op.value] = _holds_the_gil(function)
+            return function(number, address, op, *args)
+
+        return call
+
+    monkeypatch.setattr(cpu_wake, "_syscall", recording)
+    group = NodeWakeGroup.create(impl="python")
+    follower = NodeWakeGroup.attach(group.name, group.nonce, impl="python")
+    try:
+        group.publish(5)
+        with pytest.raises(TimeoutError):
+            follower.wait(5, timeout=0.01)
+    finally:
+        follower.close()
+        group.close()
+    assert held == {cpu_wake._FUTEX_WAKE: True, cpu_wake._FUTEX_WAIT: False}
+
+
+def test_native_publish_holds_the_gil_and_park_releases_it() -> None:
+    _require("native")
+    library = cpu_wake._native_library()
+    assert _holds_the_gil(library.publish)
+    assert _holds_the_gil(library.counters)
+    assert not _holds_the_gil(library.park)
+
+
+def test_wake_word_gives_the_creators_words_and_check_value_checks_a_publish(
+    monkeypatch,
+) -> None:
+    import mmap
+
+    monkeypatch.setattr(cpu_wake, "_native_library", lambda: SimpleNamespace())
+    native = NodeWakeGroup("test", 1, mmap.mmap(-1, cpu_wake._SIZE), creator=True, native=True)
+    assert native.wake_word() == (native._address, native._waiters_address)
+    # A Python group publishes with a wake call every time: no waiter count.
+    python = NodeWakeGroup("test", 1, mmap.mmap(-1, cpu_wake._SIZE), creator=True, native=False)
+    assert python.wake_word() == (python._address, None)
+    follower = NodeWakeGroup("test", 1, mmap.mmap(-1, cpu_wake._SIZE), creator=False, native=True)
+    with pytest.raises(RuntimeError, match="creating process"):
+        follower.wake_word()
+    assert NodeWakeGroup.check_value(5) == 5
+    for value in (0, cpu_wake.MAX_WAKE_VALUE + 1):
+        with pytest.raises(ValueError, match="Node wake value"):
+            NodeWakeGroup.check_value(value)
+
+
+def _wait_in_child(name: str, nonce: int, impl: str, ready, results) -> None:
+    follower = NodeWakeGroup.attach(name, nonce, impl=impl)
+    ready.set()
+    results.put(follower.wait(0, timeout=10))
+    follower.close()
+
+
+@needs_node_wake
+@pytest.mark.parametrize("impl", IMPLS)
+def test_publish_wakes_a_waiter_in_another_process(make_group, impl) -> None:
+    group = make_group(impl)
+    context = multiprocessing.get_context("fork")
+    ready, results = context.Event(), context.Queue()
+    child = context.Process(
+        target=_wait_in_child, args=(group.name, group.nonce, impl, ready, results)
+    )
+    child.start()
+    try:
+        assert ready.wait(10)
+        group.unlink()
+        time.sleep(0.05)
+        group.publish(MAX_WAKE_VALUE)
+        assert results.get(timeout=10) == MAX_WAKE_VALUE
+    finally:
+        child.join(10)
+    assert child.exitcode == 0
+
+
+@needs_node_wake
+@pytest.mark.parametrize("impl", IMPLS)
+def test_timeout_with_nothing_published(make_group, impl) -> None:
+    group = make_group(impl)
+    follower = NodeWakeGroup.attach(group.name, group.nonce, impl=impl)
+    try:
+        start = time.monotonic()
+        with pytest.raises(TimeoutError):
+            follower.wait(0, timeout=0.05)
+        assert time.monotonic() - start >= 0.05
+        assert group._waiters.value == 0
+    finally:
+        follower.close()
+
+
+@needs_node_wake
+@pytest.mark.parametrize("impl", IMPLS)
+def test_a_stale_value_does_not_satisfy_the_next_wait(make_group, impl) -> None:
+    group = make_group(impl)
+    follower = NodeWakeGroup.attach(group.name, group.nonce, impl=impl)
+    try:
+        group.publish(1)
+        seen = follower.wait(0)
+        with pytest.raises(TimeoutError):
+            follower.wait(seen, timeout=0.02)
+        group.publish(2)
+        assert follower.wait(seen) == 2
+    finally:
+        follower.close()
+
+
+@needs_node_wake
+@pytest.mark.parametrize("impl", IMPLS)
+@pytest.mark.parametrize("published", [None, 4])
+def test_close_wakes_a_parked_waiter_and_later_waits(make_group, impl, published) -> None:
+    # The waiter has read everything published, nothing or 4, when the group closes.
+    group = make_group(impl)
+    follower = NodeWakeGroup.attach(group.name, group.nonce, impl=impl)
+    last = 0
+    if published is not None:
+        group.publish(published)
+        last = follower.wait(0)
+    errors = []
+
+    def wait() -> None:
+        try:
+            follower.wait(last)
+        except ConnectionAbortedError as error:
+            errors.append(error)
+
+    waiter = threading.Thread(target=wait)
+    try:
+        waiter.start()
+        _wait_until_parked(waiter)
+        group.close()
+        waiter.join(5)
+        assert not waiter.is_alive() and len(errors) == 1
+        with pytest.raises(ConnectionAbortedError):
+            follower.wait(last)
+        group.close()
+    finally:
+        follower.close()
+
+
+@needs_node_wake
+@pytest.mark.parametrize("impl", IMPLS)
+def test_close_keeps_the_last_value_for_a_waiter_that_has_not_read_it(
+    make_group, futex_calls, impl
+) -> None:
+    group = make_group(impl)
+    follower = NodeWakeGroup.attach(group.name, group.nonce, impl=impl)
+    try:
+        group.publish(3)
+        assert follower.wait(0) == 3
+        group.publish(MAX_WAKE_VALUE)
+        group.close()
+        before = futex_calls()
+        # The value published before the close comes first, then the close;
+        # a waiter whose last value is older still gets the value.
+        assert follower.wait(3) == MAX_WAKE_VALUE
+        with pytest.raises(ConnectionAbortedError):
+            follower.wait(MAX_WAKE_VALUE)
+        assert follower.wait(0) == MAX_WAKE_VALUE
+        # A closed group never parks a waiter.
+        assert _delta(before, futex_calls())["wait"] == 0
+    finally:
+        follower.close()
+
+
+def _read_after_close_in_child(name: str, nonce: int, impl: str, ready, closed, results) -> None:
+    follower = NodeWakeGroup.attach(name, nonce, impl=impl)
+    ready.set()
+    if closed is not None and not closed.wait(10):
+        results.put("the creator did not close")
+        return
+    outcome = [follower.wait(0, timeout=10)]
+    try:
+        follower.wait(outcome[0], timeout=10)
+    except ConnectionAbortedError:
+        outcome.append("closed")
+    results.put(outcome)
+    follower.close()
+
+
+@needs_node_wake
+@pytest.mark.parametrize("impl", IMPLS)
+@pytest.mark.parametrize("reader", ["late", "parked"])
+def test_a_value_published_just_before_close_reaches_another_process(
+    make_group, impl, reader
+) -> None:
+    # The creator publishes, then closes at once. The other process reads only
+    # after the close ("late"), or is parked when the value lands ("parked").
+    group = make_group(impl)
+    context = multiprocessing.get_context("fork")
+    ready, closed, results = context.Event(), context.Event(), context.Queue()
+    child = context.Process(
+        target=_read_after_close_in_child,
+        args=(group.name, group.nonce, impl, ready, closed if reader == "late" else None, results),
+    )
+    child.start()
+    try:
+        assert ready.wait(10)
+        group.unlink()
+        if reader == "parked":
+            time.sleep(0.05)
+        group.publish(7)
+        group.close()
+        closed.set()
+        assert results.get(timeout=10) == [7, "closed"]
+    finally:
+        child.join(10)
+    assert child.exitcode == 0
+
+
+@needs_node_wake
+@pytest.mark.parametrize("impl", IMPLS)
+def test_attach_checks_name_nonce_owner_mode_and_size(make_group, impl) -> None:
+    group = make_group(impl)
+    path = os.path.join(cpu_wake._SHM_DIR, group.name)
+    with pytest.raises(ValueError, match="name"):
+        NodeWakeGroup.attach("trtllm-wake-../../etc", group.nonce, impl=impl)
+    with pytest.raises(ValueError, match="nonce"):
+        NodeWakeGroup.attach(group.name, group.nonce ^ 1, impl=impl)
+    os.chmod(path, 0o640)
+    with pytest.raises(PermissionError):
+        NodeWakeGroup.attach(group.name, group.nonce, impl=impl)
+    os.chmod(path, 0o600)
+    os.truncate(path, 2 * os.path.getsize(path))
+    with pytest.raises(PermissionError):
+        NodeWakeGroup.attach(group.name, group.nonce, impl=impl)
+
+
+@needs_node_wake
+@pytest.mark.parametrize("creator,follower", [("python", "native"), ("native", "python")])
+def test_attach_rejects_another_implementation(make_group, creator, follower) -> None:
+    # A Python waiter does not count itself, so a native publisher would not wake it.
+    _require("native")
+    group = make_group(creator)
+    with pytest.raises(ValueError, match="implementation"):
+        NodeWakeGroup.attach(group.name, group.nonce, impl=follower)
+    attached = NodeWakeGroup.attach(group.name, group.nonce, impl=creator)
+    assert attached.impl == group.impl == creator
+    attached.close()
+
+
+@needs_node_wake
+def test_the_native_helper_is_used_when_it_loads(monkeypatch) -> None:
+    _require("native")
+    cpu_wake.node_wake_impl.cache_clear()
+    try:
+        # The release dropped TLLM_NODE_WAKE_IMPL: it is not read.
+        monkeypatch.setenv("TLLM_NODE_WAKE_IMPL", "python")
+        assert cpu_wake.node_wake_impl() == "native"
+        group = NodeWakeGroup.create()
+        assert group.impl == "native"
+        group.close()
+    finally:
+        monkeypatch.undo()
+        cpu_wake.node_wake_impl.cache_clear()
+
+
+def test_python_is_used_without_the_helper(monkeypatch) -> None:
+    cpu_wake.node_wake_impl.cache_clear()
+    try:
+        monkeypatch.setenv("TLLM_NODE_WAKE_LIBRARY", "/nonexistent/libnode_wake.so")
+        assert cpu_wake.node_wake_impl() == "python"
+    finally:
+        monkeypatch.undo()
+        cpu_wake.node_wake_impl.cache_clear()
+
+
+@needs_node_wake
+def test_an_unknown_or_unloadable_implementation_leaves_the_node_tier_unsupported(
+    monkeypatch,
+) -> None:
+    assert not cpu_wake.node_wake_supported("fast")
+    with pytest.raises(ValueError):
+        NodeWakeGroup.create(impl="fast")
+    monkeypatch.setenv("TLLM_NODE_WAKE_LIBRARY", "/nonexistent/libnode_wake.so")
+    assert not cpu_wake.node_wake_supported("native")
+    with pytest.raises(OSError):
+        NodeWakeGroup.create(impl="native")
+
+
+@needs_node_wake
+def test_segment_is_private_and_unlink_removes_its_name(make_group) -> None:
+    group = make_group("python")
+    path = os.path.join(cpu_wake._SHM_DIR, group.name)
+    assert os.stat(path).st_mode & 0o777 == 0o600
+    group.unlink()
+    group.unlink()
+    assert not os.path.exists(path)
+    with pytest.raises(FileNotFoundError):
+        NodeWakeGroup.attach(group.name, group.nonce, impl="python")
+
+
+@needs_node_wake
+@pytest.mark.parametrize("impl", IMPLS)
+@pytest.mark.parametrize("value", [0, -1, MAX_WAKE_VALUE + 1])
+def test_publish_rejects_reserved_values(make_group, value, impl) -> None:
+    group = make_group(impl)
+    with pytest.raises(ValueError):
+        group.publish(value)
+
+
+@needs_node_wake
+@pytest.mark.parametrize("impl", IMPLS)
+def test_only_the_creator_publishes(make_group, impl) -> None:
+    group = make_group(impl)
+    follower = NodeWakeGroup.attach(group.name, group.nonce, impl=impl)
+    try:
+        with pytest.raises(RuntimeError, match="creating process"):
+            follower.publish(3)
+    finally:
+        follower.close()
+
+
+def _jitter(rng: random.Random) -> None:
+    """Delay at random so a publish sometimes lands between a waiter's check and its sleep."""
+    draw = rng.random()
+    if draw < 0.3:
+        end = time.perf_counter() + rng.random() * 20e-6
+        while time.perf_counter() < end:
+            pass
+    elif draw < 0.4:
+        time.sleep(0)
+
+
+def _echo_in_child(name: str, nonce: int, impl: str, rounds: int, connection) -> None:
+    rng = random.Random(2)
+    leader = NodeWakeGroup.attach(name, nonce, impl=impl)
+    reply = NodeWakeGroup.create(impl=impl)
+    connection.send((reply.name, reply.nonce))
+    connection.recv()
+    reply.unlink()
+    last = 0
+    try:
+        for _ in range(rounds):
+            last = leader.wait(last, timeout=10)
+            _jitter(rng)
+            reply.publish(last)
+        connection.recv()
+    finally:
+        reply.close()
+        leader.close()
+
+
+@needs_node_wake
+@pytest.mark.parametrize("impl", IMPLS)
+def test_cross_process_ping_pong_loses_no_wake(make_group, impl) -> None:
+    rounds = 2000
+    group = make_group(impl)
+    context = multiprocessing.get_context("fork")
+    parent, child_end = context.Pipe()
+    child = context.Process(
+        target=_echo_in_child, args=(group.name, group.nonce, impl, rounds, child_end)
+    )
+    child.start()
+    rng = random.Random(1)
+    reply = None
+    try:
+        reply = NodeWakeGroup.attach(*parent.recv(), impl=impl)
+        parent.send(True)
+        seen = 0
+        for value in range(1, rounds + 1):
+            _jitter(rng)
+            group.publish(value)
+            seen = reply.wait(seen, timeout=10)
+            assert seen == value
+        parent.send(True)
+    finally:
+        child.join(10)
+        if reply is not None:
+            reply.close()
+    assert child.exitcode == 0
