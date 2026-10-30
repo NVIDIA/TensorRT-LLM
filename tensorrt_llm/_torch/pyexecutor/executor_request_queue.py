@@ -621,6 +621,26 @@ class ExecutorRequestQueue:
     def get_request_queue_size(self) -> int:
         return self.request_queue.qsize()
 
+    def request_queue_size_snapshot(self) -> int:
+        """The request queue's length, read without its lock.
+
+        A snapshot: a put or get racing the read may or may not show in it, so
+        it suits a hint, such as whether the idle loop skips its sleep, rather
+        than an exact count (``get_request_queue_size`` takes the lock).
+        """
+        return len(self.request_queue.queue)
+
+    def can_fetch_without_waiting(self, *, wait_for_batch: bool = True) -> bool:
+        """Whether a fetch would return at once with what is queued; reads the queue without taking it.
+
+        True when an item is queued and the fetch would not wait to fill a
+        batch: ``wait_for_batch`` is off, the batch wait is 0, or a full batch
+        is already queued.
+        """
+        size = self.request_queue_size_snapshot()
+        return size > 0 and (not wait_for_batch or self.batch_wait_timeout_ms
+                             == 0 or size >= self.max_batch_size)
+
     def get_request_queue(self) -> queue.Queue[RequestQueueItem]:
         return self.request_queue
 
