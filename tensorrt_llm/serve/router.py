@@ -2337,6 +2337,7 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
         thread. The returned plain dict can be sent over HTTP unchanged.
         """
         cache_salt = self._get_request_cache_salt(request)
+        lora_task_id = self._get_request_lora_id(request)
         # Hash for every algo any server might use (usually one).
         if algos is None:
             algos = ({self._routing_hash_algo}
@@ -2350,7 +2351,7 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 "synchronize it with the coordinator before routing")
         token_lists, block_hashes_by_algo = \
             self._tokenize_and_compute_block_hashes_by_algo(
-                request, algos, cache_salt)
+                request, algos, cache_salt, lora_task_id)
         return {
             "block_hashes_by_algo":
             block_hashes_by_algo,
