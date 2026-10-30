@@ -1,0 +1,349 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*
+ * niql_remote internals: the domain and endpoint structs, the blob, and the
+ * backend entry points (niql_remote_verbs.c; TCP lives in niql_remote.c). The
+ * VERBS backend is compiled in only when its headers exist
+ * (NIQL_REMOTE_HAVE_VERBS) and loads libibverbs with dlopen at domain open, so
+ * libniql never needs rdma-core at link or load time.
+ */
+#ifndef NIQL_REMOTE_INTERNAL_H_
+#define NIQL_REMOTE_INTERNAL_H_
+
+#include "niql_internal.h"
+#include "niql_remote.h"
+
+#include <stdint.h>
+
+#ifndef NIQL_REMOTE_HAVE_VERBS
+#define NIQL_REMOTE_HAVE_VERBS 0
+#endif
+
+/* Test-only hook points of the receive wait (niql_test.h has the same
+ * values): after the first check, after the arm, right before the sleep. */
+#define NIQL_HOOK_REMOTE_AFTER_CHECK 3
+#define NIQL_HOOK_REMOTE_AFTER_ARM 4
+#define NIQL_HOOK_REMOTE_BEFORE_SLEEP 5
+
+#define NIQLR_TOKEN_BYTES 32
+#define NIQLR_MAX_MSG_LIMIT 65536u
+#define NIQLR_MAX_VECTORS 1024
+/* The immediate data of a flush marker (niql_remote_flush): a zero-length
+ * SEND with immediate that receivers discard. Ordinary sends carry no
+ * immediate data, so a marker cannot be mistaken for a message. */
+#define NIQLR_FLUSH_IMM 0x31464351u /* "QCF1" */
+/* The ordered close's goodbye (niql_remote_close_ordered); nothing follows it. */
+#define NIQLR_BYE_IMM 0x31594351u /* "QCY1" */
+#define NIQLR_ROLES (NIQL_REMOTE_ROLE_SEND | NIQL_REMOTE_ROLE_RECV | NIQL_REMOTE_ROLE_WAKE)
+
+/* Probe result of one transport on one side. */
+typedef struct niqlr_probe {
+    int32_t reason; /* NIQL_REMOTE_R_* */
+    int32_t err; /* errno detail, or 0 */
+} niqlr_probe;
+
+/* ---------------------------------------------------------------- the blob
+ * Little-endian, fixed size. Every field is validated on decode; the blob
+ * travels over the caller's trusted channel but is still parsed defensively.
+ * Version 2: version 1's fields without the UCX ones. */
+#define NIQLR_BLOB_MAGIC 0x31524351u /* "QCR1" */
+#define NIQLR_BLOB_VERSION 2u
+#define NIQLR_BLOB_HEADER 116u
+
+typedef struct niqlr_blob {
+    uint64_t id;
+    uint32_t role, offers, wants, max_msg;
+    /* VERBS */
+    uint32_t qpn, psn;
+    uint16_t lid;
+    uint8_t link_layer, mtu, port, gid_valid;
+    uint8_t gid[16];
+    /* TCP (receiving side with a listener) */
+    uint8_t family; /* 4, 6 or 0 (no listener) */
+    uint16_t tcp_port;
+    uint8_t addr[16];
+    uint8_t token[NIQLR_TOKEN_BYTES];
+    uint16_t pin_port; /* the pinned listener's port beside tcp_port, 0 none */
+} niqlr_blob;
+
+NIQL_HIDDEN size_t
+niqlr_blob_size(const niqlr_blob *b);
+NIQL_HIDDEN void
+niqlr_blob_encode(const niqlr_blob *b, uint8_t *out);
+NIQL_HIDDEN int
+niqlr_blob_decode(const void *buf, size_t len, niqlr_blob *out);
+/* The transport both sides pick from the two blobs (symmetric), 0 if none;
+ * *why says why the better transports lost. */
+NIQL_HIDDEN int
+niqlr_choose(const niqlr_blob *a, const niqlr_blob *b, int *why);
+
+/* ------------------------------------------------------------- the domain */
+struct niqlr_verbs_dom;
+struct niqlr_verbs_ep;
+
+struct niql_remote_domain {
+    niql_remote_domain_opts o; /* strings point into the buffers below */
+    char device[64], local_ip[64], verbs_lib[256], sys_root[256];
+    char gpu_pci[64], devices[512];
+    int cpu; /* receiver CPU, -1 unknown */
+    int cpu_numa; /* -1 unknown */
+    int park_cpu; /* PARK_ON_IRQ_CPU: pin sleeps here, -1 none */
+    uint32_t offers; /* transports this side can run (send or receive) */
+    uint32_t wants; /* transports this side wants to receive on */
+    niqlr_probe verbs, tcp;
+    niql_remote_info info; /* the domain-level view */
+    struct niqlr_verbs_dom *vd;
+    int endpoints;
+};
+
+struct niql_remote {
+    niql_remote_domain *d;
+    uint32_t role;
+    uint64_t id;
+    uint32_t offers, wants; /* this endpoint's (may be narrower than the domain's) */
+    uint32_t max_msg; /* this side's limit */
+    uint32_t send_max; /* the peer's limit once connected */
+    int transport; /* chosen, 0 before connect */
+    int connected; /* 0, 1, -1 failed */
+    int failure; /* -errno */
+    int chosen_reason;
+    int watch_fd;
+    uint32_t peer_role; /* The peer's role, from its blob at connect */
+    uint64_t live_idle, live_gap, live_next; /* Liveness (ns): idle_ns (0 off), the gap
+                                                before the next marker, and when it is due */
+    /* TCP: the rest of a frame a group send left torn, [whead, wlen) of wtail. */
+    uint8_t *wtail;
+    uint32_t whead, wlen;
+    niql_remote_stats st;
+    /* VERBS */
+    struct niqlr_verbs_ep *ve;
+    /* TCP */
+    int lfd, fd;
+    uint8_t family;
+    uint16_t lport;
+    uint8_t laddr[16];
+    uint8_t token[NIQLR_TOKEN_BYTES];
+    uint8_t *rbuf; /* stream reassembly: [rhead, rtail) unread */
+    uint32_t rhead, rtail, rcap;
+    /* The TCP pin (niql_remote_open_ep's bind_device, "" none); the pinned listener
+     * beside the plain one (-1 none), and what the connection took (niql_remote_info.tcp_pin). */
+    char bind_dev[32];
+    int plfd;
+    uint16_t plport;
+    int32_t tcp_pin, tcp_pin_why;
+    char tcp_dev[32];
+};
+
+/* ------------------------------------------------------- sysfs and procfs */
+/* All paths are prefixed with the domain's sys_root (tests: a fake tree). */
+NIQL_HIDDEN int
+niqlr_sys_read(const char *root, const char *path, char *buf, size_t cap);
+NIQL_HIDDEN int
+niqlr_sys_cpu_numa(const char *root, int cpu);
+NIQL_HIDDEN int
+niqlr_sys_dev_numa(const char *root, const char *dev);
+/* Device names under /sys/class/infiniband, sorted; returns the count. */
+NIQL_HIDDEN int
+niqlr_sys_devices(const char *root, char names[][64], int max);
+/* Port state: 1 ACTIVE, 0 not, -errno. *link: 1 IB, 2 Ethernet, 0 unknown. */
+NIQL_HIDDEN int
+niqlr_sys_port_active(const char *root, const char *dev, int port, int *link);
+/* Number of ports listed under the device, or -errno. */
+NIQL_HIDDEN int
+niqlr_sys_ports(const char *root, const char *dev);
+/* RoCE v2 GID index whose IPv4-mapped (or IPv6) address equals local_ip; with
+ * local_ip NULL, the first RoCE v2 IPv4 GID. -ENOENT when none. */
+NIQL_HIDDEN int
+niqlr_sys_find_gid(const char *root, const char *dev, int port, const char *local_ip);
+/* Completion vector k -> (IRQ, single affine CPU or -1), from msi_irqs,
+ * /sys/kernel/irq/N/actions ("mlx5_compK") and /proc/irq/N/effective_affinity_list
+ * (or smp_affinity_list). Returns the highest k + 1 found, 0 when the names
+ * are not recognized, or -errno. */
+NIQL_HIDDEN int
+niqlr_sys_vectors(const char *root, const char *dev, int *irq, int *cpu, int max);
+/* The NUMA node shared by every CPU in the calling thread's affinity, or -1. */
+NIQL_HIDDEN int
+niqlr_sys_allowed_numa(const char *root);
+/* Pick a vector whose IRQ CPU is in the calling thread's affinity and on
+ * `numa` (-1: any), spread by pid. Returns the vector or -ENOENT; *cpu gets
+ * its CPU. irq/cpus: niqlr_sys_vectors' tables of n entries. */
+NIQL_HIDDEN int
+niqlr_sys_park_vector(const char *root, const int *cpus, int n, int numa, int *cpu);
+/* The one park rule, for the domain (above, with its thread's affinity and its pid) and for
+ * niql_endpoint_describe (with the described thread's allowed CPUs and its process's pid): the
+ * vectors whose CPU is in `allowed` (words x 64 bits) and on `numa` (-1: any), in vector order;
+ * the (pid % count)-th. Returns the vector or -ENOENT; *cpu gets its CPU. */
+NIQL_HIDDEN int
+niqlr_sys_park_pick(const char *root,
+                    const int *cpus,
+                    int n,
+                    int numa,
+                    const uint64_t *allowed,
+                    int words,
+                    unsigned pid,
+                    int *cpu);
+/* The calling thread's single CPU (affinity of exactly one CPU), else -1. */
+NIQL_HIDDEN int
+niqlr_sys_pinned_cpu(void);
+/* The master device (a VRF, on hosts that keep a rail's address in a per-plane VRF) of an
+ * interface that carries addr (family 4 or 6), the first such interface by name: 0 with both names,
+ * -ENOENT when no interface that carries addr has a master, -errno from getifaddrs, or -ENOTSUP off
+ * Linux. The interfaces are the host's; the master links are read under root. */
+NIQL_HIDDEN int
+niqlr_sys_addr_master(const char *root,
+                      int family,
+                      const uint8_t addr[16],
+                      char *ifname,
+                      size_t ifcap,
+                      char *master,
+                      size_t mcap);
+/* niql_remote_topology's work (t->size already checked); numa: the caller's node or -1. 0 or
+ * -ENOMEM. Off Linux: no GPUs, no cards. */
+NIQL_HIDDEN int
+niqlr_sys_topology(const char *root,
+                   int numa,
+                   const char *gpu_pci,
+                   const char *local_ip,
+                   const char *devices,
+                   const char *job_devices,
+                   uint32_t rule,
+                   niql_remote_topo *t);
+/* niql_remote_path_rules' work for an IPv4 address (network order): the netdev that holds
+ * it (the first by name), else the main table's route for it; its never rules in out->flags.
+ * Under NIQL_REMOTE_RULE_STORAGE, the storage checks too (niql_remote_path_check). 0,
+ * -ENODEV, -ENOSPC (a netdev name longer than out->netdev), -ENOMEM, or -ENOTSUP off Linux. */
+NIQL_HIDDEN int
+niqlr_sys_path_check(const char *root, uint32_t ip, uint32_t rule, niql_remote_path *out);
+/* The first IPv4 address (text; cap >= INET_ADDRSTRLEN) that netdev holds, read as the
+ * storage rule reads interfaces (with a sys_root, <root>/niql-ifaddrs when it exists), and the
+ * netdev's L3 master (its VRF; "" none). 0, -ENOENT when netdev holds no IPv4 address, -EINVAL,
+ * -ENOSPC or -ENOMEM; -ENOTSUP off Linux. */
+NIQL_HIDDEN int
+niqlr_sys_netdev_ipv4(const char *root,
+                      const char *netdev,
+                      char *ipv4,
+                      size_t cap,
+                      char *master,
+                      size_t mcap);
+/* NIQL_REMOTE_RULE_DEFAULT resolved: NIQL_REMOTE_RULE_EVIDENCE; any other rule as given. */
+NIQL_HIDDEN uint32_t
+niqlr_rule(uint32_t rule);
+/* NIQL_REMOTE_PIN_DEFAULT resolved: NIQL_REMOTE_PIN_AUTO; any other value as given. */
+NIQL_HIDDEN uint32_t
+niqlr_pin(uint32_t pin);
+/* The TCP pin's facts for a card whose netdev holds ipv4 (text): holders, prefix_len,
+ * route_first and route_dev, rp_filter, arp_ok and arp_dev (wanted and bind_ok are the caller's).
+ * Read as the storage rule reads interfaces (with a sys_root, <root>/niql-ifaddrs when it exists),
+ * /proc/net/route, /proc/sys/net/ipv4/conf and /sys/class/net under root. A fact that cannot be
+ * read stays -1 (unknown); off Linux all are -1. */
+NIQL_HIDDEN void
+niqlr_sys_pin_facts(const char *root, const char *netdev, const char *ipv4, niql_pair_pin *f);
+/* An errno's name ("EACCES"; either sign), "error" for others. */
+NIQL_HIDDEN const char *
+niqlr_errno_name(int e);
+/* Soft RLIMIT_MEMLOCK in KiB (UINT32_MAX unlimited). */
+NIQL_HIDDEN uint32_t
+niqlr_sys_memlock_kib(void);
+NIQL_HIDDEN int
+niqlr_random(void *buf, size_t n);
+
+/* ---------------------------------------------------------- backends
+ * Return conventions: 0 or a positive value on success, -errno on failure.
+ * poll: 1 = a message was copied out, 0 = none. */
+#if NIQL_REMOTE_HAVE_VERBS
+NIQL_HIDDEN void
+niqlr_verbs_domain_open(niql_remote_domain *d);
+NIQL_HIDDEN void
+niqlr_verbs_domain_close(niql_remote_domain *d);
+NIQL_HIDDEN int
+niqlr_verbs_ep_open(niql_remote *ep);
+NIQL_HIDDEN void
+niqlr_verbs_blob(const niql_remote *ep, niqlr_blob *b);
+NIQL_HIDDEN void
+niqlr_verbs_ep_close(niql_remote *ep);
+NIQL_HIDDEN int
+niqlr_verbs_connect(niql_remote *ep, const niqlr_blob *mine, const niqlr_blob *peer);
+/* defer (a batch): a signaled post leaves its send-CQ poll to
+ * niqlr_verbs_reap_deferred instead of polling before the post. */
+NIQL_HIDDEN int
+niqlr_verbs_send(niql_remote *ep, const void *buf, uint32_t len, int defer);
+/* The send-CQ poll a deferred signaled post left: 0 if none is due,
+ * else the poll's result (0, -EIO, -ECONNRESET). */
+NIQL_HIDDEN int
+niqlr_verbs_reap_deferred(niql_remote *ep);
+/* Wait for every earlier send's completion (posting a marker if the newest
+ * send was unsignaled): 0, -ETIMEDOUT, -ECONNRESET. */
+NIQL_HIDDEN int
+niqlr_verbs_flush(niql_remote *ep, uint64_t deadline_ns);
+/* One liveness step before a receive sleeps (niql_remote_set_liveness): reap the send
+ * CQ (-ECONNRESET when the peer is gone), post a marker when one is due and the queue has room, and
+ * set *wake to when the next step is due. */
+NIQL_HIDDEN int
+niqlr_verbs_live(niql_remote *ep, uint64_t now, uint64_t *wake);
+/* The ordered close's exchange for n endpoints at once (each VERBS, sending and receiving,
+ * its peer too): post every goodbye, then wait until each peer's goodbye arrived and each goodbye
+ * was acknowledged. codes[i] gets 0, -ETIMEDOUT, -ECONNRESET or another -errno. */
+NIQL_HIDDEN void
+niqlr_verbs_bye_all(niql_remote *const *eps, uint32_t n, uint64_t deadline_ns, int32_t *codes);
+/* buf == NULL: peek (a dequeued completion is kept for the next poll). */
+NIQL_HIDDEN int
+niqlr_verbs_poll(niql_remote *ep, void *buf, uint32_t cap, uint32_t *len);
+NIQL_HIDDEN int
+niqlr_verbs_arm(niql_remote *ep);
+NIQL_HIDDEN int
+niqlr_verbs_fd(const niql_remote *ep);
+/* Consume one completion event (ibv_get_cq_event). On the blocking channel fd it blocks, so a
+ * caller that must not block calls it only after a poll saw the fd readable; on a non-blocking fd
+ * (the caller took the wait fd) it returns -EAGAIN when nothing is queued. An event
+ * of the send CQ (on the channel: a failed liveness marker) is acknowledged and returns 0; the next
+ * reap reports the failure. */
+NIQL_HIDDEN int
+niqlr_verbs_event(niql_remote *ep);
+/* A queued event, consumed without blocking (only while an arm is out). */
+NIQL_HIDDEN int
+niqlr_verbs_drain_event(niql_remote *ep);
+/* Make the channel fd non-blocking, once (niql_remote_wait_fd: the caller polls it); and
+ * whether it is. */
+NIQL_HIDDEN void
+niqlr_verbs_polled(const niql_remote *ep);
+NIQL_HIDDEN int
+niqlr_verbs_nonblocking(const niql_remote *ep);
+NIQL_HIDDEN void
+niqlr_verbs_info(const niql_remote *ep, niql_remote_info *out);
+#endif
+
+NIQL_HIDDEN void
+niqlr_fail(niql_remote *ep, int err);
+/* A group call's TCP send of one frame (a length word and len bytes) with MSG_DONTWAIT: 0
+ * whole, > 0 torn (bytes written; the rest is kept in wtail), -EAGAIN nothing written (or an
+ * earlier torn frame still pending), or -errno. */
+NIQL_HIDDEN int64_t
+niqlr_tcp_send_nowait(niql_remote *ep, const void *buf, uint32_t len);
+/* One endpoint's frame that never waits, by niql_remote_send's checks and accounting:
+ * niql_remote_send_nowait's send, and each endpoint's in a wake group call. VERBS: an inline post
+ * (defer: its send-CQ poll left to niqlr_verbs_reap_deferred, as in a batch); TCP:
+ * niqlr_tcp_send_nowait. 0 sent, > 0 torn (TCP), -EAGAIN nothing sent, or -errno (the endpoint
+ * failed). */
+NIQL_HIDDEN int64_t
+niqlr_send_nowait(niql_remote *ep, const void *buf, uint32_t len, int defer);
+/* Test builds: niql_test_set_memlock_floor_kib() overrides the VERBS memlock
+ * floor (UINT32_MAX: the computed floor), for hosts whose limit is lower than
+ * a fake provider needs. Shipped builds keep UINT32_MAX. */
+NIQL_HIDDEN extern uint32_t niqlr_memlock_floor_override;
+
+#endif /* NIQL_REMOTE_INTERNAL_H_ */
