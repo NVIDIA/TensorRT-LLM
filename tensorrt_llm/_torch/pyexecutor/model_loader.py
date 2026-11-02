@@ -40,6 +40,7 @@ from tensorrt_llm.models.modeling_utils import QuantAlgo
 from tensorrt_llm.quantization.utils.fp4_utils import float4_e2m1x2
 
 from ...llmapi.llm_args import CheckpointIOPolicy, LoadFormat
+from ...llmapi.object_storage import is_object_storage_uri
 from ..locality_domain.policy import LocalityDomainPolicy
 from ..memory.monitor import claims as monitor_claims
 from ..memory.monitor import names as monitor_names
@@ -1083,14 +1084,20 @@ def load_model_from_auto_load_format(
                 ModelLoaderMetricNames.CHECKPOINT_PREPARATION_SECONDS,
                 ModelLoaderMetricNames.CHECKPOINT_FINALIZATION_SECONDS):
             metrics[zero_metric.value] = 0.0
+        # A model on object storage streams from its URI. checkpoint_dir is then
+        # the local copy of its config and tokenizer files, not of the weights.
+        object_storage_uri = (llm_args.model if is_object_storage_uri(
+            llm_args.model) else None)
         with timing_metric(
                 ModelLoaderMetricNames.WEIGHT_POPULATION_SECONDS.value,
                 metrics):
             model_streamer_loading.load_weights_with_model_streamer(
                 model,
-                weights_checkpoint_dir,
+                object_storage_uri or weights_checkpoint_dir,
                 rank=mapping.rank,
-                world_size=mapping.world_size)
+                world_size=mapping.world_size,
+                metadata_dir=(weights_checkpoint_dir
+                              if object_storage_uri else None))
         weights_preloaded = True
     else:
         # For any other policy, load with `checkpoint_loader`.
