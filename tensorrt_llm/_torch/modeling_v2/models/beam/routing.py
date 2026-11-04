@@ -42,9 +42,8 @@ def speculation_refusal(spec_config: Any, llm_args: Optional[Any] = None) -> Opt
     The one speculative mode is DFlash with a separate drafter checkpoint, the TRTLLM draft
     attention backend (the drafter's context in its paged KV-cache layers), a fixed
     draft length of ``DFLASH_MAX_DRAFT_LEN`` and strict greedy verification (no rejection
-    sampling, no draft-length schedule). The engine must run it eagerly: the overlap
-    scheduler would hand the target device-corrected positions and KV lengths its host-side
-    step check cannot state.
+    sampling, no draft-length schedule). Generation may use decode graphs and overlap.
+    The target reads corrected KV lengths on device.
     """
     if spec_config is None:
         return None
@@ -67,29 +66,22 @@ def speculation_refusal(spec_config: Any, llm_args: Optional[Any] = None) -> Opt
         reasons.append("a DFlash draft_len_schedule changes the verification width per step")
     if spec_config.use_rejection_sampling:
         reasons.append("DFlash rejection sampling; verification is strict greedy")
-    if llm_args is not None and not getattr(llm_args, "disable_overlap_scheduler", True):
-        reasons.append("the overlap scheduler with DFlash")
     return "; ".join(reasons) or None
 
 
 def engine_refusal(llm_args: Optional[Any], spec_config: Optional[Any] = None) -> Optional[str]:
-    """Report all unsupported scheduling options and token budgets for this eager target.
+    """Report unsupported engine options for this target.
 
-    CUDA graphs and overlap scheduling are unsupported by this target's host-synchronizing
-    expert provider. The per-step token budget must lie in ``[1, MAX_NUM_TOKENS]``.
+    The per-step token budget must lie in ``[1, MAX_NUM_TOKENS]``.
     """
     if llm_args is None:
         return None
     reasons = []
-    if getattr(llm_args, "cuda_graph_config", None) is not None:
-        reasons.append("CUDA graphs are not supported by this eager Beam target")
     if getattr(llm_args, "torch_compile_config", None) is not None:
-        reasons.append("torch_compile_config must be None for this eager Beam target")
+        reasons.append("torch_compile_config must be None for this Beam target")
     prefill_backend = getattr(llm_args, "prefill_cuda_graph_backend", "disabled")
     if getattr(prefill_backend, "value", prefill_backend) != "disabled":
-        reasons.append("prefill_cuda_graph_backend must be disabled for this eager Beam target")
-    if not getattr(llm_args, "disable_overlap_scheduler", True):
-        reasons.append("the overlap scheduler is not supported by this eager Beam target")
+        reasons.append("prefill_cuda_graph_backend must be disabled for this Beam target")
     load_format = getattr(llm_args, "load_format", "auto")
     if str(getattr(load_format, "name", load_format)).lower() != "auto":
         reasons.append("load_format must be auto")
@@ -269,5 +261,5 @@ def route(
         f"TP4/EP1, PP1, with a BF16 or FP8 KV cache and without attention DP, at most {MAX_NUM_TOKENS} "
         "tokens per engine step, with speculative decoding "
         f"off or DFlash (TRTLLM draft attention, max_draft_len {DFLASH_MAX_DRAFT_LEN}, strict "
-        "greedy verification, no overlap scheduler)"
+        "greedy verification)"
     )

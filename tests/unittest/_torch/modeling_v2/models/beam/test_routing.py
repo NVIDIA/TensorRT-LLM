@@ -72,8 +72,6 @@ def test_auto_refusal_reports_beam_target_requirements(monkeypatch):
         _router_index.modeling_v2_resolve(_config(), args)
     for reason in (
         "modeling_v2='require'",
-        "CUDA graphs",
-        "overlap scheduler",
         "max_num_tokens 8193",
     ):
         assert reason in str(error.value)
@@ -105,8 +103,6 @@ def test_require_reports_all_engine_and_dflash_refusals(monkeypatch):
         "max_draft_len 3",
         "draft_len_schedule",
         "rejection sampling",
-        "CUDA graphs",
-        "overlap scheduler",
         "max_num_tokens 0",
     ):
         assert reason in str(error.value)
@@ -143,8 +139,6 @@ def test_rejected_hardware_or_shape_does_not_import_target(monkeypatch, sm):
 @pytest.mark.parametrize(
     "field,value,message",
     [
-        ("cuda_graph_config", object(), "CUDA graphs"),
-        ("disable_overlap_scheduler", False, "overlap scheduler"),
         ("load_format", "dummy", "load_format must be auto"),
         ("max_beam_width", 2, "max_beam_width must be 1"),
         ("max_num_tokens", None, "max_num_tokens must be explicitly set"),
