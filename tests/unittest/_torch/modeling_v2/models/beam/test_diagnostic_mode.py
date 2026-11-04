@@ -53,6 +53,7 @@ def _component(diagnostics: bool, agreements: list) -> SimpleNamespace:
     component.all_reduce = lambda t: t
     component._bank = lambda layer, which: torch.zeros(EXPERTS, HIDDEN, HIDDEN)
     component.expert_bank = lambda layer: {}
+    component._grouped_layers = set()
     component._shared_fc1 = {LAYER: [True] * EXPERTS}
 
     def digests_agree(tensors: Sequence[torch.Tensor]) -> list[str]:
