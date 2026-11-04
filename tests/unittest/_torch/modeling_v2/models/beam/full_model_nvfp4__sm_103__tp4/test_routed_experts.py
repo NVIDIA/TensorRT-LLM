@@ -284,6 +284,9 @@ def test_reloading_independent_scales_keeps_the_checkpoint_values(monkeypatch):
     assert state._grouped_layers == set()
     assert state._shared_fc1[3] == [True, False]
     assert bank("layers.3.experts.up", "g").tolist() == [1.0, 2.0]
+    state.require_grouped_experts = True
+    with pytest.raises(nvfp4.CheckpointFormatError, match="disable decode CUDA graphs"):
+        load(state, None, None, 3)
 
 
 def _swizzled(linear: torch.Tensor) -> torch.Tensor:

@@ -42,7 +42,7 @@ import torch
 from torch import nn
 
 from .. import dispatch_combine
-from .._tp4.component_bf16 import BeamCheckpointLayoutBf16Sm103Tp4, LoadError, _attr
+from .._tp4.component_bf16 import BeamCheckpointLayoutBf16Sm103Tp4, LoadError, _attr, capturing
 from . import expert as nvfp4_expert
 from . import routed_experts
 from .layout import (
@@ -124,6 +124,8 @@ class BeamCheckpointLayoutNvfp4Sm103Tp4(BeamCheckpointLayoutBf16Sm103Tp4):
     Construction allocates uninitialized rank-local storage on the current CUDA device and
     validates the configuration and layout; it reads no checkpoint data.
     """
+
+    require_grouped_experts: bool = False
 
     _tensor_specs = staticmethod(tensor_specs)
     _check_partition = staticmethod(check_partition)
@@ -328,6 +330,11 @@ class BeamCheckpointLayoutNvfp4Sm103Tp4(BeamCheckpointLayoutBf16Sm103Tp4):
             )
         if _supports_grouped_scales(stored):
             self._grouped_layers.add(layer)
+        elif self.require_grouped_experts:
+            raise CheckpointFormatError(
+                f"Beam layer {layer} needs per-expert scales; disable decode CUDA graphs "
+                "to run this checkpoint with eager expert dispatch"
+            )
         else:
             self._grouped_layers.discard(layer)
         self._shared_fc1[layer] = shared
@@ -406,6 +413,10 @@ class BeamCheckpointLayoutNvfp4Sm103Tp4(BeamCheckpointLayoutBf16Sm103Tp4):
                 tune_max_rows=routed_experts.EXPERTS_PER_TOKEN * self.max_tokens,
             )
         else:
+            if capturing():
+                raise RuntimeError(
+                    f"Beam layer {layer} has independently calibrated expert scales and requires eager dispatch"
+                )
             bank = self.expert_bank(layer)
             shared = self._shared_fc1[layer]
 
