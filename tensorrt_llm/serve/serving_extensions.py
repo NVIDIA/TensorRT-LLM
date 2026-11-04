@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Literal, 
 if TYPE_CHECKING:
     from xgrammar.structural_tag import StructuralTag
 
+    from tensorrt_llm.sampling_params import GuidedDecodingParams
     from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest
     from tensorrt_llm.serve.tool_parser.base_tool_parser import BaseToolParser
 
@@ -46,8 +47,9 @@ if TYPE_CHECKING:
 # "template": the chat template asks for a tool call; "grammar": a mandatory
 # tool-call grammar enforces it; "prefer_grammar": the grammar when the request
 # can carry one (xgrammar, request-level tools, a rendered chat prompt),
-# otherwise the template.
-RequiredToolChoiceMode = Literal["template", "grammar", "prefer_grammar"]
+# otherwise the template; "native": the extension's own grammar (see
+# ``ServingExtension.forced_tool_call_decoding``).
+RequiredToolChoiceMode = Literal["template", "grammar", "prefer_grammar", "native"]
 
 
 class OutputMode(enum.Enum):
@@ -141,6 +143,15 @@ class ServingExtension:
         ``model_type`` this extension is registered for.
         """
 
+    def validate_chat_request(
+        self, request: "ChatCompletionRequest", *, max_seq_len: Optional[int]
+    ) -> None:
+        """Refuse a chat request the model cannot serve within the engine's limits.
+
+        Raises ``ValueError`` (a 400 on the routes). The default accepts every
+        request and leaves the limits to the engine.
+        """
+
     def required_tool_choice_mode(self) -> Optional[RequiredToolChoiceMode]:
         """Return the required-tool policy; boolean permission selects template enforcement."""
         return "template" if self.allows_required_tool_choice() else None
@@ -161,6 +172,25 @@ class ServingExtension:
         template default applies. The default forwards the value unchanged.
         """
         return effort
+
+    def forced_tool_call_decoding(
+        self,
+        request: "ChatCompletionRequest",
+        tokenizer: Any,
+        *,
+        tool_parser: Optional[str],
+        guided_decoding_backend: Optional[str],
+    ) -> Optional["GuidedDecodingParams"]:
+        """Guided decoding that forces the call a required or named ``tool_choice`` asks for.
+
+        ``None`` leaves the request to the generic paths: the named-tool begin
+        prefix and the mode :meth:`required_tool_choice_mode` returns. A model
+        whose own grammar describes its tool-call format returns that grammar
+        instead; it replaces both, and cannot be combined with a client-supplied
+        guided-decoding setting. Raises ``ValueError`` for a server configuration
+        the grammar cannot be built for.
+        """
+        return None
 
     def structured_output_format(
         self, content: Dict[str, Any], chat_template_kwargs: Optional[Dict[str, Any]]
