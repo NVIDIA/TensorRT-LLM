@@ -347,6 +347,7 @@ For full documentation, see the [Visual Generation](./visual-generation.md) page
 | `FastVideo/FastVideo-FastH3-8-Step-V2` | Text-to-Video (with Audio, 8-step distilled) |
 | `Qwen/Qwen-Image` | Text-to-Image |
 | `Qwen/Qwen-Image-2512` | Text-to-Image |
+| `Qwen/Qwen-Image-2.1` | Text-to-Image |
 | `Qwen/Qwen-Image-Layered` | Image-to-Image |
 | `Qwen/Qwen-Image-Edit-2511` | Image Editing (text+images-to-image) |
 | `nvidia/Cosmos3-Nano` | Text-to-Image, Text-to-Video, Image-to-Video |
@@ -377,3 +378,8 @@ For full documentation, see the [Visual Generation](./visual-generation.md) page
 | **Cosmos3** [^32] | Yes | Yes | No | Yes | Yes | Yes | Yes | Yes | Yes | No | No | Yes | No |
 
 [^32]: `nvidia/Cosmos3-Nano-Sim-Bimanual` generates the video chunk by chunk over a K/V cache instead of denoising the whole clip, and needs the `CUDNN` or `TRTLLM` attention backend. For this checkpoint, Ulysses parallelism, CUDA Graph and `trtllm-serve` are supported. Tensor parallelism, CFG parallelism and static FP8 checkpoints are refused at load. torch.compile does not apply: it covers a forward path the chunked generation does not run. The remaining columns have not been validated on this checkpoint.
+
+Qwen-Image 2.1 uses a separate pipeline and transformer; the Qwen-Image
+feature row does not apply to it. See the
+[Qwen-Image 2.1 example](../examples/visual_gen/qwen-image-2.1.md)
+for its single-GPU BF16 configuration.
