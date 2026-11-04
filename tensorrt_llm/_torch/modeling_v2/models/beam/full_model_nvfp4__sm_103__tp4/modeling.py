@@ -20,9 +20,8 @@ Each engine step is the native runtime's batch of one or more requests (up to th
 
 Both return FP32 softcapped logits ``[rows, 151936]`` in request order; the engine's
 TorchSampler selects tokens from them. The KV cache is the engine's ``KVCacheManagerV2``; the
-component validates its layers, windows and the step's metadata before any kernel runs. Eager
-execution only: the expert provider synchronizes with the host, so CUDA graphs and the overlap
-scheduler are not supported.
+component validates its layers, windows and the step's metadata before any kernel runs.
+Decode CUDA graphs and overlap use admitted token ids and device-corrected KV lengths.
 
 With a DFlash speculative config (``routing.route`` admits only the DFlash 2 drafter on the
 TRTLLM draft-attention backend) the target composes the native one-model pieces rather than a
@@ -53,6 +52,7 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
+from .._tp4.component_bf16 import capturing
 from .layout import (
     EMBED,
     HEAD,
@@ -165,9 +165,15 @@ class _Target:
         **kwargs: object,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         kind = "batched" if attn_metadata.num_seqs > 1 else "single-request"
-        trace = None if kind in self.traced else []
+        trace = None if kind in self.traced or capturing() else []
         out = self.model(
-            input_ids, position_ids, attn_metadata, logit_rows=logit_rows, trace=trace, **kwargs
+            input_ids,
+            position_ids,
+            attn_metadata,
+            logit_rows=logit_rows,
+            trace=trace,
+            ids_admitted=True,
+            **kwargs,
         )
         if trace is not None:
             self.traced.add(kind)
@@ -281,6 +287,7 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
             torch.device("cuda", torch.cuda.current_device()),
             max_tokens=MAX_NUM_TOKENS,
         )
+        self.model.require_grouped_experts = model_config.use_cuda_graph
         self._prefill = PrefillTarget(self.model)
         self._decode = DecodeTarget(self.model)
         self.load_record: Optional[dict] = None
