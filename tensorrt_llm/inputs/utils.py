@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from functools import partial
 from io import BytesIO
 from pathlib import Path
-from typing import (Any, Collection, Coroutine, Dict, Iterable, List,
+from typing import (Any, Callable, Collection, Coroutine, Dict, Iterable, List,
                     NamedTuple, Optional, Tuple, TypedDict, Union)
 from urllib.parse import urlparse
 
@@ -913,6 +913,7 @@ class MultimodalDataTracker:
         multimodal_server_config: Optional[MultimodalServerConfig] = None,
         request_media_io_kwargs: Optional[Dict[str, Dict[str, Any]]] = None,
         charge_embeddings: bool = True,
+        decoded_memory_reserver: Optional[Callable[[int, int], Any]] = None,
     ):
         self._model_type = model_type
         self._data = defaultdict[str, list](list)
@@ -942,11 +943,17 @@ class MultimodalDataTracker:
         # Per-request override merged with the server default at media-load
         # time; see `BaseMediaIO.merge_kwargs` in `inputs/media_io.py`.
         self._request_media_io_kwargs = request_media_io_kwargs
+        self._decoded_memory_reserver = decoded_memory_reserver
 
     @property
     def request_media_io_kwargs(self) -> Optional[Dict[str, Dict[str, Any]]]:
         """Per-request `media_io_kwargs` override, or `None` if not set."""
         return self._request_media_io_kwargs
+
+    @property
+    def decoded_memory_reserver(self) -> Optional[Callable[[int, int], Any]]:
+        """Budget shared by this request's video decodes, or `None`."""
+        return self._decoded_memory_reserver
 
     async def retrieve_all_async(
         self
