@@ -1578,7 +1578,11 @@ def launch_visual_gen_server(
     "videos alike: the same enable_fast_seek and "
     "OPENCV_FFMPEG_CAPTURE_OPTIONS and one OpenCV build. To change the "
     "setting, restart the context servers first and the generation "
-    "servers last.",
+    "servers last. "
+    "\"video\": {\"max_decoded_frame_bytes\": N} "
+    "caps the decoded frame buffers of all videos in one "
+    "request (default 8 GiB; null disables the cap); requests "
+    "cannot override it.",
     status="prototype")
 @stability_option("--video_pruning_rate",
                   type=float,
