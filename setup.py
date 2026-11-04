@@ -159,6 +159,9 @@ mx_deps = ["modelexpress>=0.5.1,<0.6.0"]
 # checkpoint_io_policy="model_streamer" reads an internal attribute of Model
 # Streamer, so the extra stops before the next minor release.
 model_streamer_deps = ["runai-model-streamer>=0.17.1,<0.18"]
+# The s3, gcs and azure extras install the readers for loading from object
+# storage. The upper bound matches model_streamer_deps.
+runai_deps = ["runai-model-streamer[s3,gcs,azure]>=0.17.1,<0.18"]
 # OpenEngine's private schema bindings ship in this wheel and use the base
 # grpcio dependency; its empty extra remains an install-compatible feature
 # marker. SMG still consumes its external generated package.
@@ -785,6 +788,7 @@ setup(
         "openengine": [],
         "mx": mx_deps,
         "model-streamer": model_streamer_deps,
+        "runai": runai_deps,
         "grpc-smg": grpc_smg_deps,
     },
     zip_safe=True,
