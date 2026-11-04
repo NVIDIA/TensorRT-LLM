@@ -73,8 +73,8 @@ def test_default_config_matches_supported_layout():
 
 def checkpoint_config() -> dict:
     """The supported checkpoint's config.json, as the target's layout states it."""
-    from tensorrt_llm._torch.modeling_v2.models.beam._tp4.layout_bf16 import (  # noqa: E501
-        SUPPORTED_CONFIG,
+    from tensorrt_llm._torch.modeling_v2.models.beam._tp4.layout_bf16 import (
+        SUPPORTED_CONFIG,  # noqa: E501
     )
 
     full = {5, 11, 17, 23, 29, 35, 41, 47, 51}
@@ -185,7 +185,12 @@ def test_supported_routes(tmp_path, monkeypatch, fp8, dflash, tokens):
     config, spec = _beam_config(), _dflash() if dflash else None
     check = Mock(wraps=routing.checkpoint_refusal)
     monkeypatch.setattr(routing, "checkpoint_refusal", check)
-    args = SimpleNamespace(max_num_tokens=tokens, disable_overlap_scheduler=True)
+    graphs = fp8 and dflash
+    args = SimpleNamespace(
+        max_num_tokens=tokens,
+        disable_overlap_scheduler=not graphs,
+        cuda_graph_config=object() if graphs else None,
+    )
     target = _route(
         config, _mapping(), (10, 3), spec, QuantAlgo.FP8 if fp8 else None, llm_args=args
     )
@@ -372,14 +377,9 @@ def _mtp():
         (lambda: _dflash(draft_len_schedule={1: 7, 4: 3}), None, "draft_len_schedule"),
         (lambda: _dflash(use_rejection_sampling=True), None, "rejection sampling"),
         (lambda: _dflash(speculative_model=None), None, "drafter checkpoint"),
-        (
-            lambda: _dflash(),
-            SimpleNamespace(disable_overlap_scheduler=False),
-            "overlap scheduler",
-        ),
         (lambda: _mtp(), None, "is not DFlash"),
     ],
-    ids=["vanilla", "fa4", "k15", "k3", "schedule", "rejection", "no-drafter", "overlap", "mtp"],
+    ids=["vanilla", "fa4", "k15", "k3", "schedule", "rejection", "no-drafter", "mtp"],
 )
 def test_route_refuses_other_speculation_clearly(spec, args, reason):
     with pytest.raises(NoTarget, match=reason):
@@ -470,8 +470,8 @@ def test_selection_and_construction_refuse_the_same_checkpoint(tmp_path, config,
     """Fields the route's quick checks do not read still decide selection, exactly as they
     decide construction: auto falls back (NoTarget), require fails with the same reason, and
     the target's own configuration step raises it too."""
-    from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4 import (  # noqa: E501
-        modeling,
+    from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4 import (
+        modeling,  # noqa: E501
     )
 
     directory = write_checkpoint(tmp_path / "ckpt", config=config, quant=quant)

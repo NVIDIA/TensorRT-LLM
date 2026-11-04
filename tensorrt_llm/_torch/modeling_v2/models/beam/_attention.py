@@ -326,7 +326,8 @@ def check_batch_metadata(
     for a speculative one.
 
     Returns ``[(past_i, n_i), ...]`` in row order: request ``i``'s new tokens sit at the
-    absolute positions ``past_i .. past_i + n_i - 1``. Reads host-side state only.
+    host positions ``past_i .. past_i + n_i - 1``. Under overlap these assume that every
+    in-flight proposal is accepted. Attention reads the corrected device positions and KV lengths.
     """
     if not isinstance(md, TrtllmAttentionMetadata):
         raise ValueError(f"attn_metadata must be TrtllmAttentionMetadata, got {type(md).__name__}")
