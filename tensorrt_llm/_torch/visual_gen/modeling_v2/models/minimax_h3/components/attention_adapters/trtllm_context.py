@@ -101,6 +101,17 @@ class H3TrtllmContextAttention(H3TrtllmAttentionBase):
         )
 
     @staticmethod
+    def check_device_support(device: torch.device | str) -> None:
+        """The context kernels also cover SM90."""
+        if torch.device(device).type != "cuda" or not torch.cuda.is_available():
+            return
+        if torch.cuda.get_device_capability(device) not in ((9, 0), (10, 0), (10, 3)):
+            raise NotImplementedError(
+                "MiniMax-H3 currently restricts TRTLLM attention to SM90, SM100 or SM103. "
+                "Other architectures need model-specific numerical validation; use VANILLA."
+            )
+
+    @staticmethod
     def key_padding(attention_config: AttentionConfig) -> KeyPadding:
         """Unquantized dense TRTLLM trims to one host prefix per batch while the catalog op
         declares ``KeyPadding.NONE``."""
