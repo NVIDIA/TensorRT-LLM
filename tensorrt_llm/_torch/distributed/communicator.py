@@ -42,6 +42,7 @@ from tensorrt_llm._profiler import (MISSING_METADATA, MetadataValue,
                                     record_function_metadata_scope,
                                     tensor_metadata)
 from tensorrt_llm._torch.distributed.mnnvl_memory import init_helix_cp_comm
+from tensorrt_llm._torch.host_completion import host_completion_event
 from tensorrt_llm._torch.memory.monitor import names as monitor_names
 from tensorrt_llm._torch.memory.monitor import startup as monitor_startup
 from tensorrt_llm._utils import (local_mpi_size, mpi_allgather, mpi_barrier,
@@ -1805,7 +1806,7 @@ class TorchDist(Distributed):
                                                                dtype=np.uint8)
                     buf = torch.empty(nbytes, dtype=torch.uint8, device="cuda")
                     buf.copy_(pinned[:nbytes], non_blocking=True)
-                fence = torch.cuda.Event()
+                fence = host_completion_event("fence")
                 fence.record()
                 staging["bcast_fence"] = fence
                 dist.broadcast(size, src=root, group=pg)

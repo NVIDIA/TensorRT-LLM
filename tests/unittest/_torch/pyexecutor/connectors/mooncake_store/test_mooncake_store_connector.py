@@ -1060,7 +1060,7 @@ def staged_copies(monkeypatch):
         lambda dst, src, size, kind, stream: copies.append((int(dst), int(src), int(size))),
     )
     # Imported into the worker by name, so replace the worker's binding.
-    monkeypatch.setattr(worker_module, "_sync_stream", lambda _stream: None)
+    monkeypatch.setattr(worker_module, "synchronize_stream", lambda _stream, _kind: None)
     return copies
 
 

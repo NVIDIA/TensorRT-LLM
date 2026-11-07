@@ -8,6 +8,7 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.host_completion import host_completion_event
 from tensorrt_llm._utils import (
     CUASSERT,
     cudart,
@@ -71,7 +72,7 @@ def copy_host_to_device(store: dict, key, destination: torch.Tensor, value: torc
     # Tensor.copy_ holds the pinned block until the copy ran, even if the ring is dropped.
     destination.copy_(view, non_blocking=True)
     if event is None:
-        event = ring["events"][index] = torch.cuda.Event()
+        event = ring["events"][index] = host_completion_event("fence")
     event.record(current_cuda_stream(destination.device.index))
 
 
@@ -87,7 +88,7 @@ class _UploadSlot:
     pinned: torch.Tensor | None = None
     staged: torch.Tensor | None = None
     # Recorded after the copy that last read ``pinned``.
-    uploaded: torch.cuda.Event = field(default_factory=torch.cuda.Event)
+    uploaded: torch.cuda.Event = field(default_factory=lambda: host_completion_event("fence"))
     # Recorded on ``reader`` after the work that last read ``staged``.
     released: torch.cuda.Event = field(default_factory=torch.cuda.Event)
     reader: torch.cuda.Stream | None = None

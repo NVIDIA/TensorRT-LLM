@@ -61,6 +61,7 @@ from typing import Dict, List, Optional, Tuple
 
 import torch
 
+from tensorrt_llm._torch.host_completion import host_completion_event
 from tensorrt_llm._torch.utils import get_model_extra_attrs
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
@@ -119,7 +120,7 @@ class RouteCopier:
         # Per-slot events, re-recorded each time the slot is used (no per-step
         # Event allocation on the hot path).
         self._fwd_done: List[torch.cuda.Event] = [torch.cuda.Event() for _ in range(ring)]
-        self._d2h: List[torch.cuda.Event] = [torch.cuda.Event() for _ in range(ring)]
+        self._d2h: List[torch.cuda.Event] = [host_completion_event("result") for _ in range(ring)]
         # (slot, layout, n): staged copies whose rows are not yet committed.
         self._pending: List[Tuple[int, list, int]] = []
         self._slot = 0

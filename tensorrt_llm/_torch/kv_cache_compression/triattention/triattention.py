@@ -29,6 +29,7 @@ import torch
 import triton
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
 
+from tensorrt_llm._torch.host_completion import host_completion_event
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheManagerV2,
     _check_page_table_is_gpu_addressable,
@@ -786,7 +787,7 @@ class TriAttentionCompressionManager(KVCacheCompressionManager):
         self._score_token_capacity = 0
         self._launch_score = None
 
-        self._staging_reuse_event = torch.cuda.Event()
+        self._staging_reuse_event = host_completion_event("fence")
         self._staging_reuse_event.record(torch.cuda.current_stream(device))
         self._compaction_done_event = torch.cuda.Event()
         self._compaction_done_event.record(torch.cuda.current_stream(device))

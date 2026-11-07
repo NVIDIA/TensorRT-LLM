@@ -81,6 +81,8 @@ import triton.language as tl
 
 from tensorrt_llm._utils import prefer_pinned
 
+from ..host_completion import host_completion_event
+
 CHECK_ENV = "TLLM_DEVICE_COPY_CHECK"
 #: Whether the copies' assertions are verified at runtime (``TLLM_DEVICE_COPY_CHECK=1``, or ``TLLM_DEBUG_MODE=1``), read
 #: once at import.
@@ -435,7 +437,7 @@ class _Pack:
                 self.GRAPH_WINDOW, dtype=torch.uint8, pin_memory=prefer_pinned()
             )
             # Recorded by every replayed prologue right after it copied the window (an event node).
-            self.ghost_free = torch.cuda.Event(external=True)
+            self.ghost_free = host_completion_event("fence", external=True)
         if parallel_scatter:
             self._warm_up(device)
             if in_graph is not None:
@@ -690,7 +692,7 @@ class _Pack:
             torch.ops.trtllm.step_inputs_scatter(self.dev[seg:])
         event = self.events[self.slot]
         if event is None:
-            event = self.events[self.slot] = torch.cuda.Event()
+            event = self.events[self.slot] = host_completion_event("fence")
         event.record()
         # The scatter is queued on the current stream: the caching allocator keeps the staged tensors' memory for it.
         self.seg = (self.used + self.ALIGN - 1) // self.ALIGN * self.ALIGN

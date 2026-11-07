@@ -11,6 +11,7 @@ import numpy as np
 import torch
 
 import tensorrt_llm.bindings
+from tensorrt_llm._torch.host_completion import host_completion_event
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.bindings import executor as tllm_executor
@@ -632,7 +633,8 @@ class PyResult:
                 assert stored is not None
                 if not reusable and context_logits.is_cuda and not stored.is_cuda:
                     # Later chunks on the same stream finish after earlier copies.
-                    self._context_logits_copy_event = torch.cuda.Event()
+                    self._context_logits_copy_event = host_completion_event(
+                        "result")
                     self._context_logits_copy_event.record()
                 context_logits = stored[:, 0]
             self.diff.context_logits_list.append(context_logits)

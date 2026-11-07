@@ -56,6 +56,7 @@ from tensorrt_llm._utils import mpi_rank, mpi_world_size
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
 
+from ....host_completion import host_completion_event, synchronize_stream
 from ..kv_cache_connector import KvCacheConnectorWorker
 from ..kv_cache_layout import KvCacheLayout
 from ..page_codec import KvCachePageCodec
@@ -79,7 +80,6 @@ from .staging import (
     stage_batch_for_put,
     unstage_batch_after_get,
 )
-from .staging import sync_stream as _sync_stream
 from .validation import validate_layout, validate_llm_args, validate_node_budget
 
 __all__ = ["MooncakeStoreConnectorWorker", "resolve_local_worker"]
@@ -765,7 +765,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 unstage_batch_after_get(staging, batch_addresses, batch_sizes, handle)
                 # The next batch reuses the slots and the forward pass reads
                 # these pages, so the scatter has to complete before either.
-                _sync_stream(handle)
+                synchronize_stream(handle, "result")
 
         logger.debug(f"mooncake-store rank {self._rank} loaded {total_pages} pages")
 
@@ -878,7 +878,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # The pages are written by kernels still queued on this stream, so the
         # event is the handoff: the thread reads GPU memory only after the
         # pass retires, without the executor loop waiting for it.
-        event = torch.cuda.Event()
+        event = host_completion_event("background")
         event.record(stream)
 
         with self._save_lock:
@@ -1004,7 +1004,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     staging, source_addresses, source_sizes, handle
                 )
                 # The store reads the slots on this thread, so fill them first.
-                _sync_stream(handle)
+                synchronize_stream(handle, "background")
             results = self._store.batch_put_from_multi_buffers(
                 [batch_keys[i] for i in pending],
                 source_addresses,

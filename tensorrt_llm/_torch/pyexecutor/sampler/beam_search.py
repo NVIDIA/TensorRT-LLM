@@ -40,6 +40,7 @@ from tensorrt_llm._utils import nvtx_range, prefer_pinned
 from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.executor.logprobs import Logprob
 
+from ...host_completion import host_completion_event, synchronize_stream
 from ..llm_request import LlmRequest, LlmRequestState
 from .logprobs import LogProbsStore
 from .ops.flashinfer import radix_topk_op, topk_module_ready
@@ -1717,7 +1718,7 @@ class BeamSearchHandler:
         paths_cuda = store.original_tokens[slot_index, index, position_index]
         paths = torch.empty_like(paths_cuda, device="cpu", pin_memory=prefer_pinned())
         paths.copy_(paths_cuda, non_blocking=True)
-        copied = torch.cuda.Event()
+        copied = host_completion_event("result")
         copied.record()
         return PendingBeamHistories(
             paths=paths,
@@ -1906,7 +1907,7 @@ class BeamSearchHandler:
                 return None
             # The copies above are non-blocking; wait for them to finish before reading
             # them.
-            torch.cuda.current_stream().synchronize()
+            synchronize_stream(torch.cuda.current_stream(), "result")
             inner = _prepare_beam_history_cba(request, cba_group=cba_group)
             return inner() if inner is not None else None
 
