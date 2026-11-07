@@ -1357,6 +1357,9 @@ def test_worker_reports_the_saves_it_queued(store_config, fake_store, monkeypatc
     """Only saves `wait_for_save` handed to the save thread are reported, once."""
 
     class FakeEvent:
+        def __init__(self, **flags):
+            pass
+
         def record(self, stream):
             pass
 
@@ -1392,6 +1395,9 @@ def test_worker_reports_a_pass_with_only_confirmations(store_config, fake_store,
     """A pass with nothing to save still reports the requests it was bound to confirm."""
 
     class FakeEvent:
+        def __init__(self, **flags):
+            pass
+
         def record(self, stream):
             pass
 
@@ -2195,7 +2201,7 @@ def staged_copies(monkeypatch):
         lambda dst, src, size, kind, stream: copies.append((int(dst), int(src), int(size))),
     )
     # Imported into the worker by name, so replace the worker's binding.
-    monkeypatch.setattr(worker_module, "_sync_stream", lambda _stream: None)
+    monkeypatch.setattr(worker_module, "synchronize_stream", lambda _stream, _kind: None)
     return copies
 
 
@@ -2337,7 +2343,7 @@ def test_staged_load_raising_mid_transfer_keeps_its_buffers(
         elif failing == "scatter":
             monkeypatch.setattr(staging_module, "_memcpy_async", fail)
         else:
-            monkeypatch.setattr(worker_module, "_sync_stream", fail)
+            monkeypatch.setattr(worker_module, "synchronize_stream", fail)
         worker.bind_connector_meta(
             SimpleNamespace(loads=[RequestTransfers(7, [PageTransfer(block_hash, 0, 1)])], saves=[])
         )
@@ -2351,6 +2357,35 @@ def test_staged_load_raising_mid_transfer_keeps_its_buffers(
         assert not fake_store.closed
         assert fake_store.unregistered == []
         assert worker._load_staging is staging
+
+
+@pytest.mark.parametrize("path", ["executor", "load_thread"])
+def test_a_staged_scatter_waits_with_its_callers_kind(
+    store_config, fake_store, staged_copies, monkeypatch, path
+):
+    """A staged scatter's host wait takes the kind of the wait it serves: "result" on the executor's
+    synchronous load, whose forward pass reads the pages, and "background" on a load thread, a
+    connector handoff off the executor thread."""
+    waits = []
+
+    def record_wait(stream, kind):
+        waits.append((kind, threading.current_thread().name.startswith("mooncake-store-load-")))
+
+    monkeypatch.setattr(worker_module, "synchronize_stream", record_wait)
+    if path == "load_thread":
+        enable_async_load(store_config, workers=1)
+    with make_staged_worker(fake_store, store_config, layout=make_layout()) as worker:
+        block_hash = b"\x0c" * 16
+        fake_store.objects.add(worker._namespaces[0].key(block_hash))
+        transfers = RequestTransfers(7, [PageTransfer(block_hash, 0, 1)])
+        if path == "executor":
+            worker.bind_connector_meta(SimpleNamespace(loads=[transfers], saves=[]))
+            worker.start_load_kv(None)
+        else:
+            queue_async(worker, transfers)
+            wait_async_idle(worker)
+    assert waits == ([("result", False)] if path == "executor" else [("background", True)])
+    assert len(staged_copies) == 1
 
 
 def test_staging_scatters_only_the_pages_that_landed(store_config, fake_store, staged_copies):

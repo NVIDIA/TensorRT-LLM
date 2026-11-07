@@ -81,6 +81,7 @@ Welcome to TensorRT LLM's Documentation!
    features/multi-modality.md
    features/prompt-embeds.md
    features/overlap-scheduler.md
+   features/host-completion-events.md
    features/paged-attention-ifb-scheduler.md
    features/parallel-strategy.md
    features/quantization.md

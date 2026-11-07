@@ -26,6 +26,7 @@ from tensorrt_llm._utils import (
 )
 from tensorrt_llm.logger import logger
 
+from ..host_completion import host_completion_event
 from .llm_request import PerfTimingInfo
 
 # GPU timestamps for the executor's timing events (the per-request perf metrics, the iteration log's device step):
@@ -78,7 +79,7 @@ def timing_events(count: int) -> tuple:
     or triple never mix GpuTimestamp with timed CUDA events when another executor arms or disarms meanwhile."""
     if _GPU_TIMESTAMPS:
         return tuple(GpuTimestamp() for _ in range(count))
-    return tuple(torch.cuda.Event(enable_timing=True) for _ in range(count))
+    return tuple(host_completion_event("fence", enable_timing=True) for _ in range(count))
 
 
 class GpuTimestamp:

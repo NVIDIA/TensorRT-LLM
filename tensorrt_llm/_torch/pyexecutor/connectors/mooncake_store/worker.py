@@ -88,6 +88,7 @@ from tensorrt_llm._utils import mpi_rank, mpi_world_size
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
 
+from ....host_completion import host_completion_event, synchronize_stream
 from ..kv_cache_connector import (
     AllocationFence,
     KvCacheConnectorShutdownIncomplete,
@@ -121,7 +122,6 @@ from .staging import (
     stage_batch_for_put,
     unstage_batch_after_get,
 )
-from .staging import sync_stream as _sync_stream
 from .validation import (
     validate_attention_dp_config,
     validate_layout,
@@ -1605,6 +1605,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             handle,
             self._batch_size,
             recover=self._recover_failed_loads,
+            wait_kind="result",
             phases=phases,
         )
         if phases is not None:
@@ -1841,6 +1842,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         batch_size: int,
         *,
         recover: bool,
+        wait_kind: str,
         phases: Optional[Dict[str, List[float]]] = None,
     ) -> Tuple[Set[int], int, Optional[str], int, int]:
         """Fetch pages batch by batch, scattering staged ones onto the device.
@@ -1870,6 +1872,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 quiescent miss (see `_QUIESCENT_GET_FAILURES`) is handed back:
                 after any other failure the native transfer may still write the
                 destination, and a restart would recompute into those pages.
+            wait_kind: The host-completion kind of each staged scatter's wait
+                (`synchronize_stream`): "result" on the executor's synchronous
+                path, whose forward pass reads the pages, and "background" on a
+                load thread.
             phases: Per-phase totals the describe, get, unstage and sync
                 phases add to, or None to time nothing; see `_timed_phase`.
 
@@ -1969,7 +1975,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                             staging, batch_addresses, batch_sizes, handle, only=landed
                         )
                     with _timed_phase(phases, "sync"):
-                        _sync_stream(handle)
+                        synchronize_stream(handle, wait_kind)
                 except BaseException:
                     # Copies already submitted may still read the slots and
                     # write the device pages, so neither may be reused or freed.
@@ -2172,6 +2178,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 handle,
                 self._async_batch_size,
                 recover=True,
+                wait_kind="background",
                 phases=phases,
             )
             failed = bool(failed_requests)
@@ -2353,7 +2360,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # The pages are written by kernels still queued on this stream, so the
         # event is the handoff: the thread reads GPU memory only after the
         # pass retires, without the executor loop waiting for it.
-        event = torch.cuda.Event()
+        event = host_completion_event("background")
         event.record(stream)
 
         with self._save_lock:
@@ -2545,7 +2552,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     staging, source_addresses, source_sizes, handle
                 )
                 # The store reads the slots on this thread, so fill them first.
-                _sync_stream(handle)
+                synchronize_stream(handle, "background")
             put_args = ([batch_keys[i] for i in pending], source_addresses, source_sizes)
             if self._group_blocks:
                 # One group per key that survived the existence filter.
