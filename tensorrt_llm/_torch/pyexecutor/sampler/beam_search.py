@@ -40,6 +40,7 @@ from tensorrt_llm._utils import nvtx_range, prefer_pinned
 from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.executor.logprobs import Logprob
 
+from ...host_completion import host_completion_event, synchronize_stream
 from ..llm_request import LlmRequest, LlmRequestState
 from .logprobs import LogProbsStore
 from .ops.flashinfer import radix_topk_op, topk_module_ready
@@ -1958,7 +1959,7 @@ class BeamSearchHandler:
         )
         paths = torch.empty_like(paths_cuda, device="cpu", pin_memory=prefer_pinned())
         paths.copy_(paths_cuda, non_blocking=True)
-        copied = torch.cuda.Event()
+        copied = host_completion_event("result")
         copied.record()
         return PendingBeamHistories(
             paths=paths,
@@ -2199,7 +2200,7 @@ class BeamSearchHandler:
         )
         assert cba_group is not None
         # Copies are non-blocking; every builder below reads their host values.
-        torch.cuda.current_stream().synchronize()
+        synchronize_stream(torch.cuda.current_stream(), "result")
         builders = [_prepare_beam_history_cba(request, cba_group=cba_group) for request in requests]
         return [builder() if builder is not None else None for builder in builders]
 
