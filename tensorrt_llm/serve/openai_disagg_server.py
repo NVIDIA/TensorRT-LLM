@@ -24,9 +24,11 @@ import traceback
 import uuid
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, asynccontextmanager
-from typing import Callable, Optional, get_type_hints
+from types import AsyncGeneratorType
+from typing import Awaitable, Callable, Optional, get_type_hints
 
 import aiohttp
+import anyio
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -82,7 +84,8 @@ from tensorrt_llm.serve.perf_metrics import (DisaggPerfMetricsCollector,
                                              combine_disagg_metrics)
 from tensorrt_llm.serve.prompt_embeds import (has_prompt_embeds_parts,
                                               raw_body_has_prompt_embeds)
-from tensorrt_llm.serve.responses_utils import (UCompletionResponseOrGenerator,
+from tensorrt_llm.serve.responses_utils import (ClosingStreamingResponse,
+                                                UCompletionResponseOrGenerator,
                                                 get_steady_clock_now_in_seconds,
                                                 guard_responses_stream,
                                                 stream_error_event)
@@ -640,6 +643,78 @@ class OpenAIDisaggServer:
                 f"subagent:{uuid.uuid4()}")
         req.conversation_params.subagent_affinity_id = parent
 
+    @staticmethod
+    async def _await_context_request(
+        entry_point: Callable[[UCompletionRequest, Optional[ResponseHooks]],
+                              Awaitable[UCompletionResponseOrGenerator]],
+        req: UCompletionRequest, hooks: Optional[ResponseHooks], raw_req: Request,
+    ) -> UCompletionResponseOrGenerator:
+        """Observe disconnects before the response has started listening.
+
+        Cancellation drains the service's bounded control delivery, not physical retirement.
+        A stream that completed concurrently is closed rather than abandoned before its first read.
+
+        Args:
+            entry_point: Context-first service entry point.
+            req: Original client request.
+            hooks: Optional response/timing callbacks.
+            raw_req: Connection whose disconnect cancels the request.
+
+        Returns:
+            The service response or a stream whose cleanup is already active.
+
+        Raises:
+            _ClientDisconnected: The client disconnected during the prelude.
+            asyncio.CancelledError: The caller cancelled the handler.
+        """
+        stop_watching = False
+
+        async def watch_disconnect() -> None:
+            while not stop_watching:
+                if await raw_req.is_disconnected() or stop_watching:
+                    return
+                await asyncio.sleep(0.1)
+
+        work = asyncio.create_task(entry_point(req, hooks))
+        disconnected = asyncio.create_task(watch_disconnect())
+        returned = False
+        try:
+            await asyncio.wait((work, disconnected), return_when=asyncio.FIRST_COMPLETED)
+            if disconnected.done():
+                disconnected.result()
+                raise _ClientDisconnected()
+            result = work.result()
+            returned = True
+            return result
+        finally:
+            # Request.is_disconnected() can consume task cancellation in its cancel scope.
+            stop_watching = True
+            disconnected.cancel()
+            if not returned:
+                work.cancel()
+            settled = asyncio.gather(work, disconnected, return_exceptions=True)
+            cancelled_during_cleanup = False
+            with anyio.CancelScope(shield=True):
+                while not settled.done():
+                    try:
+                        await asyncio.shield(settled)
+                    except asyncio.CancelledError:
+                        cancelled_during_cleanup = True
+                        returned = False
+                if not returned and not work.cancelled() and work.exception() is None:
+                    result = work.result()
+                    if isinstance(result, AsyncGeneratorType):
+                        closing = asyncio.create_task(result.aclose())
+                        closed = asyncio.gather(closing, return_exceptions=True)
+                        while not closed.done():
+                            try:
+                                await asyncio.shield(closed)
+                            except asyncio.CancelledError:
+                                cancelled_during_cleanup = True
+                        closing.result()
+            if cancelled_during_cleanup:
+                raise asyncio.CancelledError
+
     def _wrap_entry_point(self,
                           entry_point: Callable,
                           request_type: type = UCompletionRequest,
@@ -735,10 +810,15 @@ class OpenAIDisaggServer:
         Returns a typed response for non-streaming requests, or an async
         generator of the worker's raw SSE bytes with Responses errors guarded.
         """
-        response_or_generator = await entry_point(req, hooks)
+        protected_context = self._service.context_cancellation_enabled
+        if protected_context:
+            response_or_generator = await self._await_context_request(
+                entry_point, req, hooks, raw_req)
+        else:
+            response_or_generator = await entry_point(req, hooks)
         if req.stream:
             stream = response_or_generator
-            if isinstance(req, ResponsesRequest):
+            if isinstance(req, ResponsesRequest) and not protected_context:
                 # A relayed Responses stream that fails ends with an
                 # `error` event, even before its first frame.
                 stream = guard_responses_stream(stream, stream_error_event)
@@ -772,7 +852,10 @@ class OpenAIDisaggServer:
             response_or_generator: UCompletionResponseOrGenerator) -> Response:
         """The HTTP response of the OpenAI routes."""
         if req.stream:
-            return StreamingResponse(
+            response_type = (ClosingStreamingResponse
+                             if self._service.context_cancellation_enabled
+                             else StreamingResponse)
+            return response_type(
                 content=response_or_generator,
                 media_type="text/event-stream")
         if isinstance(response_or_generator, AsyncGenerator):
