@@ -164,6 +164,13 @@ class DisaggregatedParams(OpenAIBaseModel):
     encoded_opaque_state: Optional[str] = Field(default=None, repr=False)
     draft_tokens: Optional[List[int]] = None
     disagg_request_id: Optional[int] = None
+    context_cancellation_token: Optional[str] = Field(
+        default=None,
+        repr=False,
+        min_length=1,
+        max_length=512,
+        description="Authenticated, single-use context cancellation reservation."
+    )
     ctx_dp_rank: Optional[int] = None
     ctx_info_endpoint: Optional[str] = None
     schedule_style: Optional[DisaggScheduleStyle] = None

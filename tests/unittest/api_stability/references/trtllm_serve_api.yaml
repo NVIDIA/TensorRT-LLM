@@ -54,6 +54,34 @@
 # default change or a rename, both of which the gate does catch.
 
 models:
+  tensorrt_llm.serve.openai_protocol.control.ContextCancellationReservationRequest:
+    fields:
+      authorization_id:
+        kind: extension
+        type: str
+        default: null
+        status: prototype
+        required: true
+      authorization_expires_at_ms:
+        kind: extension
+        type: int
+        default: null
+        status: prototype
+        required: true
+      disagg_request_id:
+        kind: extension
+        type: int
+        default: null
+        status: prototype
+        required: true
+  tensorrt_llm.serve.openai_protocol.control.ContextCancellationRequest:
+    fields:
+      token:
+        kind: extension
+        type: str
+        default: null
+        status: prototype
+        required: true
   StartProfileRequest:
     fields:
       output_dir:
