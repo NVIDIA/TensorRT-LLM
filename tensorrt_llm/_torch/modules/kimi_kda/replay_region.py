@@ -97,7 +97,7 @@ class KDAReplayRegion(ReplayRegion["KDAReplayState"]):
         """Nothing to do: the region keeps a suspended request's replay slot."""
 
     def shared_buffers(self, global_layer: int) -> list[BufferConfig]:
-        """Buffers addressed by the recurrent slot in draft-records mode."""
+        """Replay buffers the kernel addresses by the recurrent slot."""
         if not self.state.replay_shares_state_slot:
             return []
         return [
@@ -139,17 +139,13 @@ class KDAReplayRegion(ReplayRegion["KDAReplayState"]):
         """Bytes of the fixed replay pool, as the manager will allocate it.
 
         The pool holds ``replay_slot_count`` slots, the same count the region declares,
-        times the bytes of one slot. Beam width is 1 for KDA; beam search would scale the
-        count, and so this estimate, by the beam width.
+        times the bytes of one slot, whose layout follows ``kda_draft_records`` as the
+        manager's does. Beam width is 1 for KDA; beam search would scale the count, and so
+        this estimate, by the beam width.
         """
-        from .cache_manager import KDAReplayState, _resolve_kda_draft_records
+        from .cache_manager import KDAReplayState
 
-        draft_records = _resolve_kda_draft_records(kwargs)
-        if draft_records:
-            return 0
-        bytes_per_slot = KDAReplayState.estimate_bytes_per_slot(
-            model_config, mapping, **{**kwargs, "kda_draft_records": draft_records}
-        )
+        bytes_per_slot = KDAReplayState.estimate_bytes_per_slot(model_config, mapping, **kwargs)
         if not bytes_per_slot:
             return 0
         return bytes_per_slot * KDAReplayRegion.estimate_slot_count(

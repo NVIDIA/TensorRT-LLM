@@ -74,6 +74,11 @@ class Glm5NextCacheManager(KDAReplayHost, MambaHybridCacheManagerV2):
     # Its sparse MLA backend does not write or read mixed-precision high layers.
     _supports_mixed_precision_kv = False
 
+    @classmethod
+    @override
+    def _uses_shared_replay_slots(cls, draft_records: bool) -> bool:
+        return draft_records
+
     @property
     @override
     def is_context_only_cache(self) -> bool:

@@ -371,7 +371,7 @@ def test_k3_initializes_only_the_selected_state(
     if num_spec is not None:
         intermediate_factory.assert_not_called()
         replay_factory.assert_called_once_with(
-            num_spec, stochastic_rounding=False, draft_records=False
+            num_spec, stochastic_rounding=False, draft_records=False, replay_shares_state_slot=False
         )
         assert manager._speculative_state is manager._kda_replay
         state = manager._kda_replay
@@ -433,7 +433,9 @@ def test_glm5_next_hands_the_models_draft_records_to_kda_replay(monkeypatch):
 
     state = manager._initialize_spec_state()
 
-    replay_factory.assert_called_once_with(2, stochastic_rounding=False, draft_records=True)
+    replay_factory.assert_called_once_with(
+        2, stochastic_rounding=False, draft_records=True, replay_shares_state_slot=True
+    )
     assert state is manager._kda_replay
     assert state.draft_records
     assert state.replay_shares_state_slot
@@ -645,10 +647,8 @@ def test_model_owns_speculative_state_lifecycle(monkeypatch, manager_cls, mode):
         (ReplayHistory(3), False, "mamba2_replay_meta"),
         (GDNCachedReplayState(3), False, "gdn_replay_meta"),
         (GDNFlashInferRingReplayState(3), True, "gdn_replay_meta"),
-        (KDAReplayState(2), False, "prev_num_accepted_tokens"),
-        (KDAReplayState(2, draft_records=True), True, "prev_num_accepted_tokens"),
     ],
-    ids=["mamba2", "gdn_triton", "gdn_ring", "kda", "kda_draft_records"],
+    ids=["mamba2", "gdn_triton", "gdn_ring"],
 )
 def test_replay_states_declare_their_buffers_to_the_manager(state, shares_state_slot, shared_row):
     """A replay state tells its family's replay provider its buffers per layer and whether its kernels address them
@@ -660,6 +660,20 @@ def test_replay_states_declare_their_buffers_to_the_manager(state, shares_state_
     first, second = state.replay_layout(layout, 0), state.replay_layout(layout, 1)
     # The first local layer also holds the per-request row every layer shares.
     assert set(first) - set(second) == {DataRole(shared_row)}
+    assert all(math.prod(shape) > 0 for _, shape in first.values())
+
+
+@pytest.mark.parametrize(
+    "state",
+    [KDAReplayState(2), KDAReplayState(2, draft_records=True)],
+    ids=["kda", "kda_draft_records"],
+)
+def test_kda_replay_state_declares_its_buffers_to_its_region(state):
+    """KDA declares its planes and the shared accepted-draft row from its model geometry."""
+    layout = _layout()
+    first, second = state.replay_layout(layout, 0), state.replay_layout(layout, 1)
+    # The first local layer also holds the per-request row every layer shares.
+    assert set(first) - set(second) == {DataRole("prev_num_accepted_tokens")}
     assert all(math.prod(shape) > 0 for _, shape in first.values())
 
 
@@ -923,11 +937,14 @@ def test_attention_metadata_builds_no_mamba_metadata_without_recurrent_state() -
 
 
 @pytest.mark.cpu_only
-def test_kda_region_declares_storage_without_a_hybrid_manager():
+@pytest.mark.parametrize("draft_records", [False, True])
+def test_kda_region_declares_storage_without_a_hybrid_manager(draft_records):
+    """The replay state is a fixed PRIVATE region with or without the drafts' records, which then replace the
+    per-draft caches among its planes."""
     from tensorrt_llm._torch.pyexecutor.kv_cache.regions import lay_out_regions
     from tensorrt_llm.runtime.kv_cache_manager_v2 import ReusePolicy, SsmLayerConfig
 
-    state = KDAReplayState(2)
+    state = KDAReplayState(2, draft_records=draft_records)
     context = _layout(layers=(4, 7))
     provider = KDAReplayRegion(state, context, {4: 0, 7: 1}, 5, 0.8)
     configs, layout = lay_out_regions(
@@ -958,6 +975,8 @@ def test_kda_region_declares_storage_without_a_hybrid_manager():
         )
         == provider.roles
     )
+    assert (DataRole("kda_state_tok") in provider.roles) == draft_records
+    assert (DataRole("kda_k_cache") in provider.roles) != draft_records
     assert provider.region.fixed_bytes() == 7 * provider.bytes_per_slot
     # The shared hybrid manager declares no region of its own: the KDA managers' provider declares the replay state.
     assert MambaHybridCacheManagerV2._region_providers is KVCacheManagerV2._region_providers
@@ -3729,6 +3748,26 @@ def test_kda_sizing_resolves_model_draft_records_and_gates_geometry(monkeypatch)
     )
     assert fixed_bytes == 0
     assert extra_bytes == expected_record_bytes > 0
+
+    # Kimi stores the same draft records in a fixed pool, independent of recurrent slots.
+    kimi_fixed = KimiK3HybridCacheManager._estimate_fixed_region_bytes(
+        model_config,
+        mapping,
+        max_batch_size=4,
+        kv_cache_config=kv_cache_config,
+        spec_config=spec_config,
+        model=model,
+    )
+    slots = KDAReplayRegion.estimate_slot_count(
+        mapping, 4, kv_cache_config.max_util_for_resume, spec_config=spec_config
+    )
+    assert kimi_fixed == slots * expected_record_bytes
+    assert (
+        KimiK3HybridCacheManager._extra_state_bytes_per_rank(
+            model_config, mapping, spec_config=spec_config, model=model
+        )
+        == 0
+    )
 
     # An explicit False override takes precedence over model.model.kda_draft_records.
     override_fixed = Glm5NextCacheManager._estimate_fixed_region_bytes(
