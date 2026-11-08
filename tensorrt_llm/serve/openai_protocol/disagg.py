@@ -204,6 +204,8 @@ def to_llm_disaggregated_params(
         multimodal_positions=disaggregated_params.multimodal_positions,
         multimodal_lengths=disaggregated_params.multimodal_lengths,
         orig_elapsed_s=disaggregated_params.orig_elapsed_s,
+        context_cancellation_token=disaggregated_params.
+        context_cancellation_token,
     )
 
 

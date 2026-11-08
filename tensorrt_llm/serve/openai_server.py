@@ -111,6 +111,7 @@ from tensorrt_llm.serve.conversation_id import (get_request_conversation_id,
                                                 resolve_request_conversation_id)
 from tensorrt_llm.serve.decision.routes import mount_decision_endpoints
 from tensorrt_llm.serve.disagg_auth import (
+    context_cancellation_submission_payload, validate_context_cancellation_auth,
     is_context_only_disagg_params, redact_response_opaque_state,
     request_requires_internal_disagg_auth, sanitize_opaque_state_text,
     validate_internal_disagg_request, validate_subagent_affinity)
@@ -143,6 +144,8 @@ from tensorrt_llm.serve.openai_protocol import (
     to_llm_disaggregated_params)
 from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
     ToolParserFactory
+from tensorrt_llm.serve.openai_protocol.control import (ContextCancellationRequest,
+                                                        ContextCancellationReservationRequest)
 from tensorrt_llm.serve.perf_metrics import (PerfMetricsJsonlWriter,
                                              _input_processing_context,
                                              build_request_metrics_record)
@@ -1500,6 +1503,99 @@ class OpenAIServer:
             headers,
             require_key=require_key,
         )
+        cancellation_payload = context_cancellation_submission_payload(request)
+        if cancellation_payload is not None:
+            if not self._has_cache_transceiver_config():
+                raise ValueError(
+                    "Context cancellation requires cache_transceiver_config")
+            validate_context_cancellation_auth(self._internal_disagg_auth_key,
+                                               "submit", cancellation_payload,
+                                               headers)
+            if isinstance(request, CompletionRequest) and isinstance(
+                    request.prompt, list):
+                if not request.prompt or isinstance(request.prompt[0],
+                                                    (str, list)):
+                    raise ValueError(
+                        "A context cancellation reservation requires one prompt"
+                    )
+
+    async def reserve_context_cancellation(
+            self, request: ContextCancellationReservationRequest,
+            raw_request: Request) -> JSONResponse:
+        """Reserve an identity before a cancellable context request can be admitted.
+
+        Args:
+            request: Pairing identity to reserve on the shared worker.
+            raw_request: HTTP request carrying purpose-bound authentication.
+
+        Returns:
+            A worker-issued token; no model work or resources have been admitted.
+
+        Raises:
+            HTTPException: Authentication, capability, admission, or RPC failed.
+        """
+        try:
+            validate_context_cancellation_auth(self._internal_disagg_auth_key,
+                                               "reserve", request.model_dump(),
+                                               raw_request.headers)
+        except ValueError as error:
+            raise HTTPException(status_code=403, detail=str(error)) from error
+        try:
+            token = await asyncio.to_thread(
+                self.generator._executor.reserve_context_cancellation,
+                request.disagg_request_id, request.authorization_id,
+                request.authorization_expires_at_ms)
+        except RPCError as error:
+            if isinstance(error.cause, (ValueError, RuntimeError)):
+                raise HTTPException(status_code=409,
+                                    detail=str(error.cause)) from error
+            raise HTTPException(
+                status_code=503,
+                detail="Context cancellation worker is unavailable") from error
+        except (ValueError, RuntimeError) as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        return JSONResponse(content={"token": token})
+
+    async def cancel_context_cancellation(self,
+                                          request: ContextCancellationRequest,
+                                          raw_request: Request) -> JSONResponse:
+        """Queue cancellation; this response is not a physical retirement receipt.
+
+        Args:
+            request: Worker-issued context admission/cancellation token.
+            raw_request: HTTP request carrying purpose-bound authentication.
+
+        Returns:
+            HTTP 202 with not_submitted or queued, not a worker-handled outcome.
+
+        Raises:
+            HTTPException: Authentication failed or cancellation is unconfirmed.
+        """
+        try:
+            validate_context_cancellation_auth(self._internal_disagg_auth_key,
+                                               "cancel", request.model_dump(),
+                                               raw_request.headers)
+        except ValueError as error:
+            raise HTTPException(status_code=403, detail=str(error)) from error
+        try:
+            status = await asyncio.to_thread(
+                self.generator._executor.cancel_context_cancellation,
+                request.token)
+        except RPCError as error:
+            if isinstance(error.cause, (ValueError, RuntimeError)):
+                raise HTTPException(status_code=409,
+                                    detail=str(error.cause)) from error
+            raise HTTPException(
+                status_code=503,
+                detail="Context cancellation delivery is unconfirmed"
+            ) from error
+        except (ValueError, RuntimeError) as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        if status not in ("not_submitted", "queued"):
+            raise HTTPException(
+                status_code=503,
+                detail="Context cancellation delivery is unconfirmed")
+        return JSONResponse(content={"status": status}, status_code=202)
 
     def _get_scheduling_params(
             self, request: Union[ChatCompletionRequest, CompletionRequest],
@@ -1700,6 +1796,12 @@ class OpenAIServer:
         # TODO: workaround before ETCD support
         self.app.add_api_route("/kv_cache_events",
                                self.get_kv_cache_events,
+                               methods=["POST"])
+        self.app.add_api_route("/internal/context-cancellation/reserve",
+                               self.reserve_context_cancellation,
+                               methods=["POST"])
+        self.app.add_api_route("/internal/context-cancellation/cancel",
+                               self.cancel_context_cancellation,
                                methods=["POST"])
         resource_governor_queue = self.generator._executor.resource_governor_queue
         if resource_governor_queue is not None:
@@ -4607,6 +4709,17 @@ class OpenAIServer:
                 raise
             disaggregated_params = {}
         content = {"disaggregated_params": disaggregated_params}
+        capability = getattr(getattr(self.generator, "_executor", None),
+                             "supports_logical_context_cancellation", None)
+        content["supports_logical_context_cancellation"] = False
+        if callable(capability):
+            try:
+                content["supports_logical_context_cancellation"] = (
+                    await asyncio.to_thread(capability) is True)
+            except RPCError:
+                # Unavailable is retryable; only a completed probe can reject support.
+                content["supports_logical_context_cancellation"] = None
+                logger.warning("Context cancellation capability is unavailable")
         # A router or caller checks this before trusting prompt token ids that
         # another process rendered; it is computed once, then reused.
         render_fingerprint = getattr(self, "_render_fingerprint", None)
