@@ -405,6 +405,19 @@ class PrometheusExposure:
              "only when a connector requires block-aligned reuse. Resets only "
              "when the serving process restarts."),
             labelnames=iteration_labelnames)
+        self.kv_cache_prefix_matched_tokens_total = Counter(
+            name=self.metric_prefix + "kv_cache_prefix_matched_tokens_total",
+            documentation=(
+                "Hybrid recurrent models: total prompt tokens whose prefix "
+                "matched in the attention KV cache"),
+            labelnames=iteration_labelnames)
+        self.kv_cache_prefix_snapshot_lost_tokens_total = Counter(
+            name=self.metric_prefix +
+            "kv_cache_prefix_snapshot_lost_tokens_total",
+            documentation=(
+                "Hybrid recurrent models: total matched prefix tokens "
+                "recomputed because no recurrent-state snapshot covered them"),
+            labelnames=iteration_labelnames)
         self.kv_cache_intra_device_copy_bytes_total = Counter(
             name=self.metric_prefix + "kv_cache_intra_device_copy_bytes_total",
             documentation=
@@ -1818,6 +1831,14 @@ class PrometheusExposure:
             count = iteration_stats.get(key)
             if count:
                 self._log_counter(counter, rank_labels, count)
+        prefix_matched = iteration_stats.get("iterPrefixMatchedTokens", 0)
+        if prefix_matched > 0:
+            self._log_counter(self.kv_cache_prefix_matched_tokens_total,
+                              rank_labels, prefix_matched)
+        prefix_lost = iteration_stats.get("iterPrefixSnapshotLostTokens", 0)
+        if prefix_lost > 0:
+            self._log_counter(self.kv_cache_prefix_snapshot_lost_tokens_total,
+                              rank_labels, prefix_lost)
 
         kv_iter = iteration_stats.get("kvCacheIterationStats")
         kv_iter_by_lifecycle = iteration_stats.get(
