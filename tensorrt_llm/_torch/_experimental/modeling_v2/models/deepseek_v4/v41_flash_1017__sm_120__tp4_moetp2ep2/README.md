@@ -31,10 +31,21 @@ trust_remote_code: true
 No environment variables are needed. Importing the target sets the shared-kernel opt-ins it was
 measured with (`__init__.py`, see `NATIVE_OPS.md`); an explicit setting in the environment wins.
 
-FlashInfer: the run's FlashInfer changes are full copies of FlashInfer v0.7.2 (`d84335d8`) files,
-kept verbatim under `flashinfer_overlay/` at FlashInfer's own paths. Install FlashInfer v0.7.2 with
-that directory copied over its tree (the optimization run's FlashInfer commit `a42be7c3` is that,
-plus the run's environment switches, which this copy hard-codes at their served values).
+FlashInfer: stock FlashInfer v0.7.2 (`d84335d8`). The optimization run changed some FlashInfer
+kernels; the ones this target needs are adapted in-tree, trimmed to what it runs, each with
+FlashInfer's Apache-2.0 notice and an "Adapted from FlashInfer <path> at d84335d8" header:
+
+| In-tree | Adapted from (FlashInfer) | Change |
+|---|---|---|
+| `_torch/moe/fused_moe/cutlass/sm12x_mxfp8_mxfp4/` | `fused_moe/cute_dsl/blackwell_sm12x/` route, fc1_act_q1 | fused fc1+fc2 decode kernel, device-side split-K fc1, route that remaps global expert ids and zero-fills the outputs |
+| `csrc/cake_sparse_mla_dsv41_mixed_*`, `csrc/cakeSparseMlaDsv41Mixed*`, `attention/cake_decode_plan.py` | `csrc/cake_dsv4/sm_120a/cake_sparse_mla_dsv41_mixed_*`, `mla/_sparse_mla_sm120/cake_dsv41_mixed.py` | the 16-head bodies the target runs, fp32 split partials + fp32 merge, PDL entry triggers, as a torch op |
+
+The same changes are proposed upstream (github.com/nvchenghaoz/flashinfer, branches
+`chenghao/sm12x-moe-fc12-fused` and `chenghao/sparse-mla-sm120-dsv41`); once FlashInfer releases them,
+these copies go and the target calls FlashInfer. The run's other FlashInfer changes are upstream-only:
+the FA2 prefill K/V alias (`chenghao/fa2-prefill-kv-alias`), the batched BF16 sparse-prefill gather
+(in the sparse-MLA branch) and the b12x GEMM proxy fence and row-paired quantization
+(`chenghao/b12x-dense-gemm-sm120`); this target runs FlashInfer's own versions of those kernels.
 
 ## Layout
 
@@ -50,7 +61,7 @@ plus the run's environment switches, which this copy hard-codes at their served 
 | `ops/mhc/*` | `_torch/modules/mhc/*` | mHC kernels: lagged split, final collapse, prefill all-reduce pipeline |
 | `ops/fp8_shared_decode.py`, `ops/small_n_gemv.py` | `_torch/modules/` | shared-expert decode chain, small-N GEMV |
 | `native.py`, `fake_ops.py`, `csrc/` | `cpp/` | target C++ ops (`NATIVE_OPS.md`) |
-| `flashinfer_overlay/` | `experiments/ascent-flashinfer/` | FlashInfer file copies |
+| `attention/cake_decode_plan.py` | FlashInfer `cake_dsv41_mixed.py` (planner) | Cake decode split planner for the target's widths |
 
 The built-in `modeling_deepseekv4.py`, `modeling_deepseekv41.py` and `modules/mhc/` are upstream
 again: `modeling_v2: off` builds the stock model.
@@ -69,4 +80,3 @@ removed. What still reads the environment:
 - `TLLM_NCCL_PCIE_DEFAULTS=0` (`distributed/nccl_tuning.py`), the opt-out of the PCIe NCCL defaults,
   and `TLLM_PREFIX_TOKEN_CACHE_SHARED_DIR`, which `trtllm-serve` uses to hand the shared prefix token
   cache directory to its frontend processes;
-- in `flashinfer_overlay/`, only the variables FlashInfer v0.7.2 itself reads.

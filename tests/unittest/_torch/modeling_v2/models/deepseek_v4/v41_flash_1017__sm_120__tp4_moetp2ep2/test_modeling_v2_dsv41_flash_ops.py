@@ -263,7 +263,7 @@ def test_sm12x_moe_ops_match_overlay_and_reference(m, tiles):
     flashinfer_overlay kernels where that FlashInfer is installed (fc2's scatter atomics aside),
     the fused kernel's q1/sf1 bitwise the two-kernel chain's, and close to a PyTorch reference."""
     pytest.importorskip("flashinfer")
-    from tensorrt_llm._torch._experimental.modeling_v2.models.deepseek_v4.v41_flash_1017__sm_120__tp4_moetp2ep2.ops.moe import (  # noqa: E501
+    from tensorrt_llm._torch.moe.fused_moe.cutlass.sm12x_mxfp8_mxfp4 import (  # noqa: E501
         fc1_act_q1,
         fc12_fused,
         mxfp8_q0_route,

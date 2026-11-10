@@ -28,7 +28,7 @@ The FP4 weight bytes are shared with the CUTLASS layout; only the ue8m0 scale fa
 re-laid out (TRT-LLM 128x4 swizzle -> FlashInfer MN-major int32 packs), once at load.
 
 The route, fc1_act_q1 and fused fc1+fc2 ops are the DeepSeek-V4.1-Flash SM120 modeling_v2 target's
-adapted copies of FlashInfer v0.7.2's (``.../v41_flash_1017__sm_120__tp4_moetp2ep2/ops/moe/``: global
+adapted copies of FlashInfer v0.7.2's (``sm12x_mxfp8_mxfp4/``: global
 expert ids with an in-kernel zero-fill, device-side split-K, the persistent decode kernel), imported on
 first use; fc2_finalize is stock FlashInfer.
 """
@@ -115,7 +115,7 @@ def _load_ops():
             cute_dsl_sm12x_fc2_finalize_mxfp8_mxfp4,
         )
 
-        from tensorrt_llm._torch._experimental.modeling_v2.models.deepseek_v4.v41_flash_1017__sm_120__tp4_moetp2ep2.ops.moe import (  # noqa: E501
+        from tensorrt_llm._torch.moe.fused_moe.cutlass.sm12x_mxfp8_mxfp4 import (  # noqa: E501
             fc1_act_q1,
             fc12_fused,
             mxfp8_q0_route,
