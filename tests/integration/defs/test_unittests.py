@@ -637,6 +637,7 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
         pytest.skip(f"{case}: all unittests skipped")
 
 
+@pytest.mark.skip_less_device(2)
 @pytest.mark.parametrize("enabled", [False, True], ids=["off", "on"])
 def test_nccl_profiler_build_contract(llm_root: str,
                                       llm_venv: "PythonVenvRunnerImpl",
