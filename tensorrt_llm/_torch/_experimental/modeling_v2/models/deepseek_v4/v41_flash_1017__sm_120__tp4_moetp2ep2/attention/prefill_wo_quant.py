@@ -12,8 +12,8 @@ Main's SM120 chain ahead of the grouped 128x128-block FP8 ``o_a_proj`` BMM is
 
 ``inv_rope_quant_permute102`` does both in one Triton launch and returns exactly what step 2 returns
 (same bytes, same scale words, same view/strides), without writing the rotated BF16 back. The RoPE
-arithmetic is ``csa2/b12x_wo.py::_inv_rope_quant128_kernel`` ROPE_VARIANT=0 (bitwise equal to
-``mla_rope_inplace``); the quant arithmetic is ``_per_token_quant_and_transform_kernel``'s.
+arithmetic is ``mla_rope_inplace``'s inverse form (bitwise equal, the fma.rn rotary
+form ``csrc/csa2LowMWo.cu`` documents); the quant arithmetic is ``_per_token_quant_and_transform_kernel``'s.
 """
 
 

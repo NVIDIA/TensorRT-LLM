@@ -45,7 +45,7 @@ plus the run's environment switches, which this copy hard-codes at their served 
 | `weights.py` | (new) | the loading entry point; the loaders stay next to their modules |
 | `tail_moe_graph.py` | `_torch/models/_dsv41_tail_moe_graph.py` | CUDA graphs for the tail layers' prefill MoE |
 | `attention/csa2_module.py` | `attention/backends/sparse/csa2/module.py` | the CSA2 attention module the model builds |
-| `attention/low_m_gemm.py`, `b12x_wo.py`, `csa2_weights.py` | `csa2/low_m_gemm.py`, `b12x_wo.py`, `weights.py` | SM120 decode projections (QKV, WO) |
+| `attention/low_m_gemm.py`, `lowm_wo.py`, `csa2_weights.py` | `csa2/low_m_gemm.py`, `b12x_wo.py` (low-M path only), `weights.py` | SM120 decode projections (QKV, WO) |
 | `attention/prefill_wo_quant.py`, `sparse_output.py` | `deepseek_v4/prefill_wo_quant.py`, `deepseek_v4/module.py` | SM120 prefill output projection |
 | `ops/mhc/*` | `_torch/modules/mhc/*` | mHC kernels: lagged split, final collapse, prefill all-reduce pipeline |
 | `ops/fp8_shared_decode.py`, `ops/small_n_gemv.py` | `_torch/modules/` | shared-expert decode chain, small-N GEMV |

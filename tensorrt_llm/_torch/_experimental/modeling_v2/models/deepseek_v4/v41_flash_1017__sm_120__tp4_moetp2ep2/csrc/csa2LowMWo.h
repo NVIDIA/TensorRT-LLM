@@ -41,7 +41,7 @@ size_t csa2LowMWoASmemBytes(int32_t warps, int32_t clusterK, int32_t rowTiles, i
 //!   out[m, g * rank + r] = sum_k q(m, g, k) * w[g, r, k], q = 1x128 UE8M0 quant of the BF16 inverse-RoPE'd
 //! attention output `o` [M, groups * groupWidth] (heads of `headDim`, the last headDim - nopeDim of each interleaved
 //! rotary dims; cos/sin rows `cosSin` [pos][cos(half) | sin(half)] FP32). The quantized activation is byte-equal to
-//! b12x_wo._inv_rope_quant128 (mla_rope_inplace inverse form + fp8_utils 1x128 UE8M0 arithmetic). `w` is E4M3
+//! main's chain (mla_rope_inplace inverse form + fp8_utils 1x128 UE8M0 arithmetic). `w` is E4M3
 //! [groups * rank, groupWidth] with UE8M0 128x128 block scales `wsc` [groups, rank / 128, groupWidth / 128].
 //! Weights are staged into shared memory before griddepcontrol.wait; the kernel triggers its dependents at start.
 //! `xqDbg` [M, groups, groupWidth] / `xsDbg` [M, groups, groupWidth / 128] (optional) receive the quantized

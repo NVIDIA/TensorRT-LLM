@@ -38,8 +38,6 @@ def test_target_reads_only_upstream_environment():
     root = Path(target.__file__).parent
     read = set()
     for path in root.rglob("*.py"):
-        if "flashinfer_overlay" in path.parts:  # FlashInfer v0.7.2's own variables
-            continue
         text = path.read_text()
         assert "getenv" not in text, path
         read |= set(re.findall(r"os\.environ\.get\(\s*\"(\w+)\"", text))

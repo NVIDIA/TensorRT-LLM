@@ -11,24 +11,7 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends.interface import PositionalEmbeddingParams, RopeParams
-from tensorrt_llm._torch.attention.rotary_embedding import RotaryEmbedding
-from tensorrt_llm._torch.distributed import AllReduceStrategy
-from tensorrt_llm._torch.modules.linear import (
-    Linear,
-    TensorParallelMode,
-    mxfp8_gemm_backend_override,
-)
-from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
-from tensorrt_llm._torch.modules.rms_norm import RMSNorm
-from ..ops.small_n_gemv import small_n_linear
-from tensorrt_llm.functional import PositionEmbeddingType, RotaryScalingType
-from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.models.modeling_utils import QuantConfig
-from tensorrt_llm.quantization.mode import QuantAlgo
-
-from .sparse_output import project_sparse_attn_output
 from tensorrt_llm._torch.attention.backends.sparse.csa2.compressor import CSA2Compressor
-from .low_m_gemm import low_m_mm, qnorm_chain_applies, qnorm_chain_warmup, qnorm_mm
 from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import (
     CSA2BackendForwardArgs,
@@ -38,6 +21,23 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.params import (
     CSA2Params,
     RowTransform,
 )
+from tensorrt_llm._torch.attention.rotary_embedding import RotaryEmbedding
+from tensorrt_llm._torch.distributed import AllReduceStrategy
+from tensorrt_llm._torch.modules.linear import (
+    Linear,
+    TensorParallelMode,
+    mxfp8_gemm_backend_override,
+)
+from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
+from tensorrt_llm._torch.modules.rms_norm import RMSNorm
+from tensorrt_llm.functional import PositionEmbeddingType, RotaryScalingType
+from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.quantization.mode import QuantAlgo
+
+from ..ops.small_n_gemv import small_n_linear
+from .low_m_gemm import low_m_mm, qnorm_chain_applies, qnorm_chain_warmup, qnorm_mm
+from .sparse_output import project_sparse_attn_output
 
 
 def concat_mxfp8_linears(first: Linear, second: Linear):
@@ -201,7 +201,10 @@ class DeepseekV41Attention(nn.Module):
             # formats are fixed and never requantized.
             kv_cache_dtype=kv_cache_dtype,
         )
-        from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2FlashInfer, CSA2FlashMLA
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import (
+            CSA2FlashInfer,
+            CSA2FlashMLA,
+        )
 
         self._flash_attention = (
             CSA2FlashMLA(self.backend)
@@ -246,11 +249,11 @@ class DeepseekV41Attention(nn.Module):
             requires_grad=False,
         )
         self._o_a_fp8_block128 = False
-        # SM120 decode wo_a on b12x (csa2/b12x_wo.py), built lazily from the
-        # loaded weights on the first eager forward.
+        # SM120 decode WO projection on the low-M kernels (attention/lowm_wo.py), built lazily
+        # from the loaded weights on the first eager forward.
         self._o_a_proj_block_scale = None
-        self._b12x_wo = None
-        self._b12x_wo_built = False
+        self._lowm_wo = None
+        self._lowm_wo_built = False
         self.o_a_proj_dequant = None
         self.register_buffer("o_a_proj_scale", None)
         self.register_buffer("_fp8_alpha", torch.ones(1, dtype=torch.float32), persistent=False)
@@ -610,7 +613,9 @@ class DeepseekV41Attention(nn.Module):
                     torch.empty((0, self.index_heads, 64), dtype=torch.int8, device=qr.device),
                     torch.empty((0, self.index_heads), dtype=torch.int32, device=qr.device),
                 )
-            from tensorrt_llm._torch.attention.backends.sparse.csa2.kernel import csa2_indexer_q_gemm_rope_fp4
+            from tensorrt_llm._torch.attention.backends.sparse.csa2.kernel import (
+                csa2_indexer_q_gemm_rope_fp4,
+            )
 
             packed, scale = csa2_indexer_q_gemm_rope_fp4(
                 qr,
@@ -633,7 +638,7 @@ class DeepseekV41Attention(nn.Module):
         """
         if self.projection_quantization == "bf16" or not self._o_a_fp8_block128 or inverse_rope_applied:
             return False
-        wo = getattr(self, "_b12x_wo", None)
+        wo = getattr(self, "_lowm_wo", None)
         if wo is None or type(wo).__name__ != "LowMWOProjection":
             return False
         return bool(wo.accepts(output))
@@ -651,18 +656,16 @@ class DeepseekV41Attention(nn.Module):
             )
             return self.o_b_proj(latent.flatten(1))
         if self._o_a_fp8_block128 and not inverse_rope_applied:
-            # SM120 decode WO projection (M <= 8): exact BF16
-            # inverse RoPE + 1x128 quant in one launch, one grouped b12x wo_a
-            # GEMM and o_b_proj as one fused-quant b12x GEMM + its all-reduce,
-            # bitwise equal to the chain below.
-            if not self._b12x_wo_built and not torch.cuda.is_current_stream_capturing():
-                from .b12x_wo import build_b12x_wo_projection
+            # SM120 decode WO projection (M <= 8): the BF16 inverse RoPE + 1x128 quant fused
+            # with the grouped wo_a GEMM, then wo_b + its all-reduce (attention/lowm_wo.py).
+            if not self._lowm_wo_built and not torch.cuda.is_current_stream_capturing():
+                from .lowm_wo import build_lowm_wo_projection
 
-                self._b12x_wo = build_b12x_wo_projection(self)
-                self._b12x_wo_built = True
-            b12x_wo = self._b12x_wo
-            if b12x_wo is not None and b12x_wo.accepts(output):
-                return b12x_wo(output, positions)
+                self._lowm_wo = build_lowm_wo_projection(self)
+                self._lowm_wo_built = True
+            lowm_wo = self._lowm_wo
+            if lowm_wo is not None and lowm_wo.accepts(output):
+                return lowm_wo(output, positions)
         if self._o_a_fp8_block128:
             # Preserve the existing inverse-RoPE/quantization/BMM path when
             # its 128-block contract fits; the packed reducer does not rotate.

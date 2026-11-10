@@ -23,7 +23,7 @@ Run call sites below are at the run's final main (local ref `ascent/dsv41-1017-f
 | `csa2_lowm_wo_a` | `(Tensor o, Tensor positions, Tensor cos_sin, Tensor w, Tensor wsc, int groups, int head_dim, int nope_dim, int warps, int cluster_k, int row_tiles, bool pdl, Tensor(a!)? xq_dbg=None, Tensor(b!)? xs_dbg=None, int debug_flags=0) -> Tensor` | `csrc/csa2LowMWo*.{h,cu,cpp}` (was `kernels/minimaxM3/csa2LowMWo`, `thop/minimaxM3/csa2LowMWoOp.cpp`) | `csa2/b12x_wo.py:427, 474` |
 
 The run registered fakes for these in `custom_ops/cpp_custom_ops.py:613-656`,
-`csa2/low_m_gemm.py:237-258` and `csa2/b12x_wo.py:532-540`; drop those, `fake_ops.py` replaces them.
+`csa2/low_m_gemm.py:237-258` and `csa2/b12x_wo.py:532-540` (now `attention/lowm_wo.py`); drop those, `fake_ops.py` replaces them.
 
 ## Shared native changes that stay in `torch.ops.trtllm`
 

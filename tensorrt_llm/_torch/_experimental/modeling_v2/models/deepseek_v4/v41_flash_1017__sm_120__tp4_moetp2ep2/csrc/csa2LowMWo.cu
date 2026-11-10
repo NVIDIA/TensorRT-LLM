@@ -20,7 +20,7 @@
 //  - warp 0 bulk-copies the CTA's 16*RT weight rows x groupWidth/CLUSTER_K columns into shared memory BEFORE
 //    griddepcontrol.wait (static data), and every thread triggers the dependents at start (kTriggerAtStart);
 //  - after the wait, the CTA applies the BF16 inverse RoPE and the 1x128 UE8M0 quantization to its K slice for every
-//    token, with the exact instruction sequence of b12x_wo._inv_rope_quant128_kernel (Triton): fma.rn rotary form
+//    token, with the instruction sequence below (byte-equal to main's mla_rope_inplace + 1x128 quant): fma.rn rotary form
 //    r_even = fma(c, x, -(ns * y)), r_odd = fma(c, y, ns * x) with ns = -sin, rounded to BF16; amax = max(|v|, 1e-10);
 //    sc = ex2.approx.ftz(cvt.rpi.ftz(__nv_log2f(|div.full(amax, 448)|))); q = e4m3(clamp(div.full(v, sc), +-448));
 //  - m16n8k32 e4m3 MMAs, C zeroed per 32-k block, acc += d * (ws * xs) in FP32, fixed-order warp + cluster (DSMEM)

@@ -325,15 +325,7 @@ class FISharedPrefill:
     def __init__(self) -> None:
         self._buffers: dict[tuple, dict[str, torch.Tensor]] = {}
         self._wrappers: dict[tuple, object] = {}
-        # (PreparedCall, mid, mlse) per call-signature key, LRU like the index scratch.
-        self._prepared: dict[tuple, tuple] = {}
         self._views: dict[str, tuple] = {}
-        self.direct_calls = 0
-        self.wrapper_calls = 0
-        from flashinfer.mla._sparse_mla_sm120 import _calibration, _prepared
-
-        self._calibration = _calibration
-        self._tuning_enabled = _prepared.tuning_enabled
 
     def _view(self, name, pool, row_bytes):
         # The page_size=1 cache view of a persistent pool, reused while the pool is.
@@ -401,49 +393,6 @@ class FISharedPrefill:
         cache = self._view("swa", swa_pool, 528)
         extra = self._view("main", main_pool, 288) if has_main else None
         extra_indices = buffers["main"] if has_main else None
-        # Every component of FlashInfer's per-call signature key (shape, stride, dtype,
-        # device of q, caches, indices, output, sink, LSE) is fixed by this key: q,
-        # the pools and the scratch are contiguous (``supported``/``_pool_ok``).
-        key = (
-            has_main,
-            count,
-            heads,
-            swa_width,
-            main_width,
-            q.device,
-            cache.shape[0],
-            extra.shape[0] if has_main else 0,
-            out.dtype,
-            out.stride(),
-            sink.shape,
-            float(scale),
-        )
-        entry = self._prepared.pop(key, None)
-        if (
-            entry is not None
-            and entry[0].epoch == self._calibration._constants_version
-            and not self._tuning_enabled(False)
-        ):
-            self._prepared[key] = entry
-            prepared, mid, mlse = entry
-            prepared.execute(
-                q,
-                cache,
-                buffers["swa"],
-                out,
-                scale,
-                None,
-                sink,
-                extra,
-                extra_indices,
-                None,
-                mid,
-                mlse,
-                buffers["lse"],
-                1.0,
-            )
-            self.direct_calls += 1
-            return out
         wrapper = self._wrapper(has_main, q.device)
         wrapper.run(
             q,
@@ -456,14 +405,4 @@ class FISharedPrefill:
             extra_indices=extra_indices,
             out_lse=buffers["lse"],
         )
-        self.wrapper_calls += 1
-        if not torch.cuda.is_current_stream_capturing():
-            last = getattr(wrapper, "_last_prepared", None)
-            wrapper._last_prepared = None
-            if last is not None:
-                # wrapper.run just executed exactly this PreparedCall with these scratch
-                # views; later calls with the same key replay it directly.
-                while len(self._prepared) >= self._MAX_SHAPES:
-                    del self._prepared[next(iter(self._prepared))]
-                self._prepared[key] = last
         return out
