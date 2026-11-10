@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CSA2 SM120 decode attention on FlashInfer's Cake DeepSeek-V4.1 mixed-cache sparse-MLA decode.
+"""CSA2 SM120 decode attention on the Cake DeepSeek-V4.1 mixed-cache sparse-MLA decode.
 
-Generation-only CSA2 rows on SM120/SM121 otherwise run ``StageCompact`` /
+Generation-only CSA2 rows on SM120 otherwise run ``StageCompact`` /
 ``StageDequant`` (packed rows -> BF16 staging pools) followed by the two-launch
 Triton split sink attention. CSA2's persistent caches are byte-identical to the
 DeepSeek-V4.1 ``fp8_dsv41_fp4_ca`` footer formats at page_size=1:
@@ -15,34 +15,42 @@ So the Cake kernel reads both pools in place and dequantizes on chip (exact:
 E4M3 x 2^e and E2M1 x E4M3 are representable in BF16), with BF16 QK / PV,
 fp32 softmax and accumulation, and the same attention-sink epilogue
 ``out *= sigmoid(lse - sink)``. That is the staging + split-sink math in
-another order (split partials are BF16, merged in fp32). This module adds one
-small launch that turns the layer's selections into the int32 physical-slot
-indices Cake takes (``-1`` masks a slot; out-of-pool slots are masked like the
-staging kernels mask them) and drives the decode with caller-owned split scratch,
-so it is CUDA-graph safe once a shape has been warmed up.
+another order (split partials are fp32, merged in fp32, one BF16 output
+rounding). This module adds one small launch that turns the layer's selections
+into the int32 physical-slot indices Cake takes (``-1`` masks a slot;
+out-of-pool slots are masked like the staging kernels mask them) and drives the
+decode with caller-owned split scratch, so it is CUDA-graph safe once a shape
+has been warmed up.
+
+The decode is the DeepSeek-V4.1-Flash-1017 SM120 target's native op
+(``cake_sparse_mla_dsv41_mixed_decode``, adapted from FlashInfer's Cake export;
+its planner is the target's ``attention/cake_decode_plan.py``), for 16 query
+heads (TP4); it is available once that target has loaded its native library.
 """
 
 from __future__ import annotations
 
 import functools
+import importlib
 
 import torch
 import triton
 import triton.language as tl
 
 _HEAD_DIM = 512
+_TARGET = (
+    "tensorrt_llm._torch._experimental.modeling_v2.models.deepseek_v4."
+    "v41_flash_1017__sm_120__tp4_moetp2ep2"
+)
+_TARGET_OPS = "mv2_deepseek_v4_v41_flash_1017_sm_120_tp4_moetp2ep2"
+_OP_NAME = "cake_sparse_mla_dsv41_mixed_decode"
 
-# (max count, render) buckets for 16-head dual fp32-partials calls with f32_variant="auto";
-# counts above the last bucket keep the plain `default` body.
-_F32_FOLD_BUCKETS = ((16, "sa+pw+lq+el"),)
-
-# Decode counts whose fp32-partials Cake decode body (`default`, or the h16 `sa+lq+el` / `sa+pw+lq+el`
-# fold render) fires its PDL trigger on entry (binding ``enable_pdl`` bit 2), so the PDL merge and
+# Decode counts whose Cake decode body fires its PDL trigger on entry, so the PDL merge and
 # csa2_lowm_wo_a behind it launch while the body runs. Launch timing only (every dependent waits for
-# the whole body grid before it reads or writes global memory). ON only at the counts with a measured same-slot win
-# (cold-L2 40-layer chain, experiments/ascent/cake_q1/chain_332.py); other counts launch as before.
+# the whole body grid before it reads or writes global memory). ON only at the counts with a measured
+# same-slot win (cold-L2 40-layer chain, experiments/ascent/cake_q1/chain_332.py); other counts
+# launch as before.
 _BODY_TRIGGER_ENTRY_COUNTS: frozenset[int] = frozenset((1, 2, 3, 4))
-_BODY_TRIGGER_ENTRY_VARIANTS = frozenset(("default", "sa+lq+el", "sa+pw+lq+el"))
 
 
 # Every runtime argument stays unspecialized: eager mixed steps see new batch shapes
@@ -214,71 +222,28 @@ def _shared_main_slots(key: tuple) -> torch.Tensor:
     return buffer
 
 
-def _flat_pool(pool: torch.Tensor, row_bytes: int) -> torch.Tensor:
-    """Flat uint8 span of a ``[rows, row_bytes]`` pool view (page_size=1 footer layout)."""
-    span = (pool.shape[0] - 1) * pool.stride(0) + row_bytes
-    return pool.as_strided((span,), (1,), pool.storage_offset())
-
-
-def _cache_launch(q, swa_pool, main_pool, swa_width, main_width, variant, scale, info):
-    """Resolve the exact plan the validated public call used, for direct binding launches."""
-    from flashinfer.mla._sparse_mla_sm120 import cake_dsv41_mixed as cdm
-
-    plan = cdm._resolve_plan(
-        num_tokens=int(q.shape[0]),
-        num_heads=int(q.shape[1]),
-        topk=swa_width,
-        extra_topk=main_width,
-        dual=main_pool is not None,
-        ragged=False,
-        device=q.device,
-        num_splits=None,
-        max_splits=16,
-        variant=variant,
-        page_size=1,
-        extra_page_size=1 if main_pool is not None else 0,
-    )
-    if (plan.variant, plan.num_splits, plan.chunks_per_block) != (
-        info["variant"],
-        info["num_splits"],
-        info["chunks_per_block"],
-    ):
-        return None  # never take the direct path on a plan the public call did not run
-    key = (
-        swa_pool.data_ptr(),
-        swa_pool.shape,
-        swa_pool.stride(),
-        None if main_pool is None else (main_pool.data_ptr(), main_pool.shape, main_pool.stride()),
-        scale,
-    )
-    entry = cdm.get_cake_sparse_mla_sm120_dsv41_mixed_module().raw_decode
-    return key, entry, plan, cdm._resolve_enable_pdl(None, q.device)
-
-
 @functools.lru_cache(maxsize=None)
+def _sm120(device_index: int) -> bool:
+    return torch.cuda.get_device_capability(device_index) == (12, 0)
+
+
+def _target_op_loaded() -> bool:
+    """Whether the target's native library (with the Cake decode op) is loaded in this process.
+
+    Only a process serving the target loads it (the target imports its ``native`` module while
+    the model loads), so this never imports the target package on its own.
+    """
+    return hasattr(getattr(torch.ops, _TARGET_OPS), _OP_NAME)
+
+
 def cake_available(device_index: int) -> bool:
     """Whether the Cake SM120 DSv4.1 mixed-cache decode can serve this device."""
-    if torch.cuda.get_device_capability(device_index)[0] != 12:
-        return False
-    try:
-        from flashinfer.jit.cake_sparse_mla_sm120_dsv41_mixed import (
-            cake_sparse_mla_sm120_dsv41_mixed_available,
-        )
-        from flashinfer.mla._sparse_mla_sm120.cake_dsv41_mixed import (  # noqa: F401
-            cake_sparse_mla_sm120_dsv41_mixed_decode,
-        )
-    except Exception:  # noqa: BLE001 - an older FlashInfer has no such route
-        return False
-    return bool(cake_sparse_mla_sm120_dsv41_mixed_available())
+    return _sm120(device_index) and _target_op_loaded()
 
 
-@functools.lru_cache(maxsize=None)
-def _supported_heads() -> tuple[int, ...]:
-    from flashinfer.mla._sparse_mla_sm120.cake_dsv41_mixed import (
-        cake_sparse_mla_sm120_dsv41_mixed_supported_heads,
-    )
-
-    return tuple(cake_sparse_mla_sm120_dsv41_mixed_supported_heads())
+@functools.cache
+def _plan_module():
+    return importlib.import_module(f"{_TARGET}.attention.cake_decode_plan")
 
 
 def supported(q, swa_pool, swa_slots, main_pool, main_slots) -> bool:
@@ -287,7 +252,7 @@ def supported(q, swa_pool, swa_slots, main_pool, main_slots) -> bool:
         return False
     if dim != _HEAD_DIM or q.dtype != torch.bfloat16 or not q.is_contiguous() or count == 0:
         return False
-    if heads not in _supported_heads():
+    if heads != _plan_module().HEADS:
         return False
     if (
         swa_pool is None
@@ -324,51 +289,16 @@ def supported(q, swa_pool, swa_slots, main_pool, main_slots) -> bool:
 
 
 class CakeDecode:
-    """Per-shape scratch (int32 indices, split partials, LSE) and the Cake launch.
+    """Per-shape scratch (int32 indices, fp32 split partials, LSE), plan and the Cake launch.
 
-    ``f32_partials`` (default on) keeps the split-K partials in fp32: the 16-head
-    ``default`` Cake bodies write them and the binding's fp32 merge combines them
-    (FlashInfer overlay), so the only BF16 rounding is the output's, as in the
-    split sink path. Off, the stock BF16 partials and dispatched variant run.
+    The 16-head decode bodies write their split-K partials in fp32 and one fp32 merge launch
+    combines them, so the only BF16 rounding is the output's, as in the split sink path. Dual (SWA
+    + compressed) calls of at most 16 tokens run the `sa+pw+lq+el` render of the body, the rest the
+    plain `default` render (``cake_decode_plan.plan``).
     """
 
-    def __init__(
-        self,
-        f32_partials: bool = True,
-        f32_variant: str = "auto",
-        body_trigger_entry: bool | None = None,
-    ) -> None:
-        """``body_trigger_entry``: None = per-count (``_BODY_TRIGGER_ENTRY_COUNTS``), True/False = forced."""
-        self._buffers: dict[tuple, dict[str, torch.Tensor]] = {}
-        self.f32_partials = bool(f32_partials)
-        self.f32_variant = str(f32_variant)
-        self.body_trigger_entry = None if body_trigger_entry is None else bool(body_trigger_entry)
-
-    def _entry_trigger_bit(self, count: int, heads: int, plan, enable_pdl) -> int:
-        """Binding enable_pdl bit 2: only fp32-partials calls on the bodies that take it, PDL on."""
-        if not enable_pdl or not self._use_f32(heads) or plan.variant not in _BODY_TRIGGER_ENTRY_VARIANTS:
-            return 0
-        mode = self.body_trigger_entry
-        on = (count in _BODY_TRIGGER_ENTRY_COUNTS) if mode is None else mode
-        return 4 if on else 0
-
-    def _f32_variant_for(self, count: int, has_main: bool) -> str:
-        """The exact Cake render that writes the fp32 partials for one 16-head call.
-
-        ``auto``: dual (SWA + main) calls take the h16 fold render (``sa+lq+el`` /
-        ``sa+pw+lq+el``, FlashInfer overlay) in the count buckets where it is faster,
-        else the plain ``default`` body; ``default`` restores the plain body everywhere;
-        any other value pins that label on dual calls. Every render computes the same
-        fp32 partials (exact renders of one kernel).
-        """
-        if not has_main or self.f32_variant == "default":
-            return "default"
-        if self.f32_variant != "auto":
-            return self.f32_variant
-        for limit, label in _F32_FOLD_BUCKETS:
-            if count <= limit:
-                return label
-        return "default"
+    def __init__(self) -> None:
+        self._buffers: dict[tuple, dict] = {}
 
     def _scratch(self, count, heads, swa_width, main_width, device):
         key = (count, heads, swa_width, main_width, device)
@@ -376,29 +306,24 @@ class CakeDecode:
         if buffers is None:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Warm up the CSA2 Cake decode shape before CUDA Graph capture")
-            from flashinfer.mla._sparse_mla_sm120.cake_dsv41_mixed import (
-                cake_sparse_mla_sm120_dsv41_mixed_num_chunks,
-                get_cake_sparse_mla_sm120_dsv41_mixed_module,
-            )
-
-            get_cake_sparse_mla_sm120_dsv41_mixed_module()  # JIT build/load outside capture
-            splits = max(cake_sparse_mla_sm120_dsv41_mixed_num_chunks(swa_width, main_width), 1)
+            cdp = _plan_module()
+            plan = cdp.plan(count, swa_width, main_width, cdp.num_sms(device.index))
+            splits = max(cdp.num_chunks(swa_width, main_width), 1)
             buffers = {
                 "swa": torch.full((count, swa_width), -1, dtype=torch.int32, device=device),
-                "main": torch.full((count, max(main_width, 1)), -1, dtype=torch.int32, device=device),
+                "main": torch.full(
+                    (count, max(main_width, 1)), -1, dtype=torch.int32, device=device
+                ),
                 "lse": torch.empty((count, heads), dtype=torch.float32, device=device),
                 "mid_out": torch.empty(
-                    (count, heads, splits, _HEAD_DIM),
-                    dtype=torch.float32 if self._use_f32(heads) else torch.bfloat16,
-                    device=device,
+                    (count, heads, splits, _HEAD_DIM), dtype=torch.float32, device=device
                 ),
                 "mid_lse": torch.empty((count, heads, splits), dtype=torch.float32, device=device),
+                "plan": plan,
+                "entry_trigger": count in _BODY_TRIGGER_ENTRY_COUNTS,
             }
             self._buffers[key] = buffers
         return buffers
-
-    def _use_f32(self, heads: int) -> bool:
-        return self.f32_partials and heads == 16
 
     def __call__(
         self,
@@ -419,7 +344,7 @@ class CakeDecode:
 
         ``pdl_consumer``: the next launch is a PDL kernel that reads ``out`` only after its
         griddepcontrol.wait (csa2_lowm_wo_a), so the fp32 split merge may trigger its
-        dependents first (binding ``enable_pdl`` bit 1). Launch attributes only; same math.
+        dependents first. Launch attributes only; same math.
 
         ``swa_ready``: this layer's int32 SWA slots already in Cake form (``-1`` unless
         0 <= slot < ``swa_pool`` rows), written by the forward's SWA refresh launch, so the
@@ -427,10 +352,6 @@ class CakeDecode:
         ``group`` in a forward (same KV owner, index source, selections, page mapping and
         visibility) share one int32 main-slot buffer; the first of them prepares it.
         """
-        from flashinfer.mla._sparse_mla_sm120.cake_dsv41_mixed import (
-            cake_sparse_mla_sm120_dsv41_mixed_decode,
-        )
-
         count, heads, _ = q.shape
         swa_width = int(swa_slots.shape[1])
         has_main = main_slots is not None and main_slots.shape[1] > 0
@@ -469,65 +390,23 @@ class CakeDecode:
             )
         if sink.dtype != torch.float32 or not sink.is_contiguous():
             sink = sink.float().contiguous()
-        launch = buffers.get("launch")
-        if launch is not None and launch[0] == (
-            swa_pool.data_ptr(),
-            swa_pool.shape,
-            swa_pool.stride(),
-            None if not has_main else (main_pool.data_ptr(), main_pool.shape, main_pool.stride()),
-            float(scale),
-        ):
-            # Same shape and pools as the validated first call: launch the binding directly
-            # (eager mixed steps pay no per-call validation / plan resolution).
-            entry, plan, enable_pdl = launch[1:]
-            entry(
-                q,
-                _flat_pool(swa_pool, 528),
-                swa_index,
-                _flat_pool(main_pool, 288) if has_main else None,
-                main_index,
-                None,
-                None,
-                sink,
-                out,
-                buffers["lse"],
-                buffers["mid_out"] if plan.num_splits > 1 else None,
-                buffers["mid_lse"] if plan.num_splits > 1 else None,
-                1,
-                swa_pool.stride(0),
-                1 if has_main else 0,
-                main_pool.stride(0) if has_main else 0,
-                plan.chunks_per_block,
-                plan.decode_body,
-                plan.merge_body,
-                plan.hb_major,
-                float(scale),
-                1.0,
-                int(bool(enable_pdl))
-                | (2 if pdl_consumer else 0)
-                | self._entry_trigger_bit(count, heads, plan, enable_pdl),
-            )
-            return out
-        variant = self._f32_variant_for(count, has_main) if self._use_f32(heads) else None
-        info = cake_sparse_mla_sm120_dsv41_mixed_decode(
+        _plan_module().launch(
             q,
             swa_pool,
             swa_index,
+            main_pool if has_main else None,
+            main_index,
+            sink,
             out,
             buffers["lse"],
+            buffers["mid_out"],
+            buffers["mid_lse"],
+            buffers["plan"],
             float(scale),
-            attn_sink=sink,
-            extra_kv_cache=main_pool if has_main else None,
-            extra_indices=main_index,
-            mid_out=buffers["mid_out"],
-            mid_lse=buffers["mid_lse"],
-            variant=variant,
+            pdl=True,
+            merge_trigger_first=bool(pdl_consumer),
+            body_trigger_entry=buffers["entry_trigger"],
         )
-        if not torch.cuda.is_current_stream_capturing():
-            buffers["launch"] = _cache_launch(
-                q, swa_pool, main_pool if has_main else None, swa_width, main_width, variant,
-                float(scale), info,
-            )
         return out
 
 
