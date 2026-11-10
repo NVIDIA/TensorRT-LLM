@@ -26,6 +26,11 @@ another rank: the route kernels give such a pair no row).
 
 The FP4 weight bytes are shared with the CUTLASS layout; only the ue8m0 scale factors are
 re-laid out (TRT-LLM 128x4 swizzle -> FlashInfer MN-major int32 packs), once at load.
+
+The route, fc1_act_q1 and fused fc1+fc2 ops are the DeepSeek-V4.1-Flash SM120 modeling_v2 target's
+adapted copies of FlashInfer v0.7.2's (``.../v41_flash_1017__sm_120__tp4_moetp2ep2/ops/moe/``: global
+expert ids with an in-kernel zero-fill, device-side split-K, the persistent decode kernel), imported on
+first use; fc2_finalize is stock FlashInfer.
 """
 
 from __future__ import annotations
@@ -88,14 +93,12 @@ def prefill_warm_tokens() -> list:
     return sorted(m for m in ms if lo <= m <= hi)
 
 
-#: Decode runs fc1_act_q1 + fc2_finalize as ONE persistent kernel (FlashInfer SM12x
-#: kernel_moe_mxfp8_mxfp4_fc12_fused.py: one atomic work counter, all fc1 units before any fc2
-#: tile, per-expert release/acquire counters) when the FlashInfer build has it and the route
-#: zero-fills the outputs itself; otherwise the two-kernel chain.
+#: Decode runs fc1_act_q1 + fc2_finalize as ONE persistent kernel (fc12_fused.py: one atomic
+#: work counter, all fc1 units before any fc2 tile, per-expert release/acquire counters);
+#: the two-kernel chain only where that kernel fails to build.
 
 _LOCK = threading.Lock()
-_OPS = None  # (route, make_ws, fc1, out_sf_shape, fc2, FiActivation) once imported
-_FUSED_OP = None  # the fused fc1+fc2 entry point, or False when unavailable
+_OPS = None  # (route, make_ws, fc1 module, fc2, fused fc1+fc2) once imported
 #: Layer shapes (hidden, inter, E, pdl, limit) whose fused fc1+fc2 build failed at warmup:
 #: those layers keep the two-kernel chain. The fused kernel takes every size from the
 #: tensors (EP4 96 x 2304 and EP2xTP2 192 x 1152 both build), so this gate is never
@@ -105,61 +108,27 @@ _WARMED: set = set()
 _WORKSPACES: dict = {}
 
 
-def _fused_op():
-    global _FUSED_OP
-    if _FUSED_OP is None:
-        _FUSED_OP = False
-        try:
-            from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.kernel_moe_mxfp8_mxfp4_fc12_fused import (
-                cute_dsl_sm12x_fc12_fused_mxfp8_mxfp4,
-            )
-
-            _FUSED_OP = cute_dsl_sm12x_fc12_fused_mxfp8_mxfp4
-        except ImportError as e:
-            logger.info(f"SM12x fused fc1+fc2 decode kernel unavailable: {e!r}")
-    return _FUSED_OP
-
-
 def _load_ops():
     global _OPS
     if _OPS is None:
-        from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_mxfp8_mxfp4_fc1_act_q1 import (
-            cute_dsl_sm12x_fc1_act_q1_mxfp8_mxfp4,
-            out_sf_shape,
-        )
         from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_mxfp8_mxfp4_fc2_finalize import (
             cute_dsl_sm12x_fc2_finalize_mxfp8_mxfp4,
         )
-        from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_mxfp8_q0_route_triton import (
-            make_mxfp8_q0_route_workspace,
-            mxfp8_q0_route_triton,
+
+        from tensorrt_llm._torch._experimental.modeling_v2.models.deepseek_v4.v41_flash_1017__sm_120__tp4_moetp2ep2.ops.moe import (  # noqa: E501
+            fc1_act_q1,
+            fc12_fused,
+            mxfp8_q0_route,
         )
-        from flashinfer.tllm_enums import ActivationType as FiActivationType
 
         _OPS = (
-            mxfp8_q0_route_triton,
-            make_mxfp8_q0_route_workspace,
-            cute_dsl_sm12x_fc1_act_q1_mxfp8_mxfp4,
-            out_sf_shape,
+            mxfp8_q0_route.mxfp8_q0_route_triton,
+            mxfp8_q0_route.make_mxfp8_q0_route_workspace,
+            fc1_act_q1,
             cute_dsl_sm12x_fc2_finalize_mxfp8_mxfp4,
-            FiActivationType,
+            fc12_fused.cute_dsl_sm12x_fc12_fused_mxfp8_mxfp4,
         )
     return _OPS
-
-
-_ROUTE_FUSES_PROLOGUE = None
-
-
-def _route_fuses_prologue() -> bool:
-    """Whether FlashInfer's route takes ``expert_offset``/``zero_buf`` (global-id remap and
-    output zero-fill inside its route-assign kernel); older builds take local ids."""
-    global _ROUTE_FUSES_PROLOGUE
-    if _ROUTE_FUSES_PROLOGUE is None:
-        import inspect
-
-        params = inspect.signature(_load_ops()[0]).parameters
-        _ROUTE_FUSES_PROLOGUE = "expert_offset" in params and "zero_buf" in params
-    return _ROUTE_FUSES_PROLOGUE
 
 
 def fi_decode_available(device: torch.device | None = None) -> tuple[bool, str]:
@@ -242,8 +211,7 @@ class Sm12xW4a8DecodeState:
 
     def _buf_layout(self, m: int, pairs: int):
         """(sf1 shape, q1 bytes, sf1 bytes, sf1 offset, out offset, total bytes) of run()'s one q1/sf1/out buffer."""
-        out_sf_shape = _load_ops()[3]
-        sf1_shape = out_sf_shape(pairs, self.inter, self.num_experts)
+        sf1_shape = _load_ops()[2].out_sf_shape(pairs, self.inter, self.num_experts)
         n_q1 = pairs * self.inter
         n_sf1 = sf1_shape[0] * sf1_shape[1] * 4
         off_sf1 = _align(n_q1, 256)
@@ -253,9 +221,9 @@ class Sm12xW4a8DecodeState:
     def preroute_buffers(self, x: torch.Tensor, top_k: int):
         """(route workspace, q1/sf1/out buffer) that run(x, ...) would use, for a router kernel that writes the
         route (route_assign_decode with expert_offset/zero_buf + MXFP8 q0) itself; None when run() routes another
-        way (older FlashInfer route) or this shape's shared workspace does not exist yet (warmup creates it
-        for 1..FI_DECODE_MAX_TOKENS; it is never allocated here, so never inside a capture)."""
-        if not _route_fuses_prologue() or x.dim() != 2 or not 0 < x.shape[0] <= FI_DECODE_MAX_TOKENS:
+        way or this shape's shared workspace does not exist yet (warmup creates it for
+        1..FI_DECODE_MAX_TOKENS; it is never allocated here, so never inside a capture)."""
+        if x.dim() != 2 or not 0 < x.shape[0] <= FI_DECODE_MAX_TOKENS:
             return None
         ws = _WORKSPACES.get((x.device, x.shape[0], x.shape[1], top_k, self.num_experts))
         if ws is None:
@@ -287,38 +255,27 @@ class Sm12xW4a8DecodeState:
         """The fused fc1+fc2 op for this layer, or False for the two-kernel chain."""
         if getattr(self, "_force_chain", False) or self._shape_key() in _FC12_BAD:
             return False
-        return _fused_op()
+        return _load_ops()[4]
 
     @property
     def extra_bytes(self) -> int:
         return self.w1_sf.numel() + self.w2_sf.numel()
 
-    def local_ids(self, token_selected_experts: torch.Tensor) -> torch.Tensor:
-        ids = token_selected_experts.to(torch.int32) - self.slot_start
-        return torch.where(
-            (ids >= 0) & (ids < self.num_experts), ids, torch.full_like(ids, -1)
-        )
-
     def run(self, x: torch.Tensor, token_selected_experts: torch.Tensor,
             token_final_scales: torch.Tensor) -> torch.Tensor:
-        route, _, fc1, out_sf_shape, fc2, fi_act = _load_ops()
+        route, _, fc1, fc2, _ = _load_ops()
         m = x.shape[0]
         if m > FI_DECODE_MAX_TOKENS:
             return self._run_prefill(x, token_selected_experts, token_final_scales)
-        fused = _route_fuses_prologue()
         pre = self._take_prerouted(x, token_selected_experts, token_final_scales)
         # The gate already returns int32 ids and FP32 weights: no kernels here.
         ids = token_selected_experts.to(torch.int32)
         weights = token_final_scales.to(torch.float32)
-        if not fused:
-            ids = self.local_ids(ids)
-            pre = None
         pairs = ids.numel()
         # q1, sf1 and the output all have to start at zero: FC2 reads rows of q1 that FC1
         # leaves unwritten (stale bytes there are NaN often enough to poison real rows), the
         # padded rows of sf1 likewise, and FC2 scatter-adds into the output. One buffer,
-        # zero-filled by the route-assign kernel itself (no memset node) when the route
-        # supports it.
+        # zero-filled by the route-assign kernel itself (no memset node).
         sf1_shape, n_q1, n_sf1, off_sf1, off_out, nbytes = self._buf_layout(m, pairs)
         if pre is not None and pre[1].numel() != nbytes:
             pre = None
@@ -326,10 +283,7 @@ class Sm12xW4a8DecodeState:
             ws, buf = pre
         else:
             ws = _workspace(x, ids, self.num_experts)
-            if fused:
-                buf = torch.empty(nbytes, dtype=torch.uint8, device=x.device)
-            else:
-                buf = torch.zeros(nbytes, dtype=torch.uint8, device=x.device)
+            buf = torch.empty(nbytes, dtype=torch.uint8, device=x.device)
         q1 = buf[:n_q1].view(torch.float8_e4m3fn).view(pairs, self.inter)
         sf1 = buf[off_sf1:off_sf1 + n_sf1].view(torch.int32).view(sf1_shape)
         out = buf[off_out:].view(torch.bfloat16).view(m, self.hidden)
@@ -339,18 +293,14 @@ class Sm12xW4a8DecodeState:
             # MXFP8 q0 of x) into this shape's shared workspace: no route kernels.
             offsets, token_map, route_weights, a_q, a_sf = (
                 ws.offsets, ws.token_map, ws.token_weights, ws.q_out, ws.scale_out)
-        elif fused:
+        else:
             # Global ids in, rank-local mapping ([slot_start, slot_start + E) -> 0..E-1,
             # else unrouted) and the zero-fill of buf both happen in the route-assign kernel.
             offsets, token_map, route_weights, a_q, a_sf = route(
                 x, ids, weights, self.num_experts, workspace=ws, enable_pdl=self.enable_pdl,
                 expert_offset=self.slot_start, zero_buf=buf,
             )
-        else:
-            offsets, token_map, route_weights, a_q, a_sf = route(
-                x, ids, weights, self.num_experts, workspace=ws, enable_pdl=self.enable_pdl
-            )
-        fused_fc12 = self._fc12_op() if fused else False
+        fused_fc12 = self._fc12_op()
         if fused_fc12:
             # q1/sf1 bitwise those of fc1_act_q1; out differs only by the scatter atomics'
             # order, as main's own fc2_finalize does from replay to replay.
@@ -358,8 +308,8 @@ class Sm12xW4a8DecodeState:
                        token_map, route_weights, m, out_q=q1, out_sf=sf1, out=out,
                        swiglu_limit=self.swiglu_limit, enable_pdl=self.enable_pdl)
             return out
-        fc1(a_q, a_sf, self.w1, self.w1_sf, offsets, tune=False, enable_pdl=self.enable_pdl,
-            out_q=q1, out_sf=sf1, activation=fi_act.Swiglu, swiglu_limit=self.swiglu_limit)
+        fc1.fc1_act_q1(a_q, a_sf, self.w1, self.w1_sf, offsets, enable_pdl=self.enable_pdl,
+                       out_q=q1, out_sf=sf1, swiglu_limit=self.swiglu_limit)
         fc2(q1, sf1, self.w2, self.w2_sf, offsets, token_map, route_weights, m, tune=False,
             enable_pdl=self.enable_pdl, out=out)
         return out
@@ -369,46 +319,37 @@ class Sm12xW4a8DecodeState:
         """A prefill call (m > FI_DECODE_MAX_TOKENS): route -> fc1_act_q1 -> fc2_finalize at the
         bucket's tiles. The route workspace is allocated per call (the caching allocator reuses it;
         a per-shape cache would grow with every prefill size), never shared across layers."""
-        route, make_ws, fc1, _, fc2, fi_act = _load_ops()
+        route, make_ws, fc1, fc2, _ = _load_ops()
         self._prerouted = None  # a decode stash never matches a prefill call
         m = x.shape[0]
-        fused = _route_fuses_prologue()
         ids = token_selected_experts.to(torch.int32)
         weights = token_final_scales.to(torch.float32)
-        if not fused:
-            ids = self.local_ids(ids)
         pairs = ids.numel()
         sf1_shape, n_q1, n_sf1, off_sf1, off_out, nbytes = self._buf_layout(m, pairs)
         ws = make_ws(x, ids, self.num_experts)
-        if fused:
-            buf = torch.empty(nbytes, dtype=torch.uint8, device=x.device)
-            offsets, token_map, route_weights, a_q, a_sf = route(
-                x, ids, weights, self.num_experts, workspace=ws, enable_pdl=self.enable_pdl,
-                expert_offset=self.slot_start, zero_buf=buf,
-            )
-        else:
-            buf = torch.zeros(nbytes, dtype=torch.uint8, device=x.device)
-            offsets, token_map, route_weights, a_q, a_sf = route(
-                x, ids, weights, self.num_experts, workspace=ws, enable_pdl=self.enable_pdl
-            )
+        buf = torch.empty(nbytes, dtype=torch.uint8, device=x.device)
+        offsets, token_map, route_weights, a_q, a_sf = route(
+            x, ids, weights, self.num_experts, workspace=ws, enable_pdl=self.enable_pdl,
+            expert_offset=self.slot_start, zero_buf=buf,
+        )
         q1 = buf[:n_q1].view(torch.float8_e4m3fn).view(pairs, self.inter)
         sf1 = buf[off_sf1:off_sf1 + n_sf1].view(torch.int32).view(sf1_shape)
         out = buf[off_out:].view(torch.bfloat16).view(m, self.hidden)
         bm1, bm2 = prefill_tiles(m)
         kw1, kw2 = {}, {}
         if bm1 is not None:
-            from flashinfer.fused_moe.cute_dsl.blackwell_sm12x import moe_mxfp8_mxfp4_fc1_act_q1 as _fc1m
-
-            tile = (bm1, 128, _fc1m.BK)
-            tactics = _fc1m.epi_tactics(tile)
+            tile = (bm1, 128, fc1.BK)
+            tactics = fc1.epi_tactics(tile)
             kw1 = {"tile": tile,
-                   "epi": _fc1m.DEFAULT_EPI if _fc1m.DEFAULT_EPI in tactics else tactics[0]}
+                   "epi": fc1.DEFAULT_EPI if fc1.DEFAULT_EPI in tactics else tactics[0]}
         if bm2 is not None:
-            from flashinfer.fused_moe.cute_dsl.blackwell_sm12x import moe_mxfp8_mxfp4_fc2_finalize as _fc2m
+            from flashinfer.fused_moe.cute_dsl.blackwell_sm12x import (
+                moe_mxfp8_mxfp4_fc2_finalize as _fc2m,
+            )
 
             kw2 = {"tile": (bm2, 128, _fc2m.BK)}
-        fc1(a_q, a_sf, self.w1, self.w1_sf, offsets, tune=False, enable_pdl=self.enable_pdl,
-            out_q=q1, out_sf=sf1, activation=fi_act.Swiglu, swiglu_limit=self.swiglu_limit, **kw1)
+        fc1.fc1_act_q1(a_q, a_sf, self.w1, self.w1_sf, offsets, enable_pdl=self.enable_pdl,
+                       out_q=q1, out_sf=sf1, swiglu_limit=self.swiglu_limit, **kw1)
         fc2(q1, sf1, self.w2, self.w2_sf, offsets, token_map, route_weights, m, tune=False,
             enable_pdl=self.enable_pdl, out=out, **kw2)
         return out
@@ -448,7 +389,7 @@ class Sm12xW4a8DecodeState:
         arguments, so each batch size up to the threshold is run once.
         """
         key = (self.hidden, self.inter, self.num_experts, top_k, self.enable_pdl,
-               self.swiglu_limit, self.slot_start, bool(_route_fuses_prologue() and _fused_op()))
+               self.swiglu_limit, self.slot_start)
         with _LOCK:
             if key in _WARMED:
                 return
@@ -469,7 +410,7 @@ class Sm12xW4a8DecodeState:
             finally:
                 self._force_chain = False
             torch.cuda.synchronize(dev)
-            if _route_fuses_prologue() and self._fc12_op():
+            if self._fc12_op():
                 try:
                     for x, ids, w in cases:
                         self.run(x, ids, w)
