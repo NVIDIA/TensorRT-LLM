@@ -70,3 +70,9 @@ def _(o, positions, cos_sin, w, wsc, groups, head_dim, nope_dim, warps, cluster_
       xs_dbg=None, debug_flags=0):
     rank = w.numel() // o.shape[1]
     return o.new_empty((o.shape[0], groups * rank))
+
+
+@torch.library.register_fake(f"{_NS}::cake_sparse_mla_dsv41_mixed_decode")
+def _(q, kv_cache, indices, extra_kv_cache, extra_indices, attn_sink, output, out_lse, mid_out, mid_lse,
+      decode_body, chunks_per_block, sm_scale, pdl, merge_trigger_first, body_trigger_entry):
+    return None
