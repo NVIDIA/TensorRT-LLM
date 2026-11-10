@@ -124,6 +124,7 @@ from tensorrt_llm.serve.encode_batcher import (EncodeBatcher, InputTooLongError,
                                                QueueFullError)
 from tensorrt_llm.serve.metadata_server import create_metadata_server
 from tensorrt_llm.serve.middleware.register import register_middlewares
+from tensorrt_llm.serve.middleware.request_trace import RequestTrace
 from tensorrt_llm.serve.multi_frontend import (FORWARDED_ROUTES,
                                                AttachedFrontendWatchdog,
                                                LauncherForwarder,
@@ -1039,6 +1040,8 @@ class OpenAIServer(_VideoRoutesMixin):
         ) if server_role is not None else "server"
         self._perf_metrics_writer = PerfMetricsJsonlWriter(
             perf_metrics_output_dir, server_kind)
+        # None unless TRTLLM_REQUEST_TRACE_DIR is set; see serve/middleware/request_trace.py.
+        self._request_trace = RequestTrace.from_env()
         # Multi-frontend serving: see serve/multi_frontend.py.
         self._multi_frontend = multi_frontend_serving
         self._frontend_affinity_ready = (multi_frontend_serving is None or
@@ -1105,6 +1108,8 @@ class OpenAIServer(_VideoRoutesMixin):
         @asynccontextmanager
         async def lifespan(app: FastAPI):
             await self._perf_metrics_writer.start()
+            if self._request_trace is not None:
+                await self._request_trace.start()
             self._register_server()
 
             # VisualGen has no args
@@ -1168,6 +1173,8 @@ class OpenAIServer(_VideoRoutesMixin):
                 self._registration_task.cancel()
                 await asyncio.gather(self._registration_task,
                                      return_exceptions=True)
+            if self._request_trace is not None:
+                await self._request_trace.close()
             await self._perf_metrics_writer.close()
             for task in (self._launcher_watchdog_task, self._clock_offset_task):
                 if task is not None:
@@ -1300,11 +1307,13 @@ class OpenAIServer(_VideoRoutesMixin):
                                  adjusted_clock=self._adjusted_steady_clock,
                                  input_processing_observer=(
                                      self.metrics_collector.log_input_processing
-                                     if self.metrics_collector else None))
+                                     if self.metrics_collector else None),
+                                 request_trace=self._request_trace)
         else:
             register_middlewares(self.app,
                                  collect_perf_metrics=False,
-                                 adjusted_clock=self._adjusted_steady_clock)
+                                 adjusted_clock=self._adjusted_steady_clock,
+                                 request_trace=self._request_trace)
 
     @property
     def _media_processor(self) -> Any:
