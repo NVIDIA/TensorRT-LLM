@@ -83,6 +83,7 @@ from tensorrt_llm.serve.prompt_embeds import (has_prompt_embeds_parts,
 from tensorrt_llm.serve.responses_utils import (UCompletionResponseOrGenerator,
                                                 get_steady_clock_now_in_seconds,
                                                 guard_responses_stream,
+                                                note_stream_termination,
                                                 stream_error_event)
 from tensorrt_llm.serve.router import Router
 from tensorrt_llm.serve.seat_pool import NoGenerationSeatError
@@ -153,6 +154,9 @@ class RawRequestResponseHooks(ResponseHooks):
         self.ctx_dispatch_time = 0
         self.ctx_metrics = None
         self.gen_metrics = None
+        # What the request trace wants to know from this side (None: trace off
+        # or request not recorded); see serve/middleware/request_trace.py.
+        self.trace_facts = getattr(raw_req.state, "request_trace", None)
 
     def on_req_begin(self, request: UCompletionRequest):
         params = request.disaggregated_params
@@ -160,6 +164,10 @@ class RawRequestResponseHooks(ResponseHooks):
             self.disagg_request_id = params.disagg_request_id
             request_id = params.disagg_request_id or params.ctx_request_id
             self.request_id = str(request_id or "")
+            if self.trace_facts is not None:
+                self.trace_facts.note_disaggregated(
+                    disagg_request_id=params.disagg_request_id,
+                    ctx_request_id=params.ctx_request_id)
         self.queue_latency_metric.observe(
             get_steady_clock_now_in_seconds() - self.request_arrival_time)
 
@@ -169,6 +177,9 @@ class RawRequestResponseHooks(ResponseHooks):
         # A route that names its reply after the request (Anthropic Messages)
         # reads it here, the id the perf metrics record.
         self.raw_req.state.disagg_request_id = disagg_request_id
+        if self.trace_facts is not None:
+            self.trace_facts.note_disaggregated(
+                disagg_request_id=disagg_request_id)
 
     def on_ctx_dispatch(self, request: UCompletionRequest):
         self.ctx_dispatch_time = get_steady_clock_now_in_seconds()
@@ -183,17 +194,35 @@ class RawRequestResponseHooks(ResponseHooks):
 
     def on_ctx_resp(self, ctx_server: str, response: UCompletionResponse):
         self.ctx_server = ctx_server
+        if self.trace_facts is None:
+            return
+        # The context worker's reply is the one place this server sees the
+        # tokenized prompt: it relays the ids to the generation worker and
+        # never hands them to the client. The trace digests them on its
+        # writer's thread; only the digest reaches the line.
+        try:
+            self.trace_facts.note_disaggregated(ctx_server=ctx_server)
+            self.trace_facts.set_context_prompt_tokens(
+                getattr(response, "prompt_token_ids", None),
+                b64=getattr(response, "prompt_token_ids_b64", None))
+        except Exception as error:  # noqa: BLE001 - a trace must not break serving
+            logger.warning("Request trace: cannot record the context "
+                           f"worker's prompt digest: {error}")
 
     def on_first_token(
             self, gen_server: str, request: UCompletionRequest,
             response: UCompletionResponse = None):
         self.gen_server = gen_server
         self.server_first_token_time = get_steady_clock_now_in_seconds()
+        if self.trace_facts is not None:
+            self.trace_facts.note_disaggregated(gen_server=gen_server or None)
 
     def on_resp_done(
             self, gen_server: str, request: UCompletionRequest,
             response: UCompletionResponse = None):
         self.gen_server = gen_server
+        if self.trace_facts is not None:
+            self.trace_facts.note_disaggregated(gen_server=gen_server or None)
         if not self.collect_perf_metrics:
             return
         disagg_phase = {
@@ -582,10 +611,18 @@ class OpenAIDisaggServer:
         response_or_generator = await entry_point(req, hooks)
         if req.stream:
             stream = response_or_generator
+            trace_facts = getattr(hooks, "trace_facts", None)
             if isinstance(req, ResponsesRequest):
                 # A relayed Responses stream that fails ends with an
                 # `error` event, even before its first frame.
-                stream = guard_responses_stream(stream, stream_error_event)
+                stream = guard_responses_stream(
+                    stream,
+                    stream_error_event,
+                    on_termination=None if trace_facts is None else
+                    trace_facts.note_termination)
+            elif trace_facts is not None:
+                stream = note_stream_termination(
+                    stream, trace_facts.note_termination)
             # Hold the headers until the first chunk: a chat or completion
             # stream that fails before it becomes an HTTP error, not a 200
             # whose body is cut off. Anthropic streams ping instead.
