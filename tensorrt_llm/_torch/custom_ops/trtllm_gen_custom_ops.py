@@ -30,6 +30,7 @@ from tensorrt_llm._torch.utils import (ActType_TrtllmGen, Fp4QuantizedTensor,
 from ..autotuner import (AutoTuner, ConstraintSpec, DistributedTuningStrategy,
                          DynamicTensorSpec, OptimizationProfile, TunableRunner,
                          TuningConfig)
+from .fast_custom_op import fast_custom_op
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.moe.fused_moe.routing import BaseMoeRoutingMethod
@@ -1137,7 +1138,7 @@ def _run_fp4_block_scale_moe(routing_logits: Optional[torch.Tensor],
     return result
 
 
-@torch.library.custom_op("trtllm::fp4_block_scale_moe_runner", mutates_args=())
+@fast_custom_op("trtllm::fp4_block_scale_moe_runner", mutates_args=())
 def fp4_block_scale_moe_runner(routing_logits: Optional[torch.Tensor],
                                routing_bias: Optional[torch.Tensor],
                                hidden_states: torch.Tensor,
@@ -1656,7 +1657,7 @@ class FP8BlockScaleMoERunner(_TrtllmGenMoERunner):
         return tuning_config
 
 
-@torch.library.custom_op("trtllm::fp8_block_scale_moe_runner", mutates_args=())
+@fast_custom_op("trtllm::fp8_block_scale_moe_runner", mutates_args=())
 def fp8_block_scale_moe_runner(routing_logits: Optional[torch.Tensor],
                                routing_bias: torch.Tensor,
                                hidden_states: torch.Tensor,
@@ -2017,8 +2018,7 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
         return tuning_config
 
 
-@torch.library.custom_op("trtllm::mxe4m3_mxe2m1_block_scale_moe_runner",
-                         mutates_args=())
+@fast_custom_op("trtllm::mxe4m3_mxe2m1_block_scale_moe_runner", mutates_args=())
 def mxe4m3_mxe2m1_block_scale_moe_runner(
         routing_logits: Optional[torch.Tensor],
         routing_bias: Optional[torch.Tensor],
