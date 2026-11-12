@@ -1702,7 +1702,11 @@ def serve(
         # VisualGen reports no startup error category or startup state.
         _mark_visual_gen()
     logger.set_level(log_level)
-    if enable_checkpoint_mode and (backend != "pytorch" or grpc):
+    if enable_checkpoint_mode and enable_sleep_mode:
+        raise click.UsageError(
+            "--enable_checkpoint_mode and --enable_sleep_mode cannot be combined. "
+            "Resident checkpoint mode does not release memory.")
+    if enable_checkpoint_mode and grpc:
         raise click.UsageError(
             "--enable_checkpoint_mode requires the PyTorch HTTP server.")
     if enable_checkpoint_mode and any(
@@ -1910,6 +1914,9 @@ def serve(
         if enable_checkpoint_mode:
             from tensorrt_llm.executor.checkpoint import (
                 CHECKPOINT_ENABLE_ENV, CHECKPOINT_REQUIRED_ENV)
+            if llm_args.get("kv_connector_config") is not None:
+                raise click.UsageError(
+                    "Checkpoint mode does not support KV connectors.")
             explicit_frontends = (
                 "num_serve_frontends" in explicit_cli_keys
                 or "num_serve_frontends" in llm_args_extra_dict
@@ -1927,8 +1934,13 @@ def serve(
                         f"Checkpoint mode overrides {key}: {previous} -> {value}."
                     )
                 overrides[key] = value
-                os.environ[key] = value
             llm_args["env_overrides"] = overrides
+        else:
+            from tensorrt_llm.executor.checkpoint import checkpoint_enabled
+            if checkpoint_enabled(llm_args.get("env_overrides")):
+                raise click.UsageError(
+                    "Native checkpoint controls require --enable_checkpoint_mode."
+                )
 
         llm_args = _resolve_default_num_serve_frontends(
             llm_args,

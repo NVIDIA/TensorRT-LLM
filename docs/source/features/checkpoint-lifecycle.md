@@ -8,16 +8,22 @@ SPDX-License-Identifier: Apache-2.0
 This prototype separates execution-state restoration from serving readiness.
 A host checkpoint tool restores the process and device state. TensorRT-LLM must
 still validate its resources and participant state before it accepts requests.
-The engine operations do not implement a host checkpoint or restore driver.
+The engine operations do not implement a host checkpoint or restore driver,
+such as [NVIDIA Dynamo Snapshot](https://github.com/ai-dynamo/snapshot).
 
 ## Scope
 
 The first implementation targets one host, MPI TP1 or TP2, dense Qwen3, PP1/CP1,
-ordinary NCCL and one HTTP frontend. It requires final warmed CUDA graphs,
-KV Manager V2, GPU-only KV storage and disabled prefix reuse. Startup rejects
-external KV transceivers, connectors and lenders, auxiliary resource owners,
-resource governance, active or scheduled profiling and optional collective windows. An empty request queue
+ordinary NCCL and one HTTP frontend. It uses eager prefill and requires warmed
+decode CUDA graphs. Leave `prefill_cuda_graph_backend` set to `disabled` when
+checkpointing; ordinary serving is unchanged. The profile also requires KV
+Manager V2, GPU-only KV storage and disabled prefix reuse. Startup rejects
+external KV transceivers, connectors, lenders, remote KV donors and levels, auxiliary resource owners,
+resource governance, active or scheduled profiling, full memory monitoring (including its
+rank-report listeners), and optional collective windows. An empty request queue
 does not prove that external access is absent.
+TP2 requires `MPI_THREAD_MULTIPLE` on both ranks because the checkpoint listener
+uses MPI concurrently with the executor. TP1 has no peer listener.
 The prototype compares recorded hostname and device UUID observations, but these
 are not fresh destination evidence: a process restore can retain the source UTS
 namespace and cached device properties. The host integration must independently
@@ -27,7 +33,9 @@ prototype. A production relocation contract must replace this fixed-cohort guard
 not simply treat a matching restored hostname as proof.
 
 This is a resident capture path. It does not call sleep, release weights or
-release KV backing. It does not require GMS. Native memory release/resume cannot
+release KV backing. This profile excludes GPU Memory Service (GMS) shared weights
+and ModelExpress (MX) weight sharing. Draining inference does not retire external weight access.
+Native memory release/resume cannot
 clear the independent checkpoint admission gate.
 
 ## Enable
@@ -48,7 +56,16 @@ TRTLLM_GPU_KEEPALIVE=0
 
 Native lifecycle opt-in is scoped to the engine's `env_overrides` mapping, not
 an inherited `TRTLLM_ENABLE_CHECKPOINT_LIFECYCLE` value from an earlier LLM.
-The CLI supplies this private opt-in. It does not enable sleep or a host driver.
+The CLI supplies this private transport through existing LLM args, not a public
+configuration field. Exporting this variable alone does not enable a worker.
+The HTTP server requires matching native and frontend opt-in, HMAC authentication
+and one frontend. The CLI rejects a native opt-in without `--enable_checkpoint_mode`.
+Embedded engine tests can set the mapping explicitly, but must provide their own
+lifecycle controller. The opt-in does not enable sleep or a host driver.
+Only `LLM._process_env_overrides` writes the process environment; the CLI warns
+about conflicting values before handing it the overrides. Config preflight runs
+before model load and names unsupported settings. Native checks still verify
+resolved resources after warmup.
 Loaded standard fast tokenizers have a content-based profile identity. Custom
 tokenizer wrappers, runtime checkpoint loaders and custom logits/postprocessing
 hooks are outside this first profile and are rejected.
@@ -57,8 +74,8 @@ Select `allreduce_strategy: NCCL`, `num_serve_frontends: 1`,
 `kv_cache_config.use_kv_cache_manager_v2: true`, and
 `kv_cache_config.enable_block_reuse: false` in the serving configuration.
 Set `kv_cache_config.host_cache_size: 0` explicitly: its automatic default can
-create an unqualified host tier. Do not enable disk KV tiers. No `sleep_config`
-is required.
+create an unqualified host tier. The validation probe requires `max_beam_width: 1`.
+Do not enable disk KV tiers, set `sleep_config`, or pass `--enable_sleep_mode`.
 
 ## Operations
 
@@ -72,7 +89,20 @@ operation still runs. HTTP 200 alone is not capture permission. Wait for the
 same preparation operation to report `status: completed`, then read authenticated
 `GET /checkpoint/status`. Before capture, verify the current session, template,
 profile and cohort identities and require `readiness.capture_safe=true`.
-A cached completed result does not replace this current readiness check.
+A completed result (including its rank evidence) records what happened at PREPARE;
+it is not current capture authorization. Even the historical stage can still be
+`capture_safe` when the **readiness boolean is false**. Only a status read that
+would grant capture checks each rank's still-held source scheduler fence using
+a fresh challenge, bounded by one second and the remaining preparation budget.
+A missing, late, or mismatched reply never grants permission. Overlapping status
+reads may return false while a challenge is in flight. Retry with a fresh signed
+read; retries do not extend the source budget. Ordinary traffic, health and
+serving readiness do not poll ranks.
+
+This is an observation, not a lease against shutdown or host failure. The host
+controller must serialize capture with abort, validation and job shutdown, and
+exclude or discard the capture if any process or the job dies during capture.
+No sampled status can attest future process survival.
 
 Conflicting identity, version or transition order returns HTTP 409. An operation
 that records `status: failed` returns HTTP 500 with its complete `CheckpointResult`,
@@ -134,10 +164,12 @@ Generation must match reference tokens and replay a warmed graph on each rank.
 The engine then retires the probe and checks retained storage again.
 Before `prepare_capture`, select the probe's prompt token IDs and generate its
 reference with the same model and resolved profile. Choose a reference length
-`N` from 2 through 64 and use the same sampling settings as private validation:
+`N` from 2 through 64 and use the shared helper for reference generation:
 
 ```python
-SamplingParams(temperature=0, max_tokens=N, ignore_eos=True, end_id=-1, pad_id=0)
+from tensorrt_llm.executor.checkpoint import checkpoint_probe_sampling_params
+
+reference = llm.generate([prompt_token_ids], checkpoint_probe_sampling_params(N))
 ```
 
 Store the exact generated token IDs as `expected_token_ids`, and reuse the same
@@ -147,8 +179,12 @@ does for the reference. Prompt/reference token IDs and configured length limits
 are checked before a restore attempt is bound. Different sampling or EOS settings can cause a mismatch and a terminal
 validation failure; admission then stays closed.
 Choose a probe whose decode graph shapes were already warmed before preparation.
-Validation must not create a new graph or alter runner storage. The inventory
-does not claim to validate warmup timing metrics, which startup can clear.
+Validation must not create a new graph or alter runner storage. Compare the
+addresses and layouts of the graph runner's shared input tensors. For every
+warmed key, compare the retained graph, its CUDA pool, its output binding and
+the GPU tensor addresses on its attention and speculative metadata. The private
+generation probe replays its selected shapes, not every key. These checks do
+not verify arbitrary driver state or warmup timing metrics.
 A lazy capture during validation fails the resident-inventory check; it does not
 qualify warm reuse. Adding an architecture to the native allowlist requires this
 profile's ownership, retained-storage, graph-replay and token-parity tests.
@@ -171,12 +207,26 @@ A proven pre-dispatch failure does not by itself invalidate the native runtime.
 Returning to service requires an explicit, qualified controller action; it is
 never an automatic timeout fallback.
 
-The current implementation distinguishes two failure paths:
+Use the authenticated `/checkpoint/status` endpoint to inspect a checkpoint operation.
+The resident checkpoint CLI profile does not expose `/memory_status`. For deployments
+that enable the separate runtime-memory controls, `/memory_status` reports
+`failure_reason: "checkpoint"` or `"sleep_wakeup"` for the operation that first
+closed native admission permanently. If a Ray sleep or wake operation stops
+the entire worker group, the driver reports `sleep_wakeup` without querying
+the stopped actors. This does not enable checkpoint controls on Ray.
+The field is `null` before a terminal failure. Later cleanup does not replace
+the first reason. A frontend-only, pre-dispatch
+failure does not set a native failure reason. Use `/checkpoint/status` for the
+operation error and `/ready` for serving readiness; memory status is not a
+serving-readiness signal.
+
+The current implementation distinguishes these failure paths:
 
 | Failure boundary | Current behavior |
 | --- | --- |
 | Preparation budget expires before the backend runs, or HTTP drain/budget expires before native RPC dispatch | Record `status: failed` and `native_prepare_not_dispatched: true`. Keep HTTP admission closed. Do not send native revocation solely for this failure. Without a concurrent abort, `cleanup_status` remains `not_requested`. |
 | Native dispatch started, its outcome is uncertain, or later validation fails | Record failure, request native fail-closed handling and require host cleanup evidence. An RPC timeout does not prove that native work stopped. |
+| A later frontend validation fails after the ranks parked, such as a probe token mismatch | Native revocation reaches rank zero. Peers retain their scheduler parks until explicit `abort_operation` or shutdown. Admission stays closed; a failed result does not prove peer retirement. |
 
 The pre-dispatch classification is made before native revocation. It requires
 the synchronous prepare caller to have ended without dispatch; no queued native
@@ -204,11 +254,25 @@ Stale commands cannot advance the lifecycle.
 Abort does not resume the source. It does not prove
 host cleanup, DMA retirement or safe memory reuse. The external supervisor
 must remain outside the worker job's effective failure/abort scope.
-Rank zero requests peer park release and waits for acknowledgements before local
-scheduler shutdown. If a native command or listener does not retire during shutdown, TensorRT-LLM
-retains engine resources and reports a shutdown timeout. The external supervisor
-must terminate the entire worker job before retrying startup. Do not continue
-resource teardown while a checkpoint command can still access those resources.
+In TP2, rank zero initiates shutdown on the checkpoint communicator in every
+stage, including ordinary serving. If the peer worker enters shutdown first,
+it closes admission and waits for its listener; it does not send a close to
+itself. On rank-zero CLOSE the listener releases any scheduler park and sends
+CLOSE_ACK. Rank zero waits for that acknowledgement before releasing its own
+park and starting scheduler shutdown. Both ranks wait for their MPI sends to
+complete. The listener can perform this handshake before its local worker
+enters shutdown.
+
+If PREPARE or validation fails after acquiring a scheduler park, the failed
+rank keeps the park until coordinated abort or shutdown. A failure before
+acquisition instead cancels the matching scheduler sentinel. Neither failure
+reopens admission or authorizes capture.
+
+If a command, listener, acknowledgement or send fails to retire within the
+shutdown budget, TensorRT-LLM retains engine resources and reports a timeout.
+In particular, a peer cannot release a source fence just because rank zero
+is unreachable. The external supervisor must terminate the **entire worker
+job** before retrying startup; independent peer replacement is not supported.
 
 HTTP control operations remain reachable while inference is blocked. `/health`
 keeps the existing engine liveness check; a healthy parked engine returns 200.
@@ -218,9 +282,14 @@ Use `/health` for liveness and `/ready` for traffic readiness. Do not use `/heal
 as evidence that restore validation or activation completed. Generation paths,
 including `/health_generate`, return 503 while admission is closed.
 OpenAI and Anthropic generation routes keep their respective error envelopes.
-Passive `/version`, `/v1/models`, `/metrics` and `/prometheus/metrics` reads remain
-available. Other routes, including `/energy_metrics` and `/server_info`, remain
-gated; this prototype does not classify all handlers as safe passive reads.
+Checkpoint admission is the innermost server middleware, inside arrival-time and
+optional performance instrumentation. Rejected requests still pass through the
+existing instrumentation without entering generation.
+The admission gate allows passive GET/HEAD paths such as `/version`, `/v1/models`,
+`/metrics`, `/energy_metrics` and the `/prometheus/metrics` mount. It does not
+enable optional routes. Their own health or availability checks still apply. `/server_info`
+remains gated because it can issue synchronous executor RPCs and read live KV
+capacity; it is not a purely local metadata read.
 Runtime `/start_profile` and `/stop_profile` controls and Message Batch creation
 are rejected for the entire checkpoint-mode lifetime, including before prepare.
 Background batches require a separate lifetime/admission contract. Profiling
@@ -228,22 +297,17 @@ cannot start through an unauthenticated route and bypass the capture boundary.
 Already accepted HTTP responses, including streams, must finish before capture
 safety is returned. Their preprocessing and generation drain before the native
 queue closes. Keep the controller connection and capture boundary under
-the host tool's application contract; this PR does not implement socket handling.
+the host tool's application contract; these engine controls do not implement socket handling.
 
-## Acceptance And Remaining Dependencies
+## Limitations
 
-| Requirement | Implementation or remaining gate |
-| --- | --- |
-| Persistent serving gate independent of memory readiness | HTTP ingress and native request queue |
-| All affected ranks, bounded drain, exact retries and fresh restore identity | Fixed MPI cohort protocol and operation journal |
-| Private generation with final graph storage retained | Native resident inventory, replay hook and normal executor submit |
-| Unsupported external exposure | Explicit rejection, not an idle-queue inference |
-| Compact capture and extended KV metadata reconstruction | Separate native memory/KV integration; not implemented here |
-| Transfer-bearing and disaggregated profiles | Require lifecycle evidence for publication closure, transfer retirement and peer reconstruction; not implemented here |
-| Production host contract and process restore qualification | External driver binding, fresh authority/secrets, socket/transport treatment and actual restore tests remain required |
-| Multi-node, Ray, topology changes and repeated capture after activation | Not implemented by this first fixed-cohort prototype |
-
-The native TP1/TP2 test sends a simulated host notification without destroying
-or restoring the process. It tests engine lifecycle behavior, not Snapshot
-compatibility, startup speedup, credential rotation or clone safety. Do not use
-that result to claim end-to-end checkpoint/restore qualification.
+- Engine controls alone do not capture or restore a process. An external driver
+  must validate real process restore, current controller authority, credentials
+  and communication state. Simulated host notifications do not qualify Snapshot
+  compatibility, startup speedup or clone safety.
+- Compact capture, extended KV reconstruction, KV transfers and disaggregated
+  serving are not supported. An idle queue does not prove transfer retirement.
+- Multi-node, Ray, topology changes and repeated capture after activation are
+  outside the fixed-cohort profile.
+- In-place recovery after a failed preparation is not supported. Stop and
+  replace the worker; do not reopen admission from a timeout alone.
