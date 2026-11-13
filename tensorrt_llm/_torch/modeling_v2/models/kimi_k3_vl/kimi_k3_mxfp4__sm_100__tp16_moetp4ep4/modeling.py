@@ -95,6 +95,7 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import (
     ANY_MOE_IMPL,
     NoTarget,
@@ -110,6 +111,7 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KimiK3HybridCache
 from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.utils import AuxStreamType
+from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
@@ -976,6 +978,15 @@ def _check_construction(model_config: ModelConfig) -> None:
         raise NoTarget("the tp16_moetp4ep4 target needs other settings: " + "; ".join(unmet))
 
 
+def _breakable_prefill_cuda_graph(feature: PrefillCudaGraph) -> bool:
+    """The breakable prefill graph, whose segments the KDA core runs eagerly between.
+
+    Nothing in the target is written for torch.compile, which the piecewise graph needs.
+    """
+    return feature.backend == PrefillCudaGraphBackend.BREAKABLE
+
+
+@PrefillCudaGraph.supported(when=_breakable_prefill_cuda_graph)
 class ModelingV2KimiK3Mxfp4Sm100Tp16Moetp4ep4(
     DecoderModelForCausalLM[KimiLinearModel, PretrainedConfig]
 ):

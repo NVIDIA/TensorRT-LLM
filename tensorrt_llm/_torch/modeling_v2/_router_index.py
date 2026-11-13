@@ -46,6 +46,8 @@ from typing import TYPE_CHECKING, Callable, Dict, Optional, Set, Tuple
 
 from tensorrt_llm.logger import logger
 
+from ._features import feature_refusal
+
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
@@ -385,7 +387,8 @@ def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Opti
     Returns the target class, or None when ``llm_args.modeling_v2`` is ``off``.
     In ``auto``, a missing route or a route refusal falls back to the built-in
     implementation. This includes a requested EPLB mode outside the target's
-    ``EPLB_MODES``. For an architecture without a built-in fallback, ``auto``
+    ``EPLB_MODES`` and an engine feature that a step target of the returned
+    class does not declare (``_features``). For an architecture without a built-in fallback, ``auto``
     raises ``NoTarget``. In ``require``, these refusals raise ``ValueError``.
     A ``@disable_v2_by_default`` target also falls back when ``modeling_v2``
     was left at its default.
@@ -408,6 +411,9 @@ def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Opti
         if target is not None:
             _check_eplb_mode(target, config)
             _refuse_unhonored_moe_tactics(config, target, arch)
+            refusal = feature_refusal(target, config, llm_args)
+            if refusal is not None:
+                raise NoTarget(refusal)
     except NoTarget as why:
         if mode is ModelingV2Mode.REQUIRE:
             raise ValueError(f"modeling_v2='require', but no target fits {arch!r}: {why}") from None
