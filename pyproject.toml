@@ -880,6 +880,7 @@ infer-return-types = "never"
 # Tolerate unavailable optional modules while retaining types when installed.
 ignore-missing-imports = [
     "torch.*",
+    "nccl.bindings.nccl",
     "tensorrt_llm.bindings",
     "tensorrt_llm.bindings.*",
     "tensorrt_llm.llmapi.tracer",
