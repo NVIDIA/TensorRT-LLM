@@ -71,6 +71,7 @@ from tensorrt_llm._torch.speculative.vocab_parallel import VocabShardedLogits
 from tensorrt_llm.functional import RopeEmbeddingUtils
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
+from tensorrt_llm.tools.layer_wise_benchmarks.layer_truncation import original_num_hidden_layers
 
 from ..input_processor import MEDIA_PLACEHOLDER_TOKEN_ID, moonvit_max_image_grid
 from ..ops.activation.sigmoid_gate_mul import k31_sigmoid_gate_mul
@@ -4637,8 +4638,14 @@ def _check_build(model_config: ModelConfig) -> None:
     cfg = model_config.pretrained_config
     cfg = getattr(cfg, "text_config", None) or cfg
     for key, want in _K31.items():
-        if getattr(cfg, key, None) != want:
-            raise ValueError(f"{key} {getattr(cfg, key, None)} is not {want}")
+        # The layer-wise benchmark builds a prefix of the layers; the pin holds the checkpoint's.
+        got = (
+            original_num_hidden_layers(cfg)
+            if key == "num_hidden_layers"
+            else getattr(cfg, key, None)
+        )
+        if got != want:
+            raise ValueError(f"{key} {got} is not {want}")
     for group, table in (("linear_attn_config", _K31_KDA), ("dsa_config", _K31_DSA)):
         holder = getattr(cfg, group, None)
         for key, want in table.items():

@@ -775,6 +775,7 @@ def _create_py_executor_impl(
     tokenizer: Optional[TokenizerBase] = None,
     profiling_stage_data: Optional[dict] = None,
     resource_governor_queue: "Optional[IpcQueue]" = None,
+    start_worker: bool = True,
 ) -> PyExecutor | ScheduledEncoderExecutor:
     """Create and initialize a PyExecutor instance from the given LLM arguments.
 
@@ -794,6 +795,8 @@ def _create_py_executor_impl(
         resource_governor_queue: Optional queue for resource governor
             requests. When provided, it is installed before the worker thread
             starts so all ranks observe the same collective sequence.
+        start_worker: False returns the warmed-up executor without its loop, for a caller
+            that drives ``model_engine`` itself (the layer-wise benchmark).
 
     Returns:
         A fully initialized PyExecutor instance.
@@ -809,6 +812,7 @@ def _create_py_executor_impl(
             tokenizer=tokenizer,
             profiling_stage_data=profiling_stage_data,
             resource_governor_queue=resource_governor_queue,
+            start_worker=start_worker,
         )
     py_executor.metrics.update(creation_metrics)
     return py_executor
@@ -823,6 +827,7 @@ def _create_py_executor(
     tokenizer: Optional[TokenizerBase] = None,
     profiling_stage_data: Optional[dict] = None,
     resource_governor_queue=None,
+    start_worker: bool = True,
 ) -> PyExecutor | ScheduledEncoderExecutor:
     """Create and initialize a PyExecutor while recording scoped metrics."""
     initial_model_engine_metrics: dict[str, float | dict[str, float]] = {}
@@ -1706,10 +1711,11 @@ def _create_py_executor(
         from tensorrt_llm.grpc.openengine.node import initialize_node_discovery
         initialize_node_discovery(py_executor)
     try:
-        with _startup_timer.phase("executor_start_worker",
-                                  metrics=creation_metrics,
-                                  metric_name="worker_start_seconds"):
-            py_executor.start_worker()
+        if start_worker:
+            with _startup_timer.phase("executor_start_worker",
+                                      metrics=creation_metrics,
+                                      metric_name="worker_start_seconds"):
+                py_executor.start_worker()
     except BaseException:
         if py_executor._openengine_node_server is not None:
             py_executor._openengine_node_server.close()
@@ -1728,6 +1734,7 @@ def create_py_executor(
     tokenizer: Optional[TokenizerBase] = None,
     profiling_stage_data: Optional[dict] = None,
     resource_governor_queue=None,
+    start_worker: bool = True,
 ) -> PyExecutor | ScheduledEncoderExecutor:
     """Create a PyExecutor and roll back a partially initialized DWDP runtime.
 
@@ -1754,6 +1761,7 @@ def create_py_executor(
                 tokenizer=tokenizer,
                 profiling_stage_data=profiling_stage_data,
                 resource_governor_queue=resource_governor_queue,
+                start_worker=start_worker,
             )
     except BaseException:
         monitor_providers.end_executor(monitor_token)
