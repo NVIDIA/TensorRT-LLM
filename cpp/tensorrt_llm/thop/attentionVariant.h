@@ -338,7 +338,8 @@ public:
     using AttentionMaskType = tensorrt_llm::kernels::AttentionMaskType;
 
     /// Whether this op serves the call's inputs. Static, so a call it declines builds no op.
-    /// Separate Q/K/V input is read only by cross attention and SageAttention.
+    /// Separate Q/K/V input is read only by cross attention and SageAttention; a Q-only input
+    /// reads its K/V from the paged cache.
     [[nodiscard]] static bool checkParams(FmhaParams const& p, bool isGen)
     {
         if (p.attn.uses_spcompress && tensorrt_llm::common::getSMVersion() != 107)
@@ -359,7 +360,7 @@ public:
                 return false;
             }
         }
-        return (p.fwd.is_fused_qkv || p.is_cross || torch_ext::SageAttnFeature::isRequested(p))
+        return (p.fwd.is_fused_qkv || p.is_cross || torch_ext::SageAttnFeature::isRequested(p) || p.isQOnlyCachedKv())
             && checkFeatureParams(p, isGen);
     }
 
