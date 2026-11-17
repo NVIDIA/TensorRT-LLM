@@ -4834,6 +4834,12 @@ class KvCacheCreator:
         if estimating_kv_cache:
             self_kv_cache_config = self._drop_explicit_offload_tier_budgets(
                 self_kv_cache_config)
+            if getattr(getattr(self, "_kv_connector_manager", None),
+                       "accepts_cache_tiers_below_gpu", False) is True:
+                # Such a connector would give each probe the automatic host
+                # tier, which pins host memory sized like the device quota.
+                self_kv_cache_config = self_kv_cache_config.model_copy(
+                    update={"host_cache_size": 0})
             cross_kv_cache_config = self._drop_explicit_offload_tier_budgets(
                 cross_kv_cache_config)
             if not self._skip_est:

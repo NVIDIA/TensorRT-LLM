@@ -1720,9 +1720,8 @@ def _create_py_executor(
             # ranks alike; this covers a caller that reached an executor
             # without the constructor, and a role it could not resolve. The KV
             # cache manager is built after this and reads the result.
-            if not kv_connector_manager.capacity_only:
-                mooncake_settings.apply_transferring_role_overrides(
-                    kv_cache_config)
+            mooncake_settings.apply_connector_overrides(kv_cache_config,
+                                                        kv_connector_manager)
     else:
         kv_connector_manager = None
 

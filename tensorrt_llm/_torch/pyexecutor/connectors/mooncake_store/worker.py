@@ -56,10 +56,11 @@ from tensorrt_llm._utils import mpi_rank, mpi_world_size
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
 
-from ..kv_cache_connector import KvCacheConnectorWorker
+from ..kv_cache_connector import KvCacheConnectorShutdownIncomplete, KvCacheConnectorWorker
 from ..kv_cache_layout import KvCacheLayout
 from ..page_codec import KvCachePageCodec
 from .addressing import PageAddressing
+from .chain import HostChain
 from .codec_staging import (
     ENCODED_GROUP_ALIGNMENT,
     EncodedBatch,
@@ -246,6 +247,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # unreportable; see `ledger.record_segment`.
         pool = pool_config(llm_args)
         self._run_dir = pool.run_dir if pool is not None else None
+        # The pool behind the host tier (see chain.py), and how it treats a pool hit and a full ring.
+        self._host_tier_chain = pool is not None and pool.host_tier_chain
+        self._exclusive_pool = pool is not None and pool.exclusive_pool
         self._rank = mpi_rank()
         self._world_size = mpi_world_size()
         self._model_key = self._config.resolve_model_key(llm_args.model)
@@ -258,6 +262,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._uses_vanilla_nhd = attn_backend == "VANILLA" and sparse_algo != "minimax_m3"
 
         self._addressing: Optional[PageAddressing] = None
+        # Chain mode: writes the host tier's evictees to the pool (see chain.py).
+        self._chain: Optional[HostChain] = None
+        self._kv_cache_manager: Optional[object] = None
         # Namespaces for this rank, used for both directions of transfer.
         self._namespaces: Dict[int, KeyNamespace] = {}
         # The same namespaces for every rank. A prefix is only reusable when all
@@ -269,9 +276,15 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # allocation.
         may_encode_pages = _may_encode_pages(llm_args)
         self._budgeted_staging = self._config.stage_through_host or may_encode_pages
+        # In chain mode the KV cache keeps its host tier, so an explicitly sized one is pinned beside the pool.
+        host_tier_bytes = (
+            llm_args.kv_cache_config.host_cache_size if self.accepts_cache_tiers_below_gpu else None
+        )
         validate_node_budget(
             self._config,
             may_encode_pages=may_encode_pages,
+            chain_bytes_per_rank=self.pinned_host_bytes,
+            host_tier_bytes_per_rank=host_tier_bytes or 0,
         )
 
         # Every role selects, since the first client in the process fixes the
@@ -365,6 +378,55 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         """Whether this rank lends memory to the pool and transfers nothing."""
         return self._config.capacity_only
 
+    @property
+    def accepts_cache_tiers_below_gpu(self) -> bool:
+        """In chain mode a writing role keeps the host tier and puts what it drops to the pool."""
+        return self._host_tier_chain and self._config.role.saves
+
+    def bind_kv_cache_manager(self, kv_cache_manager: object) -> None:
+        self._kv_cache_manager = kv_cache_manager
+
+    @property
+    def pinned_host_bytes(self) -> int:
+        """The chain's ring, which a writing role pins once its layout is registered."""
+        return HostChain.pinned_bytes() if self.accepts_cache_tiers_below_gpu else 0
+
+    def _chain_manager(self, layout: KvCacheLayout) -> object:
+        """The KV cache manager whose host tier the chain puts behind.
+
+        Raises:
+            RuntimeError: Without a host tier to chain behind, with a tier below
+                it that the host-drop hand-off does not see, or with a cold-page
+                codec, whose encoded pages the chain cannot put.
+        """
+        from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheTier
+
+        manager = self._kv_cache_manager
+        tiers = (
+            [] if manager is None else [tier.tier for tier in manager.impl.init_config.cache_tiers]
+        )
+        if CacheTier.HOST_MEM not in tiers:
+            raise RuntimeError(
+                "mooncake_store.host_tier_chain needs a host cache tier to chain the pool behind; leave "
+                "kv_cache_config.host_cache_size unset or set it above 0"
+            )
+        lower = [tier for tier in tiers if tier not in (CacheTier.GPU_MEM, CacheTier.HOST_MEM)]
+        if lower:
+            raise RuntimeError(
+                "mooncake_store.host_tier_chain puts the pages the host tier drops, so a tier below "
+                f"it would keep pages from the pool ({', '.join(str(tier) for tier in lower)}); set "
+                "kv_cache_config.disk_cache_size to 0 and leave remote_cache_config.level unset"
+            )
+        if (
+            layout.page_codec is not None
+            or getattr(manager, "cold_page_encoding_fingerprint", None) is not None
+        ):
+            raise RuntimeError(
+                "mooncake_store.host_tier_chain does not support a KV cache with a cold-page codec: the chain "
+                "puts host pages to the pool as they are"
+            )
+        return manager
+
     def register_kv_caches(self, kv_cache_tensor: torch.Tensor):
         """Reject the V1 single-pool registration, unless capacity-only.
 
@@ -387,6 +449,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         """Bind the KV cache layout (registering KV pools or opening staging) and start saves."""
         if self._addressing is not None:
             raise RuntimeError("KV cache layout already registered")
+        # Checked before anything is registered, so a refused chain leaves the layout unbound.
+        chain_manager = self._chain_manager(layout) if self.accepts_cache_tiers_below_gpu else None
 
         if self.capacity_only:
             # Nothing will ask the store to reach this rank's pages, so the
@@ -460,6 +524,14 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     "could not start, so this worker would accept pages it "
                     "could never write to the pool."
                 ) from startup_error
+
+        if chain_manager is not None:
+            self._chain = HostChain(
+                self,
+                chain_manager,
+                layout,
+                exclusive=self._exclusive_pool,
+            )
 
         logger.warning(
             f"mooncake-store worker rank {self._rank} registered layout: {addressing.describe()}"
@@ -702,6 +774,18 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
     # ---- load path ----
 
+    def bind_connector_meta(self, metadata: object) -> None:
+        super().bind_connector_meta(metadata)
+        chain_map = getattr(metadata, "chain_map", None)
+        if chain_map and self._chain is not None:
+            # Chain mode: every rank learns the radix key -> connector block hash of the blocks computed this iteration.
+            try:
+                self._chain.apply_map(chain_map)
+            except Exception as exc:  # never raise here (outside the failure vote)
+                logger.error(
+                    f"mooncake-store rank {self._rank}: chain map apply failed: {type(exc).__name__}: {exc}"
+                )
+
     def start_load_kv(self, stream: torch.cuda.Stream):
         """Pull every scheduled page into its GPU slot before the forward pass."""
         metadata: Optional[MooncakeStoreMetadata] = self.get_connector_meta()
@@ -767,6 +851,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 # these pages, so the scatter has to complete before either.
                 _sync_stream(handle)
 
+        if self._chain is not None and self._chain.exclusive:
+            # Exclusive pool: the pages are in GPU pages now, so their pool copies go after the chain's removal delay.
+            # A request whose pages the chain cannot put back keeps its pool copies.
+            removable = [entry for entry in metadata.loads if not entry.keep_pool_copy]
+            self._chain.on_loaded([key for key, _, _ in self._resolve_pages(removable)])
         logger.debug(f"mooncake-store rank {self._rank} loaded {total_pages} pages")
 
     def _load_encoded(self, transfers: Sequence[RequestTransfers], stream: Any) -> None:
@@ -1146,6 +1235,14 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
     def shutdown(self) -> None:
         """Stop the save thread, then release what it was reading. Idempotent."""
+        if self._chain is not None:
+            if not self._chain.shutdown():
+                # The store keeps reading or holding a registration over host memory the KV cache manager frees.
+                raise KvCacheConnectorShutdownIncomplete(
+                    f"mooncake-store rank {self._rank}: the host-tier chain did not stop, so its "
+                    "buffers and the store handle are left in place"
+                )
+            self._chain = None
         thread = self._save_thread
         if thread is not None:
             self._save_queue.put(None)

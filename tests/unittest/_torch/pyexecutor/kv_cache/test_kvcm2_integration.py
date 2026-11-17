@@ -6184,6 +6184,7 @@ def _native_config_with_sparse_arena(
     kv_cache_config: KvCacheConfig | None = None,
     host_history_budget: int = 0,
     host_pinnable_bytes: float = float("inf"),
+    kv_connector_manager: object | None = None,
 ) -> KVCacheManagerConfig:
     """Construct a manager that reserves ``arena_bytes`` for its arena and
     ``batch_buffer_bytes`` for its offload buffers, and plans
@@ -6309,6 +6310,7 @@ def _native_config_with_sparse_arena(
             execution_stream=Mock(),
             is_disagg=True,
             sparse_kv_offload_config=sparse_kv_offload_config,
+            kv_connector_manager=kv_connector_manager,
         )
     # A lease follows Batch membership, so the arena is sized by the rows rather than by
     # the 5 indices the mapper can hand out -- disagg doubling and padding included.
@@ -6473,6 +6475,29 @@ def test_automatic_host_tier_gets_what_offload_leaves(monkeypatch) -> None:
     assert isinstance(host_tier, HostCacheTierConfig)
     assert host_tier.quota == int((10 << 20) * 0.8)
     assert not any("cache tier" in c.args[0] for c in warning.call_args_list)
+
+
+@pytest.mark.cpu_only
+def test_automatic_host_tier_leaves_what_the_connector_pins(monkeypatch) -> None:
+    """Two ranks share 136 MiB; each connector pins 64 MiB once the manager is built."""
+    monkeypatch.setattr(
+        kv_cache_v2_module,
+        "get_host_memory_limits",
+        (lambda mapping: HostMemoryLimits(2, float(2 * ((64 << 20) + (4 << 20))), float("inf"))),
+    )
+    connector = SimpleNamespace(
+        capacity_only=False,
+        accepts_cache_tiers_below_gpu=True,
+        requires_block_aligned_reuse=False,
+        pinned_host_bytes=64 << 20,
+    )
+
+    config = _native_config_with_sparse_arena(
+        arena_bytes=0, budget=16 << 20, kv_connector_manager=connector
+    )
+
+    _, host_tier = config.cache_tiers
+    assert host_tier.quota == int((4 << 20) * kv_cache_v2_module.AUTO_HOST_MEMORY_SHARE)
 
 
 @pytest.mark.cpu_only

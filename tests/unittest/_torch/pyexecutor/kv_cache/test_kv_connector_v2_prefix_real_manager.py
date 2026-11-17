@@ -46,7 +46,12 @@ from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX, AttnLifeCycle, ReuseScope
+from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+    BAD_PAGE_INDEX,
+    AttnLifeCycle,
+    CacheTier,
+    ReuseScope,
+)
 
 DataType = tensorrt_llm.bindings.DataType
 CacheType = tensorrt_llm.bindings.internal.batch_manager.CacheType
@@ -233,6 +238,20 @@ def manager(connector):
     del mgr
     gc.collect()
     torch.cuda.empty_cache()
+
+
+@pytest.mark.parametrize("accepts", [False, True])
+def test_only_a_connector_that_accepts_lower_tiers_keeps_the_automatic_host_tier(accepts):
+    """With host_cache_size unset, a page-registering connector drops the host tier."""
+    torch.cuda.init()
+    connector = FakeConnectorManager()
+    connector.accepts_cache_tiers_below_gpu = accepts
+    mgr = make_manager(connector)
+    try:
+        tiers = [tier.tier for tier in mgr.impl.init_config.cache_tiers]
+        assert (CacheTier.HOST_MEM in tiers) is accepts
+    finally:
+        mgr.shutdown()
 
 
 def test_a_request_dropped_before_the_batch_is_never_asked(manager, connector):
@@ -1178,6 +1197,7 @@ def test_skipped_generation_retains_pages_and_mooncake_save_ownership(
     store_scheduler._config = MooncakeStoreConnectorConfig(master_server_address="unused:1")
     store_scheduler._tokens_per_block = TOKENS_PER_BLOCK
     store_scheduler._requests = {}
+    store_scheduler._worker = SimpleNamespace(_chain=None)
     state = store_scheduler._state_for(request, request.get_tokens(0), ReuseScope())
     reset = Mock(wraps=store_scheduler.request_reset)
     monkeypatch.setattr(connector.scheduler, "request_reset", reset)

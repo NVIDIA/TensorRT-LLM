@@ -8110,8 +8110,50 @@
     },
     "MooncakeStoreConfig": {
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "exclusive_pool": {
+                "const": true
+              }
+            },
+            "required": [
+              "exclusive_pool"
+            ]
+          },
+          "then": {
+            "properties": {
+              "host_tier_chain": {
+                "const": true
+              }
+            },
+            "required": [
+              "host_tier_chain"
+            ]
+          }
+        }
+      ],
       "description": "How this server joins a Mooncake store pool.\n\nThe settings every participant shares come from the master named by\n`pool`; what is left here is per-server. Setting this makes\n`trtllm-serve` render the Mooncake client config and export\n`MOONCAKE_CONFIG_PATH`; an inherited `MOONCAKE_CONFIG_PATH` wins.",
       "properties": {
+        "exclusive_pool": {
+          "default": false,
+          "description": "With host_tier_chain, keep each block in one tier: a pool hit loaded into GPU pages has its pool copy removed 12 s after the load, retried until 16.5 s. A server that finds a block relies on the read lease its lookup takes (the master's --default_kv_lease_ttl, 10 s by default) to keep the block until it loads, and a removal the lease still refuses keeps the copy, so the lease must outlast that lookup-to-load gap and stay below 16.5 s.",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Exclusive Pool",
+          "type": "boolean"
+        },
+        "host_tier_chain": {
+          "default": false,
+          "description": "Put the pool behind this server's host cache tier: nothing is written to the pool on compute, and a page the host tier drops is put to the pool instead. Covers prompt blocks only. Needs a host tier with no tier below it, a role that writes to the pool, and no cold-page codec. Multimodal requests are not put.",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Host Tier Chain",
+          "type": "boolean"
+        },
         "local_hostname": {
           "anyOf": [
             {

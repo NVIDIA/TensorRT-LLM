@@ -111,6 +111,8 @@ def validate_node_budget(
     may_encode_pages: bool = False,
     staging_bytes_per_direction: Optional[int] = None,
     include_segment: bool = True,
+    chain_bytes_per_rank: int = 0,
+    host_tier_bytes_per_rank: int = 0,
 ) -> None:
     """Reject a segment size this node cannot afford once every rank asks.
 
@@ -138,6 +140,10 @@ def validate_node_budget(
             should be counted against ``available_bytes``. Pass ``False`` after
             ``_open_store()`` has already mounted the segment so current
             ``MemAvailable`` is not double-charged for it.
+        chain_bytes_per_rank: Host memory each rank pins for the host-tier
+            chain's staging or ring; see `HostChain.pinned_bytes`.
+        host_tier_bytes_per_rank: Host memory each rank's KV cache host tier
+            pins when its size is configured explicitly.
     """
     from tensorrt_llm._utils import local_mpi_size
 
@@ -163,6 +169,9 @@ def validate_node_budget(
         # One pool per direction, and a capacity-only rank opens neither.
         directions = int(config.role.loads) + int(config.role.saves)
         staging_claim = ranks_on_node * directions * per_direction
+    staging_claim += ranks_on_node * (
+        max(0, chain_bytes_per_rank) + max(0, host_tier_bytes_per_rank)
+    )
 
     claimed = segment_claim + staging_claim
     if claimed <= 0:
