@@ -88,6 +88,7 @@ class Glm5NextCacheManager(KDAReplayHost, MambaHybridCacheManagerV2):
         kda_replay_num_spec: int | None = None,
         kda_draft_records: bool | None = None,
         kda_mtp_replay: bool | None = None,
+        kda_2fp4_replay: bool = False,
         use_replay_state_update: bool = False,
         model_config: ModelConfig | None = None,
         model: torch.nn.Module | None = None,
@@ -111,6 +112,9 @@ class Glm5NextCacheManager(KDAReplayHost, MambaHybridCacheManagerV2):
             kda_mtp_replay: Whether the model's KDA layers can verify drafts
                 with the KDA MTP replay kernels instead of the fused verify.
                 Resolved from ``model`` when ``None``.
+            kda_2fp4_replay: Whether the recurrent states are packed 2FP4
+                checkpoints replayed by ``KDA2Fp4ReplayState``
+                (``kv_cache_config.mamba_state_config.kda_2fp4_replay``).
             model_config: Model config from ``_create_kv_cache_manager``. When
                 provided, sets the sparse MLA attention geometry (one key-only
                 head of latent + RoPE width) and derives ``index_state_dim`` if
@@ -160,6 +164,7 @@ class Glm5NextCacheManager(KDAReplayHost, MambaHybridCacheManagerV2):
         self._requested_num_spec = kda_replay_num_spec
         self._requested_draft_records = kda_draft_records
         self._kda_mtp_replay = kda_mtp_replay
+        self._kda_2fp4 = kda_2fp4_replay
         self._kda_replay: KDAReplayState | None = None
         self._kda_replay_region: KDAReplayRegion | None = None
         pool_args.setdefault("conv_state_layout", "q_k_v")
