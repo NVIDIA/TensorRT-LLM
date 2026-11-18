@@ -34,7 +34,7 @@ namespace tensorrt_llm::executor::kv_cache
 namespace
 {
 constexpr size_t kMaxSerializedAgentDescBytes = 64ULL * 1024 * 1024;
-}
+} // namespace
 
 void promoteHostLibraryToGlobalScope()
 {
@@ -274,6 +274,7 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
     }
     return AgentDesc{
         std::move(backendAgentDesc), std::move(regions), std::move(bounceHandshake), std::move(dramRegions)};
+
 }
 
 // ── VmmDescSplitter utilities (backend-agnostic, no NIXL dependency) ──
