@@ -14,6 +14,7 @@
 | `kimi_k3_nvfp4__sm_107__dep16` | sm_107 | NVFP4 | generation: attention DP over 16 ranks, MoE EP16, `MEGAMOE_CUTEDSL` |
 | `kimi_k3_nvfp4__sm_107__helix8_moeep8` | sm_107 | NVFP4 | generation: Helix CP8 (TP1, no attention DP, NCCL off for the all-to-all), MoE EP8, `CUTEDSL_FC12` |
 | `kimi_k3_nvfp4__sm_107__helix8_moetp2ep4` | sm_107 | NVFP4 | generation: Helix CP8 as above, MoE TP2 x EP4, `CUTEDSL_FC12` |
+| `kimi_k3_nvfp4__sm_107__helix16_moetp16ep1` | sm_107 | NVFP4 | ultra-low-latency generation: Helix CP16 (TP1, no attention DP, NCCL off for the all-to-all), MoE TP16, `CUTEDSL_FC12`, DSpark 7, at most 4 requests |
 
 ## Blackwell targets (sm_100)
 
@@ -31,11 +32,11 @@ The MXFP4 checkpoint runs on sm_100 on two targets, TP16 with the experts split 
 
 ## Rubin targets (sm_107)
 
-The NVFP4 checkpoint runs on sm_107 only, on four specialized targets, each one layout of the
+The NVFP4 checkpoint runs on sm_107 only, on five specialized targets, each one layout of the
 recipe below. Routing admits exactly these layouts; anything else raises `NoTarget` with the facts
-it saw (`modeling_v2="require"` turns that into an error). The layouts exclude each other, so the
-target never needs the disaggregated role: no target behaves differently by role, and routing
-records none.
+it saw (`modeling_v2="require"` turns that into an error). The Helix16 ULL layout requires a KV cache
+transceiver, MNNVL all-reduce (`AUTO` or `MNNVL`), and a standalone MLA DSpark drafter with Markov
+head weights. It declines an explicit non-generation role, guided decoding, or GEN slot preemption.
 
 The recipe:
 
@@ -55,6 +56,14 @@ The recipe:
   the text config, the blocks (attention residual, KDA, MLA, MoE runtime), and the core and the
   shell with the engine hooks. `weights.py` holds the weight table and its transforms. The two
   helix8 targets each carry their own copy of the helix8 model.
+- The ultra-low-latency target (`helix16_moetp16ep1`) has the same three files. Its constants
+  are its feature profile (`ops/common/k3_ull_features.py`, `K3Features`). Its kernels and
+  OpWrappers are in the family directories, named `*_ull.py` where a family file of the same name
+  differs; its runtime pieces are `ops/common/k3_ull_runtime.py` (the step shell),
+  `ops/cache/k3_ull_cache_manager.py` and `ops/cache/k3_ull_kda_checkpoints.py` (its KV cache
+  manager and KDA checkpoints) and `ops/attention/k3_ull_helix_tail_workspace.py`; its specialized
+  decode kernels live under `kernels/k3r_*/ull/` and `kernels/k3r_comm/`, with
+  source and local changes recorded in `kernels/SOURCE.json`.
 - The targets share code only through the family directories:
   - `kernels/<kind>/`: the kernels. The SM107 ones are `k3r_*`; `k3_*` are the sm_100 targets'.
   - `ops/<kind>/`: their OpWrappers and the runtime pieces several targets and the drafter use
@@ -67,15 +76,18 @@ The recipe:
 
 ### Environment
 
-The SM107 targets and the family code they use read no environment variable
-(`test_kimi_k3_no_env_switches.py`): what a target runs is its constants. Engine-wide decisions
-the targets follow (forced MNNVL all-reduce, the MNNVL test override) come from the engine's
-helpers (`use_mnnvl_fabric_handle`, `MNNVLAllReduce.is_mnnvl`). Of the code the SM107 targets
-use, only `routing.py` reads the deployment's environment, to decline.
+Constants determine what the SM107 targets run. Engine-wide decisions the targets follow
+(forced MNNVL all-reduce, the MNNVL test override) come from the engine's helpers
+(`use_mnnvl_fabric_handle`, `MNNVLAllReduce.is_mnnvl`).
+Of the code the SM107 targets use, `routing.py` reads the deployment's environment to decline
+unsupported deployments. The ultra-low-latency target's step shell reads `CUDA_VISIBLE_DEVICES`
+to map its CUDA device to the physical GPU and pin its executor thread near it.
+`test_kimi_k3_no_env_switches.py` checks these exceptions.
 
 ### Log lines
 
-Each rank logs, at INFO, the target it builds and its constants:
+Each rank logs, at INFO, the target it builds and its constants (the ultra-low-latency target:
+its feature profile):
 
 ```
 Kimi K3 SM107 constants: kimi_k3_nvfp4__sm_107__<layout> (<n>): <field>=<value>, ...
@@ -87,12 +99,12 @@ Kimi K3 SM107 constants: kimi_k3_nvfp4__sm_107__<layout> (<n>): <field>=<value>,
   cover; the single-GPU ones run in the GR100 stage, the CPU ones in `l0_cpu`.
 - **Multi-node disaggregated perf.** QA runs 8k1k disaggregated deployments under
   `tests/scripts/perf/disaggregated/vr200_kimi-k3-nvfp4-dspark_8k1k_*.yaml` (context servers on
-  `tp1`, generation on `dep16`, `helix8_moetp2ep4`, or `helix8_moeep8`), listed in
-  `tests/integration/test_lists/qa/llm_perf_multinode.yml`. These perf deployments set
+  `tp1`, generation on `dep16`, `helix8_moetp2ep4`, `helix8_moeep8`, or `helix16_moetp16ep1`),
+  listed in `tests/integration/test_lists/qa/llm_perf_multinode.yml`. These perf deployments set
   `TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS`, so their output is not an accuracy signal.
-  GSM8K accuracy of the DEP16 deployment is covered by
-  `vr200_kimi-k3-nvfp4-dspark_accuracy_gsm8k_*.yaml` in the same list: it drops that variable,
-  runs only lm_eval (`only_run_accuracy: true`), and QA grades the score against
-  `metadata.accuracy.datasets`. The four SM107 targets stay in `_WAIVED_ACCURACY_TARGETS` in
+  GSM8K accuracy of the DEP16 and Helix16 ULL deployments is covered by
+  `vr200_kimi-k3-nvfp4-dspark_accuracy_gsm8k_*.yaml` in the same list: they drop that variable,
+  run only lm_eval (`only_run_accuracy: true`), and QA grades the score against
+  `metadata.accuracy.datasets`. The five SM107 targets stay in `_WAIVED_ACCURACY_TARGETS` in
   `test_modeling_v2_ci_selection.py` because no CI stage runs their standalone ModelingV2
   accuracy tests.
