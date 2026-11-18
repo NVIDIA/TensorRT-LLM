@@ -25,9 +25,9 @@ from tensorrt_llm.llmapi import ConversationParams as LlmConversationParams
 from tensorrt_llm.llmapi import DisaggregatedParams as LlmDisaggregatedParams
 from tensorrt_llm.serve.openai_protocol.chat import (ChatCompletionRequest,
                                                      ChatCompletionResponse)
-from tensorrt_llm.serve.openai_protocol.common import (ConversationParams,
-                                                       DisaggregatedParams,
-                                                       UsageInfo)
+from tensorrt_llm.serve.openai_protocol.common import (
+    _MULTIMODAL_HANDOFF_FIELDS, ConversationParams, DisaggregatedParams,
+    UsageInfo)
 from tensorrt_llm.serve.openai_protocol.completions import (CompletionRequest,
                                                             CompletionResponse)
 
@@ -157,6 +157,12 @@ def to_disaggregated_params(
     ctx_usage = tllm_disagg_params.ctx_usage
     if ctx_usage is not None and not isinstance(ctx_usage, UsageInfo):
         ctx_usage = UsageInfo.model_validate(ctx_usage)
+    handoff = {}
+    if tllm_disagg_params.request_type == "context_only":
+        handoff = {
+            name: getattr(tllm_disagg_params, name)
+            for name in _MULTIMODAL_HANDOFF_FIELDS
+        }
     return DisaggregatedParams(
         request_type=tllm_disagg_params.request_type,
         first_gen_tokens=tllm_disagg_params.first_gen_tokens,
@@ -176,6 +182,7 @@ def to_disaggregated_params(
         remote_tail_start=tllm_disagg_params.remote_tail_start,
         multimodal_positions=tllm_disagg_params.multimodal_positions,
         multimodal_lengths=tllm_disagg_params.multimodal_lengths,
+        **handoff,
     )
 
 
@@ -184,6 +191,10 @@ def to_llm_disaggregated_params(
     if disaggregated_params is None:
         return None
     ctx_usage = disaggregated_params.ctx_usage
+    handoff = {}
+    if disaggregated_params.request_type == "generation_only":
+        handoff = disaggregated_params.model_dump(
+            include=set(_MULTIMODAL_HANDOFF_FIELDS))
     return LlmDisaggregatedParams(
         request_type=disaggregated_params.request_type,
         first_gen_tokens=disaggregated_params.first_gen_tokens,
@@ -204,6 +215,7 @@ def to_llm_disaggregated_params(
         multimodal_positions=disaggregated_params.multimodal_positions,
         multimodal_lengths=disaggregated_params.multimodal_lengths,
         orig_elapsed_s=disaggregated_params.orig_elapsed_s,
+        **handoff,
     )
 
 
