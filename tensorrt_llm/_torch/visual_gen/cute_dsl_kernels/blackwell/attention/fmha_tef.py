@@ -445,8 +445,12 @@ class BlackwellTefAttentionForward:
             vec_cols *= 2
         self.vec_cols = vec_cols
 
+        # Registers per thread by role; every warp starts with 128 and the softmax warps
+        # wait for what the others give up. Without exact keys the correction warps need
+        # few, and the MMA warp takes what keeps its operand descriptors out of local memory.
         self.num_regs_softmax = 192
-        self.num_regs_correction = 96
+        self.num_regs_correction = 96 if exact_keys > 0 else 64
+        self.num_regs_mma = 32 if exact_keys > 0 else 64
         self.num_regs_other = 32
         self.buffer_align_bytes = 1024
 
@@ -1312,7 +1316,7 @@ class BlackwellTefAttentionForward:
         #  MMA
         # ///////////////////////////////////////////////////////////////////////////////
         if warp_idx == self.mma_warp_id:
-            cute.arch.setmaxregister_decrease(self.num_regs_other)
+            cute.arch.setmaxregister_decrease(self.num_regs_mma)
             tmem.wait_for_alloc()
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tStS, tStS0, tStS1, tOtO0, tOtO1, tOrP0, tOrP1 = make_tmem_tensors(
