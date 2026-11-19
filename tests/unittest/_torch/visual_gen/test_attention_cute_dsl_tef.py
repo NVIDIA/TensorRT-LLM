@@ -30,6 +30,7 @@ from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl.fmha_tef import 
 )
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.attention.fmha_tef import (
     EXACT_LOGIT_CAP,
+    ROW_REFERENCE_MARGIN,
 )
 
 # A score gap below this (relative to the score magnitude) lets the kernel and the model pick
@@ -43,6 +44,11 @@ def _require_blackwell() -> None:
     major, minor = torch.cuda.get_device_capability()
     if f"sm_{major}{minor}a" not in ("sm_100a", "sm_103a"):
         pytest.skip("The TEF attention kernel requires a Blackwell GPU.")
+
+
+def _reference(reference: torch.Tensor, tile_max: torch.Tensor) -> torch.Tensor:
+    """The row reference after a tile whose largest score left in P is `tile_max`."""
+    return torch.where(tile_max > reference, tile_max + ROW_REFERENCE_MARGIN, reference)
 
 
 def _model(quantized: TefQuantized, exact_keys: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -78,7 +84,7 @@ def _model(quantized: TefQuantized, exact_keys: int) -> tuple[torch.Tensor, torc
             runner_up = scores.amax(-1, keepdim=True)
             ambiguous |= (best - runner_up) < _TIE_GAP * (1 + best.abs())
             chosen.append(index)
-        newmax = torch.maximum(maximum, scores.amax(-1, keepdim=True))
+        newmax = _reference(maximum, scores.amax(-1, keepdim=True))
         newmax = newmax.masked_fill(newmax == -torch.inf, 0.0)
         carry = (maximum - newmax).exp()
         den = carry * den
@@ -115,7 +121,7 @@ def _model_pair(quantized: TefQuantized) -> torch.Tensor:
         keys = slice(tile * TILE, (tile + 1) * TILE)
         scores = (qh @ kh[:, :, keys].transpose(-1, -2)) * q_mult
         scores = scores + quantized.k_bias[:, :, None, keys]
-        newmax = torch.maximum(maximum, scores.amax(-1, keepdim=True))
+        newmax = _reference(maximum, scores.amax(-1, keepdim=True))
         carry = (maximum - newmax).exp()
         prob = (scores - newmax).exp()
         den = carry * den + prob.sum(-1, keepdim=True)

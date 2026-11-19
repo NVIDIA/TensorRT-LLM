@@ -109,6 +109,9 @@ TILE = 128
 # weight exp(exact - maximum) is capped at exp(EXACT_LOGIT_CAP) so that the PV accumulator,
 # which also carries MMA_UNIT, stays finite in FP32.
 EXACT_LOGIT_CAP = 60.0
+# Distance (in units of the scores) from a row's largest score to the reference its
+# probabilities are taken against, at the time the reference moves.
+ROW_REFERENCE_MARGIN = 2.0
 # Added (negated) to a score to take it out of P; exp2 of it is 0 and it cannot be reached by
 # a finite score of the kernel's inputs.
 REMOVED_SCORE = 1.0e30
@@ -1932,8 +1935,13 @@ class BlackwellTefAttentionForward:
         if cutlass.const_expr(n == 1):
             # A tile whose only key was removed has no score left.
             tile_max = _select_f32(tile_max < -0.5 * REMOVED_SCORE, neg_inf, tile_max)
+        # The row's reference stays ROW_REFERENCE_MARGIN above the largest score seen when it
+        # last moved, and moves only when a score exceeds it: probabilities stay at or below
+        # 1 and the accumulator is rescaled on few tiles.
         old_row_max = row_max
-        row_max = cute.arch.fmax(row_max, tile_max)
+        row_max = _select_f32(
+            tile_max > row_max, tile_max + Float32(ROW_REFERENCE_MARGIN), row_max
+        )
         row_max = _select_f32(row_max == neg_inf, 0.0, row_max)
         rVec[0] = old_row_max
         rVec[1] = row_max
