@@ -1,0 +1,243 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""NVFP4 attention with exact keys: the CuTe DSL kernel against an FP32 model of its arithmetic."""
+
+import pytest
+import torch
+
+from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl.fmha_tef import (
+    TILE,
+    TefQuantized,
+    cute_dsl_fmha_tef_fwd,
+    nvfp4_pack,
+    nvfp4_unpack,
+    tef_pack,
+    tef_quantize,
+)
+from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.attention.fmha_tef import (
+    EXACT_LOGIT_CAP,
+)
+
+# A score gap below this (relative to the score magnitude) lets the kernel and the model pick
+# different exact keys; such rows are only held to the FP64 bound.
+_TIE_GAP = 1e-4
+
+
+def _require_blackwell() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required for CuTe DSL kernels.")
+    major, minor = torch.cuda.get_device_capability()
+    if f"sm_{major}{minor}a" not in ("sm_100a", "sm_103a"):
+        pytest.skip("The TEF attention kernel requires a Blackwell GPU.")
+
+
+def _model(quantized: TefQuantized, exact_keys: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """The kernel's arithmetic in FP32 from the logical operands.
+
+    Returns the (B, S_q, H_q, D) result and a (B, S_q, H_q) mask of rows where the choice of
+    exact keys hinges on a near tie.
+    """
+    group = quantized.q.shape[2] // quantized.k.shape[2]
+    q = quantized.q.float().transpose(1, 2)
+    k = quantized.k.float().transpose(1, 2).repeat_interleave(group, 1)
+    v = quantized.v.float().transpose(1, 2).repeat_interleave(group, 1)
+    qh = nvfp4_unpack(quantized.q_code, quantized.q_sf).transpose(1, 2)
+    kh = nvfp4_unpack(quantized.k_code, quantized.k_sf).transpose(1, 2).repeat_interleave(group, 1)
+    vh = nvfp4_unpack(quantized.v_code, quantized.v_sf).repeat_interleave(group, 1)
+    q_mult = quantized.q_mult.transpose(1, 2)[..., None]
+    q_shift = quantized.q_shift.transpose(1, 2)[..., None]
+    v_scale = quantized.v_scale.repeat_interleave(group, 1)[:, :, None]
+    v_rscale = quantized.v_rscale.repeat_interleave(group, 1)[:, :, None]
+
+    den = q.new_zeros((*q.shape[:3], 1))
+    out = torch.zeros_like(q)
+    maximum = torch.full_like(den, -torch.inf)
+    ambiguous = torch.zeros_like(den, dtype=torch.bool)
+    for start in range(0, k.shape[2], TILE):
+        keys = slice(start, start + TILE)
+        scores = (qh @ kh[:, :, keys].transpose(-1, -2)) * q_mult
+        scores = scores + quantized.k_bias[:, :, None, keys]
+        chosen = []
+        for _ in range(min(exact_keys, scores.shape[-1])):
+            best, index = scores.max(-1, keepdim=True)
+            scores = scores.scatter(-1, index, -torch.inf)
+            runner_up = scores.amax(-1, keepdim=True)
+            ambiguous |= (best - runner_up) < _TIE_GAP * (1 + best.abs())
+            chosen.append(index)
+        newmax = torch.maximum(maximum, scores.amax(-1, keepdim=True))
+        newmax = newmax.masked_fill(newmax == -torch.inf, 0.0)
+        carry = (maximum - newmax).exp()
+        den = carry * den
+        out = carry * out
+        for index in chosen:
+            k_row = k[:, :, keys].gather(2, index.expand(-1, -1, -1, k.shape[-1]))
+            v_row = v[:, :, keys].gather(2, index.expand(-1, -1, -1, v.shape[-1]))
+            exact = (q * k_row).sum(-1, keepdim=True) * quantized.scale - q_shift
+            weight = (exact - newmax).clamp_max(EXACT_LOGIT_CAP).exp()
+            den = den + weight
+            out = out + weight * v_row * v_rscale
+        prob = (scores - newmax).exp()
+        den = den + prob.sum(-1, keepdim=True)
+        out = out + nvfp4_unpack(*nvfp4_pack(prob)) @ vh[..., keys].transpose(-1, -2)
+        maximum = newmax
+    return (out / den * v_scale).transpose(1, 2), ambiguous.squeeze(-1).transpose(1, 2)
+
+
+def _attention_fp64(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    group = q.shape[2] // k.shape[2]
+    qd = q.double().transpose(1, 2)
+    kd = k.double().transpose(1, 2).repeat_interleave(group, 1)
+    vd = v.double().transpose(1, 2).repeat_interleave(group, 1)
+    weights = (qd @ kd.transpose(-1, -2) * q.shape[-1] ** -0.5).softmax(-1)
+    return (weights @ vd).transpose(1, 2)
+
+
+def _inputs(kind: str, batch: int, queries: int, keys: int, heads_q: int, heads_k: int, seed: int):
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+
+    def randn(*shape):
+        return torch.randn(*shape, generator=generator, device="cuda")
+
+    q = randn(batch, queries, heads_q, 128)
+    k = randn(batch, keys, heads_k, 128)
+    v = randn(batch, keys, heads_k, 128)
+    if kind == "peaked":
+        q = q * 3
+    elif kind == "outliers":
+        for x in (q, k, v):
+            x[randn(*x.shape) > 2.5] *= 30
+    elif kind == "dynamic_range":
+        q = q * (2 * randn(batch, queries, heads_q, 1)).exp()
+        k = k * (1.5 * randn(batch, keys, heads_k, 1)).exp()
+        v = v * (3 * randn(batch, 1, heads_k, 128)).exp() * (2 * randn(batch, keys, 1, 1)).exp()
+    elif kind == "zero_rows":
+        q[:, ::3] = 0
+        k[:, 1::4] = 0
+        v[:, ::5] = 0
+        v[..., 7] = 0
+        q[..., :16] = 0
+    elif kind == "offset":
+        q = q + 2 * randn(batch, 1, heads_q, 128)
+        k = k + 2 * randn(batch, 1, heads_k, 128)
+    elif kind != "gaussian":
+        raise ValueError(kind)
+    return q.bfloat16(), k.bfloat16(), v.bfloat16()
+
+
+def _row_error(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return (a - b).norm(dim=-1) / b.norm(dim=-1).clamp_min(1e-20)
+
+
+def _total_error(a: torch.Tensor, b: torch.Tensor) -> float:
+    return ((a - b).norm() / b.norm().clamp_min(1e-20)).item()
+
+
+def _run(quantized: TefQuantized, exact_keys: int, dtype: torch.dtype) -> torch.Tensor:
+    out = torch.full(quantized.q.shape, torch.nan, dtype=dtype, device=quantized.q.device)
+    cute_dsl_fmha_tef_fwd(tef_pack(quantized), out, exact_keys=exact_keys)
+    torch.cuda.synchronize()
+    return out
+
+
+def compare(kind, shape, exact_keys, seed=0):
+    """Run one case; returns the statistics the tests assert on."""
+    torch.backends.cuda.matmul.allow_tf32 = False
+    q, k, v = _inputs(kind, *shape, seed)
+    quantized = tef_quantize(q, k, v)
+    got = _run(quantized, exact_keys, torch.float32)
+    assert torch.isfinite(got).all()
+    model, ambiguous = _model(quantized, exact_keys)
+    exact = _attention_fp64(q, k, v)
+    row_error = _row_error(got, model)
+    settled = ~ambiguous
+    return dict(
+        rows=row_error.numel(),
+        ambiguous=int(ambiguous.sum()),
+        median=row_error[settled].median().item(),
+        beyond_1e3=int((row_error[settled] > 1e-3).sum()),
+        worst=row_error[settled].max().item(),
+        total=_total_error(got[settled], model[settled]),
+        kernel_vs_fp64=_total_error(got.double(), exact),
+        model_vs_fp64=_total_error(model.double(), exact),
+    )
+
+
+SHAPES = [
+    # batch, queries, keys, query heads, KV heads
+    (1, 128, 128, 1, 1),
+    (1, 256, 256, 1, 1),
+    (1, 1, 1, 1, 1),
+    (1, 5, 3, 2, 1),
+    (1, 300, 200, 1, 1),
+    (2, 130, 257, 4, 2),
+    (1, 77, 640, 2, 2),
+    (3, 257, 129, 6, 2),
+    (1, 512, 1024, 4, 1),
+    (2, 384, 16, 3, 3),
+]
+KINDS = ["gaussian", "peaked", "outliers", "dynamic_range", "zero_rows", "offset"]
+
+
+@pytest.mark.parametrize("exact_keys", [0, 1, 2])
+@pytest.mark.parametrize("shape", SHAPES, ids=lambda s: "x".join(map(str, s)))
+def test_kernel_matches_model_shapes(shape, exact_keys) -> None:
+    _require_blackwell()
+    _assert_matches("gaussian", shape, exact_keys)
+
+
+@pytest.mark.parametrize("exact_keys", [0, 1, 2])
+@pytest.mark.parametrize("kind", KINDS[1:])
+def test_kernel_matches_model_inputs(kind, exact_keys) -> None:
+    _require_blackwell()
+    _assert_matches(kind, (2, 200, 330, 4, 2), exact_keys)
+
+
+def _assert_matches(kind, shape, exact_keys) -> None:
+    stats = compare(kind, shape, exact_keys)
+    # Rows match to FP32 rounding and the exp approximation, except where that rounding
+    # moves a probability across an E2M1 or E4M3 rounding boundary: one code step in one
+    # 16-key block.
+    assert stats["median"] < 1e-5, stats
+    assert stats["beyond_1e3"] <= 0.01 * stats["rows"] + 1, stats
+    assert stats["worst"] < 0.1, stats
+    assert stats["ambiguous"] <= 0.02 * stats["rows"] + 1, stats
+    assert stats["kernel_vs_fp64"] < 1.02 * stats["model_vs_fp64"] + 1e-3, stats
+
+
+@pytest.mark.parametrize("exact_keys", [0, 1])
+def test_bf16_output_is_rounded_fp32_output(exact_keys) -> None:
+    _require_blackwell()
+    q, k, v = _inputs("gaussian", 2, 300, 200, 4, 2, seed=1)
+    quantized = tef_quantize(q, k, v)
+    wide = _run(quantized, exact_keys, torch.float32)
+    narrow = _run(quantized, exact_keys, torch.bfloat16)
+    assert torch.equal(narrow, wide.bfloat16())
+
+
+def test_exact_keys_reduce_error() -> None:
+    _require_blackwell()
+    errors = [compare("peaked", (1, 256, 512, 2, 1), n)["kernel_vs_fp64"] for n in (0, 1, 2)]
+    assert errors[0] > errors[1] > errors[2], errors
+
+
+def test_output_rows_beyond_the_problem_are_untouched() -> None:
+    _require_blackwell()
+    q, k, v = _inputs("gaussian", 1, 130, 70, 1, 1, seed=2)
+    inputs = tef_pack(tef_quantize(q, k, v))
+    guard = torch.full((3, 130, 1, 128), -7.0, dtype=torch.bfloat16, device="cuda")
+    cute_dsl_fmha_tef_fwd(inputs, guard[1:2], exact_keys=1)
+    torch.cuda.synchronize()
+    assert (guard[0] == -7).all() and (guard[2] == -7).all()
+    assert torch.isfinite(guard[1].float()).all()

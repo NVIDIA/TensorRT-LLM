@@ -1,0 +1,2007 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions are met:
+
+# 1. Redistributions of source code must retain the above copyright notice, this
+# list of conditions and the following disclaimer.
+
+# 2. Redistributions in binary form must reproduce the above copyright notice,
+# this list of conditions and the following disclaimer in the documentation
+# and/or other materials provided with the distribution.
+
+# 3. Neither the name of the copyright holder nor the names of its
+# contributors may be used to endorse or promote products derived from
+# this software without specific prior written permission.
+
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+# AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+# DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+# FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+# DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+# SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+# OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+# OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+# ruff: noqa: I001, E501, F841, E712, E741
+
+"""Full attention for head_dim 128 with both products on NVFP4 tensor cores (Blackwell).
+
+Per query row r of query head h and key j, over consecutive 128-key tiles:
+
+    score[r, j] = mma(q4, k4)[r, j] * q_mult[r] + k_bias[h, j]
+    exact[r, j] = dot(q[r], k[j]) * scale - q_shift[r]        (the n largest scores of the tile)
+    p[r, j]     = exp(score[r, j] - m[r]),  m = running maximum of the scores left in P
+    out[r]      = sum_j P4[r, j] * V4[:, j] + sum_exact exp(min(exact - m, 60)) * v[j] * v_rscale
+    answer[r]   = out[r] / den[r] * v_scale
+
+Q4, K4 and V4 arrive packed (E2M1 codes, one E4M3 scale per 16 elements, scales stored times
+2688). P4 is the tile's probabilities packed the same way inside the kernel, with the n exact
+keys removed. n is fixed at compile time.
+
+Warp roles: two softmax warpgroups (one per 128-row half of the 256-row CTA tile) turn scores
+into packed P; the correction warpgroup rescales the PV accumulators when a row maximum moves,
+recomputes the exact keys in FP32 from the original BF16 rows and writes the result; one warp
+issues every tensor-core product; one warp drives TMA loads and one the TMA stores.
+
+Tensor memory (512 columns): QK accumulators S0 [0, 128) and S1 [128, 256), PV accumulators
+O0 [256, 384) and O1 [384, 512). Everything else lives inside the S region of the other
+stage, which that stage has already copied to registers:
+
+    stage 0 (inside S1)   stage 1 (inside S0)   contents
+    [160, 176)            [32, 48)              P codes, 128 FP4 per row
+    [176, 184)            [48, 56)              P scale factors
+    [184, 192)            [56, 64)              V scale factors
+    [224, 240)            [96, 112)             Q and K scale factors
+    row vector of stage 0 at [0, 4), of stage 1 at [128, 132): previous and new row maximum
+    and the in-tile indices of the exact keys (row sum and maximum after the last tile)
+"""
+
+from typing import Tuple
+
+import cuda.bindings.driver as cuda
+
+import cutlass
+import cutlass.cute as cute
+from cutlass.cute.nvgpu import tcgen05
+from cutlass.cute.nvgpu.common import OperandMajorMode
+import cutlass.utils as utils
+import cutlass.pipeline as pipeline
+from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
+import cutlass.utils.blackwell_helpers as sm100_utils
+import cutlass.utils.blockscaled_layout as blockscaled_utils
+from cutlass.cute.typing import Int32, Int64, Float32
+
+from ...helpers import fmha_helpers as fmha_utils
+
+LOG2_E = 1.4426950408889634
+# Stored scale factor = true scale factor * 2688, so each NVFP4 product carries 2688^2.
+SF_UNIT = 2688.0
+MMA_UNIT = SF_UNIT * SF_UNIT
+SF_VEC = 16
+TILE = 128
+# The row maximum tracks the scores that stay in P, so an exact score may exceed it. Its
+# weight exp(exact - maximum) is capped at exp(EXACT_LOGIT_CAP) so that the PV accumulator,
+# which also carries MMA_UNIT, stays finite in FP32.
+EXACT_LOGIT_CAP = 60.0
+
+
+def make_thread_cooperative_group(size: int):
+    return pipeline.CooperativeGroup(pipeline.Agent.Thread, size)
+
+
+def _select_f32(cond, if_value, else_value) -> Float32:
+    return Float32(cutlass.select_(cond, Float32(if_value), Float32(else_value)))
+
+
+def _select_i32(cond, if_value, else_value) -> Int32:
+    return Int32(cutlass.select_(cond, Int32(if_value), Int32(else_value)))
+
+
+def _e4m3_byte(x: Float32) -> Int32:
+    """E4M3 encoding of x (round to nearest even, saturating)."""
+    packed = cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .b16 a;\n"
+        "  cvt.rn.satfinite.e4m3x2.f32 a, {$r0}, {$r0};\n"
+        "  cvt.u32.u16 {$w0}, a;\n"
+        "}",
+        write_only_types=[Int32],
+        read_only_args=[x],
+    )
+    return packed & 0xFF
+
+
+def _e4m3_value(byte: Int32) -> Float32:
+    """Value of a non-negative E4M3 byte."""
+    exponent = byte >> 3
+    mantissa = byte & 7
+    normal = cute.arch.inline_ptx(
+        "mov.b32 {$w0}, {$r0};",
+        write_only_types=[Float32],
+        read_only_args=[((exponent + 120) << 23) | (mantissa << 20)],
+    )
+    subnormal = cute.arch.inline_ptx(
+        "cvt.rn.f32.s32 {$w0}, {$r0};",
+        write_only_types=[Float32],
+        read_only_args=[mantissa],
+    ) * Float32(2.0**-9)
+    return _select_f32(exponent == 0, subnormal, normal)
+
+
+def _e2m1_word(values) -> Int32:
+    """Eight FP32 values to eight E2M1 codes, element i in bits [4i, 4i+4)."""
+    return cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .b8 a, b, c, d;\n"
+        "  .reg .b32 x, y;\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 a, {$r1}, {$r0};\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 b, {$r3}, {$r2};\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 c, {$r5}, {$r4};\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 d, {$r7}, {$r6};\n"
+        "  cvt.u32.u8 x, a;\n"
+        "  cvt.u32.u8 y, b;\n"
+        "  shl.b32 y, y, 8;\n"
+        "  or.b32 x, x, y;\n"
+        "  cvt.u32.u8 y, c;\n"
+        "  shl.b32 y, y, 16;\n"
+        "  or.b32 x, x, y;\n"
+        "  cvt.u32.u8 y, d;\n"
+        "  shl.b32 y, y, 24;\n"
+        "  or.b32 {$w0}, x, y;\n"
+        "}",
+        write_only_types=[Int32],
+        read_only_args=[Float32(v) for v in values],
+    )
+
+
+class BlackwellTefAttentionForward:
+    arch_str: str = "sm_100"
+
+    def __init__(self, exact_keys: int, is_persistent: bool):
+        """
+        :param exact_keys: keys per query row per 128-key tile whose score and value product
+            are recomputed in FP32 from the original rows.
+        :param is_persistent: one CTA per SM walking the work tiles, instead of one CTA per tile.
+        """
+        if exact_keys < 0 or exact_keys > 6:
+            raise ValueError(f"exact_keys must be in [0, 6], got {exact_keys}")
+        self.exact_keys = exact_keys
+        self.is_persistent = is_persistent
+        self.head_dim = 128
+        self.acc_dtype = Float32
+        self.fp4_dtype = cutlass.Float4E2M1FN
+        self.sf_dtype = cutlass.Float8E4M3FN
+        self.cta_tiler = (2 * TILE, TILE, self.head_dim)
+        # (rows, keys, head_dim) and (rows, channels, keys)
+        self.qk_mma_tiler = (TILE, TILE, self.head_dim)
+        self.pv_mma_tiler = (TILE, self.head_dim, TILE)
+        self.cluster_shape_mn = (1, 1)
+
+        self.softmax0_warp_ids = (0, 1, 2, 3)
+        self.softmax1_warp_ids = (4, 5, 6, 7)
+        self.correction_warp_ids = (8, 9, 10, 11)
+        self.mma_warp_id = 12
+        self.load_warp_id = 13
+        self.epilogue_warp_id = 14
+        self.empty_warp_id = 15
+        self.num_tmem_alloc_cols = cute.arch.get_max_tmem_alloc_cols(self.arch_str)
+
+        self.threads_per_warp = 32
+        self.threads_per_cta = self.threads_per_warp * 16
+        self.tmem_alloc_barrier = pipeline.NamedBarrier(
+            barrier_id=2,
+            num_threads=self.threads_per_warp
+            * (
+                1
+                + len(self.softmax0_warp_ids)
+                + len(self.softmax1_warp_ids)
+                + len(self.correction_warp_ids)
+            ),
+        )
+        self.tmem_dealloc_barrier = pipeline.NamedBarrier(
+            barrier_id=7,
+            num_threads=self.threads_per_warp * len(self.correction_warp_ids),
+        )
+
+        self.tmem_s0_offset = 0
+        self.tmem_s1_offset = 128
+        self.tmem_o0_offset = 256
+        self.tmem_o1_offset = 384
+        self.tmem_p0_offset = 160
+        self.tmem_p1_offset = 32
+        self.tmem_p_code_cols = TILE * self.fp4_dtype.width // 32
+        self.tmem_sf_cols = (TILE // 32) * (TILE // 64)
+        self.tmem_qk0_sf_offset = 224
+        self.tmem_qk1_sf_offset = 96
+        self.tmem_vec0_offset = 0
+        self.tmem_vec1_offset = 128
+        vec_cols = 2
+        while vec_cols < 2 + exact_keys:
+            vec_cols *= 2
+        self.vec_cols = vec_cols
+
+        self.num_regs_softmax = 192
+        self.num_regs_correction = 96
+        self.num_regs_other = 32
+        self.buffer_align_bytes = 1024
+
+        self.q_stage = 2
+        self.kv_stage = 3
+        self.epi_stage = 2
+
+    @cute.jit
+    def __call__(
+        self,
+        q4_tensor: cute.Tensor,
+        k4_tensor: cute.Tensor,
+        q_sf_tensor: cute.Tensor,
+        k_sf_tensor: cute.Tensor,
+        v4_tensor: cute.Tensor,
+        v_sf_tensor: cute.Tensor,
+        q_tensor: cute.Tensor,
+        k_tensor: cute.Tensor,
+        v_tensor: cute.Tensor,
+        q_mult_tensor: cute.Tensor,
+        q_shift_tensor: cute.Tensor,
+        k_bias_tensor: cute.Tensor,
+        v_scale_tensor: cute.Tensor,
+        v_rscale_tensor: cute.Tensor,
+        o_tensor: cute.Tensor,
+        problem_size: Tuple[Int32, Int32, Int32, Int32, Int32],
+        scale: Float32,
+        stream: cuda.CUstream,
+    ):
+        """Launch the kernel. Only the base pointers of the tensors are used.
+
+        With s_kp = s_k rounded up to 128, h_q = h_k * h_r (query head index = h_k index * h_r
+        + h_r index), every tensor contiguous, 16-byte aligned and not aliasing the output:
+
+        :param q4_tensor: (b, s_q, h_q, 64) bytes, FP4 codes, element 2i in the low nibble of byte i
+        :param k4_tensor: (b, s_k, h_k, 64) bytes, same packing
+        :param q_sf_tensor: E4M3 scales of Q in the tcgen05 block layout over (rows, head_dim),
+            rows padded to 128, one block sequence per (b, h_q)
+        :param k_sf_tensor: same for K per (b, h_k)
+        :param v4_tensor: (b, h_k, 128, s_kp / 2) bytes, FP4 codes with keys contiguous per channel
+        :param v_sf_tensor: E4M3 scales of V in the block layout over (channels, keys) per (b, h_k)
+        :param q_tensor: (b, s_q, h_q, 128) BF16 original queries
+        :param k_tensor: (b, s_k, h_k, 128) BF16 original keys
+        :param v_tensor: (b, s_k, h_k, 128) BF16 original values
+        :param q_mult_tensor: (b, s_q, h_q) FP32
+        :param q_shift_tensor: (b, s_q, h_q) FP32
+        :param k_bias_tensor: (b, h_q, s_kp) FP32, -inf for keys >= s_k
+        :param v_scale_tensor: (b, h_k, 128) FP32
+        :param v_rscale_tensor: (b, h_k, 128) FP32
+        :param o_tensor: (b, s_q, h_q, 128) BF16 output
+        :param problem_size: (b, s_q, s_k, h_q, h_k)
+        :param scale: softmax scale of the exact scores
+        """
+        b, s_q, s_k, h_q, h_k = problem_size
+        h_r = h_q // h_k
+        d = self.head_dim
+        s_kp = (s_k + TILE - 1) // TILE * TILE
+        self.o_dtype = o_tensor.element_type
+        if cutlass.const_expr(q4_tensor.element_type != self.fp4_dtype):
+            raise TypeError("Q codes must be Float4E2M1FN")
+        if cutlass.const_expr(q_sf_tensor.element_type != self.sf_dtype):
+            raise TypeError("scale factors must be Float8E4M3FN")
+
+        heads = ((h_r, h_k), b)
+        q4 = cute.make_tensor(
+            q4_tensor.iterator,
+            cute.make_layout((s_q, d, heads), stride=(d * h_q, 1, ((d, d * h_r), d * h_q * s_q))),
+        )
+        k4 = cute.make_tensor(
+            k4_tensor.iterator,
+            cute.make_layout((s_k, d, heads), stride=(d * h_k, 1, ((0, d), d * h_k * s_k))),
+        )
+        q_sf = cute.make_tensor(
+            q_sf_tensor.iterator, blockscaled_utils.tile_atom_to_shape_SF(q4.shape, SF_VEC)
+        )
+        k_sf = cute.make_tensor(
+            k_sf_tensor.iterator,
+            blockscaled_utils.tile_atom_to_shape_SF((s_k, d, (h_k, b)), SF_VEC),
+        )
+        v4 = cute.make_tensor(
+            v4_tensor.iterator,
+            cute.make_layout((d, s_kp, heads), stride=(s_kp, 1, ((0, d * s_kp), d * s_kp * h_k))),
+        )
+        v_sf = cute.make_tensor(
+            v_sf_tensor.iterator,
+            blockscaled_utils.tile_atom_to_shape_SF((d, s_kp, (h_k, b)), SF_VEC),
+        )
+        o = cute.make_tensor(
+            o_tensor.iterator,
+            cute.make_layout((s_q, d, heads), stride=(d * h_q, 1, ((d, d * h_r), d * h_q * s_q))),
+        )
+        mQ = cute.make_tensor(q_tensor.iterator, o.layout)
+        mK = cute.make_tensor(
+            k_tensor.iterator,
+            cute.make_layout((s_k, d, heads), stride=(d * h_k, 1, ((0, d), d * h_k * s_k))),
+        )
+        mV = cute.make_tensor(v_tensor.iterator, mK.layout)
+        per_query = cute.make_layout((s_q, heads), stride=(h_q, ((1, h_r), h_q * s_q)))
+        mQMult = cute.make_tensor(q_mult_tensor.iterator, per_query)
+        mQShift = cute.make_tensor(q_shift_tensor.iterator, per_query)
+        mKBias = cute.make_tensor(
+            k_bias_tensor.iterator,
+            cute.make_layout((s_kp, heads), stride=(1, ((s_kp, s_kp * h_r), s_kp * h_q))),
+        )
+        per_channel = cute.make_layout((d, heads), stride=(1, ((0, d), d * h_k)))
+        mVScale = cute.make_tensor(v_scale_tensor.iterator, per_channel)
+        mVRScale = cute.make_tensor(v_rscale_tensor.iterator, per_channel)
+
+        self.tile_sched_params, grid = fmha_utils.compute_grid(
+            cute.shape((s_q, d, heads)), self.cta_tiler, self.is_persistent
+        )
+        self.o_layout = utils.LayoutEnum.from_tensor(o)
+
+        cta_group = tcgen05.CtaGroup.ONE
+        qk_tiled_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
+            self.fp4_dtype,
+            self.fp4_dtype,
+            OperandMajorMode.K,
+            OperandMajorMode.K,
+            self.sf_dtype,
+            SF_VEC,
+            cta_group,
+            self.qk_mma_tiler[:2],
+        )
+        pv_tiled_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
+            self.fp4_dtype,
+            self.fp4_dtype,
+            OperandMajorMode.K,
+            OperandMajorMode.K,
+            self.sf_dtype,
+            SF_VEC,
+            cta_group,
+            self.pv_mma_tiler[:2],
+            tcgen05.OperandSource.TMEM,
+        )
+
+        self.cluster_shape_mnk = (*self.cluster_shape_mn, 1)
+        self.cluster_layout_vmnk = cute.tiled_divide(
+            cute.make_layout(self.cluster_shape_mnk), (qk_tiled_mma.thr_id.shape,)
+        )
+        self.epi_tile = self.pv_mma_tiler[:2]
+
+        q_smem_layout_staged = sm100_utils.make_smem_layout_a(
+            qk_tiled_mma, self.qk_mma_tiler, self.fp4_dtype, self.q_stage
+        )
+        k_smem_layout_staged = sm100_utils.make_smem_layout_b(
+            qk_tiled_mma, self.qk_mma_tiler, self.fp4_dtype, self.kv_stage
+        )
+        v_smem_layout_staged = sm100_utils.make_smem_layout_b(
+            pv_tiled_mma, self.pv_mma_tiler, self.fp4_dtype, self.kv_stage
+        )
+        q_sf_smem_layout_staged = blockscaled_utils.make_smem_layout_sfa(
+            qk_tiled_mma, self.qk_mma_tiler, SF_VEC, self.q_stage
+        )
+        k_sf_smem_layout_staged = blockscaled_utils.make_smem_layout_sfb(
+            qk_tiled_mma, self.qk_mma_tiler, SF_VEC, self.kv_stage
+        )
+        v_sf_smem_layout_staged = blockscaled_utils.make_smem_layout_sfb(
+            pv_tiled_mma, self.pv_mma_tiler, SF_VEC, self.kv_stage
+        )
+        # One stage per softmax warpgroup.
+        p_sf_smem_layout_staged = blockscaled_utils.make_smem_layout_sfa(
+            pv_tiled_mma, self.pv_mma_tiler, SF_VEC, 2
+        )
+        p_tmem_layout_staged = sm100_utils.make_smem_layout_a(
+            pv_tiled_mma, self.pv_mma_tiler, self.fp4_dtype, 1
+        )
+        o_smem_layout_staged = sm100_utils.make_smem_layout_epi(
+            self.o_dtype, self.o_layout, self.epi_tile, self.epi_stage
+        )
+        # K and V tiles alternate in the same staged buffers.
+        if cutlass.const_expr(
+            cute.cosize(k_smem_layout_staged) != cute.cosize(v_smem_layout_staged)
+            or cute.cosize(k_sf_smem_layout_staged) != cute.cosize(v_sf_smem_layout_staged)
+        ):
+            raise RuntimeError("K and V tiles must have the same shared-memory footprint")
+
+        tma_load_op = cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp(cta_group)
+        tma_store_op = cute.nvgpu.cpasync.CopyBulkTensorTileS2GOp()
+        cluster_shape = self.cluster_layout_vmnk.shape
+
+        q_smem_layout = cute.select(q_smem_layout_staged, mode=[0, 1, 2])
+        tma_atom_q, tma_tensor_q = cute.nvgpu.make_tiled_tma_atom_A(
+            tma_load_op, q4, q_smem_layout, self.qk_mma_tiler, qk_tiled_mma, cluster_shape
+        )
+        q_sf_smem_layout = cute.slice_(q_sf_smem_layout_staged, (None, None, None, 0))
+        tma_atom_q_sf, tma_tensor_q_sf = cute.nvgpu.make_tiled_tma_atom_A(
+            tma_load_op,
+            q_sf,
+            q_sf_smem_layout,
+            self.qk_mma_tiler,
+            qk_tiled_mma,
+            cluster_shape,
+            internal_type=cutlass.Int16,
+        )
+        k_smem_layout = cute.select(k_smem_layout_staged, mode=[0, 1, 2])
+        tma_atom_k, tma_tensor_k = cute.nvgpu.make_tiled_tma_atom_B(
+            tma_load_op, k4, k_smem_layout, self.qk_mma_tiler, qk_tiled_mma, cluster_shape
+        )
+        k_sf_smem_layout = cute.slice_(k_sf_smem_layout_staged, (None, None, None, 0))
+        tma_atom_k_sf, tma_tensor_k_sf = cute.nvgpu.make_tiled_tma_atom_B(
+            tma_load_op,
+            k_sf,
+            k_sf_smem_layout,
+            self.qk_mma_tiler,
+            qk_tiled_mma,
+            cluster_shape,
+            internal_type=cutlass.Int16,
+        )
+        v_smem_layout = cute.select(v_smem_layout_staged, mode=[0, 1, 2])
+        tma_atom_v, tma_tensor_v = cute.nvgpu.make_tiled_tma_atom_B(
+            tma_load_op, v4, v_smem_layout, self.pv_mma_tiler, pv_tiled_mma, cluster_shape
+        )
+        v_sf_smem_layout = cute.slice_(v_sf_smem_layout_staged, (None, None, None, 0))
+        tma_atom_v_sf, tma_tensor_v_sf = cute.nvgpu.make_tiled_tma_atom_B(
+            tma_load_op,
+            v_sf,
+            v_sf_smem_layout,
+            self.pv_mma_tiler,
+            pv_tiled_mma,
+            cluster_shape,
+            internal_type=cutlass.Int16,
+        )
+        o_smem_layout = cute.select(o_smem_layout_staged, mode=[0, 1])
+        tma_atom_o, tma_tensor_o = cute.nvgpu.cpasync.make_tiled_tma_atom(
+            tma_store_op, o, o_smem_layout, self.epi_tile
+        )
+
+        self.tma_copy_q_bytes = cute.size_in_bytes(
+            self.fp4_dtype, q_smem_layout
+        ) + cute.size_in_bytes(self.sf_dtype, q_sf_smem_layout)
+        self.tma_copy_k_bytes = cute.size_in_bytes(
+            self.fp4_dtype, k_smem_layout
+        ) + cute.size_in_bytes(self.sf_dtype, k_sf_smem_layout)
+        self.tma_copy_v_bytes = cute.size_in_bytes(
+            self.fp4_dtype, v_smem_layout
+        ) + cute.size_in_bytes(self.sf_dtype, v_sf_smem_layout)
+
+        @cute.struct
+        class SharedStorage:
+            load_q_mbar_ptr: cute.struct.MemRange[Int64, self.q_stage * 2]
+            load_kv_mbar_ptr: cute.struct.MemRange[Int64, self.kv_stage * 2]
+            mma_s0_mbar_ptr: cute.struct.MemRange[Int64, 2]
+            mma_s1_mbar_ptr: cute.struct.MemRange[Int64, 2]
+            p0_mma_mbar_ptr: cute.struct.MemRange[Int64, 2]
+            p1_mma_mbar_ptr: cute.struct.MemRange[Int64, 2]
+            s0_corr_mbar_ptr: cute.struct.MemRange[Int64, 2]
+            s1_corr_mbar_ptr: cute.struct.MemRange[Int64, 2]
+            corr_epi_mbar_ptr: cute.struct.MemRange[Int64, self.epi_stage * 2]
+            mma_corr_mbar_ptr: cute.struct.MemRange[Int64, 2 * 2]
+            s0_p1_inplace_barrier_ptr: cute.struct.MemRange[Int64, 2]
+            s1_p0_inplace_barrier_ptr: cute.struct.MemRange[Int64, 2]
+            qk_sf_inplace_0_barrier_ptr: cute.struct.MemRange[Int64, 2]
+            qk_sf_inplace_1_barrier_ptr: cute.struct.MemRange[Int64, 2]
+            tmem_holding_buf: Int32
+            sO: cute.struct.Align[
+                cute.struct.MemRange[self.o_dtype, cute.cosize(o_smem_layout_staged)],
+                self.buffer_align_bytes,
+            ]
+            sQ: cute.struct.Align[
+                cute.struct.MemRange[self.fp4_dtype, cute.cosize(q_smem_layout_staged)],
+                self.buffer_align_bytes,
+            ]
+            sQSF: cute.struct.Align[
+                cute.struct.MemRange[self.sf_dtype, cute.cosize(q_sf_smem_layout_staged)],
+                self.buffer_align_bytes,
+            ]
+            sK: cute.struct.Align[
+                cute.struct.MemRange[self.fp4_dtype, cute.cosize(k_smem_layout_staged)],
+                self.buffer_align_bytes,
+            ]
+            sKSF: cute.struct.Align[
+                cute.struct.MemRange[self.sf_dtype, cute.cosize(k_sf_smem_layout_staged)],
+                self.buffer_align_bytes,
+            ]
+            sPSF: cute.struct.Align[
+                cute.struct.MemRange[self.sf_dtype, cute.cosize(p_sf_smem_layout_staged)],
+                self.buffer_align_bytes,
+            ]
+
+        self.shared_storage = SharedStorage
+
+        self.kernel(
+            qk_tiled_mma,
+            pv_tiled_mma,
+            tma_atom_q,
+            tma_tensor_q,
+            tma_atom_q_sf,
+            tma_tensor_q_sf,
+            tma_atom_k,
+            tma_tensor_k,
+            tma_atom_k_sf,
+            tma_tensor_k_sf,
+            tma_atom_v,
+            tma_tensor_v,
+            tma_atom_v_sf,
+            tma_tensor_v_sf,
+            tma_atom_o,
+            tma_tensor_o,
+            mQ,
+            mK,
+            mV,
+            mQMult,
+            mQShift,
+            mKBias,
+            mVScale,
+            mVRScale,
+            s_q,
+            s_k,
+            scale,
+            q_smem_layout_staged,
+            k_smem_layout_staged,
+            v_smem_layout_staged,
+            q_sf_smem_layout_staged,
+            k_sf_smem_layout_staged,
+            v_sf_smem_layout_staged,
+            p_sf_smem_layout_staged,
+            p_tmem_layout_staged,
+            o_smem_layout_staged,
+            self.tile_sched_params,
+        ).launch(
+            grid=grid,
+            block=[self.threads_per_cta, 1, 1],
+            cluster=self.cluster_shape_mnk,
+            stream=stream,
+            min_blocks_per_mp=1,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        qk_tiled_mma: cute.TiledMma,
+        pv_tiled_mma: cute.TiledMma,
+        tma_atom_q: cute.CopyAtom,
+        mQ4: cute.Tensor,
+        tma_atom_q_sf: cute.CopyAtom,
+        mQSF: cute.Tensor,
+        tma_atom_k: cute.CopyAtom,
+        mK4: cute.Tensor,
+        tma_atom_k_sf: cute.CopyAtom,
+        mKSF: cute.Tensor,
+        tma_atom_v: cute.CopyAtom,
+        mV4: cute.Tensor,
+        tma_atom_v_sf: cute.CopyAtom,
+        mVSF: cute.Tensor,
+        tma_atom_o: cute.CopyAtom,
+        mO: cute.Tensor,
+        mQ: cute.Tensor,
+        mK: cute.Tensor,
+        mV: cute.Tensor,
+        mQMult: cute.Tensor,
+        mQShift: cute.Tensor,
+        mKBias: cute.Tensor,
+        mVScale: cute.Tensor,
+        mVRScale: cute.Tensor,
+        seqlen_q: Int32,
+        seqlen_k: Int32,
+        scale: Float32,
+        q_smem_layout_staged: cute.ComposedLayout,
+        k_smem_layout_staged: cute.ComposedLayout,
+        v_smem_layout_staged: cute.ComposedLayout,
+        q_sf_smem_layout_staged: cute.Layout,
+        k_sf_smem_layout_staged: cute.Layout,
+        v_sf_smem_layout_staged: cute.Layout,
+        p_sf_smem_layout_staged: cute.Layout,
+        p_tmem_layout_staged: cute.ComposedLayout,
+        o_smem_layout_staged: cute.ComposedLayout,
+        tile_sched_params: fmha_utils.FmhaStaticTileSchedulerParams,
+    ):
+        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        tidx, _, _ = cute.arch.thread_idx()
+
+        if warp_idx == self.load_warp_id:
+            cute.nvgpu.cpasync.prefetch_descriptor(tma_atom_q)
+            cute.nvgpu.cpasync.prefetch_descriptor(tma_atom_q_sf)
+            cute.nvgpu.cpasync.prefetch_descriptor(tma_atom_k)
+            cute.nvgpu.cpasync.prefetch_descriptor(tma_atom_k_sf)
+            cute.nvgpu.cpasync.prefetch_descriptor(tma_atom_v)
+            cute.nvgpu.cpasync.prefetch_descriptor(tma_atom_v_sf)
+            cute.nvgpu.cpasync.prefetch_descriptor(tma_atom_o)
+
+        smem = utils.SmemAllocator()
+        storage = smem.allocate(self.shared_storage)
+
+        warp_threads = self.threads_per_warp
+        softmax_threads = warp_threads * len(self.softmax0_warp_ids)
+        corr_threads = warp_threads * len(self.correction_warp_ids)
+        mma_group = make_thread_cooperative_group(1)
+
+        load_q_producer, load_q_consumer = pipeline.PipelineTmaUmma.create(
+            num_stages=self.q_stage,
+            producer_group=make_thread_cooperative_group(1),
+            consumer_group=mma_group,
+            tx_count=self.tma_copy_q_bytes,
+            barrier_storage=storage.load_q_mbar_ptr.data_ptr(),
+            defer_sync=True,
+        ).make_participants()
+        load_kv_producer, load_kv_consumer = pipeline.PipelineTmaUmma.create(
+            num_stages=self.kv_stage,
+            producer_group=make_thread_cooperative_group(1),
+            consumer_group=mma_group,
+            tx_count=self.tma_copy_k_bytes,
+            barrier_storage=storage.load_kv_mbar_ptr.data_ptr(),
+            defer_sync=True,
+        ).make_participants()
+        load_kv_full_mbar_ptr = storage.load_kv_mbar_ptr.data_ptr()
+        load_kv_empty_mbar_ptr = load_kv_full_mbar_ptr + self.kv_stage
+        mma_s0_producer, mma_s0_consumer = pipeline.PipelineUmmaAsync.create(
+            num_stages=1,
+            producer_group=mma_group,
+            consumer_group=make_thread_cooperative_group(softmax_threads),
+            barrier_storage=storage.mma_s0_mbar_ptr.data_ptr(),
+            defer_sync=True,
+        ).make_participants()
+        mma_s1_producer, mma_s1_consumer = pipeline.PipelineUmmaAsync.create(
+            num_stages=1,
+            producer_group=mma_group,
+            consumer_group=make_thread_cooperative_group(softmax_threads),
+            barrier_storage=storage.mma_s1_mbar_ptr.data_ptr(),
+            defer_sync=True,
+        ).make_participants()
+        p0_mma_producer, p0_mma_consumer = pipeline.PipelineAsyncUmma.create(
+            num_stages=1,
+            producer_group=make_thread_cooperative_group(softmax_threads),
+            consumer_group=mma_group,
+            barrier_storage=storage.p0_mma_mbar_ptr.data_ptr(),
+            defer_sync=True,
+        ).make_participants()
+        p1_mma_producer, p1_mma_consumer = pipeline.PipelineAsyncUmma.create(
+            num_stages=1,
+            producer_group=make_thread_cooperative_group(softmax_threads),
+            consumer_group=mma_group,
+            barrier_storage=storage.p1_mma_mbar_ptr.data_ptr(),
+            defer_sync=True,
+        ).make_participants()
+        # The row vector of a stage sits in that stage's S columns, so the MMA warp joins the
+        # softmax warpgroup as a producer: the next QK product waits until the vector was read.
+        s0_corr_producer, s0_corr_consumer = pipeline.PipelineAsync.create(
+            num_stages=1,
+            producer_group=make_thread_cooperative_group(softmax_threads + warp_threads),
+            consumer_group=make_thread_cooperative_group(corr_threads),
+            barrier_storage=storage.s0_corr_mbar_ptr.data_ptr(),
+            defer_sync=True,
+        ).make_participants()
+        s1_corr_producer, s1_corr_consumer = pipeline.PipelineAsync.create(
+            num_stages=1,
+            producer_group=make_thread_cooperative_group(softmax_threads + warp_threads),
+            consumer_group=make_thread_cooperative_group(corr_threads),
+            barrier_storage=storage.s1_corr_mbar_ptr.data_ptr(),
+            defer_sync=True,
+        ).make_participants()
+        corr_epi_producer, corr_epi_consumer = pipeline.PipelineAsync.create(
+            num_stages=self.epi_stage,
+            producer_group=make_thread_cooperative_group(corr_threads),
+            consumer_group=make_thread_cooperative_group(warp_threads),
+            barrier_storage=storage.corr_epi_mbar_ptr.data_ptr(),
+            defer_sync=True,
+        ).make_participants()
+        mma_corr_producer, mma_corr_consumer = pipeline.PipelineUmmaAsync.create(
+            num_stages=2,
+            producer_group=mma_group,
+            consumer_group=make_thread_cooperative_group(corr_threads),
+            barrier_storage=storage.mma_corr_mbar_ptr.data_ptr(),
+            defer_sync=True,
+        ).make_participants()
+        # Softmax0 signals after copying S0 to registers (P1 and its scale factors may then
+        # overwrite S0 columns), and the other way around.
+        s0_p1_inplace_producer, s0_p1_inplace_consumer = pipeline.PipelineAsync.create(
+            num_stages=1,
+            producer_group=make_thread_cooperative_group(softmax_threads),
+            consumer_group=make_thread_cooperative_group(softmax_threads),
+            barrier_storage=storage.s0_p1_inplace_barrier_ptr.data_ptr(),
+            defer_sync=True,
+        ).make_participants()
+        s1_p0_inplace_producer, s1_p0_inplace_consumer = pipeline.PipelineAsync.create(
+            num_stages=1,
+            producer_group=make_thread_cooperative_group(softmax_threads),
+            consumer_group=make_thread_cooperative_group(softmax_threads),
+            barrier_storage=storage.s1_p0_inplace_barrier_ptr.data_ptr(),
+            defer_sync=True,
+        ).make_participants()
+        # Same for the Q/K scale factors of stage j, copied into S(1-j) by the MMA warp.
+        qk_sf_inplace_0_producer, qk_sf_inplace_0_consumer = pipeline.PipelineAsync.create(
+            num_stages=1,
+            producer_group=make_thread_cooperative_group(softmax_threads),
+            consumer_group=mma_group,
+            barrier_storage=storage.qk_sf_inplace_0_barrier_ptr.data_ptr(),
+            defer_sync=True,
+        ).make_participants()
+        qk_sf_inplace_1_producer, qk_sf_inplace_1_consumer = pipeline.PipelineAsync.create(
+            num_stages=1,
+            producer_group=make_thread_cooperative_group(softmax_threads),
+            consumer_group=mma_group,
+            barrier_storage=storage.qk_sf_inplace_1_barrier_ptr.data_ptr(),
+            defer_sync=True,
+        ).make_participants()
+        tmem = utils.TmemAllocator(
+            storage.tmem_holding_buf.ptr,
+            barrier_for_retrieve=self.tmem_alloc_barrier,
+            allocator_warp_id=self.correction_warp_ids[0],
+            arch=self.arch_str,
+        )
+        pipeline_init_arrive(is_relaxed=True)
+
+        sQ = storage.sQ.get_tensor(q_smem_layout_staged.outer, swizzle=q_smem_layout_staged.inner)
+        sQSF = storage.sQSF.get_tensor(q_sf_smem_layout_staged)
+        sK = storage.sK.get_tensor(k_smem_layout_staged.outer, swizzle=k_smem_layout_staged.inner)
+        sKSF = storage.sKSF.get_tensor(k_sf_smem_layout_staged)
+        sV = storage.sK.get_tensor(v_smem_layout_staged.outer, swizzle=v_smem_layout_staged.inner)
+        sVSF = storage.sKSF.get_tensor(v_sf_smem_layout_staged)
+        sPSF = storage.sPSF.get_tensor(p_sf_smem_layout_staged)
+        sO = storage.sO.get_tensor(o_smem_layout_staged.outer, swizzle=o_smem_layout_staged.inner)
+        # Word view of the P scale factors: stage, 64-key atom, row % 32, row // 32.
+        sPSF_words = cute.make_tensor(
+            cute.recast_ptr(sPSF.iterator, dtype=Int32),
+            cute.make_layout((4, 32, 2, 2), stride=(1, 4, 128, 256)),
+        )
+
+        qk_thr_mma = qk_tiled_mma.get_slice(0)
+        pv_thr_mma = pv_tiled_mma.get_slice(0)
+        tSrQ = qk_thr_mma.make_fragment_A(sQ)
+        tSrK = qk_thr_mma.make_fragment_B(sK)
+        tOrV = pv_thr_mma.make_fragment_B(sV)
+
+        def make_tmem_tensors(self, qk_thr_mma, pv_thr_mma, p_tmem_layout_staged, tmem_ptr):
+            qk_acc_shape = qk_thr_mma.partition_shape_C(self.qk_mma_tiler[:2])
+            tStS_fake = qk_thr_mma.make_fragment_C(qk_acc_shape)
+            tStS = cute.make_tensor(tmem_ptr + self.tmem_s0_offset, tStS_fake.layout)
+            pv_acc_shape = pv_thr_mma.partition_shape_C(self.pv_mma_tiler[:2])
+            tOtO = pv_thr_mma.make_fragment_C(pv_acc_shape)
+            tStS0 = cute.make_tensor(tmem_ptr + self.tmem_s0_offset, tStS.layout)
+            tStS1 = cute.make_tensor(tmem_ptr + self.tmem_s1_offset, tStS.layout)
+            tOtO0 = cute.make_tensor(tmem_ptr + self.tmem_o0_offset, tOtO.layout)
+            tOtO1 = cute.make_tensor(tmem_ptr + self.tmem_o1_offset, tOtO.layout)
+            tP = cute.make_tensor(tStS.iterator, p_tmem_layout_staged.outer)
+            tOrP = pv_thr_mma.make_fragment_A(tP)[None, None, None, 0]
+            tOrP0 = cute.make_tensor(
+                cute.recast_ptr(tmem_ptr + self.tmem_p0_offset, dtype=tOrP.dtype), tOrP.layout
+            )
+            tOrP1 = cute.make_tensor(
+                cute.recast_ptr(tmem_ptr + self.tmem_p1_offset, dtype=tOrP.dtype), tOrP.layout
+            )
+            return tStS, tStS0, tStS1, tOtO0, tOtO1, tOrP0, tOrP1
+
+        tile_sched = fmha_utils.create_fmha_static_tile_scheduler(
+            tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim()
+        )
+        work_tile = tile_sched.initial_work_tile_info()
+        pipeline_init_wait()
+        kv_tiles = (seqlen_k + TILE - 1) // TILE
+
+        # ///////////////////////////////////////////////////////////////////////////////
+        #  EMPTY
+        # ///////////////////////////////////////////////////////////////////////////////
+        if warp_idx == self.empty_warp_id:
+            cute.arch.setmaxregister_decrease(self.num_regs_other)
+
+        # ///////////////////////////////////////////////////////////////////////////////
+        #  LOAD
+        # ///////////////////////////////////////////////////////////////////////////////
+        if warp_idx == self.load_warp_id:
+            cute.arch.setmaxregister_decrease(self.num_regs_other)
+            while work_tile.is_valid_tile:
+                curr_block_coord = work_tile.tile_idx
+                gQ = cute.flat_divide(mQ4, cute.select(self.qk_mma_tiler, mode=[0, 2]))
+                tQsQ, tQgQ_all = cute.nvgpu.cpasync.tma_partition(
+                    tma_atom_q,
+                    0,
+                    cute.make_layout(1),
+                    cute.group_modes(sQ, 0, 3),
+                    cute.group_modes(qk_thr_mma.partition_A(gQ), 0, 3),
+                )
+                tQgQ = tQgQ_all[None, None, 0, curr_block_coord[2]]
+                gQSF = cute.local_tile(
+                    mQSF, cute.select(self.qk_mma_tiler, mode=[0, 2]), (None, None, None)
+                )
+                tQsQSF, tQgQSF_all = cute.nvgpu.cpasync.tma_partition(
+                    tma_atom_q_sf,
+                    0,
+                    cute.make_layout(1),
+                    cute.group_modes(sQSF, 0, 3),
+                    cute.group_modes(qk_thr_mma.partition_A(gQSF), 0, 3),
+                )
+                tQsQSF = cute.filter_zeros(tQsQSF)
+                tQgQSF_all = cute.filter_zeros(tQgQSF_all)
+                # The scale-factor layouts flatten the head and batch modes; rebuild the
+                # linear index (h_r, h_k, b for Q; h_k, b for K and V).
+                sf_l_q = cute.make_layout(
+                    mQ4.shape[2],
+                    stride=((1, mQ4.shape[2][0][0]), cute.size(mQ4.shape[2][0])),
+                )(curr_block_coord[2])
+                sf_l_k = cute.make_layout(mK4.shape[2], stride=((0, 1), mK4.shape[2][0][1]))(
+                    curr_block_coord[2]
+                )
+                tQgQSF = tQgQSF_all[None, None, 0, sf_l_q]
+                gK = cute.flat_divide(mK4, cute.select(self.qk_mma_tiler, mode=[1, 2]))
+                tKsK, tKgK_all = cute.nvgpu.cpasync.tma_partition(
+                    tma_atom_k,
+                    0,
+                    cute.make_layout(1),
+                    cute.group_modes(sK, 0, 3),
+                    cute.group_modes(qk_thr_mma.partition_B(gK), 0, 3),
+                )
+                tKgK = tKgK_all[None, None, 0, curr_block_coord[2]]
+                gKSF = cute.local_tile(
+                    mKSF, cute.select(self.qk_mma_tiler, mode=[1, 2]), (None, None, None)
+                )
+                tKsKSF, tKgKSF_all = cute.nvgpu.cpasync.tma_partition(
+                    tma_atom_k_sf,
+                    0,
+                    cute.make_layout(1),
+                    cute.group_modes(sKSF, 0, 3),
+                    cute.group_modes(qk_thr_mma.partition_B(gKSF), 0, 3),
+                )
+                tKsKSF = cute.filter_zeros(tKsKSF)
+                tKgKSF_all = cute.filter_zeros(tKgKSF_all)
+                tKgKSF = tKgKSF_all[None, None, 0, sf_l_k]
+                gV = cute.flat_divide(mV4, cute.select(self.pv_mma_tiler, mode=[1, 2]))
+                tVsV, tVgV_all = cute.nvgpu.cpasync.tma_partition(
+                    tma_atom_v,
+                    0,
+                    cute.make_layout(1),
+                    cute.group_modes(sV, 0, 3),
+                    cute.group_modes(pv_thr_mma.partition_B(gV), 0, 3),
+                )
+                tVgV = tVgV_all[None, 0, None, curr_block_coord[2]]
+                gVSF = cute.local_tile(
+                    mVSF, cute.select(self.pv_mma_tiler, mode=[1, 2]), (None, None, None)
+                )
+                tVsVSF, tVgVSF_all = cute.nvgpu.cpasync.tma_partition(
+                    tma_atom_v_sf,
+                    0,
+                    cute.make_layout(1),
+                    cute.group_modes(sVSF, 0, 3),
+                    cute.group_modes(pv_thr_mma.partition_B(gVSF), 0, 3),
+                )
+                tVsVSF = cute.filter_zeros(tVsVSF)
+                tVgVSF_all = cute.filter_zeros(tVgVSF_all)
+                tVgVSF = tVgVSF_all[None, 0, None, sf_l_k]
+
+                q0_coord = 2 * curr_block_coord[0]
+                q0_handle = load_q_producer.acquire_and_advance()
+                cute.copy(
+                    tma_atom_q,
+                    tQgQ[None, q0_coord],
+                    tQsQ[None, q0_handle.index],
+                    tma_bar_ptr=q0_handle.barrier,
+                )
+                cute.copy(
+                    tma_atom_q_sf,
+                    tQgQSF[None, q0_coord],
+                    tQsQSF[None, q0_handle.index],
+                    tma_bar_ptr=q0_handle.barrier,
+                )
+                k_handle = load_kv_producer.acquire_and_advance()
+                cute.copy(
+                    tma_atom_k,
+                    tKgK[None, 0],
+                    tKsK[None, k_handle.index],
+                    tma_bar_ptr=k_handle.barrier,
+                )
+                cute.copy(
+                    tma_atom_k_sf,
+                    tKgKSF[None, 0],
+                    tKsKSF[None, k_handle.index],
+                    tma_bar_ptr=k_handle.barrier,
+                )
+                q1_coord = q0_coord + 1
+                q1_handle = load_q_producer.acquire_and_advance()
+                cute.copy(
+                    tma_atom_q,
+                    tQgQ[None, q1_coord],
+                    tQsQ[None, q1_handle.index],
+                    tma_bar_ptr=q1_handle.barrier,
+                )
+                cute.copy(
+                    tma_atom_q_sf,
+                    tQgQSF[None, q1_coord],
+                    tQsQSF[None, q1_handle.index],
+                    tma_bar_ptr=q1_handle.barrier,
+                )
+                kv_coord = Int32(1)
+                for i in cutlass.range(1, kv_tiles, 1, unroll=1):
+                    k_handle = load_kv_producer.acquire_and_advance()
+                    cute.copy(
+                        tma_atom_k,
+                        tKgK[None, kv_coord],
+                        tKsK[None, k_handle.index],
+                        tma_bar_ptr=k_handle.barrier,
+                    )
+                    cute.copy(
+                        tma_atom_k_sf,
+                        tKgKSF[None, kv_coord],
+                        tKsKSF[None, k_handle.index],
+                        tma_bar_ptr=k_handle.barrier,
+                    )
+                    v_handle, load_kv_producer = self.kv_producer_acquire_and_advance(
+                        load_kv_producer,
+                        load_kv_empty_mbar_ptr,
+                        load_kv_full_mbar_ptr,
+                        self.tma_copy_v_bytes,
+                    )
+                    cute.copy(
+                        tma_atom_v,
+                        tVgV[None, kv_coord - 1],
+                        tVsV[None, v_handle.index],
+                        tma_bar_ptr=load_kv_full_mbar_ptr + v_handle.index,
+                    )
+                    cute.copy(
+                        tma_atom_v_sf,
+                        tVgVSF[None, kv_coord - 1],
+                        tVsVSF[None, v_handle.index],
+                        tma_bar_ptr=load_kv_full_mbar_ptr + v_handle.index,
+                    )
+                    kv_coord += 1
+                v_handle, load_kv_producer = self.kv_producer_acquire_and_advance(
+                    load_kv_producer,
+                    load_kv_empty_mbar_ptr,
+                    load_kv_full_mbar_ptr,
+                    self.tma_copy_v_bytes,
+                )
+                cute.copy(
+                    tma_atom_v,
+                    tVgV[None, kv_coord - 1],
+                    tVsV[None, v_handle.index],
+                    tma_bar_ptr=load_kv_full_mbar_ptr + v_handle.index,
+                )
+                cute.copy(
+                    tma_atom_v_sf,
+                    tVgVSF[None, kv_coord - 1],
+                    tVsVSF[None, v_handle.index],
+                    tma_bar_ptr=load_kv_full_mbar_ptr + v_handle.index,
+                )
+                tile_sched.advance_to_next_work()
+                work_tile = tile_sched.get_current_work()
+
+        # ///////////////////////////////////////////////////////////////////////////////
+        #  MMA
+        # ///////////////////////////////////////////////////////////////////////////////
+        if warp_idx == self.mma_warp_id:
+            cute.arch.setmaxregister_decrease(self.num_regs_other)
+            tmem.wait_for_alloc()
+            tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
+            tStS, tStS0, tStS1, tOtO0, tOtO1, tOrP0, tOrP1 = make_tmem_tensors(
+                self, qk_thr_mma, pv_thr_mma, p_tmem_layout_staged, tmem_ptr
+            )
+            q_sf_tmem_layout = blockscaled_utils.make_tmem_layout_sfa(
+                qk_tiled_mma,
+                self.qk_mma_tiler,
+                SF_VEC,
+                cute.slice_(q_sf_smem_layout_staged, (None, None, None, 0)),
+            )
+            k_sf_tmem_layout = blockscaled_utils.make_tmem_layout_sfb(
+                qk_tiled_mma,
+                self.qk_mma_tiler,
+                SF_VEC,
+                cute.slice_(k_sf_smem_layout_staged, (None, None, None, 0)),
+            )
+            p_sf_tmem_layout = blockscaled_utils.make_tmem_layout_sfa(
+                pv_tiled_mma,
+                self.pv_mma_tiler,
+                SF_VEC,
+                cute.slice_(p_sf_smem_layout_staged, (None, None, None, 0)),
+            )
+            v_sf_tmem_layout = blockscaled_utils.make_tmem_layout_sfb(
+                pv_tiled_mma,
+                self.pv_mma_tiler,
+                SF_VEC,
+                cute.slice_(v_sf_smem_layout_staged, (None, None, None, 0)),
+            )
+
+            def sf_tmem(col, layout):
+                return cute.make_tensor(
+                    cute.recast_ptr(tmem_ptr + col, dtype=self.sf_dtype), layout
+                )
+
+            sf_cols = self.tmem_sf_cols
+            tCtQSF0 = sf_tmem(self.tmem_qk0_sf_offset, q_sf_tmem_layout)
+            tCtKSF0 = sf_tmem(self.tmem_qk0_sf_offset + sf_cols, k_sf_tmem_layout)
+            tCtQSF1 = sf_tmem(self.tmem_qk1_sf_offset, q_sf_tmem_layout)
+            tCtKSF1 = sf_tmem(self.tmem_qk1_sf_offset + sf_cols, k_sf_tmem_layout)
+            p_cols = self.tmem_p_code_cols
+            tCtPSF0 = sf_tmem(self.tmem_p0_offset + p_cols, p_sf_tmem_layout)
+            tCtVSF0 = sf_tmem(self.tmem_p0_offset + p_cols + sf_cols, v_sf_tmem_layout)
+            tCtPSF1 = sf_tmem(self.tmem_p1_offset + p_cols, p_sf_tmem_layout)
+            tCtVSF1 = sf_tmem(self.tmem_p1_offset + p_cols + sf_cols, v_sf_tmem_layout)
+
+            copy_qsf0, tCsQSF0_s2t, tCtQSF0_s2t = self.s2t_copy_and_partition(sQSF, tCtQSF0)
+            copy_ksf0, tCsKSF0_s2t, tCtKSF0_s2t = self.s2t_copy_and_partition(sKSF, tCtKSF0)
+            copy_qsf1, tCsQSF1_s2t, tCtQSF1_s2t = self.s2t_copy_and_partition(sQSF, tCtQSF1)
+            copy_ksf1, tCsKSF1_s2t, tCtKSF1_s2t = self.s2t_copy_and_partition(sKSF, tCtKSF1)
+            copy_psf0, tCsPSF0_s2t, tCtPSF0_s2t = self.s2t_copy_and_partition(sPSF, tCtPSF0)
+            copy_vsf0, tCsVSF0_s2t, tCtVSF0_s2t = self.s2t_copy_and_partition(sVSF, tCtVSF0)
+            copy_psf1, tCsPSF1_s2t, tCtPSF1_s2t = self.s2t_copy_and_partition(sPSF, tCtPSF1)
+            copy_vsf1, tCsVSF1_s2t, tCtVSF1_s2t = self.s2t_copy_and_partition(sVSF, tCtVSF1)
+            p0_sf_stage = (None, None, None, None, 0)
+            p1_sf_stage = (None, None, None, None, 1)
+
+            while work_tile.is_valid_tile:
+                q0_handle = load_q_consumer.wait_and_advance()
+                tSrQ0 = tSrQ[None, None, None, q0_handle.index]
+                q0_sf_stage = (None, None, None, None, q0_handle.index)
+                k_handle = load_kv_consumer.wait_and_advance()
+                tSrK0 = tSrK[None, None, None, k_handle.index]
+                k_sf_stage = (None, None, None, None, k_handle.index)
+                mma_s0_producer, s0_corr_producer, qk_sf_inplace_0_consumer = self.mma_qk(
+                    qk_tiled_mma,
+                    (tSrQ0, tSrK0, tStS0),
+                    (
+                        copy_qsf0,
+                        tCsQSF0_s2t[q0_sf_stage],
+                        tCtQSF0_s2t,
+                        tCtQSF0,
+                        copy_ksf0,
+                        tCsKSF0_s2t[k_sf_stage],
+                        tCtKSF0_s2t,
+                        tCtKSF0,
+                    ),
+                    (mma_s0_producer, s0_corr_producer),
+                    qk_sf_inplace_0_consumer,
+                )
+                q1_handle = load_q_consumer.wait_and_advance()
+                tSrQ1 = tSrQ[None, None, None, q1_handle.index]
+                q1_sf_stage = (None, None, None, None, q1_handle.index)
+                mma_s1_producer, s1_corr_producer, qk_sf_inplace_1_consumer = self.mma_qk(
+                    qk_tiled_mma,
+                    (tSrQ1, tSrK0, tStS1),
+                    (
+                        copy_qsf1,
+                        tCsQSF1_s2t[q1_sf_stage],
+                        tCtQSF1_s2t,
+                        tCtQSF1,
+                        copy_ksf1,
+                        tCsKSF1_s2t[k_sf_stage],
+                        tCtKSF1_s2t,
+                        tCtKSF1,
+                    ),
+                    (mma_s1_producer, s1_corr_producer),
+                    qk_sf_inplace_1_consumer,
+                )
+                k_handle.release()
+                pv_whether_acc = False
+                for i in cutlass.range(1, kv_tiles, 1, unroll=1):
+                    k_handle = load_kv_consumer.wait_and_advance()
+                    tSrKi = tSrK[None, None, None, k_handle.index]
+                    k_sf_stage = (None, None, None, None, k_handle.index)
+                    mma_s0_producer, s0_corr_producer, qk_sf_inplace_0_consumer = self.mma_qk(
+                        qk_tiled_mma,
+                        (tSrQ0, tSrKi, tStS0),
+                        (
+                            copy_qsf0,
+                            tCsQSF0_s2t[q0_sf_stage],
+                            tCtQSF0_s2t,
+                            tCtQSF0,
+                            copy_ksf0,
+                            tCsKSF0_s2t[k_sf_stage],
+                            tCtKSF0_s2t,
+                            tCtKSF0,
+                        ),
+                        (mma_s0_producer, s0_corr_producer),
+                        qk_sf_inplace_0_consumer,
+                    )
+                    v_handle = load_kv_consumer.wait_and_advance()
+                    tOrVi = tOrV[None, None, None, v_handle.index]
+                    v_sf_stage = (None, None, None, None, v_handle.index)
+                    mma_corr_producer, p0_mma_consumer = self.mma_pv(
+                        pv_tiled_mma,
+                        pv_whether_acc,
+                        (tOrP0, tOrVi, tOtO0),
+                        (
+                            copy_psf0,
+                            tCsPSF0_s2t[p0_sf_stage],
+                            tCtPSF0_s2t,
+                            tCtPSF0,
+                            copy_vsf0,
+                            tCsVSF0_s2t[v_sf_stage],
+                            tCtVSF0_s2t,
+                            tCtVSF0,
+                        ),
+                        (mma_corr_producer, p0_mma_consumer),
+                    )
+                    mma_s1_producer, s1_corr_producer, qk_sf_inplace_1_consumer = self.mma_qk(
+                        qk_tiled_mma,
+                        (tSrQ1, tSrKi, tStS1),
+                        (
+                            copy_qsf1,
+                            tCsQSF1_s2t[q1_sf_stage],
+                            tCtQSF1_s2t,
+                            tCtQSF1,
+                            copy_ksf1,
+                            tCsKSF1_s2t[k_sf_stage],
+                            tCtKSF1_s2t,
+                            tCtKSF1,
+                        ),
+                        (mma_s1_producer, s1_corr_producer),
+                        qk_sf_inplace_1_consumer,
+                    )
+                    k_handle.release()
+                    mma_corr_producer, p1_mma_consumer = self.mma_pv(
+                        pv_tiled_mma,
+                        pv_whether_acc,
+                        (tOrP1, tOrVi, tOtO1),
+                        (
+                            copy_psf1,
+                            tCsPSF1_s2t[p1_sf_stage],
+                            tCtPSF1_s2t,
+                            tCtPSF1,
+                            copy_vsf1,
+                            tCsVSF1_s2t[v_sf_stage],
+                            tCtVSF1_s2t,
+                            tCtVSF1,
+                        ),
+                        (mma_corr_producer, p1_mma_consumer),
+                    )
+                    pv_whether_acc = True
+                    v_handle.release()
+                q0_handle.release()
+                q1_handle.release()
+                v_handle = load_kv_consumer.wait_and_advance()
+                tOrVi = tOrV[None, None, None, v_handle.index]
+                v_sf_stage = (None, None, None, None, v_handle.index)
+                mma_corr_producer, p0_mma_consumer = self.mma_pv(
+                    pv_tiled_mma,
+                    pv_whether_acc,
+                    (tOrP0, tOrVi, tOtO0),
+                    (
+                        copy_psf0,
+                        tCsPSF0_s2t[p0_sf_stage],
+                        tCtPSF0_s2t,
+                        tCtPSF0,
+                        copy_vsf0,
+                        tCsVSF0_s2t[v_sf_stage],
+                        tCtVSF0_s2t,
+                        tCtVSF0,
+                    ),
+                    (mma_corr_producer, p0_mma_consumer),
+                )
+                mma_corr_producer, p1_mma_consumer = self.mma_pv(
+                    pv_tiled_mma,
+                    pv_whether_acc,
+                    (tOrP1, tOrVi, tOtO1),
+                    (
+                        copy_psf1,
+                        tCsPSF1_s2t[p1_sf_stage],
+                        tCtPSF1_s2t,
+                        tCtPSF1,
+                        copy_vsf1,
+                        tCsVSF1_s2t[v_sf_stage],
+                        tCtVSF1_s2t,
+                        tCtVSF1,
+                    ),
+                    (mma_corr_producer, p1_mma_consumer),
+                )
+                v_handle.release()
+                # The MMA warp's share of the final row vectors.
+                vec0_handle = s0_corr_producer.acquire_and_advance()
+                vec0_handle.commit()
+                vec1_handle = s1_corr_producer.acquire_and_advance()
+                vec1_handle.commit()
+                tile_sched.advance_to_next_work()
+                work_tile = tile_sched.get_current_work()
+
+        # ///////////////////////////////////////////////////////////////////////////////
+        #  Epilogue: TMA stores
+        # ///////////////////////////////////////////////////////////////////////////////
+        if warp_idx == self.epilogue_warp_id:
+            cute.arch.setmaxregister_decrease(self.num_regs_other)
+            while work_tile.is_valid_tile:
+                curr_block_coord = work_tile.tile_idx
+                o0_coord = 2 * curr_block_coord[0]
+                o1_coord = o0_coord + 1
+                gO_all = cute.flat_divide(mO, cute.select(self.pv_mma_tiler, mode=[0, 1]))
+                gO = gO_all[None, None, None, 0, curr_block_coord[2]]
+                tOsO, tOgO = cute.nvgpu.cpasync.tma_partition(
+                    tma_atom_o,
+                    0,
+                    cute.make_layout(1),
+                    cute.group_modes(sO, 0, 2),
+                    cute.group_modes(gO, 0, 2),
+                )
+                o0_handle = corr_epi_consumer.wait_and_advance()
+                cute.copy(tma_atom_o, tOsO[None, 0], tOgO[None, o0_coord])
+                cute.arch.cp_async_bulk_commit_group()
+                o1_handle = corr_epi_consumer.wait_and_advance()
+                cute.copy(tma_atom_o, tOsO[None, 1], tOgO[None, o1_coord])
+                cute.arch.cp_async_bulk_commit_group()
+                cute.arch.cp_async_bulk_wait_group(1, read=True)
+                o0_handle.release()
+                cute.arch.cp_async_bulk_wait_group(0, read=True)
+                o1_handle.release()
+                tile_sched.advance_to_next_work()
+                work_tile = tile_sched.get_current_work()
+
+        # ///////////////////////////////////////////////////////////////////////////////
+        #  Softmax0
+        # ///////////////////////////////////////////////////////////////////////////////
+        if warp_idx < self.softmax1_warp_ids[0]:
+            cute.arch.setmaxregister_increase(self.num_regs_softmax)
+            tmem.wait_for_alloc()
+            tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
+            tStS, tStS0, tStS1, tOtO0, tOtO1, tOrP0, tOrP1 = make_tmem_tensors(
+                self, qk_thr_mma, pv_thr_mma, p_tmem_layout_staged, tmem_ptr
+            )
+            self.softmax(
+                0,
+                qk_thr_mma,
+                (tStS, tStS0, sPSF_words, mQMult, mKBias),
+                (mma_s0_consumer, s0_corr_producer, p0_mma_producer),
+                (s0_p1_inplace_producer, s1_p0_inplace_consumer),
+                qk_sf_inplace_1_producer,
+                (seqlen_q, kv_tiles),
+                (tile_sched, work_tile),
+            )
+
+        # ///////////////////////////////////////////////////////////////////////////////
+        #  Softmax1
+        # ///////////////////////////////////////////////////////////////////////////////
+        if warp_idx < self.correction_warp_ids[0] and warp_idx >= self.softmax1_warp_ids[0]:
+            cute.arch.setmaxregister_increase(self.num_regs_softmax)
+            tmem.wait_for_alloc()
+            tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
+            tStS, tStS0, tStS1, tOtO0, tOtO1, tOrP0, tOrP1 = make_tmem_tensors(
+                self, qk_thr_mma, pv_thr_mma, p_tmem_layout_staged, tmem_ptr
+            )
+            self.softmax(
+                1,
+                qk_thr_mma,
+                (tStS, tStS1, sPSF_words, mQMult, mKBias),
+                (mma_s1_consumer, s1_corr_producer, p1_mma_producer),
+                (s1_p0_inplace_producer, s0_p1_inplace_consumer),
+                qk_sf_inplace_0_producer,
+                (seqlen_q, kv_tiles),
+                (tile_sched, work_tile),
+            )
+
+        # ///////////////////////////////////////////////////////////////////////////////
+        #  Correction
+        # ///////////////////////////////////////////////////////////////////////////////
+        if warp_idx >= self.correction_warp_ids[0] and warp_idx < self.mma_warp_id:
+            cute.arch.setmaxregister_decrease(self.num_regs_correction)
+            tmem.allocate(self.num_tmem_alloc_cols)
+            tmem.wait_for_alloc()
+            tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
+            tStS, tStS0, tStS1, tOtO0, tOtO1, tOrP0, tOrP1 = make_tmem_tensors(
+                self, qk_thr_mma, pv_thr_mma, p_tmem_layout_staged, tmem_ptr
+            )
+            cS = cute.make_identity_tensor(self.qk_mma_tiler[:2])
+            tScS = qk_thr_mma.partition_C(cS)
+            vec_shape = cute.make_layout((TILE, self.vec_cols))
+            tStS_vec_layout = cute.composition(tStS.layout, vec_shape)
+            tStS_vec0 = cute.make_tensor(tStS.iterator + self.tmem_vec0_offset, tStS_vec_layout)
+            tStS_vec1 = cute.make_tensor(tStS.iterator + self.tmem_vec1_offset, tStS_vec_layout)
+            tScS_vec = cute.make_tensor(tScS.iterator, cute.composition(tScS.layout, vec_shape))
+            tmem_load_vec_atom = cute.make_copy_atom(
+                tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(self.vec_cols)), self.acc_dtype
+            )
+            tiled_tmem_load_vec = tcgen05.make_tmem_copy(tmem_load_vec_atom, tStS_vec0)
+            thread_idx = tidx % corr_threads
+            thr_tmem_load_vec = tiled_tmem_load_vec.get_slice(thread_idx)
+            tTMEM_LOAD_VECtS0 = thr_tmem_load_vec.partition_S(tStS_vec0)
+            tTMEM_LOAD_VECtS1 = thr_tmem_load_vec.partition_S(tStS_vec1)
+            tTMEM_LOAD_VECcS = thr_tmem_load_vec.partition_D(tScS_vec)
+            lane = tTMEM_LOAD_VECcS[0][0]
+            gmem_args = (mQ, mK, mV, mQShift, mVScale, mVRScale)
+            while work_tile.is_valid_tile:
+                curr_block_coord = work_tile.tile_idx
+                head_coord = curr_block_coord[2]
+                row0 = curr_block_coord[0] * self.cta_tiler[0] + lane
+                row1 = row0 + TILE
+                row0 = _select_i32(row0 < seqlen_q, row0, seqlen_q - 1)
+                row1 = _select_i32(row1 < seqlen_q, row1, seqlen_q - 1)
+                s0_corr_consumer, mma_corr_consumer, exact0 = self.correction_step(
+                    True,
+                    pv_thr_mma,
+                    tiled_tmem_load_vec,
+                    (tOtO0, tTMEM_LOAD_VECtS0, tTMEM_LOAD_VECcS),
+                    gmem_args,
+                    (s0_corr_consumer, mma_corr_consumer),
+                    (row0, head_coord, Int32(0), scale),
+                    self.empty_exact_state(),
+                )
+                s1_corr_consumer, mma_corr_consumer, exact1 = self.correction_step(
+                    True,
+                    pv_thr_mma,
+                    tiled_tmem_load_vec,
+                    (tOtO1, tTMEM_LOAD_VECtS1, tTMEM_LOAD_VECcS),
+                    gmem_args,
+                    (s1_corr_consumer, mma_corr_consumer),
+                    (row1, head_coord, Int32(0), scale),
+                    self.empty_exact_state(),
+                )
+                for i in cutlass.range(1, kv_tiles, 1, unroll=1):
+                    s0_corr_consumer, mma_corr_consumer, exact0 = self.correction_step(
+                        False,
+                        pv_thr_mma,
+                        tiled_tmem_load_vec,
+                        (tOtO0, tTMEM_LOAD_VECtS0, tTMEM_LOAD_VECcS),
+                        gmem_args,
+                        (s0_corr_consumer, mma_corr_consumer),
+                        (row0, head_coord, i, scale),
+                        exact0,
+                    )
+                    s1_corr_consumer, mma_corr_consumer, exact1 = self.correction_step(
+                        False,
+                        pv_thr_mma,
+                        tiled_tmem_load_vec,
+                        (tOtO1, tTMEM_LOAD_VECtS1, tTMEM_LOAD_VECcS),
+                        gmem_args,
+                        (s1_corr_consumer, mma_corr_consumer),
+                        (row1, head_coord, i, scale),
+                        exact1,
+                    )
+                s0_corr_consumer, mma_corr_consumer, corr_epi_producer = self.correction_epilog(
+                    pv_thr_mma,
+                    tiled_tmem_load_vec,
+                    (tOtO0, tTMEM_LOAD_VECtS0, tTMEM_LOAD_VECcS, sO[None, None, 0]),
+                    gmem_args,
+                    (s0_corr_consumer, mma_corr_consumer, corr_epi_producer),
+                    head_coord,
+                    exact0,
+                )
+                s1_corr_consumer, mma_corr_consumer, corr_epi_producer = self.correction_epilog(
+                    pv_thr_mma,
+                    tiled_tmem_load_vec,
+                    (tOtO1, tTMEM_LOAD_VECtS1, tTMEM_LOAD_VECcS, sO[None, None, 1]),
+                    gmem_args,
+                    (s1_corr_consumer, mma_corr_consumer, corr_epi_producer),
+                    head_coord,
+                    exact1,
+                )
+                tile_sched.advance_to_next_work()
+                work_tile = tile_sched.get_current_work()
+            tmem.relinquish_alloc_permit()
+            self.tmem_dealloc_barrier.arrive_and_wait()
+            tmem.free(tmem_ptr)
+        return
+
+    def s2t_copy_and_partition(self, sSF: cute.Tensor, tSF: cute.Tensor):
+        """Partition a scale-factor tensor for the shared-memory to tensor-memory copy."""
+        tCsSF_compact = cute.filter_zeros(sSF)
+        tCtSF_compact = cute.filter_zeros(tSF)
+        copy_atom_s2t = cute.make_copy_atom(
+            tcgen05.Cp4x32x128bOp(tcgen05.CtaGroup.ONE), self.sf_dtype
+        )
+        tiled_copy_s2t = tcgen05.make_s2t_copy(copy_atom_s2t, tCtSF_compact)
+        thr_copy_s2t = tiled_copy_s2t.get_slice(0)
+        tCsSF_compact_s2t_ = thr_copy_s2t.partition_S(tCsSF_compact)
+        tCsSF_compact_s2t = tcgen05.get_s2t_smem_desc_tensor(tiled_copy_s2t, tCsSF_compact_s2t_)
+        tCtSF_compact_s2t = thr_copy_s2t.partition_D(tCtSF_compact)
+        return tiled_copy_s2t, tCsSF_compact_s2t, tCtSF_compact_s2t
+
+    @cute.jit
+    def kv_producer_acquire_and_advance(
+        self, tma_producer, empty_mbar_ptr, full_mbar_ptr, tx_bytes
+    ):
+        """acquire_and_advance with an explicit transaction size for the V tile."""
+        state = tma_producer._PipelineProducer__state.clone()
+        cute.arch.mbarrier_wait(empty_mbar_ptr + state.index, state.phase)
+        with cute.arch.elect_one():
+            cute.arch.mbarrier_arrive_and_expect_tx(full_mbar_ptr + state.index, tx_bytes)
+        tma_producer.advance()
+        return state, tma_producer
+
+    @cute.jit
+    def mma_qk(
+        self,
+        tiled_mma: cute.TiledMma,
+        tensor_args: Tuple,
+        scale_args: Tuple,
+        pipeline_args: Tuple,
+        qk_sf_inplace_consumer: pipeline.PipelineConsumer,
+    ):
+        tSrQi, tSrK, tStSi = tensor_args
+        (
+            copy_qsf,
+            tCsQSF_stage,
+            tCtQSF_s2t,
+            tCtQSF,
+            copy_ksf,
+            tCsKSF_stage,
+            tCtKSF_s2t,
+            tCtKSF,
+        ) = scale_args
+        mma_si_producer, si_corr_producer = pipeline_args
+        qk_tiled_mma = cutlass.new_from_mlir_values(
+            tiled_mma, cutlass.extract_mlir_values(tiled_mma)
+        )
+        si_handle = mma_si_producer.acquire_and_advance()
+        veci_handle = si_corr_producer.acquire_and_advance()
+        veci_handle.commit()
+        qk_sf_inplace_consumer.wait_and_advance()
+        cute.copy(copy_qsf, tCsQSF_stage, tCtQSF_s2t)
+        cute.copy(copy_ksf, tCsKSF_stage, tCtKSF_s2t)
+        qk_tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
+        cute.gemm(qk_tiled_mma, tStSi, [tSrQi, tCtQSF], [tSrK, tCtKSF], tStSi)
+        si_handle.commit()
+        return mma_si_producer, si_corr_producer, qk_sf_inplace_consumer
+
+    @cute.jit
+    def mma_pv(
+        self,
+        tiled_mma: cute.TiledMma,
+        whether_acc: bool,
+        tensor_args: Tuple,
+        scale_args: Tuple,
+        pipeline_args: Tuple,
+    ):
+        tOrPi, tOrVi, tOtOi = tensor_args
+        (
+            copy_psf,
+            tCsPSF_stage,
+            tCtPSF_s2t,
+            tCtPSF,
+            copy_vsf,
+            tCsVSF_stage,
+            tCtVSF_s2t,
+            tCtVSF,
+        ) = scale_args
+        mma_corr_producer, pi_mma_consumer = pipeline_args
+        pv_tiled_mma = cutlass.new_from_mlir_values(
+            tiled_mma, cutlass.extract_mlir_values(tiled_mma)
+        )
+        oi_handle = mma_corr_producer.acquire_and_advance()
+        pi_handle = pi_mma_consumer.wait_and_advance()
+        cute.copy(copy_psf, tCsPSF_stage, tCtPSF_s2t)
+        cute.copy(copy_vsf, tCsVSF_stage, tCtVSF_s2t)
+        num_kphases = cute.size(tOrPi, mode=[2])
+        for kphase_idx in cutlass.range(num_kphases, unroll_full=True):
+            kphase_coord = (None, None, kphase_idx)
+            pv_tiled_mma.set(tcgen05.Field.ACCUMULATE, whether_acc or kphase_idx != 0)
+            cute.gemm(
+                pv_tiled_mma,
+                tOtOi,
+                [tOrPi[kphase_coord], tCtPSF[kphase_coord]],
+                [tOrVi[kphase_coord], tCtVSF[kphase_coord]],
+                tOtOi,
+            )
+        pi_handle.release()
+        oi_handle.commit()
+        return mma_corr_producer, pi_mma_consumer
+
+    @cute.jit
+    def softmax_step(
+        self,
+        stage: int,
+        iter_args: Tuple,
+        stats_args: Tuple,
+        pipeline_args: Tuple,
+        value_args: Tuple,
+        atom_args: Tuple,
+        tensor_args: Tuple,
+    ):
+        """One 128-key tile of one softmax warpgroup: scores to packed P."""
+        row_sum, row_max = stats_args
+        kv_tile, is_last_iter = iter_args
+        q_mult, lane, qk_sf_inplace_producer = value_args
+        (
+            si_peek_status,
+            mma_si_consumer,
+            si_corr_producer,
+            pi_mma_producer,
+            inplace_producer,
+            inplace_consumer,
+        ) = pipeline_args
+        (
+            tiled_tmem_load,
+            tiled_tmem_store,
+            tiled_tmem_store_vec,
+            s_shape,
+            vec_shape,
+            p_shape,
+        ) = atom_args
+        tTMEM_LOADtS, tTMEM_STORE_VECtS, tTMEM_STOREtP, gKBias, sPSF_words = tensor_args
+        n = self.exact_keys
+        neg_inf = -Float32.inf
+
+        si_handle = mma_si_consumer.wait_and_advance(si_peek_status)
+        rS = cute.make_rmem_tensor(s_shape, self.acc_dtype)
+        cute.copy(tiled_tmem_load, tTMEM_LOADtS, rS)
+        cute.arch.fence_view_async_tmem_load()
+        # S is in registers: its columns may now take the other stage's scale factors and P.
+        qk_sf_inplace_producer.commit()
+        qk_sf_inplace_producer.advance()
+        si_handle.release()
+        inplace_producer.commit()
+        inplace_producer.advance()
+
+        rBias = cute.make_rmem_tensor(TILE, Float32)
+        rBias.store(
+            cute.make_tensor(gKBias.iterator + kv_tile * TILE, cute.make_layout(TILE)).load()
+        )
+        for j in cutlass.range_constexpr(0, TILE, 2):
+            rS[j], rS[j + 1] = cute.arch.fma_packed_f32x2(
+                (rS[j], rS[j + 1]), (q_mult, q_mult), (rBias[j], rBias[j + 1])
+            )
+
+        # The n largest scores, lowest index first on ties; -1 when the tile runs out of keys.
+        rVec = cute.make_rmem_tensor(vec_shape, self.acc_dtype)
+        rVec_i32 = cute.recast_tensor(rVec, dtype=Int32)
+        for c in cutlass.range_constexpr(self.vec_cols):
+            rVec_i32[c] = Int32(0)
+        for k in cutlass.range_constexpr(n):
+            best = neg_inf
+            best_idx = Int32(-1)
+            for j in cutlass.range_constexpr(TILE):
+                better = rS[j] > best
+                best_idx = _select_i32(better, j, best_idx)
+                best = cute.arch.fmax(best, rS[j])
+            for j in cutlass.range_constexpr(TILE):
+                rS[j] = _select_f32(best_idx == j, neg_inf, rS[j])
+            rVec_i32[2 + k] = best_idx
+
+        # The row maximum follows the scores that stay in P; with none so far it is 0.
+        tile_max_a = neg_inf
+        tile_max_b = neg_inf
+        for j in cutlass.range_constexpr(0, TILE, 2):
+            tile_max_a = cute.arch.fmax(tile_max_a, rS[j])
+            tile_max_b = cute.arch.fmax(tile_max_b, rS[j + 1])
+        old_row_max = row_max
+        row_max = cute.arch.fmax(row_max, cute.arch.fmax(tile_max_a, tile_max_b))
+        row_max = _select_f32(row_max == neg_inf, 0.0, row_max)
+        rVec[0] = old_row_max
+        rVec[1] = row_max
+        vec_i_handle = si_corr_producer.acquire_and_advance()
+        cute.copy(tiled_tmem_store_vec, rVec, tTMEM_STORE_VECtS)
+        cute.arch.fence_view_async_tmem_store()
+        vec_i_handle.commit()
+
+        row_sum = row_sum * cute.math.exp2((old_row_max - row_max) * LOG2_E, fastmath=True)
+        minus_max = (0.0 - row_max) * LOG2_E
+        sum_a = row_sum
+        sum_b = Float32(0.0)
+        for j in cutlass.range_constexpr(0, TILE, 2):
+            x0, x1 = cute.arch.fma_packed_f32x2(
+                (rS[j], rS[j + 1]), (LOG2_E, LOG2_E), (minus_max, minus_max)
+            )
+            rS[j] = cute.math.exp2(x0, fastmath=True)
+            rS[j + 1] = cute.math.exp2(x1, fastmath=True)
+            sum_a, sum_b = cute.arch.add_packed_f32x2((sum_a, sum_b), (rS[j], rS[j + 1]))
+        row_sum = sum_a + sum_b
+
+        # NVFP4: per 16 keys an E4M3 scale 448 * max (stored times 2688) and E2M1 codes.
+        rP = cute.make_rmem_tensor(p_shape, self.acc_dtype)
+        rP_i32 = cute.recast_tensor(rP, dtype=Int32)
+        sf_words = [Int32(0), Int32(0)]
+        for blk in cutlass.range_constexpr(TILE // SF_VEC):
+            base = blk * SF_VEC
+            amax = rS[base]
+            for j in cutlass.range_constexpr(1, SF_VEC):
+                amax = cute.arch.fmax(amax, rS[base + j])
+            sf = cute.arch.fmin(cute.arch.fmax(amax * 448.0, Float32(2.0**-9)), Float32(448.0))
+            sf_byte = _e4m3_byte(sf)
+            inv = Float32(SF_UNIT) / _e4m3_value(sf_byte)
+            for w in cutlass.range_constexpr(2):
+                vals = []
+                for j in cutlass.range_constexpr(0, 8, 2):
+                    e = base + 8 * w + j
+                    v0, v1 = cute.arch.mul_packed_f32x2((rS[e], rS[e + 1]), (inv, inv))
+                    vals.append(v0)
+                    vals.append(v1)
+                rP_i32[2 * blk + w] = _e2m1_word(vals)
+            sf_words[blk // 4] = sf_words[blk // 4] | (sf_byte << (8 * (blk % 4)))
+
+        inplace_consumer.wait_and_advance()
+        pi_handle = pi_mma_producer.acquire_and_advance()
+        cute.copy(tiled_tmem_store, rP, tTMEM_STOREtP)
+        sPSF_words[lane // 32, lane % 32, 0, stage] = sf_words[0]
+        sPSF_words[lane // 32, lane % 32, 1, stage] = sf_words[1]
+        cute.arch.fence_view_async_tmem_store()
+        cute.arch.fence_view_async_shared()
+        pi_handle.commit()
+        if not is_last_iter:
+            si_peek_status = mma_si_consumer.try_wait()
+
+        stats_args = (row_sum, row_max)
+        pipeline_args = (
+            si_peek_status,
+            mma_si_consumer,
+            si_corr_producer,
+            pi_mma_producer,
+            inplace_producer,
+            inplace_consumer,
+        )
+        return stats_args, pipeline_args
+
+    @cute.jit
+    def softmax(
+        self,
+        stage: int,
+        qk_thr_mma: cute.ThrMma,
+        tensor_args: Tuple,
+        pipeline_args: Tuple,
+        inplace_args: Tuple,
+        qk_sf_inplace_producer: pipeline.PipelineProducer,
+        value_args: Tuple,
+        sched_args: Tuple,
+    ):
+        tStS, tStSi, sPSF_words, mQMult, mKBias = tensor_args
+        mma_si_consumer, si_corr_producer, pi_mma_producer = pipeline_args
+        inplace_producer, inplace_consumer = inplace_args
+        seqlen_q, kv_tiles = value_args
+        tile_sched, work_tile = sched_args
+
+        tidx, _, _ = cute.arch.thread_idx()
+        thread_idx = tidx % (self.threads_per_warp * len(self.softmax0_warp_ids))
+
+        cS = cute.make_identity_tensor(self.qk_mma_tiler[:2])
+        tScS = qk_thr_mma.partition_C(cS)
+        vec_layout = cute.make_layout((TILE, self.vec_cols))
+        tmem_vec_offset = self.tmem_vec0_offset if stage == 0 else self.tmem_vec1_offset
+        tStS_vec = cute.make_tensor(
+            tStS.iterator + tmem_vec_offset, cute.composition(tStS.layout, vec_layout)
+        )
+        tScS_vec = cute.make_tensor(tScS.iterator, cute.composition(tScS.layout, vec_layout))
+        p_layout = cute.make_layout((TILE, self.tmem_p_code_cols))
+        tmem_p_offset = self.tmem_p0_offset if stage == 0 else self.tmem_p1_offset
+        tStS_P = cute.make_tensor(
+            tStS.iterator + tmem_p_offset, cute.composition(tStS.layout, p_layout)
+        )
+        tScS_P = cute.make_tensor(tScS.iterator, cute.composition(tScS.layout, p_layout))
+
+        tmem_load_atom = cute.make_copy_atom(
+            tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(32)), self.acc_dtype
+        )
+        tiled_tmem_load = tcgen05.make_tmem_copy(tmem_load_atom, tStSi)
+        thr_tmem_load = tiled_tmem_load.get_slice(thread_idx)
+        tTMEM_LOADtS = thr_tmem_load.partition_S(tStSi)
+        tmem_store_vec_atom = cute.make_copy_atom(
+            tcgen05.copy.St32x32bOp(tcgen05.copy.Repetition(self.vec_cols)), self.acc_dtype
+        )
+        tiled_tmem_store_vec = tcgen05.make_tmem_copy(tmem_store_vec_atom, tStS_vec)
+        thr_tmem_store_vec = tiled_tmem_store_vec.get_slice(thread_idx)
+        tTMEM_STORE_VECtS = thr_tmem_store_vec.partition_D(tStS_vec)
+        tTMEM_STORE_VECcS = thr_tmem_store_vec.partition_S(tScS_vec)
+        tmem_store_atom = cute.make_copy_atom(
+            tcgen05.copy.St32x32bOp(tcgen05.copy.Repetition(self.tmem_p_code_cols)),
+            self.acc_dtype,
+        )
+        tiled_tmem_store = tcgen05.make_tmem_copy(tmem_store_atom, tStS_P)
+        thr_tmem_store = tiled_tmem_store.get_slice(thread_idx)
+        tTMEM_STOREtP = thr_tmem_store.partition_D(tStS_P)
+        tTMEM_STOREcP = thr_tmem_store.partition_S(tScS_P)
+        lane = tTMEM_STORE_VECcS[0][0]
+
+        # The first QK product of stage 0 waits for softmax1's signal that S1 was read;
+        # nothing was produced yet, so softmax1 signals once up front.
+        if cutlass.const_expr(stage == 1):
+            qk_sf_inplace_producer.commit()
+            qk_sf_inplace_producer.advance()
+        while work_tile.is_valid_tile:
+            curr_block_coord = work_tile.tile_idx
+            row = curr_block_coord[0] * self.cta_tiler[0] + stage * TILE + lane
+            row = _select_i32(row < seqlen_q, row, seqlen_q - 1)
+            q_mult = mQMult[row, curr_block_coord[2]] * Float32(1.0 / MMA_UNIT)
+            gKBias = mKBias[None, curr_block_coord[2]]
+            value_args_ = (q_mult, lane, qk_sf_inplace_producer)
+            atom_args = (
+                tiled_tmem_load,
+                tiled_tmem_store,
+                tiled_tmem_store_vec,
+                thr_tmem_load.partition_D(tScS).shape,
+                tTMEM_STORE_VECcS.shape,
+                tTMEM_STOREcP.shape,
+            )
+            tensor_args_ = (tTMEM_LOADtS, tTMEM_STORE_VECtS, tTMEM_STOREtP, gKBias, sPSF_words)
+            stats_args = (Float32(0.0), -Float32.inf)
+            si_peek_status = mma_si_consumer.try_wait()
+            # P1 of tile i goes into S0 columns and is consumed after the QK product of tile
+            # i + 1 for stage 0, so softmax1 runs one signal behind softmax0.
+            if cutlass.const_expr(stage == 1):
+                inplace_consumer.wait_and_advance()
+            pipeline_args_ = (
+                si_peek_status,
+                mma_si_consumer,
+                si_corr_producer,
+                pi_mma_producer,
+                inplace_producer,
+                inplace_consumer,
+            )
+            for i in cutlass.range(0, kv_tiles, 1, unroll=1):
+                stats_args, pipeline_args_ = self.softmax_step(
+                    stage,
+                    (i, i == kv_tiles - 1),
+                    stats_args,
+                    pipeline_args_,
+                    value_args_,
+                    atom_args,
+                    tensor_args_,
+                )
+            (
+                _,
+                mma_si_consumer,
+                si_corr_producer,
+                pi_mma_producer,
+                inplace_producer,
+                inplace_consumer,
+            ) = pipeline_args_
+            if cutlass.const_expr(stage == 0):
+                inplace_producer.commit()
+                inplace_producer.advance()
+            # Final row sum and maximum for the epilogue.
+            rVec = cute.make_rmem_tensor(tTMEM_STORE_VECcS.shape, self.acc_dtype)
+            for c in cutlass.range_constexpr(self.vec_cols):
+                rVec[c] = Float32(0.0)
+            rVec[0] = stats_args[0]
+            rVec[1] = stats_args[1]
+            vec_i_handle = si_corr_producer.acquire_and_advance()
+            cute.copy(tiled_tmem_store_vec, rVec, tTMEM_STORE_VECtS)
+            cute.arch.fence_view_async_tmem_store()
+            vec_i_handle.commit()
+            tile_sched.advance_to_next_work()
+            work_tile = tile_sched.get_current_work()
+
+    def empty_exact_state(self):
+        """Per-row state of the exact keys: their part of the denominator, then for each exact
+        key of the previous tile its weight and absolute key index."""
+        n = self.exact_keys
+        return (Float32(0.0), *([Float32(0.0)] * n), *([Int32(0)] * n))
+
+    def exact_weights(self, rVec, gmem_args, value_args, den_exact):
+        """Exact scores of this tile's selected keys as weights relative to the new row maximum."""
+        mQ, mK, mV, mQShift, mVScale, mVRScale = gmem_args
+        row, head_coord, kv_tile, scale = value_args
+        n = self.exact_keys
+        rVec_i32 = cute.recast_tensor(rVec, dtype=Int32)
+        new_max = rVec[1]
+        q_shift = mQShift[row, head_coord]
+        gQ = mQ[row, None, head_coord]
+        weights = []
+        keys = []
+        chunk = 32
+        for k in range(n):
+            idx = rVec_i32[2 + k]
+            valid = idx >= 0
+            key = kv_tile * TILE + _select_i32(valid, idx, 0)
+            gK = mK[key, None, head_coord]
+            dot = Float32(0.0)
+            for c in range(0, self.head_dim, chunk):
+                qv = cute.make_tensor(gQ.iterator + c, cute.make_layout(chunk)).load()
+                kv = cute.make_tensor(gK.iterator + c, cute.make_layout(chunk)).load()
+                prod = qv.to(Float32) * kv.to(Float32)
+                dot = dot + prod.reduce(cute.ReductionOp.ADD, Float32(0.0), 0)
+            exact = dot * scale - q_shift
+            excess = cute.arch.fmin(exact - new_max, Float32(EXACT_LOGIT_CAP))
+            weight = cute.math.exp2(excess * LOG2_E, fastmath=True)
+            weight = _select_f32(valid, weight, 0.0)
+            den_exact = den_exact + weight
+            weights.append(weight)
+            keys.append(key)
+        return (den_exact, *weights, *keys)
+
+    def load_exact_values(self, gmem_args, head_coord, key, col, width):
+        """v[key, col : col + width] * v_rscale as FP32 registers."""
+        mQ, mK, mV, mQShift, mVScale, mVRScale = gmem_args
+        gV = mV[key, None, head_coord]
+        gRS = mVRScale[None, head_coord]
+        vals = cute.make_tensor(gV.iterator + col, cute.make_layout(width)).load()
+        rscale = cute.make_tensor(gRS.iterator + col, cute.make_layout(width)).load()
+        out = cute.make_rmem_tensor(width, Float32)
+        out.store(vals.to(Float32) * rscale)
+        return out
+
+    @cute.jit
+    def correction_step(
+        self,
+        is_first: bool,
+        thr_mma: cute.ThrMma,
+        tiled_tmem_load_vec: cute.TiledCopy,
+        tensor_args: Tuple,
+        gmem_args: Tuple,
+        pipeline_args: Tuple,
+        value_args: Tuple,
+        exact_state: Tuple,
+    ):
+        """Consume the row vector of one tile.
+
+        For every tile but the first, bring the PV accumulator, which holds the tiles before
+        this one, to the new row maximum, adding the previous tile's exact keys on the way.
+        """
+        tOtO, tTMEM_LOAD_VECtSi, tTMEM_LOAD_VECcS = tensor_args
+        si_corr_consumer, mma_corr_consumer = pipeline_args
+        row, head_coord, kv_tile, scale = value_args
+        n = self.exact_keys
+
+        rVec = cute.make_rmem_tensor(tTMEM_LOAD_VECcS.shape, self.acc_dtype)
+        vec_i_handle = si_corr_consumer.wait_and_advance()
+        cute.copy(tiled_tmem_load_vec, tTMEM_LOAD_VECtSi, rVec)
+        cute.arch.fence_view_async_tmem_load()
+        vec_i_handle.release()
+
+        if cutlass.const_expr(is_first):
+            new_state = self.exact_weights(rVec, gmem_args, value_args, Float32(0.0))
+        else:
+            corr_tile_size = 16
+            cO = cute.make_identity_tensor(self.pv_mma_tiler[:2])
+            tOcO = thr_mma.partition_C(cO)
+            tmem_load_atom = cute.make_copy_atom(
+                tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(corr_tile_size)), self.acc_dtype
+            )
+            tmem_store_atom = cute.make_copy_atom(
+                tcgen05.copy.St32x32bOp(tcgen05.copy.Repetition(corr_tile_size)), self.acc_dtype
+            )
+            chunk_layout = cute.make_layout((TILE, corr_tile_size))
+            tOtO_i = cute.make_tensor(tOtO.iterator, cute.composition(tOtO.layout, chunk_layout))
+            tOcO_i = cute.make_tensor(tOcO.iterator, cute.composition(tOcO.layout, chunk_layout))
+            tiled_tmem_load = tcgen05.make_tmem_copy(tmem_load_atom, tOtO_i)
+            tiled_tmem_store = tcgen05.make_tmem_copy(tmem_store_atom, tOtO_i)
+            tidx, _, _ = cute.arch.thread_idx()
+            thread_idx = tidx % (self.threads_per_warp * len(self.correction_warp_ids))
+            thr_tmem_load = tiled_tmem_load.get_slice(thread_idx)
+            thr_tmem_store = tiled_tmem_store.get_slice(thread_idx)
+            tTMEM_LOADtO = thr_tmem_load.partition_S(tOtO_i)
+            tTMEM_LOADcO = thr_tmem_load.partition_D(tOcO_i)
+            tTMEM_STOREtO = thr_tmem_store.partition_D(tOtO_i)
+            num_tiles = self.head_dim // corr_tile_size
+            carry = cute.math.exp2((rVec[0] - rVec[1]) * LOG2_E, fastmath=True)
+            if cutlass.const_expr(n == 0):
+                new_state = exact_state
+                oi_handle = mma_corr_consumer.wait_and_advance()
+                if cute.arch.vote_ballot_sync(rVec[0] != rVec[1]) != 0:
+                    for i in cutlass.range_constexpr(num_tiles):
+                        rO = cute.make_rmem_tensor(tTMEM_LOADcO.shape, self.acc_dtype)
+                        cute.copy(
+                            tiled_tmem_load,
+                            cute.make_tensor(
+                                tTMEM_LOADtO.iterator + i * corr_tile_size, tTMEM_LOADtO.layout
+                            ),
+                            rO,
+                        )
+                        for j in cutlass.range_constexpr(0, corr_tile_size, 2):
+                            rO[j], rO[j + 1] = cute.arch.mul_packed_f32x2(
+                                (rO[j], rO[j + 1]), (carry, carry)
+                            )
+                        cute.copy(
+                            tiled_tmem_store,
+                            rO,
+                            cute.make_tensor(
+                                tTMEM_STOREtO.iterator + i * corr_tile_size, tTMEM_STOREtO.layout
+                            ),
+                        )
+                cute.arch.fence_view_async_tmem_store()
+                oi_handle.release()
+            else:
+                new_state = self.exact_weights(rVec, gmem_args, value_args, exact_state[0] * carry)
+                oi_handle = mma_corr_consumer.wait_and_advance()
+                for i in cutlass.range_constexpr(num_tiles):
+                    rO = cute.make_rmem_tensor(tTMEM_LOADcO.shape, self.acc_dtype)
+                    cute.copy(
+                        tiled_tmem_load,
+                        cute.make_tensor(
+                            tTMEM_LOADtO.iterator + i * corr_tile_size, tTMEM_LOADtO.layout
+                        ),
+                        rO,
+                    )
+                    for k in cutlass.range_constexpr(n):
+                        weight = exact_state[1 + k] * Float32(MMA_UNIT)
+                        rV = self.load_exact_values(
+                            gmem_args,
+                            head_coord,
+                            exact_state[1 + n + k],
+                            i * corr_tile_size,
+                            corr_tile_size,
+                        )
+                        for j in cutlass.range_constexpr(0, corr_tile_size, 2):
+                            rO[j], rO[j + 1] = cute.arch.fma_packed_f32x2(
+                                (rV[j], rV[j + 1]), (weight, weight), (rO[j], rO[j + 1])
+                            )
+                    for j in cutlass.range_constexpr(0, corr_tile_size, 2):
+                        rO[j], rO[j + 1] = cute.arch.mul_packed_f32x2(
+                            (rO[j], rO[j + 1]), (carry, carry)
+                        )
+                    cute.copy(
+                        tiled_tmem_store,
+                        rO,
+                        cute.make_tensor(
+                            tTMEM_STOREtO.iterator + i * corr_tile_size, tTMEM_STOREtO.layout
+                        ),
+                    )
+                cute.arch.fence_view_async_tmem_store()
+                oi_handle.release()
+        return si_corr_consumer, mma_corr_consumer, new_state
+
+    @cute.jit
+    def correction_epilog(
+        self,
+        thr_mma: cute.ThrMma,
+        tiled_tmem_load_vec: cute.TiledCopy,
+        tensor_args: Tuple,
+        gmem_args: Tuple,
+        pipeline_args: Tuple,
+        head_coord,
+        exact_state: Tuple,
+    ):
+        """Add the last tile's exact keys, normalize, scale per channel and hand to the store."""
+        tOtO, tTMEM_LOAD_VECtSi, tTMEM_LOAD_VECcS, sO = tensor_args
+        mQ, mK, mV, mQShift, mVScale, mVRScale = gmem_args
+        si_corr_consumer, mma_corr_consumer, corr_epi_producer = pipeline_args
+        n = self.exact_keys
+
+        cO = cute.make_identity_tensor(self.pv_mma_tiler[:2])
+        corr_tile_size = 32 * 8 // self.o_dtype.width
+        tOsO = thr_mma.partition_C(sO)
+        tOcO = thr_mma.partition_C(cO)
+        chunk_layout = cute.make_layout((TILE, corr_tile_size))
+        tOtO_i = cute.logical_divide(tOtO, chunk_layout)
+        tOcO_i = cute.logical_divide(tOcO, chunk_layout)
+        tOsO_i = cute.logical_divide(tOsO, chunk_layout)
+
+        tidx, _, _ = cute.arch.thread_idx()
+        thread_idx = tidx % (self.threads_per_warp * len(self.correction_warp_ids))
+        tmem_copy_atom = sm100_utils.get_tmem_load_op(
+            self.pv_mma_tiler,
+            self.o_layout,
+            self.o_dtype,
+            self.acc_dtype,
+            (self.epi_tile[0], corr_tile_size),
+            use_2cta_instrs=False,
+        )
+        tiled_tmem_load = tcgen05.make_tmem_copy(tmem_copy_atom, tOtO_i[(None, None), 0])
+        thr_tmem_load = tiled_tmem_load.get_slice(thread_idx)
+        tTMEM_LOADtO = thr_tmem_load.partition_S(tOtO_i[(None, None), None])
+        tTMEM_LOADsO = thr_tmem_load.partition_D(tOsO_i[(None, None), None])
+        tTMEM_LOADcO = thr_tmem_load.partition_D(tOcO_i[(None, None), None])
+        smem_copy_atom = sm100_utils.get_smem_store_op(
+            self.o_layout, self.o_dtype, self.acc_dtype, tiled_tmem_load
+        )
+        tiled_smem_store = cute.make_tiled_copy_D(smem_copy_atom, tiled_tmem_load)
+
+        vec_i_handle = si_corr_consumer.wait_and_advance()
+        rVec = cute.make_rmem_tensor(tTMEM_LOAD_VECcS.shape, self.acc_dtype)
+        cute.copy(tiled_tmem_load_vec, tTMEM_LOAD_VECtSi, rVec)
+        cute.arch.fence_view_async_tmem_load()
+        vec_i_handle.release()
+
+        oi_handle = mma_corr_consumer.wait_and_advance()
+        oi_final_handle = corr_epi_producer.acquire_and_advance()
+        den = rVec[0] + exact_state[0]
+        inv_den = Float32(1.0) / den
+        o_scale = inv_den * Float32(1.0 / MMA_UNIT)
+        gVS = mVScale[None, head_coord]
+        for i in cutlass.range_constexpr(self.head_dim // corr_tile_size):
+            tTMEM_LOADtO_i = tTMEM_LOADtO[None, 0, 0, i]
+            tTMEM_LOADsO_i = tTMEM_LOADsO[None, 0, 0, i]
+            rO = cute.make_rmem_tensor(tTMEM_LOADcO[None, 0, 0, i].shape, self.acc_dtype)
+            cute.copy(tiled_tmem_load, tTMEM_LOADtO_i, rO)
+            for j in cutlass.range_constexpr(0, corr_tile_size, 2):
+                rO[j], rO[j + 1] = cute.arch.mul_packed_f32x2(
+                    (rO[j], rO[j + 1]), (o_scale, o_scale)
+                )
+            for k in cutlass.range_constexpr(n):
+                weight = exact_state[1 + k] * inv_den
+                rV = self.load_exact_values(
+                    gmem_args,
+                    head_coord,
+                    exact_state[1 + n + k],
+                    i * corr_tile_size,
+                    corr_tile_size,
+                )
+                for j in cutlass.range_constexpr(0, corr_tile_size, 2):
+                    rO[j], rO[j + 1] = cute.arch.fma_packed_f32x2(
+                        (rV[j], rV[j + 1]), (weight, weight), (rO[j], rO[j + 1])
+                    )
+            rVS = cute.make_rmem_tensor(corr_tile_size, Float32)
+            rVS.store(
+                cute.make_tensor(
+                    gVS.iterator + i * corr_tile_size, cute.make_layout(corr_tile_size)
+                ).load()
+            )
+            for j in cutlass.range_constexpr(0, corr_tile_size, 2):
+                rO[j], rO[j + 1] = cute.arch.mul_packed_f32x2(
+                    (rO[j], rO[j + 1]), (rVS[j], rVS[j + 1])
+                )
+            rOut = cute.make_rmem_tensor(rO.shape, self.o_dtype)
+            rOut.store(rO.load().to(self.o_dtype))
+            cute.copy(tiled_smem_store, rOut, tTMEM_LOADsO_i)
+        cute.arch.fence_view_async_shared()
+        oi_handle.release()
+        oi_final_handle.commit()
+        return si_corr_consumer, mma_corr_consumer, corr_epi_producer
