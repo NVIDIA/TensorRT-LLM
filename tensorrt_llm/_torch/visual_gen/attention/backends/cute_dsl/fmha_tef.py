@@ -265,6 +265,20 @@ class _CacheKey(NamedTuple):
 
 
 _COMPILE_CACHE: dict = {}
+_SF_TABLES: dict = {}
+
+
+def _sf_table(device: torch.device) -> torch.Tensor:
+    """Per non-negative E4M3 byte with value s: log2(SF_UNIT / s) and s / SF_UNIT."""
+    table = _SF_TABLES.get(device)
+    if table is None:
+        values = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).double()
+        usable = torch.isfinite(values) & (values > 0)
+        values = torch.where(usable, values, torch.ones_like(values))
+        table = torch.stack(((SF_UNIT / values).log2(), values / SF_UNIT), dim=1)
+        table = (table * usable[:, None]).float().to(device).contiguous()
+        _SF_TABLES[device] = table
+    return table
 
 
 def clear_cute_dsl_fmha_tef_cache() -> None:
@@ -352,6 +366,7 @@ def cute_dsl_fmha_tef_fwd(
         _cute_view(inputs.k_bias),
         _cute_view(inputs.v_scale),
         _cute_view(inputs.v_rscale),
+        _cute_view(_sf_table(o.device)),
         _cute_view(o),
         (batch, num_queries, num_keys, heads_q, heads_k),
         cute_typing.Float32(inputs.scale),
