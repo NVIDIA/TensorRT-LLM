@@ -691,7 +691,7 @@ class BlackwellTefAttentionForward:
         tma_atom_vo, tma_tensor_vo = cute.nvgpu.cpasync.make_tiled_tma_atom(
             cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp(), mV, orig_smem_layout, orig_tile
         )
-        self.tma_copy_orig_bytes = 2 * cute.size_in_bytes(cutlass.BFloat16, orig_smem_layout)
+        self.tma_copy_orig_bytes = cute.size_in_bytes(cutlass.BFloat16, orig_smem_layout)
         kb_smem_layout = cute.make_layout(TILE)
         tma_atom_kb, tma_tensor_kb = cute.nvgpu.cpasync.make_tiled_tma_atom(
             cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp(), mKBias, kb_smem_layout, (TILE,)
@@ -722,6 +722,7 @@ class BlackwellTefAttentionForward:
             o0_ready_mbar_ptr: cute.struct.MemRange[Int64, 2]
             o1_ready_mbar_ptr: cute.struct.MemRange[Int64, 2]
             load_orig_mbar_ptr: cute.struct.MemRange[Int64, 2]
+            load_vorig_mbar_ptr: cute.struct.MemRange[Int64, 2]
             load_kb_mbar_ptr: cute.struct.MemRange[Int64, KB_STAGES * 2]
             mma_corr_mbar_ptr: cute.struct.MemRange[Int64, 2 * 2]
             s0_p1_inplace_barrier_ptr: cute.struct.MemRange[Int64, 2]
@@ -965,6 +966,16 @@ class BlackwellTefAttentionForward:
         ).make_participants()
         load_orig_full_mbar_ptr = storage.load_orig_mbar_ptr.data_ptr()
         load_orig_empty_mbar_ptr = load_orig_full_mbar_ptr + 1
+        # The original value rows complete a barrier of their own, so the exact dot starts
+        # as soon as the key rows are in; both buffers are handed back through load_orig.
+        pipeline.PipelineAsync.create(
+            num_stages=1,
+            producer_group=make_thread_cooperative_group(1),
+            consumer_group=make_thread_cooperative_group(corr_threads),
+            barrier_storage=storage.load_vorig_mbar_ptr.data_ptr(),
+            defer_sync=True,
+        )
+        load_vorig_full_mbar_ptr = storage.load_vorig_mbar_ptr.data_ptr()
         # k_bias tiles: loaded by one warp, read by every softmax thread.
         load_kb_producer, load_kb_consumer = pipeline.PipelineAsync.create(
             num_stages=KB_STAGES,
@@ -1595,6 +1606,10 @@ class BlackwellTefAttentionForward:
                             load_orig_full_mbar_ptr,
                             self.tma_copy_orig_bytes,
                         )
+                        with cute.arch.elect_one():
+                            cute.arch.mbarrier_arrive_and_expect_tx(
+                                load_vorig_full_mbar_ptr, self.tma_copy_orig_bytes
+                            )
                         cute.copy(
                             tma_atom_ko,
                             tKOgKO[None, i],
@@ -1605,7 +1620,7 @@ class BlackwellTefAttentionForward:
                             tma_atom_vo,
                             tVOgVO[None, i],
                             tVOsVO[None, 0],
-                            tma_bar_ptr=load_orig_full_mbar_ptr,
+                            tma_bar_ptr=load_vorig_full_mbar_ptr,
                         )
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
@@ -1661,6 +1676,8 @@ class BlackwellTefAttentionForward:
             lane = tTMEM_LOAD_VECcS[0][0]
             smem_args = (sQO, sKO, sVO)
             n_exact = self.exact_keys
+            # Parity of the value-row barrier's phase for the tile at hand.
+            orig_phase = Int32(0)
             while work_tile.is_valid_tile:
                 curr_block_coord = work_tile.tile_idx
                 head_coord = curr_block_coord[2]
@@ -1687,7 +1704,12 @@ class BlackwellTefAttentionForward:
                     (tOtO0, tTMEM_LOAD_VECtS0, tTMEM_LOAD_VECcS),
                     smem_args,
                     (s0_corr_consumer, mma_corr_consumer, o0_ready_producer),
-                    (lane, q_shift0, scale),
+                    (
+                        lane,
+                        q_shift0,
+                        scale,
+                        (load_vorig_full_mbar_ptr, orig_phase) if n_exact > 0 else None,
+                    ),
                     Float32(0.0),
                 )
                 s1_corr_consumer, mma_corr_consumer, o1_ready_producer, den1 = self.correction_step(
@@ -1698,11 +1720,12 @@ class BlackwellTefAttentionForward:
                     (tOtO1, tTMEM_LOAD_VECtS1, tTMEM_LOAD_VECcS),
                     smem_args,
                     (s1_corr_consumer, mma_corr_consumer, o1_ready_producer),
-                    (lane, q_shift1, scale),
+                    (lane, q_shift1, scale, None),
                     Float32(0.0),
                 )
                 if cutlass.const_expr(n_exact > 0):
                     orig_handle.release()
+                    orig_phase = orig_phase ^ 1
                 for i in cutlass.range(1, kv_tiles, 1, unroll=1):
                     if cutlass.const_expr(n_exact > 0):
                         orig_handle = load_orig_consumer.wait_and_advance()
@@ -1719,7 +1742,12 @@ class BlackwellTefAttentionForward:
                         (tOtO0, tTMEM_LOAD_VECtS0, tTMEM_LOAD_VECcS),
                         smem_args,
                         (s0_corr_consumer, mma_corr_consumer, o0_ready_producer),
-                        (lane, q_shift0, scale),
+                        (
+                            lane,
+                            q_shift0,
+                            scale,
+                            (load_vorig_full_mbar_ptr, orig_phase) if n_exact > 0 else None,
+                        ),
                         den0,
                     )
                     (
@@ -1735,11 +1763,12 @@ class BlackwellTefAttentionForward:
                         (tOtO1, tTMEM_LOAD_VECtS1, tTMEM_LOAD_VECcS),
                         smem_args,
                         (s1_corr_consumer, mma_corr_consumer, o1_ready_producer),
-                        (lane, q_shift1, scale),
+                        (lane, q_shift1, scale, None),
                         den1,
                     )
                     if cutlass.const_expr(n_exact > 0):
                         orig_handle.release()
+                        orig_phase = orig_phase ^ 1
                 gVScale = mVScale[None, head_coord]
                 s0_corr_consumer, mma_corr_consumer = self.correction_epilog(
                     pv_thr_mma,
@@ -2522,8 +2551,11 @@ class BlackwellTefAttentionForward:
             carry = Float32(0.0)
             if cutlass.const_expr(not is_first):
                 carry = cute.math.exp2((rVec[0] - rVec[1]) * LOG2_E, fastmath=True)
-            state = self.exact_weights(stage, rVec, smem_args, value_args, den_exact * carry)
+            state = self.exact_weights(stage, rVec, smem_args, value_args[:3], den_exact * carry)
             den_exact = state[0]
+            # The value rows of the tile are needed from here on.
+            if cutlass.const_expr(value_args[3] is not None):
+                cute.arch.mbarrier_wait(value_args[3][0], value_args[3][1])
             ready_handle = o_ready_producer.acquire_and_advance()
             if cutlass.const_expr(not is_first):
                 oi_handle = mma_corr_consumer.wait_and_advance()
