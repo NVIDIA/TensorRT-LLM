@@ -175,6 +175,7 @@ def test_full_request_encoder_accepts_preprocessed_refs_without_output_lengths(
     )
     llm._executor = Mock()
     llm._executor.is_shutdown.return_value = False
+    llm._executor.engine_dead = False
     llm._prepare_sampling_params = Mock(return_value=SamplingParams(max_tokens=1))
     llm._check_arguments = Mock()
     raw = {
