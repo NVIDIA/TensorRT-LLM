@@ -195,6 +195,7 @@ def executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
     transceiver._init_receive_cancellation_state()
     transceiver._profile_send_outcomes = {}
     transceiver._profile_send_observers = set()
+    transceiver._profile_send_failures = set()
     transceiver._fp4_mla_bridge_enabled = True
     transceiver._ever_had_recv_session = False
     transceiver._gen_need_sync = False
