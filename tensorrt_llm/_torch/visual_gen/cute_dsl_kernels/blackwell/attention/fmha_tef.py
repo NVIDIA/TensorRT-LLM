@@ -122,14 +122,15 @@ ORIG_PITCH = 136
 # Paired variant: the first block of a left operand holds this share of the value.
 PAIR_FIRST_SHARE = 0.75
 LOG2_PAIR_FIRST_SHARE = math.log2(PAIR_FIRST_SHARE)
+# Largest magnitude of a factor that is applied in FP16.
+F16_FACTOR_CAP = 3.0e4
+# Keys per step of the P packing pipeline: the multiply-add and FP16 packing of a group run one
+# step ahead of its exp2, its conversion to codes and its sums one step behind.
+PACK_GROUP = 8
 # TMEM columns of a scale-factor tile per 64 contracted elements, and the 32-bit words of one
 # such group in shared memory (128 rows of 4 scales).
 SF_COLS_PER_GROUP = 4
 SF_WORDS_PER_GROUP = 128
-# Paired variant: words between the shared-memory score rows of consecutive softmax threads.
-# The 4 words past the tile put consecutive threads 4 banks apart, so the 128-bit accesses of
-# a warp load every bank equally.
-SCRATCH_PITCH = TILE + 4
 # Rows of the scale-factor table the kernel uses: the non-negative E4M3 bytes.
 SF_TABLE_ROWS = 128
 # k_bias tiles in shared memory at a time; the softmax threads free them tile by tile.
@@ -162,57 +163,6 @@ def _e4m3_byte(x: Float32) -> Int32:
     return packed & 0xFF
 
 
-def _e2m1_word(values) -> Int32:
-    """Eight FP32 values to eight E2M1 codes, element i in bits [4i, 4i+4)."""
-    return cute.arch.inline_ptx(
-        "{\n"
-        "  .reg .b8 a, b, c, d;\n"
-        "  cvt.rn.satfinite.e2m1x2.f32 a, {$r1}, {$r0};\n"
-        "  cvt.rn.satfinite.e2m1x2.f32 b, {$r3}, {$r2};\n"
-        "  cvt.rn.satfinite.e2m1x2.f32 c, {$r5}, {$r4};\n"
-        "  cvt.rn.satfinite.e2m1x2.f32 d, {$r7}, {$r6};\n"
-        "  mov.b32 {$w0}, {a, b, c, d};\n"
-        "}",
-        write_only_types=[Int32],
-        read_only_args=[Float32(v) for v in values],
-    )
-
-
-def _e2m1_word_decoded(values):
-    """Eight FP32 values to eight E2M1 codes (element i in bits [4i, 4i+4)) and the eight
-    values those codes stand for."""
-    return cute.arch.inline_ptx(
-        "{\n"
-        "  .reg .b8 a, b, c, d;\n"
-        "  .reg .b32 h;\n"
-        "  .reg .b16 lo, hi;\n"
-        "  cvt.rn.satfinite.e2m1x2.f32 a, {$r1}, {$r0};\n"
-        "  cvt.rn.satfinite.e2m1x2.f32 b, {$r3}, {$r2};\n"
-        "  cvt.rn.satfinite.e2m1x2.f32 c, {$r5}, {$r4};\n"
-        "  cvt.rn.satfinite.e2m1x2.f32 d, {$r7}, {$r6};\n"
-        "  mov.b32 {$w0}, {a, b, c, d};\n"
-        "  cvt.rn.f16x2.e2m1x2 h, a;\n"
-        "  mov.b32 {lo, hi}, h;\n"
-        "  cvt.f32.f16 {$w1}, lo;\n"
-        "  cvt.f32.f16 {$w2}, hi;\n"
-        "  cvt.rn.f16x2.e2m1x2 h, b;\n"
-        "  mov.b32 {lo, hi}, h;\n"
-        "  cvt.f32.f16 {$w3}, lo;\n"
-        "  cvt.f32.f16 {$w4}, hi;\n"
-        "  cvt.rn.f16x2.e2m1x2 h, c;\n"
-        "  mov.b32 {lo, hi}, h;\n"
-        "  cvt.f32.f16 {$w5}, lo;\n"
-        "  cvt.f32.f16 {$w6}, hi;\n"
-        "  cvt.rn.f16x2.e2m1x2 h, d;\n"
-        "  mov.b32 {lo, hi}, h;\n"
-        "  cvt.f32.f16 {$w7}, lo;\n"
-        "  cvt.f32.f16 {$w8}, hi;\n"
-        "}",
-        write_only_types=[Int32] + [Float32] * 8,
-        read_only_args=[Float32(v) for v in values],
-    )
-
-
 def _vector_view(pointer, dtype, size: int) -> cute.Tensor:
     """`size` elements at a global-memory address that is a multiple of 16 bytes, typed so
     that they are loaded and stored 128 bits at a time."""
@@ -227,46 +177,181 @@ def _scale_byte(magnitude: Float32) -> Int32:
     )
 
 
-def _pair_first_block(values, inverse_share: float):
-    """First NVFP4 block of 16 values given in units of its code step.
+def _f16_pair_of(low: Float32, high: Float32) -> Int32:
+    """Two FP32 values as an FP16 pair."""
+    return cute.arch.inline_ptx(
+        "cvt.rn.f16x2.f32 {$w0}, {$r1}, {$r0};",
+        write_only_types=[Int32],
+        read_only_args=[low, high],
+    )
 
-    Returns its two code words and, per value, what the codes leave of value / share,
-    negated.
+
+def _f16_pair_exp2(pair) -> Int32:
+    """2^x of both lanes of an FP16 pair."""
+    return cute.arch.inline_ptx(
+        "ex2.approx.f16x2 {$w0}, {$r0};",
+        write_only_types=[Int32],
+        read_only_args=[Int32(pair)],
+    )
+
+
+def _pair_first_codes(values):
+    """First NVFP4 block of 16 values, given as eight FP16 pairs in units of the block's
+    code step.
+
+    Returns its two code words (element i in bits [4i, 4i+4)), then as FP16 pairs: eight
+    pairs of what the codes leave of value / PAIR_FIRST_SHARE, negated; the sum of the
+    values per lane; the smallest negated rest per lane. The instructions are ordered stage
+    by stage over the eight pairs, so that none waits on the one before it.
     """
-    words = []
-    rest = []
-    for w in range(0, len(values), 8):
-        decoded = _e2m1_word_decoded(values[w : w + 8])
-        words.append(decoded[0])
-        for j in range(0, 8, 2):
-            r0, r1 = cute.arch.fma_packed_f32x2(
-                (values[w + j], values[w + j + 1]),
-                (-inverse_share, -inverse_share),
-                (decoded[1 + j], decoded[2 + j]),
-            )
-            rest.append(r0)
-            rest.append(r1)
-    return words, rest
+    return cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .b8 a0, a1, a2, a3, a4, a5, a6, a7;\n"
+        "  .reg .b32 k, d0, d1, d2, d3, d4, d5, d6, d7, s0, s1, s2, s3;\n"
+        "  mov.b32 k, 0xbd55bd55;\n"
+        "  cvt.rn.satfinite.e2m1x2.f16x2 a0, {$r0};\n"
+        "  cvt.rn.satfinite.e2m1x2.f16x2 a1, {$r1};\n"
+        "  cvt.rn.satfinite.e2m1x2.f16x2 a2, {$r2};\n"
+        "  cvt.rn.satfinite.e2m1x2.f16x2 a3, {$r3};\n"
+        "  cvt.rn.satfinite.e2m1x2.f16x2 a4, {$r4};\n"
+        "  cvt.rn.satfinite.e2m1x2.f16x2 a5, {$r5};\n"
+        "  cvt.rn.satfinite.e2m1x2.f16x2 a6, {$r6};\n"
+        "  cvt.rn.satfinite.e2m1x2.f16x2 a7, {$r7};\n"
+        "  mov.b32 {$w0}, {a0, a1, a2, a3};\n"
+        "  mov.b32 {$w1}, {a4, a5, a6, a7};\n"
+        "  cvt.rn.f16x2.e2m1x2 d0, a0;\n"
+        "  cvt.rn.f16x2.e2m1x2 d1, a1;\n"
+        "  cvt.rn.f16x2.e2m1x2 d2, a2;\n"
+        "  cvt.rn.f16x2.e2m1x2 d3, a3;\n"
+        "  cvt.rn.f16x2.e2m1x2 d4, a4;\n"
+        "  cvt.rn.f16x2.e2m1x2 d5, a5;\n"
+        "  cvt.rn.f16x2.e2m1x2 d6, a6;\n"
+        "  cvt.rn.f16x2.e2m1x2 d7, a7;\n"
+        "  fma.rn.f16x2 {$w2}, {$r0}, k, d0;\n"
+        "  fma.rn.f16x2 {$w3}, {$r1}, k, d1;\n"
+        "  fma.rn.f16x2 {$w4}, {$r2}, k, d2;\n"
+        "  fma.rn.f16x2 {$w5}, {$r3}, k, d3;\n"
+        "  fma.rn.f16x2 {$w6}, {$r4}, k, d4;\n"
+        "  fma.rn.f16x2 {$w7}, {$r5}, k, d5;\n"
+        "  fma.rn.f16x2 {$w8}, {$r6}, k, d6;\n"
+        "  fma.rn.f16x2 {$w9}, {$r7}, k, d7;\n"
+        "  add.rn.f16x2 s0, {$r0}, {$r1};\n"
+        "  add.rn.f16x2 s1, {$r2}, {$r3};\n"
+        "  add.rn.f16x2 s2, {$r4}, {$r5};\n"
+        "  add.rn.f16x2 s3, {$r6}, {$r7};\n"
+        "  add.rn.f16x2 s0, s0, s1;\n"
+        "  add.rn.f16x2 s2, s2, s3;\n"
+        "  add.rn.f16x2 {$w10}, s0, s2;\n"
+        "  min.f16x2 s0, {$w2}, {$w3};\n"
+        "  min.f16x2 s1, {$w4}, {$w5};\n"
+        "  min.f16x2 s2, {$w6}, {$w7};\n"
+        "  min.f16x2 s3, {$w8}, {$w9};\n"
+        "  min.f16x2 s0, s0, s1;\n"
+        "  min.f16x2 s2, s2, s3;\n"
+        "  min.f16x2 {$w11}, s0, s2;\n"
+        "}",
+        write_only_types=[Int32] * 12,
+        read_only_args=[Int32(v) for v in values],
+    )
 
 
-def _sum(values) -> Float32:
-    """Sum of an even number of FP32 values, added pairwise as a tree."""
-    sums = [(values[j], values[j + 1]) for j in range(0, len(values), 2)]
-    while len(sums) > 1:
-        sums = [
-            cute.arch.add_packed_f32x2(sums[j], sums[j + 1]) for j in range(0, len(sums) - 1, 2)
-        ] + sums[len(sums) & ~1 :]
-    return sums[0][0] + sums[0][1]
+def _pair_second_codes(rests, factor):
+    """The two code words of eight FP16 pairs times the FP16 pair `factor`."""
+    return cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .b8 a0, a1, a2, a3, a4, a5, a6, a7;\n"
+        "  .reg .b32 v0, v1, v2, v3, v4, v5, v6, v7;\n"
+        "  mul.rn.f16x2 v0, {$r0}, {$r8};\n"
+        "  mul.rn.f16x2 v1, {$r1}, {$r8};\n"
+        "  mul.rn.f16x2 v2, {$r2}, {$r8};\n"
+        "  mul.rn.f16x2 v3, {$r3}, {$r8};\n"
+        "  mul.rn.f16x2 v4, {$r4}, {$r8};\n"
+        "  mul.rn.f16x2 v5, {$r5}, {$r8};\n"
+        "  mul.rn.f16x2 v6, {$r6}, {$r8};\n"
+        "  mul.rn.f16x2 v7, {$r7}, {$r8};\n"
+        "  cvt.rn.satfinite.e2m1x2.f16x2 a0, v0;\n"
+        "  cvt.rn.satfinite.e2m1x2.f16x2 a1, v1;\n"
+        "  cvt.rn.satfinite.e2m1x2.f16x2 a2, v2;\n"
+        "  cvt.rn.satfinite.e2m1x2.f16x2 a3, v3;\n"
+        "  cvt.rn.satfinite.e2m1x2.f16x2 a4, v4;\n"
+        "  cvt.rn.satfinite.e2m1x2.f16x2 a5, v5;\n"
+        "  cvt.rn.satfinite.e2m1x2.f16x2 a6, v6;\n"
+        "  cvt.rn.satfinite.e2m1x2.f16x2 a7, v7;\n"
+        "  mov.b32 {$w0}, {a0, a1, a2, a3};\n"
+        "  mov.b32 {$w1}, {a4, a5, a6, a7};\n"
+        "}",
+        write_only_types=[Int32, Int32],
+        read_only_args=[Int32(r) for r in rests] + [Int32(factor)],
+    )
 
 
-def _max_magnitude(values) -> Float32:
-    """Largest magnitude of FP32 values, reduced as a tree."""
-    peaks = [cute.math.absf(value) for value in values]
-    while len(peaks) > 1:
-        peaks = [cute.arch.fmax(peaks[j], peaks[j + 1]) for j in range(0, len(peaks) - 1, 2)] + (
-            peaks[len(peaks) & ~1 :]
-        )
-    return peaks[0]
+def _pair_block_stats(sums, minima):
+    """FP32 sum of the two lanes of an FP16 pair, and FP32 minimum of the two lanes of
+    another."""
+    return cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .b16 lo, hi;\n"
+        "  .reg .f32 x, y;\n"
+        "  mov.b32 {lo, hi}, {$r0};\n"
+        "  cvt.f32.f16 x, lo;\n"
+        "  cvt.f32.f16 y, hi;\n"
+        "  add.f32 {$w0}, x, y;\n"
+        "  mov.b32 {lo, hi}, {$r1};\n"
+        "  cvt.f32.f16 x, lo;\n"
+        "  cvt.f32.f16 y, hi;\n"
+        "  min.f32 {$w1}, x, y;\n"
+        "}",
+        write_only_types=[Float32, Float32],
+        read_only_args=[Int32(sums), Int32(minima)],
+    )
+
+
+def _f16_pair(x: Float32) -> Int32:
+    """x as both lanes of an FP16 pair."""
+    return cute.arch.inline_ptx(
+        "cvt.rn.f16x2.f32 {$w0}, {$r0}, {$r0};",
+        write_only_types=[Int32],
+        read_only_args=[x],
+    )
+
+
+def _f16_codes_and_sum(values):
+    """Four FP16 pairs (eight values in units of a code step) to their E2M1 code word (element
+    i in bits [4i, 4i+4)) and their sum per lane as an FP16 pair."""
+    return cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .b8 a0, a1, a2, a3;\n"
+        "  .reg .b32 s, t;\n"
+        "  cvt.rn.satfinite.e2m1x2.f16x2 a0, {$r0};\n"
+        "  cvt.rn.satfinite.e2m1x2.f16x2 a1, {$r1};\n"
+        "  cvt.rn.satfinite.e2m1x2.f16x2 a2, {$r2};\n"
+        "  cvt.rn.satfinite.e2m1x2.f16x2 a3, {$r3};\n"
+        "  mov.b32 {$w0}, {a0, a1, a2, a3};\n"
+        "  add.rn.f16x2 s, {$r0}, {$r1};\n"
+        "  add.rn.f16x2 t, {$r2}, {$r3};\n"
+        "  add.rn.f16x2 {$w1}, s, t;\n"
+        "}",
+        write_only_types=[Int32, Int32],
+        read_only_args=[Int32(v) for v in values],
+    )
+
+
+def _f16_lanes_sum(first, second) -> Float32:
+    """FP32 sum of all four lanes of two FP16 pairs."""
+    return cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .b32 s;\n"
+        "  .reg .b16 lo, hi;\n"
+        "  .reg .f32 x, y;\n"
+        "  add.rn.f16x2 s, {$r0}, {$r1};\n"
+        "  mov.b32 {lo, hi}, s;\n"
+        "  cvt.f32.f16 x, lo;\n"
+        "  cvt.f32.f16 y, hi;\n"
+        "  add.f32 {$w0}, x, y;\n"
+        "}",
+        write_only_types=[Float32],
+        read_only_args=[Int32(first), Int32(second)],
+    )
 
 
 class BlackwellTefAttentionForward:
@@ -647,12 +732,6 @@ class BlackwellTefAttentionForward:
             sKBias: cute.struct.Align[
                 cute.struct.MemRange[Float32, KB_STAGES * TILE], self.buffer_align_bytes
             ]
-            # Paired variant: the tile's scores of every softmax thread, replaced block by
-            # block with the block's P code words.
-            sScratch: cute.struct.Align[
-                cute.struct.MemRange[Float32, 2 * TILE * SCRATCH_PITCH if self.pair else 4],
-                self.buffer_align_bytes,
-            ]
             # The scale-factor table, one copy per softmax warpgroup.
             sSfTable: cute.struct.Align[
                 cute.struct.MemRange[Float32, 2 * 4 * SF_TABLE_ROWS], self.buffer_align_bytes
@@ -1007,9 +1086,6 @@ class BlackwellTefAttentionForward:
         sQO = storage.sQO.get_tensor(cute.make_layout(2 * orig_rows * pitch))
         sVRScale = storage.sVRScale.get_tensor(cute.make_layout(d))
         sKBias = storage.sKBias.get_tensor(cute.make_layout((TILE, KB_STAGES), stride=(1, TILE)))
-        sScratch = storage.sScratch.get_tensor(
-            cute.make_layout(2 * TILE * SCRATCH_PITCH if self.pair else 4)
-        )
         sSfTable = storage.sSfTable.get_tensor(cute.make_layout(2 * 4 * SF_TABLE_ROWS))
         # Word view of the P scale factors: stage, group of 64 codes, row % 32, row // 32.
         psf_groups = self.pv_width // 64
@@ -1550,7 +1626,7 @@ class BlackwellTefAttentionForward:
             self.softmax(
                 softmax_stage,
                 qk_thr_mma,
-                (tStS, sPSF_words, mQMult, sKBias, mSfTable, sSfTable, sScratch),
+                (tStS, sPSF_words, mQMult, sKBias, mSfTable, sSfTable),
                 (mma_si_consumer, si_corr_producer, pi_mma_producer, load_kb_consumer),
                 (si_inplace_producer, si_inplace_consumer),
                 si_qk_sf_inplace_producer,
@@ -1853,7 +1929,6 @@ class BlackwellTefAttentionForward:
             sKBias,
             sf_table,
             sPSF_words,
-            sScratch,
         ) = tensor_args
         n = self.exact_keys
         neg_inf = -Float32.inf
@@ -1987,139 +2062,37 @@ class BlackwellTefAttentionForward:
         # block of P (paired variant).
         sf_bytes = Int64(0)
         sf2_bytes = Int64(0)
+        shifts = []
+        units = []
         if cutlass.const_expr(self.pair):
-            # The first block of P holds PAIR_FIRST_SHARE of p. Its scales are settled here;
-            # the rest is a run-time loop over the 16-key blocks, with the scores in shared
-            # memory, so that the instructions of a softmax step stay cached.
-            scratch = cute.make_tensor(
-                sScratch.iterator + (stage * TILE + lane) * SCRATCH_PITCH, cute.make_layout(TILE)
-            )
-            scratch_i32 = cute.make_tensor(
-                cute.recast_ptr(scratch.iterator, dtype=Int32), cute.make_layout(TILE)
-            )
-            for base in cutlass.range_constexpr(SF_VEC, TILE, SF_VEC):
-                cute.make_tensor(scratch.iterator + base, cute.make_layout(SF_VEC)).store(
-                    cute.make_tensor(rS.iterator + base, cute.make_layout(SF_VEC)).load()
-                )
+            # The first block of P holds PAIR_FIRST_SHARE of p. exp2 of
+            # score * LOG2_E + shift is share * p * 2688 / scale: p in units of the first
+            # block's code step.
             for blk in cutlass.range_constexpr(num_blocks):
                 # The row maximum has p = 1 exactly, which puts its scale on an E4M3 rounding
                 # tie; the difference is taken first so that p is exactly 1.
                 p_max = cute.math.exp2((block_max[blk] - row_max) * LOG2_E, fastmath=True)
-                sf_bytes = sf_bytes | (
-                    Int64(_scale_byte(p_max * PAIR_FIRST_SHARE)) << Int64(8 * blk)
-                )
-            inverse_share = 1.0 / PAIR_FIRST_SHARE
-            # exp2 of score * LOG2_E + shift is share * p * 2688 / scale: p in units of the
-            # first block's code step.
-            shift_base = minus_max + Float32(LOG2_PAIR_FIRST_SHARE)
-            first_byte = Int32(sf_bytes) & 0xFF
-            unit = sf_table[1, first_byte]
-            shift = shift_base + sf_table[0, first_byte]
-            first_vals = []
-            for j in cutlass.range_constexpr(0, SF_VEC, 2):
-                x0, x1 = cute.arch.fma_packed_f32x2(
-                    (rS[j], rS[j + 1]), (LOG2_E, LOG2_E), (shift, shift)
-                )
-                first_vals.append(cute.math.exp2(x0, fastmath=True))
-                first_vals.append(cute.math.exp2(x1, fastmath=True))
-            vals = tuple(first_vals)
-            # Each pass packs one block and, in the shadow of that, takes the exponentials
-            # of the next one: exp2 is the slow instruction and the packing fits between.
-            for blk in cutlass.range(num_blocks - 1, unroll=1):
-                rNext = cute.make_rmem_tensor(SF_VEC, Float32)
-                rNext.store(
-                    cute.make_tensor(
-                        scratch.iterator + (blk + 1) * SF_VEC, cute.make_layout(SF_VEC)
-                    ).load()
-                )
-                next_byte = Int32(sf_bytes >> Int64(8 * (blk + 1))) & 0xFF
+                sf_byte = _scale_byte(p_max * PAIR_FIRST_SHARE)
                 rRow = cute.make_rmem_tensor(4, Float32)
                 rRow.store(
-                    cute.make_tensor(sf_table.iterator + 4 * next_byte, cute.make_layout(4)).load()
+                    cute.make_tensor(sf_table.iterator + 4 * sf_byte, cute.make_layout(4)).load()
                 )
-                next_shift = shift_base + rRow[0]
-                row_sum = row_sum + _sum(vals) * (unit * Float32(inverse_share))
-                words, rest = _pair_first_block(vals, inverse_share)
-                sf2_byte = _scale_byte(_max_magnitude(rest) * unit)
-                # Negative: `rest` holds the negated values.
-                to_codes = (Float32(0.0) - unit) * sf_table[2, sf2_byte]
-                next_vals = []
-                codes = []
-                for j in cutlass.range_constexpr(0, SF_VEC, 2):
-                    x0, x1 = cute.arch.fma_packed_f32x2(
-                        (rNext[j], rNext[j + 1]), (LOG2_E, LOG2_E), (next_shift, next_shift)
-                    )
-                    next_vals.append(cute.math.exp2(x0, fastmath=True))
-                    v0, v1 = cute.arch.mul_packed_f32x2(
-                        (rest[j], rest[j + 1]), (to_codes, to_codes)
-                    )
-                    codes.append(v0)
-                    codes.append(v1)
-                    next_vals.append(cute.math.exp2(x1, fastmath=True))
-                    if cutlass.const_expr(j % 8 == 6):
-                        words.append(_e2m1_word(codes[j - 6 : j + 2]))
-                rWords = cute.make_rmem_tensor(2 * words_per_block, Int32)
-                for w in cutlass.range_constexpr(2 * words_per_block):
-                    rWords[w] = words[w]
-                # The block's code words take the place of its first scores.
-                cute.make_tensor(
-                    scratch_i32.iterator + blk * SF_VEC, cute.make_layout(2 * words_per_block)
-                ).store(rWords.load())
-                sf2_bytes = sf2_bytes | (Int64(sf2_byte) << Int64(8 * blk))
-                vals = tuple(next_vals)
-                unit = rRow[1]
-            last = num_blocks - 1
-            row_sum = row_sum + _sum(vals) * (unit * Float32(inverse_share))
-            words, rest = _pair_first_block(vals, inverse_share)
-            sf2_byte = _scale_byte(_max_magnitude(rest) * unit)
-            to_codes = (Float32(0.0) - unit) * sf_table[2, sf2_byte]
-            for w in cutlass.range_constexpr(words_per_block):
-                codes = []
-                for j in cutlass.range_constexpr(8 * w, 8 * w + 8, 2):
-                    v0, v1 = cute.arch.mul_packed_f32x2(
-                        (rest[j], rest[j + 1]), (to_codes, to_codes)
-                    )
-                    codes.append(v0)
-                    codes.append(v1)
-                words.append(_e2m1_word(codes))
-            sf2_bytes = sf2_bytes | (Int64(sf2_byte) << Int64(8 * last))
-            for w in cutlass.range_constexpr(words_per_block):
-                rP_i32[words_per_block * last + w] = words[w]
-                rP_i32[words_per_block * (num_blocks + last) + w] = words[words_per_block + w]
-            for blk in cutlass.range_constexpr(last):
-                rWords = cute.make_rmem_tensor(2 * words_per_block, Int32)
-                rWords.store(
-                    cute.make_tensor(
-                        scratch_i32.iterator + blk * SF_VEC, cute.make_layout(2 * words_per_block)
-                    ).load()
-                )
-                for w in cutlass.range_constexpr(words_per_block):
-                    rP_i32[words_per_block * blk + w] = rWords[w]
-                    rP_i32[words_per_block * (num_blocks + blk) + w] = rWords[words_per_block + w]
+                shifts.append(minus_max + Float32(LOG2_PAIR_FIRST_SHARE) + rRow[0])
+                units.append(rRow[1])
+                sf_bytes = sf_bytes | (Int64(sf_byte) << Int64(8 * blk))
+            row_sum, sf2_bytes = self.pack_pair(rS, shifts, units, sf_table, rP_i32, row_sum)
         else:
             for blk in cutlass.range_constexpr(num_blocks):
-                base = blk * SF_VEC
                 p_max = cute.math.exp2(block_max[blk] * LOG2_E + minus_max, fastmath=True)
-                sf = cute.arch.fmin(cute.arch.fmax(p_max * 448.0, Float32(2.0**-9)), Float32(448.0))
-                sf_byte = _e4m3_byte(sf)
-                shift = minus_max + sf_table[0, sf_byte]
-                sum_a = Float32(0.0)
-                sum_b = Float32(0.0)
-                for w in cutlass.range_constexpr(words_per_block):
-                    vals = []
-                    for j in cutlass.range_constexpr(0, 8, 2):
-                        e = base + 8 * w + j
-                        x0, x1 = cute.arch.fma_packed_f32x2(
-                            (rS[e], rS[e + 1]), (LOG2_E, LOG2_E), (shift, shift)
-                        )
-                        v0 = cute.math.exp2(x0, fastmath=True)
-                        v1 = cute.math.exp2(x1, fastmath=True)
-                        sum_a, sum_b = cute.arch.add_packed_f32x2((sum_a, sum_b), (v0, v1))
-                        vals.append(v0)
-                        vals.append(v1)
-                    rP_i32[words_per_block * blk + w] = _e2m1_word(vals)
-                row_sum = row_sum + (sum_a + sum_b) * sf_table[1, sf_byte]
+                sf_byte = _scale_byte(p_max)
+                rRow = cute.make_rmem_tensor(4, Float32)
+                rRow.store(
+                    cute.make_tensor(sf_table.iterator + 4 * sf_byte, cute.make_layout(4)).load()
+                )
+                shifts.append(minus_max + rRow[0])
+                units.append(rRow[1])
                 sf_bytes = sf_bytes | (Int64(sf_byte) << Int64(8 * blk))
+            row_sum = self.pack_single(rS, shifts, units, rP_i32, row_sum)
 
         inplace_consumer.wait_and_advance()
         pi_handle = pi_mma_producer.acquire_and_advance()
@@ -2147,6 +2120,110 @@ class BlackwellTefAttentionForward:
         )
         return stats_args, pipeline_args
 
+    def pack_groups(self, rS, shifts, finish):
+        """The P packing pipeline over one tile of scores.
+
+        Per group of PACK_GROUP keys: exponents (score * LOG2_E + its block's shift) as FP16
+        pairs one step ahead, exp2 of the group, then `finish(group, values)` for the group
+        before, whose values (in units of its block's code step, as FP16 pairs) are settled
+        by then. Every instruction has a step of independent work between it and what it
+        depends on.
+        """
+        groups = TILE // PACK_GROUP
+        pairs = PACK_GROUP // 2
+        exponents = [None] * (TILE // 2)
+        values = [None] * (TILE // 2)
+
+        def scale(g):
+            for j in range(pairs):
+                e = g * PACK_GROUP + 2 * j
+                shift = shifts[e // SF_VEC]
+                x0, x1 = cute.arch.fma_packed_f32x2(
+                    (rS[e], rS[e + 1]), (LOG2_E, LOG2_E), (shift, shift)
+                )
+                exponents[e // 2] = _f16_pair_of(x0, x1)
+
+        scale(0)
+        for g in range(groups):
+            if g + 1 < groups:
+                scale(g + 1)
+            for j in range(g * pairs, (g + 1) * pairs):
+                values[j] = _f16_pair_exp2(exponents[j])
+            if g >= 1:
+                finish(g - 1, values)
+        finish(groups - 1, values)
+
+    def pack_single(self, rS, shifts, units, rP_i32, row_sum):
+        """P of one tile as one NVFP4 block per 16 keys; returns the row sum with the tile's
+        probabilities added."""
+        pairs = PACK_GROUP // 2
+        group_sums = [None] * (TILE // PACK_GROUP)
+
+        def finish(g, values):
+            word, total = _f16_codes_and_sum(values[g * pairs : (g + 1) * pairs])
+            rP_i32[g] = word
+            group_sums[g] = total
+
+        self.pack_groups(rS, shifts, finish)
+        groups_per_block = SF_VEC // PACK_GROUP
+        for blk in range(TILE // SF_VEC):
+            total = _f16_lanes_sum(
+                group_sums[groups_per_block * blk], group_sums[groups_per_block * blk + 1]
+            )
+            row_sum = row_sum + total * units[blk]
+        return row_sum
+
+    def pack_pair(self, rS, shifts, units, sf_table, rP_i32, row_sum):
+        """P of one tile as two NVFP4 blocks per 16 keys (paired variant); returns the row sum
+        with the tile's probabilities added and the scale bytes of the second blocks."""
+        num_blocks = TILE // SF_VEC
+        per_block = SF_VEC // 2
+        words_per_block = SF_VEC // 8
+        groups_per_block = SF_VEC // PACK_GROUP
+        inverse_share = 1.0 / PAIR_FIRST_SHARE
+        state = dict(row_sum=row_sum, sf2_bytes=Int64(0))
+        firsts = [None] * num_blocks
+        factors = [None] * num_blocks
+        sf2 = [None] * num_blocks
+
+        def first_block(blk, values):
+            # Codes of the first block, what they leave, and from that the second block's
+            # scale and the factor that takes the rests to its code units.
+            first = _pair_first_codes(values[blk * per_block : (blk + 1) * per_block])
+            firsts[blk] = first
+            total, rest_min = _pair_block_stats(first[10], first[11])
+            state["row_sum"] = state["row_sum"] + total * (units[blk] * Float32(inverse_share))
+            # The rests are held negated, so the smallest one is the largest magnitude.
+            sf2[blk] = _scale_byte((Float32(0.0) - rest_min) * units[blk])
+            # Negative: the rests are negated. Capped where FP16 can still hold it; only a
+            # block whose rests are all next to zero gets there.
+            factors[blk] = _f16_pair(
+                cute.arch.fmax(
+                    (Float32(0.0) - units[blk]) * sf_table[2, sf2[blk]],
+                    Float32(-F16_FACTOR_CAP),
+                )
+            )
+
+        def second_block(blk):
+            second = _pair_second_codes(firsts[blk][2:10], factors[blk])
+            for w in range(words_per_block):
+                rP_i32[words_per_block * blk + w] = firsts[blk][w]
+                rP_i32[words_per_block * (num_blocks + blk) + w] = second[w]
+            state["sf2_bytes"] = state["sf2_bytes"] | (Int64(sf2[blk]) << Int64(8 * blk))
+
+        def finish(g, values):
+            # A block's first codes follow the exp2 of its last group by one step, its second
+            # codes by two: the second block's scale passes through a table in between.
+            if g % groups_per_block == groups_per_block - 1:
+                blk = g // groups_per_block
+                first_block(blk, values)
+                if blk >= 1:
+                    second_block(blk - 1)
+
+        self.pack_groups(rS, shifts, finish)
+        second_block(num_blocks - 1)
+        return state["row_sum"], state["sf2_bytes"]
+
     @cute.jit
     def softmax(
         self,
@@ -2166,7 +2243,6 @@ class BlackwellTefAttentionForward:
             sKBias,
             mSfTable,
             sSfTable,
-            sScratch,
         ) = tensor_args
         mma_si_consumer, si_corr_producer, pi_mma_producer, load_kb_consumer = pipeline_args
         inplace_producer, inplace_consumer = inplace_args
@@ -2260,7 +2336,6 @@ class BlackwellTefAttentionForward:
                 sKBias,
                 sf_table,
                 sPSF_words,
-                sScratch,
             )
             stats_args = (Float32(0.0), -Float32.inf)
             si_peek_status = mma_si_consumer.try_wait()
