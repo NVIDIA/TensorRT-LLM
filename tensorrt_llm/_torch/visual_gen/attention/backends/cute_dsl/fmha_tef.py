@@ -48,6 +48,9 @@ SF_VEC = 16
 # Stored scale factor = true scale factor * SF_UNIT: a block of magnitude 1 uses the top of
 # the E4M3 range (448) and of the E2M1 range (6).
 SF_UNIT = 2688.0
+# Row width of the original K and V rows the kernel gathers: 8 unused columns keep rows that
+# threads of a warp read together on different shared-memory banks.
+ORIG_PITCH = 136
 _E2M1_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _E2M1_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 
@@ -128,6 +131,7 @@ class TefInputs:
         (B, H, 128-row atoms, 64-element atoms, row % 32, row // 32, 4 scales),
         rows = queries / keys / value channels, elements = head_dim / head_dim / keys
     k_bias: (B, H_q, S_kp) FP32, -inf for keys >= S_k
+    k, v: (B, S_k, H_k, ORIG_PITCH) BF16 originals, columns >= D unused
     Everything else as in `TefQuantized`.
     """
 
@@ -235,8 +239,8 @@ def tef_pack(quantized: TefQuantized) -> TefInputs:
     v_scale_pad = (num_keys + key_pad) // SF_VEC - quantized.v_sf.shape[-1]
     return TefInputs(
         q=quantized.q.contiguous(),
-        k=quantized.k.contiguous(),
-        v=quantized.v.contiguous(),
+        k=F.pad(quantized.k, (0, ORIG_PITCH - HEAD_DIM)),
+        v=F.pad(quantized.v, (0, ORIG_PITCH - HEAD_DIM)),
         q4=_nibbles(quantized.q_code).contiguous(),
         q_sf=_block_scales(quantized.q_sf.transpose(1, 2)),
         k4=_nibbles(quantized.k_code).contiguous(),
@@ -323,8 +327,8 @@ def cute_dsl_fmha_tef_fwd(
     scales = HEAD_DIM // SF_VEC
     expected = {
         "q": (inputs.q, torch.bfloat16, (batch, num_queries, heads_q, HEAD_DIM)),
-        "k": (inputs.k, torch.bfloat16, (batch, num_keys, heads_k, HEAD_DIM)),
-        "v": (inputs.v, torch.bfloat16, (batch, num_keys, heads_k, HEAD_DIM)),
+        "k": (inputs.k, torch.bfloat16, (batch, num_keys, heads_k, ORIG_PITCH)),
+        "v": (inputs.v, torch.bfloat16, (batch, num_keys, heads_k, ORIG_PITCH)),
         "q4": (inputs.q4, torch.uint8, (batch, num_queries, heads_q, half)),
         "k4": (inputs.k4, torch.uint8, (batch, num_keys, heads_k, half)),
         "v4": (inputs.v4, torch.uint8, (batch, heads_k, HEAD_DIM, keys_padded // 2)),

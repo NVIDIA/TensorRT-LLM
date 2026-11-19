@@ -95,6 +95,10 @@ EXACT_LOGIT_CAP = 60.0
 # Added (negated) to a score to take it out of P; exp2 of it is 0 and it cannot be reached by
 # a finite score of the kernel's inputs.
 REMOVED_SCORE = 1.0e30
+# Row pitch (BF16 elements) of the original K, V and Q rows in shared memory. Threads of a
+# warp read the same columns of different rows; 272 B puts consecutive rows 4 banks apart,
+# where 256 B would put every row on the same bank.
+ORIG_PITCH = 136
 
 
 def make_thread_cooperative_group(size: int):
@@ -258,8 +262,8 @@ class BlackwellTefAttentionForward:
         :param v4_tensor: (b, h_k, 128, s_kp / 2) bytes, FP4 codes with keys contiguous per channel
         :param v_sf_tensor: E4M3 scales of V in the block layout over (channels, keys) per (b, h_k)
         :param q_tensor: (b, s_q, h_q, 128) BF16 original queries
-        :param k_tensor: (b, s_k, h_k, 128) BF16 original keys
-        :param v_tensor: (b, s_k, h_k, 128) BF16 original values
+        :param k_tensor: (b, s_k, h_k, 136) BF16 original keys, columns >= 128 unused
+        :param v_tensor: (b, s_k, h_k, 136) BF16 original values, columns >= 128 unused
         :param q_mult_tensor: (b, s_q, h_q) FP32
         :param q_shift_tensor: (b, s_q, h_q) FP32
         :param k_bias_tensor: (b, h_q, s_kp) FP32, -inf for keys >= s_k
@@ -310,9 +314,12 @@ class BlackwellTefAttentionForward:
             cute.make_layout((s_q, d, heads), stride=(d * h_q, 1, ((d, d * h_r), d * h_q * s_q))),
         )
         mQ = cute.make_tensor(q_tensor.iterator, o.layout)
+        pitch = ORIG_PITCH
         mK = cute.make_tensor(
             k_tensor.iterator,
-            cute.make_layout((s_k, d, heads), stride=(d * h_k, 1, ((0, d), d * h_k * s_k))),
+            cute.make_layout(
+                (s_k, pitch, heads), stride=(pitch * h_k, 1, ((0, pitch), pitch * h_k * s_k))
+            ),
         )
         mV = cute.make_tensor(v_tensor.iterator, mK.layout)
         per_query = cute.make_layout((s_q, heads), stride=(h_q, ((1, h_r), h_q * s_q)))
@@ -439,8 +446,8 @@ class BlackwellTefAttentionForward:
             internal_type=cutlass.Int16,
         )
         # Original BF16 K and V tiles for the exact keys: rows contiguous, one stage.
-        orig_tile = (TILE, d)
-        orig_smem_layout = cute.make_layout(orig_tile, stride=(d, 1))
+        orig_tile = (TILE, pitch)
+        orig_smem_layout = cute.make_layout(orig_tile, stride=(pitch, 1))
         tma_atom_ko, tma_tensor_ko = cute.nvgpu.cpasync.make_tiled_tma_atom(
             cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp(), mK, orig_smem_layout, orig_tile
         )
@@ -486,13 +493,14 @@ class BlackwellTefAttentionForward:
             ]
             # Original rows: the CTA's 256 queries, and the current K and V tiles.
             sQO: cute.struct.Align[
-                cute.struct.MemRange[cutlass.BFloat16, 2 * orig_rows * d], self.buffer_align_bytes
+                cute.struct.MemRange[cutlass.BFloat16, 2 * orig_rows * pitch],
+                self.buffer_align_bytes,
             ]
             sKO: cute.struct.Align[
-                cute.struct.MemRange[cutlass.BFloat16, orig_rows * d], self.buffer_align_bytes
+                cute.struct.MemRange[cutlass.BFloat16, orig_rows * pitch], self.buffer_align_bytes
             ]
             sVO: cute.struct.Align[
-                cute.struct.MemRange[cutlass.BFloat16, orig_rows * d], self.buffer_align_bytes
+                cute.struct.MemRange[cutlass.BFloat16, orig_rows * pitch], self.buffer_align_bytes
             ]
             sQ: cute.struct.Align[
                 cute.struct.MemRange[self.fp4_dtype, cute.cosize(q_smem_layout_staged)],
@@ -767,10 +775,11 @@ class BlackwellTefAttentionForward:
         sPSF = storage.sPSF.get_tensor(p_sf_smem_layout_staged)
         d = self.head_dim
         orig_rows = TILE if self.exact_keys > 0 else 1
-        orig_layout = cute.make_layout((orig_rows, d, 1), stride=(d, 1, orig_rows * d))
+        pitch = ORIG_PITCH
+        orig_layout = cute.make_layout((orig_rows, pitch, 1), stride=(pitch, 1, orig_rows * pitch))
         sKO = storage.sKO.get_tensor(orig_layout)
         sVO = storage.sVO.get_tensor(orig_layout)
-        sQO = storage.sQO.get_tensor(cute.make_layout(2 * orig_rows * d))
+        sQO = storage.sQO.get_tensor(cute.make_layout(2 * orig_rows * pitch))
         sVRScale = storage.sVRScale.get_tensor(cute.make_layout(d))
         sKBias = storage.sKBias.get_tensor(cute.make_layout(4 * TILE))
         # Word view of the P scale factors: stage, 64-key atom, row % 32, row // 32.
@@ -1231,7 +1240,9 @@ class BlackwellTefAttentionForward:
             if cutlass.const_expr(self.exact_keys > 0):
                 while work_tile.is_valid_tile:
                     curr_block_coord = work_tile.tile_idx
-                    gKO = cute.flat_divide(mKO, (TILE, d))[None, None, None, 0, curr_block_coord[2]]
+                    gKO = cute.flat_divide(mKO, (TILE, pitch))[
+                        None, None, None, 0, curr_block_coord[2]
+                    ]
                     tKOsKO, tKOgKO = cute.nvgpu.cpasync.tma_partition(
                         tma_atom_ko,
                         0,
@@ -1239,7 +1250,9 @@ class BlackwellTefAttentionForward:
                         cute.group_modes(sKO, 0, 2),
                         cute.group_modes(gKO, 0, 2),
                     )
-                    gVO = cute.flat_divide(mVO, (TILE, d))[None, None, None, 0, curr_block_coord[2]]
+                    gVO = cute.flat_divide(mVO, (TILE, pitch))[
+                        None, None, None, 0, curr_block_coord[2]
+                    ]
                     tVOsVO, tVOgVO = cute.nvgpu.cpasync.tma_partition(
                         tma_atom_vo,
                         0,
@@ -1914,7 +1927,7 @@ class BlackwellTefAttentionForward:
         d = self.head_dim
         chunk = 32
         for c in range(0, d, chunk):
-            cute.make_tensor(sQO.iterator + slot * d + c, cute.make_layout(chunk)).store(
+            cute.make_tensor(sQO.iterator + slot * ORIG_PITCH + c, cute.make_layout(chunk)).store(
                 cute.make_tensor(gQ.iterator + c, cute.make_layout(chunk)).load()
             )
 
@@ -1939,9 +1952,11 @@ class BlackwellTefAttentionForward:
             dot = Float32(0.0)
             for c in range(0, d, chunk):
                 qv = cute.make_tensor(
-                    sQO.iterator + (stage * TILE + lane) * d + c, cute.make_layout(chunk)
+                    sQO.iterator + (stage * TILE + lane) * ORIG_PITCH + c, cute.make_layout(chunk)
                 ).load()
-                kv = cute.make_tensor(sKO.iterator + key * d + c, cute.make_layout(chunk)).load()
+                kv = cute.make_tensor(
+                    sKO.iterator + key * ORIG_PITCH + c, cute.make_layout(chunk)
+                ).load()
                 prod = qv.to(Float32) * kv.to(Float32)
                 dot = dot + prod.reduce(cute.ReductionOp.ADD, Float32(0.0), 0)
             exact = dot * scale - q_shift
@@ -1957,7 +1972,9 @@ class BlackwellTefAttentionForward:
         """v[key, col : col + width] * v_rscale as FP32 registers."""
         sQO, sKO, sVO, sVRScale = smem_args
         d = self.head_dim
-        vals = cute.make_tensor(sVO.iterator + key * d + col, cute.make_layout(width)).load()
+        vals = cute.make_tensor(
+            sVO.iterator + key * ORIG_PITCH + col, cute.make_layout(width)
+        ).load()
         rscale = cute.make_tensor(sVRScale.iterator + col, cute.make_layout(width)).load()
         out = cute.make_rmem_tensor(width, Float32)
         out.store(vals.to(Float32) * rscale)
