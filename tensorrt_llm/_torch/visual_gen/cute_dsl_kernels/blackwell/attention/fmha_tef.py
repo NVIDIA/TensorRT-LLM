@@ -92,6 +92,9 @@ TILE = 128
 # weight exp(exact - maximum) is capped at exp(EXACT_LOGIT_CAP) so that the PV accumulator,
 # which also carries MMA_UNIT, stays finite in FP32.
 EXACT_LOGIT_CAP = 60.0
+# Added (negated) to a score to take it out of P; exp2 of it is 0 and it cannot be reached by
+# a finite score of the kernel's inputs.
+REMOVED_SCORE = 1.0e30
 
 
 def make_thread_cooperative_group(size: int):
@@ -1633,16 +1636,57 @@ class BlackwellTefAttentionForward:
         rVec_i32 = cute.recast_tensor(rVec, dtype=Int32)
         for c in cutlass.range_constexpr(self.vec_cols):
             rVec_i32[c] = Int32(0)
-        for k in cutlass.range_constexpr(n):
-            best = neg_inf
-            best_idx = Int32(-1)
-            for j in cutlass.range_constexpr(TILE):
-                better = rS[j] > best
-                best_idx = _select_i32(better, j, best_idx)
-                best = cute.arch.fmax(best, rS[j])
-            for j in cutlass.range_constexpr(TILE):
-                rS[j] = _select_f32(best_idx == j, neg_inf, rS[j])
-            rVec_i32[2 + k] = best_idx
+        if cutlass.const_expr(n == 1):
+            # The largest score sits where its 16-key block maximum and its column maximum
+            # (same position in every block) both equal the tile maximum.
+            blocks = TILE // SF_VEC
+            first_max = []
+            for blk in cutlass.range_constexpr(blocks):
+                base = blk * SF_VEC
+                max_a = rS[base]
+                max_b = rS[base + 1]
+                for j in cutlass.range_constexpr(2, SF_VEC, 2):
+                    max_a = cute.arch.fmax(max_a, rS[base + j])
+                    max_b = cute.arch.fmax(max_b, rS[base + j + 1])
+                first_max.append(cute.arch.fmax(max_a, max_b))
+            column_max = []
+            for pos in cutlass.range_constexpr(SF_VEC):
+                max_a = rS[pos]
+                for blk in cutlass.range_constexpr(1, blocks):
+                    max_a = cute.arch.fmax(max_a, rS[blk * SF_VEC + pos])
+                column_max.append(max_a)
+            best = first_max[0]
+            for blk in cutlass.range_constexpr(1, blocks):
+                best = cute.arch.fmax(best, first_max[blk])
+            best_blk = Int32(0)
+            for blk in cutlass.range_constexpr(blocks - 1, -1, -1):
+                best_blk = _select_i32(first_max[blk] == best, blk, best_blk)
+            best_pos = Int32(0)
+            for pos in cutlass.range_constexpr(SF_VEC - 1, -1, -1):
+                best_pos = _select_i32(column_max[pos] == best, pos, best_pos)
+            rVec_i32[2] = best_blk * SF_VEC + best_pos
+            # Push that one score out of P: block indicator times position penalty.
+            penalty = []
+            for pos in cutlass.range_constexpr(SF_VEC):
+                penalty.append(_select_f32(best_pos == pos, -REMOVED_SCORE, 0.0))
+            for blk in cutlass.range_constexpr(blocks):
+                in_blk = _select_f32(best_blk == blk, 1.0, 0.0)
+                for pos in cutlass.range_constexpr(0, SF_VEC, 2):
+                    e = blk * SF_VEC + pos
+                    rS[e], rS[e + 1] = cute.arch.fma_packed_f32x2(
+                        (in_blk, in_blk), (penalty[pos], penalty[pos + 1]), (rS[e], rS[e + 1])
+                    )
+        else:
+            for k in cutlass.range_constexpr(n):
+                best = neg_inf
+                best_idx = Int32(-1)
+                for j in cutlass.range_constexpr(TILE):
+                    better = rS[j] > best
+                    best_idx = _select_i32(better, j, best_idx)
+                    best = cute.arch.fmax(best, rS[j])
+                for j in cutlass.range_constexpr(TILE):
+                    rS[j] = _select_f32(best_idx == j, neg_inf, rS[j])
+                rVec_i32[2 + k] = best_idx
 
         # Maxima per 16 keys of the scores that stay in P: the row maximum (0 with no score
         # so far) and, through exp, the block scales.
@@ -1661,8 +1705,12 @@ class BlackwellTefAttentionForward:
         tile_max_b = cute.arch.fmax(
             cute.arch.fmax(block_max[4], block_max[5]), cute.arch.fmax(block_max[6], block_max[7])
         )
+        tile_max = cute.arch.fmax(tile_max_a, tile_max_b)
+        if cutlass.const_expr(n == 1):
+            # A tile whose only key was removed has no score left.
+            tile_max = _select_f32(tile_max < -0.5 * REMOVED_SCORE, neg_inf, tile_max)
         old_row_max = row_max
-        row_max = cute.arch.fmax(row_max, cute.arch.fmax(tile_max_a, tile_max_b))
+        row_max = cute.arch.fmax(row_max, tile_max)
         row_max = _select_f32(row_max == neg_inf, 0.0, row_max)
         rVec[0] = old_row_max
         rVec[1] = row_max
