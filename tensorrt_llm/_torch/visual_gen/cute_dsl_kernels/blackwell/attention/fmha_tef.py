@@ -59,9 +59,8 @@ result; one warp issues every tensor-core product; one warp drives the TMA loads
 operands and one those of the k_bias tiles and of the original K and V tiles.
 
 Shared memory besides the packed operand stages: the CTA's 256 original query rows (each copied
-by the correction thread that owns the row), the current original K and V tiles, v_rscale, a
-few k_bias tiles and, in the paired variant, the current tile's scores
-of every softmax thread.
+by the correction thread that owns the row), the current original K and V tiles, v_rscale and
+a few k_bias tiles.
 
 Tensor memory (512 columns): QK accumulators S0 [0, 128) and S1 [128, 256), PV accumulators
 O0 [256, 384) and O1 [384, 512). Everything else lives inside the S region of the other
@@ -451,8 +450,7 @@ class BlackwellTefAttentionForward:
         self.buffer_align_bytes = 1024
 
         self.q_stage = 2
-        # The paired variant spends shared memory on one score row per softmax thread.
-        self.kv_stage = 2 if pair else 3
+        self.kv_stage = 3
 
     @cute.jit
     def __call__(
