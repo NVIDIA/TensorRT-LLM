@@ -936,6 +936,53 @@ class BlackwellTefAttentionForward:
             barrier_storage=storage.qk_sf_inplace_1_barrier_ptr.data_ptr(),
             defer_sync=True,
         ).make_participants()
+        # Both softmax warpgroups run the same instructions; these are their ends of the
+        # pipelines above, addressed by the warpgroup's stage. Only the softmax warps use
+        # them; the barriers of the two stages of a kind are adjacent in the storage.
+        softmax_stage = warp_idx // len(self.softmax0_warp_ids)
+        other_stage = 1 - softmax_stage
+        _, mma_si_consumer = pipeline.PipelineUmmaAsync.create(
+            num_stages=1,
+            producer_group=mma_group,
+            consumer_group=make_thread_cooperative_group(softmax_threads),
+            barrier_storage=storage.mma_s0_mbar_ptr.data_ptr() + softmax_stage * 2,
+            defer_sync=True,
+        ).make_participants()
+        pi_mma_producer, _ = pipeline.PipelineAsyncUmma.create(
+            num_stages=1,
+            producer_group=make_thread_cooperative_group(softmax_threads),
+            consumer_group=mma_group,
+            barrier_storage=storage.p0_mma_mbar_ptr.data_ptr() + softmax_stage * 2,
+            defer_sync=True,
+        ).make_participants()
+        si_corr_producer, _ = pipeline.PipelineAsync.create(
+            num_stages=1,
+            producer_group=make_thread_cooperative_group(softmax_threads + warp_threads),
+            consumer_group=make_thread_cooperative_group(corr_threads),
+            barrier_storage=storage.s0_corr_mbar_ptr.data_ptr() + softmax_stage * 2,
+            defer_sync=True,
+        ).make_participants()
+        si_inplace_producer, _ = pipeline.PipelineAsync.create(
+            num_stages=1,
+            producer_group=make_thread_cooperative_group(softmax_threads),
+            consumer_group=make_thread_cooperative_group(softmax_threads),
+            barrier_storage=storage.s0_p1_inplace_barrier_ptr.data_ptr() + softmax_stage * 2,
+            defer_sync=True,
+        ).make_participants()
+        _, si_inplace_consumer = pipeline.PipelineAsync.create(
+            num_stages=1,
+            producer_group=make_thread_cooperative_group(softmax_threads),
+            consumer_group=make_thread_cooperative_group(softmax_threads),
+            barrier_storage=storage.s0_p1_inplace_barrier_ptr.data_ptr() + other_stage * 2,
+            defer_sync=True,
+        ).make_participants()
+        si_qk_sf_inplace_producer, _ = pipeline.PipelineAsync.create(
+            num_stages=1,
+            producer_group=make_thread_cooperative_group(softmax_threads),
+            consumer_group=mma_group,
+            barrier_storage=storage.qk_sf_inplace_0_barrier_ptr.data_ptr() + other_stage * 2,
+            defer_sync=True,
+        ).make_participants()
         tmem = utils.TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=self.tmem_alloc_barrier,
@@ -1491,9 +1538,9 @@ class BlackwellTefAttentionForward:
                 work_tile = tile_sched.get_current_work()
 
         # ///////////////////////////////////////////////////////////////////////////////
-        #  Softmax0
+        #  Softmax, both warpgroups
         # ///////////////////////////////////////////////////////////////////////////////
-        if warp_idx < self.softmax1_warp_ids[0]:
+        if warp_idx < self.correction_warp_ids[0]:
             cute.arch.setmaxregister_increase(self.num_regs_softmax)
             tmem.wait_for_alloc()
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
@@ -1501,33 +1548,12 @@ class BlackwellTefAttentionForward:
                 self, qk_thr_mma, pv_thr_mma, p_tmem_layout_staged, tmem_ptr
             )
             self.softmax(
-                0,
+                softmax_stage,
                 qk_thr_mma,
-                (tStS, tStS0, sPSF_words, mQMult, sKBias, mSfTable, sSfTable, sScratch),
-                (mma_s0_consumer, s0_corr_producer, p0_mma_producer, load_kb_consumer),
-                (s0_p1_inplace_producer, s1_p0_inplace_consumer),
-                qk_sf_inplace_1_producer,
-                (seqlen_q, kv_tiles),
-                (tile_sched, work_tile),
-            )
-
-        # ///////////////////////////////////////////////////////////////////////////////
-        #  Softmax1
-        # ///////////////////////////////////////////////////////////////////////////////
-        if warp_idx < self.correction_warp_ids[0] and warp_idx >= self.softmax1_warp_ids[0]:
-            cute.arch.setmaxregister_increase(self.num_regs_softmax)
-            tmem.wait_for_alloc()
-            tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
-            tStS, tStS0, tStS1, tOtO0, tOtO1, tOrP0, tOrP1 = make_tmem_tensors(
-                self, qk_thr_mma, pv_thr_mma, p_tmem_layout_staged, tmem_ptr
-            )
-            self.softmax(
-                1,
-                qk_thr_mma,
-                (tStS, tStS1, sPSF_words, mQMult, sKBias, mSfTable, sSfTable, sScratch),
-                (mma_s1_consumer, s1_corr_producer, p1_mma_producer, load_kb_consumer),
-                (s1_p0_inplace_producer, s0_p1_inplace_consumer),
-                qk_sf_inplace_0_producer,
+                (tStS, sPSF_words, mQMult, sKBias, mSfTable, sSfTable, sScratch),
+                (mma_si_consumer, si_corr_producer, pi_mma_producer, load_kb_consumer),
+                (si_inplace_producer, si_inplace_consumer),
+                si_qk_sf_inplace_producer,
                 (seqlen_q, kv_tiles),
                 (tile_sched, work_tile),
             )
@@ -1939,9 +1965,7 @@ class BlackwellTefAttentionForward:
         # last moved, and moves only when a score exceeds it: probabilities stay at or below
         # 1 and the accumulator is rescaled on few tiles.
         old_row_max = row_max
-        row_max = _select_f32(
-            tile_max > row_max, tile_max + Float32(ROW_REFERENCE_MARGIN), row_max
-        )
+        row_max = _select_f32(tile_max > row_max, tile_max + Float32(ROW_REFERENCE_MARGIN), row_max)
         row_max = _select_f32(row_max == neg_inf, 0.0, row_max)
         rVec[0] = old_row_max
         rVec[1] = row_max
@@ -2126,7 +2150,7 @@ class BlackwellTefAttentionForward:
     @cute.jit
     def softmax(
         self,
-        stage: int,
+        stage: Int32,
         qk_thr_mma: cute.ThrMma,
         tensor_args: Tuple,
         pipeline_args: Tuple,
@@ -2137,7 +2161,6 @@ class BlackwellTefAttentionForward:
     ):
         (
             tStS,
-            tStSi,
             sPSF_words,
             mQMult,
             sKBias,
@@ -2155,14 +2178,20 @@ class BlackwellTefAttentionForward:
 
         cS = cute.make_identity_tensor(self.qk_mma_tiler[:2])
         tScS = qk_thr_mma.partition_C(cS)
+        # Everything of a stage in tensor memory sits at a fixed distance from stage 0's.
+        tStSi = cute.make_tensor(
+            tStS.iterator + stage * (self.tmem_s1_offset - self.tmem_s0_offset), tStS.layout
+        )
         vec_layout = cute.make_layout((TILE, self.vec_cols))
-        tmem_vec_offset = self.tmem_vec0_offset if stage == 0 else self.tmem_vec1_offset
+        tmem_vec_offset = self.tmem_vec0_offset + stage * (
+            self.tmem_vec1_offset - self.tmem_vec0_offset
+        )
         tStS_vec = cute.make_tensor(
             tStS.iterator + tmem_vec_offset, cute.composition(tStS.layout, vec_layout)
         )
         tScS_vec = cute.make_tensor(tScS.iterator, cute.composition(tScS.layout, vec_layout))
         p_layout = cute.make_layout((TILE, self.tmem_p_code_cols))
-        tmem_p_offset = self.tmem_p0_offset if stage == 0 else self.tmem_p1_offset
+        tmem_p_offset = self.tmem_p0_offset + stage * (self.tmem_p1_offset - self.tmem_p0_offset)
         tStS_P = cute.make_tensor(
             tStS.iterator + tmem_p_offset, cute.composition(tStS.layout, p_layout)
         )
@@ -2199,15 +2228,17 @@ class BlackwellTefAttentionForward:
         cute.make_tensor(sf_table.iterator + 4 * lane, cute.make_layout(4)).store(
             _vector_view(mSfTable.iterator + 4 * lane, Float32, 4).load()
         )
-        if cutlass.const_expr(stage == 0):
+        if stage == 0:
             self.softmax0_barrier.arrive_and_wait()
         else:
             self.softmax1_barrier.arrive_and_wait()
         # The first QK product of stage 0 waits for softmax1's signal that S1 was read;
-        # nothing was produced yet, so softmax1 signals once up front.
-        if cutlass.const_expr(stage == 1):
+        # nothing was produced yet, so softmax1 signals once up front. The same goes for the
+        # signal each warpgroup waits for at the start of a work tile, which afterwards
+        # comes from the end of the other warpgroup's previous work tile.
+        if stage == 1:
             qk_sf_inplace_producer.commit()
-            qk_sf_inplace_producer.advance()
+            inplace_producer.commit()
         while work_tile.is_valid_tile:
             curr_block_coord = work_tile.tile_idx
             row = curr_block_coord[0] * self.cta_tiler[0] + stage * TILE + lane
@@ -2234,9 +2265,10 @@ class BlackwellTefAttentionForward:
             stats_args = (Float32(0.0), -Float32.inf)
             si_peek_status = mma_si_consumer.try_wait()
             # P1 of tile i goes into S0 columns and is consumed after the QK product of tile
-            # i + 1 for stage 0, so softmax1 runs one signal behind softmax0.
-            if cutlass.const_expr(stage == 1):
-                inplace_consumer.wait_and_advance()
+            # i + 1 for stage 0, so softmax1 runs one signal behind softmax0. Softmax0 takes
+            # the matching signal of softmax1 here, which keeps the two warpgroups on the
+            # same instructions.
+            inplace_consumer.wait_and_advance()
             pipeline_args_ = (
                 si_peek_status,
                 mma_si_consumer,
@@ -2265,9 +2297,8 @@ class BlackwellTefAttentionForward:
                 inplace_consumer,
                 load_kb_consumer,
             ) = pipeline_args_
-            if cutlass.const_expr(stage == 0):
-                inplace_producer.commit()
-                inplace_producer.advance()
+            inplace_producer.commit()
+            inplace_producer.advance()
             # Final row sum and maximum for the epilogue.
             rVec = cute.make_rmem_tensor(tTMEM_STORE_VECcS.shape, self.acc_dtype)
             for c in cutlass.range_constexpr(self.vec_cols):
