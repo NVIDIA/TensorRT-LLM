@@ -59,8 +59,9 @@ result; one warp issues every tensor-core product; one warp drives the TMA loads
 operands and one those of the original K and V tiles.
 
 Shared memory besides the packed operand stages: the CTA's 256 original query rows (each copied
-by the correction thread that owns the row), the current original K and V tiles, v_rscale, and
-the current k_bias tile per softmax warpgroup.
+by the correction thread that owns the row), the current original K and V tiles, v_rscale, the
+current k_bias tile per softmax warpgroup and, in the paired variant, the current tile's scores
+of every softmax thread.
 
 Tensor memory (512 columns): QK accumulators S0 [0, 128) and S1 [128, 256), PV accumulators
 O0 [256, 384) and O1 [384, 512). Everything else lives inside the S region of the other
@@ -122,6 +123,12 @@ LOG2_PAIR_FIRST_SHARE = math.log2(PAIR_FIRST_SHARE)
 # such group in shared memory (128 rows of 4 scales).
 SF_COLS_PER_GROUP = 4
 SF_WORDS_PER_GROUP = 128
+# Paired variant: words between the shared-memory score rows of consecutive softmax threads.
+# The 4 words past the tile put consecutive threads 4 banks apart, so the 128-bit accesses of
+# a warp load every bank equally.
+SCRATCH_PITCH = TILE + 4
+# Rows of the scale-factor table the kernel uses: the non-negative E4M3 bytes.
+SF_TABLE_ROWS = 128
 
 
 def make_thread_cooperative_group(size: int):
@@ -199,6 +206,55 @@ def _e2m1_word_decoded(values):
         write_only_types=[Int32] + [Float32] * 8,
         read_only_args=[Float32(v) for v in values],
     )
+
+
+def _scale_byte(magnitude: Float32) -> Int32:
+    """Stored E4M3 scale of an NVFP4 block whose largest magnitude is `magnitude`."""
+    return _e4m3_byte(
+        cute.arch.fmin(cute.arch.fmax(magnitude * 448.0, Float32(2.0**-9)), Float32(448.0))
+    )
+
+
+def _pair_first_block(values, inverse_share: float):
+    """First NVFP4 block of 16 values given in units of its code step.
+
+    Returns its two code words and, per value, what the codes leave of value / share,
+    negated.
+    """
+    words = []
+    rest = []
+    for w in range(0, len(values), 8):
+        decoded = _e2m1_word_decoded(values[w : w + 8])
+        words.append(decoded[0])
+        for j in range(0, 8, 2):
+            r0, r1 = cute.arch.fma_packed_f32x2(
+                (values[w + j], values[w + j + 1]),
+                (-inverse_share, -inverse_share),
+                (decoded[1 + j], decoded[2 + j]),
+            )
+            rest.append(r0)
+            rest.append(r1)
+    return words, rest
+
+
+def _sum(values) -> Float32:
+    """Sum of an even number of FP32 values, added pairwise as a tree."""
+    sums = [(values[j], values[j + 1]) for j in range(0, len(values), 2)]
+    while len(sums) > 1:
+        sums = [
+            cute.arch.add_packed_f32x2(sums[j], sums[j + 1]) for j in range(0, len(sums) - 1, 2)
+        ] + sums[len(sums) & ~1 :]
+    return sums[0][0] + sums[0][1]
+
+
+def _max_magnitude(values) -> Float32:
+    """Largest magnitude of FP32 values, reduced as a tree."""
+    peaks = [cute.math.absf(value) for value in values]
+    while len(peaks) > 1:
+        peaks = [cute.arch.fmax(peaks[j], peaks[j + 1]) for j in range(0, len(peaks) - 1, 2)] + (
+            peaks[len(peaks) & ~1 :]
+        )
+    return peaks[0]
 
 
 class BlackwellTefAttentionForward:
@@ -298,7 +354,8 @@ class BlackwellTefAttentionForward:
         self.buffer_align_bytes = 1024
 
         self.q_stage = 2
-        self.kv_stage = 3
+        # The paired variant spends shared memory on one score row per softmax thread.
+        self.kv_stage = 2 if pair else 3
 
     @cute.jit
     def __call__(
@@ -348,8 +405,8 @@ class BlackwellTefAttentionForward:
         :param k_bias_tensor: (b, h_q, s_kp) FP32, -inf for keys >= s_k
         :param v_scale_tensor: (b, h_k, 128) FP32
         :param v_rscale_tensor: (b, h_k, 128) FP32
-        :param sf_table_tensor: (256, 4) FP32, per non-negative E4M3 byte with value s:
-            log2(2688 / s), s / 2688, 2688 / s and an unused column
+        :param sf_table_tensor: (256, 4) FP32, per E4M3 byte with value s: log2(2688 / s),
+            s / 2688, 2688 / s and an unused column; only the non-negative bytes are read
         :param o_tensor: (b, s_q, h_q, 128) BF16 output
         :param problem_size: (b, s_q, s_k, h_q, h_k)
         :param scale: softmax scale of the exact scores
@@ -572,6 +629,16 @@ class BlackwellTefAttentionForward:
             # k_bias of the current tile per softmax warpgroup, two tiles deep.
             sKBias: cute.struct.Align[
                 cute.struct.MemRange[Float32, 4 * TILE], self.buffer_align_bytes
+            ]
+            # Paired variant: the tile's scores of every softmax thread, replaced block by
+            # block with the block's P code words.
+            sScratch: cute.struct.Align[
+                cute.struct.MemRange[Float32, 2 * TILE * SCRATCH_PITCH if self.pair else 4],
+                self.buffer_align_bytes,
+            ]
+            # The scale-factor table, one copy per softmax warpgroup.
+            sSfTable: cute.struct.Align[
+                cute.struct.MemRange[Float32, 2 * 4 * SF_TABLE_ROWS], self.buffer_align_bytes
             ]
             # Original rows: the CTA's 256 queries, and the current K and V tiles.
             sQO: cute.struct.Align[
@@ -864,6 +931,10 @@ class BlackwellTefAttentionForward:
         sQO = storage.sQO.get_tensor(cute.make_layout(2 * orig_rows * pitch))
         sVRScale = storage.sVRScale.get_tensor(cute.make_layout(d))
         sKBias = storage.sKBias.get_tensor(cute.make_layout(4 * TILE))
+        sScratch = storage.sScratch.get_tensor(
+            cute.make_layout(2 * TILE * SCRATCH_PITCH if self.pair else 4)
+        )
+        sSfTable = storage.sSfTable.get_tensor(cute.make_layout(2 * 4 * SF_TABLE_ROWS))
         # Word view of the P scale factors: stage, group of 64 codes, row % 32, row // 32.
         psf_groups = self.pv_width // 64
         sPSF_words = cute.make_tensor(
@@ -1382,7 +1453,7 @@ class BlackwellTefAttentionForward:
             self.softmax(
                 0,
                 qk_thr_mma,
-                (tStS, tStS0, sPSF_words, mQMult, mKBias, sKBias, mSfTable),
+                (tStS, tStS0, sPSF_words, mQMult, mKBias, sKBias, mSfTable, sSfTable, sScratch),
                 (mma_s0_consumer, s0_corr_producer, p0_mma_producer),
                 (s0_p1_inplace_producer, s1_p0_inplace_consumer),
                 qk_sf_inplace_1_producer,
@@ -1403,7 +1474,7 @@ class BlackwellTefAttentionForward:
             self.softmax(
                 1,
                 qk_thr_mma,
-                (tStS, tStS1, sPSF_words, mQMult, mKBias, sKBias, mSfTable),
+                (tStS, tStS1, sPSF_words, mQMult, mKBias, sKBias, mSfTable, sSfTable, sScratch),
                 (mma_s1_consumer, s1_corr_producer, p1_mma_producer),
                 (s1_p0_inplace_producer, s0_p1_inplace_consumer),
                 qk_sf_inplace_0_producer,
@@ -1698,9 +1769,16 @@ class BlackwellTefAttentionForward:
             vec_shape,
             p_shape,
         ) = atom_args
-        tTMEM_LOADtS, tTMEM_STORE_VECtS, tTMEM_STOREtP, gKBias, sKBias, mSfTable, sPSF_words = (
-            tensor_args
-        )
+        (
+            tTMEM_LOADtS,
+            tTMEM_STORE_VECtS,
+            tTMEM_STOREtP,
+            gKBias,
+            sKBias,
+            sf_table,
+            sPSF_words,
+            sScratch,
+        ) = tensor_args
         n = self.exact_keys
         neg_inf = -Float32.inf
 
@@ -1712,8 +1790,6 @@ class BlackwellTefAttentionForward:
             self.softmax0_barrier.arrive_and_wait()
         else:
             self.softmax1_barrier.arrive_and_wait()
-        rBias = cute.make_rmem_tensor(TILE, Float32)
-        rBias.store(cute.make_tensor(sKBias.iterator + bias_slot, cute.make_layout(TILE)).load())
 
         si_handle = mma_si_consumer.wait_and_advance(si_peek_status)
         rS = cute.make_rmem_tensor(s_shape, self.acc_dtype)
@@ -1726,10 +1802,17 @@ class BlackwellTefAttentionForward:
         inplace_producer.commit()
         inplace_producer.advance()
 
-        for j in cutlass.range_constexpr(0, TILE, 2):
-            rS[j], rS[j + 1] = cute.arch.fma_packed_f32x2(
-                (rS[j], rS[j + 1]), (q_mult, q_mult), (rBias[j], rBias[j + 1])
+        for base in cutlass.range_constexpr(0, TILE, SF_VEC):
+            rBias = cute.make_rmem_tensor(SF_VEC, Float32)
+            rBias.store(
+                cute.make_tensor(
+                    sKBias.iterator + bias_slot + base, cute.make_layout(SF_VEC)
+                ).load()
             )
+            for j in cutlass.range_constexpr(0, SF_VEC, 2):
+                rS[base + j], rS[base + j + 1] = cute.arch.fma_packed_f32x2(
+                    (rS[base + j], rS[base + j + 1]), (q_mult, q_mult), (rBias[j], rBias[j + 1])
+                )
 
         # The n largest scores, lowest index first on ties; -1 when the tile runs out of keys.
         rVec = cute.make_rmem_tensor(vec_shape, self.acc_dtype)
@@ -1828,94 +1911,152 @@ class BlackwellTefAttentionForward:
         rP_i32 = cute.recast_tensor(rP, dtype=Int32)
         num_blocks = TILE // SF_VEC
         words_per_block = SF_VEC // 8
-        # Scale bytes of 4 blocks per word; the second NVFP4 block of P follows the first.
-        sf_words = [Int32(0) for _ in range(self.blocks * num_blocks // 4)]
-        # Share of p in the first NVFP4 block and what multiplies its codes back to p.
-        share = PAIR_FIRST_SHARE if self.pair else 1.0
-        for blk in cutlass.range_constexpr(num_blocks):
-            base = blk * SF_VEC
-            if cutlass.const_expr(self.pair):
-                # The row maximum has p = 1 exactly, which puts its scale 448 * share on an
-                # E4M3 rounding tie; the difference is taken first so that p is exactly 1.
-                p_max = cute.math.exp2((block_max[blk] - row_max) * LOG2_E, fastmath=True)
-            else:
-                p_max = cute.math.exp2(block_max[blk] * LOG2_E + minus_max, fastmath=True)
-            sf = cute.arch.fmin(
-                cute.arch.fmax(p_max * (448.0 * share), Float32(2.0**-9)), Float32(448.0)
+        # One scale byte per block, block 0 lowest; `sf2_bytes` belongs to the second NVFP4
+        # block of P (paired variant).
+        sf_bytes = Int64(0)
+        sf2_bytes = Int64(0)
+        if cutlass.const_expr(self.pair):
+            # The first block of P holds PAIR_FIRST_SHARE of p. Its scales are settled here;
+            # the rest is a run-time loop over the 16-key blocks, with the scores in shared
+            # memory, so that the instructions of a softmax step stay cached.
+            scratch = cute.make_tensor(
+                sScratch.iterator + (stage * TILE + lane) * SCRATCH_PITCH, cute.make_layout(TILE)
             )
-            sf_byte = _e4m3_byte(sf)
-            unit = mSfTable[1, sf_byte]
-            # Values in units of the block's code step: share * p * 2688 / scale.
-            shift = minus_max + mSfTable[0, sf_byte]
-            if cutlass.const_expr(self.pair):
-                shift = shift + Float32(LOG2_PAIR_FIRST_SHARE)
-            sum_a = Float32(0.0)
-            sum_b = Float32(0.0)
-            rest = []
-            for w in cutlass.range_constexpr(words_per_block):
-                vals = []
-                for j in cutlass.range_constexpr(0, 8, 2):
-                    e = base + 8 * w + j
-                    x0, x1 = cute.arch.fma_packed_f32x2(
-                        (rS[e], rS[e + 1]), (LOG2_E, LOG2_E), (shift, shift)
-                    )
-                    v0 = cute.math.exp2(x0, fastmath=True)
-                    v1 = cute.math.exp2(x1, fastmath=True)
-                    sum_a, sum_b = cute.arch.add_packed_f32x2((sum_a, sum_b), (v0, v1))
-                    vals.append(v0)
-                    vals.append(v1)
-                if cutlass.const_expr(self.pair):
-                    decoded = _e2m1_word_decoded(vals)
-                    rP_i32[words_per_block * blk + w] = decoded[0]
-                    # What the first block leaves of p, negated, in the same units.
-                    for j in cutlass.range_constexpr(0, 8, 2):
-                        r0, r1 = cute.arch.fma_packed_f32x2(
-                            (vals[j], vals[j + 1]),
-                            (-1.0 / share, -1.0 / share),
-                            (decoded[1 + j], decoded[2 + j]),
-                        )
-                        rest.append(r0)
-                        rest.append(r1)
-                else:
-                    rP_i32[words_per_block * blk + w] = _e2m1_word(vals)
-            row_sum = row_sum + (sum_a + sum_b) * (unit * Float32(1.0 / share))
-            sf_words[blk // 4] = sf_words[blk // 4] | (sf_byte << (8 * (blk % 4)))
-            if cutlass.const_expr(self.pair):
-                # Second block: NVFP4 of the rest, scale from its largest magnitude.
-                high = rest[0]
-                low = rest[1]
-                for j in cutlass.range_constexpr(2, SF_VEC, 2):
-                    high = cute.arch.fmax(high, rest[j])
-                    low = cute.arch.fmin(low, rest[j + 1])
-                high = cute.arch.fmax(high, rest[1])
-                low = cute.arch.fmin(low, rest[0])
-                for j in cutlass.range_constexpr(2, SF_VEC, 2):
-                    high = cute.arch.fmax(high, rest[j + 1])
-                    low = cute.arch.fmin(low, rest[j])
-                rest_max = cute.arch.fmax(high, Float32(0.0) - low)
-                sf2 = cute.arch.fmin(
-                    cute.arch.fmax(rest_max * unit * 448.0, Float32(2.0**-9)), Float32(448.0)
+            scratch_i32 = cute.make_tensor(
+                cute.recast_ptr(scratch.iterator, dtype=Int32), cute.make_layout(TILE)
+            )
+            for base in cutlass.range_constexpr(SF_VEC, TILE, SF_VEC):
+                cute.make_tensor(scratch.iterator + base, cute.make_layout(SF_VEC)).store(
+                    cute.make_tensor(rS.iterator + base, cute.make_layout(SF_VEC)).load()
                 )
-                sf2_byte = _e4m3_byte(sf2)
+            for blk in cutlass.range_constexpr(num_blocks):
+                # The row maximum has p = 1 exactly, which puts its scale on an E4M3 rounding
+                # tie; the difference is taken first so that p is exactly 1.
+                p_max = cute.math.exp2((block_max[blk] - row_max) * LOG2_E, fastmath=True)
+                sf_bytes = sf_bytes | (
+                    Int64(_scale_byte(p_max * PAIR_FIRST_SHARE)) << Int64(8 * blk)
+                )
+            inverse_share = 1.0 / PAIR_FIRST_SHARE
+            # exp2 of score * LOG2_E + shift is share * p * 2688 / scale: p in units of the
+            # first block's code step.
+            shift_base = minus_max + Float32(LOG2_PAIR_FIRST_SHARE)
+            first_byte = Int32(sf_bytes) & 0xFF
+            unit = sf_table[1, first_byte]
+            shift = shift_base + sf_table[0, first_byte]
+            first_vals = []
+            for j in cutlass.range_constexpr(0, SF_VEC, 2):
+                x0, x1 = cute.arch.fma_packed_f32x2(
+                    (rS[j], rS[j + 1]), (LOG2_E, LOG2_E), (shift, shift)
+                )
+                first_vals.append(cute.math.exp2(x0, fastmath=True))
+                first_vals.append(cute.math.exp2(x1, fastmath=True))
+            vals = tuple(first_vals)
+            # Each pass packs one block and, in the shadow of that, takes the exponentials
+            # of the next one: exp2 is the slow instruction and the packing fits between.
+            for blk in cutlass.range(num_blocks - 1, unroll=1):
+                rNext = cute.make_rmem_tensor(SF_VEC, Float32)
+                rNext.store(
+                    cute.make_tensor(
+                        scratch.iterator + (blk + 1) * SF_VEC, cute.make_layout(SF_VEC)
+                    ).load()
+                )
+                next_byte = Int32(sf_bytes >> Int64(8 * (blk + 1))) & 0xFF
+                rRow = cute.make_rmem_tensor(4, Float32)
+                rRow.store(
+                    cute.make_tensor(sf_table.iterator + 4 * next_byte, cute.make_layout(4)).load()
+                )
+                next_shift = shift_base + rRow[0]
+                row_sum = row_sum + _sum(vals) * (unit * Float32(inverse_share))
+                words, rest = _pair_first_block(vals, inverse_share)
+                sf2_byte = _scale_byte(_max_magnitude(rest) * unit)
                 # Negative: `rest` holds the negated values.
-                to_codes = (Float32(0.0) - unit) * mSfTable[2, sf2_byte]
+                to_codes = (Float32(0.0) - unit) * sf_table[2, sf2_byte]
+                next_vals = []
+                codes = []
+                for j in cutlass.range_constexpr(0, SF_VEC, 2):
+                    x0, x1 = cute.arch.fma_packed_f32x2(
+                        (rNext[j], rNext[j + 1]), (LOG2_E, LOG2_E), (next_shift, next_shift)
+                    )
+                    next_vals.append(cute.math.exp2(x0, fastmath=True))
+                    v0, v1 = cute.arch.mul_packed_f32x2(
+                        (rest[j], rest[j + 1]), (to_codes, to_codes)
+                    )
+                    codes.append(v0)
+                    codes.append(v1)
+                    next_vals.append(cute.math.exp2(x1, fastmath=True))
+                    if cutlass.const_expr(j % 8 == 6):
+                        words.append(_e2m1_word(codes[j - 6 : j + 2]))
+                rWords = cute.make_rmem_tensor(2 * words_per_block, Int32)
+                for w in cutlass.range_constexpr(2 * words_per_block):
+                    rWords[w] = words[w]
+                # The block's code words take the place of its first scores.
+                cute.make_tensor(
+                    scratch_i32.iterator + blk * SF_VEC, cute.make_layout(2 * words_per_block)
+                ).store(rWords.load())
+                sf2_bytes = sf2_bytes | (Int64(sf2_byte) << Int64(8 * blk))
+                vals = tuple(next_vals)
+                unit = rRow[1]
+            last = num_blocks - 1
+            row_sum = row_sum + _sum(vals) * (unit * Float32(inverse_share))
+            words, rest = _pair_first_block(vals, inverse_share)
+            sf2_byte = _scale_byte(_max_magnitude(rest) * unit)
+            to_codes = (Float32(0.0) - unit) * sf_table[2, sf2_byte]
+            for w in cutlass.range_constexpr(words_per_block):
+                codes = []
+                for j in cutlass.range_constexpr(8 * w, 8 * w + 8, 2):
+                    v0, v1 = cute.arch.mul_packed_f32x2(
+                        (rest[j], rest[j + 1]), (to_codes, to_codes)
+                    )
+                    codes.append(v0)
+                    codes.append(v1)
+                words.append(_e2m1_word(codes))
+            sf2_bytes = sf2_bytes | (Int64(sf2_byte) << Int64(8 * last))
+            for w in cutlass.range_constexpr(words_per_block):
+                rP_i32[words_per_block * last + w] = words[w]
+                rP_i32[words_per_block * (num_blocks + last) + w] = words[words_per_block + w]
+            for blk in cutlass.range_constexpr(last):
+                rWords = cute.make_rmem_tensor(2 * words_per_block, Int32)
+                rWords.store(
+                    cute.make_tensor(
+                        scratch_i32.iterator + blk * SF_VEC, cute.make_layout(2 * words_per_block)
+                    ).load()
+                )
+                for w in cutlass.range_constexpr(words_per_block):
+                    rP_i32[words_per_block * blk + w] = rWords[w]
+                    rP_i32[words_per_block * (num_blocks + blk) + w] = rWords[words_per_block + w]
+        else:
+            for blk in cutlass.range_constexpr(num_blocks):
+                base = blk * SF_VEC
+                p_max = cute.math.exp2(block_max[blk] * LOG2_E + minus_max, fastmath=True)
+                sf = cute.arch.fmin(cute.arch.fmax(p_max * 448.0, Float32(2.0**-9)), Float32(448.0))
+                sf_byte = _e4m3_byte(sf)
+                shift = minus_max + sf_table[0, sf_byte]
+                sum_a = Float32(0.0)
+                sum_b = Float32(0.0)
                 for w in cutlass.range_constexpr(words_per_block):
                     vals = []
                     for j in cutlass.range_constexpr(0, 8, 2):
-                        v0, v1 = cute.arch.mul_packed_f32x2(
-                            (rest[8 * w + j], rest[8 * w + j + 1]), (to_codes, to_codes)
+                        e = base + 8 * w + j
+                        x0, x1 = cute.arch.fma_packed_f32x2(
+                            (rS[e], rS[e + 1]), (LOG2_E, LOG2_E), (shift, shift)
                         )
+                        v0 = cute.math.exp2(x0, fastmath=True)
+                        v1 = cute.math.exp2(x1, fastmath=True)
+                        sum_a, sum_b = cute.arch.add_packed_f32x2((sum_a, sum_b), (v0, v1))
                         vals.append(v0)
                         vals.append(v1)
-                    rP_i32[words_per_block * (num_blocks + blk) + w] = _e2m1_word(vals)
-                word = (num_blocks + blk) // 4
-                sf_words[word] = sf_words[word] | (sf2_byte << (8 * (blk % 4)))
+                    rP_i32[words_per_block * blk + w] = _e2m1_word(vals)
+                row_sum = row_sum + (sum_a + sum_b) * sf_table[1, sf_byte]
+                sf_bytes = sf_bytes | (Int64(sf_byte) << Int64(8 * blk))
 
         inplace_consumer.wait_and_advance()
         pi_handle = pi_mma_producer.acquire_and_advance()
         cute.copy(tiled_tmem_store, rP, tTMEM_STOREtP)
-        for word in cutlass.range_constexpr(len(sf_words)):
-            sPSF_words[lane // 32, lane % 32, word, stage] = sf_words[word]
+        sPSF_words[lane // 32, lane % 32, 0, stage] = Int32(sf_bytes)
+        sPSF_words[lane // 32, lane % 32, 1, stage] = Int32(sf_bytes >> Int64(32))
+        if cutlass.const_expr(self.pair):
+            sPSF_words[lane // 32, lane % 32, 2, stage] = Int32(sf2_bytes)
+            sPSF_words[lane // 32, lane % 32, 3, stage] = Int32(sf2_bytes >> Int64(32))
         cute.arch.fence_view_async_tmem_store()
         cute.arch.fence_view_async_shared()
         pi_handle.commit()
@@ -1945,7 +2086,17 @@ class BlackwellTefAttentionForward:
         value_args: Tuple,
         sched_args: Tuple,
     ):
-        tStS, tStSi, sPSF_words, mQMult, mKBias, sKBias, mSfTable = tensor_args
+        (
+            tStS,
+            tStSi,
+            sPSF_words,
+            mQMult,
+            mKBias,
+            sKBias,
+            mSfTable,
+            sSfTable,
+            sScratch,
+        ) = tensor_args
         mma_si_consumer, si_corr_producer, pi_mma_producer = pipeline_args
         inplace_producer, inplace_consumer = inplace_args
         seqlen_q, kv_tiles = value_args
@@ -1992,6 +2143,15 @@ class BlackwellTefAttentionForward:
         tTMEM_STOREcP = thr_tmem_store.partition_S(tScS_P)
         lane = tTMEM_STORE_VECcS[0][0]
 
+        # Each thread copies one row of the scale-factor table into its warpgroup's copy; the
+        # k_bias barrier of the first tile makes the copy complete before its first use.
+        sf_table = cute.make_tensor(
+            sSfTable.iterator + stage * 4 * SF_TABLE_ROWS,
+            cute.make_layout((4, SF_TABLE_ROWS), stride=(1, 4)),
+        )
+        cute.make_tensor(sf_table.iterator + 4 * lane, cute.make_layout(4)).store(
+            cute.make_tensor(mSfTable.iterator + 4 * lane, cute.make_layout(4)).load()
+        )
         # The first QK product of stage 0 waits for softmax1's signal that S1 was read;
         # nothing was produced yet, so softmax1 signals once up front.
         if cutlass.const_expr(stage == 1):
@@ -2018,8 +2178,9 @@ class BlackwellTefAttentionForward:
                 tTMEM_STOREtP,
                 gKBias,
                 sKBias,
-                mSfTable,
+                sf_table,
                 sPSF_words,
+                sScratch,
             )
             stats_args = (Float32(0.0), -Float32.inf)
             si_peek_status = mma_si_consumer.try_wait()
