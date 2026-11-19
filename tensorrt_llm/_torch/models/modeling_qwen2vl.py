@@ -350,6 +350,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                                 BaseMultimodalDummyInputsBuilder):
 
     supports_tokenization_cache = True
+    uses_mrope = True
 
     # The checkpoint's HF sampler. Qwen2-VL and Qwen2.5-VL checkpoints leave
     # sampling off; the Qwen3-VL family and EXAONE 4.5 inherit this rule.
