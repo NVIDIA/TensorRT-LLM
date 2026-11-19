@@ -18,11 +18,17 @@
 the per-row and per-key terms of the kernel's score. `tef_pack` lays them out the way the
 kernel reads them. `cute_dsl_fmha_tef_fwd` compiles the kernel once per configuration and
 launches it.
+
+In the paired variant every operand is two NVFP4 blocks side by side along the contracted
+dimension and one product of twice the width computes x0 * y0 + x1 * y1:
+
+    left operands (Q, P):   x0 = NVFP4(3/4 x),  x1 = NVFP4(x - x0)
+    right operands (K, V):  y0 = NVFP4(y),      y1 = NVFP4(4 y - 3 y0)
 """
 
 import math
 from dataclasses import dataclass
-from typing import Any, NamedTuple
+from typing import Any, Callable, NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -51,6 +57,13 @@ SF_UNIT = 2688.0
 # Row width of the original K and V rows the kernel gathers: 8 unused columns keep rows that
 # threads of a warp read together on different shared-memory banks.
 ORIG_PITCH = 136
+# Paired variant: share of a left operand carried by its first block; the right operand's
+# second block is (y - PAIR_FIRST_SHARE * y0) / (1 - PAIR_FIRST_SHARE).
+PAIR_FIRST_SHARE = 0.75
+# Paired variant: right operands are packed at 1 / PAIR_HEADROOM of full scale so that their
+# second block, which adds the first block's rounding error times
+# PAIR_FIRST_SHARE / (1 - PAIR_FIRST_SHARE), stays inside the NVFP4 range.
+PAIR_HEADROOM = 2.0
 _E2M1_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _E2M1_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 
@@ -78,6 +91,32 @@ def nvfp4_unpack(code: torch.Tensor, sf: torch.Tensor) -> torch.Tensor:
     return code * sf.repeat_interleave(SF_VEC, -1)[..., : code.shape[-1]] / SF_UNIT
 
 
+def nvfp4_pack_pair_left(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Two NVFP4 blocks of a left operand (|x| <= 1) along the last axis.
+
+    Returns E2M1 values (..., 2 W), stored scales (..., 2 W / 16) and x0 + x1, the value the
+    pair stands for.
+    """
+    code0, sf0 = nvfp4_pack(PAIR_FIRST_SHARE * x)
+    first = nvfp4_unpack(code0, sf0)
+    code1, sf1 = nvfp4_pack(x - first)
+    return (
+        torch.cat((code0, code1), -1),
+        torch.cat((sf0, sf1), -1),
+        first + nvfp4_unpack(code1, sf1),
+    )
+
+
+def nvfp4_pack_pair_right(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Two NVFP4 blocks of a right operand (|x| <= 1) along the last axis, both at
+    1 / PAIR_HEADROOM of full scale: E2M1 values (..., 2 W) and stored scales (..., 2 W / 16)."""
+    x = x / PAIR_HEADROOM
+    code0, sf0 = nvfp4_pack(x)
+    first = nvfp4_unpack(code0, sf0)
+    code1, sf1 = nvfp4_pack((x - PAIR_FIRST_SHARE * first) / (1 - PAIR_FIRST_SHARE))
+    return torch.cat((code0, code1), -1), torch.cat((sf0, sf1), -1)
+
+
 def _hadamard(x: torch.Tensor) -> torch.Tensor:
     """Orthonormal fast Walsh-Hadamard transform along the last axis."""
     width = x.shape[-1]
@@ -101,6 +140,10 @@ class TefQuantized:
     v_code:    (B, H_k, D, S_k);              v_sf: (B, H_k, D, ceil(S_k / 16))
     q_mult, q_shift: (B, S_q, H_q) FP32;      k_bias: (B, H_q, S_k) FP32
     v_scale, v_rscale: (B, H_k, D) FP32;      scale: softmax scale of the original scores
+
+    With `pair`, q_code and k_code are (..., 2 D) with (..., D / 8) scales (second block after
+    the first), and v_code is (B, H_k, D, tiles, 256) with v_sf (B, H_k, D, tiles, 16): per
+    128-key tile the first block of its keys, then the second (keys >= S_k are zero).
     """
 
     q: torch.Tensor
@@ -118,18 +161,20 @@ class TefQuantized:
     v_scale: torch.Tensor
     v_rscale: torch.Tensor
     scale: float
+    pair: bool = False
 
 
 @dataclass(frozen=True)
 class TefInputs:
-    """Kernel operands in their physical layout (S_kp = S_k rounded up to 128).
+    """Kernel operands in their physical layout (S_kp = S_k rounded up to 128; W = D, or
+    2 D with `pair`).
 
-    q4:  (B, S_q, H_q, D / 2) bytes, element 2i in the low nibble of byte i
-    k4:  (B, S_k, H_k, D / 2) bytes
-    v4:  (B, H_k, D, S_kp / 2) bytes, zero codes for keys >= S_k
+    q4:  (B, S_q, H_q, W / 2) bytes, element 2i in the low nibble of byte i
+    k4:  (B, S_k, H_k, W / 2) bytes
+    v4:  (B, H_k, D, S_kp * W / (2 D)) bytes, zero codes for keys >= S_k
     q_sf, k_sf, v_sf: E4M3 bytes in the tcgen05 block layout
         (B, H, 128-row atoms, 64-element atoms, row % 32, row // 32, 4 scales),
-        rows = queries / keys / value channels, elements = head_dim / head_dim / keys
+        rows = queries / keys / value channels, elements = W / W / value codes
     k_bias: (B, H_q, S_kp) FP32, -inf for keys >= S_k
     k, v: (B, S_k, H_k, ORIG_PITCH) BF16 originals, columns >= D unused
     Everything else as in `TefQuantized`.
@@ -150,15 +195,22 @@ class TefInputs:
     v_scale: torch.Tensor
     v_rscale: torch.Tensor
     scale: float
+    pair: bool = False
 
 
-def tef_quantize(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> TefQuantized:
+def tef_quantize(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, pair: bool = False
+) -> TefQuantized:
     """Quantize (B, S, H, D) queries, keys and values for the kernel.
 
     Queries and keys are centered (per query head over rows, per KV head over keys), rotated
     by a Hadamard transform and packed to NVFP4; the centering terms come back as `k_bias`
     (added to the tensor-core score) and `q_shift` (subtracted from exact scores). Values are
     scaled per channel and packed with keys contiguous.
+
+    With `pair` every operand is packed as two NVFP4 blocks. Each key row is then packed
+    relative to its own largest magnitude rounded up to a power of two, and that power of two
+    is folded into the row's stored scales.
     """
     if not (q.dim() == k.dim() == v.dim() == 4):
         raise ValueError("Expected (B, S, H, D) queries, keys and values.")
@@ -177,17 +229,28 @@ def tef_quantize(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> TefQuanti
     qr, kr = _hadamard(qf - qm), _hadamard(kc)
 
     q_factor = qr.abs().amax(-1, keepdim=True).clamp_min(1e-30)
-    q_code, q_sf = nvfp4_pack(qr / q_factor)
-    k_factor = kr.abs().amax(dim=(1, 3), keepdim=True).clamp_min(1e-30)
-    k_code, k_sf = nvfp4_pack(kr / k_factor)
-    qh = nvfp4_unpack(q_code, q_sf)
+    v_scale = vf.abs().amax(1).clamp_min(1e-30)
+    v_rows = (vf / v_scale[:, None]).permute(0, 2, 3, 1).contiguous()
+    if pair:
+        q_code, q_sf, qh = nvfp4_pack_pair_left(qr / q_factor)
+        row_factor = 2 ** kr.abs().amax(-1, keepdim=True).clamp_min(1e-30).log2().ceil()
+        k_factor = row_factor.amax(1, keepdim=True)
+        k_code, k_sf = nvfp4_pack_pair_right(kr / row_factor)
+        k_sf = (k_sf * (row_factor / k_factor)).to(torch.float8_e4m3fn).float()
+        k_factor = k_factor * PAIR_HEADROOM
+        v_tiles = F.pad(v_rows, (0, -v_rows.shape[-1] % TILE)).unflatten(-1, (-1, TILE))
+        v_code, v_sf = nvfp4_pack_pair_right(v_tiles)
+        v_scale = v_scale * PAIR_HEADROOM
+    else:
+        q_code, q_sf = nvfp4_pack(qr / q_factor)
+        qh = nvfp4_unpack(q_code, q_sf)
+        k_factor = kr.abs().amax(dim=(1, 3), keepdim=True).clamp_min(1e-30)
+        k_code, k_sf = nvfp4_pack(kr / k_factor)
+        v_code, v_sf = nvfp4_pack(v_rows)
     gain = (
         qr.square().sum(-1, keepdim=True)
         / (qh * q_factor).square().sum(-1, keepdim=True).clamp_min(1e-30)
     ).sqrt()
-
-    v_scale = vf.abs().amax(1).clamp_min(1e-30)
-    v_code, v_sf = nvfp4_pack((vf / v_scale[:, None]).permute(0, 2, 3, 1).contiguous())
     km_q = km.repeat_interleave(group, 2)
     kc_q = kc.repeat_interleave(group, 2)
     return TefQuantized(
@@ -206,6 +269,7 @@ def tef_quantize(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> TefQuanti
         v_scale=v_scale,
         v_rscale=v_scale.reciprocal(),
         scale=scale,
+        pair=pair,
     )
 
 
@@ -236,7 +300,13 @@ def tef_pack(quantized: TefQuantized) -> TefInputs:
     """Lay the quantized operands out for the kernel."""
     num_keys = quantized.k.shape[1]
     key_pad = -num_keys % TILE
-    v_scale_pad = (num_keys + key_pad) // SF_VEC - quantized.v_sf.shape[-1]
+    if quantized.pair:
+        v4 = _nibbles(quantized.v_code.flatten(-2)).contiguous()
+        v_sf = _block_scales(quantized.v_sf.flatten(-2))
+    else:
+        v_scale_pad = (num_keys + key_pad) // SF_VEC - quantized.v_sf.shape[-1]
+        v4 = _nibbles(F.pad(quantized.v_code, (0, key_pad))).contiguous()
+        v_sf = _block_scales(F.pad(quantized.v_sf, (0, v_scale_pad)))
     return TefInputs(
         q=quantized.q.contiguous(),
         k=F.pad(quantized.k, (0, ORIG_PITCH - HEAD_DIM)),
@@ -245,24 +315,26 @@ def tef_pack(quantized: TefQuantized) -> TefInputs:
         q_sf=_block_scales(quantized.q_sf.transpose(1, 2)),
         k4=_nibbles(quantized.k_code).contiguous(),
         k_sf=_block_scales(quantized.k_sf.transpose(1, 2)),
-        v4=_nibbles(F.pad(quantized.v_code, (0, key_pad))).contiguous(),
-        v_sf=_block_scales(F.pad(quantized.v_sf, (0, v_scale_pad))),
+        v4=v4,
+        v_sf=v_sf,
         q_mult=quantized.q_mult.contiguous(),
         q_shift=quantized.q_shift.contiguous(),
         k_bias=F.pad(quantized.k_bias, (0, key_pad), value=-torch.inf).contiguous(),
         v_scale=quantized.v_scale.contiguous(),
         v_rscale=quantized.v_rscale.contiguous(),
         scale=quantized.scale,
+        pair=quantized.pair,
     )
 
 
-def tef_produce(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> TefInputs:
+def tef_produce(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, pair: bool = False) -> TefInputs:
     """Everything the kernel reads for (B, S, H, D) BF16 queries, keys and values."""
-    return tef_pack(tef_quantize(q, k, v))
+    return tef_pack(tef_quantize(q, k, v, pair))
 
 
 class _CacheKey(NamedTuple):
     exact_keys: int
+    pair: bool
     is_persistent: bool
     out_dtype: torch.dtype
     gpu_arch_str: str
@@ -273,13 +345,22 @@ _SF_TABLES: dict = {}
 
 
 def _sf_table(device: torch.device) -> torch.Tensor:
-    """Per non-negative E4M3 byte with value s: log2(SF_UNIT / s) and s / SF_UNIT."""
+    """Per non-negative E4M3 byte with value s: log2(SF_UNIT / s), s / SF_UNIT, SF_UNIT / s
+    and an unused column."""
     table = _SF_TABLES.get(device)
     if table is None:
         values = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).double()
         usable = torch.isfinite(values) & (values > 0)
         values = torch.where(usable, values, torch.ones_like(values))
-        table = torch.stack(((SF_UNIT / values).log2(), values / SF_UNIT), dim=1)
+        table = torch.stack(
+            (
+                (SF_UNIT / values).log2(),
+                values / SF_UNIT,
+                SF_UNIT / values,
+                torch.zeros_like(values),
+            ),
+            dim=1,
+        )
         table = (table * usable[:, None]).float().to(device).contiguous()
         _SF_TABLES[device] = table
     return table
@@ -316,25 +397,33 @@ def cute_dsl_fmha_tef_fwd(
     """Full attention on `inputs`, written to `o` ((B, S_q, H_q, D), BF16 or FP32).
 
     `exact_keys` keys per query row per 128-key tile (the largest approximate scores) are
-    recomputed in FP32 from the original rows. `o` must not alias any input.
+    recomputed in FP32 from the original rows; it must be 0 for paired inputs
+    (`tef_produce(..., pair=True)`). `o` must not alias any input.
     """
     _check_cute_runtime_available()
     batch, num_queries, heads_q, head_dim = inputs.q.shape
     _, num_keys, heads_k, _ = inputs.k.shape
     keys_padded = num_keys + -num_keys % TILE
     queries_padded = num_queries + -num_queries % TILE
-    half = HEAD_DIM // 2
-    scales = HEAD_DIM // SF_VEC
+    blocks = 2 if inputs.pair else 1
+    half = blocks * HEAD_DIM // 2
+    scales = blocks * HEAD_DIM // SF_VEC
+    if inputs.pair and exact_keys != 0:
+        raise ValueError("Paired inputs have no exact keys.")
     expected = {
         "q": (inputs.q, torch.bfloat16, (batch, num_queries, heads_q, HEAD_DIM)),
         "k": (inputs.k, torch.bfloat16, (batch, num_keys, heads_k, ORIG_PITCH)),
         "v": (inputs.v, torch.bfloat16, (batch, num_keys, heads_k, ORIG_PITCH)),
         "q4": (inputs.q4, torch.uint8, (batch, num_queries, heads_q, half)),
         "k4": (inputs.k4, torch.uint8, (batch, num_keys, heads_k, half)),
-        "v4": (inputs.v4, torch.uint8, (batch, heads_k, HEAD_DIM, keys_padded // 2)),
+        "v4": (inputs.v4, torch.uint8, (batch, heads_k, HEAD_DIM, blocks * keys_padded // 2)),
         "q_sf": (inputs.q_sf, torch.uint8, (batch, heads_q, queries_padded * scales)),
         "k_sf": (inputs.k_sf, torch.uint8, (batch, heads_k, keys_padded * scales)),
-        "v_sf": (inputs.v_sf, torch.uint8, (batch, heads_k, HEAD_DIM * keys_padded // SF_VEC)),
+        "v_sf": (
+            inputs.v_sf,
+            torch.uint8,
+            (batch, heads_k, blocks * HEAD_DIM * keys_padded // SF_VEC),
+        ),
         "q_mult": (inputs.q_mult, torch.float32, (batch, num_queries, heads_q)),
         "q_shift": (inputs.q_shift, torch.float32, (batch, num_queries, heads_q)),
         "k_bias": (inputs.k_bias, torch.float32, (batch, heads_q, keys_padded)),
@@ -376,12 +465,32 @@ def cute_dsl_fmha_tef_fwd(
         cute_typing.Float32(inputs.scale),
         cuda_driver.CUstream(torch.cuda.current_stream(o.device).cuda_stream),
     )
-    key = _CacheKey(exact_keys, is_persistent, o.dtype, _get_gpu_arch(o.device))
+    key = _CacheKey(exact_keys, inputs.pair, is_persistent, o.dtype, _get_gpu_arch(o.device))
     compiled = _COMPILE_CACHE.get(key)
     if compiled is None:
         logger.info(f"Compiling CuTe DSL TEF attention kernel for {key} ...")
         compiled = cute.compile(
-            BlackwellTefAttentionForward(exact_keys, is_persistent), *launch_args
+            BlackwellTefAttentionForward(exact_keys, is_persistent, inputs.pair), *launch_args
         )
         _COMPILE_CACHE[key] = compiled
     compiled(*launch_args)
+
+
+def bench_prepare(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    n: int = 1,
+    pair: bool = False,
+) -> Callable[[], None]:
+    """Prepare (B, S, H, D) BF16 inputs and return a function that issues only the kernel
+    launch: `n` exact keys per tile, or the paired variant (then `n` must be 0)."""
+    if q.shape[2:] != (num_heads, head_dim) or k.shape[2:] != (num_kv_heads, head_dim):
+        raise ValueError(f"Inputs q {tuple(q.shape)}, k {tuple(k.shape)} do not match the heads.")
+    inputs = tef_produce(q, k, v, pair)
+    out = torch.empty_like(q)
+    return lambda: cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=n)

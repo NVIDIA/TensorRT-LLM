@@ -42,6 +42,16 @@ Q4, K4 and V4 arrive packed (E2M1 codes, one E4M3 scale per 16 elements, scales 
 2688). P4 is the tile's probabilities packed the same way inside the kernel, with the n exact
 keys removed. n is fixed at compile time.
 
+The paired variant (compile time, n = 0) carries every operand as two NVFP4 blocks that sit
+side by side along the contracted dimension, so that one product of twice the width computes
+x0 * y0 + x1 * y1:
+
+    left operands (Q, P):   x0 = NVFP4(3/4 x),  x1 = NVFP4(x - x0)
+    right operands (K, V):  y0 = NVFP4(y),      y1 = NVFP4(4 y - 3 y0)
+
+Q4 and K4 are then 256 codes per row and V4 is 256 codes per channel per 128-key tile
+(y0 of the tile's keys, then y1); the kernel packs both blocks of P.
+
 Warp roles: two softmax warpgroups (one per 128-row half of the 256-row CTA tile) turn scores
 into packed P; the correction warpgroup rescales the PV accumulators when a row maximum moves,
 recomputes the exact keys in FP32, adds their value rows to the accumulators and stores the
@@ -61,10 +71,16 @@ stage, which that stage has already copied to registers:
     [176, 184)            [48, 56)              P scale factors
     [184, 192)            [56, 64)              V scale factors
     [224, 240)            [96, 112)             Q and K scale factors
+    paired variant:
+    [160, 192)            [32, 64)              P codes, 256 FP4 per row
+    [192, 208)            [64, 80)              P scale factors
+    [208, 224)            [80, 96)              V scale factors
+    [224, 256)            [96, 128)             Q and K scale factors
     row vector of stage 0 at [0, 4), of stage 1 at [128, 132): previous and new row maximum
     and the in-tile indices of the exact keys (row sum and maximum after the last tile)
 """
 
+import math
 from typing import Tuple
 
 import cuda.bindings.driver as cuda
@@ -99,6 +115,13 @@ REMOVED_SCORE = 1.0e30
 # warp read the same columns of different rows; 272 B puts consecutive rows 4 banks apart,
 # where 256 B would put every row on the same bank.
 ORIG_PITCH = 136
+# Paired variant: the first block of a left operand holds this share of the value.
+PAIR_FIRST_SHARE = 0.75
+LOG2_PAIR_FIRST_SHARE = math.log2(PAIR_FIRST_SHARE)
+# TMEM columns of a scale-factor tile per 64 contracted elements, and the 32-bit words of one
+# such group in shared memory (128 rows of 4 scales).
+SF_COLS_PER_GROUP = 4
+SF_WORDS_PER_GROUP = 128
 
 
 def make_thread_cooperative_group(size: int):
@@ -143,27 +166,71 @@ def _e2m1_word(values) -> Int32:
     )
 
 
+def _e2m1_word_decoded(values):
+    """Eight FP32 values to eight E2M1 codes (element i in bits [4i, 4i+4)) and the eight
+    values those codes stand for."""
+    return cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .b8 a, b, c, d;\n"
+        "  .reg .b32 h;\n"
+        "  .reg .b16 lo, hi;\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 a, {$r1}, {$r0};\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 b, {$r3}, {$r2};\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 c, {$r5}, {$r4};\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 d, {$r7}, {$r6};\n"
+        "  mov.b32 {$w0}, {a, b, c, d};\n"
+        "  cvt.rn.f16x2.e2m1x2 h, a;\n"
+        "  mov.b32 {lo, hi}, h;\n"
+        "  cvt.f32.f16 {$w1}, lo;\n"
+        "  cvt.f32.f16 {$w2}, hi;\n"
+        "  cvt.rn.f16x2.e2m1x2 h, b;\n"
+        "  mov.b32 {lo, hi}, h;\n"
+        "  cvt.f32.f16 {$w3}, lo;\n"
+        "  cvt.f32.f16 {$w4}, hi;\n"
+        "  cvt.rn.f16x2.e2m1x2 h, c;\n"
+        "  mov.b32 {lo, hi}, h;\n"
+        "  cvt.f32.f16 {$w5}, lo;\n"
+        "  cvt.f32.f16 {$w6}, hi;\n"
+        "  cvt.rn.f16x2.e2m1x2 h, d;\n"
+        "  mov.b32 {lo, hi}, h;\n"
+        "  cvt.f32.f16 {$w7}, lo;\n"
+        "  cvt.f32.f16 {$w8}, hi;\n"
+        "}",
+        write_only_types=[Int32] + [Float32] * 8,
+        read_only_args=[Float32(v) for v in values],
+    )
+
+
 class BlackwellTefAttentionForward:
     arch_str: str = "sm_100"
 
-    def __init__(self, exact_keys: int, is_persistent: bool):
+    def __init__(self, exact_keys: int, is_persistent: bool, pair: bool = False):
         """
         :param exact_keys: keys per query row per 128-key tile whose score and value product
             are recomputed in FP32 from the original rows.
         :param is_persistent: one CTA per SM walking the work tiles, instead of one CTA per tile.
+        :param pair: every operand is two NVFP4 blocks along the contracted dimension
+            (requires exact_keys = 0).
         """
         if exact_keys < 0 or exact_keys > 6:
             raise ValueError(f"exact_keys must be in [0, 6], got {exact_keys}")
+        if pair and exact_keys != 0:
+            raise ValueError("The paired variant has no exact keys")
         self.exact_keys = exact_keys
+        self.pair = pair
         self.is_persistent = is_persistent
         self.head_dim = 128
         self.acc_dtype = Float32
         self.fp4_dtype = cutlass.Float4E2M1FN
         self.sf_dtype = cutlass.Float8E4M3FN
         self.cta_tiler = (2 * TILE, TILE, self.head_dim)
-        # (rows, keys, head_dim) and (rows, channels, keys)
-        self.qk_mma_tiler = (TILE, TILE, self.head_dim)
-        self.pv_mma_tiler = (TILE, self.head_dim, TILE)
+        # NVFP4 blocks per operand along the contracted dimension.
+        self.blocks = 2 if pair else 1
+        self.qk_width = self.blocks * self.head_dim
+        self.pv_width = self.blocks * TILE
+        # (rows, keys, contracted head_dim) and (rows, channels, contracted keys)
+        self.qk_mma_tiler = (TILE, TILE, self.qk_width)
+        self.pv_mma_tiler = (TILE, self.head_dim, self.pv_width)
         self.cluster_shape_mn = (1, 1)
 
         self.softmax0_warp_ids = (0, 1, 2, 3)
@@ -207,10 +274,17 @@ class BlackwellTefAttentionForward:
         self.tmem_o1_offset = 384
         self.tmem_p0_offset = 160
         self.tmem_p1_offset = 32
-        self.tmem_p_code_cols = TILE * self.fp4_dtype.width // 32
-        self.tmem_sf_cols = (TILE // 32) * (TILE // 64)
+        self.tmem_p_code_cols = self.pv_width * self.fp4_dtype.width // 32
+        self.tmem_pv_sf_cols = SF_COLS_PER_GROUP * (self.pv_width // 64)
+        self.tmem_qk_sf_cols = SF_COLS_PER_GROUP * (self.qk_width // 64)
         self.tmem_qk0_sf_offset = 224
         self.tmem_qk1_sf_offset = 96
+        if (
+            self.tmem_p_code_cols + 2 * self.tmem_pv_sf_cols
+            > self.tmem_qk1_sf_offset - self.tmem_p1_offset
+            or 2 * self.tmem_qk_sf_cols > TILE - self.tmem_qk1_sf_offset
+        ):
+            raise RuntimeError("P and the scale factors do not fit inside one S accumulator")
         self.tmem_vec0_offset = 0
         self.tmem_vec1_offset = 128
         vec_cols = 2
@@ -254,13 +328,18 @@ class BlackwellTefAttentionForward:
         With s_kp = s_k rounded up to 128, h_q = h_k * h_r (query head index = h_k index * h_r
         + h_r index), every tensor contiguous, 16-byte aligned and not aliasing the output:
 
-        :param q4_tensor: (b, s_q, h_q, 64) bytes, FP4 codes, element 2i in the low nibble of byte i
-        :param k4_tensor: (b, s_k, h_k, 64) bytes, same packing
-        :param q_sf_tensor: E4M3 scales of Q in the tcgen05 block layout over (rows, head_dim),
+        With w = 128 codes per row (256 in the paired variant, second block after the first):
+
+        :param q4_tensor: (b, s_q, h_q, w / 2) bytes, FP4 codes, element 2i in the low nibble of
+            byte i
+        :param k4_tensor: (b, s_k, h_k, w / 2) bytes, same packing
+        :param q_sf_tensor: E4M3 scales of Q in the tcgen05 block layout over (rows, w),
             rows padded to 128, one block sequence per (b, h_q)
         :param k_sf_tensor: same for K per (b, h_k)
-        :param v4_tensor: (b, h_k, 128, s_kp / 2) bytes, FP4 codes with keys contiguous per channel
-        :param v_sf_tensor: E4M3 scales of V in the block layout over (channels, keys) per (b, h_k)
+        :param v4_tensor: (b, h_k, 128, s_kp * w / 256) bytes, FP4 codes per channel, w codes
+            per 128-key tile
+        :param v_sf_tensor: E4M3 scales of V in the block layout over (channels, codes) per
+            (b, h_k)
         :param q_tensor: (b, s_q, h_q, 128) BF16 original queries
         :param k_tensor: (b, s_k, h_k, 136) BF16 original keys, columns >= 128 unused
         :param v_tensor: (b, s_k, h_k, 136) BF16 original values, columns >= 128 unused
@@ -269,8 +348,8 @@ class BlackwellTefAttentionForward:
         :param k_bias_tensor: (b, h_q, s_kp) FP32, -inf for keys >= s_k
         :param v_scale_tensor: (b, h_k, 128) FP32
         :param v_rscale_tensor: (b, h_k, 128) FP32
-        :param sf_table_tensor: (256, 2) FP32, per non-negative E4M3 byte with value s:
-            log2(2688 / s) and s / 2688
+        :param sf_table_tensor: (256, 4) FP32, per non-negative E4M3 byte with value s:
+            log2(2688 / s), s / 2688, 2688 / s and an unused column
         :param o_tensor: (b, s_q, h_q, 128) BF16 output
         :param problem_size: (b, s_q, s_k, h_q, h_k)
         :param scale: softmax scale of the exact scores
@@ -286,28 +365,31 @@ class BlackwellTefAttentionForward:
             raise TypeError("scale factors must be Float8E4M3FN")
 
         heads = ((h_r, h_k), b)
+        w = self.qk_width
         q4 = cute.make_tensor(
             q4_tensor.iterator,
-            cute.make_layout((s_q, d, heads), stride=(d * h_q, 1, ((d, d * h_r), d * h_q * s_q))),
+            cute.make_layout((s_q, w, heads), stride=(w * h_q, 1, ((w, w * h_r), w * h_q * s_q))),
         )
         k4 = cute.make_tensor(
             k4_tensor.iterator,
-            cute.make_layout((s_k, d, heads), stride=(d * h_k, 1, ((0, d), d * h_k * s_k))),
+            cute.make_layout((s_k, w, heads), stride=(w * h_k, 1, ((0, w), w * h_k * s_k))),
         )
         q_sf = cute.make_tensor(
             q_sf_tensor.iterator, blockscaled_utils.tile_atom_to_shape_SF(q4.shape, SF_VEC)
         )
         k_sf = cute.make_tensor(
             k_sf_tensor.iterator,
-            blockscaled_utils.tile_atom_to_shape_SF((s_k, d, (h_k, b)), SF_VEC),
+            blockscaled_utils.tile_atom_to_shape_SF((s_k, w, (h_k, b)), SF_VEC),
         )
+        # Codes per value channel: pv_width per 128-key tile.
+        s_v = s_kp * self.blocks
         v4 = cute.make_tensor(
             v4_tensor.iterator,
-            cute.make_layout((d, s_kp, heads), stride=(s_kp, 1, ((0, d * s_kp), d * s_kp * h_k))),
+            cute.make_layout((d, s_v, heads), stride=(s_v, 1, ((0, d * s_v), d * s_v * h_k))),
         )
         v_sf = cute.make_tensor(
             v_sf_tensor.iterator,
-            blockscaled_utils.tile_atom_to_shape_SF((d, s_kp, (h_k, b)), SF_VEC),
+            blockscaled_utils.tile_atom_to_shape_SF((d, s_v, (h_k, b)), SF_VEC),
         )
         o = cute.make_tensor(
             o_tensor.iterator,
@@ -333,7 +415,7 @@ class BlackwellTefAttentionForward:
         mVScale = cute.make_tensor(v_scale_tensor.iterator, per_channel)
         mVRScale = cute.make_tensor(v_rscale_tensor.iterator, per_channel)
         mSfTable = cute.make_tensor(
-            sf_table_tensor.iterator, cute.make_layout((2, 256), stride=(1, 2))
+            sf_table_tensor.iterator, cute.make_layout((4, 256), stride=(1, 4))
         )
 
         self.tile_sched_params, grid = fmha_utils.compute_grid(
@@ -782,10 +864,14 @@ class BlackwellTefAttentionForward:
         sQO = storage.sQO.get_tensor(cute.make_layout(2 * orig_rows * pitch))
         sVRScale = storage.sVRScale.get_tensor(cute.make_layout(d))
         sKBias = storage.sKBias.get_tensor(cute.make_layout(4 * TILE))
-        # Word view of the P scale factors: stage, 64-key atom, row % 32, row // 32.
+        # Word view of the P scale factors: stage, group of 64 codes, row % 32, row // 32.
+        psf_groups = self.pv_width // 64
         sPSF_words = cute.make_tensor(
             cute.recast_ptr(sPSF.iterator, dtype=Int32),
-            cute.make_layout((4, 32, 2, 2), stride=(1, 4, 128, 256)),
+            cute.make_layout(
+                (4, 32, psf_groups, 2),
+                stride=(1, 4, SF_WORDS_PER_GROUP, SF_WORDS_PER_GROUP * psf_groups),
+            ),
         )
 
         qk_thr_mma = qk_tiled_mma.get_slice(0)
@@ -1046,11 +1132,12 @@ class BlackwellTefAttentionForward:
                     cute.recast_ptr(tmem_ptr + col, dtype=self.sf_dtype), layout
                 )
 
-            sf_cols = self.tmem_sf_cols
+            sf_cols = self.tmem_qk_sf_cols
             tCtQSF0 = sf_tmem(self.tmem_qk0_sf_offset, q_sf_tmem_layout)
             tCtKSF0 = sf_tmem(self.tmem_qk0_sf_offset + sf_cols, k_sf_tmem_layout)
             tCtQSF1 = sf_tmem(self.tmem_qk1_sf_offset, q_sf_tmem_layout)
             tCtKSF1 = sf_tmem(self.tmem_qk1_sf_offset + sf_cols, k_sf_tmem_layout)
+            sf_cols = self.tmem_pv_sf_cols
             p_cols = self.tmem_p_code_cols
             tCtPSF0 = sf_tmem(self.tmem_p0_offset + p_cols, p_sf_tmem_layout)
             tCtVSF0 = sf_tmem(self.tmem_p0_offset + p_cols + sf_cols, v_sf_tmem_layout)
@@ -1739,16 +1826,33 @@ class BlackwellTefAttentionForward:
         # p * 2688 / scale, computed as exp2(log2 p + log2(2688 / scale)).
         rP = cute.make_rmem_tensor(p_shape, self.acc_dtype)
         rP_i32 = cute.recast_tensor(rP, dtype=Int32)
-        sf_words = [Int32(0), Int32(0)]
-        for blk in cutlass.range_constexpr(TILE // SF_VEC):
+        num_blocks = TILE // SF_VEC
+        words_per_block = SF_VEC // 8
+        # Scale bytes of 4 blocks per word; the second NVFP4 block of P follows the first.
+        sf_words = [Int32(0) for _ in range(self.blocks * num_blocks // 4)]
+        # Share of p in the first NVFP4 block and what multiplies its codes back to p.
+        share = PAIR_FIRST_SHARE if self.pair else 1.0
+        for blk in cutlass.range_constexpr(num_blocks):
             base = blk * SF_VEC
-            p_max = cute.math.exp2(block_max[blk] * LOG2_E + minus_max, fastmath=True)
-            sf = cute.arch.fmin(cute.arch.fmax(p_max * 448.0, Float32(2.0**-9)), Float32(448.0))
+            if cutlass.const_expr(self.pair):
+                # The row maximum has p = 1 exactly, which puts its scale 448 * share on an
+                # E4M3 rounding tie; the difference is taken first so that p is exactly 1.
+                p_max = cute.math.exp2((block_max[blk] - row_max) * LOG2_E, fastmath=True)
+            else:
+                p_max = cute.math.exp2(block_max[blk] * LOG2_E + minus_max, fastmath=True)
+            sf = cute.arch.fmin(
+                cute.arch.fmax(p_max * (448.0 * share), Float32(2.0**-9)), Float32(448.0)
+            )
             sf_byte = _e4m3_byte(sf)
+            unit = mSfTable[1, sf_byte]
+            # Values in units of the block's code step: share * p * 2688 / scale.
             shift = minus_max + mSfTable[0, sf_byte]
+            if cutlass.const_expr(self.pair):
+                shift = shift + Float32(LOG2_PAIR_FIRST_SHARE)
             sum_a = Float32(0.0)
             sum_b = Float32(0.0)
-            for w in cutlass.range_constexpr(2):
+            rest = []
+            for w in cutlass.range_constexpr(words_per_block):
                 vals = []
                 for j in cutlass.range_constexpr(0, 8, 2):
                     e = base + 8 * w + j
@@ -1760,15 +1864,58 @@ class BlackwellTefAttentionForward:
                     sum_a, sum_b = cute.arch.add_packed_f32x2((sum_a, sum_b), (v0, v1))
                     vals.append(v0)
                     vals.append(v1)
-                rP_i32[2 * blk + w] = _e2m1_word(vals)
-            row_sum = row_sum + (sum_a + sum_b) * mSfTable[1, sf_byte]
+                if cutlass.const_expr(self.pair):
+                    decoded = _e2m1_word_decoded(vals)
+                    rP_i32[words_per_block * blk + w] = decoded[0]
+                    # What the first block leaves of p, negated, in the same units.
+                    for j in cutlass.range_constexpr(0, 8, 2):
+                        r0, r1 = cute.arch.fma_packed_f32x2(
+                            (vals[j], vals[j + 1]),
+                            (-1.0 / share, -1.0 / share),
+                            (decoded[1 + j], decoded[2 + j]),
+                        )
+                        rest.append(r0)
+                        rest.append(r1)
+                else:
+                    rP_i32[words_per_block * blk + w] = _e2m1_word(vals)
+            row_sum = row_sum + (sum_a + sum_b) * (unit * Float32(1.0 / share))
             sf_words[blk // 4] = sf_words[blk // 4] | (sf_byte << (8 * (blk % 4)))
+            if cutlass.const_expr(self.pair):
+                # Second block: NVFP4 of the rest, scale from its largest magnitude.
+                high = rest[0]
+                low = rest[1]
+                for j in cutlass.range_constexpr(2, SF_VEC, 2):
+                    high = cute.arch.fmax(high, rest[j])
+                    low = cute.arch.fmin(low, rest[j + 1])
+                high = cute.arch.fmax(high, rest[1])
+                low = cute.arch.fmin(low, rest[0])
+                for j in cutlass.range_constexpr(2, SF_VEC, 2):
+                    high = cute.arch.fmax(high, rest[j + 1])
+                    low = cute.arch.fmin(low, rest[j])
+                rest_max = cute.arch.fmax(high, Float32(0.0) - low)
+                sf2 = cute.arch.fmin(
+                    cute.arch.fmax(rest_max * unit * 448.0, Float32(2.0**-9)), Float32(448.0)
+                )
+                sf2_byte = _e4m3_byte(sf2)
+                # Negative: `rest` holds the negated values.
+                to_codes = (Float32(0.0) - unit) * mSfTable[2, sf2_byte]
+                for w in cutlass.range_constexpr(words_per_block):
+                    vals = []
+                    for j in cutlass.range_constexpr(0, 8, 2):
+                        v0, v1 = cute.arch.mul_packed_f32x2(
+                            (rest[8 * w + j], rest[8 * w + j + 1]), (to_codes, to_codes)
+                        )
+                        vals.append(v0)
+                        vals.append(v1)
+                    rP_i32[words_per_block * (num_blocks + blk) + w] = _e2m1_word(vals)
+                word = (num_blocks + blk) // 4
+                sf_words[word] = sf_words[word] | (sf2_byte << (8 * (blk % 4)))
 
         inplace_consumer.wait_and_advance()
         pi_handle = pi_mma_producer.acquire_and_advance()
         cute.copy(tiled_tmem_store, rP, tTMEM_STOREtP)
-        sPSF_words[lane // 32, lane % 32, 0, stage] = sf_words[0]
-        sPSF_words[lane // 32, lane % 32, 1, stage] = sf_words[1]
+        for word in cutlass.range_constexpr(len(sf_words)):
+            sPSF_words[lane // 32, lane % 32, word, stage] = sf_words[word]
         cute.arch.fence_view_async_tmem_store()
         cute.arch.fence_view_async_shared()
         pi_handle.commit()

@@ -12,7 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""NVFP4 attention with exact keys: the CuTe DSL kernel against an FP32 model of its arithmetic."""
+"""NVFP4 attention with exact keys or paired blocks: the CuTe DSL kernel against an FP32 model
+of its arithmetic."""
 
 import pytest
 import torch
@@ -22,6 +23,7 @@ from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl.fmha_tef import 
     TefQuantized,
     cute_dsl_fmha_tef_fwd,
     nvfp4_pack,
+    nvfp4_pack_pair_left,
     nvfp4_unpack,
     tef_pack,
     tef_quantize,
@@ -95,6 +97,35 @@ def _model(quantized: TefQuantized, exact_keys: int) -> tuple[torch.Tensor, torc
     return (out / den * v_scale).transpose(1, 2), ambiguous.squeeze(-1).transpose(1, 2)
 
 
+def _model_pair(quantized: TefQuantized) -> torch.Tensor:
+    """The paired kernel's arithmetic in FP32 from the logical operands: (B, S_q, H_q, D)."""
+    group = quantized.q.shape[2] // quantized.k.shape[2]
+    qh = nvfp4_unpack(quantized.q_code, quantized.q_sf).transpose(1, 2)
+    kh = nvfp4_unpack(quantized.k_code, quantized.k_sf).transpose(1, 2).repeat_interleave(group, 1)
+    # (B, H_q, tiles, both blocks of the tile's keys, D)
+    vh = nvfp4_unpack(quantized.v_code, quantized.v_sf).repeat_interleave(group, 1)
+    vh = vh.permute(0, 1, 3, 4, 2)
+    q_mult = quantized.q_mult.transpose(1, 2)[..., None]
+    v_scale = quantized.v_scale.repeat_interleave(group, 1)[:, :, None]
+
+    den = qh.new_zeros((*qh.shape[:3], 1))
+    out = qh.new_zeros((*qh.shape[:3], vh.shape[-1]))
+    maximum = torch.full_like(den, -torch.inf)
+    for tile in range(vh.shape[2]):
+        keys = slice(tile * TILE, (tile + 1) * TILE)
+        scores = (qh @ kh[:, :, keys].transpose(-1, -2)) * q_mult
+        scores = scores + quantized.k_bias[:, :, None, keys]
+        newmax = torch.maximum(maximum, scores.amax(-1, keepdim=True))
+        carry = (maximum - newmax).exp()
+        prob = (scores - newmax).exp()
+        den = carry * den + prob.sum(-1, keepdim=True)
+        prob = torch.nn.functional.pad(prob, (0, TILE - prob.shape[-1]))
+        code, sf, _ = nvfp4_pack_pair_left(prob)
+        out = carry * out + nvfp4_unpack(code, sf) @ vh[:, :, tile]
+        maximum = newmax
+    return (out / den * v_scale).transpose(1, 2)
+
+
 def _attention_fp64(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     group = q.shape[2] // k.shape[2]
     qd = q.double().transpose(1, 2)
@@ -145,20 +176,25 @@ def _total_error(a: torch.Tensor, b: torch.Tensor) -> float:
 
 
 def _run(quantized: TefQuantized, exact_keys: int, dtype: torch.dtype) -> torch.Tensor:
+    """Kernel output for the quantized operands (the paired kernel when they are paired)."""
     out = torch.full(quantized.q.shape, torch.nan, dtype=dtype, device=quantized.q.device)
     cute_dsl_fmha_tef_fwd(tef_pack(quantized), out, exact_keys=exact_keys)
     torch.cuda.synchronize()
     return out
 
 
-def compare(kind, shape, exact_keys, seed=0):
+def compare(kind, shape, exact_keys, seed=0, pair=False):
     """Run one case; returns the statistics the tests assert on."""
     torch.backends.cuda.matmul.allow_tf32 = False
     q, k, v = _inputs(kind, *shape, seed)
-    quantized = tef_quantize(q, k, v)
+    quantized = tef_quantize(q, k, v, pair)
     got = _run(quantized, exact_keys, torch.float32)
     assert torch.isfinite(got).all()
-    model, ambiguous = _model(quantized, exact_keys)
+    if pair:
+        model = _model_pair(quantized)
+        ambiguous = torch.zeros(model.shape[:3], dtype=torch.bool, device=model.device)
+    else:
+        model, ambiguous = _model(quantized, exact_keys)
     exact = _attention_fp64(q, k, v)
     row_error = _row_error(got, model)
     settled = ~ambiguous
@@ -204,8 +240,20 @@ def test_kernel_matches_model_inputs(kind, exact_keys) -> None:
     _assert_matches(kind, (2, 200, 330, 4, 2), exact_keys)
 
 
-def _assert_matches(kind, shape, exact_keys) -> None:
-    stats = compare(kind, shape, exact_keys)
+@pytest.mark.parametrize("shape", SHAPES, ids=lambda s: "x".join(map(str, s)))
+def test_paired_kernel_matches_model_shapes(shape) -> None:
+    _require_blackwell()
+    _assert_matches("gaussian", shape, 0, pair=True)
+
+
+@pytest.mark.parametrize("kind", KINDS[1:])
+def test_paired_kernel_matches_model_inputs(kind) -> None:
+    _require_blackwell()
+    _assert_matches(kind, (2, 200, 330, 4, 2), 0, pair=True)
+
+
+def _assert_matches(kind, shape, exact_keys, pair=False) -> None:
+    stats = compare(kind, shape, exact_keys, pair=pair)
     # Rows match to FP32 rounding and the exp approximation, except where that rounding
     # moves a probability across an E2M1 or E4M3 rounding boundary: one code step in one
     # 16-key block.
@@ -224,6 +272,32 @@ def test_bf16_output_is_rounded_fp32_output(exact_keys) -> None:
     wide = _run(quantized, exact_keys, torch.float32)
     narrow = _run(quantized, exact_keys, torch.bfloat16)
     assert torch.equal(narrow, wide.bfloat16())
+
+
+def test_paired_bf16_output_is_rounded_fp32_output() -> None:
+    _require_blackwell()
+    q, k, v = _inputs("gaussian", 2, 300, 200, 4, 2, seed=1)
+    quantized = tef_quantize(q, k, v, pair=True)
+    wide = _run(quantized, 0, torch.float32)
+    narrow = _run(quantized, 0, torch.bfloat16)
+    assert torch.equal(narrow, wide.bfloat16())
+
+
+def test_pairing_reduces_error() -> None:
+    _require_blackwell()
+    shape = (1, 256, 512, 2, 1)
+    single = compare("peaked", shape, 0)["kernel_vs_fp64"]
+    paired = compare("peaked", shape, 0, pair=True)["kernel_vs_fp64"]
+    assert paired < 0.6 * single, (single, paired)
+
+
+def test_paired_kernel_rejects_exact_keys() -> None:
+    _require_blackwell()
+    q, k, v = _inputs("gaussian", 1, 130, 70, 1, 1, seed=2)
+    inputs = tef_pack(tef_quantize(q, k, v, pair=True))
+    out = torch.empty_like(q)
+    with pytest.raises(ValueError):
+        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=1)
 
 
 def test_exact_keys_reduce_error() -> None:
