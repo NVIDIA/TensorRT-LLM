@@ -23,11 +23,13 @@ from tensorrt_llm.bindings.internal import thop
 
 from .native import NativeFmha
 from .phased import FmhaParams
+from .registry import fmha_lib
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 
 
+@fmha_lib("fmha_v2")
 class FmhaV2Fmha(NativeFmha):
     """fmha_v2 kernels: context FMHA, and MLA generation over the paged latent cache."""
 

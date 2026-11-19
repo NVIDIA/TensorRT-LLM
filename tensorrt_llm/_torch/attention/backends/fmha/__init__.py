@@ -13,9 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Import the built-in modules that are only needed for name registration.
+from . import beam_shared_prefix, prims_ts_block_sparse, prims_ts_dsa_sparse_mla  # noqa: F401
 from .combined import CombinedFmha
 from .cute_dsl_mla import CuteDslMlaFmha
 from .fallback import NATIVE_FMHA_LIBS, FallbackFmha
+from .flash_attn4_generation import FlashAttn4GenerationFmha  # noqa: F401
 from .flash_mla import FlashMlaFmha
 from .flashinfer_sparse_mla import FlashInferSparseMlaFmha
 from .flashinfer_trtllm_gen import FlashInferTrtllmGenFmha
@@ -34,8 +37,10 @@ from .registry import (
     FMHA_LIB_GROUPS,
     FMHA_LIBS,
     FmhaCls,
+    fmha_lib,
     get_enabled_fmha_lib_classes,
 )
+from .sampling_shared_prefix import SamplingSharedPrefixFmha  # noqa: F401
 from .triton_custom_mask import TritonCustomMaskFmha
 from .trtllm_gen import TrtllmGenFmha
 from .unfused import UnfusedFmha
@@ -69,5 +74,6 @@ __all__ = [
     "TrtllmGenFmha",
     "UnfusedFmha",
     "XqaFmha",
+    "fmha_lib",
     "get_enabled_fmha_lib_classes",
 ]
