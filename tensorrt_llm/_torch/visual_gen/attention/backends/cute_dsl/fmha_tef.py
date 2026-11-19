@@ -134,12 +134,13 @@ def _hadamard(x: torch.Tensor) -> torch.Tensor:
 class TefQuantized:
     """Logical (one value per element) operands of the kernel.
 
-    q, k, v:   (B, S, H, D) BF16 originals; H_q = H_k * h_r, query head h reads KV head h // h_r
+    q, k:      (B, S, H, D) BF16 originals; H_q = H_k * h_r, query head h reads KV head h // h_r
+    v_unit:    (B, S_k, H_k, D) BF16, the values divided by v_scale
     q_code:    (B, S_q, H_q, D) E2M1 values;  q_sf: (B, S_q, H_q, D / 16) stored E4M3 scales
     k_code:    (B, S_k, H_k, D);              k_sf: (B, S_k, H_k, D / 16)
     v_code:    (B, H_k, D, S_k);              v_sf: (B, H_k, D, ceil(S_k / 16))
     q_mult, q_shift: (B, S_q, H_q) FP32;      k_bias: (B, H_q, S_k) FP32
-    v_scale, v_rscale: (B, H_k, D) FP32;      scale: softmax scale of the original scores
+    v_scale:   (B, H_k, D) FP32;              scale: softmax scale of the original scores
 
     With `pair`, q_code and k_code are (..., 2 D) with (..., D / 8) scales (second block after
     the first), and v_code is (B, H_k, D, tiles, 256) with v_sf (B, H_k, D, tiles, 16): per
@@ -148,7 +149,7 @@ class TefQuantized:
 
     q: torch.Tensor
     k: torch.Tensor
-    v: torch.Tensor
+    v_unit: torch.Tensor
     q_code: torch.Tensor
     q_sf: torch.Tensor
     k_code: torch.Tensor
@@ -159,7 +160,6 @@ class TefQuantized:
     q_shift: torch.Tensor
     k_bias: torch.Tensor
     v_scale: torch.Tensor
-    v_rscale: torch.Tensor
     scale: float
     pair: bool = False
 
@@ -176,13 +176,13 @@ class TefInputs:
         (B, H, 128-row atoms, 64-element atoms, row % 32, row // 32, 4 scales),
         rows = queries / keys / value channels, elements = W / W / value codes
     k_bias: (B, H_q, S_kp) FP32, -inf for keys >= S_k
-    k, v: (B, S_k, H_k, ORIG_PITCH) BF16 originals, columns >= D unused
+    k, v_unit: (B, S_k, H_k, ORIG_PITCH) BF16, columns >= D unused
     Everything else as in `TefQuantized`.
     """
 
     q: torch.Tensor
     k: torch.Tensor
-    v: torch.Tensor
+    v_unit: torch.Tensor
     q4: torch.Tensor
     q_sf: torch.Tensor
     k4: torch.Tensor
@@ -193,7 +193,6 @@ class TefInputs:
     q_shift: torch.Tensor
     k_bias: torch.Tensor
     v_scale: torch.Tensor
-    v_rscale: torch.Tensor
     scale: float
     pair: bool = False
 
@@ -206,7 +205,8 @@ def tef_quantize(
     Queries and keys are centered (per query head over rows, per KV head over keys), rotated
     by a Hadamard transform and packed to NVFP4; the centering terms come back as `k_bias`
     (added to the tensor-core score) and `q_shift` (subtracted from exact scores). Values are
-    scaled per channel and packed with keys contiguous.
+    scaled per channel and packed with keys contiguous; `v_unit` keeps the scaled rows in
+    BF16 for the exact keys.
 
     With `pair` every operand is packed as two NVFP4 blocks. Each key row is then packed
     relative to its own largest magnitude rounded up to a power of two, and that power of two
@@ -230,7 +230,8 @@ def tef_quantize(
 
     q_factor = qr.abs().amax(-1, keepdim=True).clamp_min(1e-30)
     v_scale = vf.abs().amax(1).clamp_min(1e-30)
-    v_rows = (vf / v_scale[:, None]).permute(0, 2, 3, 1).contiguous()
+    v_units = vf / v_scale[:, None]
+    v_rows = v_units.permute(0, 2, 3, 1).contiguous()
     if pair:
         q_code, q_sf, qh = nvfp4_pack_pair_left(qr / q_factor)
         row_factor = 2 ** kr.abs().amax(-1, keepdim=True).clamp_min(1e-30).log2().ceil()
@@ -241,6 +242,7 @@ def tef_quantize(
         v_tiles = F.pad(v_rows, (0, -v_rows.shape[-1] % TILE)).unflatten(-1, (-1, TILE))
         v_code, v_sf = nvfp4_pack_pair_right(v_tiles)
         v_scale = v_scale * PAIR_HEADROOM
+        v_units = v_units / PAIR_HEADROOM
     else:
         q_code, q_sf = nvfp4_pack(qr / q_factor)
         qh = nvfp4_unpack(q_code, q_sf)
@@ -256,7 +258,7 @@ def tef_quantize(
     return TefQuantized(
         q=q,
         k=k,
-        v=v,
+        v_unit=v_units.bfloat16(),
         q_code=q_code,
         q_sf=q_sf,
         k_code=k_code,
@@ -267,7 +269,6 @@ def tef_quantize(
         q_shift=(qf * km_q).sum(-1) * scale,
         k_bias=torch.einsum("bhd,bjhd->bhj", qm[:, 0], kc_q) * scale,
         v_scale=v_scale,
-        v_rscale=v_scale.reciprocal(),
         scale=scale,
         pair=pair,
     )
@@ -310,7 +311,7 @@ def tef_pack(quantized: TefQuantized) -> TefInputs:
     return TefInputs(
         q=quantized.q.contiguous(),
         k=F.pad(quantized.k, (0, ORIG_PITCH - HEAD_DIM)),
-        v=F.pad(quantized.v, (0, ORIG_PITCH - HEAD_DIM)),
+        v_unit=F.pad(quantized.v_unit, (0, ORIG_PITCH - HEAD_DIM)),
         q4=_nibbles(quantized.q_code).contiguous(),
         q_sf=_block_scales(quantized.q_sf.transpose(1, 2)),
         k4=_nibbles(quantized.k_code).contiguous(),
@@ -321,7 +322,6 @@ def tef_pack(quantized: TefQuantized) -> TefInputs:
         q_shift=quantized.q_shift.contiguous(),
         k_bias=F.pad(quantized.k_bias, (0, key_pad), value=-torch.inf).contiguous(),
         v_scale=quantized.v_scale.contiguous(),
-        v_rscale=quantized.v_rscale.contiguous(),
         scale=quantized.scale,
         pair=quantized.pair,
     )
@@ -413,7 +413,7 @@ def cute_dsl_fmha_tef_fwd(
     expected = {
         "q": (inputs.q, torch.bfloat16, (batch, num_queries, heads_q, HEAD_DIM)),
         "k": (inputs.k, torch.bfloat16, (batch, num_keys, heads_k, ORIG_PITCH)),
-        "v": (inputs.v, torch.bfloat16, (batch, num_keys, heads_k, ORIG_PITCH)),
+        "v_unit": (inputs.v_unit, torch.bfloat16, (batch, num_keys, heads_k, ORIG_PITCH)),
         "q4": (inputs.q4, torch.uint8, (batch, num_queries, heads_q, half)),
         "k4": (inputs.k4, torch.uint8, (batch, num_keys, heads_k, half)),
         "v4": (inputs.v4, torch.uint8, (batch, heads_k, HEAD_DIM, blocks * keys_padded // 2)),
@@ -428,7 +428,6 @@ def cute_dsl_fmha_tef_fwd(
         "q_shift": (inputs.q_shift, torch.float32, (batch, num_queries, heads_q)),
         "k_bias": (inputs.k_bias, torch.float32, (batch, heads_q, keys_padded)),
         "v_scale": (inputs.v_scale, torch.float32, (batch, heads_k, HEAD_DIM)),
-        "v_rscale": (inputs.v_rscale, torch.float32, (batch, heads_k, HEAD_DIM)),
     }
     for name, (tensor, dtype, shape) in expected.items():
         if tensor.dtype != dtype or tuple(tensor.flatten(len(shape) - 1).shape) != shape:
@@ -453,12 +452,11 @@ def cute_dsl_fmha_tef_fwd(
         _cute_view(inputs.v_sf, e4m3),
         _cute_view(inputs.q),
         _cute_view(inputs.k),
-        _cute_view(inputs.v),
+        _cute_view(inputs.v_unit),
         _cute_view(inputs.q_mult),
         _cute_view(inputs.q_shift),
         _cute_view(inputs.k_bias),
         _cute_view(inputs.v_scale),
-        _cute_view(inputs.v_rscale),
         _cute_view(_sf_table(o.device)),
         _cute_view(o),
         (batch, num_queries, num_keys, heads_q, heads_k),

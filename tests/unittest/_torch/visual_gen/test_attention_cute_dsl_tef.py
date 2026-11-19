@@ -19,6 +19,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl.fmha_tef import (
+    SF_UNIT,
     TILE,
     TefQuantized,
     cute_dsl_fmha_tef_fwd,
@@ -60,14 +61,13 @@ def _model(quantized: TefQuantized, exact_keys: int) -> tuple[torch.Tensor, torc
     group = quantized.q.shape[2] // quantized.k.shape[2]
     q = quantized.q.float().transpose(1, 2)
     k = quantized.k.float().transpose(1, 2).repeat_interleave(group, 1)
-    v = quantized.v.float().transpose(1, 2).repeat_interleave(group, 1)
+    v_unit = quantized.v_unit.float().transpose(1, 2).repeat_interleave(group, 1)
     qh = nvfp4_unpack(quantized.q_code, quantized.q_sf).transpose(1, 2)
     kh = nvfp4_unpack(quantized.k_code, quantized.k_sf).transpose(1, 2).repeat_interleave(group, 1)
     vh = nvfp4_unpack(quantized.v_code, quantized.v_sf).repeat_interleave(group, 1)
     q_mult = quantized.q_mult.transpose(1, 2)[..., None]
     q_shift = quantized.q_shift.transpose(1, 2)[..., None]
     v_scale = quantized.v_scale.repeat_interleave(group, 1)[:, :, None]
-    v_rscale = quantized.v_rscale.repeat_interleave(group, 1)[:, :, None]
 
     den = q.new_zeros((*q.shape[:3], 1))
     out = torch.zeros_like(q)
@@ -91,11 +91,13 @@ def _model(quantized: TefQuantized, exact_keys: int) -> tuple[torch.Tensor, torc
         out = carry * out
         for index in chosen:
             k_row = k[:, :, keys].gather(2, index.expand(-1, -1, -1, k.shape[-1]))
-            v_row = v[:, :, keys].gather(2, index.expand(-1, -1, -1, v.shape[-1]))
+            v_row = v_unit[:, :, keys].gather(2, index.expand(-1, -1, -1, v_unit.shape[-1]))
             exact = (q * k_row).sum(-1, keepdim=True) * quantized.scale - q_shift
             weight = (exact - newmax).clamp_max(EXACT_LOGIT_CAP).exp()
+            # Rounded to BF16 in units of the PV accumulator, as the kernel holds it.
+            weight = (weight * SF_UNIT**2).bfloat16().float() / SF_UNIT**2
             den = den + weight
-            out = out + weight * v_row * v_rscale
+            out = out + weight * v_row
         prob = (scores - newmax).exp()
         den = den + prob.sum(-1, keepdim=True)
         out = out + nvfp4_unpack(*nvfp4_pack(prob)) @ vh[..., keys].transpose(-1, -2)

@@ -35,12 +35,13 @@ Per query row r of query head h and key j, over consecutive 128-key tiles:
     score[r, j] = mma(q4, k4)[r, j] * q_mult[r] + k_bias[h, j]
     exact[r, j] = dot(q[r], k[j]) * scale - q_shift[r]        (the n largest scores of the tile)
     p[r, j]     = exp(score[r, j] - m[r]),  m = running maximum of the scores left in P
-    out[r]      = sum_j P4[r, j] * V4[:, j] + sum_exact exp(min(exact - m, 60)) * v[j] * v_rscale
+    w[r, j]     = exp(min(exact[r, j] - m[r], 60)), rounded to BF16
+    out[r]      = sum_j P4[r, j] * V4[:, j] + sum_exact w[r, j] * v_unit[j]
     answer[r]   = out[r] / den[r] * v_scale
 
 Q4, K4 and V4 arrive packed (E2M1 codes, one E4M3 scale per 16 elements, scales stored times
 2688). P4 is the tile's probabilities packed the same way inside the kernel, with the n exact
-keys removed. n is fixed at compile time.
+keys removed. v_unit is v / v_scale as BF16 rows. n is fixed at compile time.
 
 The paired variant (compile time, n = 0) carries every operand as two NVFP4 blocks that sit
 side by side along the contracted dimension, so that one product of twice the width computes
@@ -59,8 +60,8 @@ result; one warp issues every tensor-core product; one warp drives the TMA loads
 operands and one those of the k_bias tiles and of the original K and V tiles.
 
 Shared memory besides the packed operand stages: the CTA's 256 original query rows (each copied
-by the correction thread that owns the row), the current original K and V tiles, v_rscale and
-a few k_bias tiles.
+by the correction thread that owns the row), the current tiles of original K rows and of
+v_unit rows, and a few k_bias tiles.
 
 Tensor memory (512 columns): QK accumulators S0 [0, 128) and S1 [128, 256), PV accumulators
 O0 [256, 384) and O1 [384, 512). Everything else lives inside the S region of the other
@@ -468,7 +469,6 @@ class BlackwellTefAttentionForward:
         q_shift_tensor: cute.Tensor,
         k_bias_tensor: cute.Tensor,
         v_scale_tensor: cute.Tensor,
-        v_rscale_tensor: cute.Tensor,
         sf_table_tensor: cute.Tensor,
         o_tensor: cute.Tensor,
         problem_size: Tuple[Int32, Int32, Int32, Int32, Int32],
@@ -494,12 +494,12 @@ class BlackwellTefAttentionForward:
             (b, h_k)
         :param q_tensor: (b, s_q, h_q, 128) BF16 original queries
         :param k_tensor: (b, s_k, h_k, 136) BF16 original keys, columns >= 128 unused
-        :param v_tensor: (b, s_k, h_k, 136) BF16 original values, columns >= 128 unused
+        :param v_tensor: (b, s_k, h_k, 136) BF16 values divided by v_scale, columns >= 128
+            unused
         :param q_mult_tensor: (b, s_q, h_q) FP32
         :param q_shift_tensor: (b, s_q, h_q) FP32
         :param k_bias_tensor: (b, h_q, s_kp) FP32, -inf for keys >= s_k
         :param v_scale_tensor: (b, h_k, 128) FP32
-        :param v_rscale_tensor: (b, h_k, 128) FP32
         :param sf_table_tensor: (256, 4) FP32, per E4M3 byte with value s: log2(2688 / s),
             s / 2688, 2688 / s and an unused column; only the non-negative bytes are read
         :param o_tensor: (b, s_q, h_q, 128) BF16 output
@@ -565,7 +565,6 @@ class BlackwellTefAttentionForward:
         )
         per_channel = cute.make_layout((d, heads), stride=(1, ((0, d), d * h_k)))
         mVScale = cute.make_tensor(v_scale_tensor.iterator, per_channel)
-        mVRScale = cute.make_tensor(v_rscale_tensor.iterator, per_channel)
         mSfTable = cute.make_tensor(
             sf_table_tensor.iterator, cute.make_layout((4, 256), stride=(1, 4))
         )
@@ -726,7 +725,6 @@ class BlackwellTefAttentionForward:
             qk_sf_inplace_0_barrier_ptr: cute.struct.MemRange[Int64, 2]
             qk_sf_inplace_1_barrier_ptr: cute.struct.MemRange[Int64, 2]
             tmem_holding_buf: Int32
-            sVRScale: cute.struct.MemRange[Float32, d]
             sKBias: cute.struct.Align[
                 cute.struct.MemRange[Float32, KB_STAGES * TILE], self.buffer_align_bytes
             ]
@@ -794,7 +792,6 @@ class BlackwellTefAttentionForward:
             mQMult,
             mQShift,
             mVScale,
-            mVRScale,
             mSfTable,
             s_q,
             s_k,
@@ -844,7 +841,6 @@ class BlackwellTefAttentionForward:
         mQMult: cute.Tensor,
         mQShift: cute.Tensor,
         mVScale: cute.Tensor,
-        mVRScale: cute.Tensor,
         mSfTable: cute.Tensor,
         seqlen_q: Int32,
         seqlen_k: Int32,
@@ -1082,7 +1078,6 @@ class BlackwellTefAttentionForward:
         sKO = storage.sKO.get_tensor(orig_layout)
         sVO = storage.sVO.get_tensor(orig_layout)
         sQO = storage.sQO.get_tensor(cute.make_layout(2 * orig_rows * pitch))
-        sVRScale = storage.sVRScale.get_tensor(cute.make_layout(d))
         sKBias = storage.sKBias.get_tensor(cute.make_layout((TILE, KB_STAGES), stride=(1, TILE)))
         sSfTable = storage.sSfTable.get_tensor(cute.make_layout(2 * 4 * SF_TABLE_ROWS))
         # Word view of the P scale factors: stage, group of 64 codes, row % 32, row // 32.
@@ -1660,7 +1655,7 @@ class BlackwellTefAttentionForward:
             tTMEM_LOAD_VECtS1 = thr_tmem_load_vec.partition_S(tStS_vec1)
             tTMEM_LOAD_VECcS = thr_tmem_load_vec.partition_D(tScS_vec)
             lane = tTMEM_LOAD_VECcS[0][0]
-            smem_args = (sQO, sKO, sVO, sVRScale)
+            smem_args = (sQO, sKO, sVO)
             n_exact = self.exact_keys
             while work_tile.is_valid_tile:
                 curr_block_coord = work_tile.tile_idx
@@ -1678,7 +1673,6 @@ class BlackwellTefAttentionForward:
                     q_shift1 = mQShift[row1, head_coord]
                     self.stage_query_row(sQO, mQ[row0, None, head_coord], lane)
                     self.stage_query_row(sQO, mQ[row1, None, head_coord], TILE + lane)
-                    sVRScale[lane] = mVRScale[lane, head_coord]
                     self.correction_barrier.arrive_and_wait()
                     orig_handle = load_orig_consumer.wait_and_advance()
                 s0_corr_consumer, mma_corr_consumer, o0_ready_producer, den0 = self.correction_step(
@@ -2397,9 +2391,10 @@ class BlackwellTefAttentionForward:
     def exact_weights(self, stage, rVec, smem_args, value_args, den_exact):
         """Exact scores of this tile's selected keys as weights relative to the new row maximum.
 
-        Returns the updated exact part of the denominator, the weights and the in-tile keys.
+        Returns the updated exact part of the denominator, the weights (BF16, in units of
+        the PV accumulator) and the in-tile keys.
         """
-        sQO, sKO, sVO, sVRScale = smem_args
+        sQO, sKO, sVO = smem_args
         lane, q_shift, scale = value_args
         n = self.exact_keys
         d = self.head_dim
@@ -2426,22 +2421,13 @@ class BlackwellTefAttentionForward:
             excess = cute.arch.fmin(exact - new_max, Float32(EXACT_LOGIT_CAP))
             weight = cute.math.exp2(excess * LOG2_E, fastmath=True)
             weight = _select_f32(valid, weight, 0.0)
-            den_exact = den_exact + weight
+            # The value row is multiplied by the weight rounded to BF16; the denominator
+            # takes the same rounded weight.
+            weight = cutlass.BFloat16(weight * Float32(MMA_UNIT))
+            den_exact = den_exact + Float32(weight) * Float32(1.0 / MMA_UNIT)
             weights.append(weight)
             keys.append(key)
         return (den_exact, *weights, *keys)
-
-    def exact_values(self, smem_args, key, col, width):
-        """v[key, col : col + width] * v_rscale as FP32 registers."""
-        sQO, sKO, sVO, sVRScale = smem_args
-        d = self.head_dim
-        vals = cute.make_tensor(
-            sVO.iterator + key * ORIG_PITCH + col, cute.make_layout(width)
-        ).load()
-        rscale = cute.make_tensor(sVRScale.iterator + col, cute.make_layout(width)).load()
-        out = cute.make_rmem_tensor(width, Float32)
-        out.store(vals.to(Float32) * rscale)
-        return out
 
     def o_chunk_copies(self, thr_mma, tOtO, chunk):
         """This thread's tensor-memory load and store of `chunk` accumulator columns."""
@@ -2486,8 +2472,9 @@ class BlackwellTefAttentionForward:
         """Consume the row vector of one tile and bring the PV accumulator, which holds the
         tiles before this one, to the new row maximum.
 
-        With exact keys the accumulator also receives their FP32 value rows (on the first
-        tile it is seeded with them), then goes to the MMA warp for this tile's product.
+        With exact keys the accumulator also receives their weighted value rows (on the
+        first tile it is seeded with them), then goes to the MMA warp for this tile's
+        product.
         """
         tOtO, tTMEM_LOAD_VECtSi, tTMEM_LOAD_VECcS = tensor_args
         si_corr_consumer, mma_corr_consumer, o_ready_producer = pipeline_args
@@ -2536,6 +2523,25 @@ class BlackwellTefAttentionForward:
             ready_handle = o_ready_producer.acquire_and_advance()
             if cutlass.const_expr(not is_first):
                 oi_handle = mma_corr_consumer.wait_and_advance()
+                if cute.arch.vote_ballot_sync(rVec[0] != rVec[1]) != 0:
+                    for i in cutlass.range_constexpr(num_chunks):
+                        rO = cute.make_rmem_tensor(o_shape, self.acc_dtype)
+                        cute.copy(
+                            tiled_tmem_load,
+                            cute.make_tensor(tLoadO.iterator + i * chunk, tLoadO.layout),
+                            rO,
+                        )
+                        for j in cutlass.range_constexpr(0, chunk, 2):
+                            rO[j], rO[j + 1] = cute.arch.mul_packed_f32x2(
+                                (rO[j], rO[j + 1]), (carry, carry)
+                            )
+                        cute.copy(
+                            tiled_tmem_store,
+                            rO,
+                            cute.make_tensor(tStoreO.iterator + i * chunk, tStoreO.layout),
+                        )
+                    cute.arch.fence_view_async_tmem_store()
+            sVO = smem_args[2]
             for i in cutlass.range_constexpr(num_chunks):
                 rO = cute.make_rmem_tensor(o_shape, self.acc_dtype)
                 if cutlass.const_expr(is_first):
@@ -2547,17 +2553,15 @@ class BlackwellTefAttentionForward:
                         cute.make_tensor(tLoadO.iterator + i * chunk, tLoadO.layout),
                         rO,
                     )
-                    for j in cutlass.range_constexpr(0, chunk, 2):
-                        rO[j], rO[j + 1] = cute.arch.mul_packed_f32x2(
-                            (rO[j], rO[j + 1]), (carry, carry)
-                        )
                 for k in cutlass.range_constexpr(n):
-                    weight = state[1 + k] * Float32(MMA_UNIT)
-                    rV = self.exact_values(smem_args, state[1 + n + k], i * chunk, chunk)
-                    for j in cutlass.range_constexpr(0, chunk, 2):
-                        rO[j], rO[j + 1] = cute.arch.fma_packed_f32x2(
-                            (rV[j], rV[j + 1]), (weight, weight), (rO[j], rO[j + 1])
-                        )
+                    values = cute.make_tensor(
+                        sVO.iterator + state[1 + n + k] * ORIG_PITCH + i * chunk,
+                        cute.make_layout(chunk),
+                    ).load()
+                    weights = cute.full_like(values, state[1 + k])
+                    weighted = values.to(Float32) * weights.to(Float32)
+                    for j in cutlass.range_constexpr(chunk):
+                        rO[j] = rO[j] + weighted[j]
                 cute.copy(
                     tiled_tmem_store,
                     rO,
