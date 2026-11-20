@@ -66,6 +66,10 @@ PAIR_FIRST_SHARE = 0.75
 PAIR_HEADROOM = 2.0
 # FP8 PV: V is stored as E4M3 of v / v_scale * V8_SCALE (the top of the E4M3 range).
 V8_SCALE = 448.0
+# Bias through the tensor core: width of the BF16 product that adds it to the scores, and
+# the bias of the keys that pad the last tile (finite, so that its products stay defined).
+SEED_WIDTH = 16
+PADDED_KEY_BIAS = -1.0e30
 _E2M1_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _E2M1_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 
@@ -182,6 +186,9 @@ class TefInputs:
         (B, H, 128-row atoms, 64-element atoms, row % 32, row // 32, 4 scales),
         rows = queries / keys / value channels, elements = W / W / value codes
     k_bias: (B, H_q, S_kp) FP32, -inf for keys >= S_k
+    q_seed: (B, S_q, H_q, SEED_WIDTH) BF16 and k_bias16: (B, H_q, S_kp, SEED_WIDTH) BF16, whose
+        product over the last axis is SF_UNIT**2 / q_mult times k_bias (PADDED_KEY_BIAS for
+        keys >= S_k): the bias as a product the tensor core adds to the scores
     k, v_unit: (B, S_k, H_k, ORIG_PITCH) BF16, columns >= D unused
     Everything else as in `TefQuantized`.
 
@@ -200,6 +207,8 @@ class TefInputs:
     q_mult: torch.Tensor
     q_shift: torch.Tensor
     k_bias: torch.Tensor
+    q_seed: torch.Tensor
+    k_bias16: torch.Tensor
     v_scale: torch.Tensor
     scale: float
     pair: bool = False
@@ -291,6 +300,18 @@ def tef_quantize(
     )
 
 
+def _high_low_slots(x: torch.Tensor, pattern: tuple[int, ...]) -> torch.Tensor:
+    """x as BF16 (high, low) parts in the first slots of a SEED_WIDTH-wide row: slot i holds
+    the high part where pattern[i] is 0 and the low part where it is 1."""
+    high = x.bfloat16()
+    low = (x - high.float()).bfloat16()
+    low = torch.where(torch.isfinite(low), low, torch.zeros_like(low))
+    out = x.new_zeros((*x.shape, SEED_WIDTH), dtype=torch.bfloat16)
+    for slot, part in enumerate(pattern):
+        out[..., slot] = low if part else high
+    return out
+
+
 def _nibbles(code: torch.Tensor) -> torch.Tensor:
     """E2M1 values to packed bytes along the last (even) axis."""
     levels = code.new_tensor(_E2M1_LEVELS)
@@ -328,6 +349,9 @@ def tef_pack(quantized: TefQuantized) -> TefInputs:
         v_scale_pad = (num_keys + key_pad) // SF_VEC - quantized.v_sf.shape[-1]
         v4 = _nibbles(F.pad(quantized.v_code, (0, key_pad))).contiguous()
         v_sf = _block_scales(F.pad(quantized.v_sf, (0, v_scale_pad)))
+    # A row of zeros has q_mult = 0; a tiny positive value keeps its seed finite.
+    q_mult = quantized.q_mult.clamp_min(1e-30)
+    bias = F.pad(quantized.k_bias, (0, key_pad), value=PADDED_KEY_BIAS)
     return TefInputs(
         q=quantized.q.contiguous(),
         k=F.pad(quantized.k, (0, ORIG_PITCH - HEAD_DIM)),
@@ -338,9 +362,11 @@ def tef_pack(quantized: TefQuantized) -> TefInputs:
         k_sf=_block_scales(quantized.k_sf.transpose(1, 2)),
         v4=v4,
         v_sf=v_sf,
-        q_mult=quantized.q_mult.contiguous(),
+        q_mult=q_mult.contiguous(),
         q_shift=quantized.q_shift.contiguous(),
         k_bias=F.pad(quantized.k_bias, (0, key_pad), value=-torch.inf).contiguous(),
+        q_seed=_high_low_slots(SF_UNIT * SF_UNIT / q_mult, (0, 0, 1, 1)),
+        k_bias16=_high_low_slots(bias, (0, 1, 0, 1)),
         v_scale=quantized.v_scale.contiguous(),
         scale=quantized.scale,
         pair=quantized.pair,
@@ -359,6 +385,7 @@ class _CacheKey(NamedTuple):
     exact_keys: int
     pair: bool
     pv_fp8: bool
+    tc_bias: bool
     is_persistent: bool
     out_dtype: torch.dtype
     gpu_arch_str: str
@@ -417,14 +444,19 @@ def cute_dsl_fmha_tef_fwd(
     *,
     exact_keys: int,
     is_persistent: bool = True,
+    tc_bias: bool | None = None,
 ) -> None:
     """Full attention on `inputs`, written to `o` ((B, S_q, H_q, D), BF16 or FP32).
 
     `exact_keys` keys per query row per 128-key tile (the largest approximate scores) are
     recomputed in FP32 from the original rows; it must be 0 for paired inputs
-    (`tef_produce(..., pair=True)`). `o` must not alias any input.
+    (`tef_produce(..., pair=True)`). With `tc_bias` the tensor core adds the bias to the
+    scores instead of the softmax threads; by default it does whenever there are no exact
+    keys. `o` must not alias any input.
     """
     _check_cute_runtime_available()
+    if tc_bias is None:
+        tc_bias = exact_keys == 0
     batch, num_queries, heads_q, head_dim = inputs.q.shape
     _, num_keys, heads_k, _ = inputs.k.shape
     keys_padded = num_keys + -num_keys % TILE
@@ -451,6 +483,8 @@ def cute_dsl_fmha_tef_fwd(
         "q_mult": (inputs.q_mult, torch.float32, (batch, num_queries, heads_q)),
         "q_shift": (inputs.q_shift, torch.float32, (batch, num_queries, heads_q)),
         "k_bias": (inputs.k_bias, torch.float32, (batch, heads_q, keys_padded)),
+        "q_seed": (inputs.q_seed, torch.bfloat16, (batch, num_queries, heads_q, SEED_WIDTH)),
+        "k_bias16": (inputs.k_bias16, torch.bfloat16, (batch, heads_q, keys_padded, SEED_WIDTH)),
         "v_scale": (inputs.v_scale, torch.float32, (batch, heads_k, HEAD_DIM)),
     }
     if inputs.pv_fp8:
@@ -483,6 +517,8 @@ def cute_dsl_fmha_tef_fwd(
         _cute_view(inputs.q_mult),
         _cute_view(inputs.q_shift),
         _cute_view(inputs.k_bias),
+        _cute_view(inputs.q_seed),
+        _cute_view(inputs.k_bias16),
         _cute_view(inputs.v_scale),
         _cute_view(_sf_table(o.device)),
         _cute_view(o),
@@ -491,13 +527,21 @@ def cute_dsl_fmha_tef_fwd(
         cuda_driver.CUstream(torch.cuda.current_stream(o.device).cuda_stream),
     )
     key = _CacheKey(
-        exact_keys, inputs.pair, inputs.pv_fp8, is_persistent, o.dtype, _get_gpu_arch(o.device)
+        exact_keys,
+        inputs.pair,
+        inputs.pv_fp8,
+        tc_bias,
+        is_persistent,
+        o.dtype,
+        _get_gpu_arch(o.device),
     )
     compiled = _COMPILE_CACHE.get(key)
     if compiled is None:
         logger.info(f"Compiling CuTe DSL TEF attention kernel for {key} ...")
         compiled = cute.compile(
-            BlackwellTefAttentionForward(exact_keys, is_persistent, inputs.pair, inputs.pv_fp8),
+            BlackwellTefAttentionForward(
+                exact_keys, is_persistent, inputs.pair, inputs.pv_fp8, tc_bias
+            ),
             *launch_args,
         )
         _COMPILE_CACHE[key] = compiled
@@ -515,6 +559,7 @@ def bench_prepare(
     n: int = 1,
     pair: bool = False,
     pv_fp8: bool = False,
+    tc_bias: bool | None = None,
 ) -> Callable[[], None]:
     """Prepare (B, S, H, D) BF16 inputs and return a function that issues only the kernel
     launch: `n` exact keys per tile, or the paired variant (then `n` must be 0)."""
@@ -522,4 +567,4 @@ def bench_prepare(
         raise ValueError(f"Inputs q {tuple(q.shape)}, k {tuple(k.shape)} do not match the heads.")
     inputs = tef_produce(q, k, v, pair, pv_fp8)
     out = torch.empty_like(q)
-    return lambda: cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=n)
+    return lambda: cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=n, tc_bias=tc_bias)
