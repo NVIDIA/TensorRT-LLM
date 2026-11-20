@@ -159,6 +159,14 @@ def _select_i32(cond, if_value, else_value) -> Int32:
     return Int32(cutlass.select_(cond, Int32(if_value), Int32(else_value)))
 
 
+def _max_tree(values) -> Float32:
+    """Maximum of FP32 values as a balanced tree."""
+    if len(values) == 1:
+        return values[0]
+    half = len(values) // 2
+    return cute.arch.fmax(_max_tree(values[:half]), _max_tree(values[half:]))
+
+
 def _e4m3_byte(x: Float32) -> Int32:
     """E4M3 encoding of x (round to nearest even, saturating)."""
     packed = cute.arch.inline_ptx(
@@ -2243,9 +2251,7 @@ class BlackwellTefAttentionForward:
             mult = q_mult * Float32(LOG2_E)
         if cutlass.const_expr(self.tc_bias and not raw):
             for e in cutlass.range_constexpr(0, TILE, 2):
-                rS[e], rS[e + 1] = cute.arch.mul_packed_f32x2(
-                    (rS[e], rS[e + 1]), (q_mult, q_mult)
-                )
+                rS[e], rS[e + 1] = cute.arch.mul_packed_f32x2((rS[e], rS[e + 1]), (q_mult, q_mult))
         if cutlass.const_expr(not self.tc_bias):
             kb_handle = load_kb_consumer.wait_and_advance()
             for base in cutlass.range_constexpr(0, TILE, SF_VEC):
@@ -2266,6 +2272,7 @@ class BlackwellTefAttentionForward:
         rVec_i32 = cute.recast_tensor(rVec, dtype=Int32)
         for c in cutlass.range_constexpr(self.vec_cols):
             rVec_i32[c] = Int32(0)
+        lite_max = neg_inf
         if cutlass.const_expr(n == 1):
             # The largest score sits where its 16-key block maximum and its column maximum
             # (same position in every block) both equal the tile maximum.
@@ -2299,7 +2306,18 @@ class BlackwellTefAttentionForward:
             change = Float32(-REMOVED_SCORE)
             if cutlass.const_expr(self.lite):
                 key = best_blk * SF_VEC + best_pos
+                # The largest of the other scores: every other key is outside the best
+                # key's block or outside its column, so the block and column maxima
+                # without those two cover exactly the others.
+                others = _max_tree(
+                    [_select_f32(best_blk == blk, neg_inf, first_max[blk]) for blk in range(blocks)]
+                    + [
+                        _select_f32(best_pos == pos, neg_inf, column_max[pos])
+                        for pos in range(SF_VEC)
+                    ]
+                )
                 change = self.exact_score(stage, lane, kv_tile, key, lite_args) - best
+                lite_max = cute.arch.fmax(others, best + change)
             else:
                 rVec_i32[2] = best_blk * SF_VEC + best_pos
             penalty = []
@@ -2325,25 +2343,30 @@ class BlackwellTefAttentionForward:
                 rVec_i32[2 + k] = best_idx
 
         # Maxima per 16 keys of the scores that stay in P: the row maximum (0 with no score
-        # so far) and, through exp, the block scales.
+        # so far) and, through exp, the block scales. With exact_score_only the tile
+        # maximum is the larger of the other scores and the exact one.
         block_max = []
-        for blk in cutlass.range_constexpr(TILE // SF_VEC):
-            base = blk * SF_VEC
-            max_a = rS[base]
-            max_b = rS[base + 1]
-            for j in cutlass.range_constexpr(2, SF_VEC, 2):
-                max_a = cute.arch.fmax(max_a, rS[base + j])
-                max_b = cute.arch.fmax(max_b, rS[base + j + 1])
-            block_max.append(cute.arch.fmax(max_a, max_b))
-        if cutlass.const_expr(raw):
-            block_max = [m * q_mult for m in block_max]
-        tile_max_a = cute.arch.fmax(
-            cute.arch.fmax(block_max[0], block_max[1]), cute.arch.fmax(block_max[2], block_max[3])
-        )
-        tile_max_b = cute.arch.fmax(
-            cute.arch.fmax(block_max[4], block_max[5]), cute.arch.fmax(block_max[6], block_max[7])
-        )
-        tile_max = cute.arch.fmax(tile_max_a, tile_max_b)
+        tile_max = lite_max
+        if cutlass.const_expr(not self.lite):
+            for blk in cutlass.range_constexpr(TILE // SF_VEC):
+                base = blk * SF_VEC
+                max_a = rS[base]
+                max_b = rS[base + 1]
+                for j in cutlass.range_constexpr(2, SF_VEC, 2):
+                    max_a = cute.arch.fmax(max_a, rS[base + j])
+                    max_b = cute.arch.fmax(max_b, rS[base + j + 1])
+                block_max.append(cute.arch.fmax(max_a, max_b))
+            if cutlass.const_expr(raw):
+                block_max = [m * q_mult for m in block_max]
+            tile_max_a = cute.arch.fmax(
+                cute.arch.fmax(block_max[0], block_max[1]),
+                cute.arch.fmax(block_max[2], block_max[3]),
+            )
+            tile_max_b = cute.arch.fmax(
+                cute.arch.fmax(block_max[4], block_max[5]),
+                cute.arch.fmax(block_max[6], block_max[7]),
+            )
+            tile_max = cute.arch.fmax(tile_max_a, tile_max_b)
         if cutlass.const_expr(n == 1):
             # A tile whose only key was removed has no score left.
             tile_max = _select_f32(tile_max < -0.5 * REMOVED_SCORE, neg_inf, tile_max)
