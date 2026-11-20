@@ -2749,8 +2749,10 @@ class BlackwellTefAttentionForward:
             rVec_i32[c] = Int32(0)
         lite_max = neg_inf
         if cutlass.const_expr(n == 1):
-            # The largest score sits where its 16-key block maximum and its column maximum
-            # (same position in every block) both equal the tile maximum.
+            # The largest score sits in the first 16-key block whose maximum equals the tile
+            # maximum. Its position there comes from the column maxima (same position in
+            # every block) or, with exact value rows, from the 16 scores of that block
+            # picked with selects, which is cheaper there than the column maxima.
             blocks = TILE // SF_VEC
             first_max = []
             for blk in cutlass.range_constexpr(blocks):
@@ -2762,17 +2764,25 @@ class BlackwellTefAttentionForward:
                     max_b = cute.arch.fmax(max_b, rS[base + j + 1])
                 first_max.append(cute.arch.fmax(max_a, max_b))
             column_max = []
-            for pos in cutlass.range_constexpr(SF_VEC):
-                max_a = rS[pos]
-                for blk in cutlass.range_constexpr(1, blocks):
-                    max_a = cute.arch.fmax(max_a, rS[blk * SF_VEC + pos])
-                column_max.append(max_a)
+            if cutlass.const_expr(self.lite):
+                for pos in cutlass.range_constexpr(SF_VEC):
+                    max_a = rS[pos]
+                    for blk in cutlass.range_constexpr(1, blocks):
+                        max_a = cute.arch.fmax(max_a, rS[blk * SF_VEC + pos])
+                    column_max.append(max_a)
             best = first_max[0]
             for blk in cutlass.range_constexpr(1, blocks):
                 best = cute.arch.fmax(best, first_max[blk])
             best_blk = Int32(0)
             for blk in cutlass.range_constexpr(blocks - 1, -1, -1):
                 best_blk = _select_i32(first_max[blk] == best, blk, best_blk)
+            if cutlass.const_expr(not self.lite):
+                for pos in cutlass.range_constexpr(SF_VEC):
+                    column_max.append(rS[pos])
+                for blk in cutlass.range_constexpr(1, blocks):
+                    here = best_blk == blk
+                    for pos in cutlass.range_constexpr(SF_VEC):
+                        column_max[pos] = _select_f32(here, rS[blk * SF_VEC + pos], column_max[pos])
             best_pos = Int32(0)
             for pos in cutlass.range_constexpr(SF_VEC - 1, -1, -1):
                 best_pos = _select_i32(column_max[pos] == best, pos, best_pos)
