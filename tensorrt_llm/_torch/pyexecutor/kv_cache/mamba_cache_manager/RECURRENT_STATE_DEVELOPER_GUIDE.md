@@ -218,6 +218,18 @@ shared arguments; its family arguments come from `legacy_recurrent_manager_argum
 `tools/layer_wise_benchmarks/runner.py` constructs cache managers in branches of its own, chosen
 by family predicates.
 
+A model can also replace the resolved class with a `MambaHybridCacheManagerV2` subclass through
+`RuntimeHooks.kv_cache_manager_cls` while its model class declares no recurrent state.
+`_create_kv_cache_manager` then builds the subclass in its MLA or attention-only branch, as
+`cls(kv_cache_config, kv_cache_type, num_layers=..., ...)`, so the subclass overrides `__init__`
+and derives its recurrent layout and masks itself. It gets the keyword arguments of every V2
+manager, `is_disagg` among them. The checks that shared code keys on the declaration or on the
+family predicates do not see it: the beam-search rejection of the recurrent branch of
+`_create_kv_cache_manager`, the beam-width check of `_validate_or_fallback_kv_cache_manager_v2`,
+`_validate_v2_mamba_block_reuse_without_rebalance` and `_validate_and_adjust_mamba_snapshot_config`
+(`model_loader.py`). The model refuses what its manager cannot serve itself, for example in its
+route.
+
 ## After construction
 
 `MambaHybridCacheManagerV2` allocates the base state. A family manager subclasses it and can hand

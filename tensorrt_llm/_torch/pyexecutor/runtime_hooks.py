@@ -351,7 +351,9 @@ class RuntimeHooks:
     # A subclass of the KV cache manager class the engine resolves for the model's own KV cache; the
     # engine builds this subclass instead (KvCacheCreator rejects a class that is not a subclass). A
     # separate draft model's KV cache manager is resolved from the draft model and does not use it.
-    # None keeps the resolved class.
+    # A `MambaHybridCacheManagerV2` subclass for a model whose class declares no recurrent state is
+    # built by the attention-only or MLA branch of `_create_kv_cache_manager`; the recurrent-state
+    # developer guide says what it then handles itself. None keeps the resolved class.
     kv_cache_manager_cls: Optional[type] = None
     # A subclass of the attention backend class the engine resolves for the model (``attn_backend`` and the model's
     # sparse attention parameters); the engine uses this subclass instead, and with it the subclass's metadata class
