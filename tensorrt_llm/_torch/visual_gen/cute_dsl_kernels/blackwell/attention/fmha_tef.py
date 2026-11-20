@@ -2947,9 +2947,14 @@ class BlackwellTefAttentionForward:
         )
         if cutlass.const_expr(n == 0):
             if cutlass.const_expr(not is_first):
-                carry = cute.math.exp2((rVec[0] - rVec[1]) * LOG2_E, fastmath=True)
+                carry = Float32(1.0)
+                if cutlass.const_expr(not self.lite):
+                    carry = cute.math.exp2((rVec[0] - rVec[1]) * LOG2_E, fastmath=True)
                 oi_handle = mma_corr_consumer.wait_and_advance()
                 if cute.arch.vote_ballot_sync(rVec[0] != rVec[1]) != 0:
+                    # exact_score_only: the factor and the fence only when a row moved.
+                    if cutlass.const_expr(self.lite):
+                        carry = cute.math.exp2((rVec[0] - rVec[1]) * LOG2_E, fastmath=True)
                     for i in cutlass.range_constexpr(num_chunks):
                         rO = cute.make_rmem_tensor(o_shape, self.acc_dtype)
                         cute.copy(
@@ -2966,7 +2971,10 @@ class BlackwellTefAttentionForward:
                             rO,
                             cute.make_tensor(tStoreO.iterator + i * chunk, tStoreO.layout),
                         )
-                cute.arch.fence_view_async_tmem_store()
+                    if cutlass.const_expr(self.lite):
+                        cute.arch.fence_view_async_tmem_store()
+                if cutlass.const_expr(not self.lite):
+                    cute.arch.fence_view_async_tmem_store()
                 oi_handle.release()
         else:
             carry = Float32(0.0)
