@@ -522,15 +522,15 @@ class BlackwellTefAttentionForward:
         self.vec_cols = vec_cols
 
         # Registers per thread by role; every warp starts with 128 and the softmax warps
-        # wait for what the others give up. Without value rows the correction warps need
-        # few, and the MMA warp takes what keeps its operand descriptors out of local
-        # memory. 80 for the MMA warp next to 64 for the correction warps hangs the kernel.
+        # wait for what the others give up. The correction and the MMA warps share 128
+        # between them (other sums hang the kernel): the correction warps need most with
+        # value rows and least without exact keys, and the MMA warp takes the rest to keep
+        # its operand descriptors out of local memory.
         self.num_regs_softmax = 192
-        self.num_regs_correction = 96 if self.value_keys > 0 else 64
-        self.num_regs_mma = 32 if self.value_keys > 0 else 64
+        self.num_regs_mma = 48 if self.value_keys > 0 else 56
         if exact_keys == 0:
-            self.num_regs_correction = 48
             self.num_regs_mma = 80
+        self.num_regs_correction = 128 - self.num_regs_mma
         self.num_regs_other = 32
         self.buffer_align_bytes = 1024
 
