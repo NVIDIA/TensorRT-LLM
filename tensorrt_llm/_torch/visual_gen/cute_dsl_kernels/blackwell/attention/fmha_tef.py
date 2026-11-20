@@ -2145,7 +2145,9 @@ class BlackwellTefAttentionForward:
         qk_tiled_mma = cutlass.new_from_mlir_values(
             tiled_mma, cutlass.extract_mlir_values(tiled_mma)
         )
-        si_handle = mma_si_producer.acquire_and_advance()
+        # The accumulator is free once its softmax warpgroup has copied the previous tile to
+        # registers. The warp already waited for that copy: it is the scale-factor signal of
+        # the other stage's product, issued before this one.
         qk_sf_inplace_consumer.wait_and_advance()
         cute.copy(copy_qsf, tCsQSF_stage, tCtQSF_s2t)
         cute.copy(copy_ksf, tCsKSF_stage, tCtKSF_s2t)
@@ -2157,7 +2159,8 @@ class BlackwellTefAttentionForward:
             )
             bias_mma.set(tcgen05.Field.ACCUMULATE, True)
             cute.gemm(bias_mma, tStSi, tSrSeedi, tSrBias, tStSi)
-        si_handle.commit()
+        mma_si_producer.commit()
+        mma_si_producer.advance()
         return mma_si_producer, si_corr_producer, qk_sf_inplace_consumer
 
     @cute.jit
@@ -2256,14 +2259,13 @@ class BlackwellTefAttentionForward:
         n = self.exact_keys
         neg_inf = -Float32.inf
 
-        si_handle = mma_si_consumer.wait_and_advance(si_peek_status)
+        mma_si_consumer.wait_and_advance(si_peek_status)
         rS = cute.make_rmem_tensor(s_shape, self.acc_dtype)
         cute.copy(tiled_tmem_load, tTMEM_LOADtS, rS)
         cute.arch.fence_view_async_tmem_load()
         # S is in registers: its columns may now take the other stage's scale factors and P.
         qk_sf_inplace_producer.commit()
         qk_sf_inplace_producer.advance()
-        si_handle.release()
         inplace_producer.commit()
         inplace_producer.advance()
 
