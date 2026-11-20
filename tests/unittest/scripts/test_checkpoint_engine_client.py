@@ -350,6 +350,37 @@ def test_prepare_journal_exhausts_deadline(
     assert [route for route, _ in engine.calls] == ["status"]
 
 
+@pytest.mark.parametrize("recovers", [True, False])
+def test_source_requires_fresh_fence(endpoint: tuple[int, Engine], recovers: bool) -> None:
+    port, engine = endpoint
+    reads = 0
+
+    def fence(route: str, data: dict) -> tuple[int, dict]:
+        nonlocal reads
+        if route == "status" and data["stage"] == "capture_safe":
+            reads += 1
+            data["readiness"]["capture_safe"] = recovers and reads == 2
+        return 200, data
+
+    engine.response = fence
+    control = client.EngineClient(port, KEY)
+    if recovers:
+        control.prepare("template", 10, PROBE, before_dispatch=lambda: None)
+        # Positive source TTL, no new capture ACK: the target still needs full validation.
+        control.validate_and_activate(IDENTITY, "restore", "final-host-result", PROBE, 10)
+        assert [r for r, _ in engine.calls if r != "status"] == [
+            "prepare_capture",
+            "validate_runtime",
+            "activate",
+            "ready",
+        ]
+    else:
+        with pytest.raises(RuntimeError, match="readiness"):
+            control.prepare("template", 10, PROBE, before_dispatch=lambda: None)
+        assert reads == 2
+        assert [r for r, _ in engine.calls if r != "status"] == ["prepare_capture"]
+
+
 @pytest.mark.parametrize(
     "fault", ["tp2", "expired", "wrong_source", "in_progress", "wrong_op", "wrong_rank"]
 )
@@ -488,7 +519,7 @@ def test_bad_inputs_never_bind_restore(
 
 
 def test_http_failures_are_private(
-    endpoint: tuple[int, Engine], capsys: pytest.CaptureFixture
+    endpoint: tuple[int, Engine], capfd: pytest.CaptureFixture[str]
 ) -> None:
     """Neither rejected authentication nor redirects expose server-controlled text or credentials."""
     port, engine = endpoint
@@ -501,5 +532,5 @@ def test_http_failures_are_private(
     with pytest.raises(RuntimeError, match=r"^Checkpoint HTTP 307\.$"):
         client.EngineClient(port, KEY).prepare("template", 10, PROBE, before_dispatch=lambda: None)
     assert [route for route, _ in engine.calls] == ["status"]
-    out, err = capsys.readouterr()
+    out, err = capfd.readouterr()
     assert not out and not err
