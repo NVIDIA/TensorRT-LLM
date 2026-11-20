@@ -2211,13 +2211,18 @@ class BlackwellTefAttentionForward:
         inplace_producer.commit()
         inplace_producer.advance()
 
-        if cutlass.const_expr(self.tc_bias):
-            # The bias is in the scores already.
+        # Without exact keys and with the bias in the accumulator already, its values stay as
+        # they are: the block maxima are scaled afterwards and q_mult goes into the exponents.
+        raw = self.tc_bias and n == 0
+        mult = Float32(LOG2_E)
+        if cutlass.const_expr(raw):
+            mult = q_mult * Float32(LOG2_E)
+        if cutlass.const_expr(self.tc_bias and not raw):
             for e in cutlass.range_constexpr(0, TILE, 2):
                 rS[e], rS[e + 1] = cute.arch.mul_packed_f32x2(
                     (rS[e], rS[e + 1]), (q_mult, q_mult)
                 )
-        else:
+        if cutlass.const_expr(not self.tc_bias):
             kb_handle = load_kb_consumer.wait_and_advance()
             for base in cutlass.range_constexpr(0, TILE, SF_VEC):
                 rBias = cute.make_rmem_tensor(SF_VEC, Float32)
@@ -2300,6 +2305,8 @@ class BlackwellTefAttentionForward:
                 max_a = cute.arch.fmax(max_a, rS[base + j])
                 max_b = cute.arch.fmax(max_b, rS[base + j + 1])
             block_max.append(cute.arch.fmax(max_a, max_b))
+        if cutlass.const_expr(raw):
+            block_max = [m * q_mult for m in block_max]
         tile_max_a = cute.arch.fmax(
             cute.arch.fmax(block_max[0], block_max[1]), cute.arch.fmax(block_max[2], block_max[3])
         )
@@ -2340,7 +2347,7 @@ class BlackwellTefAttentionForward:
         shifts = []
         units = []
         if cutlass.const_expr(self.pv_fp8):
-            row_sum = self.pack_fp8(rS, minus_max, rP_i32, row_sum)
+            row_sum = self.pack_fp8(rS, minus_max, rP_i32, row_sum, mult)
         if cutlass.const_expr(self.pair and not self.pv_fp8):
             # The first block of P holds PAIR_FIRST_SHARE of p. exp2 of
             # score * LOG2_E + shift is share * p * 2688 / scale: p in units of the first
@@ -2357,7 +2364,7 @@ class BlackwellTefAttentionForward:
                 shifts.append(minus_max + Float32(LOG2_PAIR_FIRST_SHARE) + rRow[0])
                 units.append(rRow[1])
                 sf_bytes = sf_bytes | (Int64(sf_byte) << Int64(8 * blk))
-            row_sum, sf2_bytes = self.pack_pair(rS, shifts, units, sf_table, rP_i32, row_sum)
+            row_sum, sf2_bytes = self.pack_pair(rS, shifts, units, sf_table, rP_i32, row_sum, mult)
         if cutlass.const_expr(not self.pair and not self.pv_fp8):
             for blk in cutlass.range_constexpr(num_blocks):
                 p_max = cute.math.exp2(block_max[blk] * LOG2_E + minus_max, fastmath=True)
@@ -2369,7 +2376,7 @@ class BlackwellTefAttentionForward:
                 shifts.append(minus_max + rRow[0])
                 units.append(rRow[1])
                 sf_bytes = sf_bytes | (Int64(sf_byte) << Int64(8 * blk))
-            row_sum = self.pack_single(rS, shifts, units, rP_i32, row_sum)
+            row_sum = self.pack_single(rS, shifts, units, rP_i32, row_sum, mult)
 
         inplace_consumer.wait_and_advance()
         pi_handle = pi_mma_producer.acquire_and_advance()
@@ -2398,7 +2405,7 @@ class BlackwellTefAttentionForward:
         )
         return stats_args, pipeline_args
 
-    def pack_fp8(self, rS, minus_max, rP_i32, row_sum):
+    def pack_fp8(self, rS, minus_max, rP_i32, row_sum, mult):
         """P of one tile as E4M3 bytes of p * P8_SCALE (four keys per word); returns the row
         sum with the tile's probabilities added. The exponent of a key is formed eight keys
         ahead of its exp2."""
@@ -2407,7 +2414,7 @@ class BlackwellTefAttentionForward:
 
         def exponents(e):
             rS[e], rS[e + 1] = cute.arch.fma_packed_f32x2(
-                (rS[e], rS[e + 1]), (LOG2_E, LOG2_E), (shift, shift)
+                (rS[e], rS[e + 1]), (mult, mult), (shift, shift)
             )
 
         for e in range(0, ahead, 2):
@@ -2423,10 +2430,10 @@ class BlackwellTefAttentionForward:
             rP_i32[e // 4] = _e4m3_word(rS[e], rS[e + 1], rS[e + 2], rS[e + 3])
         return row_sum + (total[0] + total[1]) * Float32(1.0 / P8_SCALE)
 
-    def pack_groups(self, rS, shifts, finish):
+    def pack_groups(self, rS, shifts, finish, mult):
         """The P packing pipeline over one tile of scores.
 
-        Per group of PACK_GROUP keys: exponents (score * LOG2_E + its block's shift) as FP16
+        Per group of PACK_GROUP keys: exponents (value * mult + its block's shift) as FP16
         pairs one step ahead, exp2 of the group, then `finish(group, values)` for the group
         before, whose values (in units of its block's code step, as FP16 pairs) are settled
         by then. Every instruction has a step of independent work between it and what it
@@ -2442,7 +2449,7 @@ class BlackwellTefAttentionForward:
                 e = g * PACK_GROUP + 2 * j
                 shift = shifts[e // SF_VEC]
                 x0, x1 = cute.arch.fma_packed_f32x2(
-                    (rS[e], rS[e + 1]), (LOG2_E, LOG2_E), (shift, shift)
+                    (rS[e], rS[e + 1]), (mult, mult), (shift, shift)
                 )
                 exponents[e // 2] = _f16_pair_of(x0, x1)
 
@@ -2456,7 +2463,7 @@ class BlackwellTefAttentionForward:
                 finish(g - 1, values)
         finish(groups - 1, values)
 
-    def pack_single(self, rS, shifts, units, rP_i32, row_sum):
+    def pack_single(self, rS, shifts, units, rP_i32, row_sum, mult):
         """P of one tile as one NVFP4 block per 16 keys; returns the row sum with the tile's
         probabilities added."""
         pairs = PACK_GROUP // 2
@@ -2467,7 +2474,7 @@ class BlackwellTefAttentionForward:
             rP_i32[g] = word
             group_sums[g] = total
 
-        self.pack_groups(rS, shifts, finish)
+        self.pack_groups(rS, shifts, finish, mult)
         groups_per_block = SF_VEC // PACK_GROUP
         for blk in range(TILE // SF_VEC):
             total = _f16_lanes_sum(
@@ -2476,7 +2483,7 @@ class BlackwellTefAttentionForward:
             row_sum = row_sum + total * units[blk]
         return row_sum
 
-    def pack_pair(self, rS, shifts, units, sf_table, rP_i32, row_sum):
+    def pack_pair(self, rS, shifts, units, sf_table, rP_i32, row_sum, mult):
         """P of one tile as two NVFP4 blocks per 16 keys (paired variant); returns the row sum
         with the tile's probabilities added and the scale bytes of the second blocks."""
         num_blocks = TILE // SF_VEC
@@ -2523,7 +2530,7 @@ class BlackwellTefAttentionForward:
                 if blk >= 1:
                     second_block(blk - 1)
 
-        self.pack_groups(rS, shifts, finish)
+        self.pack_groups(rS, shifts, finish, mult)
         second_block(num_blocks - 1)
         return state["row_sum"], state["sf2_bytes"]
 
