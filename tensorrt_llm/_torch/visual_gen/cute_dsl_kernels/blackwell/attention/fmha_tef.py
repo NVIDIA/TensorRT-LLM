@@ -108,6 +108,9 @@ MMA_UNIT = SF_UNIT * SF_UNIT
 P8_SCALE = 256.0
 LOG2_P8_SCALE = 8.0
 V8_SCALE = 448.0
+# FP8 P: of every SF_VEC keys the first EXP2_POLY_KEYS take exp2 as a polynomial on the FP
+# pipe (within 1e-4), the others the exp2 instruction.
+EXP2_POLY_KEYS = 6
 # Width of the BF16 product that adds the bias to the scores.
 SEED_WIDTH = 16
 SF_VEC = 16
@@ -2461,7 +2464,11 @@ class BlackwellTefAttentionForward:
     def pack_fp8(self, rS, minus_max, rP_i32, row_sum, mult):
         """P of one tile as E4M3 bytes of p * P8_SCALE (four keys per word); returns the row
         sum with the tile's probabilities added. The exponent of a key is formed eight keys
-        ahead of its exp2."""
+        ahead of its exp2.
+
+        The exp2 instruction and the FP pipe are separate units of a scheduler, shared by its
+        two softmax warps: the first EXP2_POLY_KEYS keys of every SF_VEC take exp2 as a
+        polynomial on the FP pipe so that both units are busy."""
         ahead = 8
         shift = minus_max + Float32(LOG2_P8_SCALE)
 
@@ -2477,8 +2484,11 @@ class BlackwellTefAttentionForward:
             for j in (e, e + 2):
                 if j + ahead < TILE:
                     exponents(j + ahead)
-                rS[j] = cute.math.exp2(rS[j], fastmath=True)
-                rS[j + 1] = cute.math.exp2(rS[j + 1], fastmath=True)
+                if j % SF_VEC < EXP2_POLY_KEYS:
+                    rS[j], rS[j + 1] = fmha_utils.ex2_emulation_packed_f32x2(rS[j], rS[j + 1])
+                else:
+                    rS[j] = cute.math.exp2(rS[j], fastmath=True)
+                    rS[j + 1] = cute.math.exp2(rS[j + 1], fastmath=True)
                 total = cute.arch.add_packed_f32x2(total, (rS[j], rS[j + 1]))
             rP_i32[e // 4] = _e4m3_word(rS[e], rS[e + 1], rS[e + 2], rS[e + 3])
         return row_sum + (total[0] + total[1]) * Float32(1.0 / P8_SCALE)
