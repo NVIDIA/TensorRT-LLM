@@ -118,7 +118,7 @@ V8_SCALE = 448.0
 # instead of the exp2 instruction. Measured choices: the time depends on the positions,
 # not only on their number.
 EXP2_POLY_PAIRS = (0, 4, 7, 10, 13)
-EXP2_POLY_PAIRS_PAIRED = (0, 1, 2, 8, 9, 10)
+EXP2_POLY_PAIRS_PAIRED = (0, 1, 8, 9, 15)
 EXP2_POLY_PAIRS_SCORE_ONLY = (1, 2, 10, 12)
 # Width of the BF16 product that adds the bias to the scores.
 SEED_WIDTH = 16
