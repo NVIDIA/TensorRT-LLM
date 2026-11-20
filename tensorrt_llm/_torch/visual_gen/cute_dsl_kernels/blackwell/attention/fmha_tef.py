@@ -1187,51 +1187,63 @@ class BlackwellTefAttentionForward:
             barrier_storage=storage.s1_corr_mbar_ptr.data_ptr(),
             defer_sync=True,
         ).make_participants()
-        # The correction warps hand each PV accumulator to the MMA warp once the tile's exact
-        # keys are in it.
-        o0_ready_producer, o0_ready_consumer = pipeline.PipelineAsyncUmma.create(
-            num_stages=1,
-            producer_group=make_thread_cooperative_group(corr_threads),
-            consumer_group=mma_group,
-            barrier_storage=storage.o0_ready_mbar_ptr.data_ptr(),
-            defer_sync=True,
-        ).make_participants()
-        o1_ready_producer, o1_ready_consumer = pipeline.PipelineAsyncUmma.create(
-            num_stages=1,
-            producer_group=make_thread_cooperative_group(corr_threads),
-            consumer_group=mma_group,
-            barrier_storage=storage.o1_ready_mbar_ptr.data_ptr(),
-            defer_sync=True,
-        ).make_participants()
-        load_orig_producer, load_orig_consumer = pipeline.PipelineAsync.create(
-            num_stages=self.orig_stages,
-            producer_group=make_thread_cooperative_group(1),
-            consumer_group=make_thread_cooperative_group(
-                2 * softmax_threads if self.lite else corr_threads
-            ),
-            barrier_storage=storage.load_orig_mbar_ptr.data_ptr(),
-            defer_sync=True,
-        ).make_participants()
+        o0_ready_producer = None
+        o0_ready_consumer = None
+        o1_ready_producer = None
+        o1_ready_consumer = None
+        if cutlass.const_expr(self.value_keys > 0):
+            # The correction warps hand each PV accumulator to the MMA warp once the tile's exact
+            # keys are in it.
+            o0_ready_producer, o0_ready_consumer = pipeline.PipelineAsyncUmma.create(
+                num_stages=1,
+                producer_group=make_thread_cooperative_group(corr_threads),
+                consumer_group=mma_group,
+                barrier_storage=storage.o0_ready_mbar_ptr.data_ptr(),
+                defer_sync=True,
+            ).make_participants()
+            o1_ready_producer, o1_ready_consumer = pipeline.PipelineAsyncUmma.create(
+                num_stages=1,
+                producer_group=make_thread_cooperative_group(corr_threads),
+                consumer_group=mma_group,
+                barrier_storage=storage.o1_ready_mbar_ptr.data_ptr(),
+                defer_sync=True,
+            ).make_participants()
+        load_orig_producer = None
+        load_orig_consumer = None
+        if cutlass.const_expr(self.exact_keys > 0):
+            load_orig_producer, load_orig_consumer = pipeline.PipelineAsync.create(
+                num_stages=self.orig_stages,
+                producer_group=make_thread_cooperative_group(1),
+                consumer_group=make_thread_cooperative_group(
+                    2 * softmax_threads if self.lite else corr_threads
+                ),
+                barrier_storage=storage.load_orig_mbar_ptr.data_ptr(),
+                defer_sync=True,
+            ).make_participants()
         load_orig_full_mbar_ptr = storage.load_orig_mbar_ptr.data_ptr()
         load_orig_empty_mbar_ptr = load_orig_full_mbar_ptr + self.orig_stages
-        # The original value rows complete a barrier of their own, so the exact dot starts
-        # as soon as the key rows are in; both buffers are handed back through load_orig.
-        pipeline.PipelineAsync.create(
-            num_stages=1,
-            producer_group=make_thread_cooperative_group(1),
-            consumer_group=make_thread_cooperative_group(corr_threads),
-            barrier_storage=storage.load_vorig_mbar_ptr.data_ptr(),
-            defer_sync=True,
-        )
+        if cutlass.const_expr(self.value_keys > 0):
+            # The original value rows complete a barrier of their own, so the exact dot starts
+            # as soon as the key rows are in; both buffers are handed back through load_orig.
+            pipeline.PipelineAsync.create(
+                num_stages=1,
+                producer_group=make_thread_cooperative_group(1),
+                consumer_group=make_thread_cooperative_group(corr_threads),
+                barrier_storage=storage.load_vorig_mbar_ptr.data_ptr(),
+                defer_sync=True,
+            )
         load_vorig_full_mbar_ptr = storage.load_vorig_mbar_ptr.data_ptr()
-        # k_bias tiles: loaded by one warp, read by every softmax thread.
-        load_kb_producer, load_kb_consumer = pipeline.PipelineAsync.create(
-            num_stages=KB_STAGES,
-            producer_group=make_thread_cooperative_group(1),
-            consumer_group=make_thread_cooperative_group(2 * softmax_threads),
-            barrier_storage=storage.load_kb_mbar_ptr.data_ptr(),
-            defer_sync=True,
-        ).make_participants()
+        load_kb_producer = None
+        load_kb_consumer = None
+        if cutlass.const_expr(not self.tc_bias):
+            # k_bias tiles: loaded by one warp, read by every softmax thread.
+            load_kb_producer, load_kb_consumer = pipeline.PipelineAsync.create(
+                num_stages=KB_STAGES,
+                producer_group=make_thread_cooperative_group(1),
+                consumer_group=make_thread_cooperative_group(2 * softmax_threads),
+                barrier_storage=storage.load_kb_mbar_ptr.data_ptr(),
+                defer_sync=True,
+            ).make_participants()
         if cutlass.const_expr(self.tc_bias and not self.bias_with_k):
             # The bias tiles are an operand of the MMA warp's products.
             load_kb_producer, load_kb_consumer = pipeline.PipelineTmaUmma.create(
@@ -1251,22 +1263,23 @@ class BlackwellTefAttentionForward:
             barrier_storage=storage.mma_corr_mbar_ptr.data_ptr(),
             defer_sync=True,
         ).make_participants()
-        # Softmax0 signals after copying S0 to registers (P1 and its scale factors may then
-        # overwrite S0 columns), and the other way around.
-        s0_p1_inplace_producer, s0_p1_inplace_consumer = pipeline.PipelineAsync.create(
-            num_stages=1,
-            producer_group=make_thread_cooperative_group(softmax_threads),
-            consumer_group=make_thread_cooperative_group(softmax_threads),
-            barrier_storage=storage.s0_p1_inplace_barrier_ptr.data_ptr(),
-            defer_sync=True,
-        ).make_participants()
-        s1_p0_inplace_producer, s1_p0_inplace_consumer = pipeline.PipelineAsync.create(
-            num_stages=1,
-            producer_group=make_thread_cooperative_group(softmax_threads),
-            consumer_group=make_thread_cooperative_group(softmax_threads),
-            barrier_storage=storage.s1_p0_inplace_barrier_ptr.data_ptr(),
-            defer_sync=True,
-        ).make_participants()
+        if cutlass.const_expr(not self.own_p):
+            # Softmax0 signals after copying S0 to registers (P1 and its scale factors may then
+            # overwrite S0 columns), and the other way around.
+            s0_p1_inplace_producer, s0_p1_inplace_consumer = pipeline.PipelineAsync.create(
+                num_stages=1,
+                producer_group=make_thread_cooperative_group(softmax_threads),
+                consumer_group=make_thread_cooperative_group(softmax_threads),
+                barrier_storage=storage.s0_p1_inplace_barrier_ptr.data_ptr(),
+                defer_sync=True,
+            ).make_participants()
+            s1_p0_inplace_producer, s1_p0_inplace_consumer = pipeline.PipelineAsync.create(
+                num_stages=1,
+                producer_group=make_thread_cooperative_group(softmax_threads),
+                consumer_group=make_thread_cooperative_group(softmax_threads),
+                barrier_storage=storage.s1_p0_inplace_barrier_ptr.data_ptr(),
+                defer_sync=True,
+            ).make_participants()
         # Same for the Q/K scale factors of stage j, copied into S(1-j) by the MMA warp.
         qk_sf_inplace_0_producer, qk_sf_inplace_0_consumer = pipeline.PipelineAsync.create(
             num_stages=1,
@@ -1308,20 +1321,23 @@ class BlackwellTefAttentionForward:
             barrier_storage=storage.s0_corr_mbar_ptr.data_ptr() + softmax_stage * 2,
             defer_sync=True,
         ).make_participants()
-        si_inplace_producer, _ = pipeline.PipelineAsync.create(
-            num_stages=1,
-            producer_group=make_thread_cooperative_group(softmax_threads),
-            consumer_group=make_thread_cooperative_group(softmax_threads),
-            barrier_storage=storage.s0_p1_inplace_barrier_ptr.data_ptr() + softmax_stage * 2,
-            defer_sync=True,
-        ).make_participants()
-        _, si_inplace_consumer = pipeline.PipelineAsync.create(
-            num_stages=1,
-            producer_group=make_thread_cooperative_group(softmax_threads),
-            consumer_group=make_thread_cooperative_group(softmax_threads),
-            barrier_storage=storage.s0_p1_inplace_barrier_ptr.data_ptr() + other_stage * 2,
-            defer_sync=True,
-        ).make_participants()
+        si_inplace_producer = None
+        si_inplace_consumer = None
+        if cutlass.const_expr(not self.own_p):
+            si_inplace_producer, _ = pipeline.PipelineAsync.create(
+                num_stages=1,
+                producer_group=make_thread_cooperative_group(softmax_threads),
+                consumer_group=make_thread_cooperative_group(softmax_threads),
+                barrier_storage=storage.s0_p1_inplace_barrier_ptr.data_ptr() + softmax_stage * 2,
+                defer_sync=True,
+            ).make_participants()
+            _, si_inplace_consumer = pipeline.PipelineAsync.create(
+                num_stages=1,
+                producer_group=make_thread_cooperative_group(softmax_threads),
+                consumer_group=make_thread_cooperative_group(softmax_threads),
+                barrier_storage=storage.s0_p1_inplace_barrier_ptr.data_ptr() + other_stage * 2,
+                defer_sync=True,
+            ).make_participants()
         si_qk_sf_inplace_producer, _ = pipeline.PipelineAsync.create(
             num_stages=1,
             producer_group=make_thread_cooperative_group(softmax_threads),
