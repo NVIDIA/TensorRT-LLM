@@ -162,6 +162,14 @@ def _select_i32(cond, if_value, else_value) -> Int32:
     return Int32(cutlass.select_(cond, Int32(if_value), Int32(else_value)))
 
 
+def _sum_tree(values) -> Float32:
+    """Sum of FP32 values as a balanced tree."""
+    if len(values) == 1:
+        return values[0]
+    half = len(values) // 2
+    return _sum_tree(values[:half]) + _sum_tree(values[half:])
+
+
 def _max_tree(values) -> Float32:
     """Maximum of FP32 values as a balanced tree."""
     if len(values) == 1:
@@ -2796,18 +2804,22 @@ class BlackwellTefAttentionForward:
         count = base + kv_tile
         slot = count % 2
         cute.arch.mbarrier_wait(full_ptr + slot, (count // 2) % 2)
-        sums = []
-        for c in range(0, self.head_dim, 32):
+        # Eight partial sums taken in turn: consecutive multiply-adds do not wait for each
+        # other's result.
+        chains = 8
+        chunk = 16
+        sums = [Float32(0.0)] * chains
+        for c in range(0, self.head_dim, chunk):
             qv = cute.make_tensor(
-                sQO.iterator + (stage * TILE + lane) * ORIG_PITCH + c, cute.make_layout(32)
+                sQO.iterator + (stage * TILE + lane) * ORIG_PITCH + c, cute.make_layout(chunk)
             ).load()
             kv = cute.make_tensor(
-                sKO.iterator + (slot * TILE + key) * ORIG_PITCH + c, cute.make_layout(32)
+                sKO.iterator + (slot * TILE + key) * ORIG_PITCH + c, cute.make_layout(chunk)
             ).load()
-            sums.append(
-                (qv.to(Float32) * kv.to(Float32)).reduce(cute.ReductionOp.ADD, Float32(0.0), 0)
-            )
-        dot = (sums[0] + sums[1]) + (sums[2] + sums[3])
+            prod = qv.to(Float32) * kv.to(Float32)
+            for j in range(chunk):
+                sums[j % chains] = sums[j % chains] + prod[j]
+        dot = _sum_tree(sums)
         cute.arch.mbarrier_arrive(empty_ptr + slot)
         exact = dot * scale - q_shift
         # With the bias in the accumulator the scores stay in its units.
