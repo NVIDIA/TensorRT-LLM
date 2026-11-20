@@ -2459,7 +2459,8 @@ class BlackwellTefAttentionForward:
             sPSF_words[lane // 32, lane % 32, 2, stage] = Int32(sf2_bytes)
             sPSF_words[lane // 32, lane % 32, 3, stage] = Int32(sf2_bytes >> Int64(32))
         cute.arch.fence_view_async_tmem_store()
-        cute.arch.fence_view_async_shared()
+        if cutlass.const_expr(not self.pv_fp8):
+            cute.arch.fence_view_async_shared()
         pi_handle.commit()
         if not is_last_iter:
             si_peek_status = mma_si_consumer.try_wait()
