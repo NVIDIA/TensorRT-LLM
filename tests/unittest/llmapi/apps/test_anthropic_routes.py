@@ -29,7 +29,12 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.testclient import TestClient
 from test_common.serve.app_factory import DisaggConfig, isolated_serve_env
 
-from tensorrt_llm.executor.utils import RequestError, context_length_exceeded_message
+from tensorrt_llm.executor.utils import (
+    EngineDeadError,
+    EngineUnavailableError,
+    RequestError,
+    context_length_exceeded_message,
+)
 from tensorrt_llm.inputs.chat_template_guard import UnusedChatTemplateKwargsError
 from tensorrt_llm.serve import openai_server as openai_server_module
 from tensorrt_llm.serve.anthropic_protocol import AnthropicMessagesRequest
@@ -471,13 +476,15 @@ class _ModelConfig:
     vocab_size = 1024
 
 
-def _streaming_chat_server(monkeypatch, generation):
-    """A server whose real chat handlers run over ``generation``.
+def _streaming_chat_server(monkeypatch, generation=None, *, generate_async=None):
+    """A server that runs the real chat handlers on a stubbed engine.
 
-    The server is built with ``object.__new__``; prompt rendering and the
-    engine are stubbed, and the engine's output is already post-processed into
-    SSE frames.
+    The server is built with ``object.__new__``, and prompt rendering is
+    stubbed. ``generate_async`` stands in for the engine; by default it returns
+    ``generation``, whose output is already post-processed into SSE frames.
     """
+    if generate_async is None:
+        generate_async = Mock(return_value=generation)
 
     async def render(**kwargs):
         return "rendered prompt"
@@ -505,7 +512,7 @@ def _streaming_chat_server(monkeypatch, generation):
             memory_monitor_config=None,
             num_serve_frontends=1,
         ),
-        generate_async=Mock(return_value=generation),
+        generate_async=generate_async,
     )
     server.await_disconnected = AsyncMock()
     server._extract_metrics = AsyncMock()
@@ -967,6 +974,25 @@ def test_disagg_route_answers_a_worker_rejection(stream, message, status, error,
 
     assert response.status_code == status
     assert response.json() == {"type": "error", "error": error}
+
+
+@pytest.mark.parametrize("route", ["openai_chat", "openai_mm_encoder"])
+@pytest.mark.parametrize(
+    "error",
+    [EngineDeadError(RuntimeError("rank 1 lost")), EngineUnavailableError("command queue is full")],
+)
+def test_engine_admission_failure_returns_service_unavailable(monkeypatch, route, error):
+    """A dead or unavailable engine is a 503 with the engine's message, not a 400."""
+    server = _streaming_chat_server(monkeypatch, generate_async=Mock(side_effect=error))
+    request = ChatCompletionRequest(model=MODEL, messages=[{"role": "user", "content": "hi"}])
+    raw_request = SimpleNamespace(state=SimpleNamespace(), headers={})
+
+    response = asyncio.run(getattr(server, route)(request, raw_request))
+
+    assert response.status_code == 503
+    body = json.loads(response.body)
+    assert body["type"] == "ServiceUnavailableError"
+    assert body["message"] == str(error)
 
 
 @pytest.fixture
