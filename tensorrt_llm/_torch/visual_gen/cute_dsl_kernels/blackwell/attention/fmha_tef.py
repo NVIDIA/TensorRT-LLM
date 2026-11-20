@@ -2848,21 +2848,23 @@ class BlackwellTefAttentionForward:
         new_max = rVec[1]
         weights = []
         keys = []
-        chunk = 32
         for k in range(n):
             idx = rVec_i32[2 + k]
             valid = idx >= 0
             key = _select_i32(valid, idx, 0)
-            dot = Float32(0.0)
-            for c in range(0, d, chunk):
+            # Eight partial sums taken in turn, as in exact_score.
+            sums = [Float32(0.0)] * 8
+            for c in range(0, d, 16):
                 qv = cute.make_tensor(
-                    sQO.iterator + (stage * TILE + lane) * ORIG_PITCH + c, cute.make_layout(chunk)
+                    sQO.iterator + (stage * TILE + lane) * ORIG_PITCH + c, cute.make_layout(16)
                 ).load()
                 kv = cute.make_tensor(
-                    sKO.iterator + key * ORIG_PITCH + c, cute.make_layout(chunk)
+                    sKO.iterator + key * ORIG_PITCH + c, cute.make_layout(16)
                 ).load()
                 prod = qv.to(Float32) * kv.to(Float32)
-                dot = dot + prod.reduce(cute.ReductionOp.ADD, Float32(0.0), 0)
+                for j in range(16):
+                    sums[j % 8] = sums[j % 8] + prod[j]
+            dot = _sum_tree(sums)
             exact = dot * scale - q_shift
             excess = cute.arch.fmin(exact - new_max, Float32(EXACT_LOGIT_CAP))
             weight = cute.math.exp2(excess * LOG2_E, fastmath=True)
