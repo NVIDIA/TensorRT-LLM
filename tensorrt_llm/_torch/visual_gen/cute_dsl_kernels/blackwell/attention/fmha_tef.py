@@ -427,8 +427,8 @@ class BlackwellTefAttentionForward:
         self.orig_stages = 2 if exact_score_only else 1
         self.pair = pair
         self.pv_fp8 = pv_fp8
-        # With exact value rows the correction warps keep the FP pipe busy: no polynomial.
-        self.exp2_poly_keys = 0 if self.value_keys > 0 else EXP2_POLY_KEYS
+        # With exact keys the exact dot products keep the FP pipe busy: no polynomial.
+        self.exp2_poly_keys = 0 if exact_keys > 0 else EXP2_POLY_KEYS
         self.tc_bias = tc_bias
         self.bias_tiler = (TILE, TILE, SEED_WIDTH)
         self.is_persistent = is_persistent
