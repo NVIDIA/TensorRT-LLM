@@ -109,9 +109,8 @@ P8_SCALE = 256.0
 LOG2_P8_SCALE = 8.0
 V8_SCALE = 448.0
 # FP8 P: of every SF_VEC keys, how many take exp2 as a polynomial on the FP pipe (within
-# 1e-4) instead of the exp2 instruction; the paired kernel has its own share.
+# 1e-4) instead of the exp2 instruction.
 EXP2_POLY_KEYS = 6
-EXP2_POLY_KEYS_PAIR = 4
 # Width of the BF16 product that adds the bias to the scores.
 SEED_WIDTH = 16
 SF_VEC = 16
@@ -429,9 +428,7 @@ class BlackwellTefAttentionForward:
         self.pair = pair
         self.pv_fp8 = pv_fp8
         # With exact value rows the correction warps keep the FP pipe busy: no polynomial.
-        self.exp2_poly_keys = EXP2_POLY_KEYS_PAIR if pair else EXP2_POLY_KEYS
-        if self.value_keys > 0:
-            self.exp2_poly_keys = 0
+        self.exp2_poly_keys = 0 if self.value_keys > 0 else EXP2_POLY_KEYS
         self.tc_bias = tc_bias
         self.bias_tiler = (TILE, TILE, SEED_WIDTH)
         self.is_persistent = is_persistent
