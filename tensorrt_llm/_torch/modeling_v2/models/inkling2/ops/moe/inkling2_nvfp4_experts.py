@@ -89,14 +89,24 @@ def dequantize_nvfp4(values: torch.Tensor, block_scales: torch.Tensor) -> torch.
     return (pairs.unflatten(-1, (-1, 16)) * scales.unsqueeze(-1)).flatten(-2)
 
 
+#: `ACT_GLOBAL_SCALE` on each device, made once: the quantizer copies a host value to the device on
+#: every call, which a CUDA graph capture refuses, and reads a device tensor in place.
+_ACT_GLOBAL_SCALE_ON: dict = {}
+
+
 def quantize_activations(x: torch.Tensor):
     """Per-token 4/6 NVFP4 activations: (packed values, linear E4M3 scales as uint8, per-token
     decode scales), with `x ~= e2m1 * block_scale * per_token`."""
     from flashinfer import SfLayout, nvfp4_quantize
 
+    scale = _ACT_GLOBAL_SCALE_ON.get(x.device)
+    if scale is None:
+        scale = _ACT_GLOBAL_SCALE_ON[x.device] = torch.full(
+            (1,), ACT_GLOBAL_SCALE, dtype=torch.float32, device=x.device
+        )
     return nvfp4_quantize(
         x,
-        ACT_GLOBAL_SCALE,
+        scale,
         sfLayout=SfLayout.layout_linear,
         per_token_activation=True,
         backend="cute-dsl",

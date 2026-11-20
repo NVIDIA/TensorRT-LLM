@@ -29,16 +29,16 @@ The examples below serve the model by its Hub id. Replace it with a local checkp
 
 ## Feature Support Notes
 
-* **The validated deployment is attention TP4 with MoE EP4 on one GB300 tray** (`tensor_parallel_size: 4`, `moe_expert_parallel_size: 4`), text input only, with a BF16 KV cache, on the default KV cache manager (v2). The forward runs eagerly.
-* **TensorRT LLM builds the model only for that deployment.** It needs these settings, which differ from the defaults: `cuda_graph_config: null`, `disable_overlap_scheduler: true`, `kv_cache_config.enable_block_reuse: false`, and an explicit `max_seq_len` of at most 262,144. It also refuses these changes to the defaults:
+* **The validated deployment is attention TP4 with MoE EP4 on one GB300 tray** (`tensor_parallel_size: 4`, `moe_expert_parallel_size: 4`), text input only, with a BF16 KV cache, on the default KV cache manager (v2). Decode steps run under CUDA graphs; steps that compute prompt tokens run eagerly.
+* **TensorRT LLM builds the model only for that deployment.** It needs these settings, which differ from the defaults: `kv_cache_config.enable_block_reuse: false` and an explicit `max_seq_len` of at most 262,144. It also refuses these changes to the defaults:
   * in `kv_cache_config`: `use_kv_cache_manager_v2` other than `true` (`auto` included), a `dtype` other than `auto` (`bfloat16` included; the KV cache is BF16 already), `enable_swa_scratch_reuse: true`, a `max_attention_window` other than the model's windows, and a `pool_ratio` without one entry per window (two);
-  * beam search (`max_beam_width` above 1), LoRA, `torch_compile_config`, prefill CUDA graphs (`prefill_cuda_graph_backend`), a KV cache connector (`kv_connector_config`), routed experts in the output (`enable_return_routed_experts`), sparse attention (`sparse_attention_config`), speculative decoding, disaggregated serving, and pipeline, context or attention-data parallelism.
+  * an attention backend other than `TRTLLM`, beam search (`max_beam_width` above 1), LoRA, `torch_compile_config`, prefill CUDA graphs (`prefill_cuda_graph_backend`), a KV cache connector (`kv_connector_config`), routed experts in the output (`enable_return_routed_experts`), sparse attention (`sparse_attention_config`), speculative decoding, disaggregated serving, and pipeline, context or attention-data parallelism.
 
   Any other deployment fails at startup; see [Troubleshooting Tips](#troubleshooting-tips) for how to read the reason.
-* **Not supported yet:** CUDA graphs, the overlap scheduler, KV-cache block reuse, beam search, speculative decoding (DSpark), disaggregated serving, image input, GPUs other than `SM103`, and the MXFP8 variant of the checkpoint.
+* **Not supported yet:** KV-cache block reuse, beam search, speculative decoding (DSpark), disaggregated serving, image input, GPUs other than `SM103`, and the MXFP8 variant of the checkpoint.
 * **Chunked prefill is supported.** With `enable_chunked_prefill: true`, as in the configuration below, a prompt longer than `max_num_tokens` is computed over several steps.
 * **Reasoning and tool calling are supported** with the `inkling` reasoning and tool parsers.
-* **Performance:** this deployment is the functional baseline. Eager decode is host-bound; CUDA graphs and the overlap scheduler come next.
+* **Performance:** decode steps run under CUDA graphs with the overlap scheduler; the attention and MoE kernels are functional, not yet tuned.
 
 ## Deployment Steps
 
@@ -80,8 +80,10 @@ tensor_parallel_size: 4
 moe_expert_parallel_size: 4
 max_seq_len: 32768
 max_num_tokens: 8192
-cuda_graph_config: null
-disable_overlap_scheduler: true
+max_batch_size: 64
+cuda_graph_config:
+  batch_sizes: [1, 2, 4, 8, 16, 32, 64]
+  enable_padding: true
 enable_chunked_prefill: true
 kv_cache_config:
   enable_block_reuse: false
@@ -126,9 +128,9 @@ Both must be 4. Each GPU runs 12 query and 2 KV heads of every attention layer a
 
 `max_seq_len` must be set explicitly, at most 262,144; it bounds the prompt plus the generated tokens, including reasoning. `max_num_tokens` bounds the tokens of one forward step. With `enable_chunked_prefill: true` a longer prompt is computed in chunks of at most that many tokens; without it, `max_num_tokens` must cover the longest prompt, and a longer one is rejected with `The prompt length (...) should not exceed max_num_tokens (...)`.
 
-#### `cuda_graph_config` / `disable_overlap_scheduler` / `enable_chunked_prefill`
+#### `cuda_graph_config` / `enable_chunked_prefill`
 
-`cuda_graph_config: null` and `disable_overlap_scheduler: true` are required: the forward runs eagerly. `enable_chunked_prefill` is optional; it lets a prompt exceed `max_num_tokens`.
+`cuda_graph_config` captures decode steps of the listed batch sizes in CUDA graphs, and `enable_padding: true` pads a decode step of any other batch size up to the next listed one; every step that computes prompt tokens runs eagerly. The overlap scheduler (on by default) prepares each step while the previous one runs. `enable_chunked_prefill` lets a prompt exceed `max_num_tokens`. All three are optional: `cuda_graph_config: null`, `disable_overlap_scheduler: true` and `enable_chunked_prefill: false` give the eager baseline.
 
 #### `kv_cache_config`
 
@@ -140,7 +142,7 @@ The same deployment through the Python LLM API:
 
 ```python
 from tensorrt_llm import LLM, SamplingParams
-from tensorrt_llm.llmapi import KvCacheConfig
+from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig
 
 
 def main():
@@ -150,10 +152,10 @@ def main():
         moe_expert_parallel_size=4,
         max_seq_len=32768,
         max_num_tokens=8192,
-        enable_chunked_prefill=True,
+        max_batch_size=64,
         kv_cache_config=KvCacheConfig(enable_block_reuse=False),
-        cuda_graph_config=None,
-        disable_overlap_scheduler=True,
+        cuda_graph_config=CudaGraphConfig(batch_sizes=[1, 2, 4, 8, 16, 32, 64], enable_padding=True),
+        enable_chunked_prefill=True,
     )
     for output in llm.generate(["The capital of France is"], SamplingParams(max_tokens=16)):
         print(output.outputs[0].text)
@@ -296,10 +298,10 @@ The InferenceX protocol sends each problem through the chat template at the defa
 
 ## Troubleshooting Tips
 
-* **Startup fails with `'Inkling2ForConditionalGeneration' has no built-in fallback, and no modeling_v2 target matches this deployment`:** the deployment differs from the validated one, so the Modeling V2 target declined it, and TensorRT LLM has no other implementation of this model. The rest of the message names the unmet conditions; without `cuda_graph_config: null`, for example:
+* **Startup fails with `'Inkling2ForConditionalGeneration' has no built-in fallback, and no modeling_v2 target matches this deployment`:** the deployment differs from the validated one, so the Modeling V2 target declined it, and TensorRT LLM has no other implementation of this model. The rest of the message names the unmet conditions; with `kv_cache_config.enable_block_reuse: true`, for example:
 
   ```text
-  the inkling2 target is Inkling-2-Small on sm_103 (validated on GB300) with attention TP4 and MoE EP4, text only and eager; this deployment lacks: no CUDA graphs (the forward runs eagerly) (...)
+  the inkling2 target is Inkling-2-Small on sm_103 (validated on GB300) with attention TP4 and MoE EP4, text only; this deployment lacks: no KV cache block reuse (the convolution windows are not cached) (...)
   ```
 
   With `modeling_v2: require` in the YAML file, the error reads `modeling_v2='require', but no target fits 'Inkling2ForConditionalGeneration': ...`, with the same conditions.

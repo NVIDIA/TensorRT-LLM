@@ -128,6 +128,11 @@ def test_admits_chunked_prefill() -> None:
     assert _route(enable_chunked_prefill=True, max_num_tokens=512).__name__ == _TARGET
 
 
+def test_admits_decode_cuda_graphs_and_the_overlap_scheduler() -> None:
+    graphs = CudaGraphConfig(batch_sizes=[1, 2, 4, 8])
+    assert _route(cuda_graph_config=graphs, disable_overlap_scheduler=False).__name__ == _TARGET
+
+
 @pytest.mark.parametrize(
     "kwargs, condition",
     [
@@ -199,11 +204,10 @@ def test_admits_chunked_prefill() -> None:
             ),
             "no KV cache connector",
         ),
-        (dict(cuda_graph_config=CudaGraphConfig()), "no CUDA graphs"),
+        (dict(attn_backend="FLASHINFER"), "the TRTLLM attention backend"),
         (dict(prefill_cuda_graph_backend="piecewise"), "no prefill CUDA graphs"),
         (dict(prefill_cuda_graph_backend="breakable"), "no prefill CUDA graphs"),
         (dict(torch_compile_config=TorchCompileConfig()), "no torch.compile"),
-        (dict(disable_overlap_scheduler=False), "the overlap scheduler off"),
         (dict(max_beam_width=2), "no beam search"),
         (dict(lora_config=LoraConfig()), "no LoRA"),
         (dict(enable_return_routed_experts=True), "no routed experts in the output"),
@@ -234,11 +238,10 @@ def test_admits_chunked_prefill() -> None:
         "pool_ratio_arity",
         "disaggregated_serving",
         "kv_cache_connector",
-        "cuda_graphs",
+        "flashinfer_attention",
         "prefill_cuda_graphs_piecewise",
         "prefill_cuda_graphs_breakable",
         "torch_compile",
-        "overlap_scheduler",
         "beam_search",
         "lora",
         "routed_experts",
@@ -340,9 +343,9 @@ def test_a_declined_deployment_fails_in_auto_and_require(
     args = TorchLlmArgs(
         model="/tmp/dummy_model",
         modeling_v2=mode,
-        **{**_GATED, "cuda_graph_config": CudaGraphConfig()},
+        **{**_GATED, "kv_cache_config": KvCacheConfig(enable_block_reuse=True)},
     )
-    with pytest.raises(ValueError, match="no CUDA graphs") as refused:
+    with pytest.raises(ValueError, match="no KV cache block reuse") as refused:
         _router_index.modeling_v2_resolve(_model_config(pretrained), args)
     if mode == "auto":
         assert isinstance(refused.value, NoTarget)

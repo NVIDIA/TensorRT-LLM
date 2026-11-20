@@ -217,43 +217,84 @@ class SmallModel:
     @torch.inference_mode()
     def decode(self, requests: Sequence[LlmRequest], tokens: Sequence[int]) -> torch.Tensor:
         """Consume one given token per request; the next token's logits `[R, vocab]` fp32."""
+        past = self.begin_decode(requests, tokens)
+        md = self.metadata(requests, [1] * len(requests), past, is_context=False)
+        ids, positions = self.inputs([[t] for t in tokens], past)
+        logits = self.model.forward(md, input_ids=ids, position_ids=positions)
+        self.end_decode(requests, past)
+        return logits.float()
+
+    def begin_decode(self, requests: Sequence[LlmRequest], tokens: Sequence[int]) -> list[int]:
+        """The cache side of a decode step before its forward: each request takes its token and
+        the room for it. Returns each request's cached tokens."""
         past = []
         for request, token in zip(requests, tokens):
             past.append(request.max_beam_num_tokens)
             request.add_new_token(token, 0)
             allocated = self.manager.try_allocate_generation(request)
             assert allocated, "no KV cache capacity"
-        batch = ScheduledRequests()
-        batch.generation_requests = list(requests)
-        self.manager.prepare_resources(batch)
-        logits = self._forward(list(requests), [[t] for t in tokens], past, False)
-        self.manager.update_resources(batch)
+        self.manager.prepare_resources(self._generation_batch(requests))
+        return past
+
+    def end_decode(self, requests: Sequence[LlmRequest], past: Sequence[int]) -> None:
+        """The cache side of a decode step after its forward: the step's tokens become history."""
+        self.manager.update_resources(self._generation_batch(requests))
         for request, consumed in zip(requests, past):
             kv_cache = self.manager.kv_cache_map[request.py_request_id]
             recorded = kv_cache.resize(None, consumed + 1)
             assert recorded, "the manager did not record the token"
-        return logits
 
-    def _forward(self, requests, tokens, past, is_context: bool) -> torch.Tensor:
-        lengths = [len(t) for t in tokens]
-        md = TrtllmAttentionMetadata(
-            max_num_requests=MAX_BATCH_SIZE,
-            max_num_tokens=MAX_NUM_TOKENS,
-            kv_cache_manager=self.manager,
+    def metadata(
+        self,
+        requests: Sequence[LlmRequest],
+        lengths: Sequence[int],
+        past: Sequence[int],
+        is_context: bool,
+        md: Optional[TrtllmAttentionMetadata] = None,
+    ) -> TrtllmAttentionMetadata:
+        """The step's attention metadata, prepared. A CUDA graph's metadata (`md`) is refilled in
+        place, as the engine refills it before a replay."""
+        fields = dict(
             num_contexts=len(requests) if is_context else 0,
             kv_cache_params=KVCacheParams(use_cache=True, num_cached_tokens_per_seq=list(past)),
-            seq_lens=torch.tensor(lengths, dtype=torch.int),
+            seq_lens=torch.tensor(list(lengths), dtype=torch.int),
             request_ids=[r.py_request_id for r in requests],
-            prompt_lens=[
-                n if is_context else len(r.get_tokens(0)) for r, n in zip(requests, lengths)
-            ],
-            runtime_features=AttentionRuntimeFeatures(),
+            prompt_lens=[n if is_context else r.prompt_len for r, n in zip(requests, lengths)],
         )
+        if md is None:
+            md = TrtllmAttentionMetadata(
+                max_num_requests=MAX_BATCH_SIZE,
+                max_num_tokens=MAX_NUM_TOKENS,
+                kv_cache_manager=self.manager,
+                runtime_features=AttentionRuntimeFeatures(),
+                **fields,
+            )
+        else:
+            for name, value in fields.items():
+                setattr(md, name, value)
         md.prepare()
+        return md
+
+    @staticmethod
+    def inputs(tokens: Sequence[Sequence[int]], past: Sequence[int]):
+        """The step's token ids `[T]` and positions `[1, T]` (int32, on the GPU)."""
         ids = torch.tensor([t for row in tokens for t in row], dtype=torch.int, device="cuda")
         positions = torch.tensor(
-            [p + j for p, n in zip(past, lengths) for j in range(n)], dtype=torch.int, device="cuda"
+            [p + j for p, row in zip(past, tokens) for j in range(len(row))],
+            dtype=torch.int,
+            device="cuda",
         ).view(1, -1)
+        return ids, positions
+
+    @staticmethod
+    def _generation_batch(requests: Sequence[LlmRequest]) -> ScheduledRequests:
+        batch = ScheduledRequests()
+        batch.generation_requests = list(requests)
+        return batch
+
+    def _forward(self, requests, tokens, past, is_context: bool) -> torch.Tensor:
+        md = self.metadata(requests, [len(t) for t in tokens], past, is_context)
+        ids, positions = self.inputs(tokens, past)
         logits = self.model.forward(
             md, input_ids=ids, position_ids=positions, return_context_logits=is_context
         )

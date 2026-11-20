@@ -160,12 +160,13 @@ def route(
         ),
         # A connector would load KV pages for a prefix whose convolution windows were never run.
         "no KV cache connector (kv_connector_config unset)": llm_args.kv_connector_config is None,
-        "no CUDA graphs (the forward runs eagerly)": llm_args.cuda_graph_config is None,
+        # Decode steps read the TRTLLM backend's device KV lengths and may be captured; a step
+        # with context requests plans its tiles on the host, so it must run eagerly.
+        "the TRTLLM attention backend (attn_backend TRTLLM)": llm_args.attn_backend == "TRTLLM",
         "no prefill CUDA graphs (prefill_cuda_graph_backend disabled)": (
             llm_args.prefill_cuda_graph_backend == "disabled"
         ),
         "no torch.compile (torch_compile_config unset)": llm_args.torch_compile_config is None,
-        "the overlap scheduler off": bool(llm_args.disable_overlap_scheduler),
         "no speculative decoding": model_config.spec_config is None,
         # The target's attention kernels are dense: they would ignore an algorithm that keeps the dense
         # KV cache (skip_softmax), and any other brings a KV cache manager the target does not build.
@@ -190,7 +191,7 @@ def route(
         return ModelingV2Inkling2SmallNvfp4Sm103Tep4
     raise NoTarget(
         "the inkling2 target is Inkling-2-Small on sm_103 (validated on GB300) with attention TP4 "
-        f"and MoE EP4, text only and eager; this deployment lacks: {'; '.join(unmet)} (compute "
+        f"and MoE EP4, text only; this deployment lacks: {'; '.join(unmet)} (compute "
         f"capability {compute_capability}, shape {shape}, world {mapping.world_size} tp "
         f"{mapping.tp_size} moe_ep {mapping.moe_ep_size} moe_tp {mapping.moe_tp_size})"
     )
