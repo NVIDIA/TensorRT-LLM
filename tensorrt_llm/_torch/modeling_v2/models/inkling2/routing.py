@@ -160,7 +160,6 @@ def route(
         ),
         # A connector would load KV pages for a prefix whose convolution windows were never run.
         "no KV cache connector (kv_connector_config unset)": llm_args.kv_connector_config is None,
-        "no chunked prefill": not llm_args.enable_chunked_prefill,
         "no CUDA graphs (the forward runs eagerly)": llm_args.cuda_graph_config is None,
         "no prefill CUDA graphs (prefill_cuda_graph_backend disabled)": (
             llm_args.prefill_cuda_graph_backend == "disabled"

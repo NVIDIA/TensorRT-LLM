@@ -30,13 +30,13 @@ The examples below serve the model by its Hub id. Replace it with a local checkp
 ## Feature Support Notes
 
 * **The validated deployment is attention TP4 with MoE EP4 on one GB300 tray** (`tensor_parallel_size: 4`, `moe_expert_parallel_size: 4`), text input only, with a BF16 KV cache, on the default KV cache manager (v2). The forward runs eagerly.
-* **TensorRT LLM builds the model only for that deployment.** It needs these settings, which differ from the defaults: `cuda_graph_config: null`, `disable_overlap_scheduler: true`, `enable_chunked_prefill: false`, `kv_cache_config.enable_block_reuse: false`, and an explicit `max_seq_len` of at most 262,144. It also refuses these changes to the defaults:
+* **TensorRT LLM builds the model only for that deployment.** It needs these settings, which differ from the defaults: `cuda_graph_config: null`, `disable_overlap_scheduler: true`, `kv_cache_config.enable_block_reuse: false`, and an explicit `max_seq_len` of at most 262,144. It also refuses these changes to the defaults:
   * in `kv_cache_config`: `use_kv_cache_manager_v2` other than `true` (`auto` included), a `dtype` other than `auto` (`bfloat16` included; the KV cache is BF16 already), `enable_swa_scratch_reuse: true`, a `max_attention_window` other than the model's windows, and a `pool_ratio` without one entry per window (two);
   * beam search (`max_beam_width` above 1), LoRA, `torch_compile_config`, prefill CUDA graphs (`prefill_cuda_graph_backend`), a KV cache connector (`kv_connector_config`), routed experts in the output (`enable_return_routed_experts`), sparse attention (`sparse_attention_config`), speculative decoding, disaggregated serving, and pipeline, context or attention-data parallelism.
 
   Any other deployment fails at startup; see [Troubleshooting Tips](#troubleshooting-tips) for how to read the reason.
-* **Not supported yet:** CUDA graphs, the overlap scheduler, chunked prefill, KV-cache block reuse, beam search, speculative decoding (DSpark), disaggregated serving, image input, GPUs other than `SM103`, and the MXFP8 variant of the checkpoint.
-* **Without chunked prefill, a prompt must fit in `max_num_tokens`.** The configuration below sets `max_num_tokens` equal to `max_seq_len`.
+* **Not supported yet:** CUDA graphs, the overlap scheduler, KV-cache block reuse, beam search, speculative decoding (DSpark), disaggregated serving, image input, GPUs other than `SM103`, and the MXFP8 variant of the checkpoint.
+* **Chunked prefill is supported.** With `enable_chunked_prefill: true`, as in the configuration below, a prompt longer than `max_num_tokens` is computed over several steps.
 * **Reasoning and tool calling are supported** with the `inkling` reasoning and tool parsers.
 * **Performance:** this deployment is the functional baseline. Eager decode is host-bound; CUDA graphs and the overlap scheduler come next.
 
@@ -79,10 +79,10 @@ cat << EOF > ${EXTRA_LLM_API_FILE}
 tensor_parallel_size: 4
 moe_expert_parallel_size: 4
 max_seq_len: 32768
-max_num_tokens: 32768
+max_num_tokens: 8192
 cuda_graph_config: null
 disable_overlap_scheduler: true
-enable_chunked_prefill: false
+enable_chunked_prefill: true
 kv_cache_config:
   enable_block_reuse: false
 EOF
@@ -124,11 +124,11 @@ Both must be 4. Each GPU runs 12 query and 2 KV heads of every attention layer a
 
 #### `max_seq_len` / `max_num_tokens`
 
-`max_seq_len` must be set explicitly, at most 262,144; it bounds the prompt plus the generated tokens, including reasoning. Chunked prefill is not available, so `max_num_tokens` must cover the longest prompt you serve. A longer prompt is rejected with `The prompt length (...) should not exceed max_num_tokens (...)`.
+`max_seq_len` must be set explicitly, at most 262,144; it bounds the prompt plus the generated tokens, including reasoning. `max_num_tokens` bounds the tokens of one forward step. With `enable_chunked_prefill: true` a longer prompt is computed in chunks of at most that many tokens; without it, `max_num_tokens` must cover the longest prompt, and a longer one is rejected with `The prompt length (...) should not exceed max_num_tokens (...)`.
 
 #### `cuda_graph_config` / `disable_overlap_scheduler` / `enable_chunked_prefill`
 
-Required as shown: the forward runs eagerly, without CUDA graphs, the overlap scheduler or chunked prefill.
+`cuda_graph_config: null` and `disable_overlap_scheduler: true` are required: the forward runs eagerly. `enable_chunked_prefill` is optional; it lets a prompt exceed `max_num_tokens`.
 
 #### `kv_cache_config`
 
@@ -149,7 +149,8 @@ def main():
         tensor_parallel_size=4,
         moe_expert_parallel_size=4,
         max_seq_len=32768,
-        max_num_tokens=32768,
+        max_num_tokens=8192,
+        enable_chunked_prefill=True,
         kv_cache_config=KvCacheConfig(enable_block_reuse=False),
         cuda_graph_config=None,
         disable_overlap_scheduler=True,
@@ -303,7 +304,7 @@ The InferenceX protocol sends each problem through the chat template at the defa
 
   With `modeling_v2: require` in the YAML file, the error reads `modeling_v2='require', but no target fits 'Inkling2ForConditionalGeneration': ...`, with the same conditions.
 * **The unmet condition is `KV cache manager V2 (use_kv_cache_manager_v2 true, not auto)`:** the YAML file sets `kv_cache_config.use_kv_cache_manager_v2` to `auto` or `false`. Remove it, or set it to `true`.
-* **A request fails with `The prompt length (...) should not exceed max_num_tokens (...)`:** raise `max_num_tokens`, and `max_seq_len` with it, since the prompt and its output must also fit in `max_seq_len`; chunked prefill is not available.
+* **A request fails with `The prompt length (...) should not exceed max_num_tokens (...)`:** set `enable_chunked_prefill: true`, or raise `max_num_tokens`.
 * **`content` is empty and `finish_reason` is `length`:** the reasoning used up `max_tokens`. Raise `max_tokens` or lower the reasoning effort.
 * **Reasoning effort has no effect:** pass it as `chat_template_kwargs.reasoning_effort`. The request-level `reasoning_effort` field is accepted but does not reach this model's chat template.
 * **A request with an image fails with `Unknown modality: image` (HTTP 400):** this deployment takes text input only. The LLM API does not reject images: it drops a prompt's `multi_modal_data` and runs the request on its text alone.

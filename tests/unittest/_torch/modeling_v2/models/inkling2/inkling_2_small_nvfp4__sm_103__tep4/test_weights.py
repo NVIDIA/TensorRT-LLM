@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU tests of the Inkling-2-Small TP4/EP4 weight table against the checkpoint's tensor layout.
 
-The layout below restates the released checkpoint's text-decoder tensors (names, shapes, dtypes),
-as its safetensors headers declare them. Every rank's transforms run on meta tensors of those
-shapes, so the table's declared shares, its sources and the checkpoint cannot drift apart
-unnoticed.
+`checkpoint_layout` (`_inkling2_checkpoint.py`) restates the released checkpoint's text-decoder
+tensors (names, shapes, dtypes), as its safetensors headers declare them. Every rank's transforms
+run on meta tensors of those shapes, so the table's declared shares, its sources and the
+checkpoint cannot drift apart unnoticed.
 """
 
 import os
@@ -13,8 +13,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from _inkling2_checkpoint import BF16, F8, F32, U8, checkpoint_layout
 
-from tensorrt_llm._torch.modeling_v2.models.inkling2.config import ExpertFormat, InklingDims
+from tensorrt_llm._torch.modeling_v2.models.inkling2.config import InklingDims
 from tensorrt_llm._torch.modeling_v2.models.inkling2.inkling_2_small_nvfp4__sm_103__tep4 import (
     weights as w,
 )
@@ -24,7 +25,6 @@ from tensorrt_llm._torch.modeling_v2.models.inkling2.ops.moe.inkling2_nvfp4_expe
 
 pytestmark = pytest.mark.cpu_only
 
-U8, F8, BF16, F32 = torch.uint8, torch.float8_e4m3fn, torch.bfloat16, torch.float32
 GLOBAL = tuple(range(5, 48, 6))
 
 
@@ -67,78 +67,6 @@ def _dims() -> InklingDims:
         },
     ]
     return InklingDims.from_config(text, {"model": {"parameter_groups": groups}})
-
-
-def checkpoint_layout(d: InklingDims) -> dict:
-    """name -> (shape, dtype) of the checkpoint's text-decoder tensors for geometry `d`.
-
-    For `_dims()` these are the released checkpoint's shapes.
-    """
-    h, e, i = d.hidden_size, d.num_experts, d.expert_intermediate_size
-    q, kv, r = d.num_heads * d.head_dim, d.num_kv_heads * d.head_dim, d.num_heads * d.d_rel
-    k = d.conv_kernel_size
-    out = {
-        "model.llm.embed.weight": ((d.vocab_size, h), BF16),
-        "model.llm.embed_norm.weight": ((h,), BF16),
-        "model.llm.norm.weight": ((h,), BF16),
-        "model.llm.unembed.weight": ((d.vocab_size, h), BF16),
-        "model.llm.attn_res.output_query": ((h,), F32),
-    }
-    for layer in range(d.num_layers):
-        p, a = f"model.llm.layers.{layer}", f"model.llm.layers.{layer}.attn"
-        out[f"model.llm.attn_res.mlp_queries.{layer}"] = ((h,), F32)
-        if layer > 0:
-            out[f"model.llm.attn_res.attn_queries.{layer - 1}"] = (
-                (3, h) if d.is_global(layer) else (h,),
-                F32,
-            )
-        out.update({
-            f"{a}.wq_du.weight": ((q, h), BF16),
-            f"{a}.wk_dv.weight": ((kv, h), BF16),
-            f"{a}.wv_dv.weight": ((kv, h), BF16),
-            f"{a}.wr_du.weight": ((r, h), BF16),
-            f"{a}.wo_ud.weight": ((h, q), BF16),
-            f"{a}.gate_attn.weight": ((q, h), BF16),
-            f"{a}.attn_sink_proj.weight": ((d.num_heads, h), BF16),
-            f"{a}.q_l2_clip.scale": ((d.num_heads, d.head_dim), BF16),
-            f"{a}.rel_l2_clip.scale": ((d.num_heads, d.d_rel), BF16),
-            f"{a}.rel_logits_proj.proj": ((d.d_rel, d.rel_extent_of(layer)), BF16),
-            f"{p}.attn_sconv.weight": ((h, 1, k), BF16),
-            f"{p}.mlp_sconv.weight": ((h, 1, k), BF16),
-            f"{p}.mlp_norm.weight": ((h,), BF16),
-            f"{p}.mlp.gate.weight": ((e, h), BF16),
-            f"{p}.mlp.gate.bias": ((e,), F32),
-        })  # fmt: skip
-        if d.is_global(layer):
-            for s in ("k", "v"):
-                out[f"{a}.{s}_sconv.static_w"] = ((k, kv), BF16)
-                out[f"{a}.{s}_sconv.weight_proj"] = ((d.num_kv_heads * k, h), BF16)
-            for n in ("q", "k", "v"):
-                out[f"{p}.{n}_input_norm.weight"] = ((h,), BF16)
-        else:
-            out[f"{a}.k_sconv.weight"] = ((kv, 1, k), BF16)
-            out[f"{a}.v_sconv.weight"] = ((kv, 1, k), BF16)
-            out[f"{p}.attn_norm.weight"] = ((h,), BF16)
-        x = f"{p}.mlp.experts"
-        if d.expert_formats[layer] is ExpertFormat.NVFP4:
-            out.update({
-                f"{x}.w13_weight": ((e, 2 * i, h // 2), U8),
-                f"{x}.w13_weight_scale": ((e, 2 * i, h // 16), F8),
-                f"{x}.w13_weight_amax": ((e,), F32),
-                f"{x}.w13_weight_outer_scale_denominator": ((1,), F32),
-                f"{x}.w2_weight": ((e, h, i // 2), U8),
-                f"{x}.w2_weight_scale": ((e, h, i // 16), F8),
-                f"{x}.w2_weight_amax": ((e,), F32),
-                f"{x}.w2_weight_outer_scale_denominator": ((1,), F32),
-            })  # fmt: skip
-        else:
-            out.update({
-                f"{x}.w13_weight": ((e, 2 * i, h), F8),
-                f"{x}.w13_weight_scale": ((e, 2 * i, h // 32), U8),
-                f"{x}.w2_weight": ((e, h, i), F8),
-                f"{x}.w2_weight_scale": ((e, h, i // 32), U8),
-            })  # fmt: skip
-    return out
 
 
 def _mapping(rank: int):

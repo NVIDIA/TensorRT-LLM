@@ -77,6 +77,27 @@ def test_a_missing_page_the_step_reads_is_an_error(sliding, full, hole):
         _page_tables(manager, cached=[20], new=[1])
 
 
+@pytest.mark.parametrize(
+    "history, chunk, first_block",
+    [(10, 6, 0), (20, 6, 3), (30, 2, 5)],
+    ids=["window_reaches_block_0", "window_starts_in_block_3", "window_starts_in_block_5"],
+)
+def test_a_prefill_chunk_reads_the_window_of_its_first_token(history, chunk, first_block):
+    """A chunk of `chunk` tokens after `history` cached ones reads keys from
+    `history - 7` on: the window of its first token, which the manager keeps."""
+    blocks = -(-(history + chunk) // _TOKENS_PER_BLOCK)
+    kept = [-1] * first_block + list(range(first_block, blocks))
+    manager = _Manager(sliding=[kept], full=[list(range(blocks))])
+    tables = _page_tables(manager, cached=[history], new=[chunk])
+    assert tables[0].tolist() == [kept]
+    if first_block < blocks - 1:
+        recycled = [-1] * (first_block + 1) + kept[first_block + 1 :]
+        with pytest.raises(RuntimeError, match=f"reads KV cache block {first_block},"):
+            _page_tables(
+                _Manager(sliding=[recycled], full=[list(range(blocks))]), [history], [chunk]
+            )
+
+
 def test_the_model_names_the_quant_config_it_could_not_find(tmp_path):
     config = SimpleNamespace(
         text_config=SimpleNamespace(), _name_or_path=str(tmp_path), torch_dtype=torch.bfloat16

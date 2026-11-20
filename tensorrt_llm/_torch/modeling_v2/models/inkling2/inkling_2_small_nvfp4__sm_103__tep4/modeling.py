@@ -26,8 +26,10 @@ the tokenizer's 200058 entries (the padded rows are set to -inf).
 
 The KV cache is the engine's `KVCacheManagerV2` (BF16, 2 KV heads of 128 per rank, a 1024-token
 window on the 40 sliding layers) extended with each request's short-convolution windows
-(`Inkling2KVCacheManager`, `cache.py`). The forward runs eagerly: no CUDA graphs, no chunked
-prefill, no KV cache reuse, no speculative decoding; routing admits only that.
+(`Inkling2KVCacheManager`, `cache.py`). A context may arrive in chunks: a chunk's requests have
+cached tokens, so the step reads their convolution windows and the KV pages the previous chunk
+left, as a decode step does. The forward runs eagerly: no CUDA graphs, no KV cache reuse, no
+speculative decoding; routing admits only that.
 """
 
 from __future__ import annotations
