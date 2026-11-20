@@ -64,6 +64,8 @@ PAIR_FIRST_SHARE = 0.75
 # second block, which adds the first block's rounding error times
 # PAIR_FIRST_SHARE / (1 - PAIR_FIRST_SHARE), stays inside the NVFP4 range.
 PAIR_HEADROOM = 2.0
+# FP8 PV: V is stored as E4M3 of v / v_scale * V8_SCALE (the top of the E4M3 range).
+V8_SCALE = 448.0
 _E2M1_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _E2M1_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 
@@ -145,6 +147,9 @@ class TefQuantized:
     With `pair`, q_code and k_code are (..., 2 D) with (..., D / 8) scales (second block after
     the first), and v_code is (B, H_k, D, tiles, 256) with v_sf (B, H_k, D, tiles, 16): per
     128-key tile the first block of its keys, then the second (keys >= S_k are zero).
+
+    With `pv_fp8`, v_code is (B, S_k, H_k, D): the E4M3 values of v / v_scale * V8_SCALE,
+    and v_sf is empty.
     """
 
     q: torch.Tensor
@@ -162,6 +167,7 @@ class TefQuantized:
     v_scale: torch.Tensor
     scale: float
     pair: bool = False
+    pv_fp8: bool = False
 
 
 @dataclass(frozen=True)
@@ -178,6 +184,8 @@ class TefInputs:
     k_bias: (B, H_q, S_kp) FP32, -inf for keys >= S_k
     k, v_unit: (B, S_k, H_k, ORIG_PITCH) BF16, columns >= D unused
     Everything else as in `TefQuantized`.
+
+    With `pv_fp8`, v4 is (B, S_k, H_k, D) E4M3 bytes and v_sf is a one-byte placeholder.
     """
 
     q: torch.Tensor
@@ -195,10 +203,11 @@ class TefInputs:
     v_scale: torch.Tensor
     scale: float
     pair: bool = False
+    pv_fp8: bool = False
 
 
 def tef_quantize(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, pair: bool = False
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, pair: bool = False, pv_fp8: bool = False
 ) -> TefQuantized:
     """Quantize (B, S, H, D) queries, keys and values for the kernel.
 
@@ -211,6 +220,8 @@ def tef_quantize(
     With `pair` every operand is packed as two NVFP4 blocks. Each key row is then packed
     relative to its own largest magnitude rounded up to a power of two, and that power of two
     is folded into the row's stored scales.
+
+    With `pv_fp8` the values are stored as E4M3 instead, in their original layout.
     """
     if not (q.dim() == k.dim() == v.dim() == 4):
         raise ValueError("Expected (B, S, H, D) queries, keys and values.")
@@ -231,7 +242,7 @@ def tef_quantize(
     q_factor = qr.abs().amax(-1, keepdim=True).clamp_min(1e-30)
     v_scale = vf.abs().amax(1).clamp_min(1e-30)
     v_units = vf / v_scale[:, None]
-    v_rows = v_units.permute(0, 2, 3, 1).contiguous()
+    v_rows = None if pv_fp8 else v_units.permute(0, 2, 3, 1).contiguous()
     if pair:
         q_code, q_sf, qh = nvfp4_pack_pair_left(qr / q_factor)
         row_factor = 2 ** kr.abs().amax(-1, keepdim=True).clamp_min(1e-30).log2().ceil()
@@ -239,16 +250,21 @@ def tef_quantize(
         k_code, k_sf = nvfp4_pack_pair_right(kr / row_factor)
         k_sf = (k_sf * (row_factor / k_factor)).to(torch.float8_e4m3fn).float()
         k_factor = k_factor * PAIR_HEADROOM
-        v_tiles = F.pad(v_rows, (0, -v_rows.shape[-1] % TILE)).unflatten(-1, (-1, TILE))
-        v_code, v_sf = nvfp4_pack_pair_right(v_tiles)
-        v_scale = v_scale * PAIR_HEADROOM
-        v_units = v_units / PAIR_HEADROOM
+        if not pv_fp8:
+            v_tiles = F.pad(v_rows, (0, -v_rows.shape[-1] % TILE)).unflatten(-1, (-1, TILE))
+            v_code, v_sf = nvfp4_pack_pair_right(v_tiles)
+            v_scale = v_scale * PAIR_HEADROOM
+            v_units = v_units / PAIR_HEADROOM
     else:
         q_code, q_sf = nvfp4_pack(qr / q_factor)
         qh = nvfp4_unpack(q_code, q_sf)
         k_factor = kr.abs().amax(dim=(1, 3), keepdim=True).clamp_min(1e-30)
         k_code, k_sf = nvfp4_pack(kr / k_factor)
-        v_code, v_sf = nvfp4_pack(v_rows)
+        if not pv_fp8:
+            v_code, v_sf = nvfp4_pack(v_rows)
+    if pv_fp8:
+        v_code = (v_units * V8_SCALE).to(torch.float8_e4m3fn).float()
+        v_sf = v_code.new_empty(0)
     gain = (
         qr.square().sum(-1, keepdim=True)
         / (qh * q_factor).square().sum(-1, keepdim=True).clamp_min(1e-30)
@@ -271,6 +287,7 @@ def tef_quantize(
         v_scale=v_scale,
         scale=scale,
         pair=pair,
+        pv_fp8=pv_fp8,
     )
 
 
@@ -301,7 +318,10 @@ def tef_pack(quantized: TefQuantized) -> TefInputs:
     """Lay the quantized operands out for the kernel."""
     num_keys = quantized.k.shape[1]
     key_pad = -num_keys % TILE
-    if quantized.pair:
+    if quantized.pv_fp8:
+        v4 = quantized.v_code.to(torch.float8_e4m3fn).view(torch.uint8)
+        v_sf = torch.zeros(1, dtype=torch.uint8, device=v4.device)
+    elif quantized.pair:
         v4 = _nibbles(quantized.v_code.flatten(-2)).contiguous()
         v_sf = _block_scales(quantized.v_sf.flatten(-2))
     else:
@@ -324,17 +344,21 @@ def tef_pack(quantized: TefQuantized) -> TefInputs:
         v_scale=quantized.v_scale.contiguous(),
         scale=quantized.scale,
         pair=quantized.pair,
+        pv_fp8=quantized.pv_fp8,
     )
 
 
-def tef_produce(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, pair: bool = False) -> TefInputs:
+def tef_produce(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, pair: bool = False, pv_fp8: bool = False
+) -> TefInputs:
     """Everything the kernel reads for (B, S, H, D) BF16 queries, keys and values."""
-    return tef_pack(tef_quantize(q, k, v, pair))
+    return tef_pack(tef_quantize(q, k, v, pair, pv_fp8))
 
 
 class _CacheKey(NamedTuple):
     exact_keys: int
     pair: bool
+    pv_fp8: bool
     is_persistent: bool
     out_dtype: torch.dtype
     gpu_arch_str: str
@@ -429,6 +453,9 @@ def cute_dsl_fmha_tef_fwd(
         "k_bias": (inputs.k_bias, torch.float32, (batch, heads_q, keys_padded)),
         "v_scale": (inputs.v_scale, torch.float32, (batch, heads_k, HEAD_DIM)),
     }
+    if inputs.pv_fp8:
+        expected["v4"] = (inputs.v4, torch.uint8, (batch, num_keys, heads_k, HEAD_DIM))
+        del expected["v_sf"]
     for name, (tensor, dtype, shape) in expected.items():
         if tensor.dtype != dtype or tuple(tensor.flatten(len(shape) - 1).shape) != shape:
             raise ValueError(
@@ -448,7 +475,7 @@ def cute_dsl_fmha_tef_fwd(
         _cute_view(inputs.k4, fp4),
         _cute_view(inputs.q_sf, e4m3),
         _cute_view(inputs.k_sf, e4m3),
-        _cute_view(inputs.v4, fp4),
+        _cute_view(inputs.v4, e4m3 if inputs.pv_fp8 else fp4),
         _cute_view(inputs.v_sf, e4m3),
         _cute_view(inputs.q),
         _cute_view(inputs.k),
@@ -463,12 +490,15 @@ def cute_dsl_fmha_tef_fwd(
         cute_typing.Float32(inputs.scale),
         cuda_driver.CUstream(torch.cuda.current_stream(o.device).cuda_stream),
     )
-    key = _CacheKey(exact_keys, inputs.pair, is_persistent, o.dtype, _get_gpu_arch(o.device))
+    key = _CacheKey(
+        exact_keys, inputs.pair, inputs.pv_fp8, is_persistent, o.dtype, _get_gpu_arch(o.device)
+    )
     compiled = _COMPILE_CACHE.get(key)
     if compiled is None:
         logger.info(f"Compiling CuTe DSL TEF attention kernel for {key} ...")
         compiled = cute.compile(
-            BlackwellTefAttentionForward(exact_keys, is_persistent, inputs.pair), *launch_args
+            BlackwellTefAttentionForward(exact_keys, is_persistent, inputs.pair, inputs.pv_fp8),
+            *launch_args,
         )
         _COMPILE_CACHE[key] = compiled
     compiled(*launch_args)
@@ -484,11 +514,12 @@ def bench_prepare(
     head_dim: int,
     n: int = 1,
     pair: bool = False,
+    pv_fp8: bool = False,
 ) -> Callable[[], None]:
     """Prepare (B, S, H, D) BF16 inputs and return a function that issues only the kernel
     launch: `n` exact keys per tile, or the paired variant (then `n` must be 0)."""
     if q.shape[2:] != (num_heads, head_dim) or k.shape[2:] != (num_kv_heads, head_dim):
         raise ValueError(f"Inputs q {tuple(q.shape)}, k {tuple(k.shape)} do not match the heads.")
-    inputs = tef_produce(q, k, v, pair)
+    inputs = tef_produce(q, k, v, pair, pv_fp8)
     out = torch.empty_like(q)
     return lambda: cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=n)

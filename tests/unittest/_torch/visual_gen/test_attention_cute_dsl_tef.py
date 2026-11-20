@@ -21,6 +21,7 @@ import torch
 from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl.fmha_tef import (
     SF_UNIT,
     TILE,
+    V8_SCALE,
     TefQuantized,
     cute_dsl_fmha_tef_fwd,
     nvfp4_pack,
@@ -31,7 +32,9 @@ from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl.fmha_tef import 
 )
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.attention.fmha_tef import (
     EXACT_LOGIT_CAP,
+    P8_SCALE,
     ROW_REFERENCE_MARGIN,
+    ROW_REFERENCE_MARGIN_FP8,
 )
 
 # A score gap below this (relative to the score magnitude) lets the kernel and the model pick
@@ -47,9 +50,10 @@ def _require_blackwell() -> None:
         pytest.skip("The TEF attention kernel requires a Blackwell GPU.")
 
 
-def _reference(reference: torch.Tensor, tile_max: torch.Tensor) -> torch.Tensor:
+def _reference(reference: torch.Tensor, tile_max: torch.Tensor, pv_fp8: bool) -> torch.Tensor:
     """The row reference after a tile whose largest score left in P is `tile_max`."""
-    return torch.where(tile_max > reference, tile_max + ROW_REFERENCE_MARGIN, reference)
+    margin = ROW_REFERENCE_MARGIN_FP8 if pv_fp8 else ROW_REFERENCE_MARGIN
+    return torch.where(tile_max > reference, tile_max + margin, reference)
 
 
 def _model(quantized: TefQuantized, exact_keys: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -64,7 +68,13 @@ def _model(quantized: TefQuantized, exact_keys: int) -> tuple[torch.Tensor, torc
     v_unit = quantized.v_unit.float().transpose(1, 2).repeat_interleave(group, 1)
     qh = nvfp4_unpack(quantized.q_code, quantized.q_sf).transpose(1, 2)
     kh = nvfp4_unpack(quantized.k_code, quantized.k_sf).transpose(1, 2).repeat_interleave(group, 1)
-    vh = nvfp4_unpack(quantized.v_code, quantized.v_sf).repeat_interleave(group, 1)
+    if quantized.pv_fp8:
+        # (B, H_q, D, S_k), the layout of the unpacked NVFP4 values
+        vh = (quantized.v_code / V8_SCALE).permute(0, 2, 3, 1).repeat_interleave(group, 1)
+    else:
+        vh = nvfp4_unpack(quantized.v_code, quantized.v_sf).repeat_interleave(group, 1)
+    # Units of the PV accumulator per unit of probability times scaled value.
+    pv_unit = P8_SCALE * V8_SCALE if quantized.pv_fp8 else SF_UNIT**2
     q_mult = quantized.q_mult.transpose(1, 2)[..., None]
     q_shift = quantized.q_shift.transpose(1, 2)[..., None]
     v_scale = quantized.v_scale.repeat_interleave(group, 1)[:, :, None]
@@ -84,7 +94,7 @@ def _model(quantized: TefQuantized, exact_keys: int) -> tuple[torch.Tensor, torc
             runner_up = scores.amax(-1, keepdim=True)
             ambiguous |= (best - runner_up) < _TIE_GAP * (1 + best.abs())
             chosen.append(index)
-        newmax = _reference(maximum, scores.amax(-1, keepdim=True))
+        newmax = _reference(maximum, scores.amax(-1, keepdim=True), quantized.pv_fp8)
         newmax = newmax.masked_fill(newmax == -torch.inf, 0.0)
         carry = (maximum - newmax).exp()
         den = carry * den
@@ -95,12 +105,16 @@ def _model(quantized: TefQuantized, exact_keys: int) -> tuple[torch.Tensor, torc
             exact = (q * k_row).sum(-1, keepdim=True) * quantized.scale - q_shift
             weight = (exact - newmax).clamp_max(EXACT_LOGIT_CAP).exp()
             # Rounded to BF16 in units of the PV accumulator, as the kernel holds it.
-            weight = (weight * SF_UNIT**2).bfloat16().float() / SF_UNIT**2
+            weight = (weight * pv_unit).bfloat16().float() / pv_unit
             den = den + weight
             out = out + weight * v_row
         prob = (scores - newmax).exp()
         den = den + prob.sum(-1, keepdim=True)
-        out = out + nvfp4_unpack(*nvfp4_pack(prob)) @ vh[..., keys].transpose(-1, -2)
+        if quantized.pv_fp8:
+            packed = (prob * P8_SCALE).to(torch.float8_e4m3fn).float() / P8_SCALE
+        else:
+            packed = nvfp4_unpack(*nvfp4_pack(prob))
+        out = out + packed @ vh[..., keys].transpose(-1, -2)
         maximum = newmax
     return (out / den * v_scale).transpose(1, 2), ambiguous.squeeze(-1).transpose(1, 2)
 
@@ -110,26 +124,36 @@ def _model_pair(quantized: TefQuantized) -> torch.Tensor:
     group = quantized.q.shape[2] // quantized.k.shape[2]
     qh = nvfp4_unpack(quantized.q_code, quantized.q_sf).transpose(1, 2)
     kh = nvfp4_unpack(quantized.k_code, quantized.k_sf).transpose(1, 2).repeat_interleave(group, 1)
-    # (B, H_q, tiles, both blocks of the tile's keys, D)
-    vh = nvfp4_unpack(quantized.v_code, quantized.v_sf).repeat_interleave(group, 1)
-    vh = vh.permute(0, 1, 3, 4, 2)
+    if quantized.pv_fp8:
+        # (B, H_q, S_k, D)
+        v8 = quantized.v_code.transpose(1, 2).repeat_interleave(group, 1) / V8_SCALE
+        tiles, width = -(-v8.shape[2] // TILE), v8.shape[-1]
+    else:
+        # (B, H_q, tiles, both blocks of the tile's keys, D)
+        vh = nvfp4_unpack(quantized.v_code, quantized.v_sf).repeat_interleave(group, 1)
+        vh = vh.permute(0, 1, 3, 4, 2)
+        tiles, width = vh.shape[2], vh.shape[-1]
     q_mult = quantized.q_mult.transpose(1, 2)[..., None]
     v_scale = quantized.v_scale.repeat_interleave(group, 1)[:, :, None]
 
     den = qh.new_zeros((*qh.shape[:3], 1))
-    out = qh.new_zeros((*qh.shape[:3], vh.shape[-1]))
+    out = qh.new_zeros((*qh.shape[:3], width))
     maximum = torch.full_like(den, -torch.inf)
-    for tile in range(vh.shape[2]):
+    for tile in range(tiles):
         keys = slice(tile * TILE, (tile + 1) * TILE)
         scores = (qh @ kh[:, :, keys].transpose(-1, -2)) * q_mult
         scores = scores + quantized.k_bias[:, :, None, keys]
-        newmax = _reference(maximum, scores.amax(-1, keepdim=True))
+        newmax = _reference(maximum, scores.amax(-1, keepdim=True), quantized.pv_fp8)
         carry = (maximum - newmax).exp()
         prob = (scores - newmax).exp()
         den = carry * den + prob.sum(-1, keepdim=True)
-        prob = torch.nn.functional.pad(prob, (0, TILE - prob.shape[-1]))
-        code, sf, _ = nvfp4_pack_pair_left(prob)
-        out = carry * out + nvfp4_unpack(code, sf) @ vh[:, :, tile]
+        if quantized.pv_fp8:
+            p8 = (prob * P8_SCALE).to(torch.float8_e4m3fn).float() / P8_SCALE
+            out = carry * out + p8 @ v8[:, :, keys]
+        else:
+            prob = torch.nn.functional.pad(prob, (0, TILE - prob.shape[-1]))
+            code, sf, _ = nvfp4_pack_pair_left(prob)
+            out = carry * out + nvfp4_unpack(code, sf) @ vh[:, :, tile]
         maximum = newmax
     return (out / den * v_scale).transpose(1, 2)
 
@@ -191,11 +215,11 @@ def _run(quantized: TefQuantized, exact_keys: int, dtype: torch.dtype) -> torch.
     return out
 
 
-def compare(kind, shape, exact_keys, seed=0, pair=False):
+def compare(kind, shape, exact_keys, seed=0, pair=False, pv_fp8=False):
     """Run one case; returns the statistics the tests assert on."""
     torch.backends.cuda.matmul.allow_tf32 = False
     q, k, v = _inputs(kind, *shape, seed)
-    quantized = tef_quantize(q, k, v, pair)
+    quantized = tef_quantize(q, k, v, pair, pv_fp8)
     got = _run(quantized, exact_keys, torch.float32)
     assert torch.isfinite(got).all()
     if pair:
@@ -260,8 +284,34 @@ def test_paired_kernel_matches_model_inputs(kind) -> None:
     _assert_matches(kind, (2, 200, 330, 4, 2), 0, pair=True)
 
 
-def _assert_matches(kind, shape, exact_keys, pair=False) -> None:
-    stats = compare(kind, shape, exact_keys, pair=pair)
+@pytest.mark.parametrize("exact_keys", [0, 1])
+@pytest.mark.parametrize("shape", SHAPES, ids=lambda s: "x".join(map(str, s)))
+def test_fp8_pv_kernel_matches_model_shapes(shape, exact_keys) -> None:
+    _require_blackwell()
+    _assert_matches("gaussian", shape, exact_keys, pv_fp8=True)
+
+
+@pytest.mark.parametrize("exact_keys", [0, 1])
+@pytest.mark.parametrize("kind", KINDS[1:])
+def test_fp8_pv_kernel_matches_model_inputs(kind, exact_keys) -> None:
+    _require_blackwell()
+    _assert_matches(kind, (2, 200, 330, 4, 2), exact_keys, pv_fp8=True)
+
+
+@pytest.mark.parametrize("shape", SHAPES, ids=lambda s: "x".join(map(str, s)))
+def test_paired_fp8_pv_kernel_matches_model_shapes(shape) -> None:
+    _require_blackwell()
+    _assert_matches("gaussian", shape, 0, pair=True, pv_fp8=True)
+
+
+@pytest.mark.parametrize("kind", KINDS[1:])
+def test_paired_fp8_pv_kernel_matches_model_inputs(kind) -> None:
+    _require_blackwell()
+    _assert_matches(kind, (2, 200, 330, 4, 2), 0, pair=True, pv_fp8=True)
+
+
+def _assert_matches(kind, shape, exact_keys, pair=False, pv_fp8=False) -> None:
+    stats = compare(kind, shape, exact_keys, pair=pair, pv_fp8=pv_fp8)
     # The kernel takes its probabilities in FP16 with an approximate exp2, which the FP32
     # model does not reproduce code for code: a row differs from the model by code steps of
     # single keys, and is as close to exact attention as the model.
