@@ -930,6 +930,7 @@ class BlackwellTefAttentionForward:
             ]
             tmem_holding_buf: Int32
             sVec: cute.struct.MemRange[Int32, 2 * TILE * self.vec_cols]
+            sVScale: cute.struct.Align[cute.struct.MemRange[Float32, self.head_dim], 16]
             sKBias: cute.struct.Align[
                 cute.struct.MemRange[Float32, KB_STAGES * TILE], self.buffer_align_bytes
             ]
@@ -1370,6 +1371,8 @@ class BlackwellTefAttentionForward:
         sKBias = storage.sKBias.get_tensor(cute.make_layout((TILE, KB_STAGES), stride=(1, TILE)))
         # Row vectors of both stages, one slot of vec_cols words per row.
         sVec = storage.sVec.get_tensor(cute.make_layout(2 * TILE * self.vec_cols))
+        # v_scale of the work tile's KV head, one channel per correction thread.
+        sVScale = storage.sVScale.get_tensor(cute.make_layout(self.head_dim))
         bias_thr_mma = bias_tiled_mma.get_slice(0)
         if cutlass.const_expr(self.tc_bias):
             sSeed = storage.sSeed.get_tensor(
@@ -2378,12 +2381,16 @@ class BlackwellTefAttentionForward:
                 row1 = _select_i32(valid1, row1, seqlen_q - 1)
                 q_shift0 = Float32(0.0)
                 q_shift1 = Float32(0.0)
+                # The epilogue reads v_scale from shared memory: the global-memory load is
+                # issued here, a whole work tile ahead of its use.
+                sVScale[lane] = mVScale[lane, head_coord]
                 if cutlass.const_expr(n_exact > 0):
                     q_shift0 = mQShift[row0, head_coord]
                     q_shift1 = mQShift[row1, head_coord]
                     self.stage_query_row(sQO, mQ[row0, None, head_coord], lane)
                     self.stage_query_row(sQO, mQ[row1, None, head_coord], TILE + lane)
-                    self.correction_barrier.arrive_and_wait()
+                self.correction_barrier.arrive_and_wait()
+                if cutlass.const_expr(n_exact > 0):
                     orig_handle = load_orig_consumer.wait_and_advance()
                 s0_corr_consumer, mma_corr_consumer, o0_ready_producer, den0 = self.correction_step(
                     0,
@@ -2458,7 +2465,6 @@ class BlackwellTefAttentionForward:
                     if cutlass.const_expr(n_exact > 0):
                         orig_handle.release()
                         orig_phase = orig_phase ^ 1
-                gVScale = mVScale[None, head_coord]
                 s0_corr_consumer, mma_corr_consumer = self.correction_epilog(
                     pv_thr_mma,
                     tiled_tmem_load_vec,
@@ -2467,7 +2473,7 @@ class BlackwellTefAttentionForward:
                         sVecRow0,
                         tTMEM_LOAD_VECcS,
                         mO[row0, None, head_coord],
-                        gVScale,
+                        sVScale,
                     ),
                     (s0_corr_consumer, mma_corr_consumer),
                     valid0,
@@ -2481,7 +2487,7 @@ class BlackwellTefAttentionForward:
                         sVecRow1,
                         tTMEM_LOAD_VECcS,
                         mO[row1, None, head_coord],
-                        gVScale,
+                        sVScale,
                     ),
                     (s1_corr_consumer, mma_corr_consumer),
                     valid1,
@@ -3514,7 +3520,7 @@ class BlackwellTefAttentionForward:
         den_exact: Float32,
     ):
         """Normalize one row, scale per channel and store it."""
-        tOtO, sVecRow, tTMEM_LOAD_VECcS, gO, gVScale = tensor_args
+        tOtO, sVecRow, tTMEM_LOAD_VECcS, gO, sVScale = tensor_args
         si_corr_consumer, mma_corr_consumer = pipeline_args
         chunk = 16
         tiled_tmem_load, tiled_tmem_store, tLoadO, tStoreO, o_shape = self.o_chunk_copies(
@@ -3536,7 +3542,9 @@ class BlackwellTefAttentionForward:
                 tiled_tmem_load, cute.make_tensor(tLoadO.iterator + i * chunk, tLoadO.layout), rO
             )
             rVS = cute.make_rmem_tensor(chunk, Float32)
-            rVS.store(_vector_view(gVScale.iterator + i * chunk, Float32, chunk).load())
+            rVS.store(
+                cute.make_tensor(sVScale.iterator + i * chunk, cute.make_layout(chunk)).load()
+            )
             for j in cutlass.range_constexpr(0, chunk, 2):
                 rO[j], rO[j + 1] = cute.arch.mul_packed_f32x2(
                     (rO[j], rO[j + 1]), (o_scale, o_scale)
