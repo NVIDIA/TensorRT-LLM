@@ -539,6 +539,9 @@ class BlackwellTefAttentionForward:
 
         self.q_stage = 2
         self.kv_stage = 2 if tc_bias and exact_keys > 0 else 3
+        # With exact keys the bias tile of the tensor-core product is loaded with its K tile,
+        # which leaves the warp that loads the original rows nothing else to fetch.
+        self.bias_with_k = tc_bias and exact_keys > 0
 
     @cute.jit
     def __call__(
@@ -848,7 +851,7 @@ class BlackwellTefAttentionForward:
             bias_mma, self.bias_tiler, bf16, self.q_stage
         )
         kb16_smem_layout_staged = sm100_utils.make_smem_layout_b(
-            bias_mma, self.bias_tiler, bf16, KB_STAGES
+            bias_mma, self.bias_tiler, bf16, self.kv_stage if self.bias_with_k else KB_STAGES
         )
         seed_smem_layout = cute.select(seed_smem_layout_staged, mode=[0, 1, 2])
         kb16_smem_layout = cute.select(kb16_smem_layout_staged, mode=[0, 1, 2])
@@ -876,6 +879,8 @@ class BlackwellTefAttentionForward:
         self.tma_copy_k_bytes = cute.size_in_bytes(
             self.fp4_dtype, k_smem_layout
         ) + cute.size_in_bytes(self.sf_dtype, k_sf_smem_layout)
+        if cutlass.const_expr(self.bias_with_k):
+            self.tma_copy_k_bytes += cute.size_in_bytes(bf16, kb16_smem_layout)
         self.tma_copy_v_bytes = cute.size_in_bytes(self.p_dtype, v_smem_layout)
         if cutlass.const_expr(not self.pv_fp8):
             self.tma_copy_v_bytes += cute.size_in_bytes(self.sf_dtype, v_sf_smem_layout)
@@ -1181,7 +1186,7 @@ class BlackwellTefAttentionForward:
             barrier_storage=storage.load_kb_mbar_ptr.data_ptr(),
             defer_sync=True,
         ).make_participants()
-        if cutlass.const_expr(self.tc_bias):
+        if cutlass.const_expr(self.tc_bias and not self.bias_with_k):
             # The bias tiles are an operand of the MMA warp's products.
             load_kb_producer, load_kb_consumer = pipeline.PipelineTmaUmma.create(
                 num_stages=KB_STAGES,
@@ -1432,6 +1437,16 @@ class BlackwellTefAttentionForward:
                     cute.group_modes(qk_thr_mma.partition_B(gK), 0, 3),
                 )
                 tKgK = tKgK_all[None, None, 0, curr_block_coord[2]]
+                if cutlass.const_expr(self.bias_with_k):
+                    gKB16 = cute.flat_divide(mKBias16, cute.select(self.bias_tiler, mode=[1, 2]))
+                    tKBsKB, tKBgKB_all = cute.nvgpu.cpasync.tma_partition(
+                        tma_atom_kb16,
+                        0,
+                        cute.make_layout(1),
+                        cute.group_modes(sKBias16, 0, 3),
+                        cute.group_modes(bias_thr_mma.partition_B(gKB16), 0, 3),
+                    )
+                    tKBgKB = tKBgKB_all[None, None, 0, curr_block_coord[2]]
                 gKSF = cute.local_tile(
                     mKSF, cute.select(self.qk_mma_tiler, mode=[1, 2]), (None, None, None)
                 )
@@ -1502,6 +1517,13 @@ class BlackwellTefAttentionForward:
                     tKsKSF[None, k_handle.index],
                     tma_bar_ptr=k_handle.barrier,
                 )
+                if cutlass.const_expr(self.bias_with_k):
+                    cute.copy(
+                        tma_atom_kb16,
+                        tKBgKB[None, 0],
+                        tKBsKB[None, k_handle.index],
+                        tma_bar_ptr=k_handle.barrier,
+                    )
                 q1_coord = q0_coord + 1
                 q1_handle = load_q_producer.acquire_and_advance()
                 cute.copy(
@@ -1538,6 +1560,13 @@ class BlackwellTefAttentionForward:
                         tKsKSF[None, k_handle.index],
                         tma_bar_ptr=k_handle.barrier,
                     )
+                    if cutlass.const_expr(self.bias_with_k):
+                        cute.copy(
+                            tma_atom_kb16,
+                            tKBgKB[None, kv_coord],
+                            tKBsKB[None, k_handle.index],
+                            tma_bar_ptr=k_handle.barrier,
+                        )
                     v_handle, load_kv_producer = self.kv_producer_acquire_and_advance(
                         load_kv_producer,
                         load_kv_empty_mbar_ptr,
@@ -1654,7 +1683,9 @@ class BlackwellTefAttentionForward:
                 q0_sf_stage = (None, None, None, None, q0_handle.index)
                 k_handle = load_kv_consumer.wait_and_advance()
                 tSrK0 = tSrK[None, None, None, k_handle.index]
-                if cutlass.const_expr(self.tc_bias):
+                if cutlass.const_expr(self.bias_with_k):
+                    tSrBiasI = tSrBias[None, None, None, k_handle.index]
+                if cutlass.const_expr(self.tc_bias and not self.bias_with_k):
                     kb_handle = load_kb_consumer.wait_and_advance()
                     tSrBiasI = tSrBias[None, None, None, kb_handle.index]
                 k_sf_stage = (None, None, None, None, k_handle.index)
@@ -1696,13 +1727,15 @@ class BlackwellTefAttentionForward:
                     qk_sf_inplace_1_consumer,
                 )
                 k_handle.release()
-                if cutlass.const_expr(self.tc_bias):
+                if cutlass.const_expr(self.tc_bias and not self.bias_with_k):
                     kb_handle.release()
                 pv_whether_acc = False
                 for i in cutlass.range(1, kv_tiles, 1, unroll=1):
                     k_handle = load_kv_consumer.wait_and_advance()
                     tSrKi = tSrK[None, None, None, k_handle.index]
-                    if cutlass.const_expr(self.tc_bias):
+                    if cutlass.const_expr(self.bias_with_k):
+                        tSrBiasI = tSrBias[None, None, None, k_handle.index]
+                    if cutlass.const_expr(self.tc_bias and not self.bias_with_k):
                         kb_handle = load_kb_consumer.wait_and_advance()
                         tSrBiasI = tSrBias[None, None, None, kb_handle.index]
                     k_sf_stage = (None, None, None, None, k_handle.index)
@@ -1758,7 +1791,7 @@ class BlackwellTefAttentionForward:
                         qk_sf_inplace_1_consumer,
                     )
                     k_handle.release()
-                    if cutlass.const_expr(self.tc_bias):
+                    if cutlass.const_expr(self.tc_bias and not self.bias_with_k):
                         kb_handle.release()
                     mma_corr_producer, p1_mma_consumer, o1_ready_consumer = self.mma_pv(
                         pv_tiled_mma,
@@ -1869,18 +1902,19 @@ class BlackwellTefAttentionForward:
                         cute.group_modes(gVO, 0, 2),
                     )
                 for i in cutlass.range(0, kv_tiles, 1, unroll=1):
-                    kb_handle, load_kb_producer = self.kv_producer_acquire_and_advance(
-                        load_kb_producer,
-                        load_kb_empty_mbar_ptr,
-                        load_kb_full_mbar_ptr,
-                        self.tma_copy_kb_bytes,
-                    )
-                    cute.copy(
-                        kb_atom,
-                        tKBgKB[None, i],
-                        tKBsKB[None, kb_handle.index],
-                        tma_bar_ptr=load_kb_full_mbar_ptr + kb_handle.index,
-                    )
+                    if cutlass.const_expr(not self.bias_with_k):
+                        kb_handle, load_kb_producer = self.kv_producer_acquire_and_advance(
+                            load_kb_producer,
+                            load_kb_empty_mbar_ptr,
+                            load_kb_full_mbar_ptr,
+                            self.tma_copy_kb_bytes,
+                        )
+                        cute.copy(
+                            kb_atom,
+                            tKBgKB[None, i],
+                            tKBsKB[None, kb_handle.index],
+                            tma_bar_ptr=load_kb_full_mbar_ptr + kb_handle.index,
+                        )
                     if cutlass.const_expr(self.exact_keys > 0):
                         orig_handle, load_orig_producer = self.kv_producer_acquire_and_advance(
                             load_orig_producer,
