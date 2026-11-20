@@ -2182,17 +2182,19 @@ class BlackwellTefAttentionForward:
         # The accumulator is free once its softmax warpgroup has copied the previous tile to
         # registers. The warp already waited for that copy: it is the scale-factor signal of
         # the other stage's product, issued before this one.
-        qk_sf_inplace_consumer.wait_and_advance()
-        cute.copy(copy_qsf, tCsQSF_stage, tCtQSF_s2t)
-        cute.copy(copy_ksf, tCsKSF_stage, tCtKSF_s2t)
-        qk_tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
-        cute.gemm(qk_tiled_mma, tStSi, [tSrQi, tCtQSF], [tSrK, tCtKSF], tStSi)
         if cutlass.const_expr(self.tc_bias):
+            # The bias product needs no scale factors: it opens the accumulator before the
+            # wait for the scale-factor columns.
             bias_mma = cutlass.new_from_mlir_values(
                 bias_tiled_mma, cutlass.extract_mlir_values(bias_tiled_mma)
             )
-            bias_mma.set(tcgen05.Field.ACCUMULATE, True)
+            bias_mma.set(tcgen05.Field.ACCUMULATE, False)
             cute.gemm(bias_mma, tStSi, tSrSeedi, tSrBias, tStSi)
+        qk_sf_inplace_consumer.wait_and_advance()
+        cute.copy(copy_qsf, tCsQSF_stage, tCtQSF_s2t)
+        cute.copy(copy_ksf, tCsKSF_stage, tCtKSF_s2t)
+        qk_tiled_mma.set(tcgen05.Field.ACCUMULATE, self.tc_bias)
+        cute.gemm(qk_tiled_mma, tStSi, [tSrQi, tCtQSF], [tSrK, tCtKSF], tStSi)
         mma_si_producer.commit()
         mma_si_producer.advance()
         return mma_si_producer, si_corr_producer, qk_sf_inplace_consumer
