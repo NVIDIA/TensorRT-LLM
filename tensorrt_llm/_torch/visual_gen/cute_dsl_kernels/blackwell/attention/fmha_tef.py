@@ -858,6 +858,7 @@ class BlackwellTefAttentionForward:
             qk_sf_inplace_0_barrier_ptr: cute.struct.MemRange[Int64, 2]
             qk_sf_inplace_1_barrier_ptr: cute.struct.MemRange[Int64, 2]
             tmem_holding_buf: Int32
+            sVec: cute.struct.MemRange[Int32, 2 * TILE * self.vec_cols]
             sKBias: cute.struct.Align[
                 cute.struct.MemRange[Float32, KB_STAGES * TILE], self.buffer_align_bytes
             ]
@@ -1075,18 +1076,18 @@ class BlackwellTefAttentionForward:
             barrier_storage=storage.p1_mma_mbar_ptr.data_ptr(),
             defer_sync=True,
         ).make_participants()
-        # The row vector of a stage sits in that stage's S columns, so the MMA warp joins the
-        # softmax warpgroup as a producer: the next QK product waits until the vector was read.
+        # Row vectors of a tile: written to shared memory by the softmax threads, read by the
+        # correction thread of the same row.
         s0_corr_producer, s0_corr_consumer = pipeline.PipelineAsync.create(
             num_stages=1,
-            producer_group=make_thread_cooperative_group(softmax_threads + warp_threads),
+            producer_group=make_thread_cooperative_group(softmax_threads),
             consumer_group=make_thread_cooperative_group(corr_threads),
             barrier_storage=storage.s0_corr_mbar_ptr.data_ptr(),
             defer_sync=True,
         ).make_participants()
         s1_corr_producer, s1_corr_consumer = pipeline.PipelineAsync.create(
             num_stages=1,
-            producer_group=make_thread_cooperative_group(softmax_threads + warp_threads),
+            producer_group=make_thread_cooperative_group(softmax_threads),
             consumer_group=make_thread_cooperative_group(corr_threads),
             barrier_storage=storage.s1_corr_mbar_ptr.data_ptr(),
             defer_sync=True,
@@ -1205,7 +1206,7 @@ class BlackwellTefAttentionForward:
         ).make_participants()
         si_corr_producer, _ = pipeline.PipelineAsync.create(
             num_stages=1,
-            producer_group=make_thread_cooperative_group(softmax_threads + warp_threads),
+            producer_group=make_thread_cooperative_group(softmax_threads),
             consumer_group=make_thread_cooperative_group(corr_threads),
             barrier_storage=storage.s0_corr_mbar_ptr.data_ptr() + softmax_stage * 2,
             defer_sync=True,
@@ -1261,6 +1262,8 @@ class BlackwellTefAttentionForward:
         sVO = storage.sVO.get_tensor(orig_layout)
         sQO = storage.sQO.get_tensor(cute.make_layout(2 * orig_rows * pitch))
         sKBias = storage.sKBias.get_tensor(cute.make_layout((TILE, KB_STAGES), stride=(1, TILE)))
+        # Row vectors of both stages, one slot of vec_cols words per row.
+        sVec = storage.sVec.get_tensor(cute.make_layout(2 * TILE * self.vec_cols))
         bias_thr_mma = bias_tiled_mma.get_slice(0)
         if cutlass.const_expr(self.tc_bias):
             sSeed = storage.sSeed.get_tensor(
@@ -1763,10 +1766,6 @@ class BlackwellTefAttentionForward:
                 )
                 v_handle.release()
                 # The MMA warp's share of the final row vectors.
-                vec0_handle = s0_corr_producer.acquire_and_advance()
-                vec0_handle.commit()
-                vec1_handle = s1_corr_producer.acquire_and_advance()
-                vec1_handle.commit()
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
 
@@ -1870,7 +1869,7 @@ class BlackwellTefAttentionForward:
             self.softmax(
                 softmax_stage,
                 qk_thr_mma,
-                (tStS, sPSF_words, mQMult, sKBias, mSfTable, sSfTable),
+                (tStS, sPSF_words, mQMult, sKBias, mSfTable, sSfTable, sVec),
                 (mma_si_consumer, si_corr_producer, pi_mma_producer, load_kb_consumer),
                 (si_inplace_producer, si_inplace_consumer),
                 si_qk_sf_inplace_producer,
@@ -1907,6 +1906,12 @@ class BlackwellTefAttentionForward:
             tTMEM_LOAD_VECcS = thr_tmem_load_vec.partition_D(tScS_vec)
             lane = tTMEM_LOAD_VECcS[0][0]
             smem_args = (sQO, sKO, sVO)
+            sVecRow0 = cute.make_tensor(
+                sVec.iterator + lane * self.vec_cols, cute.make_layout(self.vec_cols)
+            )
+            sVecRow1 = cute.make_tensor(
+                sVec.iterator + (TILE + lane) * self.vec_cols, cute.make_layout(self.vec_cols)
+            )
             n_exact = self.exact_keys
             # Parity of the value-row barrier's phase for the tile at hand.
             orig_phase = Int32(0)
@@ -1933,7 +1938,7 @@ class BlackwellTefAttentionForward:
                     True,
                     pv_thr_mma,
                     tiled_tmem_load_vec,
-                    (tOtO0, tTMEM_LOAD_VECtS0, tTMEM_LOAD_VECcS),
+                    (tOtO0, sVecRow0, tTMEM_LOAD_VECcS),
                     smem_args,
                     (s0_corr_consumer, mma_corr_consumer, o0_ready_producer),
                     (
@@ -1949,7 +1954,7 @@ class BlackwellTefAttentionForward:
                     True,
                     pv_thr_mma,
                     tiled_tmem_load_vec,
-                    (tOtO1, tTMEM_LOAD_VECtS1, tTMEM_LOAD_VECcS),
+                    (tOtO1, sVecRow1, tTMEM_LOAD_VECcS),
                     smem_args,
                     (s1_corr_consumer, mma_corr_consumer, o1_ready_producer),
                     (lane, q_shift1, scale, None),
@@ -1971,7 +1976,7 @@ class BlackwellTefAttentionForward:
                         False,
                         pv_thr_mma,
                         tiled_tmem_load_vec,
-                        (tOtO0, tTMEM_LOAD_VECtS0, tTMEM_LOAD_VECcS),
+                        (tOtO0, sVecRow0, tTMEM_LOAD_VECcS),
                         smem_args,
                         (s0_corr_consumer, mma_corr_consumer, o0_ready_producer),
                         (
@@ -1992,7 +1997,7 @@ class BlackwellTefAttentionForward:
                         False,
                         pv_thr_mma,
                         tiled_tmem_load_vec,
-                        (tOtO1, tTMEM_LOAD_VECtS1, tTMEM_LOAD_VECcS),
+                        (tOtO1, sVecRow1, tTMEM_LOAD_VECcS),
                         smem_args,
                         (s1_corr_consumer, mma_corr_consumer, o1_ready_producer),
                         (lane, q_shift1, scale, None),
@@ -2007,7 +2012,7 @@ class BlackwellTefAttentionForward:
                     tiled_tmem_load_vec,
                     (
                         tOtO0,
-                        tTMEM_LOAD_VECtS0,
+                        sVecRow0,
                         tTMEM_LOAD_VECcS,
                         mO[row0, None, head_coord],
                         gVScale,
@@ -2021,7 +2026,7 @@ class BlackwellTefAttentionForward:
                     tiled_tmem_load_vec,
                     (
                         tOtO1,
-                        tTMEM_LOAD_VECtS1,
+                        sVecRow1,
                         tTMEM_LOAD_VECcS,
                         mO[row1, None, head_coord],
                         gVScale,
@@ -2088,8 +2093,6 @@ class BlackwellTefAttentionForward:
             tiled_mma, cutlass.extract_mlir_values(tiled_mma)
         )
         si_handle = mma_si_producer.acquire_and_advance()
-        veci_handle = si_corr_producer.acquire_and_advance()
-        veci_handle.commit()
         qk_sf_inplace_consumer.wait_and_advance()
         cute.copy(copy_qsf, tCsQSF_stage, tCtQSF_s2t)
         cute.copy(copy_ksf, tCsKSF_stage, tCtKSF_s2t)
@@ -2191,7 +2194,7 @@ class BlackwellTefAttentionForward:
         ) = atom_args
         (
             tTMEM_LOADtS,
-            tTMEM_STORE_VECtS,
+            sVecRow,
             tTMEM_STOREtP,
             sKBias,
             sf_table,
@@ -2327,8 +2330,8 @@ class BlackwellTefAttentionForward:
         rVec[0] = old_row_max
         rVec[1] = row_max
         vec_i_handle = si_corr_producer.acquire_and_advance()
-        cute.copy(tiled_tmem_store_vec, rVec, tTMEM_STORE_VECtS)
-        cute.arch.fence_view_async_tmem_store()
+        for c in cutlass.range_constexpr(self.vec_cols):
+            sVecRow[c] = rVec_i32[c]
         vec_i_handle.commit()
 
         row_sum = row_sum * cute.math.exp2((old_row_max - row_max) * LOG2_E, fastmath=True)
@@ -2553,6 +2556,7 @@ class BlackwellTefAttentionForward:
             sKBias,
             mSfTable,
             sSfTable,
+            sVec,
         ) = tensor_args
         mma_si_consumer, si_corr_producer, pi_mma_producer, load_kb_consumer = pipeline_args
         inplace_producer, inplace_consumer = inplace_args
@@ -2594,7 +2598,6 @@ class BlackwellTefAttentionForward:
         )
         tiled_tmem_store_vec = tcgen05.make_tmem_copy(tmem_store_vec_atom, tStS_vec)
         thr_tmem_store_vec = tiled_tmem_store_vec.get_slice(thread_idx)
-        tTMEM_STORE_VECtS = thr_tmem_store_vec.partition_D(tStS_vec)
         tTMEM_STORE_VECcS = thr_tmem_store_vec.partition_S(tScS_vec)
         tmem_store_atom = cute.make_copy_atom(
             tcgen05.copy.St32x32bOp(tcgen05.copy.Repetition(self.tmem_p_code_cols)),
@@ -2605,6 +2608,9 @@ class BlackwellTefAttentionForward:
         tTMEM_STOREtP = thr_tmem_store.partition_D(tStS_P)
         tTMEM_STOREcP = thr_tmem_store.partition_S(tScS_P)
         lane = tTMEM_STORE_VECcS[0][0]
+        sVecRow = cute.make_tensor(
+            sVec.iterator + (stage * TILE + lane) * self.vec_cols, cute.make_layout(self.vec_cols)
+        )
 
         # Each thread copies one row of the scale-factor table into its warpgroup's copy.
         sf_table = cute.make_tensor(
@@ -2641,7 +2647,7 @@ class BlackwellTefAttentionForward:
             )
             tensor_args_ = (
                 tTMEM_LOADtS,
-                tTMEM_STORE_VECtS,
+                sVecRow,
                 tTMEM_STOREtP,
                 sKBias,
                 sf_table,
@@ -2690,9 +2696,10 @@ class BlackwellTefAttentionForward:
                 rVec[c] = Float32(0.0)
             rVec[0] = stats_args[0]
             rVec[1] = stats_args[1]
+            rVecBits = cute.recast_tensor(rVec, dtype=Int32)
             vec_i_handle = si_corr_producer.acquire_and_advance()
-            cute.copy(tiled_tmem_store_vec, rVec, tTMEM_STORE_VECtS)
-            cute.arch.fence_view_async_tmem_store()
+            for c in cutlass.range_constexpr(self.vec_cols):
+                sVecRow[c] = rVecBits[c]
             vec_i_handle.commit()
             tile_sched.advance_to_next_work()
             work_tile = tile_sched.get_current_work()
@@ -2794,16 +2801,17 @@ class BlackwellTefAttentionForward:
         first tile it is seeded with them), then goes to the MMA warp for this tile's
         product.
         """
-        tOtO, tTMEM_LOAD_VECtSi, tTMEM_LOAD_VECcS = tensor_args
+        tOtO, sVecRow, tTMEM_LOAD_VECcS = tensor_args
         si_corr_consumer, mma_corr_consumer, o_ready_producer = pipeline_args
         n = self.exact_keys
         chunk = 16
         num_chunks = self.head_dim // chunk
 
         rVec = cute.make_rmem_tensor(tTMEM_LOAD_VECcS.shape, self.acc_dtype)
+        rVecBits = cute.recast_tensor(rVec, dtype=Int32)
         vec_i_handle = si_corr_consumer.wait_and_advance()
-        cute.copy(tiled_tmem_load_vec, tTMEM_LOAD_VECtSi, rVec)
-        cute.arch.fence_view_async_tmem_load()
+        for c in cutlass.range_constexpr(self.vec_cols):
+            rVecBits[c] = sVecRow[c]
         vec_i_handle.release()
 
         tiled_tmem_load, tiled_tmem_store, tLoadO, tStoreO, o_shape = self.o_chunk_copies(
@@ -2905,7 +2913,7 @@ class BlackwellTefAttentionForward:
         den_exact: Float32,
     ):
         """Normalize one row, scale per channel and store it."""
-        tOtO, tTMEM_LOAD_VECtSi, tTMEM_LOAD_VECcS, gO, gVScale = tensor_args
+        tOtO, sVecRow, tTMEM_LOAD_VECcS, gO, gVScale = tensor_args
         si_corr_consumer, mma_corr_consumer = pipeline_args
         chunk = 16
         tiled_tmem_load, tiled_tmem_store, tLoadO, tStoreO, o_shape = self.o_chunk_copies(
@@ -2914,8 +2922,9 @@ class BlackwellTefAttentionForward:
 
         vec_i_handle = si_corr_consumer.wait_and_advance()
         rVec = cute.make_rmem_tensor(tTMEM_LOAD_VECcS.shape, self.acc_dtype)
-        cute.copy(tiled_tmem_load_vec, tTMEM_LOAD_VECtSi, rVec)
-        cute.arch.fence_view_async_tmem_load()
+        rVecBits = cute.recast_tensor(rVec, dtype=Int32)
+        for c in cutlass.range_constexpr(self.vec_cols):
+            rVecBits[c] = sVecRow[c]
         vec_i_handle.release()
 
         oi_handle = mma_corr_consumer.wait_and_advance()
