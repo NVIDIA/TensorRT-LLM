@@ -2759,8 +2759,6 @@
    "test_unittests.py::test_unittests_v2[unittest/_torch/moe/test_megamoe_default_tactics.py]": 120.92657627118643,
    "unittest/_torch/moe/test_megamoe_e2e.py": 145.15128676470587,
    "test_unittests.py::test_unittests_v2[unittest/_torch/moe/test_megamoe_e2e.py]": 145.15128676470587,
-   "unittest/_torch/moe/test_megamoe_stage_inputs.py": 19.771932432432433,
-   "test_unittests.py::test_unittests_v2[unittest/_torch/moe/test_megamoe_stage_inputs.py]": 19.771932432432433,
    "unittest/_torch/moe/test_megamoe_streaming_load.py": 20.087521348314606,
    "test_unittests.py::test_unittests_v2[unittest/_torch/moe/test_megamoe_streaming_load.py]": 20.087521348314606,
    "unittest/_torch/moe/test_moe_backend.py -k \"kimi_k3_shape\"": 23.572954545454543,
