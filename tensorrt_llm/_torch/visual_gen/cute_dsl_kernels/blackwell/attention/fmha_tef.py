@@ -471,16 +471,19 @@ class BlackwellTefAttentionForward:
         self.mma_warp_id = 12
         self.load_warp_id = 13
         self.orig_load_warp_id = 14
-        self.empty_warp_id = 15
+        self.sf_warp_id = 15
         self.num_tmem_alloc_cols = cute.arch.get_max_tmem_alloc_cols(self.arch_str)
 
+        # A warp of its own copies the scale factors of the QK products to tensor memory, so
+        # the MMA warp issues each product while the next chunk is on its way.
+        self.sf_warp = pair and pv_fp8
         self.threads_per_warp = 32
         self.threads_per_cta = self.threads_per_warp * 16
         self.tmem_alloc_barrier = pipeline.NamedBarrier(
             barrier_id=2,
             num_threads=self.threads_per_warp
             * (
-                1
+                (2 if self.sf_warp else 1)
                 + len(self.softmax0_warp_ids)
                 + len(self.softmax1_warp_ids)
                 + len(self.correction_warp_ids)
@@ -510,6 +513,8 @@ class BlackwellTefAttentionForward:
         self.tmem_pv_sf_cols = SF_COLS_PER_GROUP * (self.pv_width // 64)
         self.tmem_qk_sf_cols = SF_COLS_PER_GROUP * (self.qk_width // 64)
         self.tmem_qk0_sf_offset = 224
+        # Shared-memory to tensor-memory copies per scale-factor operand of a QK product.
+        self.qk_sf_chunks = self.qk_width // 64
         self.tmem_qk1_sf_offset = 96
         if (
             self.tmem_p_code_cols + 2 * self.tmem_pv_sf_cols
@@ -905,6 +910,12 @@ class BlackwellTefAttentionForward:
             s1_p0_inplace_barrier_ptr: cute.struct.MemRange[Int64, 2]
             qk_sf_inplace_0_barrier_ptr: cute.struct.MemRange[Int64, 2]
             qk_sf_inplace_1_barrier_ptr: cute.struct.MemRange[Int64, 2]
+            sf_ready_0_mbar_ptr: cute.struct.MemRange[
+                Int64, 2 * self.qk_sf_chunks if self.sf_warp else 0
+            ]
+            sf_ready_1_mbar_ptr: cute.struct.MemRange[
+                Int64, 2 * self.qk_sf_chunks if self.sf_warp else 0
+            ]
             tmem_holding_buf: Int32
             sVec: cute.struct.MemRange[Int32, 2 * TILE * self.vec_cols]
             sKBias: cute.struct.Align[
@@ -1079,22 +1090,44 @@ class BlackwellTefAttentionForward:
         corr_threads = warp_threads * len(self.correction_warp_ids)
         mma_group = make_thread_cooperative_group(1)
 
-        load_q_producer, load_q_consumer = pipeline.PipelineTmaUmma.create(
+        load_q_pipe = pipeline.PipelineTmaUmma.create(
             num_stages=self.q_stage,
             producer_group=make_thread_cooperative_group(1),
             consumer_group=mma_group,
             tx_count=self.tma_copy_q_bytes,
             barrier_storage=storage.load_q_mbar_ptr.data_ptr(),
             defer_sync=True,
-        ).make_participants()
-        load_kv_producer, load_kv_consumer = pipeline.PipelineTmaUmma.create(
+        )
+        load_q_producer, load_q_consumer = load_q_pipe.make_participants()
+        load_kv_pipe = pipeline.PipelineTmaUmma.create(
             num_stages=self.kv_stage,
             producer_group=make_thread_cooperative_group(1),
             consumer_group=mma_group,
             tx_count=self.tma_copy_k_bytes,
             barrier_storage=storage.load_kv_mbar_ptr.data_ptr(),
             defer_sync=True,
-        ).make_participants()
+        )
+        load_kv_producer, load_kv_consumer = load_kv_pipe.make_participants()
+        if cutlass.const_expr(self.sf_warp):
+            # The scale-factor warp follows the Q and K tiles without releasing them.
+            _, sf_q_consumer = load_q_pipe.make_participants()
+            _, sf_kv_consumer = load_kv_pipe.make_participants()
+            # Scale factors of a QK product in tensor memory: copied by the scale-factor warp,
+            # read by the MMA warp's product.
+            sf_ready_0_producer, sf_ready_0_consumer = pipeline.PipelineUmmaAsync.create(
+                num_stages=self.qk_sf_chunks,
+                producer_group=mma_group,
+                consumer_group=mma_group,
+                barrier_storage=storage.sf_ready_0_mbar_ptr.data_ptr(),
+                defer_sync=True,
+            ).make_participants()
+            sf_ready_1_producer, sf_ready_1_consumer = pipeline.PipelineUmmaAsync.create(
+                num_stages=self.qk_sf_chunks,
+                producer_group=mma_group,
+                consumer_group=mma_group,
+                barrier_storage=storage.sf_ready_1_mbar_ptr.data_ptr(),
+                defer_sync=True,
+            ).make_participants()
         load_kv_full_mbar_ptr = storage.load_kv_mbar_ptr.data_ptr()
         load_kv_empty_mbar_ptr = load_kv_full_mbar_ptr + self.kv_stage
         mma_s0_producer, mma_s0_consumer = pipeline.PipelineUmmaAsync.create(
@@ -1283,6 +1316,11 @@ class BlackwellTefAttentionForward:
             barrier_storage=storage.qk_sf_inplace_0_barrier_ptr.data_ptr() + other_stage * 2,
             defer_sync=True,
         ).make_participants()
+        qk_gate_0 = qk_sf_inplace_0_consumer
+        qk_gate_1 = qk_sf_inplace_1_consumer
+        if cutlass.const_expr(self.sf_warp):
+            qk_gate_0 = sf_ready_0_consumer
+            qk_gate_1 = sf_ready_1_consumer
         tmem = utils.TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=self.tmem_alloc_barrier,
@@ -1375,10 +1413,118 @@ class BlackwellTefAttentionForward:
         kv_tiles = (seqlen_k + TILE - 1) // TILE
 
         # ///////////////////////////////////////////////////////////////////////////////
-        #  EMPTY
+        #  Scale factors of the QK products (idle when the MMA warp copies them itself)
         # ///////////////////////////////////////////////////////////////////////////////
-        if warp_idx == self.empty_warp_id:
+        if warp_idx == self.sf_warp_id:
             cute.arch.setmaxregister_decrease(self.num_regs_other)
+            if cutlass.const_expr(self.sf_warp):
+                tmem.wait_for_alloc()
+                sfw_tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
+                sfw_q_layout = blockscaled_utils.make_tmem_layout_sfa(
+                    qk_tiled_mma,
+                    self.qk_mma_tiler,
+                    SF_VEC,
+                    cute.slice_(q_sf_smem_layout_staged, (None, None, None, 0)),
+                )
+                sfw_k_layout = blockscaled_utils.make_tmem_layout_sfb(
+                    qk_tiled_mma,
+                    self.qk_mma_tiler,
+                    SF_VEC,
+                    cute.slice_(k_sf_smem_layout_staged, (None, None, None, 0)),
+                )
+                sfw_cols = self.tmem_qk_sf_cols
+                sfw_tQ0 = cute.make_tensor(
+                    cute.recast_ptr(sfw_tmem_ptr + self.tmem_qk0_sf_offset, dtype=self.sf_dtype),
+                    sfw_q_layout,
+                )
+                sfw_tK0 = cute.make_tensor(
+                    cute.recast_ptr(
+                        sfw_tmem_ptr + self.tmem_qk0_sf_offset + sfw_cols, dtype=self.sf_dtype
+                    ),
+                    sfw_k_layout,
+                )
+                sfw_tQ1 = cute.make_tensor(
+                    cute.recast_ptr(sfw_tmem_ptr + self.tmem_qk1_sf_offset, dtype=self.sf_dtype),
+                    sfw_q_layout,
+                )
+                sfw_tK1 = cute.make_tensor(
+                    cute.recast_ptr(
+                        sfw_tmem_ptr + self.tmem_qk1_sf_offset + sfw_cols, dtype=self.sf_dtype
+                    ),
+                    sfw_k_layout,
+                )
+                sfw_cq0, sfw_sq0, sfw_dq0 = self.s2t_copy_and_partition(sQSF, sfw_tQ0)
+                sfw_ck0, sfw_sk0, sfw_dk0 = self.s2t_copy_and_partition(sKSF, sfw_tK0)
+                sfw_cq1, sfw_sq1, sfw_dq1 = self.s2t_copy_and_partition(sQSF, sfw_tQ1)
+                sfw_ck1, sfw_sk1, sfw_dk1 = self.s2t_copy_and_partition(sKSF, sfw_tK1)
+                sfw_chunk = [(None, None, None, c) for c in range(self.qk_sf_chunks)]
+                while work_tile.is_valid_tile:
+                    sfw_q0 = sf_q_consumer.wait_and_advance()
+                    sfw_k = sf_kv_consumer.wait_and_advance()
+                    qk_sf_inplace_0_consumer.wait_and_advance()
+                    for c in cutlass.range_constexpr(self.qk_sf_chunks):
+                        cute.copy(
+                            sfw_cq0,
+                            sfw_sq0[(None, None, None, c, sfw_q0.index)],
+                            sfw_dq0[sfw_chunk[c]],
+                        )
+                        cute.copy(
+                            sfw_ck0,
+                            sfw_sk0[(None, None, None, c, sfw_k.index)],
+                            sfw_dk0[sfw_chunk[c]],
+                        )
+                        sf_ready_0_producer.commit()
+                        sf_ready_0_producer.advance()
+                    sfw_q1 = sf_q_consumer.wait_and_advance()
+                    qk_sf_inplace_1_consumer.wait_and_advance()
+                    for c in cutlass.range_constexpr(self.qk_sf_chunks):
+                        cute.copy(
+                            sfw_cq1,
+                            sfw_sq1[(None, None, None, c, sfw_q1.index)],
+                            sfw_dq1[sfw_chunk[c]],
+                        )
+                        cute.copy(
+                            sfw_ck1,
+                            sfw_sk1[(None, None, None, c, sfw_k.index)],
+                            sfw_dk1[sfw_chunk[c]],
+                        )
+                        sf_ready_1_producer.commit()
+                        sf_ready_1_producer.advance()
+                    for i in cutlass.range(1, kv_tiles, 1, unroll=1):
+                        sfw_k = sf_kv_consumer.wait_and_advance()
+                        qk_sf_inplace_0_consumer.wait_and_advance()
+                        for c in cutlass.range_constexpr(self.qk_sf_chunks):
+                            cute.copy(
+                                sfw_cq0,
+                                sfw_sq0[(None, None, None, c, sfw_q0.index)],
+                                sfw_dq0[sfw_chunk[c]],
+                            )
+                            cute.copy(
+                                sfw_ck0,
+                                sfw_sk0[(None, None, None, c, sfw_k.index)],
+                                sfw_dk0[sfw_chunk[c]],
+                            )
+                            sf_ready_0_producer.commit()
+                            sf_ready_0_producer.advance()
+                        # The V tile of the previous key tile takes the next slot.
+                        sf_kv_consumer.advance()
+                        qk_sf_inplace_1_consumer.wait_and_advance()
+                        for c in cutlass.range_constexpr(self.qk_sf_chunks):
+                            cute.copy(
+                                sfw_cq1,
+                                sfw_sq1[(None, None, None, c, sfw_q1.index)],
+                                sfw_dq1[sfw_chunk[c]],
+                            )
+                            cute.copy(
+                                sfw_ck1,
+                                sfw_sk1[(None, None, None, c, sfw_k.index)],
+                                sfw_dk1[sfw_chunk[c]],
+                            )
+                            sf_ready_1_producer.commit()
+                            sf_ready_1_producer.advance()
+                    sf_kv_consumer.advance()
+                    tile_sched.advance_to_next_work()
+                    work_tile = tile_sched.get_current_work()
 
         # ///////////////////////////////////////////////////////////////////////////////
         #  LOAD
@@ -1689,7 +1835,7 @@ class BlackwellTefAttentionForward:
                     kb_handle = load_kb_consumer.wait_and_advance()
                     tSrBiasI = tSrBias[None, None, None, kb_handle.index]
                 k_sf_stage = (None, None, None, None, k_handle.index)
-                mma_s0_producer, s0_corr_producer, qk_sf_inplace_0_consumer = self.mma_qk(
+                mma_s0_producer, s0_corr_producer, qk_gate_0 = self.mma_qk(
                     qk_tiled_mma,
                     (tSrQ0, tSrK0, tStS0, tSrSeed0, tSrBiasI, bias_tiled_mma),
                     (
@@ -1703,14 +1849,14 @@ class BlackwellTefAttentionForward:
                         tCtKSF0,
                     ),
                     (mma_s0_producer, s0_corr_producer),
-                    qk_sf_inplace_0_consumer,
+                    qk_gate_0,
                 )
                 q1_handle = load_q_consumer.wait_and_advance()
                 tSrQ1 = tSrQ[None, None, None, q1_handle.index]
                 if cutlass.const_expr(self.tc_bias):
                     tSrSeed1 = tSrSeed[None, None, None, q1_handle.index]
                 q1_sf_stage = (None, None, None, None, q1_handle.index)
-                mma_s1_producer, s1_corr_producer, qk_sf_inplace_1_consumer = self.mma_qk(
+                mma_s1_producer, s1_corr_producer, qk_gate_1 = self.mma_qk(
                     qk_tiled_mma,
                     (tSrQ1, tSrK0, tStS1, tSrSeed1, tSrBiasI, bias_tiled_mma),
                     (
@@ -1724,7 +1870,7 @@ class BlackwellTefAttentionForward:
                         tCtKSF1,
                     ),
                     (mma_s1_producer, s1_corr_producer),
-                    qk_sf_inplace_1_consumer,
+                    qk_gate_1,
                 )
                 k_handle.release()
                 if cutlass.const_expr(self.tc_bias and not self.bias_with_k):
@@ -1739,7 +1885,7 @@ class BlackwellTefAttentionForward:
                         kb_handle = load_kb_consumer.wait_and_advance()
                         tSrBiasI = tSrBias[None, None, None, kb_handle.index]
                     k_sf_stage = (None, None, None, None, k_handle.index)
-                    mma_s0_producer, s0_corr_producer, qk_sf_inplace_0_consumer = self.mma_qk(
+                    mma_s0_producer, s0_corr_producer, qk_gate_0 = self.mma_qk(
                         qk_tiled_mma,
                         (tSrQ0, tSrKi, tStS0, tSrSeed0, tSrBiasI, bias_tiled_mma),
                         (
@@ -1753,7 +1899,7 @@ class BlackwellTefAttentionForward:
                             tCtKSF0,
                         ),
                         (mma_s0_producer, s0_corr_producer),
-                        qk_sf_inplace_0_consumer,
+                        qk_gate_0,
                     )
                     v_handle = load_kv_consumer.wait_and_advance()
                     tOrVi = tOrV[None, None, None, v_handle.index]
@@ -1774,7 +1920,7 @@ class BlackwellTefAttentionForward:
                         ),
                         (mma_corr_producer, p0_mma_consumer, o0_ready_consumer),
                     )
-                    mma_s1_producer, s1_corr_producer, qk_sf_inplace_1_consumer = self.mma_qk(
+                    mma_s1_producer, s1_corr_producer, qk_gate_1 = self.mma_qk(
                         qk_tiled_mma,
                         (tSrQ1, tSrKi, tStS1, tSrSeed1, tSrBiasI, bias_tiled_mma),
                         (
@@ -1788,7 +1934,7 @@ class BlackwellTefAttentionForward:
                             tCtKSF1,
                         ),
                         (mma_s1_producer, s1_corr_producer),
-                        qk_sf_inplace_1_consumer,
+                        qk_gate_1,
                     )
                     k_handle.release()
                     if cutlass.const_expr(self.tc_bias and not self.bias_with_k):
@@ -2190,11 +2336,26 @@ class BlackwellTefAttentionForward:
             )
             bias_mma.set(tcgen05.Field.ACCUMULATE, False)
             cute.gemm(bias_mma, tStSi, tSrSeedi, tSrBias, tStSi)
-        qk_sf_inplace_consumer.wait_and_advance()
-        cute.copy(copy_qsf, tCsQSF_stage, tCtQSF_s2t)
-        cute.copy(copy_ksf, tCsKSF_stage, tCtKSF_s2t)
-        qk_tiled_mma.set(tcgen05.Field.ACCUMULATE, self.tc_bias)
-        cute.gemm(qk_tiled_mma, tStSi, [tSrQi, tCtQSF], [tSrK, tCtKSF], tStSi)
+        if cutlass.const_expr(self.sf_warp):
+            # One product per scale-factor chunk, each as soon as its chunk is in tensor
+            # memory.
+            for c in cutlass.range_constexpr(self.qk_sf_chunks):
+                qk_sf_inplace_consumer.wait_and_advance()
+                kphase = (None, None, c)
+                qk_tiled_mma.set(tcgen05.Field.ACCUMULATE, self.tc_bias or c != 0)
+                cute.gemm(
+                    qk_tiled_mma,
+                    tStSi,
+                    [tSrQi[kphase], tCtQSF[kphase]],
+                    [tSrK[kphase], tCtKSF[kphase]],
+                    tStSi,
+                )
+        else:
+            qk_sf_inplace_consumer.wait_and_advance()
+            cute.copy(copy_qsf, tCsQSF_stage, tCtQSF_s2t)
+            cute.copy(copy_ksf, tCsKSF_stage, tCtKSF_s2t)
+            qk_tiled_mma.set(tcgen05.Field.ACCUMULATE, self.tc_bias)
+            cute.gemm(qk_tiled_mma, tStSi, [tSrQi, tCtQSF], [tSrK, tCtKSF], tStSi)
         mma_si_producer.commit()
         mma_si_producer.advance()
         return mma_si_producer, si_corr_producer, qk_sf_inplace_consumer
