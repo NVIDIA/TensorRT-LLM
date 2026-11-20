@@ -108,11 +108,11 @@ MMA_UNIT = SF_UNIT * SF_UNIT
 P8_SCALE = 256.0
 LOG2_P8_SCALE = 8.0
 V8_SCALE = 448.0
-# FP8 P: of every SF_VEC keys, how many take exp2 as a polynomial on the FP pipe (within
-# 1e-4) instead of the exp2 instruction; fewer with exact_score_only, whose exact dot
-# products share the FP pipe.
-EXP2_POLY_KEYS = 6
-EXP2_POLY_KEYS_SCORE_ONLY = 4
+# FP8 P: which key pairs of every 16 take exp2 as a polynomial on the FP pipe (within 1e-4)
+# instead of the exp2 instruction. Measured choices: the time depends on the positions,
+# not only on their number.
+EXP2_POLY_PAIRS = (0, 1, 2, 8, 9, 10)
+EXP2_POLY_PAIRS_SCORE_ONLY = (0, 5, 10, 15)
 # Width of the BF16 product that adds the bias to the scores.
 SEED_WIDTH = 16
 SF_VEC = 16
@@ -438,9 +438,9 @@ class BlackwellTefAttentionForward:
         self.pair = pair
         self.pv_fp8 = pv_fp8
         # With exact value rows the correction warps keep the FP pipe busy: no polynomial.
-        self.exp2_poly_keys = 0 if exact_keys > 0 else EXP2_POLY_KEYS
+        self.exp2_poly_pairs = () if exact_keys > 0 else EXP2_POLY_PAIRS
         if exact_score_only:
-            self.exp2_poly_keys = EXP2_POLY_KEYS_SCORE_ONLY
+            self.exp2_poly_pairs = EXP2_POLY_PAIRS_SCORE_ONLY
         self.tc_bias = tc_bias
         self.bias_tiler = (TILE, TILE, SEED_WIDTH)
         self.is_persistent = is_persistent
@@ -2487,7 +2487,7 @@ class BlackwellTefAttentionForward:
         ahead of its exp2.
 
         The exp2 instruction and the FP pipe are separate units of a scheduler, shared by its
-        two softmax warps: the first `exp2_poly_keys` keys of every SF_VEC take exp2 as a
+        two softmax warps: the key pairs in `exp2_poly_pairs` (of every 16) take exp2 as a
         polynomial on the FP pipe so that both units are busy."""
         ahead = 8
         shift = minus_max + Float32(LOG2_P8_SCALE)
@@ -2504,7 +2504,7 @@ class BlackwellTefAttentionForward:
             for j in (e, e + 2):
                 if j + ahead < TILE:
                     exponents(j + ahead)
-                if j % SF_VEC < self.exp2_poly_keys:
+                if (j // 2) % 16 in self.exp2_poly_pairs:
                     rS[j], rS[j + 1] = fmha_utils.ex2_emulation_packed_f32x2(rS[j], rS[j + 1])
                 else:
                     rS[j] = cute.math.exp2(rS[j], fastmath=True)
