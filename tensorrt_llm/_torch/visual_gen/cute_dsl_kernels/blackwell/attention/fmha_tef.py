@@ -417,8 +417,8 @@ class BlackwellTefAttentionForward:
             raise ValueError(f"exact_keys must be in [0, 6], got {exact_keys}")
         if pair and exact_keys != 0:
             raise ValueError("The paired variant has no exact keys")
-        if exact_score_only and (exact_keys != 1 or not pv_fp8 or tc_bias):
-            raise ValueError("exact_score_only needs exact_keys = 1, pv_fp8 and no tc_bias")
+        if exact_score_only and (exact_keys != 1 or not pv_fp8):
+            raise ValueError("exact_score_only needs exact_keys = 1 and pv_fp8")
         self.exact_keys = exact_keys
         self.lite = exact_score_only
         # Exact keys whose value rows the correction warps add to the accumulator.
@@ -2248,9 +2248,10 @@ class BlackwellTefAttentionForward:
         inplace_producer.commit()
         inplace_producer.advance()
 
-        # Without exact keys and with the bias in the accumulator already, its values stay as
-        # they are: the block maxima are scaled afterwards and q_mult goes into the exponents.
-        raw = self.tc_bias and n == 0
+        # With the bias in the accumulator already and no key pushed out of P, its values
+        # stay as they are: the maxima are scaled afterwards and q_mult goes into the
+        # exponents.
+        raw = self.tc_bias and (n == 0 or self.lite)
         mult = Float32(LOG2_E)
         if cutlass.const_expr(raw):
             mult = q_mult * Float32(LOG2_E)
@@ -2351,7 +2352,7 @@ class BlackwellTefAttentionForward:
         # so far) and, through exp, the block scales. With exact_score_only the tile
         # maximum is the larger of the other scores and the exact one.
         block_max = []
-        tile_max = lite_max
+        tile_max = lite_max * q_mult if raw else lite_max
         if cutlass.const_expr(not self.lite):
             for blk in cutlass.range_constexpr(TILE // SF_VEC):
                 base = blk * SF_VEC
@@ -2716,6 +2717,7 @@ class BlackwellTefAttentionForward:
                     orig_full_ptr,
                     orig_empty_ptr,
                     orig_base,
+                    Float32(1.0) / q_mult if self.tc_bias else None,
                 )
             value_args_ = (q_mult, lane, qk_sf_inplace_producer, lite_args)
             atom_args = (
@@ -2790,7 +2792,7 @@ class BlackwellTefAttentionForward:
         """Exact score of `key` of this tile for this thread's row: the BF16 dot of the original
         query and key rows times scale, minus q_shift. Waits for the tile of original key rows
         and hands it back."""
-        sQO, sKO, q_shift, scale, full_ptr, empty_ptr, base = lite_args
+        sQO, sKO, q_shift, scale, full_ptr, empty_ptr, base, unit = lite_args
         count = base + kv_tile
         slot = count % 2
         cute.arch.mbarrier_wait(full_ptr + slot, (count // 2) % 2)
@@ -2807,7 +2809,9 @@ class BlackwellTefAttentionForward:
             )
         dot = (sums[0] + sums[1]) + (sums[2] + sums[3])
         cute.arch.mbarrier_arrive(empty_ptr + slot)
-        return dot * scale - q_shift
+        exact = dot * scale - q_shift
+        # With the bias in the accumulator the scores stay in its units.
+        return exact * unit if unit is not None else exact
 
     def stage_query_row(self, sQO, gQ, slot):
         """Copy one original query row into its shared-memory slot."""

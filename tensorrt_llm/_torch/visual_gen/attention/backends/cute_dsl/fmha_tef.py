@@ -454,12 +454,13 @@ def cute_dsl_fmha_tef_fwd(
     recomputed in FP32 from the original rows; it must be 0 for paired inputs
     (`tef_produce(..., pair=True)`). With `tc_bias` the tensor core adds the bias to the
     scores instead of the softmax threads; by default it does whenever there are no exact
-    keys. With `exact_score_only` (one exact key, FP8 P and V) the exact key keeps its exact
-    score but its value row goes through the PV product. `o` must not alias any input.
+    keys or with `exact_score_only`. With `exact_score_only` (one exact key, FP8 P and V)
+    the exact key keeps its exact score but its value row goes through the PV product. `o`
+    must not alias any input.
     """
     _check_cute_runtime_available()
     if tc_bias is None:
-        tc_bias = exact_keys == 0
+        tc_bias = exact_keys == 0 or exact_score_only
     batch, num_queries, heads_q, head_dim = inputs.q.shape
     _, num_keys, heads_k, _ = inputs.k.shape
     keys_padded = num_keys + -num_keys % TILE
