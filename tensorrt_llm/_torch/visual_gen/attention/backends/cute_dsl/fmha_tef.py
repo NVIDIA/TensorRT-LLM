@@ -386,6 +386,7 @@ class _CacheKey(NamedTuple):
     pair: bool
     pv_fp8: bool
     tc_bias: bool
+    exact_score_only: bool
     is_persistent: bool
     out_dtype: torch.dtype
     gpu_arch_str: str
@@ -445,6 +446,7 @@ def cute_dsl_fmha_tef_fwd(
     exact_keys: int,
     is_persistent: bool = True,
     tc_bias: bool | None = None,
+    exact_score_only: bool = False,
 ) -> None:
     """Full attention on `inputs`, written to `o` ((B, S_q, H_q, D), BF16 or FP32).
 
@@ -452,7 +454,8 @@ def cute_dsl_fmha_tef_fwd(
     recomputed in FP32 from the original rows; it must be 0 for paired inputs
     (`tef_produce(..., pair=True)`). With `tc_bias` the tensor core adds the bias to the
     scores instead of the softmax threads; by default it does whenever there are no exact
-    keys. `o` must not alias any input.
+    keys. With `exact_score_only` (one exact key, FP8 P and V) the exact key keeps its exact
+    score but its value row goes through the PV product. `o` must not alias any input.
     """
     _check_cute_runtime_available()
     if tc_bias is None:
@@ -531,6 +534,7 @@ def cute_dsl_fmha_tef_fwd(
         inputs.pair,
         inputs.pv_fp8,
         tc_bias,
+        exact_score_only,
         is_persistent,
         o.dtype,
         _get_gpu_arch(o.device),
@@ -540,7 +544,7 @@ def cute_dsl_fmha_tef_fwd(
         logger.info(f"Compiling CuTe DSL TEF attention kernel for {key} ...")
         compiled = cute.compile(
             BlackwellTefAttentionForward(
-                exact_keys, is_persistent, inputs.pair, inputs.pv_fp8, tc_bias
+                exact_keys, is_persistent, inputs.pair, inputs.pv_fp8, tc_bias, exact_score_only
             ),
             *launch_args,
         )
@@ -560,6 +564,7 @@ def bench_prepare(
     pair: bool = False,
     pv_fp8: bool = False,
     tc_bias: bool | None = None,
+    exact_score_only: bool = False,
 ) -> Callable[[], None]:
     """Prepare (B, S, H, D) BF16 inputs and return a function that issues only the kernel
     launch: `n` exact keys per tile, or the paired variant (then `n` must be 0)."""
@@ -567,4 +572,6 @@ def bench_prepare(
         raise ValueError(f"Inputs q {tuple(q.shape)}, k {tuple(k.shape)} do not match the heads.")
     inputs = tef_produce(q, k, v, pair, pv_fp8)
     out = torch.empty_like(q)
-    return lambda: cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=n, tc_bias=tc_bias)
+    return lambda: cute_dsl_fmha_tef_fwd(
+        inputs, out, exact_keys=n, tc_bias=tc_bias, exact_score_only=exact_score_only
+    )

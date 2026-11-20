@@ -56,7 +56,9 @@ def _reference(reference: torch.Tensor, tile_max: torch.Tensor, pv_fp8: bool) ->
     return torch.where(tile_max > reference, tile_max + margin, reference)
 
 
-def _model(quantized: TefQuantized, exact_keys: int) -> tuple[torch.Tensor, torch.Tensor]:
+def _model(
+    quantized: TefQuantized, exact_keys: int, exact_score_only: bool = False
+) -> tuple[torch.Tensor, torch.Tensor]:
     """The kernel's arithmetic in FP32 from the logical operands.
 
     Returns the (B, S_q, H_q, D) result and a (B, S_q, H_q) mask of rows where the choice of
@@ -94,6 +96,13 @@ def _model(quantized: TefQuantized, exact_keys: int) -> tuple[torch.Tensor, torc
             runner_up = scores.amax(-1, keepdim=True)
             ambiguous |= (best - runner_up) < _TIE_GAP * (1 + best.abs())
             chosen.append(index)
+        if exact_score_only:
+            # The exact key stays among the scores with its exact value.
+            (index,) = chosen
+            k_row = k[:, :, keys].gather(2, index.expand(-1, -1, -1, k.shape[-1]))
+            exact = (q * k_row).sum(-1, keepdim=True) * quantized.scale - q_shift
+            scores = scores.scatter(-1, index, exact)
+            chosen = []
         newmax = _reference(maximum, scores.amax(-1, keepdim=True), quantized.pv_fp8)
         newmax = newmax.masked_fill(newmax == -torch.inf, 0.0)
         carry = (maximum - newmax).exp()
@@ -207,26 +216,30 @@ def _total_error(a: torch.Tensor, b: torch.Tensor) -> float:
     return ((a - b).norm() / b.norm().clamp_min(1e-20)).item()
 
 
-def _run(quantized: TefQuantized, exact_keys: int, dtype: torch.dtype) -> torch.Tensor:
+def _run(
+    quantized: TefQuantized, exact_keys: int, dtype: torch.dtype, exact_score_only: bool = False
+) -> torch.Tensor:
     """Kernel output for the quantized operands (the paired kernel when they are paired)."""
     out = torch.full(quantized.q.shape, torch.nan, dtype=dtype, device=quantized.q.device)
-    cute_dsl_fmha_tef_fwd(tef_pack(quantized), out, exact_keys=exact_keys)
+    cute_dsl_fmha_tef_fwd(
+        tef_pack(quantized), out, exact_keys=exact_keys, exact_score_only=exact_score_only
+    )
     torch.cuda.synchronize()
     return out
 
 
-def compare(kind, shape, exact_keys, seed=0, pair=False, pv_fp8=False):
+def compare(kind, shape, exact_keys, seed=0, pair=False, pv_fp8=False, exact_score_only=False):
     """Run one case; returns the statistics the tests assert on."""
     torch.backends.cuda.matmul.allow_tf32 = False
     q, k, v = _inputs(kind, *shape, seed)
     quantized = tef_quantize(q, k, v, pair, pv_fp8)
-    got = _run(quantized, exact_keys, torch.float32)
+    got = _run(quantized, exact_keys, torch.float32, exact_score_only)
     assert torch.isfinite(got).all()
     if pair:
         model = _model_pair(quantized)
         ambiguous = torch.zeros(model.shape[:3], dtype=torch.bool, device=model.device)
     else:
-        model, ambiguous = _model(quantized, exact_keys)
+        model, ambiguous = _model(quantized, exact_keys, exact_score_only)
     exact = _attention_fp64(q, k, v)
     row_error = _row_error(got, model)
     settled = ~ambiguous
@@ -310,8 +323,24 @@ def test_paired_fp8_pv_kernel_matches_model_inputs(kind) -> None:
     _assert_matches(kind, (2, 200, 330, 4, 2), 0, pair=True, pv_fp8=True)
 
 
-def _assert_matches(kind, shape, exact_keys, pair=False, pv_fp8=False) -> None:
-    stats = compare(kind, shape, exact_keys, pair=pair, pv_fp8=pv_fp8)
+@pytest.mark.parametrize("shape", SHAPES, ids=lambda s: "x".join(map(str, s)))
+def test_exact_score_only_kernel_matches_model_shapes(shape) -> None:
+    _require_blackwell()
+    _assert_matches("gaussian", shape, 1, pv_fp8=True, exact_score_only=True)
+
+
+@pytest.mark.parametrize("kind", KINDS[1:])
+def test_exact_score_only_kernel_matches_model_inputs(kind) -> None:
+    _require_blackwell()
+    _assert_matches(kind, (2, 200, 330, 4, 2), 1, pv_fp8=True, exact_score_only=True)
+
+
+def _assert_matches(
+    kind, shape, exact_keys, pair=False, pv_fp8=False, exact_score_only=False
+) -> None:
+    stats = compare(
+        kind, shape, exact_keys, pair=pair, pv_fp8=pv_fp8, exact_score_only=exact_score_only
+    )
     # The kernel takes its probabilities in FP16 with an approximate exp2, which the FP32
     # model does not reproduce code for code: a row differs from the model by code steps of
     # single keys, and is as close to exact attention as the model.
