@@ -350,10 +350,51 @@ def test_prepare_journal_exhausts_deadline(
     assert [route for route, _ in engine.calls] == ["status"]
 
 
+@pytest.mark.parametrize("recovers", [True, False])
+def test_source_requires_fresh_fence(endpoint: tuple[int, Engine], recovers: bool) -> None:
+    port, engine = endpoint
+    reads = 0
+
+    def fence(route: str, data: dict) -> tuple[int, dict]:
+        nonlocal reads
+        if route == "status" and data["stage"] == "capture_safe":
+            reads += 1
+            data["readiness"]["capture_safe"] = recovers and reads == 2
+        return 200, data
+
+    engine.response = fence
+    control = client.EngineClient(port, KEY)
+    if recovers:
+        control.prepare("template", 10, PROBE, before_dispatch=lambda: None)
+        # Positive source TTL, no new capture ACK: the target still needs full validation.
+        control.validate_and_activate(IDENTITY, "restore", "final-host-result", PROBE, 10)
+        assert [r for r, _ in engine.calls if r != "status"] == [
+            "prepare_capture",
+            "validate_runtime",
+            "activate",
+            "ready",
+        ]
+    else:
+        with pytest.raises(RuntimeError, match="readiness"):
+            control.prepare("template", 10, PROBE, before_dispatch=lambda: None)
+        assert reads == 2
+        assert [r for r, _ in engine.calls if r != "status"] == ["prepare_capture"]
+
+
 @pytest.mark.parametrize(
-    "fault", ["tp2", "expired", "wrong_source", "in_progress", "wrong_op", "wrong_rank"]
+    ("fault", "expected_calls"),
+    [
+        ("tp2", ["status"]),
+        ("expired", ["status", "prepare_capture", "status"]),
+        ("wrong_source", ["status", "prepare_capture", "status"]),
+        ("in_progress", ["status", "prepare_capture"]),
+        ("wrong_op", ["status", "prepare_capture", "status"]),
+        ("wrong_rank", ["status", "prepare_capture"]),
+    ],
 )
-def test_no_capture_from_stale_evidence(endpoint: tuple[int, Engine], fault: str) -> None:
+def test_no_capture_from_stale_evidence(
+    endpoint: tuple[int, Engine], fault: str, expected_calls: list[str]
+) -> None:
     """Reject stale source state, ambiguous preparation, and non-TP1 evidence."""
     port, engine = endpoint
 
@@ -377,9 +418,7 @@ def test_no_capture_from_stale_evidence(endpoint: tuple[int, Engine], fault: str
     engine.response = corrupt
     with pytest.raises(RuntimeError):
         client.EngineClient(port, KEY).prepare("template", 10, PROBE, before_dispatch=lambda: None)
-    assert not any(route == "activate" for route, _ in engine.calls)
-    if fault == "tp2":
-        assert [route for route, _ in engine.calls] == ["status"]
+    assert [route for route, _ in engine.calls] == expected_calls
 
 
 @pytest.mark.parametrize(
@@ -488,7 +527,7 @@ def test_bad_inputs_never_bind_restore(
 
 
 def test_http_failures_are_private(
-    endpoint: tuple[int, Engine], capsys: pytest.CaptureFixture
+    endpoint: tuple[int, Engine], capfd: pytest.CaptureFixture[str]
 ) -> None:
     """Neither rejected authentication nor redirects expose server-controlled text or credentials."""
     port, engine = endpoint
@@ -501,5 +540,5 @@ def test_http_failures_are_private(
     with pytest.raises(RuntimeError, match=r"^Checkpoint HTTP 307\.$"):
         client.EngineClient(port, KEY).prepare("template", 10, PROBE, before_dispatch=lambda: None)
     assert [route for route, _ in engine.calls] == ["status"]
-    out, err = capsys.readouterr()
+    out, err = capfd.readouterr()
     assert not out and not err

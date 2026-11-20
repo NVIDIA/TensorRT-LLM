@@ -122,10 +122,18 @@ def peers(coordinator: ModuleType, monkeypatch: pytest.MonkeyPatch) -> Mock:
     peers.restore.side_effect = restored
 
     def run(
-        argv: list[Path], *, input: bytes, stdout: int, env: dict, timeout: float, check: bool
+        argv: list[Path],
+        *,
+        input: bytes,
+        stdout: int,
+        env: dict,
+        timeout: float,
+        check: bool,
+        start_new_session: bool,
     ) -> subprocess.CompletedProcess:
         request = json.loads(input)
         assert argv == [ADAPTER] and stdout == subprocess.PIPE and check
+        assert start_new_session
         assert env == {"PATH": os.defpath}
         assert KEY.encode() not in input
         assert set(request) == {
@@ -199,6 +207,99 @@ def test_capture_then_two_distinct_restores(capture, restore, peers: Mock, tmp_p
             call.engine().validate_and_activate(IDENTITY, session, session, PROBE, ANY),
             call.publish(session, target=target),
         ]
+
+
+def test_bundled_backend_does_not_need_an_external_executable(
+    coordinator: ModuleType, tmp_path: Path
+) -> None:
+    host = coordinator.Host()
+    assert host.command[3:] == [
+        Path(coordinator.__file__).with_name("docker_adapter.py"),
+        "--deployment",
+        coordinator.DEFAULT_DEPLOYMENT,
+    ]
+    config = tmp_path / "deployment.json"
+    assert coordinator.Host(deployment=config).command[-1] == config
+    with pytest.raises(ValueError, match="not both"):
+        coordinator.Host(ADAPTER, deployment=config)
+    with pytest.raises(ValueError, match="absolute"):
+        coordinator.Host(deployment=Path("relative.json"))
+
+
+@pytest.mark.parametrize(
+    "gate", ["no-journal", "no-ack", "wrong-attempt", "unconfirmed", "wrong-container", "ok"]
+)
+def test_fresh_request_requires_both_publication_records(
+    coordinator: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gate: str
+) -> None:
+    attempt, target = "1" * 32, TARGETS[0]
+    journal = tmp_path / TEMPLATE / attempt
+    (tmp_path / TEMPLATE).mkdir(mode=0o700)
+    journal.mkdir(mode=0o700)
+    if gate != "no-journal":
+        coordinator._save(journal / "publishing.json", {"target": target})
+        coordinator._save(journal / "published.json", {"target": target})
+        if gate != "no-ack":
+            coordinator._save(
+                journal / "publication-acknowledged.json",
+                {"attempt": TEMPLATE if gate == "wrong-attempt" else attempt, "target": target},
+            )
+    host = Mock(bundled=True)
+    host.call.return_value = {
+        "published": gate != "unconfirmed",
+        "target": target,
+        "control_port": 8000,
+        "control_container": SOURCE if gate == "wrong-container" else target,
+    }
+    request = Mock(return_value=[31, 32])
+    monkeypatch.setattr(coordinator, "generate_tokens", request)
+    args = (tmp_path, TEMPLATE, target, host, "Qwen3", [7], 2, BUDGET)
+    if gate == "ok":
+        assert coordinator.generate(*args) == [31, 32]
+        request.assert_called_once_with(target, 8000, "Qwen3", [7], 2, ANY)
+    else:
+        with pytest.raises((ValueError, RuntimeError)):
+            coordinator.generate(*args)
+        request.assert_not_called()
+    if gate in ("no-journal", "no-ack", "wrong-attempt"):
+        host.call.assert_not_called()
+    else:
+        host.call.assert_called_once_with("resolve", attempt, TEMPLATE, ANY, target=target)
+
+
+def test_bundled_engine_channel_uses_only_the_verified_container(
+    coordinator: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = Mock()
+    monkeypatch.setattr(coordinator, "EngineClient", engine)
+    host = coordinator.Host()
+    for invalid in ({}, {"control_container": TARGETS[0]}):
+        with pytest.raises(RuntimeError, match="owned container"):
+            host.engine({"control_port": 8000, **invalid}, SOURCE, KEY)
+    engine.assert_not_called()
+    host.engine({"control_port": 8000, "control_container": SOURCE}, SOURCE, KEY)
+    engine.assert_called_once_with(8000, KEY, container=SOURCE)
+
+
+def test_missing_deployment_rejects_capture_before_source_mutation(
+    coordinator: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Execute the shipped adapter process; no site driver or GPU is required for preflight."""
+    for key in ("SLURM_JOB_ID", "KUBERNETES_SERVICE_HOST"):
+        monkeypatch.delenv(key, raising=False)
+    engine = Mock()
+    monkeypatch.setattr(coordinator, "EngineClient", engine)
+    missing = tmp_path / "deployment.json"
+    with pytest.raises(subprocess.CalledProcessError):
+        coordinator.capture(
+            tmp_path, TEMPLATE, SOURCE, PROBE, coordinator.Host(deployment=missing), KEY, BUDGET
+        )
+    engine.assert_not_called()
+    assert not (tmp_path / TEMPLATE).exists()
+    assert str(missing) in capfd.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -318,8 +419,8 @@ def test_uncertain_manifest_save_blocks_restore(
     pending = directory / "pending-capture.json"
     save = coordinator._save
 
-    def save_then_fail(path: Path, record: dict) -> None:
-        save(path, record)
+    def save_then_fail(path: Path, record: dict, **kwargs) -> None:
+        save(path, record, **kwargs)
         if path == manifest:
             assert pending.is_file()
             raise OSError("manifest save unconfirmed")
@@ -417,6 +518,384 @@ def test_lost_publish_reply_blocks_another_attempt(
     with pytest.raises(FileExistsError):
         restore()
     assert not peers.mock_calls
+
+
+@pytest.mark.parametrize("marker", ["SLURM_JOB_ID", "KUBERNETES_SERVICE_HOST"])
+def test_bundled_host_refuses_managed_environment_before_dispatch(coordinator, monkeypatch, marker):
+    monkeypatch.setenv(marker, "set")
+    run = Mock()
+    monkeypatch.setattr(coordinator.subprocess, "run", run)
+    with pytest.raises(ValueError, match="standalone host"):
+        coordinator.Host().call("bind_source", TEMPLATE, TEMPLATE, time.monotonic() + BUDGET)
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("command,attempt", [("capture", TEMPLATE), ("restore", "f" * 32)])
+def test_reconcile_does_not_assume_missing_journal_means_no_dispatch(
+    coordinator, tmp_path, command, attempt
+):
+    txn = partial(coordinator._transaction, tmp_path, tmp_path, TEMPLATE)
+    with pytest.raises(TimeoutError), txn(command, BUDGET) as claim:
+        claim(attempt, command)
+        raise TimeoutError("no local journal")
+    host = Mock()
+    with pytest.raises(RuntimeError, match="journal is missing"), txn("reconcile", BUDGET):
+        coordinator._reconcile(tmp_path, tmp_path, TEMPLATE, BUDGET, host)
+    assert (tmp_path / "pending-operation.json").is_file()
+    host.call.assert_not_called()
+
+
+@pytest.mark.parametrize("stop", ["after-claim", "before-promotion", "after-promotion"])
+def test_reconcile_restore_claim_at_dispatch_boundary(
+    coordinator, tmp_path, capture, restore, peers, stop
+):
+    capture()
+    txn = partial(coordinator._transaction, tmp_path, tmp_path, TEMPLATE)
+    with pytest.raises(InterruptedError), txn("restore", BUDGET) as claim:
+
+        def interrupt(attempt: str, phase: str) -> None:
+            if stop == "before-promotion" and phase == "restore":
+                raise InterruptedError
+            claim(attempt, phase)
+            if stop == "after-claim" or phase == "restore":
+                raise InterruptedError
+
+        restore(claim=interrupt)
+    peers.restore.assert_not_called()
+    host = Mock(bundled=True)
+    host.call.return_value = {"contained": True}
+    record = tmp_path / "pending-operation.json"
+    attempt = json.loads(record.read_bytes())["attempt"]
+    with txn("reconcile", BUDGET):
+        outcome = coordinator._reconcile(tmp_path, tmp_path, TEMPLATE, BUDGET, host)
+    if stop == "after-promotion":
+        assert outcome == "contained"
+        host.call.assert_called_once_with("discard", attempt, TEMPLATE, ANY)
+    else:
+        assert outcome == "restore not dispatched"
+        host.call.assert_not_called()
+    assert not record.exists()
+    assert not (tmp_path / TEMPLATE / "active-restore.json").exists()
+    assert restore() == TARGETS[0]
+
+
+def test_bundled_failure_does_not_start_cleanup_without_operator(coordinator):
+    host = Mock(bundled=True)
+    assert not coordinator._contain(host, TEMPLATE, TEMPLATE)
+    host.call.assert_not_called()
+
+
+def test_deployment_lock_precedes_preflight_and_spans_state_roots(coordinator, tmp_path):
+    other = tmp_path / "other"
+    other.mkdir(mode=0o700)
+    txn = coordinator._transaction
+    with txn(tmp_path, tmp_path, TEMPLATE, "capture", BUDGET):
+        for command in ("capture", "restore", "generate", "reconcile"):
+            with (
+                pytest.raises(RuntimeError, match="busy"),
+                txn(tmp_path, other, "e" * 32, command, BUDGET),
+            ):
+                pytest.fail("contending command reached preflight")
+    assert list(other.iterdir()) == []
+
+
+def test_reconcile_capture_needs_confirmed_containment(coordinator, tmp_path, capture, peers):
+    txn = partial(coordinator._transaction, tmp_path, tmp_path)
+    peers.capture.side_effect = TimeoutError("late hash")
+    peers.discard.return_value = {"contained": False}
+    with pytest.raises(TimeoutError), txn(TEMPLATE, "capture", BUDGET) as claim:
+        capture(claim=claim)
+    marker = tmp_path / "pending-operation.json"
+    assert marker.exists()
+    assert not (tmp_path / TEMPLATE / "manifest.json").exists()
+    with (
+        pytest.raises(RuntimeError, match="another state root or template"),
+        txn("1" * 32, "reconcile", BUDGET),
+    ):
+        coordinator._reconcile(tmp_path, tmp_path, "1" * 32, BUDGET, coordinator.Host(ADAPTER))
+    with pytest.raises(RuntimeError, match="Unconfirmed"), txn("1" * 32, "capture", BUDGET):
+        pytest.fail("different template bypassed an uncertain deployment")
+    host = coordinator.Host(ADAPTER)
+    with pytest.raises(RuntimeError, match="containment"), txn(TEMPLATE, "reconcile", BUDGET):
+        coordinator._reconcile(tmp_path, tmp_path, TEMPLATE, BUDGET, host)
+    assert marker.exists()
+    peers.discard.return_value = {"contained": True}
+    with txn(TEMPLATE, "reconcile", BUDGET):
+        assert coordinator._reconcile(tmp_path, tmp_path, TEMPLATE, BUDGET, host) == "contained"
+    assert not marker.exists()
+    assert (tmp_path / TEMPLATE / "pending-capture.json").exists()
+
+
+def test_reconcile_cannot_adopt_a_host_only_publish(coordinator, tmp_path, capture, restore, peers):
+    capture()
+    peers.publish.side_effect = TimeoutError("lost publish receipt")
+    txn = partial(coordinator._transaction, tmp_path, tmp_path, TEMPLATE)
+    with pytest.raises(TimeoutError), txn("restore", BUDGET) as claim:
+        restore(claim=claim)
+    attempt = peers.restore.call_args.args[0]
+    host = Mock(bundled=True)
+    host.call.return_value = {
+        "published": True,
+        "target": TARGETS[0],
+        "control_container": TARGETS[0],
+    }
+
+    def reconcile():
+        with txn("reconcile", BUDGET):
+            return coordinator._reconcile(tmp_path, tmp_path, TEMPLATE, BUDGET, host)
+
+    with pytest.raises(RuntimeError, match="original deadline"):
+        reconcile()
+    with pytest.raises(RuntimeError, match="blocked"):
+        coordinator.generate(tmp_path, TEMPLATE, TARGETS[0], host, "model", [1], 1, BUDGET)
+    host.call.assert_not_called()
+    assert (tmp_path / "pending-operation.json").exists()
+    assert (tmp_path / TEMPLATE / "active-restore.json").exists()
+    assert not (tmp_path / TEMPLATE / attempt / "published.json").exists()
+    assert not (tmp_path / TEMPLATE / attempt / "publication-acknowledged.json").exists()
+
+
+@pytest.mark.parametrize("matching", [True, False])
+def test_reconcile_interrupted_publication_cleanup_resolves_only(
+    coordinator, tmp_path, capture, restore, peers, monkeypatch, matching
+) -> None:
+    capture()
+    txn = partial(coordinator._transaction, tmp_path, tmp_path, TEMPLATE)
+    active = tmp_path / TEMPLATE / "active-restore.json"
+    unlink = Path.unlink
+
+    def interrupt(path: Path, *, missing_ok: bool = False) -> None:
+        if path == active:
+            raise InterruptedError("cleanup interrupted")
+        unlink(path, missing_ok=missing_ok)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", interrupt)
+        with (
+            pytest.raises(InterruptedError, match="cleanup interrupted"),
+            txn("restore", BUDGET) as claim,
+        ):
+            restore(claim=claim)
+    target = TARGETS[0]
+    attempt = json.loads(active.read_bytes())["attempt"]
+    ack = active.parent / attempt / "publication-acknowledged.json"
+    assert json.loads(ack.read_bytes()) == {"attempt": attempt, "target": target}
+    peers.publish.assert_called_once_with(attempt, target=target)
+    peers.discard.assert_not_called()
+    host = Mock(bundled=True)
+    if not matching:
+        ack.write_text(json.dumps({"attempt": attempt, "target": TARGETS[1]}))
+        with pytest.raises(RuntimeError, match="original deadline"), txn("reconcile", BUDGET):
+            coordinator._reconcile(tmp_path, tmp_path, TEMPLATE, BUDGET, host)
+        host.call.assert_not_called()
+    else:
+        host.call.return_value = {"published": False}
+        with (
+            pytest.raises(RuntimeError, match="Host publication is unconfirmed"),
+            txn("reconcile", BUDGET),
+        ):
+            coordinator._reconcile(tmp_path, tmp_path, TEMPLATE, BUDGET, host)
+        host.call.assert_called_once_with("resolve", attempt, TEMPLATE, ANY, target=target)
+    assert active.exists() and (tmp_path / "pending-operation.json").exists()
+    host.call.reset_mock()
+    with pytest.raises(RuntimeError, match="blocked"):
+        coordinator.generate(tmp_path, TEMPLATE, target, host, "model", [1], 1, BUDGET)
+    host.call.assert_not_called()
+    if matching:
+        host.call.return_value = {"published": True, "target": target, "control_container": target}
+        with txn("reconcile", BUDGET):
+            assert (
+                coordinator._reconcile(tmp_path, tmp_path, TEMPLATE, BUDGET, host)
+                == f"confirmed existing publication: {target}"
+            )
+        host.call.assert_called_once_with("resolve", attempt, TEMPLATE, ANY, target=target)
+        assert not active.exists() and not (tmp_path / "pending-operation.json").exists()
+        host.call.return_value["control_port"] = 8000
+        request = Mock(return_value=[23])
+        monkeypatch.setattr(coordinator, "generate_tokens", request)
+        assert coordinator.generate(tmp_path, TEMPLATE, target, host, "model", [1], 1, BUDGET) == [
+            23
+        ]
+        request.assert_called_once_with(target, 8000, "model", [1], 1, ANY)
+
+
+def test_lost_preflight_reply_fences_other_template_without_killing_source(coordinator, tmp_path):
+    host = Mock(bundled=True)
+    host.call.side_effect = [
+        TimeoutError("lost inspect reply"),
+        {"preflight_retired": False},
+        {"preflight_retired": True},
+    ]
+    txn = partial(coordinator._transaction, tmp_path, tmp_path)
+    with pytest.raises(TimeoutError), txn(TEMPLATE, "capture", BUDGET) as claim:
+        coordinator.capture(tmp_path, TEMPLATE, SOURCE, PROBE, host, KEY, BUDGET, claim=claim)
+    host.engine.assert_not_called()
+    with pytest.raises(RuntimeError, match="Unconfirmed"), txn("0" * 32, "capture", BUDGET):
+        pytest.fail("another source was admitted with an unresolved inspect helper")
+    with (
+        pytest.raises(RuntimeError, match="retirement is unconfirmed"),
+        txn(TEMPLATE, "reconcile", BUDGET),
+    ):
+        coordinator._reconcile(tmp_path, tmp_path, TEMPLATE, BUDGET, host)
+    with txn(TEMPLATE, "reconcile", BUDGET):
+        assert coordinator._reconcile(tmp_path, tmp_path, TEMPLATE, BUDGET, host).startswith(
+            "preflight retired"
+        )
+    assert [op.args[0] for op in host.call.call_args_list] == [
+        "bind_source",
+        "retire_preflight",
+        "retire_preflight",
+    ]
+
+
+@pytest.mark.parametrize(
+    "operation, record",
+    [("capture", "manifest.json"), ("capture", "pending-removed"), ("restore", "published.json")],
+)
+def test_fsync_that_crosses_deadline_cannot_publish(
+    coordinator, tmp_path, capture, restore, peers, monkeypatch, operation, record
+):
+    if operation == "restore":
+        capture()
+    clock = time.monotonic
+    sync = coordinator._sync_dir
+    late = False
+
+    def slow_sync(directory):
+        nonlocal late
+        sync(directory)
+        if record == "pending-removed":
+            late |= (directory / "manifest.json").exists() and not (
+                directory / "pending-capture.json"
+            ).exists()
+        elif (directory / record).exists():
+            late = True
+
+    monkeypatch.setattr(coordinator, "_sync_dir", slow_sync)
+    monkeypatch.setattr(time, "monotonic", lambda: clock() + (BUDGET * 2 if late else 0))
+    txn = partial(coordinator._transaction, tmp_path, tmp_path, TEMPLATE)
+    with pytest.raises(TimeoutError), txn(operation, BUDGET) as claim:
+        (capture if operation == "capture" else restore)(claim=claim)
+    directory = tmp_path / TEMPLATE
+    if operation == "capture":
+        assert (directory / "pending-capture.json").exists() == (record == "manifest.json")
+        assert not (directory / "capture-committed.json").exists()
+        with pytest.raises(RuntimeError, match="publication is unconfirmed"):
+            restore()
+        if record == "pending-removed":
+            host = Mock(bundled=True)
+            with (
+                pytest.raises(RuntimeError, match="publication is unconfirmed"),
+                txn("reconcile", BUDGET),
+            ):
+                coordinator._reconcile(tmp_path, tmp_path, TEMPLATE, BUDGET, host)
+            host.call.assert_not_called()
+            assert (tmp_path / "pending-operation.json").exists()
+    else:
+        assert (directory / "active-restore.json").exists()
+        journal = directory / peers.restore.call_args.args[0]
+        assert (journal / "published.json").is_file()
+        assert not (journal / "publication-acknowledged.json").exists()
+        host = Mock(bundled=True)
+        with pytest.raises(RuntimeError, match="original deadline"), txn("reconcile", BUDGET):
+            coordinator._reconcile(tmp_path, tmp_path, TEMPLATE, BUDGET, host)
+        with pytest.raises(RuntimeError, match="blocked"):
+            coordinator.generate(tmp_path, TEMPLATE, TARGETS[0], host, "model", [1], 1, BUDGET)
+        host.call.assert_not_called()
+
+
+@pytest.mark.parametrize("proof", ["missing", "mismatched", "visible"])
+def test_capture_proof_write_error_requires_matching_commit(
+    coordinator, tmp_path, capture, restore, monkeypatch, proof
+) -> None:
+    txn = partial(coordinator._transaction, tmp_path, tmp_path, TEMPLATE)
+    commit = tmp_path / TEMPLATE / "capture-committed.json"
+    save = coordinator._save
+
+    def fail_proof(path: Path, record: dict, **kwargs) -> None:
+        if path != commit or proof != "missing":
+            save(path, record, **kwargs)
+        if path == commit:
+            raise OSError("proof write unconfirmed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(coordinator, "_save", fail_proof)
+        with (
+            pytest.raises(OSError, match="proof write unconfirmed"),
+            txn("capture", BUDGET) as claim,
+        ):
+            capture(claim=claim)
+    host = Mock(bundled=True)
+    if proof == "visible":
+        assert json.loads(commit.read_bytes()) == {"attempt": TEMPLATE, "artifact_digest": DIGEST}
+        with txn("reconcile", BUDGET):
+            assert (
+                coordinator._reconcile(tmp_path, tmp_path, TEMPLATE, BUDGET, host)
+                == "capture committed"
+            )
+    else:
+        if proof == "mismatched":
+            commit.write_text(json.dumps({"attempt": TEMPLATE, "artifact_digest": "0" * 64}))
+        with pytest.raises(RuntimeError, match="publication is unconfirmed"):
+            restore()
+        with (
+            pytest.raises(RuntimeError, match="publication is unconfirmed"),
+            txn("reconcile", BUDGET),
+        ):
+            coordinator._reconcile(tmp_path, tmp_path, TEMPLATE, BUDGET, host)
+        assert (tmp_path / "pending-operation.json").exists()
+    host.call.assert_not_called()
+
+
+@pytest.mark.parametrize("can_record", [True, False])
+def test_publish_intent_timeout_requires_known_non_dispatch_to_discard(
+    coordinator, tmp_path, capture, peers, monkeypatch, can_record
+):
+    capture()
+    host = Mock(bundled=True)
+    host.call.side_effect = lambda op, attempt, template, deadline, **fields: getattr(peers, op)(
+        attempt, **fields
+    )
+    clock = time.monotonic
+    sync = coordinator._sync_dir
+    late = False
+
+    def slow_sync(directory: Path) -> None:
+        nonlocal late
+        sync(directory)
+        if (directory / "publishing.json").exists():
+            late = True
+
+    txn = partial(coordinator._transaction, tmp_path, tmp_path, TEMPLATE)
+    with monkeypatch.context() as patch:
+        patch.setattr(coordinator, "_sync_dir", slow_sync)
+        patch.setattr(time, "monotonic", lambda: clock() + (2 * BUDGET if late else 0))
+        if not can_record:
+            patch.setattr(Path, "rename", Mock(side_effect=OSError("cannot record non-dispatch")))
+        with (
+            pytest.raises(TimeoutError if can_record else OSError),
+            txn("restore", BUDGET) as claim,
+        ):
+            coordinator.restore(tmp_path, TEMPLATE, host, KEY, BUDGET, claim=claim)
+    attempt = peers.restore.call_args.args[0]
+    peers.publish.assert_not_called()
+    peers.discard.assert_not_called()
+    active = tmp_path / TEMPLATE / "active-restore.json"
+    assert active.is_file()
+    host.call.reset_mock()
+    if can_record:
+        not_sent = active.parent / attempt / "publish-not-sent.json"
+        assert json.loads(not_sent.read_bytes()) == {"target": TARGETS[0]}
+        with txn("reconcile", BUDGET):
+            assert coordinator._reconcile(tmp_path, tmp_path, TEMPLATE, BUDGET, host) == "contained"
+        host.call.assert_called_once_with("discard", attempt, TEMPLATE, ANY)
+        assert not active.exists()
+    else:
+        with pytest.raises(RuntimeError, match="original deadline"), txn("reconcile", BUDGET):
+            coordinator._reconcile(tmp_path, tmp_path, TEMPLATE, BUDGET, host)
+        host.call.assert_not_called()
+        assert active.exists()
+    assert (tmp_path / "pending-operation.json").exists() != can_record
 
 
 @pytest.mark.parametrize("reply", ["succeeded", "stale-attempt", "pending"])
