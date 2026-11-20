@@ -332,6 +332,7 @@ def test_mamba_kv_cache_params_separate_target_and_draft_masks():
 
 def test_kimi_kda_cache_params_preserve_qkv_and_fp32_state_geometry() -> None:
     config = SimpleNamespace(
+        architectures=["KimiLinearForCausalLM"],
         model_type="kimi_linear",
         num_hidden_layers=4,
         linear_attn_config={
@@ -365,6 +366,7 @@ def test_kimi_kda_cache_params_preserve_qkv_and_fp32_state_geometry() -> None:
 
 def _kimi_kda_hf_config() -> SimpleNamespace:
     return SimpleNamespace(
+        architectures=["KimiLinearForCausalLM"],
         model_type="kimi_linear",
         num_hidden_layers=4,
         linear_attn_config={
@@ -1593,6 +1595,11 @@ def test_v2_hybrid_incompatibility_fails_without_cpp_fallback(
         architectures=["Qwen3_5MoeForCausalLM"],
         num_hidden_layers=2,
         layer_types=["linear_attention", "full_attention"],
+        linear_key_head_dim=8,
+        linear_conv_kernel_dim=4,
+        linear_num_value_heads=4,
+        linear_num_key_heads=1,
+        linear_value_head_dim=8,
     )
     model_config = ModelConfig(
         pretrained_config=config,
@@ -9091,6 +9098,7 @@ def test_v2_kda_replay_estimate_reserves_the_fixed_pool(manager_cls):
         assert mgr._fixed_region_quota() == fixed_bytes
         # The manager's geometry: two KDA layers of 6 heads, K = V = 8, and a 4-tap convolution.
         config = Glm5NextTextConfig(
+            architectures=["Glm5NextForCausalLM"],
             num_hidden_layers=3,
             layer_types=["linear_attention", "linear_attention", "deepseek_sparse_attention"],
             kv_lora_rank=512,
