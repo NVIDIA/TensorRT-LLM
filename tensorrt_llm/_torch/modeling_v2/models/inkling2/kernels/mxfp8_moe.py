@@ -7,13 +7,14 @@ The routes `(token, slot)` that land on this rank's experts are grouped by exper
 bounded by `T * top_k / BLOCK_M + E`). Then:
 
 * `gemm1`: per block and 128 intermediate columns, `x^ @ gate^T` and `x^ @ up^T` (gate rows `2j`,
-  up rows `2j + 1` of `w13`), with the E4M3 weights and their UE8M0 scales expanded to bf16 in the
-  kernel (exactly: an E4M3 value times a power of two is a bf16 value), fp32 accumulation, then
-  SiTU and the MXFP8 rounding of the result per 32 columns; writes `h^` `[routes, I]` bf16.
-* `gemm2`: per block and 128 hidden columns, `h^ @ down^T` in fp32, times the route's weight,
-  added atomically into the fp32 output row of its token.
+  up rows `2j + 1` of `w13`) as block-scaled MMAs of the E4M3 values and their UE8M0 scales
+  (`tl.dot_scaled`, fp32 accumulation), then SiTU and the MXFP8 rounding of the result per 32
+  columns; writes `h^` `[routes, I]` as E4M3 values and exponents.
+* `gemm2`: per block and 128 hidden columns, `h^ @ down^T`, block-scaled likewise, times the
+  route's weight, added atomically into the fp32 output row of its token.
 
-`x^`, the MXFP8-rounded input, is computed once per call by the caller.
+The weight rows are the MMAs' M side and a block's routes their N side: a decode step's blocks
+hold a few routes each. `x^`, the MXFP8 input, is quantized once per call by the caller.
 
 Both activation roundings, `x^` (the caller's `mxfp8_quantize`) and `h^`, take the block scale
 `2^ceil(log2(amax / 448))`, as SGLang's Inkling 2 MoE does (`_mxfp8_block` in
@@ -80,14 +81,6 @@ def align_routes(
 
 
 @triton.jit
-def _dequant_tile(w_ptrs, s_ptrs, mask):
-    """E4M3 weights and their UE8M0 exponents -> bf16 (exact)."""
-    w = tl.load(w_ptrs, mask=mask, other=0.0).to(tl.float32)
-    e = tl.load(s_ptrs, mask=mask, other=127).to(tl.float32)
-    return (w * tl.exp2(e - 127.0)).to(tl.bfloat16)
-
-
-@triton.jit
 def _round_e4m3(x):
     """Round fp32 values in [-448, 448] to the nearest E4M3 value (ties to even), in fp32.
 
@@ -102,20 +95,24 @@ def _round_e4m3(x):
 @triton.jit
 def _gemm1_kernel(
     X,
+    XS,
     W13,
     S13,
     ROUTE,
     EXPERT,
-    H,
+    HQ,
+    HS,
     top_k,
     hidden,
     inter,
     stride_x,
+    stride_xs,
     stride_we,
     stride_wr,
     stride_se,
     stride_sr,
-    stride_h,
+    stride_hq,
+    stride_hs,
     gate_softcap,
     up_softcap,
     BLOCK_M: tl.constexpr,
@@ -133,33 +130,38 @@ def _gemm1_kernel(
     cols = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)  # intermediate columns j
     col_ok = cols < inter
     offs_k = tl.arange(0, BLOCK_K)
+    offs_s = tl.arange(0, BLOCK_K // 32)
     w_base = W13 + expert.to(tl.int64) * stride_we
     s_base = S13 + expert.to(tl.int64) * stride_se
-    acc_g = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-    acc_u = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    gate_rows = (2 * cols).to(tl.int64)
+    up_rows = gate_rows + 1
+    # Weights are the MMA's M side and the routes its N side: a step's blocks hold few routes.
+    acc_g = tl.zeros([BLOCK_N, BLOCK_M], dtype=tl.float32)
+    acc_u = tl.zeros([BLOCK_N, BLOCK_M], dtype=tl.float32)
     for k0 in range(0, hidden, BLOCK_K):
         k = k0 + offs_k
+        ks = k0 // 32 + offs_s
         x = tl.load(X + token[:, None] * stride_x + k[None, :], mask=row_ok[:, None], other=0.0)
-        gate_rows = (2 * cols).to(tl.int64)
-        mask = col_ok[:, None]
-        g = _dequant_tile(
-            w_base + gate_rows[:, None] * stride_wr + k[None, :],
-            s_base + gate_rows[:, None] * stride_sr + (k // 32)[None, :],
-            mask,
+        xs = tl.load(XS + token[:, None] * stride_xs + ks[None, :], mask=row_ok[:, None], other=127)
+        g = tl.load(w_base + gate_rows[:, None] * stride_wr + k[None, :], mask=col_ok[:, None])
+        gs = tl.load(
+            s_base + gate_rows[:, None] * stride_sr + ks[None, :], mask=col_ok[:, None], other=127
         )
-        u = _dequant_tile(
-            w_base + (gate_rows + 1)[:, None] * stride_wr + k[None, :],
-            s_base + (gate_rows + 1)[:, None] * stride_sr + (k // 32)[None, :],
-            mask,
+        u = tl.load(w_base + up_rows[:, None] * stride_wr + k[None, :], mask=col_ok[:, None])
+        us = tl.load(
+            s_base + up_rows[:, None] * stride_sr + ks[None, :], mask=col_ok[:, None], other=127
         )
-        acc_g += tl.dot(x, tl.trans(g))
-        acc_u += tl.dot(x, tl.trans(u))
+        xt = tl.trans(x)
+        acc_g = tl.dot_scaled(g, gs, "e4m3", xt, xs, "e4m3", acc=acc_g, fast_math=True)
+        acc_u = tl.dot_scaled(u, us, "e4m3", xt, xs, "e4m3", acc=acc_u, fast_math=True)
+    gate = tl.trans(acc_g)  # [BLOCK_M, BLOCK_N]
+    up = tl.trans(acc_u)
     h = (
         gate_softcap
-        * libdevice.tanh(acc_g / gate_softcap)
-        * tl.sigmoid(acc_g)
+        * libdevice.tanh(gate / gate_softcap)
+        * tl.sigmoid(gate)
         * up_softcap
-        * libdevice.tanh(acc_u / up_softcap)
+        * libdevice.tanh(up / up_softcap)
     )
     # MXFP8 rounding per 32 columns: scale 2^ceil(log2(amax / 448)), values to E4M3.
     groups = tl.reshape(h, [BLOCK_M, BLOCK_N // 32, 32])
@@ -174,17 +176,24 @@ def _gemm1_kernel(
     scale = tl.maximum((exponent << 23).to(tl.float32, bitcast=True), min_scale)
     inverse = tl.where(exponent == 0, max_inverse, 1.0 / scale)
     q = _round_e4m3(tl.clamp(groups * inverse[:, :, None], -448.0, 448.0))
-    h_hat = tl.reshape(q * scale[:, :, None], [BLOCK_M, BLOCK_N])
+    rows64 = rows.to(tl.int64)
     tl.store(
-        H + rows.to(tl.int64)[:, None] * stride_h + cols[None, :],
-        h_hat.to(tl.bfloat16),
+        HQ + rows64[:, None] * stride_hq + cols[None, :],
+        tl.reshape(q, [BLOCK_M, BLOCK_N]).to(tl.float8e4nv),
         mask=row_ok[:, None] & col_ok[None, :],
+    )
+    scale_cols = tl.program_id(1) * (BLOCK_N // 32) + tl.arange(0, BLOCK_N // 32)
+    tl.store(
+        HS + rows64[:, None] * stride_hs + scale_cols[None, :],
+        exponent.to(tl.uint8),
+        mask=row_ok[:, None] & (scale_cols < inter // 32)[None, :],
     )
 
 
 @triton.jit
 def _gemm2_kernel(
-    H,
+    HQ,
+    HS,
     W2,
     S2,
     ROUTE,
@@ -194,7 +203,8 @@ def _gemm2_kernel(
     top_k,
     hidden,
     inter,
-    stride_h,
+    stride_hq,
+    stride_hs,
     stride_we,
     stride_wr,
     stride_se,
@@ -211,35 +221,41 @@ def _gemm2_kernel(
     rows = block * BLOCK_M + tl.arange(0, BLOCK_M)
     route = tl.load(ROUTE + rows)
     row_ok = route >= 0
+    rows64 = rows.to(tl.int64)
     cols = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)  # hidden columns
     col_ok = cols < hidden
     offs_k = tl.arange(0, BLOCK_K)
+    offs_s = tl.arange(0, BLOCK_K // 32)
     w_base = W2 + expert.to(tl.int64) * stride_we
     s_base = S2 + expert.to(tl.int64) * stride_se
-    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    cols64 = cols.to(tl.int64)
+    acc = tl.zeros([BLOCK_N, BLOCK_M], dtype=tl.float32)
     for k0 in range(0, inter, BLOCK_K):
         k = k0 + offs_k
-        h = tl.load(
-            H + rows.to(tl.int64)[:, None] * stride_h + k[None, :], mask=row_ok[:, None], other=0.0
+        ks = k0 // 32 + offs_s
+        h = tl.load(HQ + rows64[:, None] * stride_hq + k[None, :], mask=row_ok[:, None], other=0.0)
+        hs = tl.load(
+            HS + rows64[:, None] * stride_hs + ks[None, :], mask=row_ok[:, None], other=127
         )
-        w = _dequant_tile(
-            w_base + cols.to(tl.int64)[:, None] * stride_wr + k[None, :],
-            s_base + cols.to(tl.int64)[:, None] * stride_sr + (k // 32)[None, :],
-            col_ok[:, None],
+        w = tl.load(w_base + cols64[:, None] * stride_wr + k[None, :], mask=col_ok[:, None])
+        ws = tl.load(
+            s_base + cols64[:, None] * stride_sr + ks[None, :], mask=col_ok[:, None], other=127
         )
-        acc += tl.dot(h, tl.trans(w))
+        acc = tl.dot_scaled(w, ws, "e4m3", tl.trans(h), hs, "e4m3", acc=acc, fast_math=True)
+    out = tl.trans(acc)  # [BLOCK_M, BLOCK_N]
     weight = tl.load(WEIGHTS + tl.where(row_ok, route, 0), mask=row_ok, other=0.0)
     token = tl.where(row_ok, route // top_k, 0).to(tl.int64)
     tl.atomic_add(
         OUT + token[:, None] * stride_out + cols[None, :],
-        acc * weight[:, None],
+        out * weight[:, None],
         mask=row_ok[:, None] & col_ok[None, :],
         sem="relaxed",
     )
 
 
 def grouped_mxfp8_moe(
-    x_hat: torch.Tensor,
+    x_q: torch.Tensor,
+    x_s: torch.Tensor,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     w13: torch.Tensor,
@@ -250,8 +266,9 @@ def grouped_mxfp8_moe(
     gate_softcap: float,
     up_softcap: float,
 ) -> torch.Tensor:
-    """`x_hat` `[T, H]` bf16 (MXFP8-rounded) -> fp32 `[T, H]`, this rank's experts' weighted sum."""
-    num_tokens, hidden = x_hat.shape
+    """`x_q` `[T, H]` E4M3 and `x_s` `[T, H / 32]` uint8 exponents (the MXFP8 input) -> fp32
+    `[T, H]`, this rank's experts' weighted sum."""
+    num_tokens, hidden = x_q.shape
     local, rows, _ = w13.shape
     inter = rows // 2
     if hidden % K_TILE or inter % K_TILE:
@@ -261,37 +278,43 @@ def grouped_mxfp8_moe(
             f"multiples of {K_TILE}"
         )
     top_k = topk_ids.shape[1]
-    out = torch.zeros(num_tokens, hidden, dtype=torch.float32, device=x_hat.device)
+    out = torch.zeros(num_tokens, hidden, dtype=torch.float32, device=x_q.device)
     if num_tokens == 0:
         return out
     route_of_row, expert_of_block, max_blocks = align_routes(topk_ids, local_expert_offset, local)
-    h = torch.empty(max_blocks * BLOCK_M, inter, dtype=torch.bfloat16, device=x_hat.device)
+    h_q = torch.empty(max_blocks * BLOCK_M, inter, dtype=torch.float8_e4m3fn, device=x_q.device)
+    h_s = torch.empty(max_blocks * BLOCK_M, inter // 32, dtype=torch.uint8, device=x_q.device)
     block_n, block_k = 128, K_TILE
     _gemm1_kernel[(max_blocks, triton.cdiv(inter, block_n))](
-        x_hat,
+        x_q,
+        x_s,
         w13,
         w13_s,
         route_of_row,
         expert_of_block,
-        h,
+        h_q,
+        h_s,
         top_k,
         hidden,
         inter,
-        x_hat.stride(0),
+        x_q.stride(0),
+        x_s.stride(0),
         w13.stride(0),
         w13.stride(1),
         w13_s.stride(0),
         w13_s.stride(1),
-        h.stride(0),
+        h_q.stride(0),
+        h_s.stride(0),
         float(gate_softcap),
         float(up_softcap),
         BLOCK_M=BLOCK_M,
         BLOCK_N=block_n,
         BLOCK_K=block_k,
-        num_warps=8,
+        num_warps=4,
     )
     _gemm2_kernel[(max_blocks, triton.cdiv(hidden, block_n))](
-        h,
+        h_q,
+        h_s,
         w2,
         w2_s,
         route_of_row,
@@ -301,7 +324,8 @@ def grouped_mxfp8_moe(
         top_k,
         hidden,
         inter,
-        h.stride(0),
+        h_q.stride(0),
+        h_s.stride(0),
         w2.stride(0),
         w2.stride(1),
         w2_s.stride(0),
@@ -310,6 +334,6 @@ def grouped_mxfp8_moe(
         BLOCK_M=BLOCK_M,
         BLOCK_N=block_n,
         BLOCK_K=block_k,
-        num_warps=8,
+        num_warps=4,
     )
     return out

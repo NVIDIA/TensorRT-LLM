@@ -15,9 +15,8 @@ at row `2j` and up `j` at row `2j + 1`, `w2` `[E, H, I]`, and UE8M0 scale expone
 K / 32]` (scale `2 ** (s - 127)`).
 
 The routes are grouped by expert on the device and both GEMMs run as one Triton launch each
-(`kernels/mxfp8_moe.py`): the kernels expand the E4M3 weights to bf16 in registers, which is
-exact, and accumulate in fp32, so only the summation order differs from an MXFP8 MMA. Experts'
-outputs meet in fp32 atomic adds. Nothing synchronizes with the host.
+(`kernels/mxfp8_moe.py`), as block-scaled MXFP8 MMAs with fp32 accumulation. Experts' outputs
+meet in fp32 atomic adds. Nothing synchronizes with the host.
 """
 
 from __future__ import annotations
@@ -104,9 +103,10 @@ class Inkling2Mxfp8Experts(OpWrapper):
         gate_softcap: float,
         up_softcap: float,
     ) -> torch.Tensor:
-        x_hat = mxfp8_dequantize(*mxfp8_quantize(x), dtype=torch.bfloat16)
+        x_q, x_s = mxfp8_quantize(x)
         out = grouped_mxfp8_moe(
-            x_hat,
+            x_q,
+            x_s,
             topk_ids,
             topk_weights,
             w13,
