@@ -23,6 +23,7 @@ import traceback
 import uuid
 import weakref
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Lock, RLock
@@ -491,9 +492,13 @@ class BaseWorker(GenerationExecutor):
         return isinstance(getattr(self.engine, "kv_cache_manager", None),
                           KVCacheManagerV2)
 
-    def _enqueue_request(self,
-                         request: GenerationRequest,
-                         result_wait_queue=None) -> int:
+    def _enqueue_request(
+            self,
+            request: GenerationRequest,
+            result_wait_queue=None,
+            *,
+            enqueue_guard: Optional[AbstractContextManager[None]] = None
+    ) -> int:
         assert request.id is not None
         if request.prompt_adapter_request is not None:
             raise RequestError(
@@ -709,11 +714,12 @@ class BaseWorker(GenerationExecutor):
                 ),
             )
 
-            if result_wait_queue is not None:
-                req_id = self.engine.enqueue_request(
-                    executor_request, result_wait_queue=result_wait_queue)
-            else:
-                req_id = self.engine.enqueue_request(executor_request)
+            with enqueue_guard if enqueue_guard is not None else nullcontext():
+                if result_wait_queue is not None:
+                    req_id = self.engine.enqueue_request(
+                        executor_request, result_wait_queue=result_wait_queue)
+                else:
+                    req_id = self.engine.enqueue_request(executor_request)
             # The input envelope now owns the restored media tensors.
             request.multimodal_params = None
             return req_id
@@ -849,9 +855,10 @@ class BaseWorker(GenerationExecutor):
                         raise ValueError(
                             "Cancellation tokens require context-first CTX requests"
                         )
-                    request_id = self._context_cancellation_reservations.submit(
-                        token, params.disagg_request_id,
-                        lambda: self._enqueue_request(request))
+                    with self._context_cancellation_reservations.admission(
+                            token, params.disagg_request_id) as enqueue_guard:
+                        request_id = self._enqueue_request(
+                            request, enqueue_guard=enqueue_guard)
                 except ValueError as error:
                     # Admission rejection is request-local, not worker death.
                     raise RequestError(str(error)) from error
