@@ -42,7 +42,7 @@ import os
 import time
 from abc import ABC, abstractmethod
 from collections import OrderedDict
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, NamedTuple, Optional, Sequence, Tuple
 
 import aiohttp
 import msgpack
@@ -116,6 +116,15 @@ _MONITOR_STALENESS_POLL_MULTIPLIER = 3
 def gen_only_benchmark_enabled() -> bool:
     """Generation-only benchmark mode, which configures no context servers."""
     return os.getenv(GEN_ONLY_BENCHMARK_ENV) == "1"
+
+
+class _Reservation(NamedTuple):
+    """Coordinator expiry and, for protected CTX, the admission actually granted."""
+
+    deadline: float
+    seq: int
+    router: Router
+    context_admission: str | None = None
 
 
 def coordinator_reservation_timeout() -> float:
@@ -292,9 +301,8 @@ class DisaggCoordinatorService(DisaggCoordinator):
         self._reservation_timeout_secs = reservation_timeout(
             reservation_timeout_secs, request_timeout_secs
         )
-        # Active reservations keyed by (role, req_id) -> (deadline, seq, router).
         # Expired lazily by one shared min-heap reaper task.
-        self._reservation_deadlines: dict[tuple[str, int], tuple[float, int, Router]] = {}
+        self._reservation_deadlines: dict[tuple[str, int], _Reservation] = {}
         self._reservation_tasks = self._reservation_deadlines
         self._reservation_heap: list[tuple[float, int, tuple[str, int]]] = []
         self._reservation_seq: int = 0
@@ -391,7 +399,10 @@ class DisaggCoordinatorService(DisaggCoordinator):
     ) -> Tuple[Optional[str], dict, Optional[int]]:
         """Select through a non-pooled router under the reservation lock, and reserve the server."""
         async with self._reservation_lock(reservation_key):
-            if self._disarm_reservation(reservation_key, wake_if_empty=False):
+            if self._disarm_reservation(
+                reservation_key,
+                wake_if_empty=reservation_key[0] == "context" and self._context_cancellation_enabled,
+            ):
                 await router.finish_request_by_id(req_id, False)
             server, info, request_id = await router.get_next_server_by_key(
                 routing_key, req_id=req_id, exclude_server=exclude_server
@@ -399,7 +410,15 @@ class DisaggCoordinatorService(DisaggCoordinator):
             # A router that placed nothing asks for more routing input; the
             # worker repeats the select with it, so nothing is reserved.
             if server is not None:
-                self._arm_reservation(reservation_key, router)
+                admission = None
+                if reservation_key[0] == "context" and self._context_cancellation_enabled:
+                    # Use the metadata captured by the grant, not another lookup by URL.
+                    admission = info.get("server_info", {}).get("_ctx_admission")
+                    if not admission:
+                        await router.finish_request_by_id(req_id, False)
+                        raise ServerPreparationPending("Selected CTX has no verified admission")
+                    info["context_admission"] = admission
+                self._arm_reservation(reservation_key, router, context_admission=admission)
             else:
                 self._wake_reaper_if_idle()
         return server, info, request_id
@@ -498,7 +517,7 @@ class DisaggCoordinatorService(DisaggCoordinator):
     def _compact_route_info(info: dict) -> dict:
         compact = {
             key: info[key]
-            for key in ("match_length", "num_tokens", ROUTING_CONTENT_REQUIRED)
+            for key in ("match_length", "num_tokens", ROUTING_CONTENT_REQUIRED, "context_admission")
             if key in info
         }
         disaggregated_params = info.get("server_info", {}).get("disaggregated_params")
@@ -528,9 +547,9 @@ class DisaggCoordinatorService(DisaggCoordinator):
 
     def _compact_reservation_heap(self) -> None:
         self._reservation_heap = [
-            (dl, seq, key)
-            for key, (dl, seq, _router) in self._reservation_deadlines.items()
-            if seq not in self._dispatched_expiry_seqs
+            (entry.deadline, entry.seq, key)
+            for key, entry in self._reservation_deadlines.items()
+            if entry.seq not in self._dispatched_expiry_seqs
         ]
         heapq.heapify(self._reservation_heap)
 
@@ -538,12 +557,14 @@ class DisaggCoordinatorService(DisaggCoordinator):
         if not self._reservation_deadlines and self._reaper_wakeup is not None:
             self._reaper_wakeup.set()
 
-    def _arm_reservation(self, key: tuple[str, int], router: Router) -> None:
+    def _arm_reservation(
+        self, key: tuple[str, int], router: Router, *, context_admission: str | None = None
+    ) -> None:
         """Record or refresh a reservation's deadline on the shared single reaper."""
         deadline = time.monotonic() + self._reservation_timeout_for(router)
         self._reservation_seq += 1
         seq = self._reservation_seq
-        self._reservation_deadlines[key] = (deadline, seq, router)
+        self._reservation_deadlines[key] = _Reservation(deadline, seq, router, context_admission)
         heapq.heappush(self._reservation_heap, (deadline, seq, key))
         if len(self._reservation_heap) > max(1024, 4 * len(self._reservation_deadlines)):
             self._compact_reservation_heap()
@@ -658,7 +679,9 @@ class DisaggCoordinatorService(DisaggCoordinator):
                 self._reaper_wakeup = None
                 self._reaper_next_deadline = float("inf")
 
-    async def finish(self, role: str, req_id, success: bool = True) -> None:
+    async def finish(
+        self, role: str, req_id, success: bool = True, *, context_admission: str | None = None
+    ) -> None:
         _t0 = time.monotonic()
         normalized_role = self._normalize_role(role)
         reservation_key = (normalized_role, req_id)
@@ -666,6 +689,11 @@ class DisaggCoordinatorService(DisaggCoordinator):
             # Its frontend reports the reply (or the failure) by the key itself.
             self._prediction_keys.pop(req_id, None)
         async with self._reservation_lock(reservation_key):
+            reservation = self._reservation_deadlines.get(reservation_key)
+            if context_admission is not None and (
+                reservation is None or reservation.context_admission != context_admission
+            ):
+                return
             self._disarm_reservation(reservation_key)
             await self._router_for_role(normalized_role).finish_request_by_id(req_id, success)
         self._api_lat(f"finish[{role}]").record(time.monotonic() - _t0)
@@ -729,11 +757,16 @@ class DisaggCoordinatorService(DisaggCoordinator):
         normalized_role = self._normalize_role(role)
         reservation_key = (normalized_role, req_id)
         async with self._reservation_lock(reservation_key):
-            if reservation_key not in self._reservation_deadlines:
+            reservation = self._reservation_deadlines.get(reservation_key)
+            if reservation is None:
                 raise ReservationNotFoundError(
                     f"No active coordinator reservation for role={normalized_role}, req_id={req_id}"
                 )
-            self._arm_reservation(reservation_key, self._router_for_role(normalized_role))
+            self._arm_reservation(
+                reservation_key,
+                self._router_for_role(normalized_role),
+                context_admission=reservation.context_admission,
+            )
 
     def _reservation_lock(self, key: tuple[str, int]) -> asyncio.Lock:
         return self._reservation_locks[hash(key) % len(self._reservation_locks)]

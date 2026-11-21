@@ -4316,13 +4316,9 @@ async def test_coordinator_reaper_yields_during_large_stale_heap_drain(
 
         # Make every heap entry simultaneously due with live rid=0 at the front.
         due_dl = time.monotonic() - 1.0
-        _, live_seq, live_router = mixed_coord._reservation_deadlines[(
-            "generation", 0)]
-        mixed_coord._reservation_deadlines[("generation", 0)] = (
-            due_dl,
-            live_seq,
-            live_router,
-        )
+        key = ("generation", 0)
+        entry = mixed_coord._reservation_deadlines[key]
+        mixed_coord._reservation_deadlines[key] = entry._replace(deadline=due_dl)
         mixed_coord._reservation_heap[:] = [
             (due_dl, seq, key)
             for _dl, seq, key in mixed_coord._reservation_heap
