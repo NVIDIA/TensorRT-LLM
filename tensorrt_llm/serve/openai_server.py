@@ -111,10 +111,13 @@ from tensorrt_llm.serve.conversation_id import (get_request_conversation_id,
                                                 resolve_request_conversation_id)
 from tensorrt_llm.serve.decision.routes import mount_decision_endpoints
 from tensorrt_llm.serve.disagg_auth import (
-    context_cancellation_submission_payload, validate_context_cancellation_auth,
+    CONTEXT_PROBE_HEADER, build_context_cancellation_headers,
+    context_cancellation_submission_payload,
     is_context_only_disagg_params, redact_response_opaque_state,
-    request_requires_internal_disagg_auth, sanitize_opaque_state_text,
-    validate_internal_disagg_request, validate_subagent_affinity)
+    redact_validation_error, request_requires_internal_disagg_auth,
+    sanitize_opaque_state_text, validate_context_cancellation_auth,
+    validate_context_probe, validate_internal_disagg_request,
+    validate_subagent_affinity)
 from tensorrt_llm.serve.disagg_auto_scaling import DisaggClusterWorker
 from tensorrt_llm.serve.encode_batcher import (EncodeBatcher, InputTooLongError,
                                                QueueFullError)
@@ -1540,11 +1543,15 @@ class OpenAIServer:
                                                raw_request.headers)
         except ValueError as error:
             raise HTTPException(status_code=403, detail=str(error)) from error
+        reserve = getattr(getattr(self.generator, "_executor", None),
+                          "reserve_context_cancellation", None)
+        if not self._accepts_context_controls() or not callable(reserve):
+            raise HTTPException(status_code=409,
+                                detail="Context cancellation is unsupported")
         try:
-            token = await asyncio.to_thread(
-                self.generator._executor.reserve_context_cancellation,
-                request.disagg_request_id, request.authorization_id,
-                request.authorization_expires_at_ms)
+            token = await asyncio.to_thread(reserve, request.disagg_request_id,
+                                            request.authorization_id,
+                                            request.authorization_expires_at_ms)
         except RPCError as error:
             if isinstance(error.cause, (ValueError, RuntimeError)):
                 raise HTTPException(status_code=409,
@@ -1577,10 +1584,13 @@ class OpenAIServer:
                                                raw_request.headers)
         except ValueError as error:
             raise HTTPException(status_code=403, detail=str(error)) from error
+        cancel = getattr(getattr(self.generator, "_executor", None),
+                         "cancel_context_cancellation", None)
+        if not self._accepts_context_controls() or not callable(cancel):
+            raise HTTPException(status_code=409,
+                                detail="Context cancellation is unsupported")
         try:
-            status = await asyncio.to_thread(
-                self.generator._executor.cancel_context_cancellation,
-                request.token)
+            status = await asyncio.to_thread(cancel, request.token)
         except RPCError as error:
             if isinstance(error.cause, (ValueError, RuntimeError)):
                 raise HTTPException(status_code=409,
@@ -1622,6 +1632,12 @@ class OpenAIServer:
             remote_backend = getattr(getattr(generator, "_executor", None),
                                      "disagg_transfer_backend", None)
         return isinstance(remote_backend, str) and bool(remote_backend.strip())
+
+    def _accepts_context_controls(self) -> bool:
+        """Whether this HTTP worker can accept authenticated CTX inputs."""
+        return (getattr(self, "server_role", None) in (None, ServerRole.CONTEXT)
+                and bool(getattr(self, "_internal_disagg_auth_key", None))
+                and self._has_cache_transceiver_config())
 
     def _has_cache_transceiver_config(self) -> bool:
         return (self._has_local_cache_transceiver_config()
@@ -1864,7 +1880,8 @@ class OpenAIServer:
         self._register_memory_report_route()
         self._register_rl_control_routes()
         self.app.add_api_route("/server_info",
-                               self.get_server_info,
+                               self._get_server_info_http,
+                               name="get_server_info",
                                methods=["GET"])
         # The render and generate routes are a separate exposed surface: off
         # unless TRTLLM_ENABLE_RENDER_ENDPOINTS=1.
@@ -4697,7 +4714,21 @@ class OpenAIServer:
             return None
         return capacity.get("tokensPerBlock") or None
 
-    async def get_server_info(self) -> JSONResponse:
+    async def _get_server_info_http(self, raw_request: Request) -> JSONResponse:
+        """Serve ordinary metadata or answer the caller's authenticated challenge."""
+        return await self.get_server_info(raw_request)
+
+    async def get_server_info(self,
+                              raw_request: Optional[Request] = None
+                              ) -> JSONResponse:
+        challenge = None
+        if raw_request is not None and CONTEXT_PROBE_HEADER in raw_request.headers:
+            try:
+                challenge = validate_context_probe(
+                    self._internal_disagg_auth_key, raw_request.headers)
+            except ValueError as error:
+                raise HTTPException(status_code=403,
+                                    detail=str(error)) from error
         # Note: calling self.generator.disaggregated_params and startup_metrics below
         # may trigger an RPC sync call, blocking the server event loop. Since this server_info
         # is usually called only once before accepting requests, it's not a big concern.
@@ -4709,10 +4740,15 @@ class OpenAIServer:
                 raise
             disaggregated_params = {}
         content = {"disaggregated_params": disaggregated_params}
-        capability = getattr(getattr(self.generator, "_executor", None),
-                             "supports_logical_context_cancellation", None)
+        executor = getattr(self.generator, "_executor", None)
+        capability = getattr(executor, "supports_logical_context_cancellation",
+                             None)
         content["supports_logical_context_cancellation"] = False
-        if callable(capability):
+        if (self._accepts_context_controls() and callable(capability)
+                and callable(
+                    getattr(executor, "reserve_context_cancellation", None))
+                and callable(
+                    getattr(executor, "cancel_context_cancellation", None))):
             try:
                 content["supports_logical_context_cancellation"] = (
                     await asyncio.to_thread(capability) is True)
@@ -4774,7 +4810,16 @@ class OpenAIServer:
             if callable(engine_server_info) and callable(engine_block):
                 content.update(engine_server_info())
                 content["engine"] = engine_block()
-        return JSONResponse(content=content)
+        reply_headers = None
+        if challenge is not None:
+            reply_headers = build_context_cancellation_headers(
+                self._internal_disagg_auth_key, "probe-result", {
+                    "challenge": challenge,
+                    "supported":
+                    content["supports_logical_context_cancellation"]
+                })
+            reply_headers["Cache-Control"] = "no-store"
+        return JSONResponse(content=content, headers=reply_headers)
 
     async def _wait_for_frontend_affinity_ports(self) -> None:
         """Wait for attached affinity listeners before advertising this worker.
