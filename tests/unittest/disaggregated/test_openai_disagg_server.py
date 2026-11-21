@@ -841,6 +841,7 @@ async def test_anthropic_stream_pings_while_the_first_chunk_is_pending(
         server.anthropic_messages(_anthropic_stream_request(), _streaming_raw_request()),
         timeout=10,
     )
+    assert isinstance(response, openai_disagg_server.ClosingStreamingResponse) is protected
     body = response.body_iterator
     first = await asyncio.wait_for(body.__anext__(), timeout=10)
     release.set()

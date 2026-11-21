@@ -957,7 +957,8 @@ class OpenAIDisaggServer:
                                  raw_request: Request) -> Response:
         """Serve Anthropic Messages through the disaggregated chat pipeline."""
         return await self._anthropic_messages_serving.create_message(
-            request, RequestContext.from_http(raw_request))
+            request, RequestContext.from_http(raw_request),
+            shield_reader_close=self._service.context_cancellation_enabled)
 
     async def get_model(self) -> Response:
         """List the served model, as a context worker reports it."""

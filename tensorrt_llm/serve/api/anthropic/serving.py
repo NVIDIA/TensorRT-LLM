@@ -74,7 +74,8 @@ class AnthropicMessagesServing:
         self._backend = backend
 
     async def create_message(self, request: AnthropicMessagesRequest,
-                             ctx: RequestContext) -> Response:
+                             ctx: RequestContext, *,
+                             shield_reader_close: bool = False) -> Response:
         """Serve the Anthropic Messages API on top of the chat pipeline.
 
         The Anthropic request is translated into a ChatCompletionRequest,
@@ -105,7 +106,8 @@ class AnthropicMessagesServing:
         if request_id is None:
             request_id = getattr(ctx.state, "executor_client_id", None)
         if not isinstance(result, ChatCompletionResponse):
-            response_type = StreamingResponse
+            response_type = (ClosingStreamingResponse
+                             if shield_reader_close else StreamingResponse)
             if self._backend.wait_for_admission:
                 result = await wait_for_stream_start(result)
                 if isinstance(result, JSONResponse):
@@ -115,7 +117,8 @@ class AnthropicMessagesServing:
                 content=reframe_openai_stream(
                     result,
                     model=self._backend.stream_model(chat_request),
-                    request_id=request_id),
+                    request_id=request_id,
+                    shield_reader_close=shield_reader_close),
                 media_type="text/event-stream",
             )
         try:
