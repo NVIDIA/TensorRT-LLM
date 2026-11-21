@@ -373,6 +373,10 @@ def test_save_video_preserves_frames_and_raw_audio(
             # Exercise the encoder and real WAV writing without an external binary. The mocked
             # process takes the clip in the serial path's single communicate() call.
             monkeypatch.setenv(encoding._PIPE_MODE_ENV, "serial")
+            # No tmpfs file either, so the mock sees the frames.
+            stack.enter_context(
+                patch.object(encoding, "_RAW_FRAMES_DIR", str(tmp_path / "no_tmpfs"))
+            )
             stack.enter_context(patch.object(encoding, "_get_ffmpeg_path", return_value="ffmpeg"))
             popen_kwargs = {"return_value": process}
         popen = stack.enter_context(patch.object(encoding.subprocess, "Popen", **popen_kwargs))
