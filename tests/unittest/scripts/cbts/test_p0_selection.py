@@ -12,7 +12,7 @@ import pytest
 from click.testing import CliRunner
 
 __extra_import_path__ = ["~/jenkins/scripts/cbts"]
-from cbts.blocks import Block, Stage, YAMLIndex, parse_stages_from_groovy
+from cbts.blocks import Block, Stage, YAMLIndex, parse_stages
 from cbts.command.main import Selector, _load_pr_inputs, main
 from cbts.coverage.tier import coverage_preflight
 from cbts.rules.base import PRInputs
@@ -98,8 +98,8 @@ def test_formatting_bypasses_source_rules_without_adding_cpu_tests(
             str(tmp_path),
             "--test-db",
             str(REPO_ROOT / "tests/integration/test_lists/test-db"),
-            "--groovy-file",
-            str(REPO_ROOT / "jenkins/L0_Test.groovy"),
+            "--stage-config-file",
+            str(REPO_ROOT / "jenkins/scripts/test_stage_configs.json"),
         ],
     )
     assert result.exit_code == 0, result.output
@@ -487,7 +487,7 @@ def test_h3_v2_quality_changes_select_only_importing_l0_tests(changed, expected)
 
 def _visualgen_selection(changed):
     index = YAMLIndex.load(REPO_ROOT / "tests/integration/test_lists/test-db")
-    stages = parse_stages_from_groovy(REPO_ROOT / "jenkins/L0_Test.groovy")
+    stages = parse_stages(REPO_ROOT / "jenkins/scripts/test_stage_configs.json")
     rule = VisualGenRule(index, stages, REPO_ROOT)
     result = rule.apply(PRInputs([changed], {}))
     assert result is not None and result.scope == "visualgenonly"
@@ -634,7 +634,7 @@ def test_shared_llm_provider_adds_vg_tests_and_remains_in_coverage_residual(
 ):
     path = f"tensorrt_llm/_torch/{path}"
     index = YAMLIndex.load(REPO_ROOT / "tests/integration/test_lists/test-db")
-    stages = parse_stages_from_groovy(REPO_ROOT / "jenkins/L0_Test.groovy")
+    stages = parse_stages(REPO_ROOT / "jenkins/scripts/test_stage_configs.json")
     selector = Selector(stages)
     pr = PRInputs([path], {})
     result = selector.run(pr, [VisualGenRule(index, stages, REPO_ROOT)])
