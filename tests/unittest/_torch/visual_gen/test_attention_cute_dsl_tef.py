@@ -15,6 +15,8 @@
 """NVFP4 attention with exact keys or paired blocks: the CuTe DSL kernel against an FP32 model
 of its arithmetic."""
 
+import math
+
 import pytest
 import torch
 
@@ -155,9 +157,26 @@ def _model_pair(quantized: TefQuantized) -> torch.Tensor:
         newmax = _reference(maximum, scores.amax(-1, keepdim=True), quantized.pv_fp8)
         carry = (maximum - newmax).exp()
         prob = (scores - newmax).exp()
-        den = carry * den + prob.sum(-1, keepdim=True)
+        if not quantized.pv_fp8:
+            den = carry * den + prob.sum(-1, keepdim=True)
         if quantized.pv_fp8:
-            p8 = (prob * P8_SCALE).to(torch.float8_e4m3fn).float() / P8_SCALE
+            # No exponential: 2^floor(u) * (1 + frac(u)) with u = log2(256 p) rounded to
+            # eighths, i.e. the code 8 * (u + 15) holds the exponent and the top three
+            # mantissa bits of an FP16 value. The row sum adds those values as FP16, per 16
+            # keys and separately for the even and the odd keys, and then in FP32.
+            code = torch.round((scores - newmax) * (8.0 / math.log(2.0)) + 8.0 * 23.0)
+            code = torch.nn.functional.pad(code.clamp_min(0.0), (0, TILE - code.shape[-1]))
+            exponent = torch.floor(code / 8.0)
+            fraction = (code - 8.0 * exponent) / 8.0
+            value = torch.where(
+                exponent >= 1.0, torch.exp2(exponent - 15.0) * (1.0 + fraction), fraction * 2.0**-14
+            )
+            halves = value.half().unflatten(-1, (TILE // 16, 8, 2))
+            block = halves[..., 0, :]
+            for pair in range(1, 8):
+                block = block + halves[..., pair, :]
+            den = carry * den + block.float().sum((-1, -2))[..., None] / P8_SCALE
+            p8 = value.to(torch.float8_e4m3fn).float()[..., : scores.shape[-1]] / P8_SCALE
             out = carry * out + p8 @ v8[:, :, keys]
         else:
             prob = torch.nn.functional.pad(prob, (0, TILE - prob.shape[-1]))

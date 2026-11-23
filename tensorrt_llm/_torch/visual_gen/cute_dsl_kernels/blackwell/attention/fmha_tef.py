@@ -53,6 +53,11 @@ x0 * y0 + x1 * y1:
 Q4 and K4 are then 256 codes per row and V4 is 256 codes per channel per 128-key tile
 (y0 of the tile's keys, then y1); the kernel packs both blocks of P.
 
+The paired variant with P and V in E4M3 forms its weights without an exponential: with
+u = log2(256 p), the weight is 2^floor(u) * (1 + frac(u)) with u rounded to eighths, which is
+that weight on the E4M3 grid, and den sums the same rounded weights, so the answer is an exact
+weighted mean of the stored value rows.
+
 Warp roles: two softmax warpgroups (one per 128-row half of the 256-row CTA tile) turn scores
 into packed P; the correction warpgroup rescales the PV accumulators when a row maximum moves,
 recomputes the exact keys in FP32, adds their value rows to the accumulators and stores the
@@ -118,7 +123,6 @@ V8_SCALE = 448.0
 # instead of the exp2 instruction. Measured choices: the time depends on the positions,
 # not only on their number.
 EXP2_POLY_PAIRS = (0, 1, 2, 8, 9, 10)
-EXP2_POLY_PAIRS_PAIRED = (0, 1, 8, 9, 15)
 EXP2_POLY_PAIRS_SCORE_ONLY = (1, 2, 5, 10, 12)
 # Width of the BF16 product that adds the bias to the scores.
 SEED_WIDTH = 16
@@ -212,6 +216,80 @@ def _e4m3_word(v0: Float32, v1: Float32, v2: Float32, v3: Float32) -> Int32:
         "}",
         write_only_types=[Int32],
         read_only_args=[v0, v1, v2, v3],
+    )
+
+
+def _f16_pair_of_code(z0: Float32, z1: Float32) -> Int32:
+    """Two FP16 values in one word, z0 in the low half. z0 and z1 are FP32 subnormals whose
+    bit pattern is the sign, exponent and top three mantissa bits of the FP16 value (the E4M3
+    grid); a negative one gives zero."""
+    return cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .b32 a0, a1, w;\n"
+        "  mov.b32 a0, {$r0};\n"
+        "  mov.b32 a1, {$r1};\n"
+        "  cvt.pack.sat.u16.s32 w, a1, a0;\n"
+        "  shl.b32 {$w0}, w, 7;\n"
+        "}",
+        write_only_types=[Int32],
+        read_only_args=[z0, z1],
+    )
+
+
+def _add_f16_pairs(a: Int32, b: Int32) -> Int32:
+    """Element-wise sum of two words of two FP16 values."""
+    return cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .b32 a, b;\n"
+        "  mov.b32 a, {$r0};\n"
+        "  mov.b32 b, {$r1};\n"
+        "  add.rn.f16x2 {$w0}, a, b;\n"
+        "}",
+        write_only_types=[Int32],
+        read_only_args=[a, b],
+    )
+
+
+def _f32_of_f16_low(pair: Int32) -> Float32:
+    """The FP16 value in the low half of `pair` as FP32."""
+    return cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .b16 h;\n"
+        "  cvt.u16.u32 h, {$r0};\n"
+        "  cvt.f32.f16 {$w0}, h;\n"
+        "}",
+        write_only_types=[Float32],
+        read_only_args=[pair],
+    )
+
+
+def _f32_of_f16_high(pair: Int32) -> Float32:
+    """The FP16 value in the high half of `pair` as FP32."""
+    return cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .b16 h;\n"
+        "  .reg .b32 t;\n"
+        "  shr.u32 t, {$r0}, 16;\n"
+        "  cvt.u16.u32 h, t;\n"
+        "  cvt.f32.f16 {$w0}, h;\n"
+        "}",
+        write_only_types=[Float32],
+        read_only_args=[pair],
+    )
+
+
+def _e4m3_word_of_f16(low: Int32, high: Int32) -> Int32:
+    """E4M3 encodings (round to nearest even, saturating) of four FP16 values given as two
+    words of two; the low half of `low` goes to the low byte."""
+    return cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .b16 lo, hi;\n"
+        "  cvt.rn.satfinite.e4m3x2.f16x2 lo, {$r0};\n"
+        "  cvt.rn.satfinite.e4m3x2.f16x2 hi, {$r1};\n"
+        "  mov.b32 {$w0}, {lo, hi};\n"
+        "}",
+        write_only_types=[Int32],
+        read_only_args=[low, high],
     )
 
 
@@ -444,10 +522,10 @@ class BlackwellTefAttentionForward:
         self.orig_stages = 2 if exact_score_only else 1
         self.pair = pair
         self.pv_fp8 = pv_fp8
+        # Paired with FP8 P: weights without an exponential, see pack_fp8.
+        self.exp_free_p = pair and pv_fp8
         # With exact value rows the correction warps keep the FP pipe busy: no polynomial.
         self.exp2_poly_pairs = () if exact_keys > 0 else EXP2_POLY_PAIRS
-        if pair:
-            self.exp2_poly_pairs = EXP2_POLY_PAIRS_PAIRED
         if exact_score_only:
             self.exp2_poly_pairs = EXP2_POLY_PAIRS_SCORE_ONLY
         self.tc_bias = tc_bias
@@ -2964,6 +3042,35 @@ class BlackwellTefAttentionForward:
         The exp2 instruction and the FP pipe are separate units of a scheduler, shared by its
         two softmax warps: the key pairs in `exp2_poly_pairs` (of every 16) take exp2 as a
         polynomial on the FP pipe so that both units are busy."""
+        if cutlass.const_expr(self.exp_free_p):
+            # No exponential: with u = log2(p * P8_SCALE), 8 * (u + 15) is rounded onto the
+            # FP32 subnormal grid, where its bit pattern is the exponent and the top three
+            # mantissa bits of the FP16 encoding of 2^floor(u) * (1 + frac(u)): that weight
+            # rounded to the E4M3 grid. The same rounded values go to P and, added as FP16
+            # pairs per 16 keys, to the row sum.
+            scale = mult * Float32(8.0)
+            offset = (minus_max + Float32(LOG2_P8_SCALE + 15.0)) * Float32(8.0)
+            tiny = Float32(2.0**-149)
+            total = (Float32(0.0), Float32(0.0))
+            for blk in range(TILE // SF_VEC):
+                block_sum = None
+                for e in range(blk * SF_VEC, (blk + 1) * SF_VEC, 4):
+                    halves = []
+                    for j in (e, e + 2):
+                        y = cute.arch.fma_packed_f32x2(
+                            (rS[j], rS[j + 1]), (scale, scale), (offset, offset)
+                        )
+                        z = cute.arch.mul_packed_f32x2(y, (tiny, tiny))
+                        pair16 = _f16_pair_of_code(z[0], z[1])
+                        block_sum = (
+                            pair16 if block_sum is None else _add_f16_pairs(block_sum, pair16)
+                        )
+                        halves.append(pair16)
+                    rP_i32[e // 4] = _e4m3_word_of_f16(halves[0], halves[1])
+                total = cute.arch.add_packed_f32x2(
+                    total, (_f32_of_f16_low(block_sum), _f32_of_f16_high(block_sum))
+                )
+            return row_sum + (total[0] + total[1]) * Float32(1.0 / P8_SCALE)
         ahead = 8
         shift = minus_max + Float32(LOG2_P8_SCALE)
 
