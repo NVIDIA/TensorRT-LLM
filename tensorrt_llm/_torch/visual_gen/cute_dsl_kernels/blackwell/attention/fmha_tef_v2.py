@@ -65,8 +65,10 @@ Warp roles: two softmax warpgroups (one per 128-row half of the 256-row CTA tile
 into packed P; the correction warpgroup rescales the PV accumulators when a row maximum moves,
 recomputes the exact keys in FP32, adds their value rows to the accumulators and stores the
 result; one warp issues every tensor-core product; one warp drives the TMA loads of the packed
-operands and one those of the k_bias tiles and of the original K and V tiles. In the paired
-variant with FP8 P and V the last warp copies the Q and K scale factors to tensor memory.
+operands and one those of the k_bias tiles and of the original K and V tiles. In this
+version each softmax stage has its own product warp, which issues that stage's QK and PV
+products and copies its Q and K scale factors to tensor memory; the bias tile is loaded with
+its K tile.
 
 Shared memory besides the packed operand stages: the CTA's 256 original query rows (each copied
 by the correction thread that owns the row), the current tiles of original K rows and of
@@ -524,6 +526,8 @@ class BlackwellTefAttentionForwardV2:
         # Tiles of original key rows in shared memory at a time.
         self.orig_stages = 2 if exact_score_only else 1
         self.pair = pair
+        # Each product warp copies its own stage's Q and K scale factors to tensor memory.
+        self.own_sf = True
         if not (pair and pv_fp8 and exact_keys == 0):
             raise ValueError("The second version is the paired kernel with FP8 P and V only.")
         self.pv_fp8 = pv_fp8
@@ -634,6 +638,10 @@ class BlackwellTefAttentionForwardV2:
         if exact_keys == 0:
             self.num_regs_mma = 80
         self.num_regs_correction = 128 - self.num_regs_mma
+        # Measured: the two product warps run with 72 registers; with 80 or more the kernel
+        # does not start.
+        self.num_regs_mma = 72
+        self.num_regs_correction = 48
         self.num_regs_other = 32
         self.buffer_align_bytes = 1024
 
@@ -1543,7 +1551,9 @@ class BlackwellTefAttentionForwardV2:
         # ///////////////////////////////////////////////////////////////////////////////
         if warp_idx == self.sf_warp_id:
             cute.arch.setmaxregister_decrease(self.num_regs_other)
-            if cutlass.const_expr(self.sf_warp):
+            if cutlass.const_expr(self.own_sf):
+                tmem.wait_for_alloc()
+            if cutlass.const_expr(self.sf_warp and not self.own_sf):
                 tmem.wait_for_alloc()
                 sfw_tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
                 sfw_q_layout = blockscaled_utils.make_tmem_layout_sfa(
@@ -1914,10 +1924,25 @@ class BlackwellTefAttentionForwardV2:
                 ),
                 k_sf_tmem_layout,
             )
+            own_copy_q, own_sq, own_dq = self.s2t_copy_and_partition(sQSF, tCtQSF0)
+            own_copy_k, own_sk, own_dk = self.s2t_copy_and_partition(sKSF, tCtKSF0)
+            if cutlass.const_expr(self.own_sf):
+                qk_gate_0 = qk_sf_inplace_0_consumer
             self.issue_stage(
                 0,
                 (qk_tiled_mma, pv_tiled_mma, bias_tiled_mma),
-                (tSrQ, tSrK, tSrSeed, tSrBias, tOrV, tCtQSF0, tCtKSF0, tStS0, tOtO0, tOrP0),
+                (
+                    tSrQ,
+                    tSrK,
+                    tSrSeed,
+                    tSrBias,
+                    tOrV,
+                    (tCtQSF0, own_copy_q, own_sq, own_dq),
+                    (tCtKSF0, own_copy_k, own_sk, own_dk),
+                    tStS0,
+                    tOtO0,
+                    tOrP0,
+                ),
                 (
                     load_q_consumer,
                     load_kv_consumer,
@@ -1964,10 +1989,25 @@ class BlackwellTefAttentionForwardV2:
                 ),
                 k_sf_tmem_layout,
             )
+            own_copy_q, own_sq, own_dq = self.s2t_copy_and_partition(sQSF, tCtQSF1)
+            own_copy_k, own_sk, own_dk = self.s2t_copy_and_partition(sKSF, tCtKSF1)
+            if cutlass.const_expr(self.own_sf):
+                qk_gate_1 = qk_sf_inplace_1_consumer
             self.issue_stage(
                 1,
                 (qk_tiled_mma, pv_tiled_mma, bias_tiled_mma),
-                (tSrQ, tSrK, tSrSeed, tSrBias, tOrV, tCtQSF1, tCtKSF1, tStS1, tOtO1, tOrP1),
+                (
+                    tSrQ,
+                    tSrK,
+                    tSrSeed,
+                    tSrBias,
+                    tOrV,
+                    (tCtQSF1, own_copy_q, own_sq, own_dq),
+                    (tCtKSF1, own_copy_k, own_sk, own_dk),
+                    tStS1,
+                    tOtO1,
+                    tOrP1,
+                ),
                 (
                     load_q_consumer_b,
                     load_kv_consumer_b,
@@ -2258,7 +2298,7 @@ class BlackwellTefAttentionForwardV2:
                     tSrBias[None, None, None, k_handle.index],
                     bias_tiled_mma,
                 ),
-                (tCtQSF, tCtKSF),
+                (tCtQSF, tCtKSF, q_handle.index, k_handle.index),
                 (mma_s_producer, qk_gate, other_done),
             )
             k_handle.release()
@@ -2274,7 +2314,7 @@ class BlackwellTefAttentionForwardV2:
                         tSrBias[None, None, None, k_handle.index],
                         bias_tiled_mma,
                     ),
-                    (tCtQSF, tCtKSF),
+                    (tCtQSF, tCtKSF, q_handle.index, k_handle.index),
                     (mma_s_producer, qk_gate, other_done),
                 )
                 k_handle.release()
@@ -2298,7 +2338,7 @@ class BlackwellTefAttentionForwardV2:
                         tSrBias[None, None, None, k_handle.index],
                         bias_tiled_mma,
                     ),
-                    (tCtQSF, tCtKSF),
+                    (tCtQSF, tCtKSF, q_handle.index, k_handle.index),
                     (mma_s_producer, qk_gate, other_done),
                 )
                 k_handle.release()
@@ -2334,7 +2374,7 @@ class BlackwellTefAttentionForwardV2:
         """The QK product of one key tile of one stage: the bias product, which opens the
         accumulator, then one product per scale-factor chunk as its chunk arrives."""
         tSrQi, tSrK, tStSi, tSrSeedi, tSrBias, bias_tiled_mma = tensor_args
-        tCtQSF, tCtKSF = scale_args
+        (tCtQSF, copy_q, sq, dq), (tCtKSF, copy_k, sk, dk), q_index, k_index = scale_args
         mma_si_producer, qk_gate, other_done = pipeline_args
         qk_tiled_mma = cutlass.new_from_mlir_values(
             tiled_mma, cutlass.extract_mlir_values(tiled_mma)
@@ -2348,8 +2388,15 @@ class BlackwellTefAttentionForwardV2:
         )
         bias_mma.set(tcgen05.Field.ACCUMULATE, False)
         cute.gemm(bias_mma, tStSi, tSrSeedi, tSrBias, tStSi)
-        for c in cutlass.range_constexpr(self.qk_sf_chunks):
+        if cutlass.const_expr(self.own_sf):
+            # The scale factors go where the other stage's softmax warpgroup has just read
+            # its scores from.
             qk_gate.wait_and_advance()
+            cute.copy(copy_q, sq[(None, None, None, None, q_index)], dq)
+            cute.copy(copy_k, sk[(None, None, None, None, k_index)], dk)
+        for c in cutlass.range_constexpr(self.qk_sf_chunks):
+            if cutlass.const_expr(not self.own_sf):
+                qk_gate.wait_and_advance()
             kphase = (None, None, c)
             qk_tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
             cute.gemm(
