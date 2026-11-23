@@ -42,6 +42,7 @@ from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
     CtxTransferStatus,
     GenTransferStatus,
     KvCacheTransceiver,
+    is_gen_only_no_context_benchmark,
 )
 from tensorrt_llm._torch.disaggregation.native.context_first_profile import (
     supports_context_first_bf16,
@@ -1102,6 +1103,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         preserve_failures=False,
         failure_intents: Optional[list[int]] = None,
         agent_ready: Optional[bool] = None,
+        peer_cancelled: Optional[list[int]] = None,
     ):
         # CANCELLED/FAILED on any rank → global; COMPLETED only when ALL ranks agree.
         # Quiescence and write-verification, when requested, also require
@@ -1117,6 +1119,9 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             local_outcome.append(list(locally_verified))
         if local_session_count is not None:
             local_outcome.append([local_session_count])
+        peer_cancelled_index = len(local_outcome)
+        if peer_cancelled is not None:
+            local_outcome.append(peer_cancelled)
         timed_out_index = len(local_outcome)
         if locally_timed_out is not None:
             local_outcome.append(list(locally_timed_out))
@@ -1135,6 +1140,12 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         n = len(all_c)
         global_cancelled = self._union(all_c)
         global_failed = self._union(all_f)
+        if peer_cancelled is not None:
+            # A peer that won cancellation on any protected GEN rank failed the
+            # receive, even if another rank observed its own local abort first.
+            peer_failures = self._union([p[peer_cancelled_index] for p in packed])
+            global_cancelled.difference_update(peer_failures)
+            global_failed.update(peer_failures)
         global_completed = self._intersection(all_done, n)
         intents = (
             self._union([p[intents_index] for p in packed])
@@ -1284,6 +1295,17 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             preserve_failures=True,
             failure_intents=list(intents) if intents is not None else None,
             agent_ready=self._local_agent_ready() if recovery else None,
+            peer_cancelled=(
+                [
+                    rid
+                    for rid in cancelled
+                    if self._supports_group_receive_cancellation(self._recv_reqs[rid])
+                    and isinstance(session := self._recv_sessions[rid], RxSession)
+                    and session.cancelled_by_peer
+                ]
+                if self.supports_group_receive_cancellation()
+                else None
+            ),
         )
         new_cancelled, new_failed, new_completed, globally_retirable, verified = outcome[:5]
         # Optional results follow in request order.
@@ -1472,6 +1494,12 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 to_process.append(rid)
         return to_process
 
+    def _mark_retired_gen_failure(self, req: LlmRequest) -> None:
+        """Record the agreed failure, including on ranks where no session opened."""
+        req.state = LlmRequestState.DISAGG_TRANS_ERROR
+        if self._supports_group_receive_cancellation(req):
+            req.py_kv_receive_cancel_outcome = ReceiveCancellation.FAILED
+
     def _close_failed_sessions(
         self, sessions: dict, reqs: dict, failed: list, mark_retired: bool = False
     ):
@@ -1490,7 +1518,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                     # agreed timeout stays.
                     req.py_kv_transfer_committed_cause = "error"
                 if not mark_retired:
-                    req.state = LlmRequestState.DISAGG_TRANS_ERROR
+                    self._mark_retired_gen_failure(req)
                 else:
                     req.py_kv_send_session_retired = True
             sessions.pop(rid, None)
@@ -2468,7 +2496,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         for rid in failed:
             req = start_failures.pop(rid, None)
             if req is not None:
-                req.state = LlmRequestState.DISAGG_TRANS_ERROR
+                self._mark_retired_gen_failure(req)
                 self._recv_reqs.pop(rid, None)
         return GenTransferStatus(
             completed, failed + admission_failed, cancelled_reqs, tuple(sorted(backend_failed))
@@ -2554,7 +2582,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         """Allow bridge cancellation or a session-free generation-first CTX wait."""
         if getattr(self, "_fp4_mla_bridge_enabled", False) is True:
             return True
-        if req is not None and self._supports_group_receive_cancellation(req):
+        if req is not None and self._owns_context_first_gen_receive(req):
             return True
         return (
             req is not None
@@ -2567,10 +2595,16 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     def supports_group_receive_cancellation(self) -> bool:
         """Bind immutable IDs, owned access and symmetric receive progress.
 
-        The native implementation currently qualifies these guarantees only
-        through its existing context-first ownership configuration gate.
+        Context-first ownership qualifies the binding, but the no-context
+        benchmark never drives the receive poll in which owners agree.
         """
-        return getattr(self, "_context_first_ownership", False) is True
+        return (
+            getattr(self, "_context_first_ownership", False) is True
+            and not is_gen_only_no_context_benchmark()
+        )
+
+    def supports_no_context_gen_cancellation(self, req: LlmRequest) -> bool:
+        return self._owns_context_first_gen_receive(req) and is_gen_only_no_context_benchmark()
 
     def take_receive_cancellation_intents(self) -> dict[int, bool]:
         """Hand peer intent to the coordinator without transferring resource ownership."""
@@ -2581,9 +2615,17 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     def wake_gen_cancellation_poll(self) -> None:
         self._gen_idle_agreed = False
 
+    def has_pending_gen_cancellation_vote(self) -> bool:
+        return bool(self._cancelled_gen_receives)
+
     def _supports_group_receive_cancellation(self, req: Optional[LlmRequest]) -> bool:
-        """Check this binding's qualified request shape without widening it."""
-        if not self.supports_group_receive_cancellation():
+        return self.supports_group_receive_cancellation() and self._owns_context_first_gen_receive(
+            req
+        )
+
+    def _owns_context_first_gen_receive(self, req: Optional[LlmRequest]) -> bool:
+        """Check request eligibility independently of whether this worker polls receives."""
+        if getattr(self, "_context_first_ownership", False) is not True:
             return False
         if req is None:
             return True
@@ -2616,10 +2658,14 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             Only cancel_request confirms that its resources can be released.
         """
         group_cancel = self._supports_group_receive_cancellation(req)
+        if (
+            self._owns_context_first_gen_receive(req)
+            and req.py_kv_receive_cancel_outcome is not None
+            and (group_cancel or ready is None)
+        ):
+            return req.py_kv_receive_cancel_outcome
         if not getattr(self, "_fp4_mla_bridge_enabled", False) and not group_cancel:
             return ReceiveCancellation.NOT_HANDLED
-        if group_cancel and req.py_kv_receive_cancel_outcome is not None:
-            return req.py_kv_receive_cancel_outcome
         rid = get_unique_rid(req)
         if group_cancel:
             admission = None
@@ -2637,7 +2683,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 )
                 self._recv_reqs[rid] = req
                 self._ever_had_recv_session = True
-                self._gen_idle_agreed = False
+                # The shared cancellation boundary wakes an agreed-idle TP
+                # poll. A local wake could enter an intervening poll alone.
             record = records[rid]
             if record.outcome is ReceiveCancellation.PENDING:
                 # An earlier executor error can reach this owner on a later
@@ -2849,7 +2896,13 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             accepted = self.request_logical_context_cancellation(req)
             return accepted and rid not in self._send_sessions
 
-        if self._supports_group_receive_cancellation(req):
+        if self._owns_context_first_gen_receive(req):
+            if not self.supports_group_receive_cancellation():
+                # No receive poll can retire a vote here. Never substitute this
+                # fast path for retirement of a published or admitted owner.
+                return not self.has_inflight_transfer(req) and rid not in (
+                    self._pending_rank_info_admissions or {}
+                )
             self.cancel_gen_logically(
                 req,
                 prior_failure=(
