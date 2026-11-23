@@ -637,9 +637,9 @@ class BlackwellTefAttentionForwardV2:
 
         self.q_stage = 2
         self.kv_stage = 2 if tc_bias and exact_keys > 0 else 3
-        # With exact keys the bias tile of the tensor-core product is loaded with its K tile,
-        # which leaves the warp that loads the original rows nothing else to fetch.
-        self.bias_with_k = tc_bias and exact_keys > 0
+        # The bias tile of the tensor-core product is loaded with its K tile, which leaves the
+        # warp that loads the original rows nothing else to fetch.
+        self.bias_with_k = tc_bias and (exact_keys > 0 or (pair and pv_fp8))
 
     @cute.jit
     def __call__(
