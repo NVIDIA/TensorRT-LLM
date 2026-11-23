@@ -39,6 +39,7 @@ def _routing_model(expand_timesteps: bool, token_sharded_tp: bool = False):
     model.sharder.shard_per_sample.side_effect = lambda tensor: tensor
     model.sharder.token_sharded_tp = token_sharded_tp
     model._token_reorder = TokenReorder("native")
+    model._fused_output_modulation = False
 
     def condition_embedder(
         timestep: torch.Tensor,

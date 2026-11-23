@@ -120,9 +120,19 @@ _WAN_TWO_TRANSFORMER_OFFLOAD_STAGES = (
         "nvidia/Wan2.2-T2V-A14B-Diffusers-FP8",
         "nvidia/Wan2.2-T2V-A14B-Diffusers-NVFP4",
     ],
-    # enable_fp8_block_fusions: static-FP8 checkpoints fuse each block's GEMM bias/GELU/FP8
-    # outputs and residual + norm + FP8 quantization (opt-in).
-    defaults={"enable_fp8_block_fusions": False},
+    # Static per-tensor FP8 checkpoints always fuse each block's GEMM bias/GELU/FP8 outputs and
+    # residual + norm + FP8 quantization, hand each FFN residual to the next block, and modulate
+    # the output head in one kernel; these are near-lossless.
+    # enable_fp8_lossy_attention: on those fused blocks, also defer the FP8 self-attention output
+    # rescale and run the cross-attention with a static-scale FP8 Q and FP8 output; both change
+    # the numerics (opt-in).
+    # fp8_cross_attention_q_amax: optional JSON of calibrated cross-attention Q maxima for
+    # enable_fp8_lossy_attention (see load_cross_attention_q_amax); without it the Q scale comes
+    # from the RMSNorm bound.
+    defaults={
+        "enable_fp8_lossy_attention": False,
+        "fp8_cross_attention_q_amax": "",
+    },
     doc="Wan 2.1 & 2.2 text-to-video family.",
     supports_nvfp4_vae=True,
 )
