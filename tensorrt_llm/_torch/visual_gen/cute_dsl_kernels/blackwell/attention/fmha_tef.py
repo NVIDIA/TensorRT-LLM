@@ -2937,6 +2937,10 @@ class BlackwellTefAttentionForward:
             if cutlass.const_expr(not self.pv_fp8):
                 cute.arch.fence_view_async_shared()
             pi_handle.commit()
+        if cutlass.const_expr(self.lite):
+            # The tile of original key rows goes back once P, which depends on every load
+            # of the exact dot, is stored.
+            cute.arch.mbarrier_arrive(lite_args[5] + (lite_args[6] + kv_tile) % 2)
         if not is_last_iter:
             si_peek_status = mma_si_consumer.try_wait()
 
@@ -3305,8 +3309,8 @@ class BlackwellTefAttentionForward:
 
     def exact_score(self, stage, lane, kv_tile, key, lite_args):
         """Exact score of `key` of this tile for this thread's row: the BF16 dot of the original
-        query and key rows times scale, minus q_shift. Waits for the tile of original key rows
-        and hands it back."""
+        query and key rows times scale, minus q_shift. Waits for the tile of original key rows;
+        the caller hands it back."""
         sQO, sKO, q_shift, scale, full_ptr, empty_ptr, base, unit = lite_args
         count = base + kv_tile
         slot = count % 2
@@ -3327,7 +3331,6 @@ class BlackwellTefAttentionForward:
             for j in range(chunk):
                 sums[j % chains] = sums[j % chains] + prod[j]
         dot = _sum_tree(sums)
-        cute.arch.mbarrier_arrive(empty_ptr + slot)
         exact = dot * scale - q_shift
         # With the bias in the accumulator the scores stay in its units.
         return exact * unit if unit is not None else exact

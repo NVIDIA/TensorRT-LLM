@@ -393,10 +393,19 @@ def test_exact_keys_reduce_error() -> None:
 
 
 @pytest.mark.parametrize(
-    "pair, pv_fp8, exact_keys",
-    [(False, False, 0), (False, True, 0), (True, True, 0), (False, False, 1), (False, True, 1)],
+    "pair, pv_fp8, exact_keys, exact_score_only",
+    [
+        (False, False, 0, False),
+        (False, True, 0, False),
+        (True, True, 0, False),
+        (False, False, 1, False),
+        (False, True, 1, False),
+        (False, True, 1, True),
+    ],
 )
-def test_repeated_launches_give_identical_output(pair, pv_fp8, exact_keys) -> None:
+def test_repeated_launches_give_identical_output(
+    pair, pv_fp8, exact_keys, exact_score_only
+) -> None:
     """Enough work tiles (query heads times 256-row blocks, the last one partial) that every
     CTA of the persistent kernel runs several of them, with a different KV head each time."""
     _require_blackwell()
@@ -405,7 +414,9 @@ def test_repeated_launches_give_identical_output(pair, pv_fp8, exact_keys) -> No
     outputs = []
     for _ in range(3):
         out = torch.empty_like(q)
-        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=exact_keys)
+        cute_dsl_fmha_tef_fwd(
+            inputs, out, exact_keys=exact_keys, exact_score_only=exact_score_only
+        )
         torch.cuda.synchronize()
         outputs.append(out)
     assert torch.equal(outputs[0], outputs[1]) and torch.equal(outputs[0], outputs[2])
