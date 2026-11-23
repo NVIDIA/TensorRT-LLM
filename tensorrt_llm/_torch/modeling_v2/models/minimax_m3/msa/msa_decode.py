@@ -275,8 +275,8 @@ class M31MsaDecodeFmha(_StockMsaDecodeFmha):
     ) -> None:
         """Attend the full page table on trtllm-gen, for a dense M3 layer.
 
-        This is the kernel FlashInferTrtllmGenFmha runs, called directly rather
-        than through that library, which cannot address M3's pool. See the
+        This is the trtllm-gen generation kernel, called directly rather than
+        through the trtllm_gen library, which cannot address M3's pool. See the
         trtllm_gen_dense_decode module docstring for why.
         """
         from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.trtllm_gen_dense_decode import (

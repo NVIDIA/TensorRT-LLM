@@ -24,8 +24,8 @@ LOWERING = DFLASH_FOLDED_DECODE_LOWERING
 # The trtllm-gen kernels index the multi-CTA KV counters in groups of eight.
 _MULTI_CTAS_KV_COUNTER_ALIGNMENT = 8
 
-# Query heads per KV head the TRTLLM-Gen generation kernels serve (the attention backend's
-# ``FlashInferTrtllmGenFmha.MAX_HEADS_RATIO_GENERATION``).
+# Query heads per KV head the TRTLLM-Gen generation kernels serve (the DFlash runtime's
+# ``_TRTLLM_GEN_MAX_HEADS_RATIO``).
 MAX_HEADS_RATIO_GENERATION = 32
 
 # Folded query rows per KV head in one decode launch: matching Q / KV dtypes and one query per request select a Q tile

@@ -701,9 +701,59 @@ void MHA::enqueueFusedContext(
         fmhaParams.chunkedAttentionSize = *p.attn.attention_chunk_size;
     }
 
+    // The layer's staged trtllm-gen kernel for FP8 paged causal context attention with a BF16 output.
+    if (p.attn.context_fmha_head_dim_per_stage_kv > 0 && mFP8ContextFMHA && enablePagedKVContextFMHA
+        && quant_mode.hasFp8KvCache() && !cross_attention && mask_type == AttentionMaskType::CAUSAL
+        && p.getAttentionSinks() == nullptr && p.cyclic_attention_window_size >= p.max_past_kv_length
+        && p.getType() == tensorrt_llm::DataType::kBF16 && !is_fp8_out && !is_fp4_out && !useTllmGenSparseAttention()
+        && !use_variable_window)
+    {
+        fmhaParams.headDimPerStageKv = static_cast<int>(p.attn.context_fmha_head_dim_per_stage_kv);
+    }
+
+    // A context-only step of a layer whose callers read only each request's last output row: attend from those
+    // rows alone (preprocessing wrote every row's K/V to the cache) and zero the other rows.
+    bool const lastRowsOnly = p.attn.context_last_rows_only && enablePagedKVContextFMHA && !cross_attention
+        && p.num_gen_tokens == 0 && p.num_tokens > p.batch_size && !useSageAttnSeparateQkv && !use_variable_window
+        && !useTllmGenSparseAttention() && !is_fp4_out && p.getSoftmaxStatsTensor() == nullptr;
+    at::Tensor lastRows;
+    at::Tensor lastOutput;
+    at::Tensor lastQuery;
+    at::Tensor lastCuQSeqlens;
+    if (lastRowsOnly)
+    {
+        auto const options = at::TensorOptions().device(p.getQueryInput().device());
+        // Written before the query gather: the FMHA, launched with PDL, may read its sequence offsets before its
+        // dependency wait, and reads the query that the kernel right before it writes after that wait.
+        lastCuQSeqlens = at::arange(p.batch_size + 1, options.dtype(at::kInt));
+        auto const cuQSeqlens
+            = at::from_blob(const_cast<int32_t*>(contextCuQSeqlens), {p.batch_size + 1}, options.dtype(at::kInt));
+        lastRows = (cuQSeqlens.slice(0, 1) - 1).to(at::kLong);
+        auto const query = at::from_blob(static_cast<void*>(workspaceViews.qBuf),
+            {p.num_tokens, static_cast<int64_t>(mNumAttnHeads), static_cast<int64_t>(headSize)},
+            options.dtype(mFP8ContextFMHA ? at::kFloat8_e4m3fn : p.getQueryInput().scalar_type()));
+        lastQuery = query.index_select(0, lastRows);
+        auto const& output = p.output.value();
+        auto lastOutputSizes = output.sizes().vec();
+        lastOutputSizes[0] = p.batch_size;
+        lastOutput = at::empty(lastOutputSizes, output.options());
+        fmhaParams.qPtr = lastQuery.data_ptr();
+        fmhaParams.cuQSeqLenPtr = lastCuQSeqlens.data_ptr<int32_t>();
+        fmhaParams.qSeqLen = 1;
+        fmhaParams.totalQSeqLen = static_cast<int>(p.batch_size);
+        fmhaParams.outputPtr = lastOutput.data_ptr();
+    }
+
     // Run the fmha kernel.
     launch(fmhaParams);
     sync_check_cuda_error(stream);
+
+    if (lastRowsOnly)
+    {
+        auto const& output = p.output.value();
+        output.zero_();
+        output.index_copy_(0, lastRows, lastOutput);
+    }
 
     invokeKvCachePostprocessing(preprocessingParams, stream);
     sync_check_cuda_error(stream);
@@ -1171,6 +1221,7 @@ void MHA::prepareInputs(FmhaParams& p, bool isGen)
 
 void MHA::enqueueContext(FmhaParams& p, PhasedFmha<MHA>& fmha)
 {
+    TORCH_CHECK(!p.prepared_query.has_value(), "A prepared query is a generation-phase input.");
     auto const stream = at::cuda::getCurrentCUDAStream(p.getQueryInput().get_device());
     fmha.runContext(*this, p, stream);
     sync_check_cuda_error(stream);
@@ -1178,6 +1229,9 @@ void MHA::enqueueContext(FmhaParams& p, PhasedFmha<MHA>& fmha)
 
 void MHA::enqueueGeneration(FmhaParams& p, PhasedFmha<MHA>& fmha)
 {
+    TORCH_CHECK((!p.prepared_query.has_value() && !p.softmax_lse.has_value())
+            || &fmha == static_cast<PhasedFmha<MHA>*>(trtllmGen()),
+        "Only the trtllm-gen generation kernels take a prepared query or return softmax_lse.");
     auto const stream = at::cuda::getCurrentCUDAStream(p.getQueryInput().get_device());
     TLLM_CHECK_WITH_INFO(
         !p.attn.attention_chunk_size.has_value() || p.cyclic_attention_window_size >= p.max_past_kv_length,
@@ -2053,6 +2107,7 @@ INSTANTIATE_MLA_GENERATION_HELPERS(__nv_bfloat16)
 
 void MLA::enqueueContext(FmhaParams& p, PhasedFmha<MLA>& fmha)
 {
+    TORCH_CHECK(!p.prepared_query.has_value(), "MLA attention does not take a prepared query.");
     auto const stream = at::cuda::getCurrentCUDAStream(p.getQueryInput().get_device());
     fmha.runContext(*this, p, stream);
     sync_check_cuda_error(stream);
@@ -2060,6 +2115,8 @@ void MLA::enqueueContext(FmhaParams& p, PhasedFmha<MLA>& fmha)
 
 void MLA::enqueueGeneration(FmhaParams& p, PhasedFmha<MLA>& fmha)
 {
+    TORCH_CHECK(!p.prepared_query.has_value() && !p.softmax_lse.has_value(),
+        "MLA attention does not take a prepared query or return softmax_lse.");
     auto const stream = at::cuda::getCurrentCUDAStream(p.getQueryInput().get_device());
     fmha.runGeneration(*this, p, stream);
     {

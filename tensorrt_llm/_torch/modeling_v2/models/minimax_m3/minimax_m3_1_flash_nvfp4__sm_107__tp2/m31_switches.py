@@ -134,7 +134,6 @@ ITEMS: Dict[str, str] = {
     "SHARED_SWIGLU_MXFP8": "the bf16 SwiGLU + quantize for the shared expert's down projection",
     "SHARED_SWIGLU_MXFP8_NATIVE": "the Triton producer of the shared expert's MXFP8 SwiGLU",
     "SKIP_ACCEPTED_UPLOAD": "the stock per-step upload of the accepted-draft counts",
-    "SM107_DRAFT_FMHA_SM100F": "the drafter attention on thop.attention's in-tree runner",
     "SMALL_DECODE_MOE_ENGINE": "the original TP2 MoE engine at every row count",
     "SMALL_H2D": "the stock per-step uploads",
     "SOFTMAX_MC": "the stock FlashInfer softmax",

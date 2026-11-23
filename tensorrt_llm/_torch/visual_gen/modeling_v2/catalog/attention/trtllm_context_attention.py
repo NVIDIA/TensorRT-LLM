@@ -55,7 +55,6 @@ class TrtllmContextWorkspace:
             flash_mla_tile_scheduler_metadata=None,
             flash_mla_num_splits=None,
             use_paged_context_fmha=False,
-            uses_trtllm_gen_only_page_size=False,
             num_sparse_topk=0,
             host_kv_cache_pool_pointers=None,
             host_kv_cache_pool_mapping=None,

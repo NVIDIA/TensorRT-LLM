@@ -19,7 +19,6 @@ from typing import TypeAlias
 
 from .cute_dsl_mla import CuteDslMlaFmha
 from .flash_attn4_generation import FlashAttn4GenerationFmha
-from .flashinfer_trtllm_gen import FlashInferTrtllmGenFmha
 from .fp4_mla import Fp4MlaFmha
 from .interface import Fmha
 from .prims_ts import PrimsTSFmha
@@ -79,7 +78,7 @@ def init_fmha_libs() -> dict[str, "FmhaCls"]:
         # and DSATrtllmAttention then hands it the records instead of gathered FP8 rows.
         "prims_ts_dsa_sparse_mla": PrimsTSDsaSparseMlaFmha,
         # Opt-in shared-prefix generation path (TLLM_FMHA_LIBS=+sampling_shared_prefix).
-        # It must precede flashinfer_trtllm_gen, which takes every generation
+        # It must precede the native generation libraries, which take every generation
         # batch it supports. It declines eager batches without a shared prefix
         # but serves every batch it plans when a CUDA graph is captured for it,
         # n = 1 requests included (each attended on its own).
@@ -89,13 +88,12 @@ def init_fmha_libs() -> dict[str, "FmhaCls"]:
         # n-sample batches it plans.
         "flash_attn4_generation": FlashAttn4GenerationFmha,
         # GQA decode layers (GqaDecodeSetup) only: dedicated generation kernels in order of precedence, then
-        # trtllm-gen with the module's KV append / deferred prologue.
+        # native trtllm-gen with the module's KV append / deferred prologue.
         "gqa_kv_replica_fused": GqaKvReplicaFusedFmha,
         "gqa_kv_replica": GqaKvReplicaFmha,
         "gqa_split_kv": GqaSplitKvFmha,
         "gqa_segmented": GqaSegmentedFmha,
         "gqa_decode": GqaDecodeFmha,
-        "flashinfer_trtllm_gen": FlashInferTrtllmGenFmha,
         # Opt-in wide-beam generation path (TLLM_FMHA_LIBS=+beam_shared_prefix);
         # takes generation-only beam-search batches ahead of the native libraries.
         "beam_shared_prefix": BeamSharedPrefixFmha,

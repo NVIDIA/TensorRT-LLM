@@ -7,7 +7,7 @@ On SM 10.7 its generation phase runs ``thop.attention``'s in-tree trtllm-gen run
 per (request, KV head): at TP4 (1 KV head per rank) 45.4 us per pass at 165k tokens on 212 SMs.
 
 This library keeps the in-tree preprocessing -- ``thop.trtllm_gen_generation_preprocess``: RoPE, the FP8 K/V append
-into the paged cache and the FP8 query, as ``FlashInferTrtllmGenFmha`` runs it -- and attends with the full-context
+into the paged cache and the FP8 query, as the native trtllm-gen generation runs it -- and attends with the full-context
 PrimTS split-KV decode of ``kernels/m3_fullctx_decode`` at the same pinned recipes as the dense layers.
 
 With ``fused_rope_mode`` set, the preprocess and the query cast run as one launch instead
@@ -24,9 +24,6 @@ from typing import TYPE_CHECKING, Mapping, Optional, Tuple
 
 import torch
 
-from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
-    FlashInferTrtllmGenFmha,
-)
 from tensorrt_llm._torch.attention.backends.fmha.interface import FmhaPhase
 from tensorrt_llm._torch.attention.backends.fmha.phased import FmhaParams
 from tensorrt_llm._torch.attention.backends.fmha.utils import (
@@ -36,6 +33,9 @@ from tensorrt_llm._torch.attention.backends.fmha.utils import (
 from tensorrt_llm._torch.attention.backends.interface import AttentionInputType
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.paged_cache import (
     fp8_e4m3_saturate,
+)
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.attention.drafter import (
+    GenerationPreprocessFmha,
 )
 from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
 from tensorrt_llm.bindings.internal import thop
@@ -57,7 +57,7 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 
 
-class M3DrafterFullCtxFmha(FlashInferTrtllmGenFmha):
+class M3DrafterFullCtxFmha(GenerationPreprocessFmha):
     """Generation phase of the drafter layer: in-tree preprocess, PrimTS split-KV decode."""
 
     def __init__(
