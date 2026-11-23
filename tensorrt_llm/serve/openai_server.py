@@ -2439,10 +2439,6 @@ class OpenAIServer(_VideoRoutesMixin):
             extension = render_resources.extension
             tool_dicts = prepare_chat_request(request,
                                               render_resources).tool_dicts
-            extension.validate_chat_request(request,
-                                            max_seq_len=getattr(
-                                                self.generator.args,
-                                                "max_seq_len", None))
             # Message-level (dynamic) tools are a model extension (Kimi API);
             # only models whose extension declares them render them, so other
             # models keep ignoring the key entirely.
