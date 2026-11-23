@@ -392,6 +392,25 @@ def test_exact_keys_reduce_error() -> None:
     assert errors[0] > errors[1] > errors[2], errors
 
 
+@pytest.mark.parametrize(
+    "pair, pv_fp8, exact_keys",
+    [(False, False, 0), (False, True, 0), (True, True, 0), (False, False, 1), (False, True, 1)],
+)
+def test_repeated_launches_give_identical_output(pair, pv_fp8, exact_keys) -> None:
+    """Enough work tiles (query heads times 256-row blocks, the last one partial) that every
+    CTA of the persistent kernel runs several of them, with a different KV head each time."""
+    _require_blackwell()
+    q, k, v = _inputs("gaussian", 1, 1100, 200, 64, 8, seed=3)
+    inputs = tef_pack(tef_quantize(q, k, v, pair=pair, pv_fp8=pv_fp8))
+    outputs = []
+    for _ in range(3):
+        out = torch.empty_like(q)
+        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=exact_keys)
+        torch.cuda.synchronize()
+        outputs.append(out)
+    assert torch.equal(outputs[0], outputs[1]) and torch.equal(outputs[0], outputs[2])
+
+
 def test_output_rows_beyond_the_problem_are_untouched() -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", 1, 130, 70, 1, 1, seed=2)

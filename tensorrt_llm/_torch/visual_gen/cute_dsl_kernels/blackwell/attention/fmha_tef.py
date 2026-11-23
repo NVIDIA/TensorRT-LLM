@@ -2398,13 +2398,18 @@ class BlackwellTefAttentionForward:
                 q_shift0 = Float32(0.0)
                 q_shift1 = Float32(0.0)
                 # The epilogue reads v_scale from shared memory: the global-memory load is
-                # issued here, a whole work tile ahead of its use.
-                sVScale[lane] = mVScale[lane, head_coord]
+                # issued here, a whole work tile ahead of its use. The store waits for the
+                # barrier below: by then every correction thread has finished the epilogue
+                # of the previous work tile, which reads the previous values.
+                v_scale_lane = mVScale[lane, head_coord]
                 if cutlass.const_expr(n_exact > 0):
                     q_shift0 = mQShift[row0, head_coord]
                     q_shift1 = mQShift[row1, head_coord]
                     self.stage_query_row(sQO, mQ[row0, None, head_coord], lane)
                     self.stage_query_row(sQO, mQ[row1, None, head_coord], TILE + lane)
+                self.correction_barrier.arrive_and_wait()
+                sVScale[lane] = v_scale_lane
+                # Every lane's value is in place before any thread goes on to the epilogue.
                 self.correction_barrier.arrive_and_wait()
                 if cutlass.const_expr(n_exact > 0):
                     orig_handle = load_orig_consumer.wait_and_advance()
