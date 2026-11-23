@@ -32,12 +32,14 @@ from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMod
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm._torch.visual_gen.models.wan.utils_wan import (
-    ResidualNormMode,
     WanPerTokenAdaLN,
     WanPerTokenAdaLNRuntime,
     apply_fused_layernorm_adaln_quant,
     apply_fused_layernorm_affine_quant,
     get_nvfp4_input_scale,
+)
+from tensorrt_llm._torch.visual_gen.modules.residual_norm_quant import (
+    ResidualNormMode,
     residual_norm_quant,
 )
 from tensorrt_llm._torch.visual_gen.modules.rms_norm import RMSNormTPAware
