@@ -425,6 +425,8 @@ void cublaslt_fp8_epilogue_gemm(Tensor& out, Tensor const& a, Tensor const& b, T
         static std::mutex algoMutex;
         // The first valid heuristic per problem; absent when none fits the workspace.
         static std::map<EpilogueAlgoKey, std::optional<cublasLtMatmulAlgo_t>> algos;
+        // M varies with the token count, so bound the cache and clear it when full.
+        constexpr size_t kMaxEpilogueAlgos = 1024;
         std::lock_guard<std::mutex> lock(algoMutex);
         EpilogueAlgoKey const key{a.get_device(), m, n, k, lda, ldb, ldd, static_cast<int>(epi),
             static_cast<int>(outType), static_cast<int>(biasType)};
@@ -445,6 +447,10 @@ void cublaslt_fp8_epilogue_gemm(Tensor& out, Tensor const& a, Tensor const& b, T
                 TLLM_LOG_WARNING(
                     "cublas_scaled_mm: no cuBLASLt algorithm for m=%d, n=%d, k=%d, epilogue=%d; using the default", m,
                     n, k, static_cast<int>(epi));
+            }
+            if (algos.size() >= kMaxEpilogueAlgos)
+            {
+                algos.clear();
             }
             it = algos.emplace(key, best).first;
         }
@@ -491,7 +497,7 @@ Tensor& cublas_scaled_mm_out(Tensor const& mat_a, Tensor const& mat_b, Tensor co
         "cublas_scaled_mm: epilogue must be 0 (default) or 1 (GELU)");
     if (epilogue == static_cast<int64_t>(ScaledMmEpilogue::kDefault) && !d_scale.has_value())
     {
-        cublas_gemm_caller(out, mat_a, mat_b, scale_a, scale_b, bias, true);
+        cublas_gemm_caller(out, mat_a, mat_b, scale_a, scale_b, bias, /*fast_acc=*/true);
         return out;
     }
     cublaslt_fp8_epilogue_gemm(
