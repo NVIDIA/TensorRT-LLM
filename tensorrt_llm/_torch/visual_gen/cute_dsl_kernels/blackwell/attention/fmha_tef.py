@@ -2852,7 +2852,7 @@ class BlackwellTefAttentionForward:
                 cute.arch.fmax(block_max[6], block_max[7]),
             )
             tile_max = cute.arch.fmax(tile_max_a, tile_max_b)
-        if cutlass.const_expr(n == 1):
+        if cutlass.const_expr(n == 1 and not self.lite):
             # A tile whose only key was removed has no score left.
             tile_max = _select_f32(tile_max < -0.5 * REMOVED_SCORE, neg_inf, tile_max)
         # The row's reference stays ROW_REFERENCE_MARGIN above the largest score seen when it
