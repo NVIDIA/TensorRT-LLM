@@ -524,6 +524,8 @@ class BlackwellTefAttentionForwardV2:
         # Tiles of original key rows in shared memory at a time.
         self.orig_stages = 2 if exact_score_only else 1
         self.pair = pair
+        if not (pair and pv_fp8 and exact_keys == 0):
+            raise ValueError("The second version is the paired kernel with FP8 P and V only.")
         self.pv_fp8 = pv_fp8
         # Paired with FP8 P: weights without an exponential, see pack_fp8.
         self.exp_free_p = pair and pv_fp8
@@ -570,7 +572,7 @@ class BlackwellTefAttentionForwardV2:
             barrier_id=2,
             num_threads=self.threads_per_warp
             * (
-                (2 if self.sf_warp else 1)
+                3
                 + len(self.softmax0_warp_ids)
                 + len(self.softmax1_warp_ids)
                 + len(self.correction_warp_ids)
@@ -1193,15 +1195,18 @@ class BlackwellTefAttentionForwardV2:
             defer_sync=True,
         )
         load_q_producer, load_q_consumer = load_q_pipe.make_participants()
+        # Both product warps take every K and V tile: a slot is free once both released it.
         load_kv_pipe = pipeline.PipelineTmaUmma.create(
             num_stages=self.kv_stage,
             producer_group=make_thread_cooperative_group(1),
-            consumer_group=mma_group,
+            consumer_group=make_thread_cooperative_group(2),
             tx_count=self.tma_copy_k_bytes,
             barrier_storage=storage.load_kv_mbar_ptr.data_ptr(),
             defer_sync=True,
         )
         load_kv_producer, load_kv_consumer = load_kv_pipe.make_participants()
+        _, load_q_consumer_b = load_q_pipe.make_participants()
+        _, load_kv_consumer_b = load_kv_pipe.make_participants()
         if cutlass.const_expr(self.sf_warp):
             # The scale-factor warp follows the Q and K tiles without releasing them.
             _, sf_q_consumer = load_q_pipe.make_participants()
@@ -1224,20 +1229,26 @@ class BlackwellTefAttentionForwardV2:
             ).make_participants()
         load_kv_full_mbar_ptr = storage.load_kv_mbar_ptr.data_ptr()
         load_kv_empty_mbar_ptr = load_kv_full_mbar_ptr + self.kv_stage
-        mma_s0_producer, mma_s0_consumer = pipeline.PipelineUmmaAsync.create(
+        mma_s0_pipe = pipeline.PipelineUmmaAsync.create(
             num_stages=1,
             producer_group=mma_group,
             consumer_group=make_thread_cooperative_group(softmax_threads),
             barrier_storage=storage.mma_s0_mbar_ptr.data_ptr(),
             defer_sync=True,
-        ).make_participants()
-        mma_s1_producer, mma_s1_consumer = pipeline.PipelineUmmaAsync.create(
+        )
+        mma_s0_producer, mma_s0_consumer = mma_s0_pipe.make_participants()
+        # The other stage's product warp only waits for this product to be complete.
+        _, s0_done = mma_s0_pipe.make_participants()
+        mma_s1_pipe = pipeline.PipelineUmmaAsync.create(
             num_stages=1,
             producer_group=mma_group,
             consumer_group=make_thread_cooperative_group(softmax_threads),
             barrier_storage=storage.mma_s1_mbar_ptr.data_ptr(),
             defer_sync=True,
-        ).make_participants()
+        )
+        mma_s1_producer, mma_s1_consumer = mma_s1_pipe.make_participants()
+        # The other stage's product warp only waits for this product to be complete.
+        _, s1_done = mma_s1_pipe.make_participants()
         p0_mma_producer, p0_mma_consumer = pipeline.PipelineAsyncUmma.create(
             num_stages=1,
             producer_group=make_thread_cooperative_group(softmax_threads),
@@ -1337,13 +1348,16 @@ class BlackwellTefAttentionForwardV2:
             ).make_participants()
         load_kb_full_mbar_ptr = storage.load_kb_mbar_ptr.data_ptr()
         load_kb_empty_mbar_ptr = load_kb_full_mbar_ptr + KB_STAGES
-        mma_corr_producer, mma_corr_consumer = pipeline.PipelineUmmaAsync.create(
+        mma_corr_pipe = pipeline.PipelineUmmaAsync.create(
             num_stages=2,
             producer_group=mma_group,
             consumer_group=make_thread_cooperative_group(corr_threads),
             barrier_storage=storage.mma_corr_mbar_ptr.data_ptr(),
             defer_sync=True,
-        ).make_participants()
+        )
+        mma_corr_producer, mma_corr_consumer = mma_corr_pipe.make_participants()
+        # One slot per stage: each product warp keeps to its own.
+        mma_corr_producer_b, _ = mma_corr_pipe.make_participants()
         if cutlass.const_expr(not self.own_p):
             # Softmax0 signals after copying S0 to registers (P1 and its scale factors may then
             # overwrite S0 columns), and the other way around.
@@ -1889,524 +1903,83 @@ class BlackwellTefAttentionForwardV2:
                 SF_VEC,
                 cute.slice_(k_sf_smem_layout_staged, (None, None, None, 0)),
             )
-            p_sf_tmem_layout = blockscaled_utils.make_tmem_layout_sfa(
-                pv_sf_mma,
-                self.pv_mma_tiler,
-                SF_VEC,
-                cute.slice_(p_sf_smem_layout_staged, (None, None, None, 0)),
+            tCtQSF0 = cute.make_tensor(
+                cute.recast_ptr(tmem_ptr + self.tmem_qk0_sf_offset, dtype=self.sf_dtype),
+                q_sf_tmem_layout,
             )
-            v_sf_tmem_layout = blockscaled_utils.make_tmem_layout_sfb(
-                pv_sf_mma,
-                self.pv_mma_tiler,
-                SF_VEC,
-                cute.slice_(v_sf_smem_layout_staged, (None, None, None, 0)),
+            tCtKSF0 = cute.make_tensor(
+                cute.recast_ptr(
+                    tmem_ptr + self.tmem_qk0_sf_offset + self.tmem_qk_sf_cols,
+                    dtype=self.sf_dtype,
+                ),
+                k_sf_tmem_layout,
             )
-
-            def sf_tmem(col, layout):
-                return cute.make_tensor(
-                    cute.recast_ptr(tmem_ptr + col, dtype=self.sf_dtype), layout
-                )
-
-            sf_cols = self.tmem_qk_sf_cols
-            tCtQSF0 = sf_tmem(self.tmem_qk0_sf_offset, q_sf_tmem_layout)
-            tCtKSF0 = sf_tmem(self.tmem_qk0_sf_offset + sf_cols, k_sf_tmem_layout)
-            tCtQSF1 = sf_tmem(self.tmem_qk1_sf_offset, q_sf_tmem_layout)
-            tCtKSF1 = sf_tmem(self.tmem_qk1_sf_offset + sf_cols, k_sf_tmem_layout)
-            sf_cols = self.tmem_pv_sf_cols
-            p_cols = self.tmem_p_code_cols
-            tCtPSF0 = sf_tmem(self.tmem_p0_offset + p_cols, p_sf_tmem_layout)
-            tCtVSF0 = sf_tmem(self.tmem_p0_offset + p_cols + sf_cols, v_sf_tmem_layout)
-            tCtPSF1 = sf_tmem(self.tmem_p1_offset + p_cols, p_sf_tmem_layout)
-            tCtVSF1 = sf_tmem(self.tmem_p1_offset + p_cols + sf_cols, v_sf_tmem_layout)
-
-            copy_qsf0, tCsQSF0_s2t, tCtQSF0_s2t = self.s2t_copy_and_partition(sQSF, tCtQSF0)
-            copy_ksf0, tCsKSF0_s2t, tCtKSF0_s2t = self.s2t_copy_and_partition(sKSF, tCtKSF0)
-            copy_qsf1, tCsQSF1_s2t, tCtQSF1_s2t = self.s2t_copy_and_partition(sQSF, tCtQSF1)
-            copy_ksf1, tCsKSF1_s2t, tCtKSF1_s2t = self.s2t_copy_and_partition(sKSF, tCtKSF1)
-            copy_psf0, tCsPSF0_s2t, tCtPSF0_s2t = self.s2t_copy_and_partition(sPSF, tCtPSF0)
-            copy_vsf0, tCsVSF0_s2t, tCtVSF0_s2t = self.s2t_copy_and_partition(sVSF, tCtVSF0)
-            copy_psf1, tCsPSF1_s2t, tCtPSF1_s2t = self.s2t_copy_and_partition(sPSF, tCtPSF1)
-            copy_vsf1, tCsVSF1_s2t, tCtVSF1_s2t = self.s2t_copy_and_partition(sVSF, tCtVSF1)
-            p0_sf_stage = (None, None, None, None, 0)
-            p1_sf_stage = (None, None, None, None, 1)
-
-            while work_tile.is_valid_tile:
-                q0_handle = load_q_consumer.wait_and_advance()
-                tSrQ0 = tSrQ[None, None, None, q0_handle.index]
-                tSrSeed0 = None
-                tSrSeed1 = None
-                tSrBiasI = None
-                if cutlass.const_expr(self.tc_bias):
-                    tSrSeed0 = tSrSeed[None, None, None, q0_handle.index]
-                q0_sf_stage = (None, None, None, None, q0_handle.index)
-                k_handle = load_kv_consumer.wait_and_advance()
-                tSrK0 = tSrK[None, None, None, k_handle.index]
-                if cutlass.const_expr(self.bias_with_k):
-                    tSrBiasI = tSrBias[None, None, None, k_handle.index]
-                if cutlass.const_expr(self.tc_bias and not self.bias_with_k):
-                    kb_handle = load_kb_consumer.wait_and_advance()
-                    tSrBiasI = tSrBias[None, None, None, kb_handle.index]
-                k_sf_stage = (None, None, None, None, k_handle.index)
-                mma_s0_producer, s0_corr_producer, qk_gate_0 = self.mma_qk(
-                    qk_tiled_mma,
-                    (tSrQ0, tSrK0, tStS0, tSrSeed0, tSrBiasI, bias_tiled_mma),
-                    (
-                        copy_qsf0,
-                        tCsQSF0_s2t[q0_sf_stage],
-                        tCtQSF0_s2t,
-                        tCtQSF0,
-                        copy_ksf0,
-                        tCsKSF0_s2t[k_sf_stage],
-                        tCtKSF0_s2t,
-                        tCtKSF0,
-                    ),
-                    (mma_s0_producer, s0_corr_producer),
+            self.issue_stage(
+                0,
+                (qk_tiled_mma, pv_tiled_mma, bias_tiled_mma),
+                (tSrQ, tSrK, tSrSeed, tSrBias, tOrV, tCtQSF0, tCtKSF0, tStS0, tOtO0, tOrP0),
+                (
+                    load_q_consumer,
+                    load_kv_consumer,
                     qk_gate_0,
-                )
-                q1_handle = load_q_consumer.wait_and_advance()
-                tSrQ1 = tSrQ[None, None, None, q1_handle.index]
-                if cutlass.const_expr(self.tc_bias):
-                    tSrSeed1 = tSrSeed[None, None, None, q1_handle.index]
-                q1_sf_stage = (None, None, None, None, q1_handle.index)
-                mma_s1_producer, s1_corr_producer, qk_gate_1 = self.mma_qk(
-                    qk_tiled_mma,
-                    (tSrQ1, tSrK0, tStS1, tSrSeed1, tSrBiasI, bias_tiled_mma),
-                    (
-                        copy_qsf1,
-                        tCsQSF1_s2t[q1_sf_stage],
-                        tCtQSF1_s2t,
-                        tCtQSF1,
-                        copy_ksf1,
-                        tCsKSF1_s2t[k_sf_stage],
-                        tCtKSF1_s2t,
-                        tCtKSF1,
-                    ),
-                    (mma_s1_producer, s1_corr_producer),
-                    qk_gate_1,
-                )
-                k_handle.release()
-                if cutlass.const_expr(self.tc_bias and not self.bias_with_k):
-                    kb_handle.release()
-                if cutlass.const_expr(self.own_p):
-                    # P of tile i of a stage is in tensor memory once that stage's softmax
-                    # warpgroup has read the scores of tile i + 1, so its PV product follows
-                    # the stage's QK product of tile i + 1. Nothing of a PV product stands
-                    # between a softmax warpgroup reading its scores and the other stage's
-                    # next QK product.
-                    more = _select_i32(kv_tiles > 1, 1, 0)
-                    for _ in cutlass.range(0, more, 1, unroll=1):
-                        k_handle = load_kv_consumer.wait_and_advance()
-                        tSrKi = tSrK[None, None, None, k_handle.index]
-                        if cutlass.const_expr(self.bias_with_k):
-                            tSrBiasI = tSrBias[None, None, None, k_handle.index]
-                        if cutlass.const_expr(self.tc_bias and not self.bias_with_k):
-                            kb_handle = load_kb_consumer.wait_and_advance()
-                            tSrBiasI = tSrBias[None, None, None, kb_handle.index]
-                        k_sf_stage = (None, None, None, None, k_handle.index)
-                        mma_s0_producer, s0_corr_producer, qk_gate_0 = self.mma_qk(
-                            qk_tiled_mma,
-                            (tSrQ0, tSrKi, tStS0, tSrSeed0, tSrBiasI, bias_tiled_mma),
-                            (
-                                copy_qsf0,
-                                tCsQSF0_s2t[q0_sf_stage],
-                                tCtQSF0_s2t,
-                                tCtQSF0,
-                                copy_ksf0,
-                                tCsKSF0_s2t[k_sf_stage],
-                                tCtKSF0_s2t,
-                                tCtKSF0,
-                            ),
-                            (mma_s0_producer, s0_corr_producer),
-                            qk_gate_0,
-                        )
-                        mma_s1_producer, s1_corr_producer, qk_gate_1 = self.mma_qk(
-                            qk_tiled_mma,
-                            (tSrQ1, tSrKi, tStS1, tSrSeed1, tSrBiasI, bias_tiled_mma),
-                            (
-                                copy_qsf1,
-                                tCsQSF1_s2t[q1_sf_stage],
-                                tCtQSF1_s2t,
-                                tCtQSF1,
-                                copy_ksf1,
-                                tCsKSF1_s2t[k_sf_stage],
-                                tCtKSF1_s2t,
-                                tCtKSF1,
-                            ),
-                            (mma_s1_producer, s1_corr_producer),
-                            qk_gate_1,
-                        )
-                        k_handle.release()
-                        if cutlass.const_expr(self.tc_bias and not self.bias_with_k):
-                            kb_handle.release()
-                    for i in cutlass.range(1, kv_tiles - 1, 1, unroll=1):
-                        v_handle = load_kv_consumer.wait_and_advance()
-                        tOrVi = tOrV[None, None, None, v_handle.index]
-                        v_sf_stage = (None, None, None, None, v_handle.index)
-                        mma_corr_producer, p0_mma_consumer, o0_ready_consumer = self.mma_pv(
-                            pv_tiled_mma,
-                            i > 1,
-                            (tOrP0, tOrVi, tOtO0),
-                            (
-                                copy_psf0,
-                                tCsPSF0_s2t[p0_sf_stage],
-                                tCtPSF0_s2t,
-                                tCtPSF0,
-                                copy_vsf0,
-                                tCsVSF0_s2t[v_sf_stage],
-                                tCtVSF0_s2t,
-                                tCtVSF0,
-                            ),
-                            (mma_corr_producer, p0_mma_consumer, o0_ready_consumer),
-                        )
-                        k_handle = load_kv_consumer.wait_and_advance()
-                        tSrKi = tSrK[None, None, None, k_handle.index]
-                        if cutlass.const_expr(self.bias_with_k):
-                            tSrBiasI = tSrBias[None, None, None, k_handle.index]
-                        if cutlass.const_expr(self.tc_bias and not self.bias_with_k):
-                            kb_handle = load_kb_consumer.wait_and_advance()
-                            tSrBiasI = tSrBias[None, None, None, kb_handle.index]
-                        k_sf_stage = (None, None, None, None, k_handle.index)
-                        mma_s0_producer, s0_corr_producer, qk_gate_0 = self.mma_qk(
-                            qk_tiled_mma,
-                            (tSrQ0, tSrKi, tStS0, tSrSeed0, tSrBiasI, bias_tiled_mma),
-                            (
-                                copy_qsf0,
-                                tCsQSF0_s2t[q0_sf_stage],
-                                tCtQSF0_s2t,
-                                tCtQSF0,
-                                copy_ksf0,
-                                tCsKSF0_s2t[k_sf_stage],
-                                tCtKSF0_s2t,
-                                tCtKSF0,
-                            ),
-                            (mma_s0_producer, s0_corr_producer),
-                            qk_gate_0,
-                        )
-                        mma_corr_producer, p1_mma_consumer, o1_ready_consumer = self.mma_pv(
-                            pv_tiled_mma,
-                            i > 1,
-                            (tOrP1, tOrVi, tOtO1),
-                            (
-                                copy_psf1,
-                                tCsPSF1_s2t[p1_sf_stage],
-                                tCtPSF1_s2t,
-                                tCtPSF1,
-                                copy_vsf1,
-                                tCsVSF1_s2t[v_sf_stage],
-                                tCtVSF1_s2t,
-                                tCtVSF1,
-                            ),
-                            (mma_corr_producer, p1_mma_consumer, o1_ready_consumer),
-                        )
-                        v_handle.release()
-                        mma_s1_producer, s1_corr_producer, qk_gate_1 = self.mma_qk(
-                            qk_tiled_mma,
-                            (tSrQ1, tSrKi, tStS1, tSrSeed1, tSrBiasI, bias_tiled_mma),
-                            (
-                                copy_qsf1,
-                                tCsQSF1_s2t[q1_sf_stage],
-                                tCtQSF1_s2t,
-                                tCtQSF1,
-                                copy_ksf1,
-                                tCsKSF1_s2t[k_sf_stage],
-                                tCtKSF1_s2t,
-                                tCtKSF1,
-                            ),
-                            (mma_s1_producer, s1_corr_producer),
-                            qk_gate_1,
-                        )
-                        k_handle.release()
-                        if cutlass.const_expr(self.tc_bias and not self.bias_with_k):
-                            kb_handle.release()
-                    q0_handle.release()
-                    q1_handle.release()
-                    for _ in cutlass.range(0, more, 1, unroll=1):
-                        v_handle = load_kv_consumer.wait_and_advance()
-                        tOrVi = tOrV[None, None, None, v_handle.index]
-                        v_sf_stage = (None, None, None, None, v_handle.index)
-                        mma_corr_producer, p0_mma_consumer, o0_ready_consumer = self.mma_pv(
-                            pv_tiled_mma,
-                            kv_tiles > 2,
-                            (tOrP0, tOrVi, tOtO0),
-                            (
-                                copy_psf0,
-                                tCsPSF0_s2t[p0_sf_stage],
-                                tCtPSF0_s2t,
-                                tCtPSF0,
-                                copy_vsf0,
-                                tCsVSF0_s2t[v_sf_stage],
-                                tCtVSF0_s2t,
-                                tCtVSF0,
-                            ),
-                            (mma_corr_producer, p0_mma_consumer, o0_ready_consumer),
-                        )
-                        mma_corr_producer, p1_mma_consumer, o1_ready_consumer = self.mma_pv(
-                            pv_tiled_mma,
-                            kv_tiles > 2,
-                            (tOrP1, tOrVi, tOtO1),
-                            (
-                                copy_psf1,
-                                tCsPSF1_s2t[p1_sf_stage],
-                                tCtPSF1_s2t,
-                                tCtPSF1,
-                                copy_vsf1,
-                                tCsVSF1_s2t[v_sf_stage],
-                                tCtVSF1_s2t,
-                                tCtVSF1,
-                            ),
-                            (mma_corr_producer, p1_mma_consumer, o1_ready_consumer),
-                        )
-                        v_handle.release()
-                    v_handle = load_kv_consumer.wait_and_advance()
-                    tOrVi = tOrV[None, None, None, v_handle.index]
-                    v_sf_stage = (None, None, None, None, v_handle.index)
-                    mma_corr_producer, p0_mma_consumer, o0_ready_consumer = self.mma_pv(
-                        pv_tiled_mma,
-                        kv_tiles > 1,
-                        (tOrP0, tOrVi, tOtO0),
-                        (
-                            copy_psf0,
-                            tCsPSF0_s2t[p0_sf_stage],
-                            tCtPSF0_s2t,
-                            tCtPSF0,
-                            copy_vsf0,
-                            tCsVSF0_s2t[v_sf_stage],
-                            tCtVSF0_s2t,
-                            tCtVSF0,
-                        ),
-                        (mma_corr_producer, p0_mma_consumer, o0_ready_consumer),
-                    )
-                    mma_corr_producer, p1_mma_consumer, o1_ready_consumer = self.mma_pv(
-                        pv_tiled_mma,
-                        kv_tiles > 1,
-                        (tOrP1, tOrVi, tOtO1),
-                        (
-                            copy_psf1,
-                            tCsPSF1_s2t[p1_sf_stage],
-                            tCtPSF1_s2t,
-                            tCtPSF1,
-                            copy_vsf1,
-                            tCsVSF1_s2t[v_sf_stage],
-                            tCtVSF1_s2t,
-                            tCtVSF1,
-                        ),
-                        (mma_corr_producer, p1_mma_consumer, o1_ready_consumer),
-                    )
-                    v_handle.release()
-                else:
-                    pv_whether_acc = False
-                    for i in cutlass.range(1, kv_tiles, 1, unroll=1):
-                        k_handle = load_kv_consumer.wait_and_advance()
-                        tSrKi = tSrK[None, None, None, k_handle.index]
-                        if cutlass.const_expr(self.bias_with_k):
-                            tSrBiasI = tSrBias[None, None, None, k_handle.index]
-                        if cutlass.const_expr(self.tc_bias and not self.bias_with_k):
-                            kb_handle = load_kb_consumer.wait_and_advance()
-                            tSrBiasI = tSrBias[None, None, None, kb_handle.index]
-                        k_sf_stage = (None, None, None, None, k_handle.index)
-                        mma_s0_producer, s0_corr_producer, qk_gate_0 = self.mma_qk(
-                            qk_tiled_mma,
-                            (tSrQ0, tSrKi, tStS0, tSrSeed0, tSrBiasI, bias_tiled_mma),
-                            (
-                                copy_qsf0,
-                                tCsQSF0_s2t[q0_sf_stage],
-                                tCtQSF0_s2t,
-                                tCtQSF0,
-                                copy_ksf0,
-                                tCsKSF0_s2t[k_sf_stage],
-                                tCtKSF0_s2t,
-                                tCtKSF0,
-                            ),
-                            (mma_s0_producer, s0_corr_producer),
-                            qk_gate_0,
-                        )
-                        v_handle = load_kv_consumer.wait_and_advance()
-                        tOrVi = tOrV[None, None, None, v_handle.index]
-                        v_sf_stage = (None, None, None, None, v_handle.index)
-                        mma_corr_producer, p0_mma_consumer, o0_ready_consumer = self.mma_pv(
-                            pv_tiled_mma,
-                            pv_whether_acc,
-                            (tOrP0, tOrVi, tOtO0),
-                            (
-                                copy_psf0,
-                                tCsPSF0_s2t[p0_sf_stage],
-                                tCtPSF0_s2t,
-                                tCtPSF0,
-                                copy_vsf0,
-                                tCsVSF0_s2t[v_sf_stage],
-                                tCtVSF0_s2t,
-                                tCtVSF0,
-                            ),
-                            (mma_corr_producer, p0_mma_consumer, o0_ready_consumer),
-                        )
-                        mma_s1_producer, s1_corr_producer, qk_gate_1 = self.mma_qk(
-                            qk_tiled_mma,
-                            (tSrQ1, tSrKi, tStS1, tSrSeed1, tSrBiasI, bias_tiled_mma),
-                            (
-                                copy_qsf1,
-                                tCsQSF1_s2t[q1_sf_stage],
-                                tCtQSF1_s2t,
-                                tCtQSF1,
-                                copy_ksf1,
-                                tCsKSF1_s2t[k_sf_stage],
-                                tCtKSF1_s2t,
-                                tCtKSF1,
-                            ),
-                            (mma_s1_producer, s1_corr_producer),
-                            qk_gate_1,
-                        )
-                        k_handle.release()
-                        if cutlass.const_expr(self.tc_bias and not self.bias_with_k):
-                            kb_handle.release()
-                        mma_corr_producer, p1_mma_consumer, o1_ready_consumer = self.mma_pv(
-                            pv_tiled_mma,
-                            pv_whether_acc,
-                            (tOrP1, tOrVi, tOtO1),
-                            (
-                                copy_psf1,
-                                tCsPSF1_s2t[p1_sf_stage],
-                                tCtPSF1_s2t,
-                                tCtPSF1,
-                                copy_vsf1,
-                                tCsVSF1_s2t[v_sf_stage],
-                                tCtVSF1_s2t,
-                                tCtVSF1,
-                            ),
-                            (mma_corr_producer, p1_mma_consumer, o1_ready_consumer),
-                        )
-                        pv_whether_acc = True
-                        v_handle.release()
-                    q0_handle.release()
-                    q1_handle.release()
-                    v_handle = load_kv_consumer.wait_and_advance()
-                    tOrVi = tOrV[None, None, None, v_handle.index]
-                    v_sf_stage = (None, None, None, None, v_handle.index)
-                    mma_corr_producer, p0_mma_consumer, o0_ready_consumer = self.mma_pv(
-                        pv_tiled_mma,
-                        pv_whether_acc,
-                        (tOrP0, tOrVi, tOtO0),
-                        (
-                            copy_psf0,
-                            tCsPSF0_s2t[p0_sf_stage],
-                            tCtPSF0_s2t,
-                            tCtPSF0,
-                            copy_vsf0,
-                            tCsVSF0_s2t[v_sf_stage],
-                            tCtVSF0_s2t,
-                            tCtVSF0,
-                        ),
-                        (mma_corr_producer, p0_mma_consumer, o0_ready_consumer),
-                    )
-                    mma_corr_producer, p1_mma_consumer, o1_ready_consumer = self.mma_pv(
-                        pv_tiled_mma,
-                        pv_whether_acc,
-                        (tOrP1, tOrVi, tOtO1),
-                        (
-                            copy_psf1,
-                            tCsPSF1_s2t[p1_sf_stage],
-                            tCtPSF1_s2t,
-                            tCtPSF1,
-                            copy_vsf1,
-                            tCsVSF1_s2t[v_sf_stage],
-                            tCtVSF1_s2t,
-                            tCtVSF1,
-                        ),
-                        (mma_corr_producer, p1_mma_consumer, o1_ready_consumer),
-                    )
-                    v_handle.release()
-                # The MMA warp's share of the final row vectors.
-                tile_sched.advance_to_next_work()
-                work_tile = tile_sched.get_current_work()
+                    s1_done,
+                    mma_s0_producer,
+                    p0_mma_consumer,
+                    mma_corr_producer,
+                ),
+                kv_tiles,
+                (tile_sched, work_tile),
+            )
 
         # ///////////////////////////////////////////////////////////////////////////////
-        #  k_bias tiles, and the original K and V tiles for the exact keys
+        #  Products of the second softmax stage
         # ///////////////////////////////////////////////////////////////////////////////
         if warp_idx == self.orig_load_warp_id:
-            cute.arch.setmaxregister_decrease(self.num_regs_other)
-            while work_tile.is_valid_tile:
-                curr_block_coord = work_tile.tile_idx
-                gKB = cute.flat_divide(mKBias, (TILE,))[None, None, curr_block_coord[2]]
-                tKBsKB, tKBgKB = cute.nvgpu.cpasync.tma_partition(
-                    tma_atom_kb,
-                    0,
-                    cute.make_layout(1),
-                    cute.group_modes(sKBias, 0, 1),
-                    cute.group_modes(gKB, 0, 1),
-                )
-                kb_atom = tma_atom_kb
-                if cutlass.const_expr(self.tc_bias):
-                    gKB16 = cute.flat_divide(mKBias16, cute.select(self.bias_tiler, mode=[1, 2]))
-                    tKBsKB, tKBgKB_all = cute.nvgpu.cpasync.tma_partition(
-                        tma_atom_kb16,
-                        0,
-                        cute.make_layout(1),
-                        cute.group_modes(sKBias16, 0, 3),
-                        cute.group_modes(bias_thr_mma.partition_B(gKB16), 0, 3),
-                    )
-                    tKBgKB = tKBgKB_all[None, None, 0, curr_block_coord[2]]
-                    kb_atom = tma_atom_kb16
-                if cutlass.const_expr(self.exact_keys > 0):
-                    gKO = cute.flat_divide(mKO, (TILE, pitch))[
-                        None, None, None, 0, curr_block_coord[2]
-                    ]
-                    tKOsKO, tKOgKO = cute.nvgpu.cpasync.tma_partition(
-                        tma_atom_ko,
-                        0,
-                        cute.make_layout(1),
-                        cute.group_modes(sKO, 0, 2),
-                        cute.group_modes(gKO, 0, 2),
-                    )
-                    gVO = cute.flat_divide(mVO, (TILE, pitch))[
-                        None, None, None, 0, curr_block_coord[2]
-                    ]
-                    tVOsVO, tVOgVO = cute.nvgpu.cpasync.tma_partition(
-                        tma_atom_vo,
-                        0,
-                        cute.make_layout(1),
-                        cute.group_modes(sVO, 0, 2),
-                        cute.group_modes(gVO, 0, 2),
-                    )
-                for i in cutlass.range(0, kv_tiles, 1, unroll=1):
-                    if cutlass.const_expr(not self.bias_with_k):
-                        kb_handle, load_kb_producer = self.kv_producer_acquire_and_advance(
-                            load_kb_producer,
-                            load_kb_empty_mbar_ptr,
-                            load_kb_full_mbar_ptr,
-                            self.tma_copy_kb_bytes,
-                        )
-                        cute.copy(
-                            kb_atom,
-                            tKBgKB[None, i],
-                            tKBsKB[None, kb_handle.index],
-                            tma_bar_ptr=load_kb_full_mbar_ptr + kb_handle.index,
-                        )
-                    if cutlass.const_expr(self.exact_keys > 0):
-                        orig_handle, load_orig_producer = self.kv_producer_acquire_and_advance(
-                            load_orig_producer,
-                            load_orig_empty_mbar_ptr,
-                            load_orig_full_mbar_ptr,
-                            self.tma_copy_orig_bytes,
-                        )
-                        if cutlass.const_expr(self.value_keys > 0):
-                            with cute.arch.elect_one():
-                                cute.arch.mbarrier_arrive_and_expect_tx(
-                                    load_vorig_full_mbar_ptr, self.tma_copy_orig_bytes
-                                )
-                        cute.copy(
-                            tma_atom_ko,
-                            tKOgKO[None, i],
-                            tKOsKO[None, orig_handle.index],
-                            tma_bar_ptr=load_orig_full_mbar_ptr + orig_handle.index,
-                        )
-                        if cutlass.const_expr(self.value_keys > 0):
-                            cute.copy(
-                                tma_atom_vo,
-                                tVOgVO[None, i],
-                                tVOsVO[None, 0],
-                                tma_bar_ptr=load_vorig_full_mbar_ptr,
-                            )
-                tile_sched.advance_to_next_work()
-                work_tile = tile_sched.get_current_work()
+            cute.arch.setmaxregister_decrease(self.num_regs_mma)
+            tmem.wait_for_alloc()
+            tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
+            tStS, tStS0, tStS1, tOtO0, tOtO1, tOrP0, tOrP1 = make_tmem_tensors(
+                self, qk_thr_mma, pv_thr_mma, p_tmem_layout_staged, tmem_ptr
+            )
+            q_sf_tmem_layout = blockscaled_utils.make_tmem_layout_sfa(
+                qk_tiled_mma,
+                self.qk_mma_tiler,
+                SF_VEC,
+                cute.slice_(q_sf_smem_layout_staged, (None, None, None, 0)),
+            )
+            k_sf_tmem_layout = blockscaled_utils.make_tmem_layout_sfb(
+                qk_tiled_mma,
+                self.qk_mma_tiler,
+                SF_VEC,
+                cute.slice_(k_sf_smem_layout_staged, (None, None, None, 0)),
+            )
+            tCtQSF1 = cute.make_tensor(
+                cute.recast_ptr(tmem_ptr + self.tmem_qk1_sf_offset, dtype=self.sf_dtype),
+                q_sf_tmem_layout,
+            )
+            tCtKSF1 = cute.make_tensor(
+                cute.recast_ptr(
+                    tmem_ptr + self.tmem_qk1_sf_offset + self.tmem_qk_sf_cols,
+                    dtype=self.sf_dtype,
+                ),
+                k_sf_tmem_layout,
+            )
+            self.issue_stage(
+                1,
+                (qk_tiled_mma, pv_tiled_mma, bias_tiled_mma),
+                (tSrQ, tSrK, tSrSeed, tSrBias, tOrV, tCtQSF1, tCtKSF1, tStS1, tOtO1, tOrP1),
+                (
+                    load_q_consumer_b,
+                    load_kv_consumer_b,
+                    qk_gate_1,
+                    s0_done,
+                    mma_s1_producer,
+                    p1_mma_consumer,
+                    mma_corr_producer_b,
+                ),
+                kv_tiles,
+                (tile_sched, work_tile),
+            )
 
         # ///////////////////////////////////////////////////////////////////////////////
         #  Softmax, both warpgroups
@@ -2627,6 +2200,194 @@ class BlackwellTefAttentionForwardV2:
             cute.arch.mbarrier_arrive_and_expect_tx(full_mbar_ptr + state.index, tx_bytes)
         tma_producer.advance()
         return state, tma_producer
+
+    @cute.jit
+    def issue_stage(
+        self,
+        stage: int,
+        mma_args: Tuple,
+        tensor_args: Tuple,
+        pipeline_args: Tuple,
+        kv_tiles: Int32,
+        sched_args: Tuple,
+    ):
+        """Every tensor-core product of one softmax stage, issued by that stage's product warp.
+
+        Per work tile, with n key tiles: QK(0), QK(1), then PV(i - 1) and QK(i + 1) for i from 1
+        to n - 2, then PV(n - 2) and PV(n - 1). P of tile i is in tensor memory once the
+        stage's softmax warpgroup has read the scores of tile i + 1, so PV(i - 1) precedes
+        QK(i + 1), whose scores go where that P is. Both product warps walk the K and V tiles
+        in the order they are loaded and each releases every tile."""
+        qk_tiled_mma, pv_tiled_mma, bias_tiled_mma = mma_args
+        tSrQ, tSrK, tSrSeed, tSrBias, tOrV, tCtQSF, tCtKSF, tStSi, tOtOi, tOrPi = tensor_args
+        (
+            load_q_consumer,
+            load_kv_consumer,
+            qk_gate,
+            other_done,
+            mma_s_producer,
+            p_mma_consumer,
+            mma_corr_producer,
+        ) = pipeline_args
+        tile_sched, work_tile = sched_args
+        if cutlass.const_expr(stage == 0):
+            # Stage 0's first product has no product of stage 1 to follow.
+            other_done.advance()
+        else:
+            # Stage 1 owns the second slot of the hand-off to the correction warps.
+            mma_corr_producer.advance()
+        more = _select_i32(kv_tiles > 1, 1, 0)
+        while work_tile.is_valid_tile:
+            # The two query stages of a work tile: each product warp takes its own.
+            if cutlass.const_expr(stage == 0):
+                q_handle = load_q_consumer.wait_and_advance()
+                load_q_consumer.advance()
+            else:
+                load_q_consumer.advance()
+                q_handle = load_q_consumer.wait_and_advance()
+            tSrQi = tSrQ[None, None, None, q_handle.index]
+            tSrSeedi = tSrSeed[None, None, None, q_handle.index]
+            k_handle = load_kv_consumer.wait_and_advance()
+            mma_s_producer, qk_gate, other_done = self.mma_qk_stage(
+                qk_tiled_mma,
+                (
+                    tSrQi,
+                    tSrK[None, None, None, k_handle.index],
+                    tStSi,
+                    tSrSeedi,
+                    tSrBias[None, None, None, k_handle.index],
+                    bias_tiled_mma,
+                ),
+                (tCtQSF, tCtKSF),
+                (mma_s_producer, qk_gate, other_done),
+            )
+            k_handle.release()
+            for _ in cutlass.range(0, more, 1, unroll=1):
+                k_handle = load_kv_consumer.wait_and_advance()
+                mma_s_producer, qk_gate, other_done = self.mma_qk_stage(
+                    qk_tiled_mma,
+                    (
+                        tSrQi,
+                        tSrK[None, None, None, k_handle.index],
+                        tStSi,
+                        tSrSeedi,
+                        tSrBias[None, None, None, k_handle.index],
+                        bias_tiled_mma,
+                    ),
+                    (tCtQSF, tCtKSF),
+                    (mma_s_producer, qk_gate, other_done),
+                )
+                k_handle.release()
+            for i in cutlass.range(1, kv_tiles - 1, 1, unroll=1):
+                v_handle = load_kv_consumer.wait_and_advance()
+                mma_corr_producer, p_mma_consumer = self.mma_pv_stage(
+                    pv_tiled_mma,
+                    i > 1,
+                    (tOrPi, tOrV[None, None, None, v_handle.index], tOtOi),
+                    (mma_corr_producer, p_mma_consumer),
+                )
+                v_handle.release()
+                k_handle = load_kv_consumer.wait_and_advance()
+                mma_s_producer, qk_gate, other_done = self.mma_qk_stage(
+                    qk_tiled_mma,
+                    (
+                        tSrQi,
+                        tSrK[None, None, None, k_handle.index],
+                        tStSi,
+                        tSrSeedi,
+                        tSrBias[None, None, None, k_handle.index],
+                        bias_tiled_mma,
+                    ),
+                    (tCtQSF, tCtKSF),
+                    (mma_s_producer, qk_gate, other_done),
+                )
+                k_handle.release()
+            q_handle.release()
+            for _ in cutlass.range(0, more, 1, unroll=1):
+                v_handle = load_kv_consumer.wait_and_advance()
+                mma_corr_producer, p_mma_consumer = self.mma_pv_stage(
+                    pv_tiled_mma,
+                    kv_tiles > 2,
+                    (tOrPi, tOrV[None, None, None, v_handle.index], tOtOi),
+                    (mma_corr_producer, p_mma_consumer),
+                )
+                v_handle.release()
+            v_handle = load_kv_consumer.wait_and_advance()
+            mma_corr_producer, p_mma_consumer = self.mma_pv_stage(
+                pv_tiled_mma,
+                kv_tiles > 1,
+                (tOrPi, tOrV[None, None, None, v_handle.index], tOtOi),
+                (mma_corr_producer, p_mma_consumer),
+            )
+            v_handle.release()
+            tile_sched.advance_to_next_work()
+            work_tile = tile_sched.get_current_work()
+
+    @cute.jit
+    def mma_qk_stage(
+        self,
+        tiled_mma: cute.TiledMma,
+        tensor_args: Tuple,
+        scale_args: Tuple,
+        pipeline_args: Tuple,
+    ):
+        """The QK product of one key tile of one stage: the bias product, which opens the
+        accumulator, then one product per scale-factor chunk as its chunk arrives."""
+        tSrQi, tSrK, tStSi, tSrSeedi, tSrBias, bias_tiled_mma = tensor_args
+        tCtQSF, tCtKSF = scale_args
+        mma_si_producer, qk_gate, other_done = pipeline_args
+        qk_tiled_mma = cutlass.new_from_mlir_values(
+            tiled_mma, cutlass.extract_mlir_values(tiled_mma)
+        )
+        # The other stage's product reads its scale factors from this stage's accumulator
+        # columns, and could start only after this stage's softmax warpgroup had read the
+        # previous scores: once that product is complete the accumulator may be overwritten.
+        other_done.wait_and_advance()
+        bias_mma = cutlass.new_from_mlir_values(
+            bias_tiled_mma, cutlass.extract_mlir_values(bias_tiled_mma)
+        )
+        bias_mma.set(tcgen05.Field.ACCUMULATE, False)
+        cute.gemm(bias_mma, tStSi, tSrSeedi, tSrBias, tStSi)
+        for c in cutlass.range_constexpr(self.qk_sf_chunks):
+            qk_gate.wait_and_advance()
+            kphase = (None, None, c)
+            qk_tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+            cute.gemm(
+                qk_tiled_mma,
+                tStSi,
+                [tSrQi[kphase], tCtQSF[kphase]],
+                [tSrK[kphase], tCtKSF[kphase]],
+                tStSi,
+            )
+        mma_si_producer.commit()
+        mma_si_producer.advance()
+        return mma_si_producer, qk_gate, other_done
+
+    @cute.jit
+    def mma_pv_stage(
+        self,
+        tiled_mma: cute.TiledMma,
+        whether_acc: bool,
+        tensor_args: Tuple,
+        pipeline_args: Tuple,
+    ):
+        """The PV product of one key tile of one stage, on the stage's own slot of the hand-off
+        to the correction warps."""
+        tOrPi, tOrVi, tOtOi = tensor_args
+        mma_corr_producer, pi_mma_consumer = pipeline_args
+        pv_tiled_mma = cutlass.new_from_mlir_values(
+            tiled_mma, cutlass.extract_mlir_values(tiled_mma)
+        )
+        oi_handle = mma_corr_producer.acquire_and_advance()
+        mma_corr_producer.advance()
+        pi_handle = pi_mma_consumer.wait_and_advance()
+        for kphase_idx in cutlass.range(cute.size(tOrPi, mode=[2]), unroll_full=True):
+            kphase_coord = (None, None, kphase_idx)
+            pv_tiled_mma.set(tcgen05.Field.ACCUMULATE, whether_acc or kphase_idx != 0)
+            cute.gemm(pv_tiled_mma, tOtOi, tOrPi[kphase_coord], tOrVi[kphase_coord], tOtOi)
+        pi_handle.release()
+        oi_handle.commit()
+        return mma_corr_producer, pi_mma_consumer
 
     @cute.jit
     def mma_qk(
