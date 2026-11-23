@@ -543,6 +543,7 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/beam/test_loading_contracts.py
   - unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_serving.py
   - unittest/_torch/modeling_v2/test_modeling_v2_ci_selection.py
+  - unittest/_torch/modeling_v2/test_modeling_v2_e2e_runner.py
   - unittest/_torch/modeling_v2/test_modeling_v2_contracts.py
   - unittest/_torch/modeling_v2/test_modeling_v2_rank_agreement.py
   - unittest/_torch/modeling_v2/test_modeling_v2_env_scope.py
