@@ -47,6 +47,9 @@ if _cute_dsl_import_error is None:
     from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.attention.fmha_tef import (
         BlackwellTefAttentionForward,
     )
+    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.attention.fmha_tef_v2 import (
+        BlackwellTefAttentionForwardV2,
+    )
 
 TILE = 128
 HEAD_DIM = 128
@@ -387,6 +390,7 @@ class _CacheKey(NamedTuple):
     pv_fp8: bool
     tc_bias: bool
     exact_score_only: bool
+    v2: bool
     is_persistent: bool
     out_dtype: torch.dtype
     gpu_arch_str: str
@@ -447,6 +451,7 @@ def cute_dsl_fmha_tef_fwd(
     is_persistent: bool = True,
     tc_bias: bool | None = None,
     exact_score_only: bool = False,
+    v2: bool = False,
 ) -> None:
     """Full attention on `inputs`, written to `o` ((B, S_q, H_q, D), BF16 or FP32).
 
@@ -455,8 +460,9 @@ def cute_dsl_fmha_tef_fwd(
     (`tef_produce(..., pair=True)`). With `tc_bias` the tensor core adds the bias to the
     scores instead of the softmax threads; by default it does whenever there are no exact
     keys or with `exact_score_only`. With `exact_score_only` (one exact key, FP8 P and V)
-    the exact key keeps its exact score but its value row goes through the PV product. `o`
-    must not alias any input.
+    the exact key keeps its exact score but its value row goes through the PV product. With
+    `v2` the second version of the kernel runs: paired inputs with FP8 P and V only, same
+    result. `o` must not alias any input.
     """
     _check_cute_runtime_available()
     if tc_bias is None:
@@ -470,6 +476,8 @@ def cute_dsl_fmha_tef_fwd(
     scales = blocks * HEAD_DIM // SF_VEC
     if inputs.pair and exact_keys != 0:
         raise ValueError("Paired inputs have no exact keys.")
+    if v2 and not (inputs.pair and inputs.pv_fp8):
+        raise ValueError("The second version takes paired inputs with FP8 P and V only.")
     expected = {
         "q": (inputs.q, torch.bfloat16, (batch, num_queries, heads_q, HEAD_DIM)),
         "k": (inputs.k, torch.bfloat16, (batch, num_keys, heads_k, ORIG_PITCH)),
@@ -536,6 +544,7 @@ def cute_dsl_fmha_tef_fwd(
         inputs.pv_fp8,
         tc_bias,
         exact_score_only,
+        v2,
         is_persistent,
         o.dtype,
         _get_gpu_arch(o.device),
@@ -543,8 +552,9 @@ def cute_dsl_fmha_tef_fwd(
     compiled = _COMPILE_CACHE.get(key)
     if compiled is None:
         logger.info(f"Compiling CuTe DSL TEF attention kernel for {key} ...")
+        kernel_class = BlackwellTefAttentionForwardV2 if v2 else BlackwellTefAttentionForward
         compiled = cute.compile(
-            BlackwellTefAttentionForward(
+            kernel_class(
                 exact_keys, is_persistent, inputs.pair, inputs.pv_fp8, tc_bias, exact_score_only
             ),
             *launch_args,
@@ -566,6 +576,7 @@ def bench_prepare(
     pv_fp8: bool = False,
     tc_bias: bool | None = None,
     exact_score_only: bool = False,
+    v2: bool = False,
 ) -> Callable[[], None]:
     """Prepare (B, S, H, D) BF16 inputs and return a function that issues only the kernel
     launch: `n` exact keys per tile, or the paired variant (then `n` must be 0)."""
@@ -574,5 +585,5 @@ def bench_prepare(
     inputs = tef_produce(q, k, v, pair, pv_fp8)
     out = torch.empty_like(q)
     return lambda: cute_dsl_fmha_tef_fwd(
-        inputs, out, exact_keys=n, tc_bias=tc_bias, exact_score_only=exact_score_only
+        inputs, out, exact_keys=n, tc_bias=tc_bias, exact_score_only=exact_score_only, v2=v2
     )

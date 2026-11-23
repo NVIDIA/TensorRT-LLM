@@ -441,6 +441,21 @@ def test_repeated_launches_give_identical_output(
     assert torch.equal(outputs[0], outputs[1]) and torch.equal(outputs[0], outputs[2])
 
 
+@pytest.mark.parametrize("shape", [(1, 1100, 200, 64, 8), (2, 300, 520, 4, 2), (1, 70, 1, 2, 1)])
+def test_second_version_matches_the_first(shape) -> None:
+    _require_blackwell()
+    batch, queries, keys, heads_q, heads_k = shape
+    q, k, v = _inputs("gaussian", batch, queries, keys, heads_q, heads_k, seed=4)
+    inputs = tef_pack(tef_quantize(q, k, v, pair=True, pv_fp8=True))
+    outputs = []
+    for v2 in (False, True, True):
+        out = torch.empty_like(q)
+        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=0, v2=v2)
+        torch.cuda.synchronize()
+        outputs.append(out)
+    assert torch.equal(outputs[0], outputs[1]) and torch.equal(outputs[1], outputs[2])
+
+
 def test_output_rows_beyond_the_problem_are_untouched() -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", 1, 130, 70, 1, 1, seed=2)
