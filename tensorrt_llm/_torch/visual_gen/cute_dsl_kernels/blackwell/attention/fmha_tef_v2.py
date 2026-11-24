@@ -69,9 +69,9 @@ operands and one those of the k_bias tiles and of the original K and V tiles. In
 version each softmax stage has its own product warp, which issues that stage's QK and PV
 products and copies its Q and K scale factors to tensor memory; the bias tile is loaded with
 its K tile. The two stages share one score tile in tensor memory, written by their QK products
-in turn, and one set of scale-factor columns; P of a stage has columns of its own. With every
-PV product goes the product of P and a tile of ones, which keeps the row sums of P (den) in
-tensor memory next to the accumulator.
+in turn, and one set of scale-factor columns; P of a stage has columns of its own. The PV
+product is 144 columns wide: behind the 128 value channels its B operand reads a block of
+ones, so the 16 columns behind a stage's accumulator take the row sums of P (den).
 
 Shared memory besides the packed operand stages: the CTA's 256 original query rows (each copied
 by the correction thread that owns the row), the current tiles of original K rows and of
@@ -129,6 +129,8 @@ LOG2_P8_SCALE = 8.0
 # Weights without an exponential: a row's tensor-core score times its integer multiplier is the
 # score in steps of 1 / SCORE_STEPS of a factor of two of the weight. STEP is one step as an
 # FP32 subnormal, where a number of steps is its own bit pattern.
+# Columns behind a PV accumulator that take the row sums of P.
+SUM_COLS = 16
 SCORE_STEPS = 1024.0
 STEP = 2.0**-149
 # Steps of the weight P8_SCALE as FP16 bits (exponent bias 15), plus half of the 128 steps
@@ -276,6 +278,46 @@ def _f16_pair_raw(z0: Float32, z1: Float32) -> Int32:
         "}",
         write_only_types=[Int32],
         read_only_args=[z0, z1],
+    )
+
+
+def _pv_with_sums(
+    o_addr: Int32, p_addr: Int32, v_addr: Int32, ones_addr: Int32, accumulate: Int32, idesc: int
+) -> None:
+    """One K phase of the FP8 PV product, issued by one thread of the calling warp.
+
+    The accumulator at tensor-memory address o_addr takes P (K-major E4M3 at tensor-memory
+    address p_addr) times a B operand of more than 128 columns: channels 0..127 are the
+    MN-major, 128-byte-swizzled value rows at shared-memory address v_addr, the columns from
+    128 on are read from ones_addr, a block in which every byte is the E4M3 code of 1. Those
+    columns therefore take the sums of P over the phase's keys. idesc is the instruction
+    descriptor; accumulate != 0 adds to the accumulator instead of overwriting it.
+    """
+    # Shared-memory descriptor, high word: 1 KB between groups of 8 keys, version 1,
+    # 128-byte swizzle. Low word: the address and, as the offset of the second 128-column
+    # atom, the distance to the ones block (both in units of 16 bytes).
+    high = (1024 >> 4) | (1 << 14) | (2 << 29)
+    cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .pred e, acc;\n"
+        "  .reg .b32 lo, lbo, hi, id;\n"
+        "  .reg .b64 desc;\n"
+        "  sub.u32 lbo, {$r3}, {$r2};\n"
+        "  shr.u32 lbo, lbo, 4;\n"
+        "  and.b32 lbo, lbo, 16383;\n"
+        "  shl.b32 lbo, lbo, 16;\n"
+        "  shr.u32 lo, {$r2}, 4;\n"
+        "  and.b32 lo, lo, 16383;\n"
+        "  or.b32 lo, lo, lbo;\n"
+        f"  mov.b32 hi, {high};\n"
+        "  mov.b64 desc, {lo, hi};\n"
+        f"  mov.b32 id, {idesc};\n"
+        "  setp.ne.b32 acc, {$r4}, 0;\n"
+        "  elect.sync _|e, -1;\n"
+        "  @e tcgen05.mma.cta_group::1.kind::f8f6f4.collector::a::discard"
+        " [{$r0}], [{$r1}], desc, id, acc;\n"
+        "}",
+        read_only_args=[o_addr, p_addr, v_addr, ones_addr, accumulate],
     )
 
 
@@ -650,12 +692,13 @@ class BlackwellTefAttentionForwardV2:
             self.tmem_s1_offset = 0
             self.tmem_p0_offset = 128
             self.tmem_p1_offset = 160
-            # After S, both P and the scale factors (shared by the stages): the accumulators
-            # and, per stage, the columns that take the row sums of P from the tensor core.
+            # After S, both P and the scale factors (shared by the stages): per stage the
+            # accumulator and, right behind it, the columns in which the PV product leaves
+            # the row sums of P.
             self.tmem_o0_offset = 224
-            self.tmem_o1_offset = 352
-            self.tmem_sum0_offset = 480
-            self.tmem_sum1_offset = 496
+            self.tmem_sum0_offset = self.tmem_o0_offset + self.head_dim
+            self.tmem_o1_offset = self.tmem_sum0_offset + SUM_COLS
+            self.tmem_sum1_offset = self.tmem_o1_offset + self.head_dim
         # A stage's P waits for the other stage's softmax to have read the scores it replaces.
         self.inplace_p = not self.own_p and not self.shared_s
         self.tmem_p_code_cols = self.pv_width * self.p_dtype.width // 32
@@ -886,25 +929,11 @@ class BlackwellTefAttentionForwardV2:
                 tcgen05.OperandSource.TMEM,
             )
 
-        # Row sums of P by the tensor core: P times a tile of ones, 16 columns wide.
-        self.sum_tiler = (TILE, 16, self.pv_width)
-        ones_elems = 128
-        if cutlass.const_expr(self.shared_s):
-            sum_tiled_mma = sm100_utils.make_trivial_tiled_mma(
-                self.p_dtype,
-                self.p_dtype,
-                OperandMajorMode.K,
-                OperandMajorMode.K,
-                self.acc_dtype,
-                cta_group,
-                self.sum_tiler[:2],
-                tcgen05.OperandSource.TMEM,
-            )
-            ones_layout = sm100_utils.make_smem_layout_b(
-                sum_tiled_mma, self.sum_tiler, self.p_dtype, 1
-            )
-            ones_elems = -(-cute.cosize(ones_layout) // 128) * 128
-        self.ones_elems = ones_elems
+        # The block of ones that the PV product reads as its columns behind the value channels:
+        # at least as many bytes as the value rows of one K phase of the product (32 or 64
+        # keys).
+        self.ones_elems = TILE * self.head_dim // 2 if self.shared_s else 128
+        ones_elems = self.ones_elems
 
         self.cluster_shape_mnk = (*self.cluster_shape_mn, 1)
         self.cluster_layout_vmnk = cute.tiled_divide(
@@ -1107,9 +1136,6 @@ class BlackwellTefAttentionForwardV2:
             sKBias16: cute.struct.Align[
                 cute.struct.MemRange[cutlass.BFloat16, kb16_elems], self.buffer_align_bytes
             ]
-            sOnes: cute.struct.Align[
-                cute.struct.MemRange[self.p_dtype, ones_elems], self.buffer_align_bytes
-            ]
             # The scale-factor table, one copy per softmax warpgroup.
             sSfTable: cute.struct.Align[
                 cute.struct.MemRange[Float32, 2 * 4 * SF_TABLE_ROWS], self.buffer_align_bytes
@@ -1141,6 +1167,10 @@ class BlackwellTefAttentionForwardV2:
             sKSF: cute.struct.Align[
                 cute.struct.MemRange[self.sf_dtype, cute.cosize(k_sf_smem_layout_staged)],
                 self.buffer_align_bytes,
+            ]
+            # Behind the K and V stages: the PV product reaches it as an offset from a V stage.
+            sOnes: cute.struct.Align[
+                cute.struct.MemRange[self.p_dtype, ones_elems], self.buffer_align_bytes
             ]
             sPSF: cute.struct.Align[
                 cute.struct.MemRange[self.sf_dtype, cute.cosize(p_sf_smem_layout_staged)],
@@ -1597,28 +1627,7 @@ class BlackwellTefAttentionForwardV2:
         tSrQ = qk_thr_mma.make_fragment_A(sQ)
         tSrK = qk_thr_mma.make_fragment_B(sK)
         tOrV = pv_thr_mma.make_fragment_B(sV)
-        sum_tiled_mma = None
-        tOrOnes = None
-        tSum = None
-        if cutlass.const_expr(self.shared_s):
-            sum_tiled_mma = sm100_utils.make_trivial_tiled_mma(
-                self.p_dtype,
-                self.p_dtype,
-                OperandMajorMode.K,
-                OperandMajorMode.K,
-                self.acc_dtype,
-                tcgen05.CtaGroup.ONE,
-                self.sum_tiler[:2],
-                tcgen05.OperandSource.TMEM,
-            )
-            ones_layout = sm100_utils.make_smem_layout_b(
-                sum_tiled_mma, self.sum_tiler, self.p_dtype, 1
-            )
-            sOnes = storage.sOnes.get_tensor(ones_layout.outer, swizzle=ones_layout.inner)
-            sum_thr_mma = sum_tiled_mma.get_slice(0)
-            tOrOnes = sum_thr_mma.make_fragment_B(sOnes)[None, None, None, 0]
-            tSum = sum_thr_mma.make_fragment_C(sum_thr_mma.partition_shape_C(self.sum_tiler[:2]))
-        # The ones tile as words: every byte is the E4M3 code of 1.
+        # The block of ones as words: every byte is the E4M3 code of 1.
         ones_words = cute.make_tensor(
             cute.recast_ptr(storage.sOnes.data_ptr(), dtype=Int32),
             cute.make_layout(self.ones_elems // 4),
@@ -1926,16 +1935,22 @@ class BlackwellTefAttentionForwardV2:
             own_copy_k, own_sk, own_dk = self.s2t_copy_and_partition(sKSF, tCtKSF0)
             if cutlass.const_expr(self.own_sf):
                 qk_gate_0 = qk_sf_inplace_0_consumer
-            tSum0 = None
+            pv_addrs0 = None
             if cutlass.const_expr(self.shared_s):
                 ones_lane = cute.arch.thread_idx()[0] % self.threads_per_warp
                 for w in cutlass.range_constexpr(self.ones_elems // 4 // self.threads_per_warp):
                     ones_words[w * self.threads_per_warp + ones_lane] = Int32(0x38383838)
                 cute.arch.fence_view_async_shared()
-                tSum0 = cute.make_tensor(tmem_ptr + self.tmem_sum0_offset, tSum.layout)
+                tmem_base = Int32(tmem_ptr.toint())
+                pv_addrs0 = (
+                    tmem_base + self.tmem_o0_offset,
+                    tmem_base + self.tmem_p0_offset,
+                    Int32(storage.sK.data_ptr().toint()),
+                    Int32(storage.sOnes.data_ptr().toint()),
+                )
             self.issue_stage(
                 0,
-                (qk_tiled_mma, pv_tiled_mma, bias_tiled_mma, sum_tiled_mma, tOrOnes, tSum0),
+                (qk_tiled_mma, pv_tiled_mma, bias_tiled_mma, pv_addrs0),
                 (
                     tSrQ,
                     tSrK,
@@ -1998,16 +2013,22 @@ class BlackwellTefAttentionForwardV2:
             own_copy_k, own_sk, own_dk = self.s2t_copy_and_partition(sKSF, tCtKSF1)
             if cutlass.const_expr(self.own_sf):
                 qk_gate_1 = qk_sf_inplace_1_consumer
-            tSum1 = None
+            pv_addrs1 = None
             if cutlass.const_expr(self.shared_s):
                 ones_lane = cute.arch.thread_idx()[0] % self.threads_per_warp
                 for w in cutlass.range_constexpr(self.ones_elems // 4 // self.threads_per_warp):
                     ones_words[w * self.threads_per_warp + ones_lane] = Int32(0x38383838)
                 cute.arch.fence_view_async_shared()
-                tSum1 = cute.make_tensor(tmem_ptr + self.tmem_sum1_offset, tSum.layout)
+                tmem_base = Int32(tmem_ptr.toint())
+                pv_addrs1 = (
+                    tmem_base + self.tmem_o1_offset,
+                    tmem_base + self.tmem_p1_offset,
+                    Int32(storage.sK.data_ptr().toint()),
+                    Int32(storage.sOnes.data_ptr().toint()),
+                )
             self.issue_stage(
                 1,
-                (qk_tiled_mma, pv_tiled_mma, bias_tiled_mma, sum_tiled_mma, tOrOnes, tSum1),
+                (qk_tiled_mma, pv_tiled_mma, bias_tiled_mma, pv_addrs1),
                 (
                     tSrQ,
                     tSrK,
@@ -2278,8 +2299,7 @@ class BlackwellTefAttentionForwardV2:
         stage's softmax warpgroup has read the scores of tile i + 1, so PV(i - 1) precedes
         QK(i + 1), whose scores go where that P is. Both product warps walk the K and V tiles
         in the order they are loaded and each releases every tile."""
-        qk_tiled_mma, pv_tiled_mma, bias_tiled_mma, sum_tiled_mma, tOrOnes, tSumi = mma_args
-        sum_args = (sum_tiled_mma, tOrOnes, tSumi)
+        qk_tiled_mma, pv_tiled_mma, bias_tiled_mma, pv_addrs = mma_args
         tSrQ, tSrK, tSrSeed, tSrBias, tOrV, tCtQSF, tCtKSF, tStSi, tOtOi, tOrPi = tensor_args
         (
             load_q_consumer,
@@ -2347,7 +2367,7 @@ class BlackwellTefAttentionForwardV2:
                     i > 1,
                     (tOrPi, tOrV[None, None, None, v_handle.index], tOtOi),
                     (mma_corr_producer, p_mma_consumer),
-                    sum_args,
+                    (pv_addrs, v_handle.index),
                 )
                 if cutlass.const_expr(self.shared_s):
                     # The K tile of the QK product issued before this PV product.
@@ -2377,7 +2397,7 @@ class BlackwellTefAttentionForwardV2:
                     kv_tiles > 2,
                     (tOrPi, tOrV[None, None, None, v_handle.index], tOtOi),
                     (mma_corr_producer, p_mma_consumer),
-                    sum_args,
+                    (pv_addrs, v_handle.index),
                 )
                 if cutlass.const_expr(self.shared_s):
                     k_handle.release()
@@ -2388,7 +2408,7 @@ class BlackwellTefAttentionForwardV2:
                 kv_tiles > 1,
                 (tOrPi, tOrV[None, None, None, v_handle.index], tOtOi),
                 (mma_corr_producer, p_mma_consumer),
-                sum_args,
+                (pv_addrs, v_handle.index),
             )
             v_handle.release()
             tile_sched.advance_to_next_work()
@@ -2454,11 +2474,12 @@ class BlackwellTefAttentionForwardV2:
         whether_acc: bool,
         tensor_args: Tuple,
         pipeline_args: Tuple,
-        sum_args: Tuple,
+        raw_args: Tuple,
     ):
         """The PV product of one key tile of one stage, on the stage's own slot of the hand-off
-        to the correction warps; with one score tile also the product of P and a tile of ones,
-        which adds the row sums of P to the stage's sum columns."""
+        to the correction warps. With one score tile the product is wider than the value
+        channels: its last columns multiply P by ones and leave the row sums of P in the
+        columns behind the stage's accumulator."""
         tOrPi, tOrVi, tOtOi = tensor_args
         mma_corr_producer, pi_mma_consumer = pipeline_args
         pv_tiled_mma = cutlass.new_from_mlir_values(
@@ -2467,19 +2488,39 @@ class BlackwellTefAttentionForwardV2:
         oi_handle = mma_corr_producer.acquire_and_advance()
         mma_corr_producer.advance()
         pi_handle = pi_mma_consumer.wait_and_advance()
-        for kphase_idx in cutlass.range(cute.size(tOrPi, mode=[2]), unroll_full=True):
-            kphase_coord = (None, None, kphase_idx)
-            pv_tiled_mma.set(tcgen05.Field.ACCUMULATE, whether_acc or kphase_idx != 0)
-            cute.gemm(pv_tiled_mma, tOtOi, tOrPi[kphase_coord], tOrVi[kphase_coord], tOtOi)
+        num_kphases = cute.size(tOrPi, mode=[2])
         if cutlass.const_expr(self.shared_s):
-            sum_tiled_mma, tOrOnes, tSumi = sum_args
-            sum_mma = cutlass.new_from_mlir_values(
-                sum_tiled_mma, cutlass.extract_mlir_values(sum_tiled_mma)
+            (o_addr, p_addr, stages_addr, ones_addr), v_index = raw_args
+            keys = TILE // num_kphases
+            # Four E4M3 codes of P per tensor-memory column; a value row is head_dim bytes.
+            p_cols = keys // 4
+            v_bytes = keys * self.head_dim
+            if cutlass.const_expr(v_bytes > self.ones_elems):
+                raise RuntimeError("The block of ones is smaller than one K phase of V")
+            # FP32 accumulator, E4M3 operands, K-major A, MN-major B, N, M.
+            idesc = (
+                (1 << 4)
+                | (1 << 16)
+                | (((self.head_dim + SUM_COLS) >> 3) << 17)
+                | ((TILE >> 4) << 24)
+                | ((1 << 29) if keys == 64 else 0)
             )
-            for kphase_idx in cutlass.range(cute.size(tOrPi, mode=[2]), unroll_full=True):
+            v_addr = stages_addr + v_index * (TILE * self.head_dim)
+            first = _select_i32(whether_acc, 1, 0)
+            for kphase_idx in cutlass.range_constexpr(num_kphases):
+                _pv_with_sums(
+                    o_addr,
+                    p_addr + kphase_idx * p_cols,
+                    v_addr + kphase_idx * v_bytes,
+                    ones_addr,
+                    first if kphase_idx == 0 else Int32(1),
+                    idesc,
+                )
+        else:
+            for kphase_idx in cutlass.range(num_kphases, unroll_full=True):
                 kphase_coord = (None, None, kphase_idx)
-                sum_mma.set(tcgen05.Field.ACCUMULATE, whether_acc or kphase_idx != 0)
-                cute.gemm(sum_mma, tSumi, tOrPi[kphase_coord], tOrOnes[kphase_coord], tSumi)
+                pv_tiled_mma.set(tcgen05.Field.ACCUMULATE, whether_acc or kphase_idx != 0)
+                cute.gemm(pv_tiled_mma, tOtOi, tOrPi[kphase_coord], tOrVi[kphase_coord], tOtOi)
         pi_handle.release()
         oi_handle.commit()
         return mma_corr_producer, pi_mma_consumer
