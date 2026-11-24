@@ -1,0 +1,757 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# ruff: noqa: E501, E741
+
+"""Operands of the paired TEF attention kernel with FP8 P and V and unit scores, from BF16 q, k, v.
+
+One thread packs one token row of one head: it centers the row with the head's mean, rotates
+it with the Hadamard transform and rounds it to two NVFP4 blocks,
+
+    left operand (Q):   x0 = NVFP4(3/4 x),  x1 = NVFP4(x - x0)
+    right operand (K):  y0 = NVFP4(y),      y1 = NVFP4(y + g (y - y0))
+
+A query row also gets its integer score multiplier and the seed of the bias product; a key
+row gets its bias for every query head that shares it.
+"""
+
+import math
+
+import cuda.bindings.driver as cuda
+import cutlass
+import cutlass.cute as cute
+import cutlass.utils as utils
+from cutlass.cute.typing import Float32, Int32
+
+HEAD_DIM = 128
+SF_VEC = 16
+SF_UNIT = 2688.0
+PAIR_FIRST_SHARE = 0.75
+PAIR_HEADROOM = 2.0
+SCORE_STEPS = 1024.0
+ROW_MULT_BITS = 9
+ROWS_PER_CTA = 128
+# Rows per slot of the per-channel sums: one thread adds one channel of that many rows.
+CHUNK_ROWS = 64
+
+
+def _bits(x: Float32) -> Int32:
+    """Bit pattern of an FP32 value."""
+    return cute.arch.inline_ptx(
+        "mov.b32 {$w0}, {$r0};", write_only_types=[Int32], read_only_args=[x]
+    )
+
+
+def _float(bits: Int32) -> Float32:
+    """FP32 value of a bit pattern."""
+    return cute.arch.inline_ptx(
+        "mov.b32 {$w0}, {$r0};", write_only_types=[Float32], read_only_args=[Int32(bits)]
+    )
+
+
+def _sqrt(x: Float32) -> Float32:
+    return cute.arch.inline_ptx(
+        "sqrt.rn.f32 {$w0}, {$r0};", write_only_types=[Float32], read_only_args=[x]
+    )
+
+
+def _round_even(x: Float32) -> Float32:
+    """x rounded to the nearest integer, ties to even."""
+    return cute.arch.inline_ptx(
+        "cvt.rni.f32.f32 {$w0}, {$r0};", write_only_types=[Float32], read_only_args=[x]
+    )
+
+
+def _abs(x: Float32) -> Float32:
+    return cute.arch.inline_ptx(
+        "abs.f32 {$w0}, {$r0};", write_only_types=[Float32], read_only_args=[x]
+    )
+
+
+def _max_abs(values) -> Float32:
+    """Largest magnitude of a list of FP32 values, as a balanced tree."""
+    if len(values) == 1:
+        return _abs(values[0])
+    half = len(values) // 2
+    return cute.arch.fmax(_max_abs(values[:half]), _max_abs(values[half:]))
+
+
+def _sum_tree(values) -> Float32:
+    if len(values) == 1:
+        return values[0]
+    half = len(values) // 2
+    return _sum_tree(values[:half]) + _sum_tree(values[half:])
+
+
+def _scale_of(magnitude: Float32):
+    """Stored E4M3 scale of an NVFP4 block whose largest magnitude is `magnitude`: its byte
+    and its value."""
+    clamped = cute.arch.fmin(cute.arch.fmax(magnitude * 448.0, Float32(2.0**-9)), Float32(448.0))
+    return cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .b16 a, lo, hi;\n"
+        "  .reg .b32 h;\n"
+        "  cvt.rn.satfinite.e4m3x2.f32 a, {$r0}, {$r0};\n"
+        "  cvt.u32.u16 {$w0}, a;\n"
+        "  and.b32 {$w0}, {$w0}, 255;\n"
+        "  cvt.rn.f16x2.e4m3x2 h, a;\n"
+        "  mov.b32 {lo, hi}, h;\n"
+        "  cvt.f32.f16 {$w1}, lo;\n"
+        "}",
+        write_only_types=[Int32, Float32],
+        read_only_args=[clamped],
+    )
+
+
+def _e2m1_pair(v0: Float32, v1: Float32):
+    """E2M1 codes of two values (round to nearest even, saturating): the byte that holds them,
+    v0 in the low nibble, and the two decoded values."""
+    return cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .b8 a;\n"
+        "  .reg .b16 lo, hi;\n"
+        "  .reg .b32 h;\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 a, {$r1}, {$r0};\n"
+        "  cvt.u32.u8 {$w0}, a;\n"
+        "  cvt.rn.f16x2.e2m1x2 h, a;\n"
+        "  mov.b32 {lo, hi}, h;\n"
+        "  cvt.f32.f16 {$w1}, lo;\n"
+        "  cvt.f32.f16 {$w2}, hi;\n"
+        "}",
+        write_only_types=[Int32, Float32, Float32],
+        read_only_args=[v0, v1],
+    )
+
+
+def _bf16_bits(x: Float32) -> Int32:
+    """BF16 encoding of an FP32 value (round to nearest even), in the low 16 bits."""
+    bits = _bits(x)
+    return ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16) & 0xFFFF
+
+
+def _hadamard(values):
+    """Orthonormal Walsh-Hadamard transform of 128 FP32 values."""
+    stride = 1
+    while stride < HEAD_DIM:
+        out = list(values)
+        for base in range(0, HEAD_DIM, 2 * stride):
+            for j in range(stride):
+                a, b = values[base + j], values[base + j + stride]
+                out[base + j] = a + b
+                out[base + j + stride] = a - b
+        values = out
+        stride *= 2
+    norm = Float32(1.0 / math.sqrt(HEAD_DIM))
+    return [v * norm for v in values]
+
+
+def _pack_block(values, first_share, second_gain):
+    """Two NVFP4 blocks of 16 values.
+
+    The first block rounds first_share * value. With second_gain None the second block
+    rounds what the first left of the value (a left operand); otherwise it rounds
+    value + second_gain * (value - first block) (a right operand).
+
+    Returns the eight code bytes of each block, their scales (byte, value) and the 16 values
+    the two blocks stand for as a left operand (first + second).
+    """
+    scaled = [v * Float32(first_share) for v in values] if first_share != 1.0 else list(values)
+    byte0, scale0 = _scale_of(_max_abs(scaled))
+    to_code0 = Float32(SF_UNIT) / scale0
+    to_value0 = scale0 * Float32(1.0 / SF_UNIT)
+    codes0, firsts = [], []
+    for j in range(0, SF_VEC, 2):
+        byte, d0, d1 = _e2m1_pair(scaled[j] * to_code0, scaled[j + 1] * to_code0)
+        codes0.append(byte)
+        firsts += [d0 * to_value0, d1 * to_value0]
+    if second_gain is None:
+        rests = [v - f for v, f in zip(values, firsts)]
+    else:
+        rests = [v + Float32(second_gain) * (v - f) for v, f in zip(values, firsts)]
+    byte1, scale1 = _scale_of(_max_abs(rests))
+    to_code1 = Float32(SF_UNIT) / scale1
+    to_value1 = scale1 * Float32(1.0 / SF_UNIT)
+    codes1, totals = [], []
+    for j in range(0, SF_VEC, 2):
+        byte, d0, d1 = _e2m1_pair(rests[j] * to_code1, rests[j + 1] * to_code1)
+        codes1.append(byte)
+        totals += [firsts[j] + d0 * to_value1, firsts[j + 1] + d1 * to_value1]
+    return codes0, codes1, (byte0, scale0), (byte1, scale1), totals
+
+
+def _words(bytes_):
+    """Bytes (Int32 values below 256) as little-endian 32-bit words."""
+    return [
+        bytes_[i] | (bytes_[i + 1] << 8) | (bytes_[i + 2] << 16) | (bytes_[i + 3] << 24)
+        for i in range(0, len(bytes_), 4)
+    ]
+
+
+def _gmem(pointer, dtype, size: int) -> cute.Tensor:
+    """`size` elements at a global-memory address that is a multiple of 16 bytes."""
+    aligned = cute.make_ptr(dtype, pointer.toint(), cute.AddressSpace.gmem, assumed_align=16)
+    return cute.make_tensor(aligned, cute.make_layout(size))
+
+
+class _HeadStatistics:
+    """What the packing kernels read of the statistics kernels' output.
+
+    Sums (or largest magnitudes) per channel come as one slot per chunk of CHUNK_ROWS rows,
+    indexed (head, chunk, channel); the largest magnitude of a head's rotated, centered rows
+    as one value per head."""
+
+    # Steps of the weight's exponent per unit of the product of the stored operands, before
+    # the query's and the keys' factors.
+    steps_unit = SCORE_STEPS * math.log2(math.e) * PAIR_HEADROOM * HEAD_DIM**-0.5 / SF_UNIT**2
+
+    @cute.jit
+    def channel_sum(self, slots: cute.Tensor, head: Int32, chunks: Int32, channel: Int32):
+        total = Float32(0.0)
+        for j in cutlass.range(0, chunks, 1, unroll=16):
+            total = total + slots[(head * chunks + j) * HEAD_DIM + channel]
+        return total
+
+    @cute.jit
+    def channel_max(self, slots: cute.Tensor, head: Int32, chunks: Int32, channel: Int32):
+        largest = Float32(0.0)
+        for j in cutlass.range(0, chunks, 1, unroll=16):
+            largest = cute.arch.fmax(largest, slots[(head * chunks + j) * HEAD_DIM + channel])
+        return largest
+
+    def keys_take(self, query_max: cute.Tensor, key_factor: Float32, kv_head: Int32, group: int):
+        """The power of two the keys of a KV head take of the score unit: half of the
+        smallest one any query row of its query heads needs."""
+        largest = query_max[kv_head * group]
+        for g in range(1, group):
+            largest = cute.arch.fmax(largest, query_max[kv_head * group + g])
+        steps = Float32(self.steps_unit) * cute.arch.fmax(largest, Float32(1e-30)) * key_factor
+        out = ROW_MULT_BITS - (((_bits(steps) >> 23) & 0xFF) - 127)
+        out = cutlass.select_(out < 0, Int32(0), out)
+        out = cutlass.select_(out > 60, Int32(60), out)
+        return out >> 1
+
+
+class TefPrepareSums:
+    """Per head and channel, the sum of a BF16 tensor (S, H, 128) over each chunk of
+    CHUNK_ROWS rows, or with `largest` the largest magnitude. One thread per channel."""
+
+    def __init__(self, largest: bool):
+        self.largest = largest
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Tensor,
+        slots: cute.Tensor,
+        row_max: cute.Tensor,
+        problem_size: tuple[Int32, Int32],
+        stream: cuda.CUstream,
+    ):
+        """slots: FP32 (H, chunks, 128); row_max: FP32 (H), cleared here for the kernel that
+        accumulates the largest row magnitude of each head."""
+        num_rows, num_heads = problem_size
+        chunks = (num_rows + CHUNK_ROWS - 1) // CHUNK_ROWS
+        self.kernel(x, slots, row_max, num_rows, num_heads).launch(
+            grid=[chunks, num_heads, 1], block=[HEAD_DIM, 1, 1], stream=stream
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        x: cute.Tensor,
+        slots: cute.Tensor,
+        row_max: cute.Tensor,
+        num_rows: Int32,
+        num_heads: Int32,
+    ):
+        channel, _, _ = cute.arch.thread_idx()
+        chunk, head, _ = cute.arch.block_idx()
+        chunks = (num_rows + CHUNK_ROWS - 1) // CHUNK_ROWS
+        first = chunk * CHUNK_ROWS
+        last = first + CHUNK_ROWS
+        last = cutlass.select_(last > num_rows, num_rows, last)
+        total = Float32(0.0)
+        for row in cutlass.range(first, last, 1, unroll=4):
+            value = Float32(x[(row * num_heads + head) * HEAD_DIM + channel])
+            if cutlass.const_expr(self.largest):
+                total = cute.arch.fmax(total, _abs(value))
+            else:
+                total = total + value
+        slots[(head * chunks + chunk) * HEAD_DIM + channel] = total
+        if chunk == 0 and channel == 0:
+            row_max[head] = Float32(0.0)
+
+
+class TefPrepareMeans(_HeadStatistics):
+    """Per head and channel: the mean of the queries, the mean of the keys and the largest
+    magnitude of the values, from the slots of their chunks. One CTA per head of each tensor,
+    one thread per channel."""
+
+    @cute.jit
+    def __call__(
+        self,
+        q_sums: cute.Tensor,
+        k_sums: cute.Tensor,
+        v_max: cute.Tensor,
+        q_mean: cute.Tensor,
+        k_mean: cute.Tensor,
+        v_scale: cute.Tensor,
+        problem_size: tuple[Int32, Int32, Int32, Int32],
+        stream: cuda.CUstream,
+    ):
+        query_rows, query_heads, key_rows, key_heads = problem_size
+        self.kernel(
+            q_sums,
+            k_sums,
+            v_max,
+            q_mean,
+            k_mean,
+            v_scale,
+            query_rows,
+            query_heads,
+            key_rows,
+            key_heads,
+        ).launch(grid=[query_heads + 2 * key_heads, 1, 1], block=[HEAD_DIM, 1, 1], stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        q_sums: cute.Tensor,
+        k_sums: cute.Tensor,
+        v_max: cute.Tensor,
+        q_mean: cute.Tensor,
+        k_mean: cute.Tensor,
+        v_scale: cute.Tensor,
+        query_rows: Int32,
+        query_heads: Int32,
+        key_rows: Int32,
+        key_heads: Int32,
+    ):
+        channel, _, _ = cute.arch.thread_idx()
+        index, _, _ = cute.arch.block_idx()
+        query_chunks = (query_rows + CHUNK_ROWS - 1) // CHUNK_ROWS
+        key_chunks = (key_rows + CHUNK_ROWS - 1) // CHUNK_ROWS
+        if index < query_heads:
+            q_mean[index * HEAD_DIM + channel] = self.channel_sum(
+                q_sums, index, query_chunks, channel
+            ) / Float32(query_rows)
+        elif index < query_heads + key_heads:
+            head = index - query_heads
+            k_mean[head * HEAD_DIM + channel] = self.channel_sum(
+                k_sums, head, key_chunks, channel
+            ) / Float32(key_rows)
+        else:
+            head = index - query_heads - key_heads
+            v_scale[head * HEAD_DIM + channel] = cute.arch.fmax(
+                self.channel_max(v_max, head, key_chunks, channel), Float32(1e-30)
+            )
+
+
+class TefPrepareRowMax(_HeadStatistics):
+    """Per head, the largest magnitude of the rows of a BF16 tensor (S, H, 128) after
+    centering with the head's mean and rotating. One thread per row."""
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Tensor,
+        mean: cute.Tensor,
+        row_max: cute.Tensor,
+        problem_size: tuple[Int32, Int32],
+        stream: cuda.CUstream,
+    ):
+        num_rows, num_heads = problem_size
+        tiles = (num_rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA
+        self.kernel(x, mean, row_max, num_rows, num_heads).launch(
+            grid=[tiles, num_heads, 1], block=[ROWS_PER_CTA, 1, 1], stream=stream
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        x: cute.Tensor,
+        mean: cute.Tensor,
+        row_max: cute.Tensor,
+        num_rows: Int32,
+        num_heads: Int32,
+    ):
+        lane, _, _ = cute.arch.thread_idx()
+        tile, head, _ = cute.arch.block_idx()
+        row = tile * ROWS_PER_CTA + lane
+        smem = utils.SmemAllocator()
+        s_mean = smem.allocate_tensor(Float32, cute.make_layout(HEAD_DIM), byte_alignment=16)
+        s_mean[lane] = mean[head * HEAD_DIM + lane]
+        cute.arch.sync_threads()
+        source_row = cutlass.select_(row < num_rows, row, num_rows - 1)
+        values = _load_row(x.iterator + (source_row * num_heads + head) * HEAD_DIM)
+        rotated = _hadamard([values[c] - s_mean[c] for c in range(HEAD_DIM)])
+        largest = cute.arch.warp_redux_sync(_max_abs(rotated), "fmax")
+        if lane % 32 == 0:
+            cute.arch.atomic_fmax(row_max.iterator + head, largest)
+
+
+class TefPrepareQueries(_HeadStatistics):
+    """Packs the query rows: codes, scales, score multiplier and bias seed per row."""
+
+    def __init__(self, group: int):
+        self.group = group
+
+    @cute.jit
+    def __call__(
+        self,
+        q: cute.Tensor,
+        q4: cute.Tensor,
+        q_sf: cute.Tensor,
+        q_mult: cute.Tensor,
+        q_seed: cute.Tensor,
+        q_mean: cute.Tensor,
+        q_max: cute.Tensor,
+        k_max: cute.Tensor,
+        problem_size: tuple[Int32, Int32],
+        stream: cuda.CUstream,
+    ):
+        """q: BF16 (S, H, 128); q4: codes as 32-bit words (S, H, 32); q_sf: scale bytes as
+        words (H, padded S * 4); q_mult: FP32 (S, H); q_seed: BF16 pairs as words (S, H, 8);
+        q_mean: FP32 (H, 128); q_max and k_max: the largest row magnitudes of the query heads
+        and of the KV heads."""
+        num_rows, num_heads = problem_size
+        tiles = (num_rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA
+        self.kernel(q, q4, q_sf, q_mult, q_seed, q_mean, q_max, k_max, num_rows, num_heads).launch(
+            grid=[tiles, num_heads, 1], block=[ROWS_PER_CTA, 1, 1], stream=stream
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        q: cute.Tensor,
+        q4: cute.Tensor,
+        q_sf: cute.Tensor,
+        q_mult: cute.Tensor,
+        q_seed: cute.Tensor,
+        q_mean: cute.Tensor,
+        q_max: cute.Tensor,
+        k_max: cute.Tensor,
+        num_rows: Int32,
+        num_heads: Int32,
+    ):
+        lane, _, _ = cute.arch.thread_idx()
+        tile, head, _ = cute.arch.block_idx()
+        row = tile * ROWS_PER_CTA + lane
+        valid = row < num_rows
+        smem = utils.SmemAllocator()
+        s_mean = smem.allocate_tensor(Float32, cute.make_layout(HEAD_DIM), byte_alignment=16)
+        s_mean[lane] = q_mean[head * HEAD_DIM + lane]
+        cute.arch.sync_threads()
+        # The key factor of the head's KV head: the largest magnitude of its rotated key rows
+        # rounded up to a power of two.
+        kv_head = head // self.group
+        key_factor = _float(
+            (127 + _pow2_ceil_exponent(cute.arch.fmax(k_max[kv_head], Float32(1e-30)))) << 23
+        )
+        keys_take = self.keys_take(q_max, key_factor, kv_head, self.group)
+
+        # Scale words of the row: scale k of a row sits at byte (row % 32) * 16 +
+        # (row % 128 // 32) * 4 + k % 4 of the 512-byte atom k // 4 of the row's 128-row tile.
+        sf_word = (
+            head * ((num_rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA) * (ROWS_PER_CTA * 4)
+            + tile * (ROWS_PER_CTA * 4)
+            + (lane % 32) * 4
+            + lane // 32
+        )
+        # A thread past the last row packs the last row and stores only zero scales.
+        source_row = cutlass.select_(valid, row, num_rows - 1)
+        src = q.iterator + (source_row * num_heads + head) * HEAD_DIM
+        values = _load_row(src)
+        centered = [values[c] - s_mean[c] for c in range(HEAD_DIM)]
+        rotated = _hadamard(centered)
+        factor = cute.arch.fmax(_max_abs(rotated), Float32(1e-30))
+        # Powers of two that leave the stored scales: `out` in all so that the row's
+        # multiplier has ROW_MULT_BITS bits, `keys_take` of them through the keys.
+        steps = Float32(self.steps_unit) * factor * key_factor
+        exponent = ((_bits(steps) >> 23) & 0xFF) - 127
+        out = ROW_MULT_BITS - exponent
+        out = cutlass.select_(out < 0, Int32(0), out)
+        out = cutlass.select_(out > 60, Int32(60), out)
+        fold = _float((127 + keys_take - out) << 23)
+        steps = steps * _float((127 + out) << 23)
+        to_operand = fold / factor
+        operand = [v * to_operand for v in rotated]
+        codes0, codes1, scales0, scales1, stands = [], [], [], [], []
+        for blk in cutlass.range_constexpr(HEAD_DIM // SF_VEC):
+            c0, c1, sf0, sf1, totals = _pack_block(
+                operand[blk * SF_VEC : (blk + 1) * SF_VEC], PAIR_FIRST_SHARE, None
+            )
+            codes0 += c0
+            codes1 += c1
+            scales0.append(sf0[0])
+            scales1.append(sf1[0])
+            stands += totals
+        # The multiplier restores the length the row lost to rounding.
+        norm_in = _sum_tree([v * v for v in rotated])
+        norm_out = _sum_tree([v * v for v in stands])
+        from_operand = factor / fold
+        gain = _sqrt(
+            norm_in / cute.arch.fmax(norm_out * from_operand * from_operand, Float32(1e-30))
+        )
+        mult = cute.arch.fmax(_round_even(steps * gain), Float32(1.0))
+
+        words = _words(codes0) + _words(codes1)
+        r_out = cute.make_rmem_tensor(HEAD_DIM // 4, Int32)
+        for i in cutlass.range_constexpr(HEAD_DIM // 4):
+            r_out[i] = words[i]
+        sf_words = _words(scales0 + scales1)
+        # The seed of the bias product: SCORE_STEPS * log2(e) / mult as BF16 high and low
+        # parts in slots (high, high, low, low).
+        seed = Float32(SCORE_STEPS * math.log2(math.e)) / mult
+        high = _bf16_bits(seed)
+        low = _bf16_bits(seed - _float(high << 16))
+        r_seed = cute.make_rmem_tensor(8, Int32)
+        r_seed[0] = high | (high << 16)
+        r_seed[1] = low | (low << 16)
+        for i in cutlass.range_constexpr(2, 8):
+            r_seed[i] = Int32(0)
+        if valid:
+            dst = q4.iterator + (row * num_heads + head) * (HEAD_DIM // 4)
+            for i in cutlass.range_constexpr(0, HEAD_DIM // 4, 4):
+                _gmem(dst + i, Int32, 4).store(
+                    cute.make_tensor(r_out.iterator + i, cute.make_layout(4)).load()
+                )
+            q_mult[row * num_heads + head] = mult
+            seed_dst = q_seed.iterator + (row * num_heads + head) * 8
+            for i in cutlass.range_constexpr(0, 8, 4):
+                _gmem(seed_dst + i, Int32, 4).store(
+                    cute.make_tensor(r_seed.iterator + i, cute.make_layout(4)).load()
+                )
+        for atom in cutlass.range_constexpr(4):
+            q_sf[sf_word + atom * ROWS_PER_CTA] = cutlass.select_(valid, sf_words[atom], Int32(0))
+
+
+def _e4m3_byte(x: Float32) -> Int32:
+    """E4M3 encoding of x (round to nearest even, saturating)."""
+    packed = cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .b16 a;\n"
+        "  cvt.rn.satfinite.e4m3x2.f32 a, {$r0}, {$r0};\n"
+        "  cvt.u32.u16 {$w0}, a;\n"
+        "}",
+        write_only_types=[Int32],
+        read_only_args=[x],
+    )
+    return packed & 0xFF
+
+
+def _e4m3_word(v0: Float32, v1: Float32, v2: Float32, v3: Float32) -> Int32:
+    """E4M3 encodings (round to nearest even, saturating) of four values, v0 in the low byte."""
+    return cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .b16 lo, hi;\n"
+        "  cvt.rn.satfinite.e4m3x2.f32 lo, {$r1}, {$r0};\n"
+        "  cvt.rn.satfinite.e4m3x2.f32 hi, {$r3}, {$r2};\n"
+        "  mov.b32 {$w0}, {lo, hi};\n"
+        "}",
+        write_only_types=[Int32],
+        read_only_args=[v0, v1, v2, v3],
+    )
+
+
+def _load_row(pointer):
+    """128 BF16 values at a global-memory address, as FP32."""
+    r_in = cute.make_rmem_tensor(HEAD_DIM, cutlass.BFloat16)
+    for c in range(0, HEAD_DIM, 8):
+        cute.make_tensor(r_in.iterator + c, cute.make_layout(8)).store(
+            _gmem(pointer + c, cutlass.BFloat16, 8).load()
+        )
+    return [Float32(r_in[c]) for c in range(HEAD_DIM)]
+
+
+def _store_words(pointer, words):
+    """32-bit words to a global-memory address, 16 bytes at a time."""
+    r_out = cute.make_rmem_tensor(len(words), Int32)
+    for i in range(len(words)):
+        r_out[i] = words[i]
+    for i in range(0, len(words), 4):
+        _gmem(pointer + i, Int32, 4).store(
+            cute.make_tensor(r_out.iterator + i, cute.make_layout(4)).load()
+        )
+
+
+def _pow2_ceil_exponent(x: Float32) -> Int32:
+    """Exponent of the smallest power of two that is not below the positive value x."""
+    bits = _bits(x)
+    exponent = ((bits >> 23) & 0xFF) - 127
+    return exponent + cutlass.select_((bits & 0x7FFFFF) != 0, Int32(1), Int32(0))
+
+
+class TefPrepareKeys(_HeadStatistics):
+    """Packs the key rows: codes and scales per row, and the row's bias for each of the
+    `group` query heads that share its KV head."""
+
+    def __init__(self, group: int, key_gain: float, padded_bias: tuple[int, int]):
+        """padded_bias: BF16 bit patterns of the high and low parts of the bias of the keys
+        that pad the last tile."""
+        self.group = group
+        self.key_gain = key_gain
+        self.padded_bias = padded_bias
+
+    @cute.jit
+    def __call__(
+        self,
+        k: cute.Tensor,
+        k4: cute.Tensor,
+        k_sf: cute.Tensor,
+        k_bias16: cute.Tensor,
+        k_mean: cute.Tensor,
+        q_mean: cute.Tensor,
+        q_max: cute.Tensor,
+        k_max: cute.Tensor,
+        problem_size: tuple[Int32, Int32],
+        scale: Float32,
+        stream: cuda.CUstream,
+    ):
+        """k: BF16 (S, H, 128); k4: codes as words (S, H, 32); k_sf: scale bytes as words
+        (H, padded S * 4); k_bias16: BF16 pairs as words (H * group, padded S, 8); k_mean: FP32
+        (H, 128); q_mean: FP32 (H * group, 128); q_max and k_max: the largest row magnitudes of
+        the query heads and of the KV heads."""
+        num_rows, num_heads = problem_size
+        tiles = (num_rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA
+        self.kernel(
+            k, k4, k_sf, k_bias16, k_mean, q_mean, q_max, k_max, num_rows, num_heads, scale
+        ).launch(grid=[tiles, num_heads, 1], block=[ROWS_PER_CTA, 1, 1], stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        k: cute.Tensor,
+        k4: cute.Tensor,
+        k_sf: cute.Tensor,
+        k_bias16: cute.Tensor,
+        k_mean: cute.Tensor,
+        q_mean: cute.Tensor,
+        q_max: cute.Tensor,
+        k_max: cute.Tensor,
+        num_rows: Int32,
+        num_heads: Int32,
+        scale: Float32,
+    ):
+        lane, _, _ = cute.arch.thread_idx()
+        tile, head, _ = cute.arch.block_idx()
+        row = tile * ROWS_PER_CTA + lane
+        valid = row < num_rows
+        tiles = (num_rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA
+        smem = utils.SmemAllocator()
+        s_mean = smem.allocate_tensor(Float32, cute.make_layout(HEAD_DIM), byte_alignment=16)
+        s_query = smem.allocate_tensor(
+            Float32, cute.make_layout(self.group * HEAD_DIM), byte_alignment=16
+        )
+        s_mean[lane] = k_mean[head * HEAD_DIM + lane]
+        for g in cutlass.range_constexpr(self.group):
+            s_query[g * HEAD_DIM + lane] = q_mean[(head * self.group + g) * HEAD_DIM + lane]
+        cute.arch.sync_threads()
+        factor_exponent = _pow2_ceil_exponent(cute.arch.fmax(k_max[head], Float32(1e-30)))
+        keys_take = self.keys_take(q_max, _float((127 + factor_exponent) << 23), head, self.group)
+
+        source_row = cutlass.select_(valid, row, num_rows - 1)
+        values = _load_row(k.iterator + (source_row * num_heads + head) * HEAD_DIM)
+        centered = [values[c] - s_mean[c] for c in range(HEAD_DIM)]
+        # The bias of the row for each query head: the head's mean query times the centered key.
+        bias_words = []
+        for g in cutlass.range_constexpr(self.group):
+            bias = _sum_tree([centered[c] * s_query[g * HEAD_DIM + c] for c in range(HEAD_DIM)])
+            bias = bias * scale
+            high = _bf16_bits(bias)
+            low = _bf16_bits(bias - _float(high << 16))
+            high = cutlass.select_(valid, high, Int32(self.padded_bias[0]))
+            low = cutlass.select_(valid, low, Int32(self.padded_bias[1]))
+            bias_words.append(high | (low << 16))
+        rotated = _hadamard(centered)
+        # The row is packed relative to its largest magnitude rounded up to a power of two;
+        # that power of two, relative to the head's, goes into the stored scales.
+        row_exponent = _pow2_ceil_exponent(cute.arch.fmax(_max_abs(rotated), Float32(1e-30)))
+        to_operand = _float((127 - row_exponent - keys_take - 1) << 23)
+        to_stored = _float((127 + row_exponent - factor_exponent) << 23)
+        operand = [v * to_operand for v in rotated]
+        codes0, codes1, scales0, scales1 = [], [], [], []
+        for blk in cutlass.range_constexpr(HEAD_DIM // SF_VEC):
+            c0, c1, sf0, sf1, _ = _pack_block(
+                operand[blk * SF_VEC : (blk + 1) * SF_VEC], 1.0, self.key_gain
+            )
+            codes0 += c0
+            codes1 += c1
+            scales0.append(_e4m3_byte(sf0[1] * to_stored))
+            scales1.append(_e4m3_byte(sf1[1] * to_stored))
+        sf_words = _words(scales0 + scales1)
+        if valid:
+            _store_words(
+                k4.iterator + (row * num_heads + head) * (HEAD_DIM // 4),
+                _words(codes0) + _words(codes1),
+            )
+        sf_word = (
+            head * tiles * (ROWS_PER_CTA * 4)
+            + tile * (ROWS_PER_CTA * 4)
+            + (lane % 32) * 4
+            + lane // 32
+        )
+        for atom in cutlass.range_constexpr(4):
+            k_sf[sf_word + atom * ROWS_PER_CTA] = cutlass.select_(valid, sf_words[atom], Int32(0))
+        # Slots (high, low, high, low) of the bias product's key operand, zeros behind them.
+        for g in cutlass.range_constexpr(self.group):
+            dst = k_bias16.iterator + ((head * self.group + g) * tiles * ROWS_PER_CTA + row) * 8
+            _store_words(dst, [bias_words[g], bias_words[g]] + [Int32(0)] * 6)
+
+
+class TefPrepareValues(_HeadStatistics):
+    """Casts the value rows to E4M3 of v / v_scale * 448, v_scale the largest magnitude of a
+    channel over the keys of a KV head."""
+
+    @cute.jit
+    def __call__(
+        self,
+        v: cute.Tensor,
+        v8: cute.Tensor,
+        v_scale: cute.Tensor,
+        problem_size: tuple[Int32, Int32],
+        stream: cuda.CUstream,
+    ):
+        """v: BF16 (S, H, 128); v8: E4M3 bytes as words (S, H, 32); v_scale: FP32 (H, 128)."""
+        num_rows, num_heads = problem_size
+        tiles = (num_rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA
+        self.kernel(v, v8, v_scale, num_rows, num_heads).launch(
+            grid=[tiles, num_heads, 1], block=[ROWS_PER_CTA, 1, 1], stream=stream
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        v: cute.Tensor,
+        v8: cute.Tensor,
+        v_scale: cute.Tensor,
+        num_rows: Int32,
+        num_heads: Int32,
+    ):
+        lane, _, _ = cute.arch.thread_idx()
+        tile, head, _ = cute.arch.block_idx()
+        row = tile * ROWS_PER_CTA + lane
+        smem = utils.SmemAllocator()
+        s_scale = smem.allocate_tensor(Float32, cute.make_layout(HEAD_DIM), byte_alignment=16)
+        s_scale[lane] = v_scale[head * HEAD_DIM + lane]
+        cute.arch.sync_threads()
+        if row < num_rows:
+            values = _load_row(v.iterator + (row * num_heads + head) * HEAD_DIM)
+            units = [values[c] / s_scale[c] * Float32(448.0) for c in range(HEAD_DIM)]
+            words = [
+                _e4m3_word(units[c], units[c + 1], units[c + 2], units[c + 3])
+                for c in range(0, HEAD_DIM, 4)
+            ]
+            _store_words(v8.iterator + (row * num_heads + head) * (HEAD_DIM // 4), words)

@@ -30,6 +30,8 @@ from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl.fmha_tef import 
     nvfp4_pack_pair_left,
     nvfp4_unpack,
     tef_pack,
+    tef_prepare,
+    tef_produce,
     tef_quantize,
 )
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.attention.fmha_tef import (
@@ -487,6 +489,101 @@ def test_versions_reject_each_others_inputs() -> None:
         inputs = tef_pack(tef_quantize(q, k, v, pair=True, pv_fp8=True, unit_scores=unit_scores))
         with pytest.raises(ValueError):
             cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=0, v2=not unit_scores)
+
+
+_E2M1_VALUES = (
+    0.0,
+    0.5,
+    1.0,
+    1.5,
+    2.0,
+    3.0,
+    4.0,
+    6.0,
+    0.0,
+    -0.5,
+    -1.0,
+    -1.5,
+    -2.0,
+    -3.0,
+    -4.0,
+    -6.0,
+)
+
+
+def _code_values(packed: torch.Tensor) -> torch.Tensor:
+    """E2M1 values of packed codes; a zero has one value whatever its sign bit."""
+    values = packed.new_tensor(_E2M1_VALUES, dtype=torch.float32)
+    return torch.stack((values[(packed & 15).long()], values[(packed >> 4).long()]), -1)
+
+
+def _differing(a: torch.Tensor, b: torch.Tensor) -> float:
+    return (a.reshape(-1) != b.reshape(-1)).float().mean().item()
+
+
+@pytest.mark.parametrize(
+    "shape", [(1, 1100, 200, 64, 8), (2, 300, 520, 4, 2), (1, 70, 1, 2, 1), (1, 257, 129, 6, 2)]
+)
+def test_prepare_kernels_match_the_torch_producer(shape) -> None:
+    """The kernels differ from the Torch producer only through the order in which the means
+    are summed, which moves a few values across a rounding boundary."""
+    _require_blackwell()
+    batch, queries, keys, heads_q, heads_k = shape
+    q, k, v = _inputs("gaussian", batch, queries, keys, heads_q, heads_k, seed=5)
+    want = tef_produce(q, k, v, True, True, unit_scores=True)
+    got = tef_prepare(q, k, v)
+    torch.cuda.synchronize()
+    assert got.pair and got.pv_fp8 and got.unit_scores
+    assert _differing(_code_values(got.q4), _code_values(want.q4)) < 1e-3
+    assert _differing(_code_values(got.k4), _code_values(want.k4)) < 1e-3
+    assert _differing(got.q_sf, want.q_sf) < 1e-3
+    assert _differing(got.k_sf, want.k_sf) < 1e-3
+    assert _differing(got.v4, want.v4) < 1e-3
+    assert _differing(got.q_mult, want.q_mult) < 1e-2
+    assert (got.q_mult - want.q_mult).abs().max().item() <= 0.02 * want.q_mult.abs().max().item()
+    torch.testing.assert_close(got.v_scale, want.v_scale, rtol=1e-6, atol=0.0)
+    torch.testing.assert_close(
+        got.q_seed.float()[..., 0] + got.q_seed.float()[..., 2],
+        want.q_seed.float()[..., 0] + want.q_seed.float()[..., 2],
+        rtol=2e-2,
+        atol=0.0,
+    )
+    bias, want_bias = (x.k_bias16.float()[..., 0] + x.k_bias16.float()[..., 1] for x in (got, want))
+    torch.testing.assert_close(bias[:, :, :keys], want_bias[:, :, :keys], rtol=0.0, atol=1e-5)
+    assert torch.equal(
+        got.k_bias16[:, :, keys:].view(torch.int16), want.k_bias16[:, :, keys:].view(torch.int16)
+    )
+    outputs = []
+    for inputs in (got, want):
+        out = torch.empty_like(q)
+        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=0, v2=True)
+        torch.cuda.synchronize()
+        outputs.append(out.float())
+    assert torch.isfinite(outputs[0]).all()
+    assert _differing(outputs[0], outputs[1]) < 2e-2
+    assert (outputs[0] - outputs[1]).abs().max().item() <= 0.05 * outputs[1].abs().max().item()
+
+
+def test_prepare_kernels_are_repeatable() -> None:
+    _require_blackwell()
+    q, k, v = _inputs("gaussian", 1, 1100, 200, 64, 8, seed=6)
+    first, second = tef_prepare(q, k, v), tef_prepare(q, k, v)
+    torch.cuda.synchronize()
+    for name in ("q4", "q_sf", "k4", "k_sf", "v4", "q_mult", "v_scale"):
+        assert torch.equal(getattr(first, name), getattr(second, name)), name
+    assert torch.equal(first.q_seed.view(torch.int16), second.q_seed.view(torch.int16))
+    assert torch.equal(first.k_bias16.view(torch.int16), second.k_bias16.view(torch.int16))
+
+
+def test_prepare_rejects_other_inputs() -> None:
+    _require_blackwell()
+    q, k, v = _inputs("gaussian", 1, 130, 70, 2, 1, seed=2)
+    with pytest.raises(ValueError):
+        tef_prepare(q.float(), k, v)
+    with pytest.raises(ValueError):
+        tef_prepare(q, k, v[:, :60])
+    with pytest.raises(ValueError):
+        tef_prepare(q[:, :, :1], k.repeat(1, 1, 2, 1), v.repeat(1, 1, 2, 1))
 
 
 def test_unit_scores_need_pairing() -> None:
