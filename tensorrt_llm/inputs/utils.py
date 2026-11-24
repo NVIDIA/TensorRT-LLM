@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from functools import partial
 from io import BytesIO
 from pathlib import Path
-from typing import (Any, Callable, Collection, Coroutine, Dict, Iterable, List,
+from typing import (Any, Collection, Coroutine, Dict, Iterable, List,
                     NamedTuple, Optional, Tuple, TypedDict, Union)
 from urllib.parse import urlparse
 
@@ -32,7 +32,7 @@ from tensorrt_llm.inputs.content_format import (ContentFormat,
                                                 detect_content_format)
 from tensorrt_llm.inputs.data import prompt_inputs
 from tensorrt_llm.inputs.media_io import (MEDIA_IO_REGISTRY, BaseMediaIO,
-                                          VideoMediaIO,
+                                          DecodedMemoryBudget, VideoMediaIO,
                                           _decode_base64_with_limit,
                                           _load_and_convert_image,
                                           _normalize_file_uri,
@@ -913,7 +913,7 @@ class MultimodalDataTracker:
         multimodal_server_config: Optional[MultimodalServerConfig] = None,
         request_media_io_kwargs: Optional[Dict[str, Dict[str, Any]]] = None,
         charge_embeddings: bool = True,
-        decoded_memory_reserver: Optional[Callable[[int, int], Any]] = None,
+        decoded_memory_budget: Optional[DecodedMemoryBudget] = None,
     ):
         self._model_type = model_type
         self._data = defaultdict[str, list](list)
@@ -943,7 +943,7 @@ class MultimodalDataTracker:
         # Per-request override merged with the server default at media-load
         # time; see `BaseMediaIO.merge_kwargs` in `inputs/media_io.py`.
         self._request_media_io_kwargs = request_media_io_kwargs
-        self._decoded_memory_reserver = decoded_memory_reserver
+        self._decoded_memory_budget = decoded_memory_budget
 
     @property
     def request_media_io_kwargs(self) -> Optional[Dict[str, Dict[str, Any]]]:
@@ -951,9 +951,9 @@ class MultimodalDataTracker:
         return self._request_media_io_kwargs
 
     @property
-    def decoded_memory_reserver(self) -> Optional[Callable[[int, int], Any]]:
+    def decoded_memory_budget(self) -> Optional[DecodedMemoryBudget]:
         """Budget shared by this request's video decodes, or `None`."""
-        return self._decoded_memory_reserver
+        return self._decoded_memory_budget
 
     async def retrieve_all_async(
         self
@@ -962,8 +962,9 @@ class MultimodalDataTracker:
 
         All coroutines across all modalities (and across _data/_embeddings) are
         gathered concurrently, so e.g. image downloads and video downloads
-        overlap instead of running sequentially. The first failure cancels the
-        loads still running and is raised once they have stopped.
+        overlap instead of running sequentially. The first failure, or the
+        caller's cancellation, cancels the loads still running and the
+        decoded-memory budget, and is raised once the loads have stopped.
         """
 
         async def _retrieve(
@@ -986,8 +987,15 @@ class MultimodalDataTracker:
             return None, None
         # _data and _embeddings also gathered concurrently
         with _time_input_processing("media_load"):
-            data_result, embed_result = await gather_or_cancel(
-                _retrieve(self._data), _retrieve(self._embeddings))
+            try:
+                data_result, embed_result = await gather_or_cancel(
+                    _retrieve(self._data), _retrieve(self._embeddings))
+            except BaseException:
+                # Decodes already running in worker threads stop at their
+                # next budget check.
+                if self._decoded_memory_budget is not None:
+                    self._decoded_memory_budget.cancel()
+                raise
         return data_result, embed_result
 
     async def discard_all_async(
