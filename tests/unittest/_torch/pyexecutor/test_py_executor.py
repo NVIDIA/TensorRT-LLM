@@ -6302,3 +6302,12 @@ def test_track_unique_tokens_contract(
         PyExecutor._should_track_unique_tokens(kv_mgr, draft_mgr, cross_mgr, transceiver)
         is expected
     )
+
+
+@pytest.mark.parametrize("route", ["transceiver", "connector"])
+def test_completion_reservation_routes_cannot_rebalance_pools(route: str) -> None:
+    executor = object.__new__(PyExecutor)
+    executor.enable_kv_pool_rebalance = True
+    executor.kv_cache_transceiver = Mock() if route == "transceiver" else None
+    executor.kv_connector_manager = Mock() if route == "connector" else None
+    assert not executor._can_pause_for_rebalance()

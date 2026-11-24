@@ -338,7 +338,9 @@ def test_ranks_that_disagree_about_capacity_only_are_rejected(
     "index, declaration, consequence",
     [
         (2, "requires_block_aligned_reuse", "prefixes of different lengths"),
-        (3, "reports_failed_loads", "poll for failed loads"),
+        (3, "drops_reuse_match_backoff", "prefixes of different lengths"),
+        (4, "requires_completion_reservation", "admit different requests"),
+        (5, "reports_failed_loads", "poll for failed loads"),
     ],
 )
 def test_a_split_declaration_names_its_own_consequence(

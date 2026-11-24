@@ -231,7 +231,10 @@ By declaring it, a connector promises that:
 * Loads and saves cover every layer group, including the draft layers. Per-layer hooks run only
   on `DecoderLayer` modules and may run several times per layer in one forward, once per draft step.
 
-The runtime applies the native lookahead backoff to every offer and recomputes the tail. A request
+The runtime applies the native lookahead backoff to every offer and recomputes the tail, unless
+the worker declares `drops_reuse_match_backoff`. Dropping it can lower draft acceptance: strict
+acceptance preserves greedy output, but relaxed acceptance and seeded sampling can produce
+different text. A request
 that is not context-only gets an error response at admission. A generation server should use a
 `capacity_only` role; a KV-moving one is rejected at startup when `TRTLLM_DISAGG_ROLE=generation`.
 With [attention data parallelism](#attention-data-parallelism), both classes must also declare
@@ -346,6 +349,56 @@ this path.
 
 **Deployment note.** Under a connector, a workload that was token-bound becomes KV-bound: the connector removes forward-pass tokens but its prefix still occupies GPU pages. Lowering `max_num_tokens` to hand memory back to the KV pool is usually the right adjustment, the opposite of the guidance for a connector-free deployment.
 
+##### Completion headroom on disaggregated servers
+
+A disaggregated server with KV cache manager V2 can reserve logical GPU-page headroom for each
+admitted request to finish; it does not allocate those pages early. The reservation is opt-in: a
+server qualifies only when no tier sits below GPU and either its connector's worker declares
+[`requires_completion_reservation`](#2-worker-interface-kvcacheconnectorworker) or its
+`kv_cache_config.enable_disagg_completion_reservation` (prototype, `False` by default) is set. A
+connector that transfers KV leaves no such tier, because the host tier is dropped automatically and
+the others are refused at bring-up (see
+[KV cache tiers](#kv-cache-tiers-are-gpu-only-under-a-connector)), so its declaration is enough. A
+server with neither keeps its existing admission, `host_cache_size=0` included, whether it has no
+connector, a capacity-only one, or one that does not declare it. The reservation covers
+full-attention models only, without beam search or pipeline
+parallelism. Recurrent layers and attention windows smaller than the maximum sequence
+length, including mixed-precision tail windows, disable this policy.
+
+A disaggregated generation server without a connector opts in through the configuration. Without a
+connector the host tier is provisioned automatically, so set `host_cache_size: 0` and configure no
+disk tier. Explicit host/disk tiers and an explicit V1 selection are rejected at configuration
+validation. Model-dependent incompatibilities produce a warning identifying the failed condition.
+Every admitted request on an eligible server is bounded, including local full requests routed
+there by conditional disaggregation.
+
+```yaml
+kv_cache_config:
+  host_cache_size: 0
+  enable_disagg_completion_reservation: true
+```
+
+- **Decode.** Disaggregated generation admission reserves pages through each request's output
+  limit, including speculative padding. Incoming transfers may overlap decoding, but cannot
+  consume the pages reserved for admitted requests to finish.
+- **Context admission.** Context-only requests reserve their remaining prompt; full requests
+  also reserve decode growth, with or without a connector. Before allocating the first chunk,
+  the scheduler reserves the request's completion headroom; chunk
+  allocation stays incremental. A new request waits for headroom instead of preempting an
+  admitted one, so other requests' small chunks cannot consume the pages needed to restore its
+  matching prefix after the final-batch query.
+
+A reservation is released when the request finishes or is cancelled, when an unconsumed first
+chunk returns to the queue, when a generation-init admission is reverted before its transfer, and
+on shutdown. The check counts free and evictable GPU pages, so droppable reusable pages do not
+block admission. Conservative padding and copy-on-write bounds are capped at idle pool capacity
+after subtracting live CUDA-graph padding allocations, including dummies created or resized
+after warmup. Requests whose completion cannot fit that capacity fail admission individually
+without consuming the executor error budget. Once a bounded
+request waits for capacity, later newcomers wait behind it while admitted decoding and chunked
+prefill continue. Cancellation releases this fairness gate.
+This GPU admission budget is separate from any store capacity behind the connector.
+
 #### 2. Worker Interface (`KvCacheConnectorWorker`)
 
 These methods run on all workers (GPU processes) and interact with the actual GPU data.
@@ -404,10 +457,18 @@ These methods run on all workers (GPU processes) and interact with the actual GP
 * **`requires_block_aligned_reuse: bool`** (class attribute)
   * **Description**: Optional, `False` by default; may be set per instance. Declares a connector that serves whole blocks from the local prefix match. `KVCacheManagerV2` then aligns every local match down to a block boundary, which a draft's lookahead backoff or a sliding window can otherwise leave mid-block, and disables partial reuse.
 
+* **`drops_reuse_match_backoff: bool`** (class attribute)
+  * **Description**: Optional, `False` by default; only an explicit `True` counts. Declares a connector that prefers whole local matches to backed-off ones: the target `KVCacheManagerV2` drops the one-model draft's reuse backoff, so a local match of whole blocks is used whole and needs no alignment. The draft KV at the tail of a reused block may then belong to a different next token, which can lower draft acceptance. Strict acceptance preserves greedy output, but relaxed acceptance and seeded sampling can produce different text. A draft pool never drops its own backoff.
+
+* **`requires_completion_reservation: bool`** (class attribute)
+  * **Description**: Optional, `False` by default; only an explicit `True` counts. Turns on the completion reservation of a disaggregated server with no tier below GPU (see [Completion headroom on disaggregated servers](#completion-headroom-on-disaggregated-servers)): `KVCacheManagerV2` then admits a decode or a connector first chunk only while the pages every admitted request needs to finish still fit. Declare it when the connector restores a prefix only after the final batch is chosen, so other requests' chunks must not take the pages that restore needs. Read from the worker, which every rank holds, once when the cache manager is built after the connector, so a worker may set it per instance in `__init__`. Must be the same on every rank. A `capacity_only` worker's declaration is ignored.
+
 Only an explicit `True` counts for these declarations, and a `capacity_only` worker's are ignored.
 Under tensor parallelism, startup rejects ranks that disagree on `capacity_only`,
-`requires_block_aligned_reuse` or `reports_failed_loads`; attention-DP owners are not checked
-against each other.
+`requires_block_aligned_reuse`, `drops_reuse_match_backoff`, `requires_completion_reservation` or
+`reports_failed_loads`; attention-DP owners are not checked against each other. If both reuse
+declarations are true, `drops_reuse_match_backoff` takes precedence: whole local blocks need no
+additional alignment. The block-aligned declaration still disables partial reuse.
 
 ## Attention data parallelism
 
