@@ -2595,12 +2595,32 @@ class BlackwellTefAttentionForwardV2:
 
         mma_si_consumer.wait_and_advance(si_peek_status)
         rS = cute.make_rmem_tensor(s_shape, self.acc_dtype)
-        cute.copy(tiled_tmem_load, tTMEM_LOADtS, rS)
-        cute.arch.fence_view_async_tmem_load()
-        # S is in registers: its columns may now take the other stage's scale factors and
-        # the P of this or of the other stage.
-        qk_sf_inplace_producer.commit()
-        qk_sf_inplace_producer.advance()
+        # From the second key tile on, the other stage's product warp is let go as soon as
+        # the 32 columns its scale factors go to are in registers. This stage's next product
+        # still follows the full load: it comes after the PV product of the P stored below.
+        # The first tile has no such P, so it signals after the whole load.
+        if cutlass.const_expr(store_prev):
+            load_tail, tLoadTail, tail_shape, load_head, tLoadHead, head_shape = lite_args
+            rTail = cute.make_rmem_tensor(tail_shape, self.acc_dtype)
+            cute.copy(load_tail, tLoadTail, rTail)
+            cute.arch.fence_view_async_tmem_load()
+            # The columns the other stage's scale factors go to are in registers.
+            qk_sf_inplace_producer.commit()
+            qk_sf_inplace_producer.advance()
+            rHead = cute.make_rmem_tensor(head_shape, self.acc_dtype)
+            cute.copy(load_head, tLoadHead, rHead)
+            cute.arch.fence_view_async_tmem_load()
+            for e in cutlass.range_constexpr(96):
+                rS[e] = rHead[e]
+            for e in cutlass.range_constexpr(32):
+                rS[96 + e] = rTail[e]
+        else:
+            cute.copy(tiled_tmem_load, tTMEM_LOADtS, rS)
+            cute.arch.fence_view_async_tmem_load()
+            # S is in registers: its columns may now take the other stage's scale factors and
+            # the P of this or of the other stage.
+            qk_sf_inplace_producer.commit()
+            qk_sf_inplace_producer.advance()
         if cutlass.const_expr(not self.own_p):
             inplace_producer.commit()
             inplace_producer.advance()
@@ -3070,6 +3090,28 @@ class BlackwellTefAttentionForwardV2:
         tiled_tmem_load = tcgen05.make_tmem_copy(tmem_load_atom, tStSi)
         thr_tmem_load = tiled_tmem_load.get_slice(thread_idx)
         tTMEM_LOADtS = thr_tmem_load.partition_S(tStSi)
+        # The same scores as two loads: the 32 columns that the other stage's scale factors
+        # go to, and the 96 before them.
+        tail_layout = cute.make_layout((TILE, 32))
+        head_layout = cute.make_layout((TILE, 96))
+        tStS_tail = cute.make_tensor(
+            tStSi.iterator + 96, cute.composition(tStSi.layout, tail_layout)
+        )
+        tScS_tail = cute.make_tensor(tScS.iterator, cute.composition(tScS.layout, tail_layout))
+        tStS_head = cute.make_tensor(tStSi.iterator, cute.composition(tStSi.layout, head_layout))
+        tScS_head = cute.make_tensor(tScS.iterator, cute.composition(tScS.layout, head_layout))
+        load_tail = tcgen05.make_tmem_copy(tmem_load_atom, tStS_tail)
+        thr_load_tail = load_tail.get_slice(thread_idx)
+        load_head = tcgen05.make_tmem_copy(tmem_load_atom, tStS_head)
+        thr_load_head = load_head.get_slice(thread_idx)
+        split_load = (
+            load_tail,
+            thr_load_tail.partition_S(tStS_tail),
+            thr_load_tail.partition_D(tScS_tail).shape,
+            load_head,
+            thr_load_head.partition_S(tStS_head),
+            thr_load_head.partition_D(tScS_head).shape,
+        )
         tmem_store_vec_atom = cute.make_copy_atom(
             tcgen05.copy.St32x32bOp(tcgen05.copy.Repetition(self.vec_cols)), self.acc_dtype
         )
@@ -3119,7 +3161,7 @@ class BlackwellTefAttentionForwardV2:
             row = curr_block_coord[0] * self.cta_tiler[0] + stage * TILE + lane
             row = _select_i32(row < seqlen_q, row, seqlen_q - 1)
             q_mult = mQMult[row, curr_block_coord[2]] * Float32(1.0 / MMA_UNIT)
-            lite_args = None
+            lite_args = split_load
             if cutlass.const_expr(self.lite):
                 head = curr_block_coord[2]
                 self.stage_query_row(sQO, mQ[row, None, head], stage * TILE + lane)
