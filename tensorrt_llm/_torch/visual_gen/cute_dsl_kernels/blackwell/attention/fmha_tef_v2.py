@@ -1547,120 +1547,13 @@ class BlackwellTefAttentionForwardV2:
         kv_tiles = (seqlen_k + TILE - 1) // TILE
 
         # ///////////////////////////////////////////////////////////////////////////////
-        #  Scale factors of the QK products (idle when the MMA warp copies them itself)
+        #  Idle warp
         # ///////////////////////////////////////////////////////////////////////////////
         if warp_idx == self.sf_warp_id:
+            # This warp has no work: it gives its registers away and joins the barrier that
+            # hands out tensor memory.
             cute.arch.setmaxregister_decrease(self.num_regs_other)
-            if cutlass.const_expr(self.own_sf):
-                tmem.wait_for_alloc()
-            if cutlass.const_expr(self.sf_warp and not self.own_sf):
-                tmem.wait_for_alloc()
-                sfw_tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
-                sfw_q_layout = blockscaled_utils.make_tmem_layout_sfa(
-                    qk_tiled_mma,
-                    self.qk_mma_tiler,
-                    SF_VEC,
-                    cute.slice_(q_sf_smem_layout_staged, (None, None, None, 0)),
-                )
-                sfw_k_layout = blockscaled_utils.make_tmem_layout_sfb(
-                    qk_tiled_mma,
-                    self.qk_mma_tiler,
-                    SF_VEC,
-                    cute.slice_(k_sf_smem_layout_staged, (None, None, None, 0)),
-                )
-                sfw_cols = self.tmem_qk_sf_cols
-                sfw_tQ0 = cute.make_tensor(
-                    cute.recast_ptr(sfw_tmem_ptr + self.tmem_qk0_sf_offset, dtype=self.sf_dtype),
-                    sfw_q_layout,
-                )
-                sfw_tK0 = cute.make_tensor(
-                    cute.recast_ptr(
-                        sfw_tmem_ptr + self.tmem_qk0_sf_offset + sfw_cols, dtype=self.sf_dtype
-                    ),
-                    sfw_k_layout,
-                )
-                sfw_tQ1 = cute.make_tensor(
-                    cute.recast_ptr(sfw_tmem_ptr + self.tmem_qk1_sf_offset, dtype=self.sf_dtype),
-                    sfw_q_layout,
-                )
-                sfw_tK1 = cute.make_tensor(
-                    cute.recast_ptr(
-                        sfw_tmem_ptr + self.tmem_qk1_sf_offset + sfw_cols, dtype=self.sf_dtype
-                    ),
-                    sfw_k_layout,
-                )
-                sfw_cq0, sfw_sq0, sfw_dq0 = self.s2t_copy_and_partition(sQSF, sfw_tQ0)
-                sfw_ck0, sfw_sk0, sfw_dk0 = self.s2t_copy_and_partition(sKSF, sfw_tK0)
-                sfw_cq1, sfw_sq1, sfw_dq1 = self.s2t_copy_and_partition(sQSF, sfw_tQ1)
-                sfw_ck1, sfw_sk1, sfw_dk1 = self.s2t_copy_and_partition(sKSF, sfw_tK1)
-                sfw_chunk = [(None, None, None, c) for c in range(self.qk_sf_chunks)]
-                while work_tile.is_valid_tile:
-                    sfw_q0 = sf_q_consumer.wait_and_advance()
-                    sfw_k = sf_kv_consumer.wait_and_advance()
-                    qk_sf_inplace_0_consumer.wait_and_advance()
-                    for c in cutlass.range_constexpr(self.qk_sf_chunks):
-                        cute.copy(
-                            sfw_cq0,
-                            sfw_sq0[(None, None, None, c, sfw_q0.index)],
-                            sfw_dq0[sfw_chunk[c]],
-                        )
-                        cute.copy(
-                            sfw_ck0,
-                            sfw_sk0[(None, None, None, c, sfw_k.index)],
-                            sfw_dk0[sfw_chunk[c]],
-                        )
-                        sf_ready_0_producer.commit()
-                        sf_ready_0_producer.advance()
-                    sfw_q1 = sf_q_consumer.wait_and_advance()
-                    qk_sf_inplace_1_consumer.wait_and_advance()
-                    for c in cutlass.range_constexpr(self.qk_sf_chunks):
-                        cute.copy(
-                            sfw_cq1,
-                            sfw_sq1[(None, None, None, c, sfw_q1.index)],
-                            sfw_dq1[sfw_chunk[c]],
-                        )
-                        cute.copy(
-                            sfw_ck1,
-                            sfw_sk1[(None, None, None, c, sfw_k.index)],
-                            sfw_dk1[sfw_chunk[c]],
-                        )
-                        sf_ready_1_producer.commit()
-                        sf_ready_1_producer.advance()
-                    for i in cutlass.range(1, kv_tiles, 1, unroll=1):
-                        sfw_k = sf_kv_consumer.wait_and_advance()
-                        qk_sf_inplace_0_consumer.wait_and_advance()
-                        for c in cutlass.range_constexpr(self.qk_sf_chunks):
-                            cute.copy(
-                                sfw_cq0,
-                                sfw_sq0[(None, None, None, c, sfw_q0.index)],
-                                sfw_dq0[sfw_chunk[c]],
-                            )
-                            cute.copy(
-                                sfw_ck0,
-                                sfw_sk0[(None, None, None, c, sfw_k.index)],
-                                sfw_dk0[sfw_chunk[c]],
-                            )
-                            sf_ready_0_producer.commit()
-                            sf_ready_0_producer.advance()
-                        # The V tile of the previous key tile takes the next slot.
-                        sf_kv_consumer.advance()
-                        qk_sf_inplace_1_consumer.wait_and_advance()
-                        for c in cutlass.range_constexpr(self.qk_sf_chunks):
-                            cute.copy(
-                                sfw_cq1,
-                                sfw_sq1[(None, None, None, c, sfw_q1.index)],
-                                sfw_dq1[sfw_chunk[c]],
-                            )
-                            cute.copy(
-                                sfw_ck1,
-                                sfw_sk1[(None, None, None, c, sfw_k.index)],
-                                sfw_dk1[sfw_chunk[c]],
-                            )
-                            sf_ready_1_producer.commit()
-                            sf_ready_1_producer.advance()
-                    sf_kv_consumer.advance()
-                    tile_sched.advance_to_next_work()
-                    work_tile = tile_sched.get_current_work()
+            tmem.wait_for_alloc()
 
         # ///////////////////////////////////////////////////////////////////////////////
         #  LOAD
