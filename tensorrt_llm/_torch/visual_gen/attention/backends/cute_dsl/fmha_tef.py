@@ -73,6 +73,11 @@ V8_SCALE = 448.0
 # the bias of the keys that pad the last tile (finite, so that its products stay defined).
 SEED_WIDTH = 16
 PADDED_KEY_BIAS = -1.0e30
+# Unit scores: the tensor-core score of a row times the row's integer multiplier is its score
+# in steps of 1 / SCORE_STEPS of a factor of two of the weight; the multiplier has at least
+# ROW_MULT_BITS bits.
+SCORE_STEPS = 1024.0
+ROW_MULT_BITS = 9
 _E2M1_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _E2M1_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 
@@ -157,6 +162,8 @@ class TefQuantized:
 
     With `pv_fp8`, v_code is (B, S_k, H_k, D): the E4M3 values of v / v_scale * V8_SCALE,
     and v_sf is empty.
+
+    With `unit_scores`, q_mult * SCORE_STEPS * log2(e) / SF_UNIT**2 is an integer.
     """
 
     q: torch.Tensor
@@ -175,6 +182,7 @@ class TefQuantized:
     scale: float
     pair: bool = False
     pv_fp8: bool = False
+    unit_scores: bool = False
 
 
 @dataclass(frozen=True)
@@ -196,6 +204,9 @@ class TefInputs:
     Everything else as in `TefQuantized`.
 
     With `pv_fp8`, v4 is (B, S_k, H_k, D) E4M3 bytes and v_sf is a one-byte placeholder.
+
+    With `unit_scores`, q_mult is the integer row multiplier: the tensor-core score times it
+    is the score in steps of 1 / SCORE_STEPS of a factor of two of the weight.
     """
 
     q: torch.Tensor
@@ -216,10 +227,16 @@ class TefInputs:
     scale: float
     pair: bool = False
     pv_fp8: bool = False
+    unit_scores: bool = False
 
 
 def tef_quantize(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, pair: bool = False, pv_fp8: bool = False
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    pair: bool = False,
+    pv_fp8: bool = False,
+    unit_scores: bool = False,
 ) -> TefQuantized:
     """Quantize (B, S, H, D) queries, keys and values for the kernel.
 
@@ -234,7 +251,13 @@ def tef_quantize(
     is folded into the row's stored scales.
 
     With `pv_fp8` the values are stored as E4M3 instead, in their original layout.
+
+    With `unit_scores` (paired only) powers of two are taken out of the stored scales of the
+    queries (per row) and of the keys (per KV head) so that a row's tensor-core score times an
+    integer is its score in steps of 1 / SCORE_STEPS of a factor of two of the weight.
     """
+    if unit_scores and not pair:
+        raise ValueError("unit_scores needs pair.")
     if not (q.dim() == k.dim() == v.dim() == 4):
         raise ValueError("Expected (B, S, H, D) queries, keys and values.")
     batch, _, heads_q, head_dim = q.shape
@@ -255,11 +278,28 @@ def tef_quantize(
     v_scale = vf.abs().amax(1).clamp_min(1e-30)
     v_units = vf / v_scale[:, None]
     v_rows = None if pv_fp8 else v_units.permute(0, 2, 3, 1).contiguous()
+    steps = None
     if pair:
-        q_code, q_sf, qh = nvfp4_pack_pair_left(qr / q_factor)
         row_factor = 2 ** kr.abs().amax(-1, keepdim=True).clamp_min(1e-30).log2().ceil()
         k_factor = row_factor.amax(1, keepdim=True)
-        k_code, k_sf = nvfp4_pack_pair_right(kr / row_factor)
+        q_fold = k_fold = 1.0
+        if unit_scores:
+            # Steps per unit of the product of the stored operands, and the powers of two that
+            # leave the scales: `out` in all, about half of the smallest `out` of a KV head's
+            # rows from the keys.
+            steps = (
+                (SCORE_STEPS * math.log2(math.e) * PAIR_HEADROOM * scale / SF_UNIT**2)
+                * q_factor
+                * k_factor.repeat_interleave(group, 2)
+            )
+            out = (ROW_MULT_BITS - steps.log2()).ceil().clamp(0, 60)
+            k_out = out.unflatten(2, (heads_k, group)).amin((1, 3), keepdim=True).squeeze(3) // 2
+            q_fold = 2.0 ** (k_out.repeat_interleave(group, 2) - out)
+            k_fold = 2.0**-k_out
+            steps = steps * 2.0**out
+        q_code, q_sf, qh = nvfp4_pack_pair_left(qr / q_factor * q_fold)
+        qh = qh / q_fold
+        k_code, k_sf = nvfp4_pack_pair_right(kr / row_factor * k_fold)
         k_sf = (k_sf * (row_factor / k_factor)).to(torch.float8_e4m3fn).float()
         k_factor = k_factor * PAIR_HEADROOM
         if not pv_fp8:
@@ -283,6 +323,10 @@ def tef_quantize(
     ).sqrt()
     km_q = km.repeat_interleave(group, 2)
     kc_q = kc.repeat_interleave(group, 2)
+    q_mult = q_factor * gain * k_factor.repeat_interleave(group, 2) * scale
+    if steps is not None:
+        row_mult = (steps * gain).round().clamp_min(1.0)
+        q_mult = row_mult * (SF_UNIT**2 / (SCORE_STEPS * math.log2(math.e)))
     return TefQuantized(
         q=q,
         k=k,
@@ -293,13 +337,14 @@ def tef_quantize(
         k_sf=k_sf,
         v_code=v_code,
         v_sf=v_sf,
-        q_mult=(q_factor * gain * k_factor.repeat_interleave(group, 2) * scale).squeeze(-1),
+        q_mult=q_mult.squeeze(-1),
         q_shift=(qf * km_q).sum(-1) * scale,
         k_bias=torch.einsum("bhd,bjhd->bhj", qm[:, 0], kc_q) * scale,
         v_scale=v_scale,
         scale=scale,
         pair=pair,
         pv_fp8=pv_fp8,
+        unit_scores=unit_scores,
     )
 
 
@@ -355,6 +400,9 @@ def tef_pack(quantized: TefQuantized) -> TefInputs:
     # A row of zeros has q_mult = 0; a tiny positive value keeps its seed finite.
     q_mult = quantized.q_mult.clamp_min(1e-30)
     bias = F.pad(quantized.k_bias, (0, key_pad), value=PADDED_KEY_BIAS)
+    q_seed = _high_low_slots(SF_UNIT * SF_UNIT / q_mult, (0, 0, 1, 1))
+    if quantized.unit_scores:
+        q_mult = (q_mult * (SCORE_STEPS * math.log2(math.e) / SF_UNIT**2)).round()
     return TefInputs(
         q=quantized.q.contiguous(),
         k=F.pad(quantized.k, (0, ORIG_PITCH - HEAD_DIM)),
@@ -368,20 +416,29 @@ def tef_pack(quantized: TefQuantized) -> TefInputs:
         q_mult=q_mult.contiguous(),
         q_shift=quantized.q_shift.contiguous(),
         k_bias=F.pad(quantized.k_bias, (0, key_pad), value=-torch.inf).contiguous(),
-        q_seed=_high_low_slots(SF_UNIT * SF_UNIT / q_mult, (0, 0, 1, 1)),
+        q_seed=q_seed,
         k_bias16=_high_low_slots(bias, (0, 1, 0, 1)),
         v_scale=quantized.v_scale.contiguous(),
         scale=quantized.scale,
         pair=quantized.pair,
         pv_fp8=quantized.pv_fp8,
+        unit_scores=quantized.unit_scores,
     )
 
 
 def tef_produce(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, pair: bool = False, pv_fp8: bool = False
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    pair: bool = False,
+    pv_fp8: bool = False,
+    unit_scores: bool = False,
 ) -> TefInputs:
-    """Everything the kernel reads for (B, S, H, D) BF16 queries, keys and values."""
-    return tef_pack(tef_quantize(q, k, v, pair, pv_fp8))
+    """Everything the kernel reads for (B, S, H, D) BF16 queries, keys and values.
+
+    The second version of the kernel takes inputs produced with `unit_scores`, the first
+    version inputs produced without."""
+    return tef_pack(tef_quantize(q, k, v, pair, pv_fp8, unit_scores))
 
 
 class _CacheKey(NamedTuple):
@@ -461,8 +518,8 @@ def cute_dsl_fmha_tef_fwd(
     scores instead of the softmax threads; by default it does whenever there are no exact
     keys or with `exact_score_only`. With `exact_score_only` (one exact key, FP8 P and V)
     the exact key keeps its exact score but its value row goes through the PV product. With
-    `v2` the second version of the kernel runs: paired inputs with FP8 P and V only, same
-    result. `o` must not alias any input.
+    `v2` the second version of the kernel runs: paired inputs with FP8 P and V produced with
+    `unit_scores`. `o` must not alias any input.
     """
     _check_cute_runtime_available()
     if tc_bias is None:
@@ -478,6 +535,8 @@ def cute_dsl_fmha_tef_fwd(
         raise ValueError("Paired inputs have no exact keys.")
     if v2 and not (inputs.pair and inputs.pv_fp8):
         raise ValueError("The second version takes paired inputs with FP8 P and V only.")
+    if v2 != inputs.unit_scores:
+        raise ValueError("Inputs with unit scores go to the second version, and only those.")
     expected = {
         "q": (inputs.q, torch.bfloat16, (batch, num_queries, heads_q, HEAD_DIM)),
         "k": (inputs.k, torch.bfloat16, (batch, num_keys, heads_k, ORIG_PITCH)),
@@ -582,7 +641,7 @@ def bench_prepare(
     launch: `n` exact keys per tile, or the paired variant (then `n` must be 0)."""
     if q.shape[2:] != (num_heads, head_dim) or k.shape[2:] != (num_kv_heads, head_dim):
         raise ValueError(f"Inputs q {tuple(q.shape)}, k {tuple(k.shape)} do not match the heads.")
-    inputs = tef_produce(q, k, v, pair, pv_fp8)
+    inputs = tef_produce(q, k, v, pair, pv_fp8, unit_scores=v2)
     out = torch.empty_like(q)
     return lambda: cute_dsl_fmha_tef_fwd(
         inputs, out, exact_keys=n, tc_bias=tc_bias, exact_score_only=exact_score_only, v2=v2

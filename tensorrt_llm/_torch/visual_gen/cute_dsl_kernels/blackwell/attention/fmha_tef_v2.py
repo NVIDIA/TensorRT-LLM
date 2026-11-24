@@ -59,7 +59,9 @@ Q4 and K4 are then 256 codes per row and V4 is 256 codes per channel per 128-key
 The paired variant with P and V in E4M3 forms its weights without an exponential: with
 u = log2(256 p), the weight is 2^floor(u) * (1 + frac(u)) with u rounded to eighths, which is
 that weight on the E4M3 grid, and den sums the same rounded weights, so the answer is an exact
-weighted mean of the stored value rows.
+weighted mean of the stored value rows. Its q_mult is an integer: mma(q4, k4)[r, j] * q_mult[r]
+is the score (before the bias) in steps of 1 / 1024 of a factor of two of the weight, so one
+multiply-add per score gives u.
 
 Warp roles: two softmax warpgroups (one per 128-row half of the 256-row CTA tile) turn scores
 into packed P; the correction warpgroup rescales the PV accumulators when a row maximum moves,
@@ -123,6 +125,18 @@ MMA_UNIT = SF_UNIT * SF_UNIT
 # inside the E4M3 range) and V as E4M3 of v / v_scale * V8_SCALE.
 P8_SCALE = 256.0
 LOG2_P8_SCALE = 8.0
+# Weights without an exponential: a row's tensor-core score times its integer multiplier is the
+# score in steps of 1 / SCORE_STEPS of a factor of two of the weight. STEP is one step as an
+# FP32 subnormal, where a number of steps is its own bit pattern.
+SCORE_STEPS = 1024.0
+STEP = 2.0**-149
+# Steps of the weight P8_SCALE as FP16 bits (exponent bias 15), plus half of the 128 steps
+# between E4M3 values so that dropping the low seven bits rounds to nearest.
+STEPS_OF_P8_SCALE = (LOG2_P8_SCALE + 15.0) * SCORE_STEPS + 64.0
+# A number of steps times these two factors, one after the other, is the same quantity in
+# the units of the scores (their product is beyond FP32).
+STEPS_TO_NORMAL = 2.0**100
+NORMAL_TO_SCORE = 1.0 / (LOG2_E * SCORE_STEPS * STEP * STEPS_TO_NORMAL)
 V8_SCALE = 448.0
 # FP8 P: which key pairs of every 16 take exp2 as a polynomial on the FP pipe (within 1e-4)
 # instead of the exp2 instruction. Measured choices: the time depends on the positions,
@@ -226,19 +240,27 @@ def _e4m3_word(v0: Float32, v1: Float32, v2: Float32, v3: Float32) -> Int32:
 
 def _f16_pair_of_code(z0: Float32, z1: Float32) -> Int32:
     """Two FP16 values in one word, z0 in the low half. z0 and z1 are FP32 subnormals whose
-    bit pattern is the sign, exponent and top three mantissa bits of the FP16 value (the E4M3
-    grid); a negative one gives zero."""
+    bit pattern is the FP16 value; its mantissa is cut to the top three bits (the E4M3 grid)
+    and a negative one gives zero."""
     return cute.arch.inline_ptx(
         "{\n"
         "  .reg .b32 a0, a1, w;\n"
         "  mov.b32 a0, {$r0};\n"
         "  mov.b32 a1, {$r1};\n"
         "  cvt.pack.sat.u16.s32 w, a1, a0;\n"
-        "  shl.b32 {$w0}, w, 7;\n"
+        "  and.b32 {$w0}, w, 0xff80ff80;\n"
         "}",
         write_only_types=[Int32],
         read_only_args=[z0, z1],
     )
+
+
+def _score_units(steps0: Float32, steps1: Float32):
+    """Two numbers of steps (FP32 subnormals) in the units of the scores."""
+    normal = cute.arch.mul_packed_f32x2(
+        (steps0, steps1), (Float32(STEPS_TO_NORMAL), Float32(STEPS_TO_NORMAL))
+    )
+    return cute.arch.mul_packed_f32x2(normal, (Float32(NORMAL_TO_SCORE), Float32(NORMAL_TO_SCORE)))
 
 
 def _add_f16_pairs(a: Int32, b: Int32) -> Int32:
@@ -258,11 +280,7 @@ def _add_f16_pairs(a: Int32, b: Int32) -> Int32:
 def _f32_of_f16_low(pair: Int32) -> Float32:
     """The FP16 value in the low half of `pair` as FP32."""
     return cute.arch.inline_ptx(
-        "{\n"
-        "  .reg .b16 h;\n"
-        "  cvt.u16.u32 h, {$r0};\n"
-        "  cvt.f32.f16 {$w0}, h;\n"
-        "}",
+        "{\n  .reg .b16 h;\n  cvt.u16.u32 h, {$r0};\n  cvt.f32.f16 {$w0}, h;\n}",
         write_only_types=[Float32],
         read_only_args=[pair],
     )
@@ -696,11 +714,11 @@ class BlackwellTefAttentionForwardV2:
         :param k_tensor: (b, s_k, h_k, 136) BF16 original keys, columns >= 128 unused
         :param v_tensor: (b, s_k, h_k, 136) BF16 values divided by v_scale, columns >= 128
             unused
-        :param q_mult_tensor: (b, s_q, h_q) FP32
+        :param q_mult_tensor: (b, s_q, h_q) FP32, integers
         :param q_shift_tensor: (b, s_q, h_q) FP32
         :param k_bias_tensor: (b, h_q, s_kp) FP32, -inf for keys >= s_k
         :param q_seed_tensor: (b, s_q, h_q, 16) BF16 and k_bias16_tensor: (b, h_q, s_kp, 16) BF16,
-            whose product over the last axis is k_bias[h, j] / (q_mult[r] / 2688**2)
+            whose product over the last axis is k_bias[h, j] * 1024 * log2(e) / q_mult[r]
         :param v_scale_tensor: (b, h_k, 128) FP32
         :param sf_table_tensor: (256, 4) FP32, per E4M3 byte with value s: log2(2688 / s),
             s / 2688, 2688 / s and an unused column; only the non-negative bytes are read
@@ -2648,7 +2666,7 @@ class BlackwellTefAttentionForwardV2:
                     max_a = cute.arch.fmax(max_a, rS[base + j])
                     max_b = cute.arch.fmax(max_b, rS[base + j + 1])
                 block_max.append(cute.arch.fmax(max_a, max_b))
-            if cutlass.const_expr(raw):
+            if cutlass.const_expr(raw and not self.exp_free_p):
                 block_max = [m * q_mult for m in block_max]
             tile_max_a = cute.arch.fmax(
                 cute.arch.fmax(block_max[0], block_max[1]),
@@ -2666,18 +2684,36 @@ class BlackwellTefAttentionForwardV2:
         # last moved, and moves only when a score exceeds it: probabilities stay at or below
         # 1 and the accumulator is rescaled on few tiles.
         old_row_max = row_max
-        moved_max = tile_max + Float32(self.row_reference_margin)
-        row_max = _select_f32(tile_max > row_max, moved_max, row_max)
-        row_max = _select_f32(row_max == neg_inf, 0.0, row_max)
+        offset = None
+        if cutlass.const_expr(self.exp_free_p):
+            # The reference is kept in steps (subnormals, so every operation on it is a packed
+            # one, which keeps them) and handed on in the units of the scores.
+            margin = Float32(self.row_reference_margin * LOG2_E * SCORE_STEPS * STEP)
+            moved_max = cute.arch.fma_packed_f32x2(
+                (tile_max, tile_max), (q_mult, q_mult), (margin, margin)
+            )[0]
+            tile_steps = cute.arch.mul_packed_f32x2((tile_max, tile_max), (q_mult, q_mult))[0]
+            row_max = _select_f32(tile_steps > row_max, moved_max, row_max)
+            row_max = _select_f32(row_max == neg_inf, 0.0, row_max)
+            top = Float32(STEPS_OF_P8_SCALE * STEP)
+            offset = cute.arch.fma_packed_f32x2(
+                (row_max, row_max), (Float32(-1.0), Float32(-1.0)), (top, top)
+            )[0]
+            old_row_max, new_row_max = _score_units(old_row_max, row_max)
+        else:
+            moved_max = tile_max + Float32(self.row_reference_margin)
+            row_max = _select_f32(tile_max > row_max, moved_max, row_max)
+            row_max = _select_f32(row_max == neg_inf, 0.0, row_max)
+            new_row_max = row_max
         rVec[0] = old_row_max
-        rVec[1] = row_max
+        rVec[1] = new_row_max
         vec_i_handle = si_corr_producer.acquire_and_advance()
         for c in cutlass.range_constexpr(self.vec_cols):
             sVecRow[c] = rVec_i32[c]
         vec_i_handle.commit()
 
-        row_sum = row_sum * cute.math.exp2((old_row_max - row_max) * LOG2_E, fastmath=True)
-        minus_max = (0.0 - row_max) * LOG2_E
+        row_sum = row_sum * cute.math.exp2((old_row_max - new_row_max) * LOG2_E, fastmath=True)
+        minus_max = (0.0 - new_row_max) * LOG2_E
 
         # NVFP4: per 16 keys an E4M3 scale 448 * max (stored times 2688) and E2M1 codes of
         # p * 2688 / scale, computed as exp2(log2 p + log2(2688 / scale)).
@@ -2694,7 +2730,9 @@ class BlackwellTefAttentionForwardV2:
         shifts = []
         units = []
         if cutlass.const_expr(self.pv_fp8):
-            row_sum = self.pack_fp8(rS, minus_max, rP_i32, row_sum, mult)
+            row_sum = self.pack_fp8(
+                rS, minus_max, rP_i32, row_sum, q_mult if self.exp_free_p else mult, offset
+            )
         if cutlass.const_expr(self.pair and not self.pv_fp8):
             # The first block of P holds PAIR_FIRST_SHARE of p. exp2 of
             # score * LOG2_E + shift is share * p * 2688 / scale: p in units of the first
@@ -2758,7 +2796,7 @@ class BlackwellTefAttentionForwardV2:
         )
         return stats_args, pipeline_args
 
-    def pack_fp8(self, rS, minus_max, rP_i32, row_sum, mult):
+    def pack_fp8(self, rS, minus_max, rP_i32, row_sum, mult, offset):
         """P of one tile as E4M3 bytes of p * P8_SCALE (four keys per word); returns the row
         sum with the tile's probabilities added. The exponent of a key is formed eight keys
         ahead of its exp2.
@@ -2767,24 +2805,21 @@ class BlackwellTefAttentionForwardV2:
         two softmax warps: the key pairs in `exp2_poly_pairs` (of every 16) take exp2 as a
         polynomial on the FP pipe so that both units are busy."""
         if cutlass.const_expr(self.exp_free_p):
-            # No exponential: with u = log2(p * P8_SCALE), 8 * (u + 15) is rounded onto the
-            # FP32 subnormal grid, where its bit pattern is the exponent and the top three
-            # mantissa bits of the FP16 encoding of 2^floor(u) * (1 + frac(u)): that weight
-            # rounded to the E4M3 grid. The same rounded values go to P and, added as FP16
-            # pairs per 16 keys, to the row sum.
-            scale = mult * Float32(8.0)
-            offset = (minus_max + Float32(LOG2_P8_SCALE + 15.0)) * Float32(8.0)
-            tiny = Float32(2.0**-149)
+            # No exponential: with u = log2(p * P8_SCALE), SCORE_STEPS * (u + 15) lands on the
+            # FP32 subnormal grid with one multiply-add of the raw score (`mult` is the row
+            # multiplier in steps, `offset` the steps of P8_SCALE less the row's reference).
+            # There its bit pattern is the FP16 encoding of 2^floor(u) * (1 + frac(u)), which
+            # is cut to the E4M3 grid. The same values go to P and, added as FP16 pairs per 16
+            # keys, to the row sum.
             total = (Float32(0.0), Float32(0.0))
             for blk in range(TILE // SF_VEC):
                 block_sum = None
                 for e in range(blk * SF_VEC, (blk + 1) * SF_VEC, 4):
                     halves = []
                     for j in (e, e + 2):
-                        y = cute.arch.fma_packed_f32x2(
-                            (rS[j], rS[j + 1]), (scale, scale), (offset, offset)
+                        z = cute.arch.fma_packed_f32x2(
+                            (rS[j], rS[j + 1]), (mult, mult), (offset, offset)
                         )
-                        z = cute.arch.mul_packed_f32x2(y, (tiny, tiny))
                         pair16 = _f16_pair_of_code(z[0], z[1])
                         block_sum = (
                             pair16 if block_sum is None else _add_f16_pairs(block_sum, pair16)
@@ -3054,6 +3089,11 @@ class BlackwellTefAttentionForwardV2:
             row = curr_block_coord[0] * self.cta_tiler[0] + stage * TILE + lane
             row = _select_i32(row < seqlen_q, row, seqlen_q - 1)
             q_mult = mQMult[row, curr_block_coord[2]] * Float32(1.0 / MMA_UNIT)
+            if cutlass.const_expr(self.exp_free_p):
+                # The row multiplier in steps: score * q_mult is a number of steps.
+                q_mult = cute.arch.mul_packed_f32x2(
+                    (mQMult[row, curr_block_coord[2]], Float32(0.0)), (Float32(STEP), Float32(STEP))
+                )[0]
             lite_args = split_load
             if cutlass.const_expr(self.lite):
                 head = curr_block_coord[2]
@@ -3151,6 +3191,8 @@ class BlackwellTefAttentionForwardV2:
                 rVec[c] = Float32(0.0)
             rVec[0] = stats_args[0]
             rVec[1] = stats_args[1]
+            if cutlass.const_expr(self.exp_free_p):
+                rVec[1] = _score_units(stats_args[1], Float32(0.0))[0]
             rVecBits = cute.recast_tensor(rVec, dtype=Int32)
             vec_i_handle = si_corr_producer.acquire_and_advance()
             for c in cutlass.range_constexpr(self.vec_cols):

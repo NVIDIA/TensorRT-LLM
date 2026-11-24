@@ -238,20 +238,27 @@ def _total_error(a: torch.Tensor, b: torch.Tensor) -> float:
 def _run(
     quantized: TefQuantized, exact_keys: int, dtype: torch.dtype, exact_score_only: bool = False
 ) -> torch.Tensor:
-    """Kernel output for the quantized operands (the paired kernel when they are paired)."""
+    """Kernel output for the quantized operands (the paired kernel when they are paired, its
+    second version when they have unit scores)."""
     out = torch.full(quantized.q.shape, torch.nan, dtype=dtype, device=quantized.q.device)
     cute_dsl_fmha_tef_fwd(
-        tef_pack(quantized), out, exact_keys=exact_keys, exact_score_only=exact_score_only
+        tef_pack(quantized),
+        out,
+        exact_keys=exact_keys,
+        exact_score_only=exact_score_only,
+        v2=quantized.unit_scores,
     )
     torch.cuda.synchronize()
     return out
 
 
-def compare(kind, shape, exact_keys, seed=0, pair=False, pv_fp8=False, exact_score_only=False):
+def compare(
+    kind, shape, exact_keys, seed=0, pair=False, pv_fp8=False, exact_score_only=False, v2=False
+):
     """Run one case; returns the statistics the tests assert on."""
     torch.backends.cuda.matmul.allow_tf32 = False
     q, k, v = _inputs(kind, *shape, seed)
-    quantized = tef_quantize(q, k, v, pair, pv_fp8)
+    quantized = tef_quantize(q, k, v, pair, pv_fp8, unit_scores=v2)
     got = _run(quantized, exact_keys, torch.float32, exact_score_only)
     assert torch.isfinite(got).all()
     if pair:
@@ -343,6 +350,18 @@ def test_paired_fp8_pv_kernel_matches_model_inputs(kind) -> None:
 
 
 @pytest.mark.parametrize("shape", SHAPES, ids=lambda s: "x".join(map(str, s)))
+def test_second_version_matches_model_shapes(shape) -> None:
+    _require_blackwell()
+    _assert_matches("gaussian", shape, 0, pair=True, pv_fp8=True, v2=True)
+
+
+@pytest.mark.parametrize("kind", KINDS[1:])
+def test_second_version_matches_model_inputs(kind) -> None:
+    _require_blackwell()
+    _assert_matches(kind, (2, 200, 330, 4, 2), 0, pair=True, pv_fp8=True, v2=True)
+
+
+@pytest.mark.parametrize("shape", SHAPES, ids=lambda s: "x".join(map(str, s)))
 def test_exact_score_only_kernel_matches_model_shapes(shape) -> None:
     _require_blackwell()
     _assert_matches("gaussian", shape, 1, pv_fp8=True, exact_score_only=True)
@@ -355,10 +374,16 @@ def test_exact_score_only_kernel_matches_model_inputs(kind) -> None:
 
 
 def _assert_matches(
-    kind, shape, exact_keys, pair=False, pv_fp8=False, exact_score_only=False
+    kind, shape, exact_keys, pair=False, pv_fp8=False, exact_score_only=False, v2=False
 ) -> None:
     stats = compare(
-        kind, shape, exact_keys, pair=pair, pv_fp8=pv_fp8, exact_score_only=exact_score_only
+        kind,
+        shape,
+        exact_keys,
+        pair=pair,
+        pv_fp8=pv_fp8,
+        exact_score_only=exact_score_only,
+        v2=v2,
     )
     # The kernel takes its probabilities in FP16 with an approximate exp2, which the FP32
     # model does not reproduce code for code: a row differs from the model by code steps of
@@ -433,27 +458,41 @@ def test_repeated_launches_give_identical_output(
     outputs = []
     for _ in range(3):
         out = torch.empty_like(q)
-        cute_dsl_fmha_tef_fwd(
-            inputs, out, exact_keys=exact_keys, exact_score_only=exact_score_only
-        )
+        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=exact_keys, exact_score_only=exact_score_only)
         torch.cuda.synchronize()
         outputs.append(out)
     assert torch.equal(outputs[0], outputs[1]) and torch.equal(outputs[0], outputs[2])
 
 
 @pytest.mark.parametrize("shape", [(1, 1100, 200, 64, 8), (2, 300, 520, 4, 2), (1, 70, 1, 2, 1)])
-def test_second_version_matches_the_first(shape) -> None:
+def test_second_version_is_as_accurate_as_the_first(shape) -> None:
     _require_blackwell()
     batch, queries, keys, heads_q, heads_k = shape
     q, k, v = _inputs("gaussian", batch, queries, keys, heads_q, heads_k, seed=4)
-    inputs = tef_pack(tef_quantize(q, k, v, pair=True, pv_fp8=True))
-    outputs = []
-    for v2 in (False, True, True):
-        out = torch.empty_like(q)
-        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=0, v2=v2)
-        torch.cuda.synchronize()
-        outputs.append(out)
-    assert torch.equal(outputs[0], outputs[1]) and torch.equal(outputs[1], outputs[2])
+    exact = _attention_fp64(q, k, v)
+    first = _run(tef_quantize(q, k, v, pair=True, pv_fp8=True), 0, torch.bfloat16)
+    unit = tef_quantize(q, k, v, pair=True, pv_fp8=True, unit_scores=True)
+    second = _run(unit, 0, torch.bfloat16)
+    assert torch.equal(second, _run(unit, 0, torch.bfloat16))
+    first_error = _total_error(first.double(), exact)
+    assert _total_error(second.double(), exact) < 1.05 * first_error + 1e-3
+    assert _total_error(second.double(), first.double()) < 2.0 * first_error + 1e-3
+
+
+def test_versions_reject_each_others_inputs() -> None:
+    _require_blackwell()
+    q, k, v = _inputs("gaussian", 1, 130, 70, 1, 1, seed=2)
+    out = torch.empty_like(q)
+    for unit_scores in (False, True):
+        inputs = tef_pack(tef_quantize(q, k, v, pair=True, pv_fp8=True, unit_scores=unit_scores))
+        with pytest.raises(ValueError):
+            cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=0, v2=not unit_scores)
+
+
+def test_unit_scores_need_pairing() -> None:
+    q, k, v = _inputs("gaussian", 1, 130, 70, 1, 1, seed=2)
+    with pytest.raises(ValueError):
+        tef_quantize(q, k, v, pv_fp8=True, unit_scores=True)
 
 
 def test_output_rows_beyond_the_problem_are_untouched() -> None:
