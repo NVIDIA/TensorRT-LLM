@@ -664,7 +664,10 @@ class BlackwellTefAttentionForwardV2:
         self.buffer_align_bytes = 1024
 
         self.q_stage = 2
-        self.kv_stage = 2 if tc_bias and exact_keys > 0 else 3
+        # K and V tiles alternate in one ring and a slot is free once both product warps have
+        # released it: with four slots the V tile of a PV product is in flight before the
+        # other stage has issued the QK product of the K tile ahead of it.
+        self.kv_stage = 2 if tc_bias and exact_keys > 0 else 4
         # The bias tile of the tensor-core product is loaded with its K tile, which leaves the
         # warp that loads the original rows nothing else to fetch.
         self.bias_with_k = tc_bias and (exact_keys > 0 or (pair and pv_fp8))
