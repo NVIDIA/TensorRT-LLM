@@ -1534,33 +1534,47 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         Mirrors ``_refresh_owner_slots``: output row ``k`` is the ``k``-th
         compressed group of the packed source batch at the live KV ends.
         """
-        keys = torch.full((capacity, 2), -1, dtype=torch.int32, device=self.kv_lens_cuda.device)
+        from .attention_cp import owner_keys
+
         if rows == 0:
-            return keys
-        ratio = self.kv_cache_manager.layout.compress_ratios[owner]
+            return torch.full((capacity, 2), -1, dtype=torch.int32, device=self.kv_lens_cuda.device)
         source_base, source_lengths = self._csa2_source_geometry[owner]
         lengths = self._csa2_query_lengths
-        starts = self.kv_lens_cuda[: lengths.numel()].int() - lengths
-        source_starts = source_base + (starts - self._csa2_query_base)
-        counts = (source_starts + source_lengths) // ratio - source_starts // ratio
-        cumulative = counts.cumsum(0).int()
-        offsets = torch.arange(rows, device=keys.device, dtype=torch.int32)
-        requests = torch.searchsorted(cumulative, offsets, right=True)
-        valid = requests < counts.numel()
-        requests = requests.clamp(max=counts.numel() - 1)
-        groups = source_starts[requests] // ratio + offsets - (cumulative - counts)[requests]
-        valid &= (groups >= 0) & (self.csa2_main_write_slots[owner][:rows] >= 0)
-        valid &= self._attention_cp_publishing_entries()[requests]
-        keys[:rows, 0] = torch.where(valid, requests.int(), -1)
-        keys[:rows, 1] = torch.where(valid, groups, -1)
-        return keys
+        return owner_keys(
+            capacity,
+            rows,
+            self.kv_cache_manager.layout.compress_ratios[owner],
+            self.kv_lens_cuda[: lengths.numel()],
+            lengths,
+            self._csa2_query_base,
+            source_base,
+            source_lengths,
+            self.csa2_main_write_slots[owner],
+            self._attention_cp_publishing_entries(),
+        )
 
     def attention_cp_swa_slots(self, layer_idx: int, keys: torch.Tensor) -> torch.Tensor:
         """This rank's SWA write slots of ``(request, position)`` keys; -1 never writes."""
-        from .attention_cp import paged_slots
+        from .attention_cp import paged_slots, paged_slots_by_layer
 
-        pages = self._csa2_swa_page_tables[layer_idx]
         floors = self.csa2_replay_start_positions
+        tables = getattr(self, "_csa2_swa_descriptors", None)
+        if tables is not None and layer_idx < tables.shape[0]:
+            # One launch resolves the keys through every SWA layer's table; the later
+            # SWA layers of the phase, which publish the same keys, read their row.
+            cached = self._attention_cp_swa_slots.get("layers")
+            if (
+                cached is None
+                or cached[0] is not keys
+                or cached[1] is not floors
+                or cached[2] is not tables
+            ):
+                slots = paged_slots_by_layer(
+                    keys, tables, self.kv_cache_manager.tokens_per_block, floors
+                )
+                cached = self._attention_cp_swa_slots["layers"] = (keys, floors, tables, slots)
+            return cached[3][layer_idx]
+        pages = self._csa2_swa_page_tables[layer_idx]
         # Layers sharing a page table resolve the same exchanged keys to the same slots.
         cached = self._attention_cp_swa_slots.get(id(pages))
         if cached is not None and cached[0] is pages and cached[1] is keys and cached[2] is floors:
@@ -2674,6 +2688,9 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             # Filled outside graph capture; the forward-time launch reads them.
             self._csa2_swa_descriptors = self._swa_table_descriptors(len(swa_layers))
             self._csa2_swa_ratios = self._swa_ratio_tensor(manager.layout.compress_ratios)
+        if plan is not None:
+            # Attention-CP slots resolved through the previous tables are stale.
+            self._attention_cp_swa_slots = {}
         self._csa2_swa_resolved = False
         if not hasattr(self, "csa2_precomputed_kv_layers"):
             self.csa2_precomputed_kv_layers = set()
