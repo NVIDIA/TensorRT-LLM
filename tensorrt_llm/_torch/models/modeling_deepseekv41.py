@@ -1655,16 +1655,10 @@ class DeepseekV41Model(DeepseekV4Model):
         self.decoder_replay_split, self.decoder_replay_window = self._resolve_replay_policy(
             model_config
         )
-        # Attention CP keeps the required Encoder checkpoints: it does not support Encoder
-        # recovery yet.
         self.encoder_replay_enabled = encoder_replay_enabled(
             max_num_tokens=model_config.max_num_tokens,
             replay_window=self.decoder_replay_window,
-            supported=(
-                self.decoder_replay_split is not None
-                and self.ced_kv_precompute
-                and not model_config.mapping.enable_attention_cp
-            ),
+            supported=self.decoder_replay_split is not None and self.ced_kv_precompute,
         )
         # The CSA2 cache manager and its estimator follow this decision.
         model_config.extra_attrs["csa2_encoder_replay"] = self.encoder_replay_enabled
@@ -4133,10 +4127,10 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
         if len(contexts) != num_contexts:
             raise ValueError("Attention context parallelism requires one row group per context")
         for request in contexts:
-            if requires_full_decoder_prefill(request) or encoder_replay_tokens(request):
+            if requires_full_decoder_prefill(request):
                 raise ValueError(
                     "Attention context parallelism does not support context logits, "
-                    "additional outputs, multimodal inputs or Encoder recovery"
+                    "additional outputs or multimodal inputs"
                 )
         mapping = self.model_config.mapping
         starts = list(attn_metadata.kv_cache_params.num_cached_tokens_per_seq)
@@ -4152,6 +4146,11 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             cp_size=mapping.tp_size,
             cp_rank=mapping.tp_rank,
             min_split_tokens=self.model_config.extra_attrs["attention_cp_config"].min_split_tokens,
+            # Encoder recovery rows precede the chunk's new rows from its scheduled start.
+            context_replay_ends=[
+                start + encoder_replay_tokens(request)
+                for start, request in zip(starts[:num_contexts], contexts)
+            ],
         )
         attn_metadata.apply_attention_cp_plan(plan)
 

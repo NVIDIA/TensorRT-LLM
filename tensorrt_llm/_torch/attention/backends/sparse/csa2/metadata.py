@@ -1638,7 +1638,14 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     def prepare_context_replay(
         self, requests: list[LlmRequest], *, allow_final_window: bool = True
     ) -> None:
-        """Resolve recovery sources and read floors before preparing model inputs."""
+        """Resolve recovery sources and read floors before preparing model inputs.
+
+        Under attention CP the batch fields hold this rank's slices. A recovery
+        claim is checked against its group chunk, and only the rank whose slice
+        starts at the reconstruction boundary replays the Encoder rows; the plan
+        keeps them in that slice. Every rank of the group enters the replay
+        together, so all ranks prepare the same per-owner geometry.
+        """
         from .....pyexecutor.ced_replay import EncoderCheckpoint, EncoderReplay
 
         # Graph selection may vary between chunks. Keep every chunk's Decoder
@@ -1651,6 +1658,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         floors = [0] * self.num_seqs
         starts = self.kv_cache_params.num_cached_tokens_per_seq
         lengths = self.seq_lens.tolist()
+        cp_plan = self.attention_cp_plan
+        group_starts = starts if cp_plan is None else cp_plan.group_starts
+        group_lengths = lengths if cp_plan is None else cp_plan.group_lengths
+        replaying = False
         for row, request in enumerate(requests):
             plan = request.py_ced_replay
             if isinstance(plan, (EncoderReplay, EncoderCheckpoint)):
@@ -1662,14 +1673,16 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 if not plan.consumed:
                     if (
                         plan.request_id != request.py_request_id
-                        or starts[row] != plan.start
+                        or group_starts[row] != plan.start
                         or plan.global_end != request.context_current_position
-                        or lengths[row] != plan.num_tokens + request.context_chunk_size
+                        or group_lengths[row] != plan.num_tokens + request.context_chunk_size
                     ):
                         raise ValueError("Encoder recovery input does not match its Global claim")
-                    prefixes[row] = plan.global_end
-                    query_starts[row] = plan.start
-        if any(prefix is not None for prefix in prefixes):
+                    replaying = True
+                    if cp_plan is None or (lengths[row] and starts[row] == plan.start):
+                        prefixes[row] = plan.global_end
+                        query_starts[row] = plan.start
+        if any(prefix is not None for prefix in prefixes) or (cp_plan is not None and replaying):
             self.set_swa_bounded_replay(prefixes, query_starts=query_starts)
         self._csa2_pending_swa_floors = floors
 

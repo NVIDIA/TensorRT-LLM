@@ -12,7 +12,16 @@ from tensorrt_llm._torch.attention.attention_cp_plan import (
 pytestmark = pytest.mark.cpu_only
 
 
-def _plan(contexts, generations=(), *, cp_size=4, cp_rank=0, min_split_tokens=8, alignment=2):
+def _plan(
+    contexts,
+    generations=(),
+    *,
+    cp_size=4,
+    cp_rank=0,
+    min_split_tokens=8,
+    alignment=2,
+    replay_ends=None,
+):
     return build_attention_cp_plan(
         [start for start, _, _ in contexts],
         [length for _, length, _ in contexts],
@@ -24,6 +33,7 @@ def _plan(contexts, generations=(), *, cp_size=4, cp_rank=0, min_split_tokens=8,
         cp_rank=cp_rank,
         min_split_tokens=min_split_tokens,
         alignment=alignment,
+        context_replay_ends=replay_ends,
     )
 
 
@@ -66,7 +76,8 @@ def test_split_rotates_tail_with_request_key():
 
 def test_short_chunks_run_whole_on_least_loaded_rank():
     contexts = [(0, 4000, 0), (0, 100, 1), (50, 300, 2), (10, 200, 3), (7, 5, 4)]
-    plan = _plan(contexts, cp_size=4, min_split_tokens=1024)
+    # Recovery rows inside a short chunk do not split it.
+    plan = _plan(contexts, cp_size=4, min_split_tokens=1024, replay_ends=[0, 0, 250, 10, 7])
     loads = plan.rank_num_rows
     assert sum(loads) == sum(length for _, length, _ in contexts)
     for request, (start, length, _) in enumerate(contexts[1:], start=1):
@@ -132,3 +143,56 @@ def test_rejects_invalid_inputs():
         _plan([(0, 0, 0)])
     with pytest.raises(ValueError, match="nonnegative"):
         _plan([(-1, 8, 0)])
+    # Recovery rows before or after the chunk, and one recovery end for two chunks.
+    with pytest.raises(ValueError, match="recovery rows"):
+        _plan([(10, 64, 0)], replay_ends=[9])
+    with pytest.raises(ValueError, match="recovery rows"):
+        _plan([(10, 64, 0)], replay_ends=[75])
+    with pytest.raises(ValueError, match="recovery rows"):
+        _plan([(10, 64, 0), (0, 8, 1)], replay_ends=[20])
+
+
+# A 4-way first slice (256 rows) covers the recovery rows; an 8-way one (128) covers only one.
+# Odd and even recovery ends probe the alignment round-up.
+@pytest.mark.parametrize("cp_size", [4, 8])
+@pytest.mark.parametrize("start", [0, 1])
+@pytest.mark.parametrize("replay", [1, 139, 140, 141])
+def test_recovery_rows_stay_in_the_first_slice(cp_size, start, replay):
+    """The rank starting at the reconstruction boundary covers every recovery row."""
+    length = 1024
+    plan = _plan(
+        [(start, length, 3)],
+        cp_size=cp_size,
+        min_split_tokens=1024,
+        replay_ends=[start + replay],
+    )
+    assert _covered_rows(plan, 0) == list(range(start, start + length))
+    first = [
+        entries[0] for entries in plan.entries if entries[0].start == start and entries[0].length
+    ]
+    assert len(first) == 1
+    assert first[0].start + first[0].length >= start + replay
+    for entries in plan.entries:
+        entry = entries[0]
+        end = entry.start + entry.length
+        if entry.length and entry.start != start:
+            assert entry.start % 2 == 0
+        if entry.length and end != start + length:
+            assert end % 2 == 0
+    # The other slices split the rows after the first one near-equally.
+    rest = sorted(entries[0].length for entries in plan.entries if entries[0] is not first[0])
+    assert rest[-1] - rest[0] <= 3
+    # Recovery rows that the equal split's first slice covers change nothing.
+    equal = _plan([(start, length, 3)], cp_size=cp_size, min_split_tokens=1024)
+    (equal_first,) = [e[0] for e in equal.entries if e[0].start == start and e[0].length]
+    if equal_first.start + equal_first.length >= start + replay:
+        assert plan.entries == equal.entries
+
+
+def test_recovery_reaching_the_chunk_end_runs_the_chunk_on_one_rank():
+    plan = _plan([(0, 300, 2)], cp_size=4, min_split_tokens=16, replay_ends=[299])
+    rows = [entries[0].length for entries in plan.entries]
+    assert sorted(rows) == [0, 0, 0, 300]
+    owner = rows.index(300)
+    assert plan.logits_owners[0] == owner
+    assert all(entries[0].start in (0, 300) for entries in plan.entries)

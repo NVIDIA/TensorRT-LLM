@@ -140,6 +140,7 @@ def build_attention_cp_plan(
     cp_rank: int,
     min_split_tokens: int,
     alignment: int = 2,
+    context_replay_ends: Sequence[int] | None = None,
 ) -> AttentionCpPlan:
     """Place one scheduled batch over an attention-CP group.
 
@@ -158,6 +159,11 @@ def build_attention_cp_plan(
         min_split_tokens: Shorter context chunks run whole on one rank.
         alignment: Interior split points are multiples of this absolute
             position, so compression groups never straddle ranks.
+        context_replay_ends: Absolute end of each context chunk's Encoder
+            recovery rows, or its start when it has none. A split chunk keeps
+            these rows in its first slice, so one rank rebuilds the Encoder
+            state from the reconstruction boundary; the other slices split the
+            rest of the chunk.
 
     Returns:
         The plan. Each context request has one entry per rank; each rank's
@@ -175,19 +181,31 @@ def build_attention_cp_plan(
         raise ValueError("Attention-CP requests must schedule at least one row")
     if any(start < 0 for start in (*context_starts, *generation_starts)):
         raise ValueError("Attention-CP start positions must be nonnegative")
+    if context_replay_ends is None:
+        context_replay_ends = context_starts
+    if len(context_replay_ends) != len(context_starts) or any(
+        not start <= replay_end <= start + length
+        for start, length, replay_end in zip(context_starts, context_lengths, context_replay_ends)
+    ):
+        raise ValueError("Attention-CP recovery rows must lie within their context chunks")
 
     num_contexts = len(context_lengths)
     entries: list[list[AttentionCpEntry | None]] = [[None] * num_contexts for _ in range(cp_size)]
     load = [0] * cp_size
     owners = [0] * num_contexts
     whole = []
-    for request, (start, length, key) in enumerate(
-        zip(context_starts, context_lengths, context_keys)
+    for request, (start, length, key, replay_end) in enumerate(
+        zip(context_starts, context_lengths, context_keys, context_replay_ends)
     ):
         if cp_size == 1 or length < max(min_split_tokens, cp_size * alignment):
             whole.append(request)
             continue
         points = _split_points(start, length, cp_size, alignment)
+        # Round up to the alignment, like every interior split point.
+        first_end = min(start + length, replay_end + (-replay_end) % alignment)
+        if points[1] < first_end:
+            end = start + length
+            points = [start, *_split_points(first_end, end - first_end, cp_size - 1, alignment)]
         for part in range(cp_size):
             rank = (part + key) % cp_size
             entries[rank][request] = AttentionCpEntry(points[part], points[part + 1] - points[part])
