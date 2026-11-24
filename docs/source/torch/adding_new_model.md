@@ -129,6 +129,15 @@ Optionally, you may replace the native PyTorch modules with our implementations 
 
 For a concrete reference, check out `tensorrt_llm/_torch/models/modeling_llama.py`.
 
+#### Multimodal Models
+
+For a Modeling V2 vision-language target, subclass `MultimodalModelForCausalLM`
+and name the concrete class `ModelingV2<Target>ForConditionalGeneration`.
+Set `llm_class` to the decoder and declare each tower in the `mm_encoders`
+dictionary with its checkpoint prefix and supported modalities. See the
+[modeling guide](../../../tensorrt_llm/_torch/modeling_v2/README.md#multimodal-targets)
+for the tower and decoder interfaces.
+
 #### Multimodal Encoder Parallelism
 
 Set `supports_mm_encoder_data_parallel = True` on a `MultimodalModelMixin`

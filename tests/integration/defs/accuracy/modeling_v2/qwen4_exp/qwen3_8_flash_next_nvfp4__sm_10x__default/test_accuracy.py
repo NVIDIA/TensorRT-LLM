@@ -130,7 +130,7 @@ def _target_core(llm: LLM):
     worker = llm._executor
     assert isinstance(worker, BaseWorker)
     assert worker.engine is not None
-    return worker.engine.model_engine.model.model
+    return worker.engine.model_engine.model.language_model.model
 
 
 def _count_prefill_graph_replays(monkeypatch: pytest.MonkeyPatch) -> dict[int, int]:
@@ -517,6 +517,7 @@ class TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
 
     # The breakable prefill CUDA graph, up to max_num_tokens.
     BREAKABLE_PREFILL = dict(
+        disable_mm_encoder=True,
         prefill_cuda_graph_backend="breakable",
         prefill_capture_num_tokens=[512, 1024, 2048, 4096, 8192],
     )
@@ -1087,6 +1088,7 @@ class TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
                 scoped_env_overrides(_VALIDATE) as rank_env,
                 LLM(
                     self.MODEL_PATH,
+                    disable_mm_encoder=True,
                     speculative_config=self.MTP3,
                     **engine,
                     modeling_v2="require",
