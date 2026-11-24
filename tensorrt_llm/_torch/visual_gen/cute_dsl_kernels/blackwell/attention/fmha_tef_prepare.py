@@ -487,20 +487,23 @@ class TefPrepareQueries(_HeadStatistics):
         fold = _float((127 + keys_take - out) << 23)
         steps = steps * _float((127 + out) << 23)
         to_operand = fold / factor
-        operand = [v * to_operand for v in rotated]
-        codes0, codes1, scales0, scales1, stands = [], [], [], [], []
+        # Squared lengths of the row and of what its codes stand for, block by block, so that
+        # a block's values are dead once it is packed.
+        norm_in = Float32(0.0)
+        norm_out = Float32(0.0)
+        codes0, codes1, scales0, scales1 = [], [], [], []
         for blk in cutlass.range_constexpr(HEAD_DIM // SF_VEC):
+            block = rotated[blk * SF_VEC : (blk + 1) * SF_VEC]
+            norm_in = norm_in + _sum_tree([v * v for v in block])
             c0, c1, sf0, sf1, totals = _pack_block(
-                operand[blk * SF_VEC : (blk + 1) * SF_VEC], PAIR_FIRST_SHARE, None
+                [v * to_operand for v in block], PAIR_FIRST_SHARE, None
             )
+            norm_out = norm_out + _sum_tree([v * v for v in totals])
             codes0 += c0
             codes1 += c1
             scales0.append(sf0[0])
             scales1.append(sf1[0])
-            stands += totals
         # The multiplier restores the length the row lost to rounding.
-        norm_in = _sum_tree([v * v for v in rotated])
-        norm_out = _sum_tree([v * v for v in stands])
         from_operand = factor / fold
         gain = _sqrt(
             norm_in / cute.arch.fmax(norm_out * from_operand * from_operand, Float32(1e-30))
@@ -681,11 +684,12 @@ class TefPrepareKeys(_HeadStatistics):
         row_exponent = _pow2_ceil_exponent(cute.arch.fmax(_max_abs(rotated), Float32(1e-30)))
         to_operand = _float((127 - row_exponent - keys_take - 1) << 23)
         to_stored = _float((127 + row_exponent - factor_exponent) << 23)
-        operand = [v * to_operand for v in rotated]
         codes0, codes1, scales0, scales1 = [], [], [], []
         for blk in cutlass.range_constexpr(HEAD_DIM // SF_VEC):
             c0, c1, sf0, sf1, _ = _pack_block(
-                operand[blk * SF_VEC : (blk + 1) * SF_VEC], 1.0, self.key_gain
+                [v * to_operand for v in rotated[blk * SF_VEC : (blk + 1) * SF_VEC]],
+                1.0,
+                self.key_gain,
             )
             codes0 += c0
             codes1 += c1
