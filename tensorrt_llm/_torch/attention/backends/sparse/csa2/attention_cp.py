@@ -77,6 +77,24 @@ def _send_rows(
 
 
 _BLOCK = 1024
+# Output rows per owner-keys program; each one scans the batch's requests in chunks.
+_OWNER_BLOCK = 128
+_OWNER_CHUNK = 64
+
+_SEND_SLOTS: dict[torch.device, torch.Tensor] = {}
+
+
+def _send_slots(capacity: int, device: torch.device) -> torch.Tensor:
+    """int64 ``arange(capacity)`` send-row slots, a view of one cached tensor per device.
+
+    Attention CP runs eagerly (it rejects CUDA graphs), so a tensor replaced by a longer
+    one is freed in stream order, after the launches that read it.
+    """
+    slots = _SEND_SLOTS.get(device)
+    if slots is None or slots.numel() < capacity:
+        size = max(capacity, 2 * (0 if slots is None else slots.numel()))
+        slots = _SEND_SLOTS[device] = torch.arange(size, dtype=torch.int64, device=device)
+    return slots[:capacity]
 
 
 @functools.cache
@@ -129,7 +147,97 @@ def _kernels():
         slots = tl.where(valid, physical * page_size + positions % page_size, -1)
         tl.store(slots_ptr + offs, slots, mask=mask)
 
-    return query_keys_kernel, paged_slots_kernel
+    @triton.jit
+    def layer_slots_kernel(
+        keys_ptr,
+        tables_ptr,
+        page_size,
+        floors_ptr,
+        slots_ptr,
+        n,
+        HAS_FLOORS: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        layer = tl.program_id(1)
+        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n
+        table = tables_ptr + 4 * layer
+        pages_ptr = tl.load(table).to(tl.pointer_type(tl.int32))
+        pages_stride = tl.load(table + 1)
+        num_requests = tl.load(table + 2)
+        num_columns = tl.load(table + 3)
+        requests = tl.load(keys_ptr + 2 * offs, mask=mask, other=-1).to(tl.int64)
+        positions = tl.load(keys_ptr + 2 * offs + 1, mask=mask, other=-1).to(tl.int64)
+        columns = tl.maximum(positions, 0) // page_size
+        valid = mask & (requests >= 0) & (requests < num_requests) & (positions >= 0)
+        valid &= columns < num_columns
+        physical = tl.load(pages_ptr + requests * pages_stride + columns, mask=valid, other=-1).to(
+            tl.int64
+        )
+        valid &= physical >= 0
+        if HAS_FLOORS:
+            valid &= positions >= tl.load(floors_ptr + requests, mask=valid, other=0)
+        slots = tl.where(valid, physical * page_size + positions % page_size, -1)
+        tl.store(slots_ptr + layer.to(tl.int64) * n + offs, slots, mask=mask)
+
+    @triton.jit
+    def owner_keys_kernel(
+        kv_lens_ptr,
+        query_lengths_ptr,
+        query_base_ptr,
+        source_base_ptr,
+        source_lengths_ptr,
+        main_slots_ptr,
+        publishing_ptr,
+        keys_ptr,
+        num_requests,
+        rows,
+        capacity,
+        ratio,
+        BLOCK: tl.constexpr,
+        CHUNK: tl.constexpr,
+    ):
+        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        found = tl.zeros([BLOCK], dtype=tl.int1)
+        request = tl.zeros([BLOCK], dtype=tl.int64)
+        before = tl.zeros([BLOCK], dtype=tl.int64)
+        first_group = tl.zeros([BLOCK], dtype=tl.int64)
+        running = tl.sum(tl.zeros([CHUNK], dtype=tl.int64), 0)
+        for chunk in range(0, num_requests, CHUNK):
+            r = chunk + tl.arange(0, CHUNK)
+            in_r = r < num_requests
+            lengths = tl.load(query_lengths_ptr + r, mask=in_r, other=0).to(tl.int64)
+            starts = tl.load(kv_lens_ptr + r, mask=in_r, other=0).to(tl.int64) - lengths
+            source_start = (
+                tl.load(source_base_ptr + r, mask=in_r, other=0).to(tl.int64)
+                + starts
+                - tl.load(query_base_ptr + r, mask=in_r, other=0).to(tl.int64)
+            )
+            source_end = source_start + tl.load(source_lengths_ptr + r, mask=in_r, other=0)
+            # Floor division: integer division here truncates toward zero.
+            low = source_start // ratio
+            low = tl.where((source_start % ratio != 0) & (source_start < 0), low - 1, low)
+            high = source_end // ratio
+            high = tl.where((source_end % ratio != 0) & (source_end < 0), high - 1, high)
+            counts = tl.where(in_r, high - low, 0)
+            cumulative = running + tl.cumsum(counts, 0)
+            exclusive = cumulative - counts
+            # Row k is request j's when exclusive[j] <= k < cumulative[j]: at most one j.
+            hit = (exclusive[None, :] <= offs[:, None]) & (offs[:, None] < cumulative[None, :])
+            found |= tl.sum(hit.to(tl.int32), 1) > 0
+            request += tl.sum(tl.where(hit, r[None, :], 0), 1)
+            before += tl.sum(tl.where(hit, exclusive[None, :], 0), 1)
+            first_group += tl.sum(tl.where(hit, low[None, :], 0), 1)
+            running += tl.sum(counts, 0)
+        groups = first_group + offs - before
+        valid = found & (offs < rows) & (groups >= 0)
+        valid &= tl.load(main_slots_ptr + offs, mask=valid, other=-1) >= 0
+        valid &= tl.load(publishing_ptr + request, mask=valid, other=0) != 0
+        mask = offs < capacity
+        tl.store(keys_ptr + 2 * offs, tl.where(valid, request, -1).to(tl.int32), mask=mask)
+        tl.store(keys_ptr + 2 * offs + 1, tl.where(valid, groups, -1).to(tl.int32), mask=mask)
+
+    return query_keys_kernel, paged_slots_kernel, layer_slots_kernel, owner_keys_kernel
 
 
 def query_keys(
@@ -178,6 +286,75 @@ def paged_slots(
             BLOCK=_BLOCK,
         )
     return slots
+
+
+def paged_slots_by_layer(
+    keys: torch.Tensor,
+    tables: torch.Tensor,
+    page_size: int,
+    floors: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """int64 ``[layers, keys]``: ``paged_slots`` through every layer's page table, in one launch.
+
+    ``tables`` is the device int64 ``[layers, 4]`` table of (pointer, row stride, rows,
+    columns) of each layer's int32 ``[requests, columns]`` page table with unit column
+    stride; a zero row resolves every key to -1.
+    """
+    keys = keys.contiguous()
+    slots = torch.empty((tables.shape[0], keys.shape[0]), dtype=torch.int64, device=keys.device)
+    if slots.numel():
+        _kernels()[2][(_grid(keys.shape[0]), tables.shape[0])](
+            keys,
+            tables,
+            page_size,
+            tables if floors is None else floors,
+            slots,
+            keys.shape[0],
+            HAS_FLOORS=floors is not None,
+            BLOCK=_BLOCK,
+        )
+    return slots
+
+
+def owner_keys(
+    capacity: int,
+    rows: int,
+    ratio: int,
+    kv_lens: torch.Tensor,
+    query_lengths: torch.Tensor,
+    query_base: torch.Tensor,
+    source_base: torch.Tensor,
+    source_lengths: torch.Tensor,
+    main_slots: torch.Tensor,
+    publishing: torch.Tensor,
+) -> torch.Tensor:
+    """``[capacity, 2]`` int32 ``(request, compressed position)`` keys of a KV owner's output rows.
+
+    Request ``r``'s source rows start at ``s = source_base + kv_lens - query_lengths -
+    query_base`` and complete the compressed groups ``floor(s / ratio)`` up to
+    ``floor((s + source_lengths) / ratio)``; output row ``k < rows`` is the ``k``-th of
+    these groups over the batch, in request order. Rows without a main write slot or of
+    entries this rank does not publish, negative groups and the padding carry ``-1``.
+    """
+    keys = torch.empty((capacity, 2), dtype=torch.int32, device=main_slots.device)
+    if capacity:
+        _kernels()[3][((capacity + _OWNER_BLOCK - 1) // _OWNER_BLOCK,)](
+            kv_lens,
+            query_lengths,
+            query_base,
+            source_base,
+            source_lengths,
+            main_slots,
+            publishing,
+            keys,
+            query_lengths.numel(),
+            rows,
+            capacity,
+            ratio,
+            BLOCK=_OWNER_BLOCK,
+            CHUNK=_OWNER_CHUNK,
+        )
+    return keys
 
 
 def _grid(n: int) -> int:
@@ -248,7 +425,7 @@ def publish_cache_rows(
     capacity = max(metadata.all_rank_num_tokens)
     device = metadata.kv_lens_cuda.device
     # Send-row slots of every quantize job below; alive until the launch reads them.
-    send_slots = torch.arange(capacity, dtype=torch.int64, device=device)
+    send_slots = _send_slots(capacity, device)
     jobs = []
     tensors = []
     if swa is not None:

@@ -368,27 +368,55 @@ def _reference_paged_slots(keys, pages, page_size, floors=None):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @pytest.mark.parametrize("with_floors", [False, True])
 def test_paged_slots_match_reference(with_floors):
-    from tensorrt_llm._torch.attention.backends.sparse.csa2.attention_cp import paged_slots
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.attention_cp import (
+        paged_slots,
+        paged_slots_by_layer,
+    )
 
-    torch.manual_seed(0)
+    torch.manual_seed(1)
     device = "cuda"
-    page_size, requests, columns, rows = 128, 6, 9, 3000
-    table = torch.randint(-1, 500, (requests, columns + 3), dtype=torch.int32, device=device)
-    pages = table[:, :columns]  # A strided view, as the metadata binds it.
+    page_size, requests, rows = 128, 7, 5000
+    widths = [9, 4, 12, 9]
+    # Strided views of separate tables, as the metadata binds them; None is a layer
+    # without a bound table, whose descriptor row is zeros.
+    tables = [
+        torch.randint(-1, 900, (requests, width + 2), dtype=torch.int32, device=device)[:, :width]
+        for width in widths
+    ]
+    layers = [tables[0], None, tables[1], tables[2], tables[3]]
+    descriptors = torch.tensor(
+        [
+            (0, 0, 0, 0)
+            if pages is None
+            else (pages.data_ptr(), pages.stride(0), pages.shape[0], pages.shape[1])
+            for pages in layers
+        ],
+        dtype=torch.int64,
+        device=device,
+    )
     keys = torch.stack(
         [
             torch.randint(-1, requests + 1, (rows,), device=device),
-            torch.randint(-5, page_size * (columns + 1), (rows,), device=device),
+            torch.randint(-5, page_size * (max(widths) + 1), (rows,), device=device),
         ],
         dim=1,
     ).int()
     floors = torch.randint(0, 3 * page_size, (requests,), device=device) if with_floors else None
     torch.testing.assert_close(
-        paged_slots(keys, pages, page_size, floors),
-        _reference_paged_slots(keys, pages, page_size, floors),
+        paged_slots(keys, tables[0], page_size, floors),
+        _reference_paged_slots(keys, tables[0], page_size, floors),
         rtol=0,
         atol=0,
     )
+    slots = paged_slots_by_layer(keys, descriptors, page_size, floors)
+    assert slots.shape == (len(layers), rows)
+    for layer, pages in enumerate(layers):
+        expected = (
+            torch.full((rows,), -1, dtype=torch.int64, device=device)
+            if pages is None
+            else _reference_paged_slots(keys, pages, page_size, floors)
+        )
+        torch.testing.assert_close(slots[layer], expected, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -408,3 +436,70 @@ def test_query_keys_match_reference():
     torch.testing.assert_close(
         query_keys(capacity, token_requests, positions, publishing), expected, rtol=0, atol=0
     )
+
+
+def _reference_owner_keys(
+    capacity, rows, ratio, kv_lens, lengths, query_base, source_base, source_lengths, main, publish
+):
+    keys = torch.full((capacity, 2), -1, dtype=torch.int32, device=kv_lens.device)
+    starts = kv_lens.int() - lengths
+    source_starts = source_base + (starts - query_base)
+    counts = (source_starts + source_lengths) // ratio - source_starts // ratio
+    cumulative = counts.cumsum(0).int()
+    offsets = torch.arange(rows, device=keys.device, dtype=torch.int32)
+    owners = torch.searchsorted(cumulative, offsets, right=True)
+    valid = owners < counts.numel()
+    owners = owners.clamp(max=counts.numel() - 1)
+    groups = source_starts[owners] // ratio + offsets - (cumulative - counts)[owners]
+    valid &= (groups >= 0) & (main[:rows] >= 0)
+    valid &= publish[owners]
+    keys[:rows, 0] = torch.where(valid, owners.int(), -1)
+    keys[:rows, 1] = torch.where(valid, groups, -1)
+    return keys
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+# A single request, and more requests than one scan chunk (64) but not a multiple of it.
+@pytest.mark.parametrize("requests", [1, 150])
+# Uncompressed and compressed sources.
+@pytest.mark.parametrize("ratio", [1, 4])
+def test_owner_keys_match_reference(requests, ratio):
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.attention_cp import owner_keys
+
+    torch.manual_seed(requests * 10 + ratio)
+    device = "cuda"
+
+    def ints(low, high):
+        return torch.randint(low, high, (requests,), dtype=torch.int32, device=device)
+
+    lengths = ints(0, 300)
+    kv_lens = lengths + ints(0, 5000)
+    query_base = ints(0, 5000)
+    # Some sources start before position 0: their first groups are negative and never publish.
+    source_base = ints(-400, 400)
+    source_lengths = torch.where(ints(0, 4) == 0, 0, ints(1, 600))
+    publishing = torch.rand(requests, device=device) < 0.8
+    total = int(
+        (
+            (source_base + kv_lens - lengths - query_base + source_lengths).div(
+                ratio, rounding_mode="floor"
+            )
+            - (source_base + kv_lens - lengths - query_base).div(ratio, rounding_mode="floor")
+        ).sum()
+    )
+    for rows in sorted({0, total // 2, total, total + 37}):
+        capacity = rows + 500
+        main = torch.randint(-1, 1 << 20, (capacity,), dtype=torch.int64, device=device)
+        args = (
+            capacity,
+            rows,
+            ratio,
+            kv_lens,
+            lengths,
+            query_base,
+            source_base,
+            source_lengths,
+            main,
+            publishing,
+        )
+        torch.testing.assert_close(owner_keys(*args), _reference_owner_keys(*args), rtol=0, atol=0)
