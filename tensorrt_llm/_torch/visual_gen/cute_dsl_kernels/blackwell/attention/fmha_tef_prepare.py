@@ -115,24 +115,70 @@ def _scale_of(magnitude: Float32):
     )
 
 
-def _e2m1_pair(v0: Float32, v1: Float32):
-    """E2M1 codes of two values (round to nearest even, saturating): the byte that holds them,
-    v0 in the low nibble, and the two decoded values."""
+def _e2m1_word(values):
+    """E2M1 codes of eight values (round to nearest even, saturating): the 32-bit word that
+    holds them, value i in bits [4i, 4i + 4), and the eight decoded values."""
     return cute.arch.inline_ptx(
         "{\n"
-        "  .reg .b8 a;\n"
-        "  .reg .b16 lo, hi;\n"
-        "  .reg .b32 h;\n"
-        "  cvt.rn.satfinite.e2m1x2.f32 a, {$r1}, {$r0};\n"
-        "  cvt.u32.u8 {$w0}, a;\n"
-        "  cvt.rn.f16x2.e2m1x2 h, a;\n"
-        "  mov.b32 {lo, hi}, h;\n"
-        "  cvt.f32.f16 {$w1}, lo;\n"
-        "  cvt.f32.f16 {$w2}, hi;\n"
+        "  .reg .b8 a0, a1, a2, a3;\n"
+        "  .reg .b16 l0, u0, l1, u1, l2, u2, l3, u3;\n"
+        "  .reg .b32 h0, h1, h2, h3;\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 a0, {$r1}, {$r0};\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 a1, {$r3}, {$r2};\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 a2, {$r5}, {$r4};\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 a3, {$r7}, {$r6};\n"
+        "  mov.b32 {$w0}, {a0, a1, a2, a3};\n"
+        "  cvt.rn.f16x2.e2m1x2 h0, a0;\n"
+        "  cvt.rn.f16x2.e2m1x2 h1, a1;\n"
+        "  cvt.rn.f16x2.e2m1x2 h2, a2;\n"
+        "  cvt.rn.f16x2.e2m1x2 h3, a3;\n"
+        "  mov.b32 {l0, u0}, h0;\n"
+        "  mov.b32 {l1, u1}, h1;\n"
+        "  mov.b32 {l2, u2}, h2;\n"
+        "  mov.b32 {l3, u3}, h3;\n"
+        "  cvt.f32.f16 {$w1}, l0;\n"
+        "  cvt.f32.f16 {$w2}, u0;\n"
+        "  cvt.f32.f16 {$w3}, l1;\n"
+        "  cvt.f32.f16 {$w4}, u1;\n"
+        "  cvt.f32.f16 {$w5}, l2;\n"
+        "  cvt.f32.f16 {$w6}, u2;\n"
+        "  cvt.f32.f16 {$w7}, l3;\n"
+        "  cvt.f32.f16 {$w8}, u3;\n"
         "}",
-        write_only_types=[Int32, Float32, Float32],
-        read_only_args=[v0, v1],
+        write_only_types=[Int32] + [Float32] * 8,
+        read_only_args=list(values),
     )
+
+
+def _pairs(values):
+    """Consecutive values as pairs, the operands of the packed FP32 instructions."""
+    return [(values[i], values[i + 1]) for i in range(0, len(values), 2)]
+
+
+def _flat(pairs):
+    return [pair[lane] for pair in pairs for lane in range(2)]
+
+
+def _times(values, factor: Float32):
+    """Every value times `factor`."""
+    return _flat([cute.arch.mul_packed_f32x2(pair, (factor, factor)) for pair in _pairs(values)])
+
+
+def _plus_times(values, others, factor: Float32):
+    """value + other * factor for every pair of the two lists."""
+    return _flat(
+        [
+            cute.arch.fma_packed_f32x2(other, (factor, factor), value)
+            for value, other in zip(_pairs(values), _pairs(others))
+        ]
+    )
+
+
+def _sum_squares(values) -> Float32:
+    total = (Float32(0.0), Float32(0.0))
+    for pair in _pairs(values):
+        total = cute.arch.fma_packed_f32x2(pair, pair, total)
+    return total[0] + total[1]
 
 
 def _bf16_bits(x: Float32) -> Int32:
@@ -143,18 +189,20 @@ def _bf16_bits(x: Float32) -> Int32:
 
 def _hadamard(values):
     """Orthonormal Walsh-Hadamard transform of 128 FP32 values."""
+    # Neighbours first, one value at a time; from then on a pair of values meets another pair.
+    pairs = [(a + b, a - b) for a, b in _pairs(values)]
+    minus = (Float32(-1.0), Float32(-1.0))
     stride = 1
-    while stride < HEAD_DIM:
-        out = list(values)
-        for base in range(0, HEAD_DIM, 2 * stride):
+    while stride < len(pairs):
+        out = list(pairs)
+        for base in range(0, len(pairs), 2 * stride):
             for j in range(stride):
-                a, b = values[base + j], values[base + j + stride]
-                out[base + j] = a + b
-                out[base + j + stride] = a - b
-        values = out
+                a, b = pairs[base + j], pairs[base + j + stride]
+                out[base + j] = cute.arch.add_packed_f32x2(a, b)
+                out[base + j + stride] = cute.arch.fma_packed_f32x2(b, minus, a)
+        pairs = out
         stride *= 2
-    norm = Float32(1.0 / math.sqrt(HEAD_DIM))
-    return [v * norm for v in values]
+    return _times(_flat(pairs), Float32(1.0 / math.sqrt(HEAD_DIM)))
 
 
 def _pack_block(values, first_share, second_gain):
@@ -164,31 +212,32 @@ def _pack_block(values, first_share, second_gain):
     rounds what the first left of the value (a left operand); otherwise it rounds
     value + second_gain * (value - first block) (a right operand).
 
-    Returns the eight code bytes of each block, their scales (byte, value) and the 16 values
-    the two blocks stand for as a left operand (first + second).
+    Returns the two code words of each block (value i in bits [4i, 4i + 4) of the words),
+    their scales (byte, value) and the 16 values the two blocks stand for as a left operand
+    (first + second).
     """
-    scaled = [v * Float32(first_share) for v in values] if first_share != 1.0 else list(values)
+    scaled = _times(values, Float32(first_share)) if first_share != 1.0 else list(values)
     byte0, scale0 = _scale_of(_max_abs(scaled))
-    to_code0 = Float32(SF_UNIT) / scale0
-    to_value0 = scale0 * Float32(1.0 / SF_UNIT)
-    codes0, firsts = [], []
-    for j in range(0, SF_VEC, 2):
-        byte, d0, d1 = _e2m1_pair(scaled[j] * to_code0, scaled[j + 1] * to_code0)
-        codes0.append(byte)
-        firsts += [d0 * to_value0, d1 * to_value0]
-    if second_gain is None:
-        rests = [v - f for v, f in zip(values, firsts)]
-    else:
-        rests = [v + Float32(second_gain) * (v - f) for v, f in zip(values, firsts)]
+    in_codes = _times(scaled, Float32(SF_UNIT) / scale0)
+    words0, firsts = [], []
+    for j in range(0, SF_VEC, 8):
+        word, *decoded = _e2m1_word(in_codes[j : j + 8])
+        words0.append(word)
+        firsts += decoded
+    firsts = _times(firsts, scale0 * Float32(1.0 / SF_UNIT))
+    # What the first block left of the values.
+    rests = _plus_times(values, firsts, Float32(-1.0))
+    if second_gain is not None:
+        rests = _plus_times(values, rests, Float32(second_gain))
     byte1, scale1 = _scale_of(_max_abs(rests))
-    to_code1 = Float32(SF_UNIT) / scale1
-    to_value1 = scale1 * Float32(1.0 / SF_UNIT)
-    codes1, totals = [], []
-    for j in range(0, SF_VEC, 2):
-        byte, d0, d1 = _e2m1_pair(rests[j] * to_code1, rests[j + 1] * to_code1)
-        codes1.append(byte)
-        totals += [firsts[j] + d0 * to_value1, firsts[j + 1] + d1 * to_value1]
-    return codes0, codes1, (byte0, scale0), (byte1, scale1), totals
+    in_codes = _times(rests, Float32(SF_UNIT) / scale1)
+    words1, seconds = [], []
+    for j in range(0, SF_VEC, 8):
+        word, *decoded = _e2m1_word(in_codes[j : j + 8])
+        words1.append(word)
+        seconds += decoded
+    totals = _plus_times(firsts, seconds, scale1 * Float32(1.0 / SF_UNIT))
+    return words0, words1, (byte0, scale0), (byte1, scale1), totals
 
 
 def _words(bytes_):
@@ -494,11 +543,11 @@ class TefPrepareQueries(_HeadStatistics):
         codes0, codes1, scales0, scales1 = [], [], [], []
         for blk in cutlass.range_constexpr(HEAD_DIM // SF_VEC):
             block = rotated[blk * SF_VEC : (blk + 1) * SF_VEC]
-            norm_in = norm_in + _sum_tree([v * v for v in block])
+            norm_in = norm_in + _sum_squares(block)
             c0, c1, sf0, sf1, totals = _pack_block(
-                [v * to_operand for v in block], PAIR_FIRST_SHARE, None
+                _times(block, to_operand), PAIR_FIRST_SHARE, None
             )
-            norm_out = norm_out + _sum_tree([v * v for v in totals])
+            norm_out = norm_out + _sum_squares(totals)
             codes0 += c0
             codes1 += c1
             scales0.append(sf0[0])
@@ -510,7 +559,7 @@ class TefPrepareQueries(_HeadStatistics):
         )
         mult = cute.arch.fmax(_round_even(steps * gain), Float32(1.0))
 
-        words = _words(codes0) + _words(codes1)
+        words = codes0 + codes1
         r_out = cute.make_rmem_tensor(HEAD_DIM // 4, Int32)
         for i in cutlass.range_constexpr(HEAD_DIM // 4):
             r_out[i] = words[i]
@@ -687,7 +736,7 @@ class TefPrepareKeys(_HeadStatistics):
         codes0, codes1, scales0, scales1 = [], [], [], []
         for blk in cutlass.range_constexpr(HEAD_DIM // SF_VEC):
             c0, c1, sf0, sf1, _ = _pack_block(
-                [v * to_operand for v in rotated[blk * SF_VEC : (blk + 1) * SF_VEC]],
+                _times(rotated[blk * SF_VEC : (blk + 1) * SF_VEC], to_operand),
                 1.0,
                 self.key_gain,
             )
@@ -699,7 +748,7 @@ class TefPrepareKeys(_HeadStatistics):
         if valid:
             _store_words(
                 k4.iterator + (row * num_heads + head) * (HEAD_DIM // 4),
-                _words(codes0) + _words(codes1),
+                codes0 + codes1,
             )
         sf_word = (
             head * tiles * (ROWS_PER_CTA * 4)
