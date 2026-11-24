@@ -51,7 +51,9 @@ side by side along the contracted dimension, so that one product of twice the wi
 x0 * y0 + x1 * y1:
 
     left operands (Q, P):   x0 = NVFP4(3/4 x),  x1 = NVFP4(x - x0)
-    right operands (K, V):  y0 = NVFP4(y),      y1 = NVFP4(4 y - 3 y0)
+    right operands (K, V):  y0 = NVFP4(y),      y1 = NVFP4(y + g (y - y0))
+
+with g = 3 for V and g = 2.75 for K.
 
 Q4 and K4 are then 256 codes per row and V4 is 256 codes per channel per 128-key tile
 (y0 of the tile's keys, then y1); the kernel packs both blocks of P.

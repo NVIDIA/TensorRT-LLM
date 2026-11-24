@@ -23,7 +23,9 @@ In the paired variant every operand is two NVFP4 blocks side by side along the c
 dimension and one product of twice the width computes x0 * y0 + x1 * y1:
 
     left operands (Q, P):   x0 = NVFP4(3/4 x),  x1 = NVFP4(x - x0)
-    right operands (K, V):  y0 = NVFP4(y),      y1 = NVFP4(4 y - 3 y0)
+    right operands (K, V):  y0 = NVFP4(y),      y1 = NVFP4(y + g (y - y0))
+
+with g = 3 for V and g = 2.75 for K.
 """
 
 import math
@@ -60,12 +62,19 @@ SF_UNIT = 2688.0
 # Row width of the original K and V rows the kernel gathers: 8 unused columns keep rows that
 # threads of a warp read together on different shared-memory banks.
 ORIG_PITCH = 136
-# Paired variant: share of a left operand carried by its first block; the right operand's
-# second block is (y - PAIR_FIRST_SHARE * y0) / (1 - PAIR_FIRST_SHARE).
+# Paired variant: share of a left operand carried by its first block.
 PAIR_FIRST_SHARE = 0.75
+# Paired variant: the right operand's second block is y + gain * (y - y0), with y0 the first
+# block. With PAIR_EXACT_GAIN the product x0 * y0 + x1 * y1 holds none of the first block's
+# rounding error at first order.
+PAIR_EXACT_GAIN = PAIR_FIRST_SHARE / (1 - PAIR_FIRST_SHARE)
+# The gain of the keys' second block. Below PAIR_EXACT_GAIN a little of the first block's
+# rounding error stays in the score, and the second block spans a smaller range, so its own
+# rounding error is smaller; the error of the attention output is lowest near this value.
+PAIR_KEY_GAIN = 2.75
 # Paired variant: right operands are packed at 1 / PAIR_HEADROOM of full scale so that their
-# second block, which adds the first block's rounding error times
-# PAIR_FIRST_SHARE / (1 - PAIR_FIRST_SHARE), stays inside the NVFP4 range.
+# second block, which adds the first block's rounding error times its gain, stays inside the
+# NVFP4 range.
 PAIR_HEADROOM = 2.0
 # FP8 PV: V is stored as E4M3 of v / v_scale * V8_SCALE (the top of the E4M3 range).
 V8_SCALE = 448.0
@@ -121,13 +130,17 @@ def nvfp4_pack_pair_left(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, t
     )
 
 
-def nvfp4_pack_pair_right(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def nvfp4_pack_pair_right(
+    x: torch.Tensor, gain: float = PAIR_EXACT_GAIN
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Two NVFP4 blocks of a right operand (|x| <= 1) along the last axis, both at
-    1 / PAIR_HEADROOM of full scale: E2M1 values (..., 2 W) and stored scales (..., 2 W / 16)."""
+    1 / PAIR_HEADROOM of full scale: E2M1 values (..., 2 W) and stored scales (..., 2 W / 16).
+
+    The second block is the operand plus `gain` times what the first block rounded away."""
     x = x / PAIR_HEADROOM
     code0, sf0 = nvfp4_pack(x)
     first = nvfp4_unpack(code0, sf0)
-    code1, sf1 = nvfp4_pack((x - PAIR_FIRST_SHARE * first) / (1 - PAIR_FIRST_SHARE))
+    code1, sf1 = nvfp4_pack(x + gain * (x - first))
     return torch.cat((code0, code1), -1), torch.cat((sf0, sf1), -1)
 
 
@@ -299,7 +312,7 @@ def tef_quantize(
             steps = steps * 2.0**out
         q_code, q_sf, qh = nvfp4_pack_pair_left(qr / q_factor * q_fold)
         qh = qh / q_fold
-        k_code, k_sf = nvfp4_pack_pair_right(kr / row_factor * k_fold)
+        k_code, k_sf = nvfp4_pack_pair_right(kr / row_factor * k_fold, PAIR_KEY_GAIN)
         k_sf = (k_sf * (row_factor / k_factor)).to(torch.float8_e4m3fn).float()
         k_factor = k_factor * PAIR_HEADROOM
         if not pv_fp8:
