@@ -109,10 +109,12 @@ def _input_digest(inputs: EncoderInput) -> str:
 
 def _config_digest(llm: Any) -> str:
     processor = llm.input_processor
-    config = processor.config.to_dict()
+    model_config = getattr(processor, "config", None) or getattr(llm, "_hf_model_config", None)
+    config = model_config.to_dict() if hasattr(model_config, "to_dict") else {}
     config.pop("_name_or_path", None)
-    image_processor = getattr(processor.processor, "image_processor", None)
-    media_io_kwargs = processor.get_preferred_media_io_kwargs()
+    image_processor = getattr(getattr(processor, "processor", None), "image_processor", None)
+    media_io = getattr(processor, "get_preferred_media_io_kwargs", None)
+    media_io_kwargs = media_io() if media_io else {}
     _validate_media_io_kwargs(media_io_kwargs)
     identity = {
         "model": config,

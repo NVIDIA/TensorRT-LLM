@@ -140,7 +140,7 @@ def _stub_response() -> ChatCompletionResponse:
 
 
 @pytest.fixture
-def route_client(tmp_path):
+def route_client(tmp_path, request):
     """`openai_chat` on a bare app, with everything past prompt-building cut.
 
     The engine is a stub behind the real server constructor, so the handler
@@ -153,6 +153,9 @@ def route_client(tmp_path):
         return SimpleNamespace(request_id=1, prompt_token_ids=RELAYED_TOKEN_IDS, finished=True)
 
     server = make_stub_openai_server(tmp_path, MODEL, _StubModelConfig(), generate_async)
+    server.generator.args.kv_cache_config = SimpleNamespace(
+        enable_block_reuse=getattr(request, "param", False)
+    )
     server.await_disconnected = AsyncMock()
     server._create_chat_response = AsyncMock(return_value=_stub_response())
 
@@ -184,6 +187,32 @@ def test_generation_only_drops_relayed_media(route_client, media_kind):
     assert "multi_modal_data" not in prompt
     assert "multi_modal_embeddings" not in prompt
     assert "mm_item_order" not in prompt
+
+
+@pytest.mark.parametrize("route_client", [True], indirect=True)
+@pytest.mark.parametrize("relayed_ids", [True, False])
+def test_generation_only_rejects_relayed_media_with_block_reuse(route_client, relayed_ids):
+    client, captured = route_client
+    media_kind = "image_url" if relayed_ids else "image_embeds"
+    body = _chat_body(media_kind, {"request_type": "generation_only"})
+    if relayed_ids:
+        body["messages"][0]["content"][1] = _unreadable_image_part()
+    else:
+        body.pop("prompt_token_ids")
+    response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 400
+    assert "exact item runs" in response.text
+    assert "inputs" not in captured
+
+
+@pytest.mark.parametrize("route_client", [True], indirect=True)
+def test_generation_only_accepts_text_ids_with_block_reuse(route_client):
+    client, captured = route_client
+    body = _chat_body("image_url", {"request_type": "generation_only"})
+    body["messages"][0]["content"] = "Continue."
+    response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 200, response.text
+    assert captured["inputs"]["prompt_token_ids"] == RELAYED_TOKEN_IDS
 
 
 def test_generation_only_never_loads_relayed_media(route_client):

@@ -8,7 +8,7 @@ import os
 import threading
 from collections.abc import AsyncIterator, Callable, Coroutine
 from concurrent.futures import Executor
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
 from contextvars import copy_context
 from functools import partial
 from typing import Any
@@ -49,7 +49,7 @@ from .errors import (
 )
 from .formatting import _engine_error_response, _stop_texts
 from .metrics import OpenEngineMetrics, RequestMetrics
-from .preparation import _decode_preparation, _prepared_decode_from_request
+from .preparation import _DECODE_PREPARATION_KEY, _decode_preparation, _prepared_decode_from_request
 from .request_mapping import (
     _load_prepared_input,
     _metadata_from_context,
@@ -491,18 +491,33 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                 else None
             )
 
+            reuse_enabled = getattr(
+                getattr(getattr(self._llm, "args", None), "kv_cache_config", None),
+                "enable_block_reuse",
+                False,
+            )
+            decode_handoff = (
+                disaggregated_params is not None
+                and disaggregated_params.request_type == "generation_only"
+            )
+
             def prepare_with_decode_state(prepare: Callable[[], Any]) -> Any:
                 capture_decode_state = getattr(
                     self._llm.input_processor, "capture_decode_state", None
                 )
-                if (
+                context_handoff = (
                     disaggregated_params is not None
                     and disaggregated_params.request_type == "context_only"
-                    and callable(capture_decode_state)
-                ):
-                    with capture_decode_state() as capture:
-                        result = prepare()
-                    try:
+                )
+                capture_state = (
+                    capture_decode_state()
+                    if context_handoff and not reuse_enabled and callable(capture_decode_state)
+                    else nullcontext({})
+                )
+                with capture_state as capture:
+                    result = prepare()
+                try:
+                    if context_handoff:
                         local_request.decode_preparation = _decode_preparation(
                             request, self._llm, capture, result
                         )
@@ -510,14 +525,30 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                             raise UnsupportedFeatureError(
                                 "encoder prefill requires portable decode preparation"
                             )
-                    except Exception:
-                        _PreprocessingWork._release(result)
-                        raise
-                    return result
-                return prepare()
+                    elif (
+                        decode_handoff
+                        and reuse_enabled
+                        and _prepared_decode_from_request(request, self._llm, result) is None
+                    ):
+                        raise ValueError(
+                            "KV block reuse requires the context worker's prepared media identity"
+                        )
+                except Exception:
+                    _PreprocessingWork._release(result)
+                    raise
+                return result
 
             async def prepare_inputs() -> Any:
                 nonlocal disaggregated_params
+                if decode_handoff and reuse_enabled:
+                    has_preparation = (
+                        _DECODE_PREPARATION_KEY in request.kv.session.attributes_struct.fields
+                    )
+                    if bool(prepared_input.media) != has_preparation:
+                        raise ValueError(
+                            "KV block reuse requires both request media and the "
+                            "context worker's prepared media identity"
+                        )
                 if not prepared_input.media:
                     return await _load_prepared_input(prepared_input, self._llm)
                 await self._media_admission.acquire()
@@ -544,10 +575,7 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                             work.run,
                             partial(prepare_with_decode_state, prepare_encoder_input),
                         )
-                    if (
-                        disaggregated_params is not None
-                        and disaggregated_params.request_type == "generation_only"
-                    ):
+                    if decode_handoff and not reuse_enabled:
                         work = local_request.preprocessing = _PreprocessingWork()
                         reused = await lease.run(
                             self._input_executor,

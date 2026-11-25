@@ -10,7 +10,7 @@ import torch
 import tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 as resource_manager
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestType, SamplingConfig
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     ReuseScope,
     gen_multimodal_cache_key_tokens,
@@ -71,6 +71,31 @@ def test_multimodal_uuid_metadata_does_not_change_digest_token_identity_or_block
     assert [key for _, key in sequence_to_blockchain_keys(2, ReuseScope(), with_uuid)] == [
         key for _, key in sequence_to_blockchain_keys(2, ReuseScope(), without_uuid)
     ]
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"image": {"pixel_values": torch.ones(1)}},
+        {"multimodal_embed_mask_cumsum": torch.tensor([0, 1, 2, 2])},
+    ],
+)
+def test_generation_init_requires_identity_at_the_reuse_lookup(data):
+    req = _make_request(
+        [5, 7, 7, 5],
+        llm_request_type=LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY,
+        py_multimodal_data=data,
+    )
+    assert req.is_disagg_generation_init_state
+    manager = _make_manager(1000)
+    manager.enable_block_reuse = True
+    manager.kv_cache_map = {}
+    manager.conversation_manager = None
+    manager.reuse_match_backoff = 0
+    manager._place_on_allocation_stream = Mock()
+
+    with pytest.raises(ValueError, match="KV block reuse requires a digest"):
+        manager._prepare_disagg_gen_init_cache(req)
 
 
 def test_augment_tokens_for_block_reuse_uses_exact_multimodal_runs():
@@ -362,7 +387,7 @@ def test_multimodal_events_keep_chunked_commit_incremental(hybrid):
     kv_cache.stop_committing.assert_called_once_with()
 
 
-def test_augment_tokens_for_block_reuse_keeps_contiguous_metadata_path():
+def test_augment_tokens_for_block_reuse_reads_legacy_contiguous_items_as_single_runs():
     vocab_size = 1000
     digest = b"".join(v.to_bytes(4, "big", signed=True) for v in _HASH_INTS)
     mm_tokens = gen_multimodal_cache_key_tokens(vocab_size, digest, 3)
