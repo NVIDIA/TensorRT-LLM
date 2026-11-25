@@ -400,6 +400,9 @@ def glm_processor():
         video_processor=Glm5NextVideoProcessor(do_resize=False),
         tokenizer=tokenizer,
     )
+    processor.config.image_token_id = processor.processor.image_token_id
+    processor.config.video_token_id = processor.processor.video_token_id
+    processor.config.text_config.vocab_size = len(tokenizer)
     return processor
 
 
@@ -409,6 +412,7 @@ def test_mixed_processor_matches_separate_inputs(glm_processor, tensor_images):
     from PIL import Image
 
     from tensorrt_llm.inputs.multimodal_data import VideoData
+    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
     from tensorrt_llm.llmapi import SamplingParams
 
     pil_image = Image.new("RGB", (28, 28), (64, 128, 192))
@@ -424,9 +428,15 @@ def test_mixed_processor_matches_separate_inputs(glm_processor, tensor_images):
             )
         ],
     }
-    _, mixed = glm_processor.call_with_text_prompt(
-        {"prompt": "<|image|><|video|>", "multi_modal_data": media}, SamplingParams()
+    _, mixed = create_input_processor_with_hash(glm_processor)(
+        {
+            "prompt": "<|video|><|image|>",
+            "multi_modal_data": media,
+            "mm_item_order": [{"modality": m, "index": 0} for m in ("video", "image")],
+        },
+        SamplingParams(),
     )
+    assert mixed["multimodal_input"].multimodal_run_lengths == [1, 1]
     for modality in ("image", "video"):
         _, separate = glm_processor.call_with_text_prompt(
             {"prompt": f"<|{modality}|>", "multi_modal_data": {modality: media[modality]}},

@@ -53,6 +53,7 @@ import json
 import math
 import os
 import re
+from dataclasses import replace
 from typing import Dict
 
 import numpy as np
@@ -69,7 +70,6 @@ from transformers.video_processing_utils import BaseVideoProcessor
 from transformers.video_utils import VideoInput
 
 from ...inputs import (
-    BaseMultimodalDummyInputsBuilder,
     BaseMultimodalInputProcessor,
     ContentFormat,
     MultimodalPlaceholderMetadata,
@@ -215,9 +215,9 @@ class Gemma4UnifiedInputProcessor(Gemma4InputProcessor):
     def get_mm_max_tokens_per_item(
         self, max_num_encoder_tokens: int | None = None
     ) -> dict[str, int]:
-        return BaseMultimodalDummyInputsBuilder.get_mm_max_tokens_per_item(
-            self, max_num_encoder_tokens
-        )
+        if max_num_encoder_tokens is not None:
+            raise NotImplementedError
+        return {}
 
     def get_mm_item_metadata(
         self,
@@ -229,7 +229,7 @@ class Gemma4UnifiedInputProcessor(Gemma4InputProcessor):
         metadata = BaseMultimodalInputProcessor.get_mm_item_metadata(
             self, prompt_token_ids, multimodal_data, mm_item_order
         )
-        if metadata is None:
+        if metadata is None or metadata.output_embedding_lengths is None:
             # Unhashed inputs still need lengths for the encoder-free projections.
             lengths = {}
             for modality in ("image", "video"):
@@ -248,15 +248,19 @@ class Gemma4UnifiedInputProcessor(Gemma4InputProcessor):
                     else mask.reshape(clips, -1).bool().sum(dim=-1).tolist()
                 )
             if not lengths:
-                return None
-            refs = (
-                [(entry["modality"], entry["index"]) for entry in mm_item_order]
-                if mm_item_order
-                else [(m, i) for m, counts in lengths.items() for i in range(len(counts))]
-            )
-            metadata = MultimodalItemMetadata(
-                refs, output_embedding_lengths=[lengths[m][i] for m, i in refs]
-            )
+                return metadata
+            if metadata is None:
+                refs = (
+                    [(entry["modality"], entry["index"]) for entry in mm_item_order]
+                    if mm_item_order
+                    else [(m, i) for m, counts in lengths.items() for i in range(len(counts))]
+                )
+                metadata = MultimodalItemMetadata(refs)
+            if all(m in lengths for m, _ in metadata.item_refs):
+                metadata = replace(
+                    metadata,
+                    output_embedding_lengths=[lengths[m][i] for m, i in metadata.item_refs],
+                )
         metadata.input_partitions.update(_gemma4_input_partitions(multimodal_data, metadata))
         return metadata
 

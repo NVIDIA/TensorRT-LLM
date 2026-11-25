@@ -11,10 +11,10 @@ import torch
 from tensorrt_llm._torch.models.modeling_multimodal_utils import (
     find_input_mm_embeds, get_attached_multimodal_embeddings,
     get_multimodal_embeddings)
-from tensorrt_llm.inputs.multimodal import (MultimodalParams,
+from tensorrt_llm.inputs.multimodal import (MultimodalItemMetadata,
+                                            MultimodalParams,
                                             MultimodalRuntimeData,
-                                            _as_cpu_tensor, _compute_mm_masks,
-                                            _find_mm_token_start_pos_from_masks)
+                                            _find_mm_item_spans)
 from tensorrt_llm.inputs.registry import (BaseMultimodalInputProcessor,
                                           maybe_compute_mm_embed_cumsum)
 
@@ -811,28 +811,18 @@ def _find_mm_token_start_positions(input_ids,
                                    vocab_size=None,
                                    mm_token_ids=None,
                                    mm_special_token_ids=None):
-    """Compose the two intake helpers into the 2-tuple the tests assert on.
-
-    Kept as a local test-file helper rather than a production wrapper since
-    the composition is not used outside tests — production call sites in
-    `multimodal_hashing_process` use the masks emitted by `_compute_mm_masks`
-    for purposes other than just position-finding (e.g., stashing the embed
-    mask), so a single-purpose wrapper would be strictly worse for them.
-    """
-    ids = _as_cpu_tensor(input_ids)
-    if ids.numel() == 0:
+    processor = _FakeMultimodalInputProcessor(vocab_size, mm_token_ids,
+                                              mm_special_token_ids)
+    refs = [("image", i) for i in range(len(num_mm_tokens))]
+    metadata = MultimodalItemMetadata(refs,
+                                      output_embedding_lengths=num_mm_tokens)
+    spans = _find_mm_item_spans(input_ids, refs, metadata, processor=processor)
+    if spans is None:
         return [], []
-    mm_mask, _, special_mask = _compute_mm_masks(ids, vocab_size, mm_token_ids,
-                                                 mm_special_token_ids)
-    return _find_mm_token_start_pos_from_masks(mm_mask, special_mask,
-                                               num_mm_tokens)
+    return spans[1].multimodal_positions, spans[1].special_token_offsets or []
 
 
 class TestFindMmTokenStartPositions:
-    """Integration tests for the intake position-finding composition:
-    `_compute_mm_masks` + `_find_mm_token_start_pos_from_masks`.
-    Verifies the 2-tuple `(start_positions, special_positions)` returned
-    by composing the two helpers via `_find_mm_token_start_positions`."""
 
     def test_early_return_no_mm_tokens(self):
         """When input has no MM tokens, should return two empty lists."""
@@ -880,7 +870,7 @@ class TestFindMmTokenStartPositions:
         input_ids = torch.tensor([1, 5, 5, 6, 5, 7, 2])
         start_pos, special_pos = _find_mm_token_start_positions(
             input_ids=input_ids,
-            num_mm_tokens=[5],
+            num_mm_tokens=[3],
             mm_token_ids=torch.tensor([5]),
             mm_special_token_ids=torch.tensor([6, 7]),
         )
@@ -905,14 +895,9 @@ class TestFindMmTokenStartPositions:
         )
         assert start_pos == expected_start_positions
 
-    def test_raises_without_vocab_size_or_mm_token_ids(self):
-        """Should raise ValueError when neither vocab_size nor mm_token_ids provided."""
-        with pytest.raises(ValueError,
-                           match="Provide either mm_token_ids or vocab_size"):
-            _find_mm_token_start_positions(
-                input_ids=torch.tensor([1, 2, 3]),
-                num_mm_tokens=[1],
-            )
+    def test_without_vocab_size_or_mm_token_ids(self):
+        assert _find_mm_token_start_positions(torch.tensor([1, 2, 3]),
+                                              [1]) == ([], [])
 
 
 class _FakeMultimodalInputProcessor(BaseMultimodalInputProcessor):

@@ -17,9 +17,7 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._utils import KVCacheEventSerializer
 from tensorrt_llm.bindings.internal.testing import \
     simulate_prefill_completion_only_use_for_testing
-from tensorrt_llm.inputs.multimodal import (MultimodalInput,
-                                            _find_mm_token_runs_from_mask,
-                                            apply_mm_hashes)
+from tensorrt_llm.inputs.multimodal import MultimodalInput, apply_mm_hashes
 from tensorrt_llm.inputs.multimodal_data import (AudioData, VideoData,
                                                  serialize_item)
 from tensorrt_llm.llmapi import KvCacheConfig
@@ -353,6 +351,9 @@ def test_apply_mm_hashes_uuid_content_combined():
     assert hashes_a["image"][0] != hashes_b["image"][0], \
         "Same UUID + different content must produce different hashes"
 
+    scoped, _ = apply_mm_hashes(mm_data_b, mm_uuids, settings_digest=b"other")
+    assert hashes_b != scoped
+
     # Property 3: Different UUID + same content = different hash (user isolation)
     mm_uuids_user2 = {"image": ["user-456-img"]}
     hashes_user2, _ = apply_mm_hashes(mm_data_a, mm_uuids_user2)
@@ -587,9 +588,10 @@ def test_apply_mm_hashes_audio_data_deterministic():
 
 
 def test_int32_hexdigest_roundtrip():
-    """Test that hexdigest_to_int32 and int32_to_hexdigest are inverses."""
-    from tensorrt_llm.inputs.multimodal import (hexdigest_to_int32,
-                                                int32_to_hexdigest)
+    """The signed words preserve the digest in big-endian byte order."""
+    import struct
+
+    from tensorrt_llm.inputs.multimodal import hexdigest_to_int32
 
     # Test with various hash patterns
     test_hashes = [
@@ -601,7 +603,7 @@ def test_int32_hexdigest_roundtrip():
 
     for original_hex in test_hashes:
         int32_values = hexdigest_to_int32(original_hex)
-        recovered_hex = int32_to_hexdigest(int32_values)
+        recovered_hex = struct.pack(">8i", *int32_values).hex()
         assert recovered_hex == original_hex, f"Roundtrip failed for {original_hex}"
 
 
@@ -694,15 +696,8 @@ def test_multimodal_input_from_components_with_uuids():
 
 def test_multimodal_input_exact_run_buffers():
     """Test optional exact run buffers on Python MultimodalInput."""
-    mm_mask = torch.tensor(
-        [False, True, True, False, False, True, False, False, True, True])
-    item_run_cu_offsets, run_positions, run_lengths = _find_mm_token_runs_from_mask(
-        mm_mask, [3, 2])
-
-    assert item_run_cu_offsets == [0, 2, 3]
-    assert run_positions == [1, 5, 8]
-    assert run_lengths == [2, 1, 2]
-
+    item_run_cu_offsets, run_positions, run_lengths = [0, 2, 3], [1, 5,
+                                                                  8], [2, 1, 2]
     mm_input = MultimodalInput.from_components(
         [[1, 2, 3, 4, 5, 6, 7, 8], [8, 7, 6, 5, 4, 3, 2, 1]],
         [1, 8],

@@ -38,10 +38,11 @@ The model owns the `TensorLRUCache`; the executor owns request cleanup.
 Text-only requests do not need a Params aggregate. Live cache references and
 CUDA events stay in the executor rather than the cross-process payload.
 
-The worker clears the processor-side `multimodal_input` after converting it to
-C++ fields. Persistent encoder caching lazily reconstructs one Python
-`MultimodalInput` per request. Selected inputs copy this wrapper before slicing
-its hashes, and prefill/termination cleanup clears it.
+The worker converts the processor-side `multimodal_input` to C++ fields and
+preserves it for resubmission and disaggregated responses. Persistent encoder
+caching lazily reconstructs a Python `MultimodalInput` per request. Selected
+inputs copy this wrapper before slicing its hashes. Prefill and termination
+cleanup clear the executor-owned copy.
 
 Inline encoding and prefetch write encoder outputs back to the request.
 Item-scheduled LLM chunks keep their assembled embeddings local to the forward.
@@ -147,7 +148,7 @@ stores the same record in the `multimodal_data` that
 `MULTIMODAL_ENCODER_ITEM_METADATA_KEY`, with the number of attached embeddings
 per item in `output_embedding_lengths`. The wrapper keys each item by the content
 of its embeddings, any accompanying metadata (such as Qwen-VL's `image_grid_thw`,
-which sets the item's positions), and its `multi_modal_uuids` entry when one
+which sets the item's positions), its processing settings, and its `multi_modal_uuids` entry when one
 is given, so KV-cache reuse matches only identical embeddings. Attached
 requests fail for a processor that returns no record. Llama 4 is an exception
 for reuse because its forward keeps cached embeddings. A request
@@ -171,10 +172,11 @@ encoder costs or inferring item axes from matching tensor sizes.
 | Item scheduling | Exact positive `encoder_token_lengths`, output lengths, and an item-selection implementation. |
 | Persistent item caching | Output lengths and stable content/processor hashes. Partial hits also require correct item selection. |
 
-Startup profiling calls `get_dummy_mm_data` directly, bypassing the normal
-processor wrapper. For grouped encoders, its returned data must include the
-common `MultimodalItemMetadata` record with item references and exact output
-lengths.
+Startup profiling accepts a maximum-size raw prompt from `get_dummy_mm_data`.
+The common processor resolves its spans, and `encoder_token_lengths` specifies
+the physical encoder cost. A processor with a fast `get_mm_max_tokens_per_item`
+override can supply processed dummy data directly. Grouped encoders include
+item references and exact embedding lengths in the dummy's item metadata.
 
 For example, a processor for a full-request audio encoder can return:
 

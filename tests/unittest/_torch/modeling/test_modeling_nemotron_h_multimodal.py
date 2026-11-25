@@ -138,7 +138,6 @@ def test_nemotron_nano_epd_handoff_preserves_non_contiguous_video_runs(
     processor._sound_end_token_id = None
     processor.video_pruning_rate = 0.0
 
-    processor.get_num_tokens_per_video = MagicMock(return_value=8)
     processor.expand_prompt_token_ids_for_mm = MagicMock(
         return_value=([101, 30, 20, 20, 31, 55, 30, 20, 20, 31, 102], None)
     )

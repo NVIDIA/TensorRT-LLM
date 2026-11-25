@@ -15,15 +15,11 @@ from urllib.parse import urlparse
 import grpc
 
 from tensorrt_llm.conversation_params import ConversationParams
-from tensorrt_llm.inputs.media_io import (
-    AudioMediaIO,
-    ImageMediaIO,
-    MediaFetchError,
-    VideoMediaIO,
-    _decoded_video_bytes,
-)
+from tensorrt_llm.inputs.media_io import MediaFetchError, VideoMediaIO, _decoded_video_bytes
+from tensorrt_llm.inputs.media_io import _InputAudioMediaIO as AudioMediaIO
+from tensorrt_llm.inputs.media_io import _InputImageMediaIO as ImageMediaIO
 from tensorrt_llm.inputs.multimodal import _validate_media_io_kwargs
-from tensorrt_llm.inputs.multimodal_data import AudioData
+from tensorrt_llm.inputs.multimodal_data import AudioData, _DecodedMedia
 from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
 
@@ -684,7 +680,7 @@ def _count_token_sequences(
 def _validate_media_placeholders(
     prepared: _PreparedInput, llm: Any, *, add_special_tokens: bool = False
 ) -> list[int] | None:
-    """Reject placeholder mismatches before probing the stateful MM processor."""
+    """Reject placeholder mismatches before fetching media or invoking the processor."""
     if not prepared.media or prepared.capabilities is None:
         return
     processor = llm.input_processor
@@ -756,7 +752,11 @@ async def _load_prepared_input(prepared: _PreparedInput, llm: Any) -> str | dict
         async with semaphore:
             decoded = await loaders[handler.name](item, index)
             if not handler.reserves_decoded_bytes:
-                budget.charge(handler.decoded_bytes(decoded))
+                budget.charge(
+                    handler.decoded_bytes(
+                        decoded.value if isinstance(decoded, _DecodedMedia) else decoded
+                    )
+                )
             return decoded
 
     tasks = [
