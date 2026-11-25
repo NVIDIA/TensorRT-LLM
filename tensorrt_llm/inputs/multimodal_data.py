@@ -123,6 +123,10 @@ def _update_serialized_item(update: Callable[[_Chunk], None], obj: object) -> No
     The concatenated chunks are identical to :func:`serialize_item`, so this
     changes only hashing cost and temporary memory, not cache identity.
     """
+    if obj is None:
+        update(_u8(0x00))
+        return
+
     if isinstance(obj, str):
         payload = obj.encode("utf-8")
         update(_u8(0x01))
@@ -156,13 +160,16 @@ def _update_serialized_item(update: Callable[[_Chunk], None], obj: object) -> No
 
     if isinstance(obj, Image.Image):
         width, height = obj.size
-        rgba = np.ascontiguousarray(np.asarray(obj.convert("RGBA")))
-        update(_u8(0x10))
+        # RGBA preserves display colors for palette images. Other color spaces
+        # and high-precision images can lose information in that conversion.
+        rgba = obj.mode in ("RGB", "RGBA", "L", "LA", "1", "P", "PA")
+        pixels = np.ascontiguousarray(np.asarray(obj.convert("RGBA") if rgba else obj))
+        update(_u8(0x10 if rgba else 0x13))
         update(_len_prefixed(obj.mode.encode("utf-8")))
         update(_u32(width))
         update(_u32(height))
-        update(_u64(rgba.nbytes))
-        update(_array_payload(rgba))
+        update(_u64(pixels.nbytes))
+        update(_array_payload(pixels))
         return
 
     if isinstance(obj, torch.Tensor) and not _numpy_has_dtype(obj.dtype):
@@ -237,6 +244,66 @@ def _hash_serialized_item(hasher: ContentHasher, obj: object) -> None:
             hasher.update(chunk if type(chunk) is bytes else memoryview(chunk).tobytes())
 
     _update_serialized_item(update, obj)
+
+
+@dataclass(frozen=True)
+class _DecodedMedia:
+    """Private loader result consumed before model preprocessing."""
+
+    value: Any
+    source_digest: bytes
+    decoder_settings: tuple[str, ...]
+
+    @staticmethod
+    def format(value: Any) -> tuple[str, ...]:
+        if isinstance(value, Image.Image):
+            return ("pil", value.mode, "base" if type(value) is Image.Image else "plugin")
+        if isinstance(value, torch.Tensor):
+            return ("pt", str(value.dtype), value.device.type)
+        if isinstance(value, np.ndarray):
+            return ("np", value.dtype.str)
+        if isinstance(value, bytes):
+            return ("bytes",)
+        return ("audio",)
+
+    @classmethod
+    def from_bytes(cls, value: Any, source: bytes) -> "_DecodedMedia":
+        return cls(value, blake3(source).digest(), cls.format(value))
+
+
+class _DecodedMediaItems(list):
+    """Decoded values exported by prompt builders, with their original source records."""
+
+    def __init__(self, items: list[Any]) -> None:
+        super().__init__(item.value if isinstance(item, _DecodedMedia) else item for item in items)
+        self._records = []
+        for item in items:
+            if isinstance(item, _DecodedMedia):
+                content = blake3()
+                _hash_serialized_item(content, item.value)
+                self._records.append((item, content.digest()))
+
+    def with_sources(self) -> list[Any]:
+        # Prompt builders expose mutable pixels and samples to callers. Use a
+        # loader record only while it still describes this exact value.
+        records = {id(item.value): (item, digest) for item, digest in self._records}
+        result = list(self)
+        for i, value in enumerate(self):
+            if id(value) not in records:
+                continue
+            item, digest = records[id(value)]
+            content = blake3()
+            _hash_serialized_item(content, value)
+            if content.digest() == digest:
+                result[i] = item
+        return result
+
+    @classmethod
+    def expose(cls, media: dict[str, list[Any]]) -> dict[str, list[Any]]:
+        return {
+            name: cls(items) if any(isinstance(i, _DecodedMedia) for i in items) else items
+            for name, items in media.items()
+        }
 
 
 class BaseModalityData:

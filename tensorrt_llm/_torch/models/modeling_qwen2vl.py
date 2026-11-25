@@ -724,48 +724,12 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         Defers to HF Qwen-VL's ``smart_resize`` (the exact resize the processor
         applies) so the predicted token count matches what the processor
         actually produces, **including** the ``[min_pixels, max_pixels]``
-        clamping that this method's previous inline rounding ignored -- which
-        matters because ``get_num_tokens_per_image`` / ``..._video`` use this to
-        size real requests, not just the profiling dummy.
+        clamping from the live processor configuration.
         """
         grid_t, grid_h, grid_w = self._grid_thw_for_size(width=width,
                                                          height=height,
                                                          num_frames=num_frames)
         return grid_t * grid_h * grid_w
-
-    def get_num_tokens_per_image(self, *, image, **kwargs) -> int:
-        """Prompt-side image token count: the encoder tokens for the image size
-        divided by ``spatial_merge_unit`` (the post-merger placeholder count)."""
-        if isinstance(image, torch.Tensor):
-            image_h, image_w = int(image.shape[-2]), int(image.shape[-1])
-        elif isinstance(image, np.ndarray):
-            # HWC uint8 from ImageMediaIO's "np" format.
-            image_h, image_w = int(image.shape[0]), int(image.shape[1])
-        else:
-            image_h, image_w = image.height, image.width
-        encoder_tokens = self._num_vision_tokens(width=image_w,
-                                                 height=image_h,
-                                                 num_frames=1)
-        return encoder_tokens // self.spatial_merge_unit
-
-    def get_num_tokens_per_video(self, *, video, **kwargs) -> int:
-        """Prompt-side video token count: the encoder tokens for the frame stack
-        divided by ``spatial_merge_unit``."""
-        num_frames = len(video)
-        first_frame = video[0]
-        if isinstance(first_frame, torch.Tensor):
-            frame_h = int(first_frame.shape[-2])
-            frame_w = int(first_frame.shape[-1])
-        elif isinstance(first_frame, np.ndarray):
-            # HWC uint8 from VideoMediaIO's "np" format.
-            frame_h = int(first_frame.shape[0])
-            frame_w = int(first_frame.shape[1])
-        else:
-            frame_h, frame_w = first_frame.height, first_frame.width
-        encoder_tokens = self._num_vision_tokens(width=frame_w,
-                                                 height=frame_h,
-                                                 num_frames=num_frames)
-        return encoder_tokens // self.spatial_merge_unit
 
     def _grid_thw_for_size(
         self,
@@ -3155,10 +3119,6 @@ class Qwen2_5VLInputProcessorBase(Qwen2VLInputProcessorBase):
                 multimodal_hashes=mm_hashes,
                 multimodal_lengths=mm_token_length,
                 multimodal_positions=mm_token_offsets,
-                multimodal_item_run_cu_offsets=list(
-                    range(len(mm_token_length) + 1)),
-                multimodal_run_positions=mm_token_offsets,
-                multimodal_run_lengths=mm_token_length,
             )
 
 

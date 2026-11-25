@@ -31,7 +31,7 @@ from tensorrt_llm.inputs.chat_template_guard import \
 from tensorrt_llm.inputs.content_format import (ContentFormat,
                                                 detect_content_format)
 from tensorrt_llm.inputs.data import prompt_inputs
-from tensorrt_llm.inputs.media_io import (MEDIA_IO_REGISTRY, BaseMediaIO,
+from tensorrt_llm.inputs.media_io import (_INPUT_MEDIA_IO, BaseMediaIO,
                                           VideoMediaIO,
                                           _decode_base64_with_limit,
                                           _load_and_convert_image,
@@ -39,10 +39,13 @@ from tensorrt_llm.inputs.media_io import (MEDIA_IO_REGISTRY, BaseMediaIO,
                                           _safe_aiohttp_get, _safe_request_get)
 from tensorrt_llm.inputs.media_io import \
     convert_image_mode as convert_image_mode
-from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
+from tensorrt_llm.inputs.multimodal import (MultimodalServerConfig,
+                                            _encoded_media_bytes)
 from tensorrt_llm.inputs.multimodal_data import \
     BaseModalityData as BaseModalityData
 from tensorrt_llm.inputs.multimodal_data import VideoData as VideoData
+from tensorrt_llm.inputs.multimodal_data import (_DecodedMedia,
+                                                 _DecodedMediaItems)
 from tensorrt_llm.inputs.registry import (MULTIMODAL_PLACEHOLDER_REGISTRY,
                                           MultimodalPlaceholderPlacement)
 from tensorrt_llm.llmapi.llm_utils import ModelLoader
@@ -1418,6 +1421,13 @@ def apply_chat_template(
             raise ValueError("The Mistral-native format renders chats with "
                              "mistral-common's MistralTokenizer, not "
                              f"{type(tokenizer).__name__}")
+        if mm_data and isinstance(images := mm_data.get("image"), list):
+            mm_data = {
+                **mm_data, "image": [
+                    image.value if isinstance(image, _DecodedMedia) else image
+                    for image in images
+                ]
+            }
         try:
             return tokenizer.render_chat(
                 _openai_chat_messages(conversation, mm_placeholder_counts),
@@ -1647,10 +1657,10 @@ async def async_build_multimodal_prompt(
         A `TextPrompt` carrying `multi_modal_data`, ready for
         `LLM.generate_async`.
     """
-    media_io_cls = MEDIA_IO_REGISTRY.get(modality)
+    media_io_cls = _INPUT_MEDIA_IO.get(modality)
     if media_io_cls is None:
         raise ValueError(f"Unsupported modality {modality!r}. "
-                         f"Registered modalities: {list(MEDIA_IO_REGISTRY)}")
+                         f"Registered modalities: {list(_INPUT_MEDIA_IO)}")
     media_io = media_io_cls.create((media_io_kwargs or {}).get(modality), None)
 
     mm_data_tracker = MultimodalDataTracker(model_type)
@@ -1683,7 +1693,8 @@ async def async_build_multimodal_prompt(
 
     inputs = prompt_inputs(rendered)
     if mm_data:
-        inputs["multi_modal_data"] = mm_data
+        inputs["multi_modal_data"] = await asyncio.to_thread(
+            _DecodedMediaItems.expose, mm_data)
         inputs["chat_template_applied"] = True
         item_order = mm_data_tracker.item_order()
         if item_order:
@@ -1712,6 +1723,36 @@ def default_multimodal_input_loader(
         "format": image_data_format
     } if image_data_format is not None else {}
 
+    def load_item(item, kind):
+        if isinstance(item, Image.Image):
+            return load_image(item, device=device, **format_kwargs)
+        if isinstance(item, bytes):
+            source = item
+        else:
+            location = str(item)
+            parsed = urlparse(location)
+            if parsed.scheme in ("", "file"):
+                from tensorrt_llm.inputs.media_io import _safe_read_local_file
+
+                source = _safe_read_local_file(location)
+            elif parsed.scheme == "data" and kind == "image":
+                spec, payload = parsed.path.split(",", 1)
+                if spec.split(";", 1)[-1] != "base64":
+                    raise NotImplementedError(
+                        "Only base64 data URLs are supported for now.")
+                source = base64.b64decode(payload)
+            else:
+                source = _encoded_media_bytes(location, kind)
+        if kind == "audio":
+            return _DecodedMedia.from_bytes(soundfile.read(BytesIO(source)),
+                                            source)
+        loader = _INPUT_MEDIA_IO["image"].create(
+            {
+                "device": device,
+                **format_kwargs
+            }, None)
+        return loader.load_bytes(source)
+
     def convert_to_conversation_message(
         prompt: str,
         media: Union[Any, List[Any]],
@@ -1728,8 +1769,7 @@ def default_multimodal_input_loader(
                 if not isinstance(media, list):
                     media = [media]
             else:
-                _load = lambda mm: load_image(
-                    mm, device=device, **format_kwargs)
+                _load = lambda mm: load_item(mm, "image")
 
             mm_data = [
                 MultimodalData(modality=modality,
@@ -1760,7 +1800,7 @@ def default_multimodal_input_loader(
             mm_data = [
                 MultimodalData(
                     modality=modality,
-                    data=load_audio(i, device=device),
+                    data=load_item(i, "audio"),
                     is_embedding=False,
                 ) for i in media
             ]
@@ -1776,13 +1816,13 @@ def default_multimodal_input_loader(
                 _modal = None
                 if _modal is None:
                     try:
-                        data = load_image(m, device=device, **format_kwargs)
+                        data = load_item(m, "image")
                         _modal = "image"
                     except Exception:
                         pass
                 if _modal is None:
                     try:
-                        data = load_audio(m, device=device)
+                        data = load_item(m, "audio")
                         _modal = "audio"
                     except Exception:
                         pass
@@ -1799,7 +1839,7 @@ def default_multimodal_input_loader(
                     mm_data.append(
                         MultimodalData(
                             modality="image",
-                            data=load_image(m, device=device, **format_kwargs),
+                            data=load_item(m, "image"),
                             is_embedding=False,
                         ))
         else:
@@ -1907,12 +1947,11 @@ def default_multimodal_input_loader(
                     "multi_modal_embeddings"] = mm_data_tracker.retrieve_all_sync(
                     )
             else:
+                if native_mm_data is None:
+                    native_mm_data, _ = mm_data_tracker.retrieve_all_sync()
                 if native_mm_data is not None:
-                    input["multi_modal_data"] = native_mm_data
-                else:
-                    input[
-                        "multi_modal_data"], _ = mm_data_tracker.retrieve_all_sync(
-                        )
+                    input["multi_modal_data"] = _DecodedMediaItems.expose(
+                        native_mm_data)
             item_order = mm_data_tracker.item_order()
             if item_order:
                 input["mm_item_order"] = item_order

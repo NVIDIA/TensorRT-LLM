@@ -382,7 +382,6 @@ def test_image_hashes_and_positions_are_independent_of_companions(native_process
 
     def process(images, prompt):
         ids, extra = wrapped({"prompt": prompt, "multi_modal_data": {"image": images}}, None)
-        assert native_processor.multimodal_hashing_supported is True
         mm = extra["multimodal_input"]
         blocks = native_processor._image_blocks(ids)
         assert mm.multimodal_positions == [begin for begin, _ in blocks]

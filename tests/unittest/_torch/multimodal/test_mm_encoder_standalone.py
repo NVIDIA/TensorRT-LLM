@@ -380,19 +380,20 @@ def model_dir(request, tmp_path_factory: pytest.TempPathFactory) -> Path:
     return request.param
 
 
-def _expected_mm_event_hashes(inp: TextPrompt,
+def _expected_mm_event_hashes(llm: LLM, inp: TextPrompt,
                               use_kv_cache_manager_v2: bool) -> set[str]:
     """Return item digests for V2 events and optional UUID labels for V1."""
-    result = apply_mm_hashes(inp["multi_modal_data"],
-                             inp.get("multi_modal_uuids"))
-    expected = set()
-    for modality, hashes in result.hashes.items():
-        uuids = result.uuids[modality] if result.uuids is not None else None
-        for index, digest in enumerate(hashes):
-            uuid = uuids[index] if uuids is not None else None
-            expected.add(
-                digest if use_kv_cache_manager_v2 or uuid is None else uuid)
-    return expected
+    params = llm.preprocess(inp).multimodal_params
+    assert params is not None and params.multimodal_input is not None
+    hashes = params.multimodal_input.multimodal_hashes
+    assert hashes
+    uuids = (inp.get("multi_modal_uuids")
+             or {}).get("image") or [None] * len(hashes)
+    return {
+        np.asarray(digest, dtype=">i4").tobytes().hex()
+        if use_kv_cache_manager_v2 or uuid is None else uuid
+        for digest, uuid in zip(hashes, uuids, strict=True)
+    }
 
 
 @pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True])
@@ -432,7 +433,7 @@ def test_kv_event_mm_keys_with_uuid(use_uuids, use_kv_cache_manager_v2):
         inputs = _load_inputs(llm, prompts, media)
 
     expected_hashes = set().union(*[
-        _expected_mm_event_hashes(inp, use_kv_cache_manager_v2)
+        _expected_mm_event_hashes(llm, inp, use_kv_cache_manager_v2)
         for inp in inputs
     ])
 
@@ -524,7 +525,8 @@ def test_kv_event_mm_keys_with_partial_uuids(uuids, use_kv_cache_manager_v2):
     # Add multi_modal_uuids to the processed input
     inputs[0]["multi_modal_uuids"] = {"image": uuids}
     inp = inputs[0]
-    expected_hashes = _expected_mm_event_hashes(inp, use_kv_cache_manager_v2)
+    expected_hashes = _expected_mm_event_hashes(llm, inp,
+                                                use_kv_cache_manager_v2)
 
     with llm:
         _ = llm.generate([inp], sampling_params=sampling_params)
@@ -592,7 +594,7 @@ def test_kv_event_mm_keys_with_uuid_multiple_prompts(use_kv_cache_manager_v2):
         inp["multi_modal_uuids"] = {"image": [uuid]}
 
     expected_hashes = set().union(*[
-        _expected_mm_event_hashes(inp, use_kv_cache_manager_v2)
+        _expected_mm_event_hashes(llm, inp, use_kv_cache_manager_v2)
         for inp in inputs
     ])
 
@@ -679,7 +681,8 @@ def test_kv_event_mm_keys_with_very_long_uuid(use_kv_cache_manager_v2):
     # Add very long UUIDs
     inputs[0]["multi_modal_uuids"] = {"image": uuids}
     inp = inputs[0]
-    expected_hashes = _expected_mm_event_hashes(inp, use_kv_cache_manager_v2)
+    expected_hashes = _expected_mm_event_hashes(llm, inp,
+                                                use_kv_cache_manager_v2)
 
     with llm:
         _ = llm.generate([inp], sampling_params=sampling_params)

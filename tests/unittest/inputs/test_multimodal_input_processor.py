@@ -1,35 +1,19 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for the base multimodal input-processor mixins.
-
-A concrete multimodal input processor inherits both
-``BaseMultimodalInputProcessor`` (the token-counting math) and
-``BaseMultimodalDummyInputsBuilder`` (the KV-cache profiling dummy
-contract); these tests pin the default behavior of both.
-
-Token-counting (`BaseMultimodalInputProcessor`):
-
-* ``get_num_tokens_per_image`` / ``get_num_tokens_per_video`` delegate to the
-  HF processor's ``_get_num_multimodal_tokens`` by default. Models with
-  deterministic encoder math (e.g. Qwen-VL) override these methods; that path
-  is covered by the per-model tests.
-
-Dummy contract (`BaseMultimodalDummyInputsBuilder`):
-
-* Defaults — ``get_mm_max_tokens_per_item`` returns ``{}`` and
-  ``get_dummy_mm_data`` raises ``NotImplementedError``. Together they mean
-  "no multimodal profiling" until a concrete processor opts in.
-* The profiler selects the workload; a concrete processor receives the
-  resulting per-modality counts and materializes the processed tensors.
-"""
+"""Unit tests for the multimodal processor and profiler contracts."""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import Mock
 
 import pytest
+import torch
 from PIL import Image
 
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+    MultimodalItemMetadata,
+)
 from tensorrt_llm.inputs.registry import (
     BaseMultimodalDummyInputsBuilder,
     BaseMultimodalInputProcessor,
@@ -38,71 +22,46 @@ from tensorrt_llm.inputs.registry import (
 pytestmark = pytest.mark.cpu_only
 
 
-def _make_subclass(*, hf_post_merger_tokens: int = 999):
-    """Build a subclass whose token counts come from a mocked HF processor."""
+@pytest.mark.parametrize("raw_video", ["movie.mp4", torch.zeros(3, 4, 4, 3), [object()]])
+def test_token_ids_expand_from_processed_video_grid(raw_video):
+    class Processor(BaseMultimodalInputProcessor):
+        supports_token_id_mm_expansion = True
+        config = SimpleNamespace(video_token_id=8)
+        processor = SimpleNamespace(mm_token_ids=torch.tensor([8]))
+        tokenizer = dtype = None
 
-    class _Sub(BaseMultimodalInputProcessor):
-        # ``get_num_multimodal_tokens`` reads ``processor`` via the property;
-        # the rest are abstracts the token-counting path doesn't touch.
-        @property
-        def processor(self):
-            return self._processor
+        def get_text_with_mm_placeholders(self, counts):
+            assert counts == {"video": 2}
+            return "<video> <video>"
 
-        @property
-        def tokenizer(self):
-            return None
-
-        @property
-        def config(self):
-            return None
-
-        @property
-        def dtype(self):
-            return None
-
-        def __call__(self, *args, **kwargs):
-            raise NotImplementedError
-
-        def call_with_text_prompt(self, *args, **kwargs):
-            raise NotImplementedError
-
-    # The token-counting path under test reads none of the base constructor's
-    # required args, so pass throwaways; only `_processor` (set below) matters.
-    instance = _Sub(model_path=None, config=None, tokenizer=None)
-    # HF processor mock returning the configured post-merger count.
-    hf_processor = SimpleNamespace(
-        _get_num_multimodal_tokens=MagicMock(
-            return_value={
-                "num_image_tokens": [hf_post_merger_tokens],
-                "num_video_tokens": [hf_post_merger_tokens],
+        def call_with_text_prompt(self, inputs, sampling_params):
+            assert inputs["multi_modal_data"]["video"][1] is raw_video
+            return [8, 8, 0, 8, 0, 8, 8], {
+                "multimodal_data": {
+                    "video": {"video_grid_thw": torch.tensor([[2, 1, 2], [1, 1, 1]])}
+                }
             }
-        )
+
+        def get_mm_item_metadata(self, ids, data, mm_item_order=None):
+            grids = data["video"]["video_grid_thw"]
+            return MultimodalItemMetadata(
+                [("video", 0), ("video", 1)], output_embedding_lengths=grids.prod(1).tolist()
+            )
+
+        def expand_prompt_token_ids_for_mm(self, ids, lengths, **kwargs):
+            assert ids == [10, 8, 8] and lengths == [4, 1]
+            return [10, 8, 8, 0, 8, 0, 8, 8], None
+
+        def get_vocab_size(self):
+            return 10
+
+    processor = Processor(None, None, None)
+    ids, _ = processor(
+        {"prompt_token_ids": [10, 8, 8], "multi_modal_data": {"video": [object(), raw_video]}}, None
     )
-    instance._processor = hf_processor
-    return instance
+    assert ids == [10, 8, 8, 0, 8, 0, 8, 8]
 
 
-def test_get_num_tokens_per_image_delegates_to_hf_processor():
-    """The base image token count comes from the HF processor."""
-    expected_tokens = 999
-    sub = _make_subclass(hf_post_merger_tokens=expected_tokens)
-    image = Image.new("RGB", (8, 6))
-    assert sub.get_num_tokens_per_image(image=image) == expected_tokens
-    sub._processor._get_num_multimodal_tokens.assert_called_once()
-
-
-def test_get_num_tokens_per_video_delegates_to_hf_processor():
-    """The base video token count comes from the HF processor."""
-    expected_tokens = 777
-    sub = _make_subclass(hf_post_merger_tokens=expected_tokens)
-    frames = [Image.new("RGB", (8, 6)) for _ in range(3)]
-    assert sub.get_num_tokens_per_video(video=frames) == expected_tokens
-    sub._processor._get_num_multimodal_tokens.assert_called_once()
-
-
-# ---------------------------------------------------------------------------
-# Dummy contract defaults (BaseMultimodalDummyInputsBuilder).
-# ---------------------------------------------------------------------------
 class _StubBuilder(BaseMultimodalDummyInputsBuilder):
     """Minimal concrete builder that satisfies the abstract properties.
 
@@ -123,8 +82,62 @@ class _StubBuilder(BaseMultimodalDummyInputsBuilder):
         return ""
 
 
-def test_get_mm_max_tokens_per_item_default_empty():
-    assert _StubBuilder().get_mm_max_tokens_per_item() == {}
+def test_get_mm_max_tokens_per_item_without_dummy_returns_none():
+    assert _StubBuilder().get_mm_max_tokens_per_item() is None
+
+
+def test_raw_dummy_maximum_uses_the_processed_item_cost():
+    from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
+    from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
+
+    class RawProcessor(_StubBuilder, BaseMultimodalInputProcessor):
+        supported_modalities = frozenset({"image"})
+        processor = None
+        dtype = torch.float32
+        include_encoder_cost = True
+
+        def get_mm_token_ids(self):
+            return torch.tensor([42])
+
+        def get_vocab_size(self):
+            return 100
+
+        def get_dummy_mm_data(self, *, max_num_encoder_tokens, mm_counts, dtype=None):
+            width = min(12, max_num_encoder_tokens or 12)
+            images = [Image.new("RGB", (width, 1)) for _ in range(mm_counts["image"])]
+            return {"prompt": "<image>" * len(images), "multi_modal_data": {"image": images}}
+
+        def call_with_text_prompt(self, inputs, sampling_params):
+            images = inputs["multi_modal_data"]["image"]
+            width = images[0].width
+            n = len(images)
+            metadata = MultimodalItemMetadata(
+                [("image", i) for i in range(n)],
+                [width] * n if self.include_encoder_cost else None,
+                [width // 2] * n,
+            )
+            return ([0] + [42] * (width // 2)) * n, {
+                "multimodal_data": {MULTIMODAL_ENCODER_ITEM_METADATA_KEY: metadata}
+            }
+
+    processor = RawProcessor("", None, None)
+    assert processor.get_mm_max_tokens_per_item() == {"image": 12}
+    assert processor.get_mm_max_tokens_per_item(8) == {"image": 8}
+    creator = object.__new__(KvCacheCreator)
+    creator._model_engine = SimpleNamespace(
+        model=Mock(spec=MultimodalModelMixin, dtype=torch.float32),
+        input_processor=processor,
+        encoder_batch_size=8,
+        encoder_max_num_tokens=24,
+    )
+    creator._profiling_stage_data = None
+    creator._llm_args = SimpleNamespace(disable_mm_encoder=False)
+    (batch,), token_cap, item_cap = creator._create_dummy_encoder_inputs()
+    assert (token_cap, item_cap) == (24, 8)
+    assert batch.item_metadata.encoder_token_lengths == (12, 12)
+    processor.include_encoder_cost = False
+    with pytest.raises(ValueError, match="encoder_token_lengths"):
+        processor.get_mm_max_tokens_per_item()
 
 
 def test_get_dummy_mm_data_default_raises_not_implemented():

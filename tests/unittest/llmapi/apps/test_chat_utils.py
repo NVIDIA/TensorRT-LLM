@@ -8,8 +8,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from tensorrt_llm.inputs import MultimodalDataTracker
-from tensorrt_llm.inputs.media_io import AudioMediaIO
+from tensorrt_llm.inputs.media_io import _INPUT_MEDIA_IO
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
+from tensorrt_llm.inputs.multimodal_data import _DecodedMedia
 from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
 from tensorrt_llm.inputs.utils import retrieve_multimodal_placeholder
 from tensorrt_llm.serve import chat_utils as _chat_utils
@@ -830,7 +831,9 @@ class TestMediaIoKwargsLoaderForwarding:
             "type": "input_audio",
             "input_audio": {"data": "AAAA", "format": "wav"},
         }
-        with patch.object(AudioMediaIO, "async_load", new_callable=AsyncMock) as mock_load:
+        with patch.object(
+            _INPUT_MEDIA_IO["audio"], "async_load", new_callable=AsyncMock
+        ) as mock_load:
             result = parse_chat_message_content_part(part, tracker)
             await result["data"]
         mock_load.assert_called_once_with("data:audio/wav;base64,AAAA")
@@ -953,7 +956,8 @@ class TestRequestLocalMediaPaths:
     async def _load(url, kind="image_url"):
         tracker = MultimodalDataTracker(model_type="dummy")
         part = {"type": kind, kind: {"url": url}}
-        return await parse_chat_message_content_part(part, tracker)["data"]
+        item = await parse_chat_message_content_part(part, tracker)["data"]
+        return item.value if isinstance(item, _DecodedMedia) else item
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("form", ["file_uri", "bare_path"])
@@ -1036,8 +1040,9 @@ class TestRequestLocalMediaPaths:
     @pytest.mark.asyncio
     async def test_remote_url_not_checked_as_local(self, monkeypatch):
         monkeypatch.delenv(self._ENV, raising=False)
-        with patch(
-            "tensorrt_llm.inputs.media_io.ImageMediaIO.async_load",
+        with patch.object(
+            _INPUT_MEDIA_IO["image"],
+            "async_load",
             new_callable=AsyncMock,
             return_value="loaded",
         ) as load:
