@@ -29,7 +29,7 @@ from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import (DecodingBaseConfig,
                                           DSparkDecodingConfig,
                                           ExecutorMemoryType,
-                                          ModelExpressConfig, MultimodalConfig,
+                                          ModelExpressConfig,
                                           PrefillCudaGraphBackend,
                                           SparseAttentionConfig, TorchLlmArgs)
 from tensorrt_llm.llmapi.llm_utils import (_resolve_kv_cache_manager_v2_auto,
@@ -46,9 +46,11 @@ from ..memory.monitor import claims as monitor_claims
 from ..memory.monitor import names as monitor_names
 from ..mmap_utils import (page_cache_bytes, release_file_page_cache,
                           wait_for_page_migration_to_settle)
-from ..model_config import ModelConfig
+from ..model_config import (ModelConfig,
+                            _validate_encoder_attention_backend_support)
 from ..modeling_v2 import modeling_v2_resolve, modeling_v2_resolve_on_all_ranks
-from ..modeling_v2._router_index import without_feature_checks
+from ..modeling_v2._router_index import (registered_routes,
+                                         without_feature_checks)
 from ..models import AutoModelForCausalLM
 from ..models.checkpoints import memory_init, model_hooks
 from ..models.checkpoints.base_weight_mapper import BaseWeightMapper
@@ -118,56 +120,6 @@ def _validate_multimodal_encoder_parallelism(config: ModelConfig) -> None:
         raise NotImplementedError(
             f"{model_cls.__name__} does not support multimodal encoder data parallelism."
         )
-
-
-def _validate_encoder_attention_backend_support(
-        model_cls: type | None, mm_config: MultimodalConfig | None) -> None:
-    """Reject unsupported encoder selections before allocating model weights."""
-    if mm_config is None or not mm_config.encoder_attention_backend:
-        return
-    supported = getattr(model_cls, "supported_encoder_attention_backends", {})
-    model_name = model_cls.__name__ if model_cls is not None else "The model"
-    for encoder, backend in mm_config.encoder_attention_backend.items():
-        if not supported or encoder in supported and not supported[encoder]:
-            raise ValueError(
-                f"The {encoder} encoder's attention backend cannot be changed "
-                f"for {model_name}")
-        if encoder not in supported:
-            raise ValueError(f"Unknown encoder {encoder!r} for {model_name}; "
-                             f"available encoders: {sorted(supported)}")
-        if backend not in supported[encoder]:
-            raise ValueError(
-                f"The {encoder} encoder does not support attention backend {backend!r}; "
-                f"supported backends: {sorted(supported[encoder])}")
-        if backend == "FLASHINFER":
-            from ..flashinfer_utils import IS_FLASHINFER_AVAILABLE
-
-            if not IS_FLASHINFER_AVAILABLE:
-                raise ValueError(
-                    f"The {encoder} encoder requested FLASHINFER, but FlashInfer is unavailable"
-                )
-
-
-def _validate_encoder_attention_backend_enabled(
-        mm_config: MultimodalConfig | None,
-        pretrained_config: object,
-        *,
-        disable_mm_encoder: bool = False) -> None:
-    """Reject selections for encoders that the effective model config omits."""
-    if mm_config is None or not mm_config.encoder_attention_backend:
-        return
-    if disable_mm_encoder:
-        # Text-only runs, such as trtllm-bench without --modality, reuse
-        # serving configs. A skipped encoder never applies the selection, and
-        # models that ignore disable_mm_encoder still build it with the setting.
-        logger.info(
-            "multimodal_config.encoder_attention_backend is not applied "
-            "to encoders skipped by disable_mm_encoder=True")
-        return
-    for encoder in mm_config.encoder_attention_backend:
-        if getattr(pretrained_config, f"{encoder}_config", None) is None:
-            raise ValueError(
-                f"The {encoder} encoder is not enabled in the model config")
 
 
 def _validate_and_adjust_mamba_snapshot_config(config: ModelConfig,
@@ -1431,8 +1383,13 @@ class ModelLoader:
             if model_cls is not None:
                 _reject_unsupported_model_llm_args(llm_args, model_cls)
 
-        _validate_encoder_attention_backend_support(preference_cls,
-                                                    llm_args.multimodal_config)
+        # A routed tower can support a different backend from the architecture's
+        # built-in tower. Validate that selection once the worker knows its target.
+        if (llm_args.multimodal_config.encoder_attention_backend
+                and (llm_args.modeling_v2 == "off" or not architectures
+                     or architectures[0] not in registered_routes())):
+            _validate_encoder_attention_backend_support(
+                preference_cls, llm_args.multimodal_config)
 
         # model_cls is None when the architecture is unknown/unsupported.
         model_defaults = {}
@@ -2018,12 +1975,6 @@ class ModelLoader:
             load_config_kwargs['model_kwargs'] = self.llm_args.model_kwargs
 
         config = checkpoint_loader.load_config(**load_config_kwargs)
-        # Check after model_kwargs, which can remove an encoder.
-        _validate_encoder_attention_backend_enabled(
-            self.llm_args.multimodal_config,
-            config.pretrained_config,
-            disable_mm_encoder=self.llm_args.disable_mm_encoder)
-
         # Decided here, after `load_config_and_apply_defaults` resolved the
         # built-in class and applied its model defaults to `llm_args`: a
         # modeling_v2 target reads the arguments as the engine will run with
@@ -2035,6 +1986,7 @@ class ModelLoader:
             # The target may need metadata from routing; replace skips init=False fields.
             resolved_config.extra_attrs.update(config.extra_attrs)
         config = resolved_config
+        AutoModelForCausalLM._validate_encoder_attention_backend(config)
 
         self.llm_args._validate_dflash_target(config)
         disable_unused_separate_draft_kv_cache(config)
