@@ -231,7 +231,7 @@ def _install_processor_output_validation_filter():
     are processor *outputs* that leak into ``output_kwargs[<modality>]`` via
     upstream bugs — e.g. ``Qwen2_5_VLProcessor._get_num_multimodal_tokens``
     mutates the class-level default dict instead of a copy, so once any
-    caller passes ``video_grid_thw`` to ``get_num_multimodal_tokens`` it gets
+    caller passes ``video_grid_thw`` to the HF processor helper it gets
     baked into the per-modality default and trips ``validate_typed_dict`` on
     every subsequent processor call. We filter those keys out before calling
     the genuine huggingface_hub implementation.

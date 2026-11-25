@@ -660,7 +660,13 @@ def _attach_cache_metadata(request, item_lengths):
     request.multimodal_runtime = MultimodalRuntimeData(
         0, sum(item_lengths), torch.arange(1, sum(item_lengths) + 1, dtype=torch.int64)
     )
-    request.multimodal_data["mm_processor_kwargs_hash"] = "test"
+
+
+def test_encoder_cache_skips_legacy_hash_with_separate_settings():
+    keys = _GroupedEncoderModel.build_encoder_cache_item_keys(
+        [[1] * 8], [("image", 0)], [3], kwargs_hash="legacy-settings"
+    )
+    assert keys is None
 
 
 @pytest.mark.parametrize("reversed_order", [False, True])

@@ -1,24 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Streamed multimodal content hashing must keep the previous hash identity.
-
-`_REFERENCE_SERIALIZE` below is a frozen copy of the earlier `serialize_item`,
-which built every payload with `tobytes()`. Each test checks that the streamed
-hash is byte-identical to hashing that reference output.
-"""
+"""Check streamed multimodal hashing against a contiguous reference encoding."""
 
 import hashlib
 import struct
+from io import BytesIO
 from typing import Callable, Protocol
 
 import numpy as np
 import numpy.typing as npt
 import pytest
+import soundfile
 import torch
 from blake3 import blake3
 from PIL import Image
 
 from tensorrt_llm.inputs import multimodal_data as md
+from tensorrt_llm.inputs.media_io import _INPUT_MEDIA_IO
 from tensorrt_llm.inputs.multimodal import _HASH_SCHEME_TAG, apply_mm_hashes
 from tensorrt_llm.inputs.multimodal_data import (
     _VIDEO_HASH_METADATA_FIELDS,
@@ -47,7 +45,9 @@ def _len_prefixed(payload: bytes) -> bytes:
 
 
 def _reference_serialize(obj: object) -> bytes:
-    """Frozen copy of the previous `tobytes()`-based `serialize_item`."""
+    """Reference encoding using a contiguous byte string."""
+    if obj is None:
+        return _u8(0x00)
     if isinstance(obj, str):
         return _u8(0x01) + _len_prefixed(obj.encode("utf-8"))
     if isinstance(obj, bytes):
@@ -61,9 +61,10 @@ def _reference_serialize(obj: object) -> bytes:
         return _u8(0x04) + struct.pack(">d", obj)
     if isinstance(obj, Image.Image):
         width, height = obj.size
-        payload = np.array(obj.convert("RGBA")).tobytes()
+        rgba = obj.mode in ("RGB", "RGBA", "L", "LA", "1", "P", "PA")
+        payload = np.array(obj.convert("RGBA") if rgba else obj).tobytes()
         return (
-            _u8(0x10)
+            _u8(0x10 if rgba else 0x13)
             + _len_prefixed(obj.mode.encode("utf-8"))
             + _u32(width)
             + _u32(height)
@@ -158,6 +159,7 @@ _SCALAR_CASES = [
     pytest.param(item, id=f"scalar-{index}")
     for index, item in enumerate(
         [
+            None,
             "",
             "한글",
             b"",
@@ -322,7 +324,11 @@ _MODALITY_CASES = [
 ]
 
 _ALL_ITEM_CASES = (
-    [pytest.param("image", *p.values, id=p.id) for p in _SCALAR_CASES]
+    [
+        pytest.param("image", *p.values, id=p.id)
+        for p in _SCALAR_CASES
+        if not isinstance(p.values[0], str)
+    ]
     + [pytest.param("image", *p.values, id=f"array-{p.id}") for p in _ARRAY_CASES]
     + [pytest.param("image", *p.values, id=f"tensor-{p.id}") for p in _TENSOR_CASES]
     + [pytest.param("image", *p.values, id=f"image-{p.id}") for p in _IMAGE_CASES]
@@ -361,7 +367,7 @@ def test_streamed_hash_matches_reference(modality: str, item: object, hash_lib: 
     _assert_streamed_hash_matches_reference(modality, item, hash_lib, None)
 
 
-# This PR does not change the UUID framing, so other UUIDs run on a few items only.
+# Exercise UUID framing with several payload representations.
 _UUID_ITEM_CASES = [
     pytest.param("image", np.arange(24, dtype=np.int16).reshape(4, 6)[:, ::2], id="strided-array"),
     pytest.param("image", _image("RGB", (5, 3)), id="image"),
@@ -385,18 +391,15 @@ def test_streamed_hash_with_uuid_matches_reference(
 @pytest.mark.parametrize("hash_lib", _HASH_LIBS, ids=_HASH_IDS)
 def test_float_image_hash_matches_reference(size: tuple[int, int], hash_lib: _HashLib) -> None:
     item = _image("F", size)
-    try:
-        item.convert("RGBA")
-    except ValueError:
-        with pytest.raises(ValueError):
-            _reference_serialize(item)
-        with pytest.raises(ValueError):
-            serialize_item(item)
-        with pytest.raises(ValueError):
-            apply_mm_hashes({"image": [item]}, hash_lib=hash_lib)
-    else:
-        assert serialize_item(item) == _reference_serialize(item)
-        _assert_streamed_hash_matches_reference("image", item, hash_lib, None)
+    assert serialize_item(item) == _reference_serialize(item)
+    _assert_streamed_hash_matches_reference("image", item, hash_lib, None)
+
+
+def test_high_precision_image_values_survive_color_clipping():
+    first = Image.fromarray(np.array([[1024]], dtype=np.int32))
+    second = Image.fromarray(np.array([[2048]], dtype=np.int32))
+    assert first.convert("RGBA").tobytes() == second.convert("RGBA").tobytes()
+    assert apply_mm_hashes({"image": first}).hashes != apply_mm_hashes({"image": second}).hashes
 
 
 @pytest.mark.parametrize("hash_lib", _HASH_LIBS, ids=_HASH_IDS)
@@ -467,3 +470,67 @@ def test_tensor_without_numpy_dtype_pinned_digests(dtype: torch.dtype, expected:
     tensor = torch.arange(12, dtype=torch.float32).reshape(3, 4).to(dtype)
 
     assert apply_mm_hashes({"image": [tensor]}).hashes["image"] == [expected]
+
+
+@pytest.mark.parametrize("uuids", [None, {"image": ["client"]}])
+def test_encoded_media_identity_uses_file_contents(tmp_path, uuids) -> None:
+    path = tmp_path / "item"
+    path.write_bytes(b"first")
+    first = apply_mm_hashes({"image": [path]}, uuids)
+    assert first == apply_mm_hashes({"image": [b"first"]}, uuids)
+    path.write_bytes(b"second")
+    assert first != apply_mm_hashes({"image": [path.as_uri()]}, uuids)
+    with pytest.raises(ValueError, match="file could not be read"):
+        apply_mm_hashes({"image": [tmp_path / "missing"]}, uuids)
+
+
+@pytest.mark.parametrize("uuid", [None, "user-id"])
+def test_image_identity_keeps_source_bytes_and_effective_format(tmp_path, uuid):
+    image = Image.new("RGB", (8, 8), color=(1, 2, 3))
+    sources = []
+    for compression in (0, 9):
+        stream = BytesIO()
+        image.save(stream, format="PNG", compress_level=compression)
+        sources.append(stream.getvalue())
+    path = tmp_path / "same.png"
+    path.write_bytes(sources[0])
+    uuids = {"image": [uuid] * 3} if uuid is not None else None
+    format_keys = []
+    for output_format in ("pil", "np", "pt"):
+        loader = _INPUT_MEDIA_IO["image"].create({"format": output_format}, None)
+        items = [loader.load_bytes(data) for data in sources]
+        items.append(loader.load_file(str(path)))
+        hashes = apply_mm_hashes({"image": items}, uuids).hashes["image"]
+        assert hashes[0] != hashes[1] and hashes[0] == hashes[2]
+        format_keys.append(hashes[0])
+    assert len(set(format_keys)) == 3
+    cpu = torch.empty(1)
+    assert md._DecodedMedia.format(cpu) != md._DecodedMedia.format(cpu.to("meta"))
+
+    # Offline prompt builders expose editable decoded values.
+    item = _INPUT_MEDIA_IO["image"].create({"format": "pil"}, None).load_bytes(sources[0])
+    exported = md._DecodedMediaItems.expose({"image": [item]})
+    pair = md._DecodedMediaItems.expose({"image": items[:2]})
+    before = apply_mm_hashes(pair).hashes["image"]
+    pair["image"].reverse()
+    assert apply_mm_hashes(pair).hashes["image"] == before[::-1]
+    single_uuid = {"image": [uuid]} if uuid is not None else None
+    original = apply_mm_hashes(exported, single_uuid)
+    assert original == apply_mm_hashes({"image": [item]}, single_uuid)
+    exported["image"][0].putpixel((0, 0), (1, 2, 4))
+    changed = apply_mm_hashes(exported, single_uuid)
+    assert changed != original
+    assert changed == apply_mm_hashes({"image": [item.value]}, single_uuid)
+
+
+def test_audio_identity_keeps_the_original_encoding():
+    samples = np.arange(64, dtype=np.int16)
+    items = []
+    loader = _INPUT_MEDIA_IO["audio"]()
+    for encoding in ("WAV", "FLAC"):
+        stream = BytesIO()
+        soundfile.write(stream, samples, 16000, format=encoding, subtype="PCM_16")
+        items.append(loader.load_bytes(stream.getvalue()))
+    np.testing.assert_array_equal(items[0].value[0], items[1].value[0])
+    hashes = apply_mm_hashes({"audio": items}).hashes["audio"]
+    assert hashes[0] != hashes[1]

@@ -17,16 +17,18 @@
 
 import enum
 import importlib
-import traceback
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from io import BytesIO
+from pathlib import Path
 from typing import (TYPE_CHECKING, Any, ClassVar, Dict, Iterator, List, Mapping,
                     Optional, Protocol, Tuple, Type, TypeVar, Union)
 
 import numpy as np
 import torch
+import transformers
 from PIL import Image
 from torch import Tensor, nn
 from transformers import (AutoProcessor, PretrainedConfig,
@@ -37,23 +39,22 @@ from tensorrt_llm.checkpoint_format import CheckpointFormat
 from .._errors import ConfigInputError, UnsupportedError
 from ..logger import logger
 from ..sampling_params import SamplingParams
+from ..version import __version__
 from . import multimodal
 from .content_format import ContentFormat
 from .data import TextPrompt
+from .media_io import AudioMediaIO, VideoMediaIO
 from .model_config import resolve_top_level_model_type
 # yapf: disable
 from .multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalInput,
                          MultimodalItemMetadata, _as_cpu_tensor,
-                         _compute_mm_masks,
-                         _find_mm_embedding_lengths_from_masks,
-                         _find_mm_token_runs_from_mask,
-                         _find_mm_token_start_pos_from_masks, apply_mm_hashes,
-                         attached_embedding_hasher, default_hasher,
-                         find_mm_token_lengths, get_multimodal_item_metadata,
-                         hexdigest_to_int32, split_multimodal_embedding_items,
-                         validate_mm_inputs)
+                         _compute_mm_masks, _find_mm_item_spans,
+                         apply_mm_hashes, attached_embedding_hasher,
+                         default_hasher, get_multimodal_item_metadata,
+                         hexdigest_to_int32, split_multimodal_embedding_items)
 # yapf: enable
-from .multimodal_data import MEDIA_MODALITIES, _to_host, serialize_item
+from .multimodal_data import (MEDIA_MODALITIES, _DecodedMedia,
+                              _DecodedMediaItems, _to_host, serialize_item)
 from .prefix_token_cache import (OffsetTokenizer, PrefixTokenCache,
                                  create_prefix_token_cache)
 from .tokenization import tokenize_prompt
@@ -66,14 +67,37 @@ N = TypeVar("N", bound=Type[nn.Module])
 ExtraProcessedInputs = Dict[str, Any]
 
 
-def _hash_mm_processor_kwargs(mm_processor_kwargs: Dict[str, Any],
-                              hash_lib=default_hasher) -> Optional[str]:
-    hasher = hash_lib()
-    try:
-        hasher.update(serialize_item(mm_processor_kwargs))
-    except (TypeError, ValueError, RuntimeError):
-        return None
-    return hasher.hexdigest()
+def _processor_fingerprint(processor) -> bytes:
+    """Identify the checkpoint, processor configuration and processing implementation."""
+    cached = getattr(processor, "_processor_fingerprint", None)
+    if isinstance(cached, bytes):
+        return cached
+    config = getattr(processor, "config", None)
+    model_path = (getattr(processor, "_model_path", None)
+                  or getattr(config, "_name_or_path", "") or "")
+    hf_processor = getattr(processor, "processor", None)
+    media_preferences = getattr(processor, "get_preferred_media_io_kwargs",
+                                None)
+    settings = (media_preferences() if media_preferences else {},
+                str(model_path), getattr(config, "_commit_hash", None)
+                or "", type(processor).__module__, type(processor).__qualname__,
+                type(hf_processor).__module__, type(hf_processor).__qualname__,
+                transformers.__version__, __version__,
+                bool(getattr(processor, "_use_fast", True)),
+                bool(getattr(processor, "_vision_gpu_normalize", False)))
+    hasher = default_hasher(serialize_item(settings))
+    if model_path:
+        directory = Path(model_path)
+        for name in ("config.json", "processor_config.json",
+                     "preprocessor_config.json",
+                     "video_preprocessor_config.json",
+                     "feature_extractor_config.json"):
+            config_file = directory / name
+            if config_file.is_file():
+                hasher.update(serialize_item((name, config_file.read_bytes())))
+    digest = hasher.digest()
+    processor._processor_fingerprint = digest
+    return digest
 
 
 def _merge_mm_item_metadata(
@@ -141,7 +165,6 @@ class DefaultInputProcessor(InputProcessor):
         self.tokenizer = tokenizer
         self.config = config
         self.model_path = model_path
-        self.multimodal_hashing_supported = None
         # None when disabled or the tokenizer cannot support the cache.
         self._prefix_token_cache = (create_prefix_token_cache(tokenizer)
                                     if enable_tokenization_cache else None)
@@ -180,11 +203,7 @@ def prefix_token_cache_of(
 
 class BaseMultimodalInputProcessor(ABC):
     """
-    Base class for multimodal input processors with default implementations
-    of get_num_tokens_per_image and get_num_tokens_per_video methods.
-
-    This class provides default implementations that work with most AutoProcessor-based
-    models. Specific processors can override these methods if they need custom logic.
+    Base class for multimodal input processors.
 
     Optional tokenized+MM fast path: to support prompt_token_ids + multi_modal_data
     without detokenizing, set the `supports_token_id_mm_expansion` class flag to
@@ -311,7 +330,6 @@ class BaseMultimodalInputProcessor(ABC):
         self._use_fast: bool = kwargs.get('use_fast', True)
         self._trust_remote_code = trust_remote_code
         self._vision_gpu_normalize = vision_gpu_normalize
-        self._multimodal_hashing_supported: Optional[bool] = None
 
     def _init_tokenization_cache(self, enable_tokenization_cache: bool,
                                  tokenizer: PreTrainedTokenizerBase) -> None:
@@ -384,6 +402,7 @@ class BaseMultimodalInputProcessor(ABC):
                     extra_processed_inputs["multimodal_data"],
                     inputs.get("multi_modal_uuids"),
                     multimodal_embedding,
+                    inputs.get("mm_processor_kwargs") or {},
                 ))
         return prompt_token_ids, extra_processed_inputs
 
@@ -393,6 +412,7 @@ class BaseMultimodalInputProcessor(ABC):
         multimodal_data: dict[str, Any],
         multimodal_uuids: dict[str, list[str | None]] | None,
         attached_items: dict[str, Any],
+        processor_kwargs: dict[str, Any],
     ) -> MultimodalInput:
         """Hash each attached item and locate it in the prompt.
 
@@ -427,7 +447,6 @@ class BaseMultimodalInputProcessor(ABC):
         item_lengths = list(item_metadata.output_embedding_lengths)
         embeddings = multimodal_data["multimodal_embedding"]
         if isinstance(embeddings, torch.Tensor):
-            # Copy packed rows to the host once rather than once per item.
             embeddings = torch.split(_to_host(embeddings), item_lengths)
 
         item_extras = {
@@ -445,35 +464,33 @@ class BaseMultimodalInputProcessor(ABC):
             extra = extras[index] if index < len(extras) else {}
             item = (rows, extra) if extra else rows
             items_by_modality.setdefault(modality, []).append(item)
-        mm_hashes = apply_mm_hashes(items_by_modality,
-                                    multimodal_uuids,
-                                    hash_lib=attached_embedding_hasher)
-        hashes = [mm_hashes.hashes[m][i] for m, i in item_refs]
-        uuids = (None if mm_hashes.uuids is None else
-                 [mm_hashes.uuids[m][i] for m, i in item_refs])
-
-        _, embed_mask, _ = _compute_mm_masks(
-            _as_cpu_tensor(prompt_token_ids),
-            vocab_size=self.get_vocab_size(),
-            mm_token_ids=self.get_mm_token_ids(),
-            mm_special_token_ids=self.get_mm_special_token_ids(),
-        )
-        _cache_mm_embed_cumsum(multimodal_data, embed_mask)
-        start_positions, _ = _find_mm_token_start_pos_from_masks(
-            embed_mask, None, item_lengths)
-        item_run_cu_offsets, run_positions, run_lengths = (
-            _find_mm_token_runs_from_mask(embed_mask, item_lengths))
-        validate_mm_inputs(prompt_token_ids, hashes, start_positions,
-                           item_lengths)
-        return MultimodalInput(
-            multimodal_hashes=[hexdigest_to_int32(h) for h in hashes],
-            multimodal_positions=start_positions,
-            multimodal_lengths=item_lengths,
-            multimodal_uuids=uuids,
-            multimodal_item_run_cu_offsets=item_run_cu_offsets,
-            multimodal_run_positions=run_positions,
-            multimodal_run_lengths=run_lengths,
-        )
+        settings_digest = default_hasher(
+            b"<attached embeddings>" + _processor_fingerprint(self) +
+            serialize_item(processor_kwargs)).digest()
+        hashes, uuids = apply_mm_hashes(items_by_modality,
+                                        multimodal_uuids,
+                                        hash_lib=attached_embedding_hasher,
+                                        settings_digest=settings_digest)
+        spans = _find_mm_item_spans(prompt_token_ids,
+                                    item_refs,
+                                    item_metadata,
+                                    processor=self,
+                                    embeddings_only=True)
+        if spans is None:
+            raise ValueError(
+                "Attached embeddings do not match the expanded prompt")
+        refs, layout = spans
+        # Framing offsets from handle expansion do not index embedding-only runs.
+        multimodal_data.pop("special_token_offsets", None)
+        maybe_compute_mm_embed_cumsum(prompt_token_ids,
+                                      {"multimodal_data": multimodal_data},
+                                      self)
+        return MultimodalInput.from_components(
+            [hexdigest_to_int32(hashes[m][i]) for m, i in refs],
+            layout.multimodal_positions, layout.multimodal_lengths,
+            [uuids[m][i] for m, i in refs] if uuids is not None else None,
+            layout.multimodal_item_run_cu_offsets,
+            layout.multimodal_run_positions, layout.multimodal_run_lengths)
 
     def _attach_multimodal_embeddings_impl(
         self,
@@ -524,6 +541,8 @@ class BaseMultimodalInputProcessor(ABC):
         )
         if "multi_modal_uuids" in inputs:
             text_prompt["multi_modal_uuids"] = inputs["multi_modal_uuids"]
+        if "mm_item_order" in inputs:
+            text_prompt["mm_item_order"] = inputs["mm_item_order"]
         return text_prompt
 
     @property
@@ -562,6 +581,17 @@ class BaseMultimodalInputProcessor(ABC):
         - Else (text prompt with/without MM data, or tokenize-only requests):
           delegate to `call_with_text_prompt`.
         """
+        media = inputs.get("multi_modal_data") or {}
+        videos = media.get("video")
+        video_items = videos if isinstance(videos, list) else [videos]
+        if any(isinstance(video, bytes) for video in video_items):
+            loader = VideoMediaIO.create(
+                self.get_preferred_media_io_kwargs().get("video"), None)
+            decoded = [
+                loader.load_bytes(video) if isinstance(video, bytes) else video
+                for video in video_items
+            ]
+            inputs = {**inputs, "multi_modal_data": {**media, "video": decoded}}
         if (inputs.get("prompt_token_ids") is not None
                 and inputs.get("multi_modal_data") is not None
                 and inputs.get("prompt") is None):
@@ -642,24 +672,33 @@ class BaseMultimodalInputProcessor(ABC):
         # prompt to populate `extra_processed_inputs["multimodal_data"]`. Some
         # auxiliary streams (e.g. video evs_ids) computed against this dummy
         # text are stale w.r.t. the real prompt and get overwritten below.
-        extra_processed_inputs = _process_multimodal_with_dummy_placeholders(
-            self,
-            mm_data,
-            mm_counts,
-            inputs.get("mm_processor_kwargs"),
+        # Keep the original IDs for processors that budget media against the
+        # caller's text length.
+        dummy_ids, extra_processed_inputs = self.call_with_text_prompt(
+            {
+                **inputs, "prompt":
+                self.get_text_with_mm_placeholders(mm_counts)
+            },
             sampling_params,
         )
-
-        num_mm_tokens = _get_single_mm_token_lengths(
-            mm_data,
-            self,
-            multimodal_data=(extra_processed_inputs
-                             or {}).get("multimodal_data"),
-        )
-        if num_mm_tokens is None:
+        extra_processed_inputs = extra_processed_inputs or {}
+        processed = extra_processed_inputs.get("multimodal_data", {})
+        metadata = self.get_mm_item_metadata(dummy_ids, processed)
+        refs = tuple(
+            (m, i) for m, count in mm_counts.items() for i in range(count))
+        spans = _find_mm_item_spans(
+            dummy_ids,
+            refs,
+            metadata,
+            processor=self,
+            ordered=False,
+            item_run_cu_offsets=extra_processed_inputs.get(
+                "multimodal_item_run_cu_offsets"))
+        if spans is None:
             raise ValueError(
-                "call_with_token_ids: find_mm_token_lengths returned no token "
-                "lengths for the provided multi_modal_data.")
+                "Cannot locate every multimodal item in the expanded placeholder prompt"
+            )
+        num_mm_tokens = spans[1].multimodal_lengths
 
         expanded_ids, mm_data_updates = self.expand_prompt_token_ids_for_mm(
             prompt_token_ids,
@@ -688,21 +727,6 @@ class BaseMultimodalInputProcessor(ABC):
         Default is True for most multimodal models.
         """
         return self._use_fast
-
-    @property
-    def multimodal_hashing_supported(self) -> Optional[bool]:
-        """
-        Whether multimodal hashing is supported for this processor.
-
-        Returns None if unknown (will be detected at runtime),
-        True if supported, False if not supported.
-        """
-        return self._multimodal_hashing_supported
-
-    @multimodal_hashing_supported.setter
-    def multimodal_hashing_supported(self, value: Optional[bool]) -> None:
-        """Set the multimodal hashing support status (used for runtime detection)."""
-        self._multimodal_hashing_supported = value
 
     def get_vocab_size(self) -> Optional[int]:
         """Return the tokenizer/model vocabulary size if available; otherwise None.
@@ -804,115 +828,17 @@ class BaseMultimodalInputProcessor(ABC):
         """
         return getattr(self.processor, "mm_special_token_ids", None)
 
-    @property
-    def get_num_multimodal_tokens(self):
-        """
-        Get the Hugging Face processor's '_get_num_multimodal_tokens' method.
-        """
-        if hasattr(self.processor, '_get_num_multimodal_tokens'):
-            return self.processor._get_num_multimodal_tokens
-        else:
-            raise NotImplementedError(
-                f"get_num_multimodal_tokens not implemented for {self.__class__.__name__}. "
-                "Please override this method or ensure the processor has _get_num_multimodal_tokens method."
-            )
-
-    def get_num_tokens_per_image(
-        self,
-        *,
-        image: Union[Image.Image, torch.Tensor],
-        **kwargs,
-    ):
-        """
-        Calculate the number of tokens generated for an image.
-
-        Delegates to the Hugging Face processor's ``_get_num_multimodal_tokens``.
-
-        Accepts either a PIL Image or a CHW `torch.Tensor` — the hashing path
-        in `find_mm_token_lengths` feeds tensors directly to avoid a costly
-        ToPIL round-trip, while existing direct callers may still pass PIL.
-
-        Returns the token count for the given image.
-        Example: for Mistral, this count includes IMG placeholders plus row
-        break/end framing tokens, matching the prompt-side logical MM unit.
-
-        Subclasses can override this method to provide custom logic to calculate the number of tokens.
-        """
-        if isinstance(image, torch.Tensor):
-            image_h, image_w = int(image.shape[-2]), int(image.shape[-1])
-        elif isinstance(image, np.ndarray):
-            # HWC uint8 from ImageMediaIO's "np" format.
-            image_h, image_w = int(image.shape[0]), int(image.shape[1])
-        else:
-            image_h, image_w = image.height, image.width
-        return self.get_num_multimodal_tokens([(image_h, image_w)],
-                                              **kwargs)["num_image_tokens"][0]
-
-    def get_num_tokens_per_video(
-        self,
-        *,
-        video: List[Union[Image.Image, torch.Tensor]],
-        video_metadata: Optional[dict] = None,
-        video_audio: Optional[Any] = None,
-        **kwargs,
-    ):
-        """
-        Calculate the number of tokens generated for a video.
-
-        Delegates to the Hugging Face processor's ``_get_num_multimodal_tokens``;
-        a fallback treats the video as a stack of frames if the HF processor
-        lacks a video-aware path.
-
-        Accepts a list of PIL Images or CHW `torch.Tensor` frames.
-
-        Returns the token count for the given video.
-        Example: for a video item, return the prompt-side token count for that
-        one video unit, not the number of video frames.
-
-        `video_metadata` and `video_audio` are consumed here (not forwarded
-        into `get_num_multimodal_tokens`) so subclasses that don't need them
-        are unaffected.
-
-        Subclasses can override this method to provide custom logic to calculate the number of tokens.
-        """
-        num_frames = len(video)
-        first_frame = video[0]
-        if isinstance(first_frame, torch.Tensor):
-            frame_h = int(first_frame.shape[-2])
-            frame_w = int(first_frame.shape[-1])
-        elif isinstance(first_frame, np.ndarray):
-            # HWC uint8 from VideoMediaIO's "np" format.
-            frame_h = int(first_frame.shape[0])
-            frame_w = int(first_frame.shape[1])
-        else:
-            frame_h, frame_w = first_frame.height, first_frame.width
-
-        video_size = (num_frames, frame_h, frame_w)
-        try:
-            return self.get_num_multimodal_tokens(
-                video_sizes=[video_size], **kwargs)["num_video_tokens"][0]
-        except Exception:
-            # Fallback: treat video as sequence of frames
-            num_tokens_per_frame = self.get_num_tokens_per_image(image=video[0],
-                                                                 **kwargs)
-            temporal_patch_size = self.temporal_patch_size if hasattr(
-                self, 'temporal_patch_size') else 1
-            return num_tokens_per_frame * num_frames // temporal_patch_size
-
 
 class BaseMultimodalDummyInputsBuilder(ABC):
     """Build deterministic multimodal data for KV-cache profiling.
 
-    Concrete processors report per-modality item sizes through
-    :meth:`get_mm_max_tokens_per_item` and directly implement
-    :meth:`get_dummy_mm_data`. The profiler owns modality selection and passes
-    the selected per-modality item counts to the processor.
+    The profiler selects a modality and passes its item count to
+    :meth:`get_dummy_mm_data`. Raw dummy prompts use the same input preparation
+    as requests. Processors can provide sizes directly and build encoder tensors.
 
     Token unit is **encoder attention** (pre-merger), matching
     ``encoder_max_num_tokens`` and ``AttentionMetadata.max_num_tokens``.
 
-    Note: a concrete multimodal processor inherits both this builder and
-    ``BaseMultimodalInputProcessor`` (the prompt-side token-counting path).
     """
 
     @property
@@ -933,7 +859,7 @@ class BaseMultimodalDummyInputsBuilder(ABC):
     def get_mm_max_tokens_per_item(
         self,
         max_num_encoder_tokens: Optional[int] = None,
-    ) -> Dict[str, int]:
+    ) -> Optional[Dict[str, int]]:
         """Return the largest legal item size for every encoder modality.
 
         ``max_num_encoder_tokens=None`` asks for bounded startup maxima used to
@@ -941,13 +867,45 @@ class BaseMultimodalDummyInputsBuilder(ABC):
         item of each modality under that encoder-token budget; the profiler
         uses those values to select its workload.
 
-        Default ``{}`` → no multimodal encoder profiling (text-only fallback);
-        a processor opts in by overriding this method together with
-        :meth:`get_dummy_mm_data`.
+        By default, prepare a maximum-size raw prompt for each modality.
+        Item metadata supplies the physical encoder cost, including padding
+        and patches merged into each output embedding. A processor without
+        profiling dummies returns None.
         """
-        if max_num_encoder_tokens is not None:
-            raise NotImplementedError
-        return {}
+        default_builder = BaseMultimodalDummyInputsBuilder.get_dummy_mm_data
+        if type(self).get_dummy_mm_data is default_builder:
+            return None
+        if not isinstance(self, BaseMultimodalInputProcessor):
+            return None
+        process = create_input_processor_with_hash(self)
+        sizes = {}
+        for modality in sorted(self.supported_modalities):
+            dummy = self.get_dummy_mm_data(
+                max_num_encoder_tokens=max_num_encoder_tokens,
+                mm_counts={modality: 1})
+            if not dummy:
+                continue
+            if "multi_modal_data" not in dummy:
+                raise ValueError(
+                    "Deriving multimodal encoder sizes requires a raw dummy prompt"
+                )
+            _, extra = process(dummy, SamplingParams())
+            metadata = get_multimodal_item_metadata(
+                (extra or {}).get("multimodal_data", {}))
+            if (not extra or extra.get("multimodal_input") is None
+                    or metadata is None
+                    or metadata.item_refs != ((modality, 0), )
+                    or not metadata.output_embedding_lengths):
+                raise ValueError(
+                    f"Cannot locate the {modality} profiling item in the expanded prompt"
+                )
+            if metadata.encoder_token_lengths is None:
+                raise ValueError(
+                    f"Missing encoder_token_lengths for {modality} profiling")
+            cost = metadata.encoder_token_lengths[0]
+            if max_num_encoder_tokens is None or cost <= max_num_encoder_tokens:
+                sizes[modality] = cost
+        return sizes
 
     def get_max_mm_encoder_output_embeddings(
             self, max_num_encoder_tokens: int) -> Optional[int]:
@@ -984,24 +942,24 @@ class BaseMultimodalDummyInputsBuilder(ABC):
     def get_dummy_mm_data(
         self,
         *,
-        max_num_encoder_tokens: int,
+        max_num_encoder_tokens: Optional[int],
         mm_counts: Mapping[str, int],
         dtype: Optional[torch.dtype] = None,
     ) -> Dict[str, Any]:
-        """Build processed ``multimodal_data`` for MM encoder profiling.
+        """Build maximum-size inputs for MM encoder profiling.
 
         Args:
-            max_num_encoder_tokens: Aggregate encoder-attention token budget.
+            max_num_encoder_tokens: Aggregate encoder-attention token budget,
+                or None for the raw dummy's startup maximum.
             mm_counts: Number of items to materialize for each modality. The
                 profiler computes these counts within the token and item-count
                 limits before calling the model-specific builder.
             dtype: Data type for floating-point encoder inputs.
 
         Returns:
-            The model-specific tensors consumed directly by the encoder.
-
-        Concrete processors construct the processed tensors consumed directly
-        by their encoder. The default keeps profiling unsupported.
+            A regular prompt with ``multi_modal_data``, or an empty dict when
+            no selected item fits. Processors that override item sizes can
+            return their processed encoder data directly.
         """
         raise NotImplementedError
 
@@ -1482,51 +1440,6 @@ def _mm_data_to_counts(mm_data: Dict[str, Any]) -> Dict[str, int]:
     return {k: len(v) for k, v in mm_items.items()}
 
 
-def _process_multimodal_with_dummy_placeholders(
-    input_processor: BaseMultimodalInputProcessor,
-    mm_data: Dict[str, Any],
-    mm_counts: Dict[str, int],
-    mm_processor_kwargs: Optional[Dict[str, Any]],
-    sampling_params: SamplingParams,
-) -> ExtraProcessedInputs:
-    """Run input_processor with dummy text placeholders for multi-modal slots; return extra processed inputs."""
-    dummy_text = input_processor.get_text_with_mm_placeholders(mm_counts)
-    dummy_inputs = TextPrompt(
-        prompt=dummy_text,
-        multi_modal_data=mm_data,
-        mm_processor_kwargs=mm_processor_kwargs,
-    )
-    # input_processor runs the HF processor / vision encoder on mm_data (e.g. images).
-    # extra_processed_inputs contains the processed MM data keyed under "multimodal_data";
-    # it is reused later with the real token IDs so we do not run the vision encoder again.
-    _, extra_processed_inputs = input_processor(dummy_inputs, sampling_params)
-    if extra_processed_inputs is None:
-        return {}
-    return extra_processed_inputs
-
-
-def _get_single_mm_token_lengths(
-    mm_data: Dict[str, Any],
-    input_processor: BaseMultimodalInputProcessor,
-    *,
-    multimodal_data: Optional[Dict[str, Any]] = None,
-) -> Optional[List[int]]:
-    """Get the single set of MM token lengths (first value from find_mm_token_lengths). Returns None if empty."""
-    # TODO: Just like in multimodal_hashing_process, here we assume there is only one modality for now
-    num_mm_tokens_by_key = find_mm_token_lengths(
-        mm_data, input_processor, multimodal_data=multimodal_data)
-    if not num_mm_tokens_by_key:
-        return None
-    # find_mm_token_lengths returns Dict[modality, List[int]], e.g. {"image": [2928, 2928]}.
-    # We need the list of per-item lengths (for _find_mm_token_start_pos_from_masks). We take
-    # the first modality's list; multi-modality is not yet supported
-    # (see TODO in multimodal_hashing_process).
-    num_mm_tokens = next(iter(num_mm_tokens_by_key.values()))
-    if len(num_mm_tokens) <= 0:
-        return None
-    return num_mm_tokens
-
-
 def _cache_mm_embed_cumsum(multimodal_data: Dict[str, Any],
                            embed_mask: torch.Tensor) -> None:
     """Cache the int64 prefix sum of a flat CPU embedding mask without replacing existing data."""
@@ -1635,8 +1548,7 @@ def create_input_processor_with_hash(
     Args:
         original_processor: The original input processor to wrap.
         hash_lib: hasher to use (default: blake3)
-        encoder_cache_enabled: Whether to generate processor-kwargs hashes for
-            persistent multimodal encoder-cache keys.
+        encoder_cache_enabled: Accepted for compatibility with existing callers.
 
     Returns:
         A wrapped processor that modifies prompts before processing.
@@ -1646,248 +1558,198 @@ def create_input_processor_with_hash(
             "get_mm_encoder_item_metadata() has been removed; implement "
             "get_mm_item_metadata() returning MultimodalItemMetadata instead.")
 
-    def multimodal_hashing_process(
-        inputs: TextPrompt, sampling_params: SamplingParams
-    ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
-        """
-        Process multimodal hashing for media tokens if possible.
-
-        Delegates the raw `(token_ids, extra_processed_inputs)` production to
-        the input processor's `__call__` (which itself dispatches between the
-        text-prompt and tokenized+MM fast paths), then computes hashes,
-        positions, and masks on top.
-
-        Supports optional user-provided UUIDs via 'multi_modal_uuids' in inputs.
-        When a UUID is provided for a multimodal item, it contributes to the
-        derived cache digest and is preserved as the external identity in KV
-        cache events.
-        """
-        assert 'multi_modal_data' in inputs, "multi_modal_data must be provided for hashing support."
-        mm_data = inputs['multi_modal_data']
-
-        # Extract optional UUIDs (can be None, or dict with same structure as mm_data)
-        mm_uuids = inputs.get('multi_modal_uuids', None)
-
-        mm_hashes, mm_uuids_by_key = apply_mm_hashes(mm_data, mm_uuids,
-                                                     hash_lib)
-
-        prompt_token_ids, extra_processed_inputs = input_processor(
-            inputs, sampling_params)
-        if extra_processed_inputs is None:
-            extra_processed_inputs = {}
-        multimodal_data = extra_processed_inputs.setdefault(
-            "multimodal_data", {})
-        if not isinstance(multimodal_data, dict):
-            raise TypeError(
-                "extra_processed_inputs['multimodal_data'] must be a dict")
-        if encoder_cache_enabled:
-            multimodal_data[
-                "mm_processor_kwargs_hash"] = _hash_mm_processor_kwargs(
-                    inputs.get("mm_processor_kwargs") or {}, hash_lib)
-
-        num_mm_tokens_by_key = find_mm_token_lengths(
-            mm_data,
-            input_processor,
-            multimodal_data=(extra_processed_inputs
-                             or {}).get("multimodal_data"),
-        )
-        # Raise (rather than returning ([], None)) so process_prompt_maybe_hash
-        # treats this as a failed hashing attempt: it falls back to the basic
-        # input processor and caches multimodal_hashing_supported=False instead
-        # of marking hashing as supported and forwarding an empty prompt
-        # downstream.
-        if not num_mm_tokens_by_key:
-            raise ValueError(
-                "multimodal hashing could not determine multimodal token "
-                "lengths for the provided input.")
-        # `mm_hashes_flat`, `start_positions`, and `num_mm_tokens` must all
-        # index items at the same offsets — project into prompt order via the
-        # manifest.
-        mm_item_order = inputs.get("mm_item_order")
-        metadata = get_multimodal_item_metadata(multimodal_data)
-        if mm_item_order:
-            item_refs = tuple(
-                (entry["modality"], entry["index"]) for entry in mm_item_order)
-        elif metadata is not None:
-            item_refs = metadata.item_refs
-        else:
-            present = [
-                m for m, lengths in num_mm_tokens_by_key.items() if lengths
-            ]
-            if len(present) != 1:
-                get_item_metadata = getattr(input_processor,
-                                            "get_mm_item_metadata", None)
-                metadata = (get_item_metadata(prompt_token_ids, multimodal_data,
-                                              None)
-                            if get_item_metadata is not None else None)
-                if metadata is None:
-                    raise ValueError(
-                        "Mixed multimodal inputs require prompt-ordered item metadata"
-                    )
-                item_refs = metadata.item_refs
-            else:
-                modality = present[0]
-                item_refs = tuple(
-                    (modality, i)
-                    for i in range(len(num_mm_tokens_by_key[modality])))
-        num_mm_tokens = [num_mm_tokens_by_key[m][i] for m, i in item_refs]
-        if len(num_mm_tokens) <= 0:
-            raise ValueError("multimodal hashing produced an empty multimodal "
-                             "token-length list.")
-
-        vocab_size = input_processor.get_vocab_size()
-        mm_ids = input_processor.get_mm_token_ids()
-        mm_special_token_ids = input_processor.get_mm_special_token_ids()
-        if vocab_size is None and mm_ids is None:
-            raise ValueError(
-                "Cannot locate vocab_size or mm_token_ids for multimodal token preprocessing"
-            )
-        # Compute all three masks once here and reuse downstream. The embed
-        # cumsum is stashed into extra_processed_inputs so the wrapper's
-        # subsequent maybe_compute_mm_embed_cumsum call short-circuits via
-        # its idempotency guard, avoiding a second full-sequence isin pass.
-        input_ids_tensor = _as_cpu_tensor(prompt_token_ids)
-        if input_ids_tensor.numel() == 0:
-            start_positions, start_special_token_positions = [], []
-            item_run_cu_offsets, run_positions, run_lengths = [0], [], []
-            multimodal_embedding_lengths = []
-        else:
-            mm_mask, embed_mask, special_mask = _compute_mm_masks(
-                input_ids_tensor,
-                vocab_size=vocab_size,
-                mm_token_ids=mm_ids,
-                mm_special_token_ids=mm_special_token_ids,
-            )
-            _cache_mm_embed_cumsum(multimodal_data, embed_mask)
-            start_positions, start_special_token_positions = (
-                _find_mm_token_start_pos_from_masks(mm_mask, special_mask,
-                                                    num_mm_tokens))
-            item_run_cu_offsets, run_positions, run_lengths = (
-                _find_mm_token_runs_from_mask(mm_mask, num_mm_tokens))
-            multimodal_embedding_lengths = (
-                _find_mm_embedding_lengths_from_masks(mm_mask, embed_mask,
-                                                      num_mm_tokens))
-        prepared_metadata = MultimodalItemMetadata(
-            item_refs, output_embedding_lengths=multimodal_embedding_lengths)
-        multimodal_data[
-            MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = _merge_mm_item_metadata(
-                prepared_metadata, metadata)
-        # Store special token offsets if available
-        if len(start_special_token_positions
-               ) > 0 and mm_special_token_ids is not None:
-            extra_processed_inputs["multimodal_data"][
-                "special_token_offsets"] = start_special_token_positions
-        # Hashes, UUIDs and token spans use the same prompt-ordered item refs.
-        mm_hashes_flat = [mm_hashes[m][i] for m, i in item_refs]
-        mm_uuid_list = (None if mm_uuids_by_key is None else
-                        [mm_uuids_by_key[m][i] for m, i in item_refs])
-        validate_mm_inputs(prompt_token_ids, mm_hashes_flat, start_positions,
-                           num_mm_tokens)
-        mm_hashes_int32 = [hexdigest_to_int32(h) for h in mm_hashes_flat
-                           ]  # nested list w/ multiple int32 per hash
-
-        extra_processed_inputs[
-            "multimodal_input"] = MultimodalInput.from_components(
-                mm_hashes_int32, start_positions, num_mm_tokens, mm_uuid_list,
-                item_run_cu_offsets, run_positions, run_lengths)
-        return prompt_token_ids, extra_processed_inputs
-
-    def process_prompt_maybe_hash(
-        inputs: TextPrompt, sampling_params: SamplingParams
-    ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
-        try_multimodal_hashing = False  # only used for first time
-        use_multimodal_hashing = False  # used for subsequent calls
-        mm_data = inputs.get("multi_modal_data", {})
-        for modality in ("image", "video"):
-            items = mm_data.get(modality)
-            if isinstance(items, (list, tuple)) and len(items) > 1:
-                _validate_media_representations(modality, items)
-        # Any subset of the supported modalities is eligible for hashing.
-        # ``None`` payloads are skipped so an empty bucket doesn't gate off
-        # hashing for the modalities that are actually present.
-        modalities = [m for m, d in mm_data.items() if d is not None]
-        if modalities and all(m in MEDIA_MODALITIES for m in modalities):
-            if input_processor.multimodal_hashing_supported is not None:
-                use_multimodal_hashing = input_processor.multimodal_hashing_supported
-            else:
-                # First-time probe: attempt hashing and latch the result on
-                # the input processor.
-                try_multimodal_hashing = True
-
-        if try_multimodal_hashing or use_multimodal_hashing:
-            try:
-                prompt_token_ids, extra_processed_inputs = multimodal_hashing_process(
-                    inputs, sampling_params)
-                if try_multimodal_hashing:
-                    # if trying for first time, set the flag to True
-                    input_processor.multimodal_hashing_supported = True
-            except Exception as e:
-                logger.warning(f"Multimodal hashing failed: {e}.")
-                if try_multimodal_hashing:
-                    # if trying for first time, fall back to basic input processor
-                    # and set the flag to False so that we don't try again
-                    input_processor.multimodal_hashing_supported = False
-                    logger.warning("Falling back to basic input processor.")
-                    try:
-                        prompt_token_ids, extra_processed_inputs = input_processor(
-                            inputs, sampling_params)
-                    except Exception as e2:
-                        logger.warning(f"Basic input processor failed: {e}.")
-                        logger.debug(traceback.format_exc())
-                        raise e2
-                else:
-                    raise e
-        else:
-            try:
-                prompt_token_ids, extra_processed_inputs = input_processor(
-                    inputs, sampling_params)
-            except Exception as e:
-                logger.warning(f"Basic input processor failed: {e}.")
-                logger.debug(traceback.format_exc())
-                raise e
-
-        return prompt_token_ids, extra_processed_inputs
-
     def input_processor_wrapper(
         inputs: TextPrompt, sampling_params: SamplingParams
     ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
-        # The input processor's __call__ dispatches between the text-prompt
-        # and tokenized+MM fast paths internally; this wrapper only adds
-        # hashing/masking/cumsum on top.
-        prompt_token_ids, extra_processed_inputs = process_prompt_maybe_hash(
-            inputs, sampling_params)
-
-        maybe_compute_mm_embed_cumsum(prompt_token_ids, extra_processed_inputs,
-                                      input_processor)
-        if extra_processed_inputs is None:
-            return prompt_token_ids, extra_processed_inputs
-
-        multimodal_data = extra_processed_inputs.get("multimodal_data")
-        if not isinstance(multimodal_data, dict):
-            return prompt_token_ids, extra_processed_inputs
-
-        prepared_metadata = get_multimodal_item_metadata(multimodal_data)
-        get_item_metadata = getattr(input_processor, "get_mm_item_metadata",
-                                    None)
-        item_metadata = (get_item_metadata(prompt_token_ids, multimodal_data,
-                                           inputs.get("mm_item_order")) if
-                         get_item_metadata is not None else prepared_metadata)
-        if item_metadata is not None and not isinstance(item_metadata,
-                                                        MultimodalItemMetadata):
+        media = {
+            m: items
+            for m, items in (inputs.get("multi_modal_data") or {}).items()
+            if m in MEDIA_MODALITIES and items is not None
+        }
+        decoded = {}
+        for modality, payload in media.items():
+            items = payload if isinstance(payload, list) else [payload]
+            if isinstance(items, _DecodedMediaItems):
+                items = items.with_sources()
+            if not any(
+                    isinstance(item, (bytes, str, Path, _DecodedMedia))
+                    for item in items):
+                continue
+            audio_loader = None
+            if modality == "audio":
+                get_preferences = getattr(input_processor,
+                                          "get_preferred_media_io_kwargs", None)
+                preferences = get_preferences() if get_preferences else {}
+                audio_loader = AudioMediaIO.create(preferences.get("audio"),
+                                                   None)
+            sources, values = [], []
+            for item in items:
+                if isinstance(item, (bytes, str, Path)):
+                    source = multimodal._encoded_media_bytes(item, modality)
+                    if modality == "image":
+                        # Preserve the native image mode for processor rescaling and color conversion.
+                        value = Image.open(BytesIO(source))
+                        value.load()
+                        source = _DecodedMedia.from_bytes(value, source)
+                    elif audio_loader is not None:
+                        value = audio_loader.load_bytes(source)
+                        source = _DecodedMedia.from_bytes(value, source)
+                    else:
+                        value = source
+                elif isinstance(item, _DecodedMedia):
+                    source, value = item, item.value
+                else:
+                    source = value = item
+                sources.append(source)
+                values.append(value)
+            media[modality] = sources
+            decoded[modality] = values if isinstance(payload,
+                                                     list) else values[0]
+        if decoded:
+            inputs = {
+                **inputs, "multi_modal_data": {
+                    **inputs["multi_modal_data"],
+                    **decoded
+                }
+            }
+        for modality in ("image", "video"):
+            items = decoded.get(modality, media.get(modality))
+            if isinstance(items, (list, tuple)) and len(items) > 1:
+                _validate_media_representations(modality, items)
+        prompt_ids, extra = input_processor(inputs, sampling_params)
+        maybe_compute_mm_embed_cumsum(prompt_ids, extra, input_processor)
+        if extra is None or not isinstance(extra.get("multimodal_data"), dict):
+            return prompt_ids, extra
+        processed = extra["multimodal_data"]
+        refs = tuple((m, i) for m, count in _mm_data_to_counts(media).items()
+                     for i in range(count))
+        manifest = inputs.get("mm_item_order")
+        prepared = get_multimodal_item_metadata(processed)
+        if manifest:
+            ordered_refs = tuple(
+                (entry["modality"], entry["index"]) for entry in manifest)
+            if media and (len(ordered_refs) != len(refs)
+                          or set(ordered_refs) != set(refs)):
+                raise ValueError(
+                    "Multimodal item references do not match the provided media"
+                )
+            refs = ordered_refs
+        if prepared is None and refs and (manifest or len(media) == 1):
+            prepared = MultimodalItemMetadata(refs)
+            processed[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = prepared
+        get_metadata = getattr(input_processor, "get_mm_item_metadata", None)
+        metadata = get_metadata(prompt_ids, processed,
+                                manifest) if get_metadata else prepared
+        if metadata is not None and not isinstance(metadata,
+                                                   MultimodalItemMetadata):
             raise TypeError(
                 "get_mm_item_metadata() must return a MultimodalItemMetadata or None"
             )
-        item_metadata = _merge_mm_item_metadata(prepared_metadata,
-                                                item_metadata)
-        if item_metadata is None:
-            return prompt_token_ids, extra_processed_inputs
-        mm_item_order = inputs.get("mm_item_order")
-        if mm_item_order and item_metadata.item_refs != tuple(
-            (entry["modality"], entry["index"]) for entry in mm_item_order):
-            raise ValueError(
-                "Multimodal item references do not match the prompt item order")
-        item_metadata.validate()
-        multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = item_metadata
-        return prompt_token_ids, extra_processed_inputs
+        metadata = _merge_mm_item_metadata(prepared, metadata)
+        if metadata is not None:
+            if manifest and metadata.item_refs != refs:
+                raise ValueError(
+                    "Multimodal item references do not match the prompt item order"
+                )
+            metadata.validate()
+            processed[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = metadata
+        if not media or not refs or (metadata is not None
+                                     and set(metadata.item_refs) != set(refs)):
+            return prompt_ids, extra
+        spans = _find_mm_item_spans(prompt_ids,
+                                    metadata.item_refs if metadata else refs,
+                                    metadata,
+                                    processor=input_processor,
+                                    ordered=bool(manifest or metadata),
+                                    item_run_cu_offsets=extra.pop(
+                                        "multimodal_item_run_cu_offsets", None))
+        if spans is None:
+            return prompt_ids, extra
+        refs, layout = spans
+        processed[
+            MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = _merge_mm_item_metadata(
+                MultimodalItemMetadata(refs,
+                                       output_embedding_lengths=layout.
+                                       multimodal_embedding_lengths), metadata)
+        if layout.special_token_offsets:
+            processed["special_token_offsets"] = layout.special_token_offsets
+        try:
+            settings_digest = default_hasher(
+                _processor_fingerprint(input_processor) +
+                serialize_item(inputs.get("mm_processor_kwargs") or {})).digest(
+                )
+            # Vision processors can infer rescaling for the whole call from
+            # the first image or video frame. Keep those input-format facts
+            # separate from the source content, including for caller UUIDs.
+            formats = {}
+            first_formats = []
+            for modality in ("image", "video"):
+                items = inputs["multi_modal_data"].get(modality)
+                if items is None:
+                    items = []
+                items = items if isinstance(items, list) else [items]
+                item_formats = []
+                for item in items:
+                    if isinstance(item, multimodal.VideoData):
+                        item = item.frames
+                    frames = item if modality == "video" and isinstance(
+                        item, (list, tuple)) else [item]
+                    item_formats.append(
+                        [_DecodedMedia.format(frame) for frame in frames])
+                formats[modality] = item_formats
+                first = item_formats[0][0][
+                    0] if item_formats and item_formats[0] else "raw"
+                # Encoded video can use the model's own decoder.
+                first_formats.append(first if first in ("pt",
+                                                        "bytes") else "raw")
+            item_scopes = dict.fromkeys(refs, settings_digest)
+            for modality, item_formats in formats.items():
+                data = processed.get(modality)
+                data = data if isinstance(data, dict) else {}
+                # Geometry belongs to the processed item: a dynamic tiler can
+                # choose a different target size for the same source image.
+                geometry = {}
+                for name in ("image_sizes", f"{modality}_grid_thw",
+                             "video_size"):
+                    sizes = data.get(name)
+                    if sizes is not None and len(sizes) == len(item_formats):
+                        geometry[name] = sizes
+                # Processors can select a different conversion path when a
+                # batch contains several supported input formats.
+                distinct_formats = sorted(
+                    {f
+                     for frames in item_formats
+                     for f in frames})
+                for i, frames in enumerate(item_formats):
+                    item_format = frames[0] if len(set(frames)) == 1 else frames
+                    options = [
+                        item_format, first_formats,
+                        data.get("vision_normalization") is not None, {
+                            k: sizes[i]
+                            for k, sizes in geometry.items()
+                        }
+                    ]
+                    if len(distinct_formats) > 1:
+                        options.append(distinct_formats)
+                    if modality == "video" and getattr(input_processor,
+                                                       "video_pruning_rate", 0):
+                        options.append(input_processor.video_pruning_rate)
+                    item_scopes[modality, i] = default_hasher(
+                        settings_digest + serialize_item(options)).digest()
+            hashes, uuids = apply_mm_hashes(media,
+                                            inputs.get("multi_modal_uuids"),
+                                            hash_lib,
+                                            settings_digest=item_scopes)
+        except (TypeError, ValueError, OSError, RuntimeError) as error:
+            logger.warning(
+                f"Could not compute multimodal item identity: {error}")
+            return prompt_ids, extra
+        extra["multimodal_input"] = MultimodalInput.from_components(
+            [hexdigest_to_int32(hashes[m][i]) for m, i in refs],
+            layout.multimodal_positions, layout.multimodal_lengths,
+            [uuids[m][i] for m, i in refs] if uuids is not None else None,
+            layout.multimodal_item_run_cu_offsets,
+            layout.multimodal_run_positions, layout.multimodal_run_lengths)
+        return prompt_ids, extra
 
     return input_processor_wrapper

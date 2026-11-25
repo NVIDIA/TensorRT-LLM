@@ -416,7 +416,7 @@ async def test_audio_text_prompt_survives_preparation_without_placeholders(
     assert responses[-1].HasField("finished")
     inputs = llm.generate_kwargs["inputs"]
     assert inputs["prompt"] == prompt
-    samples, rate = inputs["multi_modal_data"]["audio"][0]
+    samples, rate = inputs["multi_modal_data"]["audio"][0].value
     assert samples.shape == (32,) and rate == 16000
     assert inference.active_request_count() == 0
 
@@ -685,7 +685,7 @@ async def test_audio_request_uses_one_shared_budget_without_double_charging(
     )
     request = generation_pb2.GenerateRequest(prompt="transcribe", media=[item])
     mapped = await request_mapping._input_from_request(request, image_video_audio_llm)
-    assert mapped["multi_modal_data"]["audio"][0][0].nbytes == 256
+    assert mapped["multi_modal_data"]["audio"][0].value[0].nbytes == 256
     request.media.append(item)
     with pytest.raises(ValueError, match="decoded media exceeds"):
         await request_mapping._input_from_request(request, image_video_audio_llm)
@@ -1877,7 +1877,7 @@ async def test_generate_submits_image_and_reports_expanded_prompt_usage(image_ll
 @pytest.mark.parametrize(
     "shape", ["missing", "duplicate", "extra_bare_pad", "unexpected_video_pad"]
 )
-async def test_placeholder_mismatch_does_not_poison_hashing(
+async def test_placeholder_mismatch_is_rejected_before_processing(
     image_llm, monkeypatch, input_kind, shape
 ):
     import torch
@@ -1885,7 +1885,7 @@ async def test_placeholder_mismatch_does_not_poison_hashing(
     capability_llm, _ = image_llm
     llm = _ImageLlm(capability_llm.input_processor, capability_llm._hf_model_config)
     processor = llm.input_processor
-    processor.multimodal_hashing_supported = None
+    preprocess_calls = 0
     monkeypatch.setattr(processor, "get_mm_token_ids", lambda: torch.tensor([21, 23]))
     monkeypatch.setattr(
         MULTIMODAL_PLACEHOLDER_REGISTRY,
@@ -1924,7 +1924,8 @@ async def test_placeholder_mismatch_does_not_poison_hashing(
             return np.zeros((1, 1, 3), dtype=np.uint8)
 
     def preprocess(inputs, sampling_params, disaggregated_params):
-        processor.multimodal_hashing_supported = True
+        nonlocal preprocess_calls
+        preprocess_calls += 1
         return inputs
 
     monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
@@ -1952,7 +1953,7 @@ async def test_placeholder_mismatch_does_not_poison_hashing(
 
     assert context.abort_code == grpc.StatusCode.INVALID_ARGUMENT
     assert "placeholder" in context.abort_details
-    assert processor.multimodal_hashing_supported is None
+    assert preprocess_calls == 0
     assert decoder_creations == 0
     assert llm.generate_kwargs is None
     assert servicer.active_request_count() == 0
@@ -1961,7 +1962,7 @@ async def test_placeholder_mismatch_does_not_poison_hashing(
     responses = [response async for response in servicer.Generate(request, FakeServicerContext())]
     assert responses
     assert decoder_creations == 1
-    assert processor.multimodal_hashing_supported is True
+    assert preprocess_calls == 1
     assert servicer.active_request_count() == 0
 
 

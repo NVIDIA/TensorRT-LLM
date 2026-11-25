@@ -46,7 +46,7 @@ from blake3 import blake3
 from packaging.version import Version
 from PIL import Image
 
-from tensorrt_llm.inputs.multimodal_data import AudioData, MediaModality, VideoData
+from tensorrt_llm.inputs.multimodal_data import AudioData, MediaModality, VideoData, _DecodedMedia
 from tensorrt_llm.logger import logger
 from tensorrt_llm.metrics.perf_utils import (
     _record_input_processing,
@@ -1838,10 +1838,48 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
         return self.load_bytes(_safe_read_local_file(url, max_bytes=_MAX_RESPONSE_BYTES))
 
 
+class _InputMediaIO(BaseMediaIO[_DecodedMedia]):
+    """Decode a request item and retain the bytes' identity on the same worker."""
+
+    _decoder_type: ClassVar[type[ImageMediaIO | AudioMediaIO]]
+
+    def __init__(self, **kwargs) -> None:
+        self.decoder = self._decoder_type(**kwargs)
+
+    def load_bytes(self, data: bytes) -> _DecodedMedia:
+        return _DecodedMedia.from_bytes(self.decoder.load_bytes(data), data)
+
+    def load_base64(self, media_type: str, data: str) -> _DecodedMedia:
+        decode = base64.b64decode if self._modality == "image" else _decode_base64_with_limit
+        return self.load_bytes(decode(data))
+
+    def load_file(self, url: str) -> _DecodedMedia:
+        return self.load_bytes(_safe_read_local_file(url))
+
+    def _load_allowed_local_file(self, url: str) -> _DecodedMedia:
+        return self.load_bytes(read_allowed_local_media(url))
+
+
+class _InputImageMediaIO(_InputMediaIO):
+    _decoder_type = ImageMediaIO
+    _modality = ImageMediaIO._modality
+    _data_uri_mime_prefix = ImageMediaIO._data_uri_mime_prefix
+
+
+class _InputAudioMediaIO(_InputMediaIO):
+    _decoder_type = AudioMediaIO
+    _modality = AudioMediaIO._modality
+    _data_uri_mime_prefix = AudioMediaIO._data_uri_mime_prefix
+
+
 MEDIA_IO_REGISTRY: Mapping[MediaModality, Type[BaseMediaIO]] = MappingProxyType(
     {
         "image": ImageMediaIO,
         "video": VideoMediaIO,
         "audio": AudioMediaIO,
     }
+)
+
+_INPUT_MEDIA_IO = MappingProxyType(
+    {**MEDIA_IO_REGISTRY, "image": _InputImageMediaIO, "audio": _InputAudioMediaIO}
 )
