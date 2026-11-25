@@ -1765,7 +1765,7 @@ class TestUlyssesAttentionEdgeCases:
 
 # =============================================================================
 # TRTLLM per-tensor FP8 attention (SM107): FP8 Q/K/V through the Ulysses
-# all-to-all, and Attention2D routed to cuDNN FP8.
+# all-to-all and the Attention2D gathers.
 # =============================================================================
 
 FP8_HEAD_DIM = 128
@@ -1901,33 +1901,92 @@ def _logic_ulysses_cuda_graph(rank, world_size):
             assert torch.equal(captured, eager), f"rank {rank}: replay differs from eager"
 
 
-def _logic_attn2d_runs_on_cudnn_fp8(rank, world_size):
-    """Attention2D keeps cuDNN FP8 and matches the BF16 single-GPU layer."""
+def _logic_attn2d_fp8_matches_single_gpu(rank, world_size, *, ulysses_size, graph):
+    """Attention2D (optionally inside Ulysses) takes the FP8 Q/K/V producer on TRTLLM: e4m3
+    gathers, partial outputs with the dense FP8 LSE, BF16 merge. Matches one GPU."""
     batch, seq = 1, 1560 * world_size
     shard = seq // world_size
     rows = slice(rank * shard, (rank + 1) * shard)
-    vgm = VisualGenMapping(world_size=world_size, rank=rank, attn2d_row_size=2, attn2d_col_size=2)
+    cp = world_size // ulysses_size
+    vgm = VisualGenMapping(
+        world_size=world_size,
+        rank=rank,
+        ulysses_size=ulysses_size,
+        attn2d_row_size=cp // 2 if cp > 2 else 1,
+        attn2d_col_size=2,
+    )
     # Peaked attention (QK norm gain 2): each rank's partial output differs from the others, so
     # the result depends on merging the partials with the right LSE.
     attn = _fp8_wan_self_attention(
         _fp8_config("TRTLLM", vgm), enable_sequence_parallel=True, norm_gain=2.0
     )
-    assert isinstance(attn.attn, Attention2DAttention)
-    assert isinstance(attn.attn.inner_backend, CuDNNAttention)
-    assert attn.attn.inner_backend.quant_dtype == "fp8"
-    assert not attn._fp8_qkv_producer
+    a2d = attn.attn.inner_backend if ulysses_size > 1 else attn.attn
+    assert isinstance(a2d, Attention2DAttention)
+    assert not isinstance(a2d.inner_backend, CuDNNAttention)
+    assert attn._fp8_qkv_producer
+    # Calls without the producer run on cuDNN FP8 under the same wrappers.
+    lse_a2d = attn._lse_attn.inner_backend if ulysses_size > 1 else attn._lse_attn
+    assert isinstance(lse_a2d.inner_backend, CuDNNAttention)
+    assert not attn.attn.accepts_fp8_qkv(fp8_output=True)
 
     hidden, cos, sin = _fp8_inputs(batch, seq)
+    local = hidden[:, rows].contiguous()
+    freqs = (cos[:, rows].contiguous(), sin[:, rows].contiguous())
     with torch.no_grad():
-        out = attn(hidden[:, rows].contiguous(), freqs=(cos[:, rows], sin[:, rows]))
-        single = _fp8_wan_self_attention(
-            _fp8_config("CUDNN", quant_attention_config=None),
-            enable_sequence_parallel=False,
-        )
+        out = attn(local, freqs=freqs)
+        # V scale: one value over the column group (whose V shards one call concatenates) and,
+        # with Ulysses, over the Ulysses group (whose all-to-all mixes V heads).
+        qkv = attn.qkv_proj(local).view(batch * shard, -1)
+        amax = attn.attn.fp8_v_amax(qkv, FP8_HEADS, FP8_HEAD_DIM)
+        groups = [a2d.col_process_group] + ([attn.attn.process_group] if ulysses_size > 1 else [])
+        for group in groups:
+            gathered = [torch.empty_like(amax) for _ in range(dist.get_world_size(group))]
+            dist.all_gather(gathered, amax, group=group)
+            for other in gathered:
+                assert torch.equal(other, amax)
+
+        single = _fp8_wan_self_attention(_fp8_config("TRTLLM"), enable_sequence_parallel=False)
         single.load_state_dict(attn.state_dict())
         ref = single(hidden, freqs=(cos, sin))[:, rows]
-    # BF16 single-GPU reference: single-GPU cuDNN FP8 reaches ~0.995 here and a mis-merged LSE ~0.85.
-    assert _fp8_cosine(out, ref) > 0.99, f"rank {rank}: cosine {_fp8_cosine(out, ref)}"
+        bf16 = _fp8_wan_self_attention(
+            _fp8_config("CUDNN", quant_attention_config=None), enable_sequence_parallel=False
+        )
+        bf16.load_state_dict(attn.state_dict())
+        ref_bf16 = bf16(hidden, freqs=(cos, sin))[:, rows]
+        if graph:
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                attn(local, freqs=freqs)
+            torch.cuda.current_stream().wait_stream(stream)
+            cuda_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(cuda_graph):
+                captured = attn(local, freqs=freqs)
+            for _ in range(5):
+                cuda_graph.replay()
+                torch.cuda.synchronize()
+                assert torch.equal(captured, out), f"rank {rank}: replay differs from eager"
+        if ulysses_size == 1 and not graph:
+            # Without the fused QK norm + RoPE there is no FP8 producer: cuDNN FP8 throughout.
+            unfused = Attention(
+                hidden_size=FP8_HEADS * FP8_HEAD_DIM,
+                num_attention_heads=FP8_HEADS,
+                qkv_mode=QKVMode.FUSE_QKV,
+                qk_norm=True,
+                qk_norm_mode="full",
+                fuse_qk_norm_rope=False,
+                config=_fp8_config("TRTLLM", vgm),
+                enable_sequence_parallel=True,
+            ).cuda()
+            unfused.load_state_dict(attn.state_dict())
+            assert not unfused._fp8_qkv_producer and unfused._lse_attn is None
+            assert isinstance(unfused.attn.inner_backend, CuDNNAttention)
+            unfused_out = unfused(local, freqs=freqs)
+            assert _fp8_cosine(unfused_out, ref_bf16) > 0.99
+    # Split KV re-rounds the FP8 probabilities per partial: close to, not bitwise, one GPU.
+    assert _fp8_cosine(out, ref) > 0.999, f"rank {rank}: cosine {_fp8_cosine(out, ref)}"
+    assert _fp8_cosine(out, ref_bf16) > 0.99, f"rank {rank}: cosine {_fp8_cosine(out, ref_bf16)}"
+    assert abs(_fp8_cosine(out, ref_bf16) - _fp8_cosine(ref, ref_bf16)) < 2e-3
 
 
 def _fp8_wan_block(vgm, seed):
@@ -2036,9 +2095,10 @@ def test_ulysses_fp8_cuda_graph_replay():
     _run_fp8(2, _logic_ulysses_cuda_graph)
 
 
-def test_attn2d_fp8_runs_on_cudnn():
-    """Attention2D with the FP8 recipe on cuDNN FP8."""
-    _run_fp8(4, _logic_attn2d_runs_on_cudnn_fp8)
+@pytest.mark.parametrize("ulysses_size,graph", [(1, False), (1, True), (2, False)])
+def test_attn2d_fp8_matches_single_gpu(ulysses_size, graph):
+    """Attention2D with the FP8 recipe on TRTLLM dense FP8 with LSE, 4 GPUs."""
+    _run_fp8(4, _logic_attn2d_fp8_matches_single_gpu, ulysses_size=ulysses_size, graph=graph)
 
 
 @pytest.mark.parametrize("layout,world_size", [("ulysses", 2), ("attn2d", 4)])

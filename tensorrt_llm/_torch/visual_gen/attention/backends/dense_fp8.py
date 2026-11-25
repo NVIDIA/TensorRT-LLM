@@ -16,13 +16,14 @@
 
 The VisualGen TRTLLM backend runs the per-tensor FP8 recipe on Rubin (SM107) through this class:
 BF16 Q/K/V quantized per tensor, or Q/K/V an FP8 producer already quantized with the softmax
-scale folded into Q and K. Cache-free, unmasked, equal Q and KV lengths, MHA.
+scale folded into Q and K. Cache-free, unmasked, MHA, equal Q and KV lengths; the prequantized
+path also returns the softmax LSE, with K/V lengths of their own, for merging partial results.
 """
 
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 import torch
 
@@ -83,6 +84,11 @@ def dense_fp8_serves(
         and not has_sparse_attention
         and get_sm_version() in SUPPORTED_SMS
     )
+
+
+def softmax_stats_to_lse(stats: torch.Tensor) -> torch.Tensor:
+    """Natural-log LSE [T, H] from the kernels' per-row softmax statistics [T, H, 2] {max, sum}."""
+    return stats[..., 0] + torch.log(stats[..., 1])
 
 
 def _cu_seqlens(batch_size: int, seq_len: int, device: torch.device) -> torch.Tensor:
@@ -178,11 +184,38 @@ class DenseFp8Attention:
         seq_len: int,
         out_scale: Optional[torch.Tensor] = None,
         defer_rescale: bool = False,
-    ) -> torch.Tensor:
+        return_lse: bool = False,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """Attention on e4m3 [T, H, D] Q/K/V whose Q and K carry ``x * sqrt(softmax_scale *
         log2(e))``, so the FP16-softmax kernels run with a unit softmax scale. BF16 output, or
         e4m3 quantized with ``out_scale`` (the dequant scale of the consumer's input) when given.
-        ``defer_rescale`` defers the output rescale when ``self.defer_rescale`` allows it."""
+        ``defer_rescale`` defers the output rescale when ``self.defer_rescale`` allows it.
+
+        With ``return_lse``, K/V [B*S_kv, H, D] may have a length of their own, the output is
+        BF16, and the float32 LSE [B, H, S] in natural log is returned with it.
+        """
+        skip_correction_threshold = (
+            PREQUANTIZED_SKIP_CORRECTION_LOG2 if defer_rescale and self.defer_rescale else 0.0
+        )
+        if return_lse:
+            if out_scale is not None:
+                raise ValueError("The LSE comes with a BF16 output only.")
+            seq_len_kv = k8.shape[0] // batch_size
+            out, stats = torch.ops.trtllm.fmha_dense_fp8_with_stats(
+                q8,
+                k8,
+                v8,
+                _cu_seqlens(batch_size, seq_len, q8.device),
+                seq_len,
+                _cu_seqlens(batch_size, seq_len_kv, q8.device),
+                seq_len_kv,
+                None,
+                v_descale.float().reshape(1),
+                True,
+                skip_correction_threshold,
+            )
+            lse = softmax_stats_to_lse(stats).view(batch_size, seq_len, q8.shape[1])
+            return out, lse.transpose(1, 2).contiguous()
         out_dtype = torch.bfloat16 if out_scale is None else torch.float8_e4m3fn
         scale_out = v_descale.float().reshape(1)
         if out_scale is not None:
@@ -197,5 +230,5 @@ class DenseFp8Attention:
             scale_out,
             True,
             out_dtype,
-            PREQUANTIZED_SKIP_CORRECTION_LOG2 if defer_rescale and self.defer_rescale else 0.0,
+            skip_correction_threshold,
         )

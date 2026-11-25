@@ -29,7 +29,7 @@ from ..config import DiffusionModelConfig, create_attention_metadata_state
 from ..modules.residual_norm_quant import ResidualNormMode, residual_norm_quant
 from ..modules.rms_norm import RMSNormTPAware
 from ..quantization.ops import FP8_E4M3_MAX
-from .backends.dense_fp8 import LOG2E, dense_fp8_serves
+from .backends.dense_fp8 import LOG2E, DenseFp8Attention, dense_fp8_serves
 from .backends.interface import AttentionBackend, AttentionTensorLayout
 from .backends.parallel import wrap_parallel_attention
 from .backends.utils import create_attention, is_quant_excluded
@@ -170,6 +170,16 @@ class Attention(nn.Module):
         # cuDNN takes no key_padding_mask, so cross-attention routed to cuDNN FP8 keeps a
         # VANILLA backend for calls that pass one.
         masked_fallback_backend = None
+        # Attention2D self-attention on this recipe: the FP8 Q/K/V producer runs on TRTLLM (its
+        # dense FP8 kernels return the LSE for prequantized Q/K/V), and every other call runs on
+        # CUDNN FP8; settled once the producer is known below.
+        attn2d_fp8_self_attention = (
+            cudnn_fp8_fallback
+            and enable_sequence_parallel
+            and vgm is not None
+            and vgm.attn2d_row_size * vgm.attn2d_col_size > 1
+            and self.qkv_mode == QKVMode.FUSE_QKV
+        )
         if is_separate_qkv_cross_attention and cudnn_fp8_fallback:
             backend_name = "CUDNN"
             masked_fallback_backend = "VANILLA"
@@ -194,9 +204,14 @@ class Attention(nn.Module):
                 f"support qkv_mode=SEPARATE_QKV; falling back to {backend_name}.",
                 key=(type(self).__name__, requested, backend_name),
             )
-        elif cudnn_fp8_fallback and cp_size > 1 and enable_sequence_parallel:
-            # Attention2D and Ring merge partial results by LSE, which the trtllm-gen dense
-            # FP8 path does not return; cuDNN FP8 runs the same recipe with LSE.
+        elif (
+            cudnn_fp8_fallback
+            and cp_size > 1
+            and enable_sequence_parallel
+            and not attn2d_fp8_self_attention
+        ):
+            # Ring merges partial results by LSE, which the trtllm-gen dense FP8 path returns
+            # only for pre-quantized Q/K/V; cuDNN FP8 runs the same recipe with LSE.
             backend_name = "CUDNN"
             logger.warning_once(
                 f"{type(self).__name__}: TRTLLM per-tensor FP8 attention runs on CUDNN FP8 "
@@ -350,30 +365,8 @@ class Attention(nn.Module):
                     "parallelism; use enable_sequence_parallel=False or Ulysses/Attention2D."
                 )
 
-        self._attn, self._bf16_attn = self._create_attention_backends(
-            config,
-            num_heads=backend_num_heads,
-            num_kv_heads=backend_num_kv_heads,
-            enable_sequence_parallel=enable_sequence_parallel,
-            use_ulysses=use_ulysses,
-            async_ulysses=use_ulysses and async_ulysses,
-        )
-        self._masked_attn = None
-        if masked_fallback_backend is not None:
-            self._masked_attn, _ = self._create_attention_backends(
-                config,
-                backend=masked_fallback_backend,
-                num_heads=backend_num_heads,
-                num_kv_heads=backend_num_kv_heads,
-                enable_sequence_parallel=enable_sequence_parallel,
-                use_ulysses=use_ulysses,
-                async_ulysses=use_ulysses and async_ulysses,
-            )
-
-        # FUSE_QKV self-attention with full-dim QK norm hands e4m3 Q/K/V straight to a backend
-        # that accepts them: one kernel normalizes, rotates and quantizes the packed QKV. Off
-        # for a layer excluded from attention quantization, and in the steps that ignore it.
-        self._fp8_qkv_producer = (
+        # FUSE_QKV self-attention with full-dim QK norm can hand e4m3 Q/K/V to its backend.
+        fp8_qkv_layer = (
             self.qkv_mode == QKVMode.FUSE_QKV
             and self.fuse_qk_norm_rope
             and self.qk_norm
@@ -381,11 +374,65 @@ class Attention(nn.Module):
             and self.tp_size == 1
             and sparse_config is None
             and self.num_attention_heads == self.num_key_value_heads
-            and self._attn.accepts_fp8_qkv()
-            and torch.ops.trtllm.fused_dit_qk_norm_rope_fp8_supported(
+        )
+
+        def fp8_qk_prep_supported() -> bool:
+            return torch.ops.trtllm.fused_dit_qk_norm_rope_fp8_supported(
                 self.num_attention_heads, self.head_dim
             )
+
+        if attn2d_fp8_self_attention:
+            # TRTLLM serves Attention2D through the FP8 Q/K/V producer only. A layer without it
+            # runs on CUDNN FP8, as does one with quantization exclusions, whose BF16 calls need
+            # an LSE as well.
+            dense_fp8 = None
+            if fp8_qkv_layer and not self._quantization_excluded and not recipe.ignore_steps:
+                dense_fp8 = DenseFp8Attention.create(
+                    backend_num_heads,
+                    backend_num_kv_heads,
+                    self.head_dim,
+                    recipe,
+                    has_sparse_attention=False,
+                )
+            if (
+                dense_fp8 is None
+                or not dense_fp8.supports_prequantized()
+                or not fp8_qk_prep_supported()
+            ):
+                backend_name = self.attn_backend = "CUDNN"
+
+        backend_kwargs = dict(
+            num_heads=backend_num_heads,
+            num_kv_heads=backend_num_kv_heads,
+            enable_sequence_parallel=enable_sequence_parallel,
+            use_ulysses=use_ulysses,
+            async_ulysses=use_ulysses and async_ulysses,
         )
+        self._attn, self._bf16_attn = self._create_attention_backends(config, **backend_kwargs)
+        self._masked_attn = None
+        if masked_fallback_backend is not None:
+            self._masked_attn, _ = self._create_attention_backends(
+                config, backend=masked_fallback_backend, **backend_kwargs
+            )
+
+        # The FP8 Q/K/V producer: one kernel normalizes, rotates and quantizes the packed QKV for
+        # a backend that accepts e4m3 Q/K/V. Off for a layer excluded from attention
+        # quantization, and in the steps that ignore it.
+        self._fp8_qkv_producer = (
+            fp8_qkv_layer and self._attn.accepts_fp8_qkv() and fp8_qk_prep_supported()
+        )
+        # Calls the FP8 producer does not take run on CUDNN FP8 when self.attn is the Attention2D
+        # wrapper around TRTLLM, which serves FP8 Q/K/V only.
+        self._lse_attn: Optional[AttentionBackend] = None
+        if attn2d_fp8_self_attention and backend_name == "TRTLLM":
+            self._lse_attn, _ = self._create_attention_backends(
+                config, backend="CUDNN", **backend_kwargs
+            )
+            logger.warning_once(
+                f"{type(self).__name__}: TRTLLM per-tensor FP8 attention runs on CUDNN FP8 "
+                "under Attention2D for calls without the FP8 Q/K/V producer.",
+                key=(type(self).__name__, "dense_fp8_attn2d"),
+            )
         # sqrt(softmax_scale * log2(e)) on Q and K: the FP16-softmax kernels take no softmax scale.
         self._fp8_qk_mul = math.sqrt(LOG2E / math.sqrt(self.head_dim))
         # The FP8 attention output is quantized with to_out's static input scale; BF16 while False.
@@ -1032,11 +1079,10 @@ class Attention(nn.Module):
         end; a padding row written as history would be attended by every later forward
         of the rollout.
         """
-        attn = (
-            self._masked_attn
-            if self._masked_attn is not None and kwargs.get("key_padding_mask") is not None
-            else self.attn
-        )
+        if self._masked_attn is not None and kwargs.get("key_padding_mask") is not None:
+            attn = self._masked_attn
+        else:
+            attn = self._lse_attn if self._lse_attn is not None else self.attn
         backend_layout = getattr(attn, "preferred_layout", AttentionTensorLayout.NHD)
 
         batch_size = q.shape[0]

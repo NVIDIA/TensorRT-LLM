@@ -1190,18 +1190,29 @@ class UlyssesAttention(AttentionBackend):
     ) -> bool:
         return self.inner_backend.support_kv_cache_page_size(tokens_per_page, dtype)
 
-    def accepts_fp8_qkv(self, fp8_output: bool = False) -> bool:
-        """FP8 Q/K/V pass through when the inner backend takes them and no side stream is used."""
-        return self._async_side_stream is None and self.inner_backend.accepts_fp8_qkv(fp8_output)
+    def accepts_fp8_qkv(self, fp8_output: bool = False, return_lse: bool = False) -> bool:
+        """FP8 Q/K/V pass through when the inner backend takes them and no side stream is used;
+        the LSE is not returned."""
+        return (
+            not return_lse
+            and self._async_side_stream is None
+            and self.inner_backend.accepts_fp8_qkv(fp8_output)
+        )
 
     def defer_fp8_rescale(self, enabled: bool) -> bool:
         """The inner backend runs the FP8 attention; it decides."""
         return self.inner_backend.defer_fp8_rescale(enabled)
 
     def fp8_v_amax(self, qkv: torch.Tensor, num_heads: int, head_dim: int) -> torch.Tensor:
-        """|V| maximum over the Ulysses group, so every rank quantizes V with one scale."""
+        """|V| maximum over the Ulysses group (and the ranks the inner backend combines), so
+        every rank quantizes V with one scale."""
         local_amax = torch.ops.trtllm.dit_v_amax(qkv, num_heads, head_dim)
-        return funcol.all_reduce(local_amax, "max", self.process_group)
+        return self.reduce_fp8_amax(local_amax)
+
+    def reduce_fp8_amax(self, amax: torch.Tensor) -> torch.Tensor:
+        """Maximum over the Ulysses group, then over the ranks the inner backend combines."""
+        amax = funcol.all_reduce(amax, "max", self.process_group)
+        return self.inner_backend.reduce_fp8_amax(amax)
 
     def _fp8_all_to_all(self, t: torch.Tensor, scatter_dim: int, gather_dim: int) -> torch.Tensor:
         # FP8 payloads move as int64 words (or bytes when the head dim is not a multiple of 8).
@@ -1317,7 +1328,9 @@ class Attention2DAttention(AttentionBackend):
     ------------------------
     The inner backend must support LSE output (``support_lse() -> True``) — required
     for the reduce-scatter combine step.  Currently the FA4 and CUTEDSL
-    backends meet this requirement.
+    backends meet this requirement.  An inner backend that returns the LSE only for
+    per-tensor FP8 Q/K/V (``accepts_fp8_qkv(return_lse=True) -> True``, TRTLLM on the dense
+    FP8 recipe) serves ``forward_fp8`` only: Q, K and V move through the gathers as e4m3.
 
     Note: ``AttentionTensorLayout.NHD`` and ``AttentionTensorLayout.HND`` are both
     handled transparently; transposition is applied before the inner forward and
@@ -1365,11 +1378,12 @@ class Attention2DAttention(AttentionBackend):
                 f"Import error: {_flash_attn_combine_import_error}"
             ) from _flash_attn_combine_import_error
 
-        if not inner_backend.support_lse():
+        self._inner_supports_lse = inner_backend.support_lse()
+        if not (self._inner_supports_lse or inner_backend.accepts_fp8_qkv(return_lse=True)):
             raise RuntimeError(
                 f"{type(inner_backend).__name__} does not support LSE output "
-                "(support_lse() returned False). Attention2DAttention requires "
-                "the inner backend to support LSE."
+                "(support_lse() and accepts_fp8_qkv(return_lse=True) returned False). "
+                "Attention2DAttention requires the inner backend to support LSE."
             )
 
         for attr in ("head_dim", "num_heads"):
@@ -1403,6 +1417,11 @@ class Attention2DAttention(AttentionBackend):
 
         q: [B, S_q/P, H_q, D].  k/v: [B, S_kv/P, H_kv, D].
         """
+        if not self._inner_supports_lse:
+            raise NotImplementedError(
+                f"{type(self.inner_backend).__name__} returns an LSE only for FP8 Q/K/V; "
+                "Attention2DAttention serves it through forward_fp8 only."
+            )
         B, shard_seq_q, H_q, D = q.shape
         _, shard_seq_kv, H_kv, D_kv = k.shape
         attention_mask = kwargs.get("attention_mask", None)
@@ -1434,37 +1453,8 @@ class Attention2DAttention(AttentionBackend):
                 f"Attention2DAttention only supports FULL attention mask, got {attention_mask}."
             )
 
-        if self.row_group_size > 1:
-            # All-gather q within row_process_group using a single flat buffer.
-            # [B, S_q/P, H_q, D] → [row_group_size, B, S_q/P, H_q, D]
-            # → [B, S_q/row_size, H_q, D]
-            q_recv = q.new_empty(self.row_group_size, B, shard_seq_q, H_q, D)
-            torch.distributed.all_gather_into_tensor(
-                q_recv.view(-1), q.contiguous().view(-1), group=self.row_process_group
-            )
-            q = q_recv.permute(1, 0, 2, 3, 4).reshape(B, self.row_group_size * shard_seq_q, H_q, D)
-
-        if self.col_group_size > 1:
-            # Fuse K and V into a single all-gather to reduce NCCL launch overhead.
-            # [2, B, S_kv/P, H_kv, D] → [col_group_size, 2, B, S_kv/P, H_kv, D]
-            # → [B, S_kv/col_size, H_kv, D]
-            kv_send = k.new_empty(2, B, shard_seq_kv, H_kv, D)
-            kv_send[0].copy_(k)
-            kv_send[1].copy_(v)
-            kv_recv = k.new_empty(self.col_group_size, 2, B, shard_seq_kv, H_kv, D)
-            torch.distributed.all_gather_into_tensor(
-                kv_recv.view(-1), kv_send.view(-1), group=self.col_process_group
-            )
-            k = (
-                kv_recv[:, 0]
-                .permute(1, 0, 2, 3, 4)
-                .reshape(B, self.col_group_size * shard_seq_kv, H_kv, D)
-            )
-            v = (
-                kv_recv[:, 1]
-                .permute(1, 0, 2, 3, 4)
-                .reshape(B, self.col_group_size * shard_seq_kv, H_kv, D)
-            )
+        q = self._gather_q(q)
+        k, v = self._gather_kv(k, v)
 
         seq_len = q.shape[1]
         if replicated_k is not None:
@@ -1543,6 +1533,84 @@ class Attention2DAttention(AttentionBackend):
                 output = output.view(B, seq_len, self.num_heads, self.head_dim)
             output = output.contiguous()
 
+        return self._reduce_rows(output, lse)
+
+    @staticmethod
+    def _all_gather_seq(
+        t: torch.Tensor, group_size: int, group: torch.distributed.ProcessGroup
+    ) -> torch.Tensor:
+        """All-gather [n, B, S/P, H, D] stacks along their S/P axis: [B, group_size * S/P, H, D]
+        for each of the n stacked tensors, as one flat collective (e4m3 moves as bytes)."""
+        n, B, shard_seq, H, D = t.shape
+        recv = t.new_empty(group_size, n, B, shard_seq, H, D)
+        word = torch.uint8 if t.element_size() == 1 else t.dtype
+        torch.distributed.all_gather_into_tensor(
+            recv.view(word).view(-1), t.contiguous().view(word).view(-1), group=group
+        )
+        return recv.permute(1, 2, 0, 3, 4, 5).reshape(n, B, group_size * shard_seq, H, D)
+
+    def _gather_q(self, q: torch.Tensor) -> torch.Tensor:
+        """Q [B, S_q/P, H_q, D] to [B, S_q/row_size, H_q, D] within the row group."""
+        if self.row_group_size == 1:
+            return q
+        return self._all_gather_seq(q.unsqueeze(0), self.row_group_size, self.row_process_group)[0]
+
+    def _gather_kv(self, k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """K/V [B, S_kv/P, H_kv, D] to [B, S_kv/col_size, H_kv, D] within the column group, as
+        one all-gather of the stacked pair to reduce NCCL launch overhead."""
+        if self.col_group_size == 1:
+            return k, v
+        kv = self._all_gather_seq(torch.stack((k, v)), self.col_group_size, self.col_process_group)
+        return kv[0], kv[1]
+
+    def defer_fp8_rescale(self, enabled: bool) -> bool:
+        """The inner backend runs the FP8 attention; it decides."""
+        return self.inner_backend.defer_fp8_rescale(enabled)
+
+    def accepts_fp8_qkv(self, fp8_output: bool = False, return_lse: bool = False) -> bool:
+        """FP8 Q/K/V pass through when the inner backend returns an LSE for them; the partial
+        outputs merge in BF16, so the output is never e4m3 and carries no LSE."""
+        return (
+            not fp8_output
+            and not return_lse
+            and self.inner_backend.accepts_fp8_qkv(return_lse=True)
+        )
+
+    def reduce_fp8_amax(self, amax: torch.Tensor) -> torch.Tensor:
+        """|V| maximum over the column group, whose V shards one attention call concatenates."""
+        amax = self.inner_backend.reduce_fp8_amax(amax)
+        if self.col_group_size == 1:
+            return amax
+        return funcol.all_reduce(amax, "max", self.col_process_group)
+
+    def fp8_v_amax(self, qkv: torch.Tensor, num_heads: int, head_dim: int) -> torch.Tensor:
+        """|V| maximum over the column group, so every gathered V shard carries one scale."""
+        return self.reduce_fp8_amax(torch.ops.trtllm.dit_v_amax(qkv, num_heads, head_dim))
+
+    def forward_fp8(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        v_descale: torch.Tensor,
+        batch_size: int,
+        seq_len: int,
+        out_scale: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """[B, S/P, H, D] e4m3 Q/K/V to BF16 [B, S/P, H, D]: the Q and K/V gathers move e4m3,
+        the inner backend returns partial outputs with their LSE, and the row merge is BF16."""
+        if out_scale is not None:
+            raise NotImplementedError("Attention2DAttention merges partial outputs in BF16.")
+        q = self._gather_q(q)
+        k, v = self._gather_kv(k, v)
+        out, lse = self.inner_backend.forward_fp8(
+            q, k, v, v_descale, batch_size, q.shape[1], return_lse=True
+        )
+        return self._reduce_rows(out.contiguous(), lse)
+
+    def _reduce_rows(self, output: torch.Tensor, lse: torch.Tensor) -> torch.Tensor:
+        """Merge partial outputs [B, S/col_size, H, D] and their LSE [B, H, S/col_size] over the
+        row group into this rank's [B, S/P, H, D] shard."""
         if self.row_group_size > 1:
             # Reduce-scatter output+lse along sequence within row_process_group,
             # implemented as all_to_all_single + local LSE-based reduce.

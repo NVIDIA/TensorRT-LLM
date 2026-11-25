@@ -271,3 +271,52 @@ def test_deferred_rescale(out_dtype):
     ref = _reference(q8.float() / qk_mul, k8.float() / qk_mul, v8.float() * vs, batch, seq_len)
     assert _cosine(deferred, ref) > _min_cosine(out_dtype)
     assert abs(_cosine(deferred, ref) - _cosine(eager, ref)) < 1e-3
+
+
+@pytest.mark.parametrize("threshold", [0.0, 1.0])
+@pytest.mark.parametrize("batch,seq_len,seq_len_kv", [(1, 2800, 2800), (2, 384, 768)])
+def test_softmax_stats_give_lse(threshold, batch, seq_len, seq_len_kv):
+    """The softmax stats {max, sum} give the natural-log LSE (max + ln(sum)) of the FP16-softmax
+    kernels, with K/V lengths of their own and with the deferred rescale."""
+    from tensorrt_llm._torch.visual_gen.attention.backends.dense_fp8 import softmax_stats_to_lse
+
+    num_heads = 10
+    _require(num_heads, torch.bfloat16, fp16_softmax=True)
+    if not torch.ops.trtllm.fmha_dense_fp8_is_supported(
+        HEAD_DIM, num_heads, torch.bfloat16, True, threshold
+    ):
+        pytest.skip("no dense FP8 kernel with correction skipping for this configuration")
+    g = torch.Generator(device="cuda").manual_seed(5)
+    qk_mul = math.sqrt(HEAD_DIM**-0.5 * LOG2E)
+    q = 2 * torch.randn(batch * seq_len, num_heads, HEAD_DIM, device="cuda", generator=g)
+    k, v = (
+        torch.randn(batch * seq_len_kv, num_heads, HEAD_DIM, device="cuda", generator=g)
+        for _ in range(2)
+    )
+    vs = v.abs().amax() / E4M3_MAX
+    q8, k8, v8 = _quant(q * qk_mul, 1.0), _quant(2 * k * qk_mul, 1.0), _quant(v, vs)
+    out, stats = torch.ops.trtllm.fmha_dense_fp8_with_stats(
+        q8,
+        k8,
+        v8,
+        _cu_seqlens(batch, seq_len),
+        seq_len,
+        _cu_seqlens(batch, seq_len_kv),
+        seq_len_kv,
+        None,
+        vs.reshape(1).float(),
+        True,
+        threshold,
+    )
+    assert stats.shape == (batch * seq_len, num_heads, 2)
+
+    def bhsd(x, s):
+        return x.float().view(batch, s, num_heads, HEAD_DIM).transpose(1, 2)
+
+    # Q8 . K8 is the logit in log2 units.
+    logits = bhsd(q8, seq_len) @ bhsd(k8, seq_len_kv).transpose(-1, -2) * math.log(2)
+    ref_lse = torch.logsumexp(logits, dim=-1)
+    ref = torch.softmax(logits, dim=-1) @ bhsd(v8.float() * vs, seq_len_kv)
+    lse = softmax_stats_to_lse(stats).view(batch, seq_len, num_heads).transpose(1, 2)
+    assert (lse - ref_lse).abs().max().item() < 1e-2
+    assert _cosine(bhsd(out, seq_len), ref) > _min_cosine(torch.bfloat16)
