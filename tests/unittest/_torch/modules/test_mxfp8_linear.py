@@ -1443,8 +1443,10 @@ def test_flashinfer_mxfp8_runner_builds_one_cutlass_module_for_every_shape(
     assert loaded == [10]
     # One module per tactic serves every shape, so the builds of every profile are one.
     for tactic in (runner.CUTLASS, runner.CUTE_DSL):
-        assert runner.build_key(Mock(), tactic) == runner.build_key(Mock(), tactic)
-    assert runner.build_key(Mock(), runner.CUTLASS) != runner.build_key(Mock(), runner.CUTE_DSL)
+        assert runner.build_key(inputs, Mock(), tactic) == runner.build_key(inputs, Mock(), tactic)
+    assert runner.build_key(inputs, Mock(), runner.CUTLASS) != runner.build_key(
+        inputs, Mock(), runner.CUTE_DSL
+    )
 
 
 @pytest.mark.cpu_only

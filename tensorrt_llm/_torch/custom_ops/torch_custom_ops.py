@@ -870,7 +870,8 @@ class FlashInferMXFP8GemmRunner(TunableRunner):
             from flashinfer.gemm.gemm_base import get_cutlass_mxfp8_gemm_module
             get_cutlass_mxfp8_gemm_module(torch.cuda.get_device_capability()[0])
 
-    def build_key(self, profile: OptimizationProfile, tactic: int) -> str:
+    def build_key(self, inputs: List[torch.Tensor],
+                  profile: OptimizationProfile, tactic: int, **kwargs) -> str:
         # One module per tactic serves every shape.
         return str(tactic)
 
