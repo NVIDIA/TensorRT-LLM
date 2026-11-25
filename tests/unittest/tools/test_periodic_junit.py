@@ -107,7 +107,7 @@ def _close(reporter: PeriodicJUnitXML) -> None:
     """Stop the watchdog and close the sidecar file."""
     # Timer.cancel() only stops a callback that has not started yet, so capture the
     # timer before _cancel_hang_timer() drops the reference and join it -- otherwise
-    # an in-flight _dump_hang() would write into the file closed below.
+    # an in-flight dump_hang() would write into the file closed below.
     timer = reporter._hang_timer
     reporter._cancel_hang_timer()
     if timer is not None:
@@ -171,7 +171,7 @@ def test_hang_dumps_traceback(
 
     content = _read(reporter._hang_traceback_path())
     assert "hang watchdog fired for pkg/test_x.py::test_y" in content
-    assert "_dump_hang" in content
+    assert "dump_hang" in content
     assert "test_hang_dumps_traceback" in content
     assert "hang watchdog fired" not in capfd.readouterr().err
 
@@ -232,10 +232,10 @@ def test_hang_dump_reaches_stderr_when_sidecar_fails(
     reporter = make_reporter()
     assert reporter._hang_file is not None
     reporter._hang_file.close()
-    reporter._dump_hang("pkg/test_x.py::test_y")
+    reporter.dump_hang("pkg/test_x.py::test_y")
     stderr = capfd.readouterr().err
     assert "hang watchdog fired for pkg/test_x.py::test_y" in stderr
-    assert "_dump_hang" in stderr
+    assert "dump_hang" in stderr
     assert 'File "' in stderr
 
 
