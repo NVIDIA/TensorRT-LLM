@@ -191,6 +191,17 @@ def _sum_squares(values) -> Float32:
     return total[0] + total[1]
 
 
+def _sum_pairwise(values) -> Float32:
+    """Sum of an even number of values, two at a time."""
+    pairs = _pairs(values)
+    while len(pairs) > 1:
+        halved = [
+            cute.arch.add_packed_f32x2(pairs[i], pairs[i + 1]) for i in range(0, len(pairs) - 1, 2)
+        ]
+        pairs = halved + pairs[len(halved) * 2 :]
+    return pairs[0][0] + pairs[0][1]
+
+
 def _dot(values, others) -> Float32:
     """Sum of the products of two lists of values, accumulated along four chains."""
     chains = [(Float32(0.0), Float32(0.0))] * 4
@@ -933,15 +944,12 @@ class TefPrepareRotatedStatistics:
         for c in range(HEAD_DIM):
             s_rows[lane * self.pitch + c] = rotated[c]
         cute.arch.sync_threads()
-        # A row behind the last one repeats the last one (no effect on the extremes) and
-        # counts as zero in the sum.
+        # A row behind the last one repeats the last one (no effect on the extremes): the sum
+        # gives up the last row once for each of them.
         values = [s_rows[r * self.pitch + lane] for r in range(ROWS_PER_CTA)]
-        total = _sum_tree(
-            [
-                cutlass.select_(tile * ROWS_PER_CTA + r < num_rows, values[r], Float32(0.0))
-                for r in range(ROWS_PER_CTA)
-            ]
-        )
+        behind = (tile + 1) * ROWS_PER_CTA - num_rows
+        repeats = cutlass.select_(behind > 0, Float32(behind), Float32(0.0))
+        total = _sum_pairwise(values) - repeats * values[ROWS_PER_CTA - 1]
         smallest = _reduce_tree(values, cute.arch.fmin)
         largest = _reduce_tree(values, cute.arch.fmax)
         out = (head * tiles + tile) * (3 * HEAD_DIM) + lane
