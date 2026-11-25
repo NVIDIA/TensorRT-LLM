@@ -957,6 +957,19 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         """Whether the dense FP8 kernels take prequantized Q/K/V (and write e4m3 output)."""
         return self._dense_fp8_fp8_output if fp8_output else self._dense_fp8_prequantized
 
+    def defer_fp8_rescale(self, enabled: bool) -> bool:
+        """Let ``forward_fp8`` calls with ``defer_rescale`` defer the dense FP8 output rescale on
+        the prequantized path where a kernel takes the deferral for both BF16 and e4m3 output;
+        returns whether it is deferred."""
+        if not self._dense_fp8_prequantized:
+            return False
+        dense_fp8 = self._dense_fp8
+        dense_fp8.defer_rescale = enabled and all(
+            dense_fp8.supports_prequantized(fp8_output=fp8_output, defer_rescale=True)
+            for fp8_output in (False, True)
+        )
+        return dense_fp8.defer_rescale
+
     def forward_fp8(
         self,
         q: torch.Tensor,
@@ -966,8 +979,10 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         batch_size: int,
         seq_len: int,
         out_scale: Optional[torch.Tensor] = None,
+        defer_rescale: bool = False,
     ) -> torch.Tensor:
-        """[B, S, H, D] e4m3 Q/K/V to [B, S, H, D] BF16, or e4m3 when ``out_scale`` is given."""
+        """[B, S, H, D] e4m3 Q/K/V to [B, S, H, D] BF16, or e4m3 when ``out_scale`` is given;
+        ``defer_rescale`` takes the deferred output rescale if ``defer_fp8_rescale`` enabled it."""
         tokens = batch_size * seq_len
         flat = (tokens, self.num_heads, self.head_dim)
         out = self._dense_fp8.run_prequantized(
@@ -978,6 +993,7 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
             batch_size,
             seq_len,
             out_scale,
+            defer_rescale=defer_rescale,
         )
         return out.view(batch_size, seq_len, self.num_heads, self.head_dim)
 
