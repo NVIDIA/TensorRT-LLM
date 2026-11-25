@@ -617,9 +617,11 @@ def test_prepare_kernels_with_key_bias_in_values_match_the_torch_producer(shape)
     assert got.pair and got.pv_fp8 and got.unit_scores and got.bias_in_values
     assert got.v4.shape == want.v4.shape
     assert _differing(_code_values(got.q4), _code_values(want.q4)) < 1e-3
-    assert _differing(_code_values(got.k4), _code_values(want.k4)) < 1e-3
     assert _differing(got.q_sf, want.q_sf) < 1e-3
-    assert _differing(got.k_sf, want.k_sf) < 1e-3
+    if keys > 1:
+        # A single key is its own mean: what is left of it is rounding noise in both.
+        assert _differing(_code_values(got.k4), _code_values(want.k4)) < 1e-3
+        assert _differing(got.k_sf, want.k_sf) < 1e-3
     assert _differing(got.v4, want.v4) < 1e-3
     assert _differing(got.q_mult, want.q_mult) < 1e-2
     assert (got.q_mult - want.q_mult).abs().max().item() <= 0.02 * want.q_mult.abs().max().item()

@@ -809,6 +809,8 @@ def tef_prepare(
         bias_max = empty((heads_k,), torch.float32)
         v4 = empty((batch, heads_k, HEAD_DIM + SUM_ROWS, keys_padded), torch.uint8)
         unused_rows = empty((SEED_WIDTH,), torch.bfloat16)
+        q_stats = empty((heads_q, queries_padded // TILE, 3, HEAD_DIM), torch.float32)
+        k_stats = empty((heads_k, keys_padded // TILE, 3, HEAD_DIM), torch.float32)
         key = (group, _get_gpu_arch(device), True)
         kernels = _PREPARE_CACHE.get(key)
         for b in range(batch):
@@ -817,37 +819,28 @@ def tef_prepare(
             bias = (_cute_view(key_bias), _cute_view(bias_max))
             launches = (
                 (
-                    "sums",
-                    lambda: fmha_tef_prepare.TefPrepareSums(False),
-                    (_cute_view(q[b]), _cute_view(q_sums), _cute_view(q_row_max), q_size, stream),
+                    "statistics",
+                    lambda: fmha_tef_prepare.TefPrepareRotatedStatistics(),
+                    (_cute_view(q[b]), _cute_view(q_stats), q_size, stream),
                 ),
                 (
-                    "sums",
+                    "statistics",
                     None,
-                    (_cute_view(k[b]), _cute_view(k_sums), _cute_view(k_row_max), k_size, stream),
+                    (_cute_view(k[b]), _cute_view(k_stats), k_size, stream),
                 ),
                 (
-                    "means",
-                    lambda: fmha_tef_prepare.TefPrepareGroupMeans(group, GROUP_CENTER_SHARE),
+                    "centers",
+                    lambda: fmha_tef_prepare.TefPrepareCenters(group, GROUP_CENTER_SHARE),
                     (
-                        _cute_view(q_sums),
-                        _cute_view(k_sums),
+                        _cute_view(q_stats),
+                        _cute_view(k_stats),
                         _cute_view(q_mean),
                         _cute_view(k_mean),
+                        *maxima,
                         _cute_view(bias_max),
                         (num_queries, heads_q, num_keys, heads_k),
                         stream,
                     ),
-                ),
-                (
-                    "row_max",
-                    lambda: fmha_tef_prepare.TefPrepareRowMax(),
-                    (_cute_view(q[b]), _cute_view(q_mean), _cute_view(q_row_max), q_size, stream),
-                ),
-                (
-                    "row_max",
-                    None,
-                    (_cute_view(k[b]), _cute_view(k_mean), _cute_view(k_row_max), k_size, stream),
                 ),
                 (
                     "queries",
