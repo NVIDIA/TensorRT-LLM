@@ -30,6 +30,7 @@ from tensorrt_llm._torch.visual_gen.batching import (
 )
 from tensorrt_llm._torch.visual_gen.memory_monitor import WorkerMemoryMonitor
 from tensorrt_llm._torch.visual_gen.output import PipelineOutput
+from tensorrt_llm._torch.visual_gen.parallel.ulysses_ce_exchange import release_ulysses_exchanges
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
 from tensorrt_llm.bindings.BuildInfo import check_cuda_architecture_supported
 from tensorrt_llm.bindings.internal import start_coordinator_watchdog
@@ -908,6 +909,7 @@ def run_diffusion_worker(
             executor.memory_monitor.release()
         if executor.pipeline is not None:
             executor.pipeline.cleanup()
+        release_ulysses_exchanges()
         dist.destroy_process_group()
 
     except Exception as e:
