@@ -161,7 +161,49 @@ def normalize_vision_pixels(
             BLOCK=1024,
             num_warps=4,
         )
+        # The LRU may evict a table created on another stream while this lookup is in flight.
+        table.record_stream(torch.cuda.current_stream(pixel_values.device))
     return output
+
+
+def _qwen_vision_batch(
+    multimodal_params: List[MultimodalParams],
+    prepare_pixels: Optional[Callable] = None,
+) -> Dict[str, torch.Tensor]:
+    pixels = []
+    grids = []
+    for modality, pixel_key in (("image", "pixel_values"),
+                                ("video", "pixel_values_videos")):
+        for param in multimodal_params:
+            bucket = param.multimodal_data.get(modality)
+            if bucket is None:
+                continue
+            value = bucket[pixel_key]
+            if prepare_pixels is not None:
+                value = prepare_pixels(value, bucket)
+            pixels.append(value)
+            grids.append(bucket[f"{modality}_grid_thw"])
+    return {
+        "pixel_values": pixels[0] if len(pixels) == 1 else torch.cat(pixels),
+        "grid_thw": grids[0] if len(grids) == 1 else torch.cat(grids),
+    }
+
+
+def _qwen3vl_prepare_pixels(value: torch.Tensor,
+                            bucket: dict[str, Any]) -> torch.Tensor:
+    if value.dtype == torch.uint8:
+        shape = value.shape
+        return normalize_vision_pixels(value.view(
+            -1, 3, shape[-1] // 3), bucket["vision_normalization"]).view(shape)
+    if value.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError(f"Unsupported pixel dtype: {value.dtype}")
+    return value
+
+
+def _qwen3vl_build_batched_input(
+    multimodal_params: list[MultimodalParams], ) -> dict[str, Any]:
+    """Pack image patches and grids first, followed by video."""
+    return _qwen_vision_batch(multimodal_params, _qwen3vl_prepare_pixels)
 
 
 _MULTIMODAL_ENV_NAME = "TLLM_MULTIMODAL_DISAGGREGATED"

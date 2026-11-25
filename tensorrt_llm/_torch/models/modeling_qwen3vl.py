@@ -25,6 +25,7 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import (
 from tensorrt_llm._torch.models.modeling_multimodal_utils import (
     VisionNormalization,
     _is_mm_disagg,
+    _qwen3vl_build_batched_input,
     filter_mm_token_from_input_ids,
     normalize_vision_pixels,
     vision_normalization_from_processor,
@@ -74,7 +75,6 @@ from .modeling_qwen2vl import (
     _pad_qwen_vl_mrope_deltas,
     _prepare_qwen_vl_mrope_config,
     _qwen_processor_for_media,
-    _qwen_vision_batch,
     _qwen_vision_groups,
     _qwen_vision_item_partitions,
 )
@@ -1435,24 +1435,6 @@ class _Qwen3VisionEncoderMetadataProvider(EncoderMetadataProvider[AttentionMetad
         padded_seq_lengths: Sequence[int],
     ) -> None:
         self._vision.prepare_attn_metadata(list(padded_seq_lengths), metadata)
-
-
-def _qwen3vl_prepare_pixels(value: torch.Tensor, bucket: dict[str, Any]) -> torch.Tensor:
-    if value.dtype == torch.uint8:
-        shape = value.shape
-        return normalize_vision_pixels(
-            value.view(-1, 3, shape[-1] // 3), bucket["vision_normalization"]
-        ).view(shape)
-    if value.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        raise ValueError(f"Unsupported pixel dtype: {value.dtype}")
-    return value
-
-
-def _qwen3vl_build_batched_input(
-    multimodal_params: list[MultimodalParams],
-) -> dict[str, Any]:
-    """Pack image patches and grids first, followed by video."""
-    return _qwen_vision_batch(multimodal_params, _qwen3vl_prepare_pixels)
 
 
 class Qwen3VisionModelBase(nn.Module):
