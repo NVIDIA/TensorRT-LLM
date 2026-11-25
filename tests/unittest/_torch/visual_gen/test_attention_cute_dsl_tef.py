@@ -602,6 +602,48 @@ def test_prepare_kernels_match_the_torch_producer(shape) -> None:
     assert (outputs[0] - outputs[1]).abs().max().item() <= 0.05 * outputs[1].abs().max().item()
 
 
+@pytest.mark.parametrize(
+    "shape", [(1, 1100, 200, 64, 8), (2, 300, 520, 4, 2), (1, 70, 1, 2, 1), (1, 257, 129, 6, 2)]
+)
+def test_prepare_kernels_with_key_bias_in_values_match_the_torch_producer(shape) -> None:
+    """Same as above for the operands that carry the key bias in the values; the value scale
+    also differs in its last bits through the exponential of the key bias."""
+    _require_blackwell()
+    batch, queries, keys, heads_q, heads_k = shape
+    q, k, v = _inputs("gaussian", batch, queries, keys, heads_q, heads_k, seed=5)
+    want = tef_produce(q, k, v, True, True, unit_scores=True, bias_in_values=True)
+    got = tef_prepare(q, k, v, bias_in_values=True)
+    torch.cuda.synchronize()
+    assert got.pair and got.pv_fp8 and got.unit_scores and got.bias_in_values
+    assert got.v4.shape == want.v4.shape
+    assert _differing(_code_values(got.q4), _code_values(want.q4)) < 1e-3
+    assert _differing(_code_values(got.k4), _code_values(want.k4)) < 1e-3
+    assert _differing(got.q_sf, want.q_sf) < 1e-3
+    assert _differing(got.k_sf, want.k_sf) < 1e-3
+    assert _differing(got.v4, want.v4) < 1e-3
+    assert _differing(got.q_mult, want.q_mult) < 1e-2
+    assert (got.q_mult - want.q_mult).abs().max().item() <= 0.02 * want.q_mult.abs().max().item()
+    torch.testing.assert_close(got.v_scale, want.v_scale, rtol=1e-5, atol=0.0)
+    outputs = []
+    for inputs in (got, want):
+        out = torch.empty_like(q)
+        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=0, v2=True)
+        torch.cuda.synchronize()
+        outputs.append(out.float())
+    assert torch.isfinite(outputs[0]).all()
+    assert _differing(outputs[0], outputs[1]) < 2e-2
+    assert (outputs[0] - outputs[1]).abs().max().item() <= 0.05 * outputs[1].abs().max().item()
+
+
+def test_prepare_kernels_with_key_bias_in_values_are_repeatable() -> None:
+    _require_blackwell()
+    q, k, v = _inputs("gaussian", 1, 1100, 200, 64, 8, seed=6)
+    first, second = (tef_prepare(q, k, v, bias_in_values=True) for _ in range(2))
+    torch.cuda.synchronize()
+    for name in ("q4", "q_sf", "k4", "k_sf", "v4", "q_mult", "v_scale"):
+        assert torch.equal(getattr(first, name), getattr(second, name)), name
+
+
 def test_prepare_kernels_are_repeatable() -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", 1, 1100, 200, 64, 8, seed=6)

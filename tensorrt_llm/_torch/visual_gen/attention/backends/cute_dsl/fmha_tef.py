@@ -662,6 +662,10 @@ def cute_dsl_fmha_tef_fwd(
         # No exact keys: the kernel reads neither the original rows nor the exact-score terms.
         for name in ("k", "v_unit", "q_shift", "k_bias"):
             del expected[name]
+    if inputs.bias_in_values:
+        # No bias product: the kernel does not read its operands.
+        for name in ("q_seed", "k_bias16"):
+            del expected[name]
     for name, (tensor, dtype, shape) in expected.items():
         if tensor.dtype != dtype or tuple(tensor.flatten(len(shape) - 1).shape) != shape:
             raise ValueError(
@@ -736,13 +740,16 @@ _PREPARE_CACHE: dict = {}
 
 
 @torch.compiler.disable
-def tef_prepare(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> TefInputs:
+def tef_prepare(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bias_in_values: bool = False
+) -> TefInputs:
     """Operands of the second version of the kernel (paired, FP8 P and V, unit scores) from
     (B, S, H, D) BF16 queries, keys and values, produced by GPU kernels.
 
-    The result holds the same operands as `tef_produce(q, k, v, True, True, unit_scores=True)`
-    up to rounding in the last place of the statistics; `q`, `k` and `v` are kept by reference
-    in its fields for the original rows, which this variant of the attention kernel does not
+    The result holds the same operands as
+    `tef_produce(q, k, v, True, True, unit_scores=True, bias_in_values=bias_in_values)` up to
+    rounding in the last place of the statistics; `q`, `k` and `v` are kept by reference in
+    its fields for the original rows, which this variant of the attention kernel does not
     read.
     """
     _check_cute_runtime_available()
@@ -782,7 +789,7 @@ def tef_prepare(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> TefInputs:
     q_row_max = empty((heads_q,), torch.float32)
     k_row_max = empty((heads_k,), torch.float32)
 
-    key = (group, _get_gpu_arch(device))
+    key = (group, _get_gpu_arch(device), False)
     kernels = _PREPARE_CACHE.get(key)
     padded = torch.tensor([PADDED_KEY_BIAS], dtype=torch.float32)
     padded_high = padded.bfloat16()
@@ -796,6 +803,134 @@ def tef_prepare(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> TefInputs:
 
     q_mean = empty((heads_q, HEAD_DIM), torch.float32)
     k_mean = empty((heads_k, HEAD_DIM), torch.float32)
+    if bias_in_values:
+        # The bias of every key and the largest one of each KV head; the value tiles.
+        key_bias = empty((num_keys, heads_k), torch.float32)
+        bias_max = empty((heads_k,), torch.float32)
+        v4 = empty((batch, heads_k, HEAD_DIM + SUM_ROWS, keys_padded), torch.uint8)
+        unused_rows = empty((SEED_WIDTH,), torch.bfloat16)
+        key = (group, _get_gpu_arch(device), True)
+        kernels = _PREPARE_CACHE.get(key)
+        for b in range(batch):
+            q_size, k_size = (num_queries, heads_q), (num_keys, heads_k)
+            maxima = (_cute_view(q_row_max), _cute_view(k_row_max))
+            bias = (_cute_view(key_bias), _cute_view(bias_max))
+            launches = (
+                (
+                    "sums",
+                    lambda: fmha_tef_prepare.TefPrepareSums(False),
+                    (_cute_view(q[b]), _cute_view(q_sums), _cute_view(q_row_max), q_size, stream),
+                ),
+                (
+                    "sums",
+                    None,
+                    (_cute_view(k[b]), _cute_view(k_sums), _cute_view(k_row_max), k_size, stream),
+                ),
+                (
+                    "means",
+                    lambda: fmha_tef_prepare.TefPrepareGroupMeans(group, GROUP_CENTER_SHARE),
+                    (
+                        _cute_view(q_sums),
+                        _cute_view(k_sums),
+                        _cute_view(q_mean),
+                        _cute_view(k_mean),
+                        _cute_view(bias_max),
+                        (num_queries, heads_q, num_keys, heads_k),
+                        stream,
+                    ),
+                ),
+                (
+                    "row_max",
+                    lambda: fmha_tef_prepare.TefPrepareRowMax(),
+                    (_cute_view(q[b]), _cute_view(q_mean), _cute_view(q_row_max), q_size, stream),
+                ),
+                (
+                    "row_max",
+                    None,
+                    (_cute_view(k[b]), _cute_view(k_mean), _cute_view(k_row_max), k_size, stream),
+                ),
+                (
+                    "queries",
+                    lambda: fmha_tef_prepare.TefPrepareQueries(group, seed=False),
+                    (
+                        _cute_view(q[b]),
+                        words(q4[b]),
+                        words(q_sf[b]),
+                        _cute_view(q_mult[b]),
+                        words(unused_rows),
+                        _cute_view(q_mean),
+                        *maxima,
+                        q_size,
+                        stream,
+                    ),
+                ),
+                (
+                    "keys",
+                    lambda: fmha_tef_prepare.TefPrepareFittedKeys(
+                        group, PAIR_KEY_GAIN, KEY_SCALE_FITS
+                    ),
+                    (
+                        _cute_view(k[b]),
+                        words(k4[b]),
+                        words(k_sf[b]),
+                        *bias,
+                        _cute_view(k_mean),
+                        _cute_view(q_mean),
+                        *maxima,
+                        k_size,
+                        scale,
+                        stream,
+                    ),
+                ),
+                (
+                    "largest",
+                    lambda: fmha_tef_prepare.TefPrepareWeightedLargest(),
+                    (_cute_view(v[b]), *bias, _cute_view(v_max), k_size, stream),
+                ),
+                (
+                    "value_scale",
+                    lambda: fmha_tef_prepare.TefPrepareValueScale(),
+                    (_cute_view(v_max), _cute_view(v_scale[b]), k_size, stream),
+                ),
+                (
+                    "values",
+                    lambda: fmha_tef_prepare.TefPrepareValueTiles(),
+                    (_cute_view(v[b]), words(v4[b]), *bias, _cute_view(v_scale[b]), k_size, stream),
+                ),
+            )
+            if kernels is None:
+                logger.info(f"Compiling the CuTe DSL TEF prepare kernels for {key} ...")
+                kernels = {
+                    name: cute.compile(make(), *args)
+                    for name, make, args in launches
+                    if make is not None
+                }
+                _PREPARE_CACHE[key] = kernels
+            for name, _, args in launches:
+                kernels[name](*args)
+        unused_bias = empty((batch, heads_q, keys_padded), torch.float32)
+        return TefInputs(
+            q=q,
+            k=k,
+            v_unit=v,
+            q4=q4,
+            q_sf=q_sf,
+            k4=k4,
+            k_sf=k_sf,
+            v4=v4,
+            v_sf=empty((1,), torch.uint8),
+            q_mult=q_mult,
+            q_shift=q_mult,
+            k_bias=unused_bias,
+            q_seed=unused_rows,
+            k_bias16=unused_rows,
+            v_scale=v_scale,
+            scale=HEAD_DIM**-0.5,
+            pair=True,
+            pv_fp8=True,
+            unit_scores=True,
+            bias_in_values=True,
+        )
     for b in range(batch):
         q_size, k_size = (num_queries, heads_q), (num_keys, heads_k)
         maxima = (_cute_view(q_row_max), _cute_view(k_row_max))
