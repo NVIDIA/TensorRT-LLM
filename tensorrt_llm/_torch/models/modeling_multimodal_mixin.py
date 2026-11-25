@@ -82,6 +82,11 @@ from .multimodal_encoder_data_parallel import (
     release_error_frames,
 )
 
+# A custom V2 forward sets this for the duration of a media step.
+_pending_multimodal_preparation: ContextVar[Optional["MultimodalModelMixin"]] = ContextVar(
+    "_pending_multimodal_preparation", default=None
+)
+
 
 def _assemble_multimodal_encoder_embeddings(
     item_tensors: Dict[int, torch.Tensor], total_items: int
@@ -2136,6 +2141,8 @@ class MultimodalModelMixin:
             multimodal_params=context_params,
             **forward_kwargs,
         )
+        if _pending_multimodal_preparation.get() is self:
+            _pending_multimodal_preparation.set(None)
         return input_ids, active_embeddings, extra_embeds
 
     def prepare_multimodal_inputs(
