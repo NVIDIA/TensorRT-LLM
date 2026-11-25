@@ -25,8 +25,6 @@ from .fp4_mla import Fp4MlaFmha
 from .gqa_decode import GqaDecodeFmha
 from .interface import Fmha, FmhaPhase
 from .mmha import MmhaFmha
-from .msa_decode import MsaDecodeFmha
-from .msa_prefill import MsaPrefillFmha
 from .phased import FmhaParams, PhasedFmha
 from .prims_ts import PrimsTSFmha
 from .prims_ts_block_sparse import PrimsTSBlockSparseFmha  # noqa: F401
@@ -63,8 +61,6 @@ __all__ = [
     "Fp4MlaFmha",
     "GqaDecodeFmha",
     "MmhaFmha",
-    "MsaDecodeFmha",
-    "MsaPrefillFmha",
     "NATIVE_FMHA_LIBS",
     "PhasedFmha",
     "PrimsTSFmha",
