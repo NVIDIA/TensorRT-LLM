@@ -23,7 +23,10 @@ from transformers import Qwen3VLForConditionalGeneration as HFQwen3VLForConditio
 from utils.llm_data import llm_models_root
 
 from tensorrt_llm import mpi_rank
-from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.model_config import (
+    ModelConfig,
+    _validate_encoder_attention_backend_support,
+)
 from tensorrt_llm._torch.models import modeling_multimodal_utils, modeling_qwen2vl, modeling_qwen3vl
 from tensorrt_llm._torch.models.checkpoints.hf.qwen3vl_weight_mapper import Qwen3VLHfWeightMapper
 from tensorrt_llm._torch.models.modeling_cosmos3_edge import Cosmos3EdgeVisionEncoder
@@ -47,7 +50,6 @@ from tensorrt_llm._torch.pyexecutor.engine.multimodal import (
     mm_item_scheduling_enabled,
     setup_mm_encoder_attn_metadata,
 )
-from tensorrt_llm._torch.pyexecutor.model_loader import _validate_encoder_attention_backend_support
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,

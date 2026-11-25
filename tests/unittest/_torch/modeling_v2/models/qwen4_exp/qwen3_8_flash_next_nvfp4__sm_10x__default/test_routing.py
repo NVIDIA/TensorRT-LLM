@@ -523,7 +523,7 @@ def test_no_or_the_breakable_prefill_cuda_graph_matches(member, backend):
 
 def test_engine_choices_the_target_does_not_honor_decline(monkeypatch):
     """A strategy whose buffers only the stock `AllReduce` module sets up, under attention TP; a
-    forced attention-DP MoE round trip; GPU-side pixel normalization. MNNVL and SYMM_MEM run the
+    forced attention-DP MoE round trip. MNNVL and SYMM_MEM run the
     raw all-reduce at AUTO, and one rank has no TP sum."""
     for strategy in ("UB", "LOWPRECISION"):
         config = replace(
@@ -539,8 +539,6 @@ def test_engine_choices_the_target_does_not_honor_decline(monkeypatch):
     _claimed(_model_config(**_LAYOUTS["tep4"]))
     monkeypatch.setenv("TRTLLM_FORCE_COMM_METHOD", "ALLGATHER")
     _claimed(_model_config(**_DEP2))
-    mm = MultimodalConfig(vision_gpu_normalize=True)
-    _declined(_model_config(), match="vision_gpu_normalize", multimodal_config=mm)
 
 
 def test_the_piecewise_prefill_cuda_graph_declines():
@@ -597,6 +595,17 @@ def test_the_gpus_the_family_serves_and_each_fast_path_runs_on():
     for name, capabilities in archs.FAST_PATHS.items():
         assert capabilities <= archs.SERVED, name
         assert archs.fast_path(name, archs.SM_107) is (name != "cute_dsl_moe"), name
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_explicit_encoder_parallelism_requires_a_supported_composite(disabled):
+    mm = MultimodalConfig(encoder_data_parallel_size=2)
+    config = replace(
+        _model_config(**_TWO_RANK["tp2"]), multimodal_config=mm, disable_mm_encoder=disabled
+    )
+    _declined(
+        config, match="encoder_data_parallel_size", multimodal_config=mm, tensor_parallel_size=2
+    )
 
 
 def test_encoder_cuda_graph_requires_a_supported_tower():
