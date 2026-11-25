@@ -660,6 +660,7 @@ def _make_mock_kv_cache_manager(num_seqs: int) -> MagicMock:
     # layout from this hook, so a plain (non-FP4) manager must not expose it.
     mock_kv_cache_manager.fp4_mla_layout = None
     mock_kv_cache_manager.mixed_precision_high_layers = {}
+    mock_kv_cache_manager.keeps_recurrent_state = False
     return mock_kv_cache_manager
 
 
