@@ -79,6 +79,16 @@ PAIR_KEY_GAIN = 2.75
 PAIR_HEADROOM = 2.0
 # FP8 PV: V is stored as E4M3 of v / v_scale * V8_SCALE (the top of the E4M3 range).
 V8_SCALE = 448.0
+# Key bias in the values: the queries are centered with this share of the mean query of their
+# KV head's group of query heads.
+GROUP_CENTER_SHARE = 0.75
+# Key bias in the values: every 16-element block of a key codeword takes the stored scale, out
+# of its largest magnitude times these factors, that rounds the block with the least squared
+# error.
+KEY_SCALE_FITS = (1.0, 0.875, 0.9375, 1.0625, 1.125)
+# Key bias in the values: rows behind the value channels of a key tile; the first two hold the
+# two E4M3 digits of V8_SCALE times the key's weight factor, the others are zero.
+SUM_ROWS = 16
 # Bias through the tensor core: width of the BF16 product that adds it to the scores, and
 # the bias of the keys that pad the last tile (finite, so that its products stay defined).
 SEED_WIDTH = 16
@@ -92,22 +102,39 @@ _E2M1_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _E2M1_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 
 
-def nvfp4_pack(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def nvfp4_pack(
+    x: torch.Tensor, fits: tuple[float, ...] = (1.0,)
+) -> tuple[torch.Tensor, torch.Tensor]:
     """NVFP4 along the last axis for |x| <= 1.
 
     Returns E2M1 values (same shape as x) and one stored E4M3 scale per 16 elements;
-    x ~= code * scale / SF_UNIT. Rounding is to nearest, ties to even.
+    x ~= code * scale / SF_UNIT. Rounding is to nearest, ties to even. The scale of a block is
+    its largest magnitude times the factor of `fits` that leaves the least squared rounding
+    error (the first of equally good ones).
     """
     width = x.shape[-1]
     blocks = F.pad(x, (0, -width % SF_VEC)).unflatten(-1, (-1, SF_VEC))
-    sf = (448 * blocks.abs().amax(-1, keepdim=True)).clamp(2**-9, 448)
-    sf = sf.to(torch.float8_e4m3fn).float()
-    values = blocks * (SF_UNIT / sf)
     mid = x.new_tensor(_E2M1_MIDPOINTS)
-    mag = values.abs().contiguous()
-    idx = torch.bucketize(mag, mid)
-    up = (idx < 7) & (mag == mid[idx.clamp_max(6)]) & (idx % 2 == 1)
-    code = values.sign() * x.new_tensor(_E2M1_LEVELS)[idx + up.long()]
+    code = sf = error = None
+    for fit in fits:
+        fit_sf = (448 * fit * blocks.abs().amax(-1, keepdim=True)).clamp(2**-9, 448)
+        fit_sf = fit_sf.to(torch.float8_e4m3fn).float()
+        values = blocks * (SF_UNIT / fit_sf)
+        mag = values.abs().contiguous()
+        idx = torch.bucketize(mag, mid)
+        up = (idx < 7) & (mag == mid[idx.clamp_max(6)]) & (idx % 2 == 1)
+        fit_code = values.sign() * x.new_tensor(_E2M1_LEVELS)[idx + up.long()]
+        if len(fits) == 1:
+            code, sf = fit_code, fit_sf
+            break
+        fit_error = (blocks - fit_code * fit_sf / SF_UNIT).square().sum(-1, keepdim=True)
+        if code is None:
+            code, sf, error = fit_code, fit_sf, fit_error
+        else:
+            better = fit_error < error
+            code = torch.where(better, fit_code, code)
+            sf = torch.where(better, fit_sf, sf)
+            error = torch.minimum(error, fit_error)
     return code.flatten(-2)[..., :width], sf.squeeze(-1)
 
 
@@ -132,16 +159,17 @@ def nvfp4_pack_pair_left(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, t
 
 
 def nvfp4_pack_pair_right(
-    x: torch.Tensor, gain: float = PAIR_EXACT_GAIN
+    x: torch.Tensor, gain: float = PAIR_EXACT_GAIN, fits: tuple[float, ...] = (1.0,)
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Two NVFP4 blocks of a right operand (|x| <= 1) along the last axis, both at
     1 / PAIR_HEADROOM of full scale: E2M1 values (..., 2 W) and stored scales (..., 2 W / 16).
 
-    The second block is the operand plus `gain` times what the first block rounded away."""
+    The second block is the operand plus `gain` times what the first block rounded away; both
+    blocks choose their scales among `fits` (see `nvfp4_pack`)."""
     x = x / PAIR_HEADROOM
-    code0, sf0 = nvfp4_pack(x)
+    code0, sf0 = nvfp4_pack(x, fits)
     first = nvfp4_unpack(code0, sf0)
-    code1, sf1 = nvfp4_pack(x + gain * (x - first))
+    code1, sf1 = nvfp4_pack(x + gain * (x - first), fits)
     return torch.cat((code0, code1), -1), torch.cat((sf0, sf1), -1)
 
 
@@ -178,6 +206,10 @@ class TefQuantized:
     and v_sf is empty.
 
     With `unit_scores`, q_mult * SCORE_STEPS * log2(e) / SF_UNIT**2 is an integer.
+
+    With `bias_in_values`, k_bias is zero: the weight of key j is exp(score) times a factor
+    of the key, at most 1, that multiplies the key's value row before it is scaled and cast;
+    key_digits is (B, S_k, H_k, 2), two E4M3 values whose sum is V8_SCALE times that factor.
     """
 
     q: torch.Tensor
@@ -197,6 +229,8 @@ class TefQuantized:
     pair: bool = False
     pv_fp8: bool = False
     unit_scores: bool = False
+    bias_in_values: bool = False
+    key_digits: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -221,6 +255,10 @@ class TefInputs:
 
     With `unit_scores`, q_mult is the integer row multiplier: the tensor-core score times it
     is the score in steps of 1 / SCORE_STEPS of a factor of two of the weight.
+
+    With `bias_in_values`, v4 is (B, H_k, D + SUM_ROWS, S_kp) E4M3 bytes: per KV head the D
+    value channels over the keys, then the two digits of the keys' weight factors and zero
+    rows; keys >= S_k are zero. The scores take no bias.
     """
 
     q: torch.Tensor
@@ -242,6 +280,7 @@ class TefInputs:
     pair: bool = False
     pv_fp8: bool = False
     unit_scores: bool = False
+    bias_in_values: bool = False
 
 
 def tef_quantize(
@@ -251,6 +290,7 @@ def tef_quantize(
     pair: bool = False,
     pv_fp8: bool = False,
     unit_scores: bool = False,
+    bias_in_values: bool = False,
 ) -> TefQuantized:
     """Quantize (B, S, H, D) queries, keys and values for the kernel.
 
@@ -269,9 +309,17 @@ def tef_quantize(
     With `unit_scores` (paired only) powers of two are taken out of the stored scales of the
     queries (per row) and of the keys (per KV head) so that a row's tensor-core score times an
     integer is its score in steps of 1 / SCORE_STEPS of a factor of two of the weight.
+
+    With `bias_in_values` (paired, FP8 values, unit scores) the scores need no bias: the
+    queries are centered with GROUP_CENTER_SHARE of the mean query of their KV head's group,
+    so the bias is one value per KV head and key, and its exponential multiplies the key's
+    value row and the key's weight in the denominator. The keys choose their scales among
+    KEY_SCALE_FITS.
     """
     if unit_scores and not pair:
         raise ValueError("unit_scores needs pair.")
+    if bias_in_values and not (pair and pv_fp8 and unit_scores):
+        raise ValueError("bias_in_values needs pair, pv_fp8 and unit_scores.")
     if not (q.dim() == k.dim() == v.dim() == 4):
         raise ValueError("Expected (B, S, H, D) queries, keys and values.")
     batch, _, heads_q, head_dim = q.shape
@@ -284,8 +332,16 @@ def tef_quantize(
     scale = head_dim**-0.5
     qf, kf, vf = q.float(), k.float(), v.float()
     qm = qf.mean(1, keepdim=True)
+    key_gain = None
     km = kf.mean(1, keepdim=True)
     kc = kf - km
+    if bias_in_values:
+        group_mean = qm.unflatten(2, (heads_k, group)).mean(3) * GROUP_CENTER_SHARE
+        qm = group_mean.repeat_interleave(group, 2)
+        # (B, S_k, H_k): the weight factor of each key, at most 1 per KV head.
+        key_bias = torch.einsum("bhd,bjhd->bjh", group_mean[:, 0], kc) * scale
+        key_gain = (key_bias - key_bias.amax(1, keepdim=True)).exp()
+        vf = vf * key_gain[..., None]
     qr, kr = _hadamard(qf - qm), _hadamard(kc)
 
     q_factor = qr.abs().amax(-1, keepdim=True).clamp_min(1e-30)
@@ -313,7 +369,9 @@ def tef_quantize(
             steps = steps * 2.0**out
         q_code, q_sf, qh = nvfp4_pack_pair_left(qr / q_factor * q_fold)
         qh = qh / q_fold
-        k_code, k_sf = nvfp4_pack_pair_right(kr / row_factor * k_fold, PAIR_KEY_GAIN)
+        k_code, k_sf = nvfp4_pack_pair_right(
+            kr / row_factor * k_fold, PAIR_KEY_GAIN, KEY_SCALE_FITS if bias_in_values else (1.0,)
+        )
         k_sf = (k_sf * (row_factor / k_factor)).to(torch.float8_e4m3fn).float()
         k_factor = k_factor * PAIR_HEADROOM
         if not pv_fp8:
@@ -337,6 +395,11 @@ def tef_quantize(
     ).sqrt()
     km_q = km.repeat_interleave(group, 2)
     kc_q = kc.repeat_interleave(group, 2)
+    key_digits = None
+    if key_gain is not None:
+        first = (key_gain * V8_SCALE).to(torch.float8_e4m3fn).float()
+        second = (key_gain * V8_SCALE - first).to(torch.float8_e4m3fn).float()
+        key_digits = torch.stack((first, second), -1)
     q_mult = q_factor * gain * k_factor.repeat_interleave(group, 2) * scale
     if steps is not None:
         row_mult = (steps * gain).round().clamp_min(1.0)
@@ -353,12 +416,14 @@ def tef_quantize(
         v_sf=v_sf,
         q_mult=q_mult.squeeze(-1),
         q_shift=(qf * km_q).sum(-1) * scale,
-        k_bias=torch.einsum("bhd,bjhd->bhj", qm[:, 0], kc_q) * scale,
+        k_bias=torch.einsum("bhd,bjhd->bhj", qm[:, 0], kc_q) * (0.0 if bias_in_values else scale),
         v_scale=v_scale,
         scale=scale,
         pair=pair,
         pv_fp8=pv_fp8,
         unit_scores=unit_scores,
+        bias_in_values=bias_in_values,
+        key_digits=key_digits,
     )
 
 
@@ -401,7 +466,13 @@ def tef_pack(quantized: TefQuantized) -> TefInputs:
     """Lay the quantized operands out for the kernel."""
     num_keys = quantized.k.shape[1]
     key_pad = -num_keys % TILE
-    if quantized.pv_fp8:
+    if quantized.bias_in_values:
+        # (B, H_k, D + SUM_ROWS, S_kp): value channels over the keys, then the digits.
+        rows = torch.cat((quantized.v_code, quantized.key_digits), -1).permute(0, 2, 3, 1)
+        v4 = F.pad(rows, (0, key_pad, 0, SUM_ROWS - 2)).contiguous()
+        v4 = v4.to(torch.float8_e4m3fn).view(torch.uint8)
+        v_sf = torch.zeros(1, dtype=torch.uint8, device=v4.device)
+    elif quantized.pv_fp8:
         v4 = quantized.v_code.to(torch.float8_e4m3fn).view(torch.uint8)
         v_sf = torch.zeros(1, dtype=torch.uint8, device=v4.device)
     elif quantized.pair:
@@ -437,6 +508,7 @@ def tef_pack(quantized: TefQuantized) -> TefInputs:
         pair=quantized.pair,
         pv_fp8=quantized.pv_fp8,
         unit_scores=quantized.unit_scores,
+        bias_in_values=quantized.bias_in_values,
     )
 
 
@@ -447,12 +519,14 @@ def tef_produce(
     pair: bool = False,
     pv_fp8: bool = False,
     unit_scores: bool = False,
+    bias_in_values: bool = False,
 ) -> TefInputs:
     """Everything the kernel reads for (B, S, H, D) BF16 queries, keys and values.
 
     The second version of the kernel takes inputs produced with `unit_scores`, the first
-    version inputs produced without."""
-    return tef_pack(tef_quantize(q, k, v, pair, pv_fp8, unit_scores))
+    version inputs produced without. `bias_in_values` (second version only) folds the bias of
+    the keys into the values, which saves the kernel one tensor-core product per key tile."""
+    return tef_pack(tef_quantize(q, k, v, pair, pv_fp8, unit_scores, bias_in_values))
 
 
 class _CacheKey(NamedTuple):
@@ -462,6 +536,7 @@ class _CacheKey(NamedTuple):
     tc_bias: bool
     exact_score_only: bool
     v2: bool
+    bias_in_values: bool
     is_persistent: bool
     out_dtype: torch.dtype
     gpu_arch_str: str
@@ -551,6 +626,8 @@ def cute_dsl_fmha_tef_fwd(
         raise ValueError("The second version takes paired inputs with FP8 P and V only.")
     if v2 != inputs.unit_scores:
         raise ValueError("Inputs with unit scores go to the second version, and only those.")
+    if inputs.bias_in_values and not v2:
+        raise ValueError("Inputs with the key bias in the values go to the second version.")
     expected = {
         "q": (inputs.q, torch.bfloat16, (batch, num_queries, heads_q, HEAD_DIM)),
         "k": (inputs.k, torch.bfloat16, (batch, num_keys, heads_k, ORIG_PITCH)),
@@ -575,6 +652,12 @@ def cute_dsl_fmha_tef_fwd(
     if inputs.pv_fp8:
         expected["v4"] = (inputs.v4, torch.uint8, (batch, num_keys, heads_k, HEAD_DIM))
         del expected["v_sf"]
+    if inputs.bias_in_values:
+        expected["v4"] = (
+            inputs.v4,
+            torch.uint8,
+            (batch, heads_k, HEAD_DIM + SUM_ROWS, keys_padded),
+        )
     if inputs.pair:
         # No exact keys: the kernel reads neither the original rows nor the exact-score terms.
         for name in ("k", "v_unit", "q_shift", "k_bias"):
@@ -622,6 +705,7 @@ def cute_dsl_fmha_tef_fwd(
         tc_bias,
         exact_score_only,
         v2,
+        inputs.bias_in_values,
         is_persistent,
         o.dtype,
         _get_gpu_arch(o.device),
@@ -629,13 +713,21 @@ def cute_dsl_fmha_tef_fwd(
     compiled = _COMPILE_CACHE.get(key)
     if compiled is None:
         logger.info(f"Compiling CuTe DSL TEF attention kernel for {key} ...")
-        kernel_class = BlackwellTefAttentionForwardV2 if v2 else BlackwellTefAttentionForward
-        compiled = cute.compile(
-            kernel_class(
+        if v2:
+            kernel = BlackwellTefAttentionForwardV2(
+                exact_keys,
+                is_persistent,
+                inputs.pair,
+                inputs.pv_fp8,
+                tc_bias,
+                exact_score_only,
+                bias_in_values=inputs.bias_in_values,
+            )
+        else:
+            kernel = BlackwellTefAttentionForward(
                 exact_keys, is_persistent, inputs.pair, inputs.pv_fp8, tc_bias, exact_score_only
-            ),
-            *launch_args,
-        )
+            )
+        compiled = cute.compile(kernel, *launch_args)
         _COMPILE_CACHE[key] = compiled
     compiled(*launch_args)
 
@@ -834,12 +926,13 @@ def bench_prepare(
     tc_bias: bool | None = None,
     exact_score_only: bool = False,
     v2: bool = False,
+    bias_in_values: bool = False,
 ) -> Callable[[], None]:
     """Prepare (B, S, H, D) BF16 inputs and return a function that issues only the kernel
     launch: `n` exact keys per tile, or the paired variant (then `n` must be 0)."""
     if q.shape[2:] != (num_heads, head_dim) or k.shape[2:] != (num_kv_heads, head_dim):
         raise ValueError(f"Inputs q {tuple(q.shape)}, k {tuple(k.shape)} do not match the heads.")
-    inputs = tef_produce(q, k, v, pair, pv_fp8, unit_scores=v2)
+    inputs = tef_produce(q, k, v, pair, pv_fp8, unit_scores=v2, bias_in_values=bias_in_values)
     out = torch.empty_like(q)
     return lambda: cute_dsl_fmha_tef_fwd(
         inputs, out, exact_keys=n, tc_bias=tc_bias, exact_score_only=exact_score_only, v2=v2

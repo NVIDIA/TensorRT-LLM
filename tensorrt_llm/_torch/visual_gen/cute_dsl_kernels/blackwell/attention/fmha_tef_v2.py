@@ -578,11 +578,17 @@ class BlackwellTefAttentionForwardV2:
         pv_fp8: bool = False,
         tc_bias: bool = False,
         exact_score_only: bool = False,
+        bias_in_values: bool = False,
     ):
         """
         :param exact_keys: keys per query row per 128-key tile whose score and value product
             are recomputed in FP32 from the original rows.
         :param is_persistent: one CTA per SM walking the work tiles, instead of one CTA per tile.
+        :param bias_in_values: the scores take no bias. The value tile of a KV head is
+            (head_dim + SUM_COLS) rows over its keys: the value channels, each key's row
+            already times the key's weight factor, then two rows whose sum is V8_SCALE times
+            that factor. The PV product then leaves the weighted row sums of P behind the
+            accumulator, and no product adds a bias to the scores.
         :param pair: every operand is two NVFP4 blocks along the contracted dimension
             (requires exact_keys = 0).
         :param pv_fp8: P and V are FP8 (E4M3) and the PV product is a dense FP8 product.
@@ -591,6 +597,7 @@ class BlackwellTefAttentionForwardV2:
         :param tc_bias: the tensor core adds k_bias to the scores (as the BF16 product of
             q_seed and k_bias16) instead of the softmax threads.
         """
+        self.bias_in_values = bias_in_values
         if exact_keys < 0 or exact_keys > 6:
             raise ValueError(f"exact_keys must be in [0, 6], got {exact_keys}")
         if pair and exact_keys != 0:
@@ -634,6 +641,9 @@ class BlackwellTefAttentionForwardV2:
         # (rows, keys, contracted head_dim) and (rows, channels, contracted keys)
         self.qk_mma_tiler = (TILE, TILE, self.qk_width)
         self.pv_mma_tiler = (TILE, self.head_dim, self.pv_width)
+        # Rows of a value tile: the value channels and, with the key bias in the values, the
+        # rows that give the weighted row sums of P.
+        self.v_rows = self.head_dim + (SUM_COLS if bias_in_values else 0)
         self.cluster_shape_mn = (1, 1)
 
         self.softmax0_warp_ids = (0, 1, 2, 3)
@@ -848,6 +858,15 @@ class BlackwellTefAttentionForwardV2:
                 v4_tensor.iterator,
                 cute.make_layout((d, s_k, heads), stride=(1, d * h_k, ((0, d), d * h_k * s_k))),
             )
+        if cutlass.const_expr(self.bias_in_values):
+            # Per KV head the value channels and the sum rows, each over the padded keys.
+            rows = d + SUM_COLS
+            v4 = cute.make_tensor(
+                v4_tensor.iterator,
+                cute.make_layout(
+                    (rows, s_kp, heads), stride=(s_kp, 1, ((0, rows * s_kp), rows * s_kp * h_k))
+                ),
+            )
         v_sf = cute.make_tensor(
             v_sf_tensor.iterator,
             blockscaled_utils.tile_atom_to_shape_SF((d, s_v, (h_k, b)), SF_VEC),
@@ -934,7 +953,9 @@ class BlackwellTefAttentionForwardV2:
         # The block of ones that the PV product reads as its columns behind the value channels:
         # at least as many bytes as the value rows of one K phase of the product (32 or 64
         # keys).
-        self.ones_elems = TILE * self.head_dim // 2 if self.shared_s else 128
+        self.ones_elems = (
+            TILE * self.head_dim // 2 if self.shared_s and not self.bias_in_values else 128
+        )
         ones_elems = self.ones_elems
 
         self.cluster_shape_mnk = (*self.cluster_shape_mn, 1)
@@ -951,6 +972,14 @@ class BlackwellTefAttentionForwardV2:
         v_smem_layout_staged = sm100_utils.make_smem_layout_b(
             pv_tiled_mma, self.pv_mma_tiler, self.p_dtype, self.kv_stage
         )
+        if cutlass.const_expr(self.bias_in_values):
+            # Rows of 128 keys, 128-byte swizzled in groups of eight rows: the B operand of a
+            # product that is wider than the helpers above build.
+            v_smem_layout_staged = cute.tile_to_shape(
+                tcgen05.make_smem_layout_atom(tcgen05.SmemLayoutAtomKind.K_SW128, self.p_dtype),
+                (self.v_rows, TILE, 1, self.kv_stage),
+                (0, 1, 2, 3),
+            )
         q_sf_smem_layout_staged = blockscaled_utils.make_smem_layout_sfa(
             qk_tiled_mma, self.qk_mma_tiler, SF_VEC, self.q_stage
         )
@@ -970,7 +999,7 @@ class BlackwellTefAttentionForwardV2:
         # K and V tiles alternate in the same staged buffers. With FP8 values and one NVFP4
         # block per key the V tile is the larger one, and the K stages sit at its pitch.
         k_buffer_size = cute.cosize(k_smem_layout_staged)
-        if cutlass.const_expr(self.pv_fp8 and not self.pair):
+        if cutlass.const_expr((self.pv_fp8 and not self.pair) or self.bias_in_values):
             v_tile_bytes = cute.size_in_bytes(
                 self.p_dtype, cute.select(v_smem_layout_staged, mode=[0, 1, 2])
             )
@@ -1022,9 +1051,14 @@ class BlackwellTefAttentionForwardV2:
             internal_type=cutlass.Int16,
         )
         v_smem_layout = cute.select(v_smem_layout_staged, mode=[0, 1, 2])
-        tma_atom_v, tma_tensor_v = cute.nvgpu.make_tiled_tma_atom_B(
-            tma_load_op, v4, v_smem_layout, self.pv_mma_tiler, pv_tiled_mma, cluster_shape
-        )
+        if cutlass.const_expr(self.bias_in_values):
+            tma_atom_v, tma_tensor_v = cute.nvgpu.cpasync.make_tiled_tma_atom(
+                cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp(), v4, v_smem_layout, (self.v_rows, TILE)
+            )
+        else:
+            tma_atom_v, tma_tensor_v = cute.nvgpu.make_tiled_tma_atom_B(
+                tma_load_op, v4, v_smem_layout, self.pv_mma_tiler, pv_tiled_mma, cluster_shape
+            )
         v_sf_smem_layout = cute.slice_(v_sf_smem_layout_staged, (None, None, None, 0))
         tma_atom_v_sf, tma_tensor_v_sf = cute.nvgpu.make_tiled_tma_atom_B(
             tma_load_op,
@@ -1628,7 +1662,9 @@ class BlackwellTefAttentionForwardV2:
         pv_thr_mma = pv_tiled_mma.get_slice(0)
         tSrQ = qk_thr_mma.make_fragment_A(sQ)
         tSrK = qk_thr_mma.make_fragment_B(sK)
-        tOrV = pv_thr_mma.make_fragment_B(sV)
+        tOrV = None
+        if cutlass.const_expr(not self.bias_in_values):
+            tOrV = pv_thr_mma.make_fragment_B(sV)
         # The block of ones as words: every byte is the E4M3 code of 1.
         ones_words = cute.make_tensor(
             cute.recast_ptr(storage.sOnes.data_ptr(), dtype=Int32),
@@ -1751,14 +1787,24 @@ class BlackwellTefAttentionForwardV2:
                 tKsKSF = cute.filter_zeros(tKsKSF)
                 tKgKSF_all = cute.filter_zeros(tKgKSF_all)
                 tKgKSF = tKgKSF_all[None, None, 0, sf_l_k]
-                gV = cute.flat_divide(mV4, cute.select(self.pv_mma_tiler, mode=[1, 2]))
-                tVsV, tVgV_all = cute.nvgpu.cpasync.tma_partition(
-                    tma_atom_v,
-                    0,
-                    cute.make_layout(1),
-                    cute.group_modes(sV, 0, 3),
-                    cute.group_modes(pv_thr_mma.partition_B(gV), 0, 3),
-                )
+                if cutlass.const_expr(self.bias_in_values):
+                    gV = cute.flat_divide(mV4, (self.v_rows, TILE))
+                    tVsV, tVgV_all = cute.nvgpu.cpasync.tma_partition(
+                        tma_atom_v,
+                        0,
+                        cute.make_layout(1),
+                        cute.group_modes(sV, 0, 3),
+                        cute.group_modes(gV, 0, 2),
+                    )
+                else:
+                    gV = cute.flat_divide(mV4, cute.select(self.pv_mma_tiler, mode=[1, 2]))
+                    tVsV, tVgV_all = cute.nvgpu.cpasync.tma_partition(
+                        tma_atom_v,
+                        0,
+                        cute.make_layout(1),
+                        cute.group_modes(sV, 0, 3),
+                        cute.group_modes(pv_thr_mma.partition_B(gV), 0, 3),
+                    )
                 tVgV = tVgV_all[None, 0, None, curr_block_coord[2]]
                 gVSF = cute.local_tile(
                     mVSF, cute.select(self.pv_mma_tiler, mode=[1, 2]), (None, None, None)
@@ -1938,7 +1984,15 @@ class BlackwellTefAttentionForwardV2:
             if cutlass.const_expr(self.own_sf):
                 qk_gate_0 = qk_sf_inplace_0_consumer
             pv_addrs0 = None
-            if cutlass.const_expr(self.shared_s):
+            if cutlass.const_expr(self.bias_in_values):
+                tmem_base = Int32(tmem_ptr.toint())
+                pv_addrs0 = (
+                    tmem_base + self.tmem_o0_offset,
+                    tmem_base + self.tmem_p0_offset,
+                    Int32(storage.sK.data_ptr().toint()),
+                    Int32(0),
+                )
+            if cutlass.const_expr(self.shared_s and not self.bias_in_values):
                 ones_lane = cute.arch.thread_idx()[0] % self.threads_per_warp
                 for w in cutlass.range_constexpr(self.ones_elems // 4 // self.threads_per_warp):
                     ones_words[w * self.threads_per_warp + ones_lane] = Int32(0x38383838)
@@ -2016,7 +2070,15 @@ class BlackwellTefAttentionForwardV2:
             if cutlass.const_expr(self.own_sf):
                 qk_gate_1 = qk_sf_inplace_1_consumer
             pv_addrs1 = None
-            if cutlass.const_expr(self.shared_s):
+            if cutlass.const_expr(self.bias_in_values):
+                tmem_base = Int32(tmem_ptr.toint())
+                pv_addrs1 = (
+                    tmem_base + self.tmem_o1_offset,
+                    tmem_base + self.tmem_p1_offset,
+                    Int32(storage.sK.data_ptr().toint()),
+                    Int32(0),
+                )
+            if cutlass.const_expr(self.shared_s and not self.bias_in_values):
                 ones_lane = cute.arch.thread_idx()[0] % self.threads_per_warp
                 for w in cutlass.range_constexpr(self.ones_elems // 4 // self.threads_per_warp):
                     ones_words[w * self.threads_per_warp + ones_lane] = Int32(0x38383838)
@@ -2367,7 +2429,11 @@ class BlackwellTefAttentionForwardV2:
                 mma_corr_producer, p_mma_consumer = self.mma_pv_stage(
                     pv_tiled_mma,
                     i > 1,
-                    (tOrPi, tOrV[None, None, None, v_handle.index], tOtOi),
+                    (
+                        tOrPi,
+                        None if self.bias_in_values else tOrV[None, None, None, v_handle.index],
+                        tOtOi,
+                    ),
                     (mma_corr_producer, p_mma_consumer),
                     (pv_addrs, v_handle.index),
                 )
@@ -2397,7 +2463,11 @@ class BlackwellTefAttentionForwardV2:
                 mma_corr_producer, p_mma_consumer = self.mma_pv_stage(
                     pv_tiled_mma,
                     kv_tiles > 2,
-                    (tOrPi, tOrV[None, None, None, v_handle.index], tOtOi),
+                    (
+                        tOrPi,
+                        None if self.bias_in_values else tOrV[None, None, None, v_handle.index],
+                        tOtOi,
+                    ),
                     (mma_corr_producer, p_mma_consumer),
                     (pv_addrs, v_handle.index),
                 )
@@ -2408,7 +2478,11 @@ class BlackwellTefAttentionForwardV2:
             mma_corr_producer, p_mma_consumer = self.mma_pv_stage(
                 pv_tiled_mma,
                 kv_tiles > 1,
-                (tOrPi, tOrV[None, None, None, v_handle.index], tOtOi),
+                (
+                    tOrPi,
+                    None if self.bias_in_values else tOrV[None, None, None, v_handle.index],
+                    tOtOi,
+                ),
                 (mma_corr_producer, p_mma_consumer),
                 (pv_addrs, v_handle.index),
             )
@@ -2443,7 +2517,8 @@ class BlackwellTefAttentionForwardV2:
             cute.copy(copy_q, sq[(None, None, None, None, q_index)], dq)
             cute.copy(copy_k, sk[(None, None, None, None, k_index)], dk)
             qk_gate.wait_and_advance()
-            cute.gemm(bias_mma, tStSi, tSrSeedi, tSrBias, tStSi)
+            if cutlass.const_expr(not self.bias_in_values):
+                cute.gemm(bias_mma, tStSi, tSrSeedi, tSrBias, tStSi)
         else:
             other_done.wait_and_advance()
             cute.gemm(bias_mma, tStSi, tSrSeedi, tSrBias, tStSi)
@@ -2457,7 +2532,8 @@ class BlackwellTefAttentionForwardV2:
             if cutlass.const_expr(not self.own_sf):
                 qk_gate.wait_and_advance()
             kphase = (None, None, c)
-            qk_tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+            # Without a bias product the first chunk opens the accumulator.
+            qk_tiled_mma.set(tcgen05.Field.ACCUMULATE, not self.bias_in_values or c != 0)
             cute.gemm(
                 qk_tiled_mma,
                 tStSi,
@@ -2491,7 +2567,31 @@ class BlackwellTefAttentionForwardV2:
         mma_corr_producer.advance()
         pi_handle = pi_mma_consumer.wait_and_advance()
         num_kphases = cute.size(tOrPi, mode=[2])
-        if cutlass.const_expr(self.shared_s):
+        if cutlass.const_expr(self.bias_in_values):
+            (o_addr, p_addr, stages_addr, _), v_index = raw_args
+            keys = TILE // num_kphases
+            # FP32 accumulator, E4M3 operands, both K-major, N, M.
+            idesc = (
+                (1 << 4)
+                | ((self.v_rows >> 3) << 17)
+                | ((TILE >> 4) << 24)
+                | ((1 << 29) if keys == 64 else 0)
+            )
+            v_addr = stages_addr + v_index * (self.v_rows * TILE)
+            first = _select_i32(whether_acc, 1, 0)
+            for kphase_idx in cutlass.range_constexpr(num_kphases):
+                # A K phase of the value tile starts `keys` bytes into its rows; the second
+                # address only sets the descriptor's unused leading offset to 16 bytes.
+                phase_addr = v_addr + kphase_idx * keys
+                _pv_with_sums(
+                    o_addr,
+                    p_addr + kphase_idx * (keys // 4),
+                    phase_addr,
+                    phase_addr + 16,
+                    first if kphase_idx == 0 else Int32(1),
+                    idesc,
+                )
+        elif cutlass.const_expr(self.shared_s):
             (o_addr, p_addr, stages_addr, ones_addr), v_index = raw_args
             keys = TILE // num_kphases
             # Four E4M3 codes of P per tensor-memory column; a value row is head_dim bytes.
@@ -3680,6 +3780,9 @@ class BlackwellTefAttentionForwardV2:
             rSum = cute.make_rmem_tensor(sum_shape, self.acc_dtype)
             cute.copy(sum_load, tLoadSum, rSum)
             o_scale = Float32(1.0 / V8_SCALE) / rSum[0]
+            if cutlass.const_expr(self.bias_in_values):
+                # The two sum columns hold the weighted row sum of P in units of V8_SCALE.
+                o_scale = Float32(1.0) / (rSum[0] + rSum[1])
         for i in cutlass.range_constexpr(self.head_dim // chunk):
             rO = cute.make_rmem_tensor(o_shape, self.acc_dtype)
             cute.copy(

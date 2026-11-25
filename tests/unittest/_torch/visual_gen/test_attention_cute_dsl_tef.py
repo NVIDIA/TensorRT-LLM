@@ -481,6 +481,44 @@ def test_second_version_is_as_accurate_as_the_first(shape) -> None:
     assert _total_error(second.double(), first.double()) < 2.0 * first_error + 1e-3
 
 
+@pytest.mark.parametrize(
+    "shape", [(1, 1100, 200, 64, 8), (2, 300, 520, 4, 2), (1, 257, 129, 6, 2), (1, 5, 3, 2, 1)]
+)
+@pytest.mark.parametrize("kind,slack", [("gaussian", 1.15), ("peaked", 1.15), ("offset", 1.6)])
+def test_key_bias_in_values_is_as_accurate(shape, kind, slack) -> None:
+    """Without the bias product the kernel is about as close to FP64 attention as with it.
+
+    The queries are then centered per group of query heads, not per head: with the "offset"
+    inputs, whose query heads each have a mean of their own, the error grows by up to half."""
+    _require_blackwell()
+    batch, queries, keys, heads_q, heads_k = shape
+    q, k, v = _inputs(kind, batch, queries, keys, heads_q, heads_k, seed=7)
+    exact = _attention_fp64(q, k, v)
+    outputs = []
+    for bias_in_values in (False, True):
+        inputs = tef_produce(q, k, v, True, True, unit_scores=True, bias_in_values=bias_in_values)
+        out = torch.empty_like(q)
+        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=0, v2=True)
+        torch.cuda.synchronize()
+        again = torch.empty_like(q)
+        cute_dsl_fmha_tef_fwd(inputs, again, exact_keys=0, v2=True)
+        torch.cuda.synchronize()
+        assert torch.equal(out, again)
+        outputs.append(out)
+    assert torch.isfinite(outputs[1].float()).all()
+    with_product = _total_error(outputs[0].double(), exact)
+    assert _total_error(outputs[1].double(), exact) < slack * with_product + 1e-3
+
+
+def test_key_bias_in_values_needs_the_second_version() -> None:
+    _require_blackwell()
+    q, k, v = _inputs("gaussian", 1, 130, 70, 2, 1, seed=2)
+    with pytest.raises(ValueError):
+        tef_quantize(q, k, v, pair=True, pv_fp8=True, bias_in_values=True)
+    with pytest.raises(ValueError):
+        tef_quantize(q, k, v, pair=True, unit_scores=True, bias_in_values=True)
+
+
 def test_versions_reject_each_others_inputs() -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", 1, 130, 70, 1, 1, seed=2)
