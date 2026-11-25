@@ -147,6 +147,7 @@ from ..kv_cache_stats import (
 from ..llm_request import (
     LlmRequest,
     LlmRequestState,
+    _has_media,
     get_draft_token_length,
     rewind_context_after_cache_drop,
 )
@@ -1512,7 +1513,7 @@ def _ensure_int64_cpu_tensor(values: Sequence[int] | torch.Tensor) -> torch.Tens
 _MM_RUN_METADATA_UNSET = object()
 
 
-def _resolve_multimodal_run_metadata(req: LlmRequest) -> Optional[_MmRunMetadata]:
+def _resolve_multimodal_run_metadata(req: LlmRequest) -> _MmRunMetadata:
     # Memoize on the request. Block reuse resolves this on the first context
     # chunk, again on every commit during chunked prefill, and on prefetch, yet
     # the result is a pure function of the request's immutable multimodal run
@@ -1554,8 +1555,10 @@ def _resolve_multimodal_run_metadata(req: LlmRequest) -> Optional[_MmRunMetadata
     run_lengths = req.multimodal_run_lengths
 
     if all(field is None for field in (item_run_cu_offsets, run_positions, run_lengths)):
-        req.py_mm_run_metadata = None
-        return None
+        # Older native callers describe each contiguous item by a start and length.
+        run_positions = req.multimodal_positions
+        run_lengths = req.multimodal_lengths
+        item_run_cu_offsets = range(len(run_positions) + 1)
 
     if item_run_cu_offsets is None or run_positions is None or run_lengths is None:
         raise ValueError(
@@ -1666,48 +1669,6 @@ def _augment_tokens_with_mm_run_metadata(
                 token_offset=item_token_offset,
                 uuid=uuid,
             )
-        )
-
-    return result
-
-
-def _augment_tokens_with_contiguous_mm_metadata(
-    vocab_size: int,
-    result: list[TokenIdExt],
-    multimodal_hashes: Sequence[Sequence[int]],
-    multimodal_uuids: Sequence[str | None] | None,
-    multimodal_positions: Sequence[int] | torch.Tensor,
-    multimodal_lengths: Sequence[int] | torch.Tensor,
-    chunk_start: int,
-    chunk_end: int,
-) -> list[TokenIdExt]:
-    # Legacy metadata assumes every item is one contiguous prompt span. Exact
-    # run metadata is preferred for video layouts that interleave text tokens.
-    positions = _ensure_int64_cpu_tensor(multimodal_positions)
-    lengths = _ensure_int64_cpu_tensor(multimodal_lengths)
-
-    item_ends = positions + lengths
-    overlap_mask = (item_ends > chunk_start) & (positions < chunk_end)
-    overlap_item_indices = torch.nonzero(overlap_mask).flatten()
-    for item_idx_tensor in overlap_item_indices:
-        item_idx = int(item_idx_tensor)
-        pos = positions[item_idx].item()
-        length = lengths[item_idx].item()
-        overlap_start = max(pos, chunk_start)
-        overlap_end = min(pos + length, chunk_end)
-        source_offset = overlap_start - pos
-        result_offset = overlap_start - chunk_start
-        overlap_length = overlap_end - overlap_start
-        result[result_offset : result_offset + overlap_length] = gen_multimodal_cache_key_tokens(
-            vocab_size,
-            _hash_to_digest(multimodal_hashes[item_idx]),
-            overlap_length,
-            token_offset=source_offset,
-            uuid=(
-                multimodal_uuids[item_idx]
-                if multimodal_uuids is not None and item_idx < len(multimodal_uuids)
-                else None
-            ),
         )
 
     return result
@@ -8586,14 +8547,18 @@ class KVCacheManagerV2(BaseResourceManager):
         is_sliced = chunk_start != 0 or chunk_end != len(tokens)
 
         if (
-            req.multimodal_hashes is None
+            not req.multimodal_hashes
             or req.multimodal_positions is None
             or req.multimodal_lengths is None
         ):
+            if _has_media(req):
+                raise ValueError(
+                    "KV block reuse requires a digest and token runs for each multimodal item"
+                )
             return tokens[chunk_start:chunk_end] if is_sliced else tokens
 
         # Reached only with block reuse on, since every caller gates on it, and
-        # only for a multimodal request. Both augment helpers below mint synthetic
+        # only for a multimodal request. The key generator below mints synthetic
         # ids above vocab_size, so a None here becomes a TypeError inside the key
         # generator; name the fix instead.
         if self.vocab_size is None:
@@ -8611,24 +8576,12 @@ class KVCacheManagerV2(BaseResourceManager):
         chunk = tokens[chunk_start:chunk_end]
         result: list[TokenIdExt] = chunk.tolist() if hasattr(chunk, "tolist") else list(chunk)
         run_metadata = _resolve_multimodal_run_metadata(req)
-        if run_metadata is not None:
-            return _augment_tokens_with_mm_run_metadata(
-                self.vocab_size,
-                result,
-                req.multimodal_hashes,
-                req.multimodal_uuids,
-                run_metadata,
-                chunk_start,
-                chunk_end,
-            )
-
-        return _augment_tokens_with_contiguous_mm_metadata(
+        return _augment_tokens_with_mm_run_metadata(
             self.vocab_size,
             result,
             req.multimodal_hashes,
             req.multimodal_uuids,
-            req.multimodal_positions,
-            req.multimodal_lengths,
+            run_metadata,
             chunk_start,
             chunk_end,
         )

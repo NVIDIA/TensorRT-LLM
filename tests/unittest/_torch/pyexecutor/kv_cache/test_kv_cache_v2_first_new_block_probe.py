@@ -118,7 +118,6 @@ class StubRequest:
         self.multimodal_item_run_cu_offsets = None
         self.multimodal_run_positions = None
         self.multimodal_run_lengths = None
-        self.py_mm_run_metadata = None
 
     def get_tokens(self, beam=0):
         return list(self._tokens)

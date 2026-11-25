@@ -104,6 +104,7 @@ from ..speculative.drafter import Drafter
 from ..speculative.spec_sampler_base import SpecSampler
 from ..speculative.speculation_gate import SpeculationGate
 from ..speculative.utils import get_static_draft_len, update_draft_len
+from . import llm_request
 from .adp_iter_stats import ADPIterStatsBuffer
 from .benchmark_request_stages import (BenchmarkRequestStage,
                                        parse_benchmark_request_stages)
@@ -9549,6 +9550,9 @@ class PyExecutor:
 
     def _validate_request(self, request: LlmRequest) -> None:
         request.raise_if_validation_failed()
+        if getattr(self, "enable_kv_cache_reuse",
+                   False) and llm_request._has_media(request):
+            llm_request._check_mm_identity(request, request.prompt_len)
 
         if getattr(self.model_engine, "_dspark_context_worker", False) is True:
             # Overlap can schedule another step before the context KV is sent.

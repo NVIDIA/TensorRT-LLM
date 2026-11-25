@@ -1618,6 +1618,86 @@ def test_qwen_raw_float_array_batch_rescale(dark_image_first):
 
 
 @pytest.mark.cpu_only
+def test_decode_mrope_requires_the_producer_image_digest() -> None:
+    from _torch.pyexecutor.test_py_executor import _make_admission_executor
+    from transformers.models.qwen2_vl.image_processing_qwen2_vl import Qwen2VLImageProcessor
+
+    from tensorrt_llm._torch.pyexecutor.llm_request import executor_request_to_llm_request
+    from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest, PythonRequestInputs
+    from tensorrt_llm.bindings import executor as binding
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+    from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs
+
+    processor, _ = _make_qwen_vl_embedding_processor("qwen2.5", [11, 12, 13])
+    processor.config.text_config.max_position_embeddings = 128
+    image_processor = Qwen2VLImageProcessor(patch_size=14, merge_size=2)
+    process = create_input_processor_with_hash(processor)
+    sampling = SamplingParams(max_tokens=1)
+    generation = DisaggregatedParams(request_type="generation_only")
+    llm = MagicMock(spec=BaseLLM)
+    llm._is_encoder_decoder_model.return_value = False
+    executor = _make_admission_executor(None, [])
+
+    def validate(inputs, handoff=generation):
+        ids, _, params, _ = BaseLLM._preprocess(llm, inputs, sampling, handoff)
+        record = params.multimodal_input if params else None
+        native = binding.Request(
+            input_token_ids=ids,
+            max_tokens=1,
+            type=binding.RequestType.REQUEST_TYPE_GENERATION_ONLY,
+            multimodal_input=record.to_binding(binding) if record else None,
+        )
+        payload = PythonRequestInputs(
+            multimodal_data=params.multimodal_data if params else None, disaggregated_params=handoff
+        )
+        executor._validate_request(
+            executor_request_to_llm_request(1, ExecutorRequest(native, payload), [], False)
+        )
+
+    digests = []
+    for color in ("red", "green"):
+        image = Image.new("RGB", (56, 56), color)
+        patches = image_processor(images=image, do_resize=False, return_tensors="pt")
+        image_tokens = int(patches["image_grid_thw"].prod()) // processor.spatial_merge_unit
+        processor.processor.return_value = {
+            **patches,
+            "input_ids": torch.tensor([[11, *([12] * image_tokens), 13]]),
+        }
+        ids, extra = process({"prompt": "image", "multi_modal_data": {"image": [image]}}, sampling)
+        assert ids == [11, 12, 12, 12, 12, 13]
+        record = extra["multimodal_input"]
+        digests.append(record.multimodal_hashes)
+        state = processor.export_decode_state(extra["multimodal_data"])
+        restored = processor.restore_decode_state(state, len(ids))
+        assert restored["mrope_config"]["mrope_position_deltas"].item() == -2
+
+        executor.enable_kv_cache_reuse = True
+        validate(ids)
+        validate(PreprocessedInputs(ids, MultimodalParams(record, restored)))
+        incomplete = PreprocessedInputs(ids, MultimodalParams(None, restored))
+        exported = MultimodalParams(None, restored)
+        exported.to_handle("multimodal_data")
+        try:
+            handles = exported.multimodal_data["mrope_config"]
+            handoff = DisaggregatedParams(
+                request_type="generation_only",
+                mrope_position_ids_handle=handles["mrope_position_ids"],
+                mrope_position_deltas_handle=handles["mrope_position_deltas"],
+            )
+            with pytest.raises(ValueError, match="eight-word digest"):
+                validate(incomplete)
+            with pytest.raises(ValueError, match="eight-word digest"):
+                validate(ids, handoff)
+            executor.enable_kv_cache_reuse = False
+            validate(incomplete)
+            validate(ids, handoff)
+        finally:
+            exported.release_handles()
+    assert digests[0] != digests[1]
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("model", ["qwen2.5", "qwen3"])
 @pytest.mark.parametrize(
     "sizes",

@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import atexit
+import copy
 import os
 import socket
 import threading
@@ -32,7 +33,7 @@ from transformers import PreTrainedTokenizerBase
 
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.checkpoint_format import CheckpointFormat
-from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.multimodal import MultimodalInput, MultimodalParams
 from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
 from tensorrt_llm.kv_hints import KvHintsInput
@@ -905,32 +906,17 @@ class BaseLLM:
             sampling_params.max_tokens = 1
             self._configure_bart_decoder_prefix(sampling_params)
 
-        if isinstance(inputs, PreprocessedInputs):
-            prompt_token_ids = inputs.prompt_token_ids
-            prompt = None
-            multimodal_params = inputs.multimodal_params
-            if multimodal_params is not None:
-                self._validate_prepared_media(multimodal_params)
-            preprocessed_encoder_input_token_ids = inputs.encoder_input_token_ids
-            if preprocessed_encoder_input_token_ids is not None:
-                preprocessed_encoder_input_token_ids = self._normalize_token_ids(
-                    preprocessed_encoder_input_token_ids,
-                    "inputs.encoder_input_token_ids")
-            encoder_input_token_ids = preprocessed_encoder_input_token_ids
-            if (encoder_input_token_ids is not None
-                    and self._is_encoder_decoder_model()):
-                prompt_token_ids = self._get_decoder_prompt_token_ids(
-                    sampling_params)
-        else:
-            (prompt_token_ids, prompt, multimodal_params,
-             encoder_input_token_ids) = self._preprocess(
-                 inputs,
-                 sampling_params,
-                 disaggregated_params,
-             )
+        (prompt_token_ids, prompt, multimodal_params,
+         encoder_input_token_ids) = self._preprocess(inputs, sampling_params,
+                                                     disaggregated_params)
 
         if (not self.args.mm_encoder_only and disaggregated_params is not None
-                and disaggregated_params.multimodal_input_layout is not None):
+                and disaggregated_params.multimodal_input_layout is not None
+                and multimodal_params is not None and
+            (multimodal_params.multimodal_input is not None
+             or "multimodal_embedding" in multimodal_params.multimodal_data)):
+            # The worker binds the occurrence from MultimodalParams. Its result
+            # snapshots the admitted context for the next worker.
             disaggregated_params = replace(disaggregated_params,
                                            multimodal_input_layout=None)
 
@@ -986,7 +972,7 @@ class BaseLLM:
 
     def _preprocess(
         self,
-        inputs: Optional[PromptInputs],
+        inputs: Optional[Union[PromptInputs, PreprocessedInputs]],
         sampling_params: SamplingParams,
         disaggregated_params: Optional[DisaggregatedParams] = None,
     ) -> Tuple[List[int], Optional[str], Optional[MultimodalParams],
@@ -999,6 +985,12 @@ class BaseLLM:
         Returns:
             `(prompt_token_ids, prompt, multimodal_params, encoder_input_token_ids)`
         """
+        prepared = inputs if isinstance(inputs, PreprocessedInputs) else None
+        if prepared is not None:
+            if prepared.multimodal_params is not None:
+                self._validate_prepared_media(prepared.multimodal_params)
+            inputs = prepared.prompt_token_ids
+
         if isinstance(inputs, dict):
             inputs = self._copy_prompt_inputs(inputs)
             if "encoder_inputs" in inputs:
@@ -1043,7 +1035,13 @@ class BaseLLM:
 
         # This branch is applicable for Encode --> Prefill handoff scenario,
         # in E/P/D/ and E/PD settings. Prefill worker executes this code path.
-        if is_mm_disagg:
+        if prepared is not None and not is_gen_only and (
+                not is_mm_disagg or
+            (prepared.multimodal_params is not None and "multimodal_embedding"
+             in prepared.multimodal_params.multimodal_data)):
+            prompt_token_ids = prepared.prompt_token_ids
+            multimodal_params = prepared.multimodal_params
+        elif is_mm_disagg:
             if not getattr(self.input_processor, "support_mm_disagg", False):
                 raise ValueError(
                     "Multimodal disaggregated inference is not supported for this model"
@@ -1113,27 +1111,21 @@ class BaseLLM:
                 mrope_config[
                     "mrope_position_deltas"] = disaggregated_params.mrope_position_deltas_handle
                 multimodal_data["mrope_config"] = mrope_config
+            if prepared is not None:
+                multimodal_params = prepared.multimodal_params
             if multimodal_data:
-                multimodal_params = MultimodalParams(
-                    multimodal_data=multimodal_data)
+                multimodal_params = replace(
+                    multimodal_params or MultimodalParams(),
+                    multimodal_data={**(multimodal_params.multimodal_data
+                                        if multimodal_params else {}), **multimodal_data})
         # This is the fast path for token IDs & MM data, as well as the slow path for text prompt and/or MM data,
         # for both encode or aggregated workers.
         elif "prompt" in inputs or ("prompt_token_ids" in inputs and
                                     (("multi_modal_data" in inputs
                                       or "multi_modal_embeddings" in inputs))):
             if 'multi_modal_data' in inputs:
-                # TODO: The current design uses a wrapper for existing input processor (input_processor_with_hash)
-                # to handle/add multimodal hashes, positions, and lengths. Now we only support image modality.
-                # In the future, we should refactor this to:
-                # 1. Extend support for more modalities and models
-                # 2. Decouple input processor into distinct phases (preprocessor (all preprocessing logics), vision model (fuse in model fwd), etc.
                 input_processor_with_hash = create_input_processor_with_hash(
-                    self.input_processor,
-                    encoder_cache_enabled=(
-                        self.args.multimodal_config is not None
-                        and self.args.multimodal_config.encoder_cache_max_bytes
-                        > 0),
-                )
+                    self.input_processor)
                 with nvtx_range_debug("input_processor_with_hash"):
                     prompt_token_ids, extra_processed_inputs = input_processor_with_hash(
                         inputs, sampling_params)
@@ -1187,6 +1179,48 @@ class BaseLLM:
             raise TypeError(
                 f"The inputs must be type str or list of int, but got {type(inputs)}"
             )
+
+        layout = disaggregated_params.multimodal_input_layout if disaggregated_params else None
+        if layout is not None:
+            mm_input = multimodal_params.multimodal_input if multimodal_params else None
+            hashes = disaggregated_params.multimodal_hashes
+            occurrence_fields = ("multimodal_positions", "multimodal_lengths",
+                                 "multimodal_item_run_cu_offsets",
+                                 "multimodal_run_positions",
+                                 "multimodal_run_lengths")
+            typed_layout = None
+            if prepared is not None and mm_input is not None and layout.item_types is not None:
+                typed_layout = self.input_processor.get_disagg_prefill_inputs(
+                    prompt_token_ids, multimodal_params)
+            if (prompt_token_ids != layout.prompt_token_ids
+                    or (typed_layout is not None and typed_layout != layout)
+                    or (mm_input is not None and any(
+                        getattr(mm_input, name) != getattr(layout, name)
+                        for name in occurrence_fields))):
+                if self.args.kv_cache_config.enable_block_reuse:
+                    raise ValueError(
+                        "Multimodal handoff differs from the processed prompt or item runs"
+                    )
+            elif (is_gen_only and mm_input is None and hashes is not None
+                  and self.args.kv_cache_config.enable_block_reuse):
+                supplied = MultimodalInput(multimodal_hashes=hashes,
+                                           **{
+                                               name: getattr(layout, name)
+                                               for name in occurrence_fields
+                                           })
+                multimodal_params = replace(
+                    multimodal_params or MultimodalParams(),
+                    multimodal_input=copy.deepcopy(supplied))
+
+        if prepared is not None:
+            encoder_ids = prepared.encoder_input_token_ids
+            if encoder_ids is not None:
+                encoder_ids = self._normalize_token_ids(
+                    encoder_ids, "inputs.encoder_input_token_ids")
+                if self._is_encoder_decoder_model():
+                    prompt_token_ids = self._get_decoder_prompt_token_ids(
+                        sampling_params)
+            return prompt_token_ids, prompt, multimodal_params, encoder_ids
 
         normalized_encoder_input_token_ids = None
         if self._is_encoder_decoder_model():
