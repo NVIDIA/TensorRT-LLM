@@ -82,6 +82,10 @@ V8_SCALE = 448.0
 # Key bias in the values: the queries are centered with this share of the mean query of their
 # KV head's group of query heads.
 GROUP_CENTER_SHARE = 0.75
+# Key bias in the values: the share shrinks per KV head until the bias of its keys spans at most
+# this much, so that the first E4M3 digit of V8_SCALE times every key's weight factor is a
+# normal number.
+KEY_BIAS_SPAN = math.log(V8_SCALE / 2.0**-6)
 # Key bias in the values: every 16-element block of a key codeword takes the stored scale, out
 # of its largest magnitude times these factors, that rounds the block with the least squared
 # error.
@@ -312,9 +316,9 @@ def tef_quantize(
 
     With `bias_in_values` (paired, FP8 values, unit scores) the scores need no bias: the
     queries are centered with GROUP_CENTER_SHARE of the mean query of their KV head's group,
-    so the bias is one value per KV head and key, and its exponential multiplies the key's
-    value row and the key's weight in the denominator. The keys choose their scales among
-    KEY_SCALE_FITS.
+    less where the bias of the KV head's keys would span more than KEY_BIAS_SPAN, so the bias
+    is one value per KV head and key, and its exponential multiplies the key's value row and
+    the key's weight in the denominator. The keys choose their scales among KEY_SCALE_FITS.
     """
     if unit_scores and not pair:
         raise ValueError("unit_scores needs pair.")
@@ -337,9 +341,13 @@ def tef_quantize(
     kc = kf - km
     if bias_in_values:
         group_mean = qm.unflatten(2, (heads_k, group)).mean(3) * GROUP_CENTER_SHARE
+        key_bias = torch.einsum("bhd,bjhd->bjh", group_mean[:, 0], kc) * scale
+        span = key_bias.amax(1) - key_bias.amin(1)
+        fit = (KEY_BIAS_SPAN / span.clamp_min(1e-30)).clamp_max(1.0)
+        group_mean = group_mean * fit[:, None, :, None]
+        key_bias = key_bias * fit[:, None]
         qm = group_mean.repeat_interleave(group, 2)
         # (B, S_k, H_k): the weight factor of each key, at most 1 per KV head.
-        key_bias = torch.einsum("bhd,bjhd->bjh", group_mean[:, 0], kc) * scale
         key_gain = (key_bias - key_bias.amax(1, keepdim=True)).exp()
         vf = vf * key_gain[..., None]
     qr, kr = _hadamard(qf - qm), _hadamard(kc)
@@ -811,6 +819,8 @@ def tef_prepare(
         unused_rows = empty((SEED_WIDTH,), torch.bfloat16)
         q_stats = empty((heads_q, queries_padded // TILE, 3, HEAD_DIM), torch.float32)
         k_stats = empty((heads_k, keys_padded // TILE, 3, HEAD_DIM), torch.float32)
+        q_head_stats = empty((heads_q, 3, HEAD_DIM), torch.float32)
+        bias_ends = empty((heads_k, 2), torch.float32)
         key = (group, _get_gpu_arch(device), True)
         kernels = _PREPARE_CACHE.get(key)
         for b in range(batch):
@@ -824,21 +834,44 @@ def tef_prepare(
                     (_cute_view(q[b]), _cute_view(q_stats), q_size, stream),
                 ),
                 (
-                    "statistics",
-                    None,
-                    (_cute_view(k[b]), _cute_view(k_stats), k_size, stream),
+                    "query_head_statistics",
+                    lambda: fmha_tef_prepare.TefPrepareQueryHeadStatistics(group),
+                    (
+                        _cute_view(q_stats),
+                        _cute_view(q_head_stats),
+                        _cute_view(bias_ends),
+                        q_size,
+                        stream,
+                    ),
+                ),
+                (
+                    "key_statistics",
+                    lambda: fmha_tef_prepare.TefPrepareKeyStatistics(group, GROUP_CENTER_SHARE),
+                    (
+                        _cute_view(k[b]),
+                        _cute_view(k_stats),
+                        _cute_view(q_head_stats),
+                        _cute_view(bias_ends),
+                        k_size,
+                        num_queries,
+                        stream,
+                    ),
                 ),
                 (
                     "centers",
-                    lambda: fmha_tef_prepare.TefPrepareCenters(group, GROUP_CENTER_SHARE),
+                    lambda: fmha_tef_prepare.TefPrepareCenters(
+                        group, GROUP_CENTER_SHARE, KEY_BIAS_SPAN
+                    ),
                     (
-                        _cute_view(q_stats),
+                        _cute_view(q_head_stats),
                         _cute_view(k_stats),
+                        _cute_view(bias_ends),
                         _cute_view(q_mean),
                         _cute_view(k_mean),
                         *maxima,
                         _cute_view(bias_max),
                         (num_queries, heads_q, num_keys, heads_k),
+                        scale,
                         stream,
                     ),
                 ),

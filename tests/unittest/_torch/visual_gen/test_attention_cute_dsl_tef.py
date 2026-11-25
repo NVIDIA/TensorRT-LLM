@@ -510,6 +510,28 @@ def test_key_bias_in_values_is_as_accurate(shape, kind, slack) -> None:
     assert _total_error(outputs[1].double(), exact) < slack * with_product + 1e-3
 
 
+@pytest.mark.parametrize("shape", [(1, 1100, 200, 64, 8), (2, 300, 520, 4, 2), (1, 257, 129, 6, 2)])
+def test_key_bias_in_values_keeps_every_key_with_a_wide_key_bias(shape) -> None:
+    """With the "dynamic_range" inputs the bias of a KV head's keys would span hundreds of
+    units of the exponent: the queries are centered less, every key keeps a weight factor
+    whose first digit is a normal E4M3 number, and the output is finite and no further from
+    FP64 attention than with the bias product."""
+    _require_blackwell()
+    batch, queries, keys, heads_q, heads_k = shape
+    q, k, v = _inputs("dynamic_range", batch, queries, keys, heads_q, heads_k, seed=7)
+    exact = _attention_fp64(q, k, v)
+    quantized = tef_quantize(q, k, v, True, True, unit_scores=True, bias_in_values=True)
+    assert quantized.key_digits[..., 0].min().item() >= 2.0**-6
+    errors = []
+    for inputs in (tef_produce(q, k, v, True, True, unit_scores=True), tef_pack(quantized)):
+        out = torch.empty_like(q)
+        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=0, v2=True)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out.float()).all()
+        errors.append(_total_error(out.double(), exact))
+    assert errors[1] < errors[0]
+
+
 def test_key_bias_in_values_needs_the_second_version() -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", 1, 130, 70, 2, 1, seed=2)
@@ -605,12 +627,14 @@ def test_prepare_kernels_match_the_torch_producer(shape) -> None:
 @pytest.mark.parametrize(
     "shape", [(1, 1100, 200, 64, 8), (2, 300, 520, 4, 2), (1, 70, 1, 2, 1), (1, 257, 129, 6, 2)]
 )
-def test_prepare_kernels_with_key_bias_in_values_match_the_torch_producer(shape) -> None:
+@pytest.mark.parametrize("kind", ["gaussian", "dynamic_range"])
+def test_prepare_kernels_with_key_bias_in_values_match_the_torch_producer(shape, kind) -> None:
     """Same as above for the operands that carry the key bias in the values; the value scale
-    also differs in its last bits through the exponential of the key bias."""
+    also differs in its last bits through the exponential of the key bias. With the
+    "dynamic_range" inputs the queries are centered less to bound the span of the key bias."""
     _require_blackwell()
     batch, queries, keys, heads_q, heads_k = shape
-    q, k, v = _inputs("gaussian", batch, queries, keys, heads_q, heads_k, seed=5)
+    q, k, v = _inputs(kind, batch, queries, keys, heads_q, heads_k, seed=5)
     want = tef_produce(q, k, v, True, True, unit_scores=True, bias_in_values=True)
     got = tef_prepare(q, k, v, bias_in_values=True)
     torch.cuda.synchronize()

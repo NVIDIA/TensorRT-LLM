@@ -191,6 +191,18 @@ def _sum_squares(values) -> Float32:
     return total[0] + total[1]
 
 
+def _dot(values, others) -> Float32:
+    """Sum of the products of two lists of values, accumulated along four chains."""
+    chains = [(Float32(0.0), Float32(0.0))] * 4
+    for i, (value, other) in enumerate(zip(_pairs(values), _pairs(others))):
+        chains[i % 4] = cute.arch.fma_packed_f32x2(value, other, chains[i % 4])
+    total = cute.arch.add_packed_f32x2(
+        cute.arch.add_packed_f32x2(chains[0], chains[1]),
+        cute.arch.add_packed_f32x2(chains[2], chains[3]),
+    )
+    return total[0] + total[1]
+
+
 def _bf16_bits(x: Float32) -> Int32:
     """BF16 encoding of an FP32 value (round to nearest even), in the low 16 bits."""
     bits = _bits(x)
@@ -901,17 +913,24 @@ class TefPrepareRotatedStatistics:
 
     @cute.kernel
     def kernel(self, x: cute.Tensor, stats: cute.Tensor, num_rows: Int32, num_heads: Int32):
+        self.reduce(utils.SmemAllocator(), x, stats, num_rows, num_heads)
+
+    def reduce(self, smem, x, stats, num_rows: Int32, num_heads: Int32, s_vector=None):
+        """Writes the statistics of this CTA's tile; returns the product of the thread's
+        rotated row with the 128 values of `s_vector` in shared memory, if given."""
         lane, _, _ = cute.arch.thread_idx()
         tile, head, _ = cute.arch.block_idx()
         tiles = (num_rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA
-        smem = utils.SmemAllocator()
         s_rows = smem.allocate_tensor(
             Float32, cute.make_layout(self.pitch * ROWS_PER_CTA), byte_alignment=16
         )
         row = tile * ROWS_PER_CTA + lane
         source_row = cutlass.select_(row < num_rows, row, num_rows - 1)
         rotated = _hadamard(_load_row(x.iterator + (source_row * num_heads + head) * HEAD_DIM))
-        for c in cutlass.range_constexpr(HEAD_DIM):
+        product = None
+        if s_vector is not None:
+            product = _dot(rotated, [s_vector[c] for c in range(HEAD_DIM)])
+        for c in range(HEAD_DIM):
             s_rows[lane * self.pitch + c] = rotated[c]
         cute.arch.sync_threads()
         # A row behind the last one repeats the last one (no effect on the extremes) and
@@ -929,38 +948,171 @@ class TefPrepareRotatedStatistics:
         stats[out] = total
         stats[out + HEAD_DIM] = smallest
         stats[out + 2 * HEAD_DIM] = largest
+        return product
 
 
-class TefPrepareCenters:
-    """From the rotated statistics of the queries and of the keys: per query head `share` of
-    the mean query of the head's group of `group` query heads, per KV head the mean key, and
-    per head the largest magnitude of its rows once centered with that vector and rotated.
-    One CTA per KV head for its query heads and one for its keys; a thread per channel and
-    per query head of the group. Also resets the largest key bias of every KV head."""
+class TefPrepareKeyStatistics(TefPrepareRotatedStatistics):
+    """The rotated statistics of the keys and, per KV head, the two ends of the products of
+    its keys with `share` of the mean query of its group of `group` query heads."""
 
     def __init__(self, group: int, share: float):
-        if group > GROUP_THREADS:
-            raise ValueError(f"A KV head serves at most {GROUP_THREADS} query heads")
         self.group = group
         self.share = share
 
     @cute.jit
     def __call__(
         self,
+        k: cute.Tensor,
+        stats: cute.Tensor,
+        q_head_stats: cute.Tensor,
+        ends: cute.Tensor,
+        problem_size: tuple[Int32, Int32],
+        query_rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        """q_head_stats: FP32 (H * group, 3, 128), the sums first; ends: FP32 (H, 2), raised to
+        the largest product and to the largest negated product."""
+        num_rows, num_heads = problem_size
+        tiles = (num_rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA
+        self.key_kernel(k, stats, q_head_stats, ends, num_rows, num_heads, query_rows).launch(
+            grid=[tiles, num_heads, 1], block=[ROWS_PER_CTA, 1, 1], stream=stream
+        )
+
+    @cute.kernel
+    def key_kernel(
+        self,
+        k: cute.Tensor,
+        stats: cute.Tensor,
+        q_head_stats: cute.Tensor,
+        ends: cute.Tensor,
+        num_rows: Int32,
+        num_heads: Int32,
+        query_rows: Int32,
+    ):
+        lane, _, _ = cute.arch.thread_idx()
+        tile, head, _ = cute.arch.block_idx()
+        smem = utils.SmemAllocator()
+        s_center = smem.allocate_tensor(Float32, cute.make_layout(HEAD_DIM), byte_alignment=16)
+        group_sum = Float32(0.0)
+        for g in cutlass.range_constexpr(self.group):
+            group_sum = group_sum + q_head_stats[(head * self.group + g) * (3 * HEAD_DIM) + lane]
+        s_center[lane] = group_sum * (Float32(self.share / self.group) / Float32(query_rows))
+        cute.arch.sync_threads()
+        product = self.reduce(smem, k, stats, num_rows, num_heads, s_center)
+        valid = tile * ROWS_PER_CTA + lane < num_rows
+        high = cute.arch.warp_redux_sync(
+            cutlass.select_(valid, product, Float32(-math.inf)), "fmax"
+        )
+        low = cute.arch.warp_redux_sync(
+            cutlass.select_(valid, Float32(0.0) - product, Float32(-math.inf)), "fmax"
+        )
+        if lane % 32 == 0:
+            cute.arch.atomic_fmax(ends.iterator + head * 2, high)
+            cute.arch.atomic_fmax(ends.iterator + head * 2 + 1, low)
+
+
+class TefPrepareQueryHeadStatistics:
+    """From the rotated statistics of the queries: per query head and rotated channel the sum,
+    the smallest and the largest value over its rows. One CTA per head; a thread per channel
+    and per share of the tiles. Also resets the ends of the key products of every KV head,
+    each serving `group` query heads."""
+
+    def __init__(self, group: int):
+        self.group = group
+
+    @cute.jit
+    def __call__(
+        self,
+        q_stats: cute.Tensor,
+        head_stats: cute.Tensor,
+        ends: cute.Tensor,
+        problem_size: tuple[Int32, Int32],
+        stream: cuda.CUstream,
+    ):
+        """q_stats: FP32 (H, tiles, 3, 128); head_stats: FP32 (H, 3, 128); ends: FP32
+        (H / group, 2)."""
+        num_rows, num_heads = problem_size
+        self.kernel(q_stats, head_stats, ends, num_rows).launch(
+            grid=[num_heads, 1, 1], block=[HEAD_DIM, GROUP_THREADS, 1], stream=stream
+        )
+
+    @cute.kernel
+    def kernel(
+        self, q_stats: cute.Tensor, head_stats: cute.Tensor, ends: cute.Tensor, num_rows: Int32
+    ):
+        channel, part, _ = cute.arch.thread_idx()
+        head, _, _ = cute.arch.block_idx()
+        smem = utils.SmemAllocator()
+        size = GROUP_THREADS * HEAD_DIM
+        s_sum = smem.allocate_tensor(Float32, cute.make_layout(size), byte_alignment=16)
+        s_low = smem.allocate_tensor(Float32, cute.make_layout(size), byte_alignment=16)
+        s_high = smem.allocate_tensor(Float32, cute.make_layout(size), byte_alignment=16)
+        tiles = (num_rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA
+        total = Float32(0.0)
+        smallest = Float32(math.inf)
+        largest = Float32(-math.inf)
+        for j in cutlass.range(part, tiles, GROUP_THREADS, unroll=8):
+            at = (head * tiles + j) * (3 * HEAD_DIM) + channel
+            total = total + q_stats[at]
+            smallest = cute.arch.fmin(smallest, q_stats[at + HEAD_DIM])
+            largest = cute.arch.fmax(largest, q_stats[at + 2 * HEAD_DIM])
+        slot = part * HEAD_DIM + channel
+        s_sum[slot] = total
+        s_low[slot] = smallest
+        s_high[slot] = largest
+        cute.arch.sync_threads()
+        if part == 0:
+            for g in cutlass.range_constexpr(1, GROUP_THREADS):
+                total = total + s_sum[g * HEAD_DIM + channel]
+                smallest = cute.arch.fmin(smallest, s_low[g * HEAD_DIM + channel])
+                largest = cute.arch.fmax(largest, s_high[g * HEAD_DIM + channel])
+            out = head * (3 * HEAD_DIM) + channel
+            head_stats[out] = total
+            head_stats[out + HEAD_DIM] = smallest
+            head_stats[out + 2 * HEAD_DIM] = largest
+            if channel < 2 and head % self.group == 0:
+                ends[head // self.group * 2 + channel] = Float32(-math.inf)
+
+
+class TefPrepareCenters:
+    """From the statistics of the query heads and the rotated statistics of the keys: per
+    query head `share` of the mean query of the head's group of `group` query heads, per KV
+    head the mean key, and per head the largest magnitude of its rows once centered with that
+    vector and rotated. The share of a KV head shrinks until the bias of its keys, `scale`
+    times their products with the center, spans at most `bias_span`. One CTA per KV head for
+    its query heads, a row of threads per head, and one for its keys, a row of threads per
+    share of the tiles. Also resets the largest key bias of every KV head."""
+
+    def __init__(self, group: int, share: float, bias_span: float):
+        if group > GROUP_THREADS:
+            raise ValueError(f"A KV head serves at most {GROUP_THREADS} query heads")
+        self.group = group
+        self.share = share
+        self.bias_span = bias_span
+
+    @cute.jit
+    def __call__(
+        self,
         q_stats: cute.Tensor,
         k_stats: cute.Tensor,
+        ends: cute.Tensor,
         q_center: cute.Tensor,
         k_mean: cute.Tensor,
         q_max: cute.Tensor,
         k_max: cute.Tensor,
         bias_max: cute.Tensor,
         problem_size: tuple[Int32, Int32, Int32, Int32],
+        scale: Float32,
         stream: cuda.CUstream,
     ):
+        """q_stats: FP32 (H * group, 3, 128), per query head; k_stats: FP32 (H, tiles, 3, 128);
+        ends: FP32 (H, 2), the largest product and the largest negated product of a KV head's
+        keys with `share` of its group's mean query."""
         query_rows, _, key_rows, key_heads = problem_size
         self.kernel(
             q_stats,
             k_stats,
+            ends,
             q_center,
             k_mean,
             q_max,
@@ -969,13 +1121,15 @@ class TefPrepareCenters:
             query_rows,
             key_rows,
             key_heads,
-        ).launch(grid=[2 * key_heads, 1, 1], block=[HEAD_DIM, self.group, 1], stream=stream)
+            scale,
+        ).launch(grid=[2 * key_heads, 1, 1], block=[HEAD_DIM, GROUP_THREADS, 1], stream=stream)
 
     @cute.kernel
     def kernel(
         self,
         q_stats: cute.Tensor,
         k_stats: cute.Tensor,
+        ends: cute.Tensor,
         q_center: cute.Tensor,
         k_mean: cute.Tensor,
         q_max: cute.Tensor,
@@ -984,82 +1138,102 @@ class TefPrepareCenters:
         query_rows: Int32,
         key_rows: Int32,
         key_heads: Int32,
+        scale: Float32,
     ):
         channel, member, _ = cute.arch.thread_idx()
         index, _, _ = cute.arch.block_idx()
         smem = utils.SmemAllocator()
-        s_sum = smem.allocate_tensor(
-            Float32, cute.make_layout(self.group * HEAD_DIM), byte_alignment=16
-        )
-        s_low = smem.allocate_tensor(
-            Float32, cute.make_layout(self.group * HEAD_DIM), byte_alignment=16
-        )
-        s_high = smem.allocate_tensor(
-            Float32, cute.make_layout(self.group * HEAD_DIM), byte_alignment=16
+        size = GROUP_THREADS * HEAD_DIM
+        s_sum = smem.allocate_tensor(Float32, cute.make_layout(size), byte_alignment=16)
+        s_low = smem.allocate_tensor(Float32, cute.make_layout(size), byte_alignment=16)
+        s_high = smem.allocate_tensor(Float32, cute.make_layout(size), byte_alignment=16)
+        s_top = smem.allocate_tensor(
+            Float32, cute.make_layout(GROUP_THREADS * (HEAD_DIM // 32)), byte_alignment=16
         )
         s_center = smem.allocate_tensor(Float32, cute.make_layout(HEAD_DIM), byte_alignment=16)
+        s_plain = smem.allocate_tensor(Float32, cute.make_layout(HEAD_DIM), byte_alignment=16)
         of_queries = index < key_heads
         kv_head = cutlass.select_(of_queries, index, index - key_heads)
-        # The CTA of the keys has one head: only its first row of threads works.
-        members = cutlass.select_(of_queries, Int32(self.group), Int32(1))
-        active = member < members
-        rows = cutlass.select_(of_queries, query_rows, key_rows)
-        tiles = (rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA
-        head = kv_head * members + member
+        tiles = (key_rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA
+        head = kv_head * self.group + member
         slot = member * HEAD_DIM + channel
+        # A row of threads holds a query head's statistics, or those of its share of the
+        # tiles of the keys; rows without a query head hold nothing.
         total = Float32(0.0)
         smallest = Float32(math.inf)
         largest = Float32(-math.inf)
-        if active:
-            if of_queries:
-                for j in cutlass.range(0, tiles, 1, unroll=16):
-                    at = (head * tiles + j) * (3 * HEAD_DIM) + channel
-                    total = total + q_stats[at]
-                    smallest = cute.arch.fmin(smallest, q_stats[at + HEAD_DIM])
-                    largest = cute.arch.fmax(largest, q_stats[at + 2 * HEAD_DIM])
-            else:
-                for j in cutlass.range(0, tiles, 1, unroll=16):
-                    at = (head * tiles + j) * (3 * HEAD_DIM) + channel
-                    total = total + k_stats[at]
-                    smallest = cute.arch.fmin(smallest, k_stats[at + HEAD_DIM])
-                    largest = cute.arch.fmax(largest, k_stats[at + 2 * HEAD_DIM])
-            s_sum[slot] = total
+        if of_queries:
+            if member < self.group:
+                at = head * (3 * HEAD_DIM) + channel
+                total = q_stats[at]
+                smallest = q_stats[at + HEAD_DIM]
+                largest = q_stats[at + 2 * HEAD_DIM]
+        else:
+            for j in cutlass.range(member, tiles, GROUP_THREADS, unroll=8):
+                at = (kv_head * tiles + j) * (3 * HEAD_DIM) + channel
+                total = total + k_stats[at]
+                smallest = cute.arch.fmin(smallest, k_stats[at + HEAD_DIM])
+                largest = cute.arch.fmax(largest, k_stats[at + 2 * HEAD_DIM])
+        s_sum[slot] = total
+        s_low[slot] = smallest
+        s_high[slot] = largest
         cute.arch.sync_threads()
-        # The rotated center: the share of the mean over the rows of all the heads.
+        # The rotated center: the share of the mean over the rows of all the heads. The keys
+        # of a KV head are one head: its rows of threads combine.
         center = Float32(0.0)
-        for g in cutlass.range_constexpr(self.group):
-            if g < members:
-                center = center + s_sum[g * HEAD_DIM + channel]
-        share = cutlass.select_(of_queries, Float32(self.share / self.group), Float32(1.0))
-        center = center * (
-            share / cutlass.select_(of_queries, Float32(query_rows), Float32(key_rows))
+        key_low = Float32(math.inf)
+        key_high = Float32(-math.inf)
+        for g in cutlass.range_constexpr(GROUP_THREADS):
+            center = center + s_sum[g * HEAD_DIM + channel]
+            key_low = cute.arch.fmin(key_low, s_low[g * HEAD_DIM + channel])
+            key_high = cute.arch.fmax(key_high, s_high[g * HEAD_DIM + channel])
+        span = cute.arch.fmax((ends[kv_head * 2] + ends[kv_head * 2 + 1]) * scale, Float32(1e-30))
+        fit = cute.arch.fmin(Float32(self.bias_span) / span, Float32(1.0))
+        center = center * cutlass.select_(
+            of_queries,
+            Float32(self.share / self.group) * fit / Float32(query_rows),
+            Float32(1.0) / Float32(key_rows),
         )
+        smallest = cutlass.select_(of_queries, smallest, key_low)
+        largest = cutlass.select_(of_queries, largest, key_high)
         if member == 0:
             s_center[channel] = center
-        if active:
-            s_low[slot] = cute.arch.fmax(largest - center, center - smallest)
+        # The largest magnitude of this head's centered, rotated rows: over each warp's
+        # channels, then over the warps of the row of threads.
+        warp_top = cute.arch.warp_redux_sync(
+            cute.arch.fmax(largest - center, center - smallest), "fmax"
+        )
+        if channel % 32 == 0:
+            s_top[member * (HEAD_DIM // 32) + channel // 32] = warp_top
         cute.arch.sync_threads()
-        if active and channel == 0:
-            # The largest magnitude of this head's centered, rotated rows.
+        if channel == 0:
             top = Float32(0.0)
-            for c in cutlass.range(0, HEAD_DIM, 1, unroll=8):
-                top = cute.arch.fmax(top, s_low[member * HEAD_DIM + c])
+            for w in cutlass.range_constexpr(HEAD_DIM // 32):
+                top = cute.arch.fmax(top, s_top[member * (HEAD_DIM // 32) + w])
             if of_queries:
-                q_max[head] = top
-            else:
-                k_max[head] = top
-                bias_max[head] = Float32(-math.inf)
-        if channel == 0 and member == 0:
-            # Back from the rotated channels: the transform is its own inverse.
-            plain = _hadamard([s_center[c] for c in range(HEAD_DIM)])
-            for c in cutlass.range_constexpr(HEAD_DIM):
-                s_high[c] = plain[c]
-        cute.arch.sync_threads()
-        if active:
-            if of_queries:
-                q_center[head * HEAD_DIM + channel] = s_high[channel]
-            else:
-                k_mean[head * HEAD_DIM + channel] = s_high[channel]
+                if member < self.group:
+                    q_max[head] = top
+            elif member == 0:
+                k_max[kv_head] = top
+                bias_max[kv_head] = Float32(-math.inf)
+        # Back from the rotated channels: the transform is its own inverse. The first row of
+        # threads runs its stages, a thread per channel, between the two copies of the center.
+        for stage in cutlass.range_constexpr(HEAD_DIM.bit_length() - 1):
+            stride = 1 << stage
+            source, target = (s_center, s_plain) if stage % 2 == 0 else (s_plain, s_center)
+            if member == 0:
+                first = source[channel & (HEAD_DIM - 1 - stride)]
+                second = source[channel | stride]
+                target[channel] = cutlass.select_(
+                    (channel & stride) == 0, first + second, first - second
+                )
+            cute.arch.sync_threads()
+        plain = s_plain[channel] * Float32(1.0 / math.sqrt(HEAD_DIM))
+        if of_queries:
+            if member < self.group:
+                q_center[head * HEAD_DIM + channel] = plain
+        elif member == 0:
+            k_mean[kv_head * HEAD_DIM + channel] = plain
 
 
 class TefPrepareFittedKeys(_HeadStatistics):
