@@ -428,6 +428,33 @@ def test_media_capability_rejects_a_registered_non_callable_processor(monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["preparation", "media"])
+async def test_decode_requires_both_context_identity_and_media_under_reuse(image_llm, missing):
+    capability_llm, _ = image_llm
+    llm = _ImageLlm(capability_llm.input_processor, capability_llm._hf_model_config)
+    llm.args.kv_cache_config = SimpleNamespace(enable_block_reuse=True)
+    request = generation_pb2.GenerateRequest(
+        model="image-model", request_id="decode", prompt="<image_1>"
+    )
+    request.kv.session.session_id = "42"
+    request.kv.session.attributes_struct.update({"ctx_info_endpoint": "tcp://localhost:1234"})
+    if missing == "preparation":
+        request.media.add(
+            modality=generation_pb2.MODALITY_IMAGE, url="https://example.invalid/input"
+        )
+    else:
+        request.kv.session.attributes_struct.update({"trtllm_decode_preparation": "{}"})
+
+    service = OpenEngineInferenceServicer(llm, "image-model")
+    context = FakeServicerContext()
+    with pytest.raises(AbortError, match="prepared media identity"):
+        async for _ in service.Generate(request, context):
+            pass
+    assert context.abort_code == grpc.StatusCode.INVALID_ARGUMENT
+    assert llm.generate_kwargs is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("compatible", [False, True])
 async def test_prompt_validation_token_ids_are_reused_only_on_compatible_paths(
     image_llm, monkeypatch, compatible

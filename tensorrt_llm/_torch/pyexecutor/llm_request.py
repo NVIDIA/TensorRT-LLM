@@ -15,9 +15,11 @@ from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.bindings import executor as tllm_executor
 from tensorrt_llm.executor.result import SimpleTokenLogprobs, TokenLogprobs
-from tensorrt_llm.inputs.multimodal import (MultimodalEncoderRequestState,
-                                            MultimodalParams,
-                                            get_multimodal_item_metadata)
+from tensorrt_llm.inputs.multimodal import (_MM_METADATA_ONLY_KEYS,
+                                            MultimodalEncoderRequestState,
+                                            MultimodalInput, MultimodalParams,
+                                            get_multimodal_item_metadata,
+                                            validate_mm_inputs)
 from tensorrt_llm.kv_hints.protocol import KvHintsSnapshot
 from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import EmbeddingBias, LogprobMode
@@ -1914,6 +1916,147 @@ def _normalize_embedding_bias(embedding_bias: torch.Tensor | None,
 
     return tuple([(idx, val) for idx, val in enumerate(embedding_bias_list)
                   if val != 0])
+
+
+def _has_media_payload(value: Any) -> bool:
+    if isinstance(value, torch.Tensor):
+        return value.numel() > 0
+    if isinstance(value, np.ndarray):
+        return value.size > 0
+    if isinstance(value, dict):
+        return any(_has_media_payload(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_has_media_payload(item) for item in value)
+    return value is not None
+
+
+def _has_media(req: LlmRequest) -> bool:
+    """Recognize decoder media even when only a producer handoff survives."""
+    if getattr(req, "multimodal_hashes", None) is not None:
+        return True
+    data = getattr(req, "py_multimodal_data", None) or {}
+    params = getattr(req, "py_disaggregated_params", None)
+    if getattr(req, "is_generation_only_request", False):
+        # Decode can receive just the media positions or their shared handles.
+        if (data.get("mrope_config") or req.multimodal_positions
+                or req.multimodal_lengths or req.multimodal_run_positions
+                or req.multimodal_run_lengths
+                or any(req.multimodal_item_run_cu_offsets or ())):
+            return True
+        if params is not None and (params.mrope_position_ids_handle is not None
+                                   or params.mrope_position_deltas_handle
+                                   is not None):
+            return True
+    if data:
+        # A prepared decoder may have only the per-item geometry or embedding
+        # mask left. Text-only preparation can carry an all-zero mask.
+        cumsum = data.get("multimodal_embed_mask_cumsum")
+        if data.get("multimodal_embedding_metadata") or (
+                cumsum is not None and torch.as_tensor(cumsum).any()):
+            return True
+        audio = data.get("audio")
+        if isinstance(audio,
+                      dict) and audio.get("encoder_input_features") is not None:
+            # Whisper's input belongs to the encoder, outside decoder KV reuse.
+            data = {k: v for k, v in data.items() if k != "audio"}
+        else:
+            metadata = get_multimodal_item_metadata(data)
+            if metadata is not None and metadata.item_refs:
+                return True
+        if any(
+                _has_media_payload(value) for key, value in data.items()
+                if key not in _MM_METADATA_ONLY_KEYS):
+            return True
+    return params is not None and any((
+        params.multimodal_positions,
+        params.multimodal_lengths,
+        params.multimodal_hashes,
+        params.multimodal_embedding_handles,
+        params.multimodal_input_layout,
+    ))
+
+
+def _check_mm_identity(req: LlmRequest, prompt_len: int) -> None:
+    """Check a decoder media occurrence before admitting it to KV block reuse."""
+    hashes = req.multimodal_hashes
+    if not hashes or any(len(digest) != 8 for digest in hashes):
+        raise ValueError(
+            "KV block reuse requires an eight-word digest per multimodal item")
+    positions = req.multimodal_positions
+    lengths = req.multimodal_lengths
+    offsets = req.multimodal_item_run_cu_offsets
+    starts = req.multimodal_run_positions
+    sizes = req.multimodal_run_lengths
+    if offsets is None or starts is None or sizes is None:
+        raise ValueError("KV block reuse requires exact multimodal token runs")
+    # The native request accepts direct binding inputs as well as processor output.
+    MultimodalInput.from_components(hashes,
+                                    positions,
+                                    lengths,
+                                    mm_item_run_cu_offsets=offsets,
+                                    mm_run_positions=starts,
+                                    mm_run_lengths=sizes)
+    validate_mm_inputs(req.get_tokens_view(0), hashes, positions, lengths)
+    if (positions != [starts[i] for i in offsets[:-1]]
+            or any(start + size > following
+                   for start, size, following in zip(starts, sizes, starts[1:]))
+            or starts[-1] + sizes[-1] > prompt_len):
+        raise ValueError(
+            "Multimodal token runs must follow prompt order within the prompt")
+
+    data = req.py_multimodal_data or {}
+    embedding_metadata = data.get("multimodal_embedding_metadata")
+    if embedding_metadata and len(embedding_metadata) != len(hashes):
+        raise ValueError(
+            "Multimodal embedding metadata must match the number of digests")
+    metadata = get_multimodal_item_metadata(data)
+    if metadata is not None:
+        metadata.validate()
+        if len(metadata.item_refs) != len(hashes):
+            raise ValueError(
+                "Multimodal item count does not match the number of digests")
+    params = req.py_disaggregated_params
+    if params is not None:
+        if any(supplied is not None and supplied != bound
+               for supplied, bound in ((params.multimodal_hashes, hashes),
+                                       (params.multimodal_positions, positions),
+                                       (params.multimodal_lengths, lengths))):
+            raise ValueError(
+                "Multimodal handoff differs from the bound identity")
+        handles = params.multimodal_embedding_handles
+        if handles is not None and len(handles) != len(hashes):
+            raise ValueError(
+                "Multimodal embedding handles must match the number of digests")
+
+    # Framing offsets index all owned tokens, including the framing tokens.
+    specials = data.get("special_token_offsets")
+    if specials is None:
+        specials = []
+    if len(specials) and (specials[0] < 0 or specials[-1] >= sum(lengths)
+                          or any(a >= b
+                                 for a, b in zip(specials, specials[1:]))):
+        raise ValueError(
+            "Multimodal framing offsets must identify distinct tokens in prompt order"
+        )
+    if metadata is not None and metadata.output_embedding_lengths is not None:
+        item_ends = np.cumsum(lengths)
+        embedding_ends = item_ends - np.searchsorted(specials, item_ends)
+        if not np.array_equal(embedding_ends,
+                              np.cumsum(metadata.output_embedding_lengths)):
+            raise ValueError(
+                "Multimodal token ownership differs from the item embedding counts"
+            )
+
+    cumsum = data.get("multimodal_embed_mask_cumsum")
+    if cumsum is not None:
+        slots = np.zeros(prompt_len, dtype=bool)
+        for start, size in zip(starts, sizes):
+            slots[start:start + size] = True
+        if len(specials):
+            slots[np.flatnonzero(slots)[specials]] = False
+        if not np.array_equal(cumsum, slots.cumsum()):
+            raise ValueError(
+                "Multimodal token runs do not cover the prompt embedding slots")
 
 
 def executor_request_to_llm_request(

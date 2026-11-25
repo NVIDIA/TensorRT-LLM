@@ -13,13 +13,14 @@ from typing import Any
 import numpy as np
 from google.protobuf import struct_pb2
 
-from tensorrt_llm.inputs.model_config import resolve_top_level_model_type
 from tensorrt_llm.inputs.multimodal import (
     MultimodalInput,
     MultimodalParams,
     _validate_media_io_kwargs,
 )
 from tensorrt_llm.llmapi.llm import PreprocessedInputs
+
+from .capabilities import _loaded_model_type
 
 _DECODE_PREPARATION_KEY = "trtllm_decode_preparation"
 _MAX_DECODE_PREPARATION_BYTES = 2 * 1024 * 1024
@@ -37,10 +38,12 @@ def _input_digest(request: Any) -> str:
 
 def _config_digest(llm: Any) -> str:
     processor = llm.input_processor
-    config = processor.config.to_dict()
+    model_config = getattr(processor, "config", None) or getattr(llm, "_hf_model_config", None)
+    config = model_config.to_dict() if hasattr(model_config, "to_dict") else {}
     config.pop("_name_or_path", None)
-    image_processor = getattr(processor.processor, "image_processor", None)
-    media_io_kwargs = processor.get_preferred_media_io_kwargs()
+    image_processor = getattr(getattr(processor, "processor", None), "image_processor", None)
+    media_io = getattr(processor, "get_preferred_media_io_kwargs", None)
+    media_io_kwargs = media_io() if media_io else {}
     _validate_media_io_kwargs(media_io_kwargs)
     identity = {
         "model": config,
@@ -54,21 +57,26 @@ def _config_digest(llm: Any) -> str:
 def _decode_preparation(
     request: Any, llm: Any, capture: dict, preprocessed: PreprocessedInputs | None = None
 ) -> str | None:
-    if not capture:
+    params = getattr(preprocessed, "multimodal_params", None)
+    mm_input = params.multimodal_input if params is not None else None
+    if capture:
+        tokens = capture["prompt_token_ids"]
+    elif preprocessed is not None and mm_input is not None:
+        tokens = preprocessed.prompt_token_ids
+    else:
         return None
     payload = {
         "version": 1,
-        "model_type": resolve_top_level_model_type(llm.input_processor.config),
+        "model_type": _loaded_model_type(llm),
         "input_digest": _input_digest(request),
         "config_digest": _config_digest(llm),
-        "state": capture["state"],
+        "state": capture.get("state", {}),
         "prompt_token_ids_u32le": base64.b64encode(
-            np.asarray(capture["prompt_token_ids"], dtype="<u4").tobytes()
+            np.asarray(tokens, dtype="<u4").tobytes()
         ).decode("ascii"),
     }
-    params = getattr(preprocessed, "multimodal_params", None)
-    if params is not None and params.multimodal_input is not None:
-        payload["multimodal_input"] = asdict(params.multimodal_input)
+    if mm_input is not None:
+        payload["multimodal_input"] = asdict(mm_input)
     wire_value = struct_pb2.Value(
         string_value=json.dumps(payload, separators=(",", ":"), allow_nan=False)
     )
@@ -77,7 +85,9 @@ def _decode_preparation(
     return wire_value.string_value
 
 
-def _prepared_decode_from_request(request: Any, llm: Any) -> PreprocessedInputs | None:
+def _prepared_decode_from_request(
+    request: Any, llm: Any, preprocessed: PreprocessedInputs | None = None
+) -> PreprocessedInputs | None:
     if not request.HasField("kv") or not request.kv.HasField("session"):
         return None
     attrs = request.kv.session.attributes_struct
@@ -99,7 +109,7 @@ def _prepared_decode_from_request(request: Any, llm: Any) -> PreprocessedInputs 
         raise ValueError("prepared decode metadata version must be a number")
     if version != 1:
         return None  # An unknown version retains the ordinary media preparation path.
-    if payload.get("model_type") != resolve_top_level_model_type(llm.input_processor.config):
+    if payload.get("model_type") != _loaded_model_type(llm):
         raise ValueError("prepared decode metadata belongs to another model type")
     if payload.get("input_digest") != _input_digest(request):
         raise ValueError("prepared decode metadata does not match the request inputs")
@@ -127,7 +137,6 @@ def _prepared_decode_from_request(request: Any, llm: Any) -> PreprocessedInputs 
     if request.HasField("stopping") and request.stopping.HasField("max_tokens"):
         requested_length = len(tokens) + request.stopping.max_tokens
         max_length = min(max_length, requested_length) if max_length else requested_length
-    restored = llm.input_processor.restore_decode_state(state, len(tokens), max_length=max_length)
     mm_input = payload.get("multimodal_input")
     if mm_input is not None:
 
@@ -169,6 +178,27 @@ def _prepared_decode_from_request(request: Any, llm: Any) -> PreprocessedInputs 
             )
         ):
             raise ValueError("prepared multimodal runs exceed the prompt")
+    if request.media and getattr(
+        getattr(llm.args, "kv_cache_config", None), "enable_block_reuse", False
+    ):
+        if mm_input is None or len(mm_input.multimodal_hashes) != len(request.media):
+            raise ValueError("prepared decode requires one multimodal identity per media item")
+        if preprocessed is None:
+            return None
+        params = preprocessed.multimodal_params
+        if (
+            tokens != preprocessed.prompt_token_ids
+            or params is None
+            or mm_input != params.multimodal_input
+        ):
+            raise ValueError(
+                "prepared multimodal identity or token layout differs from request media"
+            )
+        return preprocessed
+
+    if not state:
+        return None
+    restored = llm.input_processor.restore_decode_state(state, len(tokens), max_length=max_length)
     params = MultimodalParams(multimodal_input=mm_input, multimodal_data=restored)
     try:
         params.to_handle("multimodal_data")

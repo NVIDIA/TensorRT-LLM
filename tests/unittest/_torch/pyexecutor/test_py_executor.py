@@ -24,8 +24,8 @@ import numpy as np
 import pytest
 import torch
 from _torch.disaggregation.fake_dist import FakeDistGroup
+from _torch.pyexecutor.engine_test_utils import DummyModel
 from _torch.pyexecutor.executor_test_utils import make_partial_executor
-from engine_test_utils import DummyModel
 from test_common.host_cache_manager import make_host_cache_manager
 from test_common.interface_checks import mock_target, verify_instance
 from test_common.llm_request_stubs import make_llm_request_mock, make_llm_request_stub
@@ -84,6 +84,11 @@ from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
 )
 from tensorrt_llm.bindings.executor import RequestType
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
+from tensorrt_llm.disaggregated_params import DisaggregatedParams
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+    MultimodalItemMetadata,
+)
 from tensorrt_llm.llmapi import DisaggScheduleStyle
 from tensorrt_llm.llmapi.llm_args import (
     EncodeCudaGraphConfig,
@@ -852,6 +857,128 @@ def test_sparse_offload_admission_fails_only_prefill_request(
     assert PyExecutor._fetch_and_activate_new_requests(executor) == [followup]
     assert executor.active_requests == [existing, *expected, followup]
     assert executor._handle_errors.call_count == int(offload)
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) -> None:
+    def request(request_id, **options):
+        return LlmRequest(
+            request_id=request_id,
+            max_new_tokens=1,
+            input_tokens=[5, 7, 5, 7, 5],
+            sampling_config=SamplingConfig(1),
+            is_streaming=False,
+            **options,
+        )
+
+    record = dict(
+        multimodal_hashes=[[1] * 8],
+        multimodal_positions=[1],
+        multimodal_lengths=[2],
+        multimodal_item_run_cu_offsets=[0, 2],
+        multimodal_run_positions=[1, 3],
+        multimodal_run_lengths=[1, 1],
+    )
+    mask = torch.tensor([0, 1, 1, 2, 2])
+    sparse = request(1, py_multimodal_data={"multimodal_embed_mask_cumsum": mask}, **record)
+    missing = request(2, py_multimodal_data={"multimodal_embedding": [{"tensor_size": (2, 4)}]})
+    gen = request(3, llm_request_type=LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY)
+    gen.py_disaggregated_params = DisaggregatedParams(
+        request_type="generation_only", multimodal_positions=[1], multimodal_lengths=[2]
+    )
+    wrong_runs = request(
+        4,
+        py_multimodal_data={"multimodal_embed_mask_cumsum": mask},
+        **{**record, "multimodal_run_positions": [1, 2]},
+    )
+    speech = request(
+        5,
+        py_multimodal_data={
+            "audio": {"encoder_input_features": torch.ones(8)},
+            "mm_bidirectional_blocks": False,
+            MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata([("audio", 0)]),
+        },
+    )
+    prepared = request(6, py_multimodal_data={"image": {"pixel_values": torch.zeros(1)}}, **record)
+    conflicting = request(7, **record)
+    conflicting.py_disaggregated_params = DisaggregatedParams(
+        request_type="generation_only", multimodal_hashes=[[2] * 8]
+    )
+    framing = {
+        "special_token_offsets": [0],
+        "multimodal_embed_mask_cumsum": torch.tensor([0, 0, 0, 1, 1]),
+        MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
+            [("image", 0)], output_embedding_lengths=[1]
+        ),
+    }
+    framed = request(8, py_multimodal_data=framing, **record)
+    wrong_count = request(
+        9,
+        py_multimodal_data={
+            **framing,
+            MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
+                [("image", 0), ("image", 1)]
+            ),
+        },
+        **record,
+    )
+    text = request(
+        10,
+        llm_request_type=LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY,
+        py_multimodal_data={
+            "mrope_config": {},
+            "multimodal_embed_mask_cumsum": torch.zeros_like(mask),
+        },
+    )
+    mask_only = request(11, py_multimodal_data={"multimodal_embed_mask_cumsum": mask})
+    grid_only = request(
+        12, py_multimodal_data={"multimodal_embedding_metadata": [{"image_grid_thw": [1, 2, 4]}]}
+    )
+    partial_grid = request(
+        13,
+        py_multimodal_data={"multimodal_embedding_metadata": [{"image_grid_thw": [1, 2, 2]}] * 2},
+        **record,
+    )
+    generation_only = LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
+    positions_only = request(14, llm_request_type=generation_only, multimodal_positions=[0])
+    runs_only = request(
+        15,
+        llm_request_type=generation_only,
+        multimodal_item_run_cu_offsets=[0, 1],
+        multimodal_run_positions=[0],
+        multimodal_run_lengths=[1],
+    )
+    empty_image = request(16, py_multimodal_data={"image": {"pixel_values": torch.empty(0)}})
+    requests = [
+        sparse,
+        missing,
+        gen,
+        wrong_runs,
+        speech,
+        prepared,
+        conflicting,
+        framed,
+        wrong_count,
+        text,
+        mask_only,
+        grid_only,
+        partial_grid,
+        positions_only,
+        runs_only,
+        empty_image,
+    ]
+    executor = _make_admission_executor(None, requests)
+    executor.enable_kv_cache_reuse = reuse
+
+    admitted = PyExecutor._fetch_and_activate_new_requests(executor)
+    errors = {
+        call.kwargs["requests"][0].request_id: call.args[0]
+        for call in executor._handle_errors.call_args_list
+    }
+    assert [req.request_id for req in admitted] == (
+        [1, 5, 6, 8, 10, 16] if reuse else [req.request_id for req in requests]
+    ), errors
+    assert list(errors) == ([2, 3, 4, 7, 9, 11, 12, 13, 14, 15] if reuse else [])
 
 
 def test_model_validation_fails_only_the_request_it_rejects() -> None:

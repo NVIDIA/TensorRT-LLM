@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import copy
 import dataclasses
 import json
 import math
@@ -14,6 +15,7 @@ from typing import (TYPE_CHECKING, Any, Callable, Dict, List, Literal,
                     NamedTuple, Optional, TypeAlias, Union)
 from weakref import WeakMethod
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -642,14 +644,11 @@ class GenerationResultBase:
 
             self._outputs[
                 0].request_perf_metrics = response.request_perf_metrics
-            if not self._outputs[0].disaggregated_params:
-                disaggregated_params = response.disaggregated_params
-
-                # Generation only response has no disaggregated_params attached
-                if not disaggregated_params:
-                    disaggregated_params = self.disaggregated_params
-
-                self._outputs[0].disaggregated_params = disaggregated_params
+            returned_params = response.disaggregated_params or self._outputs[
+                0].disaggregated_params
+            if returned_params is not None:
+                self._disaggregated_params = returned_params
+            self._outputs[0].disaggregated_params = self.disaggregated_params
 
             if response.metrics:
                 self.metrics_dict.update(response.metrics)
@@ -742,8 +741,20 @@ class GenerationResultBase:
                     ctx_info_endpoint=context_phase_params.disagg_info_endpoint,
                     remote_tail_start=remote_tail_start,
                     multimodal_embedding_handles=None,
-                    multimodal_input_layout=None,
+                    multimodal_input_layout=(
+                        existing_disagg_params.multimodal_input_layout
+                        if existing_disagg_params is not None
+                        and existing_disagg_params.multimodal_hashes else None),
                 )
+
+            if (mm_embedding_handles :=
+                    getattr(response_result, "mm_embedding_handles",
+                            None)) is not None:
+                self._disaggregated_params = dataclasses.replace(
+                    self._disaggregated_params
+                    or DisaggregatedParams(multimodal_hashes=getattr(
+                        self, "_multimodal_hashes", None)),
+                    multimodal_embedding_handles=mm_embedding_handles)
 
             finish_reasons = response_result.finish_reasons
             # output_token_ids = (beams, tokens). Read the attribute once: on
@@ -805,17 +816,6 @@ class GenerationResultBase:
                     context_logits :=
                     response_result.context_logits) is not None:
                 self._context_logits = context_logits
-
-            if (mm_embedding_handles :=
-                    getattr(response_result, "mm_embedding_handles",
-                            None)) is not None:
-                if self._disaggregated_params is not None:
-                    self._disaggregated_params.multimodal_embedding_handles = mm_embedding_handles
-                    self._disaggregated_params.multimodal_hashes = self._multimodal_hashes
-                else:
-                    self._disaggregated_params = DisaggregatedParams(
-                        multimodal_embedding_handles=mm_embedding_handles,
-                        multimodal_hashes=self._multimodal_hashes)
 
             # Handle mrope handles for both:
             # 1. Regular mm_embedding case (disaggregated_params was just created/updated above)
@@ -1320,20 +1320,38 @@ class GenerationResult(GenerationResultBase):
         self._executor: Optional[weakref.ReferenceType[
             "GenerationExecutor"]] = weakref.ref(executor) if executor else None
 
-        mm_input = getattr(
-            getattr(generation_request, "multimodal_params", None),
-            "multimodal_input", None)
-        self._multimodal_hashes = getattr(mm_input, "multimodal_hashes", None)
-        mm_positions = getattr(mm_input, "multimodal_positions", None)
-        mm_lengths = getattr(mm_input, "multimodal_lengths", None)
-        if (self._disaggregated_params is not None
-                and self._disaggregated_params.request_type == "context_only"
-                and mm_positions is not None):
-            # Seed before postprocessing workers receive the request metadata.
+        params = getattr(generation_request, "multimodal_params", None)
+        mm_input = params.multimodal_input if params is not None else None
+        self._multimodal_hashes = copy.deepcopy(
+            mm_input.multimodal_hashes) if mm_input else None
+        if mm_input is not None and disaggregated_params is not None:
+            layout = disaggregated_params.multimodal_input_layout
+            if disaggregated_params.request_type == "context_only":
+                # Decode must use the occurrence bound by this context worker.
+                from ..inputs.multimodal import MultimodalInputLayout
+
+                lengths = mm_input.multimodal_lengths
+                specials = params.multimodal_data.get("special_token_offsets")
+                embedding_lengths = lengths
+                if specials is not None and len(specials):
+                    ends = np.cumsum(lengths)
+                    embedding_lengths = np.diff(ends -
+                                                np.searchsorted(specials, ends),
+                                                prepend=0).tolist()
+                layout = MultimodalInputLayout(
+                    prompt_token_ids=list(generation_request.prompt_token_ids),
+                    multimodal_lengths=lengths,
+                    multimodal_positions=mm_input.multimodal_positions,
+                    multimodal_embedding_lengths=embedding_lengths,
+                    special_token_offsets=specials,
+                    **mm_input.run_metadata(),
+                )
             self._disaggregated_params = dataclasses.replace(
-                self._disaggregated_params,
-                multimodal_positions=list(mm_positions),
-                multimodal_lengths=list(mm_lengths),
+                disaggregated_params,
+                multimodal_hashes=self._multimodal_hashes,
+                multimodal_positions=list(mm_input.multimodal_positions),
+                multimodal_lengths=list(mm_input.multimodal_lengths),
+                multimodal_input_layout=copy.deepcopy(layout),
             )
 
     @property
