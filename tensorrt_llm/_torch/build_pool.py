@@ -104,6 +104,8 @@ _PATIENT_POLL_S = 1.0
 # What a worker's CUDA context takes: a worker's first build makes it, and reserves this much
 # beside its own need, so that workers starting together do not overcommit the GPU.
 _WORKER_CONTEXT_BYTES = 1 << 30
+# How often a build waiting for GPU room looks again whether another process claimed it.
+_CLAIM_POLL_S = 0.5
 
 # How a build ended (BuildResult.status): a worker built it; it was built before; another rank's
 # worker claimed it, and makes it; it failed; no worker took it.
@@ -143,7 +145,8 @@ class Build(NamedTuple):
     function), called with ``args``, which must pickle; a function that returns ``False`` found
     what it builds made already, and the build ends ``"present"``. ``family`` names the kind of
     build: the pool admits it by the most GPU memory a build of its kind allocated so far. With
-    a ``claim``, the ranks split the build: the worker that starts it first makes it."""
+    a ``claim``, the ranks split the build: the worker that starts it first makes it, and a
+    build another process has claimed or made takes no worker here."""
 
     function: str
     args: tuple = ()
@@ -383,7 +386,8 @@ class _Admission:
     ``_MIN_FREE_GPU_BYTES``. A build's need is the bytes it says it takes, or else the most a build
     of its kind took so far in a worker; a kind not measured yet builds one at a time. A build that
     does not fit with no other build running is refused, or, in an overlapped pass, waits for the
-    GPU's memory until the pass ends."""
+    GPU's memory until the pass ends. A build that another process claims or makes while it waits
+    ends so, without starting."""
 
     def __init__(self, owner: "BuildPool", device: Optional[int]):
         self._owner = owner
@@ -400,17 +404,22 @@ class _Admission:
         need: Optional[int] = None,
         in_process: bool = False,
         cold: bool = False,
-    ) -> bool:
+        claim: Optional[Claim] = None,
+    ) -> Optional[str]:
         """Wait until the GPU has room for the build ``key`` (``need`` bytes, or its family's
-        measured peak), and count it running; False when it cannot start. ``in_process``: the
-        build allocates from this process's allocator, whose cached memory it reuses. ``cold``:
-        the first build of a worker, which also makes the worker's CUDA context and reserves room
-        for it."""
+        measured peak), and count it running (None). Instead, ``"refused"`` when it cannot
+        start, and ``"claimed"`` or ``"present"`` once another process claims or makes the build
+        of ``claim``. ``in_process``: the build allocates from this process's allocator, whose
+        cached memory it reuses. ``cold``: the first build of a worker, which also makes the
+        worker's CUDA context and reserves room for it."""
         with self._memory:
             while not self._stopping:
+                elsewhere = _built_or_claimed(claim)
+                if elsewhere is not None:
+                    return elsewhere
                 free = _free_gpu_bytes(self.device)
                 if free is None:
-                    return True  # No GPU memory to keep.
+                    return None  # No GPU memory to keep.
                 if in_process:
                     free += _cached_gpu_bytes(self.device)
                 if need is None:
@@ -430,14 +439,17 @@ class _Admission:
                     fits = free - taken - reserve >= _MIN_FREE_GPU_BYTES
                 if fits:
                     self._running[key] = (family, reserve)
-                    return True
+                    return None
                 patient = self._owner.overlapping()
                 if not self._running and not patient:
-                    return False
-                self._memory.wait(_PATIENT_POLL_S if patient else None)
+                    return REFUSED
+                # Woken when a build ends; a patient build looks at the GPU again, and one with a
+                # claim looks whether another process claimed it meanwhile.
+                polls = [s for s, on in ((_PATIENT_POLL_S, patient), (_CLAIM_POLL_S, claim)) if on]
+                self._memory.wait(min(polls) if polls else None)
                 if not measured:
                     need = None  # Measured meanwhile, perhaps.
-            return False
+            return REFUSED
 
     def release(self, key: int) -> None:
         with self._memory:
@@ -609,7 +621,9 @@ class BuildPool:
         ``on_done(index, result)`` is called as each ends, on a thread of the pool. A build no
         worker takes is ``"refused"``, and its caller builds it: outside a pass, with workers off,
         with arguments that do not pickle or are too large to send, when the store cannot be
-        made, and when no worker can start."""
+        made, and when no worker can start. A build whose claim another process holds is
+        ``"claimed"`` and one it made is ``"present"``, without a worker: now, or when the claim
+        appears while the build waits for a worker or for GPU room."""
         batch = BuildBatch(len(builds), on_done)
         self._submit_into(batch, list(enumerate(builds)))
         return batch
@@ -621,9 +635,12 @@ class BuildPool:
             with self._lock:
                 pool = self._ensure_pool()
         for index, build in builds:
-            message = self._message(build) if pool is not None else None
+            elsewhere = _built_or_claimed(build.claim) if pool is not None else None
+            message = self._message(build) if pool is not None and elsewhere is None else None
             task = _Task(message, build.family, batch, index, claim=build.claim)
-            if message is None:
+            if elsewhere is not None:
+                self._settle(task, BuildResult(elsewhere))
+            elif message is None:
                 self._settle(task, BuildResult(REFUSED))
             else:
                 pool.put(task)
@@ -1043,10 +1060,10 @@ class _Pool:
                     pass
                 break
             try:
-                if not self._admission.admit(id(task), task.family, cold=cold):
-                    self._owner._settle(
-                        task, BuildResult(REFUSED, 0.0, "the GPU has no room for the build")
-                    )
+                outcome = self._admission.admit(id(task), task.family, cold=cold, claim=task.claim)
+                if outcome is not None:
+                    error = "the GPU has no room for the build" if outcome == REFUSED else ""
+                    self._owner._settle(task, BuildResult(outcome, 0.0, error))
                     with self._lock:
                         self._free += 1
                     continue
@@ -1247,8 +1264,12 @@ class _ThreadLane:
             if item is None:
                 return
             key = id(item)
-            status, seconds = REFUSED, 0.0
-            if self._admission.admit(key, item.family, item.need_bytes, in_process=True):
+            seconds = 0.0
+            # A build another rank claimed or made takes no thread: it ends so here.
+            status = self._admission.admit(
+                key, item.family, item.need_bytes, in_process=True, claim=item.claim
+            )
+            if status is None:
                 t0 = time.perf_counter()
                 try:
                     status = self._make(item, stream)
@@ -1460,6 +1481,19 @@ def _touch(path: str) -> None:
         os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o644))
     except OSError:
         pass  # The other ranks then wait for the build until their wait runs out.
+
+
+def _built_or_claimed(claim: Optional[Claim]) -> Optional[str]:
+    """For a build queued in the rank: ``"present"`` when another process has made it,
+    ``"claimed"`` when another process holds its claim, None otherwise. The process that starts
+    the build still takes the claim itself (:func:`_claim_build`)."""
+    if claim is None:
+        return None
+    if os.path.exists(claim.done):
+        return PRESENT
+    if os.path.exists(claim.claim):
+        return CLAIMED
+    return None
 
 
 def _claim_build(claim: Optional[Claim]) -> Optional[str]:
