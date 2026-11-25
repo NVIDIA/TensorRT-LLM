@@ -34,8 +34,9 @@ A :class:`PoolLayout` carves the allocation into ``slots`` slots of ``world_size
 rank ``r``: it holds the bytes rank ``r`` pushed into that slot on every rank. A producer writes
 its own region inside a peer's buffer (:meth:`SymmMemPool.peer_region`); a consumer reads source
 ``src``'s region of its local buffer (:meth:`SymmMemPool.region`). What the bytes mean (payload,
-scales, ...) is the caller's layout, expressed as ``(offset, nbytes)`` inside a region. Several
-slots let boundary ``b + 1`` be pushed while slot ``b`` is still being read.
+scales, ...) is the caller's layout, expressed as ``(offset, nbytes)`` inside a region. For
+rank-interleaved writes, :meth:`SymmMemPool.peer_slot` exposes the whole slot. The caller must
+assign disjoint addresses to senders. Several slots let a new boundary start during a read.
 
 Addressing
 ----------
@@ -148,6 +149,7 @@ __all__ = [
     "DEFAULT_ALIGN",
     "DEFAULT_TIMEOUT_MS",
     "PoolLayout",
+    "SymmMemAllocationError",
     "SymmMemPool",
     "probe_symmetric_memory",
 ]
@@ -385,6 +387,10 @@ def _local_preconditions(group: dist.ProcessGroup, device: torch.device) -> list
 # =============================================================================
 
 
+class SymmMemAllocationError(RuntimeError):
+    """Every rank agreed that the requested allocation failed and released it."""
+
+
 class SymmMemPool:
     """A symmetric-memory allocation shared by the ranks of a process group, carved by a
     :class:`PoolLayout`.
@@ -400,6 +406,8 @@ class SymmMemPool:
         timeout_ms: Device-side deadline of :meth:`wait` / :meth:`signal` in milliseconds, ``0``
             for none. See the module docstring on what a timeout means.
         align: Region alignment in bytes (a power of two >= 16).
+        probe_fused_waits: Check the peer signal-word ABI on each allocation so fused waits
+            may be used. CE enables this only after it verifies native peer atomics.
     """
 
     def __init__(
@@ -409,6 +417,7 @@ class SymmMemPool:
         timeout_ms: int = DEFAULT_TIMEOUT_MS,
         *,
         align: int = DEFAULT_ALIGN,
+        probe_fused_waits: bool = False,
     ) -> None:
         if group is None:
             raise ValueError("SymmMemPool needs a torch.distributed process group; got None.")
@@ -422,6 +431,7 @@ class SymmMemPool:
         self.device = torch.device(device)
         self.timeout_ms: int = timeout_ms
         self.align: int = align
+        self._probe_fused_waits = probe_fused_waits
         self.generation: int = 0
         """int: Incremented per allocation the ranks agreed on, so it is the same on every rank.
         Each allocation zeroes this rank's signal pad and has new addresses, so protocols on the
@@ -438,6 +448,7 @@ class SymmMemPool:
         self._peer_buffers: dict[int, torch.Tensor] = {}
         self._wait_indices: dict[tuple[tuple[int, int], ...], torch.Tensor] = {}
         self._local_signal_pad: torch.Tensor | None = None
+        self._fused_wait_compatible = False
 
     # --- state ------------------------------------------------------------------------------
 
@@ -482,6 +493,11 @@ class SymmMemPool:
         when it allocates."""
         return self._pad_nbytes // (_SIGNAL_BYTES * self.world_size)
 
+    @property
+    def fused_wait_compatible(self) -> bool:
+        """Whether this allocation passed a peer signal-word probe for fused waits."""
+        return self._fused_wait_compatible
+
     def __repr__(self) -> str:
         state = (
             f"layout={self._layout} offset={self._base_offset} channels={self.channels} "
@@ -519,9 +535,9 @@ class SymmMemPool:
         guard, the argument check and the group / device preconditions. They must hold on every
         rank (reserve eagerly, with valid arguments, on a group that
         :func:`probe_symmetric_memory` accepted); a rank that raises there alone leaves its
-        peers waiting in the gather. The pool must also be in the same state on every rank (the
-        same history of ``reserve`` and ``release`` on the same pool object): the ranks compare
-        their states with the requests and all raise when they differ.
+        peers waiting in the gather. The pool must also be in the same state and probe mode on
+        every rank (the same history of ``reserve`` and ``release`` on the same pool object):
+        the ranks compare their states with the requests and all raise when they differ.
 
         Args:
             slot_nbytes: Bytes one slot must hold (carved into ``world_size`` aligned regions).
@@ -532,13 +548,11 @@ class SymmMemPool:
             Whether a new allocation was made.
 
         Raises:
-            RuntimeError: Under CUDA-graph capture, on an unsupported group or device, when the
-                ranks hold the pool in different states, and with the agreed reason when the
-                allocation fails on any rank (``symm_mem.empty``, the rendezvous, a signal pad
-                that is too small or whose size differs across ranks, the addressing check).
-                Whatever a group collective raises
-                after the rendezvous propagates as well, with the allocation dropped without a
-                fence.
+            SymmMemAllocationError: The group agreed on an allocation failure (buffer,
+                rendezvous, signal pad or addressing check).
+            RuntimeError: Under CUDA-graph capture, on an unsupported group or device, or when
+                the ranks hold the pool in different states. A group collective error also
+                propagates.
             ValueError: On a non-positive request or when the ranks disagree on the alignment.
         """
         if _is_capturing():
@@ -559,7 +573,7 @@ class SymmMemPool:
         want = PoolLayout.for_request(slot_nbytes, slots, self.world_size, self.align)
         # Every entry is filled by the gather: the request and the state this rank is in.
         requests: list[tuple[int, int, int, int, tuple]] = [None] * self.world_size
-        state = (self._layout, self.generation)
+        state = (self._layout, self.generation, self._probe_fused_waits)
         dist.all_gather_object(
             requests,
             (want.region_nbytes, want.slots, min_channels, self.align, state),
@@ -571,7 +585,8 @@ class SymmMemPool:
         # collectives it issues: the ranks must be in the same one.
         if any(req[4] != state for req in requests):
             raise RuntimeError(
-                "SymmMemPool.reserve: ranks disagree on the pool's state (layout, generation): "
+                "SymmMemPool.reserve: ranks disagree on the pool's state "
+                "(layout, generation, probe mode): "
                 f"{[req[4] for req in requests]}; reserve and release the same pool on every rank."
             )
         agreed = PoolLayout(
@@ -592,7 +607,7 @@ class SymmMemPool:
             dist.barrier(group=self.group)
         ok, reason = self._allocate(agreed, min_channels)
         if not ok:
-            raise RuntimeError(f"SymmMemPool.reserve: {reason}")
+            raise SymmMemAllocationError(f"SymmMemPool.reserve: {reason}")
         logger.info(
             f"SymmMemPool[{self.group_name}]: reserved {agreed.slots} slot(s) x "
             f"{agreed.world_size} regions x {agreed.region_nbytes} B = "
@@ -621,6 +636,9 @@ class SymmMemPool:
            that passed while a peer failed just drops its block: no peer wrote to it.
         3. The addressing check (collective, phase-aligned), with a fenced free on an agreed
            failure: markers were pushed into the peers' buffers.
+        4. When requested, a native peer signal is inspected at the fused wait's expected word,
+           then drained with a native wait after every rank agrees on the inspection. A layout
+           mismatch disables fused waits without rejecting the native transport.
 
         What the pool cannot align is a failure inside ``rendezvous`` itself on one rank only
         (see "Allocation failures" in the module docstring).
@@ -669,6 +687,16 @@ class SymmMemPool:
         if not ok:
             self._free(fence=True)
             return False, f"peer views do not address the peers' regions: {reason}"
+        if self._probe_fused_waits:
+            try:
+                ok, reason = self._probe_signal_word()
+            except BaseException:
+                # A collective in the probe failed, so no further fence can be matched.
+                self._free(fence=False)
+                raise
+            if not ok:
+                self._free(fence=True)
+                return False, reason
         return True, ""
 
     def _handle_defect(
@@ -783,6 +811,68 @@ class SymmMemPool:
         dist.barrier(group=self.group)
         return ok, reason
 
+    def _signal_word(self, src: int, channel: int) -> int:
+        """Word the fused wait expects for a native signal from ``src`` on ``channel``."""
+        return channel * self.world_size + src
+
+    def _probe_signal_word(self) -> tuple[bool, str]:
+        """Collectively check a peer's native signal at the word the fused wait would read.
+
+        Each rank sends one signal around a ring. Publication is agreed before anyone reads,
+        and inspection is agreed before anyone drains with the native wait. A word mismatch
+        leaves the pool usable through native waits; a native signal failure rejects it.
+        """
+        if self.channels < 2:
+            return True, ""  # A data channel and a completion channel are required by CE.
+        handle = self._handle
+        assert handle is not None
+        src = (self.rank - 1) % self.world_size
+        dst = (self.rank + 1) % self.world_size
+        channel = 1  # Check the channel stride; every flag on this new allocation is clear.
+        detail = ""
+        try:
+            handle.put_signal(dst, channel, self.timeout_ms)
+            torch.cuda.synchronize(self.device)
+        except Exception as e:  # noqa: BLE001 - agree before any rank can wait
+            detail = f"native peer signal probe failed: {type(e).__name__}: {e}"
+        ok, reason = _agree(self.group, not detail, detail)
+        if not ok:
+            return False, reason
+
+        try:
+            pad = handle.get_signal_pad(
+                self.rank, (self._pad_nbytes // _SIGNAL_BYTES,), torch.int32
+            )
+            word = self._signal_word(src, channel)
+            if not 0 <= word < pad.numel():
+                detail = f"expected peer signal word {word} is outside a {pad.numel()}-word pad"
+            else:
+                observed = int(pad[word].item())
+                if observed != 1:
+                    detail = (
+                        f"expected peer signal word {word} from rank {src} is {observed}, not 1"
+                    )
+        except Exception as e:  # noqa: BLE001 - agree before any rank can wait
+            detail = f"cannot inspect peer signal word: {type(e).__name__}: {e}"
+        compatible, reason = _agree(self.group, not detail, detail)
+
+        detail = ""
+        try:
+            handle.wait_signal(src, channel, self.timeout_ms)
+            torch.cuda.synchronize(self.device)
+        except Exception as e:  # noqa: BLE001 - every rank must agree after draining
+            detail = f"native peer signal drain failed: {type(e).__name__}: {e}"
+        ok, drain_reason = _agree(self.group, not detail, detail)
+        if not ok:
+            return False, drain_reason
+        self._fused_wait_compatible = compatible
+        if not compatible and self.rank == 0:
+            logger.warning(
+                f"SymmMemPool[{self.group_name}]: using native waits after peer signal-word "
+                f"probe failed: {reason}"
+            )
+        return True, ""
+
     def _require_reserved(self, op: str) -> None:
         if not self.reserved:
             raise RuntimeError(f"SymmMemPool.{op}: reserve() first.")
@@ -823,6 +913,19 @@ class SymmMemPool:
             return self._buf[start:stop]
         return self._peer_buffer(peer)[start:stop]
 
+    def peer_slot(self, peer: int, slot: int) -> torch.Tensor:
+        """A whole slot on ``peer`` for collectives with rank-interleaved writes.
+
+        The caller assigns disjoint byte ranges to senders and synchronizes all reads and
+        writes. The view has the same lifetime and base offset as ``peer_region``.
+        """
+        self._require_reserved("peer_slot")
+        assert self._layout is not None and self._buf is not None
+        self._check_peer(peer, "peer_slot")
+        start = self._layout.region_start(slot, 0)
+        buf = self._buf if peer == self.rank else self._peer_buffer(peer)
+        return buf.narrow(0, start, self._layout.slot_nbytes)
+
     def _peer_buffer(self, peer: int) -> torch.Tensor:
         view = self._peer_buffers.get(peer)
         if view is None:
@@ -847,7 +950,9 @@ class SymmMemPool:
         self._require_reserved("wait")
         self._check_peer(src, "wait")
         self._check_channel(channel, "wait")
-        self._handle.wait_signal(src, channel, self.timeout_ms)
+        handle = self._handle
+        assert handle is not None
+        handle.wait_signal(src, channel, self.timeout_ms)
 
     def barrier(self, channel: int) -> None:
         """Fence all ranks on the current stream using the reserved signal channel."""
@@ -856,13 +961,17 @@ class SymmMemPool:
         self._handle.barrier(channel, self.timeout_ms)
 
     def try_wait_many(self, signals: tuple[tuple[int, int], ...]) -> bool:
-        """Consume distinct flags in one kernel, or return False for an uncached set in capture.
+        """Consume distinct flags in one kernel, or return False when fused waiting is unsafe.
 
-        The caller warms the kernel first. Eager calls prepare descriptors on the ordered
-        consumer stream. The first cached descriptors stay live until pool release or reallocation so graphs
-        can reuse their addresses. Additional flag sets use temporary descriptors eagerly.
+        The caller warms the kernel first. The pool must have passed its peer signal-word probe.
+        Eager calls prepare descriptors on the ordered consumer stream. The first cached
+        descriptors stay live until pool release or reallocation so graphs can reuse their
+        addresses. Additional flag sets use temporary descriptors eagerly; an uncached flag set
+        during capture uses native waits.
         """
         self._require_reserved("try_wait_many")
+        if not self._fused_wait_compatible:
+            return False
         if not signals:
             return True
         indices = self._wait_indices.get(signals)
@@ -874,7 +983,7 @@ class SymmMemPool:
                 self._check_peer(src, "try_wait_many")
                 self._check_channel(channel, "try_wait_many")
                 # CUDA symmetric memory addresses its local uint32 pad by [channel, source].
-                words.append(channel * self.world_size + src)
+                words.append(self._signal_word(src, channel))
             if _is_capturing():
                 return False
             words.extend([-1] * (-len(words) % 32))
@@ -936,6 +1045,7 @@ class SymmMemPool:
         finally:
             self._wait_indices.clear()
             self._local_signal_pad = None
+            self._fused_wait_compatible = False
             self._peer_buffers.clear()
             self._handle = None
             self._buf = None

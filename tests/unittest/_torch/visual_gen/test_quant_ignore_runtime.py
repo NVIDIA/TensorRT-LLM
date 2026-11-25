@@ -75,6 +75,25 @@ def _config(linear=(0, 1), attention=(0, 2)):
 
 
 @pytest.mark.cpu_only
+def test_ulysses_ce_context_is_shared_within_pipeline_but_not_between_pipelines():
+    config = _config(linear=(0,), attention=())
+    config.model_configs["transformer_2"] = config.model_configs["transformer"].model_copy()
+    first = _MultiTinyPipeline(config)
+    second = _MultiTinyPipeline(config)
+
+    for pipeline in (first, second):
+        for _, model in pipeline.transformer_quant_models():
+            assert (
+                model.model_config.attention_metadata_state["_ulysses_ce_context"]
+                is pipeline._ulysses_ce_context
+            )
+    assert first._ulysses_ce_context is not second._ulysses_ce_context
+    assert "_ulysses_ce_context" not in (
+        config.model_configs["transformer"].attention_metadata_state or {}
+    )
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "linear,attention,count", [((), (), 1), ((0,), (), 2), ((), (0,), 1), ((0, 1), (0, 2), 2)]
 )

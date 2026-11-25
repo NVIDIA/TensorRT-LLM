@@ -12,6 +12,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+import torch.nn.functional as F
 from diffusers import AutoencoderKLMiniMaxH3
 
 from tensorrt_llm._torch.visual_gen.config import (
@@ -19,15 +20,25 @@ from tensorrt_llm._torch.visual_gen.config import (
     create_attention_metadata_state,
 )
 from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.dense_attention import (
+    H3DenseAttention,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.tiled_vae import (
     TiledAutoencoderKLMiniMaxH3,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.transformer import (
     MiniMaxH3Transformer3DModel,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.ulysses_attention import (
+    H3UlyssesAttention,
+    wrap_parallel_attention,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pipeline import (
     MiniMaxH3Pipeline,
 )
+from tensorrt_llm._torch.visual_gen.parallel.ce_transport import _peer_atomics_error
+from tensorrt_llm._torch.visual_gen.pipeline import _PipelineUlyssesCEContext
+from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.visual_gen.args import AttentionConfig, DeCoQuantAttentionConfig, ParallelConfig
@@ -174,6 +185,7 @@ def _logic_h3_ulysses_and_parallel_vae(
     async_ulysses: bool = False,
     tp_size: int = 1,
     ulysses_size: int = 2,
+    head_plan: str | None = None,
 ) -> None:
     assert world_size == tp_size * ulysses_size
     device = torch.device("cuda", rank)
@@ -188,6 +200,8 @@ def _logic_h3_ulysses_and_parallel_vae(
             else:
                 parameter.normal_(0, 0.02)
     config = _make_model_config(backend, async_ulysses)
+    if head_plan is not None:
+        config.parallel = ParallelConfig(ulysses_size=ulysses_size, ulysses_head_plan=head_plan)
     config.pretrained_config.num_attention_heads = 4
     vgm = VisualGenMapping(
         world_size=world_size,
@@ -198,6 +212,10 @@ def _logic_h3_ulysses_and_parallel_vae(
     )
     config.visual_gen_mapping = vgm
     config.mapping = vgm.to_llm_mapping()
+    ce_context = None
+    if backend in ("VANILLA", "FA4") and not async_ulysses and head_plan is not None:
+        ce_context = _PipelineUlyssesCEContext(device)
+        config.attention_metadata_state["_ulysses_ce_context"] = ce_context
     candidate = MiniMaxH3Transformer3DModel(config).to(device).eval()
     if async_ulysses:
         candidate.load_state_dict(_split_fused_qkv(reference.state_dict(), candidate.state_dict()))
@@ -229,39 +247,45 @@ def _logic_h3_ulysses_and_parallel_vae(
     # does not; the outputs then differ within the error of the quantized attention.
     inputs = _inputs(device, 8191 if backend == "DECO" else 3)
     tolerance = {"rtol": 0.0, "atol": 1e-2} if backend == "DECO" else {"rtol": 2e-3, "atol": 2e-3}
-    with torch.inference_mode():
-        expected = reference(**inputs)
-        if backend == "DECO":
-            from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import deco_attention
+    if ce_context is not None:
+        ce_context.prepare()
+    try:
+        with torch.inference_mode():
+            expected = reference(**inputs)
+            if backend == "DECO":
+                from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import deco_attention
 
-            prepare, calls = deco_attention.prepare, []
-            local_heads = 4 // ulysses_size
+                prepare, calls = deco_attention.prepare, []
+                local_heads = 4 // ulysses_size
 
-            def recording(q, *args, **kwargs):
-                assert q.shape == (1, 8194, local_heads, 128) and kwargs["rows"] is None
-                assert args[4] == (16, deco_attention.default_rank())
-                grams = kwargs["grams"]
-                assert grams.shape == (2, 1, local_heads, 128, 128) and grams.dtype == torch.float32
-                calls.append((kwargs["valid_seq_lens"], torch.isfinite(grams).all()))
-                return prepare(q, *args, **kwargs)
+                def recording(q, *args, **kwargs):
+                    assert q.shape == (1, 8194, local_heads, 128) and kwargs["rows"] is None
+                    assert args[4] == (16, deco_attention.default_rank())
+                    grams = kwargs["grams"]
+                    assert grams.shape == (2, 1, local_heads, 128, 128) and grams.dtype == torch.float32
+                    calls.append((kwargs["valid_seq_lens"], torch.isfinite(grams).all()))
+                    return prepare(q, *args, **kwargs)
 
-            with (
-                patch.object(deco_attention, "prepare", recording),
-                patch.object(
-                    deco_attention.inputs, "modality_grams", wraps=deco_attention.modality_grams
-                ) as build_grams,
-            ):
+                with (
+                    patch.object(deco_attention, "prepare", recording),
+                    patch.object(
+                        deco_attention.inputs, "modality_grams", wraps=deco_attention.modality_grams
+                    ) as build_grams,
+                ):
+                    actual = candidate(**inputs)
+                # Every joint block sees the whole padded sequence for its head shard; only the
+                # padded row is excluded, and the bases come from the tagged Grams.
+                assert len(calls) == len(candidate.transformer_blocks) == build_grams.call_count
+                # At S=8194 the floor raises Q to 192 rows, while K takes 1/32 of the sequence.
+                for call in build_grams.call_args_list:
+                    assert (call.kwargs["q_rows"], call.kwargs["k_rows"]) == (192, 256)
+                for lens, finite_grams in calls:
+                    assert lens.tolist() == [8193] and finite_grams
+            else:
                 actual = candidate(**inputs)
-            # Every joint block sees the whole padded sequence for its head shard; only the
-            # padded row is excluded, and the bases come from the tagged Grams.
-            assert len(calls) == len(candidate.transformer_blocks) == build_grams.call_count
-            # At S=8194 the floor raises Q to 192 rows, while K takes 1/32 of the sequence.
-            for call in build_grams.call_args_list:
-                assert (call.kwargs["q_rows"], call.kwargs["k_rows"]) == (192, 256)
-            for lens, finite_grams in calls:
-                assert lens.tolist() == [8193] and finite_grams
-        else:
-            actual = candidate(**inputs)
+    finally:
+        if ce_context is not None:
+            ce_context.close()
     torch.testing.assert_close(actual.sample, expected.sample, **tolerance)
     torch.testing.assert_close(actual.audio_sample, expected.audio_sample, **tolerance)
     # Exercise the same VAE group and real gathers, including an idle tail rank
@@ -350,6 +374,155 @@ def test_h3_partial_vae_groups(run_h3_ranks) -> None:
     if torch.cuda.device_count() < 4:
         pytest.skip(f"Test requires 4 GPUs, only {torch.cuda.device_count()} available")
     run_h3_ranks(4, _logic_h3_partial_vae_groups)
+
+
+class _SumAttention:
+    num_heads = 2
+    head_dim = 16
+    heads_first = False
+
+    def support_fused_qkv(self):
+        return False
+
+    def forward(self, q, k, v, **kwargs):
+        return q + k + v
+
+
+def _logic_h3_ulysses_head_groups(rank: int, world_size: int, backend: str) -> None:
+    if backend == "FA4":
+        from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import flash_attention_4
+
+        with patch.object(
+            flash_attention_4, "flash_attention_4", wraps=flash_attention_4.flash_attention_4
+        ) as attn:
+            _logic_h3_ulysses_and_parallel_vae(rank, world_size, backend, head_plan="per_head")
+        calls = [call for call in attn.call_args_list if call.kwargs["seqused_k"] is not None]
+        for call, valid in zip(calls, (1, 1, 5, 5, 5, 5), strict=True):
+            q = call.args[0]
+            assert q.dtype == torch.bfloat16 and q.shape[:3] == (1, valid + 1, 1)
+            assert call.kwargs["seqused_k"].tolist() == [valid]
+        return
+
+    with patch.object(
+        F, "scaled_dot_product_attention", wraps=F.scaled_dot_product_attention
+    ) as attn:
+        _logic_h3_ulysses_and_parallel_vae(rank, world_size, backend, head_plan="per_head")
+
+    # The unsharded reference is unpadded. Each distributed SDPA call receives one of
+    # the two local heads and the full mask for the text refiner or a joint block.
+    calls = [call for call in attn.call_args_list if call.kwargs["attn_mask"] is not None]
+    for call, valid in zip(calls, (1, 1, 5, 5, 5, 5), strict=True):
+        q = call.args[0]
+        assert q.dtype == torch.bfloat16 and q.shape[:3] == (1, 1, valid + 1)
+        assert call.kwargs["attn_mask"].flatten().tolist() == [True] * valid + [False]
+
+    # The H3 V2 catalog route remains active across a non-fullgraph compile break.
+    group = dist.group.WORLD
+    context = _PipelineUlyssesCEContext(torch.device("cuda", rank))
+    exchange = context.get_exchange(group, "per_head")
+    grouped = H3UlyssesAttention(_SumAttention(), group, None, exchange, "per_head")
+    other = H3UlyssesAttention(_SumAttention(), group, None, exchange, "per_head")
+    native = H3UlyssesAttention(_SumAttention(), group, None)
+    context.prepare()
+    try:
+        torch.manual_seed(73 + rank)
+        q, k, v = [
+            torch.randn(1, 3, 2 * world_size, 16, device="cuda", dtype=torch.bfloat16)
+            for _ in range(3)
+        ]
+        with torch.inference_mode():
+            expected = native.forward(q, k, v)
+            actual = torch.compile(grouped.forward, backend="eager", fullgraph=False)(q, k, v)
+        assert grouped._ce_warmed_shapes
+        assert not other._ce_warmed_shapes
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "plan,severity",
+    [("per_head", logger.WARNING), ("2,1", logger.WARNING), ("auto", logger.INFO)],
+)
+def test_h3_unsupported_ce_plan_logs_native_fallback_once(plan: str, severity: str) -> None:
+    """The V2 wrapper keeps CUTEDSL on native Ulysses and reports CE ineligibility."""
+
+    config = SimpleNamespace(
+        attention=SimpleNamespace(quant_attention_config=None, sparse_attention_config=None),
+        attention_metadata_state={},
+        parallel=SimpleNamespace(ulysses_head_plan=plan),
+    )
+    inner = H3DenseAttention(
+        config, "CUTEDSL", num_heads=2, head_dim=16, layer_idx=0, sparse_params=None
+    )
+    mapping = SimpleNamespace(ulysses_size=2, ulysses_group=object())
+    with (
+        patch.object(dist, "get_world_size", return_value=2),
+        patch.object(dist, "get_rank", return_value=0),
+        patch.object(logger, "_appeared_keys", set()),
+        patch.object(logger, "log", wraps=logger.log) as emitted,
+    ):
+        for _ in range(2):
+            wrapped = wrap_parallel_attention(
+                inner,
+                visual_gen_mapping=mapping,
+                async_ulysses=False,
+                config=config,
+            )
+            assert isinstance(wrapped, H3UlyssesAttention)
+            assert wrapped.ce_exchange is None
+    logged = [call for call in emitted.call_args_list if "Ulysses CE" in str(call)]
+    assert len(logged) == 1
+    assert logged[0].args[0] == severity
+    assert ("head plan" if plan != "auto" else "auto") in str(logged[0])
+    assert "CUTEDSL" in str(logged[0])
+
+
+@pytest.mark.parametrize("backend", ["VANILLA", "FA4"])
+def test_h3_explicit_head_plan_validated_during_construction(backend: str) -> None:
+    exchange = object()
+    config = SimpleNamespace(
+        attention=SimpleNamespace(quant_attention_config=None, sparse_attention_config=None),
+        attention_metadata_state={
+            "_ulysses_ce_context": SimpleNamespace(get_exchange=lambda *_: exchange)
+        },
+        parallel=SimpleNamespace(ulysses_head_plan="2,1"),
+        torch_compile=SimpleNamespace(enable=False, enable_fullgraph=False),
+    )
+    mapping = SimpleNamespace(ulysses_size=2, ulysses_group=object())
+    head_dim = 128 if backend == "FA4" else 16
+    with patch.object(dist, "get_world_size", return_value=2):
+        valid = H3DenseAttention(
+            config, backend, num_heads=3, head_dim=head_dim, layer_idx=0, sparse_params=None
+        )
+        wrapped = wrap_parallel_attention(
+            valid, visual_gen_mapping=mapping, async_ulysses=False, config=config
+        )
+        assert wrapped.ce_exchange is exchange
+        invalid = H3DenseAttention(
+            config, backend, num_heads=2, head_dim=head_dim, layer_idx=0, sparse_params=None
+        )
+        with pytest.raises(ValueError, match="sum to 2"):
+            wrap_parallel_attention(
+                invalid, visual_gen_mapping=mapping, async_ulysses=False, config=config
+            )
+
+
+@pytest.mark.parametrize("backend", ["VANILLA", "FA4"])
+def test_h3_ulysses_head_groups(backend: str, run_h3_ranks) -> None:
+    if torch.cuda.device_count() < 2:
+        pytest.skip("H3 copy-engine Ulysses requires two GPUs")
+    caps = [torch.cuda.get_device_capability(rank) for rank in range(2)]
+    if caps[0] != caps[1] or caps[0] not in ((10, 0), (10, 3)):
+        pytest.skip("H3 copy-engine Ulysses requires two matching SM100 or SM103 GPUs")
+    member_ids = [str(torch.cuda.get_device_properties(rank).uuid) for rank in range(2)]
+    for rank in range(2):
+        with torch.cuda.device(rank):
+            reason = _peer_atomics_error(member_ids)
+        if reason.startswith("native peer atomics unavailable"):
+            pytest.skip(reason)
+        assert not reason, reason
+    run_h3_ranks(2, _logic_h3_ulysses_head_groups, backend)
 
 
 @pytest.mark.parametrize("tp_size,ulysses_size", [(2, 1), (4, 1), (2, 2)])

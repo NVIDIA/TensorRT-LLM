@@ -36,7 +36,11 @@ TP       project local heads -> attention on those heads -> output projection an
 Ulysses  local tokens -> exchange Q/K/V -> attention on all tokens for local heads -> return exchange
 ```
 
-For TP, attention assigns heads and [Linear](components/linear.py) owns the projection shards and output reduction. The [Ulysses component](components/ulysses_attention.py) coordinates both exchanges around attention; its async path starts transfers as each projection becomes ready.
+For TP, attention assigns heads and [Linear](components/linear.py) owns the projection shards and output reduction. The [Ulysses component](components/ulysses_attention.py) coordinates both exchanges around attention.
+
+With the default `async_ulysses: false` and `ulysses_head_plan: null`, it uses native Ulysses. Setting `ulysses_head_plan: auto` tries copy-engine head grouping for eligible dense `VANILLA` or `FA4` BF16 attention on single-node SM100/SM103 groups, with native fallback. `whole`, `per_head`, or a split requests copy engines on this supported path and reports a failure if an eligible call cannot run. `auto` falls back to native Ulysses with one INFO log when CE is ineligible. On a CE-capable layer, an ineligible call with an explicit plan errors before the exchange. An attention backend without a copy-engine adapter keeps native Ulysses with one WARNING for an explicit plan.
+
+Setting `async_ulysses: true` selects the separate schedule that starts each transfer as its Q, K, or V projection finishes and requires `ulysses_head_plan: null`.
 
 ## Key verification paths
 

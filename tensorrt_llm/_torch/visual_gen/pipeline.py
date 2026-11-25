@@ -342,6 +342,39 @@ if TYPE_CHECKING:
     from .executor import DiffusionRequest
     from .sleep import SleepRestoreMode
     from .slot_pool import DeliverySlot
+    from .ulysses_ce_context import HeadChunkedUlysses
+
+
+class _PipelineUlyssesCEContext:
+    """Own the CE exchanges used by one pipeline's attention layers."""
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self._exchanges: dict[dist.ProcessGroup, "HeadChunkedUlysses"] = {}
+
+    def get_exchange(self, group: dist.ProcessGroup, plan: str) -> "HeadChunkedUlysses":
+        exchange = self._exchanges.get(group)
+        if exchange is None:
+            from .ulysses_ce_context import HeadChunkedUlysses
+
+            exchange = HeadChunkedUlysses(group, self.device, plan)
+            self._exchanges[group] = exchange
+        elif exchange.plan != plan:
+            raise ValueError("One Ulysses group cannot use different CE head plans in one pipeline")
+        return exchange
+
+    @property
+    def needs_eager_warmup(self) -> bool:
+        return any(exchange.transport is not None for exchange in self._exchanges.values())
+
+    def prepare(self) -> None:
+        for exchange in self._exchanges.values():
+            exchange.prepare()
+
+    def close(self) -> None:
+        for exchange in self._exchanges.values():
+            exchange.close()
+        self._exchanges.clear()
 
 
 class BasePipeline(nn.Module):
@@ -373,7 +406,17 @@ class BasePipeline(nn.Module):
 
     def __init__(self, pipeline_config: "DiffusionPipelineConfig"):
         super().__init__()
-        self.pipeline_config = pipeline_config
+        self._ulysses_ce_context = _PipelineUlyssesCEContext(
+            torch.device(getattr(pipeline_config, "device", "cuda"))
+        )
+        self.pipeline_config = pipeline_config.model_copy(
+            update={
+                "model_configs": {
+                    name: self._with_ulysses_ce_context(config)
+                    for name, config in pipeline_config.model_configs.items()
+                }
+            }
+        )
         self.config = pipeline_config.primary_pretrained_config
         self.mapping: Mapping = getattr(pipeline_config, "mapping", None) or Mapping()
         self._device = torch.device(getattr(pipeline_config, "device", "cuda"))
@@ -409,6 +452,11 @@ class BasePipeline(nn.Module):
         # Order matters: TeaCache will wrap on top of it and still call the
         # graphed transformer.forward if should_compute == True.
         self._setup_transformer_quant_graphs()
+
+    def _with_ulysses_ce_context(self, config: "DiffusionModelConfig") -> "DiffusionModelConfig":
+        state = dict(config.attention_metadata_state or {})
+        state["_ulysses_ce_context"] = self._ulysses_ce_context
+        return config.model_copy(update={"attention_metadata_state": state})
 
     def run_inference(self, req: Any) -> Any:
         """Run model-specific inference within shared request profiler boundaries."""
@@ -537,9 +585,11 @@ class BasePipeline(nn.Module):
 
     def _fixed_pipeline_quant_config(self, linear_quant_ignored: bool) -> "DiffusionPipelineConfig":
         configs = {
-            name: fixed_quant_config(
-                config,
-                linear_quant_ignored and name in self._transformer_quant_dispatchers,
+            name: self._with_ulysses_ce_context(
+                fixed_quant_config(
+                    config,
+                    linear_quant_ignored and name in self._transformer_quant_dispatchers,
+                )
             )
             for name, config in self.pipeline_config.model_configs.items()
         }
@@ -1169,6 +1219,9 @@ class BasePipeline(nn.Module):
         for _, model in self.transformer_quant_models("transformer"):
             if model is not None and hasattr(model, "post_load_weights"):
                 model.post_load_weights()
+        # Model construction occurs under MetaInitMode. Initialize collectives and
+        # side streams only after all weights have been materialized on the GPU.
+        self._ulysses_ce_context.prepare()
 
     def default_offload_stages(self) -> tuple[OffloadPipelineStage, ...]:
         """Return model-specific offload stages requested by shorthand config.
@@ -1618,6 +1671,13 @@ class BasePipeline(nn.Module):
             logger.info("Warmup disabled (no warmup shapes)")
             return
 
+        context = getattr(self, "_ulysses_ce_context", None)
+        needs_ce_eager_pass = (
+            context is not None
+            and context.needs_eager_warmup
+            and self.pipeline_config.cuda_graph.enable
+        )
+
         shape_list = ", ".join(f"{h}x{w}x{f}" for h, w, f in shapes)
         logger.info(
             f"Running warmup for {self.__class__.__name__}: "
@@ -1638,6 +1698,11 @@ class BasePipeline(nn.Module):
 
         self._is_warmup = True
         try:
+            if needs_ce_eager_pass and post_tune_merge_dist is None:
+                # Reserve for every shape before the first graph captures CE pool addresses.
+                # Multi-rank autotune already runs all shapes with capture disabled below.
+                with self.disallow_cuda_graph_capture():
+                    self._run_warmup_pass(shapes, steps)
             if not enable_autotune:
                 self._run_warmup_pass(shapes, steps)
             elif post_tune_merge_dist is None:
@@ -2274,3 +2339,7 @@ class BasePipeline(nn.Module):
             runner.clear()
         for graph_pool in graph_pools:
             release_nccl_window_graph_owner(graph_pool)
+        # Captured graphs hold addresses inside the CE pool until their runners clear.
+        context = getattr(self, "_ulysses_ce_context", None)
+        if context is not None:
+            context.close()

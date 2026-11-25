@@ -408,7 +408,16 @@ class Attention(nn.Module):
                 sparse_params=self.sparse_params,
             )
             return wrap_parallel_attention(
-                inner, visual_gen_mapping=config.visual_gen_mapping, **parallel_kwargs
+                inner,
+                visual_gen_mapping=config.visual_gen_mapping,
+                ulysses_head_plan=config.parallel.ulysses_head_plan,
+                ulysses_ce_context=(config.attention_metadata_state or {}).get(
+                    "_ulysses_ce_context"
+                ),
+                head_group_fullgraph=(
+                    config.torch_compile.enable and config.torch_compile.enable_fullgraph
+                ),
+                **parallel_kwargs,
             )
 
         if self._quantization_excluded:

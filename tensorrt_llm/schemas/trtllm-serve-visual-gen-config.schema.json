@@ -642,7 +642,7 @@
       "properties": {
         "async_ulysses": {
           "default": false,
-          "description": "Enable the async Ulysses A2A pipeline: overlap per-rank V/Q/K projection compute with cross-rank symm-mem all-to-all on a dedicated side stream. Requires ulysses_size > 1. Defaults to False.",
+          "description": "Enable the async Ulysses A2A pipeline: overlap per-rank V/Q/K projection compute with cross-rank symm-mem all-to-all on a dedicated side stream. Requires ulysses_size > 1 and ulysses_head_plan=None. Defaults to False.",
           "status": "prototype",
           "title": "Async Ulysses",
           "type": "boolean"
@@ -737,6 +737,21 @@
           "status": "prototype",
           "title": "Tp Size",
           "type": "integer"
+        },
+        "ulysses_head_plan": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Head plan for copy-engine Ulysses on supported attention paths. None (default) uses native Ulysses; 'auto' chooses groups from the shape and GPU, falling back to native when copy engines are ineligible. 'whole', 'per_head', or ordered widths such as '2,3,2' request copy engines and fail if an eligible call cannot run. Widths must cover the local heads and may include one 'rest', as in '1,rest'. Requires ulysses_size > 1 and async_ulysses=False.",
+          "pattern": "^\\s*(?:auto|whole|per_head|rest\\s*,\\s*0*[1-9][0-9]*(?:\\s*,\\s*0*[1-9][0-9]*)*|0*[1-9][0-9]*(?:\\s*,\\s*0*[1-9][0-9]*)*(?:\\s*,\\s*rest(?:\\s*,\\s*0*[1-9][0-9]*(?:\\s*,\\s*0*[1-9][0-9]*)*)?)?)\\s*$",
+          "status": "prototype",
+          "title": "Ulysses Head Plan"
         },
         "ulysses_size": {
           "default": 1,

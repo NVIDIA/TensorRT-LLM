@@ -670,6 +670,40 @@ def test_shared_visualgen_kernel_selects_catalog_and_legacy_consumers(provider, 
     } <= selected
 
 
+@pytest.mark.parametrize(
+    ("source", "legacy_test"),
+    [
+        ("ulysses_ce_context.py", "test_warmup.py"),
+        ("parallel/ulysses_ce_exchange.py", "test_warmup.py"),
+        ("parallel/ulysses_head_plan.py", "test_visual_gen_args.py"),
+    ],
+)
+def test_shared_ulysses_ce_source_selects_legacy_and_catalog_consumers(source, legacy_test):
+    selected = _visualgen_selection(f"tensorrt_llm/_torch/visual_gen/{source}")
+    unit = "unittest/_torch/visual_gen/"
+    assert {
+        unit + "multi_gpu/test_ulysses_attention.py",
+        unit + legacy_test,
+        unit + "modeling_v2/catalog/comm/test_ulysses_ce_exchange.py",
+        unit + "modeling_v2/models/minimax_h3/test_dependencies.py",
+        unit + "modeling_v2/models/minimax_h3/h3_pipeline/test_minimax_h3_pipeline.py",
+        "unittest/_torch/modeling_v2/test_modeling_v2_contracts.py",
+    } <= selected
+    quality = "visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py"
+    assert any(entry.startswith(quality) for entry in selected)
+    assert unit + "multi_gpu/test_flux_ulysses.py" not in selected
+    assert unit + "modeling_v2/catalog/attention/test_cute_fmha.py" not in selected
+
+
+@pytest.mark.parametrize("source", ["_wait_many.py", "ce_transport.py", "symm_mem_pool.py"])
+def test_generic_ce_source_keeps_broad_visualgen_selection(source):
+    selected = _visualgen_selection(f"tensorrt_llm/_torch/visual_gen/parallel/{source}")
+    assert "unittest/_torch/visual_gen/multi_gpu/test_flux_ulysses.py" in selected
+    catalog = "unittest/_torch/visual_gen/modeling_v2/catalog/comm/test_ulysses_ce_exchange.py"
+    assert catalog in selected
+    assert "unittest/_torch/modeling_v2/test_modeling_v2_contracts.py" in selected
+
+
 def test_visualgen_h3_target_change_selects_dependency_check():
     selected = _visualgen_selection(
         "tensorrt_llm/_torch/visual_gen/modeling_v2/models/minimax_h3/fasth3/schedule.py"
