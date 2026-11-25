@@ -32,7 +32,7 @@ from transformers import Qwen2TokenizerFast, Qwen3VLForConditionalGeneration, Qw
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
-from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, RefSlotSpec, RoleSpec
+from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, ExtraParamSchema, RefSlotSpec, RoleSpec
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
 from tensorrt_llm.inputs.utils import load_image
 from tensorrt_llm.logger import logger
@@ -271,6 +271,16 @@ class H3PipelineBase(BasePipeline):
         }
 
     @property
+    def extra_param_specs(self) -> dict[str, ExtraParamSchema]:
+        return {
+            "output_type": ExtraParamSchema(
+                type="str",
+                default="pt",
+                description="Return decoded media (pt) or final denoising tensors (latent).",
+            ),
+        }
+
+    @property
     def default_warmup_resolutions(self) -> list[tuple[int, int]]:
         return [(768, 1344)]
 
@@ -490,6 +500,7 @@ class H3PipelineBase(BasePipeline):
             num_frames=req.params.num_frames,
             frame_rate=req.params.frame_rate,
             num_inference_steps=req.params.num_inference_steps,
+            output_type=(req.params.extra_params or {}).get("output_type", "pt"),
             **self._request_conditions(req),
         )
 
@@ -829,6 +840,7 @@ class H3PipelineBase(BasePipeline):
         keyframes: Optional[list[Image.Image]] = None,
         keyframe_anchors: Optional[tuple[str, ...]] = None,
         references: Optional[list] = None,
+        output_type: str = "pt",
     ) -> PipelineOutput:
         manager = getattr(self, "_sleep_manager", None)
         with manager.generation() if manager is not None else nullcontext():
@@ -843,6 +855,7 @@ class H3PipelineBase(BasePipeline):
                 keyframes=keyframes,
                 keyframe_anchors=keyframe_anchors,
                 references=references,
+                output_type=output_type,
             )
 
     def _forward(
@@ -858,7 +871,10 @@ class H3PipelineBase(BasePipeline):
         keyframes: Optional[list[Image.Image]] = None,
         keyframe_anchors: Optional[tuple[str, ...]] = None,
         references: Optional[list] = None,
+        output_type: str = "pt",
     ) -> PipelineOutput:
+        if output_type not in ("pt", "latent"):
+            raise ValueError("MiniMax-H3 output_type must be 'pt' or 'latent'.")
         pipeline_start = time.time()
         timer = CudaPhaseTimer()
         timer.mark_pre_start()
@@ -1123,6 +1139,12 @@ class H3PipelineBase(BasePipeline):
                         f"MiniMax-H3 audio velocity is all zeros at denoising step {step_idx}; "
                         "this decodes to a blank output, so the result is rejected."
                     )
+        if output_type == "latent":
+            # Keep the batch axis and exclude fixed conditioning rows: these are
+            # the final scheduler outputs, before either VAE decoder.
+            timer.mark_post_start()
+            timer.mark_end()
+            return timer.fill(PipelineOutput(video=generated_latents, audio=extra_latents["audio"]))
         latents = (
             generated_latents[0]
             if condition_rows == 0
