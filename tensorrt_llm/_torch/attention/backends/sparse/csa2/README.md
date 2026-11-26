@@ -601,7 +601,12 @@ them, and every rank scatters all of them through its own page tables, so the
 replicas are byte-identical. A ratio-two chunk ending at an odd position also
 replicates its pending half-pair state. Ranks without rows still join every
 exchange, including the CED boundary publication. Only the rank owning a
-replicated generation row publishes it. Encoder recovery rows stay in the first
+replicated generation row publishes it. A Decoder replay phase of a batch
+without generation rows defers its SWA publication: only the rank owning a
+request's tail reads that request's replayed rows within the phase, so each
+Decoder layer writes this rank's rows natively and, at the phase end, every
+rank reads its rows of all Decoder layers back, one all-gather exchanges them
+and one launch scatters them into every replica. Encoder recovery rows stay in the first
 slice of their chunk, whose rank replays them from the reconstruction boundary;
 the other ranks query the rest of the chunk above the same SWA floor, and the
 whole group enters the bounded Encoder replay together. Context logits,

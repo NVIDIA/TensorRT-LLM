@@ -373,6 +373,11 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     attention_cp_plan: AttentionCpPlan | None = None
     attention_cp_group_seq_lens: torch.Tensor | None = None
     _attention_cp_publishing: torch.Tensor | None = None
+    # Attention-CP Decoder replay boundaries crossed in this forward; SWA keys
+    # exchanged in the current phase; SWA layers whose publication is deferred.
+    csa2_replay_epoch: int = 0
+    _attention_cp_swa_exchange: tuple | None = None
+    _attention_cp_deferred_swa: list[tuple[int, int]] | None = None
 
     def prepare_context_mla_with_cached_kv(
         self, cached_token_lens: torch.Tensor, kv_lens: torch.Tensor
@@ -1462,6 +1467,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         self._attention_cp_publishing = None
         self._attention_cp_swa_exchange = None
         self._attention_cp_swa_slots = {}
+        self._attention_cp_deferred_swa = None
         entries = plan.local_entries
         self.seq_lens = torch.tensor([entry.length for entry in entries], dtype=torch.int)
         # A new list: the scheduler keeps the group counts it passed in.
@@ -1506,7 +1512,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         collectives keep the same tensors.
         """
         cached = self._attention_cp_swa_exchange
-        if cached is None or cached[0] != getattr(self, "csa2_replay_epoch", 0):
+        if cached is None or cached[0] != self.csa2_replay_epoch:
             return None
         if cached[1] != capacity:
             return None
@@ -1516,12 +1522,49 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             )
         return cached[3], cached[4]
 
+    def begin_attention_cp_swa_deferral(self) -> None:
+        """Defer a Decoder replay phase's SWA publication to the phase end.
+
+        Within the phase only the rank that owns a request's tail reads that
+        request's replayed SWA rows, so each layer writes this rank's rows
+        natively and ``flush_attention_cp_swa`` exchanges every layer's rows in
+        one collective. A batch with generation rows, which other ranks read,
+        keeps publishing per layer. Every rank of the group decides alike.
+        """
+        self._attention_cp_deferred_swa = (
+            [] if self.attention_cp_plan is not None and self.num_generations == 0 else None
+        )
+
+    def defers_attention_cp_swa(self, layer_idx: int, rows: int) -> bool:
+        """Record that ``layer_idx`` publishes its ``rows`` SWA rows at the phase end.
+
+        Returns False, recording nothing, outside a deferring phase.
+        """
+        deferred = self._attention_cp_deferred_swa
+        if deferred is None:
+            return False
+        if deferred and deferred[0][1] != rows:
+            raise RuntimeError(
+                f"Attention-CP SWA layers of one phase publish {deferred[0][1]} and {rows} rows"
+            )
+        deferred.append((layer_idx, rows))
+        return True
+
+    def flush_attention_cp_swa(self) -> None:
+        """Publish the SWA rows a deferring phase wrote, if any, and stop deferring."""
+        deferred = self._attention_cp_deferred_swa
+        self._attention_cp_deferred_swa = None
+        if deferred:
+            from .attention_cp import publish_deferred_swa_rows
+
+            publish_deferred_swa_rows(self, [layer for layer, _ in deferred], deferred[0][1])
+
     def remember_attention_cp_swa_keys(
         self, capacity: int, rows: int, local_keys: torch.Tensor, keys: torch.Tensor
     ) -> None:
         """Keep this phase's exchanged SWA keys for its later SWA layers."""
         self._attention_cp_swa_exchange = (
-            getattr(self, "csa2_replay_epoch", 0),
+            self.csa2_replay_epoch,
             capacity,
             rows,
             local_keys,
@@ -1553,27 +1596,51 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             self._attention_cp_publishing_entries(),
         )
 
+    def _attention_cp_layer_swa_slots(self, keys: torch.Tensor) -> torch.Tensor:
+        """``[SWA layers, keys]`` SWA write slots of the keys in every SWA layer, in one launch.
+
+        Call only when ``_csa2_swa_descriptors`` is bound. The later SWA layers of
+        a phase, which publish the same keys, read their row of the cached result.
+        """
+        from .attention_cp import paged_slots_by_layer
+
+        floors = self.csa2_replay_start_positions
+        tables = self._csa2_swa_descriptors
+        cached = self._attention_cp_swa_slots.get("layers")
+        if (
+            cached is None
+            or cached[0] is not keys
+            or cached[1] is not floors
+            or cached[2] is not tables
+        ):
+            slots = paged_slots_by_layer(
+                keys, tables, self.kv_cache_manager.tokens_per_block, floors
+            )
+            cached = self._attention_cp_swa_slots["layers"] = (keys, floors, tables, slots)
+        return cached[3]
+
+    def attention_cp_swa_slots_by_layer(
+        self, layers: list[int], keys: torch.Tensor
+    ) -> torch.Tensor:
+        """int64 ``[len(layers), keys]``: ``attention_cp_swa_slots`` of each layer in ``layers``."""
+        tables = getattr(self, "_csa2_swa_descriptors", None)
+        first = layers[0]
+        if (
+            tables is not None
+            and layers == list(range(first, first + len(layers)))
+            and first + len(layers) <= tables.shape[0]
+        ):
+            return self._attention_cp_layer_swa_slots(keys)[first : first + len(layers)]
+        return torch.stack([self.attention_cp_swa_slots(layer, keys) for layer in layers])
+
     def attention_cp_swa_slots(self, layer_idx: int, keys: torch.Tensor) -> torch.Tensor:
         """This rank's SWA write slots of ``(request, position)`` keys; -1 never writes."""
-        from .attention_cp import paged_slots, paged_slots_by_layer
+        from .attention_cp import paged_slots
 
         floors = self.csa2_replay_start_positions
         tables = getattr(self, "_csa2_swa_descriptors", None)
         if tables is not None and layer_idx < tables.shape[0]:
-            # One launch resolves the keys through every SWA layer's table; the later
-            # SWA layers of the phase, which publish the same keys, read their row.
-            cached = self._attention_cp_swa_slots.get("layers")
-            if (
-                cached is None
-                or cached[0] is not keys
-                or cached[1] is not floors
-                or cached[2] is not tables
-            ):
-                slots = paged_slots_by_layer(
-                    keys, tables, self.kv_cache_manager.tokens_per_block, floors
-                )
-                cached = self._attention_cp_swa_slots["layers"] = (keys, floors, tables, slots)
-            return cached[3][layer_idx]
+            return self._attention_cp_layer_swa_slots(keys)[layer_idx]
         pages = self._csa2_swa_page_tables[layer_idx]
         # Layers sharing a page table resolve the same exchanged keys to the same slots.
         cached = self._attention_cp_swa_slots.get(id(pages))
