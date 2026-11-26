@@ -808,7 +808,6 @@ def test_visual_gen_collective_controls_match_runtime(
             VisualGenArgs(**config)
 
 
-
 def _tagged_unions(node: object):
     if isinstance(node, dict):
         if "discriminator" in node:
