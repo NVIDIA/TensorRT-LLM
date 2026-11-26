@@ -21,7 +21,7 @@ TensorRT LLM
 <!-- Use github markdown link to link for the latest blog since the doc build has not happened yet. When the doc build is updated, it should be updated to the webpage link. -->
 
 * [11/25] KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM
-✨ [➡️ link](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/blogs/tech_blog/blog34_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.md)
+✨ [➡️ link](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/blogs/tech_blog/blog38_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.md)
 
 * [12/01] DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT LLM
 ✨ [➡️ link](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.md)
