@@ -369,13 +369,18 @@ class DecoderWarmup:
         )
         # Warm here, not in AllReduce.__init__, to scope it to the LLM executor's graph capture.
         warmup_named_allreduce_topologies(self.model)
+        from tensorrt_llm._torch.attention.backends.fmha.prims_ts_precompile import warmup_workers
+
         # Retain a partial summary when a phase raises. The memory-profiling warmup is
         # KernelBuilder's build mode: as calls reach new shapes, ops build their kernels on
-        # worker processes before they go on, and the workers stop when the pass ends.
+        # worker processes before they go on, and the workers stop when the pass ends. First
+        # plans of PrimTS kernels during warmup compile the kernels they lack in the shared
+        # worker pool.
         try:
             with (
                 self._warmup_timer,
                 KernelBuilder.get().warmup_pass(self._warmup_timer.purpose),
+                warmup_workers(),
             ):
                 return self._warmup_scheduled(resource_manager, kv_cache_manager)
         finally:
