@@ -33,7 +33,7 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
     _is_disagg_context_server,
     resolve_kda_spec_options,
 )
-from tensorrt_llm._torch.modules.kimi_kda.replay_region import KDAReplayRegion
+from tensorrt_llm._torch.modules.kimi_kda.replay_region import KDA2Fp4LiveHistory, KDAReplayRegion
 from tensorrt_llm._torch.pyexecutor.config_utils import unwrap_glm5_next_text_config
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
@@ -166,7 +166,7 @@ class Glm5NextCacheManager(KDAReplayHost, MambaHybridCacheManagerV2):
         self._kda_mtp_replay = kda_mtp_replay
         self._kda_2fp4 = kda_2fp4_replay
         self._kda_replay: KDAReplayState | None = None
-        self._kda_replay_region: KDAReplayRegion | None = None
+        self._kda_replay_region: KDAReplayRegion | KDA2Fp4LiveHistory | None = None
         pool_args.setdefault("conv_state_layout", "q_k_v")
         super().__init__(**pool_args)
 

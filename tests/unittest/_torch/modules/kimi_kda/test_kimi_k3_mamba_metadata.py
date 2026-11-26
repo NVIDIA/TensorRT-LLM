@@ -330,7 +330,7 @@ def test_prepare_fills_static_replay_slots_for_private_replay() -> None:
             return self.state_indices[: len(request_ids)]
 
     class PrivateReplayCacheManager(StateIndexCacheManager):
-        replay_layer_group_id = 1
+        replay_layer_group_id: int | None = 1
 
         def __init__(self, state_indices: list[int], replay_indices: list[int]) -> None:
             super().__init__(state_indices)
@@ -363,6 +363,15 @@ def test_prepare_fills_static_replay_slots_for_private_replay() -> None:
     torch.cuda.synchronize()
     assert metadata.replay_state_indices.data_ptr() == address
     assert metadata.replay_state_indices.tolist() == [3, 5]
+
+    class LiveHistoryCacheManager(PrivateReplayCacheManager):
+        # The 2FP4 history table owns its rows outside the V2 pools.
+        replay_layer_group_id = None
+        uses_replay_slots = True
+
+    metadata.prepare(decode_step(LiveHistoryCacheManager([4, 1], [1, 0])))
+    assert metadata.replay_state_indices.data_ptr() == address
+    assert metadata.replay_state_indices.tolist() == [1, 0]
 
     coupled = KimiK3MambaMetadata(max_batch_size=2, chunk_size=8, max_num_tokens=8)
     coupled.prepare(decode_step(StateIndexCacheManager([4, 1])))
