@@ -40,6 +40,9 @@ jobs:
       - name: Test stale pull request cleanup workflow
         run: node .github/scripts/cleanup_stale_prs.test.js
 
+      - name: Test bot skip and reuse handling
+        run: node --test .github/scripts/bot_commands.test.js
+
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
