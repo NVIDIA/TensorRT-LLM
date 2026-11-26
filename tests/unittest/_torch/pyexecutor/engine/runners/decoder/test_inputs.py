@@ -223,6 +223,7 @@ def test_pack_context_requests_orders_by_locality_domain(chunked_prefill: bool) 
         steady_gen_cache_supported=True,
         attention_runtime_features=AttentionRuntimeFeatures(chunked_prefill=chunked_prefill),
     )
+    inputs._config = SimpleNamespace(enable_attention_cp=False)
     requests = [SimpleNamespace(py_locality_domain_id=1), SimpleNamespace(py_locality_domain_id=0)]
     scheduled = Mock(num_context_requests=0, context_requests=[] if chunked_prefill else requests)
     scheduled.reset_context_requests.side_effect = lambda _: setattr(
