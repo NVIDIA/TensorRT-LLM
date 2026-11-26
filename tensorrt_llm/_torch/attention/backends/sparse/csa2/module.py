@@ -1189,6 +1189,8 @@ class DeepseekV41Attention(nn.Module):
         # As in forward: run the batch's deferred prepare (and, at a KV owner layer, its
         # owner tables) before reading this layer's page tables.
         metadata.get_compression_batch(self.layer.layer_idx)
+        if self._defers_swa_publication(metadata, None):
+            return
         device = metadata.kv_lens_cuda.device
         empty = torch.empty((0, self.qk_head_dim), dtype=torch.bfloat16, device=device)
         global_rows = None
@@ -1774,10 +1776,26 @@ class DeepseekV41Attention(nn.Module):
         if rows < output.shape[0]:
             output[rows:].zero_()
 
+    def _defers_swa_publication(
+        self, metadata: CSA2TrtllmMetadata, swa_kv: torch.Tensor | None
+    ) -> bool:
+        """Whether a phase that defers SWA publication takes this SWA-only layer's rows."""
+        return (
+            not self._publishes_global_rows(metadata)
+            and metadata.kv_cache_manager.has_swa_cache(self.layer.layer_idx)
+            and metadata.defers_attention_cp_swa(
+                self.layer.layer_idx, 0 if swa_kv is None else swa_kv.shape[0]
+            )
+        )
+
     def _publish_attention_cp_rows(
         self, metadata: CSA2TrtllmMetadata, state: CSA2ForwardState
     ) -> CSA2ForwardState:
         """Write this layer's cache rows of the attention-CP group before any query reads them."""
+        if self._defers_swa_publication(metadata, state.swa_kv):
+            # The backend writes this rank's rows, which only this rank reads before
+            # the phase publishes them.
+            return state
         global_rows = None
         if self._publishes_global_rows(metadata):
             if state.main_kv is None or state.index_k is None:

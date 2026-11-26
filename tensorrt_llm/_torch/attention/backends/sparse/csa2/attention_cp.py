@@ -11,7 +11,10 @@ group's largest row count, and padding rows carry key ``-1`` and never write.
 
 Every rank of the group must call ``publish_cache_rows`` once for each
 attention layer it would publish, in the same order, including ranks without
-local rows.
+local rows. A Decoder replay phase instead writes each layer's own rows
+natively and publishes all its SWA layers at the phase end
+(``publish_deferred_swa_rows``): within the phase only the rank owning a
+request's tail reads its replayed rows.
 """
 
 from __future__ import annotations
@@ -237,7 +240,43 @@ def _kernels():
         tl.store(keys_ptr + 2 * offs, tl.where(valid, request, -1).to(tl.int32), mask=mask)
         tl.store(keys_ptr + 2 * offs + 1, tl.where(valid, groups, -1).to(tl.int32), mask=mask)
 
-    return query_keys_kernel, paged_slots_kernel, layer_slots_kernel, owner_keys_kernel
+    @triton.jit
+    def layer_rows_kernel(
+        pools_ptr,
+        slots_ptr,
+        slots_stride,
+        rows_ptr,
+        valid_rows,
+        layers,
+        width,
+        SCATTER: tl.constexpr,
+        BLOCK_W: tl.constexpr,
+    ):
+        # Program (row, layer) moves packed row ``rows[row, layer]`` to or from
+        # ``pools[layer][slots[layer, row]]``. Rows at or past ``valid_rows`` and
+        # rows whose slot is -1 do not move; a gather zero-fills them.
+        row = tl.program_id(0).to(tl.int64)
+        layer = tl.program_id(1).to(tl.int64)
+        slot = tl.load(slots_ptr + layer * slots_stride + row, mask=row < valid_rows, other=-1)
+        valid = slot >= 0
+        pool = tl.load(pools_ptr + 2 * layer).to(tl.pointer_type(tl.uint8))
+        stride = tl.load(pools_ptr + 2 * layer + 1)
+        cols = tl.arange(0, BLOCK_W)
+        in_row = cols < width
+        cache = pool + tl.maximum(slot, 0) * stride + cols
+        packed = rows_ptr + (row * layers + layer) * width + cols
+        if SCATTER:
+            tl.store(cache, tl.load(packed, mask=in_row & valid), mask=in_row & valid)
+        else:
+            tl.store(packed, tl.load(cache, mask=in_row & valid, other=0), mask=in_row)
+
+    return (
+        query_keys_kernel,
+        paged_slots_kernel,
+        layer_slots_kernel,
+        owner_keys_kernel,
+        layer_rows_kernel,
+    )
 
 
 def query_keys(
@@ -314,6 +353,70 @@ def paged_slots_by_layer(
             BLOCK=_BLOCK,
         )
     return slots
+
+
+_POOL_TABLES: dict[tuple[tuple[int, int], ...], torch.Tensor] = {}
+
+
+def _pool_table(pools: list[torch.Tensor]) -> torch.Tensor:
+    """Device int64 ``[pools, 2]`` (base address, row stride) of ``[rows, width]`` byte pools.
+
+    Cached per pool set: the cache pools keep their storage for the manager's lifetime.
+    """
+    key = tuple((pool.data_ptr(), pool.stride(0)) for pool in pools)
+    table = _POOL_TABLES.get(key)
+    if table is None:
+        if any(pool.element_size() != 1 or pool.stride(1) != 1 for pool in pools):
+            raise ValueError(
+                "Attention-CP packed pools must hold byte rows with unit column stride"
+            )
+        table = _POOL_TABLES[key] = torch.tensor(key, dtype=torch.int64).to(pools[0].device)
+    return table
+
+
+def _layer_rows(
+    pools: list[torch.Tensor], slots: torch.Tensor, rows: torch.Tensor, n: int, scatter: bool
+) -> None:
+    width = rows.shape[2]
+    if any(pool.shape[1] != width for pool in pools):
+        raise ValueError("Attention-CP packed rows must match every pool's width")
+    if not (slots.is_contiguous() and rows.is_contiguous()):
+        raise ValueError("Attention-CP layer rows and slots must be contiguous")
+    if n and pools:
+        _kernels()[4][(n, len(pools))](
+            _pool_table(pools),
+            slots,
+            slots.shape[1],
+            rows,
+            slots.shape[1],
+            len(pools),
+            width,
+            SCATTER=scatter,
+            BLOCK_W=1 << (width - 1).bit_length(),
+        )
+
+
+def gather_layer_rows(pools: list[torch.Tensor], slots: torch.Tensor, n: int) -> torch.Tensor:
+    """uint8 ``[n, layers, width]``: row ``i`` of layer ``j`` is ``pools[j][slots[j, i]]``.
+
+    ``slots`` is contiguous int64 ``[layers, rows]`` with ``rows <= n``; rows past
+    it and rows whose slot is -1 are zero.
+    """
+    shape = (n, len(pools), pools[0].shape[1])
+    if slots.shape[1] == 0:
+        return torch.zeros(shape, dtype=torch.uint8, device=slots.device)
+    rows = torch.empty(shape, dtype=torch.uint8, device=slots.device)
+    _layer_rows(pools, slots, rows, n, scatter=False)
+    return rows
+
+
+def scatter_layer_rows(pools: list[torch.Tensor], slots: torch.Tensor, rows: torch.Tensor) -> None:
+    """Write ``rows[i, j]`` into ``pools[j][slots[j, i]]`` for every slot that is not -1.
+
+    ``rows`` is contiguous uint8 ``[n, layers, width]`` and ``slots`` contiguous
+    int64 ``[layers, n]``.
+    """
+    _layer_rows(pools, slots, rows, rows.shape[0], scatter=True)
 
 
 def owner_keys(
@@ -544,3 +647,43 @@ def publish_cache_rows(
                 metadata, label + " index", keys, slots, read_index_rows(index_pages, slots)
             )
     return packed
+
+
+def publish_deferred_swa_rows(metadata: CSA2TrtllmMetadata, layers: list[int], rows: int) -> None:
+    """Publish the SWA rows a Decoder replay phase wrote, every layer in one collective.
+
+    Within the phase only the rank owning a request's tail reads its replayed
+    rows, so each of ``layers`` wrote this rank's ``rows`` query rows natively
+    (``begin_attention_cp_swa_deferral``). Every rank of the group calls this
+    once at the phase end, with the same layers, including ranks without rows:
+    the rows are read back from this rank's cache, all-gathered with their keys
+    and scattered into every replica.
+    """
+    from tensorrt_llm._torch.distributed.ops import allgather
+
+    capacity = max(metadata.all_rank_num_tokens)
+    if capacity == 0:
+        return
+    manager = metadata.kv_cache_manager
+    pools = [manager.get_swa_buffer(layer) for layer in layers]
+    if rows:
+        metadata._ensure_swa_slots()
+        local_slots = torch.stack([metadata.csa2_swa_write_slots[layer][:rows] for layer in layers])
+    else:
+        local_slots = torch.empty(
+            (len(layers), 0), dtype=torch.int64, device=metadata.kv_lens_cuda.device
+        )
+    send = gather_layer_rows(pools, local_slots, capacity)
+    keys = metadata.attention_cp_query_keys(rows, capacity)
+    gathered, group_keys = allgather([send.view(capacity, -1), keys], metadata.mapping, dim=0)
+    slots = metadata.attention_cp_swa_slots_by_layer(layers, group_keys).contiguous()
+    scatter_layer_rows(pools, slots, gathered.contiguous().view(-1, *send.shape[1:]))
+    if _consistency_check_enabled():
+        for layer, pool, layer_slots in zip(layers, pools, slots):
+            _check_replicas(
+                metadata,
+                f"layer {layer} SWA",
+                group_keys,
+                layer_slots,
+                pool[layer_slots.clamp_min(0)],
+            )

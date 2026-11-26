@@ -438,6 +438,52 @@ def test_query_keys_match_reference():
     )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+# No local rows, and fewer than the capacity: the remaining rows stay zero.
+@pytest.mark.parametrize("local_rows", [0, 37])
+def test_layer_rows_gather_and_scatter_match_reference(local_rows):
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.attention_cp import (
+        gather_layer_rows,
+        scatter_layer_rows,
+    )
+
+    torch.manual_seed(2)
+    device = "cuda"
+    width, pool_rows, capacity = 528, 2000, 300
+    # Row views of separate byte pools with padded strides, as the cache binds them.
+    pools = [
+        torch.randint(0, 256, (pool_rows, width + pad), dtype=torch.uint8, device=device)[:, :width]
+        for pad in (0, 16, 64)
+    ]
+    layers = len(pools)
+    slots = torch.randint(-1, pool_rows, (layers, local_rows), dtype=torch.int64, device=device)
+
+    rows = gather_layer_rows(pools, slots, capacity)
+
+    assert rows.shape == (capacity, layers, width)
+    expected = torch.zeros_like(rows)
+    for layer, pool in enumerate(pools):
+        valid = slots[layer] >= 0
+        expected[:local_rows][valid, layer] = pool[slots[layer][valid]]
+    torch.testing.assert_close(rows, expected, rtol=0, atol=0)
+
+    # Distinct destination slots per layer, so the reference order does not matter.
+    packed = torch.randint(0, 256, (capacity, layers, width), dtype=torch.uint8, device=device)
+    targets = torch.stack(
+        [torch.randperm(pool_rows, device=device)[:capacity] for _ in range(layers)]
+    )
+    targets[:, ::3] = -1
+    expected_pools = [pool.clone() for pool in pools]
+    for layer, pool in enumerate(expected_pools):
+        valid = targets[layer] >= 0
+        pool[targets[layer][valid]] = packed[valid, layer]
+
+    scatter_layer_rows(pools, targets, packed)
+
+    for pool, expected_pool in zip(pools, expected_pools):
+        torch.testing.assert_close(pool, expected_pool, rtol=0, atol=0)
+
+
 def _reference_owner_keys(
     capacity, rows, ratio, kv_lens, lengths, query_base, source_base, source_lengths, main, publish
 ):
