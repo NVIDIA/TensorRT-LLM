@@ -29,7 +29,7 @@ with g = 3 for V and g = 2.75 for K.
 """
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, NamedTuple
 
 import torch
@@ -52,6 +52,11 @@ if _cute_dsl_import_error is None:
     )
     from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.attention.fmha_tef_v2 import (
         BlackwellTefAttentionForwardV2,
+    )
+    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.attention.fmha_tef_v3 import (
+        PACKED_KV_SLOT,
+        BlackwellTefAttentionForwardV3,
+        launch_pack_kv,
     )
 
 TILE = 128
@@ -263,6 +268,10 @@ class TefInputs:
     With `bias_in_values`, v4 is (B, H_k, D + SUM_ROWS, S_kp) E4M3 bytes: per KV head the D
     value channels over the keys, then the two digits of the keys' weight factors and zero
     rows; keys >= S_k are zero. The scores take no bias.
+
+    packed_kv and kv_bound (from `tef_pack_v3`, inputs of the third version of the kernel):
+    per (batch, KV head, 128-key tile) a slot of PACKED_KV_SLOT bytes with that tile's K codes,
+    K scales and value rows, and per (batch, KV head) the largest K scale byte (int32).
     """
 
     q: torch.Tensor
@@ -285,6 +294,8 @@ class TefInputs:
     pv_fp8: bool = False
     unit_scores: bool = False
     bias_in_values: bool = False
+    packed_kv: torch.Tensor | None = None
+    kv_bound: torch.Tensor | None = None
 
 
 def tef_quantize(
@@ -544,6 +555,8 @@ class _CacheKey(NamedTuple):
     tc_bias: bool
     exact_score_only: bool
     v2: bool
+    v3: bool
+    kv_multicast: bool
     bias_in_values: bool
     is_persistent: bool
     out_dtype: torch.dtype
@@ -606,6 +619,7 @@ def cute_dsl_fmha_tef_fwd(
     tc_bias: bool | None = None,
     exact_score_only: bool = False,
     v2: bool = False,
+    v3: bool = False,
 ) -> None:
     """Full attention on `inputs`, written to `o` ((B, S_q, H_q, D), BF16 or FP32).
 
@@ -616,7 +630,9 @@ def cute_dsl_fmha_tef_fwd(
     keys or with `exact_score_only`. With `exact_score_only` (one exact key, FP8 P and V)
     the exact key keeps its exact score but its value row goes through the PV product. With
     `v2` the second version of the kernel runs: paired inputs with FP8 P and V produced with
-    `unit_scores`. `o` must not alias any input.
+    `unit_scores`. With `v3` (on top of `v2`) the third version runs: the same computation for
+    inputs with the key bias in the values that went through `tef_pack_v3`. `o` must not alias
+    any input.
     """
     _check_cute_runtime_available()
     if tc_bias is None:
@@ -636,6 +652,8 @@ def cute_dsl_fmha_tef_fwd(
         raise ValueError("Inputs with unit scores go to the second version, and only those.")
     if inputs.bias_in_values and not v2:
         raise ValueError("Inputs with the key bias in the values go to the second version.")
+    if v3 and not (v2 and inputs.bias_in_values and inputs.packed_kv is not None):
+        raise ValueError("The third version takes inputs from `tef_pack_v3` only.")
     expected = {
         "q": (inputs.q, torch.bfloat16, (batch, num_queries, heads_q, HEAD_DIM)),
         "k": (inputs.k, torch.bfloat16, (batch, num_keys, heads_k, ORIG_PITCH)),
@@ -710,6 +728,16 @@ def cute_dsl_fmha_tef_fwd(
         cute_typing.Float32(inputs.scale),
         cuda_driver.CUstream(torch.cuda.current_stream(o.device).cuda_stream),
     )
+    if v3:
+        launch_args = (
+            *launch_args[:-3],
+            _cute_view(inputs.packed_kv),
+            _cute_view(inputs.kv_bound),
+            *launch_args[-3:],
+        )
+    # The third version shares each K/V tile between the two CTAs of a cluster when every pair
+    # of consecutive work tiles has the same KV head.
+    kv_multicast = v3 and -(-num_queries // (2 * TILE)) * (heads_q // heads_k) % 2 == 0
     key = _CacheKey(
         exact_keys,
         inputs.pair,
@@ -717,6 +745,8 @@ def cute_dsl_fmha_tef_fwd(
         tc_bias,
         exact_score_only,
         v2,
+        v3,
+        kv_multicast,
         inputs.bias_in_values,
         is_persistent,
         o.dtype,
@@ -725,7 +755,18 @@ def cute_dsl_fmha_tef_fwd(
     compiled = _COMPILE_CACHE.get(key)
     if compiled is None:
         logger.info(f"Compiling CuTe DSL TEF attention kernel for {key} ...")
-        if v2:
+        if v3:
+            kernel = BlackwellTefAttentionForwardV3(
+                exact_keys,
+                is_persistent,
+                inputs.pair,
+                inputs.pv_fp8,
+                tc_bias,
+                exact_score_only,
+                bias_in_values=inputs.bias_in_values,
+                kv_multicast=kv_multicast,
+            )
+        elif v2:
             kernel = BlackwellTefAttentionForwardV2(
                 exact_keys,
                 is_persistent,
@@ -745,11 +786,50 @@ def cute_dsl_fmha_tef_fwd(
 
 
 _PREPARE_CACHE: dict = {}
+_PACK_CACHE: dict = {}
+
+
+@torch.compiler.disable
+def tef_pack_v3(inputs: TefInputs) -> TefInputs:
+    """`inputs` (with the key bias in the values) plus the repacked K and V the third version
+    of the kernel reads (`packed_kv`, `kv_bound`); the other fields are shared by reference."""
+    _check_cute_runtime_available()
+    if not (inputs.bias_in_values and inputs.pair and inputs.pv_fp8 and inputs.unit_scores):
+        raise ValueError("The third version takes inputs with the key bias in the values only.")
+    batch, num_keys, heads_k, _ = inputs.k4.shape
+    tiles = -(-num_keys // TILE)
+    device = inputs.k4.device
+    packed_kv = torch.empty(
+        batch * heads_k * tiles * PACKED_KV_SLOT, dtype=torch.uint8, device=device
+    )
+    kv_bound = torch.zeros(batch * heads_k, dtype=torch.int32, device=device)
+    args = (
+        _cute_view(inputs.k4),
+        _cute_view(inputs.k_sf),
+        _cute_view(inputs.v4),
+        _cute_view(packed_kv),
+        _cute_view(kv_bound),
+        cute_typing.Int32(batch),
+        cute_typing.Int32(num_keys),
+        cute_typing.Int32(heads_k),
+        cuda_driver.CUstream(torch.cuda.current_stream(device).cuda_stream),
+    )
+    key = _get_gpu_arch(device)
+    compiled = _PACK_CACHE.get(key)
+    if compiled is None:
+        compiled = cute.compile(launch_pack_kv, *args)
+        _PACK_CACHE[key] = compiled
+    compiled(*args)
+    return replace(inputs, packed_kv=packed_kv, kv_bound=kv_bound)
 
 
 @torch.compiler.disable
 def tef_prepare(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bias_in_values: bool = False
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    bias_in_values: bool = False,
+    v3: bool = False,
 ) -> TefInputs:
     """Operands of the second version of the kernel (paired, FP8 P and V, unit scores) from
     (B, S, H, D) BF16 queries, keys and values, produced by GPU kernels.
@@ -758,9 +838,12 @@ def tef_prepare(
     `tef_produce(q, k, v, True, True, unit_scores=True, bias_in_values=bias_in_values)` up to
     rounding in the last place of the statistics; `q`, `k` and `v` are kept by reference in
     its fields for the original rows, which this variant of the attention kernel does not
-    read.
+    read. With `v3` (and `bias_in_values`) the result also holds the operands of the third
+    version (`tef_pack_v3`).
     """
     _check_cute_runtime_available()
+    if v3 and not bias_in_values:
+        raise ValueError("The third version takes inputs with the key bias in the values only.")
     if not (q.dim() == k.dim() == v.dim() == 4):
         raise ValueError("Expected (B, S, H, D) queries, keys and values.")
     batch, num_queries, heads_q, head_dim = q.shape
@@ -935,7 +1018,7 @@ def tef_prepare(
             for name, _, args in launches:
                 kernels[name](*args)
         unused_bias = empty((batch, heads_q, keys_padded), torch.float32)
-        return TefInputs(
+        prepared = TefInputs(
             q=q,
             k=k,
             v_unit=v,
@@ -957,6 +1040,7 @@ def tef_prepare(
             unit_scores=True,
             bias_in_values=True,
         )
+        return tef_pack_v3(prepared) if v3 else prepared
     for b in range(batch):
         q_size, k_size = (num_queries, heads_q), (num_keys, heads_k)
         maxima = (_cute_view(q_row_max), _cute_view(k_row_max))
@@ -1087,6 +1171,7 @@ def bench_prepare(
     tc_bias: bool | None = None,
     exact_score_only: bool = False,
     v2: bool = False,
+    v3: bool = False,
     bias_in_values: bool = False,
 ) -> Callable[[], None]:
     """Prepare (B, S, H, D) BF16 inputs and return a function that issues only the kernel
@@ -1094,7 +1179,15 @@ def bench_prepare(
     if q.shape[2:] != (num_heads, head_dim) or k.shape[2:] != (num_kv_heads, head_dim):
         raise ValueError(f"Inputs q {tuple(q.shape)}, k {tuple(k.shape)} do not match the heads.")
     inputs = tef_produce(q, k, v, pair, pv_fp8, unit_scores=v2, bias_in_values=bias_in_values)
+    if v3:
+        inputs = tef_pack_v3(inputs)
     out = torch.empty_like(q)
     return lambda: cute_dsl_fmha_tef_fwd(
-        inputs, out, exact_keys=n, tc_bias=tc_bias, exact_score_only=exact_score_only, v2=v2
+        inputs,
+        out,
+        exact_keys=n,
+        tc_bias=tc_bias,
+        exact_score_only=exact_score_only,
+        v2=v2,
+        v3=v3,
     )

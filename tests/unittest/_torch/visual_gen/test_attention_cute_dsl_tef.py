@@ -30,6 +30,7 @@ from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl.fmha_tef import 
     nvfp4_pack_pair_left,
     nvfp4_unpack,
     tef_pack,
+    tef_pack_v3,
     tef_prepare,
     tef_produce,
     tef_quantize,
@@ -530,6 +531,85 @@ def test_key_bias_in_values_keeps_every_key_with_a_wide_key_bias(shape) -> None:
         assert torch.isfinite(out.float()).all()
         errors.append(_total_error(out.double(), exact))
     assert errors[1] < errors[0]
+
+
+# Odd numbers of 256-row query tiles times query heads per KV head run the third version without
+# sharing K/V tiles between the two CTAs of a cluster; (1, 1100, 200, 63, 21) gives several
+# work tiles per CTA that way.
+THIRD_VERSION_SHAPES = SHAPES + [(1, 1100, 200, 64, 8), (1, 1100, 200, 63, 21), (2, 600, 300, 9, 3)]
+
+
+def _second_and_third(kind, shape, seed):
+    """FP64 attention and the FP32 outputs of the second and third versions on the same
+    operands (key bias in the values), the third launched twice."""
+    torch.backends.cuda.matmul.allow_tf32 = False
+    q, k, v = _inputs(kind, *shape, seed)
+    inputs = tef_pack_v3(tef_produce(q, k, v, True, True, unit_scores=True, bias_in_values=True))
+    outputs = []
+    for v3 in (False, True, True):
+        out = torch.full(q.shape, torch.nan, dtype=torch.float32, device=q.device)
+        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=0, v2=True, v3=v3)
+        torch.cuda.synchronize()
+        outputs.append(out)
+    return _attention_fp64(q, k, v), *outputs
+
+
+@pytest.mark.parametrize("shape", THIRD_VERSION_SHAPES, ids=lambda s: "x".join(map(str, s)))
+def test_third_version_is_as_accurate_as_the_second_shapes(shape) -> None:
+    """The third version rounds the weights to their codes differently and drops weights far
+    below the row's largest: about as close to FP64 attention, close to the second version."""
+    _require_blackwell()
+    exact, second, third, again = _second_and_third("gaussian", shape, seed=8)
+    assert torch.isfinite(third).all()
+    assert torch.equal(third, again)
+    second_error = _total_error(second.double(), exact)
+    assert _total_error(third.double(), exact) < 1.05 * second_error + 1e-3
+    assert _total_error(third, second) < 0.5 * second_error + 1e-3
+
+
+@pytest.mark.parametrize("kind", KINDS[1:])
+def test_third_version_is_as_accurate_as_the_second_inputs(kind) -> None:
+    _require_blackwell()
+    exact, second, third, again = _second_and_third(kind, (2, 300, 520, 4, 2), seed=9)
+    assert torch.isfinite(third).all()
+    assert torch.equal(third, again)
+    second_error = _total_error(second.double(), exact)
+    assert _total_error(third.double(), exact) < 1.05 * second_error + 1e-3
+
+
+@pytest.mark.parametrize(
+    "shape", [(1, 1100, 200, 64, 8), (2, 300, 520, 4, 2), (1, 70, 1, 2, 1), (1, 257, 129, 6, 2)]
+)
+def test_third_version_on_prepared_inputs(shape) -> None:
+    """The GPU preparation with `v3` gives the operands of the Torch producer repacked: the
+    third version's output on them is as close as the second version's."""
+    _require_blackwell()
+    q, k, v = _inputs("gaussian", *shape, seed=10)
+    got = tef_prepare(q, k, v, bias_in_values=True, v3=True)
+    want = tef_pack_v3(tef_produce(q, k, v, True, True, unit_scores=True, bias_in_values=True))
+    torch.cuda.synchronize()
+    outputs = []
+    for inputs in (got, want):
+        out = torch.empty_like(q)
+        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=0, v2=True, v3=True)
+        torch.cuda.synchronize()
+        outputs.append(out.float())
+    assert torch.isfinite(outputs[0]).all()
+    assert _differing(outputs[0], outputs[1]) < 2e-2
+    assert (outputs[0] - outputs[1]).abs().max().item() <= 0.05 * outputs[1].abs().max().item()
+
+
+def test_third_version_needs_repacked_inputs() -> None:
+    _require_blackwell()
+    q, k, v = _inputs("gaussian", 1, 130, 70, 2, 1, seed=2)
+    out = torch.empty_like(q)
+    inputs = tef_produce(q, k, v, True, True, unit_scores=True, bias_in_values=True)
+    with pytest.raises(ValueError):
+        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=0, v2=True, v3=True)
+    with pytest.raises(ValueError):
+        tef_pack_v3(tef_produce(q, k, v, True, True, unit_scores=True))
+    with pytest.raises(ValueError):
+        tef_prepare(q, k, v, v3=True)
 
 
 def test_key_bias_in_values_needs_the_second_version() -> None:
