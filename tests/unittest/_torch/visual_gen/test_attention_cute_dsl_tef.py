@@ -541,10 +541,12 @@ THIRD_VERSION_SHAPES = SHAPES + [(1, 1100, 200, 64, 8), (1, 1100, 200, 63, 21), 
 
 def _second_and_third(kind, shape, seed):
     """FP64 attention and the FP32 outputs of the second and third versions on the same
-    operands (key bias in the values), the third launched twice."""
+    operands (balanced, key bias in the values), the third launched twice."""
     torch.backends.cuda.matmul.allow_tf32 = False
     q, k, v = _inputs(kind, *shape, seed)
-    inputs = tef_pack_v3(tef_produce(q, k, v, True, True, unit_scores=True, bias_in_values=True))
+    inputs = tef_pack_v3(
+        tef_produce(q, k, v, True, True, unit_scores=True, bias_in_values=True, balanced=True)
+    )
     outputs = []
     for v3 in (False, True, True):
         out = torch.full(q.shape, torch.nan, dtype=torch.float32, device=q.device)
@@ -586,7 +588,9 @@ def test_third_version_on_prepared_inputs(shape) -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", *shape, seed=10)
     got = tef_prepare(q, k, v, bias_in_values=True, v3=True)
-    want = tef_pack_v3(tef_produce(q, k, v, True, True, unit_scores=True, bias_in_values=True))
+    want = tef_pack_v3(
+        tef_produce(q, k, v, True, True, unit_scores=True, bias_in_values=True, balanced=True)
+    )
     torch.cuda.synchronize()
     outputs = []
     for inputs in (got, want):
@@ -608,7 +612,9 @@ def test_third_version_bf16_output_is_rounded_fp32_output(shape) -> None:
     row past the last query is written."""
     _require_blackwell()
     q, k, v = _inputs("gaussian", *shape, seed=11)
-    inputs = tef_pack_v3(tef_produce(q, k, v, True, True, unit_scores=True, bias_in_values=True))
+    inputs = tef_pack_v3(
+        tef_produce(q, k, v, True, True, unit_scores=True, bias_in_values=True, balanced=True)
+    )
     wide = torch.empty(q.shape, dtype=torch.float32, device=q.device)
     cute_dsl_fmha_tef_fwd(inputs, wide, exact_keys=0, v2=True, v3=True)
     batch, queries = q.shape[:2]
@@ -632,7 +638,11 @@ def test_third_version_needs_repacked_inputs() -> None:
     with pytest.raises(ValueError):
         tef_pack_v3(tef_produce(q, k, v, True, True, unit_scores=True))
     with pytest.raises(ValueError):
+        tef_pack_v3(inputs)
+    with pytest.raises(ValueError):
         tef_prepare(q, k, v, v3=True)
+    # The third version's preparation is always the balanced one.
+    assert tef_prepare(q, k, v, True, v3=True, balanced=False).balanced
 
 
 def test_key_bias_in_values_needs_the_second_version() -> None:
@@ -776,16 +786,18 @@ def test_prepare_kernels_with_key_bias_in_values_match_the_torch_producer(
 @pytest.mark.parametrize("kind,slack", [("gaussian", 1.1), ("peaked", 1.1), ("offset", 1.1)])
 def test_balanced_operands_are_about_as_accurate(shape, kind, slack) -> None:
     """Balancing the channel pairs, reordering the channels and fitting the query scales keep
-    the third version about as close to FP64 attention as the stock operands on random inputs
-    (it is meant for real activations, whose adjacent channels differ in spread)."""
+    the third version about as close to FP64 attention as the second version on the stock
+    operands, on random inputs (balancing is meant for real activations, whose adjacent
+    channels differ in spread)."""
     _require_blackwell()
     q, k, v = _inputs(kind, *shape, seed=12)
     exact = _attention_fp64(q, k, v)
     errors = []
-    for balanced in (False, True):
-        inputs = tef_pack_v3(tef_prepare(q, k, v, bias_in_values=True, balanced=balanced))
+    for v3 in (False, True):
+        inputs = tef_prepare(q, k, v, bias_in_values=True, v3=v3)
+        assert inputs.balanced == v3
         out = torch.empty_like(q)
-        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=0, v2=True, v3=True)
+        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=0, v2=True, v3=v3)
         torch.cuda.synchronize()
         assert torch.isfinite(out.float()).all()
         errors.append(_total_error(out.double(), exact))

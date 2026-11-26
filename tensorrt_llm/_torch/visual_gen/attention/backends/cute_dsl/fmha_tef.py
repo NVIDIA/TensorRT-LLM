@@ -312,6 +312,7 @@ class TefQuantized:
     unit_scores: bool = False
     bias_in_values: bool = False
     key_digits: torch.Tensor | None = None
+    balanced: bool = False
 
 
 @dataclass(frozen=True)
@@ -368,6 +369,7 @@ class TefInputs:
     bias_in_values: bool = False
     packed_kv: torch.Tensor | None = None
     kv_bound: torch.Tensor | None = None
+    balanced: bool = False
 
 
 def tef_quantize(
@@ -537,6 +539,7 @@ def tef_quantize(
         unit_scores=unit_scores,
         bias_in_values=bias_in_values,
         key_digits=key_digits,
+        balanced=balanced,
     )
 
 
@@ -622,6 +625,7 @@ def tef_pack(quantized: TefQuantized) -> TefInputs:
         pv_fp8=quantized.pv_fp8,
         unit_scores=quantized.unit_scores,
         bias_in_values=quantized.bias_in_values,
+        balanced=quantized.balanced,
     )
 
 
@@ -726,7 +730,7 @@ def cute_dsl_fmha_tef_fwd(
     the exact key keeps its exact score but its value row goes through the PV product. With
     `v2` the second version of the kernel runs: paired inputs with FP8 P and V produced with
     `unit_scores`. With `v3` (on top of `v2`) the third version runs: the same computation for
-    inputs with the key bias in the values that went through `tef_pack_v3`. `o` must not alias
+    balanced inputs with the key bias in the values that went through `tef_pack_v3`. `o` must not alias
     any input.
     """
     _check_cute_runtime_available()
@@ -747,7 +751,9 @@ def cute_dsl_fmha_tef_fwd(
         raise ValueError("Inputs with unit scores go to the second version, and only those.")
     if inputs.bias_in_values and not v2:
         raise ValueError("Inputs with the key bias in the values go to the second version.")
-    if v3 and not (v2 and inputs.bias_in_values and inputs.packed_kv is not None):
+    if v3 and not (
+        v2 and inputs.bias_in_values and inputs.balanced and inputs.packed_kv is not None
+    ):
         raise ValueError("The third version takes inputs from `tef_pack_v3` only.")
     expected = {
         "q": (inputs.q, torch.bfloat16, (batch, num_queries, heads_q, HEAD_DIM)),
@@ -886,11 +892,14 @@ _PACK_CACHE: dict = {}
 
 @torch.compiler.disable
 def tef_pack_v3(inputs: TefInputs) -> TefInputs:
-    """`inputs` (with the key bias in the values) plus the repacked K and V the third version
-    of the kernel reads (`packed_kv`, `kv_bound`); the other fields are shared by reference."""
+    """`inputs` (balanced operands with the key bias in the values) plus the repacked K and V
+    the third version of the kernel reads (`packed_kv`, `kv_bound`); the other fields are
+    shared by reference."""
     _check_cute_runtime_available()
     if not (inputs.bias_in_values and inputs.pair and inputs.pv_fp8 and inputs.unit_scores):
         raise ValueError("The third version takes inputs with the key bias in the values only.")
+    if not inputs.balanced:
+        raise ValueError("The third version takes balanced operands only.")
     batch, num_keys, heads_k, _ = inputs.k4.shape
     tiles = -(-num_keys // TILE)
     device = inputs.k4.device
@@ -934,13 +943,16 @@ def tef_prepare(
     `tef_produce(q, k, v, True, True, unit_scores=True, bias_in_values=bias_in_values)` up to
     rounding in the last place of the statistics; `q`, `k` and `v` are kept by reference in
     its fields for the original rows, which this variant of the attention kernel does not
-    read. With `v3` (and `bias_in_values`) the result also holds the operands of the third
-    version (`tef_pack_v3`). With `balanced` (and `bias_in_values`) the operands are those of
-    `tef_produce(..., balanced=True)`.
+    read. With `balanced` (and `bias_in_values`) the operands are those of
+    `tef_produce(..., balanced=True)`. With `v3` (and `bias_in_values`) they are balanced
+    whatever `balanced` says, and the result also holds the operands of the third version
+    (`tef_pack_v3`).
     """
     _check_cute_runtime_available()
     if v3 and not bias_in_values:
         raise ValueError("The third version takes inputs with the key bias in the values only.")
+    # The third version always reads balanced operands.
+    balanced = balanced or v3
     if balanced and not bias_in_values:
         raise ValueError("Balanced operands need the key bias in the values.")
     if not (q.dim() == k.dim() == v.dim() == 4):
@@ -1177,6 +1189,7 @@ def tef_prepare(
             pv_fp8=True,
             unit_scores=True,
             bias_in_values=True,
+            balanced=balanced,
         )
         return tef_pack_v3(prepared) if v3 else prepared
     for b in range(batch):
@@ -1317,7 +1330,9 @@ def bench_prepare(
     launch: `n` exact keys per tile, or the paired variant (then `n` must be 0)."""
     if q.shape[2:] != (num_heads, head_dim) or k.shape[2:] != (num_kv_heads, head_dim):
         raise ValueError(f"Inputs q {tuple(q.shape)}, k {tuple(k.shape)} do not match the heads.")
-    inputs = tef_produce(q, k, v, pair, pv_fp8, unit_scores=v2, bias_in_values=bias_in_values)
+    inputs = tef_produce(
+        q, k, v, pair, pv_fp8, unit_scores=v2, bias_in_values=bias_in_values, balanced=v3
+    )
     if v3:
         inputs = tef_pack_v3(inputs)
     out = torch.empty_like(q)
