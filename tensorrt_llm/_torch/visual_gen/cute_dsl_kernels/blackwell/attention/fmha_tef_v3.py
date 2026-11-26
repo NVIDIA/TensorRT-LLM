@@ -41,8 +41,8 @@ What differs from the second version for those inputs:
   loads a slot; K and V tiles share one ring of slots.
 - With `kv_multicast`, the two CTAs of a cluster work on consecutive work tiles of the same KV
   head and the first CTA loads every slot into both.
-- The kernel folds the signs of the Q scales and of the row multiplier into the staged Q codes,
-  so the scale factors it reads are magnitudes and it applies the row multiplier as |q_mult|.
+- The Q scale factors and row multipliers must be non-negative and finite (as the producers
+  in fmha_tef.py make them): the kernel applies them as they are.
 - A warp whose rows have bounded scores (from the Q scale sums, the largest K scale of the KV
   head and |q_mult|) keeps its row reference in E4M3-code units and forms each weight code as
   an affine function of the score, rounded to nearest; other warps take the general path.
@@ -292,45 +292,6 @@ def _multicast_packed_kv(dst, src, full_barrier, arrival, phase, lead):
                 "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [leader]; }",
                 read_only_args=[Int32(arrival.toint())],
             )
-
-
-@cute.jit
-def _canonicalize_q_stage(code_buffer, scale_buffer, stage, mult, first_row, head, num_queries):
-    scale_base = cute.recast_ptr(scale_buffer + stage * 2048, dtype=cutlass.Uint32)
-    words = cute.make_tensor(scale_base, cute.make_layout(512))
-    code_base = cute.recast_ptr(code_buffer, dtype=cutlass.Uint8) + stage * 16384
-    lane = cute.arch.lane_idx()
-    for row_group in cutlass.range_constexpr(4):
-        row = row_group * 8 + (lane >> 2) + (lane & 3) * 32
-        q_row = _select_i32(first_row + row < num_queries, first_row + row, num_queries - 1)
-        inherited_sign = cutlass.Uint32(
-            cutlass.select_(
-                mult[q_row, head] < Float32(0.0), cutlass.Uint32(0x80808080), cutlass.Uint32(0)
-            )
-        )
-        for scale_group in cutlass.range_constexpr(4):
-            word_index = scale_group * 128 + row_group * 32 + lane
-            word = words[word_index]
-            magnitude = word & cutlass.Uint32(0x7F7F7F7F)
-            nans = (magnitude + cutlass.Uint32(0x01010101)) & cutlass.Uint32(0x80808080)
-            signs = word & cutlass.Uint32(0x80808080)
-            if (signs | nans | inherited_sign) != cutlass.Uint32(0):
-                flips = (signs ^ inherited_sign) & ~nans
-                for byte_index in cutlass.range_constexpr(4):
-                    byte_sign = cutlass.Uint32(0x80 << (byte_index * 8))
-                    if (flips & byte_sign) != cutlass.Uint32(0):
-                        block16 = (byte_index // 2) ^ ((row >> 2) & 1)
-                        byte_offset = (
-                            scale_group * 4096 + row * 32 + block16 * 16 + (byte_index & 1) * 8
-                        )
-                        address = code_base + cute.assume(byte_offset, divby=8)
-                        codes = cute.make_tensor(
-                            cute.recast_ptr(address, dtype=cutlass.Uint64), cute.make_layout(1)
-                        )
-                        codes[0] = codes[0] ^ cutlass.Uint64(0x8888888888888888)
-                words[word_index] = magnitude & ~((nans >> 7) * cutlass.Uint32(255))
-    cute.arch.sync_warp()
-    cute.arch.fence_view_async_shared()
 
 
 def _select_f32(cond, if_value, else_value) -> Float32:
@@ -2661,16 +2622,6 @@ class BlackwellTefAttentionForwardV3:
             else:
                 load_q_consumer.advance()
                 q_handle = load_q_consumer.wait_and_advance()
-            first_query = work_tile.tile_idx[0] * self.cta_tiler[0] + stage * TILE
-            _canonicalize_q_stage(
-                q_codes,
-                q_scales,
-                q_handle.index,
-                q_mult,
-                first_query,
-                work_tile.tile_idx[2],
-                seqlen_q,
-            )
             tSrQi = tSrQ[None, None, None, q_handle.index]
             tSrSeedi = tSrSeed[None, None, None, q_handle.index] if self.bias_product else None
             k_handle = load_kv_consumer.wait_and_advance()
