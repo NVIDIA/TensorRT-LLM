@@ -731,15 +731,21 @@ def test_prepare_kernels_match_the_torch_producer(shape) -> None:
     "shape", [(1, 1100, 200, 64, 8), (2, 300, 520, 4, 2), (1, 70, 1, 2, 1), (1, 257, 129, 6, 2)]
 )
 @pytest.mark.parametrize("kind", ["gaussian", "dynamic_range"])
-def test_prepare_kernels_with_key_bias_in_values_match_the_torch_producer(shape, kind) -> None:
+@pytest.mark.parametrize("balanced", [False, True])
+def test_prepare_kernels_with_key_bias_in_values_match_the_torch_producer(
+    shape, kind, balanced
+) -> None:
     """Same as above for the operands that carry the key bias in the values; the value scale
     also differs in its last bits through the exponential of the key bias. With the
-    "dynamic_range" inputs the queries are centered less to bound the span of the key bias."""
+    "dynamic_range" inputs the queries are centered less to bound the span of the key bias.
+    With `balanced` the pair transforms also differ in their last bits."""
     _require_blackwell()
     batch, queries, keys, heads_q, heads_k = shape
     q, k, v = _inputs(kind, batch, queries, keys, heads_q, heads_k, seed=5)
-    want = tef_produce(q, k, v, True, True, unit_scores=True, bias_in_values=True)
-    got = tef_prepare(q, k, v, bias_in_values=True)
+    want = tef_produce(
+        q, k, v, True, True, unit_scores=True, bias_in_values=True, balanced=balanced
+    )
+    got = tef_prepare(q, k, v, bias_in_values=True, balanced=balanced)
     torch.cuda.synchronize()
     assert got.pair and got.pv_fp8 and got.unit_scores and got.bias_in_values
     assert got.v4.shape == want.v4.shape
@@ -762,6 +768,37 @@ def test_prepare_kernels_with_key_bias_in_values_match_the_torch_producer(shape,
     assert torch.isfinite(outputs[0]).all()
     assert _differing(outputs[0], outputs[1]) < 2e-2
     assert (outputs[0] - outputs[1]).abs().max().item() <= 0.05 * outputs[1].abs().max().item()
+
+
+@pytest.mark.parametrize(
+    "shape", [(1, 1100, 200, 64, 8), (2, 300, 520, 4, 2), (1, 70, 1, 2, 1), (1, 257, 129, 6, 2)]
+)
+@pytest.mark.parametrize("kind,slack", [("gaussian", 1.1), ("peaked", 1.1), ("offset", 1.1)])
+def test_balanced_operands_are_about_as_accurate(shape, kind, slack) -> None:
+    """Balancing the channel pairs, reordering the channels and fitting the query scales keep
+    the third version about as close to FP64 attention as the stock operands on random inputs
+    (it is meant for real activations, whose adjacent channels differ in spread)."""
+    _require_blackwell()
+    q, k, v = _inputs(kind, *shape, seed=12)
+    exact = _attention_fp64(q, k, v)
+    errors = []
+    for balanced in (False, True):
+        inputs = tef_pack_v3(tef_prepare(q, k, v, bias_in_values=True, balanced=balanced))
+        out = torch.empty_like(q)
+        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=0, v2=True, v3=True)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out.float()).all()
+        errors.append(_total_error(out.double(), exact))
+    assert errors[1] < slack * errors[0] + 1e-3
+
+
+def test_balanced_operands_need_the_key_bias_in_the_values() -> None:
+    _require_blackwell()
+    q, k, v = _inputs("gaussian", 1, 130, 70, 2, 1, seed=2)
+    with pytest.raises(ValueError):
+        tef_quantize(q, k, v, True, True, unit_scores=True, balanced=True)
+    with pytest.raises(ValueError):
+        tef_prepare(q, k, v, balanced=True)
 
 
 def test_prepare_kernels_with_key_bias_in_values_are_repeatable() -> None:

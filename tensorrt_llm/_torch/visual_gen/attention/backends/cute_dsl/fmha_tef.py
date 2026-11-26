@@ -95,6 +95,23 @@ KEY_BIAS_SPAN = math.log(V8_SCALE / 2.0**-6)
 # of its largest magnitude times these factors, that rounds the block with the least squared
 # error.
 KEY_SCALE_FITS = (1.0, 0.875, 0.9375, 1.0625, 1.125)
+# Balanced operands: adjacent channel pairs of Q and K are transformed by a symmetric 2 x 2
+# matrix and its inverse, estimated per KV head from up to BALANCE_TOKENS equally spaced rows
+# with BALANCE_RIDGE of the mean variance added to each covariance, so that both operands of
+# the pair have the same spread; the dot product is unchanged.
+BALANCE_TOKENS = 64
+BALANCE_RIDGE = 0.04
+# Balanced operands: after the Hadamard transform, channel c of the packed row is channel
+# (c % 16) * 8 + c // 16 of the rotated row (for Q and K alike), so that a 16-element block
+# takes one channel out of every eight.
+BALANCE_ORDER = tuple((c % 16) * 8 + c // 16 for c in range(128))
+# Balanced operands: every 16-element block of both query codewords takes the stored scale,
+# out of its largest magnitude times these factors, that rounds the block with the least
+# squared error.
+QUERY_SCALE_FITS = (0.9375, 1.0625)
+# Balanced operands: the query statistics (center and largest magnitude) come from every
+# ceil(S_q / QUERY_SAMPLES)-th query.
+QUERY_SAMPLES = 512
 # Key bias in the values: rows behind the value channels of a key tile; the first two hold the
 # two E4M3 digits of V8_SCALE times the key's weight factor, the others are zero.
 SUM_ROWS = 16
@@ -151,15 +168,18 @@ def nvfp4_unpack(code: torch.Tensor, sf: torch.Tensor) -> torch.Tensor:
     return code * sf.repeat_interleave(SF_VEC, -1)[..., : code.shape[-1]] / SF_UNIT
 
 
-def nvfp4_pack_pair_left(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Two NVFP4 blocks of a left operand (|x| <= 1) along the last axis.
+def nvfp4_pack_pair_left(
+    x: torch.Tensor, fits: tuple[float, ...] = (1.0,)
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Two NVFP4 blocks of a left operand (|x| <= 1) along the last axis, each block's scale
+    chosen among `fits` as in `nvfp4_pack`.
 
     Returns E2M1 values (..., 2 W), stored scales (..., 2 W / 16) and x0 + x1, the value the
     pair stands for.
     """
-    code0, sf0 = nvfp4_pack(PAIR_FIRST_SHARE * x)
+    code0, sf0 = nvfp4_pack(PAIR_FIRST_SHARE * x, fits)
     first = nvfp4_unpack(code0, sf0)
-    code1, sf1 = nvfp4_pack(x - first)
+    code1, sf1 = nvfp4_pack(x - first, fits)
     return (
         torch.cat((code0, code1), -1),
         torch.cat((sf0, sf1), -1),
@@ -180,6 +200,58 @@ def nvfp4_pack_pair_right(
     first = nvfp4_unpack(code0, sf0)
     code1, sf1 = nvfp4_pack(x + gain * (x - first), fits)
     return torch.cat((code0, code1), -1), torch.cat((sf0, sf1), -1)
+
+
+def tef_pair_basis(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+    """Per KV head, the transforms of the channel pairs of balanced operands, from (S, H, D)
+    BF16 queries and keys of one batch element: FP32 (H_k, 4, D). Rows 0 and 1 give the query
+    transform x'[c] = x[c] * row0[c] + x[c ^ 1] * row1[c], rows 2 and 3 the key transform."""
+    heads_q, heads_k = q.shape[1], k.shape[1]
+    group = heads_q // heads_k
+
+    def moments(x):
+        # (H, D / 2) second moments (aa, ab, bb) of the channel pairs over sampled rows.
+        rows = x.shape[0]
+        n = min(rows, BALANCE_TOKENS)
+        picked = x[torch.arange(n, device=x.device) * rows // n].float()
+        picked = picked - picked.mean(0, keepdim=True)
+        a, b = picked[..., 0::2], picked[..., 1::2]
+        return (a * a).mean(0), (a * b).mean(0), (b * b).mean(0)
+
+    qa, qb, qc = (m.unflatten(0, (heads_k, group)).mean(1) for m in moments(q))
+    ka, kb, kc = moments(k)
+
+    def ridge(a, c):
+        extra = BALANCE_RIDGE * ((a + c) * 0.5).clamp_min(1e-8)
+        return a + extra, c + extra
+
+    qa, qc = ridge(qa, qc)
+    ka, kc = ridge(ka, kc)
+    dq = (qa * qc - qb * qb).clamp_min(1e-30)
+    dk = (ka * kc - kb * kb).clamp_min(1e-30)
+    geo = (dk / dq).sqrt()
+    norm = (qa * ka + 2 * qb * kb + qc * kc + 2 * (dk * dq).sqrt()).clamp_min(1e-30).sqrt()
+    aa, ac, ab = (ka + geo * qc) / norm, (kc + geo * qa) / norm, (kb - geo * qb) / norm
+    root = geo.sqrt()
+    sn = (aa + ac + 2 * root).sqrt()
+    d0, d2, d1 = (aa + root) / sn, (ac + root) / sn, ab / sn
+    basis = torch.stack(
+        (
+            torch.stack((d0, d2), -1).flatten(-2),
+            torch.stack((d1, d1), -1).flatten(-2),
+            torch.stack((d2 / root, d0 / root), -1).flatten(-2),
+            torch.stack((-d1 / root, -d1 / root), -1).flatten(-2),
+        ),
+        1,
+    )
+    return basis.contiguous()
+
+
+def _pair_transform(x: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    """x (..., H, D) FP32 with per-head rows (..., H, 2, D), broadcast against x:
+    x[c] * rows[0, c] + x[c ^ 1] * rows[1, c]."""
+    swapped = x.unflatten(-1, (-1, 2)).flip(-1).flatten(-2)
+    return x * rows[..., 0, :] + swapped * rows[..., 1, :]
 
 
 def _hadamard(x: torch.Tensor) -> torch.Tensor:
@@ -306,6 +378,7 @@ def tef_quantize(
     pv_fp8: bool = False,
     unit_scores: bool = False,
     bias_in_values: bool = False,
+    balanced: bool = False,
 ) -> TefQuantized:
     """Quantize (B, S, H, D) queries, keys and values for the kernel.
 
@@ -330,11 +403,18 @@ def tef_quantize(
     less where the bias of the KV head's keys would span more than KEY_BIAS_SPAN, so the bias
     is one value per KV head and key, and its exponential multiplies the key's value row and
     the key's weight in the denominator. The keys choose their scales among KEY_SCALE_FITS.
+
+    With `balanced` (on top of `bias_in_values`) the channel pairs of Q and K are transformed
+    first (`tef_pair_basis`), the rotated channels are packed in BALANCE_ORDER, the query
+    blocks choose their scales among QUERY_SCALE_FITS, and the query center and the largest
+    query row come from every ceil(S_q / QUERY_SAMPLES)-th query.
     """
     if unit_scores and not pair:
         raise ValueError("unit_scores needs pair.")
     if bias_in_values and not (pair and pv_fp8 and unit_scores):
         raise ValueError("bias_in_values needs pair, pv_fp8 and unit_scores.")
+    if balanced and not bias_in_values:
+        raise ValueError("balanced needs bias_in_values.")
     if not (q.dim() == k.dim() == v.dim() == 4):
         raise ValueError("Expected (B, S, H, D) queries, keys and values.")
     batch, _, heads_q, head_dim = q.shape
@@ -346,7 +426,13 @@ def tef_quantize(
     group = heads_q // heads_k
     scale = head_dim**-0.5
     qf, kf, vf = q.float(), k.float(), v.float()
-    qm = qf.mean(1, keepdim=True)
+    sampled = slice(None)
+    if balanced:
+        basis = torch.stack([tef_pair_basis(q[b], k[b]) for b in range(batch)])
+        qf = _pair_transform(qf, basis[:, :, :2].repeat_interleave(group, 1)[:, None])
+        kf = _pair_transform(kf, basis[:, :, 2:][:, None])
+        sampled = slice(None, None, -(-q.shape[1] // QUERY_SAMPLES))
+    qm = qf[:, sampled].mean(1, keepdim=True)
     key_gain = None
     km = kf.mean(1, keepdim=True)
     kc = kf - km
@@ -362,6 +448,9 @@ def tef_quantize(
         key_gain = (key_bias - key_bias.amax(1, keepdim=True)).exp()
         vf = vf * key_gain[..., None]
     qr, kr = _hadamard(qf - qm), _hadamard(kc)
+    if balanced:
+        order = torch.tensor(BALANCE_ORDER, device=qr.device)
+        qr, kr = qr[..., order], kr[..., order]
 
     q_factor = qr.abs().amax(-1, keepdim=True).clamp_min(1e-30)
     v_scale = vf.abs().amax(1).clamp_min(1e-30)
@@ -382,11 +471,16 @@ def tef_quantize(
                 * k_factor.repeat_interleave(group, 2)
             )
             out = (ROW_MULT_BITS - steps.log2()).ceil().clamp(0, 60)
-            k_out = out.unflatten(2, (heads_k, group)).amin((1, 3), keepdim=True).squeeze(3) // 2
+            k_out = (
+                out[:, sampled].unflatten(2, (heads_k, group)).amin((1, 3), keepdim=True).squeeze(3)
+                // 2
+            )
             q_fold = 2.0 ** (k_out.repeat_interleave(group, 2) - out)
             k_fold = 2.0**-k_out
             steps = steps * 2.0**out
-        q_code, q_sf, qh = nvfp4_pack_pair_left(qr / q_factor * q_fold)
+        q_code, q_sf, qh = nvfp4_pack_pair_left(
+            qr / q_factor * q_fold, QUERY_SCALE_FITS if balanced else (1.0,)
+        )
         qh = qh / q_fold
         k_code, k_sf = nvfp4_pack_pair_right(
             kr / row_factor * k_fold, PAIR_KEY_GAIN, KEY_SCALE_FITS if bias_in_values else (1.0,)
@@ -539,13 +633,14 @@ def tef_produce(
     pv_fp8: bool = False,
     unit_scores: bool = False,
     bias_in_values: bool = False,
+    balanced: bool = False,
 ) -> TefInputs:
     """Everything the kernel reads for (B, S, H, D) BF16 queries, keys and values.
 
     The second version of the kernel takes inputs produced with `unit_scores`, the first
     version inputs produced without. `bias_in_values` (second version only) folds the bias of
     the keys into the values, which saves the kernel one tensor-core product per key tile."""
-    return tef_pack(tef_quantize(q, k, v, pair, pv_fp8, unit_scores, bias_in_values))
+    return tef_pack(tef_quantize(q, k, v, pair, pv_fp8, unit_scores, bias_in_values, balanced))
 
 
 class _CacheKey(NamedTuple):
@@ -830,6 +925,7 @@ def tef_prepare(
     v: torch.Tensor,
     bias_in_values: bool = False,
     v3: bool = False,
+    balanced: bool = False,
 ) -> TefInputs:
     """Operands of the second version of the kernel (paired, FP8 P and V, unit scores) from
     (B, S, H, D) BF16 queries, keys and values, produced by GPU kernels.
@@ -839,11 +935,14 @@ def tef_prepare(
     rounding in the last place of the statistics; `q`, `k` and `v` are kept by reference in
     its fields for the original rows, which this variant of the attention kernel does not
     read. With `v3` (and `bias_in_values`) the result also holds the operands of the third
-    version (`tef_pack_v3`).
+    version (`tef_pack_v3`). With `balanced` (and `bias_in_values`) the operands are those of
+    `tef_produce(..., balanced=True)`.
     """
     _check_cute_runtime_available()
     if v3 and not bias_in_values:
         raise ValueError("The third version takes inputs with the key bias in the values only.")
+    if balanced and not bias_in_values:
+        raise ValueError("Balanced operands need the key bias in the values.")
     if not (q.dim() == k.dim() == v.dim() == 4):
         raise ValueError("Expected (B, S, H, D) queries, keys and values.")
     batch, num_queries, heads_q, head_dim = q.shape
@@ -900,21 +999,52 @@ def tef_prepare(
         bias_max = empty((heads_k,), torch.float32)
         v4 = empty((batch, heads_k, HEAD_DIM + SUM_ROWS, keys_padded), torch.uint8)
         unused_rows = empty((SEED_WIDTH,), torch.bfloat16)
-        q_stats = empty((heads_q, queries_padded // TILE, 3, HEAD_DIM), torch.float32)
+        # Balanced operands: the query statistics read every `step`-th query.
+        step = -(-num_queries // QUERY_SAMPLES) if balanced else 1
+        sampled = -(-num_queries // step)
+        q_stats = empty((heads_q, -(-sampled // TILE), 3, HEAD_DIM), torch.float32)
         k_stats = empty((heads_k, keys_padded // TILE, 3, HEAD_DIM), torch.float32)
         q_head_stats = empty((heads_q, 3, HEAD_DIM), torch.float32)
         bias_ends = empty((heads_k, 2), torch.float32)
-        key = (group, _get_gpu_arch(device), True)
+        basis = empty((heads_k, 4, HEAD_DIM) if balanced else (4,), torch.float32)
+        pair_moments = empty(
+            (heads_k, group + 1, 3, HEAD_DIM // 2) if balanced else (4,), torch.float32
+        )
+        key = (group, _get_gpu_arch(device), True, balanced)
         kernels = _PREPARE_CACHE.get(key)
         for b in range(batch):
             q_size, k_size = (num_queries, heads_q), (num_keys, heads_k)
+            sampled_size = (sampled, heads_q)
             maxima = (_cute_view(q_row_max), _cute_view(k_row_max))
             bias = (_cute_view(key_bias), _cute_view(bias_max))
             launches = (
                 (
+                    "pair_moments",
+                    (lambda: fmha_tef_prepare.TefPreparePairMoments(group)) if balanced else None,
+                    (
+                        _cute_view(q[b]),
+                        _cute_view(k[b]),
+                        _cute_view(pair_moments),
+                        (num_queries, heads_q, num_keys, heads_k),
+                        stream,
+                    ),
+                ),
+                (
+                    "pair_basis",
+                    (lambda: fmha_tef_prepare.TefPreparePairBasis(group)) if balanced else None,
+                    (_cute_view(pair_moments), _cute_view(basis), heads_k, stream),
+                ),
+                (
                     "statistics",
-                    lambda: fmha_tef_prepare.TefPrepareRotatedStatistics(),
-                    (_cute_view(q[b]), _cute_view(q_stats), q_size, stream),
+                    lambda: fmha_tef_prepare.TefPrepareRotatedStatistics(group, balanced),
+                    (
+                        _cute_view(q[b]),
+                        _cute_view(q_stats),
+                        _cute_view(basis),
+                        sampled_size,
+                        step,
+                        stream,
+                    ),
                 ),
                 (
                     "query_head_statistics",
@@ -923,20 +1053,23 @@ def tef_prepare(
                         _cute_view(q_stats),
                         _cute_view(q_head_stats),
                         _cute_view(bias_ends),
-                        q_size,
+                        sampled_size,
                         stream,
                     ),
                 ),
                 (
                     "key_statistics",
-                    lambda: fmha_tef_prepare.TefPrepareKeyStatistics(group, GROUP_CENTER_SHARE),
+                    lambda: fmha_tef_prepare.TefPrepareKeyStatistics(
+                        group, GROUP_CENTER_SHARE, balanced
+                    ),
                     (
                         _cute_view(k[b]),
                         _cute_view(k_stats),
                         _cute_view(q_head_stats),
                         _cute_view(bias_ends),
+                        _cute_view(basis),
                         k_size,
-                        num_queries,
+                        sampled,
                         stream,
                     ),
                 ),
@@ -953,14 +1086,16 @@ def tef_prepare(
                         _cute_view(k_mean),
                         *maxima,
                         _cute_view(bias_max),
-                        (num_queries, heads_q, num_keys, heads_k),
+                        (sampled, heads_q, num_keys, heads_k),
                         scale,
                         stream,
                     ),
                 ),
                 (
                     "queries",
-                    lambda: fmha_tef_prepare.TefPrepareQueries(group, seed=False),
+                    lambda: fmha_tef_prepare.TefPrepareQueries(
+                        group, seed=False, balanced=balanced
+                    ),
                     (
                         _cute_view(q[b]),
                         words(q4[b]),
@@ -969,6 +1104,7 @@ def tef_prepare(
                         words(unused_rows),
                         _cute_view(q_mean),
                         *maxima,
+                        _cute_view(basis),
                         q_size,
                         stream,
                     ),
@@ -976,7 +1112,7 @@ def tef_prepare(
                 (
                     "keys",
                     lambda: fmha_tef_prepare.TefPrepareFittedKeys(
-                        group, PAIR_KEY_GAIN, KEY_SCALE_FITS
+                        group, PAIR_KEY_GAIN, KEY_SCALE_FITS, balanced
                     ),
                     (
                         _cute_view(k[b]),
@@ -986,6 +1122,7 @@ def tef_prepare(
                         _cute_view(k_mean),
                         _cute_view(q_mean),
                         *maxima,
+                        _cute_view(basis),
                         k_size,
                         scale,
                         stream,
@@ -1015,8 +1152,9 @@ def tef_prepare(
                     if make is not None
                 }
                 _PREPARE_CACHE[key] = kernels
-            for name, _, args in launches:
-                kernels[name](*args)
+            for name, make, args in launches:
+                if make is not None:
+                    kernels[name](*args)
         unused_bias = empty((batch, heads_q, keys_padded), torch.float32)
         prepared = TefInputs(
             q=q,
@@ -1095,6 +1233,7 @@ def tef_prepare(
                     words(q_seed[b]),
                     _cute_view(q_mean),
                     *maxima,
+                    _cute_view(empty((4,), torch.float32)),
                     q_size,
                     stream,
                 ),
