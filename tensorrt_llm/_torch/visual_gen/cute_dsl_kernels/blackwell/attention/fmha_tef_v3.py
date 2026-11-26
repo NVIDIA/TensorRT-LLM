@@ -598,6 +598,14 @@ def _e4m3_word_of_f16(low: Int32, high: Int32) -> Int32:
     )
 
 
+def _smem_vector(pointer, size: int) -> cute.Tensor:
+    """`size` BF16 elements at a shared-memory address that is a multiple of 16 bytes."""
+    aligned = cute.make_ptr(
+        cutlass.BFloat16, pointer.toint(), cute.AddressSpace.smem, assumed_align=16
+    )
+    return cute.make_tensor(aligned, cute.make_layout(size))
+
+
 def _vector_view(pointer, dtype, size: int) -> cute.Tensor:
     """`size` elements at a global-memory address that is a multiple of 16 bytes, typed so
     that they are loaded and stored 128 bits at a time."""
@@ -989,7 +997,7 @@ class BlackwellTefAttentionForwardV3:
         # Measured: the two product warps run with 72 registers; with 80 or more the kernel
         # does not start.
         self.num_regs_mma = 72
-        self.num_regs_correction = 48
+        self.num_regs_correction = 56
         self.buffer_align_bytes = 1024
 
         self.q_stage = 2
@@ -1443,6 +1451,11 @@ class BlackwellTefAttentionForwardV3:
             tmem_holding_buf: Int32
             sVec: cute.struct.MemRange[Int32, 2 * TILE * self.vec_cols]
             sVScale: cute.struct.Align[cute.struct.MemRange[Float32, self.head_dim], 16]
+            # Per correction warp, its 32 output rows x 64 channels on the way to global memory.
+            sOStage: cute.struct.Align[
+                cute.struct.MemRange[cutlass.BFloat16, 4 * 32 * 64 if self.bias_in_values else 0],
+                128,
+            ]
             sKBias: cute.struct.Align[
                 cute.struct.MemRange[Float32, KB_STAGES * TILE], self.buffer_align_bytes
             ]
@@ -2388,6 +2401,11 @@ class BlackwellTefAttentionForwardV3:
                 sVec.iterator + (TILE + lane) * self.vec_cols, cute.make_layout(self.vec_cols)
             )
             n_exact = self.value_keys
+            stage_rows = None
+            o_row_stride = None
+            if cutlass.const_expr(self.bias_in_values and self.o_dtype == cutlass.BFloat16):
+                stage_rows = storage.sOStage.data_ptr() + (thread_idx // 32) * (32 * 64)
+                o_row_stride = mO.stride[0]
             # Each stage's sum columns, addressed like 16 columns of its accumulator.
             tSumO0 = None
             tSumO1 = None
@@ -2403,6 +2421,9 @@ class BlackwellTefAttentionForwardV3:
                 row1 = row0 + TILE
                 valid0 = row0 < seqlen_q
                 valid1 = row1 < seqlen_q
+                # Rows past the last query read the last one; their distance to it.
+                clamp0 = _select_i32(valid0, 0, row0 - seqlen_q + 1)
+                clamp1 = _select_i32(valid1, 0, row1 - seqlen_q + 1)
                 row0 = _select_i32(valid0, row0, seqlen_q - 1)
                 row1 = _select_i32(valid1, row1, seqlen_q - 1)
                 q_shift0 = Float32(0.0)
@@ -2510,6 +2531,9 @@ class BlackwellTefAttentionForwardV3:
                     valid0,
                     den0,
                     tSumO0,
+                    stage_rows,
+                    o_row_stride,
+                    clamp0,
                 )
                 s1_corr_consumer, mma_corr_consumer = self.correction_epilog(
                     pv_thr_mma,
@@ -2525,6 +2549,9 @@ class BlackwellTefAttentionForwardV3:
                     valid1,
                     den1,
                     tSumO1,
+                    stage_rows,
+                    o_row_stride,
+                    clamp1,
                 )
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
@@ -4375,8 +4402,19 @@ class BlackwellTefAttentionForwardV3:
         row_valid,
         den_exact: Float32,
         sum_base=None,
+        stage_rows=None,
+        row_stride=None,
+        row_clamp=None,
     ):
-        """Normalize one row, scale per channel and store it."""
+        """Normalize one row, scale per channel and store it.
+
+        With `stage_rows` (BF16 output), the warp's 32 rows go through that shared-memory
+        buffer (32 x 64 BF16, 16-byte granules swizzled by row) half a row at a time, so
+        that each store instruction writes 128 contiguous bytes of four rows; the
+        accumulator is released after its last tensor-memory load. `row_stride` is the
+        distance of consecutive output rows in elements and `row_clamp` how many rows this
+        thread's row lies past the row `gO` points to (rows past the last query are clamped
+        to it)."""
         tOtO, sVecRow, tTMEM_LOAD_VECcS, gO, sVScale = tensor_args
         si_corr_consumer, mma_corr_consumer = pipeline_args
         chunk = 16
@@ -4413,7 +4451,11 @@ class BlackwellTefAttentionForwardV3:
             if cutlass.const_expr(self.bias_in_values):
                 # The two sum columns hold the weighted row sum of P in units of V8_SCALE.
                 o_scale = Float32(1.0) / (rSum[0] + rSum[1])
-        for i in cutlass.range_constexpr(self.head_dim // chunk):
+        chunks = self.head_dim // chunk
+        staged = cutlass.const_expr(stage_rows is not None)
+        wl = cute.arch.lane_idx()
+        valid_rows = cute.arch.vote_ballot_sync(row_valid)
+        for i in cutlass.range_constexpr(chunks):
             rO = cute.make_rmem_tensor(o_shape, self.acc_dtype)
             cute.copy(
                 tiled_tmem_load, cute.make_tensor(tLoadO.iterator + i * chunk, tLoadO.layout), rO
@@ -4431,12 +4473,45 @@ class BlackwellTefAttentionForwardV3:
                 )
             rOut = cute.make_rmem_tensor(chunk, self.o_dtype)
             rOut.store(rO.load().to(self.o_dtype))
-            if row_valid:
-                _vector_view(gO.iterator + i * chunk, self.o_dtype, chunk).store(rOut.load())
-        cute.arch.fence_view_async_tmem_load()
-        if cutlass.const_expr(self.bias_in_values):
-            _tmem_release()
-        oi_handle.release()
+            if cutlass.const_expr(staged):
+                if cutlass.const_expr(i == chunks - 1):
+                    cute.arch.fence_view_async_tmem_load()
+                    if cutlass.const_expr(self.bias_in_values):
+                        _tmem_release()
+                    oi_handle.release()
+                for h in cutlass.range_constexpr(2):
+                    granule = 2 * (i % 4) + h
+                    slot = wl * 8 + (granule ^ (wl & 7))
+                    _smem_vector(stage_rows + slot * 8, 8).store(
+                        cute.make_tensor(rOut.iterator + h * 8, cute.make_layout(8)).load()
+                    )
+                if cutlass.const_expr(i % 4 == 3):
+                    cute.arch.sync_warp()
+                    granule = wl & 7
+                    first = wl >> 3
+                    # This thread stores granule `granule` of rows first, first + 4, ...
+                    out_base = gO.iterator + (
+                        (row_clamp + first - wl) * row_stride + (i // 4) * 64 + granule * 8
+                    )
+                    smem_base = stage_rows + first * 64
+                    for k in cutlass.range_constexpr(8):
+                        src = first + 4 * k
+                        values = _smem_vector(
+                            smem_base + (32 * 64 // 8) * k + ((granule ^ (src & 7)) * 8), 8
+                        ).load()
+                        if ((valid_rows >> src) & cutlass.Uint32(1)) != cutlass.Uint32(0):
+                            _vector_view(out_base + (4 * k) * row_stride, self.o_dtype, 8).store(
+                                values
+                            )
+                    cute.arch.sync_warp()
+            else:
+                if row_valid:
+                    _vector_view(gO.iterator + i * chunk, self.o_dtype, chunk).store(rOut.load())
+        if cutlass.const_expr(not staged):
+            cute.arch.fence_view_async_tmem_load()
+            if cutlass.const_expr(self.bias_in_values):
+                _tmem_release()
+            oi_handle.release()
         return si_corr_consumer, mma_corr_consumer
 
 

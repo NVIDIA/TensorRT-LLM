@@ -599,6 +599,29 @@ def test_third_version_on_prepared_inputs(shape) -> None:
     assert (outputs[0] - outputs[1]).abs().max().item() <= 0.05 * outputs[1].abs().max().item()
 
 
+@pytest.mark.parametrize(
+    "shape", [(1, 1100, 200, 64, 8), (2, 300, 520, 4, 2), (1, 70, 1, 2, 1), (3, 257, 129, 6, 2)]
+)
+def test_third_version_bf16_output_is_rounded_fp32_output(shape) -> None:
+    """The BF16 output goes through a shared-memory stage of the output rows; every row,
+    including those of a partial last query tile, is the FP32 output rounded to BF16, and no
+    row past the last query is written."""
+    _require_blackwell()
+    q, k, v = _inputs("gaussian", *shape, seed=11)
+    inputs = tef_pack_v3(tef_produce(q, k, v, True, True, unit_scores=True, bias_in_values=True))
+    wide = torch.empty(q.shape, dtype=torch.float32, device=q.device)
+    cute_dsl_fmha_tef_fwd(inputs, wide, exact_keys=0, v2=True, v3=True)
+    batch, queries = q.shape[:2]
+    # One batch: rows behind the output in the same buffer must keep their value.
+    rows = queries + (300 if batch == 1 else 0)
+    buffer = torch.full((batch, rows, *q.shape[2:]), 7.0, dtype=q.dtype, device=q.device)
+    narrow = buffer[:, :queries]
+    cute_dsl_fmha_tef_fwd(inputs, narrow, exact_keys=0, v2=True, v3=True)
+    torch.cuda.synchronize()
+    assert torch.equal(narrow, wide.bfloat16())
+    assert (buffer[:, queries:] == 7.0).all()
+
+
 def test_third_version_needs_repacked_inputs() -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", 1, 130, 70, 2, 1, seed=2)
