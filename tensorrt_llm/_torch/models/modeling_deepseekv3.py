@@ -840,8 +840,11 @@ class DeepseekV3Linear(Linear):
         num_tokens = input.shape[0]
         has_any_quant = self.has_any_quant
         # The fused op has no LoRA inputs; let Linear merge active adapters.
+        # Linear's fixed-K kernel serves every token count, so the fused op
+        # steps aside for the calls that take it.
         if (not has_any_quant and (self.lora is None or not lora_params)
-                and 1 <= num_tokens <= 16 and not is_sm_120f()):
+                and 1 <= num_tokens <= 16 and not is_sm_120f()
+                and not use_deterministic_linear(input, self.weight)):
             output = torch.ops.trtllm.dsv3_fused_a_gemm_op(
                 input, self.weight.t(), bias, None)
         else:

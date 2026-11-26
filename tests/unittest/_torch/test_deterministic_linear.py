@@ -6,17 +6,25 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from transformers import Qwen3NextConfig
 
+from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.models.modeling_deepseekv3 import DeepseekV3Linear
+from tensorrt_llm._torch.models.modeling_gpt_oss import MIN_LATENCY_TINYGEMM_NUM_TOKENS, MLPBlock
+from tensorrt_llm._torch.modules import context_logits as context_logits_module
 from tensorrt_llm._torch.modules import deterministic_linear as deterministic_linear_module
 from tensorrt_llm._torch.modules import linear as linear_module
 from tensorrt_llm._torch.modules.context_logits import ContextLogitsWorkspace
 from tensorrt_llm._torch.modules.deterministic_linear import (
     deterministic_linear,
     deterministic_linear_enabled,
+    row_counts_per_tile,
     use_deterministic_linear,
+    warn_if_deterministic_linear_switch_changed,
 )
 from tensorrt_llm._torch.modules.embedding import LMHead
-from tensorrt_llm._torch.modules.linear import UnquantizedLinearMethod
+from tensorrt_llm._torch.modules.linear import Linear, UnquantizedLinearMethod, copy_weight
+from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
 from tensorrt_llm._utils import get_sm_version
 
 pytestmark = pytest.mark.skipif(
@@ -217,3 +225,170 @@ def test_linear_kernel_checks_its_arguments():
             deterministic_linear(x, bad_weight)
     with pytest.raises(ValueError, match="output features"):
         deterministic_linear(x, weight, weight.new_zeros(3))
+
+
+def test_a_switch_change_after_the_first_read_is_reported(monkeypatch) -> None:
+    warnings = []
+    monkeypatch.setattr(deterministic_linear_module.logger, "warning", warnings.append)
+    monkeypatch.delenv("FORCE_DETERMINISTIC", raising=False)
+    monkeypatch.delenv("FORCE_LINEAR_KERNEL_DETERMINISTIC", raising=False)
+    deterministic_linear_enabled.cache_clear()
+    # Nothing has read the switches yet, so there is no earlier value to keep.
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    warn_if_deterministic_linear_switch_changed()
+    assert not warnings
+    assert deterministic_linear_enabled()
+    warn_if_deterministic_linear_switch_changed()
+    assert not warnings
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    warn_if_deterministic_linear_switch_changed()
+    assert len(warnings) == 1 and "keep the earlier setting (True)" in warnings[0]
+    assert deterministic_linear_enabled()
+
+
+@pytest.mark.parametrize("output_dtype", [None, torch.float32], ids=["bf16", "fp32"])
+@torch.inference_mode()
+def test_context_logits_warmup_loads_every_row_tile(monkeypatch, output_dtype) -> None:
+    """The warmup launches each row tile into the workspace dtype, so ``project``
+    loads no kernel variant while it serves."""
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    launches = []
+
+    def recording(x, weight, bias=None, *, output_dtype=None, out=None):
+        launches.append((x.shape[0], out.dtype))
+        return deterministic_linear(x, weight, bias, output_dtype=output_dtype, out=out)
+
+    monkeypatch.setattr(context_logits_module, "deterministic_linear", recording)
+    head = LMHead(512, 256, dtype=torch.bfloat16, output_dtype=output_dtype).cuda()
+    head.weight.zero_()
+    workspace = ContextLogitsWorkspace(head)
+    warmed = {deterministic_linear_module._row_tile(rows) for rows, _ in launches}
+    assert {dtype for _, dtype in launches} == {workspace.dtype}
+    served = (1, 15, 16, 31, 32, 33, 255, 256, 257, 1024)
+    assert {deterministic_linear_module._row_tile(rows) for rows in served} == warmed
+    assert len(row_counts_per_tile()) == len(warmed) == 3
+
+
+@torch.inference_mode()
+def test_context_logits_kernel_failure_is_voted_before_it_is_raised(monkeypatch) -> None:
+    """A launch failure that is not an OOM still reaches the vote, so the other
+    TP ranks do not wait for this one in the next gather."""
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    head = LMHead(512, 256, dtype=torch.bfloat16).cuda()
+    head.weight.zero_()
+    workspace = ContextLogitsWorkspace(head)
+    votes = []
+    min_capacity = workspace._min_capacity
+    monkeypatch.setattr(
+        workspace,
+        "_min_capacity",
+        lambda capacity: votes.append(capacity) or min_capacity(capacity),
+    )
+
+    def failing(*args, **kwargs):
+        raise RuntimeError("Triton Error [CUDA]: out of memory")
+
+    monkeypatch.setattr(context_logits_module, "deterministic_linear", failing)
+    hidden = torch.zeros(8, 256, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="Triton Error"):
+        workspace.project(head, hidden, workspace.resident)
+    assert votes == [0]
+
+
+@torch.inference_mode()
+def test_compiled_linear_is_one_opaque_op(monkeypatch) -> None:
+    """Under torch.compile the launch is a single op, so the graph neither
+    copies the output nor specializes on the row-tile thresholds."""
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    torch.manual_seed(5)
+    weight = torch.randn(96, 384, device="cuda", dtype=torch.bfloat16)
+    bias = torch.randn(96, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(300, 384, device="cuda", dtype=torch.bfloat16)
+    graphs = []
+
+    def backend(graph_module, example_inputs):
+        graphs.append([str(node.target) for node in graph_module.graph.nodes])
+        return graph_module.forward
+
+    def project(rows):
+        return deterministic_linear(rows, weight, bias, output_dtype=torch.float32)
+
+    compiled = torch.compile(project, backend=backend, dynamic=True)
+    for rows in (8, 40, 300):
+        torch.testing.assert_close(compiled(x[:rows]), project(x[:rows]), rtol=0, atol=0)
+    assert len(graphs) == 1, graphs
+    assert any("deterministic_linear" in target for target in graphs[0]), graphs[0]
+
+
+@torch.inference_mode()
+def test_gdn_fused_input_projection_token_count_invariance(monkeypatch) -> None:
+    """The GDN mixer projects through one fused weight instead of its two
+    Linears, and that GEMM takes the fixed-K kernel as well."""
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    config = Qwen3NextConfig(
+        hidden_size=4096,
+        intermediate_size=8192,
+        num_hidden_layers=1,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        linear_num_key_heads=16,
+        linear_num_value_heads=32,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
+        vocab_size=1024,
+        torch_dtype=torch.bfloat16,
+    )
+    mixer = Qwen3NextGatedDeltaNet(
+        ModelConfig(pretrained_config=config), aux_stream=torch.cuda.Stream(), layer_idx=0
+    ).cuda()
+    torch.manual_seed(3)
+    for projection in (mixer.in_proj_qkvz, mixer.in_proj_ba):
+        copy_weight(
+            projection.weight, torch.randn_like(projection.weight, dtype=torch.float32) * 0.02
+        )
+    mixer.post_load_weights()
+    assert mixer._in_proj_fused_weight is not None
+    # With cuBLAS this 4096-wide projection changes rows for up to 16 tokens.
+    x = torch.randn(640, 4096, device="cuda", dtype=torch.bfloat16)
+    full = mixer._compute_tokenwise_inputs(x)[:4]
+    single = [mixer._compute_tokenwise_inputs(x[row : row + 1])[:4] for row in range(64)]
+    for index, expected in enumerate(full):
+        actual = torch.cat([outputs[index] for outputs in single])
+        torch.testing.assert_close(actual, expected[:64], rtol=0, atol=0)
+    for rows in (2, 8, 16, 17, 100):
+        for actual, expected in zip(mixer._compute_tokenwise_inputs(x[:rows])[:4], full):
+            torch.testing.assert_close(actual, expected[:rows], rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_gpt_oss_router_token_count_invariance(monkeypatch) -> None:
+    """The small-batch router kernel yields to the gate's fixed-K kernel, so a
+    row is the same on both sides of its token limit."""
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    torch.manual_seed(7)
+    gate = Linear(2880, 128, bias=True, dtype=torch.bfloat16).cuda()
+    gate.weight.copy_(torch.randn_like(gate.weight) * 0.02)
+    gate.bias.copy_(torch.randn_like(gate.bias) * 0.02)
+    block = SimpleNamespace(gate=gate, layer_idx=0)
+    limit = MIN_LATENCY_TINYGEMM_NUM_TOKENS
+    x = torch.randn(limit + 1, 2880, device="cuda", dtype=torch.bfloat16)
+    above = MLPBlock.compute_gate_output(block, x)
+    below = MLPBlock.compute_gate_output(block, x[:limit])
+    torch.testing.assert_close(below, above[:limit], rtol=0, atol=0)
+    single = torch.cat([MLPBlock.compute_gate_output(block, x[row : row + 1]) for row in range(8)])
+    torch.testing.assert_close(single, above[:8], rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_deepseek_v3_fused_projection_token_count_invariance(monkeypatch) -> None:
+    """The 1-16 token fused projection yields to Linear's fixed-K kernel."""
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    torch.manual_seed(9)
+    projection = DeepseekV3Linear(7168, 2112, bias=False, dtype=torch.bfloat16).cuda()
+    projection.weight.copy_(torch.randn_like(projection.weight) * 0.02)
+    x = torch.randn(17, 7168, device="cuda", dtype=torch.bfloat16)
+    above = projection(x)
+    torch.testing.assert_close(projection(x[:16]), above[:16], rtol=0, atol=0)
+    single = torch.cat([projection(x[row : row + 1]) for row in range(17)])
+    torch.testing.assert_close(single, above, rtol=0, atol=0)

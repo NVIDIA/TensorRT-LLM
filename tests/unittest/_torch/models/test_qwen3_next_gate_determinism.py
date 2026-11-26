@@ -62,6 +62,7 @@ def test_decode_front_leaves_the_router_to_the_fixed_k_gate(monkeypatch):
     assert not asked
 
     monkeypatch.delenv("FORCE_DETERMINISTIC")
+    monkeypatch.delenv("FORCE_LINEAR_KERNEL_DETERMINISTIC", raising=False)
     deterministic_linear_enabled.cache_clear()
     assert front(gate, None, x) is None
     assert len(asked) == 1
