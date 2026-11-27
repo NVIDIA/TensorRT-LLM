@@ -2089,15 +2089,13 @@ class KVCacheManager(BaseResourceManager):
     def get_num_available_tokens(self,
                                  token_num_upper_bound: int,
                                  max_num_draft_tokens: int = 0,
-                                 batch_size: int = 1,
                                  is_gen: bool = False,
                                  **kwargs) -> int:
-        """Bound token capacity; HELIX generation dummies use global lengths."""
+        """Bound the longest request; HELIX dummies use global lengths."""
         free_blocks = self.get_num_free_blocks()
         if is_gen and self.mapping.has_cp_helix():
-            local_capacity = (
-                free_blocks // batch_size * self.tokens_per_block -
-                self.num_extra_kv_tokens - max_num_draft_tokens)
+            local_capacity = (free_blocks * self.tokens_per_block -
+                              self.num_extra_kv_tokens - max_num_draft_tokens)
             lower_bound, upper_bound = 0, token_num_upper_bound
             while lower_bound < upper_bound:
                 candidate_length = (lower_bound + upper_bound + 1) // 2

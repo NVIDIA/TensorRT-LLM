@@ -60,11 +60,13 @@ rtol = 1e-3
 fp8_atol = 5e-2
 
 
-@pytest.mark.parametrize("manager_version,max_tokens", [(1, 1024), (2, 1024),
-                                                        (1, 64)])
+@pytest.mark.parametrize("manager_version,max_tokens,batch_size", [(1, 1024, 1),
+                                                                   (2, 1024, 1),
+                                                                   (1, 64, 1),
+                                                                   (1, 128, 2)])
 @torch.inference_mode()
-def test_helix_trtllm_rank_local_capture(manager_version: int,
-                                         max_tokens: int) -> None:
+def test_helix_trtllm_rank_local_capture(manager_version: int, max_tokens: int,
+                                         batch_size: int) -> None:
     cp_size, rank, page_size, max_seq_len = 4, 3, 64, 512
     num_heads, num_kv_heads, head_dim = 8, 4, 128
     mapping = Mapping(world_size=cp_size,
@@ -82,17 +84,17 @@ def test_helix_trtllm_rank_local_capture(manager_version: int,
         head_dim=head_dim,
         tokens_per_block=page_size,
         max_seq_len=max_seq_len,
-        max_batch_size=1,
+        max_batch_size=batch_size,
         mapping=mapping,
         dtype=tensorrt_llm.bindings.DataType.BF16)
     try:
         resources = resource_manager.ResourceManager(
             {resource_manager.ResourceManagerType.KV_CACHE_MANAGER: manager})
         config = decoder_test_utils.decoder_config(
-            max_batch_size=1,
-            max_num_tokens=1,
+            max_batch_size=batch_size,
+            max_num_tokens=batch_size,
             max_seq_len=max_seq_len,
-            cuda_graph_batch_sizes=[1],
+            cuda_graph_batch_sizes=[batch_size],
             enable_autotuner=False,
             dtype=torch.bfloat16,
             attention_backend=TrtllmAttention)
@@ -113,8 +115,8 @@ def test_helix_trtllm_rank_local_capture(manager_version: int,
                             runtime_draft_len):
             assert not enable_spec_decode and runtime_draft_len == 0
             assert current_resources is resources
-            assert len(batch.generation_requests) == 1
-            dummy = batch.generation_requests[0]
+            assert len(batch.generation_requests) == batch_size
+            dummy = batch.generation_requests[-1]
             minimum_global_history = (max_seq_len - 2 if max_tokens >= 512 else
                                       cp_size * page_size - 2)
             assert dummy.total_input_len_cp >= minimum_global_history
@@ -124,23 +126,26 @@ def test_helix_trtllm_rank_local_capture(manager_version: int,
             cache[:, 0].zero_()
             cache[:, 1].fill_(1)
             metadata = TrtllmAttention.Metadata(
-                seq_lens=torch.ones(1, dtype=torch.int32),
+                seq_lens=torch.ones(batch_size, dtype=torch.int32),
                 num_contexts=0,
-                request_ids=[dummy.py_request_id],
-                max_num_requests=1,
-                max_num_tokens=1,
+                request_ids=[
+                    request.py_request_id
+                    for request in batch.generation_requests
+                ],
+                max_num_requests=batch_size,
+                max_num_tokens=batch_size,
                 kv_cache_manager=manager,
                 kv_cache_params=KVCacheParams(use_cache=True),
-                mapping=mapping).create_cuda_graph_metadata(1)
-            query = torch.zeros((1, num_heads * head_dim),
+                mapping=mapping).create_cuda_graph_metadata(batch_size)
+            query = torch.zeros((batch_size, num_heads * head_dim),
                                 device="cuda",
                                 dtype=torch.bfloat16)
-            key = torch.zeros((1, num_kv_heads * head_dim),
+            key = torch.zeros((batch_size, num_kv_heads * head_dim),
                               device="cuda",
                               dtype=torch.bfloat16)
             value = torch.ones_like(key)
             packed_qkv = torch.cat((query, key, value), dim=-1)
-            statistics = torch.full((1, num_heads, 2),
+            statistics = torch.full((batch_size, num_heads, 2),
                                     float("nan"),
                                     device="cuda")
             attention = TrtllmAttention(layer_idx=0,
@@ -173,12 +178,12 @@ def test_helix_trtllm_rank_local_capture(manager_version: int,
                                                metadata,
                                                forward_args=args)
                 graph.replay()
-                torch.testing.assert_close(output,
-                                           torch.ones_like(output),
+                torch.testing.assert_close(output[-1:],
+                                           torch.ones_like(output[-1:]),
                                            atol=1e-2,
                                            rtol=1e-2)
-                assert torch.isfinite(statistics).all()
-                assert torch.all(statistics[..., 1] > 0)
+                assert torch.isfinite(statistics[-1:]).all()
+                assert torch.all(statistics[-1:, :, 1] > 0)
 
         controls = Mock(spec_set=[
             "enabled", "is_warmup_only", "short_long_seq_len_threshold",
@@ -194,7 +199,7 @@ def test_helix_trtllm_rank_local_capture(manager_version: int,
             cuda_graph_runner=controls,
             dummy_requests=factory,
             forward_warmup=capture_forward)
-        with patch.object(graphs, "_get_graphs_to_capture", return_value=[(1, 0)]), \
+        with patch.object(graphs, "_get_graphs_to_capture", return_value=[(batch_size, 0)]), \
                 patch.object(graphs._agreement, "agree_capture_batch", return_value=True):
             graphs._capture_generation_cuda_graphs(resources)
         assert captured_lengths and min(captured_lengths) > 0
