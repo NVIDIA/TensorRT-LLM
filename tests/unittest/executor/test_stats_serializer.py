@@ -23,6 +23,7 @@ import pytest
 from tensorrt_llm._torch.pyexecutor.iteration_stats import IterationStatsRecord
 from tensorrt_llm._torch.pyexecutor.kv_cache_stats import (
     KVCacheV2IterationStatsReport,
+    KVCacheV2LifeCycleDesc,
     KVCacheV2LifeCycleIterationStats,
     KVCacheV2PoolGroupIterationStats,
     KVCacheV2SsmLifeCycleIterationStats,
@@ -499,6 +500,8 @@ class TestStatsSerializer:
                     slot_size=(2 << 20,),
                     window_sizes=(16, 64),
                     stats=pool_group_stats,
+                    life_cycle_ids=(3,),
+                    regions=("fp4_mla_latent",),
                 )
             },
             {
@@ -534,7 +537,28 @@ class TestStatsSerializer:
                     slot_size=(4 << 20,),
                     window_sizes=(16, 64),
                     stats=pool_group_stats,
+                    life_cycle_ids=(3, 4),
+                    regions=("fp4_mla_latent",),
                 )
+            },
+            life_cycles={
+                3: KVCacheV2LifeCycleDesc(
+                    life_cycle_id=3,
+                    pool_group_id=7,
+                    window_size=16,
+                    kind="attention",
+                    region="fp4_mla_latent",
+                ),
+                4: KVCacheV2LifeCycleDesc(
+                    life_cycle_id=4, pool_group_id=8, window_size=None, kind="ssm"
+                ),
+                5: KVCacheV2LifeCycleDesc(
+                    life_cycle_id=5,
+                    pool_group_id=9,
+                    window_size=None,
+                    kind="ssm",
+                    region="replay_state",
+                ),
             },
         )
 
@@ -553,6 +577,10 @@ class TestStatsSerializer:
         assert pool_group["poolGroupId"] == 7
         assert pool_group["slotSize"] == [2 << 20]
         assert pool_group["windowSizes"] == [16, 64]
+        # A pool group names the life cycles it holds and the regions among them, so its block
+        # counts are attributed by the grouping itself rather than by a window size.
+        assert pool_group["lifeCycleIds"] == [3]
+        assert pool_group["regions"] == ["fp4_mla_latent"]
         assert pool_group["primaryPeakFreeNumBlocks"] == 12
         assert pool_group["primaryPeakUsedNumBlocks"] == 15
         assert pool_group["primaryPeakEvictableNumBlocks"] == 4
@@ -569,6 +597,8 @@ class TestStatsSerializer:
         assert cold_group["coldPoolGroupId"] == 0
         assert cold_group["slotSize"] == [4 << 20]
         assert cold_group["windowSizes"] == [16, 64]
+        assert cold_group["lifeCycleIds"] == [3, 4]
+        assert cold_group["regions"] == ["fp4_mla_latent"]
         assert cold_group["secondaryMaxNumBlocks"] == 8
         assert cold_group["secondaryFreeNumBlocks"] == 5
         assert cold_group["secondaryUsedNumBlocks"] == 3
@@ -614,6 +644,26 @@ class TestStatsSerializer:
                 "iterUnalignedSnapshotHits": 1,
             },
         }
+        # The descriptors list every life cycle, so a region with no activity in this iteration
+        # is still named; the per-lifecycle stats above list only the active ones.
+        assert d["kvCacheLifeCycles"] == {
+            "3": {
+                "lifeCycleId": 3,
+                "poolGroupId": 7,
+                "windowSize": 16,
+                "kind": "attention",
+                "region": "fp4_mla_latent",
+            },
+            "4": {"lifeCycleId": 4, "poolGroupId": 8, "windowSize": None, "kind": "ssm"},
+            "5": {
+                "lifeCycleId": 5,
+                "poolGroupId": 9,
+                "windowSize": None,
+                "kind": "ssm",
+                "region": "replay_state",
+            },
+        }
+        assert "5" not in d["kvCacheIterationStatsByLifecycle"]
 
     def test_serializer_emits_v2_suspend_resume_counters(self) -> None:
         """V2 suspend/resume (preemption) counts surface as top-level iteration keys.

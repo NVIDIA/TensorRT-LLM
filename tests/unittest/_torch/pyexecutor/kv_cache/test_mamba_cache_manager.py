@@ -158,6 +158,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.regions import (
     RegionLayout,
     RegionLifeCycle,
 )
+from tensorrt_llm._torch.pyexecutor.kv_cache_stats import KVCacheV2LifeCycleDesc
 from tensorrt_llm._torch.pyexecutor.llm_request import (
     ATTENTION_DP_DUMMY_REQUEST_ID,
     LlmRequest,
@@ -5171,10 +5172,15 @@ def test_v2_hybrid_logs_aggregated_recurrent_cache_status_only_on_rank_zero(
     mgr.mapping = SimpleNamespace(rank=rank)
     mgr._stats_life_cycle_metadata = MagicMock(
         return_value={
-            0: (4, 4096, "attention", None),
-            1: (6, None, "ssm", None),
-            2: (7, None, "ssm", None),
-            3: (6, None, "ssm", None),
+            life_cycle_id: KVCacheV2LifeCycleDesc(
+                life_cycle_id=life_cycle_id,
+                pool_group_id=pool_group_id,
+                window_size=window_size,
+                kind=kind,
+            )
+            for life_cycle_id, (pool_group_id, window_size, kind) in enumerate(
+                [(4, 4096, "attention"), (6, None, "ssm"), (7, None, "ssm"), (6, None, "ssm")]
+            )
         }
     )
     mgr._recurrent_evicted_blocks_total = 0
@@ -7544,7 +7550,7 @@ def test_v2_mamba2_replay_history_uses_private_kvcm_buffers():
         assert mgr._fixed_region_quota() == fixed_slots * replay.bytes_per_slot()
         assert mgr._mamba_state_bytes_per_slot() == 2 * (mgr.ssm_bytes + mgr.conv_bytes)
         # The PRIVATE group is still listed as SSM storage, but not as recurrent cache.
-        assert mgr._stats_life_cycle_metadata()[replay_group][2] == "ssm"
+        assert mgr._stats_life_cycle_metadata()[replay_group].kind == "ssm"
 
         mgr.add_dummy_requests([7], token_nums=[8], is_gen=False)
         kv_cache = mgr.kv_cache_map[7]

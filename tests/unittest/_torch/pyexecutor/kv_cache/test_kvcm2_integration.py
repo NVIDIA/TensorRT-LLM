@@ -75,6 +75,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import (
     sparse_arena_shapes,
     sparse_batch_shape,
 )
+from tensorrt_llm._torch.pyexecutor.kv_cache_stats import KVCacheV2LifeCycleDesc
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, ResourceManagerType
@@ -981,7 +982,9 @@ def _buffer_layout_snapshot(manager: KVCacheManagerV2) -> dict:
     return snapshot
 
 
-def _build_k3_fp4_mla_manager(monkeypatch, *, mla_regions: bool, fp8_layers: str):
+def _build_k3_fp4_mla_manager(
+    monkeypatch, *, mla_regions: bool, fp8_layers: str, enable_stats: bool = False
+):
     """A real Kimi K3 hybrid manager with the FP4 MLA layout: KDA layers 0 and 2, MLA layers 1 and 3."""
     monkeypatch.setenv(FP4_MLA_ATTENTION_BACKEND_ENV, "triton")
     monkeypatch.setenv(KIMI_K3_FP8_KV_LAYERS_ENV, fp8_layers)
@@ -1018,7 +1021,65 @@ def _build_k3_fp4_mla_manager(monkeypatch, *, mla_regions: bool, fp8_layers: str
             qk_rope_head_dim=64,
             linear_attn_config={"full_attn_layers": [2, 4]},
         ),
+        enable_stats=enable_stats,
     )
+
+
+def test_k3_region_stats_name_each_region(monkeypatch) -> None:
+    """Kimi K3's FP4 and FP8 latents both keep every block, so no window tells them apart. The
+    stats name each region on its life cycle and on the pool group that holds it, and the
+    startup mapping names it on each of its buffers."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    with monkeypatch.context() as patch:
+        manager = _build_k3_fp4_mla_manager(
+            patch, mla_regions=True, fp8_layers="3", enable_stats=True
+        )
+    try:
+        report = manager.get_iteration_stats()
+        groups = {
+            name: manager.get_region_group_ids(name)[0]
+            for name in (
+                RECURRENT_STATE_REGION,
+                FP4_MLA_LATENT_REGION,
+                FP8_MLA_LATENT_REGION,
+                MLA_HP_RING_REGION,
+            )
+        }
+        assert {
+            desc.region: life_cycle_id
+            for life_cycle_id, desc in report.life_cycles.items()
+            if desc.region is not None
+        } == groups
+
+        fp4 = report.life_cycles[groups[FP4_MLA_LATENT_REGION]]
+        fp8 = report.life_cycles[groups[FP8_MLA_LATENT_REGION]]
+        assert (fp4.window_size, fp4.kind) == (manager.max_seq_len, "attention")
+        assert (fp8.window_size, fp8.kind) == (manager.max_seq_len, "attention")
+        assert fp4.pool_group_id != fp8.pool_group_id
+        fp4_pool_group = report.by_pool_group[fp4.pool_group_id]
+        assert fp4_pool_group.life_cycle_ids == (fp4.life_cycle_id,)
+        assert fp4_pool_group.regions == (FP4_MLA_LATENT_REGION,)
+        fp8_pool_group = report.by_pool_group[fp8.pool_group_id]
+        assert fp8.life_cycle_id in fp8_pool_group.life_cycle_ids
+        assert FP8_MLA_LATENT_REGION in fp8_pool_group.regions
+        # Life cycles with equal slot sizes can share a pool group; a region is still named once.
+        assert sorted(
+            name for pool_group in report.by_pool_group.values() for name in pool_group.regions
+        ) == sorted(groups)
+
+        for layer, role, region in (
+            (1, Role.KEY, FP4_MLA_LATENT_REGION),
+            (3, Role.KEY, FP8_MLA_LATENT_REGION),
+            (1, Role.MLA_HP_TAIL, MLA_HP_RING_REGION),
+        ):
+            entry = manager._format_kv_cache_pool_lifecycle_entry(
+                LayerId(manager.layer_offsets[layer]), role
+            )
+            assert entry.endswith(f"layer_group_id={groups[region]}, region={region}")
+    finally:
+        manager.shutdown()
 
 
 @pytest.mark.parametrize("fp8_layers", ["3", ""], ids=["fp8-layer-3", "no-fp8"])
@@ -1609,10 +1670,18 @@ def test_layer_group_helpers_describe_split_ssm_layers() -> None:
         assert life_cycles[required].window_size is None
         assert life_cycles[private].window_size is None
         metadata = manager._stats_life_cycle_metadata()
-        assert metadata[attention][1:] == (8, "attention", None)
-        assert metadata[required][1:] == (None, "ssm", None)
-        assert metadata[private][1:] == (None, "ssm", None)
-        assert len({metadata[group][0] for group in (attention, required, private)}) == 3
+        for group, window_size, kind in (
+            (attention, 8, "attention"),
+            (required, None, "ssm"),
+            (private, None, "ssm"),
+        ):
+            assert metadata[group] == KVCacheV2LifeCycleDesc(
+                life_cycle_id=group,
+                pool_group_id=metadata[group].pool_group_id,
+                window_size=window_size,
+                kind=kind,
+            )
+        assert len({metadata[group].pool_group_id for group in (attention, required, private)}) == 3
     finally:
         impl.shutdown()
 
@@ -5425,7 +5494,10 @@ def test_iteration_stats_reports_physical_pool_groups_without_window_metadata(
         get_and_reset_iteration_reused_blocks_by_level=lambda: {},
         get_and_reset_iteration_connector_reused_blocks=lambda: {},
     )
-    manager._stats_life_cycle_metadata = lambda: {3: (1, None, "ssm", None)}
+    life_cycle_metadata = {
+        3: KVCacheV2LifeCycleDesc(life_cycle_id=3, pool_group_id=1, window_size=None, kind="ssm")
+    }
+    manager._stats_life_cycle_metadata = lambda: life_cycle_metadata
     manager._storage_pool_groups_by_window = lambda: {}
     manager._get_and_reset_iteration_peak_block_stats_by_level = lambda num_levels: [
         [None, None] for _ in range(num_levels)
@@ -5450,6 +5522,7 @@ def test_iteration_stats_reports_physical_pool_groups_without_window_metadata(
         for s in stats.storage_stats
     ] == [(0, 0, 10, 3, 6), (0, 1, 20, 10, 5)]
     assert all("restoredBlocks" not in s for s in stats.storage_stats)
+    assert stats.life_cycles == life_cycle_metadata
     ssm_stats = stats.by_life_cycle[3]
     assert ssm_stats.kind == "ssm"
     assert ssm_stats.pool_group_id == 1
@@ -5628,8 +5701,12 @@ def test_cold_pool_group_iteration_stats_sum_all_cold_levels() -> None:
     manager = make_host_cache_manager()
     manager._cold_pool_group_membership = lambda: ((0, frozenset({0, 1})),)
     life_cycle_metadata = {
-        0: (0, 32, "attention", None),
-        1: (1, 64, "attention", None),
+        0: KVCacheV2LifeCycleDesc(
+            life_cycle_id=0, pool_group_id=0, window_size=32, kind="attention"
+        ),
+        1: KVCacheV2LifeCycleDesc(
+            life_cycle_id=1, pool_group_id=1, window_size=64, kind="attention", region="ring"
+        ),
     }
     secondary_stats_by_level = [
         [SimpleNamespace(total=7, available=2, evictable=1, retained_copies=0, slot_sizes=(4096,))],
@@ -5655,6 +5732,9 @@ def test_cold_pool_group_iteration_stats_sum_all_cold_levels() -> None:
     cold_group = report[0]
     assert cold_group.slot_size == (4096,)
     assert cold_group.window_sizes == (32, 64)
+    # The two hot pool groups share this cold one, which names both life cycles and the region.
+    assert cold_group.life_cycle_ids == (0, 1)
+    assert cold_group.regions == ("ring",)
     assert cold_group.stats.secondary_max_num_blocks == 18
     assert cold_group.stats.secondary_free_num_blocks == 7
     assert cold_group.stats.secondary_used_num_blocks == 11

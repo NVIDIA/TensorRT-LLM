@@ -1922,9 +1922,9 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
 
         pool_group_ids = sorted(
             {
-                pool_group_id
-                for pool_group_id, _, kind, region in self._stats_life_cycle_metadata().values()
-                if kind == "ssm" and region is None
+                desc.pool_group_id
+                for desc in self._stats_life_cycle_metadata().values()
+                if desc.kind == "ssm" and desc.region is None
             }
         )
         if not pool_group_ids:
