@@ -2579,7 +2579,18 @@ class FlashInferAttentionMetadata(AttentionMetadata):
             torch.from_numpy(np.concatenate(page_indices)))
         query_indptr = maybe_pin_memory(
             torch.arange(self.num_generations + 1, dtype=torch.int32))
-        wrappers.helix_window_wrapper.plan(
+        window_wrapper = wrappers.helix_window_wrapper
+        if self.is_cuda_graph:
+            device_indices = window_wrapper._paged_kv_indices_buf[:len(
+                window_indices)]
+            device_mask = window_wrapper._custom_mask_buf[:len(host_mask)]
+            copy_to_device(CopySite.FLASHINFER_HELIX_WINDOW_INDICES,
+                           device_indices, window_indices)
+            copy_to_device(CopySite.FLASHINFER_HELIX_WINDOW_MASK, device_mask,
+                           host_mask)
+            window_indices = device_indices
+            host_mask = device_mask
+        window_wrapper.plan(
             query_indptr,
             window_indptr,
             window_indices,
