@@ -2579,7 +2579,14 @@ class FlashInferAttentionMetadata(AttentionMetadata):
             torch.from_numpy(np.concatenate(page_indices)))
         query_indptr = maybe_pin_memory(
             torch.arange(self.num_generations + 1, dtype=torch.int32))
+        mask_indptr = maybe_pin_memory(
+            torch.from_numpy(
+                np.concatenate(
+                    ([0],
+                     np.cumsum([(len(row_mask) + 7) // 8
+                                for row_mask in masks]))).astype(np.int32)))
         window_wrapper = wrappers.helix_window_wrapper
+        packed_mask = host_mask
         if self.is_cuda_graph:
             device_indices = window_wrapper._paged_kv_indices_buf[:len(
                 window_indices)]
@@ -2589,7 +2596,7 @@ class FlashInferAttentionMetadata(AttentionMetadata):
             copy_to_device(CopySite.FLASHINFER_HELIX_WINDOW_MASK, device_mask,
                            host_mask)
             window_indices = device_indices
-            host_mask = device_mask
+            packed_mask = device_mask
         window_wrapper.plan(
             query_indptr,
             window_indptr,
@@ -2600,13 +2607,15 @@ class FlashInferAttentionMetadata(AttentionMetadata):
             plan_params.head_dim,
             self.page_size,
             causal=False,
-            packed_custom_mask=host_mask,
+            packed_custom_mask=packed_mask,
             non_blocking=True,
             sm_scale=plan_params.sm_scale,
             q_data_type=plan_params.q_dtype,
             kv_data_type=plan_params.kv_dtype,
             o_data_type=plan_params.q_dtype,
         )
+        copy_to_device(CopySite.FLASHINFER_HELIX_WINDOW_MASK_INDPTR,
+                       window_wrapper._mask_indptr_buf, mask_indptr)
         wrappers.is_planned = True
         return plan_params
 
