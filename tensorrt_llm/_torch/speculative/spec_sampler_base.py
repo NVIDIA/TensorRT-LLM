@@ -429,6 +429,12 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             )
 
         if request.py_return_log_probs:
+            if request.is_context_only_request or request.is_generation_only_request:
+                raise ValueError(
+                    "Target logprobs with speculative decoding are not supported in disaggregated "
+                    "serving: the first token's logprob is not handed from the context to the "
+                    "generation side. Drop logprobs from the request, or serve it aggregated."
+                )
             params = OneModelSamplingParams.of_request(request)
             reason = _logprobs_rejection_reason(
                 num_logprobs=request.py_num_logprobs,
