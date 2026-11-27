@@ -415,7 +415,7 @@ persistent decode plans remain metadata-local.
 **`TrtllmAttentionMetadata`** is the main metadata family. It adds paged-KV
 block information, TRTLLM runtime state, chunked-prefill/speculative-decode/Helix
 state, and MLA-specific state. If a source attention needs paged KV, chunked
-prefill, FlashMLA, speculative decoding, or Helix-aware execution, the fit
+prefill, FlashMLA, speculative decoding, or TRTLLM Helix-aware execution, the fit
 question is mostly a `TrtllmAttentionMetadata` fit question.
 
 **`VanillaAttentionMetadata`** is lighter — base metadata plus simple
@@ -424,6 +424,12 @@ the fused TRTLLM path is too restrictive.
 
 **`FlashInferAttentionMetadata`** adds a planning-oriented contract with
 workspace, page-table KV metadata, and prefill/decode wrapper state.
+Its dense HELIX generation path carries rank-local KV lengths and ownership,
+with manager-owned prefix translation for sliding windows. It admits one beam,
+one query token per request, and no speculative decoding or custom generation
+masks. FlashInfer returns compact base-2 LSE through
+`AttentionForwardArgs.softmax_stats`; HELIX postprocessing selects that format
+with `softmax_stats_is_lse` rather than constructing synthetic max/sum pairs.
 
 **Sparse metadata** families extend the base backend metadata with
 sparse-specific runtime state (indexer buffers, routing state, side-cache

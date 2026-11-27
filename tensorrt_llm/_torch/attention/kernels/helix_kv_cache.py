@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from typing import Literal
+
 import torch
 import triton
 import triton.language as tl
@@ -47,7 +49,7 @@ def _append_helix_kv(
             + heads * KEY_HEAD_STRIDE
             + dimensions * KEY_DIM_STRIDE,
             valid,
-            other=0,
+            other=0.0,
         )
         value_values = tl.load(
             value
@@ -55,7 +57,7 @@ def _append_helix_kv(
             + heads * VALUE_HEAD_STRIDE
             + dimensions * VALUE_DIM_STRIDE,
             valid,
-            other=0,
+            other=0.0,
         )
         cache_offsets = (
             page_index.to(tl.int64) * CACHE_PAGE_STRIDE
@@ -75,9 +77,21 @@ def append_helix_kv_cache(
     positions: torch.Tensor,
     page_indices: torch.Tensor,
     page_indptr: torch.Tensor,
-    kv_layout: str,
+    kv_layout: Literal["HND", "NHD"],
 ) -> None:
-    """Append rank-owned KV rows; negative positions leave the cache untouched."""
+    """Append rank-owned KV rows into a paged cache.
+
+    ``key`` and ``value`` have shape ``[tokens, kv_heads, head_dim]`` and
+    the cache's floating-point dtype. ``positions`` contains rank-local
+    token slots; a negative position skips both loads and stores.
+    ``batch_indices`` selects each token's request. ``page_indptr`` bounds
+    each request's row in ``page_indices``, whose entries name cache pages.
+    These indexing tensors have dtype int32. The cache layout is
+    ``[pages, 2, heads, page_size, head_dim]`` for HND or
+    ``[pages, 2, page_size, heads, head_dim]`` for NHD.
+    """
+    if kv_layout not in ("HND", "NHD"):
+        raise ValueError(f"Unsupported KV layout: {kv_layout}")
     key_cache, value_cache = paged_kv_cache.unbind(1)
     if kv_layout == "HND":
         page_stride, head_stride, token_stride, dim_stride = key_cache.stride()

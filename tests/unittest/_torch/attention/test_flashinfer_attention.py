@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import functools
+import math
 import random
 import unittest
 from collections import defaultdict
@@ -69,6 +70,16 @@ class _HelixCase:
     empty_cache: bool = False
     speculative: bool = False
     batch_size: int = 1
+    fp8_cache: bool = False
+    backend: str = "fa2"
+
+
+def _helix_log_normalizer(forward_args: AttentionForwardArgs) -> torch.Tensor:
+    stats = forward_args.softmax_stats
+    assert stats is not None
+    if forward_args.softmax_stats_is_lse:
+        return stats[..., 0] * math.log(2)
+    return stats[..., 0] + stats[..., 1].log()
 
 
 @skip_pre_blackwell
@@ -89,6 +100,15 @@ class _HelixCase:
                  id="grouped-query-unsupported"),
     pytest.param(_HelixCase(rank=0, position=64, speculative=True),
                  id="speculative-single-query-unsupported"),
+    pytest.param(_HelixCase(rank=0, position=64, fp8_cache=True),
+                 id="fp8-active"),
+    pytest.param(_HelixCase(
+        rank=0, position=64, fp8_cache=True, kv_layout="NHD", batch_size=2),
+                 id="fp8-nhd-strided"),
+    pytest.param(_HelixCase(rank=1, position=0, backend="trtllm-gen"),
+                 id="trtllm-gen-empty"),
+    pytest.param(_HelixCase(rank=0, position=64, backend="trtllm-gen"),
+                 id="trtllm-gen-active"),
 ])
 @torch.inference_mode()
 def test_helix_generation_statistics(scenario: _HelixCase) -> None:
@@ -116,9 +136,10 @@ def test_helix_generation_statistics(scenario: _HelixCase) -> None:
         max_seq_len=256,
         max_batch_size=batch_size,
         mapping=mapping,
-        dtype=tensorrt_llm.bindings.DataType.BF16,
-        spec_config=(MTPDecodingConfig(max_draft_len=max(query_length - 1, 1))
-                     if query_length > 1 or scenario.speculative else None),
+        dtype=(tensorrt_llm.bindings.DataType.FP8
+               if scenario.fp8_cache else tensorrt_llm.bindings.DataType.BF16),
+        spec_config=(MTPDecodingConfig(
+            max_draft_len=1) if scenario.speculative else None),
     )
     try:
         cache_tokens = (0 if scenario.empty_cache else
@@ -130,7 +151,11 @@ def test_helix_generation_statistics(scenario: _HelixCase) -> None:
         cache = manager.get_buffers(0, kv_layout=kv_layout)
         if kv_layout == "NHD":
             cache = cache.transpose(2, 3)
-        cache.normal_(std=0.25, generator=generator)
+        cache.copy_(
+            torch.randn(cache.shape,
+                        device=cache.device,
+                        dtype=torch.bfloat16,
+                        generator=generator).mul_(0.25))
         page_ids = manager.get_batch_cache_indices(request_ids)
         qkv = torch.randn((num_rows, (num_heads + 2 * num_kv_heads) * head_dim),
                           device="cuda",
@@ -197,14 +222,52 @@ def test_helix_generation_statistics(scenario: _HelixCase) -> None:
             metadata.prepare()
         if scenario.empty_cache:
             assert torch.all(metadata.positions < 0)
-        attention = FlashInferAttention(layer_idx=0,
-                                        num_heads=num_heads,
-                                        head_dim=head_dim,
-                                        num_kv_heads=num_kv_heads)
+        if scenario.backend == "trtllm-gen":
+            plan = metadata.plan(
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                q_dtype=query.dtype,
+                kv_dtype=cache.dtype,
+                attention_mask_type=AttentionMaskType.causal.value,
+                flashinfer_backend=scenario.backend)
+            decode = metadata._plan_params_to_wrappers[plan].decode_wrapper
+            torch.testing.assert_close(
+                decode._kv_lens_buffer[:batch_size],
+                torch.tensor(visible_lengths, dtype=torch.int32, device="cuda"))
+        attention = FlashInferAttention(
+            layer_idx=0,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            num_kv_heads=num_kv_heads,
+            flashinfer_backend=scenario.backend,
+            quant_config=(QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8)
+                          if scenario.fp8_cache else None))
         statistics = torch.full((num_rows, num_heads, 2),
                                 float("nan"),
                                 device="cuda")
         forward_args = AttentionForwardArgs(softmax_stats_tensor=statistics)
+        if (scenario.rank == 0 and scenario.position == 64
+                and not scenario.fp8_cache and scenario.backend == "fa2"
+                and not capture_graph and batch_size == 1):
+            cache_before_mask = cache.clone()
+            with mock.patch(
+                    "tensorrt_llm._torch.attention.backends.flashinfer.append_helix_kv_cache"
+            ) as append, pytest.raises(NotImplementedError,
+                                       match="custom attention masks"):
+                attention.forward(query,
+                                  key,
+                                  value,
+                                  metadata,
+                                  forward_args=AttentionForwardArgs(
+                                      attention_mask=CustomAttentionMask.CUSTOM,
+                                      attention_mask_data=torch.zeros(
+                                          (1, position + 1),
+                                          dtype=torch.bool,
+                                          device="cuda"),
+                                      softmax_stats_tensor=statistics))
+            append.assert_not_called()
+            torch.testing.assert_close(cache, cache_before_mask, atol=0, rtol=0)
         output = attention.forward(query,
                                    key,
                                    value,
@@ -252,11 +315,11 @@ def test_helix_generation_statistics(scenario: _HelixCase) -> None:
             request_pages = page_ids[token_index // query_length]
             if visible:
                 keys = torch.cat([
-                    expected_cache[page, 0].transpose(0, 1)
+                    expected_cache[page, 0].float().transpose(0, 1)
                     for page in request_pages
                 ])[:visible].float()
                 values = torch.cat([
-                    expected_cache[page, 1].transpose(0, 1)
+                    expected_cache[page, 1].float().transpose(0, 1)
                     for page in request_pages
                 ])[:visible].float()
                 keys = keys.repeat_interleave(num_heads // num_kv_heads, dim=1)
@@ -281,7 +344,7 @@ def test_helix_generation_statistics(scenario: _HelixCase) -> None:
                                    expected_output,
                                    atol=1e-2,
                                    rtol=1e-2)
-        actual_lse = statistics[..., 0] + statistics[..., 1].log()
+        actual_lse = _helix_log_normalizer(forward_args)
         torch.testing.assert_close(actual_lse,
                                    expected_lse,
                                    atol=1e-4,
@@ -289,7 +352,7 @@ def test_helix_generation_statistics(scenario: _HelixCase) -> None:
         assert {
             wrappers.decode_wrapper._backend
             for wrappers in metadata._plan_params_to_wrappers.values()
-        } == {"fa2"}
+        } == {scenario.backend}
     finally:
         manager.shutdown()
 
@@ -322,7 +385,10 @@ def test_helix_global_window(window_size: int, capture_graph: bool,
                        dtype=torch.bfloat16,
                        device="cuda",
                        generator=generator) * 0.25
-    values = torch.randn_like(keys)
+    values = torch.randn(keys.shape,
+                         dtype=keys.dtype,
+                         device=keys.device,
+                         generator=generator)
     partials = []
     normalizers = []
     full_partials = []
@@ -520,12 +586,22 @@ def test_helix_global_window(window_size: int, capture_graph: bool,
                 full_partials.append(
                     full_output.view(batch_size, num_heads,
                                      head_dim).float().clone())
-                full_normalizers.append((full_statistics[..., 0] +
-                                         full_statistics[..., 1].log()).clone())
+                full_normalizers.append(
+                    _helix_log_normalizer(full_args).clone())
             partials.append(
                 output.view(batch_size, num_heads, head_dim).float().clone())
-            normalizers.append(
-                (statistics[..., 0] + statistics[..., 1].log()).clone())
+            normalizers.append(_helix_log_normalizer(forward_args).clone())
+            if window_size == 32 and manager_version == 2 and page_size == 32:
+                expected_without_statistics = output.clone()
+                without_statistics = attention.forward(
+                    rank_query,
+                    key,
+                    value,
+                    metadata,
+                    forward_args=AttentionForwardArgs(
+                        attention_window_size=window_size))
+                torch.testing.assert_close(without_statistics,
+                                           expected_without_statistics)
         finally:
             manager.shutdown()
     weights = torch.stack(normalizers).softmax(dim=0)
@@ -653,14 +729,19 @@ def test_helix_multibeam_generation_rejected() -> None:
             kv_cache_manager=manager,
             kv_cache_params=KVCacheParams(use_cache=True),
             mapping=mapping)
-        with model_extra_attrs({}), pytest.raises(NotImplementedError,
-                                                  match="beam width one"):
+        with model_extra_attrs({}), mock.patch.object(
+                manager,
+                "get_batch_cache_indices",
+                wraps=manager.get_batch_cache_indices
+        ) as page_table, pytest.raises(NotImplementedError,
+                                       match="beam width one"):
             preparer.prepare_inputs(scheduled_requests=batch,
                                     kv_cache_manager=manager,
                                     attn_metadata=metadata,
                                     enable_spec_decode=False,
                                     runtime_draft_len=0,
                                     is_dummy=False)
+        page_table.assert_not_called()
         assert metadata.request_ids == [0]
         assert metadata.seq_lens.tolist() == [1, 1]
         torch.testing.assert_close(cache, expected_cache, atol=0, rtol=0)
@@ -844,7 +925,7 @@ def test_helix_v1_scheduled_window(overlap: bool) -> None:
                         output.view(batch_size, num_heads,
                                     head_dim).float().clone())
                     normalizers[step].append(
-                        (statistics[..., 0] + statistics[..., 1].log()).clone())
+                        _helix_log_normalizer(forward_args).clone())
                 if not overlap or step > 0:
                     for request in requests:
                         request.add_new_token(1, 0)
@@ -985,7 +1066,7 @@ def test_helix_v1_unmodified_warmup_window(
                                                forward_args=args)
                 graph.replay()
                 assert torch.count_nonzero(output) == 0
-                actual_lse = statistics[..., 0] + statistics[..., 1].log()
+                actual_lse = _helix_log_normalizer(args)
                 expected_lengths = []
                 for dummy in requests:
                     position = dummy.total_input_len_cp
@@ -1059,6 +1140,66 @@ class CUDAGraphTestScenario:
 
 
 class TestFlashInferAttention(unittest.TestCase):
+
+    def test_cached_replan_preserves_trtllm_gen_backend(self):
+        manager = KVCacheManagerV2(
+            KvCacheConfig(max_tokens=1024, enable_block_reuse=False),
+            tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
+            num_layers=1,
+            num_kv_heads=1,
+            head_dim=128,
+            tokens_per_block=32,
+            max_seq_len=128,
+            max_batch_size=1,
+            mapping=Mapping(),
+            dtype=tensorrt_llm.bindings.DataType.BF16)
+        try:
+            assert manager.add_dummy_requests([0], [64],
+                                              is_gen=True) is not None
+            metadata = FlashInferAttentionMetadata(
+                seq_lens=torch.ones(1, dtype=torch.int32),
+                num_contexts=0,
+                kv_cache_params=KVCacheParams(use_cache=True,
+                                              num_cached_tokens_per_seq=[63]),
+                request_ids=[0],
+                max_num_requests=1,
+                max_num_tokens=1,
+                kv_cache_manager=manager)
+            with mock.patch.object(manager,
+                                   "get_batch_cache_indices",
+                                   return_value=[[21,
+                                                  22]]), model_extra_attrs({}):
+                metadata.prepare()
+            metadata._uses_full_generation_page_table = True
+            self.assertTrue(metadata.uses_xqa_target_decode("fa2"))
+            self.assertFalse(metadata.uses_xqa_target_decode("trtllm-gen"))
+            recorded_pages = torch.tensor([[11, 12]],
+                                          dtype=torch.int32,
+                                          device="cuda")
+
+            def record_plan(*args, **kwargs):
+                recorded_pages.copy_(kwargs["block_tables"][:1, :2])
+
+            decode = SimpleNamespace(_backend="trtllm-gen",
+                                     _kv_lens_buffer=torch.zeros(
+                                         1, dtype=torch.int32, device="cuda"),
+                                     plan=mock.Mock(side_effect=record_plan))
+            params = PlanParams(num_heads=4,
+                                num_kv_heads=1,
+                                head_dim=128,
+                                q_dtype=torch.bfloat16,
+                                kv_dtype=torch.bfloat16,
+                                attention_mask_type=AttentionMaskType.causal)
+            metadata._plan_params_to_wrappers[params] = FlashInferWrappers(
+                is_planned=True, decode_wrapper=decode)
+            metadata._clean_cached_plans(defer_plan=False)
+            decode.plan.assert_called_once()
+            torch.testing.assert_close(
+                recorded_pages,
+                torch.tensor([[21, 22]], dtype=torch.int32, device="cuda"))
+            self.assertEqual(decode._kv_lens_buffer.item(), 64)
+        finally:
+            manager.shutdown()
 
     def test_swa_page_sanitization_uses_local_window_order(self) -> None:
         metadata = object.__new__(FlashInferAttentionMetadata)

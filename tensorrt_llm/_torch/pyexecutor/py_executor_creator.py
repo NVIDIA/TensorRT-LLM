@@ -839,6 +839,15 @@ def _create_py_executor(
                                                   _startup_timer,
                                                   creation_metrics)
 
+    if (llm_args.attn_backend == "FLASHINFER"
+            and llm_args.parallel_config.to_mapping().has_cp_helix()):
+        if llm_args.max_beam_width not in (None, 1):
+            raise ValueError(
+                "FlashInfer HELIX generation requires beam width one")
+        if llm_args.speculative_config is not None:
+            raise ValueError(
+                "FlashInfer HELIX generation does not support speculation")
+
     garbage_collection_gen0_threshold = llm_args.garbage_collection_gen0_threshold
     lora_config = llm_args.lora_config
     kv_connector_config = llm_args.kv_connector_config

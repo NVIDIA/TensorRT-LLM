@@ -41,11 +41,10 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX
 
 from ...memory_buffer_utils import Buffers
 from ...metadata import KVCacheParams
-from ...pyexecutor.device_copy import CopySiteEnum, Direction
+from ...pyexecutor.device_copy import CopySite
 from ...pyexecutor.device_copy import copy as copy_to_device
 from ...pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from ...utils import (get_global_attrs, get_model_extra_attrs, helix_local_len,
-                      torch_multi_arange)
+from ...utils import get_global_attrs, get_model_extra_attrs, torch_multi_arange
 from ..kernels.helix_kv_cache import append_helix_kv_cache
 from .interface import (AttentionBackend, AttentionForwardArgs,
                         AttentionInputType, AttentionMetadata,
@@ -71,12 +70,6 @@ _FORCE_RAGGED_FA2 = False
 """Used for testing."""
 
 _MAX_CUDA_THREADS_PER_BLOCK = 1024
-
-
-class _FlashInferCopySite(CopySiteEnum):
-    HELIX_RUNTIME = ("flashinfer.helix_runtime", Direction.H2D)
-    HELIX_WINDOW_MASK = ("flashinfer.helix_window_mask", Direction.H2D)
-
 
 # XQA workspace: the first 8 MiB are multi-block semaphores, which must start zeroed and which the
 # kernel returns to zero; the rest is multi-block partial-result scratch.
@@ -381,10 +374,6 @@ class FlashInferAttentionMetadata(AttentionMetadata):
     _helix_runtime: Optional[torch.Tensor] = field(init=False,
                                                    default=None,
                                                    repr=False)
-    _helix_window_mask: Optional[torch.Tensor] = field(init=False,
-                                                       default=None,
-                                                       repr=False)
-
     paged_kv_indptr_decode: torch.Tensor = field(init=False)
     paged_kv_indptr_prefill: torch.Tensor = field(init=False)
     _paged_kv_indices: torch.Tensor = field(init=False, repr=False)
@@ -1218,6 +1207,12 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         if kv_lens_buffer is None or self.num_generations == 0:
             return
 
+        if self._helix_runtime_host is not None and self.num_contexts == 0:
+            copy_to_device(CopySite.ATTN_KV_LENS,
+                           kv_lens_buffer[:self.num_generations],
+                           self._helix_runtime_host[2, :self.num_generations])
+            return
+
         if self._is_shared_kv_draft_view or self._is_separate_kv_draft_view:
             kv_lens_buffer[:self.num_generations].copy_(
                 self._draft_kv_runtime_lens[:self.num_generations])
@@ -1358,14 +1353,29 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         self._prepare_full_draft_page_table()
         self._update_draft_kv_lengths()
 
+    @property
+    def needs_helix_global_prompt_lens(self) -> bool:
+        return (self.mapping is not None and self.mapping.has_cp_helix()
+                and not isinstance(self.kv_cache_manager, KVCacheManagerV2))
+
     def update_helix_param(
         self,
         helix_position_offsets: list[int],
         helix_is_inactive_rank: list[bool],
         helix_owned_new_tokens: Optional[list[int]] = None,
+        helix_global_prompt_lens: Optional[list[int]] = None,
     ) -> None:
+        """Store global query positions and inactive rows for HELIX generation.
+
+        ``helix_owned_new_tokens`` is unused: this backend admits only one
+        non-speculative query token per request.
+        """
         self._helix_positions_host = list(helix_position_offsets)
         self._helix_inactive_host = list(helix_is_inactive_rank)
+        if helix_global_prompt_lens is not None:
+            if len(helix_global_prompt_lens) != len(helix_position_offsets):
+                raise ValueError("HELIX prompt lengths must match query rows")
+            self.helix_global_prompt_lens = list(helix_global_prompt_lens)
 
     def __post_init__(self) -> None:
         if (isinstance(self.kv_cache_manager, KVCacheManagerV2)
@@ -1919,7 +1929,12 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                     continue
                 wrappers.is_planned = False
                 if not defer_plan:
-                    self._plan_with_params(plan_params)
+                    decode_wrapper = wrappers.decode_wrapper
+                    self._plan_with_params(
+                        plan_params,
+                        flashinfer_backend=(decode_wrapper._backend
+                                            if decode_wrapper is not None else
+                                            "fa2"))
             else:
                 del self._plan_params_to_wrappers[plan_params]
 
@@ -2177,7 +2192,7 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         # For cross attention, num_tokens is 0 during decode, and we don't need to update kv cache.
         if helix_runtime_host is not None:
             copy_to_device(
-                _FlashInferCopySite.HELIX_RUNTIME,
+                CopySite.FLASHINFER_HELIX_RUNTIME,
                 self._helix_runtime[:, :self.num_seqs],
                 helix_runtime_host,
             )
@@ -2530,20 +2545,10 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         for sequence, (position, local_end) in enumerate(
                 zip(self._helix_positions_host, local_ends)):
             global_start = max(0, position - plan_params.window_left)
-            if isinstance(self.kv_cache_manager, KVCacheManagerV2):
-                local_start = helix_local_len(global_start, self.page_size,
-                                              self.mapping.cp_size,
-                                              self.mapping.cp_rank)
-            else:
-                assert self.helix_global_prompt_lens is not None
-                prompt_len = self.helix_global_prompt_lens[sequence]
-                local_start = helix_local_len(min(global_start,
-                                                  prompt_len), self.page_size,
-                                              self.mapping.cp_size,
-                                              self.mapping.cp_rank)
-                local_start += helix_local_len(
-                    max(global_start - prompt_len, 0), self.page_size,
-                    self.mapping.cp_size, self.mapping.cp_rank)
+            prompt_len = (self.helix_global_prompt_lens[sequence] if
+                          self.helix_global_prompt_lens is not None else None)
+            local_start = self.kv_cache_manager.helix_local_prefix_len(
+                global_start, prompt_len)
             first_page = local_start // self.page_size
             last_page = (local_end + self.page_size - 1) // self.page_size
             if local_start == local_end:
@@ -2557,14 +2562,12 @@ class FlashInferAttentionMetadata(AttentionMetadata):
             window_lens.append(window_len)
             window_blocks.append(last_page - first_page)
             masks.append(np.arange(window_len) >= local_start % self.page_size)
-        host_mask = maybe_pin_memory(torch.from_numpy(np.concatenate(masks)))
-        if (self._helix_window_mask is None
-                or self._helix_window_mask.numel() < host_mask.numel()):
-            self._helix_window_mask = torch.empty(host_mask.numel(),
-                                                  dtype=torch.bool,
-                                                  device='cuda')
-        mask = self._helix_window_mask[:host_mask.numel()]
-        copy_to_device(_FlashInferCopySite.HELIX_WINDOW_MASK, mask, host_mask)
+        host_mask = maybe_pin_memory(
+            torch.from_numpy(
+                np.concatenate([
+                    np.packbits(row_mask, bitorder="little")
+                    for row_mask in masks
+                ])))
         last_page_lens = maybe_pin_memory(
             torch.from_numpy(((np.asarray(window_lens) - 1) % self.page_size +
                               1).astype(np.int32)))
@@ -2586,7 +2589,8 @@ class FlashInferAttentionMetadata(AttentionMetadata):
             plan_params.head_dim,
             self.page_size,
             causal=False,
-            custom_mask=mask,
+            packed_custom_mask=host_mask,
+            non_blocking=True,
             sm_scale=plan_params.sm_scale,
             q_data_type=plan_params.q_dtype,
             kv_data_type=plan_params.kv_dtype,
@@ -3155,6 +3159,12 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
                 raise ValueError(
                     "Variable windows and dense masks are mutually exclusive")
 
+        if (metadata._helix_runtime is not None and metadata.num_contexts == 0
+                and attention_mask_data is not None):
+            raise NotImplementedError(
+                "FlashInfer HELIX generation does not support custom attention masks."
+            )
+
         # MLA dispatch
         if self.is_mla_enable:
             if latent_cache is not None and k is not None and v is not None:
@@ -3293,7 +3303,8 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
                     kv_last_page_len=metadata.paged_kv_last_page_len,
                     kv_layout=metadata.kv_layout)
 
-        if softmax_stats_tensor is not None:
+        if (softmax_stats_tensor is not None
+                or (metadata._helix_runtime is not None and num_contexts == 0)):
             plan = metadata.plan(
                 self.num_heads,
                 self.num_kv_heads,
@@ -3306,12 +3317,15 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
                 flashinfer_backend=self.flashinfer_backend,
             )
             wrappers = metadata._plan_params_to_wrappers[plan]
-            if wrappers.helix_lse is None:
+            compact_statistics = (softmax_stats_tensor is not None
+                                  and softmax_stats_tensor.shape[-1] == 1)
+            if not compact_statistics and wrappers.helix_lse is None:
                 wrappers.helix_lse = torch.empty(
                     (metadata.max_num_requests, self.num_heads),
                     dtype=torch.float32,
                     device=q.device)
-            lse = wrappers.helix_lse[:metadata.num_generations]
+            lse = (softmax_stats_tensor[..., 0] if compact_statistics else
+                   wrappers.helix_lse[:metadata.num_generations])
             wrapper = (wrappers.helix_window_wrapper
                        if attention_window_size is not None
                        and attention_window_size >= 0 else
@@ -3328,9 +3342,13 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
                          == 0)[:, None].expand(-1, self.num_heads)
             output.view(-1, self.num_heads,
                         self.head_dim).masked_fill_(empty[..., None], 0)
-            softmax_stats_tensor[..., 0].copy_(
-                (lse * math.log(2)).masked_fill(empty, float("-inf")))
-            softmax_stats_tensor[..., 1].copy_(~empty)
+            if softmax_stats_tensor is not None:
+                if compact_statistics:
+                    lse.masked_fill_(empty, float("-inf"))
+                else:
+                    softmax_stats_tensor[..., 0].copy_(
+                        (lse * math.log(2)).masked_fill(empty, float("-inf")))
+                    softmax_stats_tensor[..., 1].copy_(~empty)
             return
 
         # For trtllm-gen + FP8 KV cache: cast Q to FP8 so context cubins
@@ -3608,6 +3626,10 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
                 forward_args: Optional[AttentionForwardArgs] = None,
                 **kwargs) -> torch.Tensor:
         forward_args = merge_attention_forward_args(forward_args, kwargs)
+        if (not self.is_mla_enable and metadata._helix_runtime is not None
+                and metadata.num_contexts == 0
+                and forward_args.softmax_stats_tensor is not None):
+            forward_args.softmax_stats_is_lse = True
 
         attention_mask_data = forward_args.attention_mask_data
         latent_cache = forward_args.latent_cache
@@ -3670,7 +3692,7 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
                 attention_input_type=forward_args.attention_input_type,
                 xqa_out_scale=(xqa_out_scale
                                if xqa_out_scale is not None else 1.0),
-                softmax_stats_tensor=forward_args.softmax_stats_tensor,
+                softmax_stats_tensor=forward_args.softmax_stats,
                 variable_window_token_starts=forward_args.
                 variable_window_token_starts,
                 variable_window_token_ends=forward_args.

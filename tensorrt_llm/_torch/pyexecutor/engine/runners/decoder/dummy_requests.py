@@ -516,6 +516,7 @@ class DummyRequestFactory:
             token_num_upper_bound=max_seq_len,
             batch_size=available_tokens_batch_size,
             max_num_draft_tokens=_kv_draft,
+            is_gen=True,
         )
 
         # Also consider draft KV cache capacity when it exists
@@ -524,6 +525,7 @@ class DummyRequestFactory:
                 batch_size=available_tokens_batch_size,
                 token_num_upper_bound=max_seq_len,
                 max_num_draft_tokens=_kv_draft,
+                is_gen=True,
             )
             available_tokens = min(available_tokens, draft_available_tokens)
 

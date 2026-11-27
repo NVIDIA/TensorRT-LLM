@@ -392,6 +392,10 @@ def test_mha_helix_distributed(
 @skip_pre_blackwell
 @pytest.mark.parametrize("attn_backend", ["TRTLLM", "FLASHINFER"])
 def test_mha_helix_compiled_attention(attn_backend: str) -> None:
+    if attn_backend == "FLASHINFER":
+        from tensorrt_llm._torch.attention.backends.utils import get_attention_backend
+
+        assert get_attention_backend(attn_backend).__name__ == "FlashInferAttention"
     run_helix_test(
         partial(_full_test_multi_gpu, attn_backend=attn_backend, compile_attention=True),
         Scenario(batch=2, ctx_len=64),

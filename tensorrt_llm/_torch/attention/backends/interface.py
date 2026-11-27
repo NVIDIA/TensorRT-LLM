@@ -697,11 +697,16 @@ class AttentionMetadata:
         these rows to align with the XQA kernel's expected row layout.
         """
 
+    @property
+    def needs_helix_global_prompt_lens(self) -> bool:
+        return False
+
     def update_helix_param(
         self,
         helix_position_offsets: List[int],
         helix_is_inactive_rank: List[bool],
         helix_owned_new_tokens: Optional[List[int]] = None,
+        helix_global_prompt_lens: Optional[List[int]] = None,
     ) -> None:
         """
         Hook to be called when using helix parallelism.

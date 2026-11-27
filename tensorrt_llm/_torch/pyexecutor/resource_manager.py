@@ -1561,13 +1561,20 @@ class KVCacheManager(BaseResourceManager):
                 is_streaming=False,
                 encoder_input_tokens=encoder_input_tokens,
                 encoder_output_len=encoder_output_len)
+            allocation_token_num = token_num
+            if self.mapping.has_cp_helix() and is_gen:
+                allocation_token_num = self.helix_local_prefix_len(
+                    token_num - 1, token_num - 1) + 1
+                req.prompt_len = allocation_token_num
+                req.py_prompt_len = allocation_token_num
             req.is_dummy_request = True
             req.paged_kv_block_ids = []
-            batch_request_infos.append((req_id, token_num, beam_width))
+            batch_request_infos.append(
+                (req_id, allocation_token_num, beam_width))
             batch_llm_requests.append(req)
             if draft_kv_cache_manager is not None:
                 draft_batch_request_infos.append(
-                    (req_id, token_num, beam_width))
+                    (req_id, allocation_token_num, beam_width))
                 draft_batch_llm_requests.append(req)
 
             if use_mrope:
@@ -1605,9 +1612,8 @@ class KVCacheManager(BaseResourceManager):
                     req.py_prompt_len = req.prompt_len
                     if self.mapping.has_cp_helix():
                         req.total_input_len_cp = token_num - 1
-                        req.prompt_len = helix_local_len(
-                            req.total_input_len_cp, self.tokens_per_block,
-                            self.mapping.cp_size, self.mapping.cp_rank)
+                        req.prompt_len = self.helix_local_prefix_len(
+                            req.total_input_len_cp, req.total_input_len_cp)
                         req.py_prompt_len = req.prompt_len
                         req.py_helix_is_inactive_rank = self.mapping.cp_rank != 0
                         req.seqlen_this_rank_cp = req.prompt_len + (
@@ -2067,11 +2073,42 @@ class KVCacheManager(BaseResourceManager):
     def get_num_kv_blocks(self, num_tokens: int) -> int:
         return (num_tokens + self.tokens_per_block - 1) // self.tokens_per_block
 
+    def helix_local_prefix_len(self,
+                               global_len: int,
+                               global_prompt_len: Optional[int] = None) -> int:
+        """Count this rank's tokens in a prefix of V1's prompt/decode ledgers."""
+        if global_prompt_len is None:
+            raise ValueError(
+                "V1 HELIX prefix lengths require a global prompt length")
+        return (helix_local_len(
+            min(global_len, global_prompt_len), self.tokens_per_block,
+            self.mapping.cp_size, self.mapping.cp_rank) + helix_local_len(
+                max(global_len - global_prompt_len, 0), self.tokens_per_block,
+                self.mapping.cp_size, self.mapping.cp_rank))
+
     def get_num_available_tokens(self,
                                  token_num_upper_bound: int,
                                  max_num_draft_tokens: int = 0,
+                                 batch_size: int = 1,
+                                 is_gen: bool = False,
                                  **kwargs) -> int:
+        """Bound token capacity; HELIX generation dummies use global lengths."""
         free_blocks = self.get_num_free_blocks()
+        if is_gen and self.mapping.has_cp_helix():
+            local_capacity = (
+                free_blocks // batch_size * self.tokens_per_block -
+                self.num_extra_kv_tokens - max_num_draft_tokens)
+            lower_bound, upper_bound = 0, token_num_upper_bound
+            while lower_bound < upper_bound:
+                candidate_length = (lower_bound + upper_bound + 1) // 2
+                global_history = max(candidate_length - 1, 0)
+                local_tokens = self.helix_local_prefix_len(
+                    global_history, global_history) + 1
+                if local_tokens <= local_capacity:
+                    lower_bound = candidate_length
+                else:
+                    upper_bound = candidate_length - 1
+            return lower_bound
         result = min(
             token_num_upper_bound, free_blocks * self.tokens_per_block -
             self.num_extra_kv_tokens - max_num_draft_tokens)
