@@ -18,7 +18,7 @@ from _torch.pyexecutor.engine.runners.decoder.utils import (decoder_config,
                                                             input_preparer)
 from _torch.pyexecutor.engine_test_utils import DummyModel
 from parameterized import parameterized
-from utils.util import getSMVersion, skip_pre_blackwell
+from utils.util import skip_pre_blackwell
 
 import tensorrt_llm
 from tensorrt_llm._torch.attention.backends import (FlashInferAttention,
@@ -106,16 +106,20 @@ def _helix_log_normalizer(forward_args: AttentionForwardArgs) -> torch.Tensor:
     pytest.param(_HelixCase(
         rank=0, position=64, fp8_cache=True, kv_layout="NHD", batch_size=2),
                  id="fp8-nhd-strided"),
-    pytest.param(_HelixCase(rank=1, position=0, backend="trtllm-gen"),
-                 id="trtllm-gen-empty",
-                 marks=pytest.mark.skipif(
-                     getSMVersion() not in (100, 103),
-                     reason="FlashInfer trtllm-gen requires SM100 or SM103")),
-    pytest.param(_HelixCase(rank=0, position=64, backend="trtllm-gen"),
-                 id="trtllm-gen-active",
-                 marks=pytest.mark.skipif(
-                     getSMVersion() not in (100, 103),
-                     reason="FlashInfer trtllm-gen requires SM100 or SM103")),
+    pytest.param(
+        _HelixCase(rank=1, position=0, backend="trtllm-gen"),
+        id="trtllm-gen-empty",
+        marks=pytest.mark.skipif(
+            not (torch.cuda.is_available() and
+                 flashinfer.utils.is_sm100a_supported(torch.device("cuda"))),
+            reason="Requires FlashInfer TRTLLM-Gen device support")),
+    pytest.param(
+        _HelixCase(rank=0, position=64, backend="trtllm-gen"),
+        id="trtllm-gen-active",
+        marks=pytest.mark.skipif(
+            not (torch.cuda.is_available() and
+                 flashinfer.utils.is_sm100a_supported(torch.device("cuda"))),
+            reason="Requires FlashInfer TRTLLM-Gen device support")),
 ])
 @torch.inference_mode()
 def test_helix_generation_statistics(scenario: _HelixCase) -> None:

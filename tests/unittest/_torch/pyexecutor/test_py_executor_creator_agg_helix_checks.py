@@ -60,6 +60,9 @@ def test_agg_helix_args_accepted(use_kv_cache_manager_v2: bool | str) -> None:
         _validate_agg_helix_args(_args(kv_cache_config=kv_cache_config))
 
 
+@pytest.mark.skipif(
+    not backend_utils.IS_FLASHINFER_AVAILABLE, reason="Requires the FlashInfer attention backend"
+)
 @pytest.mark.parametrize("mode,backend", [("beam", "flashinfer"), ("speculative", "FlashInfer")])
 def test_flashinfer_helix_rejected_before_model_preparation(
     mode: str, backend: str, tmp_path

@@ -12,7 +12,7 @@ import pytest
 import torch
 from _torch.pyexecutor.engine.runners.decoder import utils as decoder_test_utils
 from _torch.pyexecutor.engine_test_utils import DummyModel
-from utils.util import getSMVersion
+from utils.util import getSMVersion, isSM100Family
 
 import tensorrt_llm
 from tensorrt_llm._torch.attention import attention as attention_module
@@ -60,8 +60,9 @@ rtol = 1e-3
 fp8_atol = 5e-2
 
 
-@pytest.mark.skipif(getSMVersion() not in (100, 103),
-                    reason="Native HELIX statistics require SM100 or SM103")
+@pytest.mark.skipif(
+    not isSM100Family(),
+    reason="Requires the native SM100-family HELIX statistics runner")
 @pytest.mark.parametrize("manager_version,max_tokens,batch_size", [(1, 1024, 1),
                                                                    (2, 1024, 1),
                                                                    (1, 64, 1),
