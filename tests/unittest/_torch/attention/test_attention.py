@@ -60,6 +60,8 @@ rtol = 1e-3
 fp8_atol = 5e-2
 
 
+@pytest.mark.skipif(getSMVersion() not in (100, 103),
+                    reason="Native HELIX statistics require SM100 or SM103")
 @pytest.mark.parametrize("manager_version,max_tokens,batch_size", [(1, 1024, 1),
                                                                    (2, 1024, 1),
                                                                    (1, 64, 1),

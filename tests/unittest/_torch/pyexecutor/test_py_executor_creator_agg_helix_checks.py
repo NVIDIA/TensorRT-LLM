@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 import pytest
 from transformers import LlamaConfig
 
+from tensorrt_llm._torch.attention.backends import utils as backend_utils
 from tensorrt_llm._torch.pyexecutor import py_executor_creator
 from tensorrt_llm._torch.pyexecutor.py_executor_creator import _validate_agg_helix_args
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MTPDecodingConfig, TorchLlmArgs
@@ -59,12 +60,14 @@ def test_agg_helix_args_accepted(use_kv_cache_manager_v2: bool | str) -> None:
         _validate_agg_helix_args(_args(kv_cache_config=kv_cache_config))
 
 
-@pytest.mark.parametrize("mode", ["beam", "speculative"])
-def test_flashinfer_helix_rejected_before_model_preparation(mode: str, tmp_path) -> None:
+@pytest.mark.parametrize("mode,backend", [("beam", "flashinfer"), ("speculative", "FlashInfer")])
+def test_flashinfer_helix_rejected_before_model_preparation(
+    mode: str, backend: str, tmp_path
+) -> None:
     LlamaConfig().save_pretrained(tmp_path)
     args = TorchLlmArgs(
         model=str(tmp_path),
-        attn_backend="FLASHINFER",
+        attn_backend=backend,
         context_parallel_size=2,
         cp_config={"cp_type": "HELIX", "tokens_per_block": 32},
         kv_cache_config=KvCacheConfig(tokens_per_block=32),
@@ -88,9 +91,18 @@ def test_flashinfer_helix_rejected_before_model_preparation(mode: str, tmp_path)
     prepare.assert_not_called()
 
 
-@pytest.mark.parametrize("backend,cp_size", [("FLASHINFER", 1), ("TRTLLM", 2), ("FLASHINFER", 2)])
+@pytest.mark.parametrize(
+    "backend,cp_size,beam_width,available",
+    [
+        ("FLASHINFER", 1, 2, True),
+        ("TRTLLM", 2, 2, True),
+        ("FLASHINFER", 2, 1, True),
+        ("FLASHINFER", 2, 2, False),
+    ],
+    ids=["no-helix", "trtllm", "single-beam", "unavailable-fallback"],
+)
 def test_flashinfer_helix_startup_guard_keeps_supported_paths(
-    backend: str, cp_size: int, tmp_path
+    backend: str, cp_size: int, beam_width: int, available: bool, tmp_path
 ) -> None:
     LlamaConfig().save_pretrained(tmp_path)
     args = TorchLlmArgs(
@@ -99,9 +111,10 @@ def test_flashinfer_helix_startup_guard_keeps_supported_paths(
         context_parallel_size=cp_size,
         cp_config=({"cp_type": "HELIX", "tokens_per_block": 32} if cp_size > 1 else None),
         kv_cache_config=KvCacheConfig(tokens_per_block=32),
-        max_beam_width=1,
+        max_beam_width=beam_width,
     )
     with (
+        patch.object(backend_utils, "IS_FLASHINFER_AVAILABLE", available),
         patch.object(
             py_executor_creator,
             "_load_config_and_create_checkpoint_loader",

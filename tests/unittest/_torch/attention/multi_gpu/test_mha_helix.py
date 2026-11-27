@@ -398,6 +398,6 @@ def test_mha_helix_compiled_attention(attn_backend: str) -> None:
         assert get_attention_backend(attn_backend).__name__ == "FlashInferAttention"
     run_helix_test(
         partial(_full_test_multi_gpu, attn_backend=attn_backend, compile_attention=True),
-        Scenario(batch=2, ctx_len=64),
+        Scenario(batch=64, ctx_len=64),
         "nccl",
     )

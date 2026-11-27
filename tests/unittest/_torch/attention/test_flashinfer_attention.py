@@ -11,13 +11,14 @@ from types import SimpleNamespace
 from typing import List, Literal, Optional, Union
 from unittest import mock
 
+import flashinfer
 import pytest
 import torch
 from _torch.pyexecutor.engine.runners.decoder.utils import (decoder_config,
                                                             input_preparer)
 from _torch.pyexecutor.engine_test_utils import DummyModel
 from parameterized import parameterized
-from utils.util import skip_pre_blackwell
+from utils.util import getSMVersion, skip_pre_blackwell
 
 import tensorrt_llm
 from tensorrt_llm._torch.attention.backends import (FlashInferAttention,
@@ -106,9 +107,15 @@ def _helix_log_normalizer(forward_args: AttentionForwardArgs) -> torch.Tensor:
         rank=0, position=64, fp8_cache=True, kv_layout="NHD", batch_size=2),
                  id="fp8-nhd-strided"),
     pytest.param(_HelixCase(rank=1, position=0, backend="trtllm-gen"),
-                 id="trtllm-gen-empty"),
+                 id="trtllm-gen-empty",
+                 marks=pytest.mark.skipif(
+                     getSMVersion() not in (100, 103),
+                     reason="FlashInfer trtllm-gen requires SM100 or SM103")),
     pytest.param(_HelixCase(rank=0, position=64, backend="trtllm-gen"),
-                 id="trtllm-gen-active"),
+                 id="trtllm-gen-active",
+                 marks=pytest.mark.skipif(
+                     getSMVersion() not in (100, 103),
+                     reason="FlashInfer trtllm-gen requires SM100 or SM103")),
 ])
 @torch.inference_mode()
 def test_helix_generation_statistics(scenario: _HelixCase) -> None:
@@ -1150,11 +1157,11 @@ class TestFlashInferAttention(unittest.TestCase):
             head_dim=128,
             tokens_per_block=32,
             max_seq_len=128,
-            max_batch_size=1,
+            max_batch_size=2,
             mapping=Mapping(),
             dtype=tensorrt_llm.bindings.DataType.BF16)
         try:
-            assert manager.add_dummy_requests([0], [64],
+            assert manager.add_dummy_requests([0, 1], [64, 96],
                                               is_gen=True) is not None
             metadata = FlashInferAttentionMetadata(
                 seq_lens=torch.ones(1, dtype=torch.int32),
@@ -1167,38 +1174,45 @@ class TestFlashInferAttention(unittest.TestCase):
                 max_num_requests=1,
                 max_num_tokens=1,
                 kv_cache_manager=manager)
-            current_pages = manager.get_batch_cache_indices([0])[0][:2]
-            self.assertEqual(len(current_pages), 2)
-            with model_extra_attrs({}):
-                metadata.prepare()
-            self.assertTrue(metadata.uses_xqa_target_decode("fa2"))
-            self.assertFalse(metadata.uses_xqa_target_decode("trtllm-gen"))
-            recorded_pages = torch.tensor([[11, 12]],
-                                          dtype=torch.int32,
-                                          device="cuda")
+            first_pages = manager.get_batch_cache_indices([0])[0]
+            second_pages = manager.get_batch_cache_indices([1])[0]
+            self.assertTrue(set(first_pages).isdisjoint(second_pages))
+            recorded_pages = []
 
             def record_plan(*args, **kwargs):
-                recorded_pages.copy_(kwargs["block_tables"][:1, :2])
+                recorded_pages.append(kwargs["block_tables"].clone())
 
             decode = SimpleNamespace(_backend="trtllm-gen",
                                      _kv_lens_buffer=torch.zeros(
                                          1, dtype=torch.int32, device="cuda"),
                                      plan=mock.Mock(side_effect=record_plan))
-            params = PlanParams(num_heads=4,
-                                num_kv_heads=1,
-                                head_dim=128,
-                                q_dtype=torch.bfloat16,
-                                kv_dtype=torch.bfloat16,
-                                attention_mask_type=AttentionMaskType.causal)
-            metadata._plan_params_to_wrappers[params] = FlashInferWrappers(
-                is_planned=True, decode_wrapper=decode)
-            with model_extra_attrs({}):
+            with (mock.patch.object(flashinfer,
+                                    "BatchDecodeWithPagedKVCacheWrapper",
+                                    return_value=decode),
+                  mock.patch.object(flashinfer,
+                                    "BatchPrefillWithPagedKVCacheWrapper"),
+                  model_extra_attrs({})):
                 metadata.prepare()
-            decode.plan.assert_called_once()
+                metadata.plan(num_heads=4,
+                              num_kv_heads=1,
+                              head_dim=128,
+                              q_dtype=torch.bfloat16,
+                              kv_dtype=torch.bfloat16,
+                              attention_mask_type=AttentionMaskType.causal,
+                              flashinfer_backend="trtllm-gen")
+                torch.testing.assert_close(
+                    recorded_pages[-1][:, :len(first_pages)],
+                    torch.tensor([first_pages],
+                                 dtype=torch.int32,
+                                 device="cuda"))
+                self.assertEqual(decode._kv_lens_buffer.item(), 64)
+                metadata.request_ids = [1]
+                metadata.kv_cache_params.num_cached_tokens_per_seq = [95]
+                metadata.prepare()
             torch.testing.assert_close(
-                recorded_pages,
-                torch.tensor([current_pages], dtype=torch.int32, device="cuda"))
-            self.assertEqual(decode._kv_lens_buffer.item(), 64)
+                recorded_pages[-1][:, :len(second_pages)],
+                torch.tensor([second_pages], dtype=torch.int32, device="cuda"))
+            self.assertEqual(decode._kv_lens_buffer.item(), 96)
         finally:
             manager.shutdown()
 

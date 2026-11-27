@@ -139,7 +139,7 @@ def create_helix_gen_metadata(
         max_num_requests=batch,
         num_contexts=0,
         prompt_lens=[ctx_len_per_gpu] * batch,
-        max_num_tokens=ctx_len_per_gpu,
+        max_num_tokens=batch,
         kv_cache_manager=kv_cache_manager,
         kv_cache_params=KVCacheParams(
             use_cache=True,
