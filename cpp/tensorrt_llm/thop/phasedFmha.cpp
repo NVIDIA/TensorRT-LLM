@@ -2244,15 +2244,20 @@ bool MmhaFmha::isAvailable(AttentionBase const& key)
     return mmha_supported(static_cast<int>(key.head_size));
 }
 
+bool MmhaFmha::hasKernels() const
+{
+    auto const& op = this->mAttention;
+    return !op.template feature<torch_ext::SpecDecodingFeature>().active() && !op.is_fp4_out
+        && !op.quant_mode.hasFp4KvCache();
+}
+
 bool MmhaFmha::isSupported(FmhaParams const& p, bool isGen) const
 {
     if (!isGen)
     {
         return false;
     }
-    auto const& op = this->mAttention;
-    if (op.template feature<torch_ext::SpecDecodingFeature>().active() || op.is_fp4_out
-        || op.quant_mode.hasFp4KvCache())
+    if (!hasKernels())
     {
         TLLM_LOG_WARNING(
             "MMHA declines this call: it has no kernels for speculative decoding, NVFP4 output or an "
@@ -3018,41 +3023,37 @@ void fmhaV2RunGeneration(FmhaParams& p)
 
 bool xqaIsSupported(FmhaParams& p, bool isGen)
 {
-    return isDualVariantSupported<&MHA::xqa, &MLA::xqa>(p, isGen);
-}
-
-std::optional<bool> xqaHasPerfGain(FmhaParams& p)
-{
-    if (p.attn.is_mla_enable)
+    if (p.attn.is_mla_enable || !isGen)
     {
-        if (!MLA::checkParams(p, /*isGen=*/true))
-        {
-            return std::nullopt;
-        }
-        auto& op = getOp<MLA>(p);
-        if (op.xqa() == nullptr)
-        {
-            return std::nullopt;
-        }
-        op.preparePhase(p, /*isGen=*/true);
-        return op.xqa()->hasPerfGain(p);
+        return isDualVariantSupported<&MHA::xqa, &MLA::xqa>(p, isGen);
     }
-    if (!MHA::checkParams(p, /*isGen=*/true))
+    if (!MHA::checkParams(p, isGen))
     {
-        return std::nullopt;
+        return false;
     }
     auto& op = getOp<MHA>(p);
-    if (op.xqa() == nullptr)
-    {
-        return std::nullopt;
-    }
-    op.preparePhase(p, /*isGen=*/true);
-    return op.xqa()->hasPerfGain(p);
+    return op.xqa() != nullptr && (op.isFmhaSupported(op.xqa(), p, isGen) || op.isFmhaSupported(op.mmha(), p, isGen));
 }
 
 void xqaRunGeneration(FmhaParams& p)
 {
-    runDualVariant<&MHA::xqa, &MLA::xqa>(p, /*isGen=*/true);
+    if (p.attn.is_mla_enable)
+    {
+        runDualVariant<&MHA::xqa, &MLA::xqa>(p, /*isGen=*/true);
+        return;
+    }
+    auto& op = getOp<MHA>(p);
+    auto* xqa = op.xqa();
+    auto* mmha = op.mmha();
+    op.preparePhase(p, /*isGen=*/true);
+    bool const xqaServes = xqa != nullptr && xqa->isSupported(p, /*isGen=*/true);
+    PhasedFmha<MHA>* fmha = xqaServes ? xqa : nullptr;
+    if ((!xqaServes || !xqa->hasPerfGain(p)) && mmha != nullptr && mmha->hasKernels())
+    {
+        fmha = mmha;
+    }
+    TLLM_CHECK_WITH_INFO(fmha != nullptr, "Neither XQA nor MMHA serves this generation call.");
+    op.runGeneration(fmha, p);
 }
 
 bool flashMlaIsSupported(FmhaParams& p, bool isGen)

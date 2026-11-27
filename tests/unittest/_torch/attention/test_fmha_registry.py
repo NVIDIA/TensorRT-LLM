@@ -53,7 +53,7 @@ def test_default_fmha_libs_include_prims_ts(monkeypatch: pytest.MonkeyPatch) -> 
     assert _enabled_names() == registry.DEFAULT_FMHA_LIBS
 
 
-def test_sampling_shared_prefix_is_opt_in_and_precedes_fallback(
+def test_sampling_shared_prefix_is_opt_in_and_precedes_the_native_libraries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
@@ -61,13 +61,13 @@ def test_sampling_shared_prefix_is_opt_in_and_precedes_fallback(
     assert not registry.is_fmha_lib_enabled(SAMPLING_SHARED_PREFIX)
 
     names = _canonical_names()
-    assert names.index(SAMPLING_SHARED_PREFIX) < names.index("fallback")
+    assert names.index(SAMPLING_SHARED_PREFIX) < names.index("trtllm_gen")
 
     monkeypatch.setenv("TLLM_FMHA_LIBS", f"+{SAMPLING_SHARED_PREFIX}")
     assert registry.is_fmha_lib_enabled(SAMPLING_SHARED_PREFIX)
     enabled = _enabled_names()
     assert SAMPLING_SHARED_PREFIX in enabled
-    assert enabled.index(SAMPLING_SHARED_PREFIX) < enabled.index("fallback")
+    assert enabled.index(SAMPLING_SHARED_PREFIX) < enabled.index("trtllm_gen")
 
 
 def test_only_the_block_sparse_fmha_declares_block_sparse_support() -> None:

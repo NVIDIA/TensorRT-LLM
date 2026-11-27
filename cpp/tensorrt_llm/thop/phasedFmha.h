@@ -282,6 +282,8 @@ public:
 
     [[nodiscard]] static bool isAvailable(AttentionBase const& key);
 
+    /// Whether MMHA has kernels for the op's configuration: no speculative decoding, NVFP4 output or NVFP4 KV cache.
+    [[nodiscard]] bool hasKernels() const;
     [[nodiscard]] bool isSupported(FmhaParams const& p, bool isGen) const override;
     void initGeneration(MHA const& op) override;
     [[nodiscard]] std::size_t getWorkspaceSize(MHA const& op, FmhaParams const& p, bool isGen) const override;
@@ -342,8 +344,8 @@ void trtllmGenRunGeneration(FmhaParams& p);
 void fmhaV2RunContext(FmhaParams& p);
 void fmhaV2RunGeneration(FmhaParams& p);
 
+/// The XQA entry points also serve an MHA generation call on MMHA when XQA has no perf gain for it or declines it.
 [[nodiscard]] bool xqaIsSupported(FmhaParams& p, bool isGen);
-[[nodiscard]] std::optional<bool> xqaHasPerfGain(FmhaParams& p);
 void xqaRunGeneration(FmhaParams& p);
 
 [[nodiscard]] bool flashMlaIsSupported(FmhaParams& p, bool isGen);

@@ -762,6 +762,34 @@ def test_fmha_cache_separates_block_sparse_mode(block_sparse_first: bool) -> Non
     assert len(manager._cache) == 2
 
 
+@pytest.mark.parametrize("smooth_v_first", [False, True])
+def test_fmha_cache_separates_sage_v_smoothing(smooth_v_first: bool) -> None:
+    """A cached dense selection is not reused for a call that smooths V, and vice versa."""
+    events: list[tuple] = []
+    attn, manager = _make_manager()
+    dense_fmha = FakeFmha(attn, "dense", events)
+    smooth_v_fmha = FakeFmha(attn, "smooth-v", events)
+    smooth_v_fmha.supports_sage_smooth_v = True
+    manager.fmha_libs = [dense_fmha, smooth_v_fmha]
+    metadata = _make_metadata(num_contexts=1, num_generations=0, num_ctx_tokens=1)
+    q = torch.empty((1, 4))
+    by_mode = {
+        smooth_v: AttentionForwardArgs(
+            attention_input_type=AttentionInputType.context_only, sage_attn_smooth_v=smooth_v
+        )
+        for smooth_v in (False, True)
+    }
+    order = (True, False) if smooth_v_first else (False, True)
+
+    with patch.object(fmha_manager, "_is_fmha_cache_enabled", return_value=True):
+        selected = {
+            mode: manager.select(attn, q, None, None, metadata, by_mode[mode]) for mode in order
+        }
+
+    assert selected == {False: dense_fmha, True: smooth_v_fmha}
+    assert len(manager._cache) == 2
+
+
 @pytest.mark.parametrize("deferred_first", [False, True])
 def test_deferred_prologue_requests_only_reach_libraries_that_declare_support(
     deferred_first: bool,
@@ -847,108 +875,6 @@ def test_fmha_cache_separates_speculative_decoding(speculative_first: bool) -> N
     assert len(manager._cache) == 2
     assert events.count(("support", "regular-only", None)) == 2
     assert events.count(("support", "fallback", None)) == 1
-
-
-def test_xqa_perf_gain_follows_xqa_after_a_library_is_prepended() -> None:
-    events: list[tuple] = []
-    attn, manager = _make_manager()
-    xqa = FakeFmha(attn, "xqa", events)
-    xqa.has_perf_gain = lambda *_args: True
-    manager.fmha_libs = [xqa]
-    manager._xqa = xqa
-    manager.fmha_libs.insert(
-        0, FakeFmha(attn, "prepended", events, support_predicate=lambda _args: False)
-    )
-    metadata = _make_metadata(num_contexts=0, num_generations=1)
-    metadata.beam_width = 1
-    forward_args = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
-
-    with patch.object(fmha_manager, "_is_fmha_cache_enabled", return_value=True):
-        for _ in range(2):
-            assert (
-                manager.select(attn, torch.empty((1, 4)), None, None, metadata, forward_args) is xqa
-            )
-
-
-@pytest.mark.parametrize(
-    "later_names, has_perf_gain, expected",
-    [
-        # Default order: XQA yields to MMHA without a gain.
-        (("fmha_v2", "mmha", "unfused"), True, "xqa"),
-        (("fmha_v2", "mmha", "unfused"), False, "mmha"),
-        # TLLM_FMHA_LIBS=-mmha: nothing later serves generation, so XQA keeps the call.
-        (("fmha_v2", "unfused"), False, "xqa"),
-        # TLLM_FMHA_LIBS=-fmha_v2.
-        (("mmha", "unfused"), False, "mmha"),
-    ],
-)
-@pytest.mark.parametrize("use_cache", [False, True])
-def test_xqa_without_perf_gain_yields_only_to_a_later_serving_library(
-    later_names: tuple[str, ...], has_perf_gain: bool, expected: str, use_cache: bool
-) -> None:
-    events: list[tuple] = []
-    attn, manager = _make_manager()
-    generation = {None, FmhaPhase.GENERATION}
-    fake_xqa_cls = type(
-        "FakeXqaFmha",
-        (FakePhasedFmha,),
-        {
-            "kv_exceeds_beam_search_window": staticmethod(
-                fmha_manager.XqaFmha.kv_exceeds_beam_search_window
-            )
-        },
-    )
-    xqa = fake_xqa_cls(attn, generation, "xqa", events)
-    xqa.has_perf_gain = lambda *_args: has_perf_gain
-    libs = {"xqa": xqa}
-    for name in later_names:
-        libs[name] = FakePhasedFmha(
-            attn, generation if name == "mmha" else {FmhaPhase.CONTEXT}, name, events
-        )
-    manager.fmha_libs = list(libs.values())
-    manager._xqa = xqa
-    metadata = _make_metadata(num_contexts=0, num_generations=1)
-    metadata.beam_width = 1
-    forward_args = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
-
-    with (
-        patch.object(fmha_manager, "_is_fmha_cache_enabled", return_value=use_cache),
-        patch.object(fmha_manager, "XqaFmha", fake_xqa_cls),
-    ):
-        for _ in range(2):
-            selected = manager.select(attn, torch.empty((1, 4)), None, None, metadata, forward_args)
-            assert selected is libs[expected]
-
-
-def test_declined_xqa_does_not_mark_selection_perf_gain_dependent() -> None:
-    events: list[tuple] = []
-    attn, manager = _make_manager()
-    xqa = FakePhasedFmha(attn, set(), "xqa", events)
-    perf_gain_calls = 0
-
-    def fail_if_called(*_args: object) -> bool:
-        nonlocal perf_gain_calls
-        perf_gain_calls += 1
-        return False
-
-    xqa.has_perf_gain = fail_if_called
-    mmha = FakePhasedFmha(attn, {None, FmhaPhase.GENERATION}, "mmha", events)
-    manager.fmha_libs = [xqa, mmha]
-    manager._xqa = xqa
-    metadata = _make_metadata(num_contexts=0, num_generations=1)
-    metadata.beam_width = 2
-    metadata.effective_beam_width = 2
-    metadata.kv_lens_runtime = torch.tensor([16], dtype=torch.int32)
-    metadata.max_seq_len = 64
-    forward_args = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
-
-    with patch.object(fmha_manager, "_is_fmha_cache_enabled", return_value=True):
-        for _ in range(2):
-            assert (
-                manager.select(attn, torch.empty((1, 4)), None, None, metadata, forward_args)
-                is mmha
-            )
-    assert perf_gain_calls == 0
 
 
 def test_fmha_cache_tracks_lora_output_representation() -> None:
@@ -1350,25 +1276,6 @@ def test_manager_skips_an_unavailable_prepended_library() -> None:
 
     assert [type(lib) for lib in manager.fmha_libs] == registry
     assert [name for name, _ in checked] == ["Prepended", "First"]
-
-
-def test_manager_takes_an_explicit_library_list() -> None:
-    checked: list = []
-    registry = [_listed_fmha("Registry", True, checked)]
-    first = _listed_fmha("First", True, checked)
-    second = _listed_fmha("Second", True, checked)
-    attn = FakeAttention()
-
-    with (
-        patch.object(fmha_manager, "get_enabled_fmha_lib_classes", return_value=registry),
-        patch.dict(
-            fmha_manager.resolve_fmha_lib_classes.__globals__["FMHA_LIBS"], {"first": first}
-        ),
-    ):
-        manager = FmhaManager(attn, fmha_libs=[second, "first", second])
-
-    assert [type(lib) for lib in manager.fmha_libs] == [second, first]
-    assert [name for name, _ in checked] == ["Second", "First"]
 
 
 class _PlanningFakePhasedFmha(FakePhasedFmha):

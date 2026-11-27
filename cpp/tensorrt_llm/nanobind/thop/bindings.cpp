@@ -24,7 +24,6 @@
 #include <optional>
 #include <tensorrt_llm/common/cudaUtils.h>
 #include <tensorrt_llm/common/tllmDataType.h>
-#include <tensorrt_llm/kernels/decoderMaskedMultiheadAttention/decoderXQAConstants.h>
 #include <tensorrt_llm/kernels/helixAllToAll.h>
 #include <tensorrt_llm/thop/attentionOp.h>
 #include <tensorrt_llm/thop/moe/communication/moeAlltoAllMeta.h>
@@ -186,11 +185,6 @@ void bindRun(nb::handle source)
     callFmha(source, [](torch_ext::FmhaParams& p) { Fn(p); });
 }
 
-std::optional<bool> bindXqaHasPerfGain(nb::handle source)
-{
-    return callFmha(source, [](torch_ext::FmhaParams& p) { return torch_ext::xqaHasPerfGain(p); });
-}
-
 } // namespace
 
 void initBindings(nb::module_& m)
@@ -232,13 +226,10 @@ void initBindings(nb::module_& m)
     m.def("fmha_v2_run_generation", &bindRun<&torch_ext::fmhaV2RunGeneration>, nb::arg("params"),
         "MLA generation phase on the fmha_v2 kernels.");
     m.def("xqa_is_supported", &bindIsSupported<&torch_ext::xqaIsSupported>, nb::arg("params"), nb::arg("is_gen"),
-        "Whether the XQA kernels serve this phase call.");
-    m.def("xqa_has_perf_gain", &bindXqaHasPerfGain, nb::arg("params"),
-        "Whether the XQA kernels are expected to outrun MMHA for this generation call, regardless of whether "
-        "they serve it; None when the native op does not take the call or its key does not admit XQA.");
-    m.attr("xqa_min_history_tokens_per_block") = tensorrt_llm::kernels::kMinHistoryTokensPerBlock;
+        "Whether the XQA entry point serves this phase call: on the XQA kernels, or on MMHA for an MHA "
+        "generation call.");
     m.def("xqa_run_generation", &bindRun<&torch_ext::xqaRunGeneration>, nb::arg("params"),
-        "Generation phase on the XQA kernels.");
+        "Generation phase on the XQA kernels, or on MMHA for an MHA call when XQA has no perf gain or declines it.");
     m.def("flash_mla_is_supported", &bindIsSupported<&torch_ext::flashMlaIsSupported>, nb::arg("params"),
         nb::arg("is_gen"), "Whether the FlashMLA kernels serve this phase call.");
     m.def("flash_mla_run_generation", &bindRun<&torch_ext::flashMlaRunGeneration>, nb::arg("params"),

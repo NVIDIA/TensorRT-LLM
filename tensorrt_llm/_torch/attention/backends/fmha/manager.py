@@ -21,7 +21,6 @@ import bisect
 import functools
 import inspect
 import os
-from collections.abc import Sequence
 from dataclasses import fields, is_dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, NamedTuple
@@ -39,12 +38,7 @@ from tensorrt_llm.logger import logger
 from .combined import CombinedFmha, generation_rows_uniform
 from .interface import Fmha, FmhaPhase, FmhaPrewarmConfig
 from .phased import PhasedFmha
-from .registry import (
-    get_enabled_fmha_lib_classes,
-    resolve_fmha_lib_classes,
-    step_planning_fmha_lib_classes,
-)
-from .xqa import XqaFmha
+from .registry import get_enabled_fmha_lib_classes, step_planning_fmha_lib_classes
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import (
@@ -138,10 +132,6 @@ class _FmhaCacheKey(NamedTuple):
     context_batch_size: int
     generation_batch_size: int
     generation_seq_len_q: int
-    # XqaFmha.kv_exceeds_beam_search_window and XqaFmha.has_perf_gain, keyed only when XQA is enabled.
-    # has_perf_gain stays None until a selection for the key reaches XQA.
-    xqa_kv_exceeds_beam_search_window: bool
-    xqa_has_perf_gain: bool | None
     # Whether every generation row carries generation_seq_len_q tokens: a row without drafts can
     # sit next to 1 + K rows, and libraries that slice the tokens into equal rows decline that.
     generation_rows_uniform: bool
@@ -152,6 +142,8 @@ class _FmhaCacheKey(NamedTuple):
     # Skip-softmax thresholds can turn on mid-run, and only some kernels support them.
     has_skip_softmax_prefill: bool
     has_skip_softmax_decode: bool
+    # Only libraries that add the SageAttention V mean back serve smoothed-V calls.
+    sage_attn_smooth_v: bool
     # LoRA can change the effective output from packed NVFP4 to unpacked BF16
     # without changing the request shape. Keep those selection regimes apart.
     output_dtype: torch.dtype | None
@@ -164,8 +156,6 @@ class _FmhaCacheKey(NamedTuple):
 
 
 _FmhaCacheInputs = dict[str, str]
-# Cached for a key whose selection reached XQA; the key with XQA's perf gain holds the library.
-_XQA_PERF_GAIN_DEPENDENT = object()
 _FMHA_CACHE_INPUT_EXCLUDED_FIELDS = frozenset({"kv_cache_manager"})
 
 
@@ -356,24 +346,16 @@ def generation_cell_bound(num_generations: int, q_len: int) -> tuple[int, int]:
 class FmhaManager:
     """Own the FMHA libraries, dispatch policy, and selection cache for one attention layer."""
 
-    def __init__(
-        self, attn: TrtllmAttention, fmha_libs: Sequence[str | type[Fmha]] | None = None
-    ) -> None:
-        """``fmha_libs`` lists this layer's libraries by name or class instead of TLLM_FMHA_LIBS."""
-        self._cache: dict[_FmhaCacheKey, Fmha | object] = {}
+    def __init__(self, attn: TrtllmAttention) -> None:
+        self._cache: dict[_FmhaCacheKey, Fmha] = {}
         self._cache_inputs: dict[_FmhaCacheKey, _FmhaCacheInputs] = {}
         # Environment configuration is fixed for the manager lifetime so
         # normal forwarding never pays for an environment lookup.
         self._cache_sanity_check_enabled = _is_fmha_cache_sanity_check_enabled()
         self.fmha_libs: list[Fmha] = []
-        enabled_fmha_lib_classes = (
-            get_enabled_fmha_lib_classes()
-            if fmha_libs is None
-            else resolve_fmha_lib_classes(fmha_libs)
-        )
         for fmha_cls in (
             *getattr(attn, "prepended_fmha_lib_classes", ()),
-            *enabled_fmha_lib_classes,
+            *get_enabled_fmha_lib_classes(),
         ):
             if fmha_cls.is_available(attn):
                 self.fmha_libs.append(fmha_cls(attn))
@@ -384,9 +366,6 @@ class FmhaManager:
             fmha_cls for fmha_cls in step_planning_fmha_lib_classes() if fmha_cls in available
         )
         self._layer_idx = getattr(attn, "layer_idx", None)
-        self._xqa: XqaFmha | None = next(
-            (fmha for fmha in self.fmha_libs if isinstance(fmha, XqaFmha)), None
-        )
         # Only a library that serves uniform generation rows alone makes the key check them.
         self._keys_rows_uniform = any(
             getattr(fmha, "requires_uniform_generation_rows", False) for fmha in self.fmha_libs
@@ -443,10 +422,6 @@ class FmhaManager:
         speculative-decoding rows to a uniform Q length, but a row without
         drafts keeps one token, so with a library that serves only uniform
         rows the key also records whether the generation rows are uniform.
-        XQA judges support at the longest KV history, except that beam search
-        past the cyclic window declines it; that boundary, and whether XQA is
-        expected to outrun MMHA for this call's batch and history, are keyed
-        while XQA is enabled.
 
         The batch fields describe the complete source scheduler batch, even
         when ``q`` contains only one compacted phase. Ordinary attention
@@ -477,7 +452,6 @@ class FmhaManager:
             metadata.num_generations, _FMHA_CACHE_BATCH_SIZE_GRID
         )
         generation_seq_len_q = 0
-        xqa_kv_exceeds_beam_search_window = False
         rows_uniform = True
         if attention_input_type != AttentionInputType.context_only and metadata.num_generations > 0:
             generation_num_tokens = q.shape[0]
@@ -489,10 +463,6 @@ class FmhaManager:
             generation_seq_len_q = _normalize_fmha_cache_grid_value(
                 generation_seq_len_q, _FMHA_CACHE_SEQ_LEN_Q_GRID
             )
-            if self._xqa is not None:
-                xqa_kv_exceeds_beam_search_window = XqaFmha.kv_exceeds_beam_search_window(
-                    metadata, forward_args
-                )
 
         sparse_runtime_params = forward_args.sparse_runtime_params
         block_sparse_inputs = sparse_runtime_params.block_sparse_inputs
@@ -500,8 +470,6 @@ class FmhaManager:
             context_batch_size=context_batch_size,
             generation_batch_size=generation_batch_size,
             generation_seq_len_q=generation_seq_len_q,
-            xqa_kv_exceeds_beam_search_window=xqa_kv_exceeds_beam_search_window,
-            xqa_has_perf_gain=None,
             generation_rows_uniform=rows_uniform,
             attention_mask_type=attention_mask_type,
             has_variable_window=forward_args.variable_window_token_starts is not None,
@@ -509,6 +477,7 @@ class FmhaManager:
             has_block_sparse_inputs=block_sparse_inputs is not None,
             has_skip_softmax_prefill=bool(sparse_runtime_params.threshold_scale_factor_prefill),
             has_skip_softmax_decode=bool(sparse_runtime_params.threshold_scale_factor_decode),
+            sage_attn_smooth_v=forward_args.sage_attn_smooth_v,
             output_dtype=output_dtype,
             output_sf_dtype=output_sf_dtype,
             deferred_prologue=(
@@ -534,9 +503,6 @@ class FmhaManager:
 
         cache_key = self._make_cache_key(q, metadata, forward_args)
         fmha = self._cache.get(cache_key)
-        if fmha is _XQA_PERF_GAIN_DEPENDENT:
-            cache_key = self._with_xqa_perf_gain(cache_key, q, k, v, metadata, forward_args)
-            fmha = self._cache.get(cache_key)
         if fmha is not None:
             if self._cache_sanity_check_enabled:
                 uncached_fmha = self._select_uncached(attn, q, k, v, metadata, forward_args)
@@ -561,15 +527,9 @@ class FmhaManager:
                     )
             return fmha
 
-        consulted_xqa_gain = [False]
-        fmha = self._select_uncached(
-            attn, q, k, v, metadata, forward_args, consulted_xqa_gain=consulted_xqa_gain
-        )
+        fmha = self._select_uncached(attn, q, k, v, metadata, forward_args)
         if fmha is None:
             return None
-        if cache_key.xqa_has_perf_gain is None and consulted_xqa_gain[0]:
-            self._cache[cache_key] = _XQA_PERF_GAIN_DEPENDENT
-            cache_key = self._with_xqa_perf_gain(cache_key, q, k, v, metadata, forward_args)
         self._cache[cache_key] = fmha
         self._announce(fmha, cache_key)
         if self._cache_sanity_check_enabled:
@@ -577,20 +537,6 @@ class FmhaManager:
                 q, k, v, metadata, forward_args
             )
         return fmha
-
-    def _with_xqa_perf_gain(
-        self,
-        cache_key: _FmhaCacheKey,
-        q: torch.Tensor,
-        k: torch.Tensor | None,
-        v: torch.Tensor | None,
-        metadata: TrtllmAttentionMetadata,
-        forward_args: AttentionForwardArgs,
-    ) -> _FmhaCacheKey:
-        assert self._xqa is not None
-        return cache_key._replace(
-            xqa_has_perf_gain=self._xqa.has_perf_gain(q, k, v, metadata, forward_args)
-        )
 
     def _select_uncached(
         self,
@@ -600,13 +546,10 @@ class FmhaManager:
         v: torch.Tensor | None,
         metadata: TrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
-        *,
-        consulted_xqa_gain: list[bool] | None = None,
     ) -> Fmha | None:
-        memo: dict[tuple[int, FmhaPhase | None], bool] = {}
         if attn.is_mla_enable:
-            return self._select_mla(q, k, v, metadata, forward_args, memo, consulted_xqa_gain)
-        return self._select_non_mla(attn, q, k, v, metadata, forward_args, memo, consulted_xqa_gain)
+            return self._select_mla(q, k, v, metadata, forward_args)
+        return self._select_non_mla(attn, q, k, v, metadata, forward_args)
 
     def _select_non_mla(
         self,
@@ -616,8 +559,6 @@ class FmhaManager:
         v: torch.Tensor | None,
         metadata: TrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
-        memo: dict[tuple[int, FmhaPhase | None], bool] | None = None,
-        consulted_xqa_gain: list[bool] | None = None,
     ) -> Fmha | None:
         has_context = metadata.num_contexts > 0
         has_generation = metadata.num_generations > 0
@@ -627,16 +568,7 @@ class FmhaManager:
         context_fmha = None
         generation_fmha = None
         for fmha in self.fmha_libs:
-            if self._is_supported(
-                fmha,
-                q,
-                k,
-                v,
-                metadata,
-                forward_args,
-                memo=memo,
-                consulted_xqa_gain=consulted_xqa_gain,
-            ):
+            if fmha.is_supported(q, k, v, metadata, forward_args):
                 # A higher-priority phased library that opted in already took the
                 # generation rows of this mixed batch: let this library serve only the
                 # context requests rather than the whole batch.
@@ -657,29 +589,23 @@ class FmhaManager:
                 continue
 
             if has_context and context_fmha is None:
-                if self._is_supported(
-                    fmha,
+                if fmha.is_supported(
                     q,
                     k,
                     v,
                     metadata,
                     forward_args,
-                    FmhaPhase.CONTEXT,
-                    memo=memo,
-                    consulted_xqa_gain=consulted_xqa_gain,
+                    phase=FmhaPhase.CONTEXT,
                 ):
                     context_fmha = fmha
             if has_generation and generation_fmha is None:
-                if self._is_supported(
-                    fmha,
+                if fmha.is_supported(
                     q,
                     k,
                     v,
                     metadata,
                     forward_args,
-                    FmhaPhase.GENERATION,
-                    memo=memo,
-                    consulted_xqa_gain=consulted_xqa_gain,
+                    phase=FmhaPhase.GENERATION,
                 ):
                     generation_fmha = fmha
 
@@ -720,8 +646,6 @@ class FmhaManager:
         v: torch.Tensor | None,
         metadata: TrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
-        memo: dict[tuple[int, FmhaPhase | None], bool] | None = None,
-        consulted_xqa_gain: list[bool] | None = None,
     ) -> Fmha | None:
         if forward_args.attention_input_type == AttentionInputType.context_only:
             phase = FmhaPhase.CONTEXT
@@ -731,72 +655,20 @@ class FmhaManager:
             return None
 
         for fmha in self.fmha_libs:
-            if self._is_supported(
-                fmha,
-                q,
-                k,
-                v,
-                metadata,
-                forward_args,
-                phase,
-                memo=memo,
-                consulted_xqa_gain=consulted_xqa_gain,
-            ):
+            if isinstance(fmha, PhasedFmha):
+                supported = fmha.is_supported(
+                    q,
+                    k,
+                    v,
+                    metadata,
+                    forward_args,
+                    phase=phase,
+                )
+            else:
+                supported = fmha.is_supported(q, k, v, metadata, forward_args)
+            if supported:
                 return fmha
         return None
-
-    def _is_supported(
-        self,
-        fmha: Fmha,
-        q: torch.Tensor,
-        k: torch.Tensor | None,
-        v: torch.Tensor | None,
-        metadata: TrtllmAttentionMetadata,
-        forward_args: AttentionForwardArgs,
-        phase: FmhaPhase | None = None,
-        *,
-        memo: dict[tuple[int, FmhaPhase | None], bool] | None = None,
-        consulted_xqa_gain: list[bool] | None = None,
-    ) -> bool:
-        """Whether ``fmha`` serves the call, or its ``phase`` when it is phased.
-
-        XQA without an expected perf gain yields to a later library that serves the same call,
-        and keeps the call when none does.
-        """
-        memo_key = (id(fmha), phase)
-        if memo is not None and memo_key in memo:
-            return memo[memo_key]
-        if phase is not None and isinstance(fmha, PhasedFmha):
-            supported = fmha.is_supported(q, k, v, metadata, forward_args, phase=phase)
-        else:
-            supported = fmha.is_supported(q, k, v, metadata, forward_args)
-        is_xqa = fmha is self._xqa or isinstance(fmha, XqaFmha)
-        if supported and is_xqa:
-            if (
-                consulted_xqa_gain is not None
-                and metadata.num_generations > 0
-                and phase != FmhaPhase.CONTEXT
-            ):
-                consulted_xqa_gain[0] = True
-            if not fmha.has_perf_gain(q, k, v, metadata, forward_args):
-                later_fmha_libs = self.fmha_libs[self.fmha_libs.index(fmha) + 1 :]
-                supported = not any(
-                    self._is_supported(
-                        later,
-                        q,
-                        k,
-                        v,
-                        metadata,
-                        forward_args,
-                        phase,
-                        memo=memo,
-                        consulted_xqa_gain=consulted_xqa_gain,
-                    )
-                    for later in later_fmha_libs
-                )
-        if memo is not None:
-            memo[memo_key] = supported
-        return supported
 
 
 __all__ = ["FmhaManager", "generation_selection_cell"]
