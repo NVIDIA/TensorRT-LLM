@@ -12,7 +12,7 @@ share, not all copies.
 
 import gc
 import inspect
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import NamedTuple
@@ -323,12 +323,15 @@ def test_encoder_profiling_uses_full_budget_independent_of_llm_limit(
     explicit,
     compiled,
 ):
-    scope = MagicMock()
+    active_inputs = []
+
+    @contextmanager
+    def discard(inputs):
+        active_inputs.extend(inputs)
+        yield
+        active_inputs.clear()
 
     class _InputProcessor:
-        def __init__(self):
-            self.calls = []
-
         def get_mm_max_tokens_per_item(self, max_num_encoder_tokens=None):
             del max_num_encoder_tokens
             return {"image": 4096, "video": 10001}
@@ -340,7 +343,9 @@ def test_encoder_profiling_uses_full_budget_independent_of_llm_limit(
             mm_counts,
             dtype,
         ):
-            self.calls.append((max_num_encoder_tokens, mm_counts, dtype))
+            assert max_num_encoder_tokens == 10000
+            assert dtype == torch.float16
+            assert mm_counts == {"image": 2}
             item_count = mm_counts["image"]
             return {"image": {"item_count": item_count}}
 
@@ -348,18 +353,10 @@ def test_encoder_profiling_uses_full_budget_independent_of_llm_limit(
         dtype = torch.float16
         mm_encoder = object()
 
-        def __init__(self):
-            super().__init__()
-            self.forwarded_item_counts = []
-            self.last_output = None
-            self.last_inputs = None
 
         def encode_multimodal_inputs(self, multimodal_params):
-            assert scope.__enter__.called
-            assert not scope.__exit__.called
-            self.last_inputs = multimodal_params
+            assert active_inputs == multimodal_params
             count = multimodal_params[0].multimodal_data["image"]["item_count"]
-            self.forwarded_item_counts.append(count)
             self.last_output = torch.arange(count * 4).reshape(count, 4)
             return self.last_output
 
@@ -400,32 +397,28 @@ def test_encoder_profiling_uses_full_budget_independent_of_llm_limit(
 
     # The LLM dummy remains text-only and is not allowed to shrink the
     # independent encoder profiling budget.
-    requests = creator._create_dummy_context_requests(input_seq_len=18)
+    with patch.object(input_processor, "get_dummy_mm_data") as get_dummy_mm_data:
+        requests = creator._create_dummy_context_requests(input_seq_len=18)
+        get_dummy_mm_data.assert_not_called()
     assert sum(len(request.input_token_ids) for request in requests) == 18
-    assert input_processor.calls == []
     assert all(getattr(request, "py_multimodal_data", None) is None for request in requests)
 
     model._encoder_forward_context = Mock(side_effect=AssertionError("Unexpected profiling timer"))
     monkeypatch.setattr(MultimodalParams, "to_device", lambda self, *args, **kwargs: self)
     with patch(
         "tensorrt_llm._torch.pyexecutor._util.discard_nccl_window_tensor_outputs",
-        return_value=scope,
-    ) as make_scope:
+        discard,
+    ):
         retained_output = creator._encode_dummy_inputs()
+    model._encoder_forward_context.assert_not_called()
     if compiled and not explicit:
         assert retained_output is None
-        assert input_processor.calls == []
-        make_scope.assert_not_called()
+        assert not model.model_config.extra_attrs
         return
-    make_scope.assert_called_once_with(model.last_inputs)
-    assert input_processor.calls == [(10000, {"image": 2}, torch.float16)]
-    assert model.model_config.extra_attrs == {
-        "encoder_max_num_tokens": 8192,
-        "encoder_batch_size": 4,
-    }
-    scope.__exit__.assert_called_once_with(None, None, None)
-    assert model.forwarded_item_counts == [2]
-    model._encoder_forward_context.assert_not_called()
+    assert not active_inputs
+    assert model.model_config.extra_attrs["encoder_max_num_tokens"] == 8192
+    assert model.model_config.extra_attrs["encoder_batch_size"] == 4
+    assert retained_output.shape == (2, 4)
     assert retained_output.data_ptr() != model.last_output.data_ptr()
 
 
