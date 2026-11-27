@@ -116,7 +116,11 @@ def test_helix_trtllm_rank_local_capture(manager_version: int, max_tokens: int,
             assert not enable_spec_decode and runtime_draft_len == 0
             assert current_resources is resources
             assert len(batch.generation_requests) == batch_size
-            dummy = batch.generation_requests[-1]
+            longest_index = max(
+                range(batch_size),
+                key=lambda request_index: batch.generation_requests[
+                    request_index].total_input_len_cp)
+            dummy = batch.generation_requests[longest_index]
             minimum_global_history = (max_seq_len - 2 if max_tokens >= 512 else
                                       cp_size * page_size - 2)
             assert dummy.total_input_len_cp >= minimum_global_history
@@ -178,12 +182,14 @@ def test_helix_trtllm_rank_local_capture(manager_version: int, max_tokens: int,
                                                metadata,
                                                forward_args=args)
                 graph.replay()
-                torch.testing.assert_close(output[-1:],
-                                           torch.ones_like(output[-1:]),
+                longest_output = output[longest_index:longest_index + 1]
+                longest_statistics = statistics[longest_index:longest_index + 1]
+                torch.testing.assert_close(longest_output,
+                                           torch.ones_like(longest_output),
                                            atol=1e-2,
                                            rtol=1e-2)
-                assert torch.isfinite(statistics[-1:]).all()
-                assert torch.all(statistics[-1:, :, 1] > 0)
+                assert torch.isfinite(longest_statistics).all()
+                assert torch.all(longest_statistics[..., 1] > 0)
 
         controls = Mock(spec_set=[
             "enabled", "is_warmup_only", "short_long_seq_len_threshold",
