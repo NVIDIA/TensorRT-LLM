@@ -20,6 +20,7 @@ from tensorrt_llm._torch.attention.backends.sparse.offload import (
 from tensorrt_llm._torch.attention.backends.sparse.offload_kernels import merge_sparse_arena_indices
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.disaggregation.resource.cache_reuse import create_cache_reuse_adapter
+from tensorrt_llm._torch.models.checkpoints.hf import rank_striped_read_ahead
 from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
@@ -117,6 +118,13 @@ def _request(request_id: int, prompt_len: int) -> LlmRequest:
         sampling_config=SamplingConfig(),
         is_streaming=False,
     )
+
+
+@pytest.fixture(autouse=True)
+def _ample_host_memory(monkeypatch):
+    # The manager rejects a host_history_size above this rank's share of the node's
+    # available memory, which a shared CI node cannot promise.
+    monkeypatch.setattr(rank_striped_read_ahead, "effective_available_host_memory", lambda: 1 << 40)
 
 
 @pytest.fixture
@@ -878,6 +886,11 @@ def test_overlapped_write_mapping_tracks_reordered_requests(monkeypatch, dtype, 
         sparse_latent_write_slots=torch.full(
             (MAX_BATCH_SIZE,), -1, dtype=torch.int32, device="cuda"
         ),
+        # One query token per request, at its history watermark.
+        num_tokens=len(requests),
+        num_seqs=len(requests),
+        req_idx_per_token=torch.arange(len(requests), dtype=torch.int32, device="cuda"),
+        kv_lens_cuda=torch.zeros(len(requests), dtype=torch.int32, device="cuda"),
     )
     observed = torch.empty((2, MAX_BATCH_SIZE), dtype=torch.int32, device="cuda")
     observed_slots = torch.empty_like(observed)
@@ -932,6 +945,9 @@ def test_overlapped_write_mapping_tracks_reordered_requests(monkeypatch, dtype, 
             manager.prepare_resources(scheduled)
             manager.prepare_sparse_offload(
                 state, [request.py_request_id for request in ordered], beam_width=1
+            )
+            metadata.kv_lens_cuda.copy_(
+                state.history_lengths[state.batch_rows[: len(requests)].long()] + 1
             )
             with with_multi_stream(True):
                 if capture and graph is None:

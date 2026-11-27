@@ -30,7 +30,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _get_generation_kv_capacity,
     get_scratch_entry,
 )
-from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import sparse_cache_config
+from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import ByHead, PageTableSpec
 from tensorrt_llm._torch.pyexecutor.resource_manager import scan_kv_buffer_for_invalid_values
 from tensorrt_llm._utils import (
     TensorWrapper,
@@ -73,6 +73,7 @@ from .params import (
 )
 
 COMPRESS_BLOCK_SCALE_ROLE = DataRole("deepseek_v4_compress_block_scale")
+_ATTENTION_TYPE_ROLES = frozenset(str(t.role) for t in DeepseekV4AttentionType)
 KV_CACHE_COPY_ALIGNMENT = 16
 NVFP4_VECTOR_SIZE = 16
 
@@ -318,6 +319,10 @@ def _get_index_mode(attn_type: DeepseekV4AttentionType) -> PageIndexMode:
 class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
     _supports_reuse_match_backoff = False
     _supports_draft_reuse_match_backoff = False
+    # Offload resolves every verify token of a request in one selection, and the
+    # compressor writes each unit those tokens complete. MTP layers are sliding-window
+    # only, so draft steps read no offloaded history.
+    _sparse_offload_allows_speculation = True
 
     # This tensor is for compatibility with AttentionOp, it only contains swa attention.
     # kv_cache_pool_pointers contains one virtual attention-op pool per local
@@ -1191,13 +1196,7 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
             if topk is None or topk <= 0:
                 raise ValueError("Sparse compressed KV requires a positive index_topk")
             # A selection names compressed rows of four original tokens each.
-            return sparse_cache_config(
-                num_selected_units=topk,
-                unit_tokens=DEEPSEEK_V4_SPARSE_RATIO,
-                tokens_per_block=self.tokens_per_block,
-                gpu_cache_factor=self._sparse_kv_offload.gpu_cache_factor,
-                max_in_flight_tokens=config.sparse_max_in_flight_tokens,
-            )
+            return self._sparse_offload_cache_config(config, unit_tokens=DEEPSEEK_V4_SPARSE_RATIO)
 
         def _add_layer(
             layer_idx: int,
@@ -1618,6 +1617,31 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
         # _build_cache_config, so their buffer sizes are only placeholders.
         return 1
 
+    def page_table_spec(self) -> PageTableSpec:
+        """The cache of each attention type and the compressed cache's block scales hold MLA
+        latents of one KV head, which every tensor rank holds whole: split by that one head as the
+        base manager splits an MLA cache. Storage-only NVFP4 alignment pages hold no state a peer
+        needs and never move. FP8 pages carrying their own scales are quantized as
+        ``"fp8_ds_mla"``. NVFP4 KV compresses the compressed cache to NVFP4 with its block scales
+        and keeps the other caches in FP8; the spec names it ``"nvfp4"``, as configured. Every
+        window it keeps holds its draft tokens beyond the one attention reads
+        (``retention_margins``)."""
+        spec = super().page_table_spec()
+        head_split = (COMPRESS_BLOCK_SCALE_ROLE, *_ATTENTION_TYPE_ROLES)
+        if self.use_fp8_ds_mla:
+            quant_mode = "fp8_ds_mla"
+        elif self._use_nvfp4_compress:
+            quant_mode = "nvfp4"
+        else:
+            quant_mode = spec.quant_mode
+        return replace(
+            spec,
+            role_layouts={**spec.role_layouts, **{role: ByHead(total=1) for role in head_split}},
+            untransferred_roles=spec.untransferred_roles | self._disagg_ignored_roles,
+            quant_mode=quant_mode,
+            retention_margins=True,
+        )
+
     def get_disagg_ignored_roles(self) -> frozenset[DataRole]:
         """Exclude storage-only NVFP4 alignment pages from KV transfer."""
         return self._disagg_ignored_roles
@@ -1882,10 +1906,10 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
 
         Returns :meth:`prepare_sparse_write_indices`'s int32[B, F, U], in Batch and
         descriptor buffer order, under the same stream contract. The fused compressor
-        uses the first entry of the data column as a one-row page table for both the
-        data and the NVFP4 scales; that is sound because their arena geometry matches,
-        which building the sparse descriptors checks. Each buffer still uses its own
-        arena base and byte stride.
+        uses the entries of the data column as a page table of one-row pages for both
+        the data and the NVFP4 scales; that is sound because their arena geometry
+        matches, which building the sparse descriptors checks. Each buffer still uses
+        its own arena base and byte stride.
         """
         return self.prepare_sparse_write_indices(state, layer_idx)
 

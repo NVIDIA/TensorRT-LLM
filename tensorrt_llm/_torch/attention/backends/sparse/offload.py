@@ -26,7 +26,11 @@ from typing import TYPE_CHECKING, Callable, Collection, Iterable, Mapping
 import torch
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import CUDA_GRAPH_DUMMY_REQUEST_ID
-from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import sparse_max_in_flight_units
+from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import (
+    resolve_sparse_cache_factor,
+    sparse_cache_config,
+    sparse_max_in_flight_units,
+)
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._utils import (
     TensorWrapper,
@@ -45,6 +49,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     LayerGroupId,
     LayerId,
     _KVCache,
+    sparse_resolve_max_cache_entries,
 )
 
 from .offload_kernels import select_sparse_history_units
@@ -52,7 +57,7 @@ from .offload_kernels import select_sparse_history_units
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor import llm_request
     from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
-    from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManagerConfig
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManagerConfig, SparseCacheConfig
 
 # Attention metadata holding a SparseOffloadState: the eager one, and the CUDA
 # graph metadata, which share theirs through the graph buffer pool.
@@ -68,6 +73,35 @@ SPARSE_OFFLOAD_DEBUG_ASSERT = os.environ.get("TLLM_SPARSE_OFFLOAD_DEBUG_ASSERT",
 # one KV tile (128 rows) past the last row its indices name (https://nvbugs/6796296),
 # so the scratch carries a zeroed tail of that many rows.
 NVFP4_SCRATCH_TAIL_ROWS = 128
+
+
+def validate_sparse_offload_batch(
+    num_contexts: int,
+    seq_lens: torch.Tensor,
+    seq_lens_kv: torch.Tensor,
+    *,
+    queries_per_request: int = 1,
+) -> None:
+    """Reject unsupported rows on the host before any model or cache writes.
+
+    Each request feeds one to ``queries_per_request`` query tokens: its sampled token
+    and, with speculative decoding, its drafts.
+    """
+    if num_contexts:
+        raise NotImplementedError(
+            "Sparse KV cache offload runs decode batches only; context requests reach "
+            "an offloading worker through disaggregated KV transfer"
+        )
+    if seq_lens.device.type != "cpu" or seq_lens_kv.device.type != "cpu":
+        raise ValueError("Sparse offload batch validation requires host sequence lengths")
+    if not torch.equal(seq_lens, seq_lens_kv) or not torch.all(
+        (seq_lens >= 1) & (seq_lens <= queries_per_request)
+    ):
+        if queries_per_request == 1:
+            raise NotImplementedError("Sparse offload decode requires one query per request")
+        raise NotImplementedError(
+            f"Sparse offload decode requires one to {queries_per_request} query tokens per request"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,15 +151,16 @@ class SparseOffloadLayerDescriptor:
 class SparseOffloadState:
     """Fixed-capacity storage owned by one serial attention metadata instance.
 
-    Index and count tensors are int32. Selections are [B, K], fetch outputs are
-    [B, F, K], write destinations are [B, F, U], the active count is [1] and the
+    Index and count tensors are int32. Selections are [B, Q*K], fetch outputs are
+    [B, F, Q*K], write destinations are [B, F, U], the active count is [1] and the
     Batch row map is [B]. B is the native Batch capacity, including when an
-    attention graph uses fewer query rows, and U is the units a request can have
-    in flight. Storage is shared by layers with the same buffer count F. Reuse
+    attention graph uses fewer query rows, Q is the query tokens a request may
+    feed a step, each selecting K units into its own segment of the row, and U is
+    the units a request can have in flight. Storage is shared by layers with the same buffer count F. Reuse
     must follow the previous layer's attention on the consuming stream.
 
-    NVFP4 additionally uses persistent FP8 scratch [B, K, head_dim] for the
-    dequantized rows consumed by attention. Arena allocations remain owned by
+    NVFP4 additionally uses persistent FP8 scratch [B*Q, K, head_dim] for the
+    dequantized rows consumed by attention, one row of K per query token. Arena allocations remain owned by
     KVCM; the cache manager retains non-owning tensor views sized by arena
     geometry. ``scatter_start_positions`` is initialized to zero once and
     supplies the one-row-page view a writer can address the arena through.
@@ -173,6 +208,8 @@ class SparseOffloadState:
     history_lengths: torch.Tensor | None = None
     prepared: bool = False
     write_layer: int | None = None
+    #: Query tokens a request may feed a step, Q.
+    queries_per_request: int = 1
 
     @staticmethod
     def device_bytes(
@@ -182,6 +219,7 @@ class SparseOffloadState:
         max_in_flight_units: int,
         buffer_counts: Collection[int],
         nvfp4_head_dim: int | None,
+        queries_per_request: int = 1,
     ) -> int:
         """Return the device bytes one instance allocates.
 
@@ -193,18 +231,20 @@ class SparseOffloadState:
             max_in_flight_units: Units a request can have in flight, U.
             buffer_counts: The distinct sparse buffer counts F of the layers.
             nvfp4_head_dim: Head dim of the dequantized rows with NVFP4, else None.
+            queries_per_request: Query tokens a request may feed a step, Q.
         """
+        width = queries_per_request * topk
         # The active count, the selections, the scatter start positions, the
         # Batch row map and any coverage flag, then the fetch outputs and write
         # destinations of each buffer count.
-        index_entries = 1 + max_batch_size * topk + 2 * max_batch_size
+        index_entries = 1 + max_batch_size * width + 2 * max_batch_size
         index_entries += int(SPARSE_OFFLOAD_DEBUG_ASSERT)
         index_entries += sum(
-            max_batch_size * count * (topk + max_in_flight_units) for count in buffer_counts
+            max_batch_size * count * (width + max_in_flight_units) for count in buffer_counts
         )
         nvfp4_bytes = 0
         if nvfp4_head_dim is not None:
-            nvfp4_rows = max_batch_size * topk + NVFP4_SCRATCH_TAIL_ROWS
+            nvfp4_rows = max_batch_size * width + NVFP4_SCRATCH_TAIL_ROWS
             nvfp4_bytes = nvfp4_rows * nvfp4_head_dim * torch.float8_e4m3fn.itemsize
         return index_entries * torch.int32.itemsize + nvfp4_bytes
 
@@ -217,6 +257,7 @@ def allocate_sparse_offload_state(
     topk: int,
     max_in_flight_units: int,
     nvfp4_head_dim: int | None = None,
+    queries_per_request: int = 1,
 ) -> SparseOffloadState:
     """Allocate an attention metadata's persistent offload state.
 
@@ -229,7 +270,13 @@ def allocate_sparse_offload_state(
         max_in_flight_units: Units a request can have in flight; the last extent of
             the write destinations.
         nvfp4_head_dim: Head dim of the NVFP4 gather's dequantized rows, else None.
+        queries_per_request: Query tokens a request may feed a step. Each selects
+            ``topk`` units into its own segment of the request's selection row.
     """
+    if queries_per_request <= 0:
+        raise ValueError(f"queries_per_request must be positive, got {queries_per_request}")
+    width = queries_per_request * topk
+    query_rows = max_batch_size * queries_per_request
 
     def index_tensor(name: str, shape: tuple[int, ...], value: int) -> torch.Tensor:
         tensor = allocate(name, shape, torch.int32)
@@ -237,12 +284,12 @@ def allocate_sparse_offload_state(
         return tensor
 
     def nvfp4_scratch(head_dim: int) -> torch.Tensor:
-        rows = max_batch_size * topk
+        rows = query_rows * topk
         flat = allocate(
             "nvfp4_scratch", (rows + NVFP4_SCRATCH_TAIL_ROWS, head_dim), torch.float8_e4m3fn
         )
         flat[rows:].zero_()
-        return flat[:rows].view(max_batch_size, topk, head_dim)
+        return flat[:rows].view(query_rows, topk, head_dim)
 
     buffer_counts = sorted({len(descriptor.buffer_ids) for descriptor in layers.values()})
     return SparseOffloadState(
@@ -250,11 +297,11 @@ def allocate_sparse_offload_state(
         active_request_count=index_tensor("active_request_count", (1,), 0),
         batch_rows=index_tensor("batch_rows", (max_batch_size,), -1),
         selected_history_units=index_tensor(
-            "selected_history_units", (max_batch_size, topk), BAD_PAGE_INDEX
+            "selected_history_units", (max_batch_size, width), BAD_PAGE_INDEX
         ),
         fetched_indices={
             count: index_tensor(
-                f"fetched_indices_{count}", (max_batch_size, count, topk), BAD_PAGE_INDEX
+                f"fetched_indices_{count}", (max_batch_size, count, width), BAD_PAGE_INDEX
             )
             for count in buffer_counts
         },
@@ -269,34 +316,49 @@ def allocate_sparse_offload_state(
         scatter_start_positions=index_tensor("scatter_start_positions", (max_batch_size,), 0),
         nvfp4_scratch=nvfp4_scratch(nvfp4_head_dim) if nvfp4_head_dim is not None else None,
         coverage=index_tensor("coverage", (1,), 1) if SPARSE_OFFLOAD_DEBUG_ASSERT else None,
+        queries_per_request=queries_per_request,
     )
 
 
-def get_sparse_offload_metadata_layers(metadata) -> dict[int, SparseOffloadLayerDescriptor]:
+def get_sparse_offload_metadata_layers(
+    metadata, *, allow_speculation: bool = False, topk: int | None = None
+) -> dict[int, SparseOffloadLayerDescriptor]:
     """Validate an attention metadata's fixed offload configuration and return its layers.
 
-    Offload runs single-beam and non-speculative, so per-batch beam and draft
-    values start at defaults; the manager's configured limits are checked too,
-    before any offload buffer is allocated. History policies are bound after
-    manager construction, before metadata initialization, so they are checked
-    once here rather than on each batch. An empty result means this pipeline
-    stage has no offloaded layer.
+    Offload runs single-beam, so per-batch beam values start at defaults. Without
+    ``allow_speculation`` it is also non-speculative. With it, speculative decoding is
+    supported when its drafter keeps its KV in this manager (one-model MTP) and the
+    manager was sized for every query token a request feeds a step, drafts included.
+    The manager's configured limits are checked before any offload buffer is
+    allocated. History policies are bound after manager construction, before
+    metadata initialization, so they are checked once here rather than on each
+    batch. An empty result means this pipeline stage has no offloaded layer.
     """
     manager = metadata.kv_cache_manager
+    # Either count may be unset (None) on a metadata built without speculative decoding.
+    draft_tokens = max(
+        getattr(metadata, "max_draft_tokens", 0) or 0, metadata.max_total_draft_tokens or 0
+    )
+    speculative = bool(draft_tokens or manager.max_draft_len or manager.max_total_draft_tokens)
     if (
         metadata.beam_width != 1
         or manager.max_beam_width != 1
-        or metadata.max_draft_tokens
-        or manager.max_draft_len
-        or manager.max_total_draft_tokens
         or metadata.draft_kv_cache_manager is not None
+        or (speculative and not allow_speculation)
     ):
         raise NotImplementedError("Sparse offload requires single-beam, non-speculative execution")
+    if speculative:
+        queries = manager.impl.init_config.sparse_queries_per_request
+        if max(draft_tokens, manager.max_total_draft_tokens) + 1 > queries:
+            raise NotImplementedError(
+                f"Sparse offload was sized for {queries} query tokens per request, fewer "
+                "than the sampled token and drafts this speculative decoding feeds a step"
+            )
     manager._validate_sparse_history_policy()
     layers = manager.get_sparse_offload_descriptors()
-    if layers and (
-        metadata.sparse_mla_topk <= 0 or metadata.sparse_mla_topk != manager._sparse_offload_topk
-    ):
+    if topk is None:
+        topk = metadata.sparse_mla_topk
+    if layers and (topk <= 0 or topk != manager._sparse_offload_topk):
         raise ValueError("Sparse offload metadata must match the configured positive top-k")
     return layers
 
@@ -428,6 +490,43 @@ class SparseOffloadCacheMixin:
             )
         return max(units, default=0)
 
+    def _sparse_offload_cache_factor(self, config: KVCacheManagerConfig) -> float:
+        """Return the selections of one query each offloaded layer's GPU cache holds.
+
+        Scaled by the query tokens a request feeds a step when the factor is left at
+        its default, so the selections of every query of a step always fit together.
+        """
+        offload = self._sparse_kv_offload
+        return resolve_sparse_cache_factor(
+            offload.gpu_cache_factor,
+            explicit="gpu_cache_factor" in offload.model_fields_set,
+            queries_per_request=config.sparse_queries_per_request,
+        )
+
+    def _sparse_offload_cache_config(
+        self,
+        config: KVCacheManagerConfig,
+        *,
+        unit_tokens: int,
+        selection_id: int | None = None,
+    ) -> SparseCacheConfig:
+        """Return an offloaded layer's sparse fetch path in the manager config ``config``.
+
+        Its GPU cache holds :meth:`_sparse_offload_cache_factor` selections of the
+        configured top-k beside the units in flight, as many as the resolve can name and
+        hold in this device's shared memory when a request feeds a step several queries.
+        """
+        return sparse_cache_config(
+            num_selected_units=self._sparse_offload_topk,
+            unit_tokens=unit_tokens,
+            tokens_per_block=self.tokens_per_block,
+            gpu_cache_factor=self._sparse_offload_cache_factor(config),
+            max_in_flight_tokens=config.sparse_max_in_flight_tokens,
+            selection_id=selection_id,
+            queries_per_request=config.sparse_queries_per_request,
+            max_resolvable_entries=sparse_resolve_max_cache_entries,
+        )
+
     def get_sparse_offload_scratch_bytes(self, config: KVCacheManagerConfig) -> int:
         """Return the device bytes of the attention metadata's sparse offload state.
 
@@ -446,6 +545,7 @@ class SparseOffloadCacheMixin:
             max_in_flight_units=self._sparse_offload_max_in_flight_units(config),
             buffer_counts=buffer_counts,
             nvfp4_head_dim=self._sparse_offload_nvfp4_head_dim(),
+            queries_per_request=config.sparse_queries_per_request,
         )
 
     def _has_sparse_offload_layers(self) -> bool:
@@ -1303,7 +1403,8 @@ class SparseOffloadCacheMixin:
         before this call. Reservation must finish before either the writer or
         the history fetch; they may run concurrently because fetch excludes the
         protected in-flight rows. Both must finish before attention or a history
-        update. No KV is fetched here.
+        update. Layers with ``include_partial_units`` restore a growing block's
+        host prefix here when the block is not already resident.
 
         Data and scale buffers use the same column when their arena indices coincide;
         the output-slot mapping follows the arena geometry and requires no device read.
@@ -1337,13 +1438,16 @@ class SparseOffloadCacheMixin:
     ) -> torch.Tensor:
         """Fetch one layer's history into compact per-buffer arena indices.
 
-        Inputs are CUDA int32: top-k unit ordinals [Q, K], each query's request
-        by input position [Q], and selectable unit counts [R] by input position.
-        Live queries name distinct requests, one query per request; the prepared
-        ``state.batch_rows`` maps each to its Batch row. Q and R may be smaller
-        than Batch.max_batch_size.
+        Inputs are CUDA int32: top-k unit ordinals [N, K], each query's request
+        by input position [N], and selectable unit counts [R] by input position.
+        A request's queries are consecutive, at most ``state.queries_per_request``
+        (Q) of them; the prepared ``state.batch_rows`` maps each request to its
+        Batch row. N and R may be smaller than the Batch allows.
 
-        Return int32[B, F, K] in Batch row order and descriptor.buffer_ids order.
+        Return int32[B, F, Q*K] in Batch row order and descriptor.buffer_ids order,
+        the i-th query of a request in columns [i*K, (i+1)*K). All of a request's
+        selections are resolved together, so a unit several of them name is
+        fetched once and each names the same arena row.
         Each index is relative to that buffer's sparse arena base. Top-k slots
         keep their order; padding and in-flight selections produce -1. Attention
         must supply the in-flight write index separately, without treating this
@@ -1371,6 +1475,7 @@ class SparseOffloadCacheMixin:
                 state.history_lengths,
                 state.selected_history_units,
                 unit_tokens=descriptor.unit_tokens,
+                queries_per_request=state.queries_per_request,
             )
             out = state.fetched_indices[len(descriptor.buffer_ids)]
             if layer_idx not in state.out_slots:

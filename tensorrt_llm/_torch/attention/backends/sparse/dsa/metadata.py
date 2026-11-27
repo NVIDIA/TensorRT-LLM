@@ -24,6 +24,7 @@ from ..offload import (
     SparseOffloadState,
     allocate_sparse_offload_state,
     get_sparse_offload_metadata_layers,
+    validate_sparse_offload_batch,
 )
 from ..params import use_self_sampling_gvr
 from .cache_manager import is_dsa_cache_manager
@@ -421,14 +422,21 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self.sparse_offload_write_pending: Optional[int] = None
         self.sparse_offload_fetch_pending: Optional[int] = None
         self.sparse_offload_next_shared_layer: dict[int, int] = {}
+        self.sparse_offload_queries_per_request = 1
         if not self._offloads_dsa_latent():
             return
+        if self.enable_ragged_verification:
+            raise NotImplementedError(
+                "DSA KV cache offload does not support ragged speculative verification"
+            )
         self.sparse_offload_stream = torch.cuda.Stream()
         self.sparse_offload_start_event = torch.cuda.Event()
         self.sparse_offload_write_event = torch.cuda.Event()
         self.sparse_offload_fetch_event = torch.cuda.Event()
         manager = self.kv_cache_manager
-        layers = get_sparse_offload_metadata_layers(self)
+        # The DSA writer and merge address every query token of a request, so
+        # one-model MTP can verify and draft over offloaded history.
+        layers = get_sparse_offload_metadata_layers(self, allow_speculation=True)
         local_layers = manager.pp_layers
         indexer_mask = manager.indexer_k_cache_local_layer_mask
         self.sparse_offload_next_shared_layer = {
@@ -439,6 +447,10 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             if not has_indexer and previous in layers and following in layers
         }
         batch = manager.max_batch_size
+        init_config = manager.impl.init_config
+        # Query tokens a request feeds one forward: the sampled token and its drafts.
+        queries = init_config.sparse_queries_per_request
+        self.sparse_offload_queries_per_request = queries
 
         def allocate(name: str, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
             return self.get_empty(
@@ -456,36 +468,38 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             layers,
             max_batch_size=batch,
             topk=self.sparse_mla_topk,
-            max_in_flight_units=manager._sparse_offload_max_in_flight_units(
-                manager.impl.init_config
-            ),
+            max_in_flight_units=manager._sparse_offload_max_in_flight_units(init_config),
             nvfp4_head_dim=manager._sparse_offload_nvfp4_head_dim(),
+            queries_per_request=queries,
         )
+        # The latent writer addresses each request through one-token pages, one per
+        # query token, each holding the arena row of the unit that token completes.
         self.sparse_latent_block_offsets = allocate(
-            "latent_block_offsets", (1, batch, 2, 1), torch.int32
+            "latent_block_offsets", (1, batch, 2, queries), torch.int32
         )
         self.sparse_latent_block_offsets.fill_(-1)
-        self.sparse_latent_write_slots = allocate("latent_write_slots", (batch,), torch.int32)
+        self.sparse_latent_write_slots = allocate(
+            "latent_write_slots", (batch * queries,), torch.int32
+        )
         self.sparse_latent_write_slots.fill_(-1)
         self.sparse_offload_attn_indices = allocate(
-            "attn_indices", (batch, self.sparse_mla_topk), torch.int32
+            "attn_indices", (batch * queries, self.sparse_mla_topk), torch.int32
         )
 
     def _validate_dsa_sparse_offload_batch(self) -> None:
         """Reject batches offload cannot run, on the host before any model writes.
 
-        An offloading worker only decodes, one query token per request.
+        An offloading worker only decodes. A request feeds a forward one query
+        token, or with speculative decoding its sampled token and drafts, at most
+        ``sparse_offload_queries_per_request`` of them.
         """
         self.sparse_offload_state.prepared = False
-        if self.num_contexts:
-            raise NotImplementedError(
-                "Sparse KV cache offload runs decode batches only; context requests reach "
-                "an offloading worker through disaggregated KV transfer"
-            )
-        if self.seq_lens.device.type != "cpu" or self.seq_lens_kv.device.type != "cpu":
-            raise ValueError("Sparse offload batch validation requires host sequence lengths")
-        if not torch.equal(self.seq_lens, self.seq_lens_kv) or not torch.all(self.seq_lens == 1):
-            raise NotImplementedError("Sparse offload decode requires one query per request")
+        validate_sparse_offload_batch(
+            self.num_contexts,
+            self.seq_lens,
+            self.seq_lens_kv,
+            queries_per_request=self.sparse_offload_state.queries_per_request,
+        )
 
     def _has_mixed_precision_staging(self) -> bool:
         # No staging: attention reads the gather's FP8 scratch.
@@ -1066,7 +1080,32 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         if self._offloads_dsa_latent():
             # Offloaded rows are dequantized into the offload state's scratch instead.
             return
+        from ...fmha.prims_ts_dsa_sparse_mla import prims_ts_reads_nvfp4_mla_records
 
+        if prims_ts_reads_nvfp4_mla_records(self):
+            # PrimTS reads the records in place, so generation gathers no FP8 rows. A layer
+            # that gathers nevertheless calls ensure_nvfp4_mla_generation_buffers().
+            return
+        self._allocate_nvfp4_mla_generation_buffers(capture_graph=capture_graph)
+
+    def ensure_nvfp4_mla_generation_buffers(self) -> None:
+        """Allocate the gather outputs for a layer that gathers after creation left them out.
+
+        Creation decides without the attention layers. A layer whose FMHA list lacks the PrimTS
+        record reader (skip-correction, an unsupported head count) gathers although the metadata
+        expected the records to be read in place. The first such step allocates the rows, in
+        eager execution: CUDA graph capture needs their addresses fixed beforehand.
+        """
+        if self.nvfp4_mla_fp8_scratch is not None and self.nvfp4_mla_compact_indices is not None:
+            return
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "NVFP4 MLA gather buffers must be allocated during eager warmup, not under "
+                "CUDA graph capture"
+            )
+        self._allocate_nvfp4_mla_generation_buffers(capture_graph=self.is_cuda_graph)
+
+    def _allocate_nvfp4_mla_generation_buffers(self, capture_graph=False):
         # MTP verifies the current token and max_draft_tokens draft tokens for
         # every generation request. Each query row has its own TopK selection,
         # so the dequantized FP8 rows and compact offsets must cover the full
@@ -1604,7 +1643,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             self.nvfp4_mla_fp8_scratch is not None
             and self.nvfp4_mla_fp8_scratch.shape[0] != max_gen_tokens
         ):
-            self._create_nvfp4_mla_generation_buffers(capture_graph=capture_graph)
+            # Resize what exists, whether creation or a gathering layer allocated it.
+            self._allocate_nvfp4_mla_generation_buffers(capture_graph=capture_graph)
         previous_cap = int(getattr(self, "_expanded_alloc_draft_cap", -1))
         allocation_cap = max(self._draft_sizing_cap, previous_cap)
         if allocation_cap > previous_cap:

@@ -43,7 +43,7 @@ from __future__ import annotations
 import math
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING, Callable, Sequence
 
 from tensorrt_llm.math_utils import ceil_div, pad_up
 from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig, SparseCacheConfig
@@ -67,6 +67,9 @@ _MIB = float(1 << 20)
 # ---------------------------------------------------------------------------
 
 # SparseCellArena rounds every region to this many bytes.
+# The most cells one selection's cache may hold: the resolve's probe word names an entry
+# in 14 bits, two values of which it reserves (SparseCacheConfig::kMaxCacheEntries).
+SPARSE_MAX_CACHE_ENTRIES = (1 << 14) - 2
 SPARSE_ARENA_ALIGNMENT = 256
 # One zeroed KV tile per pool, outside the usable cells (kTailUnits in sparseCache.cpp).
 _SPARSE_ARENA_TAIL_UNITS = 128
@@ -250,15 +253,16 @@ def sparse_arena_shapes(
                 layer.sparse_cache.num_selected_blocks,
                 layer.sparse_cache.max_cached_units,
                 sparse_units_per_page(layer.sparse_cache.unit_tokens, tokens_per_block),
+                layer.sparse_cache.include_partial_units,
             )
             for layer in grouped_layers
         }
         if len(geometries) > 1:
             raise ValueError(
                 "Layers sharing a life cycle must declare the same sparse_cache; they share "
-                f"one arena. Got (selected, cached, units per page) {sorted(geometries)}."
+                f"one arena. Got (selected, cached, units per page, partial units) {sorted(geometries)}."
             )
-        ((_, max_cached_units, units_per_page),) = geometries
+        ((_, max_cached_units, units_per_page, _),) = geometries
         # An unset selection_id reads as the layer's own, so a layer that names
         # nothing keeps a row to itself and only an explicit id merges two.
         selections = {
@@ -428,6 +432,8 @@ class SparseBatchShape:
         index_table_entries: Entries of the converted index tables, summed over the
             tables; each entry is a page table's worth of indices. Required for the same
             reason as ``layer_counts``.
+        partial_unit_groups: Life cycles that restore a partially filled unit on
+            reservation, requiring one extra fetch work entry per row.
     """
 
     num_life_cycles: int
@@ -438,6 +444,7 @@ class SparseBatchShape:
     flush_capacities: tuple[int, ...]
     max_in_flight_units: tuple[int, ...]
     index_table_entries: int
+    partial_unit_groups: int = 0
 
     @property
     def block_bytes(self) -> int:
@@ -502,7 +509,7 @@ class SparseBatchShape:
             total += 3 * rows * width + 1
             total += num_layers * (3 * flush_capacity + 1)
             total += rows * num_layers
-        return _INDEX_BYTES * total
+        return _INDEX_BYTES * (total + 6 * rows * self.partial_unit_groups)
 
 
 def sparse_batch_shape(
@@ -575,6 +582,9 @@ def sparse_batch_shape(
         index_table_entries=sum(
             index_table_entries(grouped_layers) for grouped_layers in fetch_groups
         ),
+        partial_unit_groups=sum(
+            group[0].sparse_cache.include_partial_units for group in fetch_groups
+        ),
     )
 
 
@@ -611,6 +621,35 @@ def sparse_cache_cells(
     return ceil_div(selected_units + max_in_flight_units, units_per_cell)
 
 
+def resolve_sparse_cache_factor(
+    gpu_cache_factor: float, *, explicit: bool, queries_per_request: int
+) -> float:
+    """Return the selections of one query a request's GPU cache holds.
+
+    A step resolves the selections of all ``queries_per_request`` query tokens of a
+    request together, so its cache must hold that many selections for any step to
+    fit, however little they overlap. The default factor scales with the queries so
+    each one keeps the room a single query has; an explicit factor is taken as
+    given, but may not be smaller than that floor.
+
+    Args:
+        gpu_cache_factor: ``SparseKvCacheOffloadConfig.gpu_cache_factor``.
+        explicit: Whether the user set it, rather than leaving the default.
+        queries_per_request: The manager config's ``sparse_queries_per_request``.
+    """
+    if queries_per_request <= 0:
+        raise ValueError(f"queries_per_request must be positive, got {queries_per_request}")
+    if not explicit:
+        return gpu_cache_factor * queries_per_request
+    if gpu_cache_factor < queries_per_request:
+        raise ValueError(
+            f"sparse_kv_offload.gpu_cache_factor={gpu_cache_factor} cannot hold the selections "
+            f"of the {queries_per_request} query tokens a request feeds each step; set it to "
+            f"at least {queries_per_request}, or leave it unset"
+        )
+    return gpu_cache_factor
+
+
 def sparse_cache_config(
     *,
     num_selected_units: int,
@@ -619,6 +658,9 @@ def sparse_cache_config(
     gpu_cache_factor: float,
     max_in_flight_tokens: int,
     selection_id: int | None = None,
+    queries_per_request: int = 1,
+    max_resolvable_entries: Callable[[int, int], int] | None = None,
+    include_partial_units: bool = False,
 ) -> SparseCacheConfig:
     """Return a layer's sparse fetch path whose cache holds ``gpu_cache_factor`` selections.
 
@@ -643,6 +685,16 @@ def sparse_cache_config(
             layers an indexer selects for, and those layers must agree on every
             other argument here. None, the default, means the layer selects for
             itself; a layer that names nothing never shares.
+        queries_per_request: Query tokens a request feeds a step, each with its own
+            selection. The cache is capped at the entries the resolve can name and,
+            with ``max_resolvable_entries``, hold, but never below the selections of
+            every query beside the units in flight.
+        max_resolvable_entries: Returns the most entries a cache may hold for its
+            resolve to fit the device, given the width of a request's selection row and
+            the units in flight; ``sparse_resolve_max_cache_entries`` asks the current
+            device. None caps the cache only where the resolve can name its entries.
+        include_partial_units: Restore a growing block's prefix on reservation and
+            write it back after each token, rather than waiting for a complete unit.
     """
     if unit_tokens is not None and (unit_tokens <= 0 or tokens_per_block % unit_tokens):
         raise ValueError(
@@ -652,17 +704,34 @@ def sparse_cache_config(
     # Resolved rather than passed through: the config names a unit size, and a whole
     # page is one of them. None is this helper's convenience, not the config's.
     resolved_unit_tokens = tokens_per_block // units_per_page
+    in_flight_units = sparse_max_in_flight_units(max_in_flight_tokens, resolved_unit_tokens)
     cells = sparse_cache_cells(
-        gpu_cache_factor,
-        num_selected_units,
-        units_per_page,
-        sparse_max_in_flight_units(max_in_flight_tokens, resolved_unit_tokens),
+        gpu_cache_factor, num_selected_units, units_per_page, in_flight_units
     )
+    if queries_per_request > 1:
+        # Capped where the resolve can no longer name an entry or hold the cache in
+        # shared memory. Every query's selection beside the units in flight must still
+        # fit, or a step could be unresolvable.
+        width = queries_per_request * num_selected_units
+        max_entries = SPARSE_MAX_CACHE_ENTRIES
+        if max_resolvable_entries is not None:
+            max_entries = min(max_entries, max_resolvable_entries(width, in_flight_units))
+        max_cells = max_entries // units_per_page
+        min_cells = ceil_div(width + in_flight_units, units_per_page)
+        if min_cells > max_cells:
+            raise ValueError(
+                f"A sparse cache for {queries_per_request} query tokens of "
+                f"{num_selected_units} selected units needs {min_cells * units_per_page} "
+                f"entries, more than the {max_cells * units_per_page} its resolve can name "
+                "and hold on this device; use fewer draft tokens"
+            )
+        cells = min(max(cells, min_cells), max_cells)
     return SparseCacheConfig(
         num_selected_blocks=num_selected_units,
         max_cached_units=cells * units_per_page,
         unit_tokens=resolved_unit_tokens,
         selection_id=selection_id,
+        include_partial_units=include_partial_units,
     )
 
 
