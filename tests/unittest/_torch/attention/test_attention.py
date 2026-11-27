@@ -139,6 +139,7 @@ def test_helix_trtllm_rank_local_capture(manager_version: int,
                               device="cuda",
                               dtype=torch.bfloat16)
             value = torch.ones_like(key)
+            packed_qkv = torch.cat((query, key, value), dim=-1)
             statistics = torch.full((1, num_heads, 2),
                                     float("nan"),
                                     device="cuda")
@@ -159,16 +160,16 @@ def test_helix_trtllm_rank_local_capture(manager_version: int,
                 captured_length = int(metadata.kv_lens_runtime.max())
                 assert captured_length > 0
                 captured_lengths.append(captured_length)
-                attention.forward(query,
-                                  key,
-                                  value,
+                attention.forward(packed_qkv,
+                                  None,
+                                  None,
                                   metadata,
                                   forward_args=args)
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
-                    output = attention.forward(query,
-                                               key,
-                                               value,
+                    output = attention.forward(packed_qkv,
+                                               None,
+                                               None,
                                                metadata,
                                                forward_args=args)
                 graph.replay()

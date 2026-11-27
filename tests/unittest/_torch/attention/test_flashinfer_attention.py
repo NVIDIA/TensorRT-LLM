@@ -1159,18 +1159,18 @@ class TestFlashInferAttention(unittest.TestCase):
             metadata = FlashInferAttentionMetadata(
                 seq_lens=torch.ones(1, dtype=torch.int32),
                 num_contexts=0,
-                kv_cache_params=KVCacheParams(use_cache=True,
-                                              num_cached_tokens_per_seq=[63]),
+                kv_cache_params=KVCacheParams(
+                    use_cache=True,
+                    num_cached_tokens_per_seq=[63],
+                    use_full_generation_page_table=True),
                 request_ids=[0],
                 max_num_requests=1,
                 max_num_tokens=1,
                 kv_cache_manager=manager)
-            with mock.patch.object(manager,
-                                   "get_batch_cache_indices",
-                                   return_value=[[21,
-                                                  22]]), model_extra_attrs({}):
+            current_pages = manager.get_batch_cache_indices([0])[0][:2]
+            self.assertEqual(len(current_pages), 2)
+            with model_extra_attrs({}):
                 metadata.prepare()
-            metadata._uses_full_generation_page_table = True
             self.assertTrue(metadata.uses_xqa_target_decode("fa2"))
             self.assertFalse(metadata.uses_xqa_target_decode("trtllm-gen"))
             recorded_pages = torch.tensor([[11, 12]],
@@ -1192,11 +1192,12 @@ class TestFlashInferAttention(unittest.TestCase):
                                 attention_mask_type=AttentionMaskType.causal)
             metadata._plan_params_to_wrappers[params] = FlashInferWrappers(
                 is_planned=True, decode_wrapper=decode)
-            metadata._clean_cached_plans(defer_plan=False)
+            with model_extra_attrs({}):
+                metadata.prepare()
             decode.plan.assert_called_once()
             torch.testing.assert_close(
                 recorded_pages,
-                torch.tensor([[21, 22]], dtype=torch.int32, device="cuda"))
+                torch.tensor([current_pages], dtype=torch.int32, device="cuda"))
             self.assertEqual(decode._kv_lens_buffer.item(), 64)
         finally:
             manager.shutdown()
