@@ -1886,9 +1886,9 @@ bool XqaFmha<AttentionVariant>::isSupported(FmhaParams const& p, bool isGen) con
             return false;
         }
     }
-    if (usable && c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None)
+    if (usable)
     {
-        dispatchOnDtype(p.getQueryInput().scalar_type(), [&]<typename T>(std::type_identity<T>) { prepare<T>(op, p); });
+        prepareGeneration(op, p);
     }
     return usable;
 }
@@ -2003,6 +2003,16 @@ void XqaFmha<AttentionVariant>::prepare(AttentionVariant const& op, FmhaParams c
         }
         preparedBeamWidth = p.meta.effective_beam_width;
     }
+}
+
+template <typename AttentionVariant>
+void XqaFmha<AttentionVariant>::prepareGeneration(AttentionVariant const& op, FmhaParams const& p) const
+{
+    if (mRunner == nullptr || c10::cuda::currentStreamCaptureStatusMayInitCtx() != c10::cuda::CaptureStatus::None)
+    {
+        return;
+    }
+    dispatchOnDtype(p.getQueryInput().scalar_type(), [&]<typename T>(std::type_identity<T>) { prepare<T>(op, p); });
 }
 
 template <typename AttentionVariant>
@@ -3025,7 +3035,6 @@ std::optional<bool> xqaHasPerfGain(FmhaParams& p)
             return std::nullopt;
         }
         op.preparePhase(p, /*isGen=*/true);
-        op.ensureFmhaInitialized(*op.xqa(), /*isGen=*/true);
         return op.xqa()->hasPerfGain(p);
     }
     if (!MHA::checkParams(p, /*isGen=*/true))
@@ -3038,7 +3047,6 @@ std::optional<bool> xqaHasPerfGain(FmhaParams& p)
         return std::nullopt;
     }
     op.preparePhase(p, /*isGen=*/true);
-    op.ensureFmhaInitialized(*op.xqa(), /*isGen=*/true);
     return op.xqa()->hasPerfGain(p);
 }
 

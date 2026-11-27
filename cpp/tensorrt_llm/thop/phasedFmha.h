@@ -88,11 +88,6 @@ public:
         }
     }
 
-    [[nodiscard]] bool isInitialized(bool isGen) const noexcept
-    {
-        return isGen ? mGenerationInitialized : mContextInitialized;
-    }
-
     /// Once per phase, before the first launch and outside CUDA graph capture. Builds the
     /// phase's runner and records whether it accepts the configuration. A library that
     /// does not serve a phase keeps the default.
@@ -233,6 +228,9 @@ public:
     [[nodiscard]] std::size_t getWorkspaceSize(
         AttentionVariant const& op, FmhaParams const& p, bool isGen) const override;
     void runGeneration(AttentionVariant const& op, FmhaParams const& p, cudaStream_t stream) override;
+    /// Compiles the XQA kernels this generation call would use, whichever library then runs it.
+    /// Skipped while a stream is capturing; a launch still checks it.
+    void prepareGeneration(AttentionVariant const& op, FmhaParams const& p) const;
 
 private:
     /// The XQA parameters of this call; false when T has no XQA kernels.

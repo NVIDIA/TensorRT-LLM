@@ -1030,20 +1030,9 @@ bool MHA::isSeparateQAndKvInput() const
 
 bool MHA::supportsNvFp4Output(bool useTrtllmGen, bool useFmhaV2, bool useXqa)
 {
+    initPhase(/*isGen=*/false);
+    initPhase(/*isGen=*/true);
     bool const trtllmGen = useTrtllmGen && mTrtllmGen != nullptr;
-    if (trtllmGen)
-    {
-        ensureFmhaInitialized(*mTrtllmGen, /*isGen=*/false);
-        ensureFmhaInitialized(*mTrtllmGen, /*isGen=*/true);
-    }
-    if (useFmhaV2 && mFmhaV2 != nullptr)
-    {
-        ensureFmhaInitialized(*mFmhaV2, /*isGen=*/false);
-    }
-    if (useXqa && mXqa != nullptr)
-    {
-        ensureFmhaInitialized(*mXqa, /*isGen=*/true);
-    }
     bool const fusedContextKernel = (trtllmGen && mTrtllmGen->hasKernels(/*isGen=*/false))
         || (useFmhaV2 && mFmhaV2 != nullptr && mFmhaV2->hasKernels(/*isGen=*/false));
     bool const fp4GenerationKernel = (trtllmGen && mTrtllmGen->hasKernels(/*isGen=*/true))
@@ -1057,14 +1046,7 @@ bool MHA::supportsVariableWindow(bool useTrtllmGen, bool useFmhaV2)
     {
         return false;
     }
-    if (useTrtllmGen && mTrtllmGen != nullptr)
-    {
-        ensureFmhaInitialized(*mTrtllmGen, /*isGen=*/false);
-    }
-    if (useFmhaV2 && mFmhaV2 != nullptr)
-    {
-        ensureFmhaInitialized(*mFmhaV2, /*isGen=*/false);
-    }
+    initPhase(/*isGen=*/false);
     return (useTrtllmGen && mTrtllmGen != nullptr && mTrtllmGen->hasKernels(/*isGen=*/false))
         || (useFmhaV2 && mFmhaV2 != nullptr && mFmhaV2->hasKernels(/*isGen=*/false));
 }
@@ -1098,6 +1080,10 @@ void MHA::prepareInputs(FmhaParams& p, bool isGen)
         TORCH_CHECK(p.num_tokens % p.batch_size == 0,
             "seq_len should be same for all generation requests, num_tokens=", p.num_tokens,
             ", num_seqs=", p.batch_size);
+        if (mXqa)
+        {
+            mXqa->prepareGeneration(*this, p);
+        }
     }
 
     if (p.fwd.softmax_stats_tensor.has_value())

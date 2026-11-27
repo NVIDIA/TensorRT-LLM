@@ -22,7 +22,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
 )
-from tensorrt_llm._utils import is_sm_100f, is_sm_120f
+from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.bindings.internal import thop
 
 from .native import NativeFmha
@@ -52,10 +52,6 @@ class XqaFmha(NativeFmha):
     def _is_available(cls, attn: "TrtllmAttention") -> bool:
         if is_sm_100f():
             return False
-        if attn.is_mla_enable:
-            is_gen_mla = attn.head_dim == (attn.kv_lora_rank or 0) + (attn.qk_rope_head_dim or 0)
-            if not (is_sm_120f() and is_gen_mla):
-                return False
         return super()._is_available(attn)
 
     def is_phase_supported(self, params: FmhaParams, is_gen: bool) -> bool:

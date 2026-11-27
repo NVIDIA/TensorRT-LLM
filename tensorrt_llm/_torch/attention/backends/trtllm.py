@@ -3419,6 +3419,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         self._context_plan_fmha: Optional["Fmha"] = None
         self._context_plan_fmha_owner: Optional[FmhaManager] = None
         self._context_plan_counter_rows = 0
+        self._set_layer_quant_config(self.quant_config)
         if not skip_create_weights_in_init:
             self.update_quant_config(self.quant_config)
 
@@ -3447,8 +3448,9 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         if manager is not None:
             manager.prewarm(config, attempted)
 
-    def update_quant_config(self, new_quant_config: Optional[QuantConfig]):
-        self.quant_config = new_quant_config or QuantConfig()
+    def _set_layer_quant_config(self,
+                                quant_config: Optional[QuantConfig]) -> None:
+        self.quant_config = quant_config or QuantConfig()
         self.quant_mode = self.quant_config.layer_quant_mode
         self.has_fp8_qdq = self.has_fp8_kv_cache = self.has_nvfp4 = False
         if self.quant_config is not None:
@@ -3465,6 +3467,9 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             self.has_nvfp4 = self.quant_config.layer_quant_mode.has_nvfp4()
             self.has_w4a8_nvfp4_fp8 = self.quant_config.layer_quant_mode.has_w4a8_nvfp4_fp8(
             )
+
+    def update_quant_config(self, new_quant_config: Optional[QuantConfig]):
+        self._set_layer_quant_config(new_quant_config)
         self._fmha_manager = FmhaManager(self)
         # Every layer input of the FMHA selection and of the context workspace size.
         self._context_plan_layer_key = ()

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from dataclasses import fields
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Mapping, Optional
+from typing import Mapping, Optional
 
 import torch
 
@@ -27,8 +27,10 @@ from tensorrt_llm._torch.attention.backends.interface import (
     PredefinedAttentionMask,
     RopeParams,
 )
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.bindings.internal import thop
 from tensorrt_llm.functional import AttentionMaskType
+from tensorrt_llm.logger import logger
 
 from ..sparse.params import SparseRuntimeParams
 from .flash_mla import FlashMlaFmha
@@ -39,10 +41,6 @@ from .phased import FmhaParams
 from .trtllm_gen import TrtllmGenFmha
 from .unfused import UnfusedFmha
 from .xqa import XqaFmha
-
-if TYPE_CHECKING:
-    pass
-
 
 _FORWARD_ARG_NAMES = frozenset(field.name for field in fields(AttentionForwardArgs))
 _SPARSE_ARG_NAMES = frozenset(field.name for field in fields(SparseRuntimeParams))
@@ -77,8 +75,9 @@ def _legacy_forward_args(
     return AttentionForwardArgs(**values)
 
 
-# The native op's library priorities. They agree phase by phase with the registry order,
-# which serves both variants: fmha_v2 serves no MHA generation and XQA no context phase.
+# Mirrors of the C++ `fmhas()` priorities, which own the selection order. They agree phase by
+# phase with the registry order, which serves both variants: fmha_v2 serves no MHA generation
+# and XQA no context phase.
 _MHA_LIBRARIES: tuple[type[NativeFmha], ...] = (
     TrtllmGenFmha,
     FmhaV2Fmha,
@@ -257,6 +256,14 @@ class FallbackFmha(NativeFmha):
         arguments = locals().copy()
         del host_request_types
 
+        uses_spcompress = bool(uses_spcompress)
+        if uses_spcompress and (sm_version := get_sm_version()) != 107:
+            logger.warning_once(
+                f"spcompress is supported only on SM107; disabling it on SM{sm_version}.",
+                key="uses_spcompress_unsupported_sm",
+            )
+            uses_spcompress = False
+
         if workspace is None:
             raise RuntimeError("FallbackFmha.attention requires workspace.")
         if output is None:
@@ -322,7 +329,7 @@ class FallbackFmha(NativeFmha):
             q_scaling=q_scaling,
             predicted_tokens_per_seq=predicted_tokens_per_seq,
             skip_correction_threshold=skip_correction_threshold,
-            uses_spcompress=bool(uses_spcompress),
+            uses_spcompress=uses_spcompress,
             q_lora_rank=q_lora_rank,
             kv_lora_rank=kv_lora_rank,
             qk_nope_head_dim=qk_nope_head_dim,

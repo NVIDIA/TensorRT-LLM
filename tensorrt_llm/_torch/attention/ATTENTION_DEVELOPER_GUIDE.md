@@ -552,12 +552,12 @@ Python. Generated nanobind readers
 (`scripts/generate_fmha_params.py`) copy the fields C++ reads from `attn`,
 `meta` and `fwd` into the native struct, build an `AttentionConfig` key, and
 resolve the op from a per-thread C++ cache keyed by that configuration; the op
-is built outside CUDA graph capture on first use and each library's kernel
-runners are created lazily when that library is queried or run. `*_is_supported`
+is built outside CUDA graph capture on first use, and the first call of each
+phase creates the kernel runners of every library the op lists. `*_is_supported`
 prepares the call in the op without launching or growing the workspace.
 Workspace sizing, growth and the multi-CTA counter live in C++; generation
-reserves the largest requirement among the op's initialized libraries, so a CUDA
-graph replay can switch between consulted libraries without growth. After each
+reserves the largest requirement among the op's libraries, so a CUDA graph
+replay can switch library without growth. After each
 launch the holder drops
 every tensor reference so cached parameters never pin a layer's activations.
 Streams are not part of the key so CUDA graph capture reuses runners

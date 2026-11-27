@@ -67,8 +67,7 @@ public:
     }
 
     /// Whether \p fmha serves this call's phase; false when it is null, a library the key
-    /// does not admit. Prepares the call and initializes \p fmha lazily, without growing the
-    /// workspace.
+    /// does not admit. Prepares the call as a launch does, without growing the workspace.
     [[nodiscard]] bool isFmhaSupported(PhasedFmha<Derived>* fmha, FmhaParams& p, bool isGen)
     {
         if (fmha == nullptr)
@@ -76,28 +75,16 @@ public:
             return false;
         }
         preparePhase(p, isGen);
-        ensureFmhaInitialized(*fmha, isGen);
         return fmha->isSupported(p, isGen);
     }
 
-    /// Every phase call, launched or only queried: once-only op initialization, feature
+    /// Every phase call, launched or only queried: once-only phase initialization, feature
     /// preparation, and the derived op's input validation and derived fields.
     void preparePhase(FmhaParams& p, bool isGen)
     {
         initPhase(isGen);
         (Features::prepare(p, isGen), ...);
         derived().prepareInputs(p, isGen);
-    }
-
-    /// Ensures \p fmha has initialized its runner for \p isGen.
-    void ensureFmhaInitialized(PhasedFmha<Derived>& fmha, bool isGen)
-    {
-        initPhase(isGen);
-        if (!fmha.isInitialized(isGen))
-        {
-            checkNotCapturing(isGen ? "generation runner initialization" : "context runner initialization");
-            fmha.ensureInitialized(derived(), isGen);
-        }
     }
 
     /// Selects the first native FMHA library in priority order that serves this call's phase,
@@ -116,7 +103,6 @@ public:
             {
                 continue;
             }
-            ensureFmhaInitialized(*fmha, isGen);
             if (!fmha->isSupported(p, isGen))
             {
                 continue;
@@ -139,16 +125,6 @@ public:
     {
         auto* fmha = selectFmha(p, /*isGen=*/false);
         TLLM_CHECK_WITH_INFO(fmha != nullptr, "No native FMHA library supports this context call.");
-        if (p.num_gen_tokens > 0)
-        {
-            for (auto* listed : derived().fmhas())
-            {
-                if (listed != nullptr)
-                {
-                    ensureFmhaInitialized(*listed, /*isGen=*/true);
-                }
-            }
-        }
         growWorkspace(p, /*isGen=*/false, *fmha);
         derived().enqueueContext(p, *fmha);
     }
@@ -233,27 +209,40 @@ protected:
         return Fmha::isAvailable(*this) ? std::make_unique<Fmha>(derived()) : nullptr;
     }
 
-    /// The phase's once-only op initialization; individual FMHA libraries initialize lazily
-    /// when queried or run.
+    /// The phase's once-only initialization: the derived op's hook, then every listed library's,
+    /// so a later call can switch library or size the workspace while a stream is capturing.
     void initPhase(bool isGen)
     {
         if (!isGen && !mContextInitialized)
         {
             checkNotCapturing("context initialization");
             derived().initContext();
+            initFmhas(/*isGen=*/false);
             mContextInitialized = true;
         }
         if (isGen && !mGenerationInitialized)
         {
             checkNotCapturing("generation initialization");
             derived().initGeneration();
+            initFmhas(/*isGen=*/true);
             mGenerationInitialized = true;
         }
     }
 
+    void initFmhas(bool isGen)
+    {
+        for (auto* fmha : derived().fmhas())
+        {
+            if (fmha != nullptr)
+            {
+                fmha->ensureInitialized(derived(), isGen);
+            }
+        }
+    }
+
     /// Bytes the FMHA libraries need for this call: the context library's, and the largest
-    /// generation requirement among initialized libraries, so a generation call can switch
-    /// between consulted libraries without growing the workspace.
+    /// generation requirement among the libraries, so a generation call can switch library
+    /// without growing the workspace.
     [[nodiscard]] std::size_t getFmhaWorkspaceSize(
         FmhaParams const& p, bool isGen, PhasedFmha<Derived> const& fmha) const
     {
@@ -264,7 +253,7 @@ protected:
         }
         for (auto const* listed : derived().fmhas())
         {
-            if (listed != nullptr && listed->isInitialized(/*isGen=*/true))
+            if (listed != nullptr)
             {
                 bytes = std::max(bytes, listed->getWorkspaceSize(derived(), p, /*isGen=*/true));
             }
@@ -289,12 +278,10 @@ protected:
         }
     }
 
-    /// Every launched phase: `preparePhase()`, lazy initialization of \p fmha, then workspace
-    /// growth.
-    void prepare(FmhaParams& p, bool isGen, PhasedFmha<Derived>& fmha)
+    /// Every launched phase: `preparePhase()`, then workspace growth.
+    void prepare(FmhaParams& p, bool isGen, PhasedFmha<Derived> const& fmha)
     {
         preparePhase(p, isGen);
-        ensureFmhaInitialized(fmha, isGen);
         growWorkspace(p, isGen, fmha);
     }
 
@@ -358,7 +345,13 @@ public:
         {
             return false;
         }
-        if (!isGen && (p.fwd.variable_window_token_starts.has_value() || p.fwd.variable_window_token_ends.has_value()))
+        bool const variableWindow
+            = p.fwd.variable_window_token_starts.has_value() || p.fwd.variable_window_token_ends.has_value();
+        if (isGen && variableWindow && p.seq_offset == 0)
+        {
+            return false;
+        }
+        if (!isGen && variableWindow)
         {
             int const sm = tensorrt_llm::common::getSMVersion();
             if (sm != 100 && sm != 103)
