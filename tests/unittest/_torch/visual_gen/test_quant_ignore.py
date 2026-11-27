@@ -1,23 +1,29 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Model-independent configuration and executed BF16/quantized routing tests."""
+"""Configuration and executed BF16/quantized routing tests."""
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 from pydantic import ValidationError
 from test_common.visual_gen_quantization import (
+    ToyAttentionBackend,
     ToyDiT,
     assert_quantization_routes,
     observe_quantization_paths,
 )
 
+from tensorrt_llm._torch.visual_gen.attention.attention import Attention
+from tensorrt_llm._torch.visual_gen.attention.backends import utils as attention_backend_utils
 from tensorrt_llm._torch.visual_gen.attention.backends.utils import is_quant_excluded
-from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
+from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
+from tensorrt_llm._torch.visual_gen.models.glm_image import GlmImageTransformer2DModel
+from tensorrt_llm._torch.visual_gen.models.hunyuan_video1_5 import HunyuanVideo15Transformer3DModel
 from tensorrt_llm.visual_gen import LinearQuantConfig
-from tensorrt_llm.visual_gen.args import QuantAttentionConfig, VisualGenArgs
+from tensorrt_llm.visual_gen.args import AttentionConfig, QuantAttentionConfig, VisualGenArgs
 
 
 @pytest.mark.cpu_only
@@ -273,3 +279,64 @@ def test_block_quant_ignore_routes(component: str) -> None:
     }
     assert_quantization_routes(trace, expected)
     assert all("_unquantized_weight" not in block.linear._buffers for block in model.blocks)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("model_type", "attention_paths"),
+    [
+        pytest.param(GlmImageTransformer2DModel, ("transformer_blocks.{}.attn1",), id="glm-image"),
+        pytest.param(
+            HunyuanVideo15Transformer3DModel,
+            ("transformer_blocks.{}.attn", "context_embedder.token_refiner.refiner_blocks.{}.attn"),
+            id="hunyuan-video-1.5",
+        ),
+    ],
+)
+def test_model_attention_ignore_routes(monkeypatch, model_type, attention_paths) -> None:
+    """Run layer 0 with the quantized recipe and layer 1 with the BF16 recipe."""
+    monkeypatch.setattr(
+        attention_backend_utils,
+        "get_visual_gen_attention_backend",
+        lambda *args: ToyAttentionBackend,
+    )
+    model = model_type(
+        DiffusionModelConfig(
+            component_name="transformer",
+            device="cpu",
+            pretrained_config=SimpleNamespace(
+                num_attention_heads=1,
+                attention_head_dim=128,
+                num_layers=2,
+                num_refiner_layers=2,
+                image_embed_dim=128,
+                text_embed_dim=128,
+                text_embed_2_dim=128,
+                prior_vq_quantizer_codebook_size=16,
+            ),
+            attention=AttentionConfig(
+                backend="CUTEDSL",
+                quant_attention_config=QuantAttentionConfig(
+                    qk_dtype="nvfp4",
+                    v_dtype="fp8",
+                    ignore=[path.format(1) for path in attention_paths],
+                ),
+            ),
+            attention_metadata_state={},
+        )
+    )
+    inputs = torch.randn(
+        1, 4, 128, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(42)
+    )
+    expected = {}
+    with observe_quantization_paths(model) as trace:
+        trace.step = 0
+        for index, route in enumerate(("quantized", "bf16")):
+            for path_template in attention_paths:
+                path = path_template.format(index)
+                attention = model.get_submodule(path)
+                assert isinstance(attention, Attention)
+                assert attention.layer_idx == index
+                attention._attn_impl(inputs, inputs, inputs)
+                expected[(0, path, "attention")] = route
+    assert_quantization_routes(trace, expected)
