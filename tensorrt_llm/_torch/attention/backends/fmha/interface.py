@@ -65,14 +65,11 @@ class Fmha(ABC):
     # library (``AttentionForwardArgs.kv_append.fold``): the query input is then the raw QKV projection.
     supports_deferred_prologue: ClassVar[bool] = False
     supports_variable_window: ClassVar[bool] = False
-<<<<<<< HEAD
     # Adds the per-sequence V mean of SageAttention V smoothing (``sage_attn_smooth_v``) back to the output.
     supports_sage_smooth_v: ClassVar[bool] = False
-=======
     # Field of the iteration-stats record that carries ``step_stats`` (None: the library keeps no
     # per-step counters).
     step_stats_field: ClassVar[Optional[str]] = None
->>>>>>> origin/main
 
     def __init__(self, attn: "TrtllmAttention"):
         self._attn_ref: weakref.ReferenceType["TrtllmAttention"] = weakref.ref(attn)

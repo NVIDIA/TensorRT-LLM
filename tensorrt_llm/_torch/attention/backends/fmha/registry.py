@@ -19,11 +19,7 @@ from collections.abc import Sequence
 from typing import TypeAlias
 
 from .cute_dsl_mla import CuteDslMlaFmha
-<<<<<<< HEAD
-=======
-from .fallback import FallbackFmha
 from .flash_attn4_generation import FlashAttn4GenerationFmha
->>>>>>> origin/main
 from .flashinfer_trtllm_gen import FlashInferTrtllmGenFmha
 from .fp4_mla import Fp4MlaFmha
 from .interface import Fmha
@@ -254,11 +250,8 @@ __all__ = [
     "get_enabled_fmha_lib_classes",
     "init_fmha_libs",
     "is_fmha_lib_enabled",
-<<<<<<< HEAD
-    "resolve_fmha_lib_classes",
-=======
     "reset_fmha_step_stats",
+    "resolve_fmha_lib_classes",
     "step_planning_fmha_lib_classes",
     "step_stats_fmha_lib_classes",
->>>>>>> origin/main
 ]

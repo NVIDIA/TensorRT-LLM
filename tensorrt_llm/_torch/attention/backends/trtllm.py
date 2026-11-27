@@ -64,16 +64,11 @@ from .fmha.fallback import FallbackFmha
 from .fmha.fmha_v2 import FmhaV2Fmha
 from .fmha.fp4_mla import Fp4MlaFmha
 from .fmha.manager import FmhaManager
-<<<<<<< HEAD
-from .fmha.registry import is_fmha_lib_enabled
+from .fmha.registry import is_fmha_lib_enabled, step_planning_fmha_lib_classes
 from .fmha.trtllm_gen import TrtllmGenFmha
 from .fmha.xqa import XqaFmha
-from .fp4_mla import (can_fuse_fp4_mla_q_quant, load_fp4_mla_chunked_kv_cache,
-=======
-from .fmha.registry import is_fmha_lib_enabled, step_planning_fmha_lib_classes
 from .fp4_mla import (can_fuse_fp4_mla_q_quant, fp4_mla_cache_layout,
                       has_fp4_mla_cache_layout, load_fp4_mla_chunked_kv_cache,
->>>>>>> origin/main
                       populate_helix_spec_buffers, scatter_fp4_mla_kv_cache)
 from .fp4_mla.state import Fp4MlaState
 from .interface import (AttentionBackend, AttentionForwardArgs,

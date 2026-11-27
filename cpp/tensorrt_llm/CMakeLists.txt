@@ -225,7 +225,6 @@ set(TRTLLM_LINK_LIBS
     ${CUBLASLT_LIB}
     ${CURAND_LIB}
     ${CMAKE_DL_LIBS}
-    common_src
     kernels_src
     flash_mla_src
     context_attention_src
@@ -338,12 +337,9 @@ set(TLLM_FACADE_COMPONENT_TARGETS
     tllm_common_nccl_comm
     tllm_common_op_utils
     tllm_common_profiler
-<<<<<<< HEAD
+    tllm_common_safetensors
     tllm_common_sage_quant
     tllm_common_sage_scale_geometry
-=======
-    tllm_common_safetensors
->>>>>>> origin/main
     tllm_context_transfer_consensus
     tllm_executor_agent_connection
     tllm_executor_agent_name

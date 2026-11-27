@@ -179,10 +179,7 @@ def test_beam_shared_prefix_is_opt_in_and_precedes_the_native_libraries(
     monkeypatch.setenv("TLLM_FMHA_LIBS", f"+{beam}")
     enabled = _enabled_names()
     assert beam in enabled
-<<<<<<< HEAD
     assert enabled.index(beam) < enabled.index("trtllm_gen")
-=======
-    assert enabled.index(beam) < enabled.index("fallback")
 
 
 def test_only_enabled_libraries_that_plan_steps_are_planned_and_report_counters(
@@ -202,4 +199,3 @@ def test_only_enabled_libraries_that_plan_steps_are_planned_and_report_counters(
     assert {name for name, cls in registry.FMHA_LIBS.items() if cls.plans_steps()} == {
         SAMPLING_SHARED_PREFIX
     }
->>>>>>> origin/main

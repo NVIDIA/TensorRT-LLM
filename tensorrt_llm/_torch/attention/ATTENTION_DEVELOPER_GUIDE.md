@@ -598,17 +598,12 @@ and DeepSeek-V4 sparse MLA with an `fp8_ds_mla` KV cache or on SM120f.
 ##### 3.2.2.1 Selection order (`TLLM_FMHA_LIBS`)
 
 `TLLM_FMHA_LIBS` controls the ordered selection. Dense PrimTS is opt-in because
-<<<<<<< HEAD
-it may add host overhead; use `TLLM_FMHA_LIBS=+prims_ts` to add it to the
-defaults or `TLLM_FMHA_LIBS=fallback` (the group of the native libraries) to
-force the native path. Generic
-=======
 it may add host overhead, except for MLA generation on SM107. On SM100 and
 SM103, MLA generation is opt-in too: its decode kernels compile at startup for
 each new configuration, which takes minutes on a cold cache. Use
 `TLLM_FMHA_LIBS=+prims_ts` to add it to the defaults or
-`TLLM_FMHA_LIBS=fallback` to force the fallback path. Generic
->>>>>>> origin/main
+`TLLM_FMHA_LIBS=fallback` (the group of the native
+libraries) to force the native path. Generic
 block-sparse PrimTS remains enabled by default because a dense fallback cannot
 preserve its routing semantics. The PrimTS sparse MLA library
 (`prims_ts_sparse_mla`) is also enabled by default: it serves only DeepSeek-V4
@@ -691,8 +686,8 @@ independently with `is_supported(..., phase=...)`; a phased library accepts only
 phases backed by its corresponding `run_*()` entry point.
 
 A phased generation library may serve the generation rows of a mixed batch
-while a phased library that supports the whole batch (the thop op,
-`FallbackFmha`) serves its context phase. The generation library opts in with
+while a phased library that supports the whole batch (a native library such
+as `trtllm_gen`) serves its context phase. The generation library opts in with
 `pairs_with_whole_batch_context`; the manager then pairs the two in a
 `CombinedFmha`, and each step `serves_mixed_generation_rows(metadata)` decides
 whether the generation library takes that step's (uniform) generation rows or

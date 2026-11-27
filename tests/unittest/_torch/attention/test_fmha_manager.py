@@ -1352,7 +1352,6 @@ def test_manager_skips_an_unavailable_prepended_library() -> None:
     assert [name for name, _ in checked] == ["Prepended", "First"]
 
 
-<<<<<<< HEAD
 def test_manager_takes_an_explicit_library_list() -> None:
     checked: list = []
     registry = [_listed_fmha("Registry", True, checked)]
@@ -1370,7 +1369,8 @@ def test_manager_takes_an_explicit_library_list() -> None:
 
     assert [type(lib) for lib in manager.fmha_libs] == [second, first]
     assert [name for name, _ in checked] == ["Second", "First"]
-=======
+
+
 class _PlanningFakePhasedFmha(FakePhasedFmha):
     """A library whose support follows its per-step plan (``metadata.planned``)."""
 
@@ -1421,4 +1421,3 @@ def test_fmha_cache_keys_on_the_plans_of_libraries_that_plan_steps() -> None:
     assert select(True) is planning_fmha
     assert select(False) is None
     assert select(True) is planning_fmha
->>>>>>> origin/main

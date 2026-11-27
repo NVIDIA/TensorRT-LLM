@@ -39,12 +39,12 @@ from tensorrt_llm.logger import logger
 from .combined import CombinedFmha, generation_rows_uniform
 from .interface import Fmha, FmhaPhase, FmhaPrewarmConfig
 from .phased import PhasedFmha
-<<<<<<< HEAD
-from .registry import get_enabled_fmha_lib_classes, resolve_fmha_lib_classes
+from .registry import (
+    get_enabled_fmha_lib_classes,
+    resolve_fmha_lib_classes,
+    step_planning_fmha_lib_classes,
+)
 from .xqa import XqaFmha
-=======
-from .registry import get_enabled_fmha_lib_classes, step_planning_fmha_lib_classes
->>>>>>> origin/main
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import (
@@ -138,16 +138,13 @@ class _FmhaCacheKey(NamedTuple):
     context_batch_size: int
     generation_batch_size: int
     generation_seq_len_q: int
-<<<<<<< HEAD
     # XqaFmha.kv_exceeds_beam_search_window and XqaFmha.has_perf_gain, keyed only when XQA is enabled.
     # has_perf_gain stays None until a selection for the key reaches XQA.
     xqa_kv_exceeds_beam_search_window: bool
     xqa_has_perf_gain: bool | None
-=======
     # Whether every generation row carries generation_seq_len_q tokens: a row without drafts can
     # sit next to 1 + K rows, and libraries that slice the tokens into equal rows decline that.
     generation_rows_uniform: bool
->>>>>>> origin/main
     attention_mask_type: AttentionMaskType
     has_variable_window: bool
     use_spec_decoding: bool
@@ -387,14 +384,12 @@ class FmhaManager:
             fmha_cls for fmha_cls in step_planning_fmha_lib_classes() if fmha_cls in available
         )
         self._layer_idx = getattr(attn, "layer_idx", None)
-<<<<<<< HEAD
         self._xqa: XqaFmha | None = next(
             (fmha for fmha in self.fmha_libs if isinstance(fmha, XqaFmha)), None
-=======
+        )
         # Only a library that serves uniform generation rows alone makes the key check them.
         self._keys_rows_uniform = any(
             getattr(fmha, "requires_uniform_generation_rows", False) for fmha in self.fmha_libs
->>>>>>> origin/main
         )
 
     def prewarm(self, config: FmhaPrewarmConfig, attempted: set[type[Fmha]]) -> None:
@@ -444,19 +439,14 @@ class FmhaManager:
         Batch size and generation Q length use ceiling grid buckets based on
         TRTLLM-Gen JIT warmup candidates. Each candidate and its predecessor
         are separate grid points so a support boundary at the candidate cannot
-<<<<<<< HEAD
-        alias with the interval below it. Generation Q lengths are uniform in
-        the executor, including padded speculative-decoding batches. XQA judges
-        support at the longest KV history, except that beam search past the
-        cyclic window declines it; that boundary, and whether XQA is expected to
-        outrun MMHA for this call's batch and history, are keyed while XQA is
-        enabled.
-=======
         alias with the interval below it. The executor pads linear
         speculative-decoding rows to a uniform Q length, but a row without
         drafts keeps one token, so with a library that serves only uniform
         rows the key also records whether the generation rows are uniform.
->>>>>>> origin/main
+        XQA judges support at the longest KV history, except that beam search
+        past the cyclic window declines it; that boundary, and whether XQA is
+        expected to outrun MMHA for this call's batch and history, are keyed
+        while XQA is enabled.
 
         The batch fields describe the complete source scheduler batch, even
         when ``q`` contains only one compacted phase. Ordinary attention
@@ -487,11 +477,8 @@ class FmhaManager:
             metadata.num_generations, _FMHA_CACHE_BATCH_SIZE_GRID
         )
         generation_seq_len_q = 0
-<<<<<<< HEAD
         xqa_kv_exceeds_beam_search_window = False
-=======
         rows_uniform = True
->>>>>>> origin/main
         if attention_input_type != AttentionInputType.context_only and metadata.num_generations > 0:
             generation_num_tokens = q.shape[0]
             if attention_input_type == AttentionInputType.mixed:
@@ -513,12 +500,9 @@ class FmhaManager:
             context_batch_size=context_batch_size,
             generation_batch_size=generation_batch_size,
             generation_seq_len_q=generation_seq_len_q,
-<<<<<<< HEAD
             xqa_kv_exceeds_beam_search_window=xqa_kv_exceeds_beam_search_window,
             xqa_has_perf_gain=None,
-=======
             generation_rows_uniform=rows_uniform,
->>>>>>> origin/main
             attention_mask_type=attention_mask_type,
             has_variable_window=forward_args.variable_window_token_starts is not None,
             use_spec_decoding=metadata.use_spec_decoding,
@@ -643,7 +627,6 @@ class FmhaManager:
         context_fmha = None
         generation_fmha = None
         for fmha in self.fmha_libs:
-<<<<<<< HEAD
             if self._is_supported(
                 fmha,
                 q,
@@ -654,8 +637,6 @@ class FmhaManager:
                 memo=memo,
                 consulted_xqa_gain=consulted_xqa_gain,
             ):
-=======
-            if fmha.is_supported(q, k, v, metadata, forward_args):
                 # A higher-priority phased library that opted in already took the
                 # generation rows of this mixed batch: let this library serve only the
                 # context requests rather than the whole batch.
@@ -670,7 +651,6 @@ class FmhaManager:
                     combined_fmha = CombinedFmha(attn)
                     combined_fmha.set_fmha_impls(fmha, generation_fmha, whole_batch_context=True)
                     return combined_fmha
->>>>>>> origin/main
                 return fmha
 
             if not isinstance(fmha, PhasedFmha):
