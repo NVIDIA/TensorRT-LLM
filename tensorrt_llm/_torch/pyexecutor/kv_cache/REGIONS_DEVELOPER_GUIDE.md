@@ -211,7 +211,56 @@ ring keeps its configured share.
 
 The layout finds each group with `get_buffer_group_id(layer, role)`. A disaggregation transfer ID
 follows the buffer's role: latent planes map to `2 * L` and the HP ring to `2 * L + 1`, where `L` is
-the global model layer, wherever the ring is stored. Buffered KV events and per-lifecycle iteration stats carry the region name.
+the global model layer, wherever the ring is stored.
+
+## Region names in events, stats and logs
+
+A region is one life cycle, so everything keyed by life cycle or by pool group can name it:
+
+| Output | Where the region name is |
+|---|---|
+| Buffered KV events | `region` on each event of the region's layer group |
+| `kvCacheLifeCycles` in the iteration stats | `region` on the region's life cycle. The table lists every life cycle on every iteration with its pool group, kind and window |
+| `kvCacheIterationStatsByLifecycle` | `region` on the region's life cycle, in the iterations where it recorded reuse or snapshot activity |
+| `kvCacheIterationStatsByPoolGroup`, `kvCacheIterationStatsByColdPoolGroup` | `regions` beside `lifeCycleIds`: the pool group's life cycles and the regions among them |
+| Startup role-to-pool mapping log | `region=` on each of the region's buffers |
+
+Pool groups are formed by reuse policy and slot sizes, so two regions with equal slot sizes can share
+one, and its block counts then belong to both. `kvCacheIterationStats` and
+`num_free_blocks_per_window_size` stay keyed by window: regions without a window report
+`max_seq_len` there and are summed together, and request regions are absent. Streamed KV events
+describe prefix blocks and carry no region.
+
+### Reading a region's statistics
+
+The iteration stats are built with `enable_iter_perf_stats: true` and read from `GET /metrics` or
+`LLM.get_stats()`. Each record answers three questions about a region:
+
+| Question | Where to look |
+|---|---|
+| Which regions exist, and which pool group holds each? | `kvCacheLifeCycles`: one entry per life cycle, with `region` and `poolGroupId` |
+| How full is a region? | The `kvCacheIterationStatsByPoolGroup` row whose `regions` lists it: `primaryUsedNumBlocks` of `primaryMaxNumBlocks`, each block `sum(slotSize)` bytes. A row that lists several regions is shared by them |
+| Is a region reused? | The `kvCacheIterationStatsByLifecycle` row with its `region`: `iterReusedBlocks` and `iterMissedBlocks` for a token-block region, `snapshotStats` for a `REQUIRED` request region. An iteration without activity has no row, and a `PRIVATE` region never has one |
+
+Kimi K3 with one FP8 fallback layer and `max_seq_len` 512 reports, with the counters trimmed:
+
+```json
+"kvCacheLifeCycles": {
+  "0": {"lifeCycleId": 0, "poolGroupId": 0, "windowSize": null, "kind": "ssm", "region": "recurrent_state"},
+  "1": {"lifeCycleId": 1, "poolGroupId": 2, "windowSize": 512, "kind": "attention", "region": "fp4_mla_latent"},
+  "2": {"lifeCycleId": 2, "poolGroupId": 3, "windowSize": 512, "kind": "attention", "region": "fp8_mla_latent"},
+  "3": {"lifeCycleId": 3, "poolGroupId": 1, "windowSize": 16, "kind": "attention", "region": "mla_hp_ring"}
+},
+"kvCacheIterationStatsByPoolGroup": {
+  "2": {"poolGroupId": 2, "slotSize": [10240, 1280, 1024], "windowSizes": [512], "lifeCycleIds": [1],
+        "regions": ["fp4_mla_latent"], "primaryMaxNumBlocks": 204, "primaryUsedNumBlocks": 0},
+  "3": {"poolGroupId": 3, "slotSize": [12288], "windowSizes": [512], "lifeCycleIds": [2],
+        "regions": ["fp8_mla_latent"], "primaryMaxNumBlocks": 170, "primaryUsedNumBlocks": 0}
+}
+```
+
+The two latents keep every block, so both report window 512 and `kvCacheIterationStats["512"]`
+counts their 374 blocks together.
 
 ## Adding a region
 
