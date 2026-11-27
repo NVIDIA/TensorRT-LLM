@@ -901,12 +901,31 @@ def tef_pack_v3(inputs: TefInputs) -> TefInputs:
     if not inputs.balanced:
         raise ValueError("The third version takes balanced operands only.")
     batch, num_keys, heads_k, _ = inputs.k4.shape
+    packed_kv, kv_bound = _packed_kv_buffers(batch, num_keys, heads_k, inputs.k4.device)
+    _launch_pack_kv(inputs, packed_kv, kv_bound, torch.cuda.current_stream(inputs.k4.device))
+    return replace(inputs, packed_kv=packed_kv, kv_bound=kv_bound)
+
+
+def _packed_kv_buffers(
+    batch: int, num_keys: int, heads_k: int, device: torch.device, zero: bool = True
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The repacked K and V slots and the per-head key bound (zeroed on the current stream
+    with `zero`; the repacking needs it zero)."""
     tiles = -(-num_keys // TILE)
-    device = inputs.k4.device
     packed_kv = torch.empty(
         batch * heads_k * tiles * PACKED_KV_SLOT, dtype=torch.uint8, device=device
     )
-    kv_bound = torch.zeros(batch * heads_k, dtype=torch.int32, device=device)
+    kv_bound = torch.empty(batch * heads_k, dtype=torch.int32, device=device)
+    if zero:
+        kv_bound.zero_()
+    return packed_kv, kv_bound
+
+
+def _launch_pack_kv(
+    inputs: TefInputs, packed_kv: torch.Tensor, kv_bound: torch.Tensor, stream: torch.cuda.Stream
+) -> None:
+    batch, num_keys, heads_k, _ = inputs.k4.shape
+    device = inputs.k4.device
     args = (
         _cute_view(inputs.k4),
         _cute_view(inputs.k_sf),
@@ -916,7 +935,7 @@ def tef_pack_v3(inputs: TefInputs) -> TefInputs:
         cute_typing.Int32(batch),
         cute_typing.Int32(num_keys),
         cute_typing.Int32(heads_k),
-        cuda_driver.CUstream(torch.cuda.current_stream(device).cuda_stream),
+        cuda_driver.CUstream(stream.cuda_stream),
     )
     key = _get_gpu_arch(device)
     compiled = _PACK_CACHE.get(key)
@@ -924,7 +943,32 @@ def tef_pack_v3(inputs: TefInputs) -> TefInputs:
         compiled = cute.compile(launch_pack_kv, *args)
         _PACK_CACHE[key] = compiled
     compiled(*args)
-    return replace(inputs, packed_kv=packed_kv, kv_bound=kv_bound)
+
+
+_SIDE_STREAMS: dict[torch.device, torch.cuda.Stream] = {}
+_ARRIVAL_COUNTERS: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+
+def _arrival_counters(device: torch.device, size: int) -> torch.Tensor:
+    """Int32 counters of `device` that are zero between launches (the kernels that count on
+    them return them to zero). Launches on one device share them, as they share the second
+    stream: they run one at a time."""
+    counters = _ARRIVAL_COUNTERS.get((device, size))
+    if counters is None:
+        counters = torch.zeros(size, dtype=torch.int32, device=device)
+        _ARRIVAL_COUNTERS[(device, size)] = counters
+    return counters
+
+
+def _side_stream(device: torch.device) -> torch.cuda.Stream:
+    """A second stream of `device` for preparation work that does not depend on the queries,
+    at the highest priority: its kernels form the longer branch, and the queries' grid would
+    otherwise hold every SM until it drains."""
+    stream = _SIDE_STREAMS.get(device)
+    if stream is None:
+        stream = torch.cuda.Stream(device, priority=torch.cuda.Stream.priority_range()[1])
+        _SIDE_STREAMS[device] = stream
+    return stream
 
 
 @torch.compiler.disable
@@ -1022,8 +1066,21 @@ def tef_prepare(
         pair_moments = empty(
             (heads_k, group + 1, 3, HEAD_DIM // 2) if balanced else (4,), torch.float32
         )
-        key = (group, _get_gpu_arch(device), True, balanced)
+        key = (group, _get_gpu_arch(device), True, balanced, v3)
         kernels = _PREPARE_CACHE.get(key)
+        # Once the centers are known, the keys and the values (and their repacking) depend on
+        # nothing the queries produce: they run on a second stream, joined before returning.
+        main_stream = torch.cuda.current_stream(device)
+        side = _side_stream(device)
+        side_stream = cuda_driver.CUstream(side.cuda_stream)
+        # Arrivals of the CTAs of the pair moments (per KV head) and of the query statistics
+        # (per query head): the last CTA of each takes the next step.
+        # The query heads' counters start 16 bytes aligned.
+        query_counters = heads_k + -heads_k % 4
+        counters = _arrival_counters(device, query_counters + heads_q)
+        if v3:
+            # The centers kernel zeroes the key bound.
+            packed_kv, kv_bound = _packed_kv_buffers(batch, num_keys, heads_k, device, zero=False)
         for b in range(batch):
             q_size, k_size = (num_queries, heads_q), (num_keys, heads_k)
             sampled_size = (sampled, heads_q)
@@ -1037,19 +1094,30 @@ def tef_prepare(
                         _cute_view(q[b]),
                         _cute_view(k[b]),
                         _cute_view(pair_moments),
+                        _cute_view(basis),
+                        _cute_view(counters[:heads_k]),
                         (num_queries, heads_q, num_keys, heads_k),
                         stream,
                     ),
                 ),
                 (
-                    "pair_basis",
-                    (lambda: fmha_tef_prepare.TefPreparePairBasis(group)) if balanced else None,
-                    (_cute_view(pair_moments), _cute_view(basis), heads_k, stream),
-                ),
-                (
                     "statistics",
-                    lambda: fmha_tef_prepare.TefPrepareRotatedStatistics(group, balanced),
+                    (lambda: fmha_tef_prepare.TefPrepareQueryStatistics(group))
+                    if balanced
+                    else (lambda: fmha_tef_prepare.TefPrepareRotatedStatistics(group, balanced)),
                     (
+                        _cute_view(q[b]),
+                        _cute_view(q_stats),
+                        _cute_view(basis),
+                        _cute_view(q_head_stats),
+                        _cute_view(bias_ends),
+                        _cute_view(counters[query_counters:]),
+                        sampled_size,
+                        step,
+                        stream,
+                    )
+                    if balanced
+                    else (
                         _cute_view(q[b]),
                         _cute_view(q_stats),
                         _cute_view(basis),
@@ -1060,7 +1128,10 @@ def tef_prepare(
                 ),
                 (
                     "query_head_statistics",
-                    lambda: fmha_tef_prepare.TefPrepareQueryHeadStatistics(group),
+                    # The query statistics of balanced operands combine their tiles themselves.
+                    None
+                    if balanced
+                    else lambda: fmha_tef_prepare.TefPrepareQueryHeadStatistics(group),
                     (
                         _cute_view(q_stats),
                         _cute_view(q_head_stats),
@@ -1088,7 +1159,7 @@ def tef_prepare(
                 (
                     "centers",
                     lambda: fmha_tef_prepare.TefPrepareCenters(
-                        group, GROUP_CENTER_SHARE, KEY_BIAS_SPAN
+                        group, GROUP_CENTER_SHARE, KEY_BIAS_SPAN, zero_bound=v3
                     ),
                     (
                         _cute_view(q_head_stats),
@@ -1098,16 +1169,63 @@ def tef_prepare(
                         _cute_view(k_mean),
                         *maxima,
                         _cute_view(bias_max),
+                        _cute_view(v_scale[b]),
+                        # Not written without v3.
+                        _cute_view(kv_bound[b * heads_k :] if v3 else bias_max),
                         (sampled, heads_q, num_keys, heads_k),
                         scale,
                         stream,
                     ),
                 ),
                 (
-                    "queries",
-                    lambda: fmha_tef_prepare.TefPrepareQueries(
-                        group, seed=False, balanced=balanced
+                    "keys",
+                    (
+                        lambda: fmha_tef_prepare.TefPrepareBalancedKeys(
+                            group, PAIR_KEY_GAIN, KEY_SCALE_FITS
+                        )
+                    )
+                    if balanced
+                    else (
+                        lambda: fmha_tef_prepare.TefPrepareFittedKeys(
+                            group, PAIR_KEY_GAIN, KEY_SCALE_FITS
+                        )
                     ),
+                    (
+                        _cute_view(k[b]),
+                        words(k4[b]),
+                        words(k_sf[b]),
+                        *bias,
+                        _cute_view(k_mean),
+                        _cute_view(q_mean),
+                        *maxima,
+                        _cute_view(basis),
+                        k_size,
+                        scale,
+                        side_stream,
+                    ),
+                ),
+                (
+                    "largest",
+                    lambda: fmha_tef_prepare.TefPrepareWeightedLargest(),
+                    (_cute_view(v[b]), *bias, _cute_view(v_scale[b]), k_size, side_stream),
+                ),
+                (
+                    "values",
+                    lambda: fmha_tef_prepare.TefPrepareValueTiles(),
+                    (
+                        _cute_view(v[b]),
+                        words(v4[b]),
+                        *bias,
+                        _cute_view(v_scale[b]),
+                        k_size,
+                        side_stream,
+                    ),
+                ),
+                (
+                    "queries",
+                    (lambda: fmha_tef_prepare.TefPrepareBalancedQueries(group))
+                    if balanced
+                    else (lambda: fmha_tef_prepare.TefPrepareQueries(group, seed=False)),
                     (
                         _cute_view(q[b]),
                         words(q4[b]),
@@ -1121,40 +1239,6 @@ def tef_prepare(
                         stream,
                     ),
                 ),
-                (
-                    "keys",
-                    lambda: fmha_tef_prepare.TefPrepareFittedKeys(
-                        group, PAIR_KEY_GAIN, KEY_SCALE_FITS, balanced
-                    ),
-                    (
-                        _cute_view(k[b]),
-                        words(k4[b]),
-                        words(k_sf[b]),
-                        *bias,
-                        _cute_view(k_mean),
-                        _cute_view(q_mean),
-                        *maxima,
-                        _cute_view(basis),
-                        k_size,
-                        scale,
-                        stream,
-                    ),
-                ),
-                (
-                    "largest",
-                    lambda: fmha_tef_prepare.TefPrepareWeightedLargest(),
-                    (_cute_view(v[b]), *bias, _cute_view(v_max), k_size, stream),
-                ),
-                (
-                    "value_scale",
-                    lambda: fmha_tef_prepare.TefPrepareValueScale(),
-                    (_cute_view(v_max), _cute_view(v_scale[b]), k_size, stream),
-                ),
-                (
-                    "values",
-                    lambda: fmha_tef_prepare.TefPrepareValueTiles(),
-                    (_cute_view(v[b]), words(v4[b]), *bias, _cute_view(v_scale[b]), k_size, stream),
-                ),
             )
             if kernels is None:
                 logger.info(f"Compiling the CuTe DSL TEF prepare kernels for {key} ...")
@@ -1164,9 +1248,17 @@ def tef_prepare(
                     if make is not None
                 }
                 _PREPARE_CACHE[key] = kernels
+            if b > 0:
+                # This batch's statistics overwrite buffers the previous batch's keys read.
+                main_stream.wait_stream(side)
             for name, make, args in launches:
-                if make is not None:
-                    kernels[name](*args)
+                if make is None:
+                    continue
+                if name == "keys":
+                    # Fork after the centers, the last launch both branches depend on. The
+                    # second stream's kernels go first: the queries' grid would take every SM.
+                    side.wait_stream(main_stream)
+                kernels[name](*args)
         unused_bias = empty((batch, heads_q, keys_padded), torch.float32)
         prepared = TefInputs(
             q=q,
@@ -1191,7 +1283,11 @@ def tef_prepare(
             bias_in_values=True,
             balanced=balanced,
         )
-        return tef_pack_v3(prepared) if v3 else prepared
+        if v3:
+            _launch_pack_kv(prepared, packed_kv, kv_bound, side)
+            prepared = replace(prepared, packed_kv=packed_kv, kv_bound=kv_bound)
+        main_stream.wait_stream(side)
+        return prepared
     for b in range(batch):
         q_size, k_size = (num_queries, heads_q), (num_keys, heads_k)
         maxima = (_cute_view(q_row_max), _cute_view(k_row_max))
