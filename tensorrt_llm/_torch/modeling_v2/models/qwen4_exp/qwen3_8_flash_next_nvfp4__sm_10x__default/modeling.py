@@ -5306,13 +5306,15 @@ def _tep_decode_front_build(core, st: _RouteFront | None, layers, device) -> Non
             built = []
             for rows in sorted(r for r in st.tactics if r <= cap):
                 try:
+                    # Past the op's certified rows the build check below vouches for them.
+                    wide = {"max_rows": cap} if cap > _decode_front.MAX_ROWS else {}
                     ok = _decode_front.compile_front(
                         rows,
                         core.hidden,
                         core.hidden,
                         core.local_experts,
                         int(st.tactics[rows][0]),
-                        max_rows=cap,
+                        **wide,
                     )
                 except Exception as e:  # noqa: BLE001 - declined here, agreed over the group below
                     found[rows] = f"compile raised {type(e).__name__}: {e}"
