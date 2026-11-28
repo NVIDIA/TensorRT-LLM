@@ -660,3 +660,78 @@ def test_hc_moe_site_grouped_forms(monkeypatch, mode, rows, expected, fp4):
     )
     out = target._hc_moe_site(torch.zeros(rows, 8), None, None, L)
     assert calls == expected and out[3] == fp4
+
+
+# ---- `TEP_GQA_ROWS32_ENV` / `TEP_MOE_ROWS32_ENV`: the tep4 forms past 16 rows (CPU) ----
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "value, e4m3, expected, warns",
+    [
+        (None, True, False, False),  # off by default
+        ("0", True, False, False),
+        ("1", True, True, False),
+        ("1", False, False, True),  # needs the e4m3 entry: ignored with a warning
+    ],
+)
+def test_gqa_rows32_switch(monkeypatch, value, e4m3, expected, warns):
+    warned = []
+    monkeypatch.delenv(M.TEP_GQA_ROWS32_ENV, raising=False)
+    if value is not None:
+        monkeypatch.setenv(M.TEP_GQA_ROWS32_ENV, value)
+    monkeypatch.setattr(M.logger, "warning", warned.append)
+    assert M._tep_gqa_rows32(SimpleNamespace(tep_gqa_e4m3=e4m3)) is expected
+    assert bool(warned) is warns
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "on, rows, heads, kv_heads, dtype, expected",
+    [
+        (True, 16, 6, 1, torch.float8_e4m3fn, False),  # the split-K rows keep their routing
+        (True, 17, 6, 1, torch.float8_e4m3fn, True),
+        (True, 32, 6, 1, torch.float8_e4m3fn, True),
+        (True, 33, 6, 1, torch.float8_e4m3fn, False),  # past the e4m3 entry's rows
+        (True, 20, 6, 1, torch.bfloat16, False),  # a geometry the table does not list
+        (True, 20, 12, 1, torch.float8_e4m3fn, False),
+        (False, 20, 6, 1, torch.float8_e4m3fn, False),
+    ],
+)
+def test_gqa_rows32_serves(on, rows, heads, kv_heads, dtype, expected):
+    q = torch.empty([rows, heads, 256], dtype=torch.bfloat16, device="meta")
+    k = torch.empty([8, kv_heads, 32, 256], dtype=dtype, device="meta")
+    assert M._tep_gqa_rows32_serves(SimpleNamespace(tep_gqa_rows32=on), q, k) is expected
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "value, tep_fast, one_rank, expected, warns",
+    [
+        (None, True, False, False, False),  # off by default
+        ("1", True, False, True, False),
+        ("0", True, False, False, False),
+        ("1", False, False, False, True),  # fast forms off: ignored with a warning
+        ("1", True, True, False, True),  # one rank: ignored with a warning
+    ],
+)
+def test_moe_rows32_switch(monkeypatch, value, tep_fast, one_rank, expected, warns):
+    warned = []
+    monkeypatch.delenv(M.TEP_MOE_ROWS32_ENV, raising=False)
+    if value is not None:
+        monkeypatch.setenv(M.TEP_MOE_ROWS32_ENV, value)
+    monkeypatch.setattr(M.logger, "warning", warned.append)
+    core = SimpleNamespace(tep_fast=tep_fast, one_rank=one_rank)
+    assert M._tep_moe_rows32(core) is expected
+    assert bool(warned) is warns
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("on", [False, True])
+def test_moe_rows32_caps(on):
+    core = SimpleNamespace(tep_moe_rows32=on)
+    assert M._tep_moe_max_rows(core, M._TEP_ROUTE_FRONT_MAX_ROWS) == (32 if on else 16)
+    assert M._tep_finar_max_rows(core) == (
+        M._TEP_FINAR.WIDE_MAX_ROWS if on else M._TEP_FINAR.MAX_ROWS
+    )
+    assert M._TEP_FINAR.WIDE_MAX_ROWS == M._TEP_FINAR.TP_SUM_MAX_ROWS == 32

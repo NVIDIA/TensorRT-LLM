@@ -39,6 +39,9 @@ NUM_EXPERTS = 512
 TOP_K = 10
 #: Rows a launch is certified for: 1..4 requests of four verify rows (the kernel takes 32).
 MAX_ROWS = 16
+#: Rows the kernel takes (its staging buffer's rows): a caller that checks its own rows (the tep4
+#: target's build check over the group) may compile up to here with `compile_front(max_rows=)`.
+KERNEL_MAX_ROWS = 32
 #: Warps that split the router GEMM's K: hidden 2560 = 2 x 64 x 20 (the kernel needs K a multiple
 #: of 64 warps' tiles; 16 and 32 warps do not divide 2560).
 K_WARPS = 20
@@ -47,16 +50,20 @@ _SF_VEC = 16
 _COMPILED: dict = {}
 
 
-def compile_front(rows: int, hidden: int, row_stride: int, num_local: int, tile: int) -> bool:
+def compile_front(
+    rows: int, hidden: int, row_stride: int, num_local: int, tile: int, max_rows: int = MAX_ROWS
+) -> bool:
     """Compile (once) the launch of `rows` rows of `hidden` (row stride `row_stride`) for a window
     of `num_local` experts at tile `tile`; False where the kernel does not take the shape. Outside
-    CUDA-graph capture only; `__call__` then finds it."""
+    CUDA-graph capture only; `__call__` then finds it. `max_rows` (at most `KERNEL_MAX_ROWS`) is
+    the caller's row ceiling, `MAX_ROWS` (the certified rows) unless it checks its own."""
+    if not 1 <= rows <= min(max_rows, KERNEL_MAX_ROWS):
+        return False
     key = (rows, hidden, row_stride, num_local, tile, bool(get_env_enable_pdl()))
     if key in _COMPILED:
         return _COMPILED[key] is not None
     if not (
-        1 <= rows <= MAX_ROWS
-        and hidden % (64 * K_WARPS) == 0
+        hidden % (64 * K_WARPS) == 0
         and num_local % 32 == 0
         and num_local <= 32 * K_WARPS
         and rows * TOP_K <= 32 * K_WARPS
@@ -258,7 +265,7 @@ class MoeDecodeFront(OpWrapper):
     def is_valid(self, x, router, global_scale, tables, stage, tile, local_offset, num_local):
         rows, hidden = x.shape
         assert x.dtype == torch.bfloat16 and x.stride(1) == 1 and x.data_ptr() % 16 == 0
-        assert 1 <= rows <= MAX_ROWS and x.stride(0) % 8 == 0
+        assert 1 <= rows <= KERNEL_MAX_ROWS and x.stride(0) % 8 == 0
         assert router.dtype == torch.bfloat16 and router.is_contiguous()
         assert router.shape == (NUM_EXPERTS, hidden)
         assert 0 <= local_offset and local_offset + num_local <= NUM_EXPERTS

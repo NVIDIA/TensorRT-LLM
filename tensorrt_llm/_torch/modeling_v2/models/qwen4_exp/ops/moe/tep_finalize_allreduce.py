@@ -80,6 +80,9 @@ TOP_K = 10
 WORLD = 4
 #: Rows a launch serves: 1..4 requests of four verify rows.
 MAX_ROWS = 16
+#: Rows a launch built with `build(max_rows=...)` may serve at most: 1..8 requests of four
+#: verify rows (the plain sum's slots, `TP_SUM_MAX_ROWS`).
+WIDE_MAX_ROWS = 32
 SLOTS = 3
 CHUNK = 512
 CHUNKS = (256, 512, 1280)
@@ -621,6 +624,8 @@ class TepFinar:
     #: `[1, 2560]` bf16 zeros: the FC2 operand of a rank whose window is empty.
     empty_fc2: torch.Tensor | None = None
     fn_shared: object = None
+    #: Rows a slot holds and a launch serves (`MAX_ROWS`, or up to `WIDE_MAX_ROWS` when built so).
+    max_rows: int = MAX_ROWS
 
     @property
     def workspace_bytes(self) -> int:
@@ -629,7 +634,7 @@ class TepFinar:
     def takes(self, fc2: torch.Tensor, wts: torch.Tensor, perm: torch.Tensor, rows: int) -> bool:
         """Whether the launch takes these operands (host values every rank shares at a step)."""
         return (
-            1 <= rows <= MAX_ROWS
+            1 <= rows <= self.max_rows
             and fc2.dtype == torch.bfloat16
             and fc2.dim() == 2
             and fc2.shape[1] == HIDDEN
@@ -711,18 +716,26 @@ class TepFinar:
 
 
 def build(
-    rank: int, use_pdl: bool, early: bool = False, chunk: int = CHUNK, with_shared: bool = False
+    rank: int,
+    use_pdl: bool,
+    early: bool = False,
+    chunk: int = CHUNK,
+    with_shared: bool = False,
+    max_rows: int = MAX_ROWS,
 ) -> TepFinar:
     """Pin the three slots over the 4-rank torch process group (WORLD, which must be the TP group
     of one NVLink domain) and compile the launch (and with `with_shared` the shared-addend launch,
-    which shares the slots). Collective: every rank calls it with the same arguments."""
+    which shares the slots). `max_rows` (`MAX_ROWS` .. `WIDE_MAX_ROWS`) sizes the slots and the
+    rows a launch takes; the launch is the same kernel at a larger slot pitch. Collective: every
+    rank calls it with the same arguments."""
     import torch.distributed as dist
     import torch.distributed._symmetric_memory as symm_mem
 
     assert chunk in CHUNKS, chunk
+    assert MAX_ROWS <= max_rows <= WIDE_MAX_ROWS, max_rows
     assert dist.is_initialized() and dist.get_world_size() == WORLD and dist.get_rank() == rank
     dev = torch.device("cuda", torch.cuda.current_device())
-    buffer = symm_mem.empty((SLOTS, WORLD, MAX_ROWS * HIDDEN), dtype=torch.bfloat16, device=dev)
+    buffer = symm_mem.empty((SLOTS, WORLD, max_rows * HIDDEN), dtype=torch.bfloat16, device=dev)
     # Every slot starts not-ready, or the first exchange reads uninitialized memory as data.
     buffer.view(torch.int16).fill_(_NEG_ZERO_BF16_I16)
     group = dist.group.WORLD
@@ -731,8 +744,10 @@ def build(
     peers = tuple(int(b.data_ptr()) for b in peer_buffers)
     assert all(p % 16 == 0 for p in peers), peers
     state = torch.zeros(4, dtype=torch.int32, device=dev)
-    fn = _compile(rank, chunk, use_pdl, early)
-    fn_shared = _compile(rank, chunk, use_pdl, early, True) if with_shared else None
+    fn = _compile(rank, chunk, use_pdl, early, max_rows=max_rows)
+    fn_shared = (
+        _compile(rank, chunk, use_pdl, early, True, max_rows=max_rows) if with_shared else None
+    )
     torch.cuda.synchronize(dev)
     # Every rank holds its buffers and the launch before any of them exchanges a row.
     ok = torch.ones(1, dtype=torch.int32, device=dev)
@@ -752,6 +767,7 @@ def build(
         fn,
         empty_fc2=empty_fc2,
         fn_shared=fn_shared,
+        max_rows=int(max_rows),
     )
 
 

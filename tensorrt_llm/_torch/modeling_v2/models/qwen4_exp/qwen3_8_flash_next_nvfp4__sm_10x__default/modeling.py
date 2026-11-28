@@ -268,6 +268,9 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sp
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sparse_gqa_e4m3_decode import (  # noqa: E501
     supports as _e4m3_gqa_supports,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sparse_gqa_e4m3_decode import (  # noqa: E501
+    MAX_ROWS as _E4M3_GQA_MAX_ROWS,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sparse_gqa_nvfp4 import (
     qsa_paged_sparse_gqa_nvfp4,
 )
@@ -1359,6 +1362,41 @@ _TEP_SPLITK_MAX_ROWS = {(6, 1, torch.float8_e4m3fn): 16}
 #: window call is not pinned (`fp4_block_scale_moe_renorm_routed` pins the whole layer only) and
 #: runs the AutoTuner's tactic; the build check compares at the pinned tactic.
 _TEP_ROUTE_FRONT_MAX_ROWS = 16  # capacity: fixed: a dispatch threshold
+#: Off by default (opt-in: the forms a tep4 rank's trunk MoE runs at 1-4 requests, at 5-8). At a
+#: tep4 rank with its fast forms, a captured MoE block of 17 up to `_TEP_MOE_ROWS32_MAX_ROWS` rows
+#: (5-8 requests of four verify rows) takes the forms it takes at 4-16 rows instead of the stock
+#: window call (the router GEMM, the runner's own routing at the AutoTuner's tactic, its finalize
+#: and `core.tp_sum`):
+#: - the route front (`_TEP_ROUTE_FRONT_MAX_ROWS` raised to 32), the runner entered pre-routed at
+#:   `DECODE_TACTICS`' pin for the row count's bucket; build-checked bitwise against the runner's
+#:   own routing at that tactic, as at 4-16 rows;
+#: - with `TEP_MOE_FRONT_ENV`, the decode front's one launch (the kernel takes 32 rows), the same
+#:   same-precision router reorder as at 4-16 rows, agreed over the group at build;
+#: - with `TEP_FINAR_ENV`, the fused finalize all-reduce on slots of 32 rows
+#:   (`tep_finalize_allreduce.build(max_rows=32)`), build-checked against its reference on every
+#:   rank; the finalize's slot-order fp32 sum and the one-shot sum, one rounding, as at 1-16.
+#: Read once, when the target is built; set where it cannot apply it warns and does nothing.
+TEP_MOE_ROWS32_ENV = "TRTLLM_QWEN4_EXP_TEP_MOE_ROWS32"
+#: Rows up to which `TEP_MOE_ROWS32_ENV` extends the tep4 MoE forms (1-8 requests of four rows).
+_TEP_MOE_ROWS32_MAX_ROWS = 32  # capacity: fixed: a dispatch threshold, the decode front's kernel rows
+
+
+def _tep_moe_rows32(core) -> bool:
+    """`TEP_MOE_ROWS32_ENV` at this core: True at a tep4 rank with its fast forms; set elsewhere,
+    one warning."""
+    if not _switch(TEP_MOE_ROWS32_ENV):
+        return False
+    if core.tep_fast and not core.one_rank:
+        return True
+    logger.warning(
+        f"{TEP_MOE_ROWS32_ENV} is set but ignored: it serves a tep4 rank with {TEP_FAST_DECODE_ENV} on"
+    )
+    return False
+
+
+def _tep_moe_max_rows(core, base: int) -> int:
+    """The rows up to which a tep4 MoE form whose certified top is `base` serves at this core."""
+    return _TEP_MOE_ROWS32_MAX_ROWS if getattr(core, "tep_moe_rows32", False) else base
 
 
 def _dp_gqa_min_requests(core) -> int:
@@ -1602,6 +1640,40 @@ def _tep_gqa_e4m3(core, device) -> bool:
         f"{TEP_FAST_DECODE_ENV} on, on SM103"
     )
     return False
+
+
+#: Off by default (opt-in: the same kernel as at 1-16 rows, a same-precision reorder against the
+#: per-row Triton kernel and the gate launch it replaces). At a tep4 rank whose decode GQA takes
+#: the e4m3 entry (`TEP_GQA_E4M3_ENV`), a gated sparse decode or verify GQA of 17 up to
+#: `_E4M3_GQA_MAX_ROWS` rows (5-8 requests of four verify rows) over the e4m3 pool also runs
+#: `qsa_paged_sparse_gqa_e4m3_decode` (the entry's certified rows) instead of the per-row
+#: Triton kernel and the gate apart. Read once, when the target is built; set where it cannot
+#: apply it warns and does nothing.
+TEP_GQA_ROWS32_ENV = "TRTLLM_QWEN4_EXP_TEP_GQA_ROWS32"
+
+
+def _tep_gqa_rows32(core) -> bool:
+    """`TEP_GQA_ROWS32_ENV` at this core: True at a tep4 rank whose decode GQA takes the e4m3
+    entry. Set where it cannot apply, one warning."""
+    if not _switch(TEP_GQA_ROWS32_ENV):
+        return False
+    if getattr(core, "tep_gqa_e4m3", False):
+        return True
+    logger.warning(
+        f"{TEP_GQA_ROWS32_ENV} is set but ignored: it serves a tep4 rank with "
+        f"{TEP_GQA_E4M3_ENV} on"
+    )
+    return False
+
+
+def _tep_gqa_rows32_serves(core, q, k_cache) -> bool:
+    """Whether a tep4 rank under `TEP_GQA_ROWS32_ENV` sends this call past the split-K rows to the
+    e4m3 entry: the shard's geometry of `_TEP_SPLITK_MAX_ROWS`, more rows than it lists and at
+    most `_E4M3_GQA_MAX_ROWS`."""
+    if not getattr(core, "tep_gqa_rows32", False) or q.dim() != 3 or k_cache.dim() != 4:
+        return False
+    cap = _TEP_SPLITK_MAX_ROWS.get((q.shape[1], k_cache.shape[1], k_cache.dtype), 0)
+    return 0 < cap < q.shape[0] <= _E4M3_GQA_MAX_ROWS
 
 
 def _tep_attn_inplace_build(core, device) -> bool:
@@ -2232,6 +2304,8 @@ def _decode_forms(core) -> str:
             "finar shared": getattr(core._tep_finar, "shared", None) is not None,
             "index prefetch": getattr(core, "tep_index_prefetch", False),
             "gqa e4m3": getattr(core, "tep_gqa_e4m3", False),
+            "gqa rows32": getattr(core, "tep_gqa_rows32", False),
+            "moe rows32": getattr(core, "tep_moe_rows32", False),
             "attn inplace": getattr(core, "tep_attn_inplace", False),
             "index key fp8": getattr(core, "index_key_fp8", False),
             "qsa steady": getattr(core, "host_step_forms", {}).get("qsa_steady", False),
@@ -2842,6 +2916,8 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         self.tep_index_split = _tep_index_split(self)
         # A tep4 rank's decode GQA on the e4m3 entry (`TEP_GQA_E4M3_ENV`).
         self.tep_gqa_e4m3 = _tep_gqa_e4m3(self, device)
+        # ... and past 16 rows (`TEP_GQA_ROWS32_ENV`).
+        self.tep_gqa_rows32 = _tep_gqa_rows32(self)
         # A tep4 rank's in-place attention prologue (`TEP_ATTN_INPLACE_ENV`), built below.
         self.tep_attn_inplace = False
         self.decode_mm = (
@@ -2873,6 +2949,8 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             self._inproj_release = _inproj_release_build(self, device)
             self._out_proj = _out_proj_build(self, device)
             self.tep_attn_inplace = _tep_attn_inplace_build(self, device)
+        # A tep4 rank's MoE forms past 16 rows (`TEP_MOE_ROWS32_ENV`), read before they build.
+        self.tep_moe_rows32 = _tep_moe_rows32(self)
         # Built after the decode target, whose layer views it checks; a collective-free build.
         self._route_front = (
             _route_front_build(self, self._decode._layers, device)
@@ -4970,7 +5048,9 @@ def _route_front_build(core, layers, device) -> _RouteFront | None:
     # Under attention DP the group's gathered rows, at a tep4 rank its own.
     per_batch = core.dp_size * core.max_verify_rows
     lo, hi = (
-        (_ROUTE_FRONT_MIN_ROWS, _ROUTE_FRONT_MAX_ROWS) if dp else (1, _TEP_ROUTE_FRONT_MAX_ROWS)
+        (_ROUTE_FRONT_MIN_ROWS, _ROUTE_FRONT_MAX_ROWS)
+        if dp
+        else (1, _tep_moe_max_rows(core, _TEP_ROUTE_FRONT_MAX_ROWS))
     )
     sizes = getattr(core.model_config, "cuda_graph_batch_sizes", None) or ()
     rows_list = sorted({per_batch * int(b) for b in sizes if lo <= per_batch * int(b) <= hi})
@@ -5218,7 +5298,7 @@ def _tep_decode_front_build(core, st: _RouteFront | None, layers, device) -> Non
             f"{TEP_FAST_DECODE_ENV} on (its route front)"
         )
         return
-    cap = _decode_front.MAX_ROWS
+    cap = _tep_moe_max_rows(core, _decode_front.MAX_ROWS)
     found, mine = {}, []
     if st is not None and layers:
         gen = torch.Generator(device=device).manual_seed(20261125)
@@ -5227,7 +5307,12 @@ def _tep_decode_front_build(core, st: _RouteFront | None, layers, device) -> Non
             for rows in sorted(r for r in st.tactics if r <= cap):
                 try:
                     ok = _decode_front.compile_front(
-                        rows, core.hidden, core.hidden, core.local_experts, int(st.tactics[rows][0])
+                        rows,
+                        core.hidden,
+                        core.hidden,
+                        core.local_experts,
+                        int(st.tactics[rows][0]),
+                        max_rows=cap,
                     )
                 except Exception as e:  # noqa: BLE001 - declined here, agreed over the group below
                     found[rows] = f"compile raised {type(e).__name__}: {e}"
@@ -5428,16 +5513,23 @@ def _tep_finar_rows(core, device) -> tuple:
     would leave both waiting. One `core.tp_sum` of 0 / 1 flags (exact: small integers) agrees on
     the intersection. Collective: every rank of the group calls it."""
     st = core._route_front
+    cap = _tep_finar_max_rows(core)
     mine = ()
     if st is not None and len(st.layers) % _TEP_FINAR.SLOTS == 0:
-        mine = tuple(r for r in sorted(st.tactics) if r <= _TEP_FINAR.MAX_ROWS)
-    flags = torch.zeros([_TEP_FINAR.MAX_ROWS, core.hidden], dtype=torch.bfloat16, device=device)
+        mine = tuple(r for r in sorted(st.tactics) if r <= cap)
+    flags = torch.zeros([cap, core.hidden], dtype=torch.bfloat16, device=device)
     for r in mine:
         flags[0, r - 1] = 1.0
-    total = core.tp_sum(flags)[0, : _TEP_FINAR.MAX_ROWS].float().cpu()
-    return tuple(
-        r for r in range(1, _TEP_FINAR.MAX_ROWS + 1) if int(total[r - 1]) == _TEP_FINAR.WORLD
-    )
+    total = core.tp_sum(flags)[0, :cap].float().cpu()
+    return tuple(r for r in range(1, cap + 1) if int(total[r - 1]) == _TEP_FINAR.WORLD)
+
+
+def _tep_finar_max_rows(core) -> int:
+    """The rows a slot of the fused launch holds at this core: `tep_finalize_allreduce.MAX_ROWS`,
+    or its `WIDE_MAX_ROWS` under `TEP_MOE_ROWS32_ENV`."""
+    if getattr(core, "tep_moe_rows32", False):
+        return _TEP_FINAR.WIDE_MAX_ROWS
+    return _TEP_FINAR.MAX_ROWS
 
 
 #: Off by default (opt-in, bitwise). At a tep4 rank (`TEP_FAST_DECODE_ENV`) inside one NVLink
@@ -5587,7 +5679,11 @@ def _tep_finar_build(core, device) -> "_TepFinar | None":
     with torch.cuda.device(device):
         shared = _tep_finar_shared_build(core, rows, device)
         op = tep_finar_build(
-            rank, get_env_enable_pdl(), early=mode == "early", with_shared=shared is not None
+            rank,
+            get_env_enable_pdl(),
+            early=mode == "early",
+            with_shared=shared is not None,
+            max_rows=_tep_finar_max_rows(core),
         )
         checks = [(r, False) for r in rows] + [(r, True) for r in (shared.rows if shared else ())]
         verdicts = [
@@ -6669,7 +6765,7 @@ def _sparse_gqa_decode(core, kv, q, block_table, selected, req_idx, tpb, gate, p
         return None
     if (
         getattr(core, "tep_gqa_e4m3", False)
-        and _splitk_serves(core, q, kv.k, selected)
+        and (_splitk_serves(core, q, kv.k, selected) or _tep_gqa_rows32_serves(core, q, kv.k))
         and _e4m3_gqa_supports(q, kv.k, kv.v, block_table, selected, req_idx, tpb)
     ):
         return qsa_paged_sparse_gqa_e4m3_decode(

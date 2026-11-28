@@ -55,6 +55,9 @@ CASES = sorted(
         for cell in op.tep_finalize_allreduce.CELLS
     }
 )
+#: A launch built with 32-row slots (`build(max_rows=op.WIDE_MAX_ROWS)`): 5, 6 and 8 requests of
+#: four verify rows, and one request on the wider slot pitch.
+WIDE_CASES = ((4, False), (20, False), (24, False), (32, False))
 
 pytestmark = [
     pytest.mark.no_xdist,
@@ -202,10 +205,12 @@ def _rank_main(rank: int, port: int) -> None:
         device = torch.device("cuda", rank)
         gen = torch.Generator().manual_seed(20261125 + rank)
         rnd = random.Random(20261125)  # the same late rank on every rank
-        for early in (False, True):
-            finar = op.build(rank, use_pdl=True, early=early, with_shared=True)
-            for rows, shared in CASES:
-                tag = f"{rows} rows, shared={shared}, early={early}"
+        builds = [(early, op.MAX_ROWS, CASES) for early in (False, True)]
+        builds.append((True, op.WIDE_MAX_ROWS, WIDE_CASES))
+        for early, max_rows, cases in builds:
+            finar = op.build(rank, use_pdl=True, early=early, with_shared=True, max_rows=max_rows)
+            for rows, shared in cases:
+                tag = f"{rows} rows, shared={shared}, early={early}, slots of {max_rows} rows"
                 for slot in range(op.SLOTS):
                     ops_mine = _operands(gen, rank, rows, device, shared)
                     got = _launch(ops_mine, rows, slot, finar)
