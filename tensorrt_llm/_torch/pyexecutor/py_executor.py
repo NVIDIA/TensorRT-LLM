@@ -8644,7 +8644,8 @@ class PyExecutor:
                             scheduled_batch)
 
                 if defer_kv_close and (
-                        not self.kv_cache_manager._helper_releases or
+                        helper is None
+                        or not self.kv_cache_manager._helper_releases or
                         helper.num_pending(RELEASE) > helper_release_backlog):
                     # Closes left by the previous iteration's terminations; the
                     # host helper runs them in the GPU waits instead.
@@ -12517,6 +12518,9 @@ class PyExecutor:
         releases = (config.deferred_release_thread
                     and self._defer_generation_only_release)
         claim_ahead = config.context_claim_ahead
+        if not (releases or claim_ahead or config.context_prefetch_blocks):
+            self._kv_host_helper = None
+            return None
         mapping = self.dist.mapping
         if (releases or claim_ahead or config.context_prefetch_blocks) and (
                 mapping.has_cp() or
