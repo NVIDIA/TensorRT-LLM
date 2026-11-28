@@ -54,6 +54,10 @@ size_t setHostCopyThreadsForTesting(size_t numThreads) noexcept;
 //! Testing only: page tasks of host-side copy callbacks run by pool workers so far.
 [[nodiscard]] uint64_t hostCopyHelperTasksForTesting() noexcept;
 
+//! Testing only: a callback that spreads its tasks over the pool waits, up to \p timeoutSeconds (0: off), until a pool
+//! worker has claimed one before it claims any itself, so a test sees a helper take part deterministically.
+void setHostCopyHelperGateForTesting(double timeoutSeconds) noexcept;
+
 //! Process-wide: up to \p bytes of host memory for write-behind (0: off). With the async I/O pool running, a
 //! host-to-disk page write that fits completes once the page is copied there, and a pool worker writes the file
 //! afterwards; reads of the page are served from staging until then. Applies to writes issued from now on.

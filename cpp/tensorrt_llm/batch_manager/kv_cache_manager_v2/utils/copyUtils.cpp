@@ -479,6 +479,10 @@ constexpr size_t kMinHostCopyBytesPerThread = size_t{4} << 20;
 // Testing only: tasks run by pool workers rather than by callback threads.
 std::atomic<uint64_t> gHostCopyHelperTasks{0};
 
+// Testing only: how long a callback that posted a job to the pool waits for a pool worker to claim one of its tasks
+// before it claims any itself, in nanoseconds (0: it does not wait).
+std::atomic<int64_t> gHostCopyHelperGateNs{0};
+
 struct HostCopyJob
 {
     using Fn = bool (*)(void const* context, size_t task) noexcept;
@@ -660,7 +664,16 @@ size_t setHostCopyThreads(size_t numThreads) noexcept
             TLLM_LOG_WARNING("[kvCacheManagerV2Utils] pthread_atfork failed; a forked child may hang in a host copy");
             return gHostCopyThreads.load();
         }
-        pool = new (std::nothrow) HostCopyPool;
+        // `std::nothrow` covers only the allocation: the members' constructors (the job queue) may throw too. Either
+        // failure keeps the current width, as no pool was published.
+        try
+        {
+            pool = new (std::nothrow) HostCopyPool;
+        }
+        catch (std::exception const&)
+        {
+            pool = nullptr;
+        }
         if (pool == nullptr)
         {
             return gHostCopyThreads.load();
@@ -709,6 +722,16 @@ bool forEachHostCopyTask(size_t numTasks, ssize_t numBytes, Fn const& fn) noexce
     job->numTasks = numTasks;
     job->maxHelpers = width - 1;
     bool const posted = pool->post(job);
+    if (int64_t const gateNs = gHostCopyHelperGateNs.load(std::memory_order_relaxed); posted && gateNs > 0)
+    {
+        // Testing only: leave the first task to a pool worker, so that a test sees one take part whatever the OS
+        // scheduler does; the timeout only keeps a test from hanging.
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(gateNs);
+        while (job->next.load(std::memory_order_relaxed) == 0 && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::yield();
+        }
+    }
     job->work(/*helper=*/false);
     if (posted)
     {
@@ -1906,6 +1929,12 @@ size_t setHostCopyThreadsForTesting(size_t numThreads) noexcept
 uint64_t hostCopyHelperTasksForTesting() noexcept
 {
     return gHostCopyHelperTasks.load(std::memory_order_relaxed);
+}
+
+void setHostCopyHelperGateForTesting(double timeoutSeconds) noexcept
+{
+    gHostCopyHelperGateNs.store(
+        timeoutSeconds > 0 ? static_cast<int64_t>(timeoutSeconds * 1e9) : 0, std::memory_order_relaxed);
 }
 
 void configureAsyncDiskIo(size_t numThreads) noexcept
