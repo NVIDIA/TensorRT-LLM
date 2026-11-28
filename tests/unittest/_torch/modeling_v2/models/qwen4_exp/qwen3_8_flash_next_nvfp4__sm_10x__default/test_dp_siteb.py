@@ -334,7 +334,10 @@ def test_site_behind_a_folded_projection(monkeypatch):
     monkeypatch.setattr(
         M,
         "qwen4_exp_hc_up_gate_mean",
-        lambda low, up, y, c, tm=128, rstd=None: calls.append(("up", low, y, tm, rstd)) or "mixed",
+        lambda low, up, y, c, release_early=False, tm=128, rstd=None: calls.append(
+            ("up", low, y, release_early, tm, rstd)
+        )
+        or "mixed",
     )
     core = SimpleNamespace(_siteb=_st(), hc_lowrank=320, hc_count=4, eps=1e-6, dp_size=8)
     folded = M._SiteBFolded(torch.zeros(20, 16), "y", "ss")
@@ -342,7 +345,8 @@ def test_site_behind_a_folded_projection(monkeypatch):
     target = SimpleNamespace(core=core)
     hc, mixed, inject, fp4 = M.DecodeTarget._hc_moe_site(target, None, folded, None, L)
     assert hc is folded.hc and mixed == "mixed" and inject == "inj" and fp4 is None
-    assert calls == [("first", {"tm": 64}), ("up", "low", "y", 64, "r")]
+    # Without `DP_MOE_SITE_RELEASE_ENV` the up kernel releases at its end.
+    assert calls == [("first", {"tm": 64}), ("up", "low", "y", False, 64, "r")]
 
 
 @pytest.mark.skipif(

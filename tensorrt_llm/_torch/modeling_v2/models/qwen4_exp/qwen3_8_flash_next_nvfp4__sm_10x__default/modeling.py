@@ -3596,10 +3596,78 @@ def _siteb_site(core, folded: _SiteBFolded, L, st: _SiteB | None = None) -> tupl
     low, inject, rstd = qwen4_exp_hc_decode_tc_first_ss(
         folded.y, folded.ss, L.mhc_first, core.hc_lowrank, core.hc_count, core.eps, **st.first[rows]
     )
+    # `DP_MOE_SITE_RELEASE_ENV`: the up kernel releases its dependents before its own wait.
+    release = getattr(core, "moe_site_release", False)
     mixed = qwen4_exp_hc_up_gate_mean(
-        low, L.mhc_up, folded.y, core.hc_count, tm=st.up[rows], rstd=rstd
+        low, L.mhc_up, folded.y, core.hc_count, release_early=release, tm=st.up[rows], rstd=rstd
     )
     return folded.hc, mixed, inject, None
+
+
+#: Off by default (bitwise). At an attention-DP rank on SM103 (`_dp_decode_rank`) with PDL, on
+#: the Lamport transport (`DP_MOE_COMM_ENV`), a trunk decode step's MoE-side hyper-connection site
+#: runs its up kernel with `release_early` (`qwen4_exp_hc_up_gate_mean`: its TMA and normed warps
+#: issue `griddepcontrol.launch_dependents` just before their own waits), so the PDL launches
+#: behind it start while it runs instead of at its exit. Both forms of the site take it, on the
+#: switch alone: the fold behind a folded output projection (`_siteb_site`, the deferred-rstd form,
+#: `DP_OUT_PROJ_INJECT_ENV`) and the unfolded site (`_hc_site`, which then gives the up kernel
+#: `_hc_up_tile`'s releasing tile). The launches that can then run beside the up kernel each read
+#: `mixed`, and anything older, only after their own `griddepcontrol.wait`:
+#: - on the main stream, the owner's router of the packed gather (`_dp_pack_block`): `mid_rows_mm`
+#:   (its TMA warp streams the router weight before the wait and the rows after it) or the decode
+#:   router (`low_m_bf16_mm`'s FlashInfer kernels, which wait before reading their A; cuBLAS);
+#: - on the side stream, whose fork `_moe_block` records right behind the site (whenever the
+#:   shared expert is launched), the shared expert's first GEMM (cuBLAS; with the dense FP8 copies
+#:   `fp8_gemv` or `mid_rows_mm`, activation after the wait).
+#: The launch behind each of those is not a PDL launch (the packed gather, `silu_and_mul_rows`),
+#: so nothing further moves. Where the block keeps the bf16 gather, the main stream's launch
+#: behind the site is `F.pad` or the Lamport gather, neither a PDL launch. The same kernels on the
+#: same inputs: every value is bitwise the switch-off one. GB300 dep8 server
+#: (prototype of this switch, packed gather with the `mid` router, the fold at 1..24 requests a
+#: rank), device step: -0.088 / -0.094 ms at 16 requests a rank, -0.078 / -0.076 at 8 (two pairs
+#: each; 48 / 48 routers a step start before the up kernel ends, none without it). Read once,
+#: when the target is built.
+DP_MOE_SITE_RELEASE_ENV = "TRTLLM_QWEN4_EXP_DP_MOE_SITE_RELEASE"
+
+
+def _moe_site_release_build(core, device) -> bool:
+    """`DP_MOE_SITE_RELEASE_ENV`, read once at build after `_hc_tiles_build` and `_siteb_build`:
+    True at an attention-DP rank on SM103 with PDL on the Lamport transport, once the releasing
+    up kernels both MoE-site forms can launch are compiled (the stored-normed form at
+    `_hc_up_tile`'s releasing tiles; with the fold, its deferred-rstd form at the fold's tiles).
+    False where it is off. Set where it cannot take effect, or a kernel that does not compile: one
+    warning, False. Rank-local: no other rank depends on it."""
+    if not _switch(DP_MOE_SITE_RELEASE_ENV):
+        return False
+    why = None
+    if not _dp_decode_rank(core, device):
+        why = "it serves an attention-DP rank of a dep4 / dep8 group on SM103"
+    elif not _DECODE_PROJ_PDL:
+        why = "programmatic dependent launch is off (TRTLLM_ENABLE_PDL=0)"
+    elif _dp_moe_comm() == "nccl":
+        why = f"its dependents are those of the Lamport transport ({DP_MOE_COMM_ENV})"
+    if why is not None:
+        logger.warning(f"{DP_MOE_SITE_RELEASE_ENV} is set but ignored at this rank: {why}")
+        return False
+    st = getattr(core, "_siteb", None)
+    try:
+        variants = [(True, 128)] + ([(True, 64)] if core.hc_tiles else [])
+        hc_up_precompile(core.hc_count, core.hidden, core.hc_lowrank, device, variants)
+        if st is not None:
+            ss = [(True, tm) for tm in sorted(set(st.up.values()))]
+            hc_up_precompile(core.hc_count, core.hidden, core.hc_lowrank, device, ss, ss=True)
+    except Exception as e:  # noqa: BLE001 -- an opt-in form declines rather than stop the load
+        logger.warning(
+            f"{DP_MOE_SITE_RELEASE_ENV}: the releasing up kernel did not compile at rank "
+            f"{core.dp_rank} ({type(e).__name__}: {str(e)[:300]}); the MoE sites keep the "
+            "end-of-kernel release"
+        )
+        return False
+    logger.info(
+        f"MoE-site up kernel releases early ({DP_MOE_SITE_RELEASE_ENV}): rank {core.dp_rank} of "
+        f"{core.dp_size}, unfolded site" + (", site-B fold" if st is not None else "")
+    )
+    return True
 
 
 #: Switch, on by default: at a dep4 / dep8 rank on SM103 (`_dp_decode_rank`) two launch orders
@@ -4687,6 +4755,7 @@ def _decode_forms(core) -> str:
             "out-proj gdn rows": rows(out["gdn_out"] if out else None),
             "out-proj attn rows": rows(out["attn_o"] if out else None),
             "out-proj inject rows": rows(getattr(getattr(core, "_siteb", None), "gemm", None)),
+            "moe site release": getattr(core, "moe_site_release", False),
             "siteb plan32 rows": list(getattr(getattr(core, "_siteb", None), "plan32", ())),
             "grouped gqa from requests": core.dp_gqa_min_requests,
             "cluster top-k up to rows": core.dp_topk_cluster_rows,
@@ -5164,6 +5233,8 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         # the trunk loop hands the next output projection (`_siteb_arm`).
         self._siteb = None
         self._siteb_pending = None
+        # `DP_MOE_SITE_RELEASE_ENV` (opt-in), settled after load.
+        self.moe_site_release = False
         # The requests from which the grouped sparse GQA serves a step (`DP_GQA_MIN_REQUESTS_ENV`).
         self.dp_gqa_min_requests = _dp_gqa_min_requests(self)
         # The trunk verify step's bitmap-union sparse GQA floor, 0 = off (`DP_GQA_BITMAP_ENV`).
@@ -5413,6 +5484,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             self._out_proj = _out_proj_build(self, device)
             self._draft_o = _draft_o_build(self, device)
             self._siteb = _siteb_build(self, device)
+            self.moe_site_release = _moe_site_release_build(self, device)
             self.dp_scores_early = _dp_scores_early(self, device)
             self.topk_cowrite = _topk_cowrite_build(self, device)
             self._draft_moe_tactics = _draft_moe_tactics_build(self, device)
@@ -7310,10 +7382,11 @@ def _hc_mixer(core, normed, first, up, with_inject, release: bool = False):
     """One hyper-connection mixer from the site's normed stream: `_hc_first`, then the up
     projection with the sigmoid gate and the stream mean in its epilogue. Returns
     `(mixed, inject)`; `inject` is None without `with_inject` (the stack-final mixer).
-    `release` (`DP_INPROJ_RELEASE_ENV`, trunk site A only): the up kernel releases its
-    dependents before its own wait; the caller answers for the launch after it (one that reads
-    `mixed` after its own wait). With `core.hc_tiles` the up kernel runs on 64-row tiles at
-    `_HC_TILE64_ROWS` rows, and at `_HC_UP2_ROWS` rows unless it releases (bitwise)."""
+    `release` (`DP_INPROJ_RELEASE_ENV` at trunk site A, `DP_MOE_SITE_RELEASE_ENV` at the MoE
+    site): the up kernel releases its dependents before its own wait; the caller answers for the
+    launches after it (ones that read `mixed` after their own wait). With `core.hc_tiles` the up
+    kernel runs on 64-row tiles at `_HC_TILE64_ROWS` rows, and at `_HC_UP2_ROWS` rows unless it
+    releases (bitwise)."""
     low, inject = _hc_first(core, normed, first, with_inject)
     tm = _hc_up_tile(core, normed.shape[0], release)
     if tm == 128 and not release:
@@ -11895,9 +11968,9 @@ class DecodeTarget:
         block output itself; with the top-k pair `block_out` is the runner's permuted FC2 rows
         and that kernel also forms their finalize.
 
-        `release` (`DP_INPROJ_RELEASE_ENV`, an attention-DP rank's trunk site A): the mixer's up
-        kernel releases its dependents before its wait; only the inject-norm route takes it, the
-        one an attention-DP rank runs."""
+        `release` (`DP_INPROJ_RELEASE_ENV` at an attention-DP rank's trunk site A,
+        `DP_MOE_SITE_RELEASE_ENV` at its MoE site): the mixer's up kernel releases its dependents
+        before its wait; only the inject-norm route takes it, the one an attention-DP rank runs."""
         core = self.core
         gate_logits, shared, topk_w, topk_rows = moe if moe is not None else (None,) * 4
         n_cols = core.hc_lowrank + (core.hc_count if with_inject else 0)
@@ -12478,8 +12551,16 @@ class DecodeTarget:
             # `DP_OUT_PROJ_INJECT_ENV`: the block's output projection injected already.
             return _siteb_site(core, block_out, L)
         if core.dp_size > 1:
+            # `DP_MOE_SITE_RELEASE_ENV`: the same switch as the fold's, nothing else.
             hc, mixed, inject = self._hc_site(
-                hc, block_out, inject, L.mhc_norm, L.mhc_first, L.mhc_up, True
+                hc,
+                block_out,
+                inject,
+                L.mhc_norm,
+                L.mhc_first,
+                L.mhc_up,
+                True,
+                release=getattr(core, "moe_site_release", False),
             )
             return hc, mixed, inject, None
         n_cols = core.hc_lowrank + core.hc_count

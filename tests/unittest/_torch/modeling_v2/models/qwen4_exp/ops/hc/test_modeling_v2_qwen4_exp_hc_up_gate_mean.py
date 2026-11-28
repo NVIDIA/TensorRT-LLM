@@ -169,3 +169,34 @@ def test_rstd_form_graph_replay() -> None:
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(out, op(low, up, normed, c, tm=64, rstd=rstd))
+
+
+@pytest.mark.parametrize("tm", [64, 128])
+@pytest.mark.parametrize("rows", list(range(4, 145, 4)))
+def test_rstd_form_release_is_bitwise(rows, tm) -> None:
+    """The deferred-rstd form with `release_early` gives the non-releasing form's bits at every
+    row count the site-B fold serves (4 rows a request up to 144), on either tile, eagerly and
+    replayed from a CUDA graph on fresh operands; replays of one input agree."""
+    if tm == 64 and rows > 128:
+        pytest.skip("64-row tiles serve up to 128 rows")
+    low, up, normed, c = _build(dict(rows=rows), seed=4500 + rows)
+    rstd = _rstd(rows, c, 4500 + rows)
+    ref = op(low, up, normed, c, tm=tm, rstd=rstd)
+    got = op(low, up, normed, c, release_early=True, tm=tm, rstd=rstd)
+    torch.cuda.synchronize()
+    assert torch.equal(ref, got)
+    static = [low.clone(), normed.clone(), rstd.clone()]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = op(static[0], up, static[1], c, release_early=True, tm=tm, rstd=static[2])
+    for k in range(3):
+        fresh, _, fresh_n, _ = _build(dict(rows=rows), seed=4600 + 4 * rows + k)
+        for t, f in zip(static, (fresh, fresh_n, _rstd(rows, c, 4600 + 4 * rows + k))):
+            t.copy_(f)
+        graph.replay()
+        torch.cuda.synchronize()
+        first = out.clone()
+        assert torch.equal(first, op(static[0], up, static[1], c, tm=tm, rstd=static[2]))
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(first, out)

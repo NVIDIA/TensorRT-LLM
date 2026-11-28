@@ -24,7 +24,10 @@ statements as with the defaults.
 The deferred-rstd form (`rstd=`, compile-time `ss`): the staged stream is
 `y = bf16(hc * (1 + w))`, a site's stream before its rstd, and the epilogue multiplies each
 element by its `(row, stream)` rstd (fp32 `[rows, C]`, written by the first projection's own
-deferred-rstd form and read after this kernel's waits) where the default reads `normed`.
+deferred-rstd form and read after this kernel's waits) where the default reads `normed`. It
+takes `release_early` as the default form does: the epilogue warps read `rstd` only after the
+accumulator they consume, which the MMA forms from the stages the TMA warp loads after its
+wait, so the trigger moves none of its reads.
 """
 
 from __future__ import annotations
@@ -234,9 +237,11 @@ class HcUpGateMeanKernel:
         ss: bool = False,
     ):
         assert block_h in (32, 64) and hidden % block_h == 0 and rank % 64 == 0
-        # The deferred-rstd form: bf16 out only, four epilogue warps, no early release.
+        # The deferred-rstd form: bf16 out only, four epilogue warps. It may release early: the
+        # trigger sits in the TMA and normed warps, before their waits, as in the default form,
+        # and the epilogue reads `rstd` behind the accumulator (after the TMA warp's wait).
         self.ss = bool(ss)
-        assert not (self.ss and (fp4 or wide or release_early)), "ss: the plain bf16 kernel"
+        assert not (self.ss and (fp4 or wide)), "ss: the plain bf16 kernel"
         assert not (wide and fp4), "the NVFP4 epilogue stores 32-column rows"
         assert tm in (64, 128) and not (tm == 64 and (wide or fp4)), "64-row tiles: bf16, 4 warps"
         self.tm = tm
@@ -1060,6 +1065,14 @@ class Qwen4ExpHcUpGateMean(OpWrapper):
                 (144, 128, "deferred rstd, two 128-row tiles, 144 rows: the fold's last"),
             )
         )
+        # ... releasing early (`DP_MOE_SITE_RELEASE_ENV`).
+        + tuple(
+            Cell(why=why, spec=dict(rows=t, tm=tm, ss=True, release_early=True))
+            for t, tm, why in (
+                (32, 64, "deferred rstd, releasing early, 32 rows: dep8 at 8 requests a rank"),
+                (96, 64, "deferred rstd, releasing early, two 64-row tiles, 96 rows: dep8 at 24"),
+            )
+        )
         # The tp4 / tep4 / dep4 target: the mixer runs on the full 4 x 2560
         # residual on every rank, so only the row count moves per member.
         + tuple(
@@ -1099,7 +1112,8 @@ class Qwen4ExpHcUpGateMean(OpWrapper):
     `rstd` (fp32 `[>= T rounded up to tm, C]`): `normed` is the stream before its rstd and
     the epilogue multiplies each element by its (row, stream) rstd in fp32; the reference
     applies it unrounded. Cells at 20 / 64 / 80 rows on 64-row tiles and 144 rows on 128-row
-    tiles, the row counts of the call site.
+    tiles, the row counts of the call site; at 32 and 96 rows on 64-row tiles also with
+    `release_early`.
 
     Certified: bf16 at the checkpoint's 4 x 2560, rank 320, at 1 and 32 rows
     (part of one tile), 128 (one full tile), 1024, 8192, 16384 and 16390 rows
@@ -1170,7 +1184,7 @@ class Qwen4ExpHcUpGateMean(OpWrapper):
         assert tm in (64, 128) and not (tm == 64 and wide), "tm: 128, or 64 without `wide`"
         rows, rank = low.shape
         if rstd is not None:
-            assert not (wide or release_early), "rstd: the plain kernel"
+            assert not wide, "rstd: the four-warp epilogue"
             assert rstd.dtype == torch.float32 and rstd.is_contiguous(), "fp32 contiguous rstd"
             assert rstd.shape[0] >= -(-rows // tm) * tm and rstd.shape[1] == hc_count, (
                 "rstd [>= rows rounded up to tm, C]"
