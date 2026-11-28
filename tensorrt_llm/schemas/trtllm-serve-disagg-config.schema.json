@@ -6017,8 +6017,20 @@
             "properties": {
               "copy_stream_busy_skip": {
                 "maximum": 0
+              },
+              "disk_cache_size": {
+                "exclusiveMinimum": 0,
+                "type": "integer"
+              },
+              "use_kv_cache_manager_v2": {
+                "not": {
+                  "const": false
+                }
               }
-            }
+            },
+            "required": [
+              "disk_cache_size"
+            ]
           }
         },
         {

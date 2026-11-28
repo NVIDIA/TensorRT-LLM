@@ -271,10 +271,18 @@ def _cross_field_rules(definitions: dict) -> None:
                 )
                 for name in ("context_claim_ahead", "context_prefetch_blocks")
             ),
-            # validate_disk_cache_config(): a page_staging_depth above 1 refuses busy-stream skipping.
+            # validate_disk_cache_config(): a page_staging_depth above 1 needs a disk tier on KVCacheManagerV2 and
+            # refuses busy-stream skipping. A depth of 1 needs neither.
             when(
                 _is_set_to("page_staging_depth", {"type": "integer", "minimum": 2}),
-                {"properties": {"copy_stream_busy_skip": {"maximum": 0}}},
+                {
+                    "required": ["disk_cache_size"],
+                    "properties": {
+                        "copy_stream_busy_skip": {"maximum": 0},
+                        "disk_cache_size": {"type": "integer", "exclusiveMinimum": 0},
+                        "use_kv_cache_manager_v2": {"not": {"const": False}},
+                    },
+                },
             ),
             when(
                 _is_set_to("remote_cache_config", _is_set_to("level", {"type": "object"})),
