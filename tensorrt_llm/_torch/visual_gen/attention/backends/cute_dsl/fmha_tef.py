@@ -117,6 +117,9 @@ QUERY_SCALE_FITS = (0.9375, 1.0625)
 # Balanced operands: the query statistics (center and largest magnitude) come from every
 # ceil(S_q / QUERY_SAMPLES)-th query.
 QUERY_SAMPLES = 512
+# Tiles of 128 query rows per CTA from which the queries are packed with the rotation on the
+# tensor cores (TefPrepareQueriesMMA).
+QUERY_PACK_MIN_TILES = 16
 # Key bias in the values: rows behind the value channels of a key tile; the first two hold the
 # two E4M3 digits of V8_SCALE times the key's weight factor, the others are zero.
 SUM_ROWS = 16
@@ -1173,7 +1176,18 @@ def tef_prepare(
         pair_moments = empty(
             (heads_k, group + 1, 3, HEAD_DIM // 2) if balanced else (4,), torch.float32
         )
-        key = (group, _get_gpu_arch(device), True, balanced, v3)
+        # The queries are packed with the rotation on the tensor cores when every CTA of that
+        # kernel (one per SM, shared by the KV heads) gets enough tiles: with fewer it only
+        # keeps the SMs from the kernels of the second stream (measured break-even on GB200).
+        query_pack_ctas = 1
+        queries_on_tensor_cores = False
+        if balanced:
+            query_pack_ctas = max(
+                1, torch.cuda.get_device_properties(device).multi_processor_count // heads_k
+            )
+            query_tiles_per_cta = group * -(-num_queries // TILE) // query_pack_ctas
+            queries_on_tensor_cores = query_tiles_per_cta >= QUERY_PACK_MIN_TILES
+        key = (group, _get_gpu_arch(device), True, balanced, v3, queries_on_tensor_cores)
         kernels = _PREPARE_CACHE.get(key)
         # Once the centers are known, the keys and the values (and their repacking) depend on
         # nothing the queries produce: they run on a second stream, joined before returning.
@@ -1374,10 +1388,25 @@ def tef_prepare(
                 ),
                 (
                     "queries",
-                    (lambda: fmha_tef_prepare.TefPrepareBalancedQueries(group))
+                    (lambda: fmha_tef_prepare.TefPrepareQueriesMMA(group))
+                    if queries_on_tensor_cores
+                    else (lambda: fmha_tef_prepare.TefPrepareBalancedQueries(group))
                     if balanced
                     else (lambda: fmha_tef_prepare.TefPrepareQueries(group, seed=False)),
                     (
+                        _cute_view(q[b]),
+                        words(q4[b]),
+                        words(q_sf[b]),
+                        _cute_view(q_mult[b]),
+                        _cute_view(q_mean),
+                        *maxima,
+                        _cute_view(basis),
+                        q_size,
+                        query_pack_ctas,
+                        stream,
+                    )
+                    if queries_on_tensor_cores
+                    else (
                         _cute_view(q[b]),
                         words(q4[b]),
                         words(q_sf[b]),

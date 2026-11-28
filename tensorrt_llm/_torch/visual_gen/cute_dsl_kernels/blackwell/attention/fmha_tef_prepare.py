@@ -2219,6 +2219,397 @@ class TefPrepareKeyCenters(_RotatedStatisticsMMA):
         ).launch(grid=[ctas_per_head, key_heads, 1], block=[self.threads, 1, 1], stream=stream)
 
 
+class TefPrepareQueriesMMA(_HeadStatistics):
+    """Packs the query rows of balanced operands (codes, scales and score multiplier per row,
+    as TefPrepareBalancedQueries up to the rounding of the rotation) with the rotation on the
+    tensor cores: per 128-row tile X of a query head, X M^T in tensor memory, a TMEM lane per
+    row and the rotated channels in packed order (16 columns per NVFP4 block). M is the
+    rotation of the head's KV head (pair transform, then normalized Hadamard) with its rows in
+    packed order, the sum of `splits` BF16 matrices.
+
+    A grid of (CTAs per KV head, KV heads): the CTAs of a KV head share the tiles of its query
+    heads. `packers` groups of 4 warps pack the tiles of the CTA in turn (a thread per row),
+    the next warp issues the products, the last one loads the tiles."""
+
+    group_threads = 128
+    # Groups of packing warps: as many accumulators in tensor memory.
+    packers = 4
+    mma_warp = 4 * packers
+    load_warp = mma_warp + 1
+    threads = 32 * (load_warp + 1)
+
+    def __init__(self, group: int, splits: int = 2, stages: int = 4):
+        self.group = group
+        self.splits = splits
+        self.stages = stages
+
+    @cute.jit
+    def __call__(
+        self,
+        q: cute.Tensor,
+        q4: cute.Tensor,
+        q_sf: cute.Tensor,
+        q_mult: cute.Tensor,
+        q_mean: cute.Tensor,
+        q_max: cute.Tensor,
+        k_max: cute.Tensor,
+        basis: cute.Tensor,
+        problem_size: tuple[Int32, Int32],
+        ctas_per_head: Int32,
+        stream: cuda.CUstream,
+    ):
+        """The arguments of `TefPrepareBalancedQueries` (q4 and q_sf as 32-bit words); q_mean
+        holds the same center for the query heads of a KV head."""
+        num_rows, num_heads = problem_size
+        bf16 = cutlass.BFloat16
+        tiler = (ROWS_PER_CTA, HEAD_DIM, HEAD_DIM)
+        mma = sm100_utils.make_trivial_tiled_mma(
+            bf16,
+            OperandMajorMode.K,
+            OperandMajorMode.K,
+            Float32,
+            tcgen05.CtaGroup.ONE,
+            tiler[:2],
+        )
+        x_layout = sm100_utils.make_smem_layout_a(mma, tiler, bf16, self.stages)
+        m_layout = sm100_utils.make_smem_layout_b(mma, tiler, bf16, self.splits)
+        view = cute.make_tensor(
+            q.iterator,
+            cute.make_layout(
+                (num_rows, HEAD_DIM, num_heads), stride=(num_heads * HEAD_DIM, 1, HEAD_DIM)
+            ),
+        )
+        tma_atom, tma_x = cute.nvgpu.make_tiled_tma_atom_A(
+            cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE),
+            view,
+            cute.slice_(x_layout, (None, None, None, 0)),
+            tiler,
+            mma,
+        )
+        self.tiler = tiler
+        self.kernel(
+            mma,
+            x_layout,
+            m_layout,
+            tma_atom,
+            tma_x,
+            q4,
+            q_sf,
+            q_mult,
+            q_mean,
+            q_max,
+            k_max,
+            basis,
+            num_rows,
+            num_heads,
+        ).launch(
+            grid=[ctas_per_head, num_heads // self.group, 1],
+            block=[self.threads, 1, 1],
+            stream=stream,
+        )
+
+    def tmem_chunks(self, accs, tid, columns: int):
+        """The copy of `columns` columns of a row of an accumulator to registers, by the
+        thread of the row: the copy, its source (indexed (..., 0, chunk, accumulator)), the
+        shape of its fragment and the thread's row in the tile."""
+        atom = cute.make_copy_atom(
+            tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(columns)), Float32
+        )
+        chunks = cute.flat_divide(accs[((None, None), 0, 0, None)], (ROWS_PER_CTA, columns))
+        copy = tcgen05.make_tmem_copy(atom, chunks[(None, None, 0, 0, 0)])
+        thr_copy = copy.get_slice(tid % self.group_threads)
+        coords = thr_copy.partition_D(
+            cute.flat_divide(
+                cute.make_identity_tensor((ROWS_PER_CTA, HEAD_DIM)), (ROWS_PER_CTA, columns)
+            )
+        )
+        first = coords[(None, None, None, 0, 0)]
+        return copy, thr_copy.partition_S(chunks), first.shape, first[0][0]
+
+    def block_values(self, copy, source, shape, s_packed, block: int, packer):
+        """The 16 centered, rotated values of NVFP4 block `block` of the thread's row."""
+        frag = cute.make_rmem_tensor(shape, Float32)
+        cute.copy(copy, source[(None, None, None, 0, block, packer)], frag)
+        center = cute.make_rmem_tensor(SF_VEC, Float32)
+        center.store(
+            cute.make_tensor(s_packed.iterator + block * SF_VEC, cute.make_layout(SF_VEC)).load()
+        )
+        return [frag[j] - center[j] for j in range(SF_VEC)]
+
+    @cute.kernel
+    def kernel(
+        self,
+        mma: cute.TiledMma,
+        x_layout: cute.ComposedLayout,
+        m_layout: cute.ComposedLayout,
+        tma_atom: cute.CopyAtom,
+        tma_x: cute.Tensor,
+        q4: cute.Tensor,
+        q_sf: cute.Tensor,
+        q_mult: cute.Tensor,
+        q_mean: cute.Tensor,
+        q_max: cute.Tensor,
+        k_max: cute.Tensor,
+        basis: cute.Tensor,
+        num_rows: Int32,
+        num_heads: Int32,
+    ):
+        tid, _, _ = cute.arch.thread_idx()
+        cta, kv_head, _ = cute.arch.block_idx()
+        ctas, _, _ = cute.arch.grid_dim()
+        warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        lane = tid % 32
+        group = self.group
+        tiles = (num_rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA
+        items = group * tiles
+        # This CTA takes the work items cta, cta + ctas, ...: tile item % tiles of query head
+        # item // tiles of the KV head.
+        count = (items - cta + ctas - 1) // ctas
+
+        @cute.struct
+        class Storage:
+            x_mbar: cute.struct.MemRange[cutlass.Int64, self.stages * 2]
+            acc_mbar: cute.struct.MemRange[cutlass.Int64, 2 * self.packers]
+            tmem_holding: Int32
+
+        smem = utils.SmemAllocator()
+        storage = smem.allocate(Storage)
+        sX = smem.allocate_tensor(
+            cutlass.BFloat16, x_layout.outer, byte_alignment=1024, swizzle=x_layout.inner
+        )
+        sM = smem.allocate_tensor(
+            cutlass.BFloat16, m_layout.outer, byte_alignment=1024, swizzle=m_layout.inner
+        )
+        s_coef = smem.allocate_tensor(Float32, cute.make_layout(2 * HEAD_DIM), byte_alignment=16)
+        s_center = smem.allocate_tensor(Float32, cute.make_layout(HEAD_DIM), byte_alignment=16)
+        s_packed = smem.allocate_tensor(Float32, cute.make_layout(HEAD_DIM), byte_alignment=16)
+
+        if warp == self.load_warp:
+            cpasync.prefetch_descriptor(tma_atom)
+        x_producer, x_consumer = pipeline.PipelineTmaUmma.create(
+            num_stages=self.stages,
+            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
+            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
+            tx_count=ROWS_PER_CTA * HEAD_DIM * 2,
+            barrier_storage=storage.x_mbar.data_ptr(),
+            defer_sync=True,
+        ).make_participants()
+        # An accumulator per group of packing warps: the groups take the tiles in turn.
+        acc_producer, acc_consumer = pipeline.PipelineUmmaAsync.create(
+            num_stages=self.packers,
+            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
+            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, self.group_threads),
+            barrier_storage=storage.acc_mbar.data_ptr(),
+            defer_sync=True,
+        ).make_participants()
+        build_threads = self.packers * self.group_threads + 32
+        tmem = utils.TmemAllocator(
+            storage.tmem_holding.ptr,
+            barrier_for_retrieve=pipeline.NamedBarrier(barrier_id=1, num_threads=build_threads),
+            allocator_warp_id=0,
+            num_allocated_columns=cute.arch.get_max_tmem_alloc_cols("sm_100"),
+        )
+        pipeline_init_arrive(is_relaxed=True)
+        pipeline_init_wait()
+        build_barrier = pipeline.NamedBarrier(barrier_id=2, num_threads=build_threads)
+        thr_mma = mma.get_slice(0)
+        acc_shape = mma.partition_shape_C(self.tiler[:2])
+        acc_fake = mma.make_fragment_C(cute.append(acc_shape, self.packers))
+
+        if warp == self.load_warp:
+            gX = cute.local_tile(tma_x, cute.slice_(self.tiler, (None, 0, None)), (None, None, None))
+            tXsX, tXgX = cpasync.tma_partition(
+                tma_atom,
+                0,
+                cute.make_layout(1),
+                cute.group_modes(sX, 0, 3),
+                cute.group_modes(thr_mma.partition_A(gX), 0, 3),
+            )
+            for n in cutlass.range(count, unroll=1):
+                item = cta + n * ctas
+                member = item // tiles
+                handle = x_producer.acquire_and_advance()
+                cute.copy(
+                    tma_atom,
+                    tXgX[(None, item - member * tiles, 0, kv_head * group + member)],
+                    tXsX[(None, handle.index)],
+                    tma_bar_ptr=handle.barrier,
+                )
+            x_producer.tail()
+
+        if warp <= self.mma_warp:
+            if warp < self.mma_warp:
+                tmem.allocate(cute.arch.get_max_tmem_alloc_cols("sm_100"))
+            # The factors of the even and the odd rows of the rotation: M[r][c] =
+            # H[r][c0] (P[c0][c] + (-1)^r P[c1][c]) / sqrt(128), c0 and c1 = c0 + 1 the pair of
+            # c, P the pair transform: P[c'][c'] = first[c'], P[c'][c' ^ 1] = second[c'].
+            first = kv_head * 4 * HEAD_DIM
+            if tid < HEAD_DIM:
+                c = tid
+                c0 = c - c % 2
+                even = c % 2 == 0
+                same = cutlass.select_(even, basis[first + c0], basis[first + HEAD_DIM + c0])
+                other = cutlass.select_(
+                    even, basis[first + HEAD_DIM + c0 + 1], basis[first + c0 + 1]
+                )
+                norm = Float32(1.0 / math.sqrt(HEAD_DIM))
+                s_coef[c] = (same + other) * norm
+                s_coef[HEAD_DIM + c] = (same - other) * norm
+            # The rotated center of the KV head's query heads.
+            if warp == 1:
+                rotated = _hadamard_warp(
+                    [q_mean[kv_head * group * HEAD_DIM + 4 * lane + j] for j in range(4)], lane
+                )
+                for j in cutlass.range_constexpr(4):
+                    s_center[4 * lane + j] = rotated[j]
+            tmem.wait_for_alloc()
+            build_barrier.arrive_and_wait()
+            if tid < HEAD_DIM:
+                # Packed position n holds rotated channel 8 (n % 16) + n // 16.
+                channel = 8 * (tid % SF_VEC) + tid // SF_VEC
+                s_packed[tid] = s_center[channel]
+                factors = s_coef.iterator + (channel % 2) * HEAD_DIM
+                for kb in cutlass.range(HEAD_DIM // 16, unroll=1):
+                    base = cute.arch.popc(channel & (16 * kb))
+                    words = [cute.make_rmem_tensor(8, Int32) for _ in range(self.splits)]
+                    for w in cutlass.range_constexpr(8):
+                        flip = ((cute.arch.popc(channel & (2 * w)) + base) & 1) == 1
+                        sign = cutlass.select_(flip, Float32(-1.0), Float32(1.0))
+                        parts = _split_words(
+                            sign * factors[16 * kb + 2 * w],
+                            sign * factors[16 * kb + 2 * w + 1],
+                            self.splits,
+                        )
+                        for s in cutlass.range_constexpr(self.splits):
+                            words[s][w] = parts[s]
+                    for s in cutlass.range_constexpr(self.splits):
+                        sM[((tid, None), 0, kb, s)].store(
+                            cute.make_tensor(
+                                cute.recast_ptr(words[s].iterator, dtype=cutlass.BFloat16),
+                                cute.make_layout(16),
+                            ).load()
+                        )
+            cute.arch.fence_proxy("async.shared", space="cta")
+            build_barrier.arrive_and_wait()
+
+        if warp == self.mma_warp:
+            accs = cute.make_tensor(tmem.retrieve_ptr(Float32), acc_fake.layout)
+            tCrX = mma.make_fragment_A(sX)
+            tCrM = mma.make_fragment_B(sM)
+            for n in cutlass.range(count, unroll=1):
+                x_handle = x_consumer.wait_and_advance()
+                acc_handle = acc_producer.acquire_and_advance()
+                acc = accs[(None, None, None, acc_handle.index)]
+                mma.set(tcgen05.Field.ACCUMULATE, False)
+                for s in cutlass.range_constexpr(self.splits):
+                    for kb in cutlass.range_constexpr(HEAD_DIM // 16):
+                        cute.gemm(
+                            mma,
+                            acc,
+                            tCrX[(None, None, kb, x_handle.index)],
+                            tCrM[(None, None, kb, s)],
+                            acc,
+                        )
+                        mma.set(tcgen05.Field.ACCUMULATE, True)
+                x_handle.release()
+                acc_handle.commit()
+            acc_producer.tail()
+
+        if warp < self.mma_warp:
+            tmem_ptr = tmem.retrieve_ptr(Float32)
+            accs = cute.make_tensor(tmem_ptr, acc_fake.layout)
+            packer = warp // 4
+            # Loads of one NVFP4 block: wider ones cost more in registers than they save.
+            block_copy, block_src, block_shape, in_tile = self.tmem_chunks(accs, tid, SF_VEC)
+            key_factor = _float(
+                (127 + _pow2_ceil_exponent(cute.arch.fmax(k_max[kv_head], Float32(1e-30)))) << 23
+            )
+            keys_take = self.keys_take(q_max, key_factor, kv_head, group)
+            for skipped in cutlass.range_constexpr(1, self.packers):
+                if packer >= skipped:
+                    acc_consumer.advance()
+            for n in cutlass.range(packer, count, self.packers, unroll=1):
+                item = cta + n * ctas
+                member = item // tiles
+                tile = item - member * tiles
+                head = kv_head * group + member
+                row = tile * ROWS_PER_CTA + in_tile
+                valid = row < num_rows
+                acc_handle = acc_consumer.wait()
+                # The largest magnitude of the centered, rotated row.
+                top = Float32(0.0)
+                for b in cutlass.range_constexpr(HEAD_DIM // SF_VEC):
+                    top = cute.arch.fmax(
+                        top, _max_abs(self.block_values(block_copy, block_src, block_shape, s_packed, b, packer))
+                    )
+                factor = cute.arch.fmax(top, Float32(1e-30))
+                steps = Float32(self.steps_unit) * factor * key_factor
+                exponent = ((_bits(steps) >> 23) & 0xFF) - 127
+                out = ROW_MULT_BITS - exponent
+                out = cutlass.select_(out < 0, Int32(0), out)
+                out = cutlass.select_(out > 60, Int32(60), out)
+                fold = _float((127 + keys_take - out) << 23)
+                steps = steps * _float((127 + out) << 23)
+                to_operand = fold / factor
+                dst = q4.iterator + (row * num_heads + head) * (HEAD_DIM // 4)
+                norm_in = Float32(0.0)
+                norm_out = Float32(0.0)
+                scales0 = Int32(0)
+                scales1 = Int32(0)
+                tile_words = head * tiles * (ROWS_PER_CTA * 4) + tile * (ROWS_PER_CTA * 4)
+                sf_word = tile_words + (in_tile % 32) * 4 + in_tile // 32
+                for half in cutlass.range_constexpr(2):
+                    for pair in cutlass.range_constexpr(2):
+                        codes0 = []
+                        codes1 = []
+                        for k in cutlass.range_constexpr(2):
+                            values = self.block_values(
+                                block_copy,
+                                block_src,
+                                block_shape,
+                                s_packed,
+                                4 * half + 2 * pair + k,
+                                packer,
+                            )
+                            norm_in = norm_in + _sum_squares(values)
+                            c0, c1, sf0, sf1, totals = _fit_left_block(
+                                _times(values, to_operand)
+                            )
+                            norm_out = norm_out + _sum_squares(totals)
+                            codes0 += c0
+                            codes1 += c1
+                            scales0 = scales0 | (sf0[0] << (8 * (2 * pair + k)))
+                            scales1 = scales1 | (sf1[0] << (8 * (2 * pair + k)))
+                        if valid:
+                            at = dst + 4 * half * 2 + 4 * pair
+                            _store_words(at, codes0)
+                            _store_words(at + HEAD_DIM // 8, codes1)
+                    # Scale word w of a row holds the bytes of blocks 4 * (w % 2) .. + 3 of the
+                    # first (w < 2) or second NVFP4 block of each pair.
+                    q_sf[sf_word + half * ROWS_PER_CTA] = cutlass.select_(valid, scales0, Int32(0))
+                    q_sf[sf_word + (2 + half) * ROWS_PER_CTA] = cutlass.select_(
+                        valid, scales1, Int32(0)
+                    )
+                    scales0 = Int32(0)
+                    scales1 = Int32(0)
+                from_operand = factor / fold
+                gain = _sqrt(
+                    norm_in / cute.arch.fmax(norm_out * from_operand * from_operand, Float32(1e-30))
+                )
+                mult = cute.arch.fmax(_round_even(steps * gain), Float32(1.0))
+                if valid:
+                    q_mult[row * num_heads + head] = mult
+                cute.arch.fence_view_async_tmem_load()
+                acc_handle.release()
+                acc_consumer.advance(self.packers)
+            # Both groups are done with tensor memory before it is freed.
+            pipeline.NamedBarrier(
+                barrier_id=3, num_threads=self.packers * self.group_threads
+            ).arrive_and_wait()
+            tmem.relinquish_alloc_permit()
+            tmem.free(tmem_ptr)
+
+
 class TefPrepareKeyStatistics(TefPrepareRotatedStatistics):
     """The rotated statistics of the keys and, per KV head, the two ends of the products of
     its keys with `share` of the mean query of its group of `group` query heads."""

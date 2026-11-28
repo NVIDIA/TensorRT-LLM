@@ -826,6 +826,43 @@ def test_prepare_kernels_with_key_bias_in_values_are_repeatable() -> None:
         assert torch.equal(getattr(first, name), getattr(second, name)), name
 
 
+@pytest.mark.parametrize(
+    "shape", [(1, 1100, 200, 64, 8), (2, 300, 520, 4, 2), (1, 70, 1, 2, 1), (1, 257, 129, 6, 2)]
+)
+def test_prepare_packs_queries_on_tensor_cores(shape, monkeypatch) -> None:
+    """Large problems pack the queries with the rotation on the tensor cores, whose
+    coefficients are rounded to two BF16 values each: the same operands as from the kernel
+    that rotates on the CUDA cores, up to rare changes of a code or a scale."""
+    _require_blackwell()
+    from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl import fmha_tef
+
+    q, k, v = _inputs("gaussian", *shape, seed=12)
+    want = tef_prepare(q, k, v, bias_in_values=True, v3=True)
+    torch.cuda.synchronize()
+    monkeypatch.setattr(fmha_tef, "QUERY_PACK_MIN_TILES", 0)
+    got, again = (tef_prepare(q, k, v, bias_in_values=True, v3=True) for _ in range(2))
+    torch.cuda.synchronize()
+    for name in ("q4", "q_sf", "q_mult"):
+        assert torch.equal(getattr(got, name), getattr(again, name)), name
+    for name in ("k4", "k_sf", "v4", "v_scale", "packed_kv"):
+        assert torch.equal(getattr(got, name), getattr(want, name)), name
+    assert _differing(_code_values(got.q4), _code_values(want.q4)) < 1e-3
+    queries = shape[1]
+    tiles = -(-queries // 128)
+    # The scales of the rows of each head, tile by tile; rows past the last one are zero.
+    assert _differing(got.q_sf, want.q_sf) < 1e-3
+    assert got.q_sf.view(shape[0], shape[3], tiles, -1).shape[-1] == 2048
+    assert _differing(got.q_mult, want.q_mult) < 1e-2
+    outputs = []
+    for inputs in (got, want):
+        out = torch.empty_like(q)
+        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=0, v2=True, v3=True)
+        torch.cuda.synchronize()
+        outputs.append(out.float())
+    assert torch.isfinite(outputs[0]).all()
+    assert _differing(outputs[0], outputs[1]) < 2e-2
+
+
 def test_prepare_kernels_are_repeatable() -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", 1, 1100, 200, 64, 8, seed=6)
