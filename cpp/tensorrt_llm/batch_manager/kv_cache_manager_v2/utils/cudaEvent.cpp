@@ -235,6 +235,9 @@ namespace
 
 std::mutex gCopyStreamConfigMutex;
 size_t gDeepPageStagingManagers = 0; // guarded by gCopyStreamConfigMutex
+// Managers under construction that set busy-stream skipping once their storage is built (commitBusySkip). Guarded by
+// gCopyStreamConfigMutex.
+size_t gPendingBusySkipManagers = 0;
 
 } // namespace
 
@@ -244,13 +247,13 @@ DeepPageStagingHold configureCopyStreams(size_t busySkip, size_t pageStagingDept
     if (pageStagingDepth > 1)
     {
         size_t const effective = gBusyStreamSkip.load(std::memory_order_relaxed);
-        if (busySkip > 0 || effective > 0)
+        if (busySkip > 0 || effective > 0 || gPendingBusySkipManagers > 0)
         {
+            std::string const why = busySkip > 0 ? "copyStreamBusySkip " + std::to_string(busySkip) + " of this manager"
+                : effective > 0 ? "copyStreamBusySkip " + std::to_string(effective) + " set in this process"
+                                : "a manager being constructed in this process sets copyStreamBusySkip";
             throw std::invalid_argument("KVCacheManagerV2: pageStagingDepth " + std::to_string(pageStagingDepth)
-                + " cannot be combined with busy-stream skipping, which is process-wide ("
-                + (busySkip > 0 ? "copyStreamBusySkip " + std::to_string(busySkip) + " of this manager"
-                                : "copyStreamBusySkip " + std::to_string(effective) + " set in this process")
-                + ")");
+                + " cannot be combined with busy-stream skipping, which is process-wide (" + why + ")");
         }
     }
     else if (busySkip > 0 && gDeepPageStagingManagers > 0)
@@ -259,22 +262,48 @@ DeepPageStagingHold configureCopyStreams(size_t busySkip, size_t pageStagingDept
             + " cannot be set while " + std::to_string(gDeepPageStagingManagers)
             + " manager(s) with pageStagingDepth > 1 live in this process: busy-stream skipping is process-wide");
     }
-    configureBusyStreamSkip(busySkip);
+    // The skip is only reserved here: it is process-wide and permanent, so a manager that fails to start must not
+    // leave it set. The constructor commits it once the manager is built (commitBusySkip); until then the reservation
+    // keeps out a constructor with pageStagingDepth > 1, as a set skip would.
     DeepPageStagingHold hold;
     if (pageStagingDepth > 1)
     {
         ++gDeepPageStagingManagers;
         hold.mActive = true;
     }
+    if (busySkip > 0)
+    {
+        ++gPendingBusySkipManagers;
+        hold.mPendingBusySkip = busySkip;
+    }
     return hold;
+}
+
+void DeepPageStagingHold::commitBusySkip() noexcept
+{
+    if (mPendingBusySkip == 0)
+    {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(gCopyStreamConfigMutex);
+    configureBusyStreamSkip(std::exchange(mPendingBusySkip, 0));
+    --gPendingBusySkipManagers;
 }
 
 void DeepPageStagingHold::release() noexcept
 {
+    if (!mActive && mPendingBusySkip == 0)
+    {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(gCopyStreamConfigMutex);
     if (std::exchange(mActive, false))
     {
-        std::lock_guard<std::mutex> lock(gCopyStreamConfigMutex);
         --gDeepPageStagingManagers;
+    }
+    if (std::exchange(mPendingBusySkip, 0) > 0)
+    {
+        --gPendingBusySkipManagers; // never committed: the manager did not start
     }
 }
 

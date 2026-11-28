@@ -138,7 +138,8 @@ KvCacheManager::KvCacheManager(KVCacheManagerConfig const& config, std::shared_p
     , mAvgPromptLength(config.poolRebalance.movingAverageDecay)
 {
     mConfig.validate();
-    // Before anything else changes process state, so a refused pair leaves it as it was.
+    // Before anything else changes process state, so a refused pair leaves it as it was. The busy skip is only
+    // reserved here; the end of the constructor sets it.
     mDeepPageStagingHold = configureCopyStreams(
         static_cast<size_t>(mConfig.copyStreamBusySkip), static_cast<size_t>(mConfig.pageStagingDepth));
     configureHostCopyThreads(static_cast<size_t>(mConfig.hostCopyThreads)); // validate() bounds it
@@ -166,6 +167,8 @@ KvCacheManager::KvCacheManager(KVCacheManagerConfig const& config, std::shared_p
     _resetIterationPeakNumBlocks();
 
     mLastAdjustmentTime = nowSeconds();
+    // Last: the skip is process-wide and permanent, so only a manager that started sets it.
+    mDeepPageStagingHold.commitBusySkip();
 }
 
 KvCacheManager::~KvCacheManager()
