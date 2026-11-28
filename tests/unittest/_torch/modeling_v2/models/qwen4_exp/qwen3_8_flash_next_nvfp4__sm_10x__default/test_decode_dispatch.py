@@ -634,12 +634,12 @@ def _called(node, direct: bool) -> list:
     return out
 
 
-def test_index_key_fp8_every_anchor_writer_converts_after_it_in_its_branch():
-    """Order, not only counts: each statement that launches an anchor writer is followed, in the
-    same statement list (the same branch) and before the next writer there, by a statement that
-    converts (`_index_anchors_fp8`). A conversion moved before its writer, or into another
-    branch, fails here though the counts above still match."""
-    tree = ast.parse(inspect.getsource(M))
+def _unconverted_anchor_writers(tree, anchor_writers) -> tuple:
+    """`(writers, unconverted)` over every function of `tree` but the scratch self-checks: each
+    statement that launches one of `anchor_writers` must be followed, in its own statement list
+    and before the next writer there, by a statement that itself calls `_index_anchors_fp8` (a
+    call nested in a later statement's branch, `if False:` say, may not run, so it does not
+    count)."""
     unconverted, writers = [], 0
     for fn in ast.walk(tree):
         if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -652,20 +652,49 @@ def test_index_key_fp8_every_anchor_writer_converts_after_it_in_its_branch():
                 if not isinstance(stmts, list):
                     continue
                 for i, st in enumerate(stmts):
-                    if not any(c in _ANCHOR_WRITERS for c in _called(st, direct=True)):
+                    if not any(c in anchor_writers for c in _called(st, direct=True)):
                         continue
                     writers += 1
                     for later in stmts[i + 1 :]:
-                        names = _called(later, direct=False)
-                        if "_index_anchors_fp8" in names:
+                        if "_index_anchors_fp8" in _called(later, direct=True):
                             break
-                        if any(c in _ANCHOR_WRITERS for c in names):
+                        if any(c in anchor_writers for c in _called(later, direct=False)):
                             unconverted.append((fn.name, st.lineno))
                             break
                     else:
                         unconverted.append((fn.name, st.lineno))
+    return writers, unconverted
+
+
+def test_index_key_fp8_every_anchor_writer_converts_after_it_in_its_branch():
+    """Order, not only counts: each statement that launches an anchor writer is followed, in the
+    same statement list (the same branch) and before the next writer there, by a statement that
+    converts (`_index_anchors_fp8`). A conversion moved before its writer, or into another
+    branch, fails here though the counts above still match."""
+    writers, unconverted = _unconverted_anchor_writers(
+        ast.parse(inspect.getsource(M)), _ANCHOR_WRITERS
+    )
     assert writers >= 6, "the writers were renamed: update _ANCHOR_WRITERS"
     assert not unconverted, f"anchor writers with no conversion after them: {unconverted}"
+
+
+@pytest.mark.parametrize(
+    "after_writer, converted",
+    [
+        ("    _index_anchors_fp8(core)\n", True),
+        ("    out = _index_anchors_fp8(core)\n", True),
+        ("    if False:\n        _index_anchors_fp8(core)\n", False),
+        ("    for _ in ():\n        _index_anchors_fp8(core)\n", False),
+        ("    pass\n", False),
+    ],
+)
+def test_anchor_writer_check_takes_only_a_conversion_on_the_writers_path(after_writer, converted):
+    """The order check itself: a conversion right after the writer in its statement list is
+    accepted; one nested in a later statement's branch (which may not run) is not."""
+    source = "def step(core):\n    _writer(core)\n" + after_writer
+    writers, unconverted = _unconverted_anchor_writers(ast.parse(source), {"_writer"})
+    assert writers == 1
+    assert (not unconverted) is converted, unconverted
 
 
 def test_index_key_fp8_every_score_call_is_routed():
