@@ -1819,10 +1819,21 @@ def test_pipeline_rejects_unsupported_ulysses_topology(field: str, value: int) -
         MiniMaxH3Pipeline(config)
 
 
-@pytest.mark.parametrize("backend", ["CUTEDSL", "CUDNN"])
-def test_pipeline_rejects_unvalidated_ulysses_attention(backend: str) -> None:
+def _recipe(deco_attention: bool) -> SimpleNamespace:
+    return SimpleNamespace(qk_dtype="nvfp4", v_dtype="fp8", deco_attention=deco_attention)
+
+
+@pytest.mark.parametrize(
+    ("backend", "recipe"),
+    [("CUTEDSL", None), ("CUDNN", None), ("FLASHINFER", _recipe(False))],
+    ids=["CUTEDSL", "CUDNN", "quantized-FLASHINFER"],
+)
+def test_pipeline_rejects_unvalidated_ulysses_attention(
+    backend: str, recipe: SimpleNamespace | None
+) -> None:
     config = _ulysses_pipeline_config()
     config.attention.backend = backend
+    config.attention.quant_attention_config = recipe
     with pytest.raises(NotImplementedError, match="VANILLA"):
         MiniMaxH3Pipeline(config)
 
@@ -1954,9 +1965,13 @@ def test_pipeline_accepts_tp(
     assert initialized == [config]
 
 
-@pytest.mark.parametrize("backend", ["TRTLLM", "FLASHINFER"])
+@pytest.mark.parametrize(
+    ("backend", "recipe"),
+    [("TRTLLM", None), ("FLASHINFER", None), ("CUTEDSL", _recipe(True))],
+    ids=["TRTLLM", "FLASHINFER", "DeCo"],
+)
 def test_pipeline_accepts_masked_ulysses_backends(
-    monkeypatch: pytest.MonkeyPatch, backend: str
+    monkeypatch: pytest.MonkeyPatch, backend: str, recipe: SimpleNamespace | None
 ) -> None:
     monkeypatch.setattr(
         family_pipeline.BasePipeline,
@@ -1966,4 +1981,5 @@ def test_pipeline_accepts_masked_ulysses_backends(
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
     config = _ulysses_pipeline_config(2)
     config.attention.backend = backend
+    config.attention.quant_attention_config = recipe
     MiniMaxH3Pipeline(config)
