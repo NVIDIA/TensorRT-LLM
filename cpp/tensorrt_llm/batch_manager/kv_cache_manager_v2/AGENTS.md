@@ -536,7 +536,9 @@ physically duplicate the whole prompt; ownership splits at the prompt tail:
   of GPU memory after about 30 minutes). The skip is process-wide, so the manager
   constructor (`configureCopyStreams`) also refuses the pair across managers: a
   depth above 1 while a skip is in effect or asked for, and a skip while a manager
-  with a depth above 1 lives.
+  with a depth above 1 lives. A manager's skip is only reserved until its
+  constructor has finished (`DeepPageStagingHold::commitBusySkip`), so a manager
+  that fails to start leaves no skip behind.
 
 ### Remote cache levels
 

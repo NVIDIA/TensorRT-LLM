@@ -311,7 +311,8 @@ void configureBusyStreamSkip(size_t maxBusy) noexcept;
 void setBusyStreamSkipForTesting(size_t maxBusy) noexcept;
 
 //! Keeps a manager that runs GPU <-> disk page moves on several staging streams (pageStagingDepth > 1) registered
-//! for configureCopyStreams while it lives.
+//! for configureCopyStreams while it lives, and a manager under construction's busy-stream skip reserved until it
+//! commits it.
 class DeepPageStagingHold
 {
 public:
@@ -319,6 +320,7 @@ public:
 
     DeepPageStagingHold(DeepPageStagingHold&& other) noexcept
         : mActive(std::exchange(other.mActive, false))
+        , mPendingBusySkip(std::exchange(other.mPendingBusySkip, 0))
     {
     }
 
@@ -328,6 +330,7 @@ public:
         {
             release();
             mActive = std::exchange(other.mActive, false);
+            mPendingBusySkip = std::exchange(other.mPendingBusySkip, 0);
         }
         return *this;
     }
@@ -340,14 +343,20 @@ public:
         release();
     }
 
+    //! Sets the busy-stream skip this hold reserved (configureBusyStreamSkip), once the manager it belongs to is built.
+    void commitBusySkip() noexcept;
+
+    //! Drops the registration, and a reserved skip that was never committed.
     void release() noexcept;
 
 private:
     friend DeepPageStagingHold configureCopyStreams(size_t busySkip, size_t pageStagingDepth);
     bool mActive = false;
+    size_t mPendingBusySkip = 0;
 };
 
-//! Applies a new manager's copyStreamBusySkip (configureBusyStreamSkip) and registers its pageStagingDepth. The skip
+//! Reserves a new manager's copyStreamBusySkip, which the manager sets once it is built
+//! (DeepPageStagingHold::commitBusySkip, configureBusyStreamSkip), and registers its pageStagingDepth. The skip
 //! is process-wide, and together with a depth above 1 it ran a context server out of GPU memory, so the two never
 //! meet in one process, whichever manager comes first: a depth above 1 is refused while a busy skip is in effect or
 //! asked for, and a nonzero skip while a manager with a depth above 1 lives. A refusal throws std::invalid_argument

@@ -664,7 +664,8 @@ private:
     PoisonHold mPoisonHold;
 
     //! Registers a pageStagingDepth above 1 against busy-stream skipping (configureCopyStreams) while this manager
-    //! lives; released by shutdown() and the destructor.
+    //! lives, and reserves its busy-stream skip until the constructor commits it; released by shutdown() and the
+    //! destructor.
     DeepPageStagingHold mDeepPageStagingHold;
 
     //! See cudaContext(). Never null: construction rejects a thread without a current context.
