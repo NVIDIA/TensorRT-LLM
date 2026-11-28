@@ -205,7 +205,8 @@ def test_one_rank_context_launch_up_to_24576_rows_is_one_runner_call(
         ids = logits[:, 0].long()
         # The codes and block scales handed with each chunk belong to the chunk's rows.
         assert torch.equal(xq[:, 0].long(), ids % 256) and torch.equal(xq[:, 1].long(), ids // 256)
-        assert torch.equal(xsf.view(torch.uint8).view(-1, 2)[:, 0].long(), ids % 256)
+        sf = xsf.view(torch.uint8).view(-1, 2).long()
+        assert torch.equal(sf[:, 0], ids % 256) and torch.equal(sf[:, 1], ids // 256)
         runner_rows.append(logits.shape[0])
         return logits[:, :1].expand(-1, 8).contiguous()
 
@@ -239,7 +240,7 @@ def test_one_rank_context_launch_up_to_24576_rows_is_one_runner_call(
     codes = torch.zeros(rows, 16, dtype=torch.uint8)
     codes[:, 0], codes[:, 1] = (ids % 256).to(torch.uint8), (ids // 256).to(torch.uint8)
     scales = torch.zeros(rows, 2, dtype=torch.uint8)
-    scales[:, 0] = (ids % 256).to(torch.uint8)
+    scales[:, 0], scales[:, 1] = (ids % 256).to(torch.uint8), (ids // 256).to(torch.uint8)
     fp4 = (codes, scales.view(-1))
     out = M._routed_experts(
         core, x, layer, fp4, router if prefill_router else (lambda x, w: router(x, w))
