@@ -210,6 +210,25 @@ def _predicate_problems(func, call, parents):
     return problems
 
 
+def _waits_after(arrive, parents) -> bool:
+    """Whether a later statement of the arrive's own statement list is a bare `cluster_wait()`."""
+    stmt = parents[arrive]
+    if not isinstance(stmt, ast.Expr):
+        return False
+    block = parents[stmt]
+    for field in ("body", "orelse", "finalbody"):
+        stmts = getattr(block, field, None)
+        if isinstance(stmts, list) and stmt in stmts:
+            return any(
+                isinstance(later, ast.Expr)
+                and isinstance(later.value, ast.Call)
+                and isinstance(later.value.func, (ast.Attribute, ast.Name))
+                and _callee(later.value) == "cluster_wait"
+                for later in stmts[stmts.index(stmt) + 1 :]
+            )
+    return False
+
+
 def _peer_load_problems(source):
     """`{class name: [problem]}` for every class of `source` that reads its cluster peers'
     shared memory: a CTA must not leave its exit barrier while one of its threads still has a
@@ -232,19 +251,14 @@ def _peer_load_problems(source):
             out[cls.name] = ["no cluster barrier after the peer reads (a CTA may exit while read)"]
             continue
         # The arrive only signals; the CTA stays until its `cluster_wait()` sees every peer
-        # arrive, i.e. until no peer can still be reading its shared memory.
+        # arrive, i.e. until no peer can still be reading its shared memory. The wait must be a
+        # statement of its own after the arrive's, in the same statement list: one nested in a
+        # branch (`if False:`, say) may not run.
         exit_arrive = after[-1]
-        kernel = _outer(exit_arrive, parents, ast.FunctionDef, cls)
-        waits = [
-            c
-            for c in ast.walk(kernel)
-            if isinstance(c, ast.Call)
-            and isinstance(c.func, (ast.Attribute, ast.Name))
-            and _callee(c) == "cluster_wait"
-            and (c.lineno, c.col_offset) > (exit_arrive.lineno, exit_arrive.col_offset)
-        ]
         exit_problems = (
-            [] if waits else [f"line {exit_arrive.lineno}: no cluster_wait() after the exit arrive"]
+            []
+            if _waits_after(exit_arrive, parents)
+            else [f"line {exit_arrive.lineno}: no cluster_wait() after the exit arrive"]
         )
         if all(_callee(c) == "cluster_arrive" for c in after):
             # A release arrive waits for every load of the thread.
@@ -332,6 +346,10 @@ _BAD_FIXTURES = {
     "no_exit_wait": (
         "        cute.arch.cluster_arrive_relaxed()\n        cute.arch.cluster_wait()\n",
         "        cute.arch.cluster_arrive_relaxed()\n",
+    ),
+    "unreachable_exit_wait": (
+        "        cute.arch.cluster_arrive_relaxed()\n        cute.arch.cluster_wait()\n",
+        "        cute.arch.cluster_arrive_relaxed()\n        if False:\n            cute.arch.cluster_wait()\n",
     ),
 }
 
