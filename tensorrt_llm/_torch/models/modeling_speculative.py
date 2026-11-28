@@ -70,7 +70,8 @@ def _check_d2t_matches_t2d(t2d: Optional[torch.Tensor],
     Each draft id ``i`` must map to a distinct target id ``i + d2t[i]`` that
     ``t2d`` marks, and every marked id must be reached; the order is free.
     A ``t2d`` that holds draft ids instead of a 0/1 mask is an inverse map,
-    and then ``t2d[i + d2t[i]]`` must be ``i``.
+    and then ``t2d[i + d2t[i]]`` must be ``i``; a non-bool ``t2d`` of only 0
+    and 1 may be either, and passes if it matches one of them.
 
     Args:
         t2d: The checkpoint's target-to-draft mask or inverse map, or None if
@@ -88,15 +89,20 @@ def _check_d2t_matches_t2d(t2d: Optional[torch.Tensor],
     draft_ids = torch.arange(len(d2t), device=d2t.device)
     mapped = draft_ids + d2t.long()
     in_range = (mapped >= 0) & (mapped < len(t2d))
-    if t2d.dtype != torch.bool and t2d.max() > 1:
+    if t2d.dtype != torch.bool:
         num_wrong = len(d2t) - int(
             (t2d[mapped[in_range]].long() == draft_ids[in_range]).sum())
-        if num_wrong:
-            raise ValueError(
-                f"d2t does not match t2d: {num_wrong} of {len(d2t)} draft "
-                "ids map to an out-of-range target id or one that t2d maps "
-                "to another draft id.")
-        return
+        if t2d.max() > 1:
+            if num_wrong:
+                raise ValueError(
+                    f"d2t does not match t2d: {num_wrong} of {len(d2t)} draft "
+                    "ids map to an out-of-range target id or one that t2d "
+                    "maps to another draft id.")
+            return
+        # With two or fewer draft ids an inverse map also holds only 0 and
+        # 1, so a 0/1 t2d is accepted if it matches either reading.
+        if not num_wrong and t2d.max() < len(d2t):
+            return
     t2d, mapped = t2d.bool(), mapped[in_range]
     num_reached = mapped[t2d[mapped]].unique().numel()
     if num_reached != len(d2t):

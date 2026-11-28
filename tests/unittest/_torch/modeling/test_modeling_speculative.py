@@ -304,6 +304,21 @@ def test_check_d2t_checks_index_map_t2d() -> None:
     with pytest.raises(ValueError, match=f"2 of {_DRAFT_VOCAB_SIZE} draft ids"):
         _check_d2t_matches_t2d(t2d, swapped)
 
+    # With two or fewer draft ids an inverse map holds only 0 and 1, like a mask.
+    _check_d2t_matches_t2d(torch.tensor([0, 0, 0, 1]), torch.tensor([1, 2]))
+    _check_d2t_matches_t2d(torch.zeros(4, dtype=torch.int64), torch.tensor([2]))
+
+
+@pytest.mark.cpu_only
+def test_check_d2t_rejects_zero_one_t2d_matching_neither_reading() -> None:
+    """A 0/1 t2d that is neither a matching mask nor an inverse map is rejected."""
+    # Targets 1 and 3: the mask marks 1 and 2, and the inverse map would need [_, 0, _, 1].
+    with pytest.raises(ValueError, match="1 of 2 draft ids"):
+        _check_d2t_matches_t2d(torch.tensor([0, 1, 1, 0]), torch.tensor([1, 2]))
+    # One draft id mapping to target 0: the mask marks 1, and 1 is no draft id.
+    with pytest.raises(ValueError, match="1 of 1 draft ids"):
+        _check_d2t_matches_t2d(torch.tensor([0, 1, 0, 0]), torch.tensor([0]))
+
 
 @pytest.mark.cpu_only
 def test_check_d2t_rejects_bf16_rounded_d2t() -> None:
