@@ -148,6 +148,12 @@ class KvHostHelper:
         with self._cond:
             self._in_wait = False
 
+    def in_window(self, kind: int) -> bool:
+        """Whether the executor is in a window that allows ``kind`` right now. An item that ends
+        outside one ran past the window it started in, into what the executor did after it."""
+        with self._cond:
+            return self._allowed(kind)
+
     def drain(self, kind: int, run_inline: Callable[[], None]) -> None:
         """Wait for a running item, drop the queued items of ``kind`` and call ``run_inline``
         on this thread; the caller's ``run_inline`` does what those items would have done."""

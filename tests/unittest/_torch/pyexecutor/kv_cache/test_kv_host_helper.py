@@ -16,6 +16,7 @@
 context prefetches), on mock KvCaches. No GPU required."""
 
 import threading
+import time
 from collections import deque
 from types import SimpleNamespace
 from unittest.mock import Mock, call
@@ -312,6 +313,38 @@ def test_a_flush_reports_the_close_the_helper_was_running() -> None:
         _release_when_waiting(lock, release)
 
         # The close finished while the flush waited, so its pages are new to the caller.
+        assert manager.flush_deferred_closes() is True
+        assert manager.flush_deferred_closes() is False
+    finally:
+        manager.stop_host_helper()
+
+
+def test_a_flush_reports_a_close_that_ended_after_its_window_before_the_flush() -> None:
+    """A close the helper started in a wait and finished after the executor left the wait (here,
+    before the flush even begins) may have given its pages back after the executor's allocation
+    failed: the next flush reports it, once."""
+    manager, caches = _manager([7])
+    manager.enable_deferred_close(True)
+    helper = manager.enable_host_helper(None, releases=True)
+    started, release = threading.Event(), threading.Event()
+
+    def close():
+        started.set()
+        release.wait(_TIMEOUT_S)
+
+    caches[7].close.side_effect = close
+    try:
+        manager.free_resources(_finished(7, generation_only=True))
+        helper.begin_wait()
+        assert started.wait(_TIMEOUT_S)
+        helper.end_wait()
+        release.set()
+        deadline = time.monotonic() + _TIMEOUT_S
+        while manager._num_helper_closes == 0 and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert manager._num_helper_closes == 1
+        assert manager._num_late_helper_closes == 1
+
         assert manager.flush_deferred_closes() is True
         assert manager.flush_deferred_closes() is False
     finally:
@@ -802,17 +835,26 @@ def test_creating_the_cache_cancels_a_queued_prefetch() -> None:
     manager.impl.prefetch_reuse.assert_not_called()
 
 
-@pytest.mark.parametrize("outcome", ["nothing", "raises"])
+@pytest.mark.parametrize("outcome", ["nothing", "raises", "no_match"])
 def test_a_failed_prefetch_gives_its_blocks_back(outcome) -> None:
+    """A prefetch that raised, brought nothing up, or whose lookup matched no token (which the
+    native prefetch reports as a success) gives its blocks back at the next offer. Its record
+    stays, so its request is not offered again, but not its item, which held its tokens."""
     manager, helper = _prefetch_manager(limit=4)
     if outcome == "raises":
         manager.impl.prefetch_reuse.side_effect = RuntimeError("no pages")
+    elif outcome == "no_match":
+        manager.impl.probe_reuse.return_value = 0
+        manager.impl.prefetch_reuse.return_value = True
     else:
         manager.impl.prefetch_reuse.return_value = False
     first, second = _context_request(5, num_tokens=16), _context_request(6, num_tokens=16)
     assert manager.offer_context_prefetch([first, second]) == 1  # 4 blocks: the whole bound
     helper.begin_forward(may_capture=False)
     assert helper.run_one() is True
+    if outcome == "no_match":
+        manager.impl.prefetch_reuse.assert_not_called()
+    assert manager._prefetches[5].item is None
 
     # The second request takes the budget while the first one still waits.
     assert manager.offer_context_prefetch([first, second]) == 1
@@ -832,6 +874,8 @@ def test_a_successful_prefetch_keeps_its_blocks() -> None:
 
     assert manager.offer_context_prefetch([second]) == 0
     assert manager._prefetch_blocks == 4
+    assert manager._prefetches[5].item is None  # run: the tokens are not kept
+    assert manager.offer_context_prefetch([first]) == 0  # nor is it offered again
 
 
 def test_cancelled_claims_and_prefetches_leave_the_helper_queue() -> None:
@@ -865,6 +909,29 @@ def test_cancelled_claims_and_prefetches_leave_the_helper_queue() -> None:
     manager.impl.prefetch_reuse.assert_called_once()
 
 
+def test_a_reuse_reset_closes_the_parked_claims_first() -> None:
+    """A parked claim holds an open cache, which the native clear of reusable blocks refuses:
+    the reset (a recompute of the active requests, say) closes it first. Its request is not
+    given up."""
+    manager, helper = _claim_manager()
+    manager._sharing = None
+    manager.event_manager = None
+    kv_cache = manager.impl.create_kv_cache.return_value
+    kv_cache.resume.return_value = True
+    manager.claim_context_ahead([_context_request(5)])
+    helper.begin_forward(may_capture=False)
+    assert helper.run_one() is True  # parked with its cache
+    seen_at_clear = []
+    manager.impl.clear_reusable_blocks.side_effect = lambda: seen_at_clear.append(
+        (dict(manager._claims), kv_cache.close.call_count)
+    )
+
+    manager.reset_reuse_state()
+
+    assert seen_at_clear == [({}, 1)]
+    assert not manager.context_claim_given_up(5)
+
+
 def test_a_claim_whose_resume_and_close_both_raise_is_not_adopted() -> None:
     manager, helper = _claim_manager()
     kv_cache = manager.impl.create_kv_cache.return_value
@@ -885,17 +952,20 @@ def test_a_claim_whose_resume_and_close_both_raise_is_not_adopted() -> None:
 
 def test_an_expired_claim_that_the_helper_then_starts_does_nothing() -> None:
     """Claim expiry cancels a pending claim under the claim condition, so a helper that picks
-    its item up right after the check finds it cancelled instead of being waited for."""
-    manager, _ = _claim_manager()
+    its item up right after the check finds it cancelled instead of being waited for. The
+    expiry also takes the item off the helper's queue."""
+    manager, helper = _claim_manager()
     manager.claim_context_ahead([_context_request(5)])
     item = manager._claims[5].item
     for _ in range(4):
         manager.claim_context_ahead([])
     assert 5 in manager._claims
+    assert helper.num_pending(CLAIM) == 1
 
     manager.claim_context_ahead([])  # a fifth pass: expired, not waited for
 
     assert manager._claims == {} and manager.context_claim_given_up(5)
+    assert helper.num_pending(CLAIM) == 0
     item()  # the helper's late start
     manager.impl.create_kv_cache.assert_not_called()
 

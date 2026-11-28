@@ -273,9 +273,10 @@ class _ContextPrefetch:
     request_id: int
     num_blocks: int
     cancelled: bool = False
-    # Set by the helper when the prefetch raised or brought nothing up; the executor then gives
-    # its blocks back to the bound (offer_context_prefetch).
+    # Set by the helper when the prefetch raised, brought nothing up or matched nothing; the
+    # executor then gives its blocks back to the bound (offer_context_prefetch).
     failed: bool = False
+    # The helper item until it has run (it holds the token list).
     item: object = None
 
 
@@ -2473,6 +2474,10 @@ class KVCacheManagerV2(BaseResourceManager):
     _helper_releases: bool = False
     # Deferred closes the helper has finished (only grows; flush_deferred_closes compares it).
     _num_helper_closes: int = 0
+    # Of those, the ones that ended after the executor had left the window they ran in, so possibly
+    # after an allocation of the executor failed (only grows), and how many a flush has reported.
+    _num_late_helper_closes: int = 0
+    _late_helper_closes_reported: int = 0
     # Context claims ahead: request id -> claim, at most _claim_ahead_limit of them.
     _claim_ahead_limit: int = 0
     _claims: "dict[int, _ContextClaim]" = {}
@@ -10120,6 +10125,9 @@ class KVCacheManagerV2(BaseResourceManager):
             self._close_deferred(request_id, kv_cache)
         finally:
             self._num_helper_closes += 1
+            helper = self._host_helper
+            if helper is None or not helper.in_window(RELEASE):
+                self._num_late_helper_closes += 1
 
     def _flush_deferred_closes_here(self) -> bool:
         if not self._deferred_closes:
@@ -10133,10 +10141,12 @@ class KVCacheManagerV2(BaseResourceManager):
         With the host helper, first wait for the close it may be running.
 
         Returns whether any was pending, or the helper finished one while this call waited for
-        it. Closes the helper finished earlier gave their pages back before the caller ran out,
-        so they do not count: a context request out of pages would otherwise keep waiting for
-        pages that are not coming instead of preempting. A close that raises leaves the later
-        ones queued; its own request is forgotten all the same.
+        it, or after the window it ran in had closed and no flush has reported it yet. Closes the
+        helper finished inside a window gave their pages back before the caller ran out, so they
+        do not count: a context request out of pages would otherwise keep waiting for pages that
+        are not coming instead of preempting. A close that ran past its window may have finished
+        between the caller's failed allocation and this call, so it counts, once. A close that
+        raises leaves the later ones queued; its own request is forgotten all the same.
         """
         helper = self._host_helper
         if not self._helper_releases:
@@ -10144,7 +10154,10 @@ class KVCacheManagerV2(BaseResourceManager):
         flushed = []
         closed_before = self._num_helper_closes
         helper.drain(RELEASE, lambda: flushed.append(self._flush_deferred_closes_here()))
-        return flushed[0] or self._num_helper_closes != closed_before
+        late = self._num_late_helper_closes
+        unreported_late = late != self._late_helper_closes_reported
+        self._late_helper_closes_reported = late
+        return flushed[0] or self._num_helper_closes != closed_before or unreported_late
 
     def enable_host_helper(
         self,
@@ -10296,9 +10309,12 @@ class KVCacheManagerV2(BaseResourceManager):
             with self._claims_cond:
                 if claim.state == _CLAIM_RUNNING:
                     continue
-                if claim.state == _CLAIM_PENDING:
+                cancelled = claim.state == _CLAIM_PENDING
+                if cancelled:
                     claim.state = _CLAIM_FAILED
-            self._drop_claim(claim.request_id)
+            # A cancelled claim's item leaves the helper's queue too: queued, it would take a later
+            # forward window only to find the claim cancelled.
+            self._drop_claim(claim.request_id, cancelled)
             self._claims_expired.add(claim.request_id)
         if self._claims_paused:
             self._claims_paused -= 1
@@ -10361,13 +10377,15 @@ class KVCacheManagerV2(BaseResourceManager):
                 claim.state = _CLAIM_DONE if adopt is not None else _CLAIM_FAILED
                 self._claims_cond.notify_all()
 
-    def _pop_claim(self, request_id: int):
+    def _pop_claim(self, request_id: int, cancelled: bool = False):
         """Forget the claim of this request: ``(claim, its resumed cache or None)``, or
-        ``(None, None)`` without one. A queued claim is withdrawn and a running one waited for."""
+        ``(None, None)`` without one. A queued claim is withdrawn and a running one waited for.
+        ``cancelled``: the caller already cancelled the queued claim (`_CLAIM_FAILED`) under the
+        claim condition; its item is withdrawn all the same."""
         claim = self._claims.pop(request_id, None)
         if claim is None:
             return None, None
-        withdraw = False
+        withdraw = cancelled
         with self._claims_cond:
             while claim.state == _CLAIM_RUNNING:
                 self._claims_cond.wait()
@@ -10397,9 +10415,10 @@ class KVCacheManagerV2(BaseResourceManager):
             return None
         return kv_cache
 
-    def _drop_claim(self, request_id: int) -> bool:
-        """Close the claim of this request, if it has one; returns whether it held a cache."""
-        _, kv_cache = self._pop_claim(request_id)
+    def _drop_claim(self, request_id: int, cancelled: bool = False) -> bool:
+        """Close the claim of this request, if it has one; returns whether it held a cache.
+        ``cancelled`` as for `_pop_claim`."""
+        _, kv_cache = self._pop_claim(request_id, cancelled)
         if kv_cache is None:
             return False
         self._close_claimed(request_id, kv_cache)
@@ -10491,13 +10510,22 @@ class KVCacheManagerV2(BaseResourceManager):
         """The host helper's prefetch item. A failure is only flagged on the prefetch: the
         executor thread owns the prefetch bound."""
         if prefetch.cancelled:
+            prefetch.item = None
             return
         try:
-            if self.impl.prefetch_reuse(scope, tokens, GPU_LEVEL) is False:
+            # The native prefetch also succeeds when nothing matches, so a lookup that matches
+            # no token is found here: like a failure, it gives its blocks back to the bound.
+            if self.impl.probe_reuse(scope, tokens) == 0:
+                prefetch.failed = True
+            elif self.impl.prefetch_reuse(scope, tokens, GPU_LEVEL) is False:
                 prefetch.failed = True
         except Exception as error:  # noqa: BLE001 - the request restores its prefix inline
             prefetch.failed = True
             logger.warning(f"context prefetch of request {prefetch.request_id} failed: {error!r}")
+        finally:
+            # The record stays (its request is not offered again), but not the item: it holds the
+            # request's token list.
+            prefetch.item = None
 
     def _end_prefetch(self, request_id: int) -> None:
         prefetch = self._prefetches.pop(request_id, None)
@@ -10505,8 +10533,10 @@ class KVCacheManagerV2(BaseResourceManager):
             prefetch.cancelled = True
             self._prefetch_blocks -= prefetch.num_blocks
             prefetch.num_blocks = 0
-            if self._host_helper is not None and prefetch.item is not None:
-                self._host_helper.withdraw(PREFETCH, prefetch.item)
+            # Read once: the helper clears it when the item has run.
+            item = prefetch.item
+            if self._host_helper is not None and item is not None:
+                self._host_helper.withdraw(PREFETCH, item)
             prefetch.item = None
 
     def free_resources(self, request: LlmRequest, pin_on_release: bool = False):
@@ -11998,6 +12028,11 @@ class KVCacheManagerV2(BaseResourceManager):
     ):
         # A deferred close commits its pages for reuse, which must not outlive the clear.
         self.flush_deferred_closes()
+        # A parked claim ahead holds an open cache, which the native clear refuses (after the
+        # caller may already have paused its active requests). Its reused prefix is about to be
+        # cleared anyway: drop it. Its request is not given up, and may be claimed again.
+        for request_id in list(self._claims):
+            self._drop_claim(request_id)
         try:
             self.impl.clear_reusable_blocks()
             if on_cleared is not None:
