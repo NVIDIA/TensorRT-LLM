@@ -23,7 +23,7 @@ import inspect
 import os
 from dataclasses import fields, is_dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, Sequence
 
 import torch
 
@@ -35,10 +35,11 @@ from tensorrt_llm._torch.attention.backends.interface import (
 from tensorrt_llm.functional import AttentionMaskType
 from tensorrt_llm.logger import logger
 
+from . import registry
 from .combined import CombinedFmha, generation_rows_uniform
 from .interface import Fmha, FmhaPhase, FmhaPrewarmConfig
 from .phased import PhasedFmha
-from .registry import get_enabled_fmha_lib_classes, step_planning_fmha_lib_classes
+from .registry import get_enabled_fmha_lib_classes
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import (
@@ -123,6 +124,17 @@ _FMHA_CACHE_SEQ_LEN_Q_GRID: tuple[int, ...] = _make_fmha_cache_grid(
 _FMHA_CACHE_SANITY_CHECK_ENV = "TRTLLM_FMHA_CACHE_SANITY_CHECK"
 
 
+def _has_both_phases(metadata: TrtllmAttentionMetadata, forward_args: AttentionForwardArgs) -> bool:
+    return (
+        forward_args.attention_input_type == AttentionInputType.mixed
+        and metadata.num_contexts > 0
+        and metadata.num_generations > 0
+    )
+
+
+_MixedGenerationChoices = tuple[tuple[PhasedFmha, bool], ...]
+
+
 class _FmhaCacheKey(NamedTuple):
     """Inputs that may vary between requests and change FMHA selection.
 
@@ -139,6 +151,11 @@ class _FmhaCacheKey(NamedTuple):
     has_variable_window: bool
     use_spec_decoding: bool
     has_block_sparse_inputs: bool
+    # Skip-softmax thresholds can turn on mid-run, and only some kernels support them.
+    has_skip_softmax_prefill: bool
+    has_skip_softmax_decode: bool
+    # Only libraries that add the SageAttention V mean back serve smoothed-V calls.
+    sage_attn_smooth_v: bool
     # LoRA can change the effective output from packed NVFP4 to unpacked BF16
     # without changing the request shape. Keep those selection regimes apart.
     output_dtype: torch.dtype | None
@@ -148,6 +165,9 @@ class _FmhaCacheKey(NamedTuple):
     # Per-step plan state of the libraries that plan steps (Fmha.selection_cache_key):
     # such a library supports a batch only as its plan says.
     library_plans: tuple
+    # Per-step choice of each generation library paired with a whole-batch context library
+    # (PhasedFmha.serves_mixed_generation_rows) for a batch with both phases.
+    mixed_generation_rows: tuple
 
 
 _FmhaCacheInputs = dict[str, str]
@@ -341,30 +361,46 @@ def generation_cell_bound(num_generations: int, q_len: int) -> tuple[int, int]:
 class FmhaManager:
     """Own the FMHA libraries, dispatch policy, and selection cache for one attention layer."""
 
-    def __init__(self, attn: TrtllmAttention) -> None:
+    def __init__(
+        self,
+        attn: TrtllmAttention,
+        fmha_libs: Sequence[str | type[Fmha]] | None = None,
+        use_fmha_libs_env: bool = True,
+    ) -> None:
+        """Resolve and construct the available libraries for one layer.
+
+        Args:
+            attn: The owning attention layer.
+            fmha_libs: Ordered base FMHA names or classes. None selects the
+                defaults, and [] selects an empty base list. The layer's
+                legacy prepends are tried first.
+            use_fmha_libs_env: Apply TLLM_FMHA_LIBS to the base candidates.
+                Initialized classes are also registered for shared metadata.
+        """
         self._cache: dict[_FmhaCacheKey, Fmha] = {}
         self._cache_inputs: dict[_FmhaCacheKey, _FmhaCacheInputs] = {}
         # Environment configuration is fixed for the manager lifetime so
         # normal forwarding never pays for an environment lookup.
         self._cache_sanity_check_enabled = _is_fmha_cache_sanity_check_enabled()
         self.fmha_libs: list[Fmha] = []
-        for fmha_cls in (
-            *getattr(attn, "prepended_fmha_lib_classes", ()),
-            *get_enabled_fmha_lib_classes(),
-        ):
+        candidates = get_enabled_fmha_lib_classes(
+            fmha_libs,
+            use_fmha_libs_env=use_fmha_libs_env,
+            prepended_fmha_lib_classes=getattr(attn, "prepended_fmha_lib_classes", ()),
+        )
+        for fmha_cls in candidates:
             if fmha_cls.is_available(attn):
                 self.fmha_libs.append(fmha_cls(attn))
         # Libraries of this layer that prepare() plans every step (Fmha.plan_step): their
         # support follows that plan.
-        available = {type(fmha) for fmha in self.fmha_libs}
-        self._planning_libs = tuple(
-            fmha_cls for fmha_cls in step_planning_fmha_lib_classes() if fmha_cls in available
-        )
+        available = tuple(type(fmha) for fmha in self.fmha_libs)
+        self._planning_libs = tuple(fmha_cls for fmha_cls in available if fmha_cls.plans_steps())
         self._layer_idx = getattr(attn, "layer_idx", None)
         # Only a library that serves uniform generation rows alone makes the key check them.
         self._keys_rows_uniform = any(
             getattr(fmha, "requires_uniform_generation_rows", False) for fmha in self.fmha_libs
         )
+        registry.INITIALIZED_FMHA_LIBS.update(available)
 
     def prewarm(self, config: FmhaPrewarmConfig, attempted: set[type[Fmha]]) -> None:
         """Try each eligible library once across all local attention layers."""
@@ -459,7 +495,8 @@ class FmhaManager:
                 generation_seq_len_q, _FMHA_CACHE_SEQ_LEN_Q_GRID
             )
 
-        block_sparse_inputs = forward_args.sparse_runtime_params.block_sparse_inputs
+        sparse_runtime_params = forward_args.sparse_runtime_params
+        block_sparse_inputs = sparse_runtime_params.block_sparse_inputs
         return _FmhaCacheKey(
             context_batch_size=context_batch_size,
             generation_batch_size=generation_batch_size,
@@ -469,6 +506,9 @@ class FmhaManager:
             has_variable_window=forward_args.variable_window_token_starts is not None,
             use_spec_decoding=metadata.use_spec_decoding,
             has_block_sparse_inputs=block_sparse_inputs is not None,
+            has_skip_softmax_prefill=bool(sparse_runtime_params.threshold_scale_factor_prefill),
+            has_skip_softmax_decode=bool(sparse_runtime_params.threshold_scale_factor_decode),
+            sage_attn_smooth_v=forward_args.sage_attn_smooth_v,
             output_dtype=output_dtype,
             output_sf_dtype=output_sf_dtype,
             deferred_prologue=(
@@ -476,6 +516,9 @@ class FmhaManager:
             ),
             library_plans=tuple(
                 fmha_cls.selection_cache_key(metadata) for fmha_cls in self._planning_libs
+            ),
+            mixed_generation_rows=tuple(
+                serves for _, serves in self._mixed_generation_choices(metadata, forward_args)
             ),
         )
 
@@ -540,7 +583,25 @@ class FmhaManager:
     ) -> Fmha | None:
         if attn.is_mla_enable:
             return self._select_mla(q, k, v, metadata, forward_args)
-        return self._select_non_mla(attn, q, k, v, metadata, forward_args)
+        declined = tuple(
+            fmha
+            for fmha, serves in self._mixed_generation_choices(metadata, forward_args)
+            if not serves
+        )
+        return self._select_non_mla(attn, q, k, v, metadata, forward_args, declined)
+
+    def _mixed_generation_choices(
+        self, metadata: TrtllmAttentionMetadata, forward_args: AttentionForwardArgs
+    ) -> _MixedGenerationChoices:
+        """Each library paired with a whole-batch context library and whether it serves the
+        generation rows of this batch with both phases (``serves_mixed_generation_rows``)."""
+        if not _has_both_phases(metadata, forward_args):
+            return ()
+        return tuple(
+            (fmha, fmha.serves_mixed_generation_rows(metadata))
+            for fmha in self.fmha_libs
+            if isinstance(fmha, PhasedFmha) and fmha.pairs_with_whole_batch_context
+        )
 
     def _select_non_mla(
         self,
@@ -550,6 +611,7 @@ class FmhaManager:
         v: torch.Tensor | None,
         metadata: TrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
+        declined_generation: tuple[PhasedFmha, ...] = (),
     ) -> Fmha | None:
         has_context = metadata.num_contexts > 0
         has_generation = metadata.num_generations > 0
@@ -558,6 +620,8 @@ class FmhaManager:
 
         context_fmha = None
         generation_fmha = None
+        # A library declining this step's generation rows serves them only if no other one does.
+        declined_fmha = None
         for fmha in self.fmha_libs:
             if fmha.is_supported(q, k, v, metadata, forward_args):
                 # A higher-priority phased library that opted in already took the
@@ -572,7 +636,7 @@ class FmhaManager:
                     and self._serves_context_phase(fmha, q, k, v, metadata, forward_args)
                 ):
                     combined_fmha = CombinedFmha(attn)
-                    combined_fmha.set_fmha_impls(fmha, generation_fmha, whole_batch_context=True)
+                    combined_fmha.set_fmha_impls(fmha, generation_fmha)
                     return combined_fmha
                 return fmha
 
@@ -598,7 +662,10 @@ class FmhaManager:
                     forward_args,
                     phase=FmhaPhase.GENERATION,
                 ):
-                    generation_fmha = fmha
+                    if fmha not in declined_generation:
+                        generation_fmha = fmha
+                    elif declined_fmha is None:
+                        declined_fmha = fmha
 
             if has_context and context_fmha is None:
                 continue
@@ -613,6 +680,10 @@ class FmhaManager:
 
             combined_fmha = CombinedFmha(attn)
             combined_fmha.set_fmha_impls(context_fmha, generation_fmha)
+            return combined_fmha
+        if context_fmha is not None and declined_fmha is not None:
+            combined_fmha = CombinedFmha(attn)
+            combined_fmha.set_fmha_impls(context_fmha, declined_fmha)
             return combined_fmha
         return None
 

@@ -42,6 +42,7 @@ KERNEL_HOPPER_GROUPED_GEMM = "hopper_grouped_gemm"
 KERNEL_FP8_ACT_GROUPED_GEMM = "fp8_act_grouped_gemm"
 
 CUTLASS_CAPABILITIES = MoEStaticCapability(
+    supports_graph_padding_trim=True,
     supports_expert_bias=True,
     supports_eplb=True,
     supports_apply_router_weight_on_input=True,

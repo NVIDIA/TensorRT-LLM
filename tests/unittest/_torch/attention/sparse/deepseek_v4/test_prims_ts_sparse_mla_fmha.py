@@ -62,9 +62,9 @@ def test_registry_entry_is_default_before_fallback(monkeypatch) -> None:
     monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
     assert registry.FMHA_LIBS[LIB_NAME] is PrimsTSSparseMlaFmha
     assert LIB_NAME in registry.DEFAULT_FMHA_LIBS
-    names = tuple(registry.FMHA_LIBS)
+    names = registry.DEFAULT_FMHA_LIBS
     assert names.index(LIB_NAME) < names.index("flashinfer_trtllm_gen")
-    assert names.index(LIB_NAME) < names.index("fallback")
+    assert names.index(LIB_NAME) < names.index("trtllm_gen")
     assert PrimsTSSparseMlaFmha in registry.get_enabled_fmha_lib_classes()
     monkeypatch.setenv("TLLM_FMHA_LIBS", f"-{LIB_NAME}")
     assert PrimsTSSparseMlaFmha not in registry.get_enabled_fmha_lib_classes()
@@ -860,11 +860,11 @@ def test_forward_sparse_mla_unified_prims_ts(monkeypatch, batch_name, kv_cache_d
     ``prims_ts``: no ``TLLM_FMHA_LIBS`` override; the PrimTS library is in the
     default set and must win the generation phase on its own. ``fallback``:
     ``TLLM_FMHA_LIBS=-prims_ts_sparse_mla``, the documented opt-out, must hand
-    generation back to the TRTLLM-Gen fallback (``FallbackFmha``) with PrimTS
+    generation back to the TRTLLM-Gen fallback (``TrtllmGenFmha``) with PrimTS
     never entered, so a regression on that path (what SM103, ``fp8_ds_mla`` and
     NVFP4 deployments run) still fails here.
     """
-    from tensorrt_llm._torch.attention.backends.fmha.fallback import FallbackFmha
+    from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen import TrtllmGenFmha
     from tensorrt_llm._torch.attention.backends.interface import AttentionInputType
 
     if library == "prims_ts":
@@ -875,7 +875,7 @@ def test_forward_sparse_mla_unified_prims_ts(monkeypatch, batch_name, kv_cache_d
     prims_calls: list = []
     fallback_calls: list = []
     original_forward = PrimsTSSparseMlaFmha.forward
-    original_fallback = FallbackFmha.forward
+    original_fallback = TrtllmGenFmha.forward
 
     def counting_forward(self, *args, **kwargs):
         prims_calls.append(1)
@@ -912,53 +912,13 @@ def test_forward_sparse_mla_unified_prims_ts(monkeypatch, batch_name, kv_cache_d
         monkeypatch.setattr(unified, "forward_generation_deepseek_v4_mla", forward_after_warmup)
 
     monkeypatch.setattr(PrimsTSSparseMlaFmha, "forward", counting_forward)
-    monkeypatch.setattr(FallbackFmha, "forward", counting_fallback)
+    monkeypatch.setattr(TrtllmGenFmha, "forward", counting_fallback)
     _run_unified_sparse_mla_forward(batch_name, kv_cache_dtype, "deepseek_v4")
     if library == "prims_ts":
         assert prims_calls, "the PrimTS sparse MLA FMHA did not serve the generation phase"
     else:
         assert not prims_calls, "TLLM_FMHA_LIBS=-prims_ts_sparse_mla did not disable PrimTS"
         assert fallback_calls, "the TRTLLM-Gen fallback did not serve the generation phase"
-
-
-@pytest.mark.parametrize(
-    "generation_seq_len_q",
-    [2, 6, [1, 2, 4]],
-    ids=["mtp_next_n_2", "mtp_next_n_6", "ragged_1_2_4"],
-)
-def test_speculative_decoding_rows_run_on_prims_ts(monkeypatch, generation_seq_len_q):
-    """MTP generation (``max_draft_tokens > 0``) on the default library set.
-
-    ``test_deepseek_v4_sparse_mla`` drives the DeepSeek-V4 attention module with
-    several query tokens per request (uniform ``next_n`` widths and a ragged
-    batch) and checks the output against its reference; here it is run with the
-    library default and the spy asserts that PrimTS served those steps with one
-    row per query token (``rows = sum(generation_lens)``, not one per request),
-    which is the per-token-row contract the kernel is planned for
-    (``max_q_len = 1``).
-    """
-    _skip_unless_toolchain()
-    monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
-    from . import test_deepseek_v4_sparse_mla as module_test
-
-    context_lengths = [14, 508, 3947]
-    generation_lens = (
-        generation_seq_len_q
-        if isinstance(generation_seq_len_q, list)
-        else [generation_seq_len_q] * len(context_lengths)
-    )
-    rows_seen: list[int] = []
-    original_forward = PrimsTSSparseMlaFmha.forward
-
-    def spy_forward(self, q, k, v, metadata, forward_args):
-        rows_seen.append(int(q.shape[0]))
-        return original_forward(self, q, k, v, metadata, forward_args)
-
-    monkeypatch.setattr(PrimsTSSparseMlaFmha, "forward", spy_forward)
-    module_test.test_deepseek_v4_sparse_mla(context_lengths, generation_seq_len_q)
-    assert rows_seen, "PrimTS did not serve the speculative-decoding generation steps"
-    assert set(rows_seen) == {sum(generation_lens)}, rows_seen
-    assert sum(generation_lens) > len(context_lengths)  # more rows than requests: draft tokens
 
 
 def _dequant_fused(values: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:

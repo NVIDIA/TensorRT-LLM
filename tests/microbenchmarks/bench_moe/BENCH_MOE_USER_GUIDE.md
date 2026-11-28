@@ -701,7 +701,7 @@ backend/quantization paths without SiTU retain the existing SwiGLU proxy.
 The explicit `--quant` selects the module's quantization; it does not reproduce
 the checkpoint's mixed layer precisions or checkpoint-specific quantization recipe.
 
-`kimi_k3_1_pro` uses the checkpoint's latent routed-expert width 3584 and
+`kimi_k3_1_pro` uses FP32 sigmoid routing, the checkpoint's latent routed-expert width 3584, and
 SiTU gate/linear softcaps 4/25. The benchmark records the actual epilogue;
 backend/quantization paths without SiTU retain the existing SwiGLU proxy.
 Its routed-expert geometry and SiTU parameters match `kimi_k3`.
@@ -930,7 +930,7 @@ duplicating an alias.
 | `--analysis` | `kernels` | Use `kernels` for CUPTI kernel breakdown or `none` for latency only. |
 | `--dtype` | `bfloat16` | Activation dtype. Common values are `bfloat16` and `float16`. |
 | `--output_file` | unset | Write the final JSON report and determine the default Excel path. |
-| `--analysis_workbook_file` | `<output_file>.analysis.xlsx` | Write the Excel workbook. |
+| `--analysis_workbook_file` | derived from `--output_file` | Write the Excel workbook to this path. By default, the workbook is written next to `--output_file`, with the final extension replaced by `.analysis.xlsx` (`report.json` becomes `report.analysis.xlsx`). Without `--output_file`, a workbook is written only when this option is set. |
 | `--resume_from` | unset | Read an existing JSON report and skip completed terminal candidates. |
 | `--checkpoint_every` | `1` | Write a JSON checkpoint after every N newly completed candidates. Use `0` for final-only output. |
 | `--max_configs N` | disabled | After pruning, keep only the first N valid candidates. |
