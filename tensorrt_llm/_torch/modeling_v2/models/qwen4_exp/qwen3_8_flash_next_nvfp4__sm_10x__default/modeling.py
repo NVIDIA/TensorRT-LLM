@@ -1473,7 +1473,7 @@ def _tep4_layout(core) -> bool:
 #: the three-launch site's), as at 2..16 rows. Read once, when the target is built; set at
 #: another layout, or with the fast forms off, it warns and does nothing.
 TEP_HC_ROWS32_ENV = "TRTLLM_QWEN4_EXP_TEP_HC_ROWS32"
-#: Rows up to which the `tile` form serves a site (gen_d70/p3 op micro: the pair beats the
+#: Rows up to which the `tile` form serves a site (GB300 op micro: the pair beats the
 #: three-launch site by 1.1 / 0.7 us at 20 / 24 rows and loses from 28).
 _HC_ROWS32_TILE_MAX_ROWS = 24  # capacity: fixed: a dispatch threshold
 
