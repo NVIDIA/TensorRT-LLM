@@ -1034,10 +1034,12 @@ def _run_one_rank() -> int:
 def _spawn_ranks() -> None:
     """Start one worker process per claimed device; no external launcher.
 
-    The workers find each other through the address and port exported here.
-    Each child gets its own session; on the first nonzero exit or on the
-    deadline, every session is killed, which is what keeps one wedged
-    collective from outliving the run.
+    The launcher hosts the TCPStore until every worker is reaped and exports
+    its endpoint so all ranks connect as clients. It restores default SIGCHLD
+    in this process so workers remain waitable. Each child gets its own
+    session; on any failure, including a partial spawn, every started group
+    is killed before its leader is reaped. Successful workers are reaped
+    without signaling their groups.
     """
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     assert visible, (
@@ -1057,6 +1059,7 @@ def _spawn_ranks() -> None:
         use_libuv=os.environ.get("USE_LIBUV", "1") == "1",
     )
     port = store.port
+    # Torch requires the exact "True" flag and this store's MASTER_ADDR/MASTER_PORT.
     env = dict(
         os.environ,
         MASTER_ADDR="127.0.0.1",

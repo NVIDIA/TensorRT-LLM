@@ -9,6 +9,8 @@ device slot counter. The matrix is
 `_cute_dsl_allreduce_op_matrix.py` beside this file, its own 4-rank launcher;
 `_rank_job` (in the shared comm test directory) starts it in a fresh
 interpreter and turns its exit code into an assertion.
+
+CPU cases below exercise that launcher's rendezvous ownership and cleanup.
 """
 
 import atexit
@@ -28,7 +30,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import psutil
 import pytest
 import torch
-from test_common import magic_import as magic_import
+from test_common import magic_import as magic_import  # Enables imports in the isolated probe too.
 
 __extra_import_path__ = ["../../../../comm"]
 if TYPE_CHECKING:
@@ -87,6 +89,12 @@ def test_rendezvous_port_ownership(
     ignore_sigchld: bool,
     tmp_path: Path,
 ) -> None:
+    """Run CPU ranks in a probe reaped by a stdlib-only supervisor.
+
+    G authorizes each startup gate, S acknowledges the probe spawn, and C
+    records body completion before teardown. The supervisor reports the
+    probe's actual exit status even when its own parent ignores SIGCHLD.
+    """
     supervisor = r'''
 import ctypes
 import os
@@ -104,12 +112,13 @@ control_events.register(control, select.POLLIN)
 inherited_sigchld = signal.getsignal(signal.SIGCHLD)
 signal.signal(signal.SIGCHLD, signal.SIG_DFL)
 supervisor_pid = os.getpid()
+PR_SET_PDEATHSIG = 1
 prctl = ctypes.CDLL(None, use_errno=True).prctl
 prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
 prctl.restype = ctypes.c_int
 
 def prepare_probe():
-    if prctl(1, signal.SIGKILL, 0, 0, 0) != 0:
+    if prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), "could not bind probe lifetime")
     if os.getppid() != supervisor_pid:
         signal.raise_signal(signal.SIGKILL)
@@ -129,7 +138,6 @@ def send(message):
     return True
 
 probe_code = """
-import os
 import runpy
 import socket
 import sys
@@ -196,6 +204,17 @@ finally:
         deadline = time.monotonic() + 120
         process = subprocess.Popen(
             command,
+            env=dict(
+                os.environ,
+                PYTHONPATH=os.pathsep.join(
+                    path
+                    for path in (
+                        str(Path(magic_import.__file__).resolve().parents[1]),
+                        os.environ.get("PYTHONPATH", ""),
+                    )
+                    if path
+                ),
+            ),
             pass_fds=(child_control.fileno(),),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -209,7 +228,12 @@ finally:
             if control.recv(1) != b"S":
                 raise AssertionError("supervisor did not acknowledge startup")
             control.sendall(b"G")
-            output, _ = process.communicate(timeout=max(0, deadline - time.monotonic()))
+            output, complete = _collect_output(process, max(0, deadline - time.monotonic()))
+            if not complete:
+                raise AssertionError(
+                    "rendezvous supervisor timed out\n"
+                    + output.decode("ascii", errors="backslashreplace")
+                )
             control.settimeout(max(0, deadline - time.monotonic()))
             with control.makefile("rb") as status_stream:
                 status = status_stream.readline(32)
@@ -220,7 +244,8 @@ finally:
             ) + b"\n"
             if status != expected:
                 raise AssertionError(
-                    f"probe exit status {status!r}\n{output.decode(errors='replace')}"
+                    f"probe exit status {status!r}\n"
+                    + output.decode("ascii", errors="backslashreplace")
                 )
         finally:
             child_control.close()
@@ -238,7 +263,23 @@ finally:
                                 raise OSError(error, "could not stop supervisor")
                 finally:
                     os.close(process_fd)
-            process.communicate(timeout=10)
+            output, complete = _collect_output(process, 10)
+            _forward_output(output)
+            if not complete:
+                _forward_output(b"\n[supervisor] cleanup output did not reach EOF\n")
+
+
+def _collect_output(process: subprocess.Popen[bytes], timeout: float) -> tuple[bytes, bool]:
+    """Return captured bytes and whether the output reached EOF within the bound."""
+    try:
+        output, _ = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        return error.output or b"", False
+    return output, True
+
+
+def _forward_output(output: bytes) -> None:
+    print(output.decode("ascii", errors="backslashreplace"), end="", flush=True)
 
 
 def _open_supervisor_pidfd(
@@ -252,7 +293,12 @@ def _open_supervisor_pidfd(
         raise OSError(ctypes.get_errno(), "could not open supervisor descriptor")
     try:
         p_pidfd = 3
-        os.waitid(p_pidfd, descriptor, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        try:
+            os.waitid(p_pidfd, descriptor, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError as error:
+            raise AssertionError(
+                "supervisor is not a waitable child before startup authorization"
+            ) from error
         expected_socket = f"socket:[{os.fstat(child_control.fileno()).st_ino}]"
         if os.readlink(f"/proc/{process.pid}/fd/{child_control.fileno()}") != expected_socket:
             raise AssertionError("supervisor control socket does not match")
@@ -296,8 +342,8 @@ def _run_rendezvous_case(
         atexit.register(signal.raise_signal, signal.SIGTERM)
         return
     if outcome in ("worker-failure", "worker-signal"):
-        pr_set_child_subreaper = 36
-        prctl = ctypes.CDLL(None).prctl
+        PR_SET_CHILD_SUBREAPER = 36
+        prctl = ctypes.CDLL(None, use_errno=True).prctl
         prctl.argtypes = [
             ctypes.c_int,
             ctypes.c_ulong,
@@ -306,8 +352,8 @@ def _run_rendezvous_case(
             ctypes.c_ulong,
         ]
         prctl.restype = ctypes.c_int
-        if prctl(pr_set_child_subreaper, 1, 0, 0, 0) != 0:
-            raise AssertionError("could not enable isolated child adoption")
+        if prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), "could not enable isolated child adoption")
     controller_read, controller_write = os.pipe()
     try:
         with pytest.MonkeyPatch.context() as monkeypatch:
@@ -411,6 +457,7 @@ dist.destroy_process_group()
     tcp_store = launcher.dist.TCPStore
     kill_group = os.killpg
     children = []
+    worker_outputs: dict[int, tuple[bytes, bool]] = {}
     port = None
     owned_listeners = set()
     store_backends = []
@@ -434,7 +481,12 @@ dist.destroy_process_group()
 
     def kill_owned_group(process_group: int, signum: int) -> None:
         require_owned_listener()
-        status = os.waitid(os.P_PID, process_group, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        try:
+            status = os.waitid(os.P_PID, process_group, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError as error:
+            raise AssertionError(
+                f"group signal refused: worker leader {process_group} is not a waitable child"
+            ) from error
         if outcome == "deadline" and status is not None:
             raise AssertionError("deadline worker exited before cleanup")
         if outcome == "success":
@@ -532,19 +584,33 @@ dist.destroy_process_group()
                     if time.monotonic() >= deadline:
                         raise AssertionError("worker helper did not exit")
                     time.sleep(0.05)
-            for child in children:
-                child.communicate(timeout=10)
+            for rank, child in enumerate(children):
+                worker_outputs[rank] = _collect_output(child, 10)
+            for rank, (_output, complete) in worker_outputs.items():
+                if not complete:
+                    raise AssertionError(f"worker {rank} output timed out")
         finally:
             launcher_running = False
             signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-            for child in children:
-                if child.poll() is None:
-                    child.kill()
-                child.wait(timeout=10)
-            if helper_path.exists():
-                helper_pid = int(helper_path.read_text().split()[0])
-                if os.waitid(os.P_PID, helper_pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
-                    os.kill(helper_pid, signal.SIGKILL)
-                os.waitpid(helper_pid, 0)
-            for child in children:
-                child.communicate(timeout=10)
+            try:
+                for child in children:
+                    if child.poll() is None:
+                        child.kill()
+                    child.wait(timeout=10)
+                if helper_path.exists():
+                    helper_pid = int(helper_path.read_text().split()[0])
+                    if (
+                        os.waitid(os.P_PID, helper_pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                        is None
+                    ):
+                        os.kill(helper_pid, signal.SIGKILL)
+                    os.waitpid(helper_pid, 0)
+            finally:
+                for rank, child in enumerate(children):
+                    if rank not in worker_outputs:
+                        worker_outputs[rank] = _collect_output(child, 10)
+                    output, complete = worker_outputs[rank]
+                    heading = f"[worker {rank}] return code {child.returncode}\n".encode()
+                    if not complete:
+                        heading += b"output did not reach EOF\n"
+                    _forward_output(heading + output + b"\n")
