@@ -55,8 +55,13 @@ if _cute_dsl_import_error is None:
     )
     from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.attention.fmha_tef_v3 import (
         PACKED_KV_SLOT,
+        PACKED_QUERY_ROWS_PER_HEAD,
+        PARTIAL_ROW_PITCH,
         BlackwellTefAttentionForwardV3,
+        launch_merge_tail,
         launch_pack_kv,
+        launch_pack_query_tail,
+        tail_config,
     )
 
 TILE = 128
@@ -369,6 +374,8 @@ class TefInputs:
     bias_in_values: bool = False
     packed_kv: torch.Tensor | None = None
     kv_bound: torch.Tensor | None = None
+    packed_q4: torch.Tensor | None = None
+    packed_qsf: torch.Tensor | None = None
     balanced: bool = False
 
 
@@ -660,10 +667,26 @@ class _CacheKey(NamedTuple):
     is_persistent: bool
     out_dtype: torch.dtype
     gpu_arch_str: str
+    # The third version is compiled for its problem: (batch, queries, keys, heads, KV heads,
+    # SMs), and whether the query tail is packed.
+    problem: tuple | None = None
+    packed_tail: bool = False
 
 
 _COMPILE_CACHE: dict = {}
 _SF_TABLES: dict = {}
+_PARTIAL_ROWS: dict = {}
+
+
+def _partial_rows(device: torch.device, size: int) -> torch.Tensor:
+    """Scratch rows of the last wave of work tiles of the third version (BF16, `size`
+    elements), kept per device and size: they must outlive the launch, also when it is
+    replayed from a CUDA graph. Launches on one device run one at a time."""
+    rows = _PARTIAL_ROWS.get((device, size))
+    if rows is None:
+        rows = torch.empty(size, dtype=torch.bfloat16, device=device)
+        _PARTIAL_ROWS[(device, size)] = rows
+    return rows
 
 
 def _sf_table(device: torch.device) -> torch.Tensor:
@@ -829,12 +852,49 @@ def cute_dsl_fmha_tef_fwd(
         cute_typing.Float32(inputs.scale),
         cuda_driver.CUstream(torch.cuda.current_stream(o.device).cuda_stream),
     )
+    tail = None
+    merge_args = None
+    packed_tail = v3 and inputs.packed_q4 is not None
     if v3:
+        # The last wave of work tiles splits its keys among the CTAs (BF16 output only) and
+        # a second kernel merges the partial rows.
+        sms = torch.cuda.get_device_properties(o.device).multi_processor_count
+        full_tiles, extra_rows = divmod(num_queries, 2 * TILE)
+        query_tiles = full_tiles + int(extra_rows > 0 and not packed_tail)
+        if o.dtype == torch.bfloat16 and is_persistent:
+            tail = tail_config(
+                sms, batch, query_tiles, heads_q, heads_k, -(-num_keys // TILE), packed_tail
+            )
+        partials = inputs.q_seed
+        if tail is not None:
+            partials = _partial_rows(o.device, tail[7] * 2 * TILE * PARTIAL_ROW_PITCH)
+            merge_args = (
+                _cute_view(partials),
+                _cute_view(inputs.v_scale),
+                _cute_view(o),
+                cute_typing.Int32(num_queries),
+                launch_args[-1],
+                query_tiles,
+                heads_q,
+                heads_k,
+                tail[1],
+                tail[2],
+                tail[3],
+                tail[4],
+                tail[5],
+                tail[6],
+                packed_tail,
+            )
+        packed_q4 = inputs.packed_q4 if packed_tail else inputs.v_sf
+        packed_qsf = inputs.packed_qsf if packed_tail else inputs.v_sf
         launch_args = (
             *launch_args[:-3],
             _cute_view(inputs.packed_kv),
             _cute_view(inputs.kv_bound),
-            *launch_args[-3:],
+            _cute_view(partials),
+            _cute_view(packed_q4, fp4),
+            _cute_view(packed_qsf, e4m3),
+            *launch_args[-2:],
         )
     # The third version shares each K/V tile between the two CTAs of a cluster when every pair
     # of consecutive work tiles has the same KV head.
@@ -852,6 +912,8 @@ def cute_dsl_fmha_tef_fwd(
         is_persistent,
         o.dtype,
         _get_gpu_arch(o.device),
+        (batch, num_queries, num_keys, heads_q, heads_k, sms) if v3 else None,
+        packed_tail,
     )
     compiled = _COMPILE_CACHE.get(key)
     if compiled is None:
@@ -866,6 +928,9 @@ def cute_dsl_fmha_tef_fwd(
                 exact_score_only,
                 bias_in_values=inputs.bias_in_values,
                 kv_multicast=kv_multicast,
+                tail_config=tail,
+                pack_query_tail=packed_tail,
+                problem_size=(batch, num_queries, num_keys, heads_q, heads_k),
             )
         elif v2:
             kernel = BlackwellTefAttentionForwardV2(
@@ -881,9 +946,15 @@ def cute_dsl_fmha_tef_fwd(
             kernel = BlackwellTefAttentionForward(
                 exact_keys, is_persistent, inputs.pair, inputs.pv_fp8, tc_bias, exact_score_only
             )
-        compiled = cute.compile(kernel, *launch_args)
+        compiled = (
+            cute.compile(kernel, *launch_args),
+            cute.compile(launch_merge_tail, *merge_args) if merge_args is not None else None,
+        )
         _COMPILE_CACHE[key] = compiled
-    compiled(*launch_args)
+    compiled[0](*launch_args)
+    if merge_args is not None:
+        # The layout of the last wave is compiled in.
+        compiled[1](*merge_args[:5])
 
 
 _PREPARE_CACHE: dict = {}
@@ -901,23 +972,24 @@ def tef_pack_v3(inputs: TefInputs) -> TefInputs:
     if not inputs.balanced:
         raise ValueError("The third version takes balanced operands only.")
     batch, num_keys, heads_k, _ = inputs.k4.shape
+    stream = torch.cuda.current_stream(inputs.k4.device)
     packed_kv, kv_bound = _packed_kv_buffers(batch, num_keys, heads_k, inputs.k4.device)
-    _launch_pack_kv(inputs, packed_kv, kv_bound, torch.cuda.current_stream(inputs.k4.device))
-    return replace(inputs, packed_kv=packed_kv, kv_bound=kv_bound)
+    _launch_pack_kv(inputs, packed_kv, kv_bound, stream)
+    packed_q4, packed_qsf = _pack_query_tail(inputs.q4, inputs.q_sf, heads_k, stream)
+    return replace(
+        inputs, packed_kv=packed_kv, kv_bound=kv_bound, packed_q4=packed_q4, packed_qsf=packed_qsf
+    )
 
 
 def _packed_kv_buffers(
-    batch: int, num_keys: int, heads_k: int, device: torch.device, zero: bool = True
+    batch: int, num_keys: int, heads_k: int, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """The repacked K and V slots and the per-head key bound (zeroed on the current stream
-    with `zero`; the repacking needs it zero)."""
+    """The repacked K and V slots and the key bound word of every (batch, KV head, tile)."""
     tiles = -(-num_keys // TILE)
     packed_kv = torch.empty(
         batch * heads_k * tiles * PACKED_KV_SLOT, dtype=torch.uint8, device=device
     )
-    kv_bound = torch.empty(batch * heads_k, dtype=torch.int32, device=device)
-    if zero:
-        kv_bound.zero_()
+    kv_bound = torch.empty(batch * heads_k * tiles, dtype=torch.int32, device=device)
     return packed_kv, kv_bound
 
 
@@ -943,6 +1015,44 @@ def _launch_pack_kv(
         compiled = cute.compile(launch_pack_kv, *args)
         _PACK_CACHE[key] = compiled
     compiled(*args)
+
+
+def _pack_query_tail(
+    q4: torch.Tensor, q_sf: torch.Tensor, heads_k: int, stream: torch.cuda.Stream
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """The query rows behind the last full 256-row tile, packed for the third version (the
+    rows of the 8 query heads of a KV head side by side in one tile), when there are at most
+    PACKED_QUERY_ROWS_PER_HEAD of them: one batch, 8 KV heads of 8 query heads. Otherwise
+    (None, None): those rows take a query tile per head."""
+    batch, num_queries, heads_q, _ = q4.shape
+    full_tiles, extra_rows = divmod(num_queries, 2 * TILE)
+    if not (
+        batch == 1
+        and heads_k == 8
+        and heads_q == 8 * heads_k
+        and full_tiles > 0
+        and 0 < extra_rows <= PACKED_QUERY_ROWS_PER_HEAD
+    ):
+        return None, None
+    device = q4.device
+    packed_q4 = torch.empty(2 * TILE * heads_k * TILE, dtype=torch.uint8, device=device)
+    packed_qsf = torch.empty(2 * TILE * heads_k * 16, dtype=torch.uint8, device=device)
+    args = (
+        _cute_view(q4),
+        _cute_view(q_sf),
+        _cute_view(packed_q4),
+        _cute_view(packed_qsf),
+        cute_typing.Int32(num_queries),
+        cute_typing.Int32(heads_q),
+    )
+    cu_stream = cuda_driver.CUstream(stream.cuda_stream)
+    key = (_get_gpu_arch(device), "query_tail", heads_k)
+    compiled = _PACK_CACHE.get(key)
+    if compiled is None:
+        compiled = cute.compile(launch_pack_query_tail, *args, heads_k, cu_stream)
+        _PACK_CACHE[key] = compiled
+    compiled(*args, cu_stream)
+    return packed_q4, packed_qsf
 
 
 _SIDE_STREAMS: dict[torch.device, torch.cuda.Stream] = {}
@@ -1091,8 +1201,7 @@ def tef_prepare(
             k_stats = empty((heads_k, keys_padded // TILE, 3, HEAD_DIM), torch.float32)
             bias_ends = empty((heads_k, 2), torch.float32)
         if v3:
-            # The centers kernel zeroes the key bound.
-            packed_kv, kv_bound = _packed_kv_buffers(batch, num_keys, heads_k, device, zero=False)
+            packed_kv, kv_bound = _packed_kv_buffers(batch, num_keys, heads_k, device)
         for b in range(batch):
             q_size, k_size = (num_queries, heads_q), (num_keys, heads_k)
             sampled_size = (sampled, heads_q)
@@ -1156,7 +1265,7 @@ def tef_prepare(
                     "key_statistics",
                     (
                         lambda: fmha_tef_prepare.TefPrepareKeyCenters(
-                            group, GROUP_CENTER_SHARE, KEY_BIAS_SPAN, zero_bound=v3
+                            group, GROUP_CENTER_SHARE, KEY_BIAS_SPAN
                         )
                     )
                     if balanced
@@ -1175,11 +1284,11 @@ def tef_prepare(
                         *maxima,
                         _cute_view(bias_max),
                         _cute_view(v_scale[b]),
-                        # Not written without v3.
-                        _cute_view(kv_bound if v3 else bias_max),
+                        # Not written.
+                        _cute_view(bias_max),
                         (sampled, heads_q, num_keys, heads_k),
                         scale,
-                        b * heads_k,
+                        0,
                         key_ctas,
                         stream,
                     )
@@ -1327,7 +1436,15 @@ def tef_prepare(
         )
         if v3:
             _launch_pack_kv(prepared, packed_kv, kv_bound, side)
-            prepared = replace(prepared, packed_kv=packed_kv, kv_bound=kv_bound)
+            # The query tail is packed on the stream of the queries.
+            packed_q4, packed_qsf = _pack_query_tail(q4, q_sf, heads_k, main_stream)
+            prepared = replace(
+                prepared,
+                packed_kv=packed_kv,
+                kv_bound=kv_bound,
+                packed_q4=packed_q4,
+                packed_qsf=packed_qsf,
+            )
         main_stream.wait_stream(side)
         return prepared
     for b in range(batch):

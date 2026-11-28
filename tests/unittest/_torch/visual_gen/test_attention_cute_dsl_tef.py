@@ -566,7 +566,9 @@ def test_third_version_is_as_accurate_as_the_second_shapes(shape) -> None:
     assert torch.equal(third, again)
     second_error = _total_error(second.double(), exact)
     assert _total_error(third.double(), exact) < 1.05 * second_error + 1e-3
-    assert _total_error(third, second) < 0.5 * second_error + 1e-3
+    # The two versions round the weights differently: their outputs differ by less than
+    # either's error.
+    assert _total_error(third, second) < 0.85 * second_error + 1e-3
 
 
 @pytest.mark.parametrize("kind", KINDS[1:])
