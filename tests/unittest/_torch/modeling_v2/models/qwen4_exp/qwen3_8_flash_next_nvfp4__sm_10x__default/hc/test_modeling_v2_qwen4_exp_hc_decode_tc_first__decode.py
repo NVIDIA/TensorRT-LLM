@@ -231,10 +231,26 @@ def _peer_load_problems(source):
         if not after:
             out[cls.name] = ["no cluster barrier after the peer reads (a CTA may exit while read)"]
             continue
+        # The arrive only signals; the CTA stays until its `cluster_wait()` sees every peer
+        # arrive, i.e. until no peer can still be reading its shared memory.
+        exit_arrive = after[-1]
+        kernel = _outer(exit_arrive, parents, ast.FunctionDef, cls)
+        waits = [
+            c
+            for c in ast.walk(kernel)
+            if isinstance(c, ast.Call)
+            and isinstance(c.func, (ast.Attribute, ast.Name))
+            and _callee(c) == "cluster_wait"
+            and (c.lineno, c.col_offset) > (exit_arrive.lineno, exit_arrive.col_offset)
+        ]
+        exit_problems = (
+            [] if waits else [f"line {exit_arrive.lineno}: no cluster_wait() after the exit arrive"]
+        )
         if all(_callee(c) == "cluster_arrive" for c in after):
-            out[cls.name] = []  # a release arrive waits for every load of the thread
+            # A release arrive waits for every load of the thread.
+            out[cls.name] = exit_problems
             continue
-        problems = [
+        problems = exit_problems + [
             f"line {c.lineno}: unpredicated peer load before a relaxed exit arrive"
             for c in loads
             if _callee(c) == "_ld_dsmem_f32"
@@ -313,6 +329,10 @@ _BAD_FIXTURES = {
         "        cute.arch.cluster_arrive_relaxed()\n        cute.arch.cluster_wait()\n",
         "",
     ),
+    "no_exit_wait": (
+        "        cute.arch.cluster_arrive_relaxed()\n        cute.arch.cluster_wait()\n",
+        "        cute.arch.cluster_arrive_relaxed()\n",
+    ),
 }
 
 
@@ -322,12 +342,18 @@ def test_peer_load_check_accepts_matched_predicate_and_release_exit() -> None:
         "_ld_dsmem_f32_if(peers[j] + fs, live)", "_ld_dsmem_f32(peers[j] + fs)"
     ).replace("cluster_arrive_relaxed()", "cluster_arrive()")
     assert _peer_load_problems(release) == {"K": []}
+    # A release arrive without the wait after it still lets the CTA leave under its peers.
+    exit_pair = "        cute.arch.cluster_arrive()\n        cute.arch.cluster_wait()\n"
+    head, tail = release.rsplit(exit_pair, 1)
+    no_wait = head + "        cute.arch.cluster_arrive()\n" + tail
+    assert no_wait.count("cluster_wait") == 1  # the entry barrier's only
+    assert _peer_load_problems(no_wait)["K"], no_wait
 
 
 @pytest.mark.parametrize("old,new", _BAD_FIXTURES.values(), ids=list(_BAD_FIXTURES))
 def test_peer_load_check_rejects(old, new) -> None:
     """Each mutation of the matched fixture issues a peer load the thread may not sum before
-    the relaxed exit arrive (or drops the exit barrier); the check must flag it."""
+    the relaxed exit arrive (or drops the exit barrier, or its wait); the check must flag it."""
     assert _REDUCE_FIXTURE.count(old) == 1
     problems = _peer_load_problems(_REDUCE_FIXTURE.replace(old, new))
     assert problems["K"], problems
