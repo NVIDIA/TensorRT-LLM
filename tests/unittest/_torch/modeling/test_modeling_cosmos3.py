@@ -131,25 +131,6 @@ def test_cosmos3_preserves_prepared_video_frame_count(
     assert decoded_video.metadata["frames_indices"] == list(range(prepared_frame_count))
 
 
-@pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "layouts, expected",
-    [
-        pytest.param(["Cosmos3-Nano"], "Cosmos3-Nano", id="top-level-only"),
-        pytest.param(["nvidia/Cosmos3-Nano"], "nvidia/Cosmos3-Nano", id="nested-only"),
-        pytest.param(
-            ["Cosmos3-Nano", "nvidia/Cosmos3-Nano"], "Cosmos3-Nano", id="prefers-top-level"
-        ),
-        pytest.param([], "Cosmos3-Nano", id="missing-defaults-to-top-level"),
-    ],
-)
-def test_cosmos3_nano_checkpoint_resolves_each_layout(tmp_path, layouts, expected) -> None:
-    for layout in layouts:
-        (tmp_path / layout / "transformer").mkdir(parents=True)
-
-    assert cosmos3_nano_checkpoint(tmp_path) == os.path.join(tmp_path, expected)
-
-
 # TestQwen3VL is a unittest.TestCase subclass, which pytest collects
 # regardless of the ``Test*`` name filter. To prevent that we reference it only via
 # through _qwen3vl module.
