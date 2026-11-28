@@ -53,10 +53,10 @@ def solve_tril_16x16_kernel(
     o_t = i_t * 16 + o_i
     # Columns stay inside the BT-wide row (offset + 16 <= BT), so only rows
     # need masking.
-    m_t = (o_t < T)[:, None]
+    m_t = o_t < T
     p_A = A + o_t[:, None] * (H * BT) + offset + o_i[None, :]
     p_Ai = Ad + o_t[:, None] * (H * 16) + o_i[None, :]
-    b_A = tl.load(p_A, mask=m_t, other=0.0).to(tl.float32)
+    b_A = tl.load(p_A, mask=m_t[:, None], other=0.0).to(tl.float32)
     b_A = -tl.where(o_i[:, None] > o_i[None, :], b_A, 0)
 
     for i in range(1, min(16, T - i_t * 16)):
@@ -68,7 +68,7 @@ def solve_tril_16x16_kernel(
     tl.store(
         p_Ai,
         b_A.to(p_Ai.dtype.element_ty, fp_downcast_rounding="rtne"),
-        mask=m_t,
+        mask=m_t[:, None],
     )
 
 

@@ -67,24 +67,24 @@ def recompute_w_u_fwd_kernel(
 
     for i_v in range(tl.cdiv(V, BV)):
         o_v = i_v * BV + tl.arange(0, BV)
-        m_v = m_t[:, None] & (o_v[None, :] < V)
+        m_tv = m_t[:, None] & (o_v[None, :] < V)
         p_v = v + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
         p_u = u + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
-        b_v = tl.load(p_v, mask=m_v, other=0.0)
+        b_v = tl.load(p_v, mask=m_tv, other=0.0)
         b_vb = (b_v * b_beta[:, None]).to(b_v.dtype)
         b_u = tl.dot(b_A, b_vb, allow_tf32=False)
-        tl.store(p_u, b_u.to(p_u.dtype.element_ty), mask=m_v)
+        tl.store(p_u, b_u.to(p_u.dtype.element_ty), mask=m_tv)
 
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
-        m_k = m_t[:, None] & (o_k[None, :] < K)
+        m_tk = m_t[:, None] & (o_k[None, :] < K)
         p_k = (k + (bos * Hg + i_h // (H // Hg)) * K + o_t[:, None] * (Hg * K) +
                o_k[None, :])
         p_w = w + (bos * H + i_h) * K + o_t[:, None] * (H * K) + o_k[None, :]
-        b_k = tl.load(p_k, mask=m_k, other=0.0)
+        b_k = tl.load(p_k, mask=m_tk, other=0.0)
         b_kb = (b_k * b_beta[:, None] * b_g[:, None]).to(b_k.dtype)
         b_w = tl.dot(b_A, b_kb)
-        tl.store(p_w, b_w.to(p_w.dtype.element_ty), mask=m_k)
+        tl.store(p_w, b_w.to(p_w.dtype.element_ty), mask=m_tk)
 
 
 def recompute_w_u_fwd(
