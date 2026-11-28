@@ -392,6 +392,7 @@ exclude = [
     "tensorrt_llm/commands/bench.py",
     "tensorrt_llm/commands/eval.py",
     "tensorrt_llm/commands/serve.py",
+    "tensorrt_llm/commands/serve_cli/_net.py",
     "tensorrt_llm/evaluate/__init__.py",
     "tensorrt_llm/evaluate/cnn_dailymail.py",
     "tensorrt_llm/evaluate/interface.py",
@@ -808,6 +809,7 @@ select = [
     "I", # isort
     # "N",   # pep8 naming # no naming convention enforced for now the reduce the burden
     "PLE", # pylint errors
+    "TID251",
     "W",   # pycodestyle warnings
 ]
 extend-ignore = [
@@ -827,6 +829,10 @@ extend-ignore = [
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["F401", "F403"]
 "*/_[a-zA-Z]*" = ["D"]                       # Private packages (_abc/*.py) or modules (_xyz.py)
+
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"tests".msg = "Import test helpers through __extra_import_path__ (tests/test_common/magic_import.py)"
 
 
 [tool.ruff.lint.pycodestyle]
@@ -859,7 +865,7 @@ project-excludes = [
     "tensorrt_llm/_torch/moe/kernels/**",
     "tensorrt_llm/_torch/attention/kernels/**",
     "tensorrt_llm/_torch/attention/backends/prims_ts/kernels/**",
-    "tensorrt_llm/_torch/_experimental/**",
+    "tensorrt_llm/_torch/modeling_v2/**",
 ]
 # Keep test helper paths out of product import resolution.
 search-path = ["."]

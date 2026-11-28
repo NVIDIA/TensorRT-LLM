@@ -20,6 +20,7 @@ from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
 )
 from tensorrt_llm._torch.distributed.communicator import ReduceOp
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
+from tensorrt_llm._torch.pyexecutor.response_utils import prepare_response
 from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 from tensorrt_llm.logger import logger
@@ -80,13 +81,6 @@ def transfer_window_bypass_eligible(transceiver, dist, is_kv_manager_v2: bool) -
     )
 
 
-def attach_ctx_usage(request: LlmRequest, response) -> None:
-    """Copy gen-first context usage from the transfer aux data onto the response."""
-    disagg_params = request.py_disaggregated_params
-    if disagg_params is not None and disagg_params.ctx_usage is not None:
-        response.result.ctx_usage = disagg_params.ctx_usage
-
-
 class DisaggTransferCoordinator:
     """Disagg transfer entry points used by every executor loop variant.
 
@@ -144,6 +138,9 @@ class DisaggTransferCoordinator:
         self._legacy_retire_poll_index = 0
         self._timed_out_ctx_cancelled_ids: Set[int] = set()
         self._timed_out_gen_cancelled_ids: Set[int] = set()
+        # These sends may outlive their logical result. Their cancellation is
+        # not a new request failure when the physical reaper later settles them.
+        self._context_cancellation_drains: Set[int] = set()
         self._inflight_cancel_unsupported_logged = False
         # When a forward is still in flight at admission, as under the overlap
         # scheduler, an asynchronous receive whose admission readiness event
@@ -255,14 +252,17 @@ class DisaggTransferCoordinator:
     def prepare_context_schedulable(self, new_requests: List[LlmRequest]) -> None:
         """Let the transceiver gate generation-first context requests.
 
-        Context-first context requests are schedulable at once; for
-        generation-first ones the transceiver decides when the peer is ready.
+        Context-first requests need no peer handshake, but wait for agent
+        recovery. Generation-first requests also wait until the peer is ready.
         """
         gen_first_ctx_requests = [
             req
             for req in new_requests
             if req.is_context_only_request
-            and req.py_disaggregated_params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST
+            and (
+                req.py_disaggregated_params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST
+                or getattr(self._transceiver, "can_admit_ctx_requests", True) is False
+            )
         ]
         # Always call prepare_context_requests, with new requests or without,
         # so the consensus inside it can promote requests whose peer info has
@@ -272,7 +272,13 @@ class DisaggTransferCoordinator:
     @nvtx_range("poll_gen_transfers")
     def poll_gen_transfers(self) -> None:
         """Poll receive-side transfers and their timeouts; rank-synchronized."""
+        if getattr(self._transceiver, "can_admit_ctx_requests", True) is False:
+            # Continue the existing send outcome exchange after the last failed
+            # request retires, so recovery can reopen context admission while idle.
+            self.reap_context_sends(0)
         if not uses_async_gen_transfer():
+            if self._transceiver.reap_sync_receives():
+                self._check_transfer_errors("generation requests")
             return
         if self._defer_unready_gen_receives:
             self._publish_ready_gen_receives()
@@ -455,6 +461,10 @@ class DisaggTransferCoordinator:
         # the number of blocking transfers started in one executor iteration.
         if is_gen_only_no_context_benchmark():
             return fitting_gen_init, False
+
+        if getattr(self._transceiver, "can_admit_gen_requests", True) is False:
+            self.revert_deferred_gen_init(fitting_gen_init, [], reason="agent_recovery")
+            return [], True
 
         if not (self._transfer_window_is_active() and fitting_gen_init):
             return fitting_gen_init, False
@@ -869,23 +879,34 @@ class DisaggTransferCoordinator:
                             timeout_ms=self._transceiver.kv_transfer_timeout_ms,
                         )
 
-    def poll_progress_when_idle(self) -> None:
+    def poll_progress_when_idle(self, batch_is_empty: bool = False) -> None:
         """Reap completed context KV transfers so their blocks can be freed.
 
-        A synchronous GEN receive blocks rank-locally, so a multi-rank worker
-        must not enter the context status collective here. A single-rank
-        worker cannot diverge and polls only while a send is in flight.
+        ``batch_is_empty`` says the scheduled batch has no request to forward,
+        so no post-forward reap runs this iteration.
+
+        With synchronous transfers, a single-rank worker polls only while a
+        send is in flight. A multi-rank worker polls only when its batch is
+        empty: the status collective's peers share that schedule, and the
+        sync receives started before this call are aligned across them and
+        finish before it, so every peer enters the collective in the same
+        iteration. Retained send sessions (a drained cancelled send waiting
+        for the group vote) then retire with no forward step.
         """
         uses_synchronous_gen_transfer = (
             not uses_async_gen_transfer() and not is_gen_only_no_context_benchmark()
         )
-        should_poll_synchronous_context_status = (
-            uses_synchronous_gen_transfer
-            and self._dist.world_size == 1
-            and self._transfers.has_any_inflight_requests()
-        )
-        if uses_synchronous_gen_transfer and not should_poll_synchronous_context_status:
-            return
+        if uses_synchronous_gen_transfer:
+            if self._dist.world_size == 1:
+                should_poll = (
+                    self._transfers.has_any_inflight_requests()
+                    # A cancelled partial send is retired only by this reap.
+                    or getattr(self._transceiver, "has_open_send_sessions", lambda: False)()
+                )
+            else:
+                should_poll = batch_is_empty
+            if not should_poll:
+                return
 
         self.reap_context_sends(0)
 
@@ -1037,6 +1058,7 @@ class DisaggTransferCoordinator:
         ctx_status = self._transceiver.check_context_transfer_status(at_least)
         failed_req_ids = set(ctx_status.error_request_ids)
         completed_req_ids = set(ctx_status.completed_request_ids) | failed_req_ids
+        failed_req_ids -= self._context_cancellation_drains
 
         requests_in_transfer = self._transfers.requests_in_transfer()
         for request_id in completed_req_ids:
@@ -1107,6 +1129,15 @@ class DisaggTransferCoordinator:
         flush. An active failed request stays on the synchronized error path;
         a departed request is reclaimed when its final owner releases it.
         """
+        if request.py_request_id in self._context_cancellation_drains:
+            # The logical response is owned by the executor, or was already
+            # delivered before this cancellation. Retirement must not emit it
+            # again or replace it with a late transfer error.
+            if self._transfers.end_transfer(request):
+                self._context_cancellation_drains.discard(request.py_request_id)
+                if not self._registry.contains(request):
+                    self._effects.terminate_request(request)
+            return
         transfer_failed = request.state == LlmRequestState.DISAGG_TRANS_ERROR
         if self._registry.contains(request):
             if transfer_failed:
@@ -1114,13 +1145,7 @@ class DisaggTransferCoordinator:
                 return
             # Create the response while the state is still TRANS_IN_PROGRESS
             # (required by C++ createResult).
-            response = request.create_response()
-            if response:
-                response.result.cached_tokens = request.cached_tokens
-                response.result.ctx_computed_tokens = getattr(request, "py_ctx_computed_tokens", 0)
-                response.result.ctx_first_begin = getattr(request, "py_ctx_first_begin", -1)
-                response.result.ctx_num_chunks = getattr(request, "py_ctx_num_chunks", 0)
-                attach_ctx_usage(request, response)
+            response = prepare_response(request, publish_metadata=True)
             released = self._transfers.end_transfer(request)
             if released:
                 self._registry.remove(request)
@@ -1138,6 +1163,36 @@ class DisaggTransferCoordinator:
             self._effects.terminate_request(request)
 
     # -- timeouts and cancellation -------------------------------------------
+
+    def supports_logical_context_cancellation(self, request: Optional[LlmRequest] = None) -> bool:
+        """Check whether logical cancellation can precede context retirement.
+
+        Args:
+            request: The request to check, or None for the runtime capability.
+
+        Returns:
+            Whether its transceiver provides independent physical ownership.
+        """
+        supports = getattr(self._transceiver, "supports_logical_context_cancellation", None)
+        return callable(supports) and supports(request) is True
+
+    def request_logical_context_cancellation(self, request: LlmRequest) -> bool:
+        """Accept a qualified context cancellation without freeing its KV.
+
+        Args:
+            request: The exact active or transfer-retained context request.
+
+        Returns:
+            Whether local cancellation was accepted, not whether physical
+            resources have retired. Exceptions preserve ownership and propagate.
+        """
+        if not self.supports_logical_context_cancellation(request):
+            return False
+        if not self._transceiver.request_logical_context_cancellation(request):
+            return False
+        if request.py_request_id in self._transfers.requests_in_transfer():
+            self._context_cancellation_drains.add(request.py_request_id)
+        return True
 
     def inflight_cancel_active(self) -> bool:
         """Whether timed-out transfers are cancelled in flight."""
@@ -1272,9 +1327,18 @@ class DisaggTransferCoordinator:
     def fail_timed_out(self, requests: List[LlmRequest]) -> None:
         """Fail generation requests whose transfer timed out.
 
-        Under multi-rank ADP the error response enters a collective, so it is
-        deferred to ``handle_timeouts_synced``.
+        Callers pass only requests whose transfer no longer touches their
+        blocks, either because ``cancel_request`` returned True or because the
+        transfer already finished. Under multi-rank ADP the error response
+        enters a collective, so it is deferred to ``handle_timeouts_synced``.
         """
+        for req in requests:
+            # cancel_request leaves the state in progress. Left as is,
+            # PyExecutor._handle_errors would park the failure for a transfer
+            # that no longer exists, and _sweep_transfer_held_failures would
+            # drop it without a response.
+            if req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS:
+                req.state = LlmRequestState.DISAGG_TRANS_ERROR
         if self._enable_attention_dp and self._dist.world_size != 1:
             self._pending_timed_out_requests.extend(requests)
             return
@@ -1366,6 +1430,7 @@ class DisaggTransferCoordinator:
         self._timed_out_ctx_cancelled_ids.discard(request_id)
         self._timed_out_gen_cancelled_ids.discard(request_id)
         self._legacy_retire_retry.pop(request_id, None)
+        self._context_cancellation_drains.discard(request_id)
         self._unpublished_gen_receives.pop(request_id, None)
         self._started_gen_receives.pop(request_id, None)
 
@@ -1477,10 +1542,14 @@ class DisaggTransferCoordinator:
         ]
 
     def _is_error_cleanup_blocked(self, request: LlmRequest) -> bool:
-        """Whether a failed request must wait: the cancel path owns it, or a
-        transfer owner still holds its context blocks."""
+        """Whether cancellation or transfer resources still hold a failed request."""
         if self._vote_id(request) in self._registry.canceled_request_ids():
             return True
+        if (
+            getattr(request, "is_generation_only_request", False) is True
+            and not uses_async_gen_transfer()
+        ):
+            return self._transceiver.has_inflight_transfer(request)
         return (
             getattr(request, "is_context_only_request", False) is True
             and request.py_request_id in self._transfers.requests_in_transfer()
@@ -1582,7 +1651,7 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
     def poll_gen_transfers(self) -> None:
         return None
 
-    def poll_progress_when_idle(self) -> None:
+    def poll_progress_when_idle(self, batch_is_empty: bool = False) -> None:
         return None
 
     def check_transfer_timeouts(self, only_with_context_sends: bool = False) -> None:
@@ -1602,6 +1671,14 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
             "release_transfer has no transceiver to serve; connector-only "
             "releases are handled by the executor"
         )
+
+    def supports_logical_context_cancellation(self, request: Optional[LlmRequest] = None) -> bool:
+        """Return False because this coordinator has no transfer ownership."""
+        return False
+
+    def request_logical_context_cancellation(self, request: LlmRequest) -> bool:
+        """Reject logical context cancellation without a transceiver."""
+        return False
 
     def inflight_cancel_active(self) -> bool:
         return False

@@ -117,6 +117,18 @@ TEST(KvCacheManagerV2ConfigTest, SparseCacheCapacityValidationRejectsNonPositive
     EXPECT_THROW(cache.validate(-1), std::runtime_error);
 }
 
+TEST(KvCacheManagerV2ConfigTest, PartialSparseUnitsRequireIndependentSelections)
+{
+    SparseCacheConfig cache{.numSelectedBlocks = 16, .maxCachedUnits = 17, .unitTokens = 128};
+    EXPECT_FALSE(cache.includePartialUnits);
+    cache.includePartialUnits = true;
+    EXPECT_NO_THROW(cache.validate(128));
+    cache.selectionId = 1;
+    EXPECT_THROW(cache.validate(128), std::runtime_error);
+    cache.includePartialUnits = false;
+    EXPECT_NO_THROW(cache.validate(128));
+}
+
 TEST(KvCacheManagerV2ConfigTest, OneLayerMayMixSparseAndDenseBuffers)
 {
     // Sparsity picks a buffer's pool and nothing above it, so an indexer and the data it
@@ -265,6 +277,7 @@ TEST(KvCacheManagerV2ConfigTest, SparseBuffersCoalesceBySize)
 TEST(KvCacheManagerV2ConfigTest, AttentionBufferPoliciesOverrideLayerDefault)
 {
     auto config = makeConfig();
+    std::get<AttentionLayerConfig>(config.layers.front()).slidingWindowSize = 8;
     auto& buffer = std::get<AttentionLayerConfig>(config.layers.front()).buffers.front();
     buffer.reusePolicy = ReusePolicy::REQUIRED;
     EXPECT_NO_THROW(config.validate());
@@ -278,6 +291,28 @@ TEST(KvCacheManagerV2ConfigTest, AttentionBufferPoliciesOverrideLayerDefault)
         auto const attr = storage.bufferAttributes().at(BufferId{0, buffer.role});
         EXPECT_EQ(std::get<AttnLifeCycle>(registry[attr.lifeCycleId]).reusePolicy, policy);
     }
+}
+
+TEST(KvCacheManagerV2ConfigTest, OptionalAttentionRequiresSlidingWindow)
+{
+    auto config = makeConfig();
+    auto& layer = std::get<AttentionLayerConfig>(config.layers.front());
+    layer.reusePolicy = ReusePolicy::OPTIONAL;
+    EXPECT_THROW(config.validate(), std::runtime_error);
+    layer.slidingWindowSize = 8;
+    EXPECT_NO_THROW(config.validate());
+
+    layer.slidingWindowSize.reset();
+    for (auto const policy : {ReusePolicy::REQUIRED, ReusePolicy::PRIVATE})
+    {
+        layer.buffers.front().reusePolicy = policy;
+        EXPECT_NO_THROW(config.validate());
+    }
+    layer.reusePolicy = ReusePolicy::REQUIRED;
+    layer.buffers.push_back(BufferConfig{.role = "value", .size = 4096, .reusePolicy = ReusePolicy::OPTIONAL});
+    EXPECT_THROW(config.validate(), std::runtime_error);
+    layer.slidingWindowSize = 8;
+    EXPECT_NO_THROW(config.validate());
 }
 
 TEST(KvCacheManagerV2ConfigTest, SsmBufferReusePoliciesSplitLayerLifecycles)
