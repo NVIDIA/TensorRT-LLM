@@ -54,7 +54,6 @@ def compile_front(rows: int, hidden: int, row_stride: int, num_local: int, tile:
     key = (rows, hidden, row_stride, num_local, tile, bool(get_env_enable_pdl()))
     if key in _COMPILED:
         return _COMPILED[key] is not None
-    assert not torch.cuda.is_current_stream_capturing(), "compile outside graph capture"
     if not (
         1 <= rows <= MAX_ROWS
         and hidden % (64 * K_WARPS) == 0
@@ -69,6 +68,8 @@ def compile_front(rows: int, hidden: int, row_stride: int, num_local: int, tile:
     ):
         _COMPILED[key] = None
         return False
+    # After the shape guard: a declined shape needs no CUDA query (a CPU-only build has none).
+    assert not torch.cuda.is_current_stream_capturing(), "compile outside graph capture"
     import cuda.bindings.driver as cuda
     import cutlass
     import cutlass.cute as cute
