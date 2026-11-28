@@ -36,6 +36,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <exception>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -1324,13 +1325,32 @@ void StorageManager::submitStagedDiskMigration(bool srcIsHot, LayerGroupId batch
             catch (...)
             {
                 // `stream` may not wait for every lane, yet the caller publishes readiness from it (also while
-                // unwinding): finish the lanes' work on the host first, so that whatever it publishes covers their
-                // writes. A lane that cannot be synchronized leaves the error to propagate (and poison).
+                // unwinding) and releases the destination slots: finish every lane's work on the host first, so
+                // that whatever it publishes covers their writes. Every lane is synchronized even after one fails.
+                // A lane that cannot be synchronized may still write a slot the caller releases, so it poisons the
+                // cache (no slot is reused after that) and its error propagates.
+                auto const original = std::current_exception();
+                std::exception_ptr syncError;
                 for (auto const& lane : laneStreams)
                 {
-                    cuCheck(cuStreamSynchronize(lane->get()));
+                    try
+                    {
+                        cuCheck(cuStreamSynchronize(lane->get()));
+                    }
+                    catch (...)
+                    {
+                        if (!syncError)
+                        {
+                            syncError = std::current_exception();
+                        }
+                    }
                 }
-                throw;
+                if (syncError)
+                {
+                    poisonOnExcept(__PRETTY_FUNCTION__, [&]() { std::rethrow_exception(syncError); });
+                    std::rethrow_exception(syncError);
+                }
+                std::rethrow_exception(original);
             }
         });
     for (size_t lane = 0; lane < lanes; ++lane)
@@ -2144,6 +2164,10 @@ void StorageManager::_prepareFreeSlots(CacheLevel level, TypedVec<PoolGroupIndex
 void StorageManager::forceEvict(CacheLevel level, TypedVec<PoolGroupIndex, SlotCount> const& minNumPages,
     DropRecorder const& dropRecorder, std::optional<LocalityDomainId> localityDomainId)
 {
+    // A forced eviction takes exactly the pages asked for: the free-slot reserve's extra evictions could need room
+    // the tiers below do not have, and this path has no retry without the reserve. Ordinary preparations keep it.
+    ++mFreeReserveSuppressed;
+    auto restoreReserve = FuncGuard([this]() noexcept { --mFreeReserveSuppressed; });
     // Declared before the rollback guard, so that the pages they hold outlive it on failure.
     PagesByLifeCycle fallen(numLifeCycles());
     std::vector<SharedPtr<Page>> keepAlive;
