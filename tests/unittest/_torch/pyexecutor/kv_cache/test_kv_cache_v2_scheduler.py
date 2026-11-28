@@ -6841,29 +6841,40 @@ class TestGenInitPauseAfterRelease:
         assert admitted == [[1], [], [2], []]
 
     def test_a_retry_within_the_pass_keeps_the_pause(self):
-        """The pause is consumed once per public pass and handed to the loop: a second attempt
-        within the pass (the remote-tail retry calls the loop again with the same pause) admits
-        no generation-init request either, and the next pass does."""
-        mgr = make_kv_cache_manager()
+        """The pause is consumed once per public pass and handed to the loop: the remote-tail
+        retry (a source request that gets no pages, so the pass is run again without it)
+        schedules the decode but admits no generation-init request either, and the next pass
+        does admit it."""
+        mgr = make_kv_cache_manager(resize_context_fn=_out_of_pages_for(0))
+        mgr.flush_deferred_closes.return_value = False
+        mgr.release_claims_ahead.return_value = False
         sched = make_scheduler(mgr, gen_init_pause_after_release=True)
-        receive = make_disagg_request(2)
+        source = make_ctx_request(0, 100)
+        source.py_csa2_remote_tail_mode = "source"
+        source.py_csa2_remote_tail_start = 64
+        decoding, receive = make_gen_request(1), make_disagg_request(2)
         real_loop = sched._schedule_loop
-        pauses = []
+        loops = []
 
-        def loop_with_retry(*args, **kwargs):
-            pauses.append(kwargs.get("pause_gen_init"))
-            real_loop(*args, **kwargs)  # the attempt the retry replaces
+        def recording_loop(*args, **kwargs):
+            loops.append(
+                (kwargs.get("defer_remote_tail_context", False), kwargs.get("pause_gen_init"))
+            )
             return real_loop(*args, **kwargs)
 
-        sched._schedule_loop = loop_with_retry
+        sched._schedule_loop = recording_loop
         sched.note_generation_release()
-        out = sched.schedule_request([receive], set())
+        out = sched.schedule_request([source, decoding, receive], set())
 
-        assert pauses == [True]
+        # The source-only attempt made no progress, so the loop ran again without the source,
+        # with the same pause.
+        assert loops == [(False, True), (True, True)]
+        assert ids(out.generation_requests) == [1]
+        assert out.context_requests == []
         assert out.fitting_disagg_gen_init_requests == []
         mgr.prepare_disagg_gen_init.assert_not_called()
         sched._schedule_loop = real_loop
-        out = sched.schedule_request([receive], set())
+        out = sched.schedule_request([decoding, receive], set())
         assert ids(out.fitting_disagg_gen_init_requests) == [2]
 
 
@@ -7196,6 +7207,25 @@ class TestDemoteNoWalk:
         # 3500 tokens, 2998 proved reusable: 502 left, short.
         assert sched._ctx_demote_probes[1] == 502
         assert sched._ctx_prompt_records.stats["no_walk"] == 1
+
+    @pytest.mark.parametrize("tail_start", [1000, 0])
+    def test_a_remote_tail_source_records_only_its_local_prefix(self, tail_start):
+        """A remote-tail source prefills only up to its tail start; the rest of the prompt is
+        replayed on the generation worker. Its record ends at the tail start (here 998 of the
+        3000 tokens: the next turn's 3500 are long and walked), and with a start of 0 (the whole
+        prompt replayed remotely) it records nothing."""
+        sched, mgr = self._make()
+        turn1 = list(range(3000))
+        writer = self._req(0, turn1)
+        writer.py_csa2_remote_tail_mode = "source"
+        writer.py_csa2_remote_tail_start = tail_start
+        writer.context_remaining_length = tail_start or len(turn1)
+        self._prefill(sched, writer)
+        sched.schedule_request([self._req(1, turn1 + list(range(5000, 5500)))], set())
+        stats = sched._ctx_prompt_records.stats
+        assert self._walks(mgr, 1) == 1
+        assert stats["no_walk"] == 0
+        assert stats["record_long"] == (1 if tail_start else 0)
 
     def test_an_unfinished_prefill_leaves_no_record(self):
         """A writer cancelled after its first chunk committed only that chunk: the continuation
