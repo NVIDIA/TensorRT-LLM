@@ -12540,9 +12540,14 @@ class TestNoBatchingDiskCopyPathOptions(TestNoBatchingDiskOptions):
         code = textwrap.dedent(
             f"""
             import importlib
+            import cuda.bindings.runtime as cudart
             kv = importlib.import_module({package!r})
             from {package} import _introspection
             assert (_introspection.host_copy_threads(), _introspection.copy_stream_busy_skip()) == (1, 0)
+            # A fresh interpreter: make its CUDA context current first (init_cuda_once), as the
+            # manager requires one.
+            (err,) = cudart.cudaFree(0)
+            assert int(err) == int(cudart.cudaError_t.cudaSuccess), err
             manager = kv.KVCacheManager(kv.KVCacheManagerConfig(
                 tokens_per_block=32,
                 cache_tiers=[kv.GpuCacheTierConfig(4 << 20)],
