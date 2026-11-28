@@ -2328,24 +2328,37 @@ def test_host_helper_rules_match_runtime(
 
 
 @pytest.mark.parametrize(
-    ("depth", "busy_skip", "valid"),
-    [(4, 64, False), (4, 0, True), (1, 64, True)],
+    ("depth", "busy_skip", "disk", "v2", "valid"),
+    [
+        (4, 64, True, True, False),
+        (4, 0, True, True, True),
+        (1, 64, True, True, True),
+        # A depth above 1 needs a disk tier on KVCacheManagerV2; a depth of 1 needs neither.
+        (2, 0, False, True, False),
+        (2, 0, True, False, False),
+        (2, 0, True, None, True),
+        (1, 0, False, None, True),
+    ],
 )
 def test_page_staging_depth_and_busy_skip_rule_matches_runtime(
-    schemas: dict[str, dict], tmp_path, depth: int, busy_skip: int, valid: bool
+    schemas: dict[str, dict], tmp_path, depth: int, busy_skip: int, disk: bool, v2, valid: bool
 ) -> None:
-    """Both schemas refuse page_staging_depth > 1 with copy_stream_busy_skip > 0, as KvCacheConfig does."""
+    """Both schemas refuse page_staging_depth > 1 where KvCacheConfig does.
+
+    That is with copy_stream_busy_skip > 0, without a disk tier, or with an explicit KVCacheManager V1.
+    """
     from pydantic import ValidationError
 
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 
     kv_cache_config = {
-        "use_kv_cache_manager_v2": True,
-        "disk_cache_size": 2048,
-        "disk_cache_path": str(tmp_path),
         "page_staging_depth": depth,
         "copy_stream_busy_skip": busy_skip,
     }
+    if v2 is not None:
+        kv_cache_config["use_kv_cache_manager_v2"] = v2
+    if disk:
+        kv_cache_config.update(disk_cache_size=2048, disk_cache_path=str(tmp_path))
     try:
         KvCacheConfig(**kv_cache_config)
         runtime_accepts = True

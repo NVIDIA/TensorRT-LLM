@@ -1354,6 +1354,8 @@ class KvCacheCreator:
             "host_copy_threads": kv_cache_config.host_copy_threads > 1,
             "copy_stream_busy_skip": kv_cache_config.copy_stream_busy_skip > 0,
             "page_staging_mib": kv_cache_config.page_staging_mib != 64,
+            # A depth of 1 is the default single-stream path, which V1 also takes.
+            "page_staging_depth": kv_cache_config.page_staging_depth > 1,
         }
         for field in _KV_CACHE_HOST_HELPER_FIELDS:
             used_fields[field] = getattr(kv_cache_config, field)

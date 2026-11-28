@@ -3075,9 +3075,13 @@ def test_KvCacheConfig_copy_stream_busy_skip():
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("field, value", [("host_copy_threads", 4),
                                           ("copy_stream_busy_skip", 64),
-                                          ("page_staging_mib", 128)])
+                                          ("page_staging_mib", 128),
+                                          ("page_staging_depth", 2),
+                                          ("page_staging_depth", 1),
+                                          ("context_claim_ahead", 6)])
 @pytest.mark.parametrize("use_v2", [True, "auto"])
-def test_copy_path_options_need_the_resolved_v2_manager(field, value, use_v2):
+def test_copy_path_options_need_the_resolved_v2_manager(field, value, use_v2,
+                                                        tmp_path):
     """Reject V2-only copy-path options once the creator resolves to V1.
 
     A KvCacheConfig that requests V2 (or "auto") passes these at parse time; once model
@@ -3086,7 +3090,13 @@ def test_copy_path_options_need_the_resolved_v2_manager(field, value, use_v2):
     from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
     from tensorrt_llm.mapping import Mapping
 
+    # A page_staging_depth above 1 needs a disk tier to pass KvCacheConfig.
+    disk = ({
+        "disk_cache_size": 2048,
+        "disk_cache_path": str(tmp_path)
+    } if field == "page_staging_depth" else {})
     kv_cache_config = KvCacheConfig(use_kv_cache_manager_v2=use_v2,
+                                    **disk,
                                     **{field: value})
     llm_args = SimpleNamespace(disable_overlap_scheduler=False)
 
@@ -3099,6 +3109,11 @@ def test_copy_path_options_need_the_resolved_v2_manager(field, value, use_v2):
 
     KvCacheCreator._reject_unused_v2_only_fields(creator(True), Mapping(),
                                                  llm_args)
+    if field == "page_staging_depth" and value == 1:
+        # The default depth is the single-stream path V1 takes too.
+        KvCacheCreator._reject_unused_v2_only_fields(creator(False), Mapping(),
+                                                     llm_args)
+        return
     with pytest.raises(
             ValueError,
             match=f"kv_cache_config.{field} requires KVCacheManagerV2"):
