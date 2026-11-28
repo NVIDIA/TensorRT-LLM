@@ -71,6 +71,7 @@ __all__ = [
     "default_megamoe_tactic",
     "enumerate_megamoe_candidate_tactics",
     "megamoe_activation_sf_bytes_per_row",
+    "megamoe_ladder",
     "megamoe_ladder_buckets",
     "megamoe_partial_fill_tokens",
     "validate_megamoe_tactic",
@@ -267,9 +268,13 @@ def synthesize_profiling_topk(
 
 
 # Capacity buckets of a MegaMoE launch ladder below its top, which is the per-rank token cap
-# (see ``MegaMoECuteDsl._resolve_maxt_buckets``).
-_MEGAMOE_SM107_LADDER_BUCKETS = (32, 64, 128, 192, 256, 384, 512, 1024, 4096)
+# (``megamoe_ladder``). SM107 caps of at least 32768 (the cap it was measured with) also get a 16384
+# prefill rung, so that launches of 4097-16384 tokens per rank run a kernel sized for them instead of
+# the cap's. ``plan_megamoe_ladder`` drops a rung whose launches would grow the shared tmp buffer.
+_MEGAMOE_SM107_LADDER_BUCKETS = (32, 64, 128, 192, 256, 384, 512, 1024, 4096, 16384)
 _MEGAMOE_LADDER_BUCKETS = (256, 1024, 4096)
+_MEGAMOE_SM107_PREFILL_RUNG = 16384
+_MEGAMOE_SM107_PREFILL_RUNG_MIN_CAP = 32768
 
 
 def megamoe_ladder_buckets(sm_version: int) -> Tuple[int, ...]:
@@ -277,10 +282,26 @@ def megamoe_ladder_buckets(sm_version: int) -> Tuple[int, ...]:
     return _MEGAMOE_SM107_LADDER_BUCKETS if sm_version == 107 else _MEGAMOE_LADDER_BUCKETS
 
 
+def megamoe_ladder(sm_version: int, max_tokens_per_rank: int) -> List[int]:
+    """The launch ladder of a per-rank token cap (4096 if not positive): the architecture's fixed
+    buckets below the cap, then the cap; the SM107 16384 prefill rung only below caps of at least
+    32768. A pure function of rank-identical inputs, so every EP rank has the same ladder."""
+    cap = int(max_tokens_per_rank)
+    if cap <= 0:
+        cap = 4096
+    rungs = [
+        bucket
+        for bucket in megamoe_ladder_buckets(sm_version)
+        if bucket < cap
+        and (bucket != _MEGAMOE_SM107_PREFILL_RUNG or cap >= _MEGAMOE_SM107_PREFILL_RUNG_MIN_CAP)
+    ]
+    return rungs + [cap]
+
+
 def megamoe_partial_fill_tokens(sm_version: int, capacity: int) -> int:
     """Per-rank tokens of the partial-fill profiling workload: the middle of the live window
     (previous bucket, ``capacity``] of launches at this capacity."""
-    lowest = max((r for r in megamoe_ladder_buckets(sm_version) if r < capacity), default=0) + 1
+    lowest = max(megamoe_ladder(sm_version, capacity)[:-1], default=0) + 1
     return max(lowest, (lowest + int(capacity)) // 2)
 
 
@@ -2445,6 +2466,46 @@ if IS_MEGAMOE_OP_AVAILABLE:
         """Make the first allocation of ``device``'s shared tmp buffer at least ``nbytes``."""
         key = _megamoe_device_key(device)
         _MEGAMOE_TMP_ARENA_BYTES[key] = max(_MEGAMOE_TMP_ARENA_BYTES.get(key, 0), int(nbytes))
+
+    class MegaMoeLadderPlan(NamedTuple):
+        """The buckets a ladder keeps (ascending, the cap last), what each one's symmetric
+        provider takes, and the buckets left out (``plan_megamoe_ladder``)."""
+
+        buckets: List[int]
+        shared_workspace_bytes: Dict[int, int]
+        direct_input_buckets: List[int]
+        tmp_bytes: int
+        dropped: List[int]
+
+    def plan_megamoe_ladder(
+        ladder: Sequence[int],
+        query: Callable[[int], Tuple[int, bool, int]],
+        device: Union[str, torch.device],
+    ) -> MegaMoeLadderPlan:
+        """Plan the buckets of ``ladder`` (``megamoe_ladder``) from each one's kernel properties:
+        ``query(bucket)`` returns the shared workspace bytes, direct-input support and tmp bytes of
+        the kernels its launches may run (``query_megamoe_kernel_properties(...,
+        with_tmp_bytes=True)``). A bucket below the cap whose launches take more tmp buffer than the
+        cap's leaves the ladder, so a rung never grows the shared tmp buffer, and the largest kept
+        bucket's tmp size is noted for ``device`` (``note_megamoe_tmp_arena_bytes``; "cuda" is the current
+        device): the first launch that needs the shared tmp buffer allocates it at that size, so the
+        KV-cache estimation run counts it.
+        The inputs are rank-identical, so every EP rank keeps the same buckets in the same order."""
+        properties = {int(bucket): query(int(bucket)) for bucket in ladder}
+        cap_tmp_bytes = properties[int(ladder[-1])][2]
+        buckets = [
+            bucket for bucket, (_, _, tmp_bytes) in properties.items() if tmp_bytes <= cap_tmp_bytes
+        ]
+        tmp_bytes = int(max(properties[bucket][2] for bucket in buckets))
+        if tmp_bytes:
+            note_megamoe_tmp_arena_bytes(tmp_bytes, device)
+        return MegaMoeLadderPlan(
+            buckets=buckets,
+            shared_workspace_bytes={bucket: int(properties[bucket][0]) for bucket in buckets},
+            direct_input_buckets=[bucket for bucket in buckets if properties[bucket][1]],
+            tmp_bytes=tmp_bytes,
+            dropped=[bucket for bucket in properties if bucket not in buckets],
+        )
 
     def _cached_megamoe_tmp_arena(key: str) -> Optional[torch.Tensor]:
         """The shared tmp buffer cached under device ``key``. One on another device, such as a

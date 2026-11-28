@@ -236,3 +236,22 @@ def test_the_backend_allocates_one_profiling_scratch_at_build(monkeypatch, tacti
         assert backend._profiling_scratch_provider_ref() is allocated[0][1]
     else:
         assert not allocated and backend._profiling_scratch_kwargs is None
+
+
+@pytest.mark.parametrize("rung_tmp_mib", [21, 6])
+def test_a_rung_that_would_grow_the_tmp_buffer_is_dropped(monkeypatch, rung_tmp_mib) -> None:
+    """A rung whose launches take more tmp buffer than the cap's (21 vs 12) leaves the ladder at
+    build; one that fits (6) stays."""
+    backend = _backend(monkeypatch, ep_size=16)
+    tmp_by_bucket = {1024: 0, 4096: 5 << 20, 16384: rung_tmp_mib << 20, 32768: 12 << 20}
+    backend._maxt_buckets = sorted(tmp_by_bucket)
+    query = Mock(side_effect=lambda **kw: (128, False, tmp_by_bucket[kw["max_tokens_per_rank"]]))
+    provider = Mock()
+    monkeypatch.setattr(op_module, "query_megamoe_kernel_properties", query)
+    monkeypatch.setattr(op_module, "get_megamoe_symm_provider", provider)
+    backend._alloc_symm_provider()
+    kept = [1024, 4096, 32768] if rung_tmp_mib > 12 else [1024, 4096, 16384, 32768]
+    assert backend._maxt_buckets == kept
+    assert [call.kwargs["max_tokens_per_rank"] for call in provider.call_args_list] == kept
+    noted = max(tmp_by_bucket[b] for b in kept)
+    assert op_module._MEGAMOE_TMP_ARENA_BYTES == {"cuda:0": noted}
