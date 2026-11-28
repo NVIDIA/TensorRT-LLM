@@ -17,15 +17,17 @@ import atexit
 import ctypes
 import errno
 import os
+import queue
 import select
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Literal
+from typing import IO, TYPE_CHECKING, Any, Literal
 
 import psutil
 import pytest
@@ -269,6 +271,46 @@ finally:
                 _forward_output(b"\n[supervisor] cleanup output did not reach EOF\n")
 
 
+class _WorkerOutput:
+    """Drain a worker pipe without consuming its process exit status."""
+
+    def __init__(self, stream: IO[bytes]) -> None:
+        self._chunks: queue.SimpleQueue[bytes | OSError | None] = queue.SimpleQueue()
+        self._output = bytearray()
+        self._complete = False
+        self._error: OSError | None = None
+        threading.Thread(target=self._drain, args=(stream,), daemon=True).start()
+
+    def _drain(self, stream: IO[bytes]) -> None:
+        try:
+            with stream:
+                while chunk := os.read(stream.fileno(), 65536):
+                    self._chunks.put(chunk)
+        except OSError as error:
+            self._chunks.put(error)
+        else:
+            self._chunks.put(None)
+
+    def collect(self, timeout: float) -> tuple[bytes, bool, OSError | None]:
+        """Return partial bytes, EOF and any cached terminal read error."""
+        deadline = time.monotonic() + timeout
+        while not self._complete and self._error is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                chunk = self._chunks.get(timeout=remaining)
+            except queue.Empty:
+                break
+            if chunk is None:
+                self._complete = True
+            elif isinstance(chunk, OSError):
+                self._error = chunk
+            else:
+                self._output.extend(chunk)
+        return bytes(self._output), self._complete, self._error
+
+
 def _collect_output(process: subprocess.Popen[bytes], timeout: float) -> tuple[bytes, bool]:
     """Return captured bytes and whether the output reached EOF within the bound."""
     try:
@@ -341,7 +383,7 @@ def _run_rendezvous_case(
         signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
         atexit.register(signal.raise_signal, signal.SIGTERM)
         return
-    if outcome in ("worker-failure", "worker-signal"):
+    if outcome in ("worker-failure", "worker-signal", "deadline"):
         PR_SET_CHILD_SUBREAPER = 36
         prctl = ctypes.CDLL(None, use_errno=True).prctl
         prctl.argtypes = [
@@ -410,17 +452,42 @@ def exit_with_controller():
 
 threading.Thread(target=exit_with_controller, daemon=True).start()
 """
-    helper = watch_controller + "print('ready', flush=True); threading.Event().wait()"
+    helper = (
+        watch_controller
+        + """
+ready_fd = int(os.environ["TEST_HELPER_READY_FD"])
+os.write(ready_fd, b"R")
+os.close(ready_fd)
+threading.Event().wait()
+"""
+    )
     worker = (
         watch_controller
         + """
+import socket
 import subprocess
 import sys
 from datetime import timedelta
 from pathlib import Path
 
+def start_helper():
+    ready_reader, ready_writer = socket.socketpair()
+    with ready_reader, ready_writer:
+        helper = subprocess.Popen(
+            [sys.executable, "-c", os.environ["TEST_HELPER_CODE"]],
+            env=dict(os.environ, TEST_HELPER_READY_FD=str(ready_writer.fileno())),
+            pass_fds=(int(os.environ["TEST_CONTROLLER_FD"]), ready_writer.fileno()),
+        )
+        ready_writer.close()
+        Path(os.environ["TEST_HELPER_PID_PATH"]).write_text(f"{helper.pid} {os.getpgid(helper.pid)}")
+        if ready_reader.recv(1) != b"R":
+            raise AssertionError("worker helper did not become ready")
+    return helper
+
 if os.environ["TEST_RANK_OUTCOME"] == "deadline":
-    os.write(sys.stdout.fileno(), b"R")
+    if os.environ["RANK"] == "0":
+        helper = start_helper()
+    os.write(int(os.environ["TEST_WORKER_READY_FD"]), b"R")
     threading.Event().wait()
 
 import torch
@@ -436,14 +503,7 @@ if value.item() != sum(range(dist.get_world_size())):
     raise AssertionError("incorrect all-reduce result")
 if os.environ["TEST_RANK_OUTCOME"] in ("worker-failure", "worker-signal"):
     if rank == 0:
-        helper = subprocess.Popen(
-            [sys.executable, "-c", os.environ["TEST_HELPER_CODE"]],
-            pass_fds=(int(os.environ["TEST_CONTROLLER_FD"]),),
-            stdout=subprocess.PIPE,
-        )
-        Path(os.environ["TEST_HELPER_PID_PATH"]).write_text(f"{helper.pid} {os.getpgid(helper.pid)}")
-        if helper.stdout.readline().strip() != b"ready":
-            raise AssertionError("worker helper did not become ready")
+        helper = start_helper()
         if os.environ["TEST_RANK_OUTCOME"] == "worker-signal":
             signal.signal(signal.SIGTERM, signal.SIG_DFL)
             signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
@@ -457,7 +517,8 @@ dist.destroy_process_group()
     tcp_store = launcher.dist.TCPStore
     kill_group = os.killpg
     children = []
-    worker_outputs: dict[int, tuple[bytes, bool]] = {}
+    worker_captures: dict[int, _WorkerOutput] = {}
+    worker_outputs: dict[int, tuple[bytes, bool, OSError | None]] = {}
     port = None
     owned_listeners = set()
     store_backends = []
@@ -511,37 +572,52 @@ dist.destroy_process_group()
                         raise
                 else:
                     competitor.listen()
-            child = spawn(
-                [sys.executable, "-c", worker],
-                env=dict(
+
+            def spawn_child(ready_fd: int | None = None) -> subprocess.Popen:
+                worker_env = dict(
                     env,
                     TEST_RANK_OUTCOME=outcome,
                     TEST_HELPER_PID_PATH=str(helper_path),
                     TEST_CONTROLLER_FD=str(controller_read),
                     TEST_HELPER_CODE=helper,
-                ),
-                pass_fds=(controller_read,),
-                start_new_session=start_new_session,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-            )
-            children.append(child)
-            wait = child.wait
-
-            def wait_owned_worker(timeout: float | None = None) -> int:
-                if launcher_running:
-                    require_owned_listener()
-                return wait(timeout=timeout)
-
-            monkeypatch.setattr(child, "wait", wait_owned_worker)
-            if outcome == "deadline":
+                )
+                pass_fds: tuple[int, ...] = (controller_read,)
+                if ready_fd is not None:
+                    worker_env["TEST_WORKER_READY_FD"] = str(ready_fd)
+                    pass_fds += (ready_fd,)
+                child = spawn(
+                    [sys.executable, "-c", worker],
+                    env=worker_env,
+                    pass_fds=pass_fds,
+                    start_new_session=start_new_session,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                )
+                children.append(child)
                 if child.stdout is None:
-                    raise AssertionError("deadline worker pipe is missing")
+                    raise AssertionError("worker output pipe is missing")
+                worker_captures[child.pid] = _WorkerOutput(child.stdout)
+                wait = child.wait
+
+                def wait_owned_worker(timeout: float | None = None) -> int:
+                    if launcher_running:
+                        require_owned_listener()
+                    return wait(timeout=timeout)
+
+                monkeypatch.setattr(child, "wait", wait_owned_worker)
+                return child
+
+            if outcome != "deadline":
+                return spawn_child()
+            ready_reader, ready_writer = socket.socketpair()
+            with ready_reader, ready_writer:
+                child = spawn_child(ready_writer.fileno())
+                ready_writer.close()
                 ready = select.poll()
-                ready.register(child.stdout, select.POLLIN)
-                if not ready.poll(10_000) or os.read(child.stdout.fileno(), 1) != b"R":
+                ready.register(ready_reader, select.POLLIN)
+                if not ready.poll(10_000) or ready_reader.recv(1) != b"R":
                     raise AssertionError("deadline worker did not become ready")
-            return child
+                return child
 
         monkeypatch.setattr(launcher.subprocess, "Popen", start_worker)
         monkeypatch.setattr(launcher.dist, "TCPStore", start_store)
@@ -575,7 +651,7 @@ dist.destroy_process_group()
                 backend == (use_libuv != "0") for backend in store_backends
             ):
                 raise AssertionError("unexpected rendezvous store backend")
-            if outcome in ("worker-failure", "worker-signal"):
+            if outcome in ("worker-failure", "worker-signal", "deadline"):
                 helper_pid, helper_group = map(int, helper_path.read_text().split())
                 if helper_group != children[0].pid:
                     raise AssertionError("helper left its worker's process group")
@@ -585,8 +661,12 @@ dist.destroy_process_group()
                         raise AssertionError("worker helper did not exit")
                     time.sleep(0.05)
             for rank, child in enumerate(children):
-                worker_outputs[rank] = _collect_output(child, 10)
-            for rank, (_output, complete) in worker_outputs.items():
+                worker_outputs[rank] = worker_captures[child.pid].collect(10)
+            for rank, (_output, complete, read_error) in worker_outputs.items():
+                if read_error is not None:
+                    raise AssertionError(
+                        f"worker {rank} output read failed: {read_error}"
+                    ) from read_error
                 if not complete:
                     raise AssertionError(f"worker {rank} output timed out")
         finally:
@@ -608,9 +688,22 @@ dist.destroy_process_group()
             finally:
                 for rank, child in enumerate(children):
                     if rank not in worker_outputs:
-                        worker_outputs[rank] = _collect_output(child, 10)
-                    output, complete = worker_outputs[rank]
+                        capture = worker_captures.get(child.pid)
+                        if capture is not None:
+                            worker_outputs[rank] = capture.collect(10)
+                        else:
+                            try:
+                                output, complete = _collect_output(child, 10)
+                            except OSError as read_error:
+                                worker_outputs[rank] = (b"", False, read_error)
+                            else:
+                                worker_outputs[rank] = (output, complete, None)
+                    output, complete, read_error = worker_outputs[rank]
                     heading = f"[worker {rank}] return code {child.returncode}\n".encode()
-                    if not complete:
+                    if read_error is not None:
+                        heading += f"output read failed: {read_error}\n".encode(
+                            "ascii", errors="backslashreplace"
+                        )
+                    elif not complete:
                         heading += b"output did not reach EOF\n"
                     _forward_output(heading + output + b"\n")
