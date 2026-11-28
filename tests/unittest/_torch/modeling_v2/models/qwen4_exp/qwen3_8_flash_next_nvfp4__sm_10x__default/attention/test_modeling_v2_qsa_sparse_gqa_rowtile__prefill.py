@@ -480,8 +480,8 @@ def test_group_plan_checks_an_int64_request_index_before_narrowing(monkeypatch) 
 def test_both_passes_write_into_a_supplied_out(launches) -> None:
     """`out` given: a launch with row-tile groups and a lone group (rows of two requests)
     writes both passes' rows into the supplied slice of a sentinel-filled buffer and returns
-    it; the rows around the slice keep the sentinel. An `out` over `q` is refused before any
-    kernel is launched."""
+    it; the rows around the slice keep the sentinel. An `out` that passes the layout check but
+    is `q` itself is refused by the overlap check before any kernel is launched."""
     args = _build(_with([(3000, 50), (7000, 50)], slots=8), seed=7702)
     q = args["q"]
     rows, heads, dim = q.shape
@@ -496,6 +496,11 @@ def test_both_passes_write_into_a_supplied_out(launches) -> None:
     _compare(out, op.reference(**args))
     assert bool((buffer[:2] == sentinel).all()) and bool((buffer[2 + rows :] == sentinel).all())
     launches.clear()
-    with pytest.raises(ValueError, match="out"):
+    # `_build`'s q is a strided QKV slice, which the layout check refuses first; a contiguous
+    # q passes it, so only the overlap check can refuse it as `out`.
+    with pytest.raises(ValueError, match="contiguous, 16-byte-aligned"):
         op(**args, out=q)
+    q_dense = q.contiguous()
+    with pytest.raises(ValueError, match="must not overlap `q`"):
+        op(**{**args, "q": q_dense}, out=q_dense)
     assert launches == []
