@@ -460,11 +460,12 @@ void MHA::enqueueFusedContext(
     bool const enablePagedKVContextFMHA = mPagedKVCache && paged_context_fmha;
     // A Q-only input leaves the cache as it is; the FMHA reads K/V from it.
     // Otherwise AttentionOp copies the KV from input tensor to the KV cache.
-    bool const qOnlyInput = isQOnlySelfAttention(p);
-    TLLM_CHECK_WITH_INFO(!qOnlyInput || (p.getSparseKvIndices() == nullptr && p.getSparseKvOffsets() == nullptr),
+    bool const isQOnlyContext = isQOnlySelfAttention(p);
+    TLLM_CHECK_WITH_INFO(
+        !isQOnlyContext || (p.getSparseKvIndices() == nullptr && p.getSparseKvOffsets() == nullptr),
         "Q-only self-attention does not support sparse KV compaction metadata.");
     int const inputHiddenUnits
-        = qOnlyInput ? local_hidden_units_qo : local_hidden_units_qo + 2 * local_hidden_units_kv;
+        = isQOnlyContext ? local_hidden_units_qo : local_hidden_units_qo + 2 * local_hidden_units_kv;
     TLLM_CHECK_WITH_INFO(!(quant_mode.hasInt8KvCache() && enablePagedKVContextFMHA),
         "Paged Context FMHA doesn't work with int8 kv cache currently.");
 
@@ -509,7 +510,7 @@ void MHA::enqueueFusedContext(
     preprocessingParams.separate_q_kv_output = enablePagedKVContextFMHA;
     preprocessingParams.quantized_fp8_output = mFP8ContextFMHA;
     preprocessingParams.generation_phase = false;
-    preprocessingParams.q_only_input = qOnlyInput;
+    preprocessingParams.q_only_input = isQOnlyContext;
     preprocessingParams.multi_processor_count = mMultiProcessorCount;
 
     preprocessingParams.is_last_chunk
