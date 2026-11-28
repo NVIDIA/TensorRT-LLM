@@ -16,7 +16,6 @@
 context prefetches), on mock KvCaches. No GPU required."""
 
 import threading
-import time
 from collections import deque
 from types import SimpleNamespace
 from unittest.mock import Mock, call
@@ -339,9 +338,9 @@ def test_a_flush_reports_a_close_that_ended_after_its_window_before_the_flush() 
         assert started.wait(_TIMEOUT_S)
         helper.end_wait()
         release.set()
-        deadline = time.monotonic() + _TIMEOUT_S
-        while manager._num_helper_closes == 0 and time.monotonic() < deadline:
-            time.sleep(0.001)
+        # Completion, not time: drain waits for the running item to return in full (both of
+        # its counts included) and reports nothing itself.
+        helper.drain(RELEASE, lambda: None)
         assert manager._num_helper_closes == 1
         assert manager._num_late_helper_closes == 1
 
