@@ -38,8 +38,25 @@ struct MergeSoftmaxTraits
     static_assert((kHeadSize * kBytesPerElem) % kBytesPerLoad == 0,
         "kHeadSize * kBytesPerElem must be multiple of kBytesPerLoad (16Bytes)");
     static constexpr int kVecPerHead = (kHeadSize * kBytesPerElem) / kBytesPerLoad;
-    // All readers of aliased softmax stats must stay in the same warp as their writer.
-    static_assert(kVecPerHead <= 32, "In-place softmax stats require at most one warp per head");
+    // All readers of aliased softmax stats must stay in the same warp as their writer, and a token's lanes must not
+    // straddle a warp boundary, so that they can be synchronized with one __syncwarp mask.
+    static_assert(kVecPerHead <= 32 && 32 % kVecPerHead == 0,
+        "In-place softmax stats require the lanes of a head to be a power-of-two part of one warp");
+
+    // The lanes of the calling thread's token, for __syncwarp.
+    static __device__ __forceinline__ unsigned tokenLaneMask()
+    {
+        if constexpr (kVecPerHead == 32)
+        {
+            return 0xffffffffu;
+        }
+        else
+        {
+            unsigned const lane = threadIdx.x % 32;
+            return ((1u << kVecPerHead) - 1u) << (lane / kVecPerHead * kVecPerHead);
+        }
+    }
+
     static constexpr int kTokenPerBlock
         = std::is_same_v<T, float> ? 4 : 8; // for each block, we fetch 8 token for fp16, 4 tokens for fp32.
     static constexpr int kNumThreads = kVecPerHead * kTokenPerBlock;
@@ -198,6 +215,11 @@ __global__ void mergeAttnWithSoftmaxKernel(T* merged_attn, float* merged_softmax
         int const global_softmax_stats_offset = (global_q_offset + local_token_idx) * num_heads + head_idx;
         float2 curr_stats = loadMergeNormalizer<IsLse>(curr_softmax_stats, global_softmax_stats_offset);
         float2 pre_stats = loadMergeNormalizer<IsLse>(pre_softmax_stats, global_softmax_stats_offset);
+        // When merged_softmax_stats aliases pre_softmax_stats (the in-place merge), every lane of the token must have
+        // read the pre stats before the head_dim_idx == 0 lane overwrites them below. Lanes of a warp are not
+        // implicitly synchronized, so sync the token's lanes. A token's lanes run the same loop iterations, but the
+        // two tokens of a warp may not, so the mask covers only this token's lanes.
+        __syncwarp(KT::tokenLaneMask());
 
         // load attn
         typename KT::VecReader pre_attn_reader{};
