@@ -12511,9 +12511,9 @@ class PyExecutor:
 
     def _start_kv_host_helper(self):
         """Start the KV cache manager's host helper for the overlap loop, or None."""
-        config = self._execution_config
         if not self._is_kv_manager_v2:
             return None
+        config = self._execution_config
         releases = (config.deferred_release_thread
                     and self._defer_generation_only_release)
         claim_ahead = config.context_claim_ahead
