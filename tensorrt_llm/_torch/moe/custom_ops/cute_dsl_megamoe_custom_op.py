@@ -38,7 +38,7 @@ import dataclasses
 import functools
 import math
 import weakref
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 import torch
 
@@ -2413,10 +2413,82 @@ if IS_MEGAMOE_OP_AVAILABLE:
     # MegaMoeSymmMemProvider carves it out of the rendezvous'd buffer).
     _MEGAMOE_LOCAL_WORKSPACE_CACHE: dict = {}
     # Cache keys allocated during the autotune sweep. Each candidate has a
-    # DISTINCT key (workspace SIZE varies with the tactic) and a multi-GiB
-    # workspace; persisting all would OOM, so each candidate's workspace is
-    # freed when the next one allocates (only the winner is reused).
+    # DISTINCT key (workspace SIZE varies with the tactic) and its own workspace
+    # (a tmp tail too when it outgrows the shared tmp buffer); persisting all
+    # would OOM, so each candidate's workspace is freed when the next one
+    # allocates (only the winner is reused).
     _MEGAMOE_TUNING_WORKSPACE_KEYS: set = set()
+    # One buffer per device for the generic kernels' per-launch data, their
+    # caller-owned tmp buffer (``get_tmp_buffer_bytes``). No launch reads what
+    # an earlier one left there, and a rank runs its MegaMoE launches one at a
+    # time (a co-resident persistent grid; chunks and layers in stream order),
+    # so every bucket, tactic and layer shares it instead of each local
+    # workspace carrying its own. The first launch that needs it allocates the
+    # largest size a backend noted for the device; it grows to any larger
+    # request, but never once a CUDA graph may hold its address; a launch that
+    # needs more after that keeps a tmp tail of its own. A tuning candidate uses
+    # it when it fits and never grows it (the candidate's workspace is freed
+    # with it).
+    _MEGAMOE_TMP_ARENA: dict = {}
+    # Per device, the largest tmp buffer a backend's launches take. Backends note it when they are
+    # built, which the model loader does inside MetaInitMode, where an allocation would be a meta
+    # tensor (address 0) that nothing materializes later.
+    _MEGAMOE_TMP_ARENA_BYTES: dict = {}
+
+    def _megamoe_device_key(device: Union[str, torch.device]) -> str:
+        device = torch.device(device)
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        return str(device)
+
+    def note_megamoe_tmp_arena_bytes(nbytes: int, device: Union[str, torch.device]) -> None:
+        """Make the first allocation of ``device``'s shared tmp buffer at least ``nbytes``."""
+        key = _megamoe_device_key(device)
+        _MEGAMOE_TMP_ARENA_BYTES[key] = max(_MEGAMOE_TMP_ARENA_BYTES.get(key, 0), int(nbytes))
+
+    def _cached_megamoe_tmp_arena(key: str) -> Optional[torch.Tensor]:
+        """The shared tmp buffer cached under device ``key``. One on another device, such as a
+        meta tensor made under MetaInitMode (address 0), does not count."""
+        arena = _MEGAMOE_TMP_ARENA.get(key)
+        return arena if arena is not None and str(arena.device) == key else None
+
+    def reserve_megamoe_tmp_arena(
+        nbytes: int, device: Union[str, torch.device]
+    ) -> Optional[torch.Tensor]:
+        """The shared tmp buffer of ``device``, grown to at least ``nbytes`` (allocated at least at
+        the size noted for the device); None when it is smaller and can no longer grow (a CUDA-graph
+        capture has seen a MegaMoE launch)."""
+        key = _megamoe_device_key(device)
+        arena = _cached_megamoe_tmp_arena(key)
+        if arena is not None and arena.numel() >= nbytes:
+            return arena
+        if _MEGAMOE_GRAPH_CAPTURE_SEEN or torch.cuda.is_current_stream_capturing():
+            return None
+        if arena is not None and arena.is_cuda:
+            # Earlier launches, on any stream, may still use the smaller buffer: wait for them
+            # before dropping it.
+            torch.cuda.synchronize(arena.device)
+        nbytes = max(int(nbytes), _MEGAMOE_TMP_ARENA_BYTES.get(key, 0))
+        arena = torch.empty(nbytes, dtype=torch.uint8, device=device)
+        if arena.is_cuda and arena.data_ptr() % 128 != 0:
+            raise RuntimeError("MegaMoE-CuteDSL: the shared tmp buffer must be 128-byte aligned.")
+        _MEGAMOE_TMP_ARENA[key] = arena
+        return arena
+
+    def _megamoe_tmp_view(local_workspace: torch.Tensor, kernel: Any) -> Optional[torch.Tensor]:
+        """The tmp buffer of a launch of ``kernel``: the tail of its local workspace if it has one,
+        else the shared buffer; None for a kernel without one."""
+        tmp_offset, tmp_bytes = _megamoe_tmp_buffer_span(kernel)
+        if not tmp_bytes:
+            return None
+        if local_workspace.numel() >= tmp_offset + tmp_bytes:
+            return local_workspace[tmp_offset:]
+        arena = reserve_megamoe_tmp_arena(tmp_bytes, local_workspace.device)
+        if arena is None:
+            raise RuntimeError(
+                "MegaMoE-CuteDSL: the shared tmp buffer shrank below a local workspace's need."
+            )
+        return arena
 
     # Cache runners by constructor inputs, except while the AutoTuner profiles
     # an autotune opt-in. Reset profiling scratch on reuse and overwrite READY
@@ -2531,16 +2603,27 @@ if IS_MEGAMOE_OP_AVAILABLE:
             _evict_latched_tuning_workspaces()
         local_bytes, _ = kernel.get_workspace_sizes()
         # The kernel's caller-owned tmp buffer (per-launch data, never zeroed)
-        # is the 128-byte-aligned tail of the same allocation, so it shares the
-        # local workspace's lifetime, cache eviction and captured address.
+        # comes from the shared tmp buffer (``reserve_megamoe_tmp_arena``). One
+        # the shared buffer cannot hold (a tuning candidate, which must not grow
+        # it, or a launch after a capture) is the 128-byte-aligned tail of this
+        # allocation instead, so it shares the local workspace's lifetime, cache
+        # eviction and captured address.
         tmp_offset, tmp_bytes = _megamoe_tmp_buffer_span(kernel)
+        latched = latch_in_tuning_mode and AutoTuner.get().is_tuning_mode
+        if not tmp_bytes:
+            own_tmp = False
+        elif latched:
+            arena = _cached_megamoe_tmp_arena(_megamoe_device_key(device))
+            own_tmp = arena is None or arena.numel() < tmp_bytes
+        else:
+            own_tmp = reserve_megamoe_tmp_arena(tmp_bytes, device) is None
         # Only the atomic counters need zeroing (a stray negative byte hangs
         # spin_wait at 100% SM); the multi-GiB bulk is overwritten every launch
         # (full ``torch.zeros`` = huge wasted memset). Zero the leading counter
         # prefix plus the persisted ``nvlink_barrier_counter``, deliberately
         # OUTSIDE that prefix so the device tail-reset never touches it.
         local_workspace = torch.empty(
-            tmp_offset + tmp_bytes if tmp_bytes else local_bytes, dtype=torch.uint8, device=device
+            tmp_offset + tmp_bytes if own_tmp else local_bytes, dtype=torch.uint8, device=device
         )
         if local_workspace.data_ptr() % 128 != 0:
             raise RuntimeError("MegaMoE-CuteDSL: the local workspace must be 128-byte aligned.")
@@ -2553,7 +2636,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
         # ``latch_in_tuning_mode=False`` (tactic_autotune opted OUT): launches
         # inside a global autotune() are real fallback-tactic runs, not sweep
         # candidates, so their workspaces must persist.
-        if latch_in_tuning_mode and AutoTuner.get().is_tuning_mode:
+        if latched:
             _MEGAMOE_TUNING_WORKSPACE_KEYS.add(cache_key)
         return local_workspace
 
@@ -3029,11 +3112,13 @@ if IS_MEGAMOE_OP_AVAILABLE:
         combine_format: str = "bf16",
         ugpu_weight_layout: str = "none",
         tactic_autotune: bool = False,
-    ) -> Tuple[int, bool]:
+        with_tmp_bytes: bool = False,
+    ) -> Union[Tuple[int, bool], Tuple[int, bool, int]]:
         """Probe workspace size and direct-input support of the default kernel.
 
         With ``tactic_autotune`` the shared workspace also fits every tuning candidate of the key that
-        this op accepts (``_megamoe_offered_tactics``).
+        this op accepts (``_megamoe_offered_tactics``). ``with_tmp_bytes`` also returns
+        the largest tmp buffer those kernels take (``reserve_megamoe_tmp_arena``).
         """
 
         sm_version = get_sm_version()
@@ -3198,10 +3283,16 @@ if IS_MEGAMOE_OP_AVAILABLE:
         # otherwise the provider carves an undersized shared region and the
         # combine staging writes OOB (single-rank IMA; EP>1 looks like a hang).
         _, shared_bytes = probe.get_workspace_sizes()
+        tmp_bytes = _megamoe_tmp_buffer_span(probe)[1]
         for offered in offered_lists:
             for candidate in offered:
-                shared_bytes = max(shared_bytes, build_once(candidate).get_workspace_sizes()[1])
-        return int(shared_bytes), isinstance(probe, RubinInferenceGenphaseMegaMoE)
+                kernel = build_once(candidate)
+                shared_bytes = max(shared_bytes, kernel.get_workspace_sizes()[1])
+                tmp_bytes = max(tmp_bytes, _megamoe_tmp_buffer_span(kernel)[1])
+        direct_inputs = isinstance(probe, RubinInferenceGenphaseMegaMoE)
+        if with_tmp_bytes:
+            return int(shared_bytes), direct_inputs, int(tmp_bytes)
+        return int(shared_bytes), direct_inputs
 
     def _megamoe_autotune_num_tokens(shapes: List[torch.Size]) -> int:
         """Shape-derivation rule: the activation token count (input[0] dim0)
@@ -4074,9 +4165,9 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 )
             # The gen-phase entry has no tmp_buffer operand; the others require it.
             if hasattr(kernel, "get_tmp_buffer_bytes"):
-                tmp_offset, tmp_bytes = _megamoe_tmp_buffer_span(kernel)
+                tmp_buffer = _megamoe_tmp_view(local_workspace, kernel)
                 runtime_kwargs["tmp_buffer"] = (
-                    _to_cute_ptr_cached(local_workspace[tmp_offset:]) if tmp_bytes else None
+                    None if tmp_buffer is None else _to_cute_ptr_cached(tmp_buffer)
                 )
             runtime_kwargs.update(
                 topk_indices=cute_topk_idx,

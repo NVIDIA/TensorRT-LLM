@@ -1266,6 +1266,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
             get_megamoe_profiling_scratch,
             get_megamoe_symm_provider,
+            note_megamoe_tmp_arena_bytes,
             query_megamoe_kernel_properties,
         )
 
@@ -1279,11 +1280,13 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         self._profiling_scratch_provider_ref = None
         self._profiling_scratch_kwargs = None
         self._launch_buffers.clear()
+        tmp_bytes = 0
         largest_shared_workspace_bytes = 0
         for max_T in self._maxt_buckets:
             (
                 shared_workspace_bytes,
                 supports_direct_inputs,
+                bucket_tmp_bytes,
             ) = query_megamoe_kernel_properties(
                 world_size=self.ep_size,
                 num_topk=top_k,
@@ -1310,7 +1313,9 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 combine_format=self.combine_format,
                 ugpu_weight_layout=self._ugpu_weight_layout,
                 tactic_autotune=self.tactic_autotune,
+                with_tmp_bytes=True,
             )
+            tmp_bytes = max(tmp_bytes, bucket_tmp_bytes)
             largest_shared_workspace_bytes = max(
                 largest_shared_workspace_bytes, shared_workspace_bytes
             )
@@ -1347,12 +1352,19 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             )
             scratch = get_megamoe_profiling_scratch(**self._profiling_scratch_kwargs)
             self._profiling_scratch_provider_ref = None if scratch is None else weakref.ref(scratch)
+        # Every bucket's launches share one tmp buffer per device; the first launch that needs it
+        # allocates it at the largest bucket's size (the KV-cache estimation run counts it).
+        if tmp_bytes:
+            note_megamoe_tmp_arena_bytes(
+                tmp_bytes, torch.device("cuda", torch.cuda.current_device())
+            )
         if len(self._maxt_buckets) > 1 and self.ep_rank == 0:
             logger.info(
                 "[MegaMoECuteDsl] adaptive max_tokens_per_rank buckets=%s "
                 "(one symmetric provider + kernel per bucket; per-launch bucket "
-                "= smallest >= max(all_rank_num_tokens))",
+                "= smallest >= max(all_rank_num_tokens); shared tmp buffer %.2f GiB)",
                 self._maxt_buckets,
+                tmp_bytes / 2**30,
             )
 
     def load_weights(self, weights: List[Dict], allow_partial_loading: bool = False) -> None:
