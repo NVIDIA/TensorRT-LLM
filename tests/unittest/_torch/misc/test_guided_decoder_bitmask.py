@@ -627,6 +627,7 @@ def test_recompute_chunked_and_second_recompute_replay_exact_tokens(monkeypatch)
     request.add_new_token(12, 0)
     request.reset_for_recompute(_UNBOUNDED_PAUSE_MAX_INPUT_LEN)
     request.context_chunk_size = request.context_remaining_length
+    request.py_seq_slot = _SLOT
     second_matcher = _ScriptedMatcher([True])
     decoder.grammar_matcher_factory = SimpleNamespace(create=lambda params: second_matcher)
     assert (

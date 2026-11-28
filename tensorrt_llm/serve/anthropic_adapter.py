@@ -143,6 +143,39 @@ async def _close_async_iterator(stream: AsyncIterator[Union[str, bytes]]) -> Non
         await aclose()
 
 
+def _prompt_too_long_in_error_payload(payload: Any) -> Optional[str]:
+    """Extract Anthropic's over-length wording from an OpenAI SSE error object, or None."""
+    if not isinstance(payload, dict) or "error" not in payload:
+        return None
+    error = payload["error"]
+    message = error.get("message") if isinstance(error, dict) else error
+    if not isinstance(message, str):
+        return None
+    return prompt_too_long_message(message)
+
+
+def _prompt_too_long_in_sse_frame(frame: Union[str, bytes]) -> Optional[str]:
+    """Extract Anthropic's over-length wording if ``frame`` is an OpenAI SSE error frame."""
+    text = (
+        frame.decode("utf-8", errors="replace") if isinstance(frame, (bytes, bytearray)) else frame
+    )
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[len("data:") :].strip()
+        if not data or data == "[DONE]":
+            continue
+        try:
+            payload = json.loads(data)
+        except json.JSONDecodeError:
+            continue
+        too_long = _prompt_too_long_in_error_payload(payload)
+        if too_long is not None:
+            return too_long
+    return None
+
+
 async def wait_for_stream_start(
     openai_sse: AsyncIterator[Union[str, bytes]],
 ) -> Union[JSONResponse, AsyncIterator[Union[str, bytes]]]:
@@ -169,8 +202,13 @@ async def wait_for_stream_start(
             pass
         await _close_async_iterator(openai_sse)
         raise
-    if first.done() and not first.cancelled() and isinstance(first.exception(), RequestError):
-        too_long = prompt_too_long_message(str(first.exception()))
+    if first.done() and not first.cancelled():
+        exc = first.exception()
+        too_long: Optional[str] = None
+        if isinstance(exc, RequestError):
+            too_long = prompt_too_long_message(str(exc))
+        elif exc is None:
+            too_long = _prompt_too_long_in_sse_frame(first.result())
         if too_long is not None:
             await _close_async_iterator(openai_sse)
             return anthropic_error_response(too_long, "invalid_request_error", 400)
@@ -1476,13 +1514,15 @@ async def _reframe_openai_stream(
             except json.JSONDecodeError as e:
                 raise AnthropicResponseError("Malformed upstream stream chunk") from e
             if isinstance(payload, dict) and "error" in payload:
-                # The upstream request failed after the stream started. Its error text can hold
-                # internal detail, so it is only logged. The Anthropic message ends with a
-                # generic error frame once the rest of the upstream is read.
+                # The upstream request failed after the stream started. Over-length
+                # rejections keep Anthropic's wording so clients can compact their
+                # history; any other upstream error can hold internal detail, so it is
+                # only logged and flattened to a generic error frame.
                 logger.error(
                     f"Chat stream behind /v1/messages ended with an error: {payload['error']}"
                 )
-                closing_frames = reframer.error("Internal server error")
+                too_long = _prompt_too_long_in_error_payload(payload)
+                closing_frames = reframer.error(too_long or "Internal server error")
                 done = True
                 continue
             try:
