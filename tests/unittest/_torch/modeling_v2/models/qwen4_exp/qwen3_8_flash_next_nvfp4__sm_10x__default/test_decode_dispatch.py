@@ -639,7 +639,7 @@ def _unconverted_anchor_writers(tree, anchor_writers) -> tuple:
     statement that launches one of `anchor_writers` must be followed, in its own statement list
     and before the next writer there, by a statement that itself calls `_index_anchors_fp8` (a
     call nested in a later statement's branch, `if False:` say, may not run, so it does not
-    count)."""
+    count, and neither does one after a `return`, `raise`, `break` or `continue`)."""
     unconverted, writers = [], 0
     for fn in ast.walk(tree):
         if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -657,6 +657,9 @@ def _unconverted_anchor_writers(tree, anchor_writers) -> tuple:
                     writers += 1
                     for later in stmts[i + 1 :]:
                         if "_index_anchors_fp8" in _called(later, direct=True):
+                            break
+                        if isinstance(later, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+                            unconverted.append((fn.name, st.lineno))
                             break
                         if any(c in anchor_writers for c in _called(later, direct=False)):
                             unconverted.append((fn.name, st.lineno))
@@ -686,11 +689,13 @@ def test_index_key_fp8_every_anchor_writer_converts_after_it_in_its_branch():
         ("    if False:\n        _index_anchors_fp8(core)\n", False),
         ("    for _ in ():\n        _index_anchors_fp8(core)\n", False),
         ("    pass\n", False),
+        ("    return\n    _index_anchors_fp8(core)\n", False),
     ],
 )
 def test_anchor_writer_check_takes_only_a_conversion_on_the_writers_path(after_writer, converted):
     """The order check itself: a conversion right after the writer in its statement list is
-    accepted; one nested in a later statement's branch (which may not run) is not."""
+    accepted; one nested in a later statement's branch (which may not run), or after a `return`,
+    is not."""
     source = "def step(core):\n    _writer(core)\n" + after_writer
     writers, unconverted = _unconverted_anchor_writers(ast.parse(source), {"_writer"})
     assert writers == 1
