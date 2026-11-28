@@ -1092,6 +1092,14 @@ def test_vanilla_interior_padding_matches_the_unpadded_sequence() -> None:
     torch.testing.assert_close(actual.audio_sample, expected.audio_sample, rtol=2e-2, atol=2e-3)
 
 
+def test_deco_recipe_without_a_kernel_fails_at_load(monkeypatch) -> None:
+    monkeypatch.setattr(deco_catalog, "deco_unavailable_reason", lambda *_: "no DeCo kernel")
+    config = _make_model_config(num_layers=1, num_refiner_layers=1)
+    config.attention = _attention_config("DECO")
+    with pytest.raises(ValueError, match="no DeCo kernel"):
+        h3.MiniMaxH3Transformer3DModel(config)
+
+
 @requires_cuda
 def test_deco_recipe_selects_deco_in_every_attention_layer(require_deco_kernels) -> None:
     require_deco_kernels()
