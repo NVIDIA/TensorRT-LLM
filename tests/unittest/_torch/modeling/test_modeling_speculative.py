@@ -57,6 +57,8 @@ from tensorrt_llm.llmapi.llm_args import (
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo, QuantMode
 
+_BASE_CLS = "tensorrt_llm._torch.models.modeling_utils.DecoderModelForCausalLM"
+
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("draft_kind", ["eagle3", "external_model", "external_drafter"])
@@ -417,10 +419,34 @@ def test_check_d2t_skips_non_mask_t2d() -> None:
 def test_check_d2t_skips_non_1d_maps() -> None:
     t2d, d2t = _make_vocab_maps()
 
-    for maps in ((t2d.unsqueeze(0), d2t), (t2d, d2t.unsqueeze(-1))):
+    for maps in (
+        (t2d.unsqueeze(0), d2t),
+        (t2d, d2t.unsqueeze(-1)),
+        (t2d[5], d2t),
+        (t2d, d2t[0]),
+    ):
         with patch(_SPECULATIVE_LOGGER_WARNING) as warning:
             _check_d2t_matches_t2d(*maps)
         warning.assert_called_once()
+
+
+class _LazySlice:
+    """Stands in for a safetensors slice, which only [:] turns into a tensor."""
+
+    def __init__(self, tensor: torch.Tensor) -> None:
+        self._tensor = tensor
+
+    def __getitem__(self, index):
+        return self._tensor[index]
+
+
+@pytest.mark.cpu_only
+def test_check_d2t_materializes_lazy_slices() -> None:
+    t2d, d2t = _make_vocab_maps()
+    _check_d2t_matches_t2d(_LazySlice(t2d), _LazySlice(d2t))
+
+    with pytest.raises(ModelLoadError, match=f"15 of {_DRAFT_VOCAB_SIZE} draft ids"):
+        _check_d2t_matches_t2d(_LazySlice(t2d), _LazySlice(d2t.to(torch.bfloat16)))
 
 
 @pytest.mark.cpu_only
@@ -578,8 +604,6 @@ def test_eagle3_load_weights_skips_d2t_check_for_full_vocab_draft() -> None:
 # ---------------------------------------------------------------------------
 # SpecDecOneEngineForCausalLM: optional hidden_size / vocab_size
 # ---------------------------------------------------------------------------
-
-_BASE_CLS = "tensorrt_llm._torch.models.modeling_utils.DecoderModelForCausalLM"
 
 
 def _init_specdec_with_mocked_base(model_config, **kwargs):

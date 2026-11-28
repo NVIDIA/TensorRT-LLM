@@ -94,8 +94,9 @@ def _check_d2t_matches_t2d(t2d: Optional[torch.Tensor],
     """
     if t2d is None or d2t is None:
         return
-    # Maps may be lazy safetensors slices; [:] materializes them.
-    t2d, d2t = t2d[:], d2t[:]
+    # Maps may be lazy safetensors slices; [:] materializes them. Tensors are
+    # used as they are, since [:] fails on a 0-d tensor.
+    t2d, d2t = (x if isinstance(x, torch.Tensor) else x[:] for x in (t2d, d2t))
     if t2d.dim() != 1 or d2t.dim() != 1 or not (t2d.dtype == torch.bool or bool(
         ((t2d == 0) | (t2d == 1)).all())):
         logger.warning(
