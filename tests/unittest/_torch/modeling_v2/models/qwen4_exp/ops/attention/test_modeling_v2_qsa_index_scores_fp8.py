@@ -327,3 +327,17 @@ def test_index_head_dimensions_below_the_fp8_dot_are_refused(dim):
         assert why is not None and "dimension" in why
     with pytest.raises(ValueError, match="dimension"):
         _module.qsa_index_scores_fp8_launch(**args)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("heads", [0, 1, 2, 4, 6, 8, 10, 16])
+def test_only_two_four_or_eight_index_heads_are_served(heads):
+    """The entry takes 2, 4 or 8 index heads and refuses every other count before a kernel is
+    picked: zero heads would divide by zero in the group kernel's tile, and six would give it
+    a dot-column range that is not a power of two."""
+    args = _cpu_args(4, heads=heads)
+    if heads in (2, 4, 8):
+        _module._check_operands(args["q"], args["index_cache"], args["block_table"])
+        return
+    with pytest.raises(ValueError, match="2, 4 or 8 index heads"):
+        _module.qsa_index_scores_fp8_launch(**args)

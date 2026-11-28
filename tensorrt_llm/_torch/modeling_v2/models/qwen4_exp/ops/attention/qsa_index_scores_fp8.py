@@ -824,8 +824,10 @@ def _check_operands(q, index_cache, block_table) -> None:
         raise ValueError("fp8 index keys need a bf16-sized index plane of the query's dimension")
     if index_cache.stride(3) != 1:
         raise ValueError("fp8 index scoring reads each key with a unit dimension stride")
-    if num_index_heads % 2 or num_index_heads > 8:
-        raise ValueError("fp8 index scoring serves 2, 4 or 8 index heads")
+    if num_index_heads not in (2, 4, 8):
+        # The group kernel divides 16 by the head count and spans its dot columns with a
+        # power-of-two `tl.arange`: zero or six heads would fail there, not here.
+        raise ValueError(f"fp8 index scoring serves 2, 4 or 8 index heads, got {num_index_heads}")
     if index_head_dim < _MIN_FP8_DOT_K or index_head_dim & (index_head_dim - 1):
         raise ValueError(
             f"fp8 index scoring serves a power-of-two index head dimension from "
