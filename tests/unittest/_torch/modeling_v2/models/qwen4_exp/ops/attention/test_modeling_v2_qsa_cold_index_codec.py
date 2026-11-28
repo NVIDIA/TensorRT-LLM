@@ -14,6 +14,8 @@ Requests of 2 and 3 tokens leave group 0 of their first page unanchored over a s
 raw keys must still be escaped. The plain fallback (a layout the codec declines) copies every byte
 of buffers whose sizes and addresses are not multiples of 8."""
 
+import itertools
+
 import pytest
 import torch
 
@@ -158,8 +160,12 @@ def test_round_trip_restores_every_live_byte():
     torch.cuda.synchronize()
     assert int(tables.counters[1]) == 0
 
-    # The 2- and 3-token requests escape group 0 of their page.
-    assert all(len(p["escaped"]) == NPL for n, p in zip(LENS, want) if n < CR)
+    # The 2- and 3-token requests escape group 0 of their page: `want` holds one entry per
+    # page in table order, so each short request's page sits at its request's first page.
+    first_page = list(itertools.accumulate([0] + [(n + TPB - 1) // TPB for n in LENS[:-1]]))
+    short = [first_page[r] for r, n in enumerate(LENS) if n < CR]
+    assert len(short) == 2
+    assert all(len(want[i]["escaped"]) == NPL for i in short)
 
     for no_escape in (True, False):
         junk = torch.randint(0, 256, side_pool.shape, generator=gen, device=DEV).to(torch.uint8)
