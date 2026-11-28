@@ -37,7 +37,7 @@
 #   4.8.
 #
 # * No ccache base_dir is configured yet. ccache --get-config base_dir must
-#   print nothing.
+#   succeed and print nothing.
 function(setup_ccache_base_dir root_dir)
   set(ccache_program "")
   foreach(lang C CXX CUDA)
@@ -74,7 +74,12 @@ function(setup_ccache_base_dir root_dir)
   execute_process(
     COMMAND "${ccache_program}" --get-config base_dir
     OUTPUT_VARIABLE configured_base_dir OUTPUT_STRIP_TRAILING_WHITESPACE
-                    ERROR_QUIET)
+    RESULT_VARIABLE get_config_result ERROR_QUIET)
+  if(NOT get_config_result EQUAL 0)
+    message(
+      STATUS "ccache base_dir unknown: not sharing its cache across checkouts")
+    return()
+  endif()
   if(NOT configured_base_dir STREQUAL "")
     message(STATUS "ccache base_dir already set to ${configured_base_dir}")
     return()
