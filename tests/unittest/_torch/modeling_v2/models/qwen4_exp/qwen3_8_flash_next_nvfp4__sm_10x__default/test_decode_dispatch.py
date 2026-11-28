@@ -242,6 +242,8 @@ def test_sparse_gqa_dp_min_requests(monkeypatch, rows, floor, expected):
     # The grouped op is asked (at the floor) exactly when the row-count guard lets it be: a
     # grouped launch never skips its `serves`, and a guarded count never reaches it.
     assert grouped.asked == ([floor] if expected[0] == "grouped" else [])
+    # The launch runs at the same floor it was asked at; a declined branch launches nothing.
+    assert grouped.kwargs == ([{"min_groups": floor}] if expected[0] == "grouped" else [])
 
 
 @pytest.mark.parametrize(
