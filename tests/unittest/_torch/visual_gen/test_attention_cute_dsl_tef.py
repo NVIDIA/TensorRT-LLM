@@ -768,7 +768,9 @@ def test_prepare_kernels_with_key_bias_in_values_match_the_torch_producer(
     assert _differing(got.v4, want.v4) < 1e-3
     assert _differing(got.q_mult, want.q_mult) < 1e-2
     assert (got.q_mult - want.q_mult).abs().max().item() <= 0.02 * want.q_mult.abs().max().item()
-    torch.testing.assert_close(got.v_scale, want.v_scale, rtol=1e-5, atol=0.0)
+    # The centers come from rotated statistics with about 16 bits per rotation coefficient,
+    # and the value scale goes through the exponential of the key bias they set.
+    torch.testing.assert_close(got.v_scale, want.v_scale, rtol=1e-4, atol=0.0)
     outputs = []
     for inputs in (got, want):
         out = torch.empty_like(q)

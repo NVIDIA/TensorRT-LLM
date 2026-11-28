@@ -1058,10 +1058,7 @@ def tef_prepare(
         # Balanced operands: the query statistics read every `step`-th query.
         step = -(-num_queries // QUERY_SAMPLES) if balanced else 1
         sampled = -(-num_queries // step)
-        q_stats = empty((heads_q, -(-sampled // TILE), 3, HEAD_DIM), torch.float32)
-        k_stats = empty((heads_k, keys_padded // TILE, 3, HEAD_DIM), torch.float32)
         q_head_stats = empty((heads_q, 3, HEAD_DIM), torch.float32)
-        bias_ends = empty((heads_k, 2), torch.float32)
         basis = empty((heads_k, 4, HEAD_DIM) if balanced else (4,), torch.float32)
         pair_moments = empty(
             (heads_k, group + 1, 3, HEAD_DIM // 2) if balanced else (4,), torch.float32
@@ -1073,11 +1070,26 @@ def tef_prepare(
         main_stream = torch.cuda.current_stream(device)
         side = _side_stream(device)
         side_stream = cuda_driver.CUstream(side.cuda_stream)
-        # Arrivals of the CTAs of the pair moments (per KV head) and of the query statistics
-        # (per query head): the last CTA of each takes the next step.
-        # The query heads' counters start 16 bytes aligned.
+        # Arrivals of the CTAs of the pair moments (per KV head), of the query statistics (per
+        # query head) and of the key statistics (per KV head): the last CTA of each takes the
+        # next step. Each range of counters starts 16 bytes aligned.
         query_counters = heads_k + -heads_k % 4
-        counters = _arrival_counters(device, query_counters + heads_q)
+        key_counters = query_counters + heads_q + -heads_q % 4
+        counters = _arrival_counters(device, key_counters + heads_k)
+        if balanced:
+            # The statistics kernels of balanced operands: CTAs per head, each with its own
+            # statistics to combine, at most one per SM over all heads.
+            sms = torch.cuda.get_device_properties(device).multi_processor_count
+            tile_rows = fmha_tef_prepare.MMA_ROWS
+            query_ctas = max(1, min(sms // heads_q, -(-sampled // tile_rows)))
+            key_ctas = max(1, min(sms // heads_k, -(-num_keys // tile_rows)))
+            q_stats = empty((heads_q, query_ctas, 3, HEAD_DIM), torch.float32)
+            k_stats = empty((heads_k, key_ctas, 3, HEAD_DIM), torch.float32)
+            bias_ends = empty((heads_k, key_ctas, 2), torch.float32)
+        else:
+            q_stats = empty((heads_q, -(-sampled // TILE), 3, HEAD_DIM), torch.float32)
+            k_stats = empty((heads_k, keys_padded // TILE, 3, HEAD_DIM), torch.float32)
+            bias_ends = empty((heads_k, 2), torch.float32)
         if v3:
             # The centers kernel zeroes the key bound.
             packed_kv, kv_bound = _packed_kv_buffers(batch, num_keys, heads_k, device, zero=False)
@@ -1110,10 +1122,10 @@ def tef_prepare(
                         _cute_view(q_stats),
                         _cute_view(basis),
                         _cute_view(q_head_stats),
-                        _cute_view(bias_ends),
-                        _cute_view(counters[query_counters:]),
+                        _cute_view(counters[query_counters : query_counters + heads_q]),
                         sampled_size,
                         step,
+                        query_ctas,
                         stream,
                     )
                     if balanced
@@ -1142,10 +1154,37 @@ def tef_prepare(
                 ),
                 (
                     "key_statistics",
-                    lambda: fmha_tef_prepare.TefPrepareKeyStatistics(
+                    (
+                        lambda: fmha_tef_prepare.TefPrepareKeyCenters(
+                            group, GROUP_CENTER_SHARE, KEY_BIAS_SPAN, zero_bound=v3
+                        )
+                    )
+                    if balanced
+                    else lambda: fmha_tef_prepare.TefPrepareKeyStatistics(
                         group, GROUP_CENTER_SHARE, balanced
                     ),
                     (
+                        _cute_view(k[b]),
+                        _cute_view(k_stats),
+                        _cute_view(bias_ends),
+                        _cute_view(q_head_stats),
+                        _cute_view(basis),
+                        _cute_view(counters[key_counters : key_counters + heads_k]),
+                        _cute_view(q_mean),
+                        _cute_view(k_mean),
+                        *maxima,
+                        _cute_view(bias_max),
+                        _cute_view(v_scale[b]),
+                        # Not written without v3.
+                        _cute_view(kv_bound if v3 else bias_max),
+                        (sampled, heads_q, num_keys, heads_k),
+                        scale,
+                        b * heads_k,
+                        key_ctas,
+                        stream,
+                    )
+                    if balanced
+                    else (
                         _cute_view(k[b]),
                         _cute_view(k_stats),
                         _cute_view(q_head_stats),
@@ -1158,8 +1197,11 @@ def tef_prepare(
                 ),
                 (
                     "centers",
-                    lambda: fmha_tef_prepare.TefPrepareCenters(
-                        group, GROUP_CENTER_SHARE, KEY_BIAS_SPAN, zero_bound=v3
+                    # The key statistics of balanced operands compute the centers themselves.
+                    None
+                    if balanced
+                    else lambda: fmha_tef_prepare.TefPrepareCenters(
+                        group, GROUP_CENTER_SHARE, KEY_BIAS_SPAN
                     ),
                     (
                         _cute_view(q_head_stats),
@@ -1170,8 +1212,8 @@ def tef_prepare(
                         *maxima,
                         _cute_view(bias_max),
                         _cute_view(v_scale[b]),
-                        # Not written without v3.
-                        _cute_view(kv_bound[b * heads_k :] if v3 else bias_max),
+                        # Not written (operands of the third version are balanced).
+                        _cute_view(bias_max),
                         (sampled, heads_q, num_keys, heads_k),
                         scale,
                         stream,
