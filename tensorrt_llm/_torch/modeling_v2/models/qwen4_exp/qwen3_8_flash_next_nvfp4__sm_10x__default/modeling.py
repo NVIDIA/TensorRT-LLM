@@ -418,6 +418,9 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_decode
     MAX_ROWS as _HC_DECODE_ROWS_MAX,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_decode_rows_tc import (
+    MAX_ROWS_GROUPED as _HC_DECODE_ROWS_GROUPED_MAX,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_decode_rows_tc import (
     qwen4_exp_hc_decode_rows_first,
     qwen4_exp_hc_decode_rows_mix,
 )
@@ -1420,6 +1423,57 @@ def _tep4_layout(core) -> bool:
     )
 
 
+#: Off by default (opt-in, class S like the rows pair itself). At a tep4 rank whose decode sites
+#: run the rows pairs (`TEP_FAST_DECODE_ENV`), a trunk or draft hyper-connection site past
+#: `_HC_DECODE_ROWS_MAX` rows (5-8 requests of four verify rows) runs a rows pair instead of
+#: `qwen4_exp_hc_inject_norm` + the three-launch mixer:
+#: - `1` / `grid`: 18..32 even rows as two equal row groups side by side in one first launch
+#:   (`groups=2`; each row bitwise the one-group pair's), the mix on a 32-row tile;
+#: - `tile`: 17..`_HC_ROWS32_TILE_MAX_ROWS` rows on one first launch of two m16 tiles a CTA and
+#:   the 32-row mix (the op micro's winning range; past it the three-launch site stays).
+#: Either way `hc_out` is bitwise and the mixer output the pair's rounding (1-2 bf16 ulp from
+#: the three-launch site's), as at 2..16 rows. Read once, when the target is built; set at
+#: another layout, or with the fast forms off, it warns and does nothing.
+TEP_HC_ROWS32_ENV = "TRTLLM_QWEN4_EXP_TEP_HC_ROWS32"
+#: Rows up to which the `tile` form serves a site (gen_d70/p3 op micro: the pair beats the
+#: three-launch site by 1.1 / 0.7 us at 20 / 24 rows and loses from 28).
+_HC_ROWS32_TILE_MAX_ROWS = 24  # capacity: fixed: a dispatch threshold
+
+
+def _tep_hc_rows32(core):
+    """`TEP_HC_ROWS32_ENV` at this core: None (off), "grid" or "tile" at a tep4 rank on the rows
+    pairs."""
+    raw = os.environ.get(TEP_HC_ROWS32_ENV, "").strip().lower()
+    if raw in ("", "0", "false", "no", "off"):
+        return None
+    mode = {"1": "grid", "true": "grid", "yes": "grid", "on": "grid"}.get(raw, raw)
+    if mode not in ("grid", "tile"):
+        raise ValueError(f"{TEP_HC_ROWS32_ENV}={raw!r}: expected 0 / 1 / grid / tile")
+    if not (core.tep_fast and not core.one_rank):
+        logger.warning(
+            f"{TEP_HC_ROWS32_ENV} is set but ignored: it serves a tep4 rank with the fast decode "
+            f"forms ({TEP_FAST_DECODE_ENV}); this rank has tep fast {core.tep_fast}, one rank "
+            f"{core.one_rank}"
+        )
+        return None
+    return mode
+
+
+def _hc_rows_groups(core, rows: int) -> int:
+    """The rows pair's group count for a decode site of `rows` rows at this core: 1 up to
+    `_HC_DECODE_ROWS_MAX` (the pair as it is) and, under `TEP_HC_ROWS32_ENV` `tile`, up to
+    `_HC_ROWS32_TILE_MAX_ROWS` (one launch of two m16 tiles); 2 for an even count up to
+    `_HC_DECODE_ROWS_GROUPED_MAX` under `grid`; 0 (not the pair) otherwise."""
+    if _HC_DECODE_GEMV_MAX_ROWS < rows <= _HC_DECODE_ROWS_MAX:
+        return 1
+    mode = getattr(core, "tep_hc_rows32", None)
+    if mode == "tile" and rows <= _HC_ROWS32_TILE_MAX_ROWS:
+        return 1
+    if mode == "grid" and rows <= _HC_DECODE_ROWS_GROUPED_MAX and rows % 2 == 0:
+        return 2
+    return 0
+
+
 def _tep_fast_decode(core) -> bool:
     """`TEP_FAST_DECODE_ENV` at this core's layout: whether it is a tep4 rank with the switch on
     (default). Set to 1 at another layout: one warning, False."""
@@ -2183,6 +2237,7 @@ def _decode_forms(core) -> str:
             "qsa steady": getattr(core, "host_step_forms", {}).get("qsa_steady", False),
             "tp sum lamport": getattr(core, "_tep_tpsum", None) is not None,
             "index split": getattr(core, "tep_index_split", 0),
+            "hc rows32": getattr(core, "tep_hc_rows32", False),
         }
     return f"{head}: " + ", ".join(f"{k} {v}" for k, v in forms.items())
 
@@ -2803,6 +2858,8 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         # The decode sites' rows pairs alone: at one rank, and at a tep4 rank under
         # `TEP_FAST_DECODE_ENV` (replicated sites over the all-reduced rows).
         self.hc_decode_pairs = one_rank or self.tep_fast
+        # A tep4 rank's rows pairs past 16 rows in the two-group form (`TEP_HC_ROWS32_ENV`).
+        self.tep_hc_rows32 = _tep_hc_rows32(self)
         in_wide = 1 if self.tep_proj else 0
         self.decode_in_mm = (
             _one_rank_projection
@@ -8774,7 +8831,8 @@ class DecodeTarget:
         n_cols = core.hc_lowrank + (core.hc_count if with_inject else 0)
         fast = core.hc_decode_pairs
         assert not (release and fast), "the early release serves the inject-norm route only"
-        if fast and _HC_DECODE_GEMV_MAX_ROWS < hc.shape[0] <= _HC_DECODE_ROWS_MAX:
+        groups = _hc_rows_groups(core, hc.shape[0]) if fast else 0
+        if groups and (groups == 1 or topk_rows is None):
             hc, low, inject, rstd = qwen4_exp_hc_decode_rows_first(
                 hc,
                 block_out,
@@ -8788,6 +8846,7 @@ class DecodeTarget:
                 gate_logits,
                 topk_w,
                 topk_rows,
+                groups=groups,
             )
             mixed, _, _ = qwen4_exp_hc_decode_rows_mix(low, rstd, up, hc, norm, core.hc_count)
             return hc, mixed, inject
@@ -9295,9 +9354,18 @@ class DecodeTarget:
             return hc, mixed, inject, None
         n_cols = core.hc_lowrank + core.hc_count
         fast = core.hc_decode_pairs
-        if fast and _HC_DECODE_GEMV_MAX_ROWS < hc.shape[0] <= _HC_DECODE_ROWS_MAX:
+        groups = _hc_rows_groups(core, hc.shape[0]) if fast else 0
+        if groups:
             hc, low, inject, rstd = qwen4_exp_hc_decode_rows_first(
-                hc, block_out, inject, L.mhc_norm, L.mhc_first, core.hc_count, n_cols, core.eps
+                hc,
+                block_out,
+                inject,
+                L.mhc_norm,
+                L.mhc_first,
+                core.hc_count,
+                n_cols,
+                core.eps,
+                groups=groups,
             )
             mixed, xq, xsf = qwen4_exp_hc_decode_rows_mix(
                 low, rstd, L.mhc_up, hc, L.mhc_norm, core.hc_count, L.moe_gscale

@@ -540,3 +540,123 @@ def test_splitk_shard_plans_follow_the_largest_reach(monkeypatch):
     assert at_16 > at_4
     assert call(16) == at_16
     assert call(4, max_rows=8) == at_16
+
+
+# ---- `TEP_HC_ROWS32_ENV`: the rows pair past 16 rows (CPU) ----
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "value, tep_fast, one_rank, expected, warns",
+    [
+        (None, True, False, None, False),  # off by default
+        ("1", True, False, "grid", False),
+        ("grid", True, False, "grid", False),
+        ("tile", True, False, "tile", False),
+        ("0", True, False, None, False),
+        ("1", False, False, None, True),  # fast forms off: ignored with a warning
+        ("tile", False, True, None, True),  # one rank: ignored with a warning
+    ],
+)
+def test_hc_rows32_switch(monkeypatch, value, tep_fast, one_rank, expected, warns):
+    warned = []
+    if value is None:
+        monkeypatch.delenv(M.TEP_HC_ROWS32_ENV, raising=False)
+    else:
+        monkeypatch.setenv(M.TEP_HC_ROWS32_ENV, value)
+    monkeypatch.setattr(M.logger, "warning", warned.append)
+    core = SimpleNamespace(tep_fast=tep_fast, one_rank=one_rank)
+    assert M._tep_hc_rows32(core) == expected
+    assert bool(warned) is warns
+
+
+@pytest.mark.cpu_only
+def test_hc_rows32_switch_refuses_other_spellings(monkeypatch):
+    monkeypatch.setenv(M.TEP_HC_ROWS32_ENV, "rows")
+    with pytest.raises(ValueError):
+        M._tep_hc_rows32(SimpleNamespace(tep_fast=True, one_rank=False))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "mode, rows, groups",
+    [
+        (None, 1, 0),
+        (None, 16, 1),
+        (None, 20, 0),
+        ("grid", 1, 0),
+        ("grid", 8, 1),
+        ("grid", 16, 1),
+        ("grid", 17, 0),  # odd: no equal groups
+        ("grid", 18, 2),
+        ("grid", 32, 2),
+        ("grid", 34, 0),
+        ("tile", 17, 1),
+        ("tile", M._HC_ROWS32_TILE_MAX_ROWS, 1),
+        ("tile", M._HC_ROWS32_TILE_MAX_ROWS + 1, 0),
+        ("tile", 32, 0),
+    ],
+)
+def test_hc_rows_groups(mode, rows, groups):
+    assert M._hc_rows_groups(SimpleNamespace(tep_hc_rows32=mode), rows) == groups
+
+
+def _grouped_sites(monkeypatch, mode):
+    calls = []
+
+    def rec(name, out):
+        def f(*args, **kw):
+            calls.append((name, kw.get("groups")))
+            return out
+
+        return f
+
+    hc = torch.zeros(1)
+    monkeypatch.setattr(M, "qwen4_exp_hc_decode_rows_first", rec("rows", (hc, hc, hc, hc)))
+    monkeypatch.setattr(M, "qwen4_exp_hc_decode_rows_mix", rec("rows_mix", (hc, "xq", "xsf")))
+    monkeypatch.setattr(M, "qwen4_exp_hc_inject_norm", rec("inject_norm", (hc, hc)))
+    monkeypatch.setattr(M, "_hc_mixer", rec("mixer", (hc, hc)))
+    monkeypatch.setattr(M, "_hc_moe_mixer", rec("moe_mixer", (hc, hc, None)))
+    target = M.DecodeTarget.__new__(M.DecodeTarget)
+    target.core = SimpleNamespace(
+        hc_decode_pairs=True, tep_hc_rows32=mode, hc_lowrank=24, hc_count=4, eps=1e-6, dp_size=1
+    )
+    return target, calls
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "mode, rows, expected",
+    [
+        (None, 24, [("inject_norm", None), ("mixer", None)]),
+        ("grid", 16, [("rows", 1), ("rows_mix", None)]),
+        ("grid", 24, [("rows", 2), ("rows_mix", None)]),
+        ("grid", 32, [("rows", 2), ("rows_mix", None)]),
+        ("grid", 33, [("inject_norm", None), ("mixer", None)]),
+        ("tile", 20, [("rows", 1), ("rows_mix", None)]),
+        ("tile", 28, [("inject_norm", None), ("mixer", None)]),
+    ],
+)
+def test_hc_site_grouped_forms(monkeypatch, mode, rows, expected):
+    target, calls = _grouped_sites(monkeypatch, mode)
+    target._hc_site(torch.zeros(rows, 8), None, None, None, None, None, True)
+    assert calls == expected
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "mode, rows, expected, fp4",
+    [
+        (None, 20, [("inject_norm", None), ("moe_mixer", None)], None),
+        ("grid", 20, [("rows", 2), ("rows_mix", None)], ("xq", "xsf")),
+        ("grid", 32, [("rows", 2), ("rows_mix", None)], ("xq", "xsf")),
+        ("tile", 24, [("rows", 1), ("rows_mix", None)], ("xq", "xsf")),
+    ],
+)
+def test_hc_moe_site_grouped_forms(monkeypatch, mode, rows, expected, fp4):
+    target, calls = _grouped_sites(monkeypatch, mode)
+    L = SimpleNamespace(
+        mhc_norm=None, mhc_first=None, mhc_up=None, moe_gscale=torch.ones(1), mhc_rows=None
+    )
+    out = target._hc_moe_site(torch.zeros(rows, 8), None, None, L)
+    assert calls == expected and out[3] == fp4
