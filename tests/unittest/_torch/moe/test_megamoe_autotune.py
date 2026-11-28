@@ -487,37 +487,123 @@ def test_serving_replays_the_agreed_tactic_whatever_the_live_tokens(monkeypatch)
     assert len(set(keys)) == 1
 
 
-def test_runner_prepare_tactic_builds_without_launching(monkeypatch) -> None:
-    """prepare_tactic resolves the kernel a tactic runs (the default here) and raises
-    on one the op refuses, so collective tuning can agree on refusals before a launch."""
+def _stub_launches(monkeypatch) -> list:
+    """Launch plumbing a CPU test can run: local workspaces on the meta device, cute views that are
+    the tensors themselves; allocations, compiles, the fence's stream syncs and launches are
+    recorded in the returned list."""
+    events = []
+
+    def compile_kernel(kernel, **kwargs):
+        events.append("compile")
+        return lambda **kw: events.append("launch")
+
+    helpers = (
+        lambda t, assumed_align=16: t,
+        lambda t, assumed_align=16: t.data_ptr(),
+        Mock(),
+        SimpleNamespace(compile=compile_kernel),
+    )
+    monkeypatch.setattr(op_module, "_cute_launch_helpers", lambda: helpers)
+    monkeypatch.setattr(op_module, "_current_cu_stream", lambda: None)
+    # Launches outside tuning; the CPU stage has no device to build the real tuner's cache on.
+    monkeypatch.setattr(
+        op_module, "AutoTuner", SimpleNamespace(get=lambda: SimpleNamespace(is_tuning_mode=False))
+    )
+    for name, empty in (
+        ("_MEGAMOE_CUTE_PTR_CACHE", {}),
+        ("_MEGAMOE_LOCAL_WORKSPACE_CACHE", {}),
+        ("_MEGAMOE_TUNING_WORKSPACE_KEYS", set()),
+        ("_MEGAMOE_FENCED_KEYS", set()),
+        ("_MEGAMOE_FENCED_KEY_WS_REFS", {}),
+        ("_MEGAMOE_TMP_ARENA", {}),
+        ("_MEGAMOE_TMP_ARENA_BYTES", {}),
+    ):
+        monkeypatch.setattr(op_module, name, empty)
+    monkeypatch.setattr(op_module.Sm100MegaMoENvfp4Runner, "kernel_cache", {})
+    monkeypatch.setattr(op_module.Sm100MegaMoENvfp4Runner, "_kernel_descriptor_cache", {})
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda: SimpleNamespace(synchronize=lambda: events.append("sync")),
+    )
+    allocate = op_module._get_or_alloc_local_workspace
+
+    def allocate_on_meta(kernel, cache_key, device, latch_in_tuning_mode=True):
+        if cache_key not in op_module._MEGAMOE_LOCAL_WORKSPACE_CACHE:
+            events.append("allocate")
+        return allocate(
+            kernel,
+            cache_key=cache_key,
+            device=torch.device("meta"),
+            latch_in_tuning_mode=latch_in_tuning_mode,
+        )
+
+    monkeypatch.setattr(op_module, "_get_or_alloc_local_workspace", allocate_on_meta)
+    return events
+
+
+def _launch_inputs(rows: int) -> list:
+    """``_runner_inputs`` with weights and weight scales a launch can take views of."""
+    inputs = _runner_inputs(rows)
+    inputs[4:8] = [torch.zeros(1, 1, 1)] * 4
+    return inputs
+
+
+def test_runner_prepare_tactic_builds_the_launch_without_running_it(monkeypatch) -> None:
+    """prepare_tactic allocates and compiles what a tactic's launch takes, so the launch that
+    follows allocates and compiles nothing before its fence; a tactic the op refuses, or an
+    allocation or a compile that fails, raises in prepare_tactic, before any fence or launch, where
+    collective tuning agrees on it."""
     monkeypatch.setattr(op_module, "get_sm_version", lambda: 107)
-    monkeypatch.setattr(
-        op_module,
-        "_max_active_clusters",
-        lambda cluster_size, sm_version=None: {1: 212, 2: 106, 4: 46, 8: 22}[cluster_size],
-    )
-    runner = op_module.Sm100MegaMoENvfp4Runner(
-        world_size=4,
-        local_rank=0,
-        num_topk=6,
-        num_experts_per_rank=96,
-        hidden_size=_HIDDEN,
-        intermediate_size_per_partition=3072,
-        expand_intermediate_size_per_partition=6144,
-        max_tokens_per_rank=64,
-        output_dtype=torch.bfloat16,
-        tactic_autotune=True,
-    )
-    monkeypatch.setattr(
-        runner, "forward", Mock(side_effect=AssertionError("prepare_tactic launched"))
-    )
-    runner.prepare_tactic(_runner_inputs(64), -1)
-    default = runner._default_tactic(64)
-    runner.prepare_tactic(_runner_inputs(64), list(default))
-    refused = list(op_module._unpack_tactic(default))
+    _sm107_occupancy(monkeypatch)
+    events = _stub_launches(monkeypatch)
+
+    def runner(capacity):
+        return op_module.Sm100MegaMoENvfp4Runner(
+            world_size=4,
+            local_rank=0,
+            num_topk=6,
+            num_experts_per_rank=96,
+            hidden_size=_HIDDEN,
+            intermediate_size_per_partition=3072,
+            expand_intermediate_size_per_partition=6144,
+            max_tokens_per_rank=capacity,
+            output_dtype=torch.bfloat16,
+            tactic_autotune=True,
+        )
+
+    kwargs = dict(peer_offsets=[0] * 4, shared_workspace=torch.zeros(1 << 20, dtype=torch.uint8))
+    tuned = runner(4096)
+    tuned.prepare_tactic(_launch_inputs(4096), -1, **kwargs)
+    assert events[0] == "allocate" and "compile" in events
+    assert "sync" not in events and "launch" not in events
+    events.clear()
+    tuned.forward(_launch_inputs(4096), tactic=-1, **kwargs)
+    assert events == ["sync", "sync", "launch"]  # the new pairing's fence, then the launch
+
+    # Without a preparation, a launch compiles before it fences.
+    events.clear()
+    cold = runner(64)
+    cold.forward(_launch_inputs(64), tactic=-1, **kwargs)
+    assert events.index("compile") < events.index("sync") < events.index("launch")
+
+    events.clear()
+    refused = list(op_module._unpack_tactic(cold._default_tactic(64)))
     refused[0] = [7, 7, 7]  # no such MMA tile
     with pytest.raises((ValueError, NotImplementedError)):
-        runner.prepare_tactic(_runner_inputs(64), tuple(refused))
+        cold.prepare_tactic(_launch_inputs(64), tuple(refused), **kwargs)
+    helpers = op_module._cute_launch_helpers()
+    failing = SimpleNamespace(compile=Mock(side_effect=RuntimeError("compile failed")))
+    monkeypatch.setattr(op_module, "_cute_launch_helpers", lambda: (*helpers[:3], failing))
+    with pytest.raises(RuntimeError, match="compile failed"):
+        runner(256).prepare_tactic(_launch_inputs(256), -1, **kwargs)
+    monkeypatch.setattr(
+        op_module, "_get_or_alloc_local_workspace", Mock(side_effect=RuntimeError("out of memory"))
+    )
+    with pytest.raises(RuntimeError, match="out of memory"):
+        runner(128).prepare_tactic(_launch_inputs(128), -1, **kwargs)
+    assert "sync" not in events and "launch" not in events
 
 
 def test_fallback_tactic_is_the_default_as_the_launch_resolves_it(monkeypatch) -> None:
@@ -797,7 +883,32 @@ def test_runner_workload_inputs(monkeypatch, local_rank) -> None:
         assert bool((topk_idx[:live] >= 0).all()) and bool((topk_idx[live:] == -1).all())
         assert bool((weights[:live] == 1).all()) and bool((weights[live:] == 0).all())
         assert combine.shape[0] == live and combine.data_ptr() == inputs[11].data_ptr()
+        assert out.live_tokens == live
         hits[name] = (topk_idx[:live] < 96).float().mean().item()
     # A quarter of the routes go to each rank, except rank 0 under the receiver hotspot.
     assert abs(hits["bal_full"] - 0.25) < 1e-3 and abs(hits["bal_partial"] - 0.25) < 1e-3
     assert abs(hits["recv_hotspot"] - (0.75 + 0.25 / 4)) < 1e-3
+
+
+def test_workload_live_tokens_set_the_shared_expert_rows(monkeypatch) -> None:
+    """A primed bucket tunes with no live tokens, so each workload's own live tokens set a fused
+    shared expert's rows in its preparation and its launch; other inputs keep the caller's count."""
+    capacity = 4096
+    runner = _megamoe_runner(monkeypatch, capacity)
+    rows = []
+
+    def prepare(inputs, tactic, peer_offsets, shared_workspace, shared_num_tokens):
+        rows.append(shared_num_tokens)
+        return SimpleNamespace(
+            compiled=lambda **kwargs: None, runtime_kwargs={}, combine_output=None
+        )
+
+    monkeypatch.setattr(runner, "_prepare_launch", prepare)
+    monkeypatch.setattr(runner, "_fence_workspace_pairing", lambda launch: None)
+    inputs = _runner_inputs(capacity)
+    for workload in runner.get_tuning_config().profiling_workloads:
+        batch = workload(inputs)
+        runner.prepare_tactic(batch, -1, shared_num_tokens=0)
+        runner.forward(batch, shared_num_tokens=0)
+    runner.forward(inputs, shared_num_tokens=7)
+    assert rows == [capacity, capacity, 2560, 2560, capacity, capacity, 7]

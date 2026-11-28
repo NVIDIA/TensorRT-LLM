@@ -38,7 +38,7 @@ import dataclasses
 import functools
 import math
 import weakref
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import torch
 
@@ -106,6 +106,19 @@ def _megamoe_prune_fenced_keys(dead_keys) -> None:
     _MEGAMOE_FENCED_KEYS.difference_update(dead_keys)
     for _key in dead_keys:
         _MEGAMOE_FENCED_KEY_WS_REFS.pop(_key, None)
+
+
+def _megamoe_fence_key(
+    kernel: Any, local_workspace: torch.Tensor, shared_workspace: torch.Tensor, world_size: int
+) -> Tuple[int, int, int, str]:
+    """The key a (local, shared) workspace pairing of ``kernel`` is fenced under: raw pointers, so
+    "already fenced" also requires the storages to be alive (``_megamoe_fence_key_live``)."""
+    return (
+        int(local_workspace.data_ptr()),
+        int(shared_workspace.data_ptr()),
+        int(world_size),
+        _megamoe_barrier_reset_slices(kernel)[4],
+    )
 
 
 def _megamoe_fence_key_live(fkey: Tuple[int, int, int, str]) -> bool:
@@ -394,11 +407,13 @@ def _megamoe_tuning_op_name(helper_expert_count: int) -> str:
     load_balance = helper_expert_count > 0
     alpha = _autotune_pl_alpha(helper_expert_count)
     granularities = _token_back_ready_granularity_choices(load_balance=load_balance)
+    # profile_v4: tactics scored on each profiling workload timed with its own inputs, the ranks lined
+    # up before each timed loop. Entries under another tag are never replayed.
     if not load_balance and alpha == 0 and granularities == ("expert",):
         # Helper-free runners score tactics on several workloads, relative to the default.
-        return f"{base}:profile_v3:workloads={','.join(MEGAMOE_PROFILING_WORKLOADS)}"
+        return f"{base}:profile_v4:workloads={','.join(MEGAMOE_PROFILING_WORKLOADS)}"
     return (
-        f"{base}:profile_v2:load_balance={int(load_balance)}:alpha={alpha!r}"
+        f"{base}:profile_v4:load_balance={int(load_balance)}:alpha={alpha!r}"
         f":ready={','.join(granularities)}"
     )
 
@@ -3197,6 +3212,25 @@ if IS_MEGAMOE_OP_AVAILABLE:
         memoization and leak cache entries."""
         return shapes[0][0]
 
+    class _MegaMoeWorkloadInputs(list):
+        """A profiling workload's inputs and its per-rank live tokens, which also set a fused shared
+        expert's rows: a launch otherwise takes them from its ``shared_num_tokens`` argument."""
+
+        def __init__(self, inputs: List[torch.Tensor], live_tokens: int) -> None:
+            super().__init__(inputs)
+            self.live_tokens = live_tokens
+
+    class _MegaMoeLaunch(NamedTuple):
+        """A launch prepared by ``Sm100MegaMoENvfp4Runner._prepare_launch``, not yet fenced or run."""
+
+        kernel: Any
+        local_workspace: torch.Tensor
+        shared_workspace: torch.Tensor
+        runtime_kwargs: dict
+        compiled: Any
+        combine_output: torch.Tensor
+        capturing: bool
+
     class Sm100MegaMoENvfp4Runner(TunableRunner):
         """TunableRunner for the MegaMoE CuteDSL NVFP4 kernels.
 
@@ -3557,6 +3591,12 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 # tuning call, see ``_megamoe_tuning_group``.
                 distributed_tuning_strategy=DistributedTuningStrategy.COLLECTIVE,
                 profiling_workloads=self._profiling_workloads(),
+                # One untimed launch after each barrier lines the EP ranks up before the timed
+                # loop, so decode-sized kernels are not timed with the ranks' barrier skew.
+                collective_warmup_launches=1,
+                # A launch's host side (tactic resolution, workspace, argument marshalling) takes
+                # longer than a decode-sized kernel: queue the whole timed loop before it runs.
+                cover_host_launches=True,
             )
             return config
 
@@ -3574,7 +3614,9 @@ if IS_MEGAMOE_OP_AVAILABLE:
             self, workload: str, inputs: List[torch.Tensor]
         ) -> List[torch.Tensor]:
             """``inputs`` (after ``_autotuner_inputs_pre_hook``) with the routes, top-k weights
-            and output rows of ``workload``; the padded tail routes to no expert, as in serving."""
+            and output rows of ``workload``; the padded tail routes to no expert, as in serving. The
+            workload's live tokens also set a fused shared expert's rows (``_MegaMoeWorkloadInputs``):
+            a primed bucket's profiling launch otherwise has none."""
             if workload not in MEGAMOE_PROFILING_WORKLOADS:
                 raise ValueError(f"Unknown MegaMoE profiling workload {workload!r}")
             inputs = list(inputs)
@@ -3613,7 +3655,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                     else pad_up(tokens, math.gcd(rows, 128))
                 )
                 inputs[11] = inputs[11][:out_rows]
-            return inputs
+            return _MegaMoeWorkloadInputs(inputs, tokens)
 
         def fallback_tactic(
             self, inputs: List[torch.Tensor], profile: OptimizationProfile, **kwargs
@@ -3644,23 +3686,15 @@ if IS_MEGAMOE_OP_AVAILABLE:
             )
 
         def prepare_tactic(self, inputs: List[torch.Tensor], tactic: Any, **kwargs) -> None:
-            """Validate and construct the kernel ``tactic`` runs, without a launch or a barrier:
-            a refusal raises here, before any rank enters the tactic's collective launch."""
-            del kwargs
-            use_default_tactic = tactic == -1 or tactic is None
-            if self.ugpu_weight_layout != "none" and _megamoe_ugpu_is_genphase(
-                self.max_tokens_per_rank
-            ):
-                fixed = _megamoe_ugpu_tactic()
-                if not use_default_tactic and _unpack_tactic(tactic) != _unpack_tactic(fixed):
-                    raise ValueError("Localized MegaMoE weights require the fixed uGPU tactic")
-                tactic, use_default_tactic = fixed, False
-            elif use_default_tactic:
-                tactic = self._default_tactic(int(inputs[0].shape[0]))
-            elif isinstance(tactic, list):
-                tactic = tuple(tactic)
-            self._resolve_kernel_descriptor(
-                tactic, allow_fallback=use_default_tactic and self.ugpu_weight_layout == "none"
+            """Build everything a launch of ``tactic`` on ``inputs`` needs (``_prepare_launch``)
+            without fencing or running it: a refusal, an allocation or a compile that fails raises
+            here, before any rank enters the tactic's collective launch."""
+            self._prepare_launch(
+                inputs,
+                tactic,
+                kwargs.get("peer_offsets"),
+                kwargs.get("shared_workspace"),
+                getattr(inputs, "live_tokens", kwargs.get("shared_num_tokens", 0)),
             )
 
         def reads_inputs_locally(self, tactic: Any) -> bool:
@@ -3848,6 +3882,29 @@ if IS_MEGAMOE_OP_AVAILABLE:
             **kwargs,
         ) -> None:
             del kwargs
+            launch = self._prepare_launch(
+                inputs,
+                tactic,
+                peer_offsets,
+                shared_workspace,
+                getattr(inputs, "live_tokens", shared_num_tokens),
+            )
+            self._fence_workspace_pairing(launch)
+            launch.compiled(**launch.runtime_kwargs)
+            return launch.combine_output
+
+        def _prepare_launch(
+            self,
+            inputs: List[torch.Tensor],
+            tactic: Any,
+            peer_offsets: Optional[List[int]],
+            shared_workspace: Optional[torch.Tensor],
+            shared_num_tokens: int,
+        ) -> _MegaMoeLaunch:
+            """Everything a launch of ``tactic`` on ``inputs`` needs, without fencing or running it:
+            the kernel, its workspaces and arguments, and its compiled entry. A rank-local failure (a
+            refused tactic, an allocation, a compile) raises here, which ``prepare_tactic`` lets
+            COLLECTIVE tuning agree on before any rank enters the launch."""
             use_default_tactic = tactic == -1 or tactic is None
             if self.ugpu_weight_layout != "none" and _megamoe_ugpu_is_genphase(
                 self.max_tokens_per_rank
@@ -3930,114 +3987,18 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 shared_workspace = torch.empty(
                     shared_bytes, dtype=torch.uint8, device=activation.device
                 )
-            # Workspaces embed atomic counters / signals that must start at 0.
-            #
-            # Single-rank (degenerate, no peer access): a full per-launch zero
-            # of both workspaces is safe and cheap.
-            #
-            # Multi-rank EP: ``shared_workspace`` is peer-mapped and is already
-            # zeroed once under lockstep at provider rendezvous
-            # (``MegaMoeSymmMemProvider``: ``_buf.zero_()`` before
-            # ``symm_mem.rendezvous``). Re-zeroing it here per launch RACES a
-            # peer rank's in-kernel dispatch barrier write into this rank's
-            # ``nvlink_barrier_signal``: a fast peer ``red_add(+1)``s our slot,
-            # then our late ``zero_()`` wipes it, so the barrier never reaches
-            # ``world_size`` and the whole grid deadlocks. Peer-written count
-            # regions are reset device-side, the signal self-primes
-            # (phase-flip) -- no per-launch host zero needed.
-            #
-            # Phase coherence: the sense-reversing dispatch barrier pairs a
-            # PERSISTED local nvlink_barrier_counter with a PERSISTED shared
-            # nvlink_barrier_signal; on a TACTIC CHANGE (autotune boundary,
-            # profiling->real) the pair can be phase-DECOUPLED -> the next
-            # barrier spins forever. So reset both to phase 0 under a
-            # cross-rank fence ONCE per tactic. The fence (host sync +
-            # collective barrier) is ILLEGAL under capture (eager warmup
-            # fences first) and valid only for pure DEP (guard below).
             _capturing = torch.cuda.is_current_stream_capturing()
-            _bc_off, _bc_n, _sig_off, _sig_n, _barrier_protocol = _megamoe_barrier_reset_slices(
-                kernel
-            )
-            # Fence ONCE per (local_ws, shared_ws, world, protocol) key, tracked
-            # module-globally. Keys are raw pointers, so "already fenced" also
-            # requires the STORAGES to be alive (ABA; _megamoe_fence_key_live).
-            _fkey = (
-                int(local_workspace.data_ptr()),
-                int(shared_workspace.data_ptr()),
-                int(self.world_size),
-                _barrier_protocol,
-            )
-            _fkey_live = _megamoe_fence_key_live(_fkey)
-            if _capturing:
-                if not _fkey_live:
-                    # Eager pre-passes fence every pairing a captured forward
-                    # uses; reaching capture unfenced means two runners share a
-                    # workspace side. Fail loud (replay would hang silently).
-                    raise RuntimeError(
-                        "MegaMoE-CuteDSL: CUDA-graph capture reached an "
-                        "unfenced (local, shared) workspace pairing; the "
-                        "barrier-reset fence cannot run during capture."
-                    )
-                # A later EAGER fence must never zero this captured shared side.
-                _MEGAMOE_CAPTURED_SHARED_PTRS.add(_fkey[1])
-                global _MEGAMOE_GRAPH_CAPTURE_SEEN
-                _MEGAMOE_GRAPH_CAPTURE_SEEN = True
-            if (not _fkey_live) and not _capturing:
-                import torch.distributed as _dist
-
-                _have_dist = _dist.is_available() and _dist.is_initialized()
-                # The fence barriers the default (WORLD) group -- correct ONLY
-                # for pure DEP. Under TP x EP / PP the WORLD barrier spans ranks
-                # that never reach this fence -> deadlock; fail loud instead.
-                # (Threading the EP subgroup is the general fix.)
-                if _have_dist and _dist.get_world_size() != int(self.world_size):
-                    # Not an assert: the guard must survive ``python -O``.
-                    raise RuntimeError(
-                        "MegaMoE-CuteDSL barrier-reset fence uses the WORLD process "
-                        "group, valid only for pure DEP (world == EP). Detected WORLD="
-                        f"{_dist.get_world_size()} != EP={self.world_size} (TP x EP / "
-                        "PP) -- fence must run on the EP subgroup."
-                    )
-                # Never re-zero a shared side baked into a captured graph
-                # (captured pairings cannot re-fence -> silent hang).
-                if _fkey[1] in _MEGAMOE_CAPTURED_SHARED_PTRS:
-                    raise RuntimeError(
-                        "MegaMoE-CuteDSL: eager barrier-reset fence would "
-                        "zero a shared workspace already used by a captured "
-                        "CUDA graph; the captured pairings cannot re-fence."
-                    )
-                torch.cuda.current_stream().synchronize()
-                if _have_dist:
-                    _dist.barrier()
-                # Reset BOTH sides to phase 0. The local counter can be
-                # ALREADY-ADVANCED here (at the profiling->real transition the
-                # winning tactic's cached local ran under the scratch's shared
-                # ptr; the real launch's new fkey re-fences it). Zero only the
-                # tiny counter slice; the multi-GiB bulk stays uninitialized.
-                local_workspace[_bc_off : _bc_off + _bc_n].zero_()
-                shared_workspace[_sig_off : _sig_off + _sig_n].zero_()
-                # The zeros are stream-async and dist.barrier() is NOT
-                # device-ordered after them: a released peer's in-kernel signal
-                # WRITE could be CLOBBERED by our still-pending zero (barrier
-                # spins forever). Sync so the zeros LAND before peers launch.
-                torch.cuda.current_stream().synchronize()
-                if _have_dist:
-                    _dist.barrier()
-                # Both sides were just re-zeroed, so every OTHER fenced pairing
-                # sharing either side is now phase-stale (the autotune
-                # real->scratch->real ABA); drop them so they re-fence.
-                # Invariant: fkey in set => neither side touched under any
-                # other pairing since its fence.
-                _megamoe_prune_fenced_keys(
-                    {k for k in _MEGAMOE_FENCED_KEYS if k[0] == _fkey[0] or k[1] == _fkey[1]}
+            if _capturing and not _megamoe_fence_key_live(
+                _megamoe_fence_key(kernel, local_workspace, shared_workspace, self.world_size)
+            ):
+                # Eager pre-passes fence every pairing a captured forward
+                # uses; reaching capture unfenced means two runners share a
+                # workspace side. Fail loud (replay would hang silently).
+                raise RuntimeError(
+                    "MegaMoE-CuteDSL: CUDA-graph capture reached an "
+                    "unfenced (local, shared) workspace pairing; the "
+                    "barrier-reset fence cannot run during capture."
                 )
-                _MEGAMOE_FENCED_KEYS.add(_fkey)
-                # Record the fenced ALLOCATIONS for recycled-VA (ABA) detection.
-                _MEGAMOE_FENCED_KEY_WS_REFS[_fkey] = (
-                    weakref.ref(local_workspace.untyped_storage()),
-                    weakref.ref(shared_workspace.untyped_storage()),
-                )
-            # else: SAME tactic -- the kernel's device-side tail self-reset suffices.
 
             # cute.compile (JIT) launch. The
             # uint8 workspaces MUST be cute.Pointer, NOT cute.Tensor: the
@@ -4171,8 +4132,114 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 and getattr(kernel, "use_pdl", False)
             ):
                 compiled = self._eager_compiled(cache_key, kernel, runtime_kwargs)
-            compiled(**runtime_kwargs)
-            return combine_output
+            return _MegaMoeLaunch(
+                kernel=kernel,
+                local_workspace=local_workspace,
+                shared_workspace=shared_workspace,
+                runtime_kwargs=runtime_kwargs,
+                compiled=compiled,
+                combine_output=combine_output,
+                capturing=_capturing,
+            )
+
+        def _fence_workspace_pairing(self, launch: _MegaMoeLaunch) -> None:
+            """Reset the barrier phase of a (local, shared) workspace pairing no launch has fenced
+            yet, under a cross-rank fence; record a pairing that a CUDA-graph capture uses."""
+            kernel = launch.kernel
+            local_workspace, shared_workspace = launch.local_workspace, launch.shared_workspace
+            # Workspaces embed atomic counters / signals that must start at 0.
+            #
+            # Single-rank (degenerate, no peer access): a full per-launch zero
+            # of both workspaces is safe and cheap.
+            #
+            # Multi-rank EP: ``shared_workspace`` is peer-mapped and is already
+            # zeroed once under lockstep at provider rendezvous
+            # (``MegaMoeSymmMemProvider``: ``_buf.zero_()`` before
+            # ``symm_mem.rendezvous``). Re-zeroing it here per launch RACES a
+            # peer rank's in-kernel dispatch barrier write into this rank's
+            # ``nvlink_barrier_signal``: a fast peer ``red_add(+1)``s our slot,
+            # then our late ``zero_()`` wipes it, so the barrier never reaches
+            # ``world_size`` and the whole grid deadlocks. Peer-written count
+            # regions are reset device-side, the signal self-primes
+            # (phase-flip) -- no per-launch host zero needed.
+            #
+            # Phase coherence: the sense-reversing dispatch barrier pairs a
+            # PERSISTED local nvlink_barrier_counter with a PERSISTED shared
+            # nvlink_barrier_signal; on a TACTIC CHANGE (autotune boundary,
+            # profiling->real) the pair can be phase-DECOUPLED -> the next
+            # barrier spins forever. So reset both to phase 0 under a
+            # cross-rank fence ONCE per tactic. The fence (host sync +
+            # collective barrier) is ILLEGAL under capture (eager warmup
+            # fences first) and valid only for pure DEP (guard below).
+            _capturing = launch.capturing
+            _bc_off, _bc_n, _sig_off, _sig_n, _ = _megamoe_barrier_reset_slices(kernel)
+            # Fence ONCE per (local_ws, shared_ws, world, protocol) key, tracked
+            # module-globally. Keys are raw pointers, so "already fenced" also
+            # requires the STORAGES to be alive (ABA; _megamoe_fence_key_live).
+            _fkey = _megamoe_fence_key(kernel, local_workspace, shared_workspace, self.world_size)
+            _fkey_live = _megamoe_fence_key_live(_fkey)
+            if _capturing:
+                # _prepare_launch refused a pairing no eager launch fenced.
+                # A later EAGER fence must never zero this captured shared side.
+                _MEGAMOE_CAPTURED_SHARED_PTRS.add(_fkey[1])
+                global _MEGAMOE_GRAPH_CAPTURE_SEEN
+                _MEGAMOE_GRAPH_CAPTURE_SEEN = True
+            if (not _fkey_live) and not _capturing:
+                import torch.distributed as _dist
+
+                _have_dist = _dist.is_available() and _dist.is_initialized()
+                # The fence barriers the default (WORLD) group -- correct ONLY
+                # for pure DEP. Under TP x EP / PP the WORLD barrier spans ranks
+                # that never reach this fence -> deadlock; fail loud instead.
+                # (Threading the EP subgroup is the general fix.)
+                if _have_dist and _dist.get_world_size() != int(self.world_size):
+                    # Not an assert: the guard must survive ``python -O``.
+                    raise RuntimeError(
+                        "MegaMoE-CuteDSL barrier-reset fence uses the WORLD process "
+                        "group, valid only for pure DEP (world == EP). Detected WORLD="
+                        f"{_dist.get_world_size()} != EP={self.world_size} (TP x EP / "
+                        "PP) -- fence must run on the EP subgroup."
+                    )
+                # Never re-zero a shared side baked into a captured graph
+                # (captured pairings cannot re-fence -> silent hang).
+                if _fkey[1] in _MEGAMOE_CAPTURED_SHARED_PTRS:
+                    raise RuntimeError(
+                        "MegaMoE-CuteDSL: eager barrier-reset fence would "
+                        "zero a shared workspace already used by a captured "
+                        "CUDA graph; the captured pairings cannot re-fence."
+                    )
+                torch.cuda.current_stream().synchronize()
+                if _have_dist:
+                    _dist.barrier()
+                # Reset BOTH sides to phase 0. The local counter can be
+                # ALREADY-ADVANCED here (at the profiling->real transition the
+                # winning tactic's cached local ran under the scratch's shared
+                # ptr; the real launch's new fkey re-fences it). Zero only the
+                # tiny counter slice; the multi-GiB bulk stays uninitialized.
+                local_workspace[_bc_off : _bc_off + _bc_n].zero_()
+                shared_workspace[_sig_off : _sig_off + _sig_n].zero_()
+                # The zeros are stream-async and dist.barrier() is NOT
+                # device-ordered after them: a released peer's in-kernel signal
+                # WRITE could be CLOBBERED by our still-pending zero (barrier
+                # spins forever). Sync so the zeros LAND before peers launch.
+                torch.cuda.current_stream().synchronize()
+                if _have_dist:
+                    _dist.barrier()
+                # Both sides were just re-zeroed, so every OTHER fenced pairing
+                # sharing either side is now phase-stale (the autotune
+                # real->scratch->real ABA); drop them so they re-fence.
+                # Invariant: fkey in set => neither side touched under any
+                # other pairing since its fence.
+                _megamoe_prune_fenced_keys(
+                    {k for k in _MEGAMOE_FENCED_KEYS if k[0] == _fkey[0] or k[1] == _fkey[1]}
+                )
+                _MEGAMOE_FENCED_KEYS.add(_fkey)
+                # Record the fenced ALLOCATIONS for recycled-VA (ABA) detection.
+                _MEGAMOE_FENCED_KEY_WS_REFS[_fkey] = (
+                    weakref.ref(local_workspace.untyped_storage()),
+                    weakref.ref(shared_workspace.untyped_storage()),
+                )
+            # else: SAME tactic -- the kernel's device-side tail self-reset suffices.
 
         def _eager_compiled(self, cache_key: Tuple, kernel: Any, runtime_kwargs: dict) -> Any:
             """The kernel compiled without PDL, for launches outside graph capture."""

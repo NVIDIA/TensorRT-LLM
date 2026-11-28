@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import weakref
 from types import SimpleNamespace
 from typing import Any, List
@@ -4549,39 +4550,6 @@ def test_collective_failure_on_one_rank_mid_workloads_stops_every_rank(
         ] + [(1, "bal_full"), (1, "bal_partial")] + [(2, w) for w in _WORKLOADS]
 
 
-class _RefusingRunner(_CollectiveRunner):
-    """Refuses to build ``tactic`` on ``rank`` (prepare_tactic raises there)."""
-
-    def __init__(self, tactics, rank, tactic) -> None:
-        super().__init__(tactics, fallback=0)
-        self.refused = (rank, tactic)
-
-    def prepare_tactic(self, inputs, tactic, **kwargs):
-        if (_SIMULATED_RANK.rank, tactic) == self.refused:
-            raise ValueError("tactic refused on this rank")
-
-
-def test_collective_build_failure_on_one_rank_skips_the_tactic_everywhere(
-        monkeypatch):
-    """A rank that cannot build a tactic says so before any rank launches it:
-    no rank times it, and all keep the same tactic."""
-    profiled = _raise_on(monkeypatch, {})
-    group = _ThreadGroup(2)
-    tuners = [_collective_tuner(group, rank) for rank in range(2)]
-    runners = [_RefusingRunner([0, 1, 2], rank=1, tactic=1) for _ in range(2)]
-    config = TuningConfig(
-        distributed_tuning_strategy=DistributedTuningStrategy.COLLECTIVE,
-        profiling_workloads=_tagged_workloads())
-    results, errors = _run_ranks(
-        group, lambda rank: tuners[rank].choose_one(
-            "autotuner_test::collective_build_failure", [runners[rank]], config,
-            _COLLECTIVE_INPUTS)[1])
-    assert errors == [None, None]
-    assert results == [0, 0]
-    assert all(t != 1 for _, t, _ in profiled)
-    assert len(profiled) == 2 * 2 * len(_WORKLOADS)
-
-
 def test_collective_failure_of_every_candidate_serves_the_fallback(monkeypatch):
     """When no candidate runs on every rank, no entry is agreed and every rank
     serves the fallback."""
@@ -4675,6 +4643,53 @@ def test_collective_workload_build_failure_on_one_rank_stops_before_its_launch(
                                                           for w in _WORKLOADS]
 
 
+class _PreparingRunner(_CollectiveRunner):
+    """Records the workload of every prepare_tactic call; refuses one (rank, tactic, workload)."""
+
+    def __init__(self, tactics, refused) -> None:
+        super().__init__(tactics, fallback=0)
+        self.prepared, self.refused = [], refused
+
+    def prepare_tactic(self, inputs, tactic, **kwargs):
+        self.prepared.append((tactic, inputs[-1]))
+        if (_SIMULATED_RANK.rank, tactic, inputs[-1]) == self.refused:
+            raise RuntimeError("cannot build this workload's launch here")
+
+
+@pytest.mark.parametrize("refused_workload", ["bal_full", "bal_partial"])
+def test_collective_prepares_each_workload_before_its_launch(
+        monkeypatch, refused_workload):
+    """A workload's launch can need what an earlier one's did not (a partial
+    fill has another output shape), so the tactic is prepared for every
+    workload's inputs before its launch. When rank 1 cannot prepare tactic 1
+    for a workload, no rank launches that workload or a later one of tactic 1,
+    and every rank keeps the same tactic."""
+    profiled = _raise_on(monkeypatch, {})
+    group, tuners = _collective_ranks()
+    runners = [
+        _PreparingRunner([0, 1, 2], refused=(1, 1, refused_workload))
+        for _ in range(2)
+    ]
+    config = TuningConfig(
+        distributed_tuning_strategy=DistributedTuningStrategy.COLLECTIVE,
+        profiling_workloads=_tagged_workloads())
+    results, errors = _choose_on_ranks(
+        group, tuners, "autotuner_test::collective_prepare_each_workload",
+        runners, config)
+    assert errors == [None, None]
+    # Tactic 1 (fastest) is dropped everywhere; tactic 2 ties with the fallback.
+    assert results == [0, 0]
+    refused_at = _WORKLOADS.index(refused_workload)
+    for rank in range(2):
+        assert runners[rank].prepared == [(0, w) for w in _WORKLOADS] + [
+            (1, w) for w in _WORKLOADS[:refused_at + 1]
+        ] + [(2, w) for w in _WORKLOADS]
+        assert [(t, w) for r, t, w in profiled if r == rank] == [
+            (0, w) for w in _WORKLOADS
+        ] + [(1, w) for w in _WORKLOADS[:refused_at]] + [(2, w)
+                                                         for w in _WORKLOADS]
+
+
 def test_collective_scores_never_divide_by_a_zero_time(monkeypatch):
     """A workload timed at 0 ms (below the timer's resolution) cannot be the
     reference the scores divide by: the fallback timed bal_full at 0 ms, so
@@ -4705,29 +4720,253 @@ def test_collective_scores_never_divide_by_a_zero_time(monkeypatch):
     assert results == [1, 1]
 
 
-def test_tuning_config_rejects_settings_its_strategy_ignores():
-    """Only COLLECTIVE tunes over ``process_group``, and its lined-up timed
-    launches are what the cold-L2 profiling path skips."""
-    collective = DistributedTuningStrategy.COLLECTIVE
-    with pytest.raises(ValueError, match="process_group"):
-        TuningConfig(process_group=object())
-    with pytest.raises(ValueError, match="L2"):
-        TuningConfig(distributed_tuning_strategy=collective,
-                     cold_l2_flush_bytes=1 << 20)
-    TuningConfig(distributed_tuning_strategy=collective, process_group=object())
+@pytest.mark.parametrize("settings,match", [
+    (dict(process_group=object()), "process_group"),
+    *((dict(
+        distributed_tuning_strategy=strategy,
+        profiling_workloads=(lambda inputs: inputs, )), "profiling_workloads")
+      for strategy in (DistributedTuningStrategy.INDEPENDENT,
+                       DistributedTuningStrategy.MERGE,
+                       DistributedTuningStrategy.PARALLEL,
+                       DistributedTuningStrategy.BROADCAST)),
+    (dict(collective_warmup_launches=1), "collective_warmup_launches"),
+    (dict(distributed_tuning_strategy=DistributedTuningStrategy.COLLECTIVE,
+          collective_warmup_launches=-1), "collective_warmup_launches"),
+    (dict(distributed_tuning_strategy=DistributedTuningStrategy.COLLECTIVE,
+          cold_l2_flush_bytes=1 << 20), "L2"),
+])
+def test_tuning_config_rejects_settings_its_strategy_ignores(settings, match):
+    """``process_group``, ``profiling_workloads`` and the warm-up launches are COLLECTIVE
+    settings, and COLLECTIVE's lined-up timed launches are what the cold-L2 profiling path
+    skips."""
+    with pytest.raises(ValueError, match=match):
+        TuningConfig(**settings)
+
+
+def test_tuning_config_accepts_settings_its_strategy_uses():
+    TuningConfig(
+        distributed_tuning_strategy=DistributedTuningStrategy.COLLECTIVE,
+        process_group=object(),
+        profiling_workloads=_tagged_workloads(),
+        collective_warmup_launches=1)
     TuningConfig(cold_l2_flush_bytes=1 << 20)
 
 
-@pytest.mark.parametrize("strategy", [
-    DistributedTuningStrategy.INDEPENDENT,
-    DistributedTuningStrategy.MERGE,
-    DistributedTuningStrategy.PARALLEL,
-    DistributedTuningStrategy.BROADCAST,
-])
-def test_profiling_workloads_require_collective(strategy):
-    with pytest.raises(ValueError, match="COLLECTIVE"):
-        TuningConfig(distributed_tuning_strategy=strategy,
-                     profiling_workloads=_tagged_workloads())
+class _SkewedLaunchClock:
+    """Per-rank simulated GPU time: a launch takes its tactic's time, and the first launch after
+    a barrier also waits for the ranks' skew, which shrinks as tuning goes on (the first barriers
+    follow the longest host-side gaps)."""
+
+    def __init__(self, times: dict, skew_ms: float) -> None:
+        self.times, self.skew_ms = times, skew_ms
+        self.now, self.barriers, self.after_barrier = 0.0, 0, False
+
+    def barrier(self) -> None:
+        self.barriers += 1
+        self.after_barrier = True
+
+    def launch(self, tactic: int) -> None:
+        self.now += self.times[tactic]
+        if self.after_barrier:
+            self.now += self.skew_ms / self.barriers
+            self.after_barrier = False
+
+
+def _simulate_skewed_launches(monkeypatch, clocks: dict) -> None:
+    """Run the real profiling loop on simulated GPU time: events and launches advance the
+    calling rank's clock; streams, delays and graphs do nothing."""
+
+    class Event:
+
+        def __init__(self, **kwargs) -> None:
+            self.at = None
+
+        def record(self, stream=None) -> None:
+            self.at = clocks[_SIMULATED_RANK.rank].now
+
+        def elapsed_time(self, end) -> float:
+            return end.at - self.at
+
+    class Stream:
+
+        def synchronize(self) -> None:
+            pass
+
+    class Graph:
+
+        def reset(self) -> None:
+            pass
+
+    barrier = AutoTuner._collective_barrier
+
+    def collective_barrier(self, tuning_config):
+        barrier(self, tuning_config)
+        clocks[_SIMULATED_RANK.rank].barrier()
+
+    def run(runner, inputs, tactic, **kwargs):
+        clocks[_SIMULATED_RANK.rank].launch(tactic)
+
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *args: Stream())
+    monkeypatch.setattr(torch.cuda, "stream",
+                        lambda stream: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", Graph)
+    monkeypatch.setattr(autotuner, "delay_kernel", lambda *args: None)
+    monkeypatch.setattr(AutoTuner, "_collective_barrier", collective_barrier)
+    monkeypatch.setattr(AutoTuner, "_run_profile_runner", staticmethod(run))
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_collective_warmup_launches_keep_the_winner_independent_of_order(
+        monkeypatch, order):
+    """Tactic 0 (the fallback) is 2% faster than tactic 1, but the first launch after a barrier
+    also absorbs the ranks' skew, which is largest for the candidate timed first. Timed from the
+    first launch, that skew decides the winner by candidate order; one untimed launch after the
+    barrier keeps it out of the timed loop, so tactic 0 wins in either order."""
+    group, tuners = _collective_ranks()
+    clocks = {
+        rank: _SkewedLaunchClock({
+            0: 0.100,
+            1: 0.102
+        }, skew_ms=1.0)
+        for rank in range(2)
+    }
+    _simulate_skewed_launches(monkeypatch, clocks)
+    for tuner in tuners:
+        tuner._use_global_timer = False
+    runners = [_CollectiveRunner(order, fallback=0) for _ in range(2)]
+    config = TuningConfig(
+        distributed_tuning_strategy=DistributedTuningStrategy.COLLECTIVE,
+        use_cuda_graph=False,
+        collective_warmup_launches=1)
+    results, errors = _run_ranks(
+        group, lambda rank: tuners[rank].choose_one(
+            f"autotuner_test::collective_warmup_{order[0]}{order[1]}",
+            [runners[rank]], config, _COLLECTIVE_INPUTS)[1])
+    assert errors == [None, None]
+    assert results == [0, 0]
+
+
+class _HostBoundStream:
+    """One rank's simulated host and GPU timelines (ms): a launch costs host time to queue, then
+    runs on the GPU once both the host has queued it and the GPU is free; the delay kernel holds
+    the GPU; events take the GPU time at which the stream reaches them."""
+
+    def __init__(self, kernel_ms: dict, host_ms: dict) -> None:
+        self.kernel_ms, self.host_ms = kernel_ms, host_ms
+        self.host = self.gpu_free = 0.0
+
+    def delay(self, us: float) -> None:
+        self.gpu_free = max(self.gpu_free, self.host) + us / 1000.0
+
+    def launch(self, tactic: int) -> None:
+        self.host += self.host_ms[tactic]
+        self.gpu_free = max(self.gpu_free, self.host) + self.kernel_ms[tactic]
+
+    def record(self) -> float:
+        self.gpu_free = max(self.gpu_free, self.host)
+        return self.gpu_free
+
+    def synchronize(self) -> None:
+        self.host = max(self.host, self.gpu_free)
+
+
+def _simulate_host_bound_launches(monkeypatch, streams: dict) -> None:
+
+    def current():
+        return streams[_SIMULATED_RANK.rank]
+
+    class Event:
+
+        def __init__(self, **kwargs) -> None:
+            self.at = None
+
+        def record(self, stream=None) -> None:
+            self.at = current().record()
+
+        def elapsed_time(self, end) -> float:
+            return end.at - self.at
+
+    class Stream:
+
+        def synchronize(self) -> None:
+            current().synchronize()
+
+    class Graph:
+
+        def reset(self) -> None:
+            pass
+
+    class Clock:
+        """``time`` for the autotuner module: perf_counter reads the rank's host timeline."""
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        @staticmethod
+        def perf_counter() -> float:
+            return current().host / 1000.0
+
+    def run(runner, inputs, tactic, **kwargs):
+        current().launch(tactic)
+
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *args: Stream())
+    monkeypatch.setattr(torch.cuda, "stream",
+                        lambda stream: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", Graph)
+    monkeypatch.setattr(autotuner, "delay_kernel",
+                        lambda us, stream: current().delay(us))
+    monkeypatch.setattr(autotuner, "time", Clock())
+    monkeypatch.setattr(AutoTuner, "_run_profile_runner", staticmethod(run))
+
+
+@pytest.mark.parametrize("cover", [True, False])
+def test_cover_host_launches_times_kernels_not_the_host(monkeypatch, cover):
+    """Tactic 0 has the faster kernel (0.10 vs 0.12 ms) but the slower host side of a launch (0.40
+    vs 0.20 ms). Behind a fixed 1 ms delay the timed loop runs at the host's pace and ranks tactic
+    1 first; sized to the measured host time of its launches, the delay lets the GPU run them back
+    to back, the loop times the kernels and tactic 0 wins."""
+    group, tuners = _collective_ranks()
+    streams = {
+        rank: _HostBoundStream({
+            0: 0.10,
+            1: 0.12
+        }, {
+            0: 0.40,
+            1: 0.20
+        })
+        for rank in range(2)
+    }
+    _simulate_host_bound_launches(monkeypatch, streams)
+    for tuner in tuners:
+        tuner._use_global_timer = False
+    runners = [_CollectiveRunner([0, 1], fallback=0) for _ in range(2)]
+    config = TuningConfig(
+        distributed_tuning_strategy=DistributedTuningStrategy.COLLECTIVE,
+        use_cuda_graph=False,
+        collective_warmup_launches=1,
+        cover_host_launches=cover)
+    results, errors = _run_ranks(
+        group, lambda rank: tuners[rank].choose_one(
+            f"autotuner_test::cover_host_launches_{cover}", [runners[rank]],
+            config, _COLLECTIVE_INPUTS)[1])
+    assert errors == [None, None]
+    assert results == ([0, 0] if cover else [1, 1])
+
+
+def test_collective_tunes_one_profile_per_call():
+    """Serving replays only the entry agreed for the shapes that tuned, so a COLLECTIVE
+    config that yields several profiles is refused instead of serving the others the fallback."""
+    tuner = autotuner.AutoTuner()
+    tuner.is_tuning_mode = True
+    config = TuningConfig(
+        distributed_tuning_strategy=DistributedTuningStrategy.COLLECTIVE,
+        dynamic_tensor_specs=(DynamicTensorSpec(0, 0, (4, 8)), ))
+    with pytest.raises(ValueError, match="one profile per call"):
+        tuner.choose_one("autotuner_test::collective_two_profiles",
+                         [_CollectiveRunner([0, 1])], config,
+                         _COLLECTIVE_INPUTS)
 
 
 @pytest.mark.parametrize("rows", [(8, 4), (4, 4)])
