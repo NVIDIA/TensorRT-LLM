@@ -646,6 +646,8 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(bf16_t c
                                     tmem_ld_32dp32bNx<4>(
                                         my_v_tmem + (si * N_CHUNK + n) * VEC, reinterpret_cast<float*>(f_cache[n]));
                                 }
+                                // f_cache is valid only after tcgen05.wait::ld.
+                                cutlass::arch::fence_view_async_tmem_load();
 #pragma unroll
                                 for (int n = 0; n < AN; n++)
                                 {
@@ -683,6 +685,8 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(bf16_t c
                             tmem_ld_32dp32bNx<VEC>(
                                 my_v_tmem + (si * N_CHUNK + n) * VEC, reinterpret_cast<float*>(f_cache[n]));
                         }
+                        // f_cache is valid only after tcgen05.wait::ld.
+                        cutlass::arch::fence_view_async_tmem_load();
 #pragma unroll
                         for (int n = 0; n < AN; n++)
                         {
@@ -803,10 +807,13 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(bf16_t c
 
     if (wid > 0)
     {
+        // Order every consumer warp's TMEM accesses before warp 1's dealloc.
+        asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
         cutlass::arch::NamedBarrier::sync(CONSUMER_THREADS, 2);
     }
     if (wid == 1)
     {
+        asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
         cute::TMEM::Allocator1Sm alloc;
         alloc.free(plan.tmem_base, TMEM_COLS_ALLOC);
     }
