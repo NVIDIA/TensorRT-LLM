@@ -1750,14 +1750,25 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         Not at its first chunk: a request cancelled or preempted between its chunks has not
         committed that depth, and its record would outlive its cache. The record still waits for
-        the request to drop its cache before it is trusted (`proven_depth`)."""
+        the request to drop its cache before it is trusted (`proven_depth`).
+
+        A remote-tail source prefills only its local prefix, up to `py_csa2_remote_tail_start`
+        (the generation worker replays the rest), so its record ends there; with a start of 0 the
+        generation worker replays the whole prompt and nothing is recorded."""
         if (
             req.context_chunk_size < req.context_remaining_length
             or req.multimodal_hashes is not None
         ):
             return
+        prefilled = req.prompt_len
+        if getattr(req, "py_csa2_remote_tail_mode", None) == "source":
+            tail_start = getattr(req, "py_csa2_remote_tail_start", None)
+            if tail_start is not None:
+                if tail_start == 0:
+                    return
+                prefilled = min(prefilled, tail_start)
         tokens = req.get_tokens_view(0)
-        depth = min(self.kv_cache_manager.committed_prompt_depth(req.prompt_len), len(tokens) - 1)
+        depth = min(self.kv_cache_manager.committed_prompt_depth(prefilled), len(tokens) - 1)
         self._ctx_prompt_records.record(req, tokens, depth)
 
     # ---- Shortest-uncached-first context order ----
