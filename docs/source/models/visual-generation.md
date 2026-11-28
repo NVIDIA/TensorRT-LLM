@@ -184,9 +184,8 @@ Tile geometry and blending follow the loaded Diffusers VAE.
 
 Tensor parallelism shards the DiT attention and gated MLP weights via
 `parallel_config.tp_size`. The text encoder, AdaLN modulation, and media
-input/output projections remain replicated. TP can be combined with Ulysses;
-Ulysses supports VANILLA, FA4, TRTLLM, FLASHINFER, and CUTEDSL with DeCo-Attention (`algorithm: deco_attention`). CFG, ring, and Attention2D parallelism
-are not supported. See the
+input/output projections remain replicated. TP can be combined with Ulysses.
+CFG, ring, and Attention2D parallelism are not supported. See the
 [2-GPU TP config](../../../examples/visual_gen/configs/minimax-h3-bf16-tp2.yaml).
 
 - Text-to-video (T2VA), first/last-frame-to-video (FL2VA), and reference-to-video
