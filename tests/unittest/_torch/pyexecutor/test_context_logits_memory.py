@@ -538,3 +538,54 @@ def test_recompute_mid_prefill_stores_each_prompt_row_once(explicit: bool) -> No
     torch.testing.assert_close(
         result.context_prompt_last_logprobs, expected.context_prompt_last_logprobs
     )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("explicit", [True, False], ids=["context_logits", "prompt_logprobs_only"])
+def test_recompute_eager_offset_reusable_and_straddling_chunk(explicit: bool) -> None:
+    """Eager offset slicing with reusable scratch and a replay chunk straddling orig_prompt_len."""
+    prompt_len, vocab = 10, 31
+    logits = torch.randn(prompt_len + 3, vocab, generator=torch.Generator().manual_seed(7))
+    reference = make_llm_request(explicit, prompt_len, vocab)
+    prefill_chunks(reference, logits, (prompt_len,))
+    expected = reference.py_result
+
+    request = make_llm_request(explicit, prompt_len, vocab)
+    # First pass stores 4 rows using reusable scratch that is overwritten immediately.
+    request.context_chunk_size = 4
+    scratch = logits[:4].clone()
+    store_context_logits(request, scratch, offset=0, reusable=True)
+    scratch.fill_(-999.0)
+    request.move_to_next_context_chunk()
+
+    # Finish prefill and generate 3 tokens so replay straddles orig_prompt_len.
+    request.context_chunk_size = 6
+    for off, size in ((0, 3), (3, 3)):
+        scratch = logits[4 + off : 4 + off + size].clone()
+        store_context_logits(request, scratch, offset=off, reusable=True)
+        scratch.fill_(-999.0)
+    request.move_to_next_context_chunk()
+    for token in (5, 6, 7):
+        request.add_new_token(token, 0)
+
+    # Recompute with a chunk that straddles orig_prompt_len (6..13) via eager offsets.
+    request.reset_for_recompute(_UNBOUNDED_PAUSE_MAX_INPUT_LEN)
+    request.context_chunk_size = 6
+    store_context_logits(request, logits[0:6].clone(), offset=0, reusable=True)
+    request.move_to_next_context_chunk()
+    request.context_chunk_size = 7
+    store_context_logits(request, logits[6:13].clone(), offset=0, reusable=True)
+    request.move_to_next_context_chunk()
+
+    result = request.py_result
+    if explicit:
+        torch.testing.assert_close(result.context_logits, expected.context_logits, rtol=0, atol=0)
+    else:
+        assert result.context_logits is None
+    torch.testing.assert_close(
+        torch.cat(result.context_prompt_logprob_rows),
+        torch.cat(expected.context_prompt_logprob_rows),
+    )
+    torch.testing.assert_close(
+        result.context_prompt_last_logprobs, expected.context_prompt_last_logprobs
+    )

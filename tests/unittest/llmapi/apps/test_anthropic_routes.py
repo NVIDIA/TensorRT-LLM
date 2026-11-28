@@ -517,8 +517,16 @@ def _streaming_chat_server(monkeypatch, generation):
 
 
 async def _chat_stream(monkeypatch, generation, route="openai_chat"):
-    """The body of a streamed /v1/chat/completions response from ``route``, and the server."""
+    """The body of a streamed chat or completion response from ``route``, and the server."""
     server = _streaming_chat_server(monkeypatch, generation)
+    raw_request = SimpleNamespace(state=SimpleNamespace(), headers={})
+    if route == "openai_completion":
+        from tensorrt_llm.serve.openai_protocol import CompletionRequest
+
+        request = CompletionRequest(model=MODEL, prompt=[1, 2, 3], stream=True)
+        response = await server.openai_completion(request, raw_request)
+        assert isinstance(response, StreamingResponse), response.body
+        return response.body_iterator, server
     if route == "chat_harmony":
         server.harmony_adapter = SimpleNamespace(get_stop_tokens=lambda: [0])
         monkeypatch.setattr(
@@ -529,7 +537,6 @@ async def _chat_stream(monkeypatch, generation, route="openai_chat"):
     request = ChatCompletionRequest(
         model=MODEL, messages=[{"role": "user", "content": "hi"}], stream=True
     )
-    raw_request = SimpleNamespace(state=SimpleNamespace(), headers={})
     response = await getattr(server, route)(request, raw_request)
     assert isinstance(response, StreamingResponse), response.body
     return response.body_iterator, server
@@ -633,7 +640,7 @@ def test_chat_stream_cancelled_by_a_disconnect_logs_no_error(monkeypatch, server
 @pytest.mark.parametrize(
     "steps", [[], [["data: one\n\n"]]], ids=["before_the_first_frame", "after_a_frame"]
 )
-@pytest.mark.parametrize("route", ["openai_chat", "chat_harmony"])
+@pytest.mark.parametrize("route", ["openai_chat", "chat_harmony", "openai_completion"])
 @pytest.mark.parametrize(
     ("failure", "client_message"),
     [

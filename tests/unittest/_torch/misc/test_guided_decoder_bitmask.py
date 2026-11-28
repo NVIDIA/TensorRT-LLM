@@ -544,3 +544,100 @@ def test_recompute_replay_stops_at_terminated_matcher(monkeypatch):
     assert matcher.accepted == [10]
     # A terminated matcher guides no further token.
     assert decoder.token_mask_host[0].item() == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_recompute_chunked_and_second_recompute_replay_exact_tokens(monkeypatch):
+    """Chunked replay and a second recompute replay all generated tokens, and non-recompute replays none."""
+    # Never-recomputed request: orig_prompt_len == prompt_len, so no tokens are replayed.
+    fresh = LlmRequest(
+        request_id=8,
+        max_new_tokens=8,
+        input_tokens=[1, 2, 3],
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+    )
+    fresh.py_guided_decoding_params = _GUIDED_PARAMS
+    fresh.context_chunk_size = fresh.context_remaining_length
+    fresh.py_seq_slot = _SLOT
+    fresh_matcher = _ScriptedMatcher([True])
+    decoder = _make_decoder(monkeypatch, max_num_draft_tokens=0)
+    decoder.grammar_matcher_factory = SimpleNamespace(create=lambda params: fresh_matcher)
+    assert (
+        decoder._build(
+            GuidedRequests(
+                [GuidedRequest.from_llm_request(fresh)],
+                num_contexts=1,
+                num_generations=0,
+                max_num_draft_tokens=0,
+            )
+        )
+        == []
+    )
+    assert fresh_matcher.accepted == []
+
+    # Chunked replay after first recompute, followed by another generated token and second recompute.
+    request = LlmRequest(
+        request_id=9,
+        max_new_tokens=8,
+        input_tokens=[1, 2, 3],
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+    )
+    request.py_guided_decoding_params = _GUIDED_PARAMS
+    for token in (10, 11):
+        request.add_new_token(token, 0)
+    request.reset_for_recompute(_UNBOUNDED_PAUSE_MAX_INPUT_LEN)
+    # Non-final context chunk does not initialize or replay the matcher yet.
+    request.context_chunk_size = 2
+    request.py_seq_slot = _SLOT
+    first_matcher = _ScriptedMatcher([True])
+    decoder = _make_decoder(monkeypatch, max_num_draft_tokens=0)
+    decoder.grammar_matcher_factory = SimpleNamespace(create=lambda params: first_matcher)
+    assert (
+        decoder._build(
+            GuidedRequests(
+                [GuidedRequest.from_llm_request(request)],
+                num_contexts=1,
+                num_generations=0,
+                max_num_draft_tokens=0,
+            )
+        )
+        == []
+    )
+    assert first_matcher.accepted == []
+    # Advance to the final context chunk; replay restores [10, 11].
+    request.move_to_next_context_chunk()
+    request.context_chunk_size = request.context_remaining_length
+    assert (
+        decoder._build(
+            GuidedRequests(
+                [GuidedRequest.from_llm_request(request)],
+                num_contexts=1,
+                num_generations=0,
+                max_num_draft_tokens=0,
+            )
+        )
+        == []
+    )
+    assert first_matcher.accepted == [10, 11]
+
+    # Generate one more token and recompute a second time; orig_prompt_len stays 3.
+    request.move_to_next_context_chunk()
+    request.add_new_token(12, 0)
+    request.reset_for_recompute(_UNBOUNDED_PAUSE_MAX_INPUT_LEN)
+    request.context_chunk_size = request.context_remaining_length
+    second_matcher = _ScriptedMatcher([True])
+    decoder.grammar_matcher_factory = SimpleNamespace(create=lambda params: second_matcher)
+    assert (
+        decoder._build(
+            GuidedRequests(
+                [GuidedRequest.from_llm_request(request)],
+                num_contexts=1,
+                num_generations=0,
+                max_num_draft_tokens=0,
+            )
+        )
+        == []
+    )
+    assert second_matcher.accepted == [10, 11, 12]
