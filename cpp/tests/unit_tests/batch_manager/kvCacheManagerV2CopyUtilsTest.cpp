@@ -165,6 +165,7 @@ protected:
 
     void TearDown() override
     {
+        setHostCopyHelperGateForTesting(0);
         setHostCopyThreadsForTesting(1);
         setBusyStreamSkipForTesting(0);
         if (mStream != nullptr)
@@ -195,17 +196,12 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, HostToHostIsBitwiseTheSameAtOneAndManyThre
     ASSERT_GT(setHostCopyThreadsForTesting(16), 1U);
     // A helper counts its tasks before it publishes their completion, so a count read after the stream synchronized
     // is final. Whether a helper wakes before the callback thread has claimed every task is up to the OS scheduler,
-    // so the copy is repeated (each time checked bitwise) until one did, a bounded number of times.
-    constexpr int kMaxRounds = 20;
-    int round = 0;
-    for (; round < kMaxRounds && hostCopyHelperTasksForTesting() == helpersBefore; ++round)
-    {
-        std::fill(many.begin(), many.end(), std::byte{0});
-        ASSERT_EQ(copyHostToHost(hostTasks(many, src), kPageBytes, mStream), CUDA_SUCCESS);
-        ASSERT_EQ(cuStreamSynchronize(mStream), CUDA_SUCCESS);
-        ASSERT_EQ(std::memcmp(one.data(), many.data(), one.size()), 0) << "round " << round;
-    }
-    EXPECT_GT(hostCopyHelperTasksForTesting(), helpersBefore) << "no helper took a task in " << round << " rounds";
+    // so the test-only gate leaves the first task to a helper (its timeout only keeps the test from hanging).
+    setHostCopyHelperGateForTesting(60.0);
+    ASSERT_EQ(copyHostToHost(hostTasks(many, src), kPageBytes, mStream), CUDA_SUCCESS);
+    ASSERT_EQ(cuStreamSynchronize(mStream), CUDA_SUCCESS);
+    ASSERT_EQ(std::memcmp(one.data(), many.data(), one.size()), 0);
+    EXPECT_GT(hostCopyHelperTasksForTesting(), helpersBefore) << "no helper took a task";
 
     expectPermuted(one, src);
 }
@@ -327,6 +323,8 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, SynchronousDiskCopiesAtOneAndManyThreads)
     {
         SCOPED_TRACE("threads " + std::to_string(threads));
         setHostCopyThreadsForTesting(threads);
+        // Many threads: a helper takes the first task of each copy (the test-only gate), so one takes part.
+        setHostCopyHelperGateForTesting(threads > 1 ? 60.0 : 0.0);
         TempFile first(kNumPages * kPageBytes);
         TempFile second(kNumPages * kPageBytes);
         std::vector<Task<DiskAddress, MemAddress>> writes;
@@ -522,14 +520,17 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, ZzDirectWriteRetiresAnOlderStagedCopy)
     fillPattern(b, 1, 8);
     std::vector<std::byte> back(kPageBytes, std::byte{0});
     TempFile file(kPageBytes);
-    SyncOnExit const sync({mStream});
     waitForDiskIo();
     size_t const stagedBefore = diskWriteBehindPagesForTesting();
-    auto const restore = FuncGuard(
-        []()
+    // One guard, run on every exit before the file closes: release the held flush, let the stream's callbacks submit
+    // what they still hold, wait for the disk pool, and drop any page of this file still staged.
+    auto const cleanup = FuncGuard(
+        [this, &file]()
         {
             delayDiskWriteBehindFlushesForTesting(0);
+            EXPECT_EQ(cuStreamSynchronize(mStream), CUDA_SUCCESS);
             waitForDiskIo();
+            discardDiskWriteBehind(file.fd(), 0);
             configureDiskWriteBehind(0);
         });
     configureDiskWriteBehind(kPageBytes); // room for one page: A takes all of it
