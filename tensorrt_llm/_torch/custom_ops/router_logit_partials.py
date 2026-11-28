@@ -58,20 +58,28 @@ def num_splits(num_tokens: int, num_experts: int) -> int:
     return 8 if num_logits <= 256 * 384 else 4 if num_logits <= 768 * 384 else 2
 
 
+def row_splits(num_tokens: int, num_experts: int, hidden: int, small_m: bool = False) -> int:
+    """The K-chunk count of ``num_tokens`` rows of ``hidden`` over ``num_experts`` experts, or 0 when
+    partials do not serve that many rows; ``small_m`` as in ``applies``."""
+    min_rows = SMALL_M_MIN_ROWS if small_m and is_blackwell_datacenter() else MIN_ROWS
+    if not min_rows <= num_tokens <= MAX_ROWS:
+        return 0
+    splits = num_splits(num_tokens, num_experts)
+    return splits if hidden % splits == 0 else 0
+
+
 def applies(x: torch.Tensor, weight: torch.Tensor, small_m: bool = False) -> bool:
     """Whether ``router_logit_partials`` serves ``x @ weight.T``; with ``small_m`` from
     ``SMALL_M_MIN_ROWS`` rows on SM100/SM103."""
     num_tokens, hidden = x.shape
-    min_rows = SMALL_M_MIN_ROWS if small_m and is_blackwell_datacenter() else MIN_ROWS
     return (
-        min_rows <= num_tokens <= MAX_ROWS
+        row_splits(num_tokens, weight.shape[0], hidden, small_m) > 0
         and x.is_cuda
         and x.dtype == torch.bfloat16
         and weight.dtype == torch.bfloat16
         and x.stride(1) == 1
         and weight.is_contiguous()
         and weight.shape[1] == hidden
-        and hidden % num_splits(num_tokens, weight.shape[0]) == 0
     )
 
 

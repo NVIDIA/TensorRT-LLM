@@ -134,7 +134,10 @@ from .ugpu_weights import (
 )
 
 if IS_CUTLASS_DSL_AVAILABLE:
-    from ....moe.kernels.blackwell.dsv4_route_quant import dsv4_route_nvfp4_quant
+    from ....moe.kernels.blackwell.dsv4_route_quant import (
+        dsv4_route_nvfp4_quant,
+        warm_dsv4_route_nvfp4_quant,
+    )
     from ....moe.kernels.blackwell.megamoe_stage_inputs import stage_megamoe_inputs
 
 __all__ = [
@@ -806,6 +809,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         self._profiling_scratch_provider_ref = None
         # Profiling scratch request kwargs (opt-in only): one scratch serves every bucket.
         self._profiling_scratch_kwargs: Optional[dict] = None
+        # Whether _prime_route_quant ran (the prewarm hook, or the ladder prime without it).
+        self._route_quant_primed = False
         # Cute views of this module's weights, reused across launches.
         self._cute_weight_cache: Dict[tuple, Any] = {}
         self._weights_loaded = False
@@ -2199,8 +2204,12 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         opt-in each of these launches is also where its bucket is tuned, in
         ladder order on every rank. Zero live tokens is the existing
         scheduler-invariant path (``topk_idx == -1`` everywhere); the ladder,
-        the tuning-mode gate and the done-set are rank-identical.
+        the tuning-mode gate and the done-set are rank-identical. The fused
+        route+quant kernels are compiled here too unless ``prewarm_decode_kernels`` already did
+        (a harness that launches the layer directly never calls the hook).
         """
+        if not self._route_quant_primed:
+            self._prime_route_quant()
         key = (
             tuple(self._maxt_buckets),
             self.ep_size,
@@ -2239,6 +2248,75 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 "[MegaMoECuteDsl] adaptive bucket priming complete: count=%s",
                 len(primed),
             )
+
+    def prewarm_decode_kernels(self, max_num_tokens: int, verify_batches: bool) -> int:
+        """The decoder warmup's prewarm hook: compile the fused route+quant kernels this layer's
+        launches take (``_prime_route_quant``) before the first forward, whose router has at most
+        ``max_num_tokens`` rows."""
+        del verify_batches
+        return self._prime_route_quant(max_router_rows=max_num_tokens)
+
+    def _prime_route_quant(self, max_router_rows: Optional[int] = None) -> int:
+        """Warm-up: compile every fused route+quant kernel a launch of this layer can take, and
+        return how many it compiled.
+
+        The scheduler fuses this layer's routing only under ``fused_route_quant_admits`` and without
+        a per-layer dynamic replica plan. Which kernel a launch then takes depends on its bucket
+        (under attention DP at EP > 1, generation-phase buckets with direct inputs route unstaged and
+        the others stage into the bucket; otherwise no launch knows the cross-rank bucket and all
+        route unstaged, as do the opt-in's tuning launches), on the warmup placement's counters
+        (every launch of a layer it counts passes them, with a row mask under ``min_pos``), and on
+        this rank's token count and router (CTA scoring up to 1280 tokens, logit partials from
+        mid-size routers of up to ``max_router_rows`` rows when given). The warmup forwards reach
+        only some of them: a rank with few tokens in a prefill bucket would otherwise compile one
+        inside a serving step while its peers wait. Compiling is per process and cached, so later
+        layers cost nothing.
+        """
+        from ..moe_scheduler import fused_route_quant_admits
+
+        self._route_quant_primed = True
+        balancer = self.layer_load_balancer
+        if not (
+            self._route_quant_fuses()
+            and fused_route_quant_admits(self, self)
+            and not (balancer and balancer.produces_replica_plan)
+        ):
+            return 0
+        placement = getattr(self, "_warmup_placement", None)
+        index = getattr(self, "_warmup_placement_index", None)
+        counters = (
+            None if placement is None or index is None else placement.route_counters(index, 0)
+        )
+        settings = dict(
+            num_experts=int(self.num_experts),
+            top_k=self.routing_method.top_k,
+            routed_scaling_factor=self.routing_method.routed_scaling_factor,
+            hidden_size=self.hidden_size,
+            weights_dtype=torch.float32,
+            mxfp8=self._shared_expert is not None,
+            logit_partials=self.takes_router_logit_partials(),
+            count=counters is not None,
+            count_mask=counters is not None and counters.mask is not None,
+            max_router_rows=max_router_rows,
+        )
+        # A single rank drops its token-count metadata, so no launch learns its bucket.
+        stages = self.use_dp and self.ep_size > 1
+        staged = [
+            b for b in self._maxt_buckets if stages and b not in self._genphase_direct_input_buckets
+        ]
+        unstaged = [b for b in self._maxt_buckets if b not in staged or self.tactic_autotune]
+        compiled = 0
+        if unstaged:
+            compiled += warm_dsv4_route_nvfp4_quant(max_tokens=max(unstaged), **settings)
+        if staged:
+            compiled += warm_dsv4_route_nvfp4_quant(
+                max_tokens=max(staged),
+                staged_index_dtype=self._topk_idx_dtype,
+                remap=self._slot_of_expert is not None,
+                replicas=self._replicated,
+                **settings,
+            )
+        return compiled
 
     def _prime_ladder_buckets(
         self,
