@@ -766,8 +766,9 @@ private:
     TypedVec<CacheLevel, bool> mKeepCopyAfterRestoreAt;   // per level: keepCopyAfterRestore of that disk tier
     TypedVec<CacheLevel, float> mProtectedCopyFractionAt; // per level: protectedCopyFraction of that disk tier
     TypedVec<CacheLevel, float> mFreeReserveFractionAt;   // per level: freeReserveFraction of that host tier
-    // Nonzero while _prepareFreeSlots must take only the slots asked for: a shrink's defragmentation (its overflow
-    // pages must stay at their level), or the retry of a preparation that the reserve's extra evictions failed.
+    // Nonzero while _prepareFreeSlots must take only the slots asked for: a forced eviction (a shrink's included),
+    // a shrink's defragmentation (its overflow pages must stay at their level), or the retry of a preparation that
+    // the reserve's extra evictions failed.
     int mFreeReserveSuppressed = 0;
     // The current _prepareFreeSlots call evicted ahead of need for a reserve.
     bool mFreeReserveApplied = false;
