@@ -958,6 +958,44 @@ def _tep_index_split(core) -> int:
     return 0
 
 
+#: Off by default (opt-in: a dispatch threshold). At a tep4 rank with its fast forms, a generation
+#: step's trunk index scores of 17 up to `_TEP_INDEX_ROWS32_MAX_ROWS` rows (5-8 requests of four
+#: verify rows) stay on the visible-split kernel, one row tile a request (with
+#: `TEP_INDEX_SPLIT_ENV` its launch shape), instead of the request-group kernel that
+#: `_INDEX_GROUP_MIN_ROWS` gives them: the scores the request-group kernel gives, bitwise. GB300
+#: tep4 (rank 0, ~96k-token contexts, us a step): the 12 trunk request-group launches 170 at 20
+#: rows, against 121 for the 15 visible-split launches (trunk and draft) at 16. Read once, when
+#: the target is built; set where it cannot apply it warns and does nothing.
+TEP_INDEX_ROWS32_ENV = "TRTLLM_QWEN4_EXP_TEP_INDEX_ROWS32"
+#: Rows up to which `TEP_INDEX_ROWS32_ENV` keeps the visible split (1-8 requests of four rows).
+_TEP_INDEX_ROWS32_MAX_ROWS = 32  # capacity: fixed: a dispatch threshold
+
+
+def _tep_index_rows32(core) -> bool:
+    """`TEP_INDEX_ROWS32_ENV` at this core: True at a tep4 rank with its fast forms; set
+    elsewhere, one warning."""
+    if not _switch(TEP_INDEX_ROWS32_ENV):
+        return False
+    if core.tep_fast:
+        return True
+    logger.warning(
+        f"{TEP_INDEX_ROWS32_ENV} is set but ignored: it serves a tep4 rank with "
+        f"{TEP_FAST_DECODE_ENV} on"
+    )
+    return False
+
+
+def _tep_index_rows32_serves(core, rows: int, p: int) -> bool:
+    """Whether a tep4 rank under `TEP_INDEX_ROWS32_ENV` keeps these rows (`p` a request) on the
+    visible split past `_INDEX_GROUP_MIN_ROWS`."""
+    return (
+        getattr(core, "tep_index_rows32", False)
+        and p > 1
+        and rows % p == 0
+        and rows <= _TEP_INDEX_ROWS32_MAX_ROWS
+    )
+
+
 #: - Request groups from which grouped scoring takes the CuTe kernel
 #:   (`qsa_index_scores_groups_cute__decode`, 2 or 3 rows a request). It sums in another order
 #:   (~7e-8 relative), so a row's top-k can differ only at a near-tie.
@@ -2328,6 +2366,7 @@ def _decode_forms(core) -> str:
             "qsa steady": getattr(core, "host_step_forms", {}).get("qsa_steady", False),
             "tp sum lamport": getattr(core, "_tep_tpsum", None) is not None,
             "index split": getattr(core, "tep_index_split", 0),
+            "index rows32": getattr(core, "tep_index_rows32", False),
             "hc rows32": getattr(core, "tep_hc_rows32", False),
         }
     return f"{head}: " + ", ".join(f"{k} {v}" for k, v in forms.items())
@@ -2931,6 +2970,8 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         self.tep_index_prefetch = _tep_index_prefetch(self)
         # A tep4 rank's visible-split index launch shape (`TEP_INDEX_SPLIT_ENV`).
         self.tep_index_split = _tep_index_split(self)
+        # ... and that keeps 17-32 trunk rows on the visible split (`TEP_INDEX_ROWS32_ENV`).
+        self.tep_index_rows32 = _tep_index_rows32(self)
         # A tep4 rank's decode GQA on the e4m3 entry (`TEP_GQA_E4M3_ENV`).
         self.tep_gqa_e4m3 = _tep_gqa_e4m3(self, device)
         # ... and past 16 rows (`TEP_GQA_ROWS32_ENV`).
@@ -6729,7 +6770,9 @@ def _decode_index_scores(
             prefetch=True,
             rows_per_request=p,
         )
-    grouped = rows >= _INDEX_GROUP_MIN_ROWS or (core.tep_fast and rows in _TEP_INDEX_GROUP_ROWS)
+    grouped = (rows >= _INDEX_GROUP_MIN_ROWS and not _tep_index_rows32_serves(core, rows, p)) or (
+        core.tep_fast and rows in _TEP_INDEX_GROUP_ROWS
+    )
     rpr = p if p > 1 and grouped else 1
     if getattr(core, "index_key_fp8", False):
         return qsa_index_scores_fp8(

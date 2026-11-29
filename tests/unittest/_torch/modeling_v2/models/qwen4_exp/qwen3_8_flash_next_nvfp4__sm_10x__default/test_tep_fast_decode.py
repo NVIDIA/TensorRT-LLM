@@ -747,6 +747,131 @@ def test_decode_front_rows32_cap(on, expected):
     assert M._tep_moe_max_rows(core, M._TEP_ROUTE_FRONT_MAX_ROWS) == (32 if on else 16)
 
 
+# ---- `TEP_INDEX_ROWS32_ENV`: 17-32 trunk rows on the visible split ----
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "value, tep_fast, expected, warns",
+    [
+        (None, True, False, False),  # off by default
+        ("0", True, False, False),
+        ("1", True, True, False),
+        ("1", False, False, True),  # fast forms off: ignored with a warning
+    ],
+)
+def test_index_rows32_switch(monkeypatch, value, tep_fast, expected, warns):
+    warned = []
+    monkeypatch.delenv(M.TEP_INDEX_ROWS32_ENV, raising=False)
+    if value is not None:
+        monkeypatch.setenv(M.TEP_INDEX_ROWS32_ENV, value)
+    monkeypatch.setattr(M.logger, "warning", warned.append)
+    assert M._tep_index_rows32(SimpleNamespace(tep_fast=tep_fast)) is expected
+    assert bool(warned) is warns
+
+
+def _index_core(on, split=16):
+    return SimpleNamespace(
+        tep_fast=True,
+        tep_index_rows32=on,
+        tep_index_split=split,
+        tep_index_prefetch=False,
+        index_key_fp8=False,
+        compress_ratio=4,
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "on, rows, p, rpr, split",
+    [
+        (False, 20, 4, 4, None),  # request groups from 17 rows
+        (False, 32, 4, 4, None),
+        (True, 16, 4, 1, (16, 1)),  # unchanged below 17 rows
+        (True, 20, 4, 1, (16, 1)),
+        (True, 32, 4, 1, (16, 1)),
+        (True, 36, 4, 4, None),  # past 32 rows: request groups
+        (True, 20, 1, 1, None),  # one row a request (a draft pass): unchanged
+    ],
+)
+def test_index_rows32_dispatch(monkeypatch, on, rows, p, rpr, split):
+    seen = []
+    monkeypatch.setattr(M, "qsa_paged_index_scores", lambda **kw: seen.append(kw))
+    monkeypatch.setattr(M, "_index_groups_cute_serves", lambda *a: False)
+    q = torch.empty([rows, 4, 128], dtype=torch.bfloat16, device="meta")
+    logical = torch.empty([rows], dtype=torch.int64, device="meta")
+    req = torch.empty([rows], dtype=torch.int32, device="meta")
+    M._decode_index_scores(_index_core(on), q, None, None, logical, req, 32, p)
+    assert len(seen) == 1
+    assert seen[0]["rows_per_request"] == rpr
+    assert seen[0].get("split_shape") == split
+
+
+def _index_call(rows, seed, device, p=4):
+    """`rows` verify rows, `p` a request, over a bf16 index pool of ~100k-token contexts: q at 4
+    index heads of 128, the positions of each request's last `p` tokens."""
+    gen = torch.Generator(device=device).manual_seed(seed)
+    tpb, dim = 32, 128
+    requests = rows // p
+    ctx = 90000 + torch.randint(0, 30000, (requests,), generator=gen, device=device)
+    pages = (ctx + tpb - 1) // tpb
+    width = int(pages.max()) + 2
+    total = int(pages.sum()) + 3
+    cache = torch.randn(total, tpb, 1, dim, generator=gen, device=device).to(torch.bfloat16)
+    perm = torch.randperm(total, generator=gen, device=device).to(torch.int32)
+    table = torch.zeros(requests, width, dtype=torch.int32, device=device)
+    off = 0
+    for r in range(requests):
+        n = int(pages[r])
+        table[r, :n] = perm[off : off + n]
+        off += n
+    pos = (ctx.repeat_interleave(p) - p + torch.arange(rows, device=device) % p).long()
+    req = torch.arange(rows, device=device).div(p, rounding_mode="floor").to(torch.int32)
+    q = torch.randn(rows, 4, dim, generator=gen, device=device).to(torch.bfloat16)
+    return q, cache, table, pos, req, tpb
+
+
+def _visible(out, pos, cr=4):
+    seen = torch.clamp((pos + 1) // cr, max=out.shape[1])
+    mask = torch.arange(out.shape[1], device=out.device)[None, :] < seen[:, None]
+    return torch.where(mask, out, 0.0)
+
+
+_GPU_ANY = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+
+
+@_GPU_ANY
+@pytest.mark.parametrize("rows", [20, 24, 28, 32])
+def test_index_rows32_is_bitwise_the_request_groups_eager_and_replayed(monkeypatch, rows):
+    """At 17-32 rows the visible split under `TEP_INDEX_ROWS32_ENV` gives the request-group
+    kernel's scores bitwise on every visible column, eagerly and replayed from a CUDA graph over
+    refilled operands."""
+    monkeypatch.setattr(M, "_index_groups_cute_serves", lambda *a: False)
+    device = torch.device("cuda")
+    q, cache, table, pos, req, tpb = _index_call(rows, 300 + rows, device)
+
+    def step(on):
+        return M._decode_index_scores(_index_core(on), q, cache, table, pos, req, tpb, 4)
+
+    eager = step(True)
+    torch.cuda.synchronize()
+    assert torch.equal(_visible(eager, pos), _visible(step(False), pos))
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+        captured = step(True)
+    torch.cuda.current_stream().wait_stream(stream)
+    gen = torch.Generator(device=device).manual_seed(900 + rows)
+    q.copy_(torch.randn(q.shape, generator=gen, device=device).to(q.dtype))
+    cache.copy_(torch.randn(cache.shape, generator=gen, device=device).to(cache.dtype))
+    graph.replay()
+    torch.cuda.synchronize()
+    want = step(False)
+    torch.cuda.synchronize()
+    assert torch.equal(_visible(captured, pos), _visible(want, pos))
+
+
 # ---- `TEP_GQA_ROWS32_ENV`: the e4m3 entry at 17-32 rows through the dispatch (GPU) ----
 
 
