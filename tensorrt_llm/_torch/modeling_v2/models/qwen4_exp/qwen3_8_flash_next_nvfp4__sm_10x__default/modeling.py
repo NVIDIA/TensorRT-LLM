@@ -7790,9 +7790,12 @@ def _sparse_gqa_decode(
     # expanded selection names at most ceil(width / 4) of them, `rows_per_request` times that a
     # group): another compress ratio's selection can name more, which the kernel would drop, so
     # both of its branches take ratio 4 only and other ratios keep the row table.
-    four = core.compress_ratio == 4
-    bitmap = getattr(core, "dp_gqa_bitmap", 0) if trunk and four else 0
-    if bitmap and _gqa_bitmap_serves(bitmap, kv, q, block_table, selected, req_idx, tpb, gate, p):
+    bitmap = getattr(core, "dp_gqa_bitmap", 0) if trunk else 0
+    if (
+        bitmap
+        and core.compress_ratio == 4
+        and _gqa_bitmap_serves(bitmap, kv, q, block_table, selected, req_idx, tpb, gate, p)
+    ):
         return fp8_sparse_gqa_verify_grouped(
             q, kv.k, kv.v, block_table, selected, req_idx, tpb, core.softmax_scale, p,
             output_gate=gate, min_groups=min(bitmap, _BITMAP_OP_MIN_GROUPS),
@@ -7801,8 +7804,8 @@ def _sparse_gqa_decode(
     if (
         not trunk
         and p == 1
-        and four
         and getattr(core, "dp_draft_gqa_g1", False)
+        and core.compress_ratio == 4
         and lo <= q.shape[0] <= hi
         and _gqa_bitmap_serves(lo, kv, q, block_table, selected, req_idx, tpb, gate, 1, True)
     ):
