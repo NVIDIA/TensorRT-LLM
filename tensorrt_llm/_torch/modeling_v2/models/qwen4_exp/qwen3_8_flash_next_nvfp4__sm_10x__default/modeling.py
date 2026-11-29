@@ -1146,6 +1146,17 @@ _TOPK_PLACEMENT = {
     "trunk": ((38, 76, 8192, False), (77, 104, 8192, True), (105, 256, 32768, False)),
     "draft": ((39, 64, 32768, False),),
 }  # capacity: fixed: a dispatch table
+#: Off by default (bitwise: a placement, the selection is the same). With `DP_TOPK_CLUSTER_ROWS_ENV`
+#: past 37 rows, a trunk generation launch of `_TOPK_C4_ROWS` rows (or the `<lo>:<hi>` the value
+#: names) runs the cluster top-k in clusters of FOUR CTAs a row instead of `_TOPK_PLACEMENT`'s
+#: clusters of two, so each row's window is split four ways. GB300 dep8 server step (rank 0,
+#: device p50, full cap, ABAB): -0.056 / -0.060 / -0.041 ms at 10 / 12 / 13 requests a rank (40 /
+#: 48 / 52 rows); -0.012..-0.028 ms at 16 (64 rows), and a one-GPU micro of the launch alone is
+#: slower past 68 rows (more than one wave of clusters), hence the range. `1`: 38..52 rows (10..13
+#: requests a rank at four verify rows a request); `<lo>:<hi>` within 38..256. Read once, at the
+#: first generation launch.
+DP_TOPK_C4_ENV = "TRTLLM_QWEN4_EXP_DP_TOPK_C4_ROWS"
+_TOPK_C4_ROWS = (38, 52)  # capacity: fixed: a dispatch threshold
 _QSA_POSITION_AXES = _pool.QSA_POSITION_AXES
 # The compressed index keys rotate at coordinate 0 alone (no mRoPE section), as the index
 # query does.
@@ -1837,10 +1848,37 @@ def _sm_count(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
+@functools.lru_cache(maxsize=None)
+def _topk_c4_rows() -> tuple[int, int] | None:
+    """`DP_TOPK_C4_ENV` as a `(first rows, last rows)` range, None unset / off. A malformed
+    value raises."""
+    raw = os.environ.get(DP_TOPK_C4_ENV, "").strip().lower()
+    if raw in ("", "0", "off", "false"):
+        return None
+    if raw in ("1", "on", "true"):
+        return _TOPK_C4_ROWS
+    lo, _, hi = raw.partition(":")
+    try:
+        span = (int(lo), int(hi))
+    except ValueError:
+        span = (0, 0)
+    if not _TOPK_CLUSTER_MAX_ROWS < span[0] <= span[1] <= _TOPK_CLUSTER_PAIR_MAX_ROWS:
+        raise ValueError(
+            f"{DP_TOPK_C4_ENV}={raw!r}: expected 0, 1 or <lo>:<hi> rows within "
+            f"{_TOPK_CLUSTER_MAX_ROWS + 1}..{_TOPK_CLUSTER_PAIR_MAX_ROWS}"
+        )
+    logger.info(f"{DP_TOPK_C4_ENV}: trunk top-k in clusters of 4 at {span[0]}..{span[1]} rows")
+    return span
+
+
 def _topk_placement(scores, draft: bool) -> dict:
     """`qsa_topk_expand_cluster`'s placement knobs for a generation launch of `scores`' rows
-    (`_TOPK_PLACEMENT`; empty where the table has no row). Host side, on shapes only."""
+    (`_TOPK_PLACEMENT`, or clusters of 4 for the trunk's rows in `DP_TOPK_C4_ENV`'s range; empty
+    where neither has the row count). Host side, on shapes only."""
     rows = scores.shape[0]
+    c4 = None if draft else _topk_c4_rows()
+    if c4 is not None and c4[0] <= rows <= c4[1]:
+        return dict(cluster=4)
     for lo, hi, solo, row_map in _TOPK_PLACEMENT["draft" if draft else "trunk"]:
         if lo <= rows <= hi:
             pairs = _sm_count(scores.device.index or 0) // 2 if row_map else 0

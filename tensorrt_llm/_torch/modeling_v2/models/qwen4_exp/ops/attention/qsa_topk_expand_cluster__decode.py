@@ -102,6 +102,10 @@ def cluster_size(rows: int) -> int:
     return 4 if rows <= MAX_ROWS else 2
 
 
+#: Cluster sizes a caller may force for every row of a launch (`launch(cluster=...)`).
+FORCED_CLUSTERS = (2, 4)
+
+
 def geometry(width: int, cluster: int) -> tuple[int, int]:
     """`(threads, groups)` of a CTA: its `ceil(width / 4 / cluster)` groups over the fewest groups
     a thread 1024 threads allow (a group slot costs more than a wider CTA)."""
@@ -734,12 +738,16 @@ def launch(
     solo_blocks=0,
     pairs=0,
     cowrite=False,
+    cluster=0,
 ):
     """Writes `topk_indices`; returns the int32 token selection (`out` when given). In clusters
     of 2 (past `MAX_ROWS` rows) a row of at most `solo_blocks` blocks takes one CTA alone, and
     `pairs` P > 0 maps up to `MAP_MAX_ROWS` rows onto P clusters (`_row_map`); both change the
     work's placement only, never the selection. Ignored in clusters of 4 or 8. `cowrite`: the
-    selected blocks and tokens are stored through a shared map, coalesced (the same values)."""
+    selected blocks and tokens are stored through a shared map, coalesced (the same values).
+    `cluster` (0: `cluster_size(rows)`): a size of `FORCED_CLUSTERS` for every row whatever the
+    row count. Clusters of 4 past `MAX_ROWS` rows take more than one wave of clusters, but split
+    the longest window four ways instead of two; a placement too, never the selection."""
     rows, width = scores.shape
     block_topk = topk_indices.shape[1]
     sel = out
@@ -751,7 +759,7 @@ def launch(
         return sel
     pdl = bool(get_env_enable_pdl())
     keys = scores.view(torch.int32)
-    cluster = cluster_size(rows)
+    cluster = int(cluster) or cluster_size(rows)
     if cluster != 2 or rows > MAP_MAX_ROWS:
         pairs = 0
     if cluster != 2:
@@ -1046,6 +1054,7 @@ class QsaTopkExpandClusterDecode(OpWrapper):
         solo_blocks=0,
         pairs=0,
         cowrite=False,
+        cluster=0,
     ):
         return launch(
             scores,
@@ -1059,6 +1068,7 @@ class QsaTopkExpandClusterDecode(OpWrapper):
             solo_blocks=solo_blocks,
             pairs=pairs,
             cowrite=cowrite,
+            cluster=cluster,
         )
 
     def reference(
@@ -1074,10 +1084,11 @@ class QsaTopkExpandClusterDecode(OpWrapper):
         solo_blocks=0,
         pairs=0,
         cowrite=False,
+        cluster=0,
     ):
         """`(topk_indices_after, selection)` via a stable descending sort per row; ignores `out`,
-        the placement knobs (`solo_blocks`, `pairs`) and the write form (`cowrite`), which do not
-        change the result."""
+        the placement knobs (`solo_blocks`, `pairs`, `cluster`) and the write form (`cowrite`),
+        which do not change the result."""
         rows, _ = scores.shape
         k = topk_indices.shape[1]
         device = scores.device
@@ -1123,7 +1134,11 @@ class QsaTopkExpandClusterDecode(OpWrapper):
         solo_blocks=0,
         pairs=0,
         cowrite=False,
+        cluster=0,
     ):
+        assert int(cluster) == 0 or int(cluster) in FORCED_CLUSTERS, (
+            f"cluster 0 (the row count's) or one of {FORCED_CLUSTERS}"
+        )
         assert not cowrite or topk_indices.shape[1] <= _HIST, "cowrite: k <= 4096"
         assert int(solo_blocks) >= 0 and 0 <= int(pairs) <= MAP_MAX_ROWS, (
             "solo_blocks >= 0, pairs in 0..MAP_MAX_ROWS"
