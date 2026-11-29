@@ -71,8 +71,8 @@ After a recipe meets the quality target, benchmark its end-to-end throughput wit
 |---|---|---|---|
 | `qk_dtype` | `"bf16" \| "int8" \| "fp8" \| "mxfp8" \| "nvfp4"` | `"bf16"` | Q/K element format for BMM1. `bf16` leaves Q/K unquantized. |
 | `v_dtype` | `"fp8" \| "mxfp8" \| "nvfp4"` | `"fp8"` | V element or block-scaled format for BMM2. |
-| `q_block_size` | int ≥ 0 | `1` | Q tokens per SageAttention quantization block. `SageAttentionConfig`, and `VCAttentionConfig`, where the recipe fixes it. |
-| `k_block_size` | int ≥ 0 | `16` | K tokens per SageAttention quantization block. `SageAttentionConfig`, and `VCAttentionConfig`, where the recipe fixes it. |
+| `q_block_size` | int ≥ 0 | `1` | Q tokens per SageAttention quantization block. `SageAttentionConfig` only; `VCAttentionConfig` fixes it. |
+| `k_block_size` | int ≥ 0 | `16` | K tokens per SageAttention quantization block. `SageAttentionConfig` only; `VCAttentionConfig` fixes it. |
 | `v_block_size` | int ≥ 0 | `0` | V block size on the hidden dimension. `0` = one tensor-wide V scale; `1` = one scale per channel. Keep `0` if `v_dtype` defines its own scaling format (e.g., `mxfp8` or `nvfp4`) |
 | `smooth_k` | bool | `False` | SageAttention only. Subtract the per-channel K mean before quantizing K. |
 | `smooth_v` | bool | `False` | SageAttention only. Subtract the per-channel V mean before quantizing V and add it back to the output. Applied where attention runs on the PrimTS kernels; see [SageAttention in the `TRTLLM` backend](#sageattention-in-the-trtllm-backend). |
