@@ -52,7 +52,7 @@
             }
           ],
           "default": null,
-          "description": "Quantized-attention recipe (TRTLLM / CUDNN / FLASHINFER / CUTEDSL backends). Set to a QuantAttentionConfig instance, or to the config of an algorithm selected by its algorithm field (SageAttentionConfig, VCAttentionConfig, DeCoAttentionConfig), to enable quantized attention; leave as None to disable.",
+          "description": "Quantized-attention recipe (TRTLLM / CUDNN / FLASHINFER / CUTEDSL backends). Set to a QuantAttentionConfig instance, or to the config of an algorithm selected by its algorithm field, to enable quantized attention; leave as None to disable.",
           "status": "prototype",
           "title": "Quant Attention Config"
         },
@@ -583,7 +583,7 @@
     },
     "QuantAttentionConfig": {
       "additionalProperties": false,
-      "description": "Attention quantization recipe (TRTLLM / CUDNN / FLASHINFER / CUTEDSL backends).\n\nSpecifies Q/K and V quantization formats and the optional V block size.\n\nBare QuantAttentionConfig() uses the Qk16Pv8 defaults. Recipe validity is\nbackend-specific; FLASHINFER supports block-scaled MXFP8 or NVFP4 Q/K with FP8 V\non SM100/SM103, or NVFP4 Q/K/V on SM120/SM121. An algorithm with options of its own,\nsuch as SageAttention, VC-Attention or DeCo-Attention, has its own config selected by\n``algorithm`` (SageAttentionConfig, VCAttentionConfig, DeCoAttentionConfig). Unsupported\nrecipes are rejected by AttentionConfig's validator with a ValueError.",
+      "description": "Attention quantization recipe (TRTLLM / CUDNN / FLASHINFER / CUTEDSL backends).\n\nSpecifies Q/K and V quantization formats and the optional V block size.\n\nBare QuantAttentionConfig() uses the Qk16Pv8 defaults. Recipe validity is\nbackend-specific; FLASHINFER supports block-scaled MXFP8 or NVFP4 Q/K with FP8 V\non SM100/SM103, or NVFP4 Q/K/V on SM120/SM121. An algorithm with options of its own has\na config of its own, selected by ``algorithm``. Unsupported recipes are rejected by\nAttentionConfig's validator with a ValueError.",
       "properties": {
         "qk_dtype": {
           "default": "bf16",

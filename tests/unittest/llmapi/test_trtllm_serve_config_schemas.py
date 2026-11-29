@@ -320,9 +320,8 @@ def schemas(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
         (generator.VISUAL_GEN_SCHEMA, {"parallel_config": {"text_encoder_tp_size": 2}}, True),
         (generator.VISUAL_GEN_SCHEMA, {"parallel_config": {"text_encoder_tp_size": 0}}, False),
         (generator.VISUAL_GEN_SCHEMA, {"attention_config": {"backend": "not-a-backend"}}, False),
-        # quant_attention_config: `algorithm` selects the config of that algorithm
-        # (SageAttentionConfig, VCAttentionConfig, DeCoAttentionConfig); a mapping without it is a
-        # QuantAttentionConfig and takes none of their fields.
+        # quant_attention_config: `algorithm` selects the config of that algorithm; a mapping
+        # without it is a QuantAttentionConfig and takes none of the algorithm fields.
         (
             generator.VISUAL_GEN_SCHEMA,
             {

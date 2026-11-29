@@ -24,7 +24,7 @@ Quantized attention is configured through `VisualGenArgs.attention_config.quant_
 
 ### Recipes
 
-A recipe is the tuple `(qk_dtype, v_dtype, v_block_size)`, or `(qk_dtype, v_dtype, (q_block_size, k_block_size, v_block_size))` for SageAttention. Only the combinations below are accepted; `AttentionConfig` validates the recipe against the selected backend at construction time and raises `ValueError` otherwise (`tensorrt_llm/visual_gen/args.py`, `_validate_quant_attention_config`). SageAttention, VC-Attention and DeCo-Attention are selected by `algorithm` (`SageAttentionConfig`, `VCAttentionConfig`, `DeCoAttentionConfig`).
+A recipe is the tuple `(qk_dtype, v_dtype, v_block_size)`, or `(qk_dtype, v_dtype, (q_block_size, k_block_size, v_block_size))` for SageAttention. Only the combinations below are accepted; `AttentionConfig` validates the recipe against the selected backend at construction time and raises `ValueError` otherwise (`tensorrt_llm/visual_gen/args.py`, `_validate_quant_attention_config`). An algorithm with options of its own is selected by `algorithm` and has a config of its own, described in its section below.
 
 | Backend | `qk_dtype` | `v_dtype` | Block sizes | Common name |
 |---|---|---|---|---|
@@ -72,7 +72,7 @@ After a recipe meets the quality target, benchmark its end-to-end throughput wit
 | `qk_dtype` | `"bf16" \| "int8" \| "fp8" \| "mxfp8" \| "nvfp4"` | `"bf16"` | Q/K element format for BMM1. `bf16` leaves Q/K unquantized. |
 | `v_dtype` | `"fp8" \| "mxfp8" \| "nvfp4"` | `"fp8"` | V element or block-scaled format for BMM2. |
 | `v_block_size` | int ≥ 0 | `0` | V block size on the hidden dimension. `0` = one tensor-wide V scale; `1` = one scale per channel. Keep `0` if `v_dtype` defines its own scaling format (e.g., `mxfp8` or `nvfp4`) |
-| `algorithm` | `"sage_attention" \| "vc_attention" \| "deco_attention"` | unset | Selects the config of an algorithm with fields of its own: `SageAttentionConfig`, `VCAttentionConfig` or `DeCoAttentionConfig`. Unset, the recipe is a `QuantAttentionConfig` given by the fields above. |
+| `algorithm` | `"sage_attention" \| "vc_attention" \| "deco_attention"` | unset | Selects the config of an algorithm with fields of its own, described in its section below. Unset, the recipe is a `QuantAttentionConfig` given by the fields above. |
 | `q_block_size` | int ≥ 0 | `1` | Q tokens per quantization block. `SageAttentionConfig` and `VCAttentionConfig`, where the recipe fixes it. |
 | `k_block_size` | int ≥ 0 | `16` | K tokens per quantization block. `SageAttentionConfig` and `VCAttentionConfig`, where the recipe fixes it. |
 | `smooth_k` | bool | `False` | `SageAttentionConfig` only. Subtract the per-channel K mean before quantizing K. |

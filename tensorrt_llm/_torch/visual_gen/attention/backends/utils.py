@@ -44,9 +44,8 @@ def get_quant_algorithm(
         quant_attention_config: The quantized attention config, if any.
 
     Returns:
-        The ``algorithm`` of a config that names one, such as "deco_attention" or
-        "vc_attention"; None without a config and for the other recipes, which the config
-        gives by their dtypes and block sizes alone
+        The ``algorithm`` of a config that names one; None without a config and for the
+        other recipes, which the config gives by their dtypes and block sizes alone
     """
     if isinstance(quant_attention_config, AlgorithmQuantAttentionConfig):
         return quant_attention_config.algorithm

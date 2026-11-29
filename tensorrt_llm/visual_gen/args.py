@@ -76,10 +76,9 @@ class QuantAttentionConfig(BaseQuantAttentionConfig):
 
     Bare QuantAttentionConfig() uses the Qk16Pv8 defaults. Recipe validity is
     backend-specific; FLASHINFER supports block-scaled MXFP8 or NVFP4 Q/K with FP8 V
-    on SM100/SM103, or NVFP4 Q/K/V on SM120/SM121. An algorithm with options of its own,
-    such as SageAttention, VC-Attention or DeCo-Attention, has its own config selected by
-    ``algorithm`` (SageAttentionConfig, VCAttentionConfig, DeCoAttentionConfig). Unsupported
-    recipes are rejected by AttentionConfig's validator with a ValueError.
+    on SM100/SM103, or NVFP4 Q/K/V on SM120/SM121. An algorithm with options of its own has
+    a config of its own, selected by ``algorithm``. Unsupported recipes are rejected by
+    AttentionConfig's validator with a ValueError.
     """
 
     v_block_size: int = Field(
@@ -308,9 +307,8 @@ _QuantAttentionConfigUnion = Annotated[
         custom_error_type="quant_attention_algorithm",
         custom_error_message=(
             "Unknown quant_attention_config algorithm. Set algorithm to the name of a quantized "
-            "attention algorithm with a config of its own (sage_attention, vc_attention, "
-            "deco_attention), or "
-            "omit it for a recipe given by its dtypes and block sizes."
+            "attention algorithm with a config of its own, or omit it for a recipe given by its "
+            "dtypes and block sizes."
         ),
     ),
 ]
@@ -337,8 +335,7 @@ class AttentionConfig(StrictBaseModel):
         description=(
             "Quantized-attention recipe (TRTLLM / CUDNN / FLASHINFER / CUTEDSL backends). "
             "Set to a QuantAttentionConfig instance, or to the config of an algorithm selected "
-            "by its algorithm field (SageAttentionConfig, VCAttentionConfig, "
-            "DeCoAttentionConfig), to enable quantized attention; leave as None to disable."
+            "by its algorithm field, to enable quantized attention; leave as None to disable."
         ),
     )
     sparse_attention_config: Optional[SparseAttentionConfig] = Field(
