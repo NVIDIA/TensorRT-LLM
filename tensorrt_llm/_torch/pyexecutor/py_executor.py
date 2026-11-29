@@ -8953,16 +8953,22 @@ class PyExecutor:
                     f"beam_width={request.py_beam_width}).")
 
     def _validate_embedding_bias(self, request: LlmRequest) -> None:
-        if self._num_embeddings is None:
+        embedding_bias = request.py_embedding_bias
+        if not embedding_bias:
             return
 
-        embedding_bias = request.py_embedding_bias
-        if embedding_bias is not None:
-            for idx, val in embedding_bias:
-                if idx < 0 or idx >= self._num_embeddings:
-                    raise ValueError(
-                        f"Embedding bias index must be in [0, {self._num_embeddings - 1}]"
-                    )
+        vocab_size = self._num_embeddings
+        if vocab_size is None:
+            # Targets without lm_head can expose their unpadded output vocabulary.
+            vocab_size = getattr(self.model_engine.model,
+                                 "embedding_bias_vocab_size", None)
+        if vocab_size is None:
+            return
+
+        for idx, _ in embedding_bias:
+            if not 0 <= idx < vocab_size:
+                raise ValueError(
+                    f"Embedding bias index must be in [0, {vocab_size - 1}]")
 
     def _validate_encoder_output_len(self, request: LlmRequest) -> None:
         """Reject an encoder input that no iteration can serve.

@@ -161,6 +161,11 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
         return self.model_config.pretrained_config
 
     @property
+    def embedding_bias_vocab_size(self) -> int:
+        """Number of output token IDs addressable by a sampling bias."""
+        return self.model.vocab_size
+
+    @property
     def vocab_size_padded(self) -> int:
         return self.model.vocab_size
 
