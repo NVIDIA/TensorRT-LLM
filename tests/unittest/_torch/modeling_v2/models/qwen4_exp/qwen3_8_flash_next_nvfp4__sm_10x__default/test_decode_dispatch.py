@@ -131,6 +131,18 @@ def test_sparse_gqa_dispatch(monkeypatch, rows, p, grouped, splitk, expected):
         assert out == expected[0] and calls == [expected]
 
 
+def test_sparse_gqa_grouped_needs_four_token_blocks(monkeypatch):
+    """The grouped kernel reads each four-column quad of a row as one four-token block: at
+    another compress ratio (two-token blocks, whose expansion of two non-adjacent blocks is
+    `[0, 1, 6, 7]`) the rows keep the per-row kernel, which reads the token indices."""
+    calls = _gqa(monkeypatch, True, True)
+    core = SimpleNamespace(**{**vars(CORE), "compress_ratio": 2})
+    kv = SimpleNamespace(k=None, v=None, k_scale=None)
+    gate = torch.zeros(128, 1)
+    out = M._sparse_gqa_decode(core, kv, torch.zeros(128, 24, 256), None, None, None, 32, gate, 4)
+    assert out == "splitk" and calls == [("splitk", True, None)]
+
+
 def test_sparse_gqa_nvfp4_pool_keeps_its_kernels(monkeypatch):
     calls = _gqa(monkeypatch, True, True)
     kv = SimpleNamespace(k=None, v=None, k_scale=torch.ones(1))
