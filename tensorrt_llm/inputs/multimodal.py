@@ -339,7 +339,8 @@ def validate_multimodal_output_lengths(multimodal_data: dict) -> None:
     """Require one exact output length per item before splitting encoder embeddings."""
     metadata = get_multimodal_item_metadata(multimodal_data)
     if metadata is None or not metadata.output_embedding_lengths:
-        raise ValueError("Encoder output requires per-item output lengths")
+        raise ValueError("The input processor did not return an item record "
+                         "with per-item output lengths")
     metadata.validate()
 
 

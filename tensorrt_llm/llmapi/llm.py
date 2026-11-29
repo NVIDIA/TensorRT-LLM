@@ -355,9 +355,9 @@ TORCH_LLM_DOCSTRING = TORCH_LLMARGS_EXPLICIT_DOCSTRING + """
 class PreprocessedInputs:
     """Media that still need encoding must come from `LLM.preprocess()`.
 
-    You can submit each result once, directly or after serialization and
-    restoration while the producing process is alive, and build token-only
-    inputs by hand. Full-request encoders can determine output lengths in forward.
+    Each result holds token IDs and optional multimodal parameters. Submit it
+    once, directly or after serialization and restoration while the producing
+    process is alive. You can build token-only inputs by hand.
     """
 
     prompt_token_ids: List[int]

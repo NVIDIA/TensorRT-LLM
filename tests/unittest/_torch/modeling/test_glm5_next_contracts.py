@@ -525,14 +525,24 @@ def test_profiling_dummy_has_encoder_item_metadata(num_images: int) -> None:
 
 
 @pytest.mark.cpu_only
-def test_mixed_vision_batch_matches_single_items():
+@pytest.mark.parametrize(
+    "requests,max_patches,expected_calls",
+    [
+        ([("video",), ("image",), ("image",)], 64, 2),
+        ([("video",), ("video",)], 96, 1),
+        ([("video", "image"), ("image",)], 80, 1),
+    ],
+    ids=["split-at-budget", "two-videos", "video-first-mixed"],
+)
+def test_mixed_vision_batch_matches_single_items(requests, max_patches, expected_calls):
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
     from tensorrt_llm.inputs.multimodal import (
         MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
         MultimodalItemMetadata,
         MultimodalParams,
     )
 
-    max_patches = 64
+    processor = Glm5NextInputProcessor("unused", _config(), tokenizer=Mock())
 
     def encode_patches(pixel_values, grid_thw):
         assert len(pixel_values) <= max_patches
@@ -542,33 +552,61 @@ def test_mixed_vision_batch_matches_single_items():
     model = Glm5NextVisionModelBase.__new__(Glm5NextVisionModelBase)
     torch.nn.Module.__init__(model)
     model.model_config = SimpleNamespace(extra_attrs={"encoder_max_num_tokens": max_patches})
-    model.encode_batched = encode_patches
+    model.encode_batched = Mock(side_effect=encode_patches)
     params = []
-    for modality, grid, key in (
-        ("video", [2, 4, 6], "pixel_values_videos"),
-        ("image", [1, 4, 4], "pixel_values"),
-        ("image", [1, 2, 6], "pixel_values"),
-    ):
-        patches = grid[0] * grid[1] * grid[2]
-        params.append(
-            MultimodalParams(
-                multimodal_data={
-                    modality: {
-                        key: torch.arange(patches).reshape(-1, 1),
-                        f"{modality}_grid_thw": torch.tensor([grid]),
-                    },
-                    MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
-                        [(modality, 0)],
-                        encoder_token_lengths=[patches],
-                        output_embedding_lengths=[patches // 4],
-                    ),
-                }
+    expected = []
+    for request_idx, modalities in enumerate(requests):
+        data = {}
+        costs = []
+        for modality in modalities:
+            grid, key, patches = (
+                ([2, 4, 6], "pixel_values_videos", 48)
+                if modality == "video"
+                else ([1, 4, 4], "pixel_values", 16)
             )
+            pixels = torch.arange(patches).reshape(-1, 1) + request_idx * 100
+            data[modality] = {key: pixels, f"{modality}_grid_thw": torch.tensor([grid])}
+            costs.append(patches)
+            expected.append(pixels[::4] + grid[-1])
+        data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+            [(m, 0) for m in modalities], output_embedding_lengths=[n // 4 for n in costs]
         )
+        metadata = processor.get_mm_item_metadata([], data)
+        assert metadata is not None
+        metadata.validate()
+        assert metadata.encoder_token_lengths == tuple(costs)
+        data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = metadata
+        params.append(MultimodalParams(multimodal_data=data))
 
-    expected = torch.cat([model([item])[0] for item in params])
+    singletons = torch.cat([model([item])[0] for item in params])
+    model.encode_batched.reset_mock()
     (actual,) = model(params)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert model.encode_batched.call_count == expected_calls
+    torch.testing.assert_close(actual, singletons, rtol=0, atol=0)
+    torch.testing.assert_close(actual, torch.cat(expected), rtol=0, atol=0)
+
+
+@pytest.mark.cpu_only
+def test_vision_item_costs_follow_local_indices() -> None:
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
+    from tensorrt_llm.inputs.multimodal import (
+        MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+        MultimodalItemMetadata,
+    )
+
+    processor = Glm5NextInputProcessor("unused", _config(), tokenizer=Mock())
+    record = MultimodalItemMetadata([("video", 0), ("image", 1), ("image", 0)])
+    data = {
+        "image": {"image_grid_thw": torch.tensor([[1, 4, 4], [1, 2, 4]])},
+        "video": {"video_grid_thw": torch.tensor([[3, 2, 2]])},
+        MULTIMODAL_ENCODER_ITEM_METADATA_KEY: record,
+    }
+    metadata = processor.get_mm_item_metadata([], data)
+    assert metadata is not None
+    assert metadata.encoder_token_lengths == (12, 8, 16)
+
+    data["video"] = {}
+    assert processor.get_mm_item_metadata([], data) == record
 
 
 def _materialize_meta(module: torch.nn.Module) -> None:

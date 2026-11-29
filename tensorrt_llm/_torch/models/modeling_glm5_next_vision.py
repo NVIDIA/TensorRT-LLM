@@ -886,11 +886,16 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         mm_item_order: Optional[List[Dict[str, Any]]] = None,
     ) -> Optional[MultimodalItemMetadata]:
         metadata = super().get_mm_item_metadata(prompt_token_ids, multimodal_data, mm_item_order)
-        image = multimodal_data.get("image")
-        if metadata is not None and image and all(m == "image" for m, _ in metadata.item_refs):
-            costs = image["image_grid_thw"].prod(dim=-1).tolist()
+        if metadata is None or not metadata.item_refs:
+            return metadata
+        costs = {}
+        for modality in ("image", "video"):
+            bucket = multimodal_data.get(modality)
+            if bucket and (grid := bucket.get(f"{modality}_grid_thw")) is not None:
+                costs[modality] = grid.prod(dim=-1).tolist()
+        if all(0 <= i < len(costs.get(m, ())) for m, i in metadata.item_refs):
             return replace(
-                metadata, encoder_token_lengths=[costs[i] for _, i in metadata.item_refs]
+                metadata, encoder_token_lengths=[costs[m][i] for m, i in metadata.item_refs]
             )
         return metadata
 

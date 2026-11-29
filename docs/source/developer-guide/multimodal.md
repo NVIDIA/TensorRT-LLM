@@ -12,7 +12,7 @@ Multimodal preprocessing and execution share `MultimodalParams`, defined in
 |---|---|
 | `MultimodalParams.multimodal_data` | Processed model inputs, embeddings or shared-tensor handles, and model-specific auxiliary data. |
 | `MultimodalParams.item_metadata` | Reads the single `MultimodalItemMetadata` record in `multimodal_data`. |
-| `MultimodalItemMetadata` | Prompt-ordered item references, optional encoder costs and output row counts, and input partitions. |
+| `MultimodalItemMetadata` | Prompt-ordered item references, optional encoder costs and output lengths, and input partitions. |
 | `MultimodalItemPartition` | Describes one field's item axis and optional packed lengths, inside `item_metadata.input_partitions`. |
 | `MultimodalInput` | Hashes, prompt positions, and exact runs converted into existing C++ request fields. |
 | `MultimodalRuntimeData` | Derived information for the current LLM forward or prefill chunk. |
@@ -49,7 +49,7 @@ Execution paths retain their CUDA event synchronization responsibilities.
 
 Side-stream prefetch stages a request's encoder inputs, MRoPE positions, and
 embeddings on its own CUDA stream. Input preparation of the first chunk that
-reads them, through its multimodal rows or its MRoPE positions or delta, waits
+reads them, through its multimodal embeddings or its MRoPE positions or delta, waits
 for the prefetch event and calls `record_stream` on every CUDA tensor in the
 request's multimodal data. A chunk that reads none leaves the event on the
 request.
@@ -66,16 +66,16 @@ selection keeps them until the request's next chunk completes.
 `item_refs` identifies processed items by modality and modality-local index, in
 prompt order. A processed item is not necessarily one original media object or
 one tensor. Prompt token counts, physical encoder token costs, and output
-embedding rows are distinct quantities.
+embedding lengths are distinct quantities.
 
 Input preparation publishes the common record directly. The frontend's
 `mm_item_order` is consumed during preprocessing; execution reads only
-`item_metadata.item_refs`. Output row counts live in
+`item_metadata.item_refs`. Output lengths live in
 `item_metadata.output_embedding_lengths`. Admission, full-request and selected-item
 encoding, cache keys, and encoder output export all read the same record.
 The encoder-result boundary exports lengths as lists.
 
-Item refs, costs, and output rows are immutable tuples; the constructor also
+Item refs, costs, and output lengths are immutable tuples. The constructor also
 accepts lists. Encoder state references this record without copying its lengths.
 Producers fill input partitions before admission and validate contracts at
 producer/admission boundaries, avoiding repeated validation per forward.
@@ -119,14 +119,17 @@ Media that still need encoding must come from `LLM.preprocess()`.
 You can submit each result once, directly or after serialization and
 restoration while the producing process is alive, and build token-only
 inputs by hand. A full-request encoder can determine output lengths during
-forward. When grouped assembly uses the request's item record, it requires
-exact output lengths at admission. The standalone encoder also requires them
-at admission to export per-item embeddings.
+forward. When a model declares `mm_encoder_groups`, admission requires exact
+per-item output lengths for media that need encoding in those groups. Overrides
+of `validate_multimodal_request_data` should call
+`super().validate_multimodal_request_data(mm_data)` to keep this check. Models
+that derive item views from native inputs can build their groups inside
+`encode_multimodal_inputs`. The standalone encoder also requires exact output
+lengths at admission to export per-item embeddings.
 
-Unknown costs or row counts remain `None`. Common metadata does not enable item
-scheduling: models can supply order and output rows with
-`encoder_token_lengths=None` and keep full-request encoding. Model capability
-and configuration decide whether items are scheduled separately.
+Unknown costs or output lengths remain `None`. Models can supply item order and
+output lengths with `encoder_token_lengths=None` and keep full-request encoding.
+Model capability and configuration decide whether items are scheduled separately.
 
 Custom processors must use this common hook and type. The former
 `get_mm_encoder_item_metadata` hook, `MultimodalEncoderItemMetadata` tuple, and
@@ -135,13 +138,13 @@ Params order/length fallbacks have been removed.
 A processor that accepts caller-attached embeddings (`multi_modal_embeddings`)
 stores the same record in the `multimodal_data` that
 `_attach_multimodal_embeddings_impl` returns, under
-`MULTIMODAL_ENCODER_ITEM_METADATA_KEY`, with each item's attached rows as
-`output_embedding_lengths`. The wrapper keys each item by the content of those
-rows, by any metadata passed with them (such as Qwen-VL's `image_grid_thw`,
-which sets the item's positions), and by its `multi_modal_uuids` entry when one
+`MULTIMODAL_ENCODER_ITEM_METADATA_KEY`, with the number of attached embeddings
+per item in `output_embedding_lengths`. The wrapper keys each item by the content
+of its embeddings, any accompanying metadata (such as Qwen-VL's `image_grid_thw`,
+which sets the item's positions), and its `multi_modal_uuids` entry when one
 is given, so KV-cache reuse matches only identical embeddings. Attached
 requests fail for a processor that returns no record. Llama 4 is an exception
-for reuse: its forward does not drop the cached embedding rows, so a request
+for reuse because its forward keeps cached embeddings. A request
 that reuses the blocks of an identical attached image fails in
 `fuse_input_embeds` with a token-count mismatch.
 
@@ -157,15 +160,15 @@ encoder costs or inferring item axes from matching tensor sizes.
 
 | Capability | Required information |
 |---|---|
-| Common request metadata | `item_refs` in prompt order. Unknown encoder costs and output rows stay `None`. |
-| Grouped output assembly | Exact `output_embedding_lengths`; `EncoderGroup` needs them to split and reorder rows. |
-| Item scheduling | Exact positive `encoder_token_lengths`, output row counts, and an item-selection implementation. |
-| Persistent item caching | Output row counts and stable content/processor hashes. Partial hits also require correct item selection. |
+| Common request metadata | `item_refs` in prompt order. Unknown encoder costs and output lengths stay `None`. |
+| Grouped output assembly | Exact `output_embedding_lengths` to split and reorder embeddings. |
+| Item scheduling | Exact positive `encoder_token_lengths`, output lengths, and an item-selection implementation. |
+| Persistent item caching | Output lengths and stable content/processor hashes. Partial hits also require correct item selection. |
 
 Startup profiling calls `get_dummy_mm_data` directly, bypassing the normal
 processor wrapper. For grouped encoders, its returned data must include the
 common `MultimodalItemMetadata` record with item references and exact output
-row counts.
+lengths.
 
 For example, a processor for a full-request audio encoder can return:
 
@@ -173,12 +176,12 @@ For example, a processor for a full-request audio encoder can return:
 return MultimodalItemMetadata(
     item_refs=[("audio", 0)],
     encoder_token_lengths=None,
-    output_embedding_lengths=[num_output_rows],
+    output_embedding_lengths=[num_output_embeddings],
 )
 ```
 
 This supports output assembly without declaring schedulable encoder costs.
-If output row counts are unknown too, the model must resolve them before using
+If output lengths are unknown too, the model must resolve them before using
 grouped assembly or item caching. A model-specific full-request encoder can
 compute those counts from its result. Metadata alone never enables scheduling.
 
@@ -231,9 +234,9 @@ encoding if independent item execution is not possible. Separate audio and
 video references imply that either may be selected independently.
 
 Use `after_full_multimodal_embeddings` for request-level preparation after
-cache lookup or encoding. Its tensors are not always full-request tensors: a
-mixed batch containing item-scheduled chunk outputs already gathers active
-rows. Use `after_active_multimodal_embeddings` for row-dependent transforms,
+cache lookup or encoding. A mixed batch containing item-scheduled chunk outputs
+already gathers the active embeddings. Use `after_active_multimodal_embeddings`
+for transforms that depend on the active embeddings,
 such as splitting Qwen3-VL deepstack features, immediately before fusion.
 
 Model-specific auxiliary values belong in `multimodal_data`. Declare their

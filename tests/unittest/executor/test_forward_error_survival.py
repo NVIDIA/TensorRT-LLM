@@ -251,7 +251,9 @@ def test_grouped_admission_rejects_only_the_request_missing_lengths(groups):
     assert executor._fetch_and_activate_new_requests() == [valid]
     assert executor.active_requests == [valid]
     executor._handle_errors.assert_called_once_with(
-        "Encoder output requires per-item output lengths", requests=[bad], charge_budget=False
+        "The input processor did not return an item record with per-item output lengths",
+        requests=[bad],
+        charge_budget=False,
     )
 
 

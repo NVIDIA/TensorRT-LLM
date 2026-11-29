@@ -968,13 +968,14 @@ class MultimodalModelMixin:
 
         return module._apply(convert)
 
-    # Per-model registration of encoder-batching groups. Each `EncoderGroup`
-    # bundles a set of modalities that share one encoder call. Set as a class
-    # attribute or on `self` in `__init__` (when `encoder_fn` binds to instance
-    # methods). Consumers call the module-level `encode_multimodal_by_groups`
-    # with these groups; both the aggregated and mm-encoder-only paths share
-    # that helper so the ordering contract lives in one place.
     mm_encoder_groups: Sequence[EncoderGroup] = ()
+    """Groups of modalities that share an encoder call.
+
+    Inline and standalone encoders pass these groups to `encode_multimodal_by_groups`.
+    Set them on the class, or on the instance when `encoder_fn` binds to an instance method.
+    For media that need encoding in a declared group, request admission requires
+    exact per-item output lengths.
+    """
 
     def encode_multimodal_inputs(
         self,
@@ -997,7 +998,8 @@ class MultimodalModelMixin:
         `ValueError` to reject just this request. Conditions a model would
         reject inside `forward` belong here instead: a forward-time failure
         is handled batch-wide and fails every request scheduled alongside
-        the bad one. Declared encoder groups consume the request's item lengths.
+        the bad one. Overrides should call `super().validate_multimodal_request_data(mm_data)`
+        to retain the length check for declared encoder groups.
         """
         if mm_data.get("multimodal_embedding") is None and any(
             mm_data.get(modality) is not None
