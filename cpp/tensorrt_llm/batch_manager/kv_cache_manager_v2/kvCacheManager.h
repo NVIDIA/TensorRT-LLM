@@ -98,6 +98,8 @@ struct SparseCacheShape
     //! Sub-slots one page divides into. One when the life cycle has no fetch path, so the
     //! page and the unit coincide.
     int unitsPerPage = 1;
+    //! Whether a partially written unit is resident and written back each step.
+    bool includePartialUnits = false;
     //! Sparse buffers this life cycle has.
     int buffers = 0;
     //! Units a step selects per buffer.
@@ -183,13 +185,18 @@ public:
     //                       nullopt inherits the manager config default.
     // enableRequestStats:   collect request-local allocation and reuse statistics even when
     //                       manager-level statistics are disabled.
+    // optionalReuseMaxBacktrack: retain OPTIONAL candidates only within this distance of the REQUIRED prefix.
+    //                       Zero retains only the prefix endpoint; must be nonnegative.
     // inputTokens is a non-owning view; the caller must keep the underlying buffer alive for the
     // duration of the call (matching reads it but never stores it).
+    // inputKnownNoDigest: inputTokens hold no digest token (e.g. the zero-copy int32 path), so the reuse
+    // match may skip hashing; the sequence's text_only flag is unchanged.
     std::shared_ptr<KvCache> createKvCache(ReuseScope reuseScope = {}, TokenSpan inputTokens = {},
         std::optional<RequestIdType> id = std::nullopt, KvCache::PriorityCb priorityCb = {},
         std::optional<int> expectedPromptLength = std::nullopt, std::optional<bool> textOnly = std::nullopt,
-        bool enableRequestStats = false,
-        std::optional<executor::KvCacheRetentionConfig> retentionConfig = std::nullopt);
+        bool enableRequestStats = false, std::optional<executor::KvCacheRetentionConfig> retentionConfig = std::nullopt,
+        bool inputKnownNoDigest = false, std::optional<LocalityDomainId> localityDomainId = std::nullopt,
+        int optionalReuseMaxBacktrack = 0);
 
     //! Restore expired, unreferenced pages to the default retention priority.
     void refreshRetention();
@@ -201,12 +208,17 @@ public:
     // Defaults false (safe: the scanning path is taken).
     BlockRadixTree::ReuseMatch matchReuse(
         ReuseScope const& reuseScope, TokenSpan inputTokens, bool knownNoDigest = false) const;
-    int probeReuse(ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false) const;
+    // Matches under the shared lock. Once a remote level has failed, the first probe after it takes the exclusive lock
+    // to unlink that level's pages, as createKvCache does, so that no probe counts them.
+    int probeReuse(ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false);
+    // GPU-resident pages of the same match, counted per locality domain.
+    std::vector<int> probeReuseDomains(
+        ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false) const;
 
     // Read-only, advisory key of the first full block past the reusable prefix.
     // Uses the same fresh, window-aware match as probeReuse without acquiring pages.
     std::optional<BlockKey> probeFirstNewBlockKey(
-        ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false) const;
+        ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false);
 
     // ---- Memory pool queries -----------------------------------------------
 
@@ -247,6 +259,10 @@ public:
     // ---- Query / info ------------------------------------------------------
 
     int tokensPerBlock() const noexcept;
+    int numLocalityDomains() const noexcept;
+    // Contiguous mapped extents of a buffer as (address, page count) pairs. A single pair unless
+    // the GPU tier is localized, whose pools are mapped in interleaved per-domain chunks.
+    std::vector<std::pair<MemAddress, size_t>> getMappedBufferViews(LayerId layerId, DataRole role) const;
     bool enablePartialMatch() const noexcept;
 
     // Partial commit is independent of partial matching so beam search can
@@ -458,6 +474,20 @@ public:
         return _sparseCacheShape(lifeCycle).unitsPerPage;
     }
 
+    //! Tokens in one selection unit of this life cycle's sparse cache: tokens_per_block
+    //! divided by sparseCacheUnitsPerPage.
+    [[nodiscard]] int sparseCacheUnitTokens(LifeCycleId lifeCycle) const noexcept
+    {
+        return config().tokensPerBlock / sparseCacheUnitsPerPage(lifeCycle);
+    }
+
+    //! Whether this life cycle's sparse cache holds a growing unit before it is complete,
+    //! restoring its prefix on reservation and writing back appended tokens on flush.
+    [[nodiscard]] bool sparseCacheIncludesPartialUnits(LifeCycleId lifeCycle) const noexcept
+    {
+        return _sparseCacheShape(lifeCycle).includePartialUnits;
+    }
+
     //! Sparse buffers this life cycle has, one per (layer, role). Cells and cold-page
     //! offsets are per buffer, so this is what the copy walks.
     //!
@@ -567,6 +597,13 @@ public:
     friend class Batch;
 
 private:
+    //! Unlink the committed pages of newly failed remote levels from the radix tree, so that no new match reads them;
+    //! a request still holding such a page fails its next resume (RemoteMemError). Caller holds the exclusive lock.
+    void _unlinkPagesOfFailedRemoteLevels();
+    //! _unlinkPagesOfFailedRemoteLevels() under the exclusive lock if a remote client failed since the last unlink; for
+    //! the probes, which otherwise match under the shared lock. Without a failure it reads only atomics.
+    void _unlinkPagesIfARemoteLevelFailed();
+
     //! Units a step selects per buffer of this life cycle. The cache must hold a whole
     //! selection on top of everything in flight, so this is what the in-flight headroom is
     //! measured against.
@@ -721,6 +758,8 @@ private:
     std::shared_ptr<EventSink> mEventSink;
     std::shared_ptr<StorageManager> mStorage;
     std::shared_ptr<BlockRadixTree> mRadixTree;
+    //! StorageManager::numFailedRemoteClients() as of the last _unlinkPagesOfFailedRemoteLevels().
+    std::atomic<size_t> mNumFailedRemoteClientsUnlinked{0};
 
     // Weak references to all living KvCaches.
     std::set<KvCache*> mLivingKvCaches;

@@ -3,8 +3,9 @@
 
 """MXFP8 GEMM implementations with explicit, externally selected tactics.
 
-Every candidate accumulates each output over K in one sequential FP32 pass and rounds once, so all
-tactics return the same bits for the same inputs and an output row never depends on the other rows.
+Candidates accumulate over K in FP32 without split-K. The SM107 native backend can differ from
+the Blackwell backends at BF16 rounding boundaries; its accuracy contract is the MXFP8 operator
+tolerance against dequantized operands, rather than equality to another backend's output bytes.
 """
 
 from functools import lru_cache
@@ -12,9 +13,17 @@ from typing import ClassVar
 
 import torch
 
+from tensorrt_llm import _jit_share as jit_share
 from tensorrt_llm.logger import logger
 
-from ..autotuner import AutoTuner, OptimizationProfile, TunableRunner, TuningConfig
+from ..autotuner import (
+    AutoTuner,
+    BuildStrategy,
+    DistributedTuningStrategy,
+    OptimizationProfile,
+    TunableRunner,
+    TuningConfig,
+)
 from ..modules.mxfp8_swapab import MXFP8SwapABGemmRunner
 
 MXFP8_DEFAULT_BACKENDS = (
@@ -23,18 +32,70 @@ MXFP8_DEFAULT_BACKENDS = (
     "cutedsl_swap_ab",
     "trtllm_cutlass",
 )
+_MXFP8_SUPPORTED_BACKENDS = (*MXFP8_DEFAULT_BACKENDS, "cutedsl_sm107")
 # Decode-graph GEMMs read their weights from HBM on every use: profile with a cold L2.
 _COLD_L2_FLUSH_BYTES = 256 << 20  # 256 MiB
 
 
 def validate_mxfp8_backends(backends: tuple[str, ...]) -> tuple[str, ...]:
     """Validate and canonicalize the ordered MXFP8 candidate list."""
-    if not backends or any(backend not in MXFP8_DEFAULT_BACKENDS for backend in backends):
+    if not backends or any(backend not in _MXFP8_SUPPORTED_BACKENDS for backend in backends):
         raise ValueError(
             f"Invalid MXFP8 allowed backends {backends!r}; "
-            f"expected a nonempty subset of {MXFP8_DEFAULT_BACKENDS!r}"
+            f"expected a nonempty subset of {_MXFP8_SUPPORTED_BACKENDS!r}"
         )
     return tuple(dict.fromkeys(backends))
+
+
+def _max_active_clusters(kernel_key: object) -> int | None:
+    """The persistent grid FlashInfer compiles a CuTe DSL MXFP8 GEMM kernel for: the max active
+    clusters of its launch cluster (``cluster_shape_mn`` times split-K) on this process's GPU,
+    which the SMs that ``cute_dsl_utils.sm_reserve()`` keeps out lower. None for a key of
+    another layout than FlashInfer 0.7's ``(sf_vec_size, mma_tiler_mn, cluster_shape_mn,
+    swap_ab, use_prefetch, enable_pdl, out_dtype, split_k_slices)``."""
+    if not (isinstance(kernel_key, tuple) and len(kernel_key) == 8):
+        return None
+    cluster_shape_mn, split_k = kernel_key[2], kernel_key[-1]
+    if not (
+        isinstance(cluster_shape_mn, tuple)
+        and len(cluster_shape_mn) == 2
+        and all(isinstance(v, int) for v in (*cluster_shape_mn, split_k))
+    ):
+        return None
+    from flashinfer.cute_dsl.utils import get_max_active_clusters
+
+    return get_max_active_clusters(cluster_shape_mn[0] * cluster_shape_mn[1] * split_k)
+
+
+class _FlashInferKernelCache(jit_share.SharedKernelCache):
+    """FlashInfer's CuTe DSL MXFP8 GEMM kernels, shared like a runner's ``kernel_cache``.
+
+    Keys are ``(device index, kernel key)`` and values ``(kernel, max active clusters)``. A kernel
+    is compiled for the max active clusters of its launch cluster on its device
+    (:func:`_max_active_clusters`), which depend on the device's SMs and on the SMs a process
+    reserves: it is named by that count rather than by the device's index, and one exported for
+    another count is neither exported nor loaded.
+    """
+
+    def _shared_text(self, key: object) -> str | None:
+        if not (isinstance(key, tuple) and len(key) == 2 and isinstance(key[0], int)):
+            return None
+        clusters = _max_active_clusters(key[1])
+        if clusters is None:
+            return None
+        return super()._shared_text((clusters, key[1]))
+
+    def _export(self, key: tuple, value: tuple, obj: str, name: str, meta: str) -> None:
+        kernel, clusters = value
+        if clusters != _max_active_clusters(key[1]):
+            raise ValueError(f"compiled for {clusters} active clusters, not this name's")
+        jit_share._export_kernel(kernel, obj, name, meta, extra=clusters)
+
+    def _load(self, key: tuple, obj: str, name: str, meta: str) -> tuple:
+        clusters = jit_share._exported_extra(meta)
+        if clusters != _max_active_clusters(key[1]):
+            raise ValueError(f"exported for {clusters} active clusters")
+        return jit_share._load_kernel(obj, name, meta), clusters
 
 
 @lru_cache
@@ -160,13 +221,94 @@ class TrtllmMXFP8GemmRunner(TunableRunner):
         return self._native().forward([*inputs, alpha], tactic=tactic)
 
 
-class MXFP8GemmUnifiedRunner(TunableRunner):
-    """Compare concrete FlashInfer, TensorRT-LLM CUTLASS and Swap-AB configurations in one tuner."""
+class Sm107MXFP8GemmRunner(TunableRunner):
+    """Expose the native prefill tile for the SM107 CSA2 O-B projection."""
 
-    # Graph warmup visits each capture shape; cache and profiling use that exact M.
-    tuning_config = TuningConfig(cold_l2_flush_bytes=_COLD_L2_FLUSH_BYTES)
-    # Expose JIT participation so loaded winners are primed before graph capture.
-    kernel_cache: ClassVar[dict] = MXFP8SwapABGemmRunner.kernel_cache
+    _ALPHA: ClassVar[dict] = {}
+
+    def __init__(self, output_dtype: torch.dtype):
+        self.output_dtype = output_dtype
+
+    def unique_id(self) -> tuple:
+        return (self.output_dtype,)
+
+    def _supports(self, inputs: list[torch.Tensor]) -> bool:
+        act, act_scale, weight, weight_scale = inputs
+        return (
+            self.output_dtype == torch.bfloat16
+            and act.is_cuda
+            and act.ndim == weight.ndim == 2
+            and 1024 <= act.shape[0] <= 2048
+            and tuple(weight.shape) == (5120, 8192)
+            and act.shape[1] == 8192
+            and act.dtype == weight.dtype == torch.float8_e4m3fn
+            and act_scale.dtype == weight_scale.dtype == torch.uint8
+            and act_scale.numel() == ((act.shape[0] + 127) // 128) * 128 * 256
+            and weight_scale.numel() == 5120 * 256
+            and all(t.device == act.device and t.is_contiguous() for t in inputs)
+            and torch.cuda.get_device_capability(act.device) == (10, 7)
+        )
+
+    def _prepare(self, inputs: list[torch.Tensor]):
+        from .cute_dsl_custom_ops import CuteDSLMXFP8RubinLinear
+
+        act, act_scale, weight, weight_scale = inputs
+        alpha = self._ALPHA.get(act.device.index)
+        if alpha is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("Run the SM107 MXFP8 GEMM before CUDA graph capture")
+            alpha = self._ALPHA[act.device.index] = torch.ones(
+                1, dtype=torch.float32, device=act.device
+            )
+        return CuteDSLMXFP8RubinLinear(self.output_dtype), [
+            act,
+            weight,
+            act_scale,
+            weight_scale,
+            alpha,
+        ]
+
+    def get_valid_tactics(
+        self, inputs: list[torch.Tensor], profile: OptimizationProfile | None, **kwargs
+    ) -> list:
+        if not self._supports(inputs):
+            return []
+        from . import cute_dsl_custom_ops
+
+        if not hasattr(cute_dsl_custom_ops, "CuteDSLMXFP8RubinLinear"):
+            return []
+        from .cute_dsl_custom_ops import _mxfp8_prefill_tactic_sm107
+
+        runner, prepared = self._prepare(inputs)
+        tactic = _mxfp8_prefill_tactic_sm107(runner, prepared)
+        return [tactic] if tactic is not None else []
+
+    def forward(self, inputs: list[torch.Tensor], tactic=-1) -> torch.Tensor:
+        if not self._supports(inputs):
+            raise ValueError("SM107 MXFP8 O-B GEMM does not support these inputs")
+        if tactic == -1:
+            tactics = self.get_valid_tactics(inputs, None)
+            if not tactics:
+                raise ValueError("SM107 MXFP8 O-B GEMM does not support these inputs")
+            tactic = tactics[0]
+        runner, prepared = self._prepare(inputs)
+        return runner(prepared, tactic=tactic)
+
+
+class MXFP8GemmUnifiedRunner(TunableRunner):
+    """Compare explicit FlashInfer, CUTLASS, Swap-AB and SM107 tactics in one tuner."""
+
+    # Graph warmup visits each capture shape; cache and profiling use that exact M. The ranks of
+    # the tuning group time a share of the tactics each, and compile each FlashInfer CuTe DSL kernel
+    # once when they share JIT builds (share_library_kernel_caches). The swap-AB CuTe DSL tiles
+    # stay in mxfp8_swapab's cache: every rank that runs one compiles it.
+    tuning_config = TuningConfig(
+        cold_l2_flush_bytes=_COLD_L2_FLUSH_BYTES,
+        distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL,
+        build_strategy=BuildStrategy.SHARED,
+    )
+    # Its tactics compile on their first run: loaded winners are primed before graph capture.
+    primes_cached_tactics: ClassVar[bool] = True
 
     def __init__(
         self, output_dtype: torch.dtype, allowed_backends: tuple[str, ...] = MXFP8_DEFAULT_BACKENDS
@@ -179,6 +321,8 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
                 if backend == "cutedsl_swap_ab"
                 else TrtllmMXFP8GemmRunner(output_dtype)
                 if backend == "trtllm_cutlass"
+                else Sm107MXFP8GemmRunner(output_dtype)
+                if backend == "cutedsl_sm107"
                 else FlashInferMXFP8GemmRunner(output_dtype, backend)
             )
             for backend in self.allowed_backends
@@ -186,6 +330,21 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
 
     def unique_id(self) -> tuple:
         return (self.output_dtype, self.allowed_backends)
+
+    @classmethod
+    def share_library_kernel_caches(cls) -> None:
+        """Share FlashInfer's cache of CuTe DSL MXFP8 kernels across the processes that share JIT
+        builds (``jit_share.share_kernel_caches``)."""
+        try:
+            import flashinfer
+            from flashinfer.gemm import gemm_base
+        except ImportError:
+            return
+        cache = getattr(gemm_base, "_CUTE_DSL_MM_MXFP8_KERNEL_CACHE", None)
+        if isinstance(cache, dict) and not isinstance(cache, jit_share.SharedKernelCache):
+            gemm_base._CUTE_DSL_MM_MXFP8_KERNEL_CACHE = _FlashInferKernelCache(
+                f"flashinfer-{flashinfer.__version__}.mm_mxfp8.cute_dsl", cache
+            )
 
     def get_valid_tactics(
         self, inputs: list[torch.Tensor], profile: OptimizationProfile | None, **kwargs
@@ -201,7 +360,7 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
             for backend, runner in self.runners.items():
                 supported = (
                     bool(runner.get_valid_tactics(inputs, None))
-                    if backend in ("cutedsl_swap_ab", "trtllm_cutlass")
+                    if backend in ("cutedsl_swap_ab", "trtllm_cutlass", "cutedsl_sm107")
                     else runner._supports(inputs)
                 )
                 if supported:
@@ -213,7 +372,11 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
 
 def agree_mxfp8_tactics(custom_op: str) -> None:
     """Make the tuner's tensor-parallel ranks hold the tactics most of them chose for ``custom_op``
-    and the MXFP8 quantizer tuned with it, since a step waits for its slowest rank. Collective."""
+    and the MXFP8 quantizer tuned with it, since a step waits for its slowest rank. Collective.
+
+    The GEMM's PARALLEL tuning already left every rank of the group the fastest entry of each
+    profile that all of them tuned; the vote settles the quantizer, which each rank tunes on its
+    own, and any GEMM profile only some ranks tuned."""
     from .torch_custom_ops import _MXFP8_QUANTIZE_AUTOTUNED_OP
 
     changed = AutoTuner.get().post_tune_merge_tactics(

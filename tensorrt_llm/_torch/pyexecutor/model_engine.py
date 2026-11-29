@@ -31,7 +31,7 @@ from ..compilation.backend import Backend
 from ..distributed import Distributed
 from ..models.checkpoints.base_checkpoint_loader import BaseCheckpointLoader
 from ..models.modeling_multimodal_mixin import MultimodalModelMixin
-from ..models.modeling_utils import DecoderModelForCausalLM, timing_metric
+from ..models.modeling_utils import DecoderModelForCausalLM, _is_builtin_model_class, timing_metric
 from ..moe.fused_moe.moe_comm_timeout_guard import set_moe_comm_warmup
 from ..moe.fused_moe.moe_load_balancer import BaseMoeLoadBalancer
 from ..route_capture import ROUTE_CAPTURE_ATTR, RouteCapture
@@ -44,6 +44,7 @@ from .engine.lora import resolve_lora_owner
 from .engine.model_setup import (
     apply_torch_compile,
     compile_model,
+    configure_autotuner_nvmmh,
     create_model_loader,
     init_process_setup,
     prepare_loaded_model,
@@ -54,7 +55,9 @@ from .engine.model_setup import (
 )
 from .engine.multimodal import (
     MultimodalItemScheduler,
+    check_layer_registries_in_language_model,
     is_multimodal,
+    keeps_text_prefill_body,
     mm_encoder_cache_enabled,
     setup_mm_encoder_attn_metadata,
     setup_mm_encoder_cuda_graphs,
@@ -63,29 +66,41 @@ from .engine.multimodal import (
 from .engine.runners import resolve_runner_type
 from .engine.runners.common import make_scheduled_inputs, resolve_mrope_position_deltas_cache
 from .engine.runners.decoder import DecoderRunner, DecoderRunnerConfig
-from .engine.runners.encoder import EncoderConfig, EncoderRunner, resolve_scheduled_encoder_args
+from .engine.runners.encoder import EncoderConfig
 from .engine.runners.encoder_decoder import EncoderDecoderRunner, EncoderDecoderRunnerConfig
 from .engine.runners.interface import ModelRunner, ScheduledInputs, ScheduledModelRunner
-from .engine.runners.mm_encoder import MultimodalEncoderRunner
 from .guided_decoder import CapturableGuidedDecoder
 from .llm_request import LlmRequest
-from .model_loader import ModelLoader
+from .model_loader import ModelLoader, release_localized_moe_weights
 from .resource_manager import ResourceManager, ResourceManagerType
+from .runtime_hooks import runtime_hooks_of
 from .sampler import SampleStateTensors
 from .scheduler import ScheduledRequests
 
 
-def _spec_decode_fast_paths(model: torch.nn.Module) -> bool:
-    """``spec_decode_fast_paths`` of the language model (the model itself, or a
-    multimodal model's language model): the one-engine speculative language
-    model's, or that of a model that builds its own speculative branch, such as
-    a Modeling V2 target; False for a model that does not set it."""
+def _language_model_flag(model: torch.nn.Module, name: str) -> bool:
+    """Boolean attribute ``name`` of the language model (the model itself, or a
+    multimodal model's language model); False for a model that does not set it."""
     if isinstance(model, MultimodalModelMixin):
         try:
             model = model.language_model
         except NotImplementedError:
             return False
-    return bool(getattr(model, "spec_decode_fast_paths", False))
+    return bool(getattr(model, name, False))
+
+
+def _spec_decode_fast_paths(model: torch.nn.Module) -> bool:
+    """``spec_decode_fast_paths`` of the language model: the one-engine
+    speculative language model's, or that of a model that builds its own
+    speculative branch, such as a Modeling V2 target."""
+    return _language_model_flag(model, "spec_decode_fast_paths")
+
+
+def _spec_samples_sharded_temperature(model: torch.nn.Module) -> bool:
+    """Whether the language model's one-engine spec worker draws temperature-only
+    target tokens on the LM head's vocab shard
+    (``SpecDecOneEngineForCausalLM.spec_samples_sharded_temperature``)."""
+    return _language_model_flag(model, "spec_samples_sharded_temperature")
 
 
 # Refit only needs the compile wrapper removed before weights are loaded: the
@@ -146,7 +161,10 @@ class ModelEngine:
             model_weights_restore_mode=model_weights_restore_mode,
         )
         if not self.model.model_config.is_generation:
-            self.llm_args = resolve_scheduled_encoder_args(self.llm_args)
+            raise ValueError(
+                "Non-generation models run through ScheduledEncoderExecutor, which does not "
+                "use ModelEngine."
+            )
         self._validate_breakable_cuda_graph_compatibility()
         self._init_from_model()
         self._size_cuda_graphs()
@@ -171,6 +189,7 @@ class ModelEngine:
                 "encode_only models run through EncoderExecutor, which does not use ModelEngine."
             )
         init_process_setup(mapping, dist)
+        configure_autotuner_nvmmh(llm_args)
 
         (
             max_beam_width,
@@ -281,6 +300,7 @@ class ModelEngine:
         else:
             self.model = model
         self.spec_decode_fast_paths = _spec_decode_fast_paths(self.model)
+        self.spec_samples_sharded_temperature = _spec_samples_sharded_temperature(self.model)
 
     def _init_from_model(self) -> None:
         """Copy the loaded model's facts onto the engine, rewriting the requested
@@ -448,13 +468,7 @@ class ModelEngine:
 
         self.attn_backend = resolve_attention_backend(self.model, self.llm_args)
 
-        runner_cls = resolve_runner_type(self.model, self.llm_args)
-        if self.is_spec_decode and issubclass(runner_cls, (MultimodalEncoderRunner, EncoderRunner)):
-            raise ValueError(
-                f"{runner_cls.__name__} does not support speculative decoding; "
-                "pooling and multimodal encoder models must not set "
-                "speculative_config."
-            )
+        runner_cls = resolve_runner_type(self.model)
 
         if self.is_spec_decode:
             update_spec_config_from_loaded_model(self.spec_config, self.model)
@@ -485,25 +499,8 @@ class ModelEngine:
 
     def _initialize_runner(self, runner_cls: type[ModelRunner]) -> ModelRunner:
         assert self._model_caller is not None
-        if issubclass(runner_cls, EncoderRunner):
-            return runner_cls.create(
-                self.model,
-                llm_args=self.llm_args,
-                mapping=self.mapping,
-                dist=self.dist,
-                max_batch_size=self.batch_size,
-                max_num_tokens=self.max_num_tokens,
-                max_seq_len=self.max_seq_len,
-                max_beam_width=self.max_beam_width,
-                model_caller=self._model_caller,
-                attention_backend=self.attn_backend,
-                attention_runtime_features=self.attn_runtime_features,
-                moe_load_balancer=self.moe_load_balancer,
-            )
         if issubclass(runner_cls, EncoderDecoderRunner):
             return self._initialize_encoder_decoder_runner(runner_cls)
-        if issubclass(runner_cls, MultimodalEncoderRunner):
-            return runner_cls.create(self.model, moe_load_balancer=self.moe_load_balancer)
         if issubclass(runner_cls, DecoderRunner):
             return self._initialize_decoder_runner(runner_cls)
         raise TypeError(
@@ -543,6 +540,8 @@ class ModelEngine:
     def _decoder_runner_config(
         self, config_cls: type[DecoderRunnerConfig] = DecoderRunnerConfig, **extra_fields: Any
     ) -> DecoderRunnerConfig:
+        from ._util import is_disagg_enabled
+
         return config_cls(
             max_batch_size=self.batch_size,
             max_num_tokens=self.max_num_tokens,
@@ -591,7 +590,11 @@ class ModelEngine:
                 and self.model.samples_from_vocab_shards
             ),
             spec_decode_fast_paths=self.spec_decode_fast_paths,
+            spec_samples_sharded_temperature=self.spec_samples_sharded_temperature,
+            guided_decoding_enabled=self.llm_args.guided_decoding_backend is not None,
             watermark_config=self.llm_args.watermark_config,
+            is_disagg=is_disagg_enabled(self.llm_args.cache_transceiver_config),
+            steady_decode_prepare=runtime_hooks_of(self.model).steady_decode_prepare,
             **extra_fields,
         )
 
@@ -626,6 +629,11 @@ class ModelEngine:
         )
 
     @property
+    def uses_torch_compile(self) -> bool:
+        """Whether the model forward runs under torch.compile."""
+        return self._torch_compile_backend is not None
+
+    @property
     def attn_metadata(self) -> AttentionMetadata | None:
         if isinstance(self._runner, DecoderRunner):
             return self._runner.attn_metadata
@@ -657,6 +665,11 @@ class ModelEngine:
     def cuda_graph_padding_enabled(self) -> bool:
         """Return whether decode graph batches are padded to capture sizes."""
         return self._cuda_graph_padding_enabled
+
+    @property
+    def steady_mtp_reads_output_rows(self) -> bool:
+        """Whether the steady MTP prepare reads the previous step's output rows (``steady_decode_prepare``)."""
+        return isinstance(self._runner, DecoderRunner) and self._runner.steady_mtp_reads_output_rows
 
     @property
     def _dspark_confidence_enabled(self) -> bool:
@@ -903,18 +916,48 @@ class ModelEngine:
         if self.llm_args.prefill_cuda_graph_backend != PrefillCudaGraphBackend.BREAKABLE:
             return
 
-        if isinstance(self.model, DecoderModelForCausalLM):
+        if keeps_text_prefill_body(self.model, self.llm_args.disable_mm_encoder):
             return
         decoder_model = getattr(self.model, "llm", None)
         if (
-            self.llm_args.disable_mm_encoder
-            and isinstance(decoder_model, DecoderModelForCausalLM)
-            and getattr(self.model, "mm_encoder", None) is None
+            isinstance(decoder_model, DecoderModelForCausalLM)
+            and getattr(self.model, "supports_prefill_cuda_graph", False) is True
         ):
             return
-        if isinstance(self.model, MultimodalModelMixin) or isinstance(
-            self.input_processor, BaseMultimodalInputProcessor
-        ):
+        if isinstance(self.model, MultimodalModelMixin):
+            try:
+                language_model = self.model.language_model
+            except NotImplementedError:
+                language_model = None
+            if not isinstance(language_model, DecoderModelForCausalLM):
+                raise ValueError(
+                    "breakable prefill CUDA graph supports multimodal models only with a "
+                    "DecoderModelForCausalLM language_model"
+                )
+            if self.mapping.pp_size > 1:
+                raise ValueError(
+                    "breakable prefill CUDA graph supports multimodal models only with a "
+                    "single pipeline stage"
+                )
+            if not self.model.supports_multimodal_breakable_cuda_graph:
+                raise ValueError(
+                    f"breakable prefill CUDA graph does not support {type(self.model).__name__}. "
+                    "Use eager prefill"
+                )
+            decoder_cls = type(language_model)
+            if not _is_builtin_model_class(decoder_cls):
+                wrapper_cls = type(self.model)
+                if _is_builtin_model_class(wrapper_cls) or (
+                    "supports_multimodal_breakable_cuda_graph" not in vars(wrapper_cls)
+                ):
+                    raise ValueError(
+                        f"{decoder_cls.__name__} comes from a custom module. Set "
+                        "supports_multimodal_breakable_cuda_graph = True on your own wrapper "
+                        "class to use breakable prefill CUDA graph, or use eager prefill"
+                    )
+            check_layer_registries_in_language_model(self.model, language_model)
+            return
+        if isinstance(self.input_processor, BaseMultimodalInputProcessor):
             raise ValueError("breakable prefill CUDA graph does not support multimodal models")
 
     def forward_multimodal_encoder_items(
@@ -981,6 +1024,8 @@ class ModelEngine:
         self._mm_item_scheduler = None
         self._lora_model = None
         self._lora_owner = None
+        if self.model is not None:
+            release_localized_moe_weights(self.model)
         self.model = None
         self.input_processor = None
         release_gc()
