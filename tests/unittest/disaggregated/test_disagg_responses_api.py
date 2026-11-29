@@ -44,6 +44,7 @@ from tensorrt_llm.executor.utils import context_length_exceeded_message
 from tensorrt_llm.llmapi.disagg_utils import DisaggServerConfig
 from tensorrt_llm.serve import openai_disagg_server, responses_utils
 from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
+from tensorrt_llm.serve.middleware.arrival_time import ServerArrivalTimeMiddleware
 from tensorrt_llm.serve.openai_client import _encode_request_body
 from tensorrt_llm.serve.openai_disagg_server import OpenAIDisaggServer
 from tensorrt_llm.serve.openai_disagg_service import (
@@ -64,7 +65,6 @@ from tensorrt_llm.serve.openai_protocol import (
 )
 from tensorrt_llm.serve.responses_utils import (
     ResponsesStreamingProcessor,
-    ServerArrivalTimeMiddleware,
     create_response_non_store,
     finish_reason_mapping,
     responses_done_generator,
