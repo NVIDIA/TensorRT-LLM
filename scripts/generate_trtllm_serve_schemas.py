@@ -644,33 +644,16 @@ def generate_disagg_schema() -> dict:
 
 def generate_visual_gen_schema() -> dict:
     """Describe the separate VisualGen engine-args YAML file."""
-    from tensorrt_llm.visual_gen.args import VisualGenArgs
+    from tensorrt_llm.visual_gen.args import QuantAttentionConfig, VisualGenArgs
 
     schema = _schema_for(VisualGenArgs)
     # Validation reads `algorithm` before choosing a branch of quant_attention_config: a mapping
     # that names it is the config of that algorithm, one without it a QuantAttentionConfig.
-    # Require it on the branches that define it; the definitions keep their Python defaults.
+    # Require it on the other branches; the definitions keep their Python defaults.
     quant_attention = schema["$defs"]["AttentionConfig"]["properties"]["quant_attention_config"]
     for branch in quant_attention["anyOf"][0]["oneOf"]:
-        name = branch["$ref"].rsplit("/", 1)[-1]
-        if "algorithm" in schema["$defs"][name]["properties"]:
+        if branch["$ref"].rsplit("/", 1)[-1] != QuantAttentionConfig.__name__:
             branch["required"] = ["algorithm"]
-    # AttentionConfig._validate_quant_attention_config() for VC-Attention: the block sizes stay at
-    # their defaults of 0 or are exactly those of the recipe, (0, 0, 1) for bf16 Q/K (the default)
-    # and (128, 128, 1) for fp8 Q/K.
-    names = ("q_block_size", "k_block_size", "v_block_size")
-
-    def block_sizes(*values: int) -> dict:
-        return {
-            "properties": {name: {"const": value} for name, value in zip(names, values)},
-            "required": [name for name, value in zip(names, values) if value],
-        }
-
-    fp8_qk = _is_set_to("qk_dtype", {"const": "fp8"})
-    schema["$defs"]["VCAttentionConfig"]["allOf"] = [
-        {"if": fp8_qk, "then": {"anyOf": [block_sizes(0, 0, 0), block_sizes(128, 128, 1)]}},
-        {"if": {"not": fp8_qk}, "then": {"anyOf": [block_sizes(0, 0, 0), block_sizes(0, 0, 1)]}},
-    ]
     return schema
 
 

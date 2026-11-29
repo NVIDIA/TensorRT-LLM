@@ -583,23 +583,15 @@
     },
     "QuantAttentionConfig": {
       "additionalProperties": false,
-      "description": "Attention quantization recipe (TRTLLM / CUDNN / FLASHINFER / CUTEDSL backends).\n\nSpecifies Q/K and V quantization formats and their optional block sizes.\n\nBare QuantAttentionConfig() uses the Qk16Pv8 defaults. Recipe validity is\nbackend-specific; FLASHINFER supports block-scaled MXFP8 or NVFP4 Q/K with FP8 V\non SM100/SM103, or NVFP4 Q/K/V on SM120/SM121. An algorithm with options of its own has\na config of its own, selected by ``algorithm``. Unsupported recipes are rejected by\nAttentionConfig's validator with a ValueError.",
+      "description": "Attention quantization recipe (TRTLLM / CUDNN / FLASHINFER / CUTEDSL backends).\n\nSpecifies Q/K and V quantization formats and the granularity of the V scale.\n\nBare QuantAttentionConfig() uses the Qk16Pv8 defaults. Recipe validity is\nbackend-specific; FLASHINFER supports block-scaled MXFP8 or NVFP4 Q/K with FP8 V\non SM100/SM103, or NVFP4 Q/K/V on SM120/SM121. An algorithm with options of its own has\na config of its own, selected by ``algorithm``. Unsupported recipes are rejected by\nAttentionConfig's validator with a ValueError.",
       "properties": {
-        "k_block_size": {
-          "const": 0,
-          "default": 0,
-          "description": "Number of K tokens per SageAttention quantization block; 0 otherwise.",
+        "algorithm": {
+          "const": "default",
+          "default": "default",
+          "description": "Quantized attention algorithm discriminator; a config without one is this recipe.",
           "status": "prototype",
-          "title": "K Block Size",
-          "type": "integer"
-        },
-        "q_block_size": {
-          "const": 0,
-          "default": 0,
-          "description": "Number of Q tokens per SageAttention quantization block; 0 otherwise.",
-          "status": "prototype",
-          "title": "Q Block Size",
-          "type": "integer"
+          "title": "Algorithm",
+          "type": "string"
         },
         "qk_dtype": {
           "default": "bf16",
@@ -615,14 +607,6 @@
           "title": "Qk Dtype",
           "type": "string"
         },
-        "v_block_size": {
-          "default": 0,
-          "description": "V quantization block size on the hidden dimension; 0 uses one tensor-wide V scale.",
-          "minimum": 0,
-          "status": "prototype",
-          "title": "V Block Size",
-          "type": "integer"
-        },
         "v_dtype": {
           "default": "fp8",
           "description": "V quantization format. fp8 is the 8-bit floating-point element format; mxfp8 and nvfp4 are block-scaled formats.",
@@ -633,6 +617,17 @@
           ],
           "status": "prototype",
           "title": "V Dtype",
+          "type": "string"
+        },
+        "v_scale": {
+          "default": "per_tensor",
+          "description": "Granularity of the V scale. per_tensor uses one V scale; per_channel one scale per head and channel, with the mxfp8 and nvfp4 Q/K recipes of the CUTEDSL backend.",
+          "enum": [
+            "per_tensor",
+            "per_channel"
+          ],
+          "status": "prototype",
+          "title": "V Scale",
           "type": "string"
         }
       },
@@ -832,7 +827,7 @@
     },
     "SageAttentionConfig": {
       "additionalProperties": false,
-      "description": "SageAttention recipe of the TRTLLM backend (``algorithm: sage_attention``).\n\nQ/K are quantized to int8 or fp8 with one scale per token block per head, V to fp8 with\nv_block_size elements per scale along the hidden dimension. Supported on Hopper (SM90)\nand Blackwell (SM100, SM103), with a recipe table per architecture.",
+      "description": "SageAttention recipe of the TRTLLM backend (``algorithm: sage_attention``).\n\nQ/K are quantized to int8 or fp8 with one scale per token block per head, V to fp8 with\none scale per head and channel. Supported on Hopper (SM90) and Blackwell (SM100, SM103),\nwith a recipe table per architecture.",
       "properties": {
         "algorithm": {
           "const": "sage_attention",
@@ -882,14 +877,6 @@
           "status": "prototype",
           "title": "Smooth V",
           "type": "boolean"
-        },
-        "v_block_size": {
-          "default": 1,
-          "description": "V quantization block size on the hidden dimension.",
-          "minimum": 1,
-          "status": "prototype",
-          "title": "V Block Size",
-          "type": "integer"
         },
         "v_dtype": {
           "const": "fp8",
@@ -1186,105 +1173,7 @@
     },
     "VCAttentionConfig": {
       "additionalProperties": false,
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "qk_dtype": {
-                "const": "fp8"
-              }
-            },
-            "required": [
-              "qk_dtype"
-            ]
-          },
-          "then": {
-            "anyOf": [
-              {
-                "properties": {
-                  "k_block_size": {
-                    "const": 0
-                  },
-                  "q_block_size": {
-                    "const": 0
-                  },
-                  "v_block_size": {
-                    "const": 0
-                  }
-                },
-                "required": []
-              },
-              {
-                "properties": {
-                  "k_block_size": {
-                    "const": 128
-                  },
-                  "q_block_size": {
-                    "const": 128
-                  },
-                  "v_block_size": {
-                    "const": 1
-                  }
-                },
-                "required": [
-                  "q_block_size",
-                  "k_block_size",
-                  "v_block_size"
-                ]
-              }
-            ]
-          }
-        },
-        {
-          "if": {
-            "not": {
-              "properties": {
-                "qk_dtype": {
-                  "const": "fp8"
-                }
-              },
-              "required": [
-                "qk_dtype"
-              ]
-            }
-          },
-          "then": {
-            "anyOf": [
-              {
-                "properties": {
-                  "k_block_size": {
-                    "const": 0
-                  },
-                  "q_block_size": {
-                    "const": 0
-                  },
-                  "v_block_size": {
-                    "const": 0
-                  }
-                },
-                "required": []
-              },
-              {
-                "properties": {
-                  "k_block_size": {
-                    "const": 0
-                  },
-                  "q_block_size": {
-                    "const": 0
-                  },
-                  "v_block_size": {
-                    "const": 1
-                  }
-                },
-                "required": [
-                  "v_block_size"
-                ]
-              }
-            ]
-          }
-        }
-      ],
-      "description": "VC-Attention recipe of the TRTLLM backend (``algorithm: vc_attention``).\n\nV is stored as E4M3 residuals around 128-token tile means with one scale per channel;\nfp8 Q/K are Hadamard-rotated with one scale per 128 tokens. The recipe fixes the block\nsizes: the validator sets them from the defaults and rejects other values. Requires\nTLLM_FMHA_LIBS=+prims_ts.",
+      "description": "VC-Attention recipe of the TRTLLM backend (``algorithm: vc_attention``).\n\nV is stored as E4M3 residuals around 128-token tile means with one scale per channel;\nfp8 Q/K are Hadamard-rotated with one scale per 128 tokens. The recipe fixes these\ngranularities, so the config names only the element formats. Requires\nTLLM_FMHA_LIBS=+prims_ts.",
       "properties": {
         "algorithm": {
           "const": "vc_attention",
@@ -1293,22 +1182,6 @@
           "status": "prototype",
           "title": "Algorithm",
           "type": "string"
-        },
-        "k_block_size": {
-          "default": 0,
-          "description": "Number of K tokens per quantization block, fixed by the recipe: 0 for bf16 Q/K and 128 for fp8 Q/K. Leave at 0 and the validator sets it.",
-          "minimum": 0,
-          "status": "prototype",
-          "title": "K Block Size",
-          "type": "integer"
-        },
-        "q_block_size": {
-          "default": 0,
-          "description": "Number of Q tokens per quantization block, fixed by the recipe: 0 for bf16 Q/K and 128 for fp8 Q/K. Leave at 0 and the validator sets it.",
-          "minimum": 0,
-          "status": "prototype",
-          "title": "Q Block Size",
-          "type": "integer"
         },
         "qk_dtype": {
           "default": "bf16",
@@ -1329,14 +1202,6 @@
           "status": "prototype",
           "title": "Repair Budget",
           "type": "number"
-        },
-        "v_block_size": {
-          "default": 0,
-          "description": "V quantization block size on the hidden dimension, fixed by the recipe at 1, one scale per channel. Leave at 0 and the validator sets it.",
-          "minimum": 0,
-          "status": "prototype",
-          "title": "V Block Size",
-          "type": "integer"
         },
         "v_dtype": {
           "const": "fp8",

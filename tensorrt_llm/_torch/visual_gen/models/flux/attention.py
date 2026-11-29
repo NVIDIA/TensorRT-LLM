@@ -76,7 +76,7 @@ class FluxJointAttention(Attention):
             and isinstance(quant_attention_config, QuantAttentionConfig)
             and quant_attention_config.qk_dtype == "fp8"
             and quant_attention_config.v_dtype == "fp8"
-            and quant_attention_config.v_block_size == 0
+            and quant_attention_config.v_scale == "per_tensor"
         )
         if requests_static_e4m3_attention and not supports_static_e4m3_attention:
             raise ValueError(

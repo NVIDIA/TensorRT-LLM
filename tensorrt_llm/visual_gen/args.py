@@ -49,8 +49,9 @@ CacheBackendName = Literal["teacache", "cache_dit", "seacache"]
 
 
 class BaseQuantAttentionConfig(StrictBaseModel):
-    """Base of the quantized attention configs: the Q/K and V quantization formats."""
+    """Base of the quantized attention configs: the algorithm and the Q/K and V formats."""
 
+    algorithm: str
     qk_dtype: Literal["bf16", "int8", "fp8", "mxfp8", "nvfp4"] = Field(
         "bf16",
         status="prototype",
@@ -72,7 +73,7 @@ class BaseQuantAttentionConfig(StrictBaseModel):
 class QuantAttentionConfig(BaseQuantAttentionConfig):
     """Attention quantization recipe (TRTLLM / CUDNN / FLASHINFER / CUTEDSL backends).
 
-    Specifies Q/K and V quantization formats and their optional block sizes.
+    Specifies Q/K and V quantization formats and the granularity of the V scale.
 
     Bare QuantAttentionConfig() uses the Qk16Pv8 defaults. Recipe validity is
     backend-specific; FLASHINFER supports block-scaled MXFP8 or NVFP4 Q/K with FP8 V
@@ -81,43 +82,29 @@ class QuantAttentionConfig(BaseQuantAttentionConfig):
     AttentionConfig's validator with a ValueError.
     """
 
-    q_block_size: Literal[0] = Field(
-        0,
-        status="prototype",
-        description="Number of Q tokens per SageAttention quantization block; 0 otherwise.",
-    )
-    k_block_size: Literal[0] = Field(
-        0,
-        status="prototype",
-        description="Number of K tokens per SageAttention quantization block; 0 otherwise.",
-    )
-    v_block_size: int = Field(
-        0,
-        ge=0,
+    algorithm: Literal["default"] = Field(
+        "default",
         status="prototype",
         description=(
-            "V quantization block size on the hidden dimension; 0 uses one tensor-wide V scale."
+            "Quantized attention algorithm discriminator; a config without one is this recipe."
+        ),
+    )
+    v_scale: Literal["per_tensor", "per_channel"] = Field(
+        "per_tensor",
+        status="prototype",
+        description=(
+            "Granularity of the V scale. per_tensor uses one V scale; per_channel one scale per "
+            "head and channel, with the mxfp8 and nvfp4 Q/K recipes of the CUTEDSL backend."
         ),
     )
 
 
-class AlgorithmQuantAttentionConfig(BaseQuantAttentionConfig):
-    """Base of the quantized attention configs that an ``algorithm`` selects.
-
-    Each algorithm subclasses this and pins a unique ``algorithm`` discriminator for the
-    config union; a quant_attention_config without one is a QuantAttentionConfig, a recipe
-    given by its dtypes and block sizes.
-    """
-
-    algorithm: str
-
-
-class SageAttentionConfig(AlgorithmQuantAttentionConfig):
+class SageAttentionConfig(BaseQuantAttentionConfig):
     """SageAttention recipe of the TRTLLM backend (``algorithm: sage_attention``).
 
     Q/K are quantized to int8 or fp8 with one scale per token block per head, V to fp8 with
-    v_block_size elements per scale along the hidden dimension. Supported on Hopper (SM90)
-    and Blackwell (SM100, SM103), with a recipe table per architecture.
+    one scale per head and channel. Supported on Hopper (SM90) and Blackwell (SM100, SM103),
+    with a recipe table per architecture.
     """
 
     algorithm: Literal["sage_attention"] = Field(
@@ -150,12 +137,6 @@ class SageAttentionConfig(AlgorithmQuantAttentionConfig):
         status="prototype",
         description="Number of K tokens per quantization block.",
     )
-    v_block_size: int = Field(
-        1,
-        ge=1,
-        status="prototype",
-        description="V quantization block size on the hidden dimension.",
-    )
     smooth_k: bool = Field(
         False,
         status="prototype",
@@ -175,12 +156,12 @@ class SageAttentionConfig(AlgorithmQuantAttentionConfig):
     )
 
 
-class VCAttentionConfig(AlgorithmQuantAttentionConfig):
+class VCAttentionConfig(BaseQuantAttentionConfig):
     """VC-Attention recipe of the TRTLLM backend (``algorithm: vc_attention``).
 
     V is stored as E4M3 residuals around 128-token tile means with one scale per channel;
-    fp8 Q/K are Hadamard-rotated with one scale per 128 tokens. The recipe fixes the block
-    sizes: the validator sets them from the defaults and rejects other values. Requires
+    fp8 Q/K are Hadamard-rotated with one scale per 128 tokens. The recipe fixes these
+    granularities, so the config names only the element formats. Requires
     TLLM_FMHA_LIBS=+prims_ts.
     """
 
@@ -206,33 +187,6 @@ class VCAttentionConfig(AlgorithmQuantAttentionConfig):
             "residuals around 128-token tile means with one scale per channel."
         ),
     )
-    q_block_size: int = Field(
-        0,
-        ge=0,
-        status="prototype",
-        description=(
-            "Number of Q tokens per quantization block, fixed by the recipe: 0 for bf16 Q/K and "
-            "128 for fp8 Q/K. Leave at 0 and the validator sets it."
-        ),
-    )
-    k_block_size: int = Field(
-        0,
-        ge=0,
-        status="prototype",
-        description=(
-            "Number of K tokens per quantization block, fixed by the recipe: 0 for bf16 Q/K and "
-            "128 for fp8 Q/K. Leave at 0 and the validator sets it."
-        ),
-    )
-    v_block_size: int = Field(
-        0,
-        ge=0,
-        status="prototype",
-        description=(
-            "V quantization block size on the hidden dimension, fixed by the recipe at 1, one "
-            "scale per channel. Leave at 0 and the validator sets it."
-        ),
-    )
     repair_budget: float = Field(
         0.0,
         ge=0.0,
@@ -246,7 +200,7 @@ class VCAttentionConfig(AlgorithmQuantAttentionConfig):
     )
 
 
-class DeCoAttentionConfig(AlgorithmQuantAttentionConfig):
+class DeCoAttentionConfig(BaseQuantAttentionConfig):
     """DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).
 
     nvfp4 Q/K are Hadamard-rotated and carry compensation channels for the first-order
@@ -289,24 +243,24 @@ class DeCoAttentionConfig(AlgorithmQuantAttentionConfig):
 def _quant_attention_tag(value: Any) -> Optional[str]:
     """Return the tag of the quantized attention config that a value selects.
 
-    Its ``algorithm``; "QuantAttentionConfig" for a value without one; None for an
-    ``algorithm`` that is not a string.
+    Its ``algorithm``; "default", the QuantAttentionConfig recipe, for a value without one;
+    None for an ``algorithm`` that is not a string.
     """
     if isinstance(value, dict):
         algorithm = value.get("algorithm")
     else:
         algorithm = getattr(value, "algorithm", None)
     if algorithm is None:
-        return "QuantAttentionConfig"
+        return "default"
     return algorithm if isinstance(algorithm, str) else None
 
 
 # Union of quantized attention configs. A config that names an algorithm is the config class of
 # that algorithm; a config without one is a QuantAttentionConfig, a recipe given by its dtypes
-# and block sizes. A new algorithm adds its config class and tag here.
+# and V scale granularity. A new algorithm adds its config class and tag here.
 _QuantAttentionConfigUnion = Annotated[
     Union[
-        Annotated[QuantAttentionConfig, Tag("QuantAttentionConfig")],
+        Annotated[QuantAttentionConfig, Tag("default")],
         Annotated[SageAttentionConfig, Tag("sage_attention")],
         Annotated[VCAttentionConfig, Tag("vc_attention")],
         Annotated[DeCoAttentionConfig, Tag("deco_attention")],
@@ -317,7 +271,7 @@ _QuantAttentionConfigUnion = Annotated[
         custom_error_message=(
             "Unknown quant_attention_config algorithm. Set algorithm to the name of a quantized "
             "attention algorithm with a config of its own, or omit it for a recipe given by its "
-            "dtypes and block sizes."
+            "dtypes and V scale granularity."
         ),
     ),
 ]
@@ -362,37 +316,37 @@ class AttentionConfig(StrictBaseModel):
         # SAGE supports different recipes for different architectures.
         SAGE_RECIPES = {
             90: {
-                ("int8", "fp8", (2, 16, 1)),
+                ("int8", "fp8", (2, 16)),
             },
             100: {
-                ("int8", "fp8", (1, 1, 1)),
-                ("int8", "fp8", (1, 4, 1)),
-                ("int8", "fp8", (1, 16, 1)),
-                ("fp8", "fp8", (1, 1, 1)),
-                ("fp8", "fp8", (1, 4, 1)),
-                ("fp8", "fp8", (1, 16, 1)),
+                ("int8", "fp8", (1, 1)),
+                ("int8", "fp8", (1, 4)),
+                ("int8", "fp8", (1, 16)),
+                ("fp8", "fp8", (1, 1)),
+                ("fp8", "fp8", (1, 4)),
+                ("fp8", "fp8", (1, 16)),
             },
             103: {
-                ("fp8", "fp8", (1, 1, 1)),
-                ("fp8", "fp8", (1, 4, 1)),
-                ("fp8", "fp8", (1, 16, 1)),
+                ("fp8", "fp8", (1, 1)),
+                ("fp8", "fp8", (1, 4)),
+                ("fp8", "fp8", (1, 16)),
             },
         }
         # PrimTS serves the per-tensor FP8 recipes on Blackwell (TLLM_FMHA_LIBS=+prims_ts).
         PRIMSTS_RECIPES = {
             100: {
-                ("bf16", "fp8", (0, 0, 0)),
-                ("fp8", "fp8", (0, 0, 0)),
+                ("bf16", "fp8", "per_tensor"),
+                ("fp8", "fp8", "per_tensor"),
             },
             103: {
-                ("bf16", "fp8", (0, 0, 0)),
-                ("fp8", "fp8", (0, 0, 0)),
+                ("bf16", "fp8", "per_tensor"),
+                ("fp8", "fp8", "per_tensor"),
             },
         }
         # VC-Attention stores V as E4M3 residuals around tile means with one scale per channel.
         # VC-Attention-QK16 keeps Q/K in BF16, VC-Attention-QK8 quantizes the Hadamard-rotated
-        # Q/K to E4M3 with one scale per 128 tokens. The recipe fixes these block sizes, so the
-        # config names only the element formats.
+        # Q/K to E4M3 with one scale per 128 tokens. The recipe fixes these granularities, so
+        # the config names only the element formats.
         VC_ATTENTION_RECIPES = {
             100: {
                 ("bf16", "fp8"),
@@ -405,21 +359,21 @@ class AttentionConfig(StrictBaseModel):
         }
         # Other recipes verify the hardware at corresponding backend implementations.
         CUDNN_RECIPES = {
-            ("fp8", "fp8", (0, 0, 0)),
-            ("mxfp8", "mxfp8", (0, 0, 0)),
+            ("fp8", "fp8", "per_tensor"),
+            ("mxfp8", "mxfp8", "per_tensor"),
         }
         CUTEDSL_RECIPES = {
-            ("bf16", "fp8", (0, 0, 0)),
-            ("fp8", "fp8", (0, 0, 0)),
-            ("mxfp8", "fp8", (0, 0, 0)),
-            ("mxfp8", "fp8", (0, 0, 1)),
-            ("nvfp4", "fp8", (0, 0, 0)),
-            ("nvfp4", "fp8", (0, 0, 1)),
+            ("bf16", "fp8", "per_tensor"),
+            ("fp8", "fp8", "per_tensor"),
+            ("mxfp8", "fp8", "per_tensor"),
+            ("mxfp8", "fp8", "per_channel"),
+            ("nvfp4", "fp8", "per_tensor"),
+            ("nvfp4", "fp8", "per_channel"),
         }
         FLASHINFER_RECIPES = {
-            ("mxfp8", "fp8", (0, 0, 0)),
-            ("nvfp4", "fp8", (0, 0, 0)),
-            ("nvfp4", "nvfp4", (0, 0, 0)),
+            ("mxfp8", "fp8", "per_tensor"),
+            ("nvfp4", "fp8", "per_tensor"),
+            ("nvfp4", "nvfp4", "per_tensor"),
         }
 
         if self.quant_attention_config is None:
@@ -442,17 +396,6 @@ class AttentionConfig(StrictBaseModel):
                     f"backend='{self.backend}'."
                 )
             sm_version = get_sm_version()
-            # The recipe fixes its scaling granularity. QK16 keeps bf16 Q/K with one V scale
-            # per channel, QK8 scales Q and K per 128-token block. The block size fields take
-            # the defaults or exactly those values and are set to them.
-            block_sizes = (q_config.q_block_size, q_config.k_block_size, q_config.v_block_size)
-            vc_block_sizes = (0, 0, 1) if q_config.qk_dtype == "bf16" else (128, 128, 1)
-            if block_sizes not in ((0, 0, 0), vc_block_sizes):
-                raise ValueError(
-                    f"VC-Attention with qk_dtype={q_config.qk_dtype!r} fixes the block sizes "
-                    f"to {vc_block_sizes!r}. Leave them at 0, got {block_sizes!r}."
-                )
-            q_config.q_block_size, q_config.k_block_size, q_config.v_block_size = vc_block_sizes
             recipe = (q_config.qk_dtype, q_config.v_dtype)
             recipes = VC_ATTENTION_RECIPES.get(sm_version, set())
             if recipe not in recipes:
@@ -469,7 +412,7 @@ class AttentionConfig(StrictBaseModel):
                     f"backend='{self.backend}'."
                 )
             sm_version = get_sm_version()
-            block_sizes = (q_config.q_block_size, q_config.k_block_size, q_config.v_block_size)
+            block_sizes = (q_config.q_block_size, q_config.k_block_size)
             recipe = (q_config.qk_dtype, q_config.v_dtype, block_sizes)
             recipes = SAGE_RECIPES.get(sm_version, set())
             if recipe not in recipes:
@@ -484,8 +427,7 @@ class AttentionConfig(StrictBaseModel):
                     f"attention output and run on SM100 and SM103 only; got SM{sm_version}."
                 )
             return self
-        block_sizes = (q_config.q_block_size, q_config.k_block_size, q_config.v_block_size)
-        recipe = (q_config.qk_dtype, q_config.v_dtype, block_sizes)
+        recipe = (q_config.qk_dtype, q_config.v_dtype, q_config.v_scale)
         if self.backend == "TRTLLM":
             sm_version = get_sm_version()
             recipes = PRIMSTS_RECIPES.get(sm_version, set())
@@ -500,7 +442,7 @@ class AttentionConfig(StrictBaseModel):
                 raise ValueError(
                     f"Unsupported quant_attention_config={self.quant_attention_config!r} "
                     f"for backend='CUTEDSL'. Supported recipes "
-                    f"(qk_dtype, v_dtype, (q_block, k_block, v_block)): "
+                    f"(qk_dtype, v_dtype, v_scale): "
                     f"{sorted(CUTEDSL_RECIPES)}."
                 )
         elif self.backend == "CUDNN":
@@ -508,7 +450,7 @@ class AttentionConfig(StrictBaseModel):
                 raise ValueError(
                     f"Unsupported quant_attention_config={self.quant_attention_config!r} "
                     f"for backend='CUDNN'. Supported recipes "
-                    f"(qk_dtype, v_dtype, (q_block, k_block, v_block)): "
+                    f"(qk_dtype, v_dtype, v_scale): "
                     f"{sorted(CUDNN_RECIPES)}. Omit quant_attention_config to run "
                     f"unquantized attention."
                 )
@@ -517,7 +459,7 @@ class AttentionConfig(StrictBaseModel):
                 raise ValueError(
                     f"Unsupported quant_attention_config={self.quant_attention_config!r} "
                     f"for backend='FLASHINFER'. Supported recipes "
-                    f"(qk_dtype, v_dtype, (q_block, k_block, v_block)): "
+                    f"(qk_dtype, v_dtype, v_scale): "
                     f"{sorted(FLASHINFER_RECIPES)}."
                 )
         else:
@@ -1303,7 +1245,6 @@ class VisualGenArgs(StrictBaseModel):
 __all__ = [
     "BaseQuantAttentionConfig",
     "QuantAttentionConfig",
-    "AlgorithmQuantAttentionConfig",
     "SageAttentionConfig",
     "VCAttentionConfig",
     "DeCoAttentionConfig",

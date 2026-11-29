@@ -31,7 +31,7 @@ def _cute_output(q, k, v, scale, *, recipe=None, threshold=None):
         v,
         sm_scale=scale,
         qk_dtype=recipe.qk_dtype if recipe else None,
-        v_block_size=recipe.v_block_size if recipe else None,
+        v_scale=recipe.v_scale if recipe else None,
         skip_softmax_threshold_scale_factor=threshold,
     )
     return out.to(dtype)

@@ -127,7 +127,7 @@ class H3TrtllmAttention:
             layer_idx=self.layer_idx,
             quant_mode=self.quant_mode,
             skip_threshold=threshold,
-            sage_block_sizes=(recipe.q_block_size, recipe.k_block_size, recipe.v_block_size)
+            sage_block_sizes=(recipe.q_block_size, recipe.k_block_size, 1)
             if isinstance(recipe, SageAttentionConfig)
             else (0, 0, 0),
             sage_qk_int8=recipe is not None and recipe.qk_dtype == "int8",

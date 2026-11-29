@@ -26,7 +26,6 @@ attention_config:
     v_dtype: fp8
     q_block_size: 1
     k_block_size: 1
-    v_block_size: 1
 parallel_config:
   cfg_size: 1
   ulysses_size: 1

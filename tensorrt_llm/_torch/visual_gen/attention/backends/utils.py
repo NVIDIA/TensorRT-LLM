@@ -25,11 +25,7 @@ from typing import NamedTuple, Optional, Type
 import torch
 
 from tensorrt_llm.models.modeling_utils import QuantConfig
-from tensorrt_llm.visual_gen.args import (
-    AlgorithmQuantAttentionConfig,
-    AttentionConfig,
-    BaseQuantAttentionConfig,
-)
+from tensorrt_llm.visual_gen.args import AttentionConfig, BaseQuantAttentionConfig
 
 from .interface import AttentionBackend
 
@@ -44,12 +40,12 @@ def get_quant_algorithm(
         quant_attention_config: The quantized attention config, if any.
 
     Returns:
-        The ``algorithm`` of a config that names one; None without a config and for the
-        other recipes, which the config gives by their dtypes and block sizes alone
+        The ``algorithm`` of the config, "default" for a QuantAttentionConfig recipe; None
+        without a config
     """
-    if isinstance(quant_attention_config, AlgorithmQuantAttentionConfig):
-        return quant_attention_config.algorithm
-    return None
+    if quant_attention_config is None:
+        return None
+    return quant_attention_config.algorithm
 
 
 def get_visual_gen_attention_backend(

@@ -780,7 +780,7 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
                 quantization_kwargs = {
                     "sage_attn_num_elts_per_blk_q": quant_cfg.q_block_size,
                     "sage_attn_num_elts_per_blk_k": quant_cfg.k_block_size,
-                    "sage_attn_num_elts_per_blk_v": quant_cfg.v_block_size,
+                    "sage_attn_num_elts_per_blk_v": 1,
                     "sage_attn_qk_int8": quant_cfg.qk_dtype == "int8",
                     "sage_attn_smooth_k": quant_cfg.smooth_k,
                     "sage_attn_smooth_v": quant_cfg.smooth_v,
@@ -788,7 +788,8 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
             elif quant_cfg is not None:
                 quantization_kwargs = {
                     "qk_fp8_per_tensor": quant_cfg.qk_dtype == "fp8",
-                    "v_fp8_per_tensor": quant_cfg.v_block_size == 0 and quant_cfg.v_dtype == "fp8",
+                    "v_fp8_per_tensor": quant_cfg.v_scale == "per_tensor"
+                    and quant_cfg.v_dtype == "fp8",
                 }
         else:
             if k is None and v is None:

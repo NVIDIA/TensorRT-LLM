@@ -46,7 +46,7 @@ def has_unsupported_batch_quantization(
             and isinstance(attention_quant, QuantAttentionConfig)
             and (
                 attention_quant.qk_dtype == "fp8"
-                or (attention_quant.v_dtype == "fp8" and attention_quant.v_block_size == 0)
+                or (attention_quant.v_dtype == "fp8" and attention_quant.v_scale == "per_tensor")
             )
         )
     ):
