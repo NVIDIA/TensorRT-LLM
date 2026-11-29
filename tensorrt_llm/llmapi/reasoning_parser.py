@@ -1467,6 +1467,8 @@ class BeamHarmonyTextParser(_BufferedReasoningParser):
     supported; a message on any other channel is ignored.
     """
 
+    # Ending an analysis message does not open a final message in Beam Harmony.
+    supports_thinking_budget = False
     needs_raw_special_tokens = True
     reasoning_start = _BEAM_CHANNEL + _BEAM_ANALYSIS + _BEAM_MESSAGE
     reasoning_end = _BEAM_END
