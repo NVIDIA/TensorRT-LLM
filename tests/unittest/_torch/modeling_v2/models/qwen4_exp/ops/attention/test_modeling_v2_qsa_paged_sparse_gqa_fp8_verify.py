@@ -6,7 +6,9 @@ max, 2 ulp relative RMS), over its cells; plus the routed floor (`min_groups`), 
 request (the draft's one-row passes), the two-wave and tail plans, forced splits, an invalid
 request row, the selections `is_valid` refuses, determinism and graph replay against eager;
 and the union guard: a selection whose union the kernel cannot list raises in the grouped
-entry, takes the per-row kernel in the routed one, and an unchecked capture raises."""
+entry, takes the per-row kernel in the routed one, the op wrapper forwards `union_checked`, an
+unchecked capture raises (through every entry), and after that refusal the device and the
+stream are usable: no capture left open, eager calls bitwise as before, a new capture replays."""
 
 import math
 import zlib
@@ -305,10 +307,9 @@ def test_replay_matches_eager() -> None:
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        # a captured call states the union precondition (`build` writes expanded selections)
-        captured = _verify_module.fp8_sparse_gqa_verify(
-            **args, rows_per_request=4, min_groups=2, union_checked=True
-        )
+        # a captured call states the union precondition (`build` writes expanded selections);
+        # the op wrapper forwards it to the routed entry
+        captured = op(**args, rows_per_request=4, min_groups=2, union_checked=True)
     for name in ("q", "k_cache", "v_cache", "block_table", "selected_tokens", "request_indices"):
         args[name].copy_(fresh[name])
     graph.replay()
@@ -379,9 +380,71 @@ def test_an_unchecked_call_refuses_capture() -> None:
     for entry in (
         _verify_module.fp8_sparse_gqa_verify_grouped,
         _verify_module.fp8_sparse_gqa_verify,
+        op,
     ):
         graph = torch.cuda.CUDAGraph()
         with pytest.raises(ValueError, match="capture"):
             with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
                 entry(**one)
     torch.cuda.current_stream().wait_stream(stream)
+
+
+@pytest.mark.parametrize("checked", [False, True])
+def test_the_op_wrapper_forwards_union_checked(monkeypatch, checked) -> None:
+    """`qsa_paged_sparse_gqa_fp8_verify(..., union_checked=...)` hands the flag to the routed
+    entry (the eager count, or the caller's precondition under capture)."""
+    seen = []
+    real = _verify_module.fp8_sparse_gqa_verify
+
+    def rec(*args, **kw):
+        seen.append(kw.get("union_checked"))
+        return real(*args, **kw)
+
+    monkeypatch.setattr(_verify_module, "fp8_sparse_gqa_verify", rec)
+    args = build(_segments(8), seed=93)
+    one = dict(args, rows_per_request=4)
+    out = op(**one, union_checked=checked)
+    assert seen == [checked]
+    assert torch.equal(out, real(**one)), "the flag skips only the count on an expanded selection"
+
+
+def test_cuda_state_is_clean_after_a_refused_capture() -> None:
+    """The refusal raises inside `torch.cuda.graph`: the capture ends there (empty), and the
+    stream, the device and the op stay usable. No capture is left open on either stream, the
+    device syncs without an error, an eager call is bitwise its output before the refusal, and a
+    checked capture on the same stream replays bitwise the eager call over refilled operands."""
+    args = build(_segments(8), seed=95)
+    fresh = build(_segments(8), seed=96)
+    one = dict(args, rows_per_request=4)
+    before = op(**one).clone()
+    torch.cuda.synchronize()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    for entry in (
+        _verify_module.fp8_sparse_gqa_verify_grouped,
+        _verify_module.fp8_sparse_gqa_verify,
+        op,
+    ):
+        graph = torch.cuda.CUDAGraph()
+        with pytest.raises(ValueError, match="capture"):
+            with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+                entry(**one)
+    torch.cuda.current_stream().wait_stream(stream)
+    torch.cuda.synchronize()
+    assert not torch.cuda.is_current_stream_capturing()
+    with torch.cuda.stream(stream):
+        assert not torch.cuda.is_current_stream_capturing()
+        again = op(**one).clone()
+    torch.cuda.current_stream().wait_stream(stream)
+    torch.cuda.synchronize()
+    assert torch.equal(again, before), "eager on the refusing stream, bitwise as before"
+    assert torch.equal(op(**one), before), "eager on the default stream, bitwise as before"
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+        captured = op(**one, union_checked=True)
+    torch.cuda.current_stream().wait_stream(stream)
+    for name in ("q", "k_cache", "v_cache", "block_table", "selected_tokens", "request_indices"):
+        args[name].copy_(fresh[name])
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(captured, op(**fresh, rows_per_request=4))

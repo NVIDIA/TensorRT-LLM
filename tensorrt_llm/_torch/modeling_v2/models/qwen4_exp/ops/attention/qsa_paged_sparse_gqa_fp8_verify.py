@@ -2204,7 +2204,7 @@ class QsaPagedSparseGqaFp8Verify(OpWrapper):
     Numerics: e4m3 values are exact in f16; scores on f16 MMAs with fp32 accumulation; P rounded
     to f16; a row's softmax offset moves only when its max grew by more than 2^8. Within the
     decode op's band of the reference; not bitwise the per-row kernel. Deterministic;
-    graph-capturable (row count is a runtime value).
+    graph-capturable with `union_checked=True` (row count is a runtime value).
 
     Preconditions: bf16 q with head_dim 256 and 16-byte aligned rows; e4m3 K and V planes with
     the same strides and 16-byte aligned rows; power-of-two tokens per block; int32
@@ -2212,7 +2212,8 @@ class QsaPagedSparseGqaFp8Verify(OpWrapper):
     one four-token group at its own offsets, no group twice in a row). An eager call counts
     the union first (`union_groups`): the routed entry takes the per-row kernel where it does
     not fit the grouped kernel's list, and `fp8_sparse_gqa_verify_grouped` raises; a captured
-    call needs `union_checked=True` (the model's dispatch passes it: ratio-4 selections).
+    call needs `union_checked=True` (the model's dispatch passes it: ratio-4 selections), which
+    this wrapper forwards to the routed entry.
 
     PDL: the first pass's bitmap clear, O = 0, the q copies and the request indices run before
     the kernel's wait. The launch in front must release its dependents only after its own wait
@@ -2232,6 +2233,7 @@ class QsaPagedSparseGqaFp8Verify(OpWrapper):
         rows_per_request: int,
         output_gate=None,
         min_groups=None,
+        union_checked: bool = False,
     ) -> torch.Tensor:
         return fp8_sparse_gqa_verify(
             q,
@@ -2245,6 +2247,7 @@ class QsaPagedSparseGqaFp8Verify(OpWrapper):
             rows_per_request,
             output_gate=output_gate,
             min_groups=min_groups,
+            union_checked=union_checked,
         )
 
     def reference(
@@ -2260,9 +2263,10 @@ class QsaPagedSparseGqaFp8Verify(OpWrapper):
         rows_per_request: int,
         output_gate=None,
         min_groups=None,
+        union_checked: bool = False,
     ) -> torch.Tensor:
-        """The per-row op's reference (`rows_per_request` and `min_groups` only group the work),
-        then the gate."""
+        """The per-row op's reference (`rows_per_request` and `min_groups` only group the work,
+        `union_checked` only skips the entry's count), then the gate."""
         out = qsa_paged_sparse_gqa.reference(
             q=q,
             k_cache=k_cache,
@@ -2294,6 +2298,7 @@ class QsaPagedSparseGqaFp8Verify(OpWrapper):
         rows_per_request: int,
         output_gate=None,
         min_groups=None,
+        union_checked: bool = False,
     ) -> None:
         assert k_cache.dtype == torch.float8_e4m3fn and v_cache.dtype == k_cache.dtype
         assert int(rows_per_request) >= 1, "rows_per_request >= 1"
