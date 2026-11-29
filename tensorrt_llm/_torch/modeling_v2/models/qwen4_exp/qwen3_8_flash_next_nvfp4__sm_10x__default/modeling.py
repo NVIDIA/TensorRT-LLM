@@ -7798,7 +7798,7 @@ def _sparse_gqa_decode(
     ):
         return fp8_sparse_gqa_verify_grouped(
             q, kv.k, kv.v, block_table, selected, req_idx, tpb, core.softmax_scale, p,
-            output_gate=gate, min_groups=min(bitmap, _BITMAP_OP_MIN_GROUPS),
+            output_gate=gate, min_groups=min(bitmap, _BITMAP_OP_MIN_GROUPS), union_checked=True,
         )  # fmt: skip
     lo, hi = _DRAFT_GQA_G1_ROWS
     if (
@@ -7811,7 +7811,7 @@ def _sparse_gqa_decode(
     ):
         return fp8_sparse_gqa_verify_grouped(
             q, kv.k, kv.v, block_table, selected, req_idx, tpb, core.softmax_scale, 1,
-            output_gate=gate, min_groups=min(lo, _BITMAP_OP_MIN_GROUPS),
+            output_gate=gate, min_groups=min(lo, _BITMAP_OP_MIN_GROUPS), union_checked=True,
         )  # fmt: skip
     if (
         getattr(core, "tep_gqa_e4m3", False)

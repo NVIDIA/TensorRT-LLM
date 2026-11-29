@@ -4,7 +4,9 @@
 op's reference and the per-row kernel, inside the decode op's band (4 ulp of each (row, head)'s
 max, 2 ulp relative RMS), over its cells; plus the routed floor (`min_groups`), one row a
 request (the draft's one-row passes), the two-wave and tail plans, forced splits, an invalid
-request row, the selections `is_valid` refuses, determinism and graph replay against eager."""
+request row, the selections `is_valid` refuses, determinism and graph replay against eager;
+and the union guard: a selection whose union the kernel cannot list raises in the grouped
+entry, takes the per-row kernel in the routed one, and an unchecked capture raises."""
 
 import math
 import zlib
@@ -303,9 +305,83 @@ def test_replay_matches_eager() -> None:
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured = op(**args, rows_per_request=4, min_groups=2)
+        # a captured call states the union precondition (`build` writes expanded selections)
+        captured = _verify_module.fp8_sparse_gqa_verify(
+            **args, rows_per_request=4, min_groups=2, union_checked=True
+        )
     for name in ("q", "k_cache", "v_cache", "block_table", "selected_tokens", "request_indices"):
         args[name].copy_(fresh[name])
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(captured, op(**fresh, rows_per_request=4, min_groups=2))
+
+
+def _ratio2_selection(rows: int, disjoint: bool) -> torch.Tensor:
+    """A compress ratio of 2's expansion: 1024 two-token blocks (2048 tokens, then one -1 column)
+    a row. `disjoint`: the four rows of a request on four different sets of 1024 four-token
+    groups (a union of 4096); otherwise on the same 1024 groups."""
+    sel = torch.full((rows, 2049), -1, dtype=torch.int32, device=DEV)
+    m = torch.arange(1024, device=DEV)
+    for r in range(rows):
+        g = 4 * m + ((r % 4) if disjoint else 0)
+        sel[r, :2048] = torch.stack([4 * g, 4 * g + 1], dim=1).reshape(-1).to(torch.int32)
+    return sel
+
+
+@pytest.mark.parametrize("disjoint, union", [(True, 4096), (False, 1024)])
+def test_a_union_past_the_kernels_list_is_not_dropped(disjoint, union) -> None:
+    """The grouped kernel lists `ug_max` four-token groups a pass (4 x ceil(2049 / 4) = 2052
+    here) and would drop the rest without an error. Counted on the host first: past the list,
+    the grouped entry raises and the routed entry returns the per-row kernel's output; a union
+    that fits runs grouped, inside the band of the reference."""
+    args = build(tuple((20000 + 37 * i, 4) for i in range(8)), seed=4242, pages=1024)
+    args["selected_tokens"] = _ratio2_selection(32, disjoint)
+    one = dict(args, rows_per_request=4)
+    assert _takes_grouped(one), "a decision on shapes: the plan takes the call"
+    assert _verify_module._layout(4, 12, 2049, 1024, 32, 1).ug_max == 2052
+    got = _verify_module.union_groups(
+        args["selected_tokens"], args["request_indices"], 4, args["block_table"], 32
+    )
+    assert got == union
+    if union > 2052:
+        with pytest.raises(ValueError, match="union list"):
+            _verify_module.fp8_sparse_gqa_verify_grouped(**one)
+        assert torch.equal(op(**one), _per_row(one))
+    else:
+        out = _verify_module.fp8_sparse_gqa_verify_grouped(**one)
+        el, rms, ok = within_ulp(out, op.reference(**one))
+        assert ok, f"vs reference: {el:.2f} ulp element, {rms:.2f} ulp RMS"
+
+
+def test_union_counts_each_request_of_a_group_apart() -> None:
+    """A pass is one request's rows of a group: rows of two requests in one group, or of an
+    invalid request (written as zeros), do not add to another request's union."""
+    sel = _ratio2_selection(8, True)
+    bt = torch.zeros(4, 1024, dtype=torch.int32, device=DEV)
+    same = torch.zeros(8, dtype=torch.int32, device=DEV)
+    two = torch.tensor([0, 0, 1, 1, 2, 2, 3, 3], dtype=torch.int32, device=DEV)
+    assert _verify_module.union_groups(sel, same, 4, bt, 32) == 4096
+    assert _verify_module.union_groups(sel, two, 4, bt, 32) == 2048
+    invalid = same.clone()
+    invalid[[1, 2, 3, 5, 6, 7]] = -1
+    assert _verify_module.union_groups(sel, invalid, 4, bt, 32) == 1024
+    # tokens past the table's bitmap (64 pages: 2048 tokens, 512 groups) are not listed
+    assert _verify_module.union_groups(sel, same, 4, bt[:, :64], 32) == 512
+
+
+def test_an_unchecked_call_refuses_capture() -> None:
+    args = build(_segments(8), seed=91)
+    one = dict(args, rows_per_request=4)
+    _verify_module.fp8_sparse_gqa_verify_grouped(**one)
+    torch.cuda.synchronize()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    for entry in (
+        _verify_module.fp8_sparse_gqa_verify_grouped,
+        _verify_module.fp8_sparse_gqa_verify,
+    ):
+        graph = torch.cuda.CUDAGraph()
+        with pytest.raises(ValueError, match="capture"):
+            with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+                entry(**one)
+    torch.cuda.current_stream().wait_stream(stream)

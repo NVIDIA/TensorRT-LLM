@@ -525,7 +525,8 @@ def _bitmap_case(monkeypatch, takes: bool):
         asked.append(min_groups if not one_row else (min_groups, "one row"))
         return takes
 
-    def bitmap(*args, output_gate=None, min_groups=None):
+    def bitmap(*args, output_gate=None, min_groups=None, union_checked=False):
+        assert union_checked, "the dispatch states the union precondition (ratio 4)"
         calls.append(("bitmap", output_gate is not None, args[-1], min_groups))
         return "bitmap"
 

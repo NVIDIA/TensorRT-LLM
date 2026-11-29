@@ -95,7 +95,9 @@ def test_split_is_deterministic_and_replays() -> None:
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured = grouped(**args, rows_per_request=4, min_groups=2, softmax_split=True)
+        captured = grouped(
+            **args, rows_per_request=4, min_groups=2, softmax_split=True, union_checked=True
+        )
     for name in ("q", "k_cache", "v_cache", "block_table", "selected_tokens", "request_indices"):
         args[name].copy_(fresh[name])
     graph.replay()
