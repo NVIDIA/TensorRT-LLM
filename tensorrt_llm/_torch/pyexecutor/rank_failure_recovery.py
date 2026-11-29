@@ -411,23 +411,24 @@ class RankFailureRecovery:
                 self._committed_generation = record.generation
             change_not_installed = self._change_not_installed()
             joining = self._phase is _Phase.JOINING
+            interrupts = not joining and (
+                record.state in (MembershipState.PROPOSE, MembershipState.ABORTED)
+                or self._excluded(record)
+            )
+            if interrupts and self._interrupts_steps(record):
+                self._moe.request_abort()
             self._record_changed.notify_all()
         if change_not_installed:
             self._exchange.wake()
-        if joining:
+        if not interrupts:
             return
-        if record.state in (MembershipState.PROPOSE, MembershipState.ABORTED) or self._excluded(
-            record
+        if self.rank == 0:  # rank 0 may be waiting for requests rather than in a collective
+            self._executor.executor_request_queue.wake()
+        loop = self._executor.worker_thread
+        if (record.state == MembershipState.ABORTED or self._excluded(record)) and (
+            loop is not None and not loop.is_alive()
         ):
-            if self._interrupts_steps(record):
-                self._moe.request_abort()
-            if self.rank == 0:  # rank 0 may be waiting for requests rather than in a collective
-                self._executor.executor_request_queue.wake()
-            loop = self._executor.worker_thread
-            if (record.state == MembershipState.ABORTED or self._excluded(record)) and (
-                loop is not None and not loop.is_alive()
-            ):
-                end_process(self.rank, 1, f"the membership record is {record!r}")
+            end_process(self.rank, 1, f"the membership record is {record!r}")
 
     def _on_client_error(self, error: Exception) -> None:
         """End the process once its membership client failed, unless the deployment shuts down.

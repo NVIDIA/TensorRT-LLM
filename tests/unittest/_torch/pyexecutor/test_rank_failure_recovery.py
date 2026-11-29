@@ -930,6 +930,30 @@ def test_rearm_synchronizes_before_record_lock(monkeypatch):
     assert steps[remapped + 1 : remapped + 3] == [("sync", True), "rearm"]
 
 
+def test_on_record_aborts_under_record_lock():
+    """Check that _on_record requests the MoE abort while holding _record_changed."""
+    r = _rank()
+    lock = r.recovery._record_changed
+    observed = []
+
+    def check_lock():
+        taken = []
+
+        def try_take():
+            if lock.acquire(blocking=False):
+                lock.release()
+                taken.append(True)
+
+        thread = threading.Thread(target=try_take)
+        thread.start()
+        thread.join()
+        observed.append(bool(taken))
+
+    r.moe.request_abort.side_effect = check_lock
+    r.client.deliver(_record(MembershipState.PROPOSE, generation=1, active_mask=0b0111))
+    assert observed == [False]
+
+
 @pytest.mark.parametrize("failure", ["own mapping", "lost expert", "other plan"])
 def test_failed_install_holds_the_steps(monkeypatch, failure):
     """Check that a rank replies FAILED to an install error that no rank removal fixes."""
