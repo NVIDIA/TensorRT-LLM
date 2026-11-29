@@ -606,6 +606,26 @@ def test_sparse_gqa_bitmap_declines_layouts_its_entry_refuses(monkeypatch, why, 
     assert asked == []
 
 
+@pytest.mark.parametrize("trunk, p, rows", [(True, 4, 32), (False, 1, 12)], ids=["trunk", "draft"])
+def test_sparse_gqa_bitmap_needs_four_token_blocks(monkeypatch, trunk, p, rows):
+    """The bitmap-union kernel sizes its union's group list for four-token blocks
+    (`rows_per_request * ceil(width / 4)` groups a group): at compress ratio 2 a row's selection
+    can name up to twice as many, which the kernel would drop. Neither the trunk's branch
+    (`DP_GQA_BITMAP_ENV`) nor the draft's one-row branch (`DP_DRAFT_GQA_GROUPED1_ENV`) takes such
+    a call, nor asks the kernel's plan; at ratio 4 both take it."""
+    extra = {"dp_gqa_bitmap": 8, "dp_gqa_min_requests": 32, "dp_draft_gqa_g1": True}
+    for ratio, taken in ((4, True), (2, False)):
+        calls, asked = _bitmap_case(monkeypatch, True)
+        core = SimpleNamespace(**{**vars(CORE), **extra, "compress_ratio": ratio})
+        kv, q, bt, sel, req, gate = _bitmap_operands(rows)
+        out = M._sparse_gqa_decode(core, kv, q, bt, sel, req, 32, gate, p, trunk=trunk)
+        if taken:
+            assert out == "bitmap" and asked, (ratio, calls)
+        else:
+            assert out == "splitk" and calls == [("splitk", True, None)], (ratio, calls)
+            assert asked == []
+
+
 @pytest.mark.parametrize(
     "bitmap_env, min_env, dp_size, expected",
     [
