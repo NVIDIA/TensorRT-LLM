@@ -9,7 +9,8 @@
   rows the tcgen05 rows pair (the MoE site with its NVFP4 epilogue), larger ones the
   three-launch site; without it every site keeps the three launches. On GPU, the tep4 trunk
   and MoE sites take the same pair eagerly and captured, and a CUDA graph replayed over refilled
-  operands gives the eager call's bits (1, 2, 8 and 16 rows).
+  operands gives the eager call's bits (1, 2, 8 and 16 rows; under `TEP_HC_ROWS32_ENV=tile`,
+  the one-launch two-tile pair at 17, 20 and 24 rows).
 * **Sparse GQA at the tep4 shard** (GPU): `qsa_sparse_gqa_splitk_cute` over 6 q heads on one
   e4m3 KV head, gated by the trunk's projection row, within the band every sparse GQA entry
   holds against its fp32 reference, eagerly and replayed from a CUDA graph; through the
@@ -292,8 +293,24 @@ def test_tep4_hc_site_eager_step_and_its_replay_take_the_same_form(monkeypatch, 
     replayed over refilled operands gives the eager call's bits on them. `trunk`: the site after
     a MoE block (the block output formed from the routed rows, the shared expert and its gate,
     plus the injection); `moe`: the MoE site with the routed experts' NVFP4 input."""
+    _hc_site_eager_and_replay(monkeypatch, site, rows, None)
+
+
+@_GPU
+@pytest.mark.parametrize("rows", [17, 20, M._HC_ROWS32_TILE_MAX_ROWS])
+@pytest.mark.parametrize("site", ["trunk", "moe"])
+def test_tep4_hc_tile_site_eager_step_and_its_replay_take_the_same_form(monkeypatch, site, rows):
+    """`TEP_HC_ROWS32_ENV=tile` (`tep_hc_rows32 == "tile"`) at 17.._HC_ROWS32_TILE_MAX_ROWS rows:
+    the eager and the captured step both run the rows pair as one launch of two m16 tiles a CTA
+    (`groups=1`), and a CUDA graph of the site replayed over refilled operands gives the eager
+    call's bits on them, at the trunk site after a MoE block and at the MoE site."""
+    _hc_site_eager_and_replay(monkeypatch, site, rows, "tile")
+
+
+def _hc_site_eager_and_replay(monkeypatch, site, rows, rows32):
     device = torch.device("cuda")
     calls = []
+    groups_seen = []
     for name in (
         "qwen4_exp_hc_decode_rows_first",
         "qwen4_exp_hc_decode_rows_mix",
@@ -305,12 +322,19 @@ def test_tep4_hc_site_eager_step_and_its_replay_take_the_same_form(monkeypatch, 
 
         def rec(*args, _name=name, _fn=getattr(M, name), **kw):
             calls.append(_name)
+            if "groups" in kw:
+                groups_seen.append(kw["groups"])
             return _fn(*args, **kw)
 
         monkeypatch.setattr(M, name, rec)
     target = M.DecodeTarget.__new__(M.DecodeTarget)
     target.core = SimpleNamespace(
-        hc_decode_pairs=True, hc_lowrank=_HC_RANK, hc_count=_HC_C, eps=1e-6, dp_size=1
+        hc_decode_pairs=True,
+        tep_hc_rows32=rows32,
+        hc_lowrank=_HC_RANK,
+        hc_count=_HC_C,
+        eps=1e-6,
+        dp_size=1,
     )
     o = _hc_operands(rows, 6000 + rows, device)
     L = SimpleNamespace(
@@ -332,17 +356,19 @@ def test_tep4_hc_site_eager_step_and_its_replay_take_the_same_form(monkeypatch, 
         ("rows", "trunk"): ["qwen4_exp_hc_decode_rows_first", "qwen4_exp_hc_decode_rows_mix"],
         ("rows", "moe"): ["qwen4_exp_hc_decode_rows_first", "qwen4_exp_hc_decode_rows_mix"],
     }[pair, site]
+    groups = [1] if pair == "rows" else []
     step()
     torch.cuda.synchronize()
-    assert calls == expected, "the eager step's form"
+    assert calls == expected and groups_seen == groups, "the eager step's form"
     calls.clear()
+    groups_seen.clear()
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
         captured = step()
     torch.cuda.current_stream().wait_stream(stream)
-    assert calls == expected, "the captured step's form"
+    assert calls == expected and groups_seen == groups, "the captured step's form"
     fresh = _hc_operands(rows, 7000 + rows, device)
     names = ("hc", "block", "inject", "shared", "gate")
 
