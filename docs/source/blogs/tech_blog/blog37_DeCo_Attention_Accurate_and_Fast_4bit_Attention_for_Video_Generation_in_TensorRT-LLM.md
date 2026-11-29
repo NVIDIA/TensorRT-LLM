@@ -139,7 +139,7 @@ Two properties of attention explain why the QK product is this sensitive.
 
 ### Rounding Error of NVFP4
 
-A floating-point format with *t* mantissa bits rounds every element with a relative error up to 2<sup>−(*t*+1)</sup>, whatever the scale of the element (Figure 6). FP8 (E4M3) has three mantissa bits and NVFP4 (E2M1) has one, which allows a change of up to 1/16 of an element in FP8 and up to 1/4 in NVFP4.
+A floating-point format with *t* mantissa bits rounds every element that lands in its normal range with a relative error up to 2<sup>−(*t*+1)</sup>, whatever the scale of the element (Figure 6). FP8 (E4M3) has three mantissa bits and NVFP4 (E2M1) has one, which allows a change of up to 1/16 of an element in FP8 and up to 1/4 in NVFP4. An element below the smallest normal value of the format loses more, since the subnormal codes are evenly spaced, and the smallest elements round to zero.
 
 <p align="center">
   <img src="../media/tech_blog37_mantissa_bits.png" alt="Representable values of FP8 and FP4 elements between 1 and 4" width="900">
@@ -151,7 +151,7 @@ Finer scales only decide where the representable range sits, and a rotation only
 
 ### Softmax Amplification
 
-A quantized kernel computes the scores from the rounded Q and K. The score of key *j* therefore carries an error *e*<sub>j</sub>, and the softmax sees *s*<sub>j</sub> + *e*<sub>j</sub> in place of the exact score *s*<sub>j</sub>, which multiplies every attention weight by the exponential of the score error of that key before the weights are normalized again.
+A quantized kernel computes the scores from the rounded Q and K. The score of key *j* therefore carries an error *e*<sub>j</sub>, the quantized score minus the exact score *s*<sub>j</sub>, and the softmax sees *s*<sub>j</sub> + *e*<sub>j</sub> in place of *s*<sub>j</sub>, which multiplies every attention weight by the exponential of the score error of that key before the weights are normalized again.
 
 $$\tilde p_j = \frac{p_j \exp(e_j)}{\sum_l p_l \exp(e_l)} \approx p_j \,(1 + e_j - \bar e), \qquad \bar e = \sum_l p_l e_l$$
 
@@ -227,7 +227,7 @@ Because the principal directions depend on the data, DeCo-Attention estimates th
 Two further techniques complete the algorithm, with the full details in the paper.
 
 - Before rounding, DeCo-Attention rotates Q and K by a normalized Hadamard matrix with random row signs, which leaves the scores unchanged. The rotation makes the values of a block similar in size, which lowers the rounding error. The rotation also spreads the residuals evenly over all directions, which makes the error along a direction proportional to the eigenvalue of the direction, independent of the input.
-- For the PV product, DeCo-Attention applies V smoothing, introduced by VC-Attention. The mean of each block of keys is subtracted from V before rounding and added back by one high-precision MMA, which keeps the attention output unbiased.
+- For the PV product, DeCo-Attention applies V smoothing, introduced by VC-Attention. The mean of the V values over each block of keys is subtracted from V before rounding and added back by one high-precision MMA, which keeps the attention output unbiased.
 
 ## Kernel Design
 
@@ -237,9 +237,9 @@ We implement the kernels of DeCo-Attention in CuTe DSL for GB300, VR200, and RTX
 
 ### I-ExpCast
 
-I-ExpCast, our improved ExpCast, does not use the MUFU instructions and still rounds correctly. One multiply-add builds the bit pattern of each probability from the score, which a hardware conversion then rounds to the nearest FP8 or FP4 code. The whole step takes three instructions per pair of scores and nearly matches the exact exponential.
+I-ExpCast, our improved ExpCast, does not use the MUFU instructions and rounds its result to the nearest code. One multiply-add builds the bit pattern of an approximation of each probability from the score, which a hardware conversion then rounds to the nearest FP8 or FP4 code. The whole step takes three instructions per pair of scores and nearly matches the exact exponential.
 
-The idea is to form each probability in FP16 and leave the final rounding to a hardware conversion. FP16 has ten mantissa bits and represents every value of E4M3 and of E2M1 exactly. A conversion from FP16 therefore rounds to the nearest code of either format, subnormal codes included. What remains is to produce the FP16 value cheaply. Let *x* be the base-2 logarithm of a scaled probability, which is a linear function of the score. Read as an integer, the FP16 bit pattern of 2<sup>*x*</sup> is close to a linear function of *x*.
+The idea is to form each probability in FP16 and leave the final rounding to a hardware conversion. FP16 has ten mantissa bits and represents every value of E4M3 and of E2M1 exactly. A conversion from FP16 therefore rounds the FP16 value to the nearest code of either format, subnormal codes included. The FP16 value is an approximation of the probability, so the code can differ from the code nearest the exact probability where the approximation crosses a rounding boundary. What remains is to produce the FP16 value cheaply. Let *x* be the base-2 logarithm of a scaled probability, which is a linear function of the score. Read as an integer, the FP16 bit pattern of 2<sup>*x*</sup> is close to a linear function of *x*.
 
 $$\mathrm{bits}_{\mathrm{FP16}}\big(2^x\big) \approx 1024\,(x + 15)$$
 
@@ -247,7 +247,7 @@ I-ExpCast evaluates this linear function in the subnormal range of FP32, where t
 
 $$\hat p_j = \mathcal{Q}\Big(\mathrm{sat}_{16}\big(\mathrm{bits}_{\mathrm{FP32}}(a\,s_j + c)\big)\Big)$$
 
-The same routine serves FP8 and FP4 probabilities, and Figure 11 compares the decoded probabilities with the exact ones. I-ExpCast matches the exact exponential with rounding over the whole range including the subnormal codes, where ExpCast drops to zero. Direct-P departs from the exact value over much of the range. With exact scores and only P rounded to FP4, the Direct-P codes give an error of 5.06% over all layers of Wan2.2 against 1.90% for I-ExpCast.
+The same routine serves FP8 and FP4 probabilities, and Figure 11 compares the decoded probabilities with the exact ones. I-ExpCast stays close to the exact exponential over the whole range including the subnormal codes, where ExpCast drops to zero. Direct-P departs from the exact value over much of the range. With exact scores and only P rounded to FP4, the Direct-P codes give an error of 5.06% over all layers of Wan2.2 against 1.90% for I-ExpCast.
 
 <p align="center">
   <img src="../media/tech_blog37_p_codes.png" alt="Decoded value of P over the exact value, for each way of forming the codes" width="480">
@@ -277,7 +277,7 @@ Figure 13 compares this row sum with a sum on the ALU. An ALU sum of the same E4
 
 ### Lazy Rescale
 
-The online softmax rescales the accumulated output whenever a new tile raises the running row maximum. The lazy rescale moves the base only when the maximum grows by more than a factor of 2<sup>*T*</sup>, which skips most rescales. A larger *T* skips more of them but costs accuracy, and how much depends on the format of P.
+The online softmax rescales the accumulated output whenever a new tile raises the running row maximum. The lazy rescale moves the base only when the new maximum exceeds the base by more than *T* in the log2 domain of the scores, a factor of 2<sup>*T*</sup> in the exponential scale, which skips most rescales. A larger *T* skips more of them but costs accuracy, and how much depends on the format of P.
 
 An FP8 P is the more sensitive of the two. FP8 has a fixed range, and a larger *T* keeps more of that range free at the top for probabilities that grow above the base. That leaves less room at the bottom for the small probabilities. At *T* = 8, which FlashAttention-4 uses, probabilities below 2<sup>−9</sup> of the base underflow to zero, and the error over all layers of Wan2.2 is 4.50% (Figure 14). With *T* = 4, probabilities survive down to 2<sup>−13</sup> and the error is 3.73%, against 3.70% with a rescale at every tile, while the kernel runs within 0.5% of the time of *T* = 8.
 
