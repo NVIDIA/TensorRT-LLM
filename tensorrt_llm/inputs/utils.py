@@ -151,7 +151,8 @@ def _replay_tensor_pickle(pickled: bytes) -> object:
         ops = list(pickletools.genops(pickled))
     except ValueError as e:
         raise ValueError(f"Tensor payload pickle is malformed: {e}") from e
-    if not ops or ops[0][0].name != "PROTO":
+    # genops stops at STOP, which must end the record.
+    if (not ops or ops[0][0].name != "PROTO" or ops[-1][2] + 1 != len(pickled)):
         raise ValueError("Tensor payload pickle is malformed.")
     stack: list[object] = []
     frame_end = 0
@@ -529,12 +530,17 @@ def load_base64_tensor(data: str, *, max_bytes: int) -> torch.Tensor:
             f"Tensor payload is {len(data)} base64 characters, over the "
             f"{max_bytes}-byte limit.")
     # The line-wrapping allowance is for whitespace only, so the decoded
-    # slices never exceed the limit by more than base64's padding.
-    if len(data) > encoded_limit and len(data) - sum(
-            data.count(c) for c in " \t\r\n") > encoded_limit:
-        raise ValueError(
-            f"Tensor payload's base64 data is over the {max_bytes}-byte "
-            f"limit.")
+    # slices never exceed the limit by more than base64's padding. It is
+    # counted a slice at a time, like the decoding, to bound GIL holds.
+    if len(data) > encoded_limit:
+        whitespace = 0
+        for start in range(0, len(data), _BASE64_SLICE_CHARS):
+            piece = data[start:start + _BASE64_SLICE_CHARS]
+            whitespace += sum(piece.count(c) for c in " \t\r\n")
+        if len(data) - whitespace > encoded_limit:
+            raise ValueError(
+                f"Tensor payload's base64 data is over the {max_bytes}-byte "
+                f"limit.")
     # Base64 is ASCII; checked first because translate() is slow on other text.
     if not data.isascii():
         raise ValueError("Tensor payload is not valid base64: non-ASCII text.")

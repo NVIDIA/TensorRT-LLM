@@ -241,7 +241,10 @@ def test_saved_tensors_round_trip(
     with torch.device("meta"):
         decoded = load_base64_tensor(payload, max_bytes=2 * _LIMIT)
     assert decoded.device.type == "cpu" and decoded.dtype == tensor.dtype
-    assert torch.equal(decoded, tensor.detach())
+    assert torch.equal(decoded, tensor.detach()) and not decoded.requires_grad
+    # The saved view is kept, not copied to a contiguous tensor.
+    assert decoded.stride() == tensor.stride()
+    assert decoded.storage_offset() == tensor.storage_offset()
 
 
 def test_hand_built_pickle_accepted() -> None:
@@ -404,6 +407,7 @@ _PICKLE_REJECTED = {
         "unsupported pickle opcode EMPTY_LIST; .* on its own",
     ),
     "truncated": (b"\x80\x02" + _REBUILD, "malformed"),
+    "trailing-byte": (_GOOD + b".", "malformed"),
     "missing-protocol": (_pickle((4, 2), (2, 1), 8, head=b""), "malformed"),
     "memo-on-empty-stack": (_pickle((4, 2), (2, 1), 8, head=b"\x80\x02q\x00"), "malformed"),
     "stack-underflow": (b"\x80\x02R.", "malformed"),
@@ -437,6 +441,8 @@ _PICKLE_REJECTED = {
     # Both fit in the 8-element storage, but their rows overlap.
     "overlapping-rows": (_pickle((4, 2), (1, 1), 8), "interleaves or repeats"),
     "broadcast-row": (_pickle((2, 2), (0, 1), 8), "interleaves or repeats"),
+    # Six distinct elements, but the dims interleave.
+    "interleaved-rows": (_pickle((3, 2), (2, 3), 8), "interleaves or repeats"),
     # Four rows of two at stride 3 cover 8 elements but end at element 10.
     "past-storage": (_pickle((4, 2), (3, 1), 8), "past its storage"),
 }
@@ -495,13 +501,6 @@ _ARCHIVE_REJECTED = {
     "eocd-comment": (_patch(_ZEROS, _add_comment), "no comment"),
     # Declared record sizes summing past the limit are refused before reading.
     "records-over-limit": (_set_sizes(_ZEROS, "data/0", 2 * _LIMIT, 2 * _LIMIT), "expands to"),
-    # A small archive declaring a 512 KiB storage is refused before allocating it.
-    "storage-past-archive": (
-        _set_sizes(
-            _rewrite(_ZEROS, {"data.pkl": _pickle((4,), (1,), 1 << 17)}), "data/0", *[1 << 19] * 2
-        ),
-        "does not match its tensor",
-    ),
 }
 
 
@@ -509,6 +508,16 @@ _ARCHIVE_REJECTED = {
 def test_archive_rejected(payload: str, match: str) -> None:
     """Archives other than the stored records torch.save writes for one tensor are refused."""
     with pytest.raises(ValueError, match=match):
+        load_base64_tensor(payload, max_bytes=_LIMIT)
+
+
+def test_storage_past_archive_rejected_before_allocating(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A small archive declaring a 512 KiB storage is refused before allocating it."""
+    payload = _set_sizes(
+        _rewrite(_ZEROS, {"data.pkl": _pickle((4,), (1,), 1 << 17)}), "data/0", *[1 << 19] * 2
+    )
+    monkeypatch.setattr(torch, "empty", None)
+    with pytest.raises(ValueError, match="does not match its tensor"):
         load_base64_tensor(payload, max_bytes=_LIMIT)
 
 
