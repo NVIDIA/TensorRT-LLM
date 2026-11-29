@@ -542,6 +542,39 @@ each library to one attempt across the rank's layers. Failures are logged and
 deferred to first use, and all TP peers synchronize before the first forward.
 FlashInfer's decode, prefill and MLA getters load the same `fmha_gen` JIT spec,
 so its prewarm invokes one getter to build the shared library.
+Importing `flashinfer_utils` installs coordination for missing TRTLLM-Gen FMHA
+HTTP checksums and headers with an omitted lock timeout at FlashInfer's shared
+download boundary. It covers subsequent getters in that process, including
+pre-imported `get_artifact`
+aliases. An already-running unpatched downloader can be the owner, but a waiter
+in a process that has not installed the hook still uses FlashInfer's original
+timeout. This is not a cross-process patch to FlashInfer itself.
+A patched waiter polls the dependency's per-file lock. With a file-inspection
+hint, unchanged identity, size and modification/change time avoid repeated full
+reads while waiting. Failed inspection is inconclusive, not proof of invalid
+metadata. After acquiring ownership, the dependency's reader always rechecks
+the canonical file once before any transfer. This preserves recovery from
+transient read failures and replacement of an uninspectable old target when
+its parent is writable. Actual HTTP publication failures still propagate.
+It can use complete metadata before a live downloader releases its lock.
+An omitted lock timeout defaults to five minutes for these HTTP metadata files.
+Every caller-supplied timeout, including `None`, is passed directly to the
+installed downloader. Its FileLock version retains control of numeric inputs,
+validation and same-thread deadlock diagnosis; no caller timeout is converted
+or replaced by polling. Local mirrors also use the installed downloader
+directly, preserving local-copy failures and the getter's final canonical-cache
+check, including recovery when a peer publishes valid bytes. Local mirrors and
+other downloads keep their original 30-second omitted default.
+The HTTP metadata owner delegates to
+FlashInfer's downloader using a fixed per-artifact staging file, then atomically
+publishes it under the canonical lock. No per-transfer staging directory is
+created. A later owner reuses a complete interrupted staging file; staging lock
+files are persistent and bounded per artifact, like the canonical lock files.
+Errors and process exit release ownership; native downloader temporary-file
+behavior is otherwise unchanged.
+Explicit cache paths, checksum settings, read-only prewarmed caches, and
+`FLASHINFER_NO_DOWNLOAD` keep FlashInfer's existing behavior. No extra JIT spec
+is prepared, and compilation and the getters' process caches are unchanged.
 
 `FallbackFmha` hands the Python `FmhaParams` to `thop.run_context` or
 `thop.run_generation`; the native carrier behind them is per host thread and
