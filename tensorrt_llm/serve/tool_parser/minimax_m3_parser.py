@@ -57,7 +57,7 @@ def _coerce_value(value_str: str, param_type: Optional[str]) -> Any:
     try:
         parsed = json.loads(value_str)
         # The value is sent inside the arguments object, one level deeper.
-        json.dumps([parsed])
+        json.dumps([parsed], allow_nan=False)
         return parsed
     except (json.JSONDecodeError, ValueError, RecursionError):
         pass
@@ -65,7 +65,9 @@ def _coerce_value(value_str: str, param_type: Optional[str]) -> Any:
     if param_type in ("number", "integer"):
         try:
             if "." in value_str or "e" in value_str.lower():
-                return float(value_str)
+                parsed = float(value_str)
+                json.dumps([parsed], allow_nan=False)
+                return parsed
             return int(value_str)
         except (ValueError, TypeError):
             pass

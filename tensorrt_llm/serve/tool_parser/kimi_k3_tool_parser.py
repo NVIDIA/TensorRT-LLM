@@ -222,7 +222,7 @@ class KimiK3ToolParser(BaseToolParser):
         try:
             parsed = json.loads(value)
             # The value is sent inside the arguments object, one level deeper.
-            json.dumps([parsed])
+            json.dumps([parsed], allow_nan=False)
         except (ValueError, RecursionError):
             logger.warning(
                 f"kimi_k3 tool parser: argument declared type={value_type} but "

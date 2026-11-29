@@ -9149,3 +9149,60 @@ def test_minimax_m3_value_that_fails_serialization_keeps_text(monkeypatch):
             for call in result.calls] == [("configure", {
                 "options": value
             })]
+
+
+@pytest.mark.parametrize("parser_name", ["kimi_k3", "minimax_m3"])
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("raw, arg_type", [
+    ("NaN", "number"),
+    ("Infinity", "number"),
+    ("-Infinity", "number"),
+    ("1e999", "number"),
+    ("1.e999", "number"),
+    ("[NaN]", "array"),
+    ("[1e999]", "array"),
+    ('{"x": Infinity}', "object"),
+    ('{"x": 1e999}', "object"),
+])
+def test_k3_m3_non_finite_values_keep_strict_json_text(parser_name: str,
+                                                       streaming: bool,
+                                                       raw: str,
+                                                       arg_type: str) -> None:
+    tools = [
+        ChatCompletionToolsParam(type="function",
+                                 function=FunctionDefinition(
+                                     name="f",
+                                     parameters={
+                                         "type": "object",
+                                         "properties": {
+                                             "v": {
+                                                 "type": arg_type
+                                             }
+                                         }
+                                     }))
+    ]
+    parser: BaseToolParser
+    if parser_name == "kimi_k3":
+        test = TestKimiK3ToolParser()
+        text = test._section(
+            test._call("f", 1, test._argument("v", arg_type, raw)))
+        parser = KimiK3ToolParser()
+    else:
+        parser_cls, opener, closer, invoke = _MINIMAX_FORMATS["m3"]
+        text = opener + invoke("f", "v", raw) + closer
+        parser = parser_cls()
+    if streaming:
+        calls = []
+        for start in range(0, len(text), 17):
+            calls.extend(
+                parser.parse_streaming_increment(text[start:start + 17],
+                                                 tools).calls)
+        calls.extend(parser.finish(tools).calls)
+    else:
+        calls = parser.detect_and_parse(text, tools).calls
+
+    def reject_constant(name: str) -> None:
+        raise ValueError(f"{name} is not strict JSON")
+
+    arguments = "".join(call.parameters for call in calls)
+    assert json.loads(arguments, parse_constant=reject_constant) == {"v": raw}
