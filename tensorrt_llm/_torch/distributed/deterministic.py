@@ -39,7 +39,8 @@ def allreduce_rank_ordered(
     independent of the message size, the collective algorithm and the chunk
     size: chunking only bounds the transient gathered buffer, it never
     changes which additions an element sees. The returned tensor has the
-    shape and dtype of `input`.
+    shape and dtype of `input`. `AllReduce.forward` calls this for MPI TP
+    groups only; a TP group without MPI keeps `torch.distributed.all_reduce`.
     """
     from .ops import allgather
 

@@ -5,6 +5,7 @@
 import os
 import pickle
 import sys
+from types import SimpleNamespace
 
 import cloudpickle
 import pytest
@@ -18,6 +19,7 @@ from tensorrt_llm._torch.distributed import (
     AllReduceStrategy,
 )
 from tensorrt_llm._torch.distributed import deterministic as deterministic_ops
+from tensorrt_llm._torch.distributed import ops as distributed_ops
 from tensorrt_llm._utils import get_sm_version, mpi_rank
 from tensorrt_llm.mapping import Mapping
 
@@ -198,6 +200,83 @@ def test_nccl_deterministic_phase_and_graph(mpi_pool_executor, dtype, fusion_op,
         *zip(*[(world, dtype, fusion_op, with_bias)] * world),
     )
     assert all(results)
+
+
+def _dispatch_op(monkeypatch, calls, strategy=AllReduceStrategy.NCCL, **attributes):
+    """An AllReduce whose collectives are recorded instead of launched."""
+    op = AllReduce.__new__(AllReduce)
+    torch.nn.Module.__init__(op)
+    op.mapping = SimpleNamespace(tp_size=4, tp_group=[0, 1, 2, 3])
+    op.strategy = strategy
+    op.workspace = None
+    op.symm_mem_allreduce = op.mnnvl_allreduce = op.tp2_allreduce = None
+    op._disable_mpi = False
+    op._exclude_nccl_symmetric = False
+    op.all_reduce_op = lambda **kwargs: calls.append("native") or (kwargs["input"],)
+    for name, value in attributes.items():
+        setattr(op, name, value)
+
+    def rank_ordered(x, mapping):
+        calls.append("rank_ordered")
+        return x
+
+    monkeypatch.setattr(deterministic_ops, "allreduce_rank_ordered", rank_ordered)
+    return op
+
+
+@pytest.mark.parametrize(
+    "switch, strategy, fusion_op, dtype, expected",
+    [
+        ("1", AllReduceStrategy.NCCL, AllReduceFusionOp.NONE, torch.bfloat16, "rank_ordered"),
+        (None, AllReduceStrategy.NCCL, AllReduceFusionOp.NONE, torch.bfloat16, "native"),
+        ("0", AllReduceStrategy.NCCL, AllReduceFusionOp.NONE, torch.bfloat16, "native"),
+        (
+            "1",
+            AllReduceStrategy.NCCL,
+            AllReduceFusionOp.RESIDUAL_RMS_NORM_QUANT_FP8,
+            torch.bfloat16,
+            "native",
+        ),
+        ("1", AllReduceStrategy.UB, AllReduceFusionOp.NONE, torch.bfloat16, "native"),
+        ("1", AllReduceStrategy.NCCL, AllReduceFusionOp.NONE, torch.float64, "native"),
+    ],
+    ids=["eligible", "switch_unset", "switch_off", "quantized_fusion", "other_strategy", "fp64"],
+)
+def test_only_eligible_calls_take_the_rank_ordered_sum(
+    monkeypatch, switch, strategy, fusion_op, dtype, expected
+):
+    if switch is None:
+        monkeypatch.delenv("FORCE_DETERMINISTIC", raising=False)
+    else:
+        monkeypatch.setenv("FORCE_DETERMINISTIC", switch)
+    calls = []
+    op = _dispatch_op(monkeypatch, calls, strategy=strategy)
+    x = torch.ones(3, 64, device="cuda", dtype=dtype)
+    residual = torch.ones_like(x) if fusion_op != AllReduceFusionOp.NONE else None
+    output = op(x, all_reduce_params=AllReduceParams(fusion_op=fusion_op, residual=residual))
+    assert calls == [expected]
+    assert torch.equal(output, x)
+
+
+def test_a_tp_group_without_mpi_keeps_torch_distributed_and_warns(monkeypatch):
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    calls, warnings = [], []
+    group = object()
+    op = _dispatch_op(monkeypatch, calls, _disable_mpi=True)
+    op.mapping = SimpleNamespace(tp_size=4, _tp_group_pg=group, tp_group_pg=group)
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_reduce",
+        lambda tensor, group: calls.append(("torch.distributed", group)),
+    )
+    monkeypatch.setattr(
+        distributed_ops.logger, "warning_once", lambda message, key: warnings.append(message)
+    )
+    x = torch.ones(3, 64, device="cuda", dtype=torch.bfloat16)
+    output = op(x)
+    assert calls == [("torch.distributed", group)]
+    assert torch.equal(output, x) and output is not x
+    assert len(warnings) == 1 and "without MPI" in warnings[0]
 
 
 def test_empty_input_skips_the_collective():

@@ -1654,6 +1654,13 @@ class AllReduce(nn.Module):
                 raise NotImplementedError(
                     "Torch distributed all-reduce fallback supports only "
                     "plain all-reduce.")
+            if os.getenv("FORCE_DETERMINISTIC") == "1":
+                # The rank-ordered sum below serves MPI TP groups only.
+                logger.warning_once(
+                    "FORCE_DETERMINISTIC=1 does not cover the torch.distributed "
+                    "all-reduce of a TP group without MPI: its sum can change "
+                    "with the message size",
+                    key="deterministic_allreduce_without_mpi")
             output = input.clone()
             torch.distributed.all_reduce(output, group=self.mapping.tp_group_pg)
             return output
@@ -1666,7 +1673,8 @@ class AllReduce(nn.Module):
                 input.dtype in (torch.bfloat16, torch.float16, torch.float32)
                 and get_sm_version() in (100, 103)):
             # Rank-ordered FP32 sum: the same additions for every message
-            # size, unlike the ring/tree selection inside NCCL allreduce.
+            # size, unlike the ring/tree selection inside NCCL allreduce. A TP
+            # group without MPI has returned above and does not get it.
             from .deterministic import (allreduce_rank_ordered,
                                         rms_norm_after_allreduce)
 
