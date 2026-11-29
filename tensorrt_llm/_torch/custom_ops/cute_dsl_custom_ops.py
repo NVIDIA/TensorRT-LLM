@@ -1605,6 +1605,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             # launch gemm kernel
             if self.use_tvm_ffi:
                 # call with torch pointer types and no need to pass stream.
+                # Pass all runtime parameters: a kernel that _jit_share
+                # loads from the share directory has no default values.
                 compiled_gemm(
                     kernel_m,
                     kernel_n,
@@ -1618,6 +1620,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     kernel_b_sf_tensor.data_ptr(),
                     c_tensor.data_ptr(),
                     alpha_tensor,
+                    None,  # stream_k_out
                 )
             else:
                 # call with cute types and need to pass torch stream.
