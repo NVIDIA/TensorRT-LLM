@@ -23,15 +23,38 @@
         "quant_attention_config": {
           "anyOf": [
             {
-              "$ref": "#/$defs/QuantAttentionConfig"
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/QuantAttentionConfig"
+                },
+                {
+                  "$ref": "#/$defs/SageAttentionConfig",
+                  "required": [
+                    "algorithm"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/VCAttentionConfig",
+                  "required": [
+                    "algorithm"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/DeCoAttentionConfig",
+                  "required": [
+                    "algorithm"
+                  ]
+                }
+              ]
             },
             {
               "type": "null"
             }
           ],
           "default": null,
-          "description": "Quantized-attention recipe (TRTLLM / CUDNN / FLASHINFER / CUTEDSL backends). Set to a QuantAttentionConfig instance to enable quantized attention; leave as None to disable.",
-          "status": "prototype"
+          "description": "Quantized-attention recipe (TRTLLM / CUDNN / FLASHINFER / CUTEDSL backends). Set to a QuantAttentionConfig instance, or to the config of an algorithm selected by its algorithm field (SageAttentionConfig, VCAttentionConfig, DeCoAttentionConfig), to enable quantized attention; leave as None to disable.",
+          "status": "prototype",
+          "title": "Quant Attention Config"
         },
         "sparse_attention_config": {
           "anyOf": [
@@ -363,6 +386,52 @@
       "title": "CudaGraphConfig",
       "type": "object"
     },
+    "DeCoAttentionConfig": {
+      "additionalProperties": false,
+      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nnvfp4 Q/K are Hadamard-rotated and carry compensation channels for the first-order\nquantization error of the scores; V is smoothed over blocks of keys and quantized to fp8,\nor to nvfp4 on SM120. The recipe sets every scaling granularity itself, so the config\nnames only the element formats and the rank of the compensation.",
+      "properties": {
+        "algorithm": {
+          "const": "deco_attention",
+          "default": "deco_attention",
+          "description": "Quantized attention algorithm discriminator.",
+          "status": "prototype",
+          "title": "Algorithm",
+          "type": "string"
+        },
+        "qk_comp_rank": {
+          "default": 32,
+          "description": "Rank of the compensation per head: the number of directions along which the quantization error of the scores of Q and of K is compensated, each a compensation channel of Q and of K. The default 32 runs on every GPU with the kernels; 64 is an option on SM107 only. The backend rejects a rank the GPU does not offer when the model is built.",
+          "enum": [
+            32,
+            64
+          ],
+          "status": "prototype",
+          "title": "Qk Comp Rank",
+          "type": "integer"
+        },
+        "qk_dtype": {
+          "const": "nvfp4",
+          "default": "nvfp4",
+          "description": "Q/K quantization format. nvfp4 is a block-scaled format.",
+          "status": "prototype",
+          "title": "Qk Dtype",
+          "type": "string"
+        },
+        "v_dtype": {
+          "default": "fp8",
+          "description": "V quantization format. fp8 is the 8-bit floating-point element format; nvfp4 is a block-scaled format, on SM120.",
+          "enum": [
+            "fp8",
+            "nvfp4"
+          ],
+          "status": "prototype",
+          "title": "V Dtype",
+          "type": "string"
+        }
+      },
+      "title": "DeCoAttentionConfig",
+      "type": "object"
+    },
     "ParallelConfig": {
       "additionalProperties": false,
       "description": "Configuration for distributed parallelism across DiT-shaped models.\n\nThe sequence axis can be sharded via Attention2D (a 2D mesh) or Ring\nAttention (a 1D mesh); these two are mutually exclusive. Either can be\ncombined with Ulysses head-sharding to form an outer \u00d7 inner sequence\nparallel mesh. See ``mapping.py`` for the underlying DeviceMesh layout.",
@@ -514,31 +583,8 @@
     },
     "QuantAttentionConfig": {
       "additionalProperties": false,
-      "description": "Attention quantization recipe (TRTLLM / CUDNN / FLASHINFER / CUTEDSL backends).\n\nSpecifies Q/K and V quantization formats and their optional block sizes.\n\nBare QuantAttentionConfig() uses the Qk16Pv8 defaults. Recipe validity is\nbackend-specific; FLASHINFER supports block-scaled MXFP8 or NVFP4 Q/K with FP8 V\non SM100/SM103, or NVFP4 Q/K/V on SM120/SM121. CUTEDSL runs NVFP4 Q/K with FP8 V,\nor with NVFP4 V on SM120, as DeCo-Attention when deco_attention is set. Unsupported\nrecipes are rejected by AttentionConfig's validator with a ValueError.",
+      "description": "Attention quantization recipe (TRTLLM / CUDNN / FLASHINFER / CUTEDSL backends).\n\nSpecifies Q/K and V quantization formats and the optional V block size.\n\nBare QuantAttentionConfig() uses the Qk16Pv8 defaults. Recipe validity is\nbackend-specific; FLASHINFER supports block-scaled MXFP8 or NVFP4 Q/K with FP8 V\non SM100/SM103, or NVFP4 Q/K/V on SM120/SM121. An algorithm with options of its own,\nsuch as SageAttention, VC-Attention or DeCo-Attention, has its own config selected by\n``algorithm`` (SageAttentionConfig, VCAttentionConfig, DeCoAttentionConfig). Unsupported\nrecipes are rejected by AttentionConfig's validator with a ValueError.",
       "properties": {
-        "deco_attention": {
-          "default": false,
-          "description": "Run the recipe as DeCo-Attention on the CUTEDSL backend. nvfp4 Q/K are Hadamard-rotated and carry compensation channels for the first-order quantization error of the scores; V is smoothed over blocks of keys and quantized to fp8, or to nvfp4 on SM120. Self-attention with head dimension 128.",
-          "status": "prototype",
-          "title": "Deco Attention",
-          "type": "boolean"
-        },
-        "k_block_size": {
-          "default": 0,
-          "description": "Number of K tokens per SageAttention quantization block; 0 otherwise.",
-          "minimum": 0,
-          "status": "prototype",
-          "title": "K Block Size",
-          "type": "integer"
-        },
-        "q_block_size": {
-          "default": 0,
-          "description": "Number of Q tokens per SageAttention quantization block; 0 otherwise.",
-          "minimum": 0,
-          "status": "prototype",
-          "title": "Q Block Size",
-          "type": "integer"
-        },
         "qk_dtype": {
           "default": "bf16",
           "description": "Q/K quantization format. bf16 leaves Q/K unquantized; int8 and fp8 use 8-bit integer and floating-point element formats; mxfp8 and nvfp4 are block-scaled formats.",
@@ -553,23 +599,9 @@
           "title": "Qk Dtype",
           "type": "string"
         },
-        "smooth_k": {
-          "default": false,
-          "description": "Subtract the per-channel K mean before quantizing K, which narrows the range the quantized type has to cover. SageAttention only.",
-          "status": "prototype",
-          "title": "Smooth K",
-          "type": "boolean"
-        },
-        "smooth_v": {
-          "default": false,
-          "description": "Subtract the per-channel V mean before quantizing V and add it back to the output. SageAttention only; applied where the attention runs on the PrimTS kernels, while the trtllm-gen kernels quantize V without it.",
-          "status": "prototype",
-          "title": "Smooth V",
-          "type": "boolean"
-        },
         "v_block_size": {
           "default": 0,
-          "description": "V quantization block size on the hidden dimension; 0 uses one tensor-wide V scale.",
+          "description": "V quantization block size on the hidden dimension; 0 uses one tensor-wide V scale, 1 one scale per channel.",
           "minimum": 0,
           "status": "prototype",
           "title": "V Block Size",
@@ -586,22 +618,6 @@
           "status": "prototype",
           "title": "V Dtype",
           "type": "string"
-        },
-        "vc_attention": {
-          "default": false,
-          "description": "Run the recipe as VC-Attention on the TRTLLM backend. V is stored as E4M3 residuals around 128-token tile means with one scale per channel; fp8 Q/K are Hadamard-rotated with one scale per 128 tokens. Requires TLLM_FMHA_LIBS=+prims_ts.",
-          "status": "prototype",
-          "title": "Vc Attention",
-          "type": "boolean"
-        },
-        "vc_repair_budget": {
-          "default": 0.0,
-          "description": "Fraction of tokens VC-Attention appends as V repair rows instead of restoring tile means; 0 restores the means. 0.005 to 0.02 are the useful range, 0.005 is the fastest setting measured at unchanged quality. vc_attention only.",
-          "exclusiveMaximum": 1.0,
-          "minimum": 0.0,
-          "status": "prototype",
-          "title": "Vc Repair Budget",
-          "type": "number"
         }
       },
       "title": "QuantAttentionConfig",
@@ -796,6 +812,79 @@
         }
       },
       "title": "RuntimeLoRAConfig",
+      "type": "object"
+    },
+    "SageAttentionConfig": {
+      "additionalProperties": false,
+      "description": "SageAttention recipe of the TRTLLM backend (``algorithm: sage_attention``).\n\nQ/K are quantized to int8 or fp8 with one scale per token block per head, V to fp8 with\nv_block_size elements per scale along the hidden dimension. Supported on Hopper (SM90)\nand Blackwell (SM100, SM103), with a recipe table per architecture.",
+      "properties": {
+        "algorithm": {
+          "const": "sage_attention",
+          "default": "sage_attention",
+          "description": "Quantized attention algorithm discriminator.",
+          "status": "prototype",
+          "title": "Algorithm",
+          "type": "string"
+        },
+        "k_block_size": {
+          "default": 16,
+          "description": "Number of K tokens per quantization block.",
+          "minimum": 1,
+          "status": "prototype",
+          "title": "K Block Size",
+          "type": "integer"
+        },
+        "q_block_size": {
+          "default": 1,
+          "description": "Number of Q tokens per quantization block.",
+          "minimum": 1,
+          "status": "prototype",
+          "title": "Q Block Size",
+          "type": "integer"
+        },
+        "qk_dtype": {
+          "default": "int8",
+          "description": "Q/K quantization format. int8 and fp8 use 8-bit integer and floating-point element formats with one scale per token block.",
+          "enum": [
+            "int8",
+            "fp8"
+          ],
+          "status": "prototype",
+          "title": "Qk Dtype",
+          "type": "string"
+        },
+        "smooth_k": {
+          "default": false,
+          "description": "Subtract the per-channel K mean before quantizing K, which narrows the range the quantized type has to cover.",
+          "status": "prototype",
+          "title": "Smooth K",
+          "type": "boolean"
+        },
+        "smooth_v": {
+          "default": false,
+          "description": "Subtract the per-channel V mean before quantizing V and add it back to the output. Applied where the attention runs on the PrimTS kernels, while the trtllm-gen kernels quantize V without it.",
+          "status": "prototype",
+          "title": "Smooth V",
+          "type": "boolean"
+        },
+        "v_block_size": {
+          "default": 1,
+          "description": "V quantization block size on the hidden dimension.",
+          "minimum": 1,
+          "status": "prototype",
+          "title": "V Block Size",
+          "type": "integer"
+        },
+        "v_dtype": {
+          "const": "fp8",
+          "default": "fp8",
+          "description": "V quantization format. fp8 is the 8-bit floating-point element format.",
+          "status": "prototype",
+          "title": "V Dtype",
+          "type": "string"
+        }
+      },
+      "title": "SageAttentionConfig",
       "type": "object"
     },
     "SeaCacheConfig": {
@@ -1077,6 +1166,50 @@
         }
       },
       "title": "VAEConfig",
+      "type": "object"
+    },
+    "VCAttentionConfig": {
+      "additionalProperties": false,
+      "description": "VC-Attention recipe of the TRTLLM backend (``algorithm: vc_attention``).\n\nV is stored as E4M3 residuals around 128-token tile means with one scale per channel;\nfp8 Q/K are Hadamard-rotated with one scale per 128 tokens. The recipe fixes these\nscaling granularities, so the config names only the element formats. Requires\nTLLM_FMHA_LIBS=+prims_ts.",
+      "properties": {
+        "algorithm": {
+          "const": "vc_attention",
+          "default": "vc_attention",
+          "description": "Quantized attention algorithm discriminator.",
+          "status": "prototype",
+          "title": "Algorithm",
+          "type": "string"
+        },
+        "qk_dtype": {
+          "default": "bf16",
+          "description": "Q/K quantization format. bf16 leaves Q/K unquantized; fp8 quantizes the Hadamard-rotated Q/K to the 8-bit floating-point element format with one scale per 128 tokens.",
+          "enum": [
+            "bf16",
+            "fp8"
+          ],
+          "status": "prototype",
+          "title": "Qk Dtype",
+          "type": "string"
+        },
+        "repair_budget": {
+          "default": 0.0,
+          "description": "Fraction of tokens VC-Attention appends as V repair rows instead of restoring tile means; 0 restores the means. 0.005 to 0.02 are the useful range, 0.005 is the fastest setting measured at unchanged quality.",
+          "exclusiveMaximum": 1.0,
+          "minimum": 0.0,
+          "status": "prototype",
+          "title": "Repair Budget",
+          "type": "number"
+        },
+        "v_dtype": {
+          "const": "fp8",
+          "default": "fp8",
+          "description": "V quantization format. fp8 is the 8-bit floating-point element format, stored as residuals around 128-token tile means with one scale per channel.",
+          "status": "prototype",
+          "title": "V Dtype",
+          "type": "string"
+        }
+      },
+      "title": "VCAttentionConfig",
       "type": "object"
     },
     "VideoSparseAttentionConfig": {

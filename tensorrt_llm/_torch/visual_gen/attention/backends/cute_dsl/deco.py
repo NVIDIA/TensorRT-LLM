@@ -22,8 +22,8 @@ like any other backend.
 
 * Kernel calls: one sequence attending itself, bfloat16 q, k and v of one shape
   ``[B, S, H, 128]`` on a CUDA device, at least ``MIN_SEQ_LEN`` rows, no mask other than padding.
-  The backend runs the kernel package's default compensation rank of 32.
-  ``QuantAttentionConfig`` does not offer a rank field yet.
+  ``qk_comp_rank`` of the config is the compensation rank of the kernels, among those the GPU
+  offers (``deco_attention.ranks()``: 32 everywhere, 64 as an option on SM107).
 * VANILLA calls (unquantized): every other call, that is cross-attention, a causal
   ``attention_mask``, other dtypes or devices, shorter sequences, and every call of a layer whose
   head dimension or K/V head count the kernels do not take.
@@ -52,7 +52,7 @@ from typing import Any
 import torch
 
 from tensorrt_llm.logger import logger
-from tensorrt_llm.visual_gen.args import QuantAttentionConfig
+from tensorrt_llm.visual_gen.args import DeCoAttentionConfig
 
 from .....attention.backends.interface import PredefinedAttentionMask
 from ..interface import AttentionBackend, AttentionTensorLayout
@@ -94,29 +94,37 @@ class DeCoAttention(AttentionBackend):
         head_dim: int = 128,
         num_kv_heads: int | None = None,
         dtype: torch.dtype | None = None,
-        quant_attention_config: QuantAttentionConfig | None = None,
+        quant_attention_config: DeCoAttentionConfig | None = None,
         **kwargs,
     ):
         if _deco_import_error is not None:
             raise ImportError(
                 f"DeCo-Attention kernels are not available. Import error: {_deco_import_error}"
             ) from _deco_import_error
-        if quant_attention_config is None or not quant_attention_config.deco_attention:
+        if not isinstance(quant_attention_config, DeCoAttentionConfig):
             raise ValueError(
-                "DeCoAttention needs a quant_attention_config with deco_attention=True."
+                "DeCoAttention needs a DeCoAttentionConfig (algorithm='deco_attention') as "
+                "quant_attention_config."
             )
         num_kv_heads = num_kv_heads or num_heads
-        # The V format of the recipe names the PV format of the kernel; Q/K are always NVFP4.
+        # The V format of the recipe names the PV format of the kernel and qk_comp_rank the
+        # rank of its compensation; Q/K are always NVFP4.
         v_dtypes = supported_v_dtypes()
         if not v_dtypes:
             raise ValueError(
                 "DeCo-Attention has kernels for SM100, SM103, SM107 and SM120 GPUs only."
             )
-        qk_dtype, v_dtype = quant_attention_config.qk_dtype, quant_attention_config.v_dtype
-        if qk_dtype != "nvfp4" or v_dtype not in v_dtypes:
+        v_dtype = quant_attention_config.v_dtype
+        if v_dtype not in v_dtypes:
             raise ValueError(
-                f"DeCo-Attention has no kernel for qk_dtype={qk_dtype!r}, v_dtype={v_dtype!r} on "
-                f"this GPU, whose kernels take qk_dtype='nvfp4' with v_dtype in {v_dtypes}."
+                f"DeCo-Attention has no kernel for v_dtype={v_dtype!r} on this GPU, whose "
+                f"kernels take v_dtype in {v_dtypes}."
+            )
+        ranks = deco_attention.ranks()
+        if quant_attention_config.qk_comp_rank not in ranks:
+            raise ValueError(
+                f"DeCo-Attention has no kernel for qk_comp_rank={quant_attention_config.qk_comp_rank} "
+                f"on this GPU, whose kernels take qk_comp_rank in {ranks}."
             )
 
         self.layer_idx = layer_idx
@@ -237,15 +245,17 @@ class DeCoAttention(AttentionBackend):
                 f"{seq_len} tokens."
             )
         token_counts, rows = None, None
+        pv, rank = self.quant_attention_config.v_dtype, self.quant_attention_config.qk_comp_rank
         if key_padding_mask is not None:
             key_padding_mask = key_padding_mask.to(q.device)
             token_counts = key_padding_mask.sum(dim=1, dtype=torch.int32)
         if token_tags is not None:
             rows = deco_attention.sample_rows(
-                seq_len, q.device, token_tags, tokens=key_padding_mask
+                seq_len, q.device, token_tags, rank, tokens=key_padding_mask
             )
-        pv = self.quant_attention_config.v_dtype
-        num_bytes = deco_attention.workspace_size(batch_size, seq_len, num_heads, q.device, pv)
+        num_bytes = deco_attention.workspace_size(
+            batch_size, seq_len, num_heads, q.device, pv, rank
+        )
         # The kernels compile and launch on the current device, which is the device of q here.
         with torch.cuda.device(q.device):
             operands = deco_attention.prepare(
@@ -254,6 +264,7 @@ class DeCoAttention(AttentionBackend):
                 v,
                 torch.empty(num_bytes, dtype=torch.uint8, device=q.device),
                 pv,
+                rank,
                 rows=rows,
                 valid_seq_lens=token_counts,
             )

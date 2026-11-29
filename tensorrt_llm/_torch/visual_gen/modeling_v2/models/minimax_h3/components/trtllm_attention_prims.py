@@ -10,7 +10,12 @@ from types import SimpleNamespace
 import torch
 
 from tensorrt_llm.logger import logger
-from tensorrt_llm.visual_gen.args import QuantAttentionConfig
+from tensorrt_llm.visual_gen.args import (
+    BaseQuantAttentionConfig,
+    QuantAttentionConfig,
+    SageAttentionConfig,
+    VCAttentionConfig,
+)
 
 from ....catalog.attention.prims_dense_attention import prims_dense_attention, vc_token_permutation
 from ....catalog.attention.prims_routed_attention import (
@@ -45,7 +50,7 @@ class PrimTSValueGrouping:
 class H3PrimTS:
     """Own the attention plans, compression schedule and provider selection for an H3 instance."""
 
-    def __init__(self, recipe: QuantAttentionConfig | None, metadata_state: dict):
+    def __init__(self, recipe: BaseQuantAttentionConfig | None, metadata_state: dict):
         from tensorrt_llm._torch.attention.backends.fmha.registry import (
             FMHA_LIBS,
             get_enabled_fmha_lib_classes,
@@ -66,14 +71,12 @@ class H3PrimTS:
         self.smooth_v_plan = sparse in enabled and (
             not self.fallback_enabled or enabled.index(sparse) < enabled.index(fallback)
         )
-        if recipe is not None and recipe.vc_attention and not self._has_prims("prims_ts"):
+        if isinstance(recipe, VCAttentionConfig) and not self._has_prims("prims_ts"):
             raise RuntimeError(
                 "VC attention requires an available dense PrimTS provider (TLLM_FMHA_LIBS=+prims_ts)."
             )
-        if (
-            recipe is not None
-            and recipe.q_block_size == 0
-            and not (self._has_prims("prims_ts") or self._has_prims("prims_ts_block_sparse"))
+        if isinstance(recipe, QuantAttentionConfig) and not (
+            self._has_prims("prims_ts") or self._has_prims("prims_ts_block_sparse")
         ):
             raise RuntimeError(
                 "The per-tensor FP8 recipe requires an available PrimTS provider (TLLM_FMHA_LIBS=+prims_ts)."
@@ -111,12 +114,12 @@ class H3PrimTS:
                 raise RuntimeError(
                     "H3 sparse attention requires an available PrimTS block-sparse FMHA library."
                 )
-            if recipe is not None and recipe.vc_attention:
+            if isinstance(recipe, VCAttentionConfig):
                 raise ValueError("VC-Attention requires a dense attention plan.")
             return self._block_sparse(q, k, v, routes)
         if recipe is None:
             return None
-        if recipe.vc_attention or recipe.q_block_size == 0:
+        if not isinstance(recipe, SageAttentionConfig):
             if not self.dense_explicitly_enabled or not self._has_prims("prims_ts"):
                 raise RuntimeError(
                     "The per-tensor FP8 recipe requires an available dense PrimTS provider (TLLM_FMHA_LIBS=+prims_ts)."
@@ -143,7 +146,7 @@ class H3PrimTS:
     def _block_sparse(self, q, k, v, routes):
         recipe = self.recipe
         quantization = None
-        if recipe is not None and recipe.q_block_size > 0:
+        if isinstance(recipe, SageAttentionConfig):
             quantization = PrimsSageQuantization(
                 qk_dtype=torch.int8 if recipe.qk_dtype == "int8" else torch.float8_e4m3fn,
                 q_block_size=recipe.q_block_size,
@@ -165,9 +168,9 @@ class H3PrimTS:
     def _dense_fp8(self, q, k, v):
         recipe = self.recipe
         vc = {}
-        if recipe.vc_attention:
-            if recipe.vc_repair_budget:
-                vc["vc_repair_budget"] = recipe.vc_repair_budget
+        if isinstance(recipe, VCAttentionConfig):
+            if recipe.repair_budget:
+                vc["vc_repair_budget"] = recipe.repair_budget
             else:
                 if self.vc_grouping is None or self.vc_shape != k.shape:
                     self.vc_grouping = PrimTSValueGrouping()

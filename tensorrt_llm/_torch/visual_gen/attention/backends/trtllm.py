@@ -29,7 +29,12 @@ from tensorrt_llm._utils import torch_dtype_to_binding
 from tensorrt_llm.bindings.internal import thop
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
-from tensorrt_llm.visual_gen.args import QuantAttentionConfig
+from tensorrt_llm.visual_gen.args import (
+    BaseQuantAttentionConfig,
+    QuantAttentionConfig,
+    SageAttentionConfig,
+    VCAttentionConfig,
+)
 
 if TYPE_CHECKING:
     from ....attention.backends.prims_ts.vc_attention.quantization import (
@@ -370,9 +375,9 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
     - Fused QKV requirement for TRTLLM kernel (used when no quant_attention_config is provided)
     - Metadata creation and preparation
     - No KV cache operation
-    - SageAttention per-block QKV quantization (when a quant_attention_config is provided. requires unfused QKV)
-    - PrimTS per-tensor FP8 recipes (quant_attention_config with zero block sizes, requires unfused QKV)
-    - VC-Attention recipes (quant_attention_config with vc_attention, requires unfused QKV)
+    - SageAttention per-block QKV quantization (a SageAttentionConfig as quant_attention_config, requires unfused QKV)
+    - PrimTS per-tensor FP8 recipes (a QuantAttentionConfig as quant_attention_config, requires unfused QKV)
+    - VC-Attention recipes (a VCAttentionConfig as quant_attention_config, requires unfused QKV)
     - Separate-QKV forwarding for generic block-sparse attention and backends that reject fused QKV
     """
 
@@ -386,7 +391,7 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         dtype: Optional[torch.dtype] = None,
         max_batch_size: int = 16,
         max_seq_len: int = 4096,
-        quant_attention_config: Optional[QuantAttentionConfig] = None,
+        quant_attention_config: Optional[BaseQuantAttentionConfig] = None,
         attention_metadata_state: Optional[dict] = None,
         sparse_params: Optional[SparseParams] = None,
     ):
@@ -427,7 +432,7 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         # The K/V shapes the runner prepared, and the one the eager preprocessor holds.
         self._vc_graph_shapes: set[tuple[int, int, int]] = set()
         self._vc_shape: Optional[tuple[int, int, int]] = None
-        if quant_attention_config is not None and quant_attention_config.vc_attention:
+        if isinstance(quant_attention_config, VCAttentionConfig):
             if sparse_params is not None:
                 raise ValueError("VC-Attention does not compose with sparse attention.")
             if not any(fmha.supports_vc_attention for fmha in self._fmha_manager.fmha_libs):
@@ -436,17 +441,15 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
                     "(TLLM_FMHA_LIBS=+prims_ts), which is not enabled or not available on this "
                     "platform."
                 )
-            if not quant_attention_config.vc_repair_budget:
+            if not quant_attention_config.repair_budget:
                 from ....attention.backends.prims_ts.vc_attention.quantization import (
                     VCAttentionPreprocessor,
                 )
 
                 self._vc_preprocessor = VCAttentionPreprocessor()
                 self._vc_eager_preprocessor = VCAttentionPreprocessor()
-        elif (
-            quant_attention_config is not None
-            and quant_attention_config.q_block_size == 0
-            and not any(fmha.supports_per_tensor_fp8 for fmha in self._fmha_manager.fmha_libs)
+        elif isinstance(quant_attention_config, QuantAttentionConfig) and not any(
+            fmha.supports_per_tensor_fp8 for fmha in self._fmha_manager.fmha_libs
         ):
             raise RuntimeError(
                 "The per-tensor FP8 attention recipe needs the PrimTS FMHA library "
@@ -560,7 +563,7 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
             k.view(batch_size, kv_seq_len, self.num_kv_heads, self.head_dim),
             v.view(batch_size, kv_seq_len, self.num_kv_heads, self.head_dim),
             qk_fp8=quant_cfg.qk_dtype == "fp8",
-            repair_budget=quant_cfg.vc_repair_budget,
+            repair_budget=quant_cfg.repair_budget,
             preprocessor=preprocessor,
             denoise_step=denoise_step,
             grouped_tokens=grouped_tokens,
@@ -766,14 +769,14 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         if use_separate_qkv:
             q, k, v = self._compact_qkv(q, k, v, batch_size, seq_len, kv_seq_len)
             quant_cfg = self.quant_attention_config
-            if quant_cfg is not None and quant_cfg.vc_attention:
+            if isinstance(quant_cfg, VCAttentionConfig):
                 quantization_kwargs = {
                     "vc_attention": True,
                     "vc_operands": self._vc_operands(
                         q, k, v, batch_size, seq_len, kv_seq_len, timestep, grouped_tokens
                     ),
                 }
-            elif quant_cfg is not None:
+            elif isinstance(quant_cfg, SageAttentionConfig):
                 quantization_kwargs = {
                     "sage_attn_num_elts_per_blk_q": quant_cfg.q_block_size,
                     "sage_attn_num_elts_per_blk_k": quant_cfg.k_block_size,
@@ -781,8 +784,10 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
                     "sage_attn_qk_int8": quant_cfg.qk_dtype == "int8",
                     "sage_attn_smooth_k": quant_cfg.smooth_k,
                     "sage_attn_smooth_v": quant_cfg.smooth_v,
-                    "qk_fp8_per_tensor": quant_cfg.q_block_size == 0
-                    and quant_cfg.qk_dtype == "fp8",
+                }
+            elif quant_cfg is not None:
+                quantization_kwargs = {
+                    "qk_fp8_per_tensor": quant_cfg.qk_dtype == "fp8",
                     "v_fp8_per_tensor": quant_cfg.v_block_size == 0 and quant_cfg.v_dtype == "fp8",
                 }
         else:
