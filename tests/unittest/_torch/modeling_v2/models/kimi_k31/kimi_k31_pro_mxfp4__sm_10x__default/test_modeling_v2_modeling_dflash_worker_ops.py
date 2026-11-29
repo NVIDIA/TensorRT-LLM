@@ -16,13 +16,17 @@ import torch
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_10x__default.modeling import (
     K31DFlashWorker,
 )
-from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dflash2_sampling import (
+    dflash2_proposal_store,
+)
+from tensorrt_llm._torch.speculative.interface import SpecMetadata, SpecWorkerBase
 from tensorrt_llm._torch.speculative.vocab_parallel import (
     VocabParallelHead,
     VocabShardedLogits,
     _PairExchange,
 )
-from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
+from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode, DFlashDecodingConfig
+from tensorrt_llm.mapping import Mapping
 
 __extra_import_path__ = [".."]
 from _k31_utils import on_sm
@@ -74,6 +78,79 @@ def _metadata(rows: int, greedy: bool, mode: AdvancedSamplingMode, seed: int = 0
 def _logits(rows: int, seed: int, dtype=torch.float32) -> torch.Tensor:
     gen = torch.Generator(device="cuda").manual_seed(seed)
     return (torch.randn(rows, VOCAB, generator=gen, device="cuda") * 3.0).to(dtype)
+
+
+def test_sampled_block_verification_applies_edits_and_commits_emitted_tokens() -> None:
+    config = DFlashDecodingConfig(
+        max_draft_len=1,
+        attention_backend="VANILLA",
+        use_rejection_sampling=True,
+        enable_penalty=True,
+    )
+    worker = K31DFlashWorker(
+        config,
+        Mapping(world_size=1, tp_size=1, rank=0),
+    )
+    draft_model = torch.nn.Module()
+    draft_model.dflash_attention_backend = "VANILLA"
+    draft_model.has_candidate_selector = True
+    draft_model.candidate_selector = SimpleNamespace(top_k=32)
+    worker.set_draft_model(draft_model)
+    proposed_token, emitted_token, prompt_token = 3, 7, 11
+    logits = torch.full((2, 64), float("-inf"), device="cuda")
+    logits[:, proposed_token] = 0.0
+    logits[:, emitted_token] = -100.0
+    metadata = SpecMetadata(
+        max_num_requests=1,
+        max_draft_len=1,
+        max_total_draft_tokens=1,
+        runtime_draft_len=1,
+        draft_tokens=torch.tensor([[proposed_token]], dtype=torch.int32, device="cuda"),
+        use_rejection_sampling=config.use_rejection_sampling,
+        enable_penalty=config.enable_penalty,
+        vocab_size=logits.shape[1],
+        is_all_greedy_sample=False,
+        advanced_sampling_mode=AdvancedSamplingMode.FULL,
+        temperatures=torch.ones(2, device="cuda"),
+        top_ks=torch.zeros(2, dtype=torch.int32, device="cuda"),
+        top_ps=torch.ones(2, device="cuda"),
+        min_ps=torch.zeros(2, device="cuda"),
+        request_temperatures=torch.ones(1, device="cuda"),
+        request_seeds=torch.tensor([1234], dtype=torch.int64, device="cuda"),
+        request_offsets=torch.zeros(1, dtype=torch.int64, device="cuda"),
+        batch_slot_ids=torch.zeros(1, dtype=torch.int64, device="cuda"),
+        num_seq_slots=1,
+    )
+    metadata.prepare_logit_edit_buffers()
+    edit_state = metadata.logit_edit_state
+    assert edit_state is not None
+    edit_state.observe(
+        [
+            SimpleNamespace(
+                py_seq_slot=0,
+                py_bad_words=[[prompt_token, proposed_token]],
+                get_tokens=lambda beam_idx: [prompt_token],
+            )
+        ]
+    )
+    initial_tail = edit_state.tail[0].tolist()
+    proposal_probs = torch.zeros((1, 1, 32), device="cuda")
+    proposal_probs[0, 0, proposed_token] = 1.0
+    store = dflash2_proposal_store(worker, metadata)
+    store.store(
+        metadata.batch_slot_ids,
+        torch.arange(32, device="cuda").reshape(1, 1, 32),
+        proposal_probs,
+        metadata.draft_tokens,
+    )
+
+    tokens, counts = worker.sample_and_accept_draft_tokens(
+        logits, SimpleNamespace(num_seqs=1, num_contexts=0), metadata
+    )
+
+    assert counts.tolist() == [1]
+    assert tokens[0, 0].item() == emitted_token
+    assert edit_state.tail[0].tolist() == initial_tail[1:] + [emitted_token]
 
 
 @pytest.mark.parametrize(
