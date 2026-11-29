@@ -506,6 +506,19 @@ def test_the_cutedsl_backend_declines_where_its_fast_path_does_not_run(monkeypat
     _claimed(replace(config, moe_backend_requested="TRTLLM"))
 
 
+def test_the_lamport_round_trip_routes_on_sm103_only(monkeypatch):
+    """`TRTLLM_QWEN4_EXP_DP_MOE_COMM=lamport` at dep4: the post-load build refuses every device
+    but SM103, where routing could no longer fall back, so routing declines first. The NCCL
+    round trip still routes on SM107."""
+    config = _model_config(**_LAYOUTS["dep4"])
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DP_MOE_COMM", "lamport")
+    _claimed(config)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: archs.SM_107)
+    _declined(config, match="certified on SM103 only")
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DP_MOE_COMM", "nccl")
+    _claimed(config)
+
+
 def test_a_float32_state_cache_declines():
     _declined(
         _model_config(**_LAYOUTS["dep4"]),
