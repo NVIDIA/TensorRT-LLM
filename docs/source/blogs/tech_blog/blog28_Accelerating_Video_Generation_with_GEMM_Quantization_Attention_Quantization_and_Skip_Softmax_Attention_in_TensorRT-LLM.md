@@ -222,6 +222,7 @@ Save the following configuration as `visual_gen.yaml`. It enables SAGE and the c
 attention_config:
   backend: TRTLLM
   quant_attention_config:
+    algorithm: sage_attention
     qk_dtype: int8
     v_dtype: fp8
     q_block_size: 1
