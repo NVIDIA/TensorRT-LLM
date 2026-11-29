@@ -25,6 +25,7 @@ from ..offload import (
     SparseOffloadState,
     allocate_sparse_offload_state,
     get_sparse_offload_metadata_layers,
+    validate_sparse_offload_batch,
 )
 from ..params import use_self_sampling_gvr
 from .cache_manager import is_dsa_cache_manager
@@ -311,6 +312,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self._group_remap_struct = None
         self._group_remap_struct_kv_id = 0
         self._group_remap_batched = {}
+        self._skipped_topk_groups: dict[int, int] = {}  # leader -> exclusive end layer
         self.num_ctx_mla_kv_tokens = 0
         self.nvfp4_mla_context_fp8_scratch = None
         self._radix_rows_per_sequence = 1
@@ -475,15 +477,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         An offloading worker only decodes, one query token per request.
         """
         self.sparse_offload_state.prepared = False
-        if self.num_contexts:
-            raise NotImplementedError(
-                "Sparse KV cache offload runs decode batches only; context requests reach "
-                "an offloading worker through disaggregated KV transfer"
-            )
-        if self.seq_lens.device.type != "cpu" or self.seq_lens_kv.device.type != "cpu":
-            raise ValueError("Sparse offload batch validation requires host sequence lengths")
-        if not torch.equal(self.seq_lens, self.seq_lens_kv) or not torch.all(self.seq_lens == 1):
-            raise NotImplementedError("Sparse offload decode requires one query per request")
+        validate_sparse_offload_batch(self.num_contexts, self.seq_lens, self.seq_lens_kv)
 
     def _has_mixed_precision_staging(self) -> bool:
         # No staging: attention reads the gather's FP8 scratch.
@@ -892,7 +886,11 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             gen_indexer_kv_lens.view(-1, 1), _DG_SCHEDULE_BLOCK_KV, self.num_sms
         )
         self.scheduler_metadata_buffer.copy_(scheduler_metadata_buffer, non_blocking=True)
-        if self.max_draft_tokens > 0 and not self.use_expanded_buffers_for_mtp:
+        if (
+            self.max_draft_tokens > 0
+            and not self.use_expanded_buffers_for_mtp
+            and not self.use_cute_dsl_paged_mqa_logits
+        ):
             scheduler_metadata_buffer_full_next_n = get_paged_mqa_logits_metadata(
                 scheduler_context_lens.contiguous(),
                 _DG_SCHEDULE_BLOCK_KV,
@@ -1682,6 +1680,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         # retained across idle steps. Python-only -> safe under graph replay
         # (replay does not re-run this).
         self._group_remap_batched.clear()
+        self._skipped_topk_groups = {}
         self.nvfp4_mla_context_fp8_scratch = None
 
     def _ensure_pool_view_cached(self):
@@ -1721,6 +1720,52 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         )
         self._cached_kv_mgr_id = id(kv_cache_manager)
         self._pool_cache_valid = True
+
+    def skip_shared_topk_copy(
+        self, local_layer_idx: int, topk_shape: tuple[int, ...], *, group_remap: bool
+    ) -> bool:
+        """Record whether this leader skips publishing generation TopK for its followers.
+
+        Offload and mixed-precision readers still need the local TopK values.
+        Keep the copy until the current cache manager's group layout is built.
+        """
+        self._skipped_topk_groups.pop(local_layer_idx, None)
+        if not group_remap:
+            return False
+        struct = self._group_remap_struct
+        shared_topk_indices = self.shared_topk_indices
+        if (
+            self.in_mtp_draft_loop
+            or self.sparse_metadata_params.enable_kv_cache_offload
+            or self.has_mixed_precision_high_rows
+            or struct is None
+            or self._group_remap_struct_kv_id != id(self.kv_cache_manager)
+            or shared_topk_indices is None
+        ):
+            return False
+        leader_of = struct.get("leader_of")
+        if (
+            leader_of is None
+            or not 0 <= local_layer_idx < len(leader_of)
+            or leader_of[local_layer_idx] != local_layer_idx
+        ):
+            return False
+        if struct["group_active"].get(local_layer_idx, False) and topk_shape == (
+            self.num_tokens - self.num_ctx_tokens,
+            shared_topk_indices.shape[1],
+        ):
+            self._skipped_topk_groups[local_layer_idx] = (
+                local_layer_idx + struct["group_size"][local_layer_idx]
+            )
+            return True
+        return False
+
+    def check_shared_topk_fallback(self, local_layer_idx: int) -> None:
+        for leader, end in self._skipped_topk_groups.items():
+            if leader < local_layer_idx < end:
+                raise RuntimeError(
+                    f"DSA layer {local_layer_idx} needs local TopK, but leader {leader} skipped the copy"
+                )
 
     def _ensure_group_remap_struct(self):
         """Build (once) the static full+shared indexer group layout used by the
