@@ -24,29 +24,29 @@ Quantized attention is configured through `VisualGenArgs.attention_config.quant_
 
 ### Recipes
 
-A recipe is the tuple `(qk_dtype, v_dtype, (q_block_size, k_block_size, v_block_size))`. Only the combinations below are accepted; `AttentionConfig` validates the recipe against the selected backend at construction time and raises `ValueError` otherwise (`tensorrt_llm/visual_gen/args.py`, `_validate_quant_attention_config`). An algorithm with options of its own is selected by `algorithm` and has a config of its own, described in its section below.
+A recipe is the tuple `(qk_dtype, v_dtype, v_scale)`, SageAttention's the tuple `(qk_dtype, v_dtype, (q_block_size, k_block_size))`. Only the combinations below are accepted; `AttentionConfig` validates the recipe against the selected backend at construction time and raises `ValueError` otherwise (`tensorrt_llm/visual_gen/args.py`, `_validate_quant_attention_config`). An algorithm with options of its own is selected by `algorithm` and has a config of its own, described in its section below.
 
-| Backend | `qk_dtype` | `v_dtype` | `(q, k, v)` block sizes | Common name |
+| Backend | `qk_dtype` | `v_dtype` | `v_scale` or `(q, k)` block sizes | Common name |
 |---|---|---|---|---|
-| `TRTLLM` | `int8` | `fp8` | `(2, 16, 1)` | SageAttention (INT8 QK) for Hopper (`algorithm: sage_attention`) |
-| `TRTLLM` | `int8` | `fp8` | `(1, 1, 1)`, `(1, 4, 1)`, `(1, 16, 1)` | SageAttention (INT8 QK) for B200/GB200 (`algorithm: sage_attention`) |
-| `TRTLLM` | `fp8` | `fp8` | `(1, 1, 1)`, `(1, 4, 1)`, `(1, 16, 1)` | SageAttention (FP8 QK) for Blackwell (`algorithm: sage_attention`) |
-| `TRTLLM` | `bf16` | `fp8` | `(0, 0, 0)` | PrimTS QK16PV8 for Blackwell (`TLLM_FMHA_LIBS=+prims_ts`) |
-| `TRTLLM` | `fp8` | `fp8` | `(0, 0, 0)` | PrimTS FP8 for Blackwell (`TLLM_FMHA_LIBS=+prims_ts`) |
-| `TRTLLM` | `bf16` | `fp8` | `(0, 0, 1)` | VC-Attention-QK16 for Blackwell, V as E4M3 tile residuals with per-channel scales (`algorithm: vc_attention`, `TLLM_FMHA_LIBS=+prims_ts`) |
-| `TRTLLM` | `fp8` | `fp8` | `(128, 128, 1)` | VC-Attention-QK8 for Blackwell, Hadamard-rotated E4M3 Q/K scaled per 128 tokens and the same V treatment (`algorithm: vc_attention`, `TLLM_FMHA_LIBS=+prims_ts`) |
-| `CUDNN` | `fp8` | `fp8` | `(0, 0, 0)` | cuDNN FP8 |
-| `CUDNN` | `mxfp8` | `mxfp8` | `(0, 0, 0)` | cuDNN MXFP8 |
-| `CUTEDSL` | `bf16` | `fp8` | `(0, 0, 0)` | QK16PV8 |
-| `CUTEDSL` | `mxfp8` | `fp8` | `(0, 0, 0)`, `(0, 0, 1)` | MXFP8 Q/K |
-| `CUTEDSL` | `nvfp4` | `fp8` | `(0, 0, 0)`, `(0, 0, 1)` | NVFP4 Q/K |
-| `CUTEDSL` | `nvfp4` | `fp8` | `(0, 0, 0)` | DeCo-Attention with FP8 PV, NVFP4 Q/K with compensation channels (`algorithm: deco_attention`) |
-| `CUTEDSL` | `nvfp4` | `nvfp4` | `(0, 0, 0)` | DeCo-Attention with NVFP4 PV for SM120 (`algorithm: deco_attention`) |
-| `FLASHINFER` | `mxfp8` | `fp8` | `(0, 0, 0)` | MXFP8 Q/K |
-| `FLASHINFER` | `nvfp4` | `fp8` | `(0, 0, 0)` | NVFP4 Q/K |
-| `FLASHINFER` | `nvfp4` | `nvfp4` | `(0, 0, 0)` | NVFP4 Attention |
+| `TRTLLM` | `int8` | `fp8` | `(2, 16)` | SageAttention (INT8 QK) for Hopper (`algorithm: sage_attention`) |
+| `TRTLLM` | `int8` | `fp8` | `(1, 1)`, `(1, 4)`, `(1, 16)` | SageAttention (INT8 QK) for B200/GB200 (`algorithm: sage_attention`) |
+| `TRTLLM` | `fp8` | `fp8` | `(1, 1)`, `(1, 4)`, `(1, 16)` | SageAttention (FP8 QK) for Blackwell (`algorithm: sage_attention`) |
+| `TRTLLM` | `bf16` | `fp8` | `per_tensor` | PrimTS QK16PV8 for Blackwell (`TLLM_FMHA_LIBS=+prims_ts`) |
+| `TRTLLM` | `fp8` | `fp8` | `per_tensor` | PrimTS FP8 for Blackwell (`TLLM_FMHA_LIBS=+prims_ts`) |
+| `TRTLLM` | `bf16` | `fp8` | fixed by the recipe | VC-Attention-QK16 for Blackwell, V as E4M3 tile residuals with per-channel scales (`algorithm: vc_attention`, `TLLM_FMHA_LIBS=+prims_ts`) |
+| `TRTLLM` | `fp8` | `fp8` | fixed by the recipe | VC-Attention-QK8 for Blackwell, Hadamard-rotated E4M3 Q/K scaled per 128 tokens and the same V treatment (`algorithm: vc_attention`, `TLLM_FMHA_LIBS=+prims_ts`) |
+| `CUDNN` | `fp8` | `fp8` | `per_tensor` | cuDNN FP8 |
+| `CUDNN` | `mxfp8` | `mxfp8` | `per_tensor` | cuDNN MXFP8 |
+| `CUTEDSL` | `bf16` | `fp8` | `per_tensor` | QK16PV8 |
+| `CUTEDSL` | `mxfp8` | `fp8` | `per_tensor`, `per_channel` | MXFP8 Q/K |
+| `CUTEDSL` | `nvfp4` | `fp8` | `per_tensor`, `per_channel` | NVFP4 Q/K |
+| `CUTEDSL` | `nvfp4` | `fp8` | fixed by the recipe | DeCo-Attention with FP8 PV, NVFP4 Q/K with compensation channels (`algorithm: deco_attention`) |
+| `CUTEDSL` | `nvfp4` | `nvfp4` | fixed by the recipe | DeCo-Attention with NVFP4 PV for SM120 (`algorithm: deco_attention`) |
+| `FLASHINFER` | `mxfp8` | `fp8` | `per_tensor` | MXFP8 Q/K |
+| `FLASHINFER` | `nvfp4` | `fp8` | `per_tensor` | NVFP4 Q/K |
+| `FLASHINFER` | `nvfp4` | `nvfp4` | `per_tensor` | NVFP4 Attention |
 
-On the `TRTLLM` backend, SageAttention (`algorithm: sage_attention`) quantizes per block, and the `(0, 0, 0)` per-tensor recipes run on the PrimTS FMHA library, which `TLLM_FMHA_LIBS=+prims_ts` enables. VC-Attention (`algorithm: vc_attention`) fixes its block sizes to the recipe's scaling granularity; leave them at `0` and the validator sets them, see [VC-Attention in the `TRTLLM` backend](#vc-attention-in-the-trtllm-backend).
+On the `TRTLLM` backend, SageAttention (`algorithm: sage_attention`) quantizes per block, and the `per_tensor` recipes run on the PrimTS FMHA library, which `TLLM_FMHA_LIBS=+prims_ts` enables. VC-Attention (`algorithm: vc_attention`) fixes its scaling granularities as part of the recipe, see [VC-Attention in the `TRTLLM` backend](#vc-attention-in-the-trtllm-backend).
 
 ### Choosing and Tuning a Recipe
 
@@ -57,10 +57,10 @@ Video quality is generally more sensitive to BMM1 accuracy than BMM2 accuracy, s
 - QK16PV8 keeps Q/K in BF16 and only quantizes V, making it the most conservative quantized-attention recipe.
 - On B200/GB200, SageAttention with INT8 Q/K typically matches QK16PV8 quality while delivering higher end-to-end throughput.
 - On B300/GB300, start with MXFP8 when optimizing the quality-throughput balance. SageAttention with FP8 Q/K remains an alternative when the `TRTLLM` backend is preferred for the surrounding workload.
-- For SageAttention (`algorithm: sage_attention`) with INT8 Q/K, the default `(2, 16, 1)` or `(1, 16, 1)` block-size recipes works well for most cases. Use `(1, 4, 1)` when video quality is not satisfactory.
+- For SageAttention (`algorithm: sage_attention`) with INT8 Q/K, the default `(2, 16)` or `(1, 16)` block-size recipes works well for most cases. Use `(1, 4)` when video quality is not satisfactory.
 - The `CUDNN` backend requires Q/K and V to use the same format. Use `fp8` for per-tensor scaling or `mxfp8` for block scaling.
 - For VC-Attention (`algorithm: vc_attention`), `repair_budget: 0.005` (0.5% of the tokens as repair rows) runs faster than the default tile means at unchanged quality; `0.005` to `0.02` is the useful range.
-- For `CUTEDSL` MXFP8 or NVFP4 recipes, `v_block_size: 1` uses a separate V scale per head and channel, while `v_block_size: 0` uses one tensor-wide V scale. Try the per-channel variant when the tensor-wide scale loses quality.
+- For `CUTEDSL` MXFP8 or NVFP4 recipes, `v_scale: per_channel` uses a separate V scale per head and channel, while `v_scale: per_tensor` uses one tensor-wide V scale. Try the per-channel variant when the tensor-wide scale loses quality.
 - For DeCo-Attention (`algorithm: deco_attention`), `v_dtype: fp8` keeps V at 8 bits; where `v_dtype: nvfp4` is available, it also runs BMM2 at 4 bits.
 
 After a recipe meets the quality target, benchmark its end-to-end throughput with the production workload.
@@ -71,12 +71,12 @@ After a recipe meets the quality target, benchmark its end-to-end throughput wit
 |---|---|---|---|
 | `qk_dtype` | `"bf16" \| "int8" \| "fp8" \| "mxfp8" \| "nvfp4"` | `"bf16"` | Q/K element format for BMM1. `bf16` leaves Q/K unquantized. |
 | `v_dtype` | `"fp8" \| "mxfp8" \| "nvfp4"` | `"fp8"` | V element or block-scaled format for BMM2. |
-| `q_block_size` | int ≥ 0 | `0` | Q tokens per SageAttention quantization block. `0` outside SageAttention. |
-| `k_block_size` | int ≥ 0 | `0` | K tokens per SageAttention quantization block. `0` outside SageAttention. |
-| `v_block_size` | int ≥ 0 | `0` | V block size on the hidden dimension. `0` = one tensor-wide V scale; `1` = one scale per channel. Keep `0` if `v_dtype` defines its own scaling format (e.g., `mxfp8` or `nvfp4`) |
+| `algorithm` | `"default" \| "sage_attention" \| "vc_attention" \| "deco_attention"` | `"default"` | Selects the config class. `default`, or unset, is a `QuantAttentionConfig`, a recipe given by `qk_dtype`, `v_dtype` and `v_scale`; the other values select the config of an algorithm with fields of its own, described in its section below. |
+| `v_scale` | `"per_tensor" \| "per_channel"` | `"per_tensor"` | Granularity of the V scale: one tensor-wide V scale, or one scale per head and channel. `QuantAttentionConfig` only. |
+| `q_block_size` | int ≥ 1 | `1` | Q tokens per SageAttention quantization block. `SageAttentionConfig` only. |
+| `k_block_size` | int ≥ 1 | `16` | K tokens per SageAttention quantization block. `SageAttentionConfig` only. |
 | `smooth_k` | bool | `False` | SageAttention only. Subtract the per-channel K mean before quantizing K. |
 | `smooth_v` | bool | `False` | SageAttention only. Subtract the per-channel V mean before quantizing V and add it back to the output. Applied where attention runs on the PrimTS kernels; see [SageAttention in the `TRTLLM` backend](#sageattention-in-the-trtllm-backend). |
-| `algorithm` | `"sage_attention" \| "vc_attention" \| "deco_attention"` | unset | Selects the config of an algorithm with fields of its own, described in its section below. Unset, the recipe is a `QuantAttentionConfig` given by `qk_dtype`, `v_dtype` and `v_block_size`. |
 | `repair_budget` | float in `[0, 1)` | `0.0` | Fraction of tokens VC-Attention appends as V repair rows instead of restoring tile means. `0` restores the means. `VCAttentionConfig` only. |
 | `qk_comp_rank` | `32 \| 64` | `32` | Rank of the compensation per head, the number of directions along which the quantization error of the scores of Q and of K is compensated. `64` is an option on SM107 only. `DeCoAttentionConfig` only; see [DeCo-Attention in the `CUTEDSL` backend](#deco-attention-in-the-cutedsl-backend). |
 
@@ -99,9 +99,6 @@ args = VisualGenArgs(
         quant_attention_config=QuantAttentionConfig(
             qk_dtype="bf16",
             v_dtype="fp8",
-            q_block_size=0,
-            k_block_size=0,
-            v_block_size=0,
         ),
     ),
 )
@@ -113,9 +110,6 @@ attention_config:
   quant_attention_config:
     qk_dtype: bf16
     v_dtype: fp8
-    q_block_size: 0
-    k_block_size: 0
-    v_block_size: 0
 ```
 
 ## SageAttention in the `TRTLLM` backend
@@ -123,7 +117,7 @@ attention_config:
 **What it does.** SageAttention quantizes all three tensors with fine-grained scales, so both BMM1 and BMM2 run in low precision:
 
 - **Q and K** are quantized to INT8 or FP8 e4m3 with one scale per *token block* per head. The block size is `q_block_size` for Q and `k_block_size` for K, measured in tokens along the sequence axis; a larger K block amortizes more scales but is coarser.
-- **V** is quantized to FP8 e4m3 with `v_block_size` elements per scale along the hidden dimension. All supported recipes use `v_block_size = 1`, i.e. one scale per head per channel.
+- **V** is quantized to FP8 e4m3 with one scale per head per channel.
 
 **Requirements and behavior.**
 
@@ -148,7 +142,6 @@ args = VisualGenArgs(
             v_dtype="fp8",
             q_block_size=1,
             k_block_size=16,
-            v_block_size=1,
         ),
     ),
 )
@@ -163,7 +156,6 @@ attention_config:
     v_dtype: fp8
     q_block_size: 1
     k_block_size: 16
-    v_block_size: 1
 ```
 
 For Hopper SageAttention, set `q_block_size` to `2`.
@@ -181,7 +173,6 @@ For Hopper SageAttention, set `q_block_size` to `2`.
 
 - B200/GB200 and B300/GB300 with `TLLM_FMHA_LIBS=+prims_ts`; other GPUs and backends reject the recipe.
 - Separate Q, K and V, equal head counts, head dimension 128, dense mask. Not composable with `sparse_attention_config`.
-- The recipe fixes the block sizes, `(0, 0, 1)` for QK16 and `(128, 128, 1)` for QK8; the validator sets them from the defaults and rejects other values.
 - With CUDA graphs the V-Smooth phase is a graph key, so regrouping, smoothing and plain steps replay separate graphs.
 
 **Configuration.**
@@ -242,9 +233,6 @@ args = VisualGenArgs(
         quant_attention_config=QuantAttentionConfig(
             qk_dtype="mxfp8",
             v_dtype="mxfp8",
-            q_block_size=0,
-            k_block_size=0,
-            v_block_size=0,
         ),
     ),
 )
@@ -256,20 +244,17 @@ attention_config:
   quant_attention_config:
     qk_dtype: mxfp8
     v_dtype: mxfp8
-    q_block_size: 0
-    k_block_size: 0
-    v_block_size: 0
 ```
 
 For per-tensor FP8, set both `qk_dtype` and `v_dtype` to `fp8`.
 
 ## MXFP8 and NVFP4 in the `CUTEDSL` and `FlashInfer` backends
 
-**What it does.** MXFP8 and NVFP4 quantize Q/K with fixed blocks of 32 and 16 elements, respectively. `q_block_size` and `k_block_size` remain `0` because MXFP8 and NVFP4 follows specialized block-scaling schema which divide into both token dimensions and channel dimensions. V uses FP8 on `CUTEDSL` and FlashInfer SM10X, or NVFP4 on FlashInfer SM12X.
+**What it does.** MXFP8 and NVFP4 quantize Q/K with fixed blocks of 32 and 16 elements, respectively, following specialized block-scaling schema which divide into both token dimensions and channel dimensions. V uses FP8 on `CUTEDSL` and FlashInfer SM10X, or NVFP4 on FlashInfer SM12X.
 
 **Requirements and behavior.**
 
-- `CUTEDSL` requires a head dimension of 128 and supports `v_block_size` of `0` (tensor-wide scale) or `1` (per-head, per-channel scale).
+- `CUTEDSL` requires a head dimension of 128 and supports `v_scale` of `per_tensor` (tensor-wide scale) or `per_channel` (per-head, per-channel scale).
 - FlashInfer SM100/SM103 requires a head dimension of 128 and supports MXFP8 or NVFP4 Q/K with FP8 V.
 - FlashInfer SM120/SM121 supports NVFP4 Q/K/V and requires self-attention, equal Q/K/V shapes and head counts, a head dimension of 64 or 128, and a sequence length divisible by 128.
 
@@ -288,9 +273,7 @@ args = VisualGenArgs(
         quant_attention_config=QuantAttentionConfig(
             qk_dtype="mxfp8",
             v_dtype="fp8",
-            q_block_size=0,
-            k_block_size=0,
-            v_block_size=1,
+            v_scale="per_channel",
         ),
     ),
 )
@@ -302,9 +285,7 @@ attention_config:
   quant_attention_config:
     qk_dtype: mxfp8
     v_dtype: fp8
-    q_block_size: 0
-    k_block_size: 0
-    v_block_size: 1
+    v_scale: per_channel
 ```
 
 FlashInfer with NVFP4 Q/K/V:
@@ -320,9 +301,6 @@ args = VisualGenArgs(
         quant_attention_config=QuantAttentionConfig(
             qk_dtype="nvfp4",
             v_dtype="nvfp4",
-            q_block_size=0,
-            k_block_size=0,
-            v_block_size=0,
         ),
     ),
 )
@@ -334,9 +312,6 @@ attention_config:
   quant_attention_config:
     qk_dtype: nvfp4
     v_dtype: nvfp4
-    q_block_size: 0
-    k_block_size: 0
-    v_block_size: 0
 ```
 
 ## DeCo-Attention in the `CUTEDSL` backend
@@ -354,7 +329,7 @@ attention_config:
 - **Calls on the kernels.** Self-attention with head dimension 128, as many K/V heads as Q heads, BF16 inputs and at least 8192 rows. The backend runs every other call unquantized on `VANILLA`: cross-attention, a causal mask, another dtype, a shorter sequence such as the text of a token refiner, and every call of a layer with another head dimension or K/V head count. A model whose sequence has a fixed length and one modality needs no code for the recipe. A model whose sequence carries padding or packs several modalities passes the key padding mask and the token tags of the next two items, as MiniMax-H3 and HunyuanVideo 1.5 do. The recipe is validated on Wan2.2, HunyuanVideo 1.5 and MiniMax-H3; a model whose self-attention has fewer than 8192 tokens, such as FLUX or Qwen-Image at common image sizes, runs it on `VANILLA`. The backend logs the first call that it runs on `VANILLA` and why, once per reason.
 - **Padding.** A self-attention call marks its tokens with `key_padding_mask` (`[B, S]`, true for a token). Padded rows get no attention weight, whatever they hold, and return zeros. The tokens of every sample come first and its padding after them (`requires_trailing_padding`): the backend reads the mask as the count of tokens of every sample, on the kernels and on `VANILLA` alike, so a mask with padding between tokens is attended as if those tokens came first. Samples of a batch may hold different numbers of tokens. MiniMax-H3 rejects a packed sequence with padding between its tokens under this recipe.
 - **Joint sequences.** A model whose sequence packs text or audio tokens with the video tokens passes the modality of every position (`token_tags`). Half of the sampled tokens then come from the text and audio tokens, for every sample from its own tokens; without tags the sample is uniform.
-- **Fixed options.** The recipe sets every scaling granularity and smooths V itself with fixed parameters, so `DeCoAttentionConfig` has no block size or smoothing fields. The compensation rank is `qk_comp_rank`, 32 by default. A larger rank widens BMM1 and lowers the score error. It does not compose with sparse attention (see [Interaction With Other Features](#interaction-with-other-features)).
+- **Fixed options.** The recipe sets every scaling granularity and smooths V itself with fixed parameters, so `DeCoAttentionConfig` has no scaling or smoothing fields. The compensation rank is `qk_comp_rank`, 32 by default. A larger rank widens BMM1 and lowers the score error. It does not compose with sparse attention (see [Interaction With Other Features](#interaction-with-other-features)).
 - **CUDA graphs.** The kernels are JIT-compiled on first use and keep no state between calls. A capture follows an eager forward of the same shape, which the CUDA graph runner's warm-up provides; a kernel variant or the inputs of a shape first met under capture raise an error. Every kernel compilation is logged with its key and its time. The token counts and the sampled tokens of a call are computed on the device, so a captured call follows the content of its mask and tags tensors on replay.
 
 **Configuration.**
