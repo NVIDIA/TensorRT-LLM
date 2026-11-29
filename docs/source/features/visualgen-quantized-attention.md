@@ -26,7 +26,7 @@ Quantized attention is configured through `VisualGenArgs.attention_config.quant_
 
 A recipe is the tuple `(qk_dtype, v_dtype, v_block_size)`, or `(qk_dtype, v_dtype, (q_block_size, k_block_size, v_block_size))` for SageAttention. Only the combinations below are accepted; `AttentionConfig` validates the recipe against the selected backend at construction time and raises `ValueError` otherwise (`tensorrt_llm/visual_gen/args.py`, `_validate_quant_attention_config`). An algorithm with options of its own is selected by `algorithm` and has a config of its own, described in its section below.
 
-| Backend | `qk_dtype` | `v_dtype` | Block sizes | Common name |
+| Backend | `qk_dtype` | `v_dtype` | `(q, k, v)` block sizes | Common name |
 |---|---|---|---|---|
 | `TRTLLM` | `int8` | `fp8` | `(2, 16, 1)` | SageAttention (INT8 QK) for Hopper (`algorithm: sage_attention`) |
 | `TRTLLM` | `int8` | `fp8` | `(1, 1, 1)`, `(1, 4, 1)`, `(1, 16, 1)` | SageAttention (INT8 QK) for Blackwell (`algorithm: sage_attention`) |
