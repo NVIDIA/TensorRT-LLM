@@ -13236,6 +13236,72 @@ class TestResizeQuotaHostReserve(TestResizeQuota):
     host_tier_options = {"free_reserve_fraction": 0.25}
 
 
+class TestForcedEvictionHostReserve(TestKVCacheManagerV2):
+    """A shrink's forced eviction takes exactly the pages it has to move.
+
+    The host free-slot reserve must not add evictions that a disk tier full of held pages
+    cannot take.
+    """
+
+    host_tier_options = {"free_reserve_fraction": 0.25}
+
+    def test_gpu_shrink_into_a_tight_host_over_a_disk_full_of_held_pages(self) -> None:
+        tokens_per_block = 32
+        # One full-attention layer: one pool group, a 2 MiB slot a page (1 MiB K + 1 MiB V).
+        page = 2 << 20
+        self.prepare(
+            3 * page, 8 * page, 8 * page, 1, None, 0, tokens_per_block, kv_buf_size=1 << 20
+        )
+        gpu, host, disk = CacheLevel(0), CacheLevel(1), CacheLevel(2)
+
+        def stats(level: CacheLevel):
+            (only,) = self.manager.get_storage_statistics(level)
+            return only
+
+        self.assertEqual([stats(lvl).total for lvl in (gpu, host, disk)], [3, 8, 8])
+        reserve = int(stats(host).total * 0.25)
+        # Shrinking the GPU from 3 slots to 1 moves 2 pages to the host: the host keeps exactly
+        # that many free slots, fewer than one page plus the reserve.
+        room = stats(gpu).total - 1
+        self.assertLess(room, 1 + reserve)
+        stream_holder = CachedCudaStream()
+        stream = cast(CudaStream, stream_holder.handle)
+        caches = []
+        try:
+            # One-page requests, each suspended: a new one pushes the oldest suspended page one
+            # tier down. Their pages are never committed, so they stay held and the disk tier
+            # cannot drop them. While the disk has room, the host reserve keeps `room` host slots
+            # free; the request that fills the disk stops the loop.
+            for _ in range(sum(stats(lvl).total for lvl in (gpu, host, disk))):
+                if stats(disk).free == 0 and stats(gpu).free == 0 and stats(host).free == room:
+                    break
+                kv_cache = self.manager.create_kv_cache()
+                caches.append(kv_cache)
+                self.assertTrue(kv_cache.resume(stream))
+                kv_cache.stop_committing()
+                self.assertTrue(kv_cache.resize(tokens_per_block, tokens_per_block))
+                kv_cache.suspend()
+            state = [(stats(lvl).free, stats(lvl).evictable) for lvl in (gpu, host, disk)]
+            self.assertEqual([free for free, _ in state], [0, room, 0], state)
+
+            # Two of the three GPU pages sit in slots past the new capacity, so whatever the
+            # eviction order, the shrink force-evicts at least one page into the host. With the
+            # reserve, the host would also evict pages to the full disk, which cannot take them.
+            self.assertTrue(self.manager.resize(gpu, page))
+            self.assertLessEqual(self.manager.get_quota(gpu), page)
+            self.assertEqual(stats(gpu).total, 1)
+            self.assertEqual(stats(gpu).free, 0)
+            self.assertEqual(stats(host).free, 0)
+            # Nothing reached the disk, and no page was dropped.
+            self.assertEqual(stats(disk).free, 0)
+            pages = [sum(_introspection.active_page_stats(c)[0]) for c in caches]
+            self.assertEqual(pages, [1] * len(caches))
+        finally:
+            for kv_cache in caches:
+                kv_cache.close()
+            self.manager.shutdown()
+
+
 class TestResizeQuotaDiskWriteBehind(TestResizeQuota):
     # Quota changes resize the disk file while pages may still be in write-behind staging.
     disk_tier_options = dict(_ALL_DISK_OPTIONS, write_behind_bytes=_WRITE_BEHIND_BYTES)
