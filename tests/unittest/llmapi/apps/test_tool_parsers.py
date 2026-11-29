@@ -1096,6 +1096,10 @@ class TestKimiK2StreamingMatchesWholeTextParse:
         assert payloads[-1]["choices"][0]["finish_reason"] == "tool_calls"
 
 
+_QWEN3_CALL_BODY = ('{"name": "get_weather", "arguments": {"location": "SF"}}'
+                    '\n</tool_call>')
+
+
 class TestQwen3ToolParser(BaseToolParserTestClass):
     """Test suite for Qwen3ToolParser class."""
 
@@ -1516,6 +1520,37 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
         # The completed call must also be consumed from the buffer, otherwise the
         # parser stays in the tool-call branch and swallows the rest of the output.
         assert "<tool_call>" not in parser._buffer
+
+    @pytest.mark.parametrize(
+        "chunks",
+        [
+            ["Let me check the weather.<tool_call>", "\n", _QWEN3_CALL_BODY],
+            ["Let me check", " the weather.<tool_call>\n", _QWEN3_CALL_BODY],
+            ["Let me check the weather.<tool_call>\n" + _QWEN3_CALL_BODY],
+        ],
+        ids=["prefix_with_partial_opener", "prefix_with_opener", "one_chunk"],
+    )
+    def test_streaming_keeps_text_sharing_a_chunk_with_the_opener(
+            self, sample_tools, parser, chunks):
+        """Stream text that shares a chunk with the start of a call.
+
+        A multi-token step can deliver the last words before a call together
+        with ``<tool_call>``. They are content, as detect_and_parse reports.
+        """
+        results = [
+            parser.parse_streaming_increment(chunk, sample_tools)
+            for chunk in chunks
+        ]
+        results.append(parser.finish(sample_tools))
+
+        content = "".join(r.normal_text for r in results)
+        assert content == "Let me check the weather."
+        assert content == parser.detect_and_parse("".join(chunks),
+                                                  sample_tools).normal_text
+        assert [c.name for r in results for c in r.calls
+                if c.name] == ["get_weather"]
+        arguments = "".join(c.parameters for r in results for c in r.calls)
+        assert json.loads(arguments) == {"location": "SF"}
 
 
 class TestQwen3CoderRequiredTools:
@@ -6417,6 +6452,66 @@ class TestKimiK3ToolParser(BaseToolParserTestClass):
         assert result.calls[0].name == "undefined_func"
         assert result.calls[0].tool_index == 0
 
+    @staticmethod
+    def _namespaced_tools():
+        """Tools declared inside namespaces; two share the bare name ``status``."""
+        return _make_tools(("functions.exec", None), ("functions.wait", None),
+                           ("a.status", None), ("b.status", None))
+
+    @staticmethod
+    def _parse_logging_warnings(text: str,
+                                tools: list[ChatCompletionToolsParam]):
+        """Parse ``text`` whole; return its calls and the warnings it logged."""
+        from unittest.mock import patch
+
+        with patch("tensorrt_llm.serve.tool_parser.kimi_k3_tool_parser.logger"
+                   ) as mock_logger:
+            result = KimiK3ToolParser().detect_and_parse(text, tools)
+        calls = [(call.tool_index, call.name, call.parameters)
+                 for call in result.calls]
+        warnings = [call.args[0] for call in mock_logger.warning.call_args_list]
+        return calls, warnings
+
+    def test_bare_name_of_namespaced_tool_does_not_warn(self):
+        """A namespaced tool called by its bare name is not an undefined function.
+
+        The call is delivered under the name the model wrote.
+        """
+        text = self._section(
+            self._call("exec", 1, self._argument("cmd", "string", "ls")),
+            self._call("wait", 2, self._argument("seconds", "number", "5")))
+
+        calls, warnings = self._parse_logging_warnings(text,
+                                                       self._namespaced_tools())
+
+        assert calls == [(0, "exec", '{"cmd": "ls"}'),
+                         (1, "wait", '{"seconds": 5}')]
+        assert warnings == []
+
+    @pytest.mark.parametrize(
+        "undeclared",
+        [
+            "undefined_func",
+            # A bare name two declared tools share names neither of them.
+            "status",
+            # A qualifier no declared tool has.
+            "tools.exec",
+        ])
+    def test_call_naming_no_declared_tool_still_warns(self, undeclared):
+        """Only the call that names no declared tool is reported."""
+        text = self._section(
+            self._call("exec", 1, self._argument("cmd", "string", "ls")),
+            self._call(undeclared, 2, self._argument("arg", "string", "x")))
+
+        calls, warnings = self._parse_logging_warnings(text,
+                                                       self._namespaced_tools())
+
+        assert calls == [(0, "exec", '{"cmd": "ls"}'),
+                         (1, undeclared, '{"arg": "x"}')]
+        assert warnings == [
+            f"Model attempted to call undefined function: {undeclared}"
+        ]
+
     def test_supports_structural_tag(self):
         """Reject JSON-schema structural tagging for XTML bodies.
 
@@ -7216,6 +7311,74 @@ class TestForcedToolChoicePostprocessing:
         assert not any(d.get("content") for d in deltas), (
             "forced call leaked content: "
             f"{[d.get('content') for d in deltas if d.get('content')]}")
+
+    # Reasoning parsers, with the template kwargs that select it, that read
+    # output without a closing tag as reasoning, because their templates
+    # leave the prompt inside an open reasoning block.
+    REASONING_AT_START_PARSERS = [
+        pytest.param("deepseek-r1", None, id="deepseek-r1"),
+        pytest.param("qwen3_5", None, id="qwen3_5"),
+        pytest.param("nemotron-v3", None, id="nemotron-v3"),
+        pytest.param("kimi_k25", None, id="kimi_k25"),
+        pytest.param("deepseek_v4", {"thinking": True}, id="deepseek_v4"),
+    ]
+
+    @pytest.mark.parametrize("reasoning_parser,chat_template_kwargs",
+                             REASONING_AT_START_PARSERS)
+    def test_forced_choice_reasoning_at_start_keeps_arguments(
+            self, sample_tools, reasoning_parser, chat_template_kwargs):
+        """The constrained arguments value is never read as reasoning.
+
+        The prompt ends inside the forced tool call, so the generated text is
+        the arguments value even when the template also left a reasoning
+        block open before it.
+        """
+        from tensorrt_llm.serve.postprocess_handlers import \
+            chat_response_post_processor
+
+        args = self._make_args(sample_tools,
+                               tool_parser="qwen3",
+                               forced_tool_name="get_weather")
+        args.reasoning_parser = reasoning_parser
+        args.chat_template_kwargs = chat_template_kwargs
+        rsp = self._fake_response('{"location": "NYC"}')
+
+        choice = chat_response_post_processor(rsp, args).choices[0]
+
+        assert choice.finish_reason == "tool_calls"
+        assert len(choice.message.tool_calls) == 1
+        function = choice.message.tool_calls[0].function
+        assert function.name == "get_weather"
+        assert json.loads(function.arguments) == {"location": "NYC"}
+        assert not choice.message.reasoning_content
+
+    @pytest.mark.parametrize("reasoning_parser,chat_template_kwargs",
+                             REASONING_AT_START_PARSERS)
+    def test_forced_choice_streaming_reasoning_at_start_keeps_arguments(
+            self, sample_tools, reasoning_parser, chat_template_kwargs):
+        """Streamed constrained arguments are never read as reasoning."""
+        args = self._make_args(sample_tools,
+                               tool_parser="qwen3",
+                               forced_tool_name="get_weather",
+                               stream=True)
+        args.reasoning_parser = reasoning_parser
+        args.chat_template_kwargs = chat_template_kwargs
+        payloads = self._stream_deltas(args, ['{"location"', ': "NYC"}'])
+
+        deltas = [p["choices"][0]["delta"] for p in payloads if p["choices"]]
+        tool_deltas = [d for d in deltas if d.get("tool_calls")]
+        arguments = "".join(
+            d["tool_calls"][0]["function"].get("arguments") or ""
+            for d in tool_deltas)
+        assert json.loads(arguments) == {"location": "NYC"}
+        assert tool_deltas[0]["tool_calls"][0]["function"][
+            "name"] == "get_weather"
+        assert not any(d.get("reasoning_content") for d in deltas)
+        finish_reasons = [
+            p["choices"][0].get("finish_reason") for p in payloads
+            if p["choices"]
+        ]
+        assert finish_reasons[-1] == "tool_calls"
 
     def test_forced_choice_k3_streaming_extracts(self, sample_tools):
         """Extract the forced call from a streamed K3 response.

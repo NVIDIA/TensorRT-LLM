@@ -6,6 +6,7 @@ import dataclasses
 import json
 import math
 import time
+import traceback
 import weakref
 from dataclasses import dataclass, field
 from queue import Empty, Queue
@@ -24,11 +25,14 @@ from ..disaggregated_params import DisaggregatedParams
 from ..llmapi.tracer import global_tracer
 from ..llmapi.utils import AsyncQueue, print_traceback_on_error
 from ..logger import logger
-from ..metrics import MetricNames, MetricsCollector, RequestEventTiming
+from ..metrics import MetricNames, RequestEventTiming
+from ..metrics.perf import (FINISH_REASON_LABEL, PerfMetricsCollector,
+                            PerfMetricsRecord)
 from ..metrics.perf_utils import \
     process_req_perf_metrics as _process_req_perf_metrics
 from ..sampling_params import LogprobParams, SamplingParams
-from .postprocessor_hook import PostProcessorHook, apply_post_processor_hook
+from .postprocessor_hook import (PostProcessorHook, apply_post_processor_hook,
+                                 end_post_processor_hook)
 from .utils import (EngineDeadError, ErrorResponse, has_event_loop,
                     is_llm_response)
 
@@ -232,6 +236,9 @@ class GenerationResultBase:
         self._disaggregated_params = None
         self.decoding_iter = 0
         self.cached_tokens = 0
+        self.ctx_computed_tokens = 0
+        self.ctx_first_begin = -1
+        self.ctx_num_chunks = 0
         self.per_pos_drafted = None
         self.per_pos_accepted = None
         # Cumulative (accepted, drafted) draft-token totals attached by the
@@ -249,6 +256,7 @@ class GenerationResultBase:
         self._aborted = False
         self.metrics_dict = {}
         self.candidate_metrics: list[dict] = []
+        self.candidate_metric_records: list[PerfMetricsRecord] = []
         self.trace_headers: Optional[dict[str, str]] = None
         # Multi-beam search does not report logprobs incrementally: each response
         # carries the full list, so it is sliced against _last_logprobs_len rather
@@ -580,6 +588,11 @@ class GenerationResultBase:
     def _handle_response(self,
                          response: Union["PostprocWorker.Output", tllm.Response,
                                          ResponseWrapper, ErrorResponse]):
+        """Update outputs, completion state, and handoff metadata from a response.
+
+        Args:
+            response: Executor or postprocessing result for this request.
+        """
         req_perf_metrics_dict = None
         if isinstance(response, ResponseWrapper):
             req_perf_metrics_dict = response.request_perf_metrics
@@ -594,6 +607,10 @@ class GenerationResultBase:
             self.avg_decoded_tokens_per_iter = (
                 response.avg_decoded_tokens_per_iter)
             self.cached_tokens = response.cached_tokens
+            self.ctx_computed_tokens = getattr(response, 'ctx_computed_tokens',
+                                               0)
+            self.ctx_first_begin = getattr(response, 'ctx_first_begin', -1)
+            self.ctx_num_chunks = getattr(response, 'ctx_num_chunks', 0)
             if isinstance(response.res, CompletionOutput):
                 # in streaming mode
                 self._outputs[0] = response.res
@@ -659,6 +676,11 @@ class GenerationResultBase:
             context_phase_params = response_result.context_phase_params
             self.decoding_iter = response_result.decoding_iter
             self.cached_tokens = getattr(response_result, 'cached_tokens', 0)
+            self.ctx_computed_tokens = getattr(response_result,
+                                               'ctx_computed_tokens', 0)
+            self.ctx_first_begin = getattr(response_result, 'ctx_first_begin',
+                                           -1)
+            self.ctx_num_chunks = getattr(response_result, 'ctx_num_chunks', 0)
             self.per_pos_drafted = getattr(response_result, 'per_pos_drafted',
                                            None)
             self.per_pos_accepted = getattr(response_result, 'per_pos_accepted',
@@ -697,6 +719,7 @@ class GenerationResultBase:
                     ctx_info_endpoint=context_phase_params.disagg_info_endpoint,
                     remote_tail_start=remote_tail_start,
                     multimodal_embedding_handles=None,
+                    multimodal_input_layout=None,
                 )
 
             finish_reasons = response_result.finish_reasons
@@ -789,6 +812,15 @@ class GenerationResultBase:
         else:
             raise ValueError(f"Unknown response type: {response}")
 
+    def _num_prompt_tokens(self) -> int:
+        """Prompt length without expanding an int32-buffer prompt into a list."""
+        num = getattr(getattr(self, "_generation_request", None),
+                      "num_prompt_tokens", None)
+        if isinstance(num, int):
+            return num
+        prompt_token_ids = getattr(self, "prompt_token_ids", None)
+        return len(prompt_token_ids) if prompt_token_ids is not None else 0
+
     def record_stats(self,
                      output: CompletionOutput,
                      stats: Optional[dict[str, float]] = None,
@@ -809,20 +841,24 @@ class GenerationResultBase:
             return
         metrics_stats = {}
         if output.finish_reason:
-            metrics_stats.update({
-                MetricsCollector.labelname_finish_reason:
-                output.finish_reason
-            })
+            metrics_stats.update({FINISH_REASON_LABEL: output.finish_reason})
         processed_metrics_stat = _process_req_perf_metrics(
             stats, len(output.token_ids))
+        # Count the transfer once on the generation endpoint.
+        if sequence_index != 0 or (self.disaggregated_params is not None
+                                   and self.disaggregated_params.request_type
+                                   == "context_only"):
+            processed_metrics_stat.pop(MetricNames.KV_CACHE_TRANSFER_TIME, None)
+            processed_metrics_stat.pop(MetricNames.KV_CACHE_TRANSFER_BYTES,
+                                       None)
         if processed_metrics_stat:
             metrics_stats.update(processed_metrics_stat)
         # Record prompt tokens only for the first candidate to avoid
         # double-counting the shared prompt across n candidates.
-        prompt_token_ids = getattr(self, "prompt_token_ids", None)
         if output.finish_reason and sequence_index == 0:
-            if prompt_token_ids is not None and len(prompt_token_ids) > 0:
-                metrics_stats[MetricNames.PROMPT_TOKENS] = len(prompt_token_ids)
+            num_prompt_tokens = self._num_prompt_tokens()
+            if num_prompt_tokens > 0:
+                metrics_stats[MetricNames.PROMPT_TOKENS] = num_prompt_tokens
 
         # Request-scoped metrics: only record for the first candidate to avoid
         # double-counting across n candidates.
@@ -833,10 +869,11 @@ class GenerationResultBase:
             spec_dec_logged = False
             if self.per_pos_drafted is not None and any(
                     d > 0 for d in self.per_pos_drafted):
-                metrics_stats[MetricNames.SPEC_DEC_ACCEPTED_PER_POS] = \
-                    self.per_pos_accepted
-                metrics_stats[MetricNames.SPEC_DEC_DRAFTED_PER_POS] = \
-                    self.per_pos_drafted
+                metrics_stats[MetricNames.SPEC_DEC_ACCEPTED_PER_POS] = (
+                    list(self.per_pos_accepted)
+                    if self.per_pos_accepted is not None else None)
+                metrics_stats[MetricNames.SPEC_DEC_DRAFTED_PER_POS] = list(
+                    self.per_pos_drafted)
                 spec_dec_logged = True
             if not spec_dec_logged and output.request_perf_metrics is not None:
                 spec_dec = output.request_perf_metrics.speculative_decoding
@@ -846,6 +883,9 @@ class GenerationResultBase:
                     metrics_stats[MetricNames.SPEC_DEC_DRAFTED_PER_POS] = \
                         [spec_dec.total_draft_tokens]
 
+            # The ids themselves are needed only here, for prompt logprobs.
+            prompt_token_ids = (getattr(self, "prompt_token_ids", None)
+                                if output.prompt_logprobs else None)
             if output.prompt_logprobs and prompt_token_ids:
                 try:
                     prompt_lps = []
@@ -867,8 +907,8 @@ class GenerationResultBase:
                         if math.isfinite(ppl):
                             metrics_stats[MetricNames.PREFILL_PERPLEXITY] = ppl
                 except (ValueError, TypeError):
-                    logger.debug("Failed to compute prefill perplexity",
-                                 exc_info=True)
+                    logger.debug("Failed to compute prefill perplexity:\n"
+                                 f"{traceback.format_exc()}")
 
         # Candidate-scoped metric: generation perplexity is computed per candidate
         # from this candidate's logprobs.
@@ -895,11 +935,13 @@ class GenerationResultBase:
                         mean_lp = sum(gen_lps) / len(gen_lps)
                         gen_ppl = math.exp(-mean_lp)
                 except (ValueError, TypeError):
-                    logger.debug("Failed to compute generation perplexity",
-                                 exc_info=True)
+                    logger.debug("Failed to compute generation perplexity:\n"
+                                 f"{traceback.format_exc()}")
             if gen_ppl is not None and math.isfinite(gen_ppl):
                 metrics_stats[MetricNames.GENERATION_PERPLEXITY] = gen_ppl
 
+        record = PerfMetricsCollector.collect_request(metrics_stats)
+        self.candidate_metric_records.append(record)
         self.candidate_metrics.append(metrics_stats)
         self.metrics_dict.update(metrics_stats)
 
@@ -959,10 +1001,10 @@ class GenerationResultBase:
                           sampling_params.n)
             safe_set_attr(span, tracing.SpanAttributes.GEN_AI_REQUEST_ID,
                           self.id)
-            if prompt_token_ids := getattr(self, "prompt_token_ids", None):
+            if num_prompt_tokens := self._num_prompt_tokens():
                 safe_set_attr(span,
                               tracing.SpanAttributes.GEN_AI_USAGE_PROMPT_TOKENS,
-                              len(prompt_token_ids))
+                              num_prompt_tokens)
             safe_set_attr(span,
                           tracing.SpanAttributes.GEN_AI_USAGE_COMPLETION_TOKENS,
                           output.length)
@@ -1033,10 +1075,20 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
         self._post_processor_hook = post_processor_hook
 
     def _handle_response(self, response: "GenerationExecutor.Response"):
-        GenerationResultBase._handle_response(self, response)
+        try:
+            GenerationResultBase._handle_response(self, response)
+        finally:
+            # An executor error ends this owner's request without a final chunk,
+            # whether its background error handler returns or raises.
+            if (not isinstance(response, PostprocWorker.Output)
+                    and self._error_msg is not None):
+                end_post_processor_hook(self._post_processor_hook, self.id,
+                                        "error")
 
         # The postprocess has been performed, return directly
         if isinstance(response, PostprocWorker.Output):
+            return
+        if self._error_msg is not None:
             return
 
         kwargs = {
@@ -1065,9 +1117,18 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                                    and not self.sampling_params.use_beam_search
                                    and not trimmed_streamed_ids and hasattr(
                                        self.tokenizer, 'decode_incrementally'))
+                token_ids = beam_output.token_ids_diff if use_incremental else beam_output.token_ids
+                if (self.sampling_params._omit_chat_eos
+                        and not self.sampling_params.skip_special_tokens
+                        and not self.sampling_params.include_stop_str_in_output
+                        and beam_output.finish_reason == 'stop'
+                        and beam_output.stop_reason is None and token_ids
+                        and token_ids[-1] == self.sampling_params.end_id
+                        and token_ids[-1] == self.tokenizer.eos_token_id):
+                    token_ids = token_ids[:-1]
                 if use_incremental:
                     beam_output.text, beam_output._incremental_states = self.tokenizer.decode_incrementally(
-                        beam_output.token_ids_diff,
+                        token_ids,
                         prev_text=beam_output.text,
                         states=beam_output._incremental_states,
                         flush=self._done,
@@ -1075,7 +1136,7 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                         **kwargs)
                 else:
                     beam_output.text = self.tokenizer.decode(
-                        beam_output.token_ids, **kwargs)
+                        token_ids, **kwargs)
                     if trimmed_streamed_ids:
                         # Drop the pending flush, and move the watermark to the
                         # kept ids so that later responses for sibling
@@ -1522,7 +1583,7 @@ def _build_perf_metrics_dict(
 ) -> dict[RequestEventTiming, float]:
     if not (req_perf_metrics and req_perf_metrics.timing_metrics):
         return {}
-    return {
+    metrics = {
         RequestEventTiming.ARRIVAL_TIME:
         req_perf_metrics.timing_metrics.arrival_time.total_seconds(),
         RequestEventTiming.FIRST_TOKEN_TIME:
@@ -1538,6 +1599,16 @@ def _build_perf_metrics_dict(
         RequestEventTiming.KV_CACHE_SIZE:
         req_perf_metrics.timing_metrics.kv_cache_size,
     }
+    local_size = getattr(req_perf_metrics.timing_metrics,
+                         "kv_cache_transfer_local_size", None)
+    if local_size is not None:
+        metrics[RequestEventTiming.KV_CACHE_TRANSFER_LOCAL_SIZE] = local_size
+    local_duration = getattr(req_perf_metrics.timing_metrics,
+                             "kv_cache_transfer_local_duration", None)
+    if local_duration is not None:
+        metrics[RequestEventTiming.
+                KV_CACHE_TRANSFER_LOCAL_DURATION] = local_duration
+    return metrics
 
 
 def get_metrics_dict(
