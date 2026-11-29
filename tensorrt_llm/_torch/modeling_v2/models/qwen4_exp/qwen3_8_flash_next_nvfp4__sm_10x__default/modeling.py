@@ -14671,13 +14671,15 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
                 f"{' and '.join(_LAMPORT_LAYOUTS.values())} workers only"
             )
         # The build (`_dp_lamport`) refuses any other device after load, where routing could no
-        # longer fall back: decline here instead.
-        capability = torch.cuda.get_device_capability()
-        if _dp_moe_comm() != "nccl" and capability != archs.SM_103:
-            raise NoTarget(
-                f"{DP_MOE_COMM_ENV}={_dp_moe_comm()} on sm_{''.join(map(str, capability))}: the "
-                "Lamport round trip is certified on SM103 only"
-            )
+        # longer fall back: decline here instead. The default NCCL round trip asks no device.
+        comm = _dp_moe_comm()
+        if comm != "nccl":
+            capability = torch.cuda.get_device_capability()
+            if capability != archs.SM_103:
+                raise NoTarget(
+                    f"{DP_MOE_COMM_ENV}={comm} on sm_{''.join(map(str, capability))}: the "
+                    "Lamport round trip is certified on SM103 only"
+                )
         if getattr(llm_args.multimodal_config, "vision_gpu_normalize", False):
             raise NoTarget(
                 "multimodal_config.vision_gpu_normalize: the input processor then ships uint8 "
