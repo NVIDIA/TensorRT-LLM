@@ -40,7 +40,7 @@ from tensorrt_llm._torch.visual_gen.attention.backends.utils import (
 )
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import deco_attention
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention.runtime import num_sms
-from tensorrt_llm.visual_gen.args import AttentionConfig, QuantAttentionConfig
+from tensorrt_llm.visual_gen.args import AttentionConfig, QuantAttentionConfig, VCAttentionConfig
 
 HEAD_DIM = 128
 V_DTYPES = ("fp8", "nvfp4")
@@ -197,11 +197,10 @@ def test_deco_selection(deco_recipe) -> None:
     """CUTEDSL keeps its dense backend unless the quantization recipe asks for DeCo-Attention,
     which takes the padding of a call as a key padding mask with the padding of every sample
     behind its tokens."""
-    assert not QuantAttentionConfig().deco_attention
     plain = QuantAttentionConfig(qk_dtype="nvfp4")
     assert get_quant_algorithm(None) is None and get_quant_algorithm(plain) is None
     assert get_quant_algorithm(deco_recipe()) == "deco_attention"
-    assert get_quant_algorithm(QuantAttentionConfig(vc_attention=True)) == "vc_attention"
+    assert get_quant_algorithm(VCAttentionConfig()) == "vc_attention"
     assert get_visual_gen_attention_backend("CUTEDSL") is CuTeDSLAttention
     assert (
         get_visual_gen_attention_backend("CUTEDSL", quant_algorithm="deco_attention")
@@ -282,14 +281,22 @@ def test_deco_cross_attention_layers_run_on_vanilla(require_deco_kernels, deco_r
 
 
 def test_deco_layer_construction(require_deco_kernels, deco_recipe, kernel_calls: list) -> None:
-    """A layer needs a recipe with a kernel on this GPU (NVFP4 PV: SM120 only). A layer whose
-    head dimension or K/V head count the kernels do not take is built and runs all its calls on
-    VANILLA."""
+    """A layer needs a DeCoAttentionConfig with a kernel on this GPU (NVFP4 PV: SM120 only; 64
+    compensation channels: SM107 only). A layer whose head dimension or K/V head count the
+    kernels do not take is built and runs all its calls on VANILLA."""
     device = require_deco_kernels()
     args = dict(num_heads=4, head_dim=HEAD_DIM, quant_attention_config=deco_recipe())
+    with pytest.raises(ValueError, match="needs a DeCoAttentionConfig"):
+        DeCoAttention(**{**args, "quant_attention_config": QuantAttentionConfig(qk_dtype="nvfp4")})
     if "nvfp4" not in deco_backend.supported_v_dtypes():
-        with pytest.raises(ValueError, match="no kernel for qk_dtype='nvfp4', v_dtype='nvfp4'"):
+        with pytest.raises(ValueError, match="no kernel for v_dtype='nvfp4'"):
             DeCoAttention(**{**args, "quant_attention_config": deco_recipe("nvfp4")})
+    wide = {**args, "quant_attention_config": deco_recipe(qk_comp_rank=64)}
+    if 64 in deco_backend.deco_attention.ranks():
+        assert DeCoAttention(**wide).quant_attention_config.qk_comp_rank == 64
+    else:
+        with pytest.raises(ValueError, match="no kernel for qk_comp_rank=64"):
+            DeCoAttention(**wide)
 
     for geometry in ({"head_dim": 64}, {"num_kv_heads": 2}):
         attn = DeCoAttention(**{**args, **geometry})

@@ -153,8 +153,6 @@ def _build_single_device_feature_args(
             quant_attention_config=QuantAttentionConfig(
                 qk_dtype="fp8",
                 v_dtype="fp8",
-                q_block_size=0,
-                k_block_size=0,
                 v_block_size=0,
             ),
         )

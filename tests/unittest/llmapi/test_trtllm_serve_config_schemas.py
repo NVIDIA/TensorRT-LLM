@@ -320,6 +320,180 @@ def schemas(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
         (generator.VISUAL_GEN_SCHEMA, {"parallel_config": {"text_encoder_tp_size": 2}}, True),
         (generator.VISUAL_GEN_SCHEMA, {"parallel_config": {"text_encoder_tp_size": 0}}, False),
         (generator.VISUAL_GEN_SCHEMA, {"attention_config": {"backend": "not-a-backend"}}, False),
+        # quant_attention_config: `algorithm` selects the config of that algorithm
+        # (SageAttentionConfig, VCAttentionConfig, DeCoAttentionConfig); a mapping without it is a
+        # QuantAttentionConfig and takes none of their fields.
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "backend": "CUTEDSL",
+                    "quant_attention_config": {"qk_dtype": "nvfp4", "v_dtype": "fp8"},
+                }
+            },
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "backend": "CUTEDSL",
+                    "quant_attention_config": {
+                        "algorithm": "deco_attention",
+                        "v_dtype": "nvfp4",
+                        "qk_comp_rank": 64,
+                    },
+                }
+            },
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"attention_config": {"quant_attention_config": {"algorithm": "deco_attention"}}},
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "backend": "TRTLLM",
+                    "quant_attention_config": {
+                        "algorithm": "vc_attention",
+                        "qk_dtype": "fp8",
+                        "repair_budget": 0.005,
+                    },
+                }
+            },
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"attention_config": {"quant_attention_config": {"algorithm": "vc_attention"}}},
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {"algorithm": "deco_attention", "qk_comp_rank": 48}
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {"algorithm": "deco_attention", "qk_dtype": "fp8"}
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {"algorithm": "vc_attention", "v_dtype": "nvfp4"}
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {"algorithm": "vc_attention", "repair_budget": 1.0}
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"attention_config": {"quant_attention_config": {"qk_comp_rank": 32}}},
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"attention_config": {"quant_attention_config": {"repair_budget": 0.005}}},
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "backend": "TRTLLM",
+                    "quant_attention_config": {
+                        "algorithm": "sage_attention",
+                        "qk_dtype": "int8",
+                        "q_block_size": 1,
+                        "k_block_size": 16,
+                        "v_block_size": 1,
+                        "smooth_k": True,
+                    },
+                }
+            },
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"attention_config": {"quant_attention_config": {"algorithm": "sage_attention"}}},
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {"algorithm": "sage_attention", "qk_dtype": "bf16"}
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {"algorithm": "sage_attention", "q_block_size": 0}
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {
+                        "qk_dtype": "int8",
+                        "q_block_size": 1,
+                        "k_block_size": 16,
+                    }
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {"qk_dtype": "bf16", "smooth_v": True}
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"attention_config": {"quant_attention_config": {"algorithm": "mxfp8_attention"}}},
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"attention_config": {"quant_attention_config": {"deco_attention": True}}},
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"attention_config": {"quant_attention_config": {"vc_attention": True}}},
+            False,
+        ),
         (
             generator.VISUAL_GEN_SCHEMA,
             {

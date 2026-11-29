@@ -15,14 +15,17 @@ from tensorrt_llm.visual_gen.args import (
     CacheDiTConfig,
     CompilationConfig,
     CudaGraphConfig,
+    DeCoAttentionConfig,
     ParallelConfig,
     QuantAttentionConfig,
     RuntimeLoRAConfig,
+    SageAttentionConfig,
     SeaCacheConfig,
     SkipSoftmaxAttentionConfig,
     TeaCacheConfig,
     TorchCompileConfig,
     VAEConfig,
+    VCAttentionConfig,
     VideoSparseAttentionConfig,
     VisualGenArgs,
 )
@@ -100,14 +103,14 @@ class TestAttentionConfigQuantValidation:
             with pytest.raises(ValidationError, match="Unsupported quant_attention_config"):
                 AttentionConfig(
                     backend="TRTLLM",
-                    quant_attention_config=QuantAttentionConfig(
+                    quant_attention_config=SageAttentionConfig(
                         qk_dtype="int8", q_block_size=1, k_block_size=127, v_block_size=1
                     ),
                 )
 
     def test_vsa_and_quantization_compose_only_on_trtllm(self):
         with patch("tensorrt_llm.visual_gen.args.get_sm_version", return_value=100):
-            sage = QuantAttentionConfig(
+            sage = SageAttentionConfig(
                 qk_dtype="fp8", q_block_size=1, k_block_size=1, v_block_size=1
             )
             attention = AttentionConfig(
@@ -132,7 +135,7 @@ class TestAttentionConfigQuantValidation:
         with patch("tensorrt_llm.visual_gen.args.get_sm_version", return_value=100):
             attention = AttentionConfig(
                 backend="TRTLLM",
-                quant_attention_config=QuantAttentionConfig(
+                quant_attention_config=SageAttentionConfig(
                     qk_dtype="int8",
                     q_block_size=1,
                     k_block_size=4,
@@ -157,47 +160,143 @@ class TestAttentionConfigQuantValidation:
             (103, "fp8", 1, 1, 1),
             (103, "fp8", 1, 4, 1),
             (103, "fp8", 1, 16, 1),
-            (100, "bf16", 0, 0, 0),
-            (100, "fp8", 0, 0, 0),
-            (103, "bf16", 0, 0, 0),
-            (103, "fp8", 0, 0, 0),
         ],
     )
-    def test_supported_quant_config_trtllm(
+    def test_supported_quant_config_sage_attention(
         self, sm_ver, qk_dtype, q_block_size, k_block_size, v_block_size
     ):
+        """The SageAttention recipes of each architecture validate from a SageAttentionConfig
+        and from a mapping that names the algorithm, as a YAML file gives it, and the config
+        survives a dump."""
         with patch("tensorrt_llm.visual_gen.args.get_sm_version", return_value=sm_ver):
             attention = AttentionConfig(
                 backend="TRTLLM",
-                quant_attention_config=QuantAttentionConfig(
+                quant_attention_config=SageAttentionConfig(
                     qk_dtype=qk_dtype,
                     q_block_size=q_block_size,
                     k_block_size=k_block_size,
                     v_block_size=v_block_size,
                 ),
             )
+            from_mapping = AttentionConfig(
+                backend="TRTLLM",
+                quant_attention_config=dict(
+                    algorithm="sage_attention",
+                    qk_dtype=qk_dtype,
+                    q_block_size=q_block_size,
+                    k_block_size=k_block_size,
+                    v_block_size=v_block_size,
+                ),
+            )
+            from_dump = AttentionConfig(**attention.model_dump())
 
-        assert attention.quant_attention_config is not None
+        q_config = attention.quant_attention_config
+        assert type(q_config) is SageAttentionConfig
+        assert (q_config.qk_dtype, q_config.v_dtype) == (qk_dtype, "fp8")
+        assert (q_config.q_block_size, q_config.k_block_size, q_config.v_block_size) == (
+            q_block_size,
+            k_block_size,
+            v_block_size,
+        )
+        assert from_mapping == attention
+        assert from_dump == attention
+
+    @pytest.mark.parametrize(
+        ("backend", "sm_ver", "quant", "sparse", "match"),
+        [
+            ("TRTLLM", 100, dict(qk_dtype="int8", k_block_size=127), None, "Unsupported quant"),
+            ("TRTLLM", 103, dict(qk_dtype="int8"), None, "Unsupported quant_attention_config"),
+            ("TRTLLM", 90, dict(qk_dtype="int8", q_block_size=1), None, "Unsupported quant"),
+            ("TRTLLM", 120, dict(qk_dtype="fp8"), None, "Unsupported quant_attention_config"),
+            ("TRTLLM", 100, dict(qk_dtype="bf16"), None, "Input should be 'int8' or 'fp8'"),
+            ("TRTLLM", 100, dict(qk_dtype="int8", v_dtype="mxfp8"), None, "Input should be 'fp8'"),
+            ("TRTLLM", 100, dict(qk_dtype="int8", q_block_size=0), None, "greater than or equal"),
+            (
+                "TRTLLM",
+                100,
+                dict(qk_dtype="int8", repair_budget=0.005),
+                None,
+                "Extra inputs are not permitted",
+            ),
+            ("CUTEDSL", 100, dict(qk_dtype="fp8"), None, "SageAttention .* is a TRTLLM backend"),
+            ("CUDNN", 100, dict(qk_dtype="fp8"), None, "SageAttention .* is a TRTLLM backend"),
+            (
+                "FLASHINFER",
+                100,
+                dict(qk_dtype="fp8"),
+                None,
+                "SageAttention .* is a TRTLLM backend",
+            ),
+            ("VANILLA", 100, dict(qk_dtype="fp8"), None, "SageAttention .* is a TRTLLM backend"),
+        ],
+        ids=[
+            "k_block_size",
+            "int8_on_sm103",
+            "hopper_block_sizes",
+            "sm120",
+            "bf16_qk",
+            "mxfp8_v",
+            "zero_block_size",
+            "vc_field",
+            "cutedsl",
+            "cudnn",
+            "flashinfer",
+            "vanilla",
+        ],
+    )
+    def test_sage_attention_rejections(self, backend, sm_ver, quant, sparse, match):
+        """SageAttention takes the recipes of its architecture table, int8 or fp8 Q/K with fp8 V
+        and block sizes of at least 1, none of the fields of the other algorithms, and is
+        TRTLLM only."""
+        quant = {"algorithm": "sage_attention", **quant}
+        with patch("tensorrt_llm.visual_gen.args.get_sm_version", return_value=sm_ver):
+            with pytest.raises(ValidationError, match=match):
+                AttentionConfig(
+                    backend=backend,
+                    quant_attention_config=quant,
+                    sparse_attention_config=sparse,
+                )
 
     @pytest.mark.parametrize("sm_ver", [100, 103])
     @pytest.mark.parametrize("qk_dtype", ["bf16", "fp8"])
-    @pytest.mark.parametrize("vc_repair_budget", [0.0, 0.005])
-    def test_supported_quant_config_vc_attention(self, sm_ver, qk_dtype, vc_repair_budget):
-        """VC-Attention-QK16 and VC-Attention-QK8 validate on Blackwell, with tile means or repair rows."""
+    def test_supported_quant_config_trtllm(self, sm_ver, qk_dtype):
+        """The per-tensor PrimTS recipes are QuantAttentionConfigs on TRTLLM."""
         with patch("tensorrt_llm.visual_gen.args.get_sm_version", return_value=sm_ver):
             attention = AttentionConfig(
                 backend="TRTLLM",
-                quant_attention_config=QuantAttentionConfig(
-                    qk_dtype=qk_dtype, vc_attention=True, vc_repair_budget=vc_repair_budget
-                ),
+                quant_attention_config=QuantAttentionConfig(qk_dtype=qk_dtype, v_dtype="fp8"),
             )
 
-        assert attention.quant_attention_config.vc_attention
-        assert attention.quant_attention_config.vc_repair_budget == vc_repair_budget
+        assert type(attention.quant_attention_config) is QuantAttentionConfig
+
+    @pytest.mark.parametrize("sm_ver", [100, 103])
+    @pytest.mark.parametrize("qk_dtype", ["bf16", "fp8"])
+    @pytest.mark.parametrize("repair_budget", [0.0, 0.005])
+    def test_supported_quant_config_vc_attention(self, sm_ver, qk_dtype, repair_budget):
+        """VC-Attention-QK16 and VC-Attention-QK8 validate on Blackwell, with tile means or repair
+        rows, from a VCAttentionConfig and from a mapping that names the algorithm, as a YAML
+        file gives it."""
+        with patch("tensorrt_llm.visual_gen.args.get_sm_version", return_value=sm_ver):
+            attention = AttentionConfig(
+                backend="TRTLLM",
+                quant_attention_config=VCAttentionConfig(
+                    qk_dtype=qk_dtype, repair_budget=repair_budget
+                ),
+            )
+            from_mapping = AttentionConfig(
+                backend="TRTLLM",
+                quant_attention_config=dict(
+                    algorithm="vc_attention", qk_dtype=qk_dtype, repair_budget=repair_budget
+                ),
+            )
+            from_dump = AttentionConfig(**attention.model_dump())
+
         q_config = attention.quant_attention_config
-        assert (q_config.q_block_size, q_config.k_block_size, q_config.v_block_size) == (
-            (0, 0, 1) if qk_dtype == "bf16" else (128, 128, 1)
-        )
+        assert type(q_config) is VCAttentionConfig
+        assert (q_config.qk_dtype, q_config.v_dtype) == (qk_dtype, "fp8")
+        assert q_config.repair_budget == repair_budget
+        assert from_mapping == attention
+        assert from_dump == attention
 
     @pytest.mark.parametrize(
         ("backend", "sm_ver", "quant", "sparse", "match"),
@@ -205,35 +304,42 @@ class TestAttentionConfigQuantValidation:
             (
                 "TRTLLM",
                 100,
-                dict(qk_dtype="fp8", q_block_size=1, k_block_size=16, v_block_size=1),
+                dict(qk_dtype="fp8", q_block_size=128, k_block_size=128, v_block_size=1),
                 None,
-                "fixes the block sizes",
+                "Extra inputs are not permitted",
+            ),
+            ("TRTLLM", 100, dict(qk_dtype="bf16", repair_budget=-0.1), None, "repair_budget"),
+            ("TRTLLM", 100, dict(qk_dtype="bf16", repair_budget=1.0), None, "repair_budget"),
+            (
+                "TRTLLM",
+                100,
+                dict(qk_dtype="int8"),
+                None,
+                "Input should be 'bf16' or 'fp8'",
             ),
             (
                 "TRTLLM",
                 100,
-                dict(qk_dtype="bf16", vc_attention=False, vc_repair_budget=0.005),
+                dict(qk_dtype="bf16", v_dtype="nvfp4"),
                 None,
-                "vc_repair_budget is a VC-Attention",
+                "Input should be 'fp8'",
             ),
-            ("TRTLLM", 100, dict(qk_dtype="bf16", vc_repair_budget=-0.1), None, "vc_repair_budget"),
-            ("TRTLLM", 100, dict(qk_dtype="bf16", vc_repair_budget=1.0), None, "vc_repair_budget"),
             (
                 "TRTLLM",
                 100,
                 dict(qk_dtype="bf16", smooth_k=True),
                 None,
-                "are SageAttention options",
+                "Extra inputs are not permitted",
             ),
             (
                 "TRTLLM",
                 100,
                 dict(qk_dtype="bf16", smooth_v=True),
                 None,
-                "are SageAttention options",
+                "Extra inputs are not permitted",
             ),
-            ("TRTLLM", 90, dict(qk_dtype="bf16"), None, "Supported VC-Attention recipes"),
-            ("TRTLLM", 120, dict(qk_dtype="bf16"), None, "Supported VC-Attention recipes"),
+            ("TRTLLM", 90, dict(qk_dtype="bf16"), None, "VC-Attention runs on the PrimTS kernels"),
+            ("TRTLLM", 120, dict(qk_dtype="bf16"), None, "VC-Attention runs on the PrimTS kernels"),
             (
                 "TRTLLM",
                 100,
@@ -253,36 +359,36 @@ class TestAttentionConfigQuantValidation:
                 100,
                 dict(qk_dtype="bf16"),
                 None,
-                "vc_attention is a TRTLLM backend option",
+                "VC-Attention .* is a TRTLLM backend option",
             ),
-            ("CUDNN", 100, dict(qk_dtype="bf16"), None, "vc_attention is a TRTLLM backend option"),
+            (
+                "CUDNN",
+                100,
+                dict(qk_dtype="bf16"),
+                None,
+                "VC-Attention .* is a TRTLLM backend option",
+            ),
             (
                 "FLASHINFER",
                 100,
                 dict(qk_dtype="bf16"),
                 None,
-                "vc_attention is a TRTLLM backend option",
+                "VC-Attention .* is a TRTLLM backend option",
             ),
             (
                 "VANILLA",
                 100,
                 dict(qk_dtype="bf16"),
                 None,
-                "vc_attention is a TRTLLM backend option",
-            ),
-            (
-                "VANILLA",
-                100,
-                dict(qk_dtype="bf16", vc_attention=False, vc_repair_budget=0.005),
-                None,
-                "vc_attention is a TRTLLM backend option",
+                "VC-Attention .* is a TRTLLM backend option",
             ),
         ],
         ids=[
             "block_sizes",
-            "repair_without_vc",
             "budget_below_zero",
             "budget_at_one",
+            "int8_qk",
+            "nvfp4_v",
             "smooth_k",
             "smooth_v",
             "sm90",
@@ -293,73 +399,150 @@ class TestAttentionConfigQuantValidation:
             "cudnn",
             "flashinfer",
             "vanilla",
-            "vanilla_repair",
         ],
     )
     def test_vc_attention_rejections(self, backend, sm_ver, quant, sparse, match):
-        """VC-Attention fixes its block sizes, owns the repair budget, is TRTLLM and Blackwell only,
-        and never composes with SageAttention smoothing or a sparse algorithm."""
-        quant = {"vc_attention": True, **quant}
+        """VC-Attention fixes its scaling granularity and takes no block size or smoothing field,
+        owns the repair budget, names bf16 or fp8 Q/K with fp8 V, is TRTLLM and Blackwell only,
+        and never composes with a sparse algorithm."""
+        quant = {"algorithm": "vc_attention", **quant}
         with patch("tensorrt_llm.visual_gen.args.get_sm_version", return_value=sm_ver):
             with pytest.raises(ValidationError, match=match):
                 AttentionConfig(
                     backend=backend,
-                    quant_attention_config=QuantAttentionConfig(**quant),
+                    quant_attention_config=quant,
                     sparse_attention_config=sparse,
                 )
 
     @pytest.mark.parametrize("v_dtype", ["fp8", "nvfp4"])
-    def test_supported_quant_config_deco_attention(self, v_dtype):
-        """DeCo-Attention validates on CUTEDSL with nvfp4 Q/K and fp8 or nvfp4 V."""
+    @pytest.mark.parametrize("qk_comp_rank", [32, 64])
+    def test_supported_quant_config_deco_attention(self, v_dtype, qk_comp_rank):
+        """DeCo-Attention validates on CUTEDSL with nvfp4 Q/K, fp8 or nvfp4 V and rank 32 or 64,
+        from a DeCoAttentionConfig and from a mapping that names the algorithm, as a YAML file
+        gives it; the backend binds V format and rank to the GPU."""
         attention = AttentionConfig(
             backend="CUTEDSL",
-            quant_attention_config=QuantAttentionConfig(
-                qk_dtype="nvfp4", v_dtype=v_dtype, deco_attention=True
+            quant_attention_config=DeCoAttentionConfig(v_dtype=v_dtype, qk_comp_rank=qk_comp_rank),
+        )
+        from_mapping = AttentionConfig(
+            backend="CUTEDSL",
+            quant_attention_config=dict(
+                algorithm="deco_attention", v_dtype=v_dtype, qk_comp_rank=qk_comp_rank
             ),
         )
 
-        assert attention.quant_attention_config.deco_attention
+        q_config = attention.quant_attention_config
+        assert type(q_config) is DeCoAttentionConfig
+        assert (q_config.qk_dtype, q_config.v_dtype, q_config.qk_comp_rank) == (
+            "nvfp4",
+            v_dtype,
+            qk_comp_rank,
+        )
+        assert from_mapping == attention
+        assert AttentionConfig(**attention.model_dump()) == attention
+
+    def test_quant_attention_config_selection(self):
+        """A mapping that names an algorithm is the config of that algorithm, and one without an
+        algorithm is a QuantAttentionConfig, also with the dtypes of DeCo-Attention or
+        VC-Attention; an algorithm without a config class, a non-string algorithm, the fields of
+        an algorithm without its name (the SageAttention block sizes among them) and the former
+        booleans are rejected."""
+        plain = AttentionConfig(
+            backend="CUTEDSL", quant_attention_config=dict(qk_dtype="nvfp4", v_dtype="fp8")
+        )
+        assert type(plain.quant_attention_config) is QuantAttentionConfig
+        with patch("tensorrt_llm.visual_gen.args.get_sm_version", return_value=100):
+            plain = AttentionConfig(
+                backend="TRTLLM", quant_attention_config=dict(qk_dtype="bf16", v_dtype="fp8")
+            )
+        assert type(plain.quant_attention_config) is QuantAttentionConfig
+
+        sage, deco, vc = SageAttentionConfig(), DeCoAttentionConfig(), VCAttentionConfig()
+        assert (sage.qk_dtype, sage.v_dtype) == ("int8", "fp8")
+        assert (sage.q_block_size, sage.k_block_size, sage.v_block_size) == (1, 16, 1)
+        assert (sage.smooth_k, sage.smooth_v) == (False, False)
+        assert (deco.qk_dtype, deco.v_dtype, deco.qk_comp_rank) == ("nvfp4", "fp8", 32)
+        assert (vc.qk_dtype, vc.v_dtype, vc.repair_budget) == ("bf16", "fp8", 0.0)
+
+        for quant, match in (
+            (dict(algorithm="deco"), "Unknown quant_attention_config algorithm"),
+            (dict(algorithm=1), "Unknown quant_attention_config algorithm"),
+            (dict(qk_dtype="int8", q_block_size=1, k_block_size=16), "Extra inputs are not"),
+            (dict(qk_dtype="nvfp4", qk_comp_rank=32), "Extra inputs are not permitted"),
+            (dict(qk_dtype="bf16", repair_budget=0.005), "Extra inputs are not permitted"),
+            (dict(qk_dtype="nvfp4", deco_attention=True), "Extra inputs are not permitted"),
+            (dict(qk_dtype="bf16", vc_attention=True), "Extra inputs are not permitted"),
+        ):
+            with pytest.raises(ValidationError, match=match):
+                AttentionConfig(backend="CUTEDSL", quant_attention_config=quant)
 
     @pytest.mark.parametrize(
         "backend, quant, sparse, match",
         [
-            ("TRTLLM", dict(qk_dtype="nvfp4"), None, "deco_attention is a CUTEDSL backend option"),
-            ("CUTEDSL", dict(qk_dtype="mxfp8"), None, "Supported DeCo-Attention recipes"),
+            (
+                "TRTLLM",
+                dict(qk_dtype="nvfp4"),
+                None,
+                "DeCo-Attention .* is a CUTEDSL backend option",
+            ),
+            ("CUTEDSL", dict(qk_dtype="mxfp8"), None, "Input should be 'nvfp4'"),
+            (
+                "CUTEDSL",
+                dict(qk_dtype="nvfp4", v_dtype="mxfp8"),
+                None,
+                "Input should be 'fp8' or 'nvfp4'",
+            ),
+            ("CUTEDSL", dict(qk_dtype="nvfp4", qk_comp_rank=48), None, "Input should be 32 or 64"),
             (
                 "CUTEDSL",
                 dict(qk_dtype="nvfp4", v_block_size=1),
                 None,
-                "Supported DeCo-Attention recipes",
+                "Extra inputs are not permitted",
             ),
-            ("CUTEDSL", dict(qk_dtype="nvfp4", smooth_v=True), None, "are SageAttention options"),
+            (
+                "CUTEDSL",
+                dict(qk_dtype="nvfp4", smooth_v=True),
+                None,
+                "Extra inputs are not permitted",
+            ),
             (
                 "CUTEDSL",
                 dict(qk_dtype="nvfp4"),
                 VideoSparseAttentionConfig(vsa_sparsity=0.9),
-                "deco_attention does not compose with sparse_attention",
+                "DeCo-Attention does not compose with sparse_attention",
             ),
         ],
-        ids=["other_backend", "other_recipe", "block_size", "sage_smoothing", "sparse_attention"],
+        ids=[
+            "other_backend",
+            "other_qk_dtype",
+            "other_v_dtype",
+            "other_rank",
+            "block_size",
+            "sage_smoothing",
+            "sparse_attention",
+        ],
     )
     def test_deco_attention_rejections(self, backend, quant, sparse, match):
-        """DeCo-Attention is CUTEDSL only, takes nvfp4 Q/K with fp8 or nvfp4 V at block sizes 0,
-        and never composes with SageAttention smoothing or a sparse algorithm."""
-        quant = {"deco_attention": True, **quant}
+        """DeCo-Attention is CUTEDSL only, takes nvfp4 Q/K with fp8 or nvfp4 V at rank 32 or 64,
+        takes no block size or smoothing field, and never composes with a sparse algorithm."""
+        quant = {"algorithm": "deco_attention", **quant}
         with pytest.raises(ValidationError, match=match):
             AttentionConfig(
                 backend=backend,
-                quant_attention_config=QuantAttentionConfig(**quant),
+                quant_attention_config=quant,
                 sparse_attention_config=sparse,
             )
 
     @pytest.mark.parametrize("smoothing", ["smooth_k", "smooth_v"])
     @pytest.mark.parametrize("backend", ["TRTLLM", "CUTEDSL", "CUDNN", "FLASHINFER", "VANILLA"])
     def test_smoothing_rejected_without_sage_recipe(self, backend, smoothing):
+        """The smoothing fields belong to SageAttentionConfig; a recipe given by its dtypes
+        takes neither."""
         with patch("tensorrt_llm.visual_gen.args.get_sm_version", return_value=100):
-            with pytest.raises(ValidationError, match="are SageAttention options"):
+            with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
                 AttentionConfig(
                     backend=backend,
-                    quant_attention_config=QuantAttentionConfig(
+                    quant_attention_config=dict(
                         qk_dtype="bf16", v_dtype="fp8", **{smoothing: True}
                     ),
                 )
@@ -372,7 +555,7 @@ class TestAttentionConfigQuantValidation:
         def build():
             return AttentionConfig(
                 backend="TRTLLM",
-                quant_attention_config=QuantAttentionConfig(
+                quant_attention_config=SageAttentionConfig(
                     qk_dtype=qk_dtype,
                     q_block_size=q_block_size,
                     k_block_size=16,
@@ -444,14 +627,17 @@ class TestAttentionConfigQuantValidation:
     def test_blockscaled_block_size_rejected_on_flashinfer(
         self, qk_dtype: str, block_field: str
     ) -> None:
-        with pytest.raises(ValidationError, match="Unsupported quant_attention_config"):
+        """The block-scaled recipes take no V block size, and the Q/K block sizes are
+        SageAttention fields that a recipe given by its dtypes does not have."""
+        match = (
+            "Unsupported quant_attention_config"
+            if block_field == "v_block_size"
+            else "Extra inputs are not permitted"
+        )
+        with pytest.raises(ValidationError, match=match):
             AttentionConfig(
                 backend="FLASHINFER",
-                quant_attention_config=QuantAttentionConfig(
-                    qk_dtype=qk_dtype,
-                    v_dtype="fp8",
-                    **{block_field: 1},
-                ),
+                quant_attention_config=dict(qk_dtype=qk_dtype, v_dtype="fp8", **{block_field: 1}),
             )
 
     def test_mxfp8_with_nvfp4_v_rejected_on_flashinfer(self) -> None:
@@ -500,10 +686,10 @@ class TestAttentionConfigQuantValidation:
         assert attention.quant_attention_config.v_dtype == "mxfp8"
 
     def test_sage_qk_block_size_rejected_on_cute(self):
-        with pytest.raises(ValidationError, match="Unsupported quant_attention_config"):
+        with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
             AttentionConfig(
                 backend="CUTEDSL",
-                quant_attention_config=QuantAttentionConfig(qk_dtype="mxfp8", q_block_size=1),
+                quant_attention_config=dict(qk_dtype="mxfp8", q_block_size=1),
             )
 
 

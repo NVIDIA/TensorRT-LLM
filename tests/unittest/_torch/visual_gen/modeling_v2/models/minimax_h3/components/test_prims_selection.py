@@ -8,7 +8,11 @@ from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIBS
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
     trtllm_attention_prims as prims,
 )
-from tensorrt_llm.visual_gen.args import QuantAttentionConfig
+from tensorrt_llm.visual_gen.args import (
+    QuantAttentionConfig,
+    SageAttentionConfig,
+    VCAttentionConfig,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -36,7 +40,7 @@ def test_sparse_only_admission_for_fp8_and_vc(monkeypatch):
     monkeypatch.setattr(FMHA_LIBS["prims_ts_block_sparse"], "is_available", staticmethod(available))
     prims.H3PrimTS(None, {})
     with pytest.raises(RuntimeError, match="VC attention requires an available dense PrimTS"):
-        prims.H3PrimTS(QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8", vc_attention=True), {})
+        prims.H3PrimTS(VCAttentionConfig(), {})
     assert not probes
     prims.H3PrimTS(QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"), {})
     assert probes == [False]
@@ -72,7 +76,7 @@ def test_h3_dense_prims_policy(monkeypatch, prims_available, value, explicit_den
 
 def test_routed_sage_passes_quantization_recipe(monkeypatch, prims_available):
     monkeypatch.setenv("TLLM_FMHA_LIBS", "prims_ts_block_sparse")
-    recipe = QuantAttentionConfig(
+    recipe = SageAttentionConfig(
         qk_dtype="fp8", v_dtype="fp8", q_block_size=1, k_block_size=16, v_block_size=1
     )
     impl = prims.H3PrimTS(recipe, {})
@@ -95,7 +99,7 @@ def test_routed_sage_passes_quantization_recipe(monkeypatch, prims_available):
 
 def test_optional_sage_plan_fallback(monkeypatch, prims_available):
     monkeypatch.setenv("TLLM_FMHA_LIBS", "prims_ts_block_sparse,fallback")
-    recipe = QuantAttentionConfig(
+    recipe = SageAttentionConfig(
         qk_dtype="fp8",
         v_dtype="fp8",
         q_block_size=1,
@@ -132,7 +136,7 @@ def test_vc_denoising_schedule(monkeypatch, prims_available, steps):
     )
 
     monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
-    recipe = QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8", vc_attention=True)
+    recipe = VCAttentionConfig()
     state = {}
     impl = prims.H3PrimTS(recipe, state)
     reference = provider.VCAttentionPreprocessor()

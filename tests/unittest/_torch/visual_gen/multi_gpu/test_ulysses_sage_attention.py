@@ -38,7 +38,7 @@ from tensorrt_llm._torch.visual_gen.attention.backends import UlyssesAttention
 from tensorrt_llm._torch.visual_gen.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.visual_gen.config import create_attention_metadata_state
 from tensorrt_llm._utils import get_sm_version
-from tensorrt_llm.visual_gen.args import QuantAttentionConfig
+from tensorrt_llm.visual_gen.args import SageAttentionConfig
 
 from ._worker_pool import run_distributed
 
@@ -105,7 +105,7 @@ def _logic_sage_ulysses_forward(rank, world_size, *, sage_attn_qk_int8: bool):
         layer_idx=0,
         num_heads=num_heads // world_size,
         head_dim=head_dim,
-        quant_attention_config=QuantAttentionConfig(
+        quant_attention_config=SageAttentionConfig(
             qk_dtype="int8" if sage_attn_qk_int8 else "fp8",
             q_block_size=1,
             k_block_size=blk_k,
@@ -164,7 +164,7 @@ def _logic_sage_ulysses_vs_reference(
         layer_idx=0,
         num_heads=num_heads // world_size,
         head_dim=head_dim,
-        quant_attention_config=QuantAttentionConfig(
+        quant_attention_config=SageAttentionConfig(
             qk_dtype="int8" if sage_attn_qk_int8 else "fp8",
             q_block_size=1,
             k_block_size=sage_attn_num_elts_per_blk_k,

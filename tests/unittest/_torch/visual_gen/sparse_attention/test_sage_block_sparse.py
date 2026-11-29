@@ -42,7 +42,7 @@ from tensorrt_llm._torch.visual_gen.attention.backends.utils import create_atten
 from tensorrt_llm._torch.visual_gen.config import create_attention_metadata_state
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
-    QuantAttentionConfig,
+    SageAttentionConfig,
     SolAttentionConfig,
     VideoSparseAttentionConfig,
 )
@@ -91,7 +91,7 @@ def _backend(
             pytest.skip("SM103 does not have INT8 Tensor Cores")
         if k_block_size is None:
             k_block_size = 16 if qk_dtype == "int8" else 4
-        quant_config = QuantAttentionConfig(
+        quant_config = SageAttentionConfig(
             qk_dtype=qk_dtype,
             v_dtype="fp8",
             q_block_size=1,

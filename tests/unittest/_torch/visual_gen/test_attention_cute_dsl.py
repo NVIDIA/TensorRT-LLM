@@ -462,8 +462,6 @@ def test_cute_dsl_static_fp8_qkv_forward() -> None:
         quant_attention_config=QuantAttentionConfig(
             qk_dtype="fp8",
             v_dtype="fp8",
-            q_block_size=0,
-            k_block_size=0,
             v_block_size=0,
         ),
     )

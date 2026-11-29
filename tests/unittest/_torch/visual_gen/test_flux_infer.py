@@ -117,19 +117,18 @@ def test_batching_attention_quantization_eligibility(
 
 @pytest.mark.parametrize("pipeline_cls", [FluxPipeline, Flux2Pipeline])
 @pytest.mark.parametrize(
-    "qk_dtype,block_sizes,expected",
+    "quant_attention_config,expected",
     [
-        ("bf16", (0, 0, 0), False),
-        ("fp8", (0, 0, 0), False),
-        ("int8", (1, 4, 1), True),
-        ("fp8", (1, 4, 1), True),
+        ({"qk_dtype": "bf16", "v_dtype": "fp8"}, False),
+        ({"qk_dtype": "fp8", "v_dtype": "fp8"}, False),
+        ({"algorithm": "sage_attention", "qk_dtype": "int8", "k_block_size": 4}, True),
+        ({"algorithm": "sage_attention", "qk_dtype": "fp8", "k_block_size": 4}, True),
     ],
     ids=["per-tensor-v", "per-tensor-qkv", "sage-int8", "sage-fp8"],
 )
 def test_batching_trtllm_attention_recipe_eligibility(
     pipeline_cls: type[FluxPipeline] | type[Flux2Pipeline],
-    qk_dtype: str,
-    block_sizes: tuple[int, int, int],
+    quant_attention_config: dict,
     expected: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -140,16 +139,7 @@ def test_batching_trtllm_attention_recipe_eligibility(
     pipeline.scheduler = FlowMatchEulerDiscreteScheduler()
     pipeline.transformer = torch.nn.Linear(2, 2)
     pipeline.transformer.model_config = SimpleNamespace(
-        attention=AttentionConfig(
-            backend="TRTLLM",
-            quant_attention_config={
-                "qk_dtype": qk_dtype,
-                "v_dtype": "fp8",
-                "q_block_size": block_sizes[0],
-                "k_block_size": block_sizes[1],
-                "v_block_size": block_sizes[2],
-            },
-        )
+        attention=AttentionConfig(backend="TRTLLM", quant_attention_config=quant_attention_config)
     )
     assert pipeline.supports_dynamic_batching is expected
 
