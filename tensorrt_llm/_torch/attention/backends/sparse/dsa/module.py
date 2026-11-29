@@ -17,6 +17,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
 )
 from tensorrt_llm._torch.modules.low_m_gemm import planned_low_m_linear
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
+from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.utils import Fp4QuantizedTensor, is_torch_compiling
 from tensorrt_llm._utils import get_sm_version, nvtx_range, nvtx_range_debug
 from tensorrt_llm.logger import logger
@@ -47,6 +48,13 @@ _DSA_FUSED_DECODE_PROLOGUE = os.environ.get("TRTLLM_DSA_FUSED_DECODE_PROLOGUE", 
 # itself (the separate scatter launch in _forward_dsa_attn is skipped for that layer). Same values either way.
 # There the fused prologue also serves the two-GEMM projection below this many tokens.
 _DSA_SPLIT_PROLOGUE_MAX_TOKENS = 1024
+# Helix generation steps whose packed [q_b_proj | wq_b] projection no planned kernel serves (TP 1: every head's
+# query on every rank) project only the indexer's rows in front of the indexer; the MLA rows, which the absorb and
+# the attention call read, are projected on the calling stream behind the indexer's score kernel, beside its Top-K
+# kernels (MLA._launch_deferred_mla_q). Two GEMMs on row slices of the packed weight, as from
+# _DSA_SPLIT_Q_PROJ_MIN_TOKENS rows. TRTLLM_DSA_DEFER_MLA_Q=0 keeps the one packed GEMM in front of the indexer;
+# 2 starts the MLA projection behind the local Top-K kernel instead of the score kernel.
+_DSA_DEFER_MLA_Q = os.environ.get("TRTLLM_DSA_DEFER_MLA_Q", "1") != "0"
 
 
 def _get_short_seq_mha_threshold() -> int:
@@ -294,18 +302,45 @@ def forward_sparse_attn_custom_op(
     )
 
 
-def _project_packed_q(self, qr: torch.Tensor, packed_q: torch.Tensor, plan):
+def _project_packed_q(
+    self, qr: torch.Tensor, packed_q: torch.Tensor, plan, defer_mla_q: bool = False
+):
     """``(projected_q, split_q)``: the packed [q_b | wq_b] projection of the fused-prologue path, one GEMM (the
     planned kernel or F.linear; ``split_q`` None), or from _DSA_SPLIT_Q_PROJ_MIN_TOKENS rows the MLA and the
-    indexer rows as two GEMMs (``projected_q`` the MLA query, ``split_q`` the indexer query; the same values)."""
+    indexer rows as two GEMMs (``projected_q`` the MLA query, ``split_q`` the indexer query; the same values).
+
+    ``defer_mla_q``: where no planned kernel serves the packed GEMM, project the indexer rows only
+    (``projected_q`` None); the caller projects the MLA rows later (see ``_DSA_DEFER_MLA_Q``)."""
     projected_q = planned_low_m_linear(plan, qr, packed_q) if plan else None
     if projected_q is not None:
         return projected_q, None
+    num_mla_q = packed_q.shape[0] - self.mqa.indexer.wq_b.weight.shape[0]
+    if defer_mla_q:
+        return None, F.linear(qr, packed_q[num_mla_q:])
     if qr.shape[0] >= _DSA_SPLIT_Q_PROJ_MIN_TOKENS:
-        num_mla_q = packed_q.shape[0] - self.mqa.indexer.wq_b.weight.shape[0]
         split_q = F.linear(qr, packed_q[num_mla_q:])
         return F.linear(qr, packed_q[:num_mla_q]), split_q
     return F.linear(qr, packed_q), None
+
+
+def _defer_mla_q_applies(self, attn_metadata: AttentionMetadata) -> bool:
+    """Whether this call may project its MLA query behind the early indexer's score kernel (``_DSA_DEFER_MLA_Q``):
+    a generation-only Helix step, whose attention call launches the pending projection
+    (``MLA.forward_absorption_generation``).
+
+    Not inside a breakable CUDA graph: there the attention op runs eagerly behind a captured projection op, and a
+    replay of the projections would leave nothing pending for it to launch. The projections and the attention
+    call must run in one CUDA graph, or both eagerly."""
+    return (
+        _DSA_DEFER_MLA_Q
+        and self.mapping.has_cp_helix()
+        and getattr(self, "aux_stream", None) is not None
+        and not is_in_breakable_cuda_graph()
+        and not self.apply_rotary_emb
+        and attn_metadata.num_contexts == 0
+        and attn_metadata.num_generations > 0
+        and get_sm_version() >= 100
+    )
 
 
 def _fused_decode_prologue_applies(indexer) -> bool:
@@ -405,10 +440,20 @@ def forward_dsa_proj(
         and not (use_short_mha_for_ctx and attn_metadata.num_generations == 0)
     )
     index_k = None
+    # (projected_q, split_q) of the fused prologue when the q projection is issued with the q_a norm.
+    q_proj = None
     if fused_prologue and indexer_early:
         k_norm = self.mqa.indexer.k_norm
-        q_pair, (compressed_kv, index_k) = maybe_execute_in_parallel(
-            lambda: self._q_a_layernorm_maybe_fused(q, return_norm_out=True),
+        defer_mla_q = _defer_mla_q_applies(self, attn_metadata)
+
+        def _norm_and_project_q():
+            # The q projection reads the q_a norm only: issue it here, so it does not wait for the auxiliary
+            # stream's norms (the prologue is their only consumer).
+            pair = self._q_a_layernorm_maybe_fused(q, return_norm_out=True)
+            return pair, _project_packed_q(self, pair[1], packed_q, plan, defer_mla_q)
+
+        (q_pair, q_proj), (compressed_kv, index_k) = maybe_execute_in_parallel(
+            _norm_and_project_q,
             lambda: (self.kv_a_layernorm(compressed_kv), k_norm(indexer_k)),
             self.ln_events[0],
             self.ln_events[1],
@@ -429,7 +474,12 @@ def forward_dsa_proj(
         if index_k is None:
             index_k = indexer.k_norm(indexer_k)
         num_mla_q = packed_q.shape[0] - indexer.wq_b.weight.shape[0]
-        projected_q, split_q = _project_packed_q(self, qr, packed_q, plan)
+        if q_proj is None:
+            q_proj = _project_packed_q(self, qr, packed_q, plan)
+        projected_q, split_q = q_proj
+        # With only the indexer rows projected, the MLA rows follow behind the indexer (the prologue does not
+        # read them).
+        deferred = projected_q is None
         k_cache_scatter = (
             _prologue_k_cache_scatter(indexer, attn_metadata) if indexer_early else None
         )
@@ -464,6 +514,10 @@ def forward_dsa_proj(
         if fused is not None:
             self.dsa_k_cache_written = k_cache_scatter is not None
             q, latent_cache, q_fp4, q_scale, k_fp4, k_scale, weights = fused
+            if deferred:
+                # The attention call launches this projection into q behind the indexer's score kernel.
+                q = torch.empty((qr.shape[0], num_mla_q), dtype=qr.dtype, device=qr.device)
+                self._defer_mla_q(qr, packed_q[:num_mla_q], q)
             return [
                 q,
                 compressed_kv,
@@ -564,6 +618,15 @@ def _forward_dsa_attn(
     num_generations = attn_metadata.num_generations
     num_ctx_tokens = attn_metadata.num_ctx_tokens
     num_tokens = attn_metadata.num_tokens
+
+    if getattr(self, "_deferred_mla_q", None) is not None and not (
+        num_contexts == 0
+        and num_generations > 0
+        and not self.apply_rotary_emb
+        and get_sm_version() >= 100
+    ):
+        # Not the generation-only path whose attention call launches the pending MLA query projection.
+        self._launch_deferred_mla_q()
 
     # Slice Op 1 outputs to actual num_tokens (Op 1 operates on the
     # full padded tensor for CUDA graph compatibility).

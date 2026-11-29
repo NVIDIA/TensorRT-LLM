@@ -128,6 +128,26 @@ def _install_identity_rope_table(backend: TrtllmAttention) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _take_helix_combined(attn, attn_output: torch.Tensor) -> torch.Tensor:
+    """The attention output ``attn``'s output gate reads: the Helix combine result pending on ``attn``
+    (``KimiK3MLAAttention._helix_combined_output_override``) when it stands for all of ``attn_output``, else
+    ``attn_output``, after the copy the combine skipped."""
+    pending = getattr(attn, "_helix_combined_pending", None)
+    if pending is None:
+        return attn_output
+    attn._helix_combined_pending = None
+    output, combined = pending
+    if (
+        output.data_ptr() == attn_output.data_ptr()
+        and output.shape == attn_output.shape
+        and combined.numel() == attn_output.numel()
+        and combined.is_contiguous()
+    ):
+        return combined.view(attn_output.shape)
+    output.view(combined.shape).copy_(combined)
+    return attn_output
+
+
 class KimiK3MLAAttention(MLA):
     """Kimi K3 MLA implemented as a thin specialization of :class:`MLA`.
 
@@ -262,6 +282,11 @@ class KimiK3MLAAttention(MLA):
         # Set by the Kimi K3.1 MLA runtime for one forward (the BF16 o_proj push GEMM): the deferred
         # all-reduce push target a BF16 o_proj may store its output into.
         self.bf16_ar_push = None
+        # Helix generation: (output buffer, combined attention output) of the running forward, when the output
+        # gate takes the combine's result as it is instead of a copy into the buffer
+        # (_helix_combined_output_override). Only set and read inside forward.
+        self._helix_combined_pending = None
+        self._helix_combined_armed = False
         attention_dp = self.mapping.enable_attention_dp
         # Kimi K3.1 packed DSA projections (see _pack_dsa_projections), on a generation server and on an
         # attention-DP context server: the output gate's g_proj rows join the packed hidden-state GEMM
@@ -352,6 +377,28 @@ class KimiK3MLAAttention(MLA):
             indexer.wq_b.weight.data = packed_q[m:]
             self.dsa_packed_q_weight = packed_q
 
+    def forward(self, *args, **kwargs):
+        # The Helix combine may hand its result to the output gate of this forward (see
+        # _helix_combined_output_override); nothing of it outlives the call.
+        self._helix_combined_pending = None
+        self._helix_combined_armed = True
+        try:
+            return super().forward(*args, **kwargs)
+        finally:
+            self._helix_combined_armed = False
+            self._helix_combined_pending = None
+
+    def _helix_combined_output_override(self, combined: torch.Tensor, output: torch.Tensor) -> bool:
+        """Keep the Helix combine's result for ``_apply_output_gate`` instead of copying it into ``output``.
+
+        ``_apply_output_gate`` reads it in place of the output buffer when ``output`` is the whole buffer of this
+        forward (a generation-only step), and copies it into ``output`` otherwise.
+        """
+        if not self._helix_combined_armed or self._helix_combined_pending is not None:
+            return False
+        self._helix_combined_pending = (output, combined)
+        return True
+
     def _apply_output_gate(
         self,
         hidden_states: torch.Tensor,
@@ -360,6 +407,7 @@ class KimiK3MLAAttention(MLA):
         # Sigmoid gate on o_proj's input. g_proj matches o_proj's input
         # sharding, so the multiply composes with the helix-CP output
         # projection.
+        attn_output = _take_helix_combined(self, attn_output)
         if getattr(self, "_output_gate_fused", False):
             # The gate ran with the V up-projection (_absorption_v_up_override).
             self._output_gate_fused = False
@@ -465,9 +513,13 @@ class KimiK3MLAAttention(MLA):
         all_reduce_params: Optional[AllReduceParams],
     ) -> torch.Tensor:
         target = self.bf16_ar_push
+        # Under Helix the projection's input is the combined 1/cp head chunk, sharded like attention TP, and its
+        # output is all-reduced over the CP group; with attention DP it is reduce-scattered instead, which the
+        # push does not serve.
+        helix_dp = self.mapping.has_cp_helix() and self.mapping.enable_attention_dp
         if (
             target is not None
-            and not self.mapping.has_cp_helix()
+            and not helix_dp
             and attn_output.dim() == 2
             and push_bf16_projection(attn_output, self.o_proj.weight, target)
         ):

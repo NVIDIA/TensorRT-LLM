@@ -430,10 +430,15 @@ def test_mla_fp4_helix_generation_reaches_fused_cache_update() -> None:
         fp8_nope_q_absorb=False,
         # MLA.__init__ default without a DSA sparse config: no early Top-K fork.
         _dsa_indexer_early=False,
+        # MLA.__init__ defaults: no query projection left to this call.
+        _deferred_mla_q=None,
+        _indexer_scored_recorded=False,
     )
-    # The generation path first offers the sparse indexer an early fork; run the
-    # real method so the stand-in takes the same no-fork branch as an MLA layer.
+    # The generation path first offers the sparse indexer an early fork and then
+    # launches a query projection a DSA step left to it; run the real methods so
+    # the stand-in takes the same branches as an MLA layer (no fork, nothing left).
     mla._start_sparse_indexer_early = MethodType(MLA._start_sparse_indexer_early, mla)
+    mla._launch_deferred_mla_q = MethodType(MLA._launch_deferred_mla_q, mla)
     metadata = SimpleNamespace(
         num_seqs=num_tokens,
         num_ctx_tokens=0,

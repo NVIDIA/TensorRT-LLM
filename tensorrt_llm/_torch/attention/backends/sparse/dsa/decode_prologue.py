@@ -219,7 +219,7 @@ def _rows_ok(t: torch.Tensor, m: int, cols: int) -> bool:
 
 
 def dsa_fp4_decode_prologue(
-    projected_q: torch.Tensor,
+    projected_q: Optional[torch.Tensor],
     num_mla_q: int,
     compressed_kv: torch.Tensor,
     k_pe: torch.Tensor,
@@ -247,24 +247,39 @@ def dsa_fp4_decode_prologue(
     writing anything, when it is not in that form.
 
     With ``indexer_q`` ``[M, n_heads * 128]`` (the two-GEMM projection), ``projected_q`` is the contiguous MLA query
-    ``[M, num_mla_q]`` alone and is returned as ``q``.
+    ``[M, num_mla_q]`` alone and is returned as ``q``. The launch does not read it then, so it may also be ``None``
+    (the MLA query is projected after this launch; ``q`` is returned as ``None``).
 
     ``pdl=True`` launches with programmatic dependent launch behind the kernel that writes ``projected_q`` /
     ``indexer_q``: only the query programs wait for it (griddepcontrol.wait); the key program reads the other
     inputs at once, so they must be complete before that kernel launches. There is no early trigger.
     """
-    m = projected_q.shape[0] if projected_q.dim() == 2 else -1
-    kv, pe = compressed_kv.shape[-1], k_pe.shape[-1]
     split = indexer_q is not None
+    if projected_q is None:
+        if not split:
+            return None
+        # Only the indexer query is read: validate the MLA query's place in the launch by the indexer query's rows.
+        launch_q = indexer_q
+    else:
+        launch_q = projected_q
+    m = launch_q.shape[0] if launch_q.dim() == 2 else -1
+    kv, pe = compressed_kv.shape[-1], k_pe.shape[-1]
     if split and not (
         _rows_ok(indexer_q, m, n_heads * _HEAD_DIM)
-        and _rows_ok(projected_q, m, num_mla_q)
-        and projected_q.is_contiguous()
+        and (
+            projected_q is None
+            or (_rows_ok(projected_q, m, num_mla_q) and projected_q.is_contiguous())
+        )
     ):
         return None
     if (
         m < 1
-        or not _rows_ok(projected_q, m, num_mla_q if split else num_mla_q + n_heads * _HEAD_DIM)
+        or (
+            projected_q is not None
+            and not _rows_ok(
+                projected_q, m, num_mla_q if split else num_mla_q + n_heads * _HEAD_DIM
+            )
+        )
         or not _rows_ok(compressed_kv, m, kv)
         or not _rows_ok(k_pe, m, pe)
         or not _rows_ok(index_k, m, _HEAD_DIM)
@@ -300,7 +315,7 @@ def dsa_fp4_decode_prologue(
         )
     else:
         cache_args = (None, None, None, 0, 1, 1, 1, 0, 0, 0, 0)
-    dev = projected_q.device
+    dev = launch_q.device
     q = projected_q if split else torch.empty((m, num_mla_q), dtype=torch.bfloat16, device=dev)
     latent_cache = torch.empty((m, kv + pe), dtype=torch.bfloat16, device=dev)
     q_fp4 = torch.empty((m * n_heads, _HEAD_DIM // 2), dtype=torch.int8, device=dev)
@@ -311,8 +326,8 @@ def dsa_fp4_decode_prologue(
     q_parts = n_heads // _HEADS_PER_PROGRAM
     mla_chunk = triton.cdiv(num_mla_q, q_parts)
     _dsa_fp4_decode_prologue_kernel[(m, q_parts + 1)](
-        projected_q,
-        projected_q.stride(0),
+        launch_q,
+        launch_q.stride(0),
         indexer_q if split else projected_q,
         indexer_q.stride(0) if split else 0,
         compressed_kv,
@@ -324,7 +339,8 @@ def dsa_fp4_decode_prologue(
         index_weights,
         index_weights.stride(0),
         float(np.float32(weight_scale)),
-        q,
+        # Not written with Q_SPLIT (the MLA query is the caller's tensor, or not projected yet).
+        q if q is not None else launch_q,
         latent_cache,
         q_fp4,
         q_scale,

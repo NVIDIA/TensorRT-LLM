@@ -47,6 +47,7 @@ from .key_shard import (
     KEY_SHARD_MIN_SEQS,
     KEY_SHARD_TOKENS_PER_BLOCK,
     get_key_shard_merge,
+    key_shard_checked_publish,
     key_shard_enabled,
     key_shard_local_k,
     key_shard_owner_rows,
@@ -190,6 +191,9 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
     key_shard_world: int = field(default=1, init=False)
     key_shard_merge: Optional[object] = field(default=None, init=False)
     key_shard_next_n: int = field(default=0, init=False)
+    # Set by MLA for one early-indexer call (MLA._start_sparse_indexer_early): an event the key-sharded decode
+    # records behind its score kernel and then clears; the caller's deferred MLA query projection follows it.
+    dsa_scored_event: Optional[object] = field(default=None, init=False)
     # Rebound by on_update_kv_lens(); the decode graph recomputes it.
     graph_temporary_attrs: ClassVar[FrozenSet[str]] = frozenset(
         {"gen_indexer_kv_lens_cuda_runtime"}
@@ -529,12 +533,14 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             owner_rows=helix and key_shard_owner_rows(),
             # The TP merge launches with programmatic dependent launch.
             pdl=not helix,
+            checked=helix and not key_shard_owner_rows() and key_shard_checked_publish(),
         )
         self.key_shard_world = world
         logger.info_once(
             f"DSA key-sharded decode indexer on: {'helix cp' if helix else 'tp'} {world}, "
             f"rank {merge_mapping.tp_rank}, "
-            f"local top-{self.key_shard_merge.local_k}, <= {rows_max} rows.",
+            f"local top-{self.key_shard_merge.local_k}, <= {rows_max} rows"
+            f"{', checked publish' if self.key_shard_merge.checked else ''}.",
             key="dsa_key_shard_on",
         )
 
