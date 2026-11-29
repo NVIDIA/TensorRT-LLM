@@ -343,3 +343,13 @@ moe_config:
 * **Tokens**: the planner counts routed tokens in 24 bits, so `max_num_tokens` times the model's top-k must stay below 2^24 (16,777,216) per rank. Each MoE layer checks it when it binds its weights.
 * **Prefill CUDA graphs**: `prefill_cuda_graph_backend: breakable` is supported. The MoE layers are captured, including the HALO-R kernel; the graph breaks only where the breakable runner already breaks (attention). Every layer call hands the device the same READY value and route target: every launch publishes READY 1, and the next launch of the layer waits for every rank's READY and resets the row before its count exchange; the route wait waits for the kernel's launch completion event, then for `auxiliary_sms`, and then resets its counter. A replay therefore needs no host bookkeeping, and eager calls and replays can be mixed. The capture pass runs each bucket for the first time under the serving MoE communication timeouts, so a layer's first eager launch at each bucket size waits up to the warmup timeout (`TRTLLM_MOE_COMM_WARMUP_TIMEOUT_SEC`, 1800 s by default) for its peers; the captured launches keep the serving timeout.
 * **Failures**: a HALO-R kernel that cannot plan or route (a timeout waiting for a peer, an invalid route) stops the process with a CUDA error before any routes or helper weights it computed are used.
+
+## Modeling V2 targets
+
+A [Modeling V2](../../../tensorrt_llm/_torch/modeling_v2/README.md) target runs only the EPLB modes it implements. When a deployment sets `modeling_v2` (`auto` or `require`) together with `moe_config.load_balancer`, the engine builds a target only if the target implements the deployment's EPLB mode. Otherwise `auto` builds the built-in model, which implements every mode above, and `require` fails with the reason.
+
+| Target | EPLB modes | Layouts |
+|---|---|---|
+| DeepSeek-R1-0528 NVFP4 (`deepseek_v3/r1_0528_nvfp4__sm_10x__default`, SM100 and SM103) | static | attention DP with pure expert parallelism over 4 or 8 GPUs (dep4, dep8) |
+
+Every other target declines EPLB, so those deployments run the built-in model. To collect the expert statistics for `generate_eplb_config.py`, run the statistics pass with `modeling_v2: off`. The built-in model uses the same router, so its statistics describe the same load.
