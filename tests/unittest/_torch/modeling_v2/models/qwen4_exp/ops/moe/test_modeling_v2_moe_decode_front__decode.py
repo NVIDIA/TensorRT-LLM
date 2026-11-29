@@ -122,9 +122,29 @@ def test_rows_past_the_certified_top_on_request(rows):
     assert not op.compile_front(rows, 2560, x.stride(0), 128, 8)
     assert op.compile_front(rows, 2560, x.stride(0), 128, 8, max_rows=op.KERNEL_MAX_ROWS)
     stage = op.staging_buffer(device)
-    got = op.moe_decode_front(x, router, global_scale, tables, stage, 8, spec["local_offset"], 128)
+    args = (8, spec["local_offset"], 128)
+    got = op.moe_decode_front(x, router, global_scale, tables, stage, *args)
     torch.cuda.synchronize()
     _assert_matches(spec, x, router, global_scale, tables, stage, got)
+
+    # Captured once, replayed back to back over fresh inputs in the static buffers.
+    s_x = x.clone()
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+        out = op.moe_decode_front(s_x, router, global_scale, tables, stage, *args)
+    torch.cuda.current_stream().wait_stream(stream)
+    for k in range(3):
+        x, _, _, _ = _operands(spec, 7100 + 10 * rows + k, device)
+        s_x.copy_(x)
+        graph.replay()
+        first = [t.clone() for t in out]
+        first_stage, first_tables = stage.clone(), tables.clone()
+        graph.replay()
+        torch.cuda.synchronize()
+        _assert_matches(spec, s_x, router, global_scale, first_tables, first_stage, first)
+        _assert_matches(spec, s_x, router, global_scale, tables, stage, out)
 
 
 @pytest.mark.cpu_only

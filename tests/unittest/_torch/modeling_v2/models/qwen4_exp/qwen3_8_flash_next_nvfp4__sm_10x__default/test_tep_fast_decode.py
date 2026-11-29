@@ -735,3 +735,66 @@ def test_moe_rows32_caps(on):
         M._TEP_FINAR.WIDE_MAX_ROWS if on else M._TEP_FINAR.MAX_ROWS
     )
     assert M._TEP_FINAR.WIDE_MAX_ROWS == M._TEP_FINAR.TP_SUM_MAX_ROWS == 32
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("on, expected", [(False, 16), (True, 24)])
+def test_decode_front_rows32_cap(on, expected):
+    """Under `TEP_MOE_ROWS32_ENV` the decode front serves to 24 rows; the route front and the fused
+    finalize all-reduce to 32."""
+    core = SimpleNamespace(tep_moe_rows32=on)
+    assert M._tep_decode_front_max_rows(core) == expected
+    assert M._tep_moe_max_rows(core, M._TEP_ROUTE_FRONT_MAX_ROWS) == (32 if on else 16)
+
+
+# ---- `TEP_GQA_ROWS32_ENV`: the e4m3 entry at 17-32 rows through the dispatch (GPU) ----
+
+
+@_GPU
+@pytest.mark.parametrize("rows", [20, 24, 28, 32])
+def test_tep4_gqa_rows32_eager_step_and_its_replay(rows):
+    """Past split-K's 16 rows a tep4 rank under `TEP_GQA_ROWS32_ENV` takes the e4m3 entry through
+    `_sparse_gqa_decode`, eager or captured: the entry's output, within the band every sparse GQA
+    entry holds against its fp32 reference, and a CUDA graph of the step replayed over refilled
+    operands gives the eager call's bits on them."""
+    device = torch.device("cuda")
+    args = _tep4_call(rows, 6000 + rows, device)
+    core = SimpleNamespace(
+        tep_fast=True,
+        tep_gqa_e4m3=True,
+        tep_gqa_rows32=True,
+        softmax_scale=args["softmax_scale"],
+        compress_ratio=4,
+    )
+    kv = SimpleNamespace(k=args["k_cache"], v=args["v_cache"], k_scale=None)
+    entry = M.qsa_paged_sparse_gqa_e4m3_decode
+    pos = (
+        args["q"], args["k_cache"], args["v_cache"], args["block_table"], args["selected_tokens"],
+        args["request_indices"], args["tokens_per_block"], args["softmax_scale"],
+        args["output_gate"],
+    )  # fmt: skip
+
+    def step():
+        return M._sparse_gqa_decode(
+            core, kv, args["q"], args["block_table"], args["selected_tokens"],
+            args["request_indices"], args["tokens_per_block"], args["output_gate"], 4,
+        )  # fmt: skip
+
+    assert not M._splitk_serves(core, args["q"], args["k_cache"], args["selected_tokens"])
+    assert M._tep_gqa_rows32_serves(core, args["q"], args["k_cache"])
+    eager = step()
+    assert eager is not None
+    assert torch.equal(eager, entry(*pos))
+    assert_within_ulp(eager, entry.reference(*pos), element_ulp=4.0, rms_ulp=2.0)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+        captured = step()
+    torch.cuda.current_stream().wait_stream(stream)
+    fresh = _tep4_call(rows, 7000 + rows, device)
+    for name in ("k_cache", "v_cache", "q", "output_gate"):
+        args[name].copy_(fresh[name])
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(captured, step())

@@ -263,13 +263,13 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sp
     supports as _sparse_decode_supports,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sparse_gqa_e4m3_decode import (  # noqa: E501
+    MAX_ROWS as _E4M3_GQA_MAX_ROWS,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sparse_gqa_e4m3_decode import (  # noqa: E501
     qsa_paged_sparse_gqa_e4m3_decode,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sparse_gqa_e4m3_decode import (  # noqa: E501
     supports as _e4m3_gqa_supports,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sparse_gqa_e4m3_decode import (  # noqa: E501
-    MAX_ROWS as _E4M3_GQA_MAX_ROWS,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sparse_gqa_nvfp4 import (
     qsa_paged_sparse_gqa_nvfp4,
@@ -1378,7 +1378,9 @@ _TEP_ROUTE_FRONT_MAX_ROWS = 16  # capacity: fixed: a dispatch threshold
 #: Read once, when the target is built; set where it cannot apply it warns and does nothing.
 TEP_MOE_ROWS32_ENV = "TRTLLM_QWEN4_EXP_TEP_MOE_ROWS32"
 #: Rows up to which `TEP_MOE_ROWS32_ENV` extends the tep4 MoE forms (1-8 requests of four rows).
-_TEP_MOE_ROWS32_MAX_ROWS = 32  # capacity: fixed: a dispatch threshold, the decode front's kernel rows
+_TEP_MOE_ROWS32_MAX_ROWS = (
+    32  # capacity: fixed: a dispatch threshold, the decode front's kernel rows
+)
 
 
 def _tep_moe_rows32(core) -> bool:
@@ -1397,6 +1399,22 @@ def _tep_moe_rows32(core) -> bool:
 def _tep_moe_max_rows(core, base: int) -> int:
     """The rows up to which a tep4 MoE form whose certified top is `base` serves at this core."""
     return _TEP_MOE_ROWS32_MAX_ROWS if getattr(core, "tep_moe_rows32", False) else base
+
+
+#: Rows up to which the decode front (`TEP_MOE_FRONT_ENV`) serves under `TEP_MOE_ROWS32_ENV`;
+#: 25..32 rows keep the route front's router GEMM and routing. GB300 tep4, the route and front
+#: launches of a step (rank 0, ~96k-token contexts, us): with the decode front 74 / 212 / 325 /
+#: 337 at 20 / 24 / 28 / 32 rows, with the stock router 273 / 267 / 298 / 297.
+_TEP_DECODE_FRONT_ROWS32_MAX_ROWS = 24  # capacity: fixed: a dispatch threshold
+
+
+def _tep_decode_front_max_rows(core) -> int:
+    """The rows up to which the decode front serves at this core: its certified rows, or under
+    `TEP_MOE_ROWS32_ENV` `_TEP_DECODE_FRONT_ROWS32_MAX_ROWS`."""
+    return min(
+        _tep_moe_max_rows(core, _decode_front.MAX_ROWS),
+        max(_decode_front.MAX_ROWS, _TEP_DECODE_FRONT_ROWS32_MAX_ROWS),
+    )
 
 
 def _dp_gqa_min_requests(core) -> int:
@@ -1660,8 +1678,7 @@ def _tep_gqa_rows32(core) -> bool:
     if getattr(core, "tep_gqa_e4m3", False):
         return True
     logger.warning(
-        f"{TEP_GQA_ROWS32_ENV} is set but ignored: it serves a tep4 rank with "
-        f"{TEP_GQA_E4M3_ENV} on"
+        f"{TEP_GQA_ROWS32_ENV} is set but ignored: it serves a tep4 rank with {TEP_GQA_E4M3_ENV} on"
     )
     return False
 
@@ -5298,7 +5315,7 @@ def _tep_decode_front_build(core, st: _RouteFront | None, layers, device) -> Non
             f"{TEP_FAST_DECODE_ENV} on (its route front)"
         )
         return
-    cap = _tep_moe_max_rows(core, _decode_front.MAX_ROWS)
+    cap = _tep_decode_front_max_rows(core)
     found, mine = {}, []
     if st is not None and layers:
         gen = torch.Generator(device=device).manual_seed(20261125)
