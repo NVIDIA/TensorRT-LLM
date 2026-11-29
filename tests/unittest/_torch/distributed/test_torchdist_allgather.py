@@ -51,7 +51,10 @@ def _free_port():
 
 
 def _plain(value):
-    return value.tolist() if isinstance(value, torch.Tensor) else value
+    # Keep the kind and dtype, so a tensor that comes back as a list fails.
+    if isinstance(value, torch.Tensor):
+        return ("tensor", str(value.dtype), value.tolist())
+    return value
 
 
 def _worker(rank, port, case, results):
