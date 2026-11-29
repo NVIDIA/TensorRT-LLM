@@ -8,10 +8,12 @@ from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VisionPat
 
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models import modeling_qwen2vl
+from tensorrt_llm._torch.models.modeling_multimodal_utils import get_vision_context_params
 from tensorrt_llm._torch.models.modeling_qwen2vl import (
     Qwen2_5_VisionModel,
     Qwen2_5_VLVisionAttention,
 )
+from tensorrt_llm.inputs.multimodal import MultimodalParams
 
 
 @pytest.mark.cpu_only
@@ -233,6 +235,29 @@ def test_language_model_inherits_top_level_tie_word_embeddings(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("video_pixel_alias", [None, "pixel_values"])
+def test_vision_context_selection(video_pixel_alias: str | None) -> None:
+    pixels = torch.ones(1)
+    metadata = MultimodalParams(multimodal_data={"image": {"image_grid_thw": torch.ones(1, 3)}})
+    video = MultimodalParams(multimodal_data={"video": {"pixel_values_videos": pixels}})
+    alias_video = MultimodalParams(multimodal_data={"video": {"pixel_values": pixels}})
+    embedding = MultimodalParams(multimodal_data={"multimodal_embedding": pixels})
+    image = MultimodalParams(multimodal_data={"image": {"pixel_values": pixels}})
+    generation = MultimodalParams(multimodal_data={"image": {"pixel_values": pixels}})
+    contexts = [video, metadata, alias_video, embedding, image]
+
+    selected = get_vision_context_params(
+        [*contexts, generation], len(contexts), video_pixel_alias=video_pixel_alias
+    )
+
+    expected = [video, embedding, image]
+    if video_pixel_alias is not None:
+        expected.insert(1, alias_video)
+    assert len(selected) == len(expected)
+    assert all(actual is original for actual, original in zip(selected, expected, strict=True))
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("family", ["qwen", "kimi", "hyperclovax", "exaone"])
 def test_vision_forward_preserves_metadata_only_text(family, monkeypatch):
     from types import SimpleNamespace
@@ -242,7 +267,6 @@ def test_vision_forward_preserves_metadata_only_text(family, monkeypatch):
         modeling_hyperclovax,
         modeling_kimi_k25,
     )
-    from tensorrt_llm.inputs.multimodal import MultimodalParams
 
     model_cls = {
         "qwen": modeling_qwen2vl.Qwen2_5_VLModel,
