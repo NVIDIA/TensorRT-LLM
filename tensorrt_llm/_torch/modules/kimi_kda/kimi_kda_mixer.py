@@ -654,10 +654,10 @@ class KimiKDALinearAttention(nn.Module):
                 if ragged_verify:
                     # Request i verifies only its first n_i rows. Run the uniform layout
                     # with its last row repeated in the rows past n_i: only the golden
-                    # token's state is committed (fused) or the accepted step's promoted
-                    # (sequential), and the accepted count is capped at n_i, so neither
-                    # the outputs nor the per-draft records of the repeated rows are
-                    # ever read.
+                    # token's state is committed (fused), the accepted step's promoted
+                    # (sequential) or the accepted rows' history kept (MTP replay), and
+                    # the accepted count is capped at n_i, so neither the outputs nor
+                    # the per-draft records of the repeated rows are ever read.
                     num_steps = self._uniform_verify_steps(layer_cache)
                     source_rows, kept_rows = attn_metadata.ragged_uniform_rows(num_steps)
                     verify_states = verify_states.index_select(0, source_rows)
@@ -1373,8 +1373,11 @@ class KimiKDALinearAttention(nn.Module):
 
     def _uniform_verify_steps(self, layer_cache) -> int:
         """Rows per request (1 golden + drafts) of the uniform verify layout that
-        ``layer_cache`` is sized for: the fused kernel's replay caches hold exactly that
-        many drafts, the sequential path's intermediate buffers one state per row."""
+        ``layer_cache`` is sized for: the MTP replay keeps that many candidate rows per
+        request, the fused kernel's replay caches hold exactly that many drafts, the
+        sequential path's intermediate buffers one state per row."""
+        if self._has_kda_mtp_replay(layer_cache):
+            return layer_cache.candidate_x.shape[1]
         if self._has_kda_replay_caches(layer_cache):
             return 1 + layer_cache.kda_k_cache.shape[1]
         intermediate_ssm = layer_cache.intermediate_ssm
