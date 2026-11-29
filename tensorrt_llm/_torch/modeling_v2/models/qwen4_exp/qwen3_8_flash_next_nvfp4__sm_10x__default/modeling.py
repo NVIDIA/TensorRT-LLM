@@ -71,20 +71,21 @@ projections and heads (`_ONE_RANK_SWITCHES`: `_DENSE_FP8_ENV`, `_GDN_INPROJ_NVFP
 `_TARGET_HEAD_NVFP4_ENV`, `_MTP_HEAD_NVFP4_ENV`, `_MTP_MOE_NVFP4_ENV`, `_MTP_DENSE_FP8_ENV`).
 
 **tep4.** A rank of attention TP4 with 128-expert windows takes some of those forms at its shard
-for a captured generation-only step (`tep_fast`, `TEP_FAST_DECODE_ENV`, on by default): the
-decode hyper-connection sites' rows pairs (`hc_decode_pairs`), the CuTe split-K sparse GQA over
-its e4m3 KV head, and the MoE route front over its own rows. With `TEP_FINAR_ENV` (opt-in) such a
-MoE block's finalize and TP all-reduce are one Lamport launch (`ops/moe/tep_finalize_allreduce`),
-and with `TEP_FINAR_SHARED_ENV` (opt-in) that launch also adds the rank's quarter of the shared
-expert at `_TEP_FINAR_SHARED_ROWS` rows;
-with `TEP_MOE_FRONT_ENV` (opt-in) its router GEMM runs in the front's launch
-(`ops/moe/moe_decode_front__decode`). With `TEP_INDEX_PREFETCH_ENV` (opt-in) a verify step's
-trunk index scores at 1-2 requests read their keys before the PDL wait on the attention decode
-prologue. With `TEP_GQA_E4M3_ENV` (opt-in) the decode GQA of the trunk and the draft layer runs
-on the half-height e4m3 entry (`qsa_paged_sparse_gqa_e4m3_decode`) instead of the split-K one.
-With `TEP_DRAFT_LAYER_ENV` (opt-in) a generation-only
-draft step runs the draft layer on the one-rank decode form at the rank's shard
-(`DecodeTarget._mtp_layer`), a draft-extend step's continuing rows included.
+for a generation-only step (`tep_fast`, `TEP_FAST_DECODE_ENV`, on by default): the decode
+hyper-connection sites' rows pairs (`hc_decode_pairs`) and the CuTe split-K sparse GQA over its
+e4m3 KV head, picked by the step's row count alone (eager or captured, as at one rank), and, in a
+captured step only, the MoE route front over its own rows. With `TEP_FINAR_ENV` (opt-in) such a
+captured MoE block's finalize and TP all-reduce are one Lamport launch
+(`ops/moe/tep_finalize_allreduce`), and with `TEP_FINAR_SHARED_ENV` (opt-in) that launch also adds
+the rank's quarter of the shared expert at `_TEP_FINAR_SHARED_ROWS` rows; with
+`TEP_MOE_FRONT_ENV` (opt-in) its router GEMM runs in the front's launch
+(`ops/moe/moe_decode_front__decode`). With `TEP_INDEX_PREFETCH_ENV` (opt-in) a captured verify
+step's trunk index scores at 1-2 requests read their keys before the PDL wait on the attention
+decode prologue. With `TEP_GQA_E4M3_ENV` (opt-in) the decode GQA of the trunk and the draft layer
+runs on the half-height e4m3 entry (`qsa_paged_sparse_gqa_e4m3_decode`) instead of the split-K
+one, at the rows split-K serves, eager or captured. With `TEP_DRAFT_LAYER_ENV` (opt-in) a
+generation-only draft step, eager or captured, runs the draft layer on the one-rank decode form at
+the rank's shard (`DecodeTarget._mtp_layer`), a draft-extend step's continuing rows included.
 
 **QSA sparse attention.** The index plane is maintained on every step so a request can
 cross `dense_seq_len_threshold` later without rebuilding its prefix; above it the sparse
@@ -1433,8 +1434,12 @@ DP_ROUTE_FAST2_ENV = "TRTLLM_QWEN4_EXP_DP_ROUTE_FAST2"
 #: Gathered rows a launch takes the fast path at: two tokens a warp, up to the launch's last.
 _ROUTE_FRONT_FAST2_ROWS = (513, 1024)  # capacity: fixed: dispatch thresholds
 #: Switch, on by default: a tep4 rank (attention TP over four ranks without attention DP, the
-#: routed experts as 128-expert windows) runs a captured generation-only step on the forms the
-#: one-rank target runs, at its shard:
+#: routed experts as 128-expert windows) runs a generation-only step on the forms the one-rank
+#: target runs, at its shard. The first two below are picked by the step's row count alone, as at
+#: one rank, so an eager step takes them too and computes the bits a replay of the same rows does
+#: (they hold no capture-only state; a capture-only gate would make the two differ by an ulp). The
+#: route front takes a captured step only (its tables are built per CUDA-graph batch size); an
+#: eager step keeps the runner's routing:
 #: - every trunk hyper-connection site of up to `_HC_DECODE_ROWS_MAX` rows on the one-rank GEMV
 #:   or tcgen05 rows pair (`hc_decode_pairs`). The sites are replicated work on the all-reduced
 #:   rows, so the four ranks still compute the same bits; `hc_out` is bitwise, the mixer output
