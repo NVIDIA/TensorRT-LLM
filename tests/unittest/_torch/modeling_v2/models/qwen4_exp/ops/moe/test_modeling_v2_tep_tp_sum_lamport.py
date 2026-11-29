@@ -6,20 +6,25 @@ Four processes, one GPU each, an NCCL group. Each rank holds a bf16 partial `[ro
 -0.0 lanes and values over 2^-12..2^8, at a row pitch wider than the row (a column view, as the
 output projection's partial can be). For rows 1, 4, 16, 20 and 32:
 
-* eagerly, three launches on slots 0, 1, 2: every rank's output equals the reference (each
-  rank's partial, -0.0 as +0.0, summed in fp32 in rank order, rounded once), and the four ranks'
-  outputs are equal;
+* eagerly, three launches: every rank's output equals the reference (each rank's partial, -0.0
+  as +0.0, summed in fp32 in rank order, rounded once), and the four ranks' outputs are equal;
 * replayed from one CUDA graph of three launches over fresh operands, with one rank held back
   3-40 us before each replay;
 * replayed back to back from one CUDA graph of `CYCLES` x 3 launches with a sleep before each
   launch on a rotating rank (each slot reused within and across replays): every launch of every
-  replay equals the reference (counted on the device).
+  replay equals the reference (counted on the device);
+* graphs of 1, 2, 4 and 5 launches (counts a captured host slot would repeat at the seam between
+  replays), replayed back to back with an eager launch after some replays: every launch equals
+  the reference, then `REPLAYS` replays with nothing between them end within a deadline (no
+  hang) and the last one's outputs equal the reference. The slots come from device counters, so
+  the rotation continues across replays and eager launches.
 
 Both PDL release points (`early` False / True) run."""
 
 import os
 import random
 import socket
+import time
 
 import pytest
 import torch
@@ -56,6 +61,23 @@ def _reference(mine):
     return op.tp_sum_reference([t.to(mine.device) for t in everyone])
 
 
+def _wait(what: str, seconds: float = 180.0) -> None:
+    """Wait for the current stream on the host with a deadline: a slot reused before its reader
+    cleaned it hangs the poll, which a plain synchronize would wait for forever."""
+    done = torch.cuda.Event()
+    done.record()
+    deadline = time.monotonic() + seconds
+    while not done.query():
+        assert time.monotonic() < deadline, f"{what}: not done after {seconds:.0f} s (a hang)"
+        time.sleep(0.005)
+
+
+def _bad(outs, want) -> torch.Tensor:
+    return sum(
+        (got.view(torch.int16) != ref.view(torch.int16)).sum() for got, ref in zip(outs, want)
+    )
+
+
 def _check(name: str, got: torch.Tensor, want: torch.Tensor) -> None:
     same = got.view(torch.int16) == want.view(torch.int16)
     assert bool(same.all()), f"{name}: {int((~same).sum())} of {same.numel()} lanes differ"
@@ -75,20 +97,20 @@ def _rank_main(rank: int, port: int) -> None:
             s = op.build_tp_sum(rank, use_pdl=True, early=early)
             for rows in ROWS:
                 tag = f"{rows} rows, early={early}"
-                for slot in range(op.SLOTS):
+                for k in range(op.SLOTS):
                     x = _partial(gen, rows, device)
-                    got = s(x, slot)
-                    _check(f"eager {tag}, slot {slot}", got, _reference(x))
+                    got = s(x)
+                    _check(f"eager {tag}, launch {k}", got, _reference(x))
                     everyone = [torch.empty_like(got) for _ in range(WORLD)]
                     dist.all_gather(everyone, got)
                     for r, other in enumerate(everyone):
-                        _check(f"eager {tag}, slot {slot}, rank {r}", got, other)
+                        _check(f"eager {tag}, launch {k}, rank {r}", got, other)
                 static = [_partial(gen, rows, device) for _ in range(op.SLOTS)]
                 stream = torch.cuda.Stream(device=device)
                 stream.wait_stream(torch.cuda.current_stream())
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
-                    outs = [s(static[k], k) for k in range(op.SLOTS)]
+                    outs = [s(static[k]) for k in range(op.SLOTS)]
                 torch.cuda.current_stream().wait_stream(stream)
                 for i in range(REPLAYS):
                     for d in static:
@@ -110,7 +132,7 @@ def _rank_main(rank: int, port: int) -> None:
                     for i in range(launches):
                         if i % WORLD == rank:
                             torch.cuda._sleep(20000)
-                        outs.append(s(fixed[i], i % op.SLOTS))
+                        outs.append(s(fixed[i]))
                 torch.cuda.current_stream().wait_stream(stream)
                 bad = torch.zeros((), dtype=torch.int64, device=device)
                 for _ in range(REPLAYS):
@@ -118,6 +140,33 @@ def _rank_main(rank: int, port: int) -> None:
                     for got, ref in zip(outs, want):
                         bad += (got.view(torch.int16) != ref.view(torch.int16)).sum()
                 assert int(bad.item()) == 0, f"back to back {tag}: {int(bad.item())} lanes differ"
+                for n in (1, 2, 4, 5):
+                    seam = f"{n} launches a graph, {tag}"
+                    xs = [_partial(gen, rows, device) for _ in range(n)]
+                    want = [_reference(x) for x in xs]
+                    extra = _partial(gen, rows, device)
+                    extra_want = _reference(extra)
+                    graph = torch.cuda.CUDAGraph()
+                    stream.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+                        outs = []
+                        for i in range(n):
+                            if i % WORLD == rank:
+                                torch.cuda._sleep(5000)
+                            outs.append(s(xs[i]))
+                    torch.cuda.current_stream().wait_stream(stream)
+                    bad = torch.zeros((), dtype=torch.int64, device=device)
+                    for i in range(REPLAYS):
+                        graph.replay()
+                        bad += _bad(outs, want)
+                        if i % 7 == 3:  # an eager launch between two replays
+                            bad += _bad([s(extra)], [extra_want])
+                    _wait(f"replays of {seam}")
+                    assert int(bad.item()) == 0, f"{seam}: {int(bad.item())} lanes differ"
+                    for _ in range(REPLAYS):
+                        graph.replay()
+                    _wait(f"back-to-back replays of {seam}")
+                    assert int(_bad(outs, want).item()) == 0, f"{seam}: the last replay differs"
         torch.cuda.synchronize(device)
     finally:
         dist.destroy_process_group()

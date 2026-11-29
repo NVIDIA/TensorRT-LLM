@@ -39,6 +39,15 @@ never holds -0.0 there) and writes the marker back into what it read. Any three 
 launches use three different slots, and a rank can be at most one launch ahead of a peer's
 read, so a slot is never rewritten before its reader has cleaned it.
 
+The plain TP sum (`build_tp_sum`) is called at points the host cannot number the same way across
+CUDA graphs and eager steps (a captured host counter would replay its slots, so back-to-back
+replays of a graph whose launch count is not a multiple of 3 reuse a slot at the seam). Its slot
+comes from the device instead: each CTA (row, `chunk` columns) owns one int32 counter for its
+region of the slots, reads it after the PDL wait and, once every thread of the CTA has read it,
+writes the next slot (mod 3) back. Every rank runs the same launches with the same rows, so a
+region's counter takes the same values on every rank, and consecutive launches that touch a region
+use consecutive slots, replayed or eager.
+
 Grid: one CTA a (row, `chunk` columns), `chunk / 8` threads of 8 bf16 lanes. PDL:
 `griddepcontrol.wait` before any read; the dependents are released right after the publish, or
 with `early` right after the wait (they still wait for this grid's completion before reading
@@ -109,6 +118,28 @@ def _unpack(res, n, cls, ty, loc, ip):
 @dsl_user_op
 def _ld_b32(addr: Int64, *, loc=None, ip=None) -> Int32:
     return Int32(_asm(T.i32(), [_v(addr, loc, ip)], "ld.global.b32 $0, [$1];", "=r,l", loc, ip))
+
+
+@dsl_user_op
+def _ld_b32_volatile(addr: Int64, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        _asm(T.i32(), [_v(addr, loc, ip)], "ld.volatile.global.b32 $0, [$1];", "=r,l", loc, ip)
+    )
+
+
+@dsl_user_op
+def _st_next_slot(addr: Int64, slot: Int32, tidx: Int32, *, loc=None, ip=None) -> None:
+    """Thread 0 stores `(slot + 1) mod SLOTS` at `addr` (a CTA's slot counter)."""
+    _asm(
+        None,
+        [_v(addr, loc, ip), _v(slot, loc, ip), _v(tidx, loc, ip)],
+        "{\n.reg .pred p, q;\n.reg .b32 n;\n"
+        f"add.s32 n, $1, 1;\nsetp.ge.s32 q, n, {SLOTS};\n@q mov.b32 n, 0;\n"
+        "setp.eq.s32 p, $2, 0;\n@p st.volatile.global.b32 [$0], n;\n}\n",
+        "l,r,r",
+        loc,
+        ip,
+    )
 
 
 @dsl_user_op
@@ -440,6 +471,7 @@ class _Kernel:
         b2: Int64,
         b3: Int64,
         slot: Int32,
+        counters: Int64,
         state: cute.Tensor,
         num_rows: Int32,
         stream: CUstream,
@@ -460,6 +492,7 @@ class _Kernel:
             b2,
             b3,
             slot,
+            counters,
             state,
             num_rows,
         ).launch(
@@ -486,6 +519,7 @@ class _Kernel:
         b2: Int64,
         b3: Int64,
         slot: Int32,
+        counters: Int64,
         state_tensor: cute.Tensor,
         num_rows: Int32,
     ):
@@ -498,6 +532,10 @@ class _Kernel:
         col = (cta * Int32(self.threads) + tidx) * Int32(8)
         bufs = [b0, b1, b2, b3]
         if cutlass.const_expr(self.plain):
+            # This CTA's region's slot, from its device counter (the host `slot` is unused): read
+            # after the PDL wait, so the last launch that touched the region has completed.
+            counter = counters + Int64(row * Int32(self.hidden // self.chunk) + cta) * Int64(4)
+            slot = _ld_b32_volatile(counter)
             local = _plain_partial(self, fc2, fc2_row_bytes, row, col)
         else:
             local = _local_partial(
@@ -517,6 +555,10 @@ class _Kernel:
         if cutlass.const_expr(self.use_pdl and not self.early):
             cute.arch.griddepcontrol_launch_dependents()
         _reduce_store_clean(self, local, bufs, slot, row, col, out)
+        if cutlass.const_expr(self.plain):
+            # Every thread of the CTA has read the counter before thread 0 advances it.
+            cute.arch.sync_threads()
+            _st_next_slot(counter, slot, tidx)
 
 
 _COMPILED: dict = {}
@@ -552,7 +594,8 @@ def _compile(
         )
         fn = cute.compile(
             kern,
-            z64, z64, z32, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z32, state_fake, z32,
+            z64, z64, z32, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z32, z64, state_fake,
+            z32,
             stream=cute_runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--enable-tvm-ffi",
         )  # fmt: skip
@@ -660,6 +703,7 @@ class TepFinar:
             self.peers[2],
             self.peers[3],
             int(slot),
+            0,
             self.state,
             int(rows),
         )
@@ -720,7 +764,9 @@ TP_SUM_CHUNK = CHUNK
 @dataclass
 class TepTpSum:
     """`build_tp_sum`'s workspace: this rank's `[3, 4, 32 * 2560]` bf16 symmetric slots (its own,
-    not the finalize launch's), the peers' slot base addresses in rank order, the plain launch."""
+    not the finalize launch's), the peers' slot base addresses in rank order, the plain launch,
+    and `counters`, one int32 slot counter a CTA region (`[TP_SUM_MAX_ROWS, 2560 / chunk]`, the
+    slots each launch takes; the module docstring)."""
 
     rank: int
     use_pdl: bool
@@ -730,6 +776,7 @@ class TepTpSum:
     peers: tuple
     state: torch.Tensor
     fn: object
+    counters: torch.Tensor
 
     @property
     def workspace_bytes(self) -> int:
@@ -748,11 +795,14 @@ class TepTpSum:
             and x.data_ptr() % 16 == 0
         )
 
-    def __call__(self, x: torch.Tensor, slot: int) -> torch.Tensor:
-        if not (self.takes(x) and 0 <= slot < SLOTS):
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        """`x`'s sum over the group. Collective: every rank calls it at the same point with the
+        same rows; the slots come from the device counters, so a call may be captured, replayed
+        or eager in any mix."""
+        if not self.takes(x):
             raise RuntimeError(
                 f"tep tp_sum: operand outside the compiled layout: {x.dtype} {tuple(x.shape)} "
-                f"strides {tuple(x.stride())}, slot {slot}"
+                f"strides {tuple(x.stride())}"
             )
         rows = x.shape[0]
         out = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, device=x.device)
@@ -770,7 +820,8 @@ class TepTpSum:
             self.peers[1],
             self.peers[2],
             self.peers[3],
-            int(slot),
+            0,
+            self.counters.data_ptr(),
             self.state,
             int(rows),
         )
@@ -781,8 +832,9 @@ def build_tp_sum(rank: int, use_pdl: bool, early: bool = False) -> TepTpSum:
     """The plain TP sum (`TepTpSum`) over the 4-rank torch process group (WORLD, the TP group of
     one NVLink domain): the finalize launch's transport and arithmetic -- every rank publishes
     its bf16 partial to the three peers' slot, reads theirs, sums the four in fp32 in rank order
-    and rounds once -- without the finalize. Its own three slots of `TP_SUM_MAX_ROWS` rows.
-    Collective: every rank calls it with the same arguments."""
+    and rounds once -- without the finalize. Its own three slots of `TP_SUM_MAX_ROWS` rows, taken
+    in turn per CTA region by device counters (the module docstring). Collective: every rank calls
+    it with the same arguments."""
     import torch.distributed as dist
     import torch.distributed._symmetric_memory as symm_mem
 
@@ -797,13 +849,23 @@ def build_tp_sum(rank: int, use_pdl: bool, early: bool = False) -> TepTpSum:
     peers = tuple(int(b.data_ptr()) for b in peer_buffers)
     assert all(p % 16 == 0 for p in peers), peers
     state = torch.zeros(4, dtype=torch.int32, device=dev)
+    # Every region starts at slot 0 on every rank.
+    counters = torch.zeros((TP_SUM_MAX_ROWS, HIDDEN // TP_SUM_CHUNK), dtype=torch.int32, device=dev)
     fn = _compile(rank, TP_SUM_CHUNK, use_pdl, early, plain=True, max_rows=TP_SUM_MAX_ROWS)
     torch.cuda.synchronize(dev)
     ok = torch.ones(1, dtype=torch.int32, device=dev)
     dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
     torch.cuda.synchronize(dev)
     return TepTpSum(
-        rank, bool(use_pdl), bool(use_pdl) and bool(early), buffer, peer_buffers, peers, state, fn
+        rank,
+        bool(use_pdl),
+        bool(use_pdl) and bool(early),
+        buffer,
+        peer_buffers,
+        peers,
+        state,
+        fn,
+        counters,
     )
 
 
