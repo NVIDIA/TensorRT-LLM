@@ -64,6 +64,38 @@ def kernel_calls(monkeypatch: pytest.MonkeyPatch) -> list:
 
 
 @pytest.fixture
+def kernel_ranks(monkeypatch: pytest.MonkeyPatch) -> list:
+    """The ``rank`` the backend passes to the kernels' ``sample_rows``, ``workspace_size`` and
+    ``prepare`` during the test, in call order."""
+    ranks: list = []
+    package = deco_backend.deco_attention
+    sample_rows, workspace_size, prepare = (
+        package.sample_rows,
+        package.workspace_size,
+        package.prepare,
+    )
+
+    def sampling(s, device, token_tags=None, rank=deco_attention.constants.DEFAULT_RANK, **kwargs):
+        ranks.append(rank)
+        return sample_rows(s, device, token_tags, rank, **kwargs)
+
+    def sizing(batch, seq_len, heads, device, pv=None, rank=deco_attention.constants.DEFAULT_RANK):
+        ranks.append(rank)
+        return workspace_size(batch, seq_len, heads, device, pv, rank)
+
+    def preparing(
+        q, k, v, workspace, pv=None, rank=deco_attention.constants.DEFAULT_RANK, **kwargs
+    ):
+        ranks.append(rank)
+        return prepare(q, k, v, workspace, pv, rank, **kwargs)
+
+    monkeypatch.setattr(package, "sample_rows", sampling)
+    monkeypatch.setattr(package, "workspace_size", sizing)
+    monkeypatch.setattr(package, "prepare", preparing)
+    return ranks
+
+
+@pytest.fixture
 def kernel_inputs(monkeypatch: pytest.MonkeyPatch) -> list:
     """The ``(rows, valid_seq_lens)`` of the calls of the kernels' ``prepare`` during the test,
     newest last."""
@@ -291,8 +323,11 @@ def test_deco_layer_construction(require_deco_kernels, deco_recipe, kernel_calls
     if "nvfp4" not in deco_backend.supported_v_dtypes():
         with pytest.raises(ValueError, match="no kernel for v_dtype='nvfp4'"):
             DeCoAttention(**{**args, "quant_attention_config": deco_recipe("nvfp4")})
+    # Rank 64 needs the K = 128 NVFP4 MMA of SM107.
+    offers_rank64 = torch.cuda.get_device_capability() == (10, 7)
+    assert (64 in deco_backend.deco_attention.ranks()) == offers_rank64
     wide = {**args, "quant_attention_config": deco_recipe(qk_comp_rank=64)}
-    if 64 in deco_backend.deco_attention.ranks():
+    if offers_rank64:
         assert DeCoAttention(**wide).quant_attention_config.qk_comp_rank == 64
     else:
         with pytest.raises(ValueError, match="no kernel for qk_comp_rank=64"):
@@ -741,25 +776,30 @@ def test_deco_delegates_short_calls(
     assert kernel_calls == [(1, MIN_SEQ_LEN, num_heads, 128)]
 
 
+@pytest.mark.parametrize("qk_comp_rank", [32, 64])
 def test_deco_token_tags_draw_the_basis_rows_by_modality(
-    require_deco_kernels, deco_recipe, kernel_inputs: list
+    require_deco_kernels, deco_recipe, kernel_inputs: list, kernel_ranks: list, qk_comp_rank: int
 ) -> None:
     """With the token tags of a packed sequence the preparation takes half of its rows from the
     text and audio tokens and none from the padding. The rows are drawn on the device, the same
     for the same tags, and kept while the tags tensor stays as it is; with a mask they come from
-    the tokens of the mask."""
+    the tokens of the mask. The rank of the config reaches the draw, the workspace and the
+    preparation."""
     device = require_deco_kernels()
+    if qk_comp_rank == 64 and torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("Rank 64 has a kernel on SM107 only.")
     batch_size, seq_len, num_heads = 1, 4096, 2
     q, k, v = _random_qkv(batch_size, seq_len, num_heads, device, q_scale=4.0)
     token_tags = torch.zeros(seq_len, dtype=torch.int32, device=device)
     token_tags[:100] = 1  # text
     token_tags[100:160] = 2  # audio
     token_tags[-8:] = -1  # padding
-    num_rows = deco_attention.inputs.sample_count(seq_len)
-    attn = _backend(num_heads, deco_recipe())
+    num_rows = deco_attention.inputs.sample_count(seq_len, qk_comp_rank)
+    attn = _backend(num_heads, deco_recipe(qk_comp_rank=qk_comp_rank))
 
     out = attn.forward(q, k, v, token_tags=token_tags)
 
+    assert kernel_ranks == [qk_comp_rank] * 3
     rows, valid_seq_lens = kernel_inputs[-1]
     assert valid_seq_lens is None and rows.shape == (num_rows,)
     drawn = token_tags[rows.long()]
@@ -767,7 +807,7 @@ def test_deco_token_tags_draw_the_basis_rows_by_modality(
     assert int((drawn > 0).sum()) == num_rows // 2
 
     # The kernels give the same output for these rows, and another one for their own draw.
-    assert torch.equal(out, _kernels(q, k, v, rows=rows))
+    assert torch.equal(out, _kernels(q, k, v, rows=rows, rank=qk_comp_rank))
     assert not torch.equal(out, attn.forward(q, k, v))
 
     # The same tags in another tensor give the same rows, in inference mode as well.

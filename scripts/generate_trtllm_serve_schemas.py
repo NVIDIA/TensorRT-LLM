@@ -655,6 +655,22 @@ def generate_visual_gen_schema() -> dict:
         name = branch["$ref"].rsplit("/", 1)[-1]
         if "algorithm" in schema["$defs"][name]["properties"]:
             branch["required"] = ["algorithm"]
+    # AttentionConfig._validate_quant_attention_config() for VC-Attention: the block sizes stay at
+    # their defaults of 0 or are exactly those of the recipe, (0, 0, 1) for bf16 Q/K (the default)
+    # and (128, 128, 1) for fp8 Q/K.
+    names = ("q_block_size", "k_block_size", "v_block_size")
+
+    def block_sizes(*values: int) -> dict:
+        return {
+            "properties": {name: {"const": value} for name, value in zip(names, values)},
+            "required": [name for name, value in zip(names, values) if value],
+        }
+
+    fp8_qk = _is_set_to("qk_dtype", {"const": "fp8"})
+    schema["$defs"]["VCAttentionConfig"]["allOf"] = [
+        {"if": fp8_qk, "then": {"anyOf": [block_sizes(0, 0, 0), block_sizes(128, 128, 1)]}},
+        {"if": {"not": fp8_qk}, "then": {"anyOf": [block_sizes(0, 0, 0), block_sizes(0, 0, 1)]}},
+    ]
     return schema
 
 

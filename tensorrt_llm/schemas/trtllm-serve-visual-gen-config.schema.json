@@ -1186,6 +1186,104 @@
     },
     "VCAttentionConfig": {
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "qk_dtype": {
+                "const": "fp8"
+              }
+            },
+            "required": [
+              "qk_dtype"
+            ]
+          },
+          "then": {
+            "anyOf": [
+              {
+                "properties": {
+                  "k_block_size": {
+                    "const": 0
+                  },
+                  "q_block_size": {
+                    "const": 0
+                  },
+                  "v_block_size": {
+                    "const": 0
+                  }
+                },
+                "required": []
+              },
+              {
+                "properties": {
+                  "k_block_size": {
+                    "const": 128
+                  },
+                  "q_block_size": {
+                    "const": 128
+                  },
+                  "v_block_size": {
+                    "const": 1
+                  }
+                },
+                "required": [
+                  "q_block_size",
+                  "k_block_size",
+                  "v_block_size"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "not": {
+              "properties": {
+                "qk_dtype": {
+                  "const": "fp8"
+                }
+              },
+              "required": [
+                "qk_dtype"
+              ]
+            }
+          },
+          "then": {
+            "anyOf": [
+              {
+                "properties": {
+                  "k_block_size": {
+                    "const": 0
+                  },
+                  "q_block_size": {
+                    "const": 0
+                  },
+                  "v_block_size": {
+                    "const": 0
+                  }
+                },
+                "required": []
+              },
+              {
+                "properties": {
+                  "k_block_size": {
+                    "const": 0
+                  },
+                  "q_block_size": {
+                    "const": 0
+                  },
+                  "v_block_size": {
+                    "const": 1
+                  }
+                },
+                "required": [
+                  "v_block_size"
+                ]
+              }
+            ]
+          }
+        }
+      ],
       "description": "VC-Attention recipe of the TRTLLM backend (``algorithm: vc_attention``).\n\nV is stored as E4M3 residuals around 128-token tile means with one scale per channel;\nfp8 Q/K are Hadamard-rotated with one scale per 128 tokens. The recipe fixes the block\nsizes: the validator sets them from the defaults and rejects other values. Requires\nTLLM_FMHA_LIBS=+prims_ts.",
       "properties": {
         "algorithm": {

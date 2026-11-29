@@ -370,6 +370,73 @@ def schemas(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
             {"attention_config": {"quant_attention_config": {"algorithm": "vc_attention"}}},
             True,
         ),
+        # VC-Attention block sizes: omitted, all zero, or exactly those of the recipe.
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {
+                        "algorithm": "vc_attention",
+                        "qk_dtype": "fp8",
+                        "q_block_size": 128,
+                        "k_block_size": 128,
+                        "v_block_size": 1,
+                    }
+                }
+            },
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {"algorithm": "vc_attention", "v_block_size": 1}
+                }
+            },
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {
+                        "algorithm": "vc_attention",
+                        "qk_dtype": "fp8",
+                        "q_block_size": 128,
+                        "k_block_size": 128,
+                        "v_block_size": 0,
+                    }
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {
+                        "algorithm": "vc_attention",
+                        "qk_dtype": "fp8",
+                        "v_block_size": 1,
+                    }
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {
+                        "algorithm": "vc_attention",
+                        "q_block_size": 128,
+                        "k_block_size": 128,
+                        "v_block_size": 1,
+                    }
+                }
+            },
+            False,
+        ),
         (
             generator.VISUAL_GEN_SCHEMA,
             {
