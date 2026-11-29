@@ -601,7 +601,7 @@
         },
         "v_block_size": {
           "default": 0,
-          "description": "V quantization block size on the hidden dimension; 0 uses one tensor-wide V scale, 1 one scale per channel.",
+          "description": "V quantization block size on the hidden dimension; 0 uses one tensor-wide V scale.",
           "minimum": 0,
           "status": "prototype",
           "title": "V Block Size",

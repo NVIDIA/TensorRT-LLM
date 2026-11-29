@@ -40,7 +40,7 @@ def test_sparse_only_admission_for_fp8_and_vc(monkeypatch):
     monkeypatch.setattr(FMHA_LIBS["prims_ts_block_sparse"], "is_available", staticmethod(available))
     prims.H3PrimTS(None, {})
     with pytest.raises(RuntimeError, match="VC attention requires an available dense PrimTS"):
-        prims.H3PrimTS(VCAttentionConfig(), {})
+        prims.H3PrimTS(VCAttentionConfig(qk_dtype="bf16", v_dtype="fp8"), {})
     assert not probes
     prims.H3PrimTS(QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"), {})
     assert probes == [False]
@@ -136,7 +136,7 @@ def test_vc_denoising_schedule(monkeypatch, prims_available, steps):
     )
 
     monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
-    recipe = VCAttentionConfig()
+    recipe = VCAttentionConfig(qk_dtype="bf16", v_dtype="fp8")
     state = {}
     impl = prims.H3PrimTS(recipe, state)
     reference = provider.VCAttentionPreprocessor()

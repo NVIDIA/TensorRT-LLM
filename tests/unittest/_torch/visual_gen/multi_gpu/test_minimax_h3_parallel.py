@@ -34,7 +34,10 @@ _WIDE_HEAD_BACKENDS = ("FA4", "TRTLLM", "FLASHINFER", "DECO")
 
 def _attention_config(backend: str) -> AttentionConfig:
     if backend == "DECO":
-        return AttentionConfig(backend="CUTEDSL", quant_attention_config=DeCoAttentionConfig())
+        return AttentionConfig(
+            backend="CUTEDSL",
+            quant_attention_config=DeCoAttentionConfig(qk_dtype="nvfp4", v_dtype="fp8"),
+        )
     return AttentionConfig(backend=backend)
 
 

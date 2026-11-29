@@ -86,8 +86,7 @@ class QuantAttentionConfig(BaseQuantAttentionConfig):
         ge=0,
         status="prototype",
         description=(
-            "V quantization block size on the hidden dimension; 0 uses one tensor-wide V scale, "
-            "1 one scale per channel."
+            "V quantization block size on the hidden dimension; 0 uses one tensor-wide V scale."
         ),
     )
 
@@ -380,9 +379,20 @@ class AttentionConfig(StrictBaseModel):
                 ("fp8", "fp8", (0, 0, 0)),
             },
         }
-        # VC-Attention runs on the PrimTS FMHA library of these GPUs; VCAttentionConfig names its
-        # formats, and the recipe fixes its scaling granularity.
-        VC_ATTENTION_SM_VERSIONS = (100, 103)
+        # VC-Attention stores V as E4M3 residuals around tile means with one scale per channel.
+        # VC-Attention-QK16 keeps Q/K in BF16, VC-Attention-QK8 quantizes the Hadamard-rotated
+        # Q/K to E4M3 with one scale per 128 tokens. The recipe fixes these block sizes, so the
+        # config names only the element formats.
+        VC_ATTENTION_RECIPES = {
+            100: {
+                ("bf16", "fp8"),
+                ("fp8", "fp8"),
+            },
+            103: {
+                ("bf16", "fp8"),
+                ("fp8", "fp8"),
+            },
+        }
         # Other recipes verify the hardware at corresponding backend implementations.
         CUDNN_RECIPES = {
             ("fp8", "fp8", (0, 0, 0)),
@@ -406,8 +416,8 @@ class AttentionConfig(StrictBaseModel):
             return self
 
         q_config = self.quant_attention_config
-        # DeCoAttentionConfig names its formats and channels; the backend checks them against
-        # the kernels of the GPU.
+        # DeCoAttentionConfig names its formats and rank; the backend checks them against the
+        # kernels of the GPU.
         if isinstance(q_config, DeCoAttentionConfig):
             if self.backend != "CUTEDSL":
                 raise ValueError(
@@ -422,11 +432,6 @@ class AttentionConfig(StrictBaseModel):
                     f"backend='{self.backend}'."
                 )
             sm_version = get_sm_version()
-            if sm_version not in VC_ATTENTION_SM_VERSIONS:
-                raise ValueError(
-                    "VC-Attention runs on the PrimTS kernels of SM100 and SM103 "
-                    f"(TLLM_FMHA_LIBS=+prims_ts); got SM{sm_version}."
-                )
             # The recipe fixes its scaling granularity. QK16 keeps bf16 Q/K with one V scale
             # per channel, QK8 scales Q and K per 128-token block. The block size fields take
             # the defaults or exactly those values and are set to them.
@@ -438,6 +443,14 @@ class AttentionConfig(StrictBaseModel):
                     f"to {vc_block_sizes!r}. Leave them at 0, got {block_sizes!r}."
                 )
             q_config.q_block_size, q_config.k_block_size, q_config.v_block_size = vc_block_sizes
+            recipe = (q_config.qk_dtype, q_config.v_dtype)
+            recipes = VC_ATTENTION_RECIPES.get(sm_version, set())
+            if recipe not in recipes:
+                raise ValueError(
+                    f"Unsupported quant_attention_config={self.quant_attention_config!r} "
+                    f"for backend='TRTLLM'. Supported VC-Attention recipes on this device: "
+                    f"{sorted(recipes)}."
+                )
             return self
         if isinstance(q_config, SageAttentionConfig):
             if self.backend != "TRTLLM":
@@ -452,8 +465,8 @@ class AttentionConfig(StrictBaseModel):
             if recipe not in recipes:
                 raise ValueError(
                     f"Unsupported quant_attention_config={self.quant_attention_config!r} "
-                    f"for backend='TRTLLM'. Supported SageAttention recipes on this device "
-                    f"(qk_dtype, v_dtype, (q_block, k_block, v_block)): {sorted(recipes)}."
+                    f"for backend='TRTLLM'. Supported SageAttention recipes on this device: "
+                    f"{sorted(recipes)}."
                 )
             if q_config.smooth_v and sm_version not in (100, 103):
                 raise ValueError(
@@ -471,7 +484,7 @@ class AttentionConfig(StrictBaseModel):
                 raise ValueError(
                     f"Unsupported quant_attention_config={self.quant_attention_config!r} "
                     f"for backend='TRTLLM'. Supported PrimTS recipes on this device: "
-                    f"{sorted(recipes)}. SageAttention is selected by algorithm='sage_attention'."
+                    f"{sorted(recipes)}."
                 )
         elif self.backend == "CUTEDSL":
             if recipe not in CUTEDSL_RECIPES:

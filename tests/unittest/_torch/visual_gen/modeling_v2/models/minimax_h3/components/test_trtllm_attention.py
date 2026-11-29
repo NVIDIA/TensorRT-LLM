@@ -179,7 +179,7 @@ def test_h3_per_tensor_fp8_dense_and_routed(monkeypatch, qk_dtype):
 @pytest.mark.parametrize("qk_dtype", ["bf16", "fp8"])
 def test_h3_vc_repair_matches_v1(monkeypatch, qk_dtype):
     monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
-    recipe = VCAttentionConfig(qk_dtype=qk_dtype, repair_budget=0.25)
+    recipe = VCAttentionConfig(qk_dtype=qk_dtype, v_dtype="fp8", repair_budget=0.25)
     v1, v2 = _attention_pair(AttentionConfig(backend="TRTLLM", quant_attention_config=recipe), 2)
     for length in (256, 265):
         q = torch.zeros(1, length, 2, 128, dtype=torch.bfloat16, device="cuda")

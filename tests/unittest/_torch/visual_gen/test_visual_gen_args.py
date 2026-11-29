@@ -341,8 +341,8 @@ class TestAttentionConfigQuantValidation:
                 None,
                 "Extra inputs are not permitted",
             ),
-            ("TRTLLM", 90, dict(qk_dtype="bf16"), None, "VC-Attention runs on the PrimTS kernels"),
-            ("TRTLLM", 120, dict(qk_dtype="bf16"), None, "VC-Attention runs on the PrimTS kernels"),
+            ("TRTLLM", 90, dict(qk_dtype="bf16"), None, "Supported VC-Attention recipes"),
+            ("TRTLLM", 120, dict(qk_dtype="bf16"), None, "Supported VC-Attention recipes"),
             (
                 "TRTLLM",
                 100,
