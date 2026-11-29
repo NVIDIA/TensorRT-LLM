@@ -33,15 +33,15 @@ A recipe is the tuple `(qk_dtype, v_dtype, v_scale)`, SageAttention's the tuple 
 | `TRTLLM` | `fp8` | `fp8` | `(1, 1)`, `(1, 4)`, `(1, 16)` | SageAttention (FP8 QK) for Blackwell (`algorithm: sage_attention`) |
 | `TRTLLM` | `bf16` | `fp8` | `per_tensor` | PrimTS QK16PV8 for Blackwell (`TLLM_FMHA_LIBS=+prims_ts`) |
 | `TRTLLM` | `fp8` | `fp8` | `per_tensor` | PrimTS FP8 for Blackwell (`TLLM_FMHA_LIBS=+prims_ts`) |
-| `TRTLLM` | `bf16` | `fp8` | fixed by the recipe | VC-Attention-QK16 for Blackwell, V as E4M3 tile residuals with per-channel scales (`algorithm: vc_attention`, `TLLM_FMHA_LIBS=+prims_ts`) |
-| `TRTLLM` | `fp8` | `fp8` | fixed by the recipe | VC-Attention-QK8 for Blackwell, Hadamard-rotated E4M3 Q/K scaled per 128 tokens and the same V treatment (`algorithm: vc_attention`, `TLLM_FMHA_LIBS=+prims_ts`) |
+| `TRTLLM` | `bf16` | `fp8` | `per_channel` (fixed) | VC-Attention-QK16 for Blackwell, V as E4M3 tile residuals with per-channel scales (`algorithm: vc_attention`, `TLLM_FMHA_LIBS=+prims_ts`) |
+| `TRTLLM` | `fp8` | `fp8` | `per_channel` (fixed) | VC-Attention-QK8 for Blackwell, Hadamard-rotated E4M3 Q/K scaled per 128 tokens and the same V treatment (`algorithm: vc_attention`, `TLLM_FMHA_LIBS=+prims_ts`) |
 | `CUDNN` | `fp8` | `fp8` | `per_tensor` | cuDNN FP8 |
 | `CUDNN` | `mxfp8` | `mxfp8` | `per_tensor` | cuDNN MXFP8 |
 | `CUTEDSL` | `bf16` | `fp8` | `per_tensor` | QK16PV8 |
 | `CUTEDSL` | `mxfp8` | `fp8` | `per_tensor`, `per_channel` | MXFP8 Q/K |
 | `CUTEDSL` | `nvfp4` | `fp8` | `per_tensor`, `per_channel` | NVFP4 Q/K |
-| `CUTEDSL` | `nvfp4` | `fp8` | fixed by the recipe | DeCo-Attention with FP8 PV, NVFP4 Q/K with compensation channels (`algorithm: deco_attention`) |
-| `CUTEDSL` | `nvfp4` | `nvfp4` | fixed by the recipe | DeCo-Attention with NVFP4 PV for SM120 (`algorithm: deco_attention`) |
+| `CUTEDSL` | `nvfp4` | `fp8` | `per_tensor` (fixed) | DeCo-Attention with FP8 PV, NVFP4 Q/K with compensation channels (`algorithm: deco_attention`) |
+| `CUTEDSL` | `nvfp4` | `nvfp4` | block-scaled (fixed) | DeCo-Attention with NVFP4 PV for SM120 (`algorithm: deco_attention`) |
 | `FLASHINFER` | `mxfp8` | `fp8` | `per_tensor` | MXFP8 Q/K |
 | `FLASHINFER` | `nvfp4` | `fp8` | `per_tensor` | NVFP4 Q/K |
 | `FLASHINFER` | `nvfp4` | `nvfp4` | `per_tensor` | NVFP4 Attention |
