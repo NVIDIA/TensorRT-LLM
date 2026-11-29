@@ -1419,7 +1419,7 @@ class MultimodalScheduler(RequestScheduler):
 
 
 class MultimodalEagerEncoderScheduler(MultimodalScheduler):
-    """Eagerly schedule encoder work for already-active MM requests.
+    """Eagerly schedule encoder work for active MM requests in local prefill.
 
     With context chunking, this policy first serves the items that the
     proposed LLM chunks use, then spends leftover encoder budget on later
