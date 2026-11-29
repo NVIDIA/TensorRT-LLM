@@ -296,6 +296,9 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
     codes, each layer with its own FP32 scale from the scale table ``load_checkpoint`` takes.
     """
 
+    # A non-speculative prefill requesting context logits projects every packed token.
+    returns_full_context_logits = True
+
     def __init__(self, model_config: ModelConfig) -> None:
         super().__init__()
         self.model_config = model_config
