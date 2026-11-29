@@ -831,7 +831,7 @@ def test_deco_token_tags_draw_the_basis_rows_by_modality(
     # with fewer tokens than the draw repeat them; a sequence of padding draws row 0.
     mostly_text = torch.ones(seq_len, dtype=torch.int32, device=device)
     mostly_text[:5] = 0
-    draw = deco_attention.sample_rows(seq_len, device, mostly_text)
+    draw = deco_attention.sample_rows(seq_len, device, mostly_text, qk_comp_rank)
     assert draw.unique().numel() == num_rows
     assert int((mostly_text[draw.long()] == 0).sum()) == 5
     few_tokens = torch.full((seq_len,), -1, dtype=torch.int32, device=device)
@@ -839,7 +839,7 @@ def test_deco_token_tags_draw_the_basis_rows_by_modality(
     assert torch.isfinite(attn.forward(q, k, v, token_tags=few_tokens)).all()
     assert kernel_inputs[-1][0].unique().tolist() == list(range(50))
     padding = torch.full((seq_len,), -1, dtype=torch.int32, device=device)
-    draw = deco_attention.sample_rows(seq_len, device, padding)
+    draw = deco_attention.sample_rows(seq_len, device, padding, qk_comp_rank)
     assert draw.numel() == num_rows and not draw.any()
 
     # The preparation takes a draw of fewer rows than twice its rank and rejects an empty one.
