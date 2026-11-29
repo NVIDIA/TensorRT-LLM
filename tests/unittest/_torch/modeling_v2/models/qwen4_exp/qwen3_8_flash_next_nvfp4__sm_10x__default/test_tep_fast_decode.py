@@ -345,14 +345,16 @@ def test_tpsum_lamport_at_another_layout_warns(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_tpsum_lamport_op_routes_and_rotates_slots():
+def test_tpsum_lamport_op_routes():
+    """Operands the plain launch takes go to it (which picks its slots on the device, so the
+    wrapper counts nothing a capture could bake in); others keep the stock sum."""
     calls = []
 
     class _Op:
         takes = staticmethod(lambda x: x.dtype == torch.bfloat16 and x.shape[0] <= 32)
 
-        def __call__(self, x, slot):
-            calls.append(("lamport", slot))
+        def __call__(self, x):
+            calls.append(("lamport", x.shape[0]))
             return x
 
     def stock(x):
@@ -364,13 +366,14 @@ def test_tpsum_lamport_op_routes_and_rotates_slots():
         f(torch.zeros(rows, 2, dtype=torch.bfloat16))
     f(torch.zeros(4, 2, dtype=torch.int32))
     assert calls == [
-        ("lamport", 0),
+        ("lamport", 4),
+        ("lamport", 16),
+        ("stock", None),
+        ("lamport", 20),
         ("lamport", 1),
         ("stock", None),
-        ("lamport", 2),
-        ("lamport", 0),
-        ("stock", None),
     ]
+    assert not hasattr(f, "calls")
 
 
 @pytest.mark.cpu_only

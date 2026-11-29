@@ -5395,8 +5395,9 @@ def _tep_finar_rows(core, device) -> tuple:
 #: it serves (a failure on any rank raises on every rank). Why (a 4-rank trace, 1 request): after
 #: the last rank's producer ends, the stock launch needs 4.45 us (p50) and the finalize launch,
 #: its finalize included, 2.30. Other sums (wider, other dtypes, more rows) keep the stock op. The
-#: three slots rotate by call order. Read once, when the target is built; set at another layout
-#: it warns and does nothing.
+#: three slots rotate on the device (a counter a CTA region, advanced by every launch), so CUDA
+#: graph replays and the eager launches between them continue one rotation. Read once, when the
+#: target is built; set at another layout it warns and does nothing.
 TEP_TPSUM_LAMPORT_ENV = "TRTLLM_QWEN4_EXP_TEP_TPSUM_LAMPORT"
 #: Row counts the build check compares against the stock sum.
 _TEP_TPSUM_CHECK_ROWS = (1, 4, 16, 20, 32)  # capacity: fixed: build-check coverage
@@ -5404,17 +5405,16 @@ _TEP_TPSUM_CHECK_ROWS = (1, 4, 16, 20, 32)  # capacity: fixed: build-check cover
 
 class _TepTpSumOp:
     """`TEP_TPSUM_LAMPORT_ENV`'s `core.tp_sum`: the plain Lamport launch where it takes the
-    operand, else the stock sum; the slot is the call count mod 3 (host, baked into a capture)."""
+    operand, else the stock sum. The launch takes its slots from device counters, so nothing
+    here counts calls (a host count would be baked into a capture and replayed)."""
 
     def __init__(self, op, stock):
-        self.op, self.stock, self.calls = op, stock, 0
+        self.op, self.stock = op, stock
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         if not self.op.takes(x):
             return self.stock(x)
-        slot = self.calls % _TEP_FINAR.SLOTS
-        self.calls += 1
-        return self.op(x, slot)
+        return self.op(x)
 
 
 def _tep_tpsum_bind(core, op) -> None:
@@ -5458,13 +5458,13 @@ def _tep_tpsum_build(core, device):
         op = tep_tp_sum_build(rank, get_env_enable_pdl(), early=True)
         gen = torch.Generator(device=device).manual_seed(4242 + rank)
         diffs = []
-        for i, rows in enumerate(_TEP_TPSUM_CHECK_ROWS):
+        for rows in _TEP_TPSUM_CHECK_ROWS:
             x = torch.randn(rows, core.hidden, generator=gen, device=device).to(torch.bfloat16)
             # -0.0 lanes on this rank only: where every rank's partial of a lane is -0.0 the
             # stock sum keeps -0.0 and the launch +0.0 (its not-ready marker), as the finalize
             # launch's sum does.
             x[:, rank::37] = -0.0
-            got = op(x, i % _TEP_FINAR.SLOTS)
+            got = op(x)
             want = stock(x)
             diffs.append(int((got.view(torch.int16) != want.view(torch.int16)).sum()))
         ok = torch.tensor([int(not any(diffs))], dtype=torch.int32, device=device)
