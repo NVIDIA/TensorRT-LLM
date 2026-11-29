@@ -33,8 +33,8 @@ A recipe is the tuple `(qk_dtype, v_dtype, v_block_size)`, or `(qk_dtype, v_dtyp
 | `TRTLLM` | `fp8` | `fp8` | `(1, 1, 1)`, `(1, 4, 1)`, `(1, 16, 1)` | SageAttention (FP8 QK) for Blackwell (`algorithm: sage_attention`) |
 | `TRTLLM` | `bf16` | `fp8` | — | PrimTS QK16PV8 for Blackwell (`TLLM_FMHA_LIBS=+prims_ts`) |
 | `TRTLLM` | `fp8` | `fp8` | — | PrimTS FP8 for Blackwell (`TLLM_FMHA_LIBS=+prims_ts`) |
-| `TRTLLM` | `bf16` | `fp8` | — | VC-Attention-QK16 for Blackwell, V as E4M3 tile residuals with per-channel scales (`algorithm: vc_attention`, `TLLM_FMHA_LIBS=+prims_ts`) |
-| `TRTLLM` | `fp8` | `fp8` | — | VC-Attention-QK8 for Blackwell, Hadamard-rotated E4M3 Q/K scaled per 128 tokens and the same V treatment (`algorithm: vc_attention`, `TLLM_FMHA_LIBS=+prims_ts`) |
+| `TRTLLM` | `bf16` | `fp8` | `(0, 0, 1)` | VC-Attention-QK16 for Blackwell, V as E4M3 tile residuals with per-channel scales (`algorithm: vc_attention`, `TLLM_FMHA_LIBS=+prims_ts`) |
+| `TRTLLM` | `fp8` | `fp8` | `(128, 128, 1)` | VC-Attention-QK8 for Blackwell, Hadamard-rotated E4M3 Q/K scaled per 128 tokens and the same V treatment (`algorithm: vc_attention`, `TLLM_FMHA_LIBS=+prims_ts`) |
 | `CUDNN` | `fp8` | `fp8` | — | cuDNN FP8 |
 | `CUDNN` | `mxfp8` | `mxfp8` | — | cuDNN MXFP8 |
 | `CUTEDSL` | `bf16` | `fp8` | — | QK16PV8 |
@@ -46,7 +46,7 @@ A recipe is the tuple `(qk_dtype, v_dtype, v_block_size)`, or `(qk_dtype, v_dtyp
 | `FLASHINFER` | `nvfp4` | `fp8` | — | NVFP4 Q/K |
 | `FLASHINFER` | `nvfp4` | `nvfp4` | — | NVFP4 Attention |
 
-On the `TRTLLM` backend, SageAttention (`algorithm: sage_attention`) quantizes per block, and the per-tensor recipes run on the PrimTS FMHA library, which `TLLM_FMHA_LIBS=+prims_ts` enables. VC-Attention (`algorithm: vc_attention`) fixes its scaling granularity and has no block sizes, see [VC-Attention in the `TRTLLM` backend](#vc-attention-in-the-trtllm-backend).
+On the `TRTLLM` backend, SageAttention (`algorithm: sage_attention`) quantizes per block, and the per-tensor recipes run on the PrimTS FMHA library, which `TLLM_FMHA_LIBS=+prims_ts` enables. VC-Attention (`algorithm: vc_attention`) fixes its block sizes to the recipe's scaling granularity; leave them at `0` and the validator sets them, see [VC-Attention in the `TRTLLM` backend](#vc-attention-in-the-trtllm-backend).
 
 ### Choosing and Tuning a Recipe
 
@@ -73,8 +73,8 @@ After a recipe meets the quality target, benchmark its end-to-end throughput wit
 | `v_dtype` | `"fp8" \| "mxfp8" \| "nvfp4"` | `"fp8"` | V element or block-scaled format for BMM2. |
 | `v_block_size` | int ≥ 0 | `0` | V block size on the hidden dimension. `0` = one tensor-wide V scale; `1` = one scale per channel. Keep `0` if `v_dtype` defines its own scaling format (e.g., `mxfp8` or `nvfp4`) |
 | `algorithm` | `"sage_attention" \| "vc_attention" \| "deco_attention"` | unset | Selects the config of an algorithm with fields of its own: `SageAttentionConfig`, `VCAttentionConfig` or `DeCoAttentionConfig`. Unset, the recipe is a `QuantAttentionConfig` given by the fields above. |
-| `q_block_size` | int ≥ 1 | `1` | Q tokens per quantization block. `SageAttentionConfig` only. |
-| `k_block_size` | int ≥ 1 | `16` | K tokens per quantization block. `SageAttentionConfig` only. |
+| `q_block_size` | int ≥ 0 | `1` | Q tokens per quantization block. `SageAttentionConfig` and `VCAttentionConfig`, where the recipe fixes it. |
+| `k_block_size` | int ≥ 0 | `16` | K tokens per quantization block. `SageAttentionConfig` and `VCAttentionConfig`, where the recipe fixes it. |
 | `smooth_k` | bool | `False` | `SageAttentionConfig` only. Subtract the per-channel K mean before quantizing K. |
 | `smooth_v` | bool | `False` | `SageAttentionConfig` only. Subtract the per-channel V mean before quantizing V and add it back to the output. Applied where attention runs on the PrimTS kernels; see [SageAttention in the `TRTLLM` backend](#sageattention-in-the-trtllm-backend). |
 | `repair_budget` | float in `[0, 1)` | `0.0` | `VCAttentionConfig` only. Fraction of tokens VC-Attention appends as V repair rows instead of restoring tile means. `0` restores the means. |
@@ -175,7 +175,7 @@ For Hopper SageAttention, set `q_block_size` to `2`.
 
 - B200/GB200 and B300/GB300 with `TLLM_FMHA_LIBS=+prims_ts`; other GPUs and backends reject the recipe.
 - Separate Q, K and V, equal head counts, head dimension 128, dense mask. Not composable with `sparse_attention_config`.
-- The recipe fixes the scaling granularity, one V scale per channel and, for QK8, one Q/K scale per 128 tokens; `VCAttentionConfig` has no block size fields.
+- The recipe fixes the block sizes, `(0, 0, 1)` for QK16 and `(128, 128, 1)` for QK8; the validator sets them from the defaults and rejects other values.
 - With CUDA graphs the V-Smooth phase is a graph key, so regrouping, smoothing and plain steps replay separate graphs.
 
 **Configuration.**

@@ -1170,7 +1170,7 @@
     },
     "VCAttentionConfig": {
       "additionalProperties": false,
-      "description": "VC-Attention recipe of the TRTLLM backend (``algorithm: vc_attention``).\n\nV is stored as E4M3 residuals around 128-token tile means with one scale per channel;\nfp8 Q/K are Hadamard-rotated with one scale per 128 tokens. The recipe fixes these\nscaling granularities, so the config names only the element formats. Requires\nTLLM_FMHA_LIBS=+prims_ts.",
+      "description": "VC-Attention recipe of the TRTLLM backend (``algorithm: vc_attention``).\n\nV is stored as E4M3 residuals around 128-token tile means with one scale per channel;\nfp8 Q/K are Hadamard-rotated with one scale per 128 tokens. The recipe fixes these block\nsizes: the validator sets them from the defaults and rejects other values. Requires\nTLLM_FMHA_LIBS=+prims_ts.",
       "properties": {
         "algorithm": {
           "const": "vc_attention",
@@ -1179,6 +1179,22 @@
           "status": "prototype",
           "title": "Algorithm",
           "type": "string"
+        },
+        "k_block_size": {
+          "default": 0,
+          "description": "Number of K tokens per quantization block, fixed by the recipe: 0 for bf16 Q/K and 128 for fp8 Q/K. Leave at 0 and the validator sets it.",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "K Block Size",
+          "type": "integer"
+        },
+        "q_block_size": {
+          "default": 0,
+          "description": "Number of Q tokens per quantization block, fixed by the recipe: 0 for bf16 Q/K and 128 for fp8 Q/K. Leave at 0 and the validator sets it.",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Q Block Size",
+          "type": "integer"
         },
         "qk_dtype": {
           "default": "bf16",
@@ -1199,6 +1215,14 @@
           "status": "prototype",
           "title": "Repair Budget",
           "type": "number"
+        },
+        "v_block_size": {
+          "default": 0,
+          "description": "V quantization block size on the hidden dimension, fixed by the recipe at 1, one scale per channel. Leave at 0 and the validator sets it.",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "V Block Size",
+          "type": "integer"
         },
         "v_dtype": {
           "const": "fp8",

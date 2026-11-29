@@ -295,6 +295,9 @@ class TestAttentionConfigQuantValidation:
         assert type(q_config) is VCAttentionConfig
         assert (q_config.qk_dtype, q_config.v_dtype) == (qk_dtype, "fp8")
         assert q_config.repair_budget == repair_budget
+        assert (q_config.q_block_size, q_config.k_block_size, q_config.v_block_size) == (
+            (0, 0, 1) if qk_dtype == "bf16" else (128, 128, 1)
+        )
         assert from_mapping == attention
         assert from_dump == attention
 
@@ -304,9 +307,9 @@ class TestAttentionConfigQuantValidation:
             (
                 "TRTLLM",
                 100,
-                dict(qk_dtype="fp8", q_block_size=128, k_block_size=128, v_block_size=1),
+                dict(qk_dtype="fp8", q_block_size=1, k_block_size=16, v_block_size=1),
                 None,
-                "Extra inputs are not permitted",
+                "fixes the block sizes",
             ),
             ("TRTLLM", 100, dict(qk_dtype="bf16", repair_budget=-0.1), None, "repair_budget"),
             ("TRTLLM", 100, dict(qk_dtype="bf16", repair_budget=1.0), None, "repair_budget"),
@@ -402,9 +405,9 @@ class TestAttentionConfigQuantValidation:
         ],
     )
     def test_vc_attention_rejections(self, backend, sm_ver, quant, sparse, match):
-        """VC-Attention fixes its scaling granularity and takes no block size or smoothing field,
-        owns the repair budget, names bf16 or fp8 Q/K with fp8 V, is TRTLLM and Blackwell only,
-        and never composes with a sparse algorithm."""
+        """VC-Attention fixes its block sizes, owns the repair budget, smooths V as part of the
+        recipe and so takes none of the SageAttention smoothing fields, names bf16 or fp8 Q/K
+        with fp8 V, is TRTLLM and Blackwell only, and never composes with a sparse algorithm."""
         quant = {"algorithm": "vc_attention", **quant}
         with patch("tensorrt_llm.visual_gen.args.get_sm_version", return_value=sm_ver):
             with pytest.raises(ValidationError, match=match):

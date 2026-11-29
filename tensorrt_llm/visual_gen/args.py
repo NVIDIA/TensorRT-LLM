@@ -171,8 +171,8 @@ class VCAttentionConfig(AlgorithmQuantAttentionConfig):
     """VC-Attention recipe of the TRTLLM backend (``algorithm: vc_attention``).
 
     V is stored as E4M3 residuals around 128-token tile means with one scale per channel;
-    fp8 Q/K are Hadamard-rotated with one scale per 128 tokens. The recipe fixes these
-    scaling granularities, so the config names only the element formats. Requires
+    fp8 Q/K are Hadamard-rotated with one scale per 128 tokens. The recipe fixes these block
+    sizes: the validator sets them from the defaults and rejects other values. Requires
     TLLM_FMHA_LIBS=+prims_ts.
     """
 
@@ -196,6 +196,33 @@ class VCAttentionConfig(AlgorithmQuantAttentionConfig):
         description=(
             "V quantization format. fp8 is the 8-bit floating-point element format, stored as "
             "residuals around 128-token tile means with one scale per channel."
+        ),
+    )
+    q_block_size: int = Field(
+        0,
+        ge=0,
+        status="prototype",
+        description=(
+            "Number of Q tokens per quantization block, fixed by the recipe: 0 for bf16 Q/K and "
+            "128 for fp8 Q/K. Leave at 0 and the validator sets it."
+        ),
+    )
+    k_block_size: int = Field(
+        0,
+        ge=0,
+        status="prototype",
+        description=(
+            "Number of K tokens per quantization block, fixed by the recipe: 0 for bf16 Q/K and "
+            "128 for fp8 Q/K. Leave at 0 and the validator sets it."
+        ),
+    )
+    v_block_size: int = Field(
+        0,
+        ge=0,
+        status="prototype",
+        description=(
+            "V quantization block size on the hidden dimension, fixed by the recipe at 1, one "
+            "scale per channel. Leave at 0 and the validator sets it."
         ),
     )
     repair_budget: float = Field(
@@ -403,6 +430,17 @@ class AttentionConfig(StrictBaseModel):
                     "VC-Attention runs on the PrimTS kernels of SM100 and SM103 "
                     f"(TLLM_FMHA_LIBS=+prims_ts); got SM{sm_version}."
                 )
+            # The recipe fixes its scaling granularity. QK16 keeps bf16 Q/K with one V scale
+            # per channel, QK8 scales Q and K per 128-token block. The block size fields take
+            # the defaults or exactly those values and are set to them.
+            block_sizes = (q_config.q_block_size, q_config.k_block_size, q_config.v_block_size)
+            vc_block_sizes = (0, 0, 1) if q_config.qk_dtype == "bf16" else (128, 128, 1)
+            if block_sizes not in ((0, 0, 0), vc_block_sizes):
+                raise ValueError(
+                    f"VC-Attention with qk_dtype={q_config.qk_dtype!r} fixes the block sizes "
+                    f"to {vc_block_sizes!r}. Leave them at 0, got {block_sizes!r}."
+                )
+            q_config.q_block_size, q_config.k_block_size, q_config.v_block_size = vc_block_sizes
             return self
         if isinstance(q_config, SageAttentionConfig):
             if self.backend != "TRTLLM":
