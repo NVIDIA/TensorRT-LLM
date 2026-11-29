@@ -207,22 +207,6 @@ def _ss_config(ss, ks, hc, k):
 
 
 @dsl_user_op
-def _ld_dsmem_f32(addr, *, loc=None, ip=None):
-    """`ld.shared::cluster.f32`; volatile so it stays behind the cluster barrier."""
-    return cutlass.Float32(
-        _asm(
-            T.f32(),
-            [cutlass.Int32(addr)],
-            "ld.shared::cluster.f32 $0, [$1];",
-            "=f,r",
-            loc,
-            ip,
-            side_effects=True,
-        )
-    )
-
-
-@dsl_user_op
 def _ld_dsmem_f32_if(addr, pred, *, loc=None, ip=None):
     """`ld.shared::cluster.f32` where `pred` is not 0, else 0.0 with nothing read; volatile
     so it stays behind the cluster barrier."""
@@ -643,9 +627,9 @@ class HcDecodeTcFirstKernel:
         cute.arch.cluster_wait()
 
         # This CTA's share of the tile's `rows * BN` outputs (`rows` of this M tile),
-        # all 6 warps. Every load is issued before any sum (indices clamped in bounds,
-        # so no branch separates them); the `KS` partials are summed in slice order
-        # (deterministic).
+        # all 6 warps. Every load is issued before any sum (predicated on the thread's share,
+        # indices clamped in bounds, so no branch separates them); the `KS` partials are summed
+        # in slice order (deterministic).
         row0 = mt * self.tm
         total = cutlass.min(m - row0, self.tm) * self.bn
         per = (total + self.ks - 1) // self.ks
@@ -659,15 +643,24 @@ class HcDecodeTcFirstKernel:
             rs = cute.make_rmem_tensor((self.red_iters * self.hc,), self.acc_dtype)
             rpeers = [_mapa(r_base, s * (self.ks // self.hc)) for s in range(self.hc)]
         for it in cutlass.range_constexpr(self.red_iters):
-            fs = cutlass.min(base + tidx + it * nthr, total - 1)
+            local = tidx + it * nthr
+            f = base + local
+            fs = cutlass.min(f, total - 1)
             row = fs // self.bn
             col = fs - row * self.bn
             off = (row * self.p_stride + col) * 4
+            # Only the loads of a step this thread sums (the partials and, with the deferred
+            # rstd, the streams' rstd): the sum's own condition, spelled as in the loop below.
+            # Every load is consumed before the exit barrier, so none is in flight when the
+            # peers exit.
+            live = cutlass.Int32(0)
+            if local < per and f < total:
+                live = cutlass.Int32(1)
             for j in cutlass.range_constexpr(self.ks):
-                vals[it * self.ks + j] = _ld_dsmem_f32(peers[j] + off)
+                vals[it * self.ks + j] = _ld_dsmem_f32_if(peers[j] + off, live)
             if cutlass.const_expr(self.ss is not None):
                 for s in cutlass.range_constexpr(self.hc):
-                    rs[it * self.hc + s] = _ld_dsmem_f32(rpeers[s] + row * 4)
+                    rs[it * self.hc + s] = _ld_dsmem_f32_if(rpeers[s] + row * 4, live)
         inv_hc = cutlass.Float32(1.0 / self.hc)
         for it in cutlass.range_constexpr(self.red_iters):
             local = tidx + it * nthr
@@ -703,7 +696,10 @@ class HcDecodeTcFirstKernel:
                             self.io_dtype
                         )
 
-        # No CTA may exit (releasing its shared memory) while a peer still reads it.
+        # No CTA may exit (releasing its shared memory) while a peer still reads it. A relaxed
+        # arrive suffices because a thread arrives only after summing every load it issued; a
+        # load issued but never summed would still be in flight here, and a peer could exit under
+        # it (CUDBG_EXCEPTION_CLUSTER_BLOCK_NOT_PRESENT on the F1 context server).
         cute.arch.cluster_arrive_relaxed()
         cute.arch.cluster_wait()
 
@@ -1140,14 +1136,17 @@ class HcDecodeTcFirstRowsNKernel:
             rs = cute.make_rmem_tensor((self.red_iters * self.hc,), self.acc_dtype)
             rpeers = [_mapa(r_base, s * (self.ks // self.hc)) for s in range(self.hc)]
         for it in cutlass.range_constexpr(self.red_iters):
-            fs = cutlass.min(base + tidx + it * nthr, total - 1)
+            local = tidx + it * nthr
+            f = base + local
+            fs = cutlass.min(f, total - 1)
             row = fs // self.bn
             col = fs - row * self.bn
             off = (row * self.p_stride + col) * 4
-            # Only the loads of a step this thread sums (the sum's own condition): every load is
-            # consumed before the exit barrier, so none is in flight when the peers exit.
+            # Only the loads of a step this thread sums (the sum's own condition, spelled as in
+            # the loop below): every load is consumed before the exit barrier, so none is in
+            # flight when the peers exit.
             live = cutlass.Int32(0)
-            if tidx + it * nthr < per and base + tidx + it * nthr < total:
+            if local < per and f < total:
                 live = cutlass.Int32(1)
             for j in cutlass.range_constexpr(self.ks):
                 vals[it * self.ks + j] = _ld_dsmem_f32_if(peers[j] + off, live)
