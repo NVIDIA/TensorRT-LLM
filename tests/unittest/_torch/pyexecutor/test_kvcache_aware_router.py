@@ -501,9 +501,35 @@ class TestKVCacheAwareADPRouterWarmup:
         ]
 
     def test_pending_initialised_in_ctor(self):
-        """``cold_start_warmup=True`` should populate ``_pending_warmup_ranks`` from dist.mapping.dp_size."""
+        """Cold-start warmup targets all attention-DP ranks."""
         router = self._make_router(tp_size=4)
         assert router._pending_warmup_ranks == {0, 1, 2, 3}
+
+    def test_cached_non_adp_mapping_warms_all_ranks(self) -> None:
+        tp_size = 4
+        dist = _mock_dist(tp_rank=0, tp_size=tp_size)
+        dist.mapping.dp_size = 1
+        manager = _mock_kv_cache_manager()
+        router = KVCacheAwareADPRouter(dist=dist, kv_cache_manager=manager, cold_start_warmup=True)
+
+        destinations = []
+        for request_id in range(tp_size):
+            router._all_ranks_prefix_matches = [
+                {request_id: 80 if rank == 0 else 0} for rank in range(tp_size)
+            ]
+            routed, _ = router.route_requests(
+                self._zero_states(tp_size),
+                [_make_request_item(request_id, num_tokens=100)],
+                max_num_active_requests=100,
+            )
+            assigned = [
+                rank
+                for rank, requests in routed.items()
+                if any(request.id == request_id for request in requests)
+            ]
+            assert len(assigned) == 1
+            destinations.extend(assigned)
+        assert destinations == list(range(tp_size))
 
     def test_disabled_by_default(self):
         """Default ``cold_start_warmup=False`` leaves the pending set empty."""

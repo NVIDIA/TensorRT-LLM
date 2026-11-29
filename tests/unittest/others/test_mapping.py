@@ -28,7 +28,7 @@ def _force_mpi_topology_mapping():
         yield
 
 
-def test_helix_workspace_reused_across_attention_dp_modes():
+def test_helix_workspace_reused_across_attention_dp_modes() -> None:
     from tensorrt_llm._torch.distributed.ops import HelixAllToAllNative
 
     without_adp = Mapping(world_size=4,
@@ -43,6 +43,9 @@ def test_helix_workspace_reused_across_attention_dp_modes():
                        cp_size=2,
                        cp_config={"cp_type": "HELIX"},
                        enable_attention_dp=True)
+
+    assert without_adp == with_adp
+    assert hash(without_adp) == hash(with_adp)
 
     with (patch.object(HelixAllToAllNative, "_cache", {}),
           patch("tensorrt_llm._torch.distributed.ops.MnnvlMemory.initialize"),

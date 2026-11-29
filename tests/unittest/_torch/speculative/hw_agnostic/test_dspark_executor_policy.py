@@ -492,7 +492,9 @@ def test_cost_profiler_schedule_replaces_the_policy(monkeypatch):
     ("enable_attention_dp", "cached_attention_dp"),
     [(False, False), (True, True), (False, True), (True, False)],
 )
-def test_tp_ranks_fit_rank_zero_verify_lens(monkeypatch, enable_attention_dp, cached_attention_dp):
+def test_tp_ranks_fit_rank_zero_verify_lens(
+    monkeypatch: pytest.MonkeyPatch, enable_attention_dp: bool, cached_attention_dp: bool
+) -> None:
     from tensorrt_llm._torch.speculative import dspark_planner
 
     executor, batch, _worker = _policy_executor()
