@@ -1170,7 +1170,7 @@
     },
     "VCAttentionConfig": {
       "additionalProperties": false,
-      "description": "VC-Attention recipe of the TRTLLM backend (``algorithm: vc_attention``).\n\nV is stored as E4M3 residuals around 128-token tile means with one scale per channel;\nfp8 Q/K are Hadamard-rotated with one scale per 128 tokens. The recipe fixes these block\nsizes: the validator sets them from the defaults and rejects other values. Requires\nTLLM_FMHA_LIBS=+prims_ts.",
+      "description": "VC-Attention recipe of the TRTLLM backend (``algorithm: vc_attention``).\n\nV is stored as E4M3 residuals around 128-token tile means with one scale per channel;\nfp8 Q/K are Hadamard-rotated with one scale per 128 tokens. The recipe fixes the block\nsizes: the validator sets them from the defaults and rejects other values. Requires\nTLLM_FMHA_LIBS=+prims_ts.",
       "properties": {
         "algorithm": {
           "const": "vc_attention",

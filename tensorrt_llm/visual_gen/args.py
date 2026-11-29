@@ -96,7 +96,7 @@ class AlgorithmQuantAttentionConfig(BaseQuantAttentionConfig):
 
     Each algorithm subclasses this and pins a unique ``algorithm`` discriminator for the
     config union; a quant_attention_config without one is a QuantAttentionConfig, a recipe
-    given by its dtypes and block sizes.
+    given by its dtypes and V block size.
     """
 
     algorithm: str
@@ -169,7 +169,7 @@ class VCAttentionConfig(AlgorithmQuantAttentionConfig):
     """VC-Attention recipe of the TRTLLM backend (``algorithm: vc_attention``).
 
     V is stored as E4M3 residuals around 128-token tile means with one scale per channel;
-    fp8 Q/K are Hadamard-rotated with one scale per 128 tokens. The recipe fixes these block
+    fp8 Q/K are Hadamard-rotated with one scale per 128 tokens. The recipe fixes the block
     sizes: the validator sets them from the defaults and rejects other values. Requires
     TLLM_FMHA_LIBS=+prims_ts.
     """
@@ -293,7 +293,7 @@ def _quant_attention_tag(value: Any) -> Optional[str]:
 
 # Union of quantized attention configs. A config that names an algorithm is the config class of
 # that algorithm; a config without one is a QuantAttentionConfig, a recipe given by its dtypes
-# and block sizes. A new algorithm adds its config class and tag here.
+# and V block size. A new algorithm adds its config class and tag here.
 _QuantAttentionConfigUnion = Annotated[
     Union[
         Annotated[QuantAttentionConfig, Tag("QuantAttentionConfig")],
@@ -307,7 +307,7 @@ _QuantAttentionConfigUnion = Annotated[
         custom_error_message=(
             "Unknown quant_attention_config algorithm. Set algorithm to the name of a quantized "
             "attention algorithm with a config of its own, or omit it for a recipe given by its "
-            "dtypes and block sizes."
+            "dtypes and V block size."
         ),
     ),
 ]
