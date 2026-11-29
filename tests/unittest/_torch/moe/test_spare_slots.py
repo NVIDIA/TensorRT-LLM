@@ -358,6 +358,33 @@ def test_full_rejoin_keeps_survivors_and_empties_spare_slots(
     assert set(placement.ravel().tolist()) - {-1} == set(range(expert_count))
 
 
+@pytest.mark.parametrize(
+    "current, rejoining_rank, expert_count, expected_row",
+    [
+        # Rank 3 rejoins with experts 2 and 3, which ranks 1 and 2 replicate, and online EPLB left
+        # expert 0 only in rank 0's spare slot. Expert 0 takes rank 3's slot of expert 2.
+        (_placement([1, 3, 0, -1], [2, 3, -1, -1], [3, 1, -1, -1], [2, 3, -1, -1]), 3, 4, [0, 3]),
+        # Rank 0 rejoins with experts 0 and 1, and online EPLB left expert 4 only in rank 1's spare
+        # slot. Rank 1's replica of expert 1 stays, and expert 4 takes rank 0's slot of expert 1.
+        (_placement([0, 1, -1, -1], [1, 2, 4, -1], [3, 1, -1, -1], [2, 3, -1, -1]), 0, 5, [0, 4]),
+    ],
+    ids=["last_rank", "first_rank"],
+)
+def test_rejoin_fills_rejoining_rank_before_survivor_replicas(
+    current, rejoining_rank, expert_count, expected_row
+):
+    """Put lost experts in the rejoining rank's extra replicas before the survivors' replicas."""
+    rejoining = np.arange(4) == rejoining_rank
+    placement = plan_layer_placement(
+        current, np.ones(4, bool), 2, expert_count, np.ones((4, expert_count), bool), 0, rejoining
+    )
+    survivors = ~rejoining
+    np.testing.assert_array_equal(placement[survivors, :2], current[survivors, :2])
+    np.testing.assert_array_equal(placement[rejoining_rank, :2], expected_row)
+    assert (placement[:, 2:] == -1).all()
+    assert set(placement.ravel().tolist()) - {-1} == set(range(expert_count))
+
+
 def test_partial_rejoin_keeps_lost_experts_in_spare_slots():
     """Keep the experts of a rank still lost in spare slots when another lost rank rejoins."""
     # Online EPLB moved experts on ranks 0 and 1 after ranks 2 and 3 were lost, and rank 2

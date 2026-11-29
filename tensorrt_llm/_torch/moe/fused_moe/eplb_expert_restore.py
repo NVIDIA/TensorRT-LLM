@@ -58,18 +58,21 @@ def plan_layer_placement(
     expert_count: int,
     has_host_weights: np.ndarray,
     layer_idx: int,
+    rejoining: Optional[Sequence[bool]] = None,
 ) -> np.ndarray:
     """Return a deterministic ``[ranks, slots]`` placement of every expert on the ``active`` ranks.
 
     Active ranks keep the experts of their active slots, and while a rank is inactive, the experts
     of their spare slots that no active slot holds. An active slot that repeats an expert of an
     earlier active slot holds an extra replica, which an interrupted online EPLB update or the
-    initial placement of a rejoining rank can leave behind. A lost expert takes an empty active slot
-    first. Next it takes an extra replica's slot if routing uses one replica per expert or every
-    rank is active, else an empty spare slot, and an extra replica's slot only when no spare slot
-    is left. With every rank active, the active slots can hold every expert, so every spare slot
-    empties. For a spare slot, ranks whose node has no host copy of the expert come first, so that
-    a later node loss still leaves a copy on another node.
+    initial placement of a rejoining rank can leave behind. The rejoining ranks' active slots count
+    as later than the other ranks', and their empty and extra replicas' slots are taken first, so
+    that the other ranks keep the replicas that online EPLB placed. A lost expert takes an empty
+    active slot first. Next it takes an extra replica's slot if routing uses one replica per expert
+    or every rank is active, else an empty spare slot, and an extra replica's slot only when no
+    spare slot is left. With every rank active, the active slots can hold every expert, so every
+    spare slot empties. For a spare slot, ranks whose node has no host copy of the expert come
+    first, so that a later node loss still leaves a copy on another node.
 
     Args:
         current: ``[ranks, slots]`` experts, -1 for an empty slot. A rejoining rank's row holds
@@ -80,6 +83,8 @@ def plan_layer_placement(
         has_host_weights: ``[ranks, experts]`` flags telling whether a rank's node keeps host
             weights for an expert.
         layer_idx: The layer index, which rotates the rank order so restored experts spread out.
+        rejoining: ``[ranks]`` flags telling whether an active rank rejoins with this placement.
+            None when no rank rejoins.
 
     Raises:
         ValueError: The active ranks' spare slots and extra replicas cannot hold every expert.
@@ -87,10 +92,12 @@ def plan_layer_placement(
     placement = np.full_like(current, -1)
     placement[active, :active_slot_count] = current[active, :active_slot_count]
     active_ranks = np.flatnonzero(active)
-    # The empty active slots and the active slots of extra replicas, in rank and slot order.
-    empty_slots, extra_slots = collections.deque(), collections.deque()
+    rejoining = np.zeros_like(active) if rejoining is None else np.asarray(rejoining, dtype=bool)
+    # The empty active slots and the active slots of extra replicas, in rank and slot order with the
+    # rejoining ranks first.
+    empty_slots, extra_slots = [], []
     kept = np.zeros(expert_count, dtype=bool)
-    for rank in active_ranks:
+    for rank in sorted(active_ranks, key=lambda rank: rejoining[rank]):
         for slot in range(active_slot_count):
             expert_id = placement[rank, slot]
             if expert_id < 0:
@@ -99,6 +106,10 @@ def plan_layer_placement(
                 extra_slots.append((rank, slot))
             else:
                 kept[expert_id] = True
+    empty_slots, extra_slots = (
+        collections.deque(sorted(slots, key=lambda rank_slot: not rejoining[rank_slot[0]]))
+        for slots in (empty_slots, extra_slots)
+    )
     single_replica = active_slot_count * current.shape[0] == expert_count
     if single_replica:
         for rank, slot in extra_slots:
@@ -640,6 +651,7 @@ class EplbExpertRestore:
         self,
         active_ranks: Sequence[bool],
         current: Sequence[np.ndarray],
+        rejoining_ranks: Optional[Sequence[bool]] = None,
     ) -> ExpertRestorePlan:
         """Plan every layer's placement for ``active_ranks``.
 
@@ -651,6 +663,8 @@ class EplbExpertRestore:
                 active rank plans the same placement. An active rank's row is its row of
                 ``current_placement``, so a slot that a stopped restore wrote loads again, and a
                 rejoining rank's row is the initial placement it loaded.
+            rejoining_ranks: Whether each EP rank rejoins with this placement. None when no rank
+                rejoins.
 
         Raises:
             RuntimeError: An iteration is active.
@@ -691,6 +705,7 @@ class EplbExpertRestore:
                 layer.expert_count,
                 has_host_weights,
                 i,
+                rejoining_ranks,
             )
             for target, slot in zip(*np.nonzero((placement >= 0) & (placement != before))):
                 expert = placement[target, slot]
