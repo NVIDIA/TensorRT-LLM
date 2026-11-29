@@ -35,9 +35,11 @@ import cutlass.cute as cute
 import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
+from cutlass._mlir.dialects import nvvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.common import OperandMajorMode
-from cutlass.cute.typing import Float32, Int32
+from cutlass.cute.typing import Float32, Int32, Int64, Uint32
+from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 HEAD_DIM = 128
@@ -53,8 +55,9 @@ ROWS_PER_CTA = 128
 GROUP_THREADS = 8
 # Rows per slot of the per-channel sums: one thread adds one channel of that many rows.
 CHUNK_ROWS = 64
-# Rows per slot of the weighted largest value magnitudes (TefPrepareWeightedLargest).
+# TefPrepareWeightedLargest: keys and channels per thread.
 LARGEST_ROWS = 16
+LARGEST_CHANNELS = 8
 # Balanced operands (see fmha_tef.py): rows sampled per head for the pair statistics, the ridge
 # added to their covariances, the order of the rotated channels in a packed row and the scale
 # factors the query blocks choose from.
@@ -62,6 +65,29 @@ BALANCE_TOKENS = 64
 BALANCE_RIDGE = 0.04
 BALANCE_ORDER = tuple((c % 16) * 8 + c // 16 for c in range(HEAD_DIM))
 QUERY_SCALE_FITS = (0.9375, 1.0625)
+# The slot of a (KV head, 128-key tile) that the third version of the attention kernel loads
+# (fmha_tef_v3.PACKED_KV_SLOT): the key codes, the key scales, then PACKED_V_ROWS value rows of
+# ROWS_PER_CTA bytes. Offsets and size in bytes.
+PACKED_K_SCALES = 16384
+PACKED_V_OFFSET = PACKED_K_SCALES + 2048
+PACKED_V_ROWS = 136
+PACKED_KV_SLOT = PACKED_V_OFFSET + PACKED_V_ROWS * ROWS_PER_CTA
+# Per (KV head, tile), words of (largest scale byte << 16) | sum of the scale bytes, one per
+# warp of the key packing: the key bound of the tile is reduced from them.
+KEY_PARTIALS = 16
+
+
+@dsl_user_op
+def _sync_warps(barrier, *, loc=None, ip=None):
+    """Arrive at a named barrier and wait for its threads, from code the threads of a warp may
+    reach on different paths (the barrier instruction without the aligned requirement)."""
+    nvvm.barrier_cta_sync(
+        Int32(barrier.barrier_id).ir_value(loc=loc, ip=ip),
+        thread_count=Int32(barrier.num_threads).ir_value(loc=loc, ip=ip),
+        aligned=False,
+        loc=loc,
+        ip=ip,
+    )
 
 
 def _bits(x: Float32) -> Int32:
@@ -97,12 +123,27 @@ def _abs(x: Float32) -> Float32:
     )
 
 
+def _max_abs_three(a: Float32, b: Float32, c: Float32) -> Float32:
+    """Largest magnitude of three FP32 values in one instruction."""
+    return cute.arch.inline_ptx(
+        "max.abs.f32 {$w0}, {$r0}, {$r1}, {$r2};",
+        write_only_types=[Float32],
+        read_only_args=[a, b, c],
+    )
+
+
 def _max_abs(values) -> Float32:
-    """Largest magnitude of a list of FP32 values, as a balanced tree."""
+    """Largest magnitude of a list of FP32 values (a NaN loses against a number), three per
+    instruction."""
     if len(values) == 1:
         return _abs(values[0])
-    half = len(values) // 2
-    return cute.arch.fmax(_max_abs(values[:half]), _max_abs(values[half:]))
+    leaves = list(values)
+    while len(leaves) > 2:
+        grouped = len(leaves) // 3 * 3
+        leaves = [
+            _max_abs_three(leaves[i], leaves[i + 1], leaves[i + 2]) for i in range(0, grouped, 3)
+        ] + leaves[grouped:]
+    return leaves[0] if len(leaves) == 1 else _max_abs_three(leaves[0], leaves[1], leaves[1])
 
 
 def _sum_tree(values) -> Float32:
@@ -690,14 +731,21 @@ def _hadamard_row_part(values, part: Int32):
     # Channel bit 0: neighbouring slots.
     pairs = [(a + b, a - b) for a, b in _pairs(values)]
     values = _flat(pairs)
-    # Channel bits 1 and 2: the parts part ^ 1 and part ^ 2 hold the partners.
+    # Channel bits 1 and 2: the parts part ^ 1 and part ^ 2 hold the partners. x + other in the
+    # lower part and other - x in the upper one, as one fused multiply-add of x and a sign.
     for bit in range(2):
         lower = (part & (1 << bit)) == 0
-        out = []
-        for x in values:
-            other = cute.arch.shuffle_sync_bfly(x, offset=1 << bit)
-            out.append(cutlass.select_(lower, x + other, other - x))
-        values = out
+        sign = cutlass.select_(lower, Float32(1.0), Float32(-1.0))
+        values = _flat(
+            [
+                cute.arch.fma_packed_f32x2(
+                    pair,
+                    (sign, sign),
+                    tuple(cute.arch.shuffle_sync_bfly(x, offset=1 << bit) for x in pair),
+                )
+                for pair in _pairs(values)
+            ]
+        )
     # Channel bits 3 to 6: slot bits 1 to 4.
     pairs = _pairs(values)
     minus = (Float32(-1.0), Float32(-1.0))
@@ -786,7 +834,9 @@ class TefPrepareBalancedQueries(_HeadStatistics):
 
         # A row past the last one packs the last row and stores only zero scales.
         source_row = cutlass.select_(valid, row, num_rows - 1)
-        values = _load_row_part(q.iterator + (source_row * num_heads + head) * HEAD_DIM, part)
+        values = _load_row_part(
+            q.iterator + (Int64(source_row) * num_heads + head) * HEAD_DIM, part
+        )
         # The pair transform and the centering, channel c = _row_channel(part, i).
         centered = []
         for i in cutlass.range_constexpr(ROW_VALUES):
@@ -828,11 +878,11 @@ class TefPrepareBalancedQueries(_HeadStatistics):
         mult = cute.arch.fmax(_round_even(steps * gain), Float32(1.0))
 
         if valid:
-            dst = q4.iterator + (row * num_heads + head) * (HEAD_DIM // 4)
+            dst = q4.iterator + (Int64(row) * num_heads + head) * (HEAD_DIM // 4)
             _store_words(dst + part * 4, codes0)
             _store_words(dst + HEAD_DIM // 8 + part * 4, codes1)
             if part == 0:
-                q_mult[row * num_heads + head] = mult
+                q_mult[Int64(row) * num_heads + head] = mult
         # Scale word w of a row holds the bytes of blocks 4 * (w % 2) .. + 3 of the first
         # (w < 2) or second NVFP4 block of each pair; the even part of each two writes a word
         # of the first, the odd part one of the second.
@@ -846,7 +896,7 @@ class TefPrepareBalancedQueries(_HeadStatistics):
         tiles = (num_rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA
         in_tile = row % ROWS_PER_CTA
         sf_word = (
-            head * tiles * (ROWS_PER_CTA * 4)
+            Int64(head) * tiles * (ROWS_PER_CTA * 4)
             + (row // ROWS_PER_CTA) * (ROWS_PER_CTA * 4)
             + (in_tile % 32) * 4
             + in_tile // 32
@@ -1760,7 +1810,7 @@ class _RotatedStatisticsMMA:
                 barrier_id=1, num_threads=self.epilogue_threads + 32
             ),
             allocator_warp_id=0,
-            num_allocated_columns=cute.arch.get_max_tmem_alloc_cols("sm_100"),
+            arch="sm_100",
         )
         pipeline_init_arrive(is_relaxed=True)
         pipeline_init_wait()
@@ -1772,8 +1822,7 @@ class _RotatedStatisticsMMA:
         rot_thr = rot_mma.get_slice(0)
         acc_shape = rot_mma.partition_shape_C(self.rot_tiler[:2])
         rot_acc_fake = rot_mma.make_fragment_C(cute.append(acc_shape, self.acc_stages))
-        if warp < self.mma_warp:
-            tmem.allocate(cute.arch.get_max_tmem_alloc_cols("sm_100"))
+        tmem.allocate(cute.arch.get_max_tmem_alloc_cols("sm_100"))
         if warp <= self.mma_warp:
             tmem.wait_for_alloc()
         # The keys' center: `share` of the mean query of the group, rotated.
@@ -2219,6 +2268,60 @@ class TefPrepareKeyCenters(_RotatedStatisticsMMA):
         ).launch(grid=[ctas_per_head, key_heads, 1], block=[self.threads, 1, 1], stream=stream)
 
 
+def _fit_query_values(values, largest, encoders, decoders):
+    """One NVFP4 block of 16 values with the better of the QUERY_SCALE_FITS scales (the first
+    of equal ones): (two code words, the stored scale byte, the decoded values). `largest` is
+    the largest magnitude of `values`; `encoders` and `decoders` hold, per E4M3 scale byte,
+    SF_UNIT / scale and scale / SF_UNIT."""
+    lo, hi = _key_scale_pair(largest, *QUERY_SCALE_FITS)
+    bytes_pair = _e4m3_word(lo, hi, lo, hi)
+    choices = (bytes_pair & 255, (bytes_pair >> 8) & 255)
+    best = None
+    for byte in choices:
+        scaled = _times(values, encoders[byte])
+        low_word, *low_values = _e2m1_word(scaled[:8])
+        high_word, *high_values = _e2m1_word(scaled[8:])
+        decoded = _times(low_values + high_values, decoders[byte])
+        error = _sum_squares(_plus_times(values, decoded, Float32(-1.0)))
+        if best is None:
+            best = ([low_word, high_word], byte, decoded, error)
+        else:
+            better = error < best[3]
+            best = (
+                [
+                    cutlass.select_(better, word, previous)
+                    for word, previous in zip((low_word, high_word), best[0])
+                ],
+                cutlass.select_(better, byte, best[1]),
+                [
+                    cutlass.select_(better, value, previous)
+                    for value, previous in zip(decoded, best[2])
+                ],
+                cutlass.select_(better, error, best[3]),
+            )
+    return best[0], best[1], best[2]
+
+
+def _fit_query_with_tables(values, largest, encoders, decoders):
+    """What `_fit_left_block` returns, with the scale bytes as integers, from the largest
+    magnitude of `values` and the tables of `_fit_query_values`."""
+    first_values = _times(values, Float32(PAIR_FIRST_SHARE))
+    first_max = largest * Float32(PAIR_FIRST_SHARE)
+    words0, byte0, decoded0 = _fit_query_values(first_values, first_max, encoders, decoders)
+    remainder = _plus_times(values, decoded0, Float32(-1.0))
+    words1, byte1, decoded1 = _fit_query_values(remainder, _max_abs(remainder), encoders, decoders)
+    return words0, words1, byte0, byte1, [a + b for a, b in zip(decoded0, decoded1)]
+
+
+def _store_query_smem(pointer, words):
+    """Four words to a 16-byte aligned shared-memory address in one store."""
+    fragment = cute.make_rmem_tensor(4, Int32)
+    for index, word in enumerate(words):
+        fragment[index] = word
+    aligned = cute.make_ptr(Int32, pointer.toint(), cute.AddressSpace.smem, assumed_align=16)
+    cute.make_tensor(aligned, cute.make_layout(4)).store(fragment.load())
+
+
 class TefPrepareQueriesMMA(_HeadStatistics):
     """Packs the query rows of balanced operands (codes, scales and score multiplier per row,
     as TefPrepareBalancedQueries up to the rounding of the rotation) with the rotation on the
@@ -2229,7 +2332,9 @@ class TefPrepareQueriesMMA(_HeadStatistics):
 
     A grid of (CTAs per KV head, KV heads): the CTAs of a KV head share the tiles of its query
     heads. `packers` groups of 4 warps pack the tiles of the CTA in turn (a thread per row),
-    the next warp issues the products, the last one loads the tiles."""
+    the next warp issues the products, the last one loads the tiles. A group builds the codes
+    of its tile (128-byte swizzled rows) and its scales in shared memory and stores each in
+    bulk."""
 
     group_threads = 128
     # Groups of packing warps: as many accumulators in tensor memory.
@@ -2238,7 +2343,7 @@ class TefPrepareQueriesMMA(_HeadStatistics):
     load_warp = mma_warp + 1
     threads = 32 * (load_warp + 1)
 
-    def __init__(self, group: int, splits: int = 2, stages: int = 4):
+    def __init__(self, group: int, splits: int = 2, stages: int = 2):
         self.group = group
         self.splits = splits
         self.stages = stages
@@ -2286,6 +2391,20 @@ class TefPrepareQueriesMMA(_HeadStatistics):
             tiler,
             mma,
         )
+        out_layout = cute.tile_to_shape(
+            tcgen05.make_smem_layout_atom(tcgen05.SmemLayoutAtomKind.K_SW128, cutlass.Uint8),
+            (ROWS_PER_CTA, HEAD_DIM),
+            (0, 1),
+        )
+        q_destination = cute.make_tensor(
+            cute.recast_ptr(q4.iterator, dtype=cutlass.Uint8),
+            cute.make_layout(
+                (num_rows, HEAD_DIM, num_heads), stride=(num_heads * HEAD_DIM, 1, HEAD_DIM)
+            ),
+        )
+        out_atom, tiled_destination = cpasync.make_tiled_tma_atom(
+            cpasync.CopyBulkTensorTileS2GOp(), q_destination, out_layout, (ROWS_PER_CTA, HEAD_DIM)
+        )
         self.tiler = tiler
         self.kernel(
             mma,
@@ -2293,7 +2412,9 @@ class TefPrepareQueriesMMA(_HeadStatistics):
             m_layout,
             tma_atom,
             tma_x,
-            q4,
+            out_atom,
+            tiled_destination,
+            out_layout,
             q_sf,
             q_mult,
             q_mean,
@@ -2344,7 +2465,9 @@ class TefPrepareQueriesMMA(_HeadStatistics):
         m_layout: cute.ComposedLayout,
         tma_atom: cute.CopyAtom,
         tma_x: cute.Tensor,
-        q4: cute.Tensor,
+        out_atom: cute.CopyAtom,
+        tiled_destination: cute.Tensor,
+        out_layout: cute.ComposedLayout,
         q_sf: cute.Tensor,
         q_mult: cute.Tensor,
         q_mean: cute.Tensor,
@@ -2383,7 +2506,17 @@ class TefPrepareQueriesMMA(_HeadStatistics):
         s_coef = smem.allocate_tensor(Float32, cute.make_layout(2 * HEAD_DIM), byte_alignment=16)
         s_center = smem.allocate_tensor(Float32, cute.make_layout(HEAD_DIM), byte_alignment=16)
         s_packed = smem.allocate_tensor(Float32, cute.make_layout(HEAD_DIM), byte_alignment=16)
+        q_words_per_tile = ROWS_PER_CTA * (HEAD_DIM // 4)
+        q_scales_per_tile = ROWS_PER_CTA * 4
+        packed_tiles = smem.allocate_tensor(
+            Int32, cute.make_layout(q_words_per_tile * self.packers), byte_alignment=1024
+        )
+        scale_tiles = smem.allocate_tensor(
+            Int32, cute.make_layout(q_scales_per_tile * self.packers), byte_alignment=16
+        )
 
+        encoders = smem.allocate_tensor(Float32, cute.make_layout(128), byte_alignment=16)
+        decoders = smem.allocate_tensor(Float32, cute.make_layout(128), byte_alignment=16)
         if warp == self.load_warp:
             cpasync.prefetch_descriptor(tma_atom)
         x_producer, x_consumer = pipeline.PipelineTmaUmma.create(
@@ -2403,11 +2536,12 @@ class TefPrepareQueriesMMA(_HeadStatistics):
             defer_sync=True,
         ).make_participants()
         build_threads = self.packers * self.group_threads + 32
+        alloc_barrier = pipeline.NamedBarrier(barrier_id=1, num_threads=build_threads)
         tmem = utils.TmemAllocator(
             storage.tmem_holding.ptr,
-            barrier_for_retrieve=pipeline.NamedBarrier(barrier_id=1, num_threads=build_threads),
+            barrier_for_retrieve=alloc_barrier,
             allocator_warp_id=0,
-            num_allocated_columns=cute.arch.get_max_tmem_alloc_cols("sm_100"),
+            arch="sm_100",
         )
         pipeline_init_arrive(is_relaxed=True)
         pipeline_init_wait()
@@ -2417,7 +2551,9 @@ class TefPrepareQueriesMMA(_HeadStatistics):
         acc_fake = mma.make_fragment_C(cute.append(acc_shape, self.packers))
 
         if warp == self.load_warp:
-            gX = cute.local_tile(tma_x, cute.slice_(self.tiler, (None, 0, None)), (None, None, None))
+            gX = cute.local_tile(
+                tma_x, cute.slice_(self.tiler, (None, 0, None)), (None, None, None)
+            )
             tXsX, tXgX = cpasync.tma_partition(
                 tma_atom,
                 0,
@@ -2437,15 +2573,18 @@ class TefPrepareQueriesMMA(_HeadStatistics):
                 )
             x_producer.tail()
 
+        tmem.allocate(cute.arch.get_max_tmem_alloc_cols("sm_100"))
         if warp <= self.mma_warp:
-            if warp < self.mma_warp:
-                tmem.allocate(cute.arch.get_max_tmem_alloc_cols("sm_100"))
             # The factors of the even and the odd rows of the rotation: M[r][c] =
             # H[r][c0] (P[c0][c] + (-1)^r P[c1][c]) / sqrt(128), c0 and c1 = c0 + 1 the pair of
             # c, P the pair transform: P[c'][c'] = first[c'], P[c'][c' ^ 1] = second[c'].
             first = kv_head * 4 * HEAD_DIM
             if tid < HEAD_DIM:
                 c = tid
+                byte = cutlass.select_((c > 0) & (c < 127), c, Int32(1))
+                scale = _e4m3_scale_value(byte)
+                encoders[c] = Float32(SF_UNIT) / scale
+                decoders[c] = scale * Float32(1.0 / SF_UNIT)
                 c0 = c - c % 2
                 even = c % 2 == 0
                 same = cutlass.select_(even, basis[first + c0], basis[first + HEAD_DIM + c0])
@@ -2462,8 +2601,8 @@ class TefPrepareQueriesMMA(_HeadStatistics):
                 )
                 for j in cutlass.range_constexpr(4):
                     s_center[4 * lane + j] = rotated[j]
-            tmem.wait_for_alloc()
-            build_barrier.arrive_and_wait()
+            _sync_warps(alloc_barrier)
+            _sync_warps(build_barrier)
             if tid < HEAD_DIM:
                 # Packed position n holds rotated channel 8 (n % 16) + n // 16.
                 channel = 8 * (tid % SF_VEC) + tid // SF_VEC
@@ -2490,7 +2629,7 @@ class TefPrepareQueriesMMA(_HeadStatistics):
                             ).load()
                         )
             cute.arch.fence_proxy("async.shared", space="cta")
-            build_barrier.arrive_and_wait()
+            _sync_warps(build_barrier)
 
         if warp == self.mma_warp:
             accs = cute.make_tensor(tmem.retrieve_ptr(Float32), acc_fake.layout)
@@ -2519,6 +2658,24 @@ class TefPrepareQueriesMMA(_HeadStatistics):
             tmem_ptr = tmem.retrieve_ptr(Float32)
             accs = cute.make_tensor(tmem_ptr, acc_fake.layout)
             packer = warp // 4
+            destination_word = packed_tiles.iterator + q_words_per_tile * packer
+            output_tile = cute.make_tensor(
+                cute.recast_ptr(destination_word, out_layout.inner, dtype=cutlass.Uint8),
+                out_layout.outer,
+            )
+            output_scales = scale_tiles.iterator + q_scales_per_tile * packer
+            scales_tile = cute.make_tensor(output_scales, cute.make_layout(q_scales_per_tile))
+            destination = cute.flat_divide(tiled_destination, (ROWS_PER_CTA, HEAD_DIM))
+            src_out, dst_out = cpasync.tma_partition(
+                out_atom,
+                0,
+                cute.make_layout(1),
+                cute.group_modes(output_tile, 0, 2),
+                cute.group_modes(destination, 0, 2),
+            )
+            output_barrier = pipeline.NamedBarrier(
+                barrier_id=4 + packer, num_threads=self.group_threads
+            )
             # Loads of one NVFP4 block: wider ones cost more in registers than they save.
             block_copy, block_src, block_shape, in_tile = self.tmem_chunks(accs, tid, SF_VEC)
             key_factor = _float(
@@ -2538,10 +2695,14 @@ class TefPrepareQueriesMMA(_HeadStatistics):
                 acc_handle = acc_consumer.wait()
                 # The largest magnitude of the centered, rotated row.
                 top = Float32(0.0)
+                block_peaks = []
                 for b in cutlass.range_constexpr(HEAD_DIM // SF_VEC):
-                    top = cute.arch.fmax(
-                        top, _max_abs(self.block_values(block_copy, block_src, block_shape, s_packed, b, packer))
+                    block = self.block_values(
+                        block_copy, block_src, block_shape, s_packed, b, packer
                     )
+                    peak = _max_abs(block)
+                    block_peaks.append(peak)
+                    top = cute.arch.fmax(top, peak)
                 factor = cute.arch.fmax(top, Float32(1e-30))
                 steps = Float32(self.steps_unit) * factor * key_factor
                 exponent = ((_bits(steps) >> 23) & 0xFF) - 127
@@ -2551,13 +2712,13 @@ class TefPrepareQueriesMMA(_HeadStatistics):
                 fold = _float((127 + keys_take - out) << 23)
                 steps = steps * _float((127 + out) << 23)
                 to_operand = fold / factor
-                dst = q4.iterator + (row * num_heads + head) * (HEAD_DIM // 4)
+                out_row = destination_word + in_tile * (HEAD_DIM // 4)
                 norm_in = Float32(0.0)
                 norm_out = Float32(0.0)
                 scales0 = Int32(0)
                 scales1 = Int32(0)
-                tile_words = head * tiles * (ROWS_PER_CTA * 4) + tile * (ROWS_PER_CTA * 4)
-                sf_word = tile_words + (in_tile % 32) * 4 + in_tile // 32
+                tile_words = Int64(head) * tiles * (ROWS_PER_CTA * 4) + tile * (ROWS_PER_CTA * 4)
+                sf_word = (in_tile % 32) * 4 + in_tile // 32
                 for half in cutlass.range_constexpr(2):
                     for pair in cutlass.range_constexpr(2):
                         codes0 = []
@@ -2572,22 +2733,30 @@ class TefPrepareQueriesMMA(_HeadStatistics):
                                 packer,
                             )
                             norm_in = norm_in + _sum_squares(values)
-                            c0, c1, sf0, sf1, totals = _fit_left_block(
-                                _times(values, to_operand)
+                            block_peak = _abs(block_peaks[4 * half + 2 * pair + k] * to_operand)
+                            c0, c1, sf0, sf1, totals = _fit_query_with_tables(
+                                _times(values, to_operand),
+                                block_peak,
+                                encoders,
+                                decoders,
                             )
                             norm_out = norm_out + _sum_squares(totals)
                             codes0 += c0
                             codes1 += c1
-                            scales0 = scales0 | (sf0[0] << (8 * (2 * pair + k)))
-                            scales1 = scales1 | (sf1[0] << (8 * (2 * pair + k)))
-                        if valid:
-                            at = dst + 4 * half * 2 + 4 * pair
-                            _store_words(at, codes0)
-                            _store_words(at + HEAD_DIM // 8, codes1)
+                            scales0 = scales0 | (sf0 << (8 * (2 * pair + k)))
+                            scales1 = scales1 | (sf1 << (8 * (2 * pair + k)))
+                        vector = 2 * half + pair
+                        swizzle = in_tile & 7
+                        first_word = out_row + cute.assume((vector ^ swizzle) * 4, divby=4)
+                        second_word = out_row + cute.assume(((vector + 4) ^ swizzle) * 4, divby=4)
+                        _store_query_smem(first_word, codes0)
+                        _store_query_smem(second_word, codes1)
                     # Scale word w of a row holds the bytes of blocks 4 * (w % 2) .. + 3 of the
                     # first (w < 2) or second NVFP4 block of each pair.
-                    q_sf[sf_word + half * ROWS_PER_CTA] = cutlass.select_(valid, scales0, Int32(0))
-                    q_sf[sf_word + (2 + half) * ROWS_PER_CTA] = cutlass.select_(
+                    scales_tile[sf_word + half * ROWS_PER_CTA] = cutlass.select_(
+                        valid, scales0, Int32(0)
+                    )
+                    scales_tile[sf_word + (2 + half) * ROWS_PER_CTA] = cutlass.select_(
                         valid, scales1, Int32(0)
                     )
                     scales0 = Int32(0)
@@ -2598,14 +2767,32 @@ class TefPrepareQueriesMMA(_HeadStatistics):
                 )
                 mult = cute.arch.fmax(_round_even(steps * gain), Float32(1.0))
                 if valid:
-                    q_mult[row * num_heads + head] = mult
+                    q_mult[Int64(row) * num_heads + head] = mult
                 cute.arch.fence_view_async_tmem_load()
                 acc_handle.release()
-                acc_consumer.advance(self.packers)
+                cute.arch.fence_view_async_shared()
+                _sync_warps(output_barrier)
+                if warp % 4 == 0:
+                    cute.copy(out_atom, src_out, dst_out[(None, tile, 0, head)])
+                    with cute.arch.elect_one():
+                        scale_addr = q_sf.iterator + cute.assume(tile_words, divby=4)
+                        cute.arch.inline_ptx(
+                            "cp.async.bulk.global.shared::cta.bulk_group [{$r0}], [{$r1}], {$r2};",
+                            read_only_args=[
+                                Int64(scale_addr.toint()),
+                                Int32(output_scales.toint()),
+                                Int32(q_scales_per_tile * 4),
+                            ],
+                        )
+                    cute.arch.cp_async_bulk_commit_group()
+                    cute.arch.cp_async_bulk_wait_group(0, read=False)
+                _sync_warps(output_barrier)
+                for _ in cutlass.range_constexpr(self.packers):
+                    acc_consumer.advance()
             # Both groups are done with tensor memory before it is freed.
-            pipeline.NamedBarrier(
-                barrier_id=3, num_threads=self.packers * self.group_threads
-            ).arrive_and_wait()
+            _sync_warps(
+                pipeline.NamedBarrier(barrier_id=3, num_threads=self.packers * self.group_threads)
+            )
             tmem.relinquish_alloc_permit()
             tmem.free(tmem_ptr)
 
@@ -3075,24 +3262,206 @@ def _row_sum_tree(values, part: Int32) -> Float32:
     return _sum_tree(sums)
 
 
+def _e4m3_scale_value(byte: Int32) -> Float32:
+    """The value of an E4M3 byte."""
+    return cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .b16 packed, lo, hi;\n"
+        "  .reg .b32 decoded;\n"
+        "  cvt.u16.u32 packed, {$r0};\n"
+        "  cvt.rn.f16x2.e4m3x2 decoded, packed;\n"
+        "  mov.b32 {lo, hi}, decoded;\n"
+        "  cvt.f32.f16 {$w0}, lo;\n"
+        "}",
+        write_only_types=[Float32],
+        read_only_args=[byte],
+    )
+
+
+def _as_fp32_pair(low: Float32, high: Float32):
+    """Two FP32 values as one 64-bit operand of the packed FP32 instructions."""
+    return cute.arch.inline_ptx(
+        "mov.b64 {$w0}, {{$r0}, {$r1}};",
+        write_only_types=[cutlass.Uint64],
+        read_only_args=[low, high],
+    )
+
+
+def _packed_error_program():
+    """PTX that rounds 16 values (operands 0 to 7, packed pairs) to E2M1 under a block scale
+    (operand 8: SF_UNIT / scale, operand 9: scale / SF_UNIT) and returns the squared error of
+    the decoded values, two values per instruction. The error of every value is rounded as in
+    `_sum_squares` of the differences; the sum runs over the even and the odd values
+    separately."""
+    instructions = [
+        "{",
+        "  .reg .b8 code;",
+        "  .reg .b32 halves;",
+        "  .reg .f32 a, b;",
+        "  .reg .b64 scaled, quantized, delta, encoder, decoder, total;",
+        "  mov.b64 encoder, {{$r8}, {$r8}};",
+        "  mov.b64 decoder, {{$r9}, {$r9}};",
+        "  mov.b64 total, 0;",
+    ]
+    for pair in range(8):
+        x = "{$r" + str(pair) + "}"
+        instructions.extend(
+            [
+                f"  mul.rn.f32x2 scaled, {x}, encoder;",
+                "  mov.b64 {a, b}, scaled;",
+                "  cvt.rn.satfinite.e2m1x2.f32 code, b, a;",
+                "  cvt.rn.bf16x2.e2m1x2 halves, code;",
+                "  shl.b32 a, halves, 16;",
+                "  and.b32 b, halves, 0xFFFF0000;",
+                "  mov.b64 quantized, {a, b};",
+                "  mul.rn.f32x2 quantized, quantized, decoder;",
+                f"  sub.rn.f32x2 delta, {x}, quantized;",
+                "  fma.rn.f32x2 total, delta, delta, total;",
+            ]
+        )
+    return "\n".join(
+        instructions
+        + [
+            "  mov.b64 {a, b}, total;",
+            "  add.rn.f32 {$w0}, a, b;",
+            "}",
+        ]
+    )
+
+
+_PACKED_ERROR_PTX = _packed_error_program()
+
+
+def _score_block_pairs(pairs, encoder: Float32, decoder: Float32):
+    """Squared rounding error of the 16 values in `pairs` under a block scale."""
+    return cute.arch.inline_ptx(
+        _PACKED_ERROR_PTX,
+        write_only_types=[Float32],
+        read_only_args=[*pairs, encoder, decoder],
+    )
+
+
+def _key_scale_pair(largest: Float32, first: float, second: float):
+    """448 times the block maximum times each of two scale factors, at least 2**-9: the values
+    whose E4M3 rounding gives the stored scale bytes."""
+    magnitudes = cute.arch.mul_packed_f32x2((largest, largest), (Float32(first), Float32(second)))
+    scaled = cute.arch.mul_packed_f32x2(magnitudes, (Float32(448.0), Float32(448.0)))
+    floor = Float32(2.0**-9)
+    return cute.arch.fmax(scaled[0], floor), cute.arch.fmax(scaled[1], floor)
+
+
+def _key_scale_candidates(largest: Float32, fits):
+    """The E4M3 scale bytes of the five factors `fits` of a block with largest magnitude
+    `largest`: (byte of the first, word of the other four)."""
+    first = largest if fits[0] == 1.0 else largest * Float32(fits[0])
+    first = cute.arch.fmax(first * Float32(448.0), Float32(2.0**-9))
+    lo0, lo1 = _key_scale_pair(largest, fits[1], fits[2])
+    hi0, hi1 = _key_scale_pair(largest, fits[3], fits[4])
+    # The E4M3 conversion saturates at 448, the upper bound of `_scale_of`; the lower bound
+    # also replaces a NaN.
+    return _e4m3_byte(first), _e4m3_word(lo0, lo1, hi0, hi1)
+
+
+def _e2m1_word_code(values):
+    """The code word of `_e2m1_word` alone."""
+    return cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .b8 a0, a1, a2, a3;\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 a0, {$r1}, {$r0};\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 a1, {$r3}, {$r2};\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 a2, {$r5}, {$r4};\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 a3, {$r7}, {$r6};\n"
+        "  mov.b32 {$w0}, {a0, a1, a2, a3};\n"
+        "}",
+        write_only_types=[Int32],
+        read_only_args=list(values),
+    )
+
+
+@cute.jit
+def _fit_block_codes(values, fits, scale_table, largest, decode: cutlass.Constexpr):
+    """The code words and the scale value that `_fit_block` chooses for 16 values with largest
+    magnitude `largest`, the factors tried in a loop: (low word, high word, scale, the decoded
+    values with `decode`, else None). `scale_table` (2, 128) holds, per E4M3 scale byte,
+    SF_UNIT / scale and scale / SF_UNIT."""
+    first, others = _key_scale_candidates(largest, fits)
+    candidates = (cutlass.Uint64(Uint32(others)) << 8) | cutlass.Uint64(first)
+    input_pairs = tuple(_as_fp32_pair(a, b) for a, b in _pairs(values))
+    best_byte = first
+    best_error = Float32(math.inf)
+    for _ in cutlass.range(len(fits), unroll=1):
+        byte = Int32(candidates & cutlass.Uint64(255))
+        coefficients = scale_table[(None, byte)].load()
+        error = _score_block_pairs(input_pairs, coefficients[0], coefficients[1])
+        better = error < best_error
+        best_byte = cutlass.select_(better, byte, best_byte)
+        best_error = cutlass.select_(better, error, best_error)
+        candidates = candidates >> 8
+    # With a NaN among the values no error compares smaller: the first factor stays.
+    scale = _e4m3_scale_value(best_byte)
+    winner = scale_table[(None, best_byte)].load()
+    numbers = _times(values, winner[0])
+    decoded = None
+    if cutlass.const_expr(decode):
+        low, *left = _e2m1_word(numbers[:8])
+        high, *right = _e2m1_word(numbers[8:])
+        decoded = _times(left + right, winner[1])
+    else:
+        low = _e2m1_word_code(numbers[:8])
+        high = _e2m1_word_code(numbers[8:])
+    return low, high, scale, decoded
+
+
+def _e4m3_pair(low: Float32, high: Float32) -> Int32:
+    """Two values as E4M3 bytes (`_e4m3_byte` of each), the first in the low byte."""
+    return cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .b16 packed;\n"
+        "  cvt.rn.satfinite.e4m3x2.f32 packed, {$r1}, {$r0};\n"
+        "  cvt.u32.u16 {$w0}, packed;\n"
+        "}",
+        write_only_types=[Int32],
+        read_only_args=[low, high],
+    )
+
+
+def _scale_magnitude(byte: Int32) -> Int32:
+    """The magnitude of a stored E4M3 scale byte; zero for a NaN."""
+    magnitude = byte & 127
+    return cutlass.select_(magnitude == 127, Int32(0), magnitude)
+
+
+def _fold_scale_sign(byte: Int32) -> Int32:
+    """The sign bits that move the sign of a stored E4M3 scale byte (not a NaN) into the eight
+    E2M1 codes of a word of its block."""
+    negative = cutlass.select_((byte & 127) == 127, Int32(0), byte >> 7)
+    return Int32(Uint32(negative) * Uint32(0x88888888))
+
+
 class TefPrepareBalancedKeys(_HeadStatistics):
     """Packs the key rows of balanced operands for the kernel that takes the key bias in the
     values, ROW_THREADS threads per row. Writes what `TefPrepareFittedKeys(group, key_gain,
-    fits, balanced=True)` writes, bit for bit."""
+    fits, balanced=True)` writes, bit for bit.
+
+    With `packed`, the codes and scales go to the slots of the third version of the attention
+    kernel instead (what its repacking makes of them, bit for bit): `codes` is the slots as
+    words, (H, tiles, PACKED_KV_SLOT / 4), and `scales` gets, per (H, tile), KEY_PARTIALS words
+    of (largest scale byte << 16) | sum of the scale bytes."""
 
     rows_per_cta = ROWS_PER_CTA // ROW_THREADS
 
-    def __init__(self, group: int, key_gain: float, fits: tuple[float, ...]):
+    def __init__(self, group: int, key_gain: float, fits: tuple[float, ...], packed: bool = False):
         self.group = group
         self.key_gain = key_gain
         self.fits = fits
+        self.packed = packed
 
     @cute.jit
     def __call__(
         self,
         k: cute.Tensor,
-        k4: cute.Tensor,
-        k_sf: cute.Tensor,
+        codes: cute.Tensor,
+        scales: cute.Tensor,
         key_bias: cute.Tensor,
         bias_max: cute.Tensor,
         k_mean: cute.Tensor,
@@ -3110,8 +3479,8 @@ class TefPrepareBalancedKeys(_HeadStatistics):
         blocks = (num_rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA * ROW_THREADS
         self.kernel(
             k,
-            k4,
-            k_sf,
+            codes,
+            scales,
             key_bias,
             bias_max,
             k_mean,
@@ -3128,8 +3497,8 @@ class TefPrepareBalancedKeys(_HeadStatistics):
     def kernel(
         self,
         k: cute.Tensor,
-        k4: cute.Tensor,
-        k_sf: cute.Tensor,
+        codes: cute.Tensor,
+        scales: cute.Tensor,
         key_bias: cute.Tensor,
         bias_max: cute.Tensor,
         k_mean: cute.Tensor,
@@ -3152,32 +3521,45 @@ class TefPrepareBalancedKeys(_HeadStatistics):
         s_mean[lane] = k_mean[head * HEAD_DIM + lane]
         s_center[lane] = q_center[head * self.group * HEAD_DIM + lane]
         first, second = _pair_rows(smem, basis, head, 1)
+        scale_table = smem.allocate_tensor(
+            Float32, cute.make_layout((2, 128), stride=(1, 2)), byte_alignment=16
+        )
+        table_byte = cutlass.select_((lane > 0) & (lane < 127), lane, Int32(1))
+        table_scale = _e4m3_scale_value(table_byte)
+        scale_table[(0, lane)] = Float32(SF_UNIT) / table_scale
+        scale_table[(1, lane)] = table_scale * Float32(1.0 / SF_UNIT)
         cute.arch.sync_threads()
         factor_exponent = _pow2_ceil_exponent(cute.arch.fmax(k_max[head], Float32(1e-30)))
         keys_take = self.keys_take(q_max, _float((127 + factor_exponent) << 23), head, self.group)
 
         source_row = cutlass.select_(valid, row, num_rows - 1)
-        values = _load_row_part(k.iterator + (source_row * num_heads + head) * HEAD_DIM, part)
-        centered = []
-        for i in cutlass.range_constexpr(ROW_VALUES):
+        values = _load_row_part(
+            k.iterator + (Int64(source_row) * num_heads + head) * HEAD_DIM, part
+        )
+        centered_pairs = []
+        for i in cutlass.range_constexpr(0, ROW_VALUES, 2):
             c = _row_channel(part, i)
-            transformed = values[i] * first[c] + values[i ^ 1] * second[c]
-            centered.append(transformed - s_mean[c])
+            current = (values[i], values[i + 1])
+            cross = cute.arch.mul_packed_f32x2((current[1], current[0]), (second[c], second[c + 1]))
+            transformed = cute.arch.fma_packed_f32x2(current, (first[c], first[c + 1]), cross)
+            centered = cute.arch.add_packed_f32x2(transformed, (-s_mean[c], -s_mean[c + 1]))
+            centered_pairs.append(centered)
+        centered = _flat(centered_pairs)
         products = []
         for i in cutlass.range_constexpr(ROW_VALUES):
             products.append(centered[i] * s_center[_row_channel(part, i)])
         bias = _row_sum_tree(products, part) * scale
         if valid and part == 0:
-            key_bias[row * num_heads + head] = bias
+            key_bias[Int64(row) * num_heads + head] = bias
         largest = cute.arch.warp_redux_sync(
             cutlass.select_(valid, bias, Float32(-math.inf)), "fmax"
         )
         if lane % 32 == 0:
             cute.arch.atomic_fmax(bias_max.iterator + head, largest)
         rotated = _hadamard_row_part(centered, part)
-        row_exponent = _pow2_ceil_exponent(
-            cute.arch.fmax(_row_max(_max_abs(rotated)), Float32(1e-30))
-        )
+        first_peaks = tuple(_max_abs(rotated[j::2]) for j in range(2))
+        row_peak = _row_max(cute.arch.fmax(first_peaks[0], first_peaks[1]))
+        row_exponent = _pow2_ceil_exponent(cute.arch.fmax(row_peak, Float32(1e-30)))
         to_operand = _float((127 - row_exponent - keys_take - 1) << 23)
         to_stored = _float((127 + row_exponent - factor_exponent) << 23)
         operand = _times(rotated, to_operand)
@@ -3185,43 +3567,80 @@ class TefPrepareBalancedKeys(_HeadStatistics):
         # After the balanced reordering block 2 * part + j holds slots j, j + 2, ..., j + 30.
         for j in cutlass.range_constexpr(2):
             block_values = [operand[2 * m + j] for m in range(SF_VEC)]
-            words0, _, scale0, decoded = _fit_block(block_values, self.fits)
-            rest = _plus_times(block_values, decoded, Float32(-1.0))
-            words1, _, scale1, _ = _fit_block(
-                _plus_times(block_values, rest, Float32(self.key_gain)), self.fits
+            low0, high0, scale0, decoded = _fit_block_codes(
+                block_values,
+                self.fits,
+                scale_table,
+                _abs(first_peaks[j] * to_operand),
+                True,
             )
-            codes0 += words0
-            codes1 += words1
-            bytes0.append(_e4m3_byte(scale0 * to_stored))
-            bytes1.append(_e4m3_byte(scale1 * to_stored))
-        if valid:
-            dst = k4.iterator + (row * num_heads + head) * (HEAD_DIM // 4)
-            _store_words(dst + part * 4, codes0)
-            _store_words(dst + HEAD_DIM // 8 + part * 4, codes1)
+            rest = _plus_times(block_values, decoded, Float32(-1.0))
+            second_values = _plus_times(block_values, rest, Float32(self.key_gain))
+            low1, high1, scale1, _ = _fit_block_codes(
+                second_values,
+                self.fits,
+                scale_table,
+                _max_abs(second_values),
+                False,
+            )
+            codes0 += [low0, high0]
+            codes1 += [low1, high1]
+            stored_scales = _e4m3_pair(scale0 * to_stored, scale1 * to_stored)
+            bytes0.append(stored_scales & 255)
+            bytes1.append(stored_scales >> 8)
+        tiles = (num_rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA
+        in_tile = row % ROWS_PER_CTA
+        tile = row // ROWS_PER_CTA
+        slot = Int64(head) * tiles + tile
         # Scale words as in TefPrepareBalancedQueries.
+        odd = (part & 1) == 1
+        atom = cutlass.select_(odd, 2 + part // 2, part // 2)
+        sf_word = (in_tile % 32) * 4 + in_tile // 32 + atom * ROWS_PER_CTA
+        if cutlass.const_expr(self.packed):
+            # The codes of a row go to the 32-byte swizzled panels of its tile, the sign of
+            # each scale in its block's codes; rows past the last one are zero.
+            base = slot * (PACKED_KV_SLOT // 4)
+            code_offset = (part // 2) * 1024 + in_tile * 8 + ((part & 1) ^ ((in_tile >> 2) & 1)) * 4
+            for j in cutlass.range_constexpr(4):
+                code0 = codes0[j] ^ _fold_scale_sign(bytes0[j // 2])
+                code1 = codes1[j] ^ _fold_scale_sign(bytes1[j // 2])
+                codes0[j] = cutlass.select_(valid, code0, Int32(0))
+                codes1[j] = cutlass.select_(valid, code1, Int32(0))
+            _store_words(codes.iterator + base + code_offset, codes0)
+            _store_words(codes.iterator + base + code_offset + 2048, codes1)
+            for j in cutlass.range_constexpr(2):
+                bytes0[j] = cutlass.select_(valid, _scale_magnitude(bytes0[j]), Int32(0))
+                bytes1[j] = cutlass.select_(valid, _scale_magnitude(bytes1[j]), Int32(0))
+        else:
+            if valid:
+                dst = codes.iterator + (Int64(row) * num_heads + head) * (HEAD_DIM // 4)
+                _store_words(dst + part * 4, codes0)
+                _store_words(dst + HEAD_DIM // 8 + part * 4, codes1)
         mine0 = bytes0[0] | (bytes0[1] << 8)
         mine1 = bytes1[0] | (bytes1[1] << 8)
         other0 = cute.arch.shuffle_sync_bfly(mine0, offset=1)
         other1 = cute.arch.shuffle_sync_bfly(mine1, offset=1)
-        odd = (part & 1) == 1
         word = cutlass.select_(odd, other1 | (mine1 << 16), mine0 | (other0 << 16))
-        atom = cutlass.select_(odd, 2 + part // 2, part // 2)
-        tiles = (num_rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA
-        in_tile = row % ROWS_PER_CTA
-        sf_word = (
-            head * tiles * (ROWS_PER_CTA * 4)
-            + (row // ROWS_PER_CTA) * (ROWS_PER_CTA * 4)
-            + (in_tile % 32) * 4
-            + in_tile // 32
-        )
-        k_sf[sf_word + atom * ROWS_PER_CTA] = cutlass.select_(valid, word, Int32(0))
+        if cutlass.const_expr(self.packed):
+            codes[base + PACKED_K_SCALES // 4 + sf_word] = word
+            local_peak = max(max(bytes0[0], bytes0[1]), max(bytes1[0], bytes1[1]))
+            local_sum = bytes0[0] + bytes0[1] + bytes1[0] + bytes1[1]
+            peak = cute.arch.warp_redux_sync(local_peak, "max")
+            total = cute.arch.warp_redux_sync(local_sum, "add")
+            if lane % 32 == 0:
+                scales[slot * KEY_PARTIALS + in_tile // (ROWS_PER_CTA // KEY_PARTIALS)] = (
+                    peak << 16
+                ) | total
+        else:
+            scales[slot * (ROWS_PER_CTA * 4) + sf_word] = cutlass.select_(valid, word, Int32(0))
 
 
 class TefPrepareWeightedLargest:
     """Per KV head and channel, raises the value scale (FP32 (H, 128), set to its floor
     beforehand) to the largest magnitude of the values times their key's weight factor
-    exp(bias - largest bias). One CTA per LARGEST_ROWS keys, one thread per channel; the first
-    LARGEST_ROWS threads also compute the keys' weight factors."""
+    exp(bias - largest bias). One CTA per ROWS_PER_CTA keys: thread t reads the
+    LARGEST_CHANNELS channels from (t % 16) * LARGEST_CHANNELS on of LARGEST_ROWS keys, and
+    every thread computes one key's weight factor."""
 
     @cute.jit
     def __call__(
@@ -3234,9 +3653,9 @@ class TefPrepareWeightedLargest:
         stream: cuda.CUstream,
     ):
         num_rows, num_heads = problem_size
-        chunks = (num_rows + LARGEST_ROWS - 1) // LARGEST_ROWS
+        chunks = (num_rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA
         self.kernel(v, key_bias, bias_max, v_scale, num_rows, num_heads).launch(
-            grid=[chunks, num_heads, 1], block=[HEAD_DIM, 1, 1], stream=stream
+            grid=[chunks, num_heads, 1], block=[ROWS_PER_CTA, 1, 1], stream=stream
         )
 
     @cute.kernel
@@ -3249,28 +3668,57 @@ class TefPrepareWeightedLargest:
         num_rows: Int32,
         num_heads: Int32,
     ):
-        channel, _, _ = cute.arch.thread_idx()
+        lane, _, _ = cute.arch.thread_idx()
         chunk, head, _ = cute.arch.block_idx()
-        first = chunk * LARGEST_ROWS
-        last = first + LARGEST_ROWS
+        groups = HEAD_DIM // LARGEST_CHANNELS
+        group = lane % groups
+        first = chunk * ROWS_PER_CTA
+        last = first + ROWS_PER_CTA
         last = cutlass.select_(last > num_rows, num_rows, last)
         smem = utils.SmemAllocator()
-        s_weight = smem.allocate_tensor(Float32, cute.make_layout(LARGEST_ROWS), byte_alignment=16)
-        if channel < LARGEST_ROWS:
-            # Rows past the last one weigh nothing (their values are those of the last row).
-            row = cutlass.select_(first + channel < last, first + channel, last - 1)
-            weight = cute.math.exp(key_bias[row * num_heads + head] - bias_max[head])
-            s_weight[channel] = cutlass.select_(first + channel < last, weight, Float32(0.0))
+        s_weight = smem.allocate_tensor(Float32, cute.make_layout(ROWS_PER_CTA), byte_alignment=16)
+        s_largest = smem.allocate_tensor(
+            Float32, cute.make_layout(ROWS_PER_CTA // 32 * HEAD_DIM), byte_alignment=16
+        )
+        # Rows past the last one weigh nothing (their values are those of the last row).
+        row = cutlass.select_(first + lane < last, first + lane, last - 1)
+        weight = cute.math.exp(key_bias[Int64(row) * num_heads + head] - bias_max[head])
+        s_weight[lane] = cutlass.select_(first + lane < last, weight, Float32(0.0))
         cute.arch.sync_threads()
-        # Every load of the chunk in flight at once.
-        values = []
+        # Every load of the thread in flight at once.
+        own = lane // groups * LARGEST_ROWS
+        loaded = []
         for j in cutlass.range_constexpr(LARGEST_ROWS):
-            row = cutlass.select_(first + j < last, first + j, last - 1)
-            values.append(Float32(v[(row * num_heads + head) * HEAD_DIM + channel]))
-        largest = Float32(0.0)
+            row = cutlass.select_(first + own + j < last, first + own + j, last - 1)
+            r_in = cute.make_rmem_tensor(LARGEST_CHANNELS, cutlass.BFloat16)
+            r_in.store(
+                _gmem(
+                    v.iterator
+                    + (Int64(row) * num_heads + head) * HEAD_DIM
+                    + group * LARGEST_CHANNELS,
+                    cutlass.BFloat16,
+                    LARGEST_CHANNELS,
+                ).load()
+            )
+            loaded.append(r_in)
+        largest = [Float32(0.0)] * LARGEST_CHANNELS
         for j in cutlass.range_constexpr(LARGEST_ROWS):
-            largest = cute.arch.fmax(largest, _abs(values[j] * s_weight[j]))
-        cute.arch.atomic_fmax(v_scale.iterator + head * HEAD_DIM + channel, largest)
+            weight = s_weight[own + j]
+            for c in cutlass.range_constexpr(LARGEST_CHANNELS):
+                largest[c] = cute.arch.fmax(largest[c], _abs(Float32(loaded[j][c]) * weight))
+        # The two threads of a warp with the same channels, then the warps.
+        for c in cutlass.range_constexpr(LARGEST_CHANNELS):
+            largest[c] = cute.arch.fmax(
+                largest[c], cute.arch.shuffle_sync_bfly(largest[c], offset=groups)
+            )
+        if lane % 32 < groups:
+            for c in cutlass.range_constexpr(LARGEST_CHANNELS):
+                s_largest[lane // 32 * HEAD_DIM + group * LARGEST_CHANNELS + c] = largest[c]
+        cute.arch.sync_threads()
+        total = Float32(0.0)
+        for warp in cutlass.range_constexpr(ROWS_PER_CTA // 32):
+            total = cute.arch.fmax(total, s_largest[warp * HEAD_DIM + lane])
+        cute.arch.atomic_fmax(v_scale.iterator + head * HEAD_DIM + lane, total)
 
 
 class TefPrepareValueTiles:
@@ -3360,3 +3808,238 @@ class TefPrepareValueTiles:
                 byte = cutlass.select_(second, byte1, byte0)
                 bytes_.append(cutlass.select_(digits, byte, Int32(0)))
             _store_words(dst, _words(bytes_))
+
+
+@cute.struct
+class _ValueTileStorage:
+    ready: cutlass.Int64
+    gain: cute.struct.MemRange[Float32, ROWS_PER_CTA]
+    to_units: cute.struct.MemRange[Float32, HEAD_DIM]
+    data: cute.struct.Align[cute.struct.MemRange[cutlass.BFloat16, ROWS_PER_CTA * HEAD_DIM], 1024]
+    encoded: cute.struct.Align[
+        cute.struct.MemRange[cutlass.Uint8, PACKED_V_ROWS * ROWS_PER_CTA], 16
+    ]
+
+
+def _bf16_pair_values(packed):
+    """The two BF16 values of a 32-bit word as FP32, the low one first."""
+    return (_float(Int32(packed << 16)), _float(Int32(packed & Uint32(0xFFFF0000))))
+
+
+def _zero_e4m3_nans(word):
+    """A word of four E4M3 bytes with its NaNs (0x7F and 0xFF) replaced by zero."""
+    word = Uint32(word)
+    invalid = ((word & Uint32(0x7F7F7F7F)) + Uint32(0x01010101)) & Uint32(0x80808080)
+    return word & ~((invalid >> 7) * Uint32(0xFF))
+
+
+def _value_fragment(low_rows, high_rows, gain0, gain1, scale0, scale1):
+    """Four E4M3 bytes of the value tiles: two channels (to-unit factors `scale0`, `scale1`) of
+    two keys (weight factors `gain0`, `gain1`), each key's two BF16 values in one word."""
+    low = cute.arch.mul_packed_f32x2(_bf16_pair_values(low_rows), (gain0, gain0))
+    high = cute.arch.mul_packed_f32x2(_bf16_pair_values(high_rows), (gain1, gain1))
+    first = cute.arch.mul_packed_f32x2(low, (scale0, scale1))
+    second = cute.arch.mul_packed_f32x2(high, (scale0, scale1))
+    return _zero_e4m3_nans(_e4m3_word(first[0], first[1], second[0], second[1]))
+
+
+class TefPreparePackedValueTiles:
+    """The value rows of the slots of the third version of the attention kernel, and the key
+    bound word of every slot: what its repacking makes of the tiles of `TefPrepareValueTiles`
+    and of the key scales, bit for bit. One CTA per (KV head, 128-key tile) loads the tile's
+    BF16 values in bulk, encodes them from shared memory and stores its PACKED_V_ROWS rows of
+    128 bytes (128-byte swizzled) in bulk."""
+
+    threads = 256
+
+    @cute.jit
+    def __call__(
+        self,
+        v: cute.Tensor,
+        packed: cute.Tensor,
+        key_partials: cute.Tensor,
+        bound: cute.Tensor,
+        key_bias: cute.Tensor,
+        bias_max: cute.Tensor,
+        v_scale: cute.Tensor,
+        problem_size: tuple[Int32, Int32],
+        first_bound: Int32,
+        stream: cuda.CUstream,
+    ):
+        """v: BF16 (S, H, 128); packed: the slots as words (H, tiles, PACKED_KV_SLOT / 4);
+        key_partials: (H, tiles, KEY_PARTIALS) words of `TefPrepareBalancedKeys(packed=True)`;
+        bound: Int32, the words of the (H, tiles) slots from index `first_bound` on."""
+        num_rows, num_heads = problem_size
+        tile_shape = (ROWS_PER_CTA, HEAD_DIM)
+        smem_layout = cute.tile_to_shape(
+            tcgen05.make_smem_layout_atom(tcgen05.SmemLayoutAtomKind.K_SW128, cutlass.BFloat16),
+            tile_shape,
+            (0, 1),
+        )
+        gmem = cute.make_tensor(
+            v.iterator,
+            cute.make_layout(
+                (num_rows, HEAD_DIM, num_heads), stride=(num_heads * HEAD_DIM, 1, HEAD_DIM)
+            ),
+        )
+        atom, tiled = cpasync.make_tiled_tma_atom(
+            cpasync.CopyBulkTensorTileG2SOp(), gmem, smem_layout, tile_shape
+        )
+        tiles = (num_rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA
+        self.kernel(
+            atom,
+            tiled,
+            smem_layout,
+            packed,
+            key_partials,
+            bound,
+            key_bias,
+            bias_max,
+            v_scale,
+            num_rows,
+            num_heads,
+            tiles,
+            first_bound,
+        ).launch(grid=[tiles, num_heads, 1], block=[self.threads, 1, 1], stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        load_atom: cute.CopyAtom,
+        tiled: cute.Tensor,
+        smem_layout: cute.ComposedLayout,
+        packed: cute.Tensor,
+        key_partials: cute.Tensor,
+        bound: cute.Tensor,
+        key_bias: cute.Tensor,
+        bias_max: cute.Tensor,
+        v_scale: cute.Tensor,
+        num_rows: Int32,
+        num_heads: Int32,
+        tiles: Int32,
+        first_bound: Int32,
+    ):
+        tile, head, _ = cute.arch.block_idx()
+        slot = Int64(head) * tiles + tile
+        tid, _, _ = cute.arch.thread_idx()
+        warp = cute.arch.warp_idx()
+        lane = tid % 32
+        storage = utils.SmemAllocator().allocate(_ValueTileStorage)
+        data = storage.data.data_ptr()
+        encoded = storage.encoded.data_ptr()
+        ready = storage.ready.ptr
+        gain = storage.gain.get_tensor(cute.make_layout(ROWS_PER_CTA))
+        to_units = storage.to_units.get_tensor(cute.make_layout(HEAD_DIM))
+        out_bytes = storage.encoded.get_tensor(cute.make_layout(PACKED_V_ROWS * ROWS_PER_CTA))
+        if tid == 0:
+            cute.arch.mbarrier_init(ready, 1)
+        cute.arch.sync_threads()
+        if warp == 0:
+            smem = cute.make_tensor(
+                cute.recast_ptr(data, smem_layout.inner, dtype=cutlass.BFloat16),
+                smem_layout.outer,
+            )
+            gmem = cute.flat_divide(tiled, (ROWS_PER_CTA, HEAD_DIM))
+            smem_view, gmem_view = cpasync.tma_partition(
+                load_atom,
+                0,
+                cute.make_layout(1),
+                cute.group_modes(smem, 0, 2),
+                cute.group_modes(gmem, 0, 2),
+            )
+            with cute.arch.elect_one():
+                cute.arch.mbarrier_arrive_and_expect_tx(ready, ROWS_PER_CTA * HEAD_DIM * 2)
+            # Rows past the last key load as zeros.
+            cute.copy(load_atom, gmem_view[None, tile, 0, head], smem_view, tma_bar_ptr=ready)
+            # The key bound of the tile: its largest scale byte above a rank among the tiles
+            # of its head (the quantized sum of its scale bytes for these tile counts).
+            partial = Int32(0)
+            if lane < KEY_PARTIALS:
+                partial = key_partials[slot * KEY_PARTIALS + lane]
+            peak = cute.arch.warp_redux_sync(partial >> 16, "max")
+            total = cute.arch.warp_redux_sync(partial & 0xFFFF, "add")
+            if lane == 0:
+                lower = Int32(0xFFFFFF) - tile
+                if 16 <= tiles and tiles <= 128:
+                    lower = ((total >> 2) << 8) | (255 - tile)
+                bound[first_bound + slot] = (peak << 24) | lower
+        if tid < ROWS_PER_CTA:
+            row = tile * ROWS_PER_CTA + tid
+            weight = Float32(0.0)
+            if row < num_rows:
+                weight = cute.math.exp(key_bias[Int64(row) * num_heads + head] - bias_max[head])
+            gain[tid] = weight
+            to_units[tid] = Float32(V8_SCALE) / v_scale[head * HEAD_DIM + tid]
+            # Rows HEAD_DIM and HEAD_DIM + 1: the two digits of the key's weight factor.
+            target = weight * Float32(V8_SCALE)
+            first, decoded = _e4m3_digit(target)
+            second, _ = _e4m3_digit(target - decoded)
+            vec = tid // 16
+            byte = tid % 16
+            first_offset = HEAD_DIM * ROWS_PER_CTA + 16 * vec + byte
+            second_offset = (HEAD_DIM + 1) * ROWS_PER_CTA + 16 * (vec ^ 1) + byte
+            out_bytes[first_offset] = cutlass.Uint8(_zero_e4m3_nans(first))
+            out_bytes[second_offset] = cutlass.Uint8(_zero_e4m3_nans(second))
+        # The rows behind the digits are zero (a swizzle only permutes them): a word each.
+        if tid < (PACKED_V_ROWS - HEAD_DIM - 2) * ROWS_PER_CTA // 4:
+            zero_words = cute.make_tensor(
+                cute.recast_ptr(encoded, dtype=Uint32),
+                cute.make_layout(PACKED_V_ROWS * ROWS_PER_CTA // 4),
+            )
+            zero_words[(HEAD_DIM + 2) * ROWS_PER_CTA // 4 + tid] = Uint32(0)
+
+        cute.arch.mbarrier_wait(ready, 0)
+        cute.arch.sync_threads()
+        # Warp w encodes channels 16 w .. 16 w + 15, 16 keys at a time: a matrix load gives
+        # each thread two channels of two keys for each of two 8-channel segments, a matrix
+        # store transposes them to 16 keys of 16 channel rows.
+        pair_channel = warp * 16 + (lane % 4) * 2
+        units0, units1 = to_units[pair_channel], to_units[pair_channel + 1]
+        units2, units3 = to_units[pair_channel + 8], to_units[pair_channel + 9]
+        # Lanes 0 to 15 give the row addresses of the first segment, lanes 16 to 31 those of
+        # the second one.
+        address_column = warp * 16 + (lane // 16) * 8
+        store_channel = warp * 16 + lane % 16
+        for vec in cutlass.range_constexpr(ROWS_PER_CTA // 16):
+            address_row = vec * 16 + lane % 16
+            input_index = cute.crd2idx((address_row, address_column), smem_layout.outer)
+            input_byte = Int32(input_index) * 2
+            input_byte = input_byte ^ (((input_byte >> 7) & 7) << 4)
+            source = Int32(data.toint()) + input_byte
+            low0, high0, low1, high1 = cute.arch.inline_ptx(
+                "ldmatrix.sync.aligned.m8n8.x4.shared::cta.b16 "
+                "{{$w0}, {$w1}, {$w2}, {$w3}}, [{$r0}];",
+                write_only_types=[Uint32] * 4,
+                read_only_args=[source],
+            )
+            row0 = vec * 16 + lane // 4
+            row1 = row0 + 8
+            gain0, gain1 = gain[row0], gain[row1]
+            fp8_0 = _value_fragment(low0, high0, gain0, gain1, units0, units1)
+            fp8_1 = _value_fragment(low1, high1, gain0, gain1, units2, units3)
+            # Lanes 0 to 7 give the addresses of the first eight channel rows, lanes 8 to 15
+            # those of the next eight.
+            target = (
+                Int32(encoded.toint())
+                + store_channel * ROWS_PER_CTA
+                + 16 * (vec ^ (store_channel % 8))
+            )
+            cute.arch.inline_ptx(
+                "stmatrix.sync.aligned.m16n8.x2.trans.shared::cta.b8 [{$r0}], {{$r1}, {$r2}};",
+                read_only_args=[target, fp8_0, fp8_1],
+            )
+        cute.arch.fence_view_async_shared()
+        cute.arch.sync_threads()
+        if tid == 0:
+            offset = slot * (PACKED_KV_SLOT // 4) + PACKED_V_OFFSET // 4
+            out = packed.iterator + cute.assume(offset, divby=4)
+            cute.arch.inline_ptx(
+                "cp.async.bulk.global.shared::cta.bulk_group [{$r0}], [{$r1}], {$r2};",
+                read_only_args=[
+                    Int64(out.toint()),
+                    Int32(encoded.toint()),
+                    Int32(PACKED_V_ROWS * ROWS_PER_CTA),
+                ],
+            )
+            cute.arch.cp_async_bulk_commit_group()
+            cute.arch.cp_async_bulk_wait_group(0, read=False)

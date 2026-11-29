@@ -64,6 +64,9 @@ if _cute_dsl_import_error is None:
         tail_config,
     )
 
+    if fmha_tef_prepare.PACKED_KV_SLOT != PACKED_KV_SLOT:
+        raise ImportError("The TEF preparation and attention kernels disagree on the K/V slot.")
+
 TILE = 128
 HEAD_DIM = 128
 SF_VEC = 16
@@ -350,9 +353,11 @@ class TefInputs:
     value channels over the keys, then the two digits of the keys' weight factors and zero
     rows; keys >= S_k are zero. The scores take no bias.
 
-    packed_kv and kv_bound (from `tef_pack_v3`, inputs of the third version of the kernel):
-    per (batch, KV head, 128-key tile) a slot of PACKED_KV_SLOT bytes with that tile's K codes,
-    K scales and value rows, and per (batch, KV head) the largest K scale byte (int32).
+    packed_kv and kv_bound (from `tef_pack_v3` or `tef_prepare(..., v3=True)`, inputs of the
+    third version of the kernel): per (batch, KV head, 128-key tile) a slot of PACKED_KV_SLOT
+    bytes with that tile's K codes, K scales and value rows, and the key bound word of the slot
+    (int32). The third version reads K and V from them only: `tef_prepare(..., v3=True)` leaves
+    one-byte placeholders in k4, k_sf and v4.
     """
 
     q: torch.Tensor
@@ -780,7 +785,19 @@ def cute_dsl_fmha_tef_fwd(
     if v3 and not (
         v2 and inputs.bias_in_values and inputs.balanced and inputs.packed_kv is not None
     ):
-        raise ValueError("The third version takes inputs from `tef_pack_v3` only.")
+        raise ValueError(
+            "The third version takes inputs from `tef_pack_v3` or `tef_prepare(..., v3=True)` only."
+        )
+    if v3:
+        tiles = -(-num_keys // TILE)
+        for name, tensor, dtype, size in (
+            ("packed_kv", inputs.packed_kv, torch.uint8, batch * heads_k * tiles * PACKED_KV_SLOT),
+            ("kv_bound", inputs.kv_bound, torch.int32, batch * heads_k * tiles),
+        ):
+            if tensor.dtype != dtype or tensor.numel() != size or tensor.device != o.device:
+                raise ValueError(
+                    f"{name}: expected {dtype} of {size} elements on the output device."
+                )
     expected = {
         "q": (inputs.q, torch.bfloat16, (batch, num_queries, heads_q, HEAD_DIM)),
         "k": (inputs.k, torch.bfloat16, (batch, num_keys, heads_k, ORIG_PITCH)),
@@ -819,8 +836,16 @@ def cute_dsl_fmha_tef_fwd(
         # No bias product: the kernel does not read its operands.
         for name in ("q_seed", "k_bias16"):
             del expected[name]
+    if v3:
+        # K and V come from the packed slots.
+        for name in ("k4", "k_sf", "v4"):
+            del expected[name]
     for name, (tensor, dtype, shape) in expected.items():
-        if tensor.dtype != dtype or tuple(tensor.flatten(len(shape) - 1).shape) != shape:
+        if (
+            tensor.dtype != dtype
+            or tensor.dim() < len(shape)
+            or tuple(tensor.flatten(len(shape) - 1).shape) != shape
+        ):
             raise ValueError(
                 f"{name}: expected {dtype} {shape}, got {tensor.dtype} {tuple(tensor.shape)}."
             )
@@ -1102,8 +1127,9 @@ def tef_prepare(
     its fields for the original rows, which this variant of the attention kernel does not
     read. With `balanced` (and `bias_in_values`) the operands are those of
     `tef_produce(..., balanced=True)`. With `v3` (and `bias_in_values`) they are balanced
-    whatever `balanced` says, and the result also holds the operands of the third version
-    (`tef_pack_v3`).
+    whatever `balanced` says and K and V are written in the layout of the third version only
+    (`packed_kv` and `kv_bound` as from `tef_pack_v3`; `k4`, `k_sf` and `v4` are one-byte
+    placeholders).
     """
     _check_cute_runtime_available()
     if v3 and not bias_in_values:
@@ -1137,10 +1163,14 @@ def tef_prepare(
     q_sf = empty((batch, heads_q, queries_padded * 2 * HEAD_DIM // SF_VEC), torch.uint8)
     q_mult = empty((batch, num_queries, heads_q), torch.float32)
     q_seed = empty((batch, num_queries, heads_q, SEED_WIDTH), torch.bfloat16)
-    k4 = empty((batch, num_keys, heads_k, HEAD_DIM), torch.uint8)
-    k_sf = empty((batch, heads_k, keys_padded * 2 * HEAD_DIM // SF_VEC), torch.uint8)
+    if v3:
+        # The third version reads K and V from the packed slots.
+        k4 = k_sf = v4 = empty((1,), torch.uint8)
+    else:
+        k4 = empty((batch, num_keys, heads_k, HEAD_DIM), torch.uint8)
+        k_sf = empty((batch, heads_k, keys_padded * 2 * HEAD_DIM // SF_VEC), torch.uint8)
+        v4 = empty((batch, num_keys, heads_k, HEAD_DIM), torch.uint8)
     k_bias16 = empty((batch, heads_q, keys_padded, SEED_WIDTH), torch.bfloat16)
-    v4 = empty((batch, num_keys, heads_k, HEAD_DIM), torch.uint8)
     v_scale = empty((batch, heads_k, HEAD_DIM), torch.float32)
     q_sums = empty((heads_q, query_chunks, HEAD_DIM), torch.float32)
     k_sums = empty((heads_k, key_chunks, HEAD_DIM), torch.float32)
@@ -1166,7 +1196,8 @@ def tef_prepare(
         # The bias of every key and the largest one of each KV head; the value tiles.
         key_bias = empty((num_keys, heads_k), torch.float32)
         bias_max = empty((heads_k,), torch.float32)
-        v4 = empty((batch, heads_k, HEAD_DIM + SUM_ROWS, keys_padded), torch.uint8)
+        if not v3:
+            v4 = empty((batch, heads_k, HEAD_DIM + SUM_ROWS, keys_padded), torch.uint8)
         unused_rows = empty((SEED_WIDTH,), torch.bfloat16)
         # Balanced operands: the query statistics read every `step`-th query.
         step = -(-num_queries // QUERY_SAMPLES) if balanced else 1
@@ -1189,8 +1220,8 @@ def tef_prepare(
             queries_on_tensor_cores = query_tiles_per_cta >= QUERY_PACK_MIN_TILES
         key = (group, _get_gpu_arch(device), True, balanced, v3, queries_on_tensor_cores)
         kernels = _PREPARE_CACHE.get(key)
-        # Once the centers are known, the keys and the values (and their repacking) depend on
-        # nothing the queries produce: they run on a second stream, joined before returning.
+        # Once the centers are known, the keys and the values depend on nothing the queries
+        # produce: they run on a second stream, joined before returning.
         main_stream = torch.cuda.current_stream(device)
         side = _side_stream(device)
         side_stream = cuda_driver.CUstream(side.cuda_stream)
@@ -1216,6 +1247,10 @@ def tef_prepare(
             bias_ends = empty((heads_k, 2), torch.float32)
         if v3:
             packed_kv, kv_bound = _packed_kv_buffers(batch, num_keys, heads_k, device)
+            # Per (KV head, tile), what the key packing knows of the tile's key bound.
+            key_partials = empty(
+                (heads_k, keys_padded // TILE, fmha_tef_prepare.KEY_PARTIALS), torch.int32
+            )
         for b in range(batch):
             q_size, k_size = (num_queries, heads_q), (num_keys, heads_k)
             sampled_size = (sampled, heads_q)
@@ -1346,7 +1381,7 @@ def tef_prepare(
                     "keys",
                     (
                         lambda: fmha_tef_prepare.TefPrepareBalancedKeys(
-                            group, PAIR_KEY_GAIN, KEY_SCALE_FITS
+                            group, PAIR_KEY_GAIN, KEY_SCALE_FITS, packed=v3
                         )
                     )
                     if balanced
@@ -1357,8 +1392,9 @@ def tef_prepare(
                     ),
                     (
                         _cute_view(k[b]),
-                        words(k4[b]),
-                        words(k_sf[b]),
+                        # With `v3` the keys go straight to the slots of this batch element.
+                        words(packed_kv.view(batch, -1)[b] if v3 else k4[b]),
+                        _cute_view(key_partials) if v3 else words(k_sf[b]),
                         *bias,
                         _cute_view(k_mean),
                         _cute_view(q_mean),
@@ -1376,8 +1412,22 @@ def tef_prepare(
                 ),
                 (
                     "values",
-                    lambda: fmha_tef_prepare.TefPrepareValueTiles(),
+                    (lambda: fmha_tef_prepare.TefPreparePackedValueTiles())
+                    if v3
+                    else (lambda: fmha_tef_prepare.TefPrepareValueTiles()),
                     (
+                        _cute_view(v[b]),
+                        words(packed_kv.view(batch, -1)[b]),
+                        _cute_view(key_partials),
+                        _cute_view(kv_bound),
+                        *bias,
+                        _cute_view(v_scale[b]),
+                        k_size,
+                        cute_typing.Int32(b * heads_k * (keys_padded // TILE)),
+                        side_stream,
+                    )
+                    if v3
+                    else (
                         _cute_view(v[b]),
                         words(v4[b]),
                         *bias,
@@ -1464,7 +1514,6 @@ def tef_prepare(
             balanced=balanced,
         )
         if v3:
-            _launch_pack_kv(prepared, packed_kv, kv_bound, side)
             # The query tail is packed on the stream of the queries.
             packed_q4, packed_qsf = _pack_query_tail(q4, q_sf, heads_k, main_stream)
             prepared = replace(
