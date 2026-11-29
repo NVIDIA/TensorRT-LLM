@@ -372,12 +372,12 @@ class AttentionConfig(StrictBaseModel):
         # PrimTS serves the per-tensor FP8 recipes on Blackwell (TLLM_FMHA_LIBS=+prims_ts).
         PRIMSTS_RECIPES = {
             100: {
-                ("bf16", "fp8", 0),
-                ("fp8", "fp8", 0),
+                ("bf16", "fp8", (0, 0, 0)),
+                ("fp8", "fp8", (0, 0, 0)),
             },
             103: {
-                ("bf16", "fp8", 0),
-                ("fp8", "fp8", 0),
+                ("bf16", "fp8", (0, 0, 0)),
+                ("fp8", "fp8", (0, 0, 0)),
             },
         }
         # VC-Attention runs on the PrimTS FMHA library of these GPUs; VCAttentionConfig names its
@@ -385,21 +385,21 @@ class AttentionConfig(StrictBaseModel):
         VC_ATTENTION_SM_VERSIONS = (100, 103)
         # Other recipes verify the hardware at corresponding backend implementations.
         CUDNN_RECIPES = {
-            ("fp8", "fp8", 0),
-            ("mxfp8", "mxfp8", 0),
+            ("fp8", "fp8", (0, 0, 0)),
+            ("mxfp8", "mxfp8", (0, 0, 0)),
         }
         CUTEDSL_RECIPES = {
-            ("bf16", "fp8", 0),
-            ("fp8", "fp8", 0),
-            ("mxfp8", "fp8", 0),
-            ("mxfp8", "fp8", 1),
-            ("nvfp4", "fp8", 0),
-            ("nvfp4", "fp8", 1),
+            ("bf16", "fp8", (0, 0, 0)),
+            ("fp8", "fp8", (0, 0, 0)),
+            ("mxfp8", "fp8", (0, 0, 0)),
+            ("mxfp8", "fp8", (0, 0, 1)),
+            ("nvfp4", "fp8", (0, 0, 0)),
+            ("nvfp4", "fp8", (0, 0, 1)),
         }
         FLASHINFER_RECIPES = {
-            ("mxfp8", "fp8", 0),
-            ("nvfp4", "fp8", 0),
-            ("nvfp4", "nvfp4", 0),
+            ("mxfp8", "fp8", (0, 0, 0)),
+            ("nvfp4", "fp8", (0, 0, 0)),
+            ("nvfp4", "nvfp4", (0, 0, 0)),
         }
 
         if self.quant_attention_config is None:
@@ -461,38 +461,42 @@ class AttentionConfig(StrictBaseModel):
                     f"attention output and run on SM100 and SM103 only; got SM{sm_version}."
                 )
             return self
-        recipe = (q_config.qk_dtype, q_config.v_dtype, q_config.v_block_size)
+        # A recipe given by its dtypes has no Q/K block sizes; the tables keep the block-size
+        # triple of the guide.
+        recipe = (q_config.qk_dtype, q_config.v_dtype, (0, 0, q_config.v_block_size))
         if self.backend == "TRTLLM":
             sm_version = get_sm_version()
             recipes = PRIMSTS_RECIPES.get(sm_version, set())
             if recipe not in recipes:
                 raise ValueError(
                     f"Unsupported quant_attention_config={self.quant_attention_config!r} "
-                    f"for backend='TRTLLM'. Supported PrimTS recipes on this device "
-                    f"(qk_dtype, v_dtype, v_block_size): {sorted(recipes)}. SageAttention is "
-                    f"selected by algorithm='sage_attention'."
+                    f"for backend='TRTLLM'. Supported PrimTS recipes on this device: "
+                    f"{sorted(recipes)}. SageAttention is selected by algorithm='sage_attention'."
                 )
         elif self.backend == "CUTEDSL":
             if recipe not in CUTEDSL_RECIPES:
                 raise ValueError(
                     f"Unsupported quant_attention_config={self.quant_attention_config!r} "
                     f"for backend='CUTEDSL'. Supported recipes "
-                    f"(qk_dtype, v_dtype, v_block_size): {sorted(CUTEDSL_RECIPES)}."
+                    f"(qk_dtype, v_dtype, (q_block, k_block, v_block)): "
+                    f"{sorted(CUTEDSL_RECIPES)}."
                 )
         elif self.backend == "CUDNN":
             if recipe not in CUDNN_RECIPES:
                 raise ValueError(
                     f"Unsupported quant_attention_config={self.quant_attention_config!r} "
                     f"for backend='CUDNN'. Supported recipes "
-                    f"(qk_dtype, v_dtype, v_block_size): {sorted(CUDNN_RECIPES)}. Omit "
-                    f"quant_attention_config to run unquantized attention."
+                    f"(qk_dtype, v_dtype, (q_block, k_block, v_block)): "
+                    f"{sorted(CUDNN_RECIPES)}. Omit quant_attention_config to run "
+                    f"unquantized attention."
                 )
         elif self.backend == "FLASHINFER":
             if recipe not in FLASHINFER_RECIPES:
                 raise ValueError(
                     f"Unsupported quant_attention_config={self.quant_attention_config!r} "
                     f"for backend='FLASHINFER'. Supported recipes "
-                    f"(qk_dtype, v_dtype, v_block_size): {sorted(FLASHINFER_RECIPES)}."
+                    f"(qk_dtype, v_dtype, (q_block, k_block, v_block)): "
+                    f"{sorted(FLASHINFER_RECIPES)}."
                 )
         else:
             raise ValueError(

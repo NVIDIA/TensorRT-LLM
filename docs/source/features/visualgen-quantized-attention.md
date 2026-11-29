@@ -71,14 +71,14 @@ After a recipe meets the quality target, benchmark its end-to-end throughput wit
 |---|---|---|---|
 | `qk_dtype` | `"bf16" \| "int8" \| "fp8" \| "mxfp8" \| "nvfp4"` | `"bf16"` | Q/K element format for BMM1. `bf16` leaves Q/K unquantized. |
 | `v_dtype` | `"fp8" \| "mxfp8" \| "nvfp4"` | `"fp8"` | V element or block-scaled format for BMM2. |
+| `q_block_size` | int ≥ 0 | `1` | Q tokens per SageAttention quantization block. `SageAttentionConfig`, and `VCAttentionConfig`, where the recipe fixes it. |
+| `k_block_size` | int ≥ 0 | `16` | K tokens per SageAttention quantization block. `SageAttentionConfig`, and `VCAttentionConfig`, where the recipe fixes it. |
 | `v_block_size` | int ≥ 0 | `0` | V block size on the hidden dimension. `0` = one tensor-wide V scale; `1` = one scale per channel. Keep `0` if `v_dtype` defines its own scaling format (e.g., `mxfp8` or `nvfp4`) |
-| `algorithm` | `"sage_attention" \| "vc_attention" \| "deco_attention"` | unset | Selects the config of an algorithm with fields of its own, described in its section below. Unset, the recipe is a `QuantAttentionConfig` given by the fields above. |
-| `q_block_size` | int ≥ 0 | `1` | Q tokens per quantization block. `SageAttentionConfig` and `VCAttentionConfig`, where the recipe fixes it. |
-| `k_block_size` | int ≥ 0 | `16` | K tokens per quantization block. `SageAttentionConfig` and `VCAttentionConfig`, where the recipe fixes it. |
-| `smooth_k` | bool | `False` | `SageAttentionConfig` only. Subtract the per-channel K mean before quantizing K. |
-| `smooth_v` | bool | `False` | `SageAttentionConfig` only. Subtract the per-channel V mean before quantizing V and add it back to the output. Applied where attention runs on the PrimTS kernels; see [SageAttention in the `TRTLLM` backend](#sageattention-in-the-trtllm-backend). |
-| `repair_budget` | float in `[0, 1)` | `0.0` | `VCAttentionConfig` only. Fraction of tokens VC-Attention appends as V repair rows instead of restoring tile means. `0` restores the means. |
-| `qk_comp_rank` | `32 \| 64` | `32` | `DeCoAttentionConfig` only. Rank of the compensation per head, the number of directions along which the quantization error of the scores of Q and of K is compensated. `64` is an option on SM107 only. See [DeCo-Attention in the `CUTEDSL` backend](#deco-attention-in-the-cutedsl-backend). |
+| `smooth_k` | bool | `False` | SageAttention only. Subtract the per-channel K mean before quantizing K. |
+| `smooth_v` | bool | `False` | SageAttention only. Subtract the per-channel V mean before quantizing V and add it back to the output. Applied where attention runs on the PrimTS kernels; see [SageAttention in the `TRTLLM` backend](#sageattention-in-the-trtllm-backend). |
+| `algorithm` | `"sage_attention" \| "vc_attention" \| "deco_attention"` | unset | Selects the config of an algorithm with fields of its own, described in its section below. Unset, the recipe is a `QuantAttentionConfig` given by `qk_dtype`, `v_dtype` and `v_block_size`. |
+| `repair_budget` | float in `[0, 1)` | `0.0` | Fraction of tokens VC-Attention appends as V repair rows instead of restoring tile means. `0` restores the means. `VCAttentionConfig` only. |
+| `qk_comp_rank` | `32 \| 64` | `32` | Rank of the compensation per head, the number of directions along which the quantization error of the scores of Q and of K is compensated. `64` is an option on SM107 only. `DeCoAttentionConfig` only; see [DeCo-Attention in the `CUTEDSL` backend](#deco-attention-in-the-cutedsl-backend). |
 
 Routing (`tensorrt_llm/_torch/visual_gen/attention/backends/utils.py`) forwards the validated `quant_attention_config` into the backend constructor: `TrtllmAttention` for `TRTLLM`, `CuDNNAttention` for `CUDNN`, `FlashInferAttention` for `FLASHINFER`, and for `CUTEDSL` the dense `CuTeDSLAttention` FMHA backend, or `DeCoAttention` for a `DeCoAttentionConfig`.
 
@@ -99,6 +99,7 @@ args = VisualGenArgs(
         quant_attention_config=QuantAttentionConfig(
             qk_dtype="bf16",
             v_dtype="fp8",
+            v_block_size=0,
         ),
     ),
 )
@@ -110,6 +111,7 @@ attention_config:
   quant_attention_config:
     qk_dtype: bf16
     v_dtype: fp8
+    v_block_size: 0
 ```
 
 ## SageAttention in the `TRTLLM` backend
@@ -190,6 +192,7 @@ args = VisualGenArgs(
         backend="TRTLLM",
         quant_attention_config=VCAttentionConfig(
             qk_dtype="fp8",
+            v_dtype="fp8",
             repair_budget=0.005,
         ),
     ),
@@ -202,6 +205,7 @@ attention_config:
   quant_attention_config:
     algorithm: vc_attention
     qk_dtype: fp8
+    v_dtype: fp8
     repair_budget: 0.005
 ```
 
@@ -234,6 +238,7 @@ args = VisualGenArgs(
         quant_attention_config=QuantAttentionConfig(
             qk_dtype="mxfp8",
             v_dtype="mxfp8",
+            v_block_size=0,
         ),
     ),
 )
@@ -245,6 +250,7 @@ attention_config:
   quant_attention_config:
     qk_dtype: mxfp8
     v_dtype: mxfp8
+    v_block_size: 0
 ```
 
 For per-tensor FP8, set both `qk_dtype` and `v_dtype` to `fp8`.
@@ -302,6 +308,7 @@ args = VisualGenArgs(
         quant_attention_config=QuantAttentionConfig(
             qk_dtype="nvfp4",
             v_dtype="nvfp4",
+            v_block_size=0,
         ),
     ),
 )
@@ -313,6 +320,7 @@ attention_config:
   quant_attention_config:
     qk_dtype: nvfp4
     v_dtype: nvfp4
+    v_block_size: 0
 ```
 
 ## DeCo-Attention in the `CUTEDSL` backend
@@ -344,6 +352,7 @@ args = VisualGenArgs(
     attention_config=AttentionConfig(
         backend="CUTEDSL",
         quant_attention_config=DeCoAttentionConfig(
+            qk_dtype="nvfp4",
             v_dtype="fp8",
         ),
     ),
@@ -355,6 +364,7 @@ attention_config:
   backend: CUTEDSL
   quant_attention_config:
     algorithm: deco_attention
+    qk_dtype: nvfp4
     v_dtype: fp8
 ```
 
