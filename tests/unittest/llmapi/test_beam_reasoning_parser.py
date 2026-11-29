@@ -89,6 +89,47 @@ REPLIES = {
 }
 
 
+@pytest.mark.parametrize("budget", [0, 8])
+@pytest.mark.parametrize("reuse_processor", [False, True])
+def test_beam_rejects_finite_thinking_budget(budget, reuse_processor):
+    from tensorrt_llm.llmapi.thinking_budget import (
+        ThinkingBudgetLogitsProcessor,
+        add_thinking_budget_logits_processor,
+    )
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    params = SamplingParams(thinking_token_budget=budget)
+    if reuse_processor:
+        params.logits_processor = ThinkingBudgetLogitsProcessor(budget, [1], [2])
+    with pytest.raises(
+        ValueError,
+        match="thinking_token_budget is not supported with the beam_harmony_text reasoning parser",
+    ):
+        add_thinking_budget_logits_processor(
+            params,
+            reasoning_parser=PARSER_KEY,
+            tokenizer=object(),
+            chat_template_kwargs={"reasoning_effort": 128},
+        )
+
+
+@pytest.mark.parametrize("budget", [None, -1])
+def test_beam_reasoning_effort_without_finite_budget(budget):
+    from tensorrt_llm.llmapi.thinking_budget import add_thinking_budget_logits_processor
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    params = SamplingParams(thinking_token_budget=budget)
+    kwargs = {"reasoning_effort": 128}
+    add_thinking_budget_logits_processor(
+        params, reasoning_parser=PARSER_KEY, tokenizer=object(), chat_template_kwargs=kwargs
+    )
+    assert params.logits_processor is None
+    parser = ReasoningParserFactory.create_reasoning_parser(PARSER_KEY, kwargs)
+    text, content, reasoning = REPLIES["analysis_then_final"]
+    result = parser.parse(text)
+    assert (result.content, result.reasoning_content) == (content, reasoning)
+
+
 def _stream(text, pieces):
     parser = BeamHarmonyTextParser()
     content = reasoning = ""
