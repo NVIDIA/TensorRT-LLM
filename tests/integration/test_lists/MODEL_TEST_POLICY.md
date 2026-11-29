@@ -72,9 +72,16 @@ The floor for an accuracy entry is roughly weight loading plus evaluation.
 Startup usually dominates instead:
 
 - On Blackwell, cold JIT builds (DeepGEMM, FlashInfer, CuTe DSL, Triton) and
-  autotuning can take several times longer than the evaluation itself. Group
-  a model's entries in one stage so they share the caches, and do not disable
-  autotuning in entries that guard the deployment configuration.
+  autotuning can take several times longer than the evaluation itself. Do not
+  disable autotuning in entries that guard the deployment configuration.
+- The ranks of a launch on one node build each JIT kernel once by default
+  (`TLLM_JIT_SHARE_DIR` in `docs/source/llm-api/index.md`). Do not set one
+  `TLLM_JIT_SHARE_DIR` for many launches: it replaces the per-launch
+  directory. A later test reuses only the caches that outlive a launch, such
+  as DeepGEMM's disk cache and the stage's AutoTuner cache file, and only in
+  the same stage. Stages split a test list by recorded duration, not by model,
+  so keep a model's entries in one block of the list, and prefer fewer, longer
+  entries of one model over many short ones.
 - Bound CUDA graph capture to the evaluation's concurrency, for example
   `CudaGraphConfig(max_batch_size=..., enable_padding=True)`; the default
   captures a graph for every size up to the default maximum batch size.
@@ -104,3 +111,6 @@ Startup usually dominates instead:
   failures, and entries that fail often for infrastructure reasons.
 - When post-merge catches a regression that a pre-merge entry would have
   caught, move that entry, or a cheaper equivalent, back to pre-merge.
+- Before blaming the CI infrastructure for a slow or timing-out entry, group
+  its runs by the base commit of the PR that ran them: runs from PRs based
+  before a fix on main stay slow until those PRs pick the fix up.
