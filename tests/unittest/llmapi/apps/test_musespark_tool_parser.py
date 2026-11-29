@@ -756,6 +756,21 @@ def test_musespark_single_newline_prefix_releases_on_next_whitespace_delta(
     assert emissions == expected
 
 
+def test_musespark_finish_releases_deferred_trailing_whitespace(
+    musespark_sample_tools: list[ChatCompletionToolsParam],
+) -> None:
+    parser = MuseSparkToolParser()
+    streamed = "".join(
+        parser.parse_streaming_increment(delta, musespark_sample_tools).normal_text
+        for delta in ["Answer:", " ", " ", "\n"]
+    )
+    assert streamed == "Answer:"
+    finished = parser.finish(musespark_sample_tools)
+    assert streamed + finished.normal_text == "Answer:  \n"
+    assert finished.calls == []
+    assert parser.finish(musespark_sample_tools).normal_text == ""
+
+
 @pytest.mark.parametrize("run_char", [" ", "\n"], ids=["spaces", "newlines"])
 @pytest.mark.parametrize("stream", list(_WHITESPACE_RUN_STREAMS))
 def test_musespark_streamed_whitespace_run_is_scanned_a_bounded_number_of_times(
