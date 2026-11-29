@@ -18,9 +18,9 @@ from tensorrt_llm.quantization.utils.fp4_utils import NVFP4_PLUS_SF_VEC_SIZE
 
 from ..._utils import get_sm_version, is_sm_100f
 from ...math_utils import ceil_div, pad_up
-from ..autotuner import (AutoTuner, ConstraintSpec, DistributedTuningStrategy,
-                         DynamicTensorSpec, OptimizationProfile, TunableRunner,
-                         TuningConfig)
+from ..autotuner import (AutoTuner, BuildStrategy, ConstraintSpec,
+                         DistributedTuningStrategy, DynamicTensorSpec,
+                         OptimizationProfile, TunableRunner, TuningConfig)
 from ..cute_dsl_utils import (IS_CUTLASS_DSL_AVAILABLE,
                               IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE,
                               IS_CUTLASS_DSL_RUBIN_AVAILABLE,
@@ -3530,7 +3530,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                                               10, 0,
                                               helper.infer_shape_input5_rows)),
                         use_cold_l2_cache=True,
-                        share_jit_builds=True)
+                        build_strategy=BuildStrategy.SHARED)
                     return self.__class__.tuning_config_cache[key]
                 self.__class__.tuning_config_cache[key] = TuningConfig(
                     dynamic_tensor_specs=(DynamicTensorSpec(
@@ -3546,7 +3546,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         ConstraintSpec(10, 0, helper.infer_shape_num_tokens)),
                     inputs_pre_hook=helper.inputs_pre_hook_finalize_fusion,
                     use_cold_l2_cache=True,
-                    share_jit_builds=True,
+                    build_strategy=BuildStrategy.SHARED,
                     # The dynamic dimension is input 0's (permuted) rows.
                     tune_max_num_tokens=helper.get_max_num_permuted_tokens(
                         self.weights_evict_first_max_tokens)
@@ -3554,8 +3554,22 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 )
             return self.__class__.tuning_config_cache[key]
 
-        def forward(self, inputs: List[torch.Tensor],
-                    tactic: Optional[tuple]) -> torch.Tensor:
+        # The kernel takes the inputs' pointers and sizes: meta inputs compile it.
+        builds_from_shapes = True
+
+        def build(self,
+                  inputs: List[torch.Tensor],
+                  *,
+                  tactic=-1,
+                  **kwargs) -> None:
+            """Compile the kernel ``tactic`` runs on ``inputs``, without running it."""
+            self.forward(inputs, tactic, launch=False)
+
+        def forward(self,
+                    inputs: List[torch.Tensor],
+                    tactic: Optional[tuple],
+                    *,
+                    launch: bool = True) -> torch.Tensor:
             a, b, a_sf, b_sf, alpha, c, tile_idx_to_group_idx, tile_idx_to_mn_limit, permuted_idx_to_expanded_idx, num_non_exiting_tiles, token_final_scales = inputs
             assert a.dtype == torch.float4_e2m1fn_x2
             assert a.dim() == 2
@@ -3728,6 +3742,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 self.__class__.kernel_cache[cache_key] = compiled_gemm
             else:
                 compiled_gemm = self.__class__.kernel_cache[cache_key]
+            if not launch:
+                return c
 
             exec_args = [
                 a_ptr,
@@ -4432,7 +4448,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         constraint_specs=(ConstraintSpec(
                             2, 0, helper.infer_shape_input0_rows), ),
                         use_cold_l2_cache=True,
-                        share_jit_builds=True)
+                        build_strategy=BuildStrategy.SHARED)
                     return self.__class__.tuning_config_cache[key]
                 helper = GatherGroupedGemmInputsHelper(
                     self.num_experts,
@@ -4461,13 +4477,23 @@ if IS_CUTLASS_DSL_AVAILABLE:
                                           helper.infer_shape_max_num_tiles)),
                     inputs_pre_hook=helper.inputs_pre_hook,
                     use_cold_l2_cache=True,
-                    share_jit_builds=True,
+                    build_strategy=BuildStrategy.SHARED,
                 )
             return self.__class__.tuning_config_cache[key]
 
-        def forward(self, inputs: List,
-                    tactic: Optional[tuple]) -> torch.Tensor:
-            """Forward pass.
+        # The kernel takes the inputs' pointers and sizes: meta inputs compile it.
+        builds_from_shapes = True
+
+        def build(self, inputs: List, *, tactic=-1, **kwargs) -> None:
+            """Compile the kernel ``tactic`` runs on ``inputs``, without running it."""
+            self.forward(inputs, tactic, launch=False)
+
+        def forward(self,
+                    inputs: List,
+                    tactic: Optional[tuple],
+                    *,
+                    launch: bool = True) -> torch.Tensor:
+            """Forward pass; ``launch=False`` only compiles the kernel.
 
             Input layout:
                 0: a                               - tensor
@@ -4688,6 +4714,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 self.__class__.kernel_cache[cache_key] = compiled_gemm
             else:
                 compiled_gemm = self.__class__.kernel_cache[cache_key]
+            if not launch:
+                return c, c_sf
 
             exec_args = [
                 a_ptr,
@@ -13128,6 +13156,20 @@ if IS_CUTLASS_DSL_AVAILABLE:
     from ..attention.kernels.blackwell.mla.mla_helpers import \
         MAX_SPLITS as MLA_DECODE_MAX_SPLITS
 
+    def _compile_source(tensor):
+        """``tensor``, or for a meta tensor a CUDA tensor to compile from in its place: of its
+        dtype, with its dims in the same stride order, of at most 16 elements each. A layout
+        marked dynamic compiles alike whatever its extents and strides but the unit stride; 16
+        keeps the divisibility a compact dim declares."""
+        if not isinstance(tensor, torch.Tensor) or tensor.device.type != "meta":
+            return tensor
+        order = tensor.dim_order()
+        extents = [min(n, 16) for n in tensor.shape]
+        stand_in = torch.empty([extents[d] for d in order],
+                               dtype=tensor.dtype,
+                               device="cuda")
+        return stand_in.permute([order.index(d) for d in range(tensor.dim())])
+
     class CuteDSLNVMlaDecodeBlackwellRunner(TunableRunner):
         """Generic TunableRunner for the Blackwell CuTe DSL MLA decode kernels.
 
@@ -13550,7 +13592,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     constraint_specs=(batch_constraints + static_constraints +
                                       stats_constraints),
                     inputs_pre_hook=self._tuning_inputs_pre_hook,
-                    share_jit_builds=True,
+                    build_strategy=BuildStrategy.SHARED,
                 )
             return cache[key]
 
@@ -13577,13 +13619,27 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 max_active_blocks)
             return (mma_qk_tiler_mn, mma_pv_tiler_mn, split_kv, False)
 
+        # The kernel depends on the inputs' shapes alone: meta inputs compile it, from CUDA
+        # stand-ins of their layouts (``_compile_source``).
+        builds_from_shapes = True
+
+        def build(self,
+                  inputs: List[torch.Tensor],
+                  *,
+                  tactic=-1,
+                  **kwargs) -> None:
+            """Compile the kernel ``tactic`` runs on ``inputs``, without running it."""
+            self.forward(inputs, tactic, launch=False, **kwargs)
+
         def forward(
             self,
             inputs: List[torch.Tensor],
             tactic,
+            *,
+            launch: bool = True,
             **kwargs,
         ) -> torch.Tensor:
-            """Run the CuTe DSL MLA decode kernel.
+            """Run the CuTe DSL MLA decode kernel; ``launch=False`` only compiles it.
 
             Args:
                 inputs (List[torch.Tensor]):
@@ -13814,46 +13870,53 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     emit_softmax_stats=self.emit_softmax_stats,
                 )
                 q_latent_ct = cute.runtime.from_dlpack(
-                    q_latent,
+                    _compile_source(q_latent),
                     assumed_align=16).mark_layout_dynamic(leading_dim=1)
                 q_rope_ct = cute.runtime.from_dlpack(
-                    q_rope, assumed_align=16).mark_layout_dynamic(leading_dim=1)
+                    _compile_source(q_rope),
+                    assumed_align=16).mark_layout_dynamic(leading_dim=1)
                 c_latent_ct = cute.runtime.from_dlpack(
-                    c_latent,
+                    _compile_source(c_latent),
                     assumed_align=16).mark_layout_dynamic(leading_dim=1)
                 c_rope_ct = cute.runtime.from_dlpack(
-                    c_rope, assumed_align=16).mark_layout_dynamic(leading_dim=1)
+                    _compile_source(c_rope),
+                    assumed_align=16).mark_layout_dynamic(leading_dim=1)
                 page_table_ct = cute.runtime.from_dlpack(
-                    page_table,
+                    _compile_source(page_table),
                     assumed_align=16).mark_layout_dynamic(leading_dim=0)
                 o_ct = cute.runtime.from_dlpack(
-                    o, assumed_align=16).mark_layout_dynamic(
+                    _compile_source(o), assumed_align=16).mark_layout_dynamic(
                         leading_dim=1).mark_compact_shape_dynamic(
                             mode=1,
                             stride_order=(3, 2, 0, 1),
                             divisibility=(128 // out_dtype.width))
                 lse_ct = cute.runtime.from_dlpack(
-                    lse, assumed_align=16).mark_layout_dynamic(leading_dim=0)
+                    _compile_source(lse),
+                    assumed_align=16).mark_layout_dynamic(leading_dim=0)
                 softmax_stats_ct = (cute.runtime.from_dlpack(
-                    softmax_stats_kernel, assumed_align=16).mark_layout_dynamic(
-                        leading_dim=3) if softmax_stats_kernel is not None else
-                                    None)
+                    _compile_source(softmax_stats_kernel),
+                    assumed_align=16).mark_layout_dynamic(leading_dim=3) if
+                                    softmax_stats_kernel is not None else None)
                 workspace_ct = (cute.runtime.from_dlpack(
-                    split_workspace, assumed_align=32).mark_layout_dynamic()
+                    _compile_source(split_workspace),
+                    assumed_align=32).mark_layout_dynamic()
                                 if use_workspace else None)
                 cache_seqs_ct = cute.runtime.from_dlpack(
-                    cache_seqs, assumed_align=16).mark_layout_dynamic()
+                    _compile_source(cache_seqs),
+                    assumed_align=16).mark_layout_dynamic()
                 kv_bounds_ct = (cute.runtime.from_dlpack(
-                    kv_bounds, assumed_align=4).mark_layout_dynamic()
+                    _compile_source(kv_bounds),
+                    assumed_align=4).mark_layout_dynamic()
                                 if kv_bounds is not None else None)
                 block_split_kvs_ct = (cute.runtime.from_dlpack(
-                    block_split_kvs, assumed_align=4).mark_layout_dynamic()
+                    _compile_source(block_split_kvs),
+                    assumed_align=4).mark_layout_dynamic()
                                       if is_var_split_kv else None)
                 if has_fp8_input:
                     softmax_scale_ct = cute.runtime.from_dlpack(
-                        softmax_scale).mark_layout_dynamic()
+                        _compile_source(softmax_scale)).mark_layout_dynamic()
                     output_scale_ct = cute.runtime.from_dlpack(
-                        output_scale).mark_layout_dynamic()
+                        _compile_source(output_scale)).mark_layout_dynamic()
                 else:
                     softmax_scale_ct = cutlass.Float32(softmax_scale)
                     output_scale_ct = cutlass.Float32(output_scale)
@@ -13888,6 +13951,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         *compile_args,
                         options="--opt-level 2",
                     ))
+            if not launch:
+                return o
 
             compiled_mla = CuteDSLNVMlaDecodeBlackwellRunner.kernel_cache[
                 cache_key]
@@ -14975,6 +15040,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             mixed_scheduler_mode_candidates: ClassVar[Tuple[str,
                                                             ...]] = ("static", )
             split_k_candidates: ClassVar[Tuple[int, ...]] = (1, 2, 4, 8)
+            split_k_fp32_partials: ClassVar[bool] = False
+            max_split_k_workspace_bytes: ClassVar[int] = 64 * 1024 * 1024
+            split_k_reduction_cache: ClassVar[dict] = {}
             # Whether an output_tensor without partition_id is a plain in-place
             # GEMM. Otherwise a missing partition_id is rejected.
             allow_unpartitioned_output: ClassVar[bool] = False
@@ -15001,6 +15069,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 # run (or the reverse).  Unpinned runs keep the old key.
                 base = (self.output_dtype, self.to_userbuffers,
                         self.use_tvm_ffi)
+                if self.split_k_fp32_partials:
+                    base += ("fp32_split_k_partials", self.split_k_candidates)
                 override = _dense_gemm_scheduler_override()
                 return base if override is None else base + (override, )
 
@@ -15014,6 +15084,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
             def tactic_space_key(self):
                 return _nvmmh_tactic_space_key()
+
+            def _exceeds_split_k_workspace(self, m: int, n: int,
+                                           split_k: int) -> bool:
+                return (self.split_k_fp32_partials and split_k > 1 and
+                        m * n * split_k * 4 > self.max_split_k_workspace_bytes)
 
             def _nvmmh_kernel_shapes(self, config, kernel_m: int, kernel_n: int,
                                      real_k: int, swap_ab: bool):
@@ -15030,6 +15105,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         or cluster_m not in (1, 2, 4)
                         or cluster_n not in (1, 2, 4)
                         or real_k % self.mma_tiler_k != 0
+                        or self._exceeds_split_k_workspace(
+                            kernel_m, kernel_n, config.split_k)
                         or config.split_k > real_k // self.mma_tiler_k
                         or -(-kernel_m // cta_m) < cluster_m):
                     return None
@@ -15043,7 +15120,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         self.a_dtype,
                         self.b_dtype,
                         self.sf_dtype,
-                        cutlass.BFloat16,
+                        cutlass.Float32 if self.split_k_fp32_partials
+                        and config.split_k > 1 else cutlass.BFloat16,
                         "k",
                         "k",
                         "m" if swap_ab else "n",
@@ -15131,6 +15209,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
                                swap_ab_candidates: List[bool],
                                max_tactics: int) -> List[Tuple]:
                 """Tactics of the top ``max_tactics`` nvMMH configs."""
+                backend = _SM107_BLOCKSCALED_NVMMH_BACKEND
+                if self.split_k_fp32_partials:
+                    backend = replace(
+                        backend,
+                        split_k_kind=cutedsl_nvmmh.SPLIT_K_OUT_OF_PLACE)
                 rankings = []
                 for swap_ab in swap_ab_candidates:
                     kernel_m, kernel_n = (n, m) if swap_ab else (m, n)
@@ -15144,7 +15227,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         lambda config: self._nvmmh_kernel_shapes(
                             config, kernel_m, kernel_n, real_k, swap_ab
                         ) is not None,
-                        backend=_SM107_BLOCKSCALED_NVMMH_BACKEND,
+                        backend=backend,
                         cache_key=(self.__class__.kernel_class.__name__,
                                    self.mma_tiler_k, swap_ab))
                     rankings.append([
@@ -15291,12 +15374,16 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         kernel_n = n
 
                     for split_k in self.split_k_candidates:
+                        if self._exceeds_split_k_workspace(m, n, split_k):
+                            continue
+                        fp32_partials = self.split_k_fp32_partials and split_k > 1
                         if self.__class__.kernel_class.can_implement(
                             (kernel_m, kernel_n, real_k, batch_size),
                                 self.a_dtype,
                                 self.b_dtype,
                                 self.sf_dtype,
-                                cutlass.BFloat16,
+                                cutlass.Float32
+                                if fp32_partials else cutlass.BFloat16,
                                 a_major,
                                 b_major,
                                 c_major,
@@ -15546,6 +15633,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 m, k, n = a_tensor.shape[0], a_tensor.shape[1], b_tensor.shape[
                     0]
 
+                # A cached profile can cover larger M than its tuning sample.
+                # Keep the workspace bound valid for the actual invocation.
+                if self._exceeds_split_k_workspace(m, n, split_k):
+                    split_k = 1
+
                 partition_id = kwargs.get("partition_id", -1)
                 # A caller-owned output is a locality-domain half GEMM, except on
                 # runners that opt into plain in-place output without a partition.
@@ -15592,7 +15684,20 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
                 if swap_ab:
                     c_tensor = c_tensor.permute(1, 0)
-                if split_k > 1:
+                fp32_partials = self.split_k_fp32_partials and split_k > 1
+                if fp32_partials:
+                    if output_tensor is not None or self.to_userbuffers:
+                        raise ValueError(
+                            "FP32 split-K partials require a standalone output")
+                    partials = torch.empty((split_k, m, n),
+                                           dtype=torch.float32,
+                                           device=a_tensor.device)
+                    kernel_c_tensor = partials
+                    kernel_c_dtype = cutlass.Float32
+                else:
+                    kernel_c_tensor = c_tensor
+                    kernel_c_dtype = cutlass.BFloat16
+                if split_k > 1 and not fp32_partials:
                     # Split-K uses TMA reduce-add stores, so every invocation
                     # and CUDA-graph replay must begin from a zeroed output.
                     c_tensor.zero_()
@@ -15636,7 +15741,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 b_sf_ptr = self.make_cute_dsl_global_pointer(
                     b_sf_tensor, self.sf_dtype, self.sf_assumed_align)
                 c_ptr = self.make_cute_dsl_global_pointer(
-                    c_tensor, cutlass.BFloat16, 16)
+                    kernel_c_tensor, kernel_c_dtype, 16)
 
                 # get stream
                 torch_stream = torch.cuda.current_stream()
@@ -15720,9 +15825,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                              mma_inst_shape, preferred_cluster_shape_mn,
                              cluster_shape_mn, swap_ab, use_prefetch,
                              raster_order, scheduler_mode, split_k,
-                             swizzle_size, locality_domain_half_gemm,
-                             self.use_tvm_ffi, max_active_preferred_clusters,
-                             max_active_clusters)
+                             swizzle_size, fp32_partials,
+                             locality_domain_half_gemm, self.use_tvm_ffi,
+                             max_active_preferred_clusters, max_active_clusters)
                 alpha_cute_tensor = cute.runtime.from_dlpack(alpha_tensor)
 
                 # get stream
@@ -15740,7 +15845,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         b_sf_ptr = self.make_cute_dsl_global_pointer(
                             b_sf_tensor, self.sf_dtype, self.sf_assumed_align)
                         c_ptr = self.make_cute_dsl_global_pointer(
-                            c_tensor, cutlass.BFloat16, 16)
+                            kernel_c_tensor, kernel_c_dtype, 16)
                         alpha_cute_tensor = cute.runtime.from_dlpack(
                             alpha_tensor)
                         # make faked stream
@@ -15790,6 +15895,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                             raster_order=raster_order,
                             scheduler_type=scheduler_type,
                             split_k=split_k,
+                            split_k_partials=fp32_partials,
                         )
                     # Note: when tvm_ffi fake stream is used, at least one parameter should be tensor type,
                     # so we make alpha as the cute.Tensor type in the jit func.
@@ -15843,7 +15949,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         kernel_b_tensor.data_ptr(),
                         kernel_a_sf_tensor.data_ptr(),
                         kernel_b_sf_tensor.data_ptr(),
-                        c_tensor.data_ptr(),
+                        kernel_c_tensor.data_ptr(),
                         alpha_tensor,
                         c_ld_key,
                     ]
@@ -15869,6 +15975,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
                 if swap_ab:
                     c_tensor = c_tensor.permute(1, 0)
+                if fp32_partials:
+                    self._reduce_split_k_partials(partials, c_tensor, split_k)
 
                 if output_tensor is None:
                     if bias is not None:
@@ -15883,6 +15991,39 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     return
                 else:
                     return
+
+            def _reduce_split_k_partials(self, partials: torch.Tensor,
+                                         output: torch.Tensor,
+                                         split_k: int) -> None:
+                from ..kernels.rubin.dense_blockscaled_gemm_persistent import \
+                    reduce_split_k_fp32
+
+                partials_flat = partials.view(-1)
+                output_flat = output.view(-1)
+                partials_cute = cute.runtime.from_dlpack(
+                    partials_flat).mark_layout_dynamic()
+                output_cute = cute.runtime.from_dlpack(
+                    output_flat).mark_layout_dynamic()
+                stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+                key = (split_k, self.use_tvm_ffi)
+                if key not in self.split_k_reduction_cache:
+                    compile_stream = (cute.runtime.make_fake_stream(
+                        use_tvm_ffi_env_stream=True)
+                                      if self.use_tvm_ffi else stream)
+                    self.split_k_reduction_cache[key] = cute.compile(
+                        reduce_split_k_fp32,
+                        partials_cute,
+                        output_cute,
+                        split_k,
+                        compile_stream,
+                        options="--opt-level 2 --enable-tvm-ffi"
+                        if self.use_tvm_ffi else "--opt-level 2",
+                    )
+                reduction = self.split_k_reduction_cache[key]
+                if self.use_tvm_ffi:
+                    reduction(partials_flat, output_flat)
+                else:
+                    reduction(partials_cute, output_cute, stream)
 
         class CuteDSLNVFP4RubinLinear(CuteDSLBlockScaledRubinLinear):
             """SM107 NVFP4 runner backed by the persistent dense kernel."""
@@ -15944,6 +16085,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
         class CuteDSLKimiK3MXFP8RubinLinear(CuteDSLMXFP8RubinLinear):
             """MXFP8 runner with fine-grained tuning for K3's low-M range."""
+
+            # Split-K keeps separate FP32 partials and reduces them in order,
+            # rounding only the completed sum to the public BF16 output.
+            split_k_fp32_partials = True
 
             tuning_config = TuningConfig(
                 dynamic_tensor_specs=(DynamicTensorSpec(
