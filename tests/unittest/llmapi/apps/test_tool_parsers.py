@@ -766,8 +766,10 @@ class TestKimiK2ToolParser(BaseToolParserTestClass):
         assert len(result.calls) == 0
 
     @pytest.mark.parametrize("chunk_size", [1, 7, 1000])
-    def test_undefined_tool_is_not_streamed(self, sample_tools,
-                                            tool_parser_test_cases, chunk_size):
+    def test_undefined_tool_is_not_streamed(
+            self, sample_tools: list[ChatCompletionToolsParam],
+            tool_parser_test_cases: ToolParserTestCases,
+            chunk_size: int) -> None:
         """Streaming filters undefined tools as detect_and_parse does."""
         text = tool_parser_test_cases.undefined_tool
         parser = KimiK2ToolParser()
@@ -890,6 +892,20 @@ _KIMI_K2_OUTPUTS = {
     ("<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather"
      "<|tool_call_argument_begin|>{}<|tool_call_end|>" + _KIMI_K2_SEARCH_CALL +
      "<|tool_calls_section_end|>"),
+    "undeclared_missing_end_then_declared":
+    ('<|tool_calls_section_begin|><|tool_call_begin|>functions.undefined_func:0'
+     '<|tool_call_argument_begin|>{"arg": "incomplete call"}\n' +
+     _KIMI_K2_SEARCH_CALL + '<|tool_calls_section_end|>'),
+    "undeclared_quoted_end_and_call_then_declared":
+    ('<|tool_calls_section_begin|><|tool_call_begin|>functions.undefined_func:0'
+     '<|tool_call_argument_begin|>' +
+     json.dumps({"arg": "literal <|tool_call_end|>" + _KIMI_K2_SEARCH_CALL}) +
+     '<|tool_call_end|>\n' + _KIMI_K2_WEATHER_CALL +
+     '<|tool_calls_section_end|>'),
+    "declared_then_truncated_undeclared":
+    ('<|tool_calls_section_begin|>' + _KIMI_K2_WEATHER_CALL +
+     '\n<|tool_call_begin|>functions.undefined_func:1'
+     '<|tool_call_argument_begin|>{"arg": "truncated'),
 }
 
 
