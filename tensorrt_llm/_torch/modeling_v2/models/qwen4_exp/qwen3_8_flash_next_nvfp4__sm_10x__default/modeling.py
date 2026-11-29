@@ -71,10 +71,12 @@ projections and heads (`_ONE_RANK_SWITCHES`: `_DENSE_FP8_ENV`, `_GDN_INPROJ_NVFP
 `_TARGET_HEAD_NVFP4_ENV`, `_MTP_HEAD_NVFP4_ENV`, `_MTP_MOE_NVFP4_ENV`, `_MTP_DENSE_FP8_ENV`).
 
 **tep4.** A rank of attention TP4 with 128-expert windows takes some of those forms at its shard
-for a captured generation-only step (`tep_fast`, `TEP_FAST_DECODE_ENV`, on by default): the
-decode hyper-connection sites' rows pairs (`hc_decode_pairs`), the CuTe split-K sparse GQA over
-its e4m3 KV head, and the MoE route front over its own rows. With `TEP_FINAR_ENV` (opt-in) such a
-MoE block's finalize and TP all-reduce are one Lamport launch (`ops/moe/tep_finalize_allreduce`).
+for a generation-only step (`tep_fast`, `TEP_FAST_DECODE_ENV`, on by default): the decode
+hyper-connection sites' rows pairs (`hc_decode_pairs`) and the CuTe split-K sparse GQA over its
+e4m3 KV head, picked by the step's row count alone (eager or captured, as at one rank), and, in a
+captured step only, the MoE route front over its own rows. With `TEP_FINAR_ENV` (opt-in) such a
+captured MoE block's finalize and TP all-reduce are one Lamport launch
+(`ops/moe/tep_finalize_allreduce`).
 
 **QSA sparse attention.** The index plane is maintained on every step so a request can
 cross `dense_seq_len_threshold` later without rebuilding its prefix; above it the sparse
@@ -1171,8 +1173,12 @@ _ROUTE_FRONT_TACTICS_BASE = ((256, (8, 53)), (512, (16, 32)), (1025, (32, 20)))
 #: a row count whose check fails keeps the runner's routing.
 _ROUTE_FRONT_TACTICS_W64 = ((96, (8, 53)), (192, (16, 32)), (896, (32, 32)), (1025, (64, 5)))
 #: Switch, on by default: a tep4 rank (attention TP over four ranks without attention DP, the
-#: routed experts as 128-expert windows) runs a captured generation-only step on the forms the
-#: one-rank target runs, at its shard:
+#: routed experts as 128-expert windows) runs a generation-only step on the forms the one-rank
+#: target runs, at its shard. The first two below are picked by the step's row count alone, as at
+#: one rank, so an eager step takes them too and computes the bits a replay of the same rows does
+#: (they hold no capture-only state; a capture-only gate would make the two differ by an ulp). The
+#: route front takes a captured step only (its tables are built per CUDA-graph batch size); an
+#: eager step keeps the runner's routing:
 #: - every trunk hyper-connection site of up to `_HC_DECODE_ROWS_MAX` rows on the one-rank GEMV
 #:   or tcgen05 rows pair (`hc_decode_pairs`). The sites are replicated work on the all-reduced
 #:   rows, so the four ranks still compute the same bits; `hc_out` is bitwise, the mixer output

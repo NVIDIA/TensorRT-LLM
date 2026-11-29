@@ -10,8 +10,10 @@
   three-launch site; without it every site keeps the three launches.
 * **Sparse GQA at the tep4 shard** (GPU): `qsa_sparse_gqa_splitk_cute` over 6 q heads on one
   e4m3 KV head, gated by the trunk's projection row, within the band every sparse GQA entry
-  holds against its fp32 reference, eagerly and replayed from a CUDA graph. The shard's first
-  call, which names the target's reach (`max_rows`), compiles every plan up to 16 rows.
+  holds against its fp32 reference, eagerly and replayed from a CUDA graph; through the
+  dispatch (`_sparse_gqa_decode`) an eager step takes the same form as a captured one and
+  computes the replay's bits. The shard's first call, which names the target's reach
+  (`max_rows`), compiles every plan up to 16 rows.
 
 The route front at tep4 is covered by `test_route_front.py` and the op's tep4 cells.
 """
@@ -209,6 +211,41 @@ def test_splitk_serves_the_tep4_shard(rows):
     torch.cuda.synchronize()
     assert torch.equal(captured, op(**args))
     assert_within_ulp(captured, op.reference(**args), element_ulp=4.0, rms_ulp=2.0)
+
+
+@_GPU
+@pytest.mark.parametrize("rows", [4, 16])
+def test_tep4_eager_step_and_its_replay_take_the_same_form(rows):
+    """The tep4 shard's sparse GQA form is picked by the row count alone, as at one rank: an
+    eager generation step takes split-K like a captured one. Through `_sparse_gqa_decode`, the
+    eager call is split-K's output, and a CUDA graph of the same call replayed over refilled
+    operands gives the eager call's bits on them."""
+    device = torch.device("cuda")
+    args = _tep4_call(rows, 4000 + rows, device)
+    core = SimpleNamespace(tep_fast=True, softmax_scale=args["softmax_scale"], compress_ratio=4)
+    kv = SimpleNamespace(k=args["k_cache"], v=args["v_cache"], k_scale=None)
+
+    def step():
+        return M._sparse_gqa_decode(
+            core, kv, args["q"], args["block_table"], args["selected_tokens"],
+            args["request_indices"], args["tokens_per_block"], args["output_gate"], 4,
+        )  # fmt: skip
+
+    eager = step()
+    assert eager is not None
+    assert torch.equal(eager, M.qsa_sparse_gqa_splitk_cute(**args))
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+        captured = step()
+    torch.cuda.current_stream().wait_stream(stream)
+    fresh = _tep4_call(rows, 5000 + rows, device)
+    for name in ("k_cache", "v_cache", "q", "output_gate"):
+        args[name].copy_(fresh[name])
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(captured, step())
 
 
 def _splitk_compiled():
