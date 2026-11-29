@@ -23,7 +23,10 @@ from tensorrt_llm._torch.models.checkpoints.hf.checkpoint_loader import HfCheckp
 from tensorrt_llm._torch.models.checkpoints.hf.config_loader import HfConfigLoader
 from tensorrt_llm._torch.models.checkpoints.hf.weight_loader import HfWeightLoader
 from tensorrt_llm._torch.models.checkpoints.hf.weight_mapper import HfWeightMapper
-from tensorrt_llm._torch.pyexecutor.model_loader import construct_checkpoint_loader
+from tensorrt_llm._torch.pyexecutor.model_loader import (
+    construct_checkpoint_loader,
+    load_model_from_auto_load_format,
+)
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
 
@@ -76,6 +79,29 @@ def test_registered_loader_delegates_without_importing_a_target(monkeypatch, tmp
     model.load_checkpoint.side_effect = None
     loader.load_weights("checkpoint", Mapping(), model=model)
     assert loader.is_weights_preloaded()
+
+
+def test_auto_load_populates_beam_target_once():
+    loader = BeamNvfp4CheckpointLoader(weight_mapper=Mock())
+    model = _model()
+    model.load_weights = Mock()
+
+    load_model_from_auto_load_format(
+        loader,
+        "checkpoint",
+        model_config=Mock(),
+        model=model,
+        mapping=Mapping(),
+        llm_args=None,
+        spec_config=None,
+        source_identity=None,
+        qualification=None,
+        metrics={},
+        startup_metadata={},
+    )
+
+    model.load_checkpoint.assert_called_once_with("checkpoint", kv_cache_scales=None)
+    model.load_weights.assert_not_called()
 
 
 @pytest.mark.parametrize("model", [object(), SimpleNamespace(load_checkpoint=42)])

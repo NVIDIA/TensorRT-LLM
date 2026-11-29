@@ -28,7 +28,6 @@ from tensorrt_llm._torch.models.checkpoints.hf.checkpoint_loader import (
 )
 from tensorrt_llm._torch.models.checkpoints.hf.weight_loader import HfWeightLoader
 from tensorrt_llm._torch.models.checkpoints.mistral.checkpoint_loader import MistralCheckpointLoader
-from tensorrt_llm._torch.models.checkpoints.mx import model_loading as mx_loading
 from tensorrt_llm._torch.models.checkpoints.mx.checkpoint_loader import MXCheckpointLoader
 from tensorrt_llm._torch.models.checkpoints.weight_load_plan import (
     WeightDemand,
@@ -686,11 +685,13 @@ def test_sessionless_loader_times_its_read_as_preparation(
     }
 
 
+@pytest.mark.parametrize("weights", [{"model.weight": object()}, {}], ids=["nonempty", "empty"])
 def test_target_mapper_is_initialized_before_checkpoint_read(
     monkeypatch: pytest.MonkeyPatch,
+    weights: dict[str, object],
 ) -> None:
     events = []
-    checkpoint_loader = _RecordingCheckpointLoader(events)
+    checkpoint_loader = _RecordingCheckpointLoader(events, weights=weights)
     _record_weight_copies(monkeypatch, events)
     model = SimpleNamespace(load_weights=object())
     mapping, source_identity = object(), object()
@@ -711,7 +712,7 @@ def test_target_mapper_is_initialized_before_checkpoint_read(
     )
 
     assert weight_mapper is checkpoint_loader.target_weight_mapper
-    # Only an MX P2P load writes the weights into the model itself.
+    # This loader reads the checkpoint and leaves the copy to the model.
     assert loaded_weights_preloaded is False
     assert events == ["mapper_init", "read:/checkpoint", "materialize"]
     # The target read gets the model, so a context-only worker reads lazily.
@@ -730,6 +731,7 @@ def test_target_mapper_is_initialized_before_checkpoint_read(
 
 def test_read_ahead_copies_inside_weight_session_and_reports_its_timings(
     monkeypatch: pytest.MonkeyPatch,
+    weights: dict[str, object],
 ) -> None:
     events = []
     checkpoint_loader = HfCheckpointLoader(
@@ -977,10 +979,7 @@ def test_mtp_draft_reuses_target_mapper(
     checkpoint_loader = _RecordingCheckpointLoader(
         events, weights={} if target_preloaded else None, target_weight_mapper=target_mapper
     )
-    # Only an MX loader reports preloaded weights; stand in for one.
-    monkeypatch.setattr(
-        mx_loading, "is_mx_weights_preloaded", lambda _checkpoint_loader: target_preloaded
-    )
+    monkeypatch.setattr(checkpoint_loader, "is_weights_preloaded", lambda: target_preloaded)
     checkpoint_loader.build_checkpoint_catalog = MagicMock(
         side_effect=lambda checkpoint_dir, **_kwargs: (
             events.append(f"catalog:{checkpoint_dir}") or catalog
