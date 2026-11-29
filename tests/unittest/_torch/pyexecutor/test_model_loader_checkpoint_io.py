@@ -731,7 +731,6 @@ def test_target_mapper_is_initialized_before_checkpoint_read(
 
 def test_read_ahead_copies_inside_weight_session_and_reports_its_timings(
     monkeypatch: pytest.MonkeyPatch,
-    weights: dict[str, object],
 ) -> None:
     events = []
     checkpoint_loader = HfCheckpointLoader(
