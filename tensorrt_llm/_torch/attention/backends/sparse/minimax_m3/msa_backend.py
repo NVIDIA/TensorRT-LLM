@@ -322,9 +322,11 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
             max_in_flight_units=manager._sparse_offload_max_in_flight_units(
                 manager.impl.init_config
             ),
+            unit_masks=True,
         )
         self.msa_sparse_write_slots = allocate("write_slots", (batch,), torch.int32)
         self.msa_sparse_selected = allocate("selected", (batch, width), torch.int32)
+        self.msa_sparse_unit_masks = allocate("unit_masks", (batch, width), torch.int32)
         self.msa_sparse_unit_lengths = allocate("unit_lengths", (batch,), torch.int32)
         self.msa_sparse_request_indices = allocate("request_indices", (batch,), torch.int32)
         self.msa_sparse_request_indices.copy_(
@@ -351,19 +353,25 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
         queries = kv_block_indexes.shape[0]
         selected = self.msa_sparse_selected[:queries]
         unit_lengths = self.msa_sparse_unit_lengths[:queries]
+        unit_masks = self.msa_sparse_unit_masks[:queries]
         merge_head_selections(
             kv_block_indexes,
             self.msa_seq_lens_cuda,
             selected,
             unit_lengths,
             unit_tokens=state.layers[layer_idx].unit_tokens,
+            masks=unit_masks,
         )
+        # Each KV head reads only its own slice of a unit's cell, so the fetch fills a unit for
+        # just the heads that selected it. Every head that reads a unit this step is named in
+        # its mask, which is what lets the block table below point all of them at one cell.
         self.kv_cache_manager.fetch_sparse_indices(
             state,
             layer_idx,
             selected,
             self.msa_sparse_request_indices[:queries],
             unit_lengths,
+            unit_masks,
         )
         build_sparse_block_table(state, layer_idx, selected, self.msa_sparse_block_table)
         return self.msa_sparse_block_table[:queries]
@@ -569,34 +577,23 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
         if kv_cache_manager is None or not hasattr(kv_cache_manager, "get_index_k_buffer"):
             return
         offload = getattr(kv_cache_manager, "_enable_kv_cache_offload", False)
-
-        def cache_views(layer_idx: int) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-            nvfp4 = kv_cache_manager.is_nvfp4_layer(layer_idx)
-            if offload and kv_cache_manager.offloads_layer(layer_idx):
-                # Offloaded layers write their new tokens into arena cells.
-                arena = kv_cache_manager.get_sparse_arena_buffers
-                return (
-                    arena(layer_idx, "HND"),
-                    arena(layer_idx, "HND", scales=True) if nvfp4 else None,
-                )
-            return (
+        # An offloaded layer stages no views. Their one reader, the compiled fused
+        # producer, runs only without offload; the eager producer takes the layer's
+        # arena from the cache manager.
+        self.msa_layer_cache_tensors = {
+            layer_idx: (
                 kv_cache_manager.get_buffers(layer_idx, kv_layout="HND"),
+                self.msa_idx_k_cache(layer_idx),
                 (
                     kv_cache_manager.get_block_scale_buffers(layer_idx, kv_layout="HND")
-                    if nvfp4
+                    if kv_cache_manager.is_nvfp4_layer(layer_idx)
                     else None
                 ),
             )
-
-        self.msa_layer_cache_tensors = {}
-        for layer_idx in getattr(kv_cache_manager, "sparse_layer_ids", ()):
-            if layer_idx in kv_cache_manager.layer_offsets:
-                main, scales = cache_views(layer_idx)
-                self.msa_layer_cache_tensors[layer_idx] = (
-                    main,
-                    self.msa_idx_k_cache(layer_idx),
-                    scales,
-                )
+            for layer_idx in getattr(kv_cache_manager, "sparse_layer_ids", ())
+            if layer_idx in kv_cache_manager.layer_offsets
+            if not (offload and kv_cache_manager.offloads_layer(layer_idx))
+        }
         capture_graph = self.is_cuda_graph
         buffers = self.cuda_graph_buffers
         max_num_sequences = int(self.max_num_sequences)

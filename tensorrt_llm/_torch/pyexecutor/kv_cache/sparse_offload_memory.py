@@ -75,6 +75,11 @@ SPARSE_ARENA_ALIGNMENT = 256
 _SPARSE_ARENA_TAIL_UNITS = 128
 # Every arena and Batch index array holds 32-bit entries (int32_t or uint32_t).
 _INDEX_BYTES = 4
+# A lease's validity array holds one byte per entry, a bit for each chunk of its unit.
+_VALIDITY_BYTES = 1
+# Arrays of a step work list: the row, unit ordinal, arena slot and chunk mask of each
+# entry. A restore list is never given masks but has its mask array carved all the same.
+_WORK_LIST_ARRAYS = 4
 # A Batch row holds two watermarks, history length and capacity.
 _BATCH_WATERMARKS_PER_ROW = 2
 # Pinned host memory is mapped in whole pages of this many bytes.
@@ -146,12 +151,16 @@ class SparseArenaShape:
     def lease_metadata_bytes(self) -> int:
         """Bytes of one lease's residency and eviction state.
 
-        One word per entry: the unit it holds and when that unit was last used.
+        One word per entry, holding the unit it holds and when that unit was last used,
+        then one validity byte per entry, naming which of the unit's chunks its cell
+        holds. Each array is aligned on its own.
 
         The reservation only. A step's work lists belong to the Batch, not to a lease:
         they are sized by the batch and reused by whichever requests are seated.
         """
-        return _index_array_bytes(self.entries)
+        return _index_array_bytes(self.entries) + pad_up(
+            _VALIDITY_BYTES * self.entries, SPARSE_ARENA_ALIGNMENT
+        )
 
     @property
     def lease_bytes(self) -> int:
@@ -433,7 +442,7 @@ class SparseBatchShape:
             tables; each entry is a page table's worth of indices. Required for the same
             reason as ``layer_counts``.
         partial_unit_groups: Life cycles that restore a partially filled unit on
-            reservation, requiring one extra fetch work entry per row.
+            reservation, requiring one write-preparation restore entry per row.
     """
 
     num_life_cycles: int
@@ -492,9 +501,9 @@ class SparseBatchShape:
 
         Per life cycle and row: one entry per position of the selection row, a miss count
         and the units in flight. Then the two compacted work lists, which carry a row, an
-        ordinal and a slot per entry plus one total per list: one list for the fetch,
-        sized for every row missing its whole selection row, and one per layer for the
-        write-back, sized by the step's token budget.
+        ordinal, a slot and a chunk mask per entry plus one total per list: one list for
+        the fetch, sized for every row missing its whole selection row, and one per layer
+        for the write-back, sized by the step's token budget.
         """
         rows = self.max_batch_size
         total = 0
@@ -506,10 +515,10 @@ class SparseBatchShape:
             strict=True,
         ):
             total += rows * (width + 1 + in_flight_units)
-            total += 3 * rows * width + 1
-            total += num_layers * (3 * flush_capacity + 1)
+            total += _WORK_LIST_ARRAYS * rows * width + 1
+            total += num_layers * (_WORK_LIST_ARRAYS * flush_capacity + 1)
             total += rows * num_layers
-        return _INDEX_BYTES * (total + 6 * rows * self.partial_unit_groups)
+        return _INDEX_BYTES * (total + _WORK_LIST_ARRAYS * rows * self.partial_unit_groups)
 
 
 def sparse_batch_shape(

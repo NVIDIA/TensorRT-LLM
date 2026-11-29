@@ -199,6 +199,12 @@ void Batch::_allocateCopyDesc()
 
         for (auto const& run : runs)
         {
+            // A fetch copies such a pool's units a CTA each, so its grid needs a CTA for
+            // every item the list can hold.
+            if (run.layout.chunkBytes >= kSparseCtaCopyMinChunkBytes)
+            {
+                scratch.fetchCopiesByCta = true;
+            }
             // A run is consecutive buffers of one pool, which can span layers: a pool holds
             // every layer's buffer of one size. An index table spec covers one layer's
             // run of a pool (sparseIndexTableSpecs), so each buffer names its own table,
@@ -321,13 +327,12 @@ Batch::LayoutGenerator Batch::_layoutStepScratchForLifecycle(LifeCycleId lcId)
     scratch.numLayers = mManager->_sparseCacheLayerCount(lcId);
     auto const layers = static_cast<size_t>(scratch.numLayers);
     // One list for the fetch, holding the worst case of every row missing its whole
-    // selection plus, with partial units, the growing unit's restored prefix; one per layer
-    // for the write-back, each holding the units the step's token
+    // selection (a growing unit's prefix is restored through restoreWork instead); one per
+    // layer for the write-back, each holding the units the step's token
     // budget can carry across a watermark. The fetch's is the life cycle's, not the
     // selection's: every layer of the selection just resolved reads it, and the next
     // resolve of any selection here overwrites it.
-    scratch.fetchWork.capacity
-        = static_cast<int32_t>(rows) * (width + static_cast<int>(mManager->sparseCacheIncludesPartialUnits(lcId)));
+    scratch.fetchWork.capacity = static_cast<int32_t>(rows) * width;
     scratch.fetchWork.numLists = 1;
     scratch.restoreWork.capacity = mManager->sparseCacheIncludesPartialUnits(lcId) ? mMaxBatchSize : 0;
     scratch.restoreWork.numLists = 1;
@@ -344,7 +349,7 @@ Batch::LayoutGenerator Batch::_layoutStepScratchForLifecycle(LifeCycleId lcId)
     auto const flushCount = rows * layers;
 
     int32_t* cursor
-        = co_yield outSlot + rows + inFlightSlot + 3 * (fetchEntries + restoreEntries + flushEntries) + flushCount;
+        = co_yield outSlot + rows + inFlightSlot + 4 * (fetchEntries + restoreEntries + flushEntries) + flushCount;
 
     auto const carve = [&cursor](size_t count)
     {
@@ -360,9 +365,13 @@ Batch::LayoutGenerator Batch::_layoutStepScratchForLifecycle(LifeCycleId lcId)
         work.row = carve(entries);
         work.ordinal = carve(entries);
         work.slot = carve(entries);
+        work.mask = carve(entries);
     };
     carveList(scratch.fetchWork, fetchEntries);
     carveList(scratch.restoreWork, restoreEntries);
+    // A restore copies a growing unit's prefix through every chunk, and its fixed list is
+    // never given masks, so the copy must read none.
+    scratch.restoreWork.mask = nullptr;
     carveList(scratch.flushWork, flushEntries);
     scratch.flushCount = carve(flushCount);
     // -1 so that "no write-back has run" stays distinguishable from "one ran and found
@@ -1957,10 +1966,10 @@ void Batch::prepareSparseWriteIndices(
     // remain intact. Hits never overwrite the model's live writes.
     //
     // Without partial units the selection and miss arrays are left null, which the resolve
-    // tolerates only because it records a miss against the copy list under
-    // `ordinal < copyableUnits`, and an in-flight ordinal never satisfies it then. A change
-    // that made that write unconditional would fault here rather than quietly copying stale
-    // bytes over what the model wrote.
+    // tolerates only because it lists a miss for a copy under `ordinal < historyUnits`, and
+    // checks a resident unit's chunks only at a selected position; an in-flight unit is
+    // neither. A change that made either write unconditional would fault here rather than
+    // quietly copying stale bytes over what the model wrote.
     SparseResolveArgs resolve;
     resolve.leases = leases;
     resolve.arena = arena;
@@ -1999,7 +2008,7 @@ void Batch::prepareSparseWriteIndices(
         copy.direction = SparseCopyDirection::kFetch;
         copy.unitsPerPage = unitsPerPage;
         copy.work = resolve.work;
-        copy.gridCtas = sparseCopyGridCtas(numRows, mManager->_smCount());
+        copy.gridCtas = sparseCopyGridCtas(numRows, mManager->_smCount(), scratch.fetchCopiesByCta);
         launchSparseUnitCopy(copy, stream);
     }
 
@@ -2089,7 +2098,8 @@ void Batch::writeBackSparseUnits(LifeCycleId lifeCycle, CUstream stream)
     // The work list is every layer of this row, which is what a write-back crosses at once,
     // unlike a fetch, which resolves one layer across the whole batch.
     copy.work = scratch.flushWork;
-    copy.gridCtas = sparseCopyGridCtas(scratch.flushWork.capacity, mManager->_smCount());
+    // A write-back copies a warp per item whatever its chunk size.
+    copy.gridCtas = sparseCopyGridCtas(scratch.flushWork.capacity, mManager->_smCount(), /*ctaPerItem=*/false);
     launchSparseUnitCopy(copy, stream);
 }
 
@@ -2147,18 +2157,18 @@ std::vector<int> Batch::sparseOutSlots(std::vector<BufferId> const& buffers) con
 }
 
 void Batch::fetchSparsePages(std::vector<BufferId> const& buffers, int32_t const* selected, int selectionWidth,
-    int32_t* out, std::optional<CUstream> streamOpt)
+    int32_t* out, std::optional<CUstream> streamOpt, int32_t const* unitMask)
 {
     auto const span = mManager->_sparseLayerSpan(buffers, "fetchSparsePages");
     TLLM_CHECK_WITH_INFO(mManager->_selectionLayerCount(span.lifeCycle, span.selectionSlot) == 1,
         "fetchSparsePages: this layer shares its selection_id, so its selection is resolved once for every "
         "layer naming it; call resolveSparseSelection() then fetchResolvedPages()");
-    resolveSparseSelection(buffers, selected, selectionWidth, streamOpt);
+    resolveSparseSelection(buffers, selected, selectionWidth, streamOpt, unitMask);
     fetchResolvedPages(buffers, selected, selectionWidth, out, streamOpt);
 }
 
 void Batch::resolveSparseSelection(std::vector<BufferId> const& buffers, int32_t const* selected, int selectionWidth,
-    std::optional<CUstream> streamOpt)
+    std::optional<CUstream> streamOpt, int32_t const* unitMask)
 {
     CUstream const stream = streamOpt.value_or(cudaStream());
     TLLM_CHECK_WITH_INFO(selected != nullptr, "resolveSparseSelection: selected must be a device pointer");
@@ -2182,6 +2192,7 @@ void Batch::resolveSparseSelection(std::vector<BufferId> const& buffers, int32_t
     resolve.selectionSlot = span.selectionSlot;
     resolve.selected = selected;
     resolve.selectionWidth = selectionWidth;
+    resolve.unitMask = unitMask;
     resolve.historyTokens = reinterpret_cast<int32_t const*>(marks.historyLength);
     resolve.capacityTokens = reinterpret_cast<int32_t const*>(marks.capacity);
     resolve.unitTokens = mManager->sparseCacheUnitTokens(lcId);
@@ -2240,7 +2251,7 @@ void Batch::fetchResolvedPages(std::vector<BufferId> const& buffers, int32_t con
     copy.direction = SparseCopyDirection::kFetch;
     copy.unitsPerPage = unitsPerPage;
     copy.work = layerWork;
-    copy.gridCtas = sparseCopyGridCtas(scratch.fetchWork.capacity, mManager->_smCount());
+    copy.gridCtas = sparseCopyGridCtas(scratch.fetchWork.capacity, mManager->_smCount(), scratch.fetchCopiesByCta);
     launchSparseUnitCopy(copy, stream);
 
     // The index table the attention kernel reads is derived from the resolve's slots alone:
@@ -2326,8 +2337,17 @@ void Batch::_buildSparseArenas()
             .numBuffers = mManager->sparseCacheBufferCount(lcId),
             .entriesPerSelection = cellsPerBuffer * mManager->sparseCacheUnitsPerPage(lcId),
             .cellsPerBuffer = cellsPerBuffer,
+            .unitChunks = static_cast<int32_t>(plan.front().layout.numChunks),
             .layerSelection = mManager->_sparseLayerSelection(lcId),
         };
+        for (auto const& entry : plan)
+        {
+            // One validity byte per entry serves every buffer of the life cycle, so they must
+            // agree on what a chunk is.
+            TLLM_CHECK_WITH_INFO(static_cast<int32_t>(entry.layout.numChunks) == shape.unitChunks,
+                "Sparse buffers of one life cycle must share a chunk count per unit");
+        }
+
         // The arena mirrors the hot pool group: one region per pool the life cycle's sparse
         // buffers draw on, sized by that pool's cell and the buffers sharing it.
         size_t numPools = 0;

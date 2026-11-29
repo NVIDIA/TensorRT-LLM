@@ -439,13 +439,16 @@ across ranks, so a rank with an unsupported layer stops its peers before serving
 Multiplicative hashing rather than identity, because ordinals are small and dense, and dense
 runs make an unsuccessful probe walk the whole run.
 
-**A miss is recorded by its table position alone.** The position's word already holds the
-ordinal, so the miss list keeps one 16-bit position per miss and reads the ordinal back
-from the table when it assigns the victim. That bounds the table at 65,536 positions, a row
-of at most 32,768 required units, which the shared-memory check enforces. At GLM-5.2 MTP3
-(a row of `4 * 2048` units beside 13 in flight, a cache of 16,256 entries) the CTA takes
-about 224 KiB: the 128 KiB table, 64 KiB of entry words, 16 KiB of flags and 16 KiB of
-miss positions.
+**A miss is recorded by its position in the row alone.** The miss list keeps one 16-bit
+position of the virtual list per miss and reads the rest back when it assigns the victim:
+the ordinal from the selection, the chunks from the mask, and where the ordinal sits in the
+table from a second probe. A resident unit lacking chunks the selection reads is listed the
+same way, from the back of the same array; a position is one or the other, so the two runs
+never meet. The shared-memory check bounds the table at 65,536 positions, a row of at most
+32,768 required units, which keeps every position within 16 bits. At GLM-5.2 MTP3 (a row of
+`4 * 2048` units beside 13 in flight, a cache of 16,256 entries) the CTA takes about 224 KiB:
+the 128 KiB table, 64 KiB of entry words, 16 KiB of flags and 16 KiB of listed positions.
+Per-chunk residency adds nothing to it; see "Per-chunk residency".
 
 The table stays at `next_pow2(2 * required)` rather than being right-sized to a load factor
 of one half. Right-sizing measured *slower*: the publish pass is dominated by *unsuccessful*
@@ -706,8 +709,10 @@ No host involvement, so the call enqueues and returns. Every shape is static acr
 The selection is not the only thing that needs a cell. The block being written needs one
 too, and needs it before the selection takes any victim. Both are resolved by the same
 probe, over one virtual list: the in-flight ordinals `[history_units, capacity_units)`
-first, then the selection. A missing in-flight unit normally only reserves a cell.
-With `include_partial_units`, a nonempty host prefix is restored on its first reservation.
+first, then the selection. A missing in-flight unit only reserves a cell. With
+`include_partial_units`, the growing unit's nonempty host prefix is restored on its first
+reservation, which only write preparation makes: a selection resolve leaves that unit to it
+(see *Writing the in-flight unit*).
 
 ### Writing in-flight units
 
@@ -732,9 +737,11 @@ input tokens are available.
 MiniMax-M3 offload always sets `include_partial_units=True`; it is not configurable. Its
 blocks receive a token appended each step, which this mode serves. History units use
 `floor(history / unit_tokens)` and capacity units use
-`ceil(capacity / unit_tokens)`, reserving the growing block on every step. A miss for that
-block restores its host prefix before exposing the write index; a hit leaves live writes
-intact. The fetch work list includes one extra entry per row for that prefix. Write
+`ceil(capacity / unit_tokens)`, reserving the growing block on every step. In write
+preparation, a miss for that block restores its host prefix before exposing the write index;
+a hit leaves live writes intact. A selection resolve never reserves or copies that block, so
+its fetch list holds complete history only: even a resolve that runs before write
+preparation queues no copy that could land on a token the model writes before the fetch. Write
 preparation has a separate fixed list with one entry per row, overwritten on each call;
 empty entries use `kNoSparseSlot`. It needs no counter or per-call memset and cannot
 clobber a pending selection's fetch list, which is why partial units allow a single
@@ -830,6 +837,78 @@ page has no valid contents yet, so the result is stale data rather than unrelate
 A debug check against the flushed state can catch it; silence would be a wrong answer, not
 corruption.
 
+### Per-chunk residency
+
+A selection unit of a head-major layout (MiniMax-M3: a page of 128 tokens, one slice per local KV
+head) is stored as `numChunks` contiguous chunks, one per head, in every buffer: the K plane, the V
+plane and, for NVFP4, the two scale planes. A head reads only its own chunk of a cell, so a cell
+need not hold all of them.
+
+**What is tracked.** Each entry has one validity byte, one bit per chunk, stored after the entry
+words in the lease's metadata (`SparseArenaView::validOffset`). A bit says the cell holds that
+chunk of the resident unit. The ordinal word is unchanged; the bytes are cleared when a lease is
+initialised, and every admission overwrites its entry's byte.
+
+**What the resolve does.** The caller may pass `unitMask`, parallel to `selected`: the chunks that
+read each unit this step. Eviction and cell allocation still follow the union, so residency (and
+therefore the hit rate in units) is the same as before. Each selected unit then resolves to one of:
+
+| State of the unit | Listed for the copy | Validity afterwards |
+|---|---|---|
+| not resident | `(ordinal, new cell, mask)` | exactly `mask` |
+| resident, holds every chunk in `mask` | nothing (a hit) | unchanged |
+| resident, lacks chunks `need = mask & ~valid` | `(ordinal, its cell, need)` | `valid | need` |
+
+The work list therefore carries a chunk mask per entry (`SparseWorkList::mask`): one entry per
+unit with the chunks to move in it, rather than one entry per (unit, chunk). A mask costs a word
+per entry, keeps the list as short as the selection, and lets the copy resolve the page, the cell
+and the lease once per unit. An entry per chunk would multiply the list by the head count, and the
+copy would repeat the address arithmetic for each.
+
+The resolve reads a resident entry's validity before it writes any, so all of a row's selections
+are decided against the state the launch began with. It reads the byte from the lease where a probe
+hits rather than staging every entry's byte in shared memory, which the probe table and the entry
+words already nearly fill at MTP widths. New validity is visible to the launches after it, which on
+one stream are after the copy that fills it.
+
+A row carrying masks names each unit once. A unit that is not resident gets one entry and one copy
+however many positions name it (see "A miss is recorded by its position in the row alone"), through
+the chunks of the position that took its miss on, so a second position could read chunks the cell
+never receives. The resolve stops the device instead. MiniMax-M3 merges its heads' selections into
+one row with a mask per unit and does not offload under speculative decoding, so it never repeats a
+unit.
+
+**What the copy does.** A chunk is one contiguous run per buffer (`chunkStride` apart), so a
+per-head copy is the same loop over `numChunks` with the chunks outside the mask skipped: no extra
+launches, no extra descriptors and no extra list entries. Each chunk is `128 tokens x head_dim`
+bytes per plane, so the runs are 16 KiB (FP8) and 8 KiB (NVFP4 data, NVFP4 scales are smaller);
+the warp or CTA that takes an entry moves the chunks of the mask in turn. An entry with fewer
+chunks finishes sooner, so a step moves fewer bytes over the same number of launches.
+
+**Other readers and writers of cells.**
+
+- The in-flight unit is written through every head (`write_layer_caches` takes all heads), so its
+  entry is marked complete when it is reserved, whether the cell is restored from the host prefix or
+  empty. Write-back therefore sees complete cells; it also copies only the chunks the entry's byte
+  names, so a stale chunk can never overwrite the host page.
+- Eviction, quota changes and releasing a lease need nothing: bytes are cleared by
+  `initialiseLease` and overwritten at admission. Moving a member between rows keeps its lease and
+  so its bytes with it.
+- Cells hold nothing the transfer path reads. A disaggregated generation server receives its
+  prefix into host pages and the arena restores partial prefixes from them, always whole.
+- A layer that reuses another's selection resolves once and copies per layer with the same mask
+  list, so every layer of the selection stays in step.
+- CUDA graphs: the masks live in a fixed buffer beside the selection, the validity bytes in the
+  lease, and the resolve and the copy keep their static shapes.
+- Layouts with one chunk per unit (DSA, DeepSeek-V4) pass no masks; the mask is the single chunk
+  and every cell is complete when it is admitted, so their behaviour is unchanged and the resolve
+  does not read their validity.
+
+**Trade-off.** A head that picks a unit later, which today would hit the cell another head filled,
+now takes a one-chunk copy before attention. The bytes it moves are bytes the earlier fill would
+have moved too; they move on the step that reads them rather than before. Chunks nobody reads
+before the unit is evicted are never moved.
+
 ### Measuring the hit rate
 
 A hit is a selected unit the cache already held; a miss is one the fetch copied from its
@@ -846,8 +925,8 @@ and does so worst where histories are short — early decode, short prompts — 
 exactly the regime someone reads the rate to understand.
 
 So the resolve counts the selection entries that named real history, in the pass that
-already classifies them. The miss half counts selected-history misses, excluding partial-prefix restores even
-when a selection resolve also restores one. The two are produced together and agree by construction on
+already classifies them. The miss half counts selected-history misses; partial-prefix restores happen only in
+write preparation and are never counted. The two are produced together and agree by construction on
 what they count; hits are their difference and are never stored.
 
 **Each row adds its own contribution, rather than anything reading a total afterwards.**

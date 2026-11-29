@@ -204,6 +204,10 @@ class SparseOffloadState:
     out_slots: dict[int, tuple[int, ...]] = field(default_factory=dict)
     nvfp4_scratch: torch.Tensor | None = None
     coverage: torch.Tensor | None = None
+    #: int32 [B, Q*K], filled with ``selected_history_units``: the chunks (KV heads) that read
+    #: each selected unit, one bit per chunk. None for a layout with one chunk per unit, which
+    #: reads every unit whole.
+    selected_unit_masks: torch.Tensor | None = None
     batch: Batch | None = None
     history_lengths: torch.Tensor | None = None
     prepared: bool = False
@@ -220,6 +224,7 @@ class SparseOffloadState:
         buffer_counts: Collection[int],
         nvfp4_head_dim: int | None,
         queries_per_request: int = 1,
+        unit_masks: bool = False,
     ) -> int:
         """Return the device bytes one instance allocates.
 
@@ -232,6 +237,7 @@ class SparseOffloadState:
             buffer_counts: The distinct sparse buffer counts F of the layers.
             nvfp4_head_dim: Head dim of the dequantized rows with NVFP4, else None.
             queries_per_request: Query tokens a request may feed a step, Q.
+            unit_masks: Whether the state carries per-unit chunk masks.
         """
         width = queries_per_request * topk
         # The active count, the selections, the scatter start positions, the
@@ -239,6 +245,8 @@ class SparseOffloadState:
         # destinations of each buffer count.
         index_entries = 1 + max_batch_size * width + 2 * max_batch_size
         index_entries += int(SPARSE_OFFLOAD_DEBUG_ASSERT)
+        if unit_masks:
+            index_entries += max_batch_size * width
         index_entries += sum(
             max_batch_size * count * (width + max_in_flight_units) for count in buffer_counts
         )
@@ -258,6 +266,7 @@ def allocate_sparse_offload_state(
     max_in_flight_units: int,
     nvfp4_head_dim: int | None = None,
     queries_per_request: int = 1,
+    unit_masks: bool = False,
 ) -> SparseOffloadState:
     """Allocate an attention metadata's persistent offload state.
 
@@ -272,9 +281,14 @@ def allocate_sparse_offload_state(
         nvfp4_head_dim: Head dim of the NVFP4 gather's dequantized rows, else None.
         queries_per_request: Query tokens a request may feed a step. Each selects
             ``topk`` units into its own segment of the request's selection row.
+        unit_masks: Allocate the per-unit chunk masks a head-major layout fetches by.
     """
     if queries_per_request <= 0:
         raise ValueError(f"queries_per_request must be positive, got {queries_per_request}")
+    if unit_masks and queries_per_request != 1:
+        # The resolve copies a unit once per row, through one position's chunks, so a row
+        # carrying masks must name each unit once; several queries' selections may overlap.
+        raise ValueError("Per-unit chunk masks require one query per request")
     width = queries_per_request * topk
     query_rows = max_batch_size * queries_per_request
 
@@ -316,6 +330,9 @@ def allocate_sparse_offload_state(
         scatter_start_positions=index_tensor("scatter_start_positions", (max_batch_size,), 0),
         nvfp4_scratch=nvfp4_scratch(nvfp4_head_dim) if nvfp4_head_dim is not None else None,
         coverage=index_tensor("coverage", (1,), 1) if SPARSE_OFFLOAD_DEBUG_ASSERT else None,
+        selected_unit_masks=(
+            index_tensor("selected_unit_masks", (max_batch_size, width), 0) if unit_masks else None
+        ),
         queries_per_request=queries_per_request,
     )
 
@@ -444,6 +461,10 @@ class SparseOffloadCacheMixin:
 
     _enable_kv_cache_offload: bool = False
     _sparse_offload_topk: int | None = None
+    #: Whether this model fetches by chunk (KV head): its metadata then carries per-unit chunk
+    #: masks and passes them to ``fetch_sparse_indices``. Layouts with one chunk per unit leave
+    #: this off and fetch every unit whole.
+    _sparse_offload_unit_masks: bool = False
     _sparse_batch: Batch | None = None
     _sparse_batch_prepared: bool = False
     _sparse_history_follows_acceptance: bool = False
@@ -546,6 +567,7 @@ class SparseOffloadCacheMixin:
             buffer_counts=buffer_counts,
             nvfp4_head_dim=self._sparse_offload_nvfp4_head_dim(),
             queries_per_request=config.sparse_queries_per_request,
+            unit_masks=self._sparse_offload_unit_masks,
         )
 
     def _has_sparse_offload_layers(self) -> bool:
@@ -1381,6 +1403,8 @@ class SparseOffloadCacheMixin:
             )
             state.active_request_count.fill_(live)
             state.selected_history_units.fill_(BAD_PAGE_INDEX)
+            if state.selected_unit_masks is not None:
+                state.selected_unit_masks.fill_(0)
             for out in state.fetched_indices.values():
                 out.fill_(BAD_PAGE_INDEX)
             for out in state.write_indices.values():
@@ -1435,6 +1459,7 @@ class SparseOffloadCacheMixin:
         topk_indices: torch.Tensor,
         request_indices: torch.Tensor,
         unit_lengths: torch.Tensor,
+        unit_masks: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Fetch one layer's history into compact per-buffer arena indices.
 
@@ -1443,6 +1468,11 @@ class SparseOffloadCacheMixin:
         A request's queries are consecutive, at most ``state.queries_per_request``
         (Q) of them; the prepared ``state.batch_rows`` maps each request to its
         Batch row. N and R may be smaller than the Batch allows.
+
+        ``unit_masks`` is int32 [N, K], aligned with ``topk_indices``: the chunks (KV heads) that
+        read each selected unit, one bit per chunk. A layout that holds one chunk per unit passes
+        None. Every reader of a unit must be named, because a resident cell is complete only for
+        the chunks fetched into it; the fetch copies just the named chunks the cell lacks.
 
         Return int32[B, F, Q*K] in Batch row order and descriptor.buffer_ids order,
         the i-th query of a request in columns [i*K, (i+1)*K). All of a request's
@@ -1476,6 +1506,8 @@ class SparseOffloadCacheMixin:
                 state.selected_history_units,
                 unit_tokens=descriptor.unit_tokens,
                 queries_per_request=state.queries_per_request,
+                masks=unit_masks,
+                masks_out=state.selected_unit_masks,
             )
             out = state.fetched_indices[len(descriptor.buffer_ids)]
             if layer_idx not in state.out_slots:
@@ -1486,12 +1518,19 @@ class SparseOffloadCacheMixin:
             # on graph replay. Native Batch supplies page tables and watermarks.
             stream = CudaStream(torch.cuda.current_stream().cuda_stream)
             owner = descriptor.selection_owner
+            # Layouts with one chunk per unit carry no masks and keep the unmasked call.
+            mask_kwargs = (
+                {}
+                if state.selected_unit_masks is None
+                else {"unit_masks": state.selected_unit_masks}
+            )
             if owner is None:
                 state.batch.fetch_sparse_pages(
                     buffers=descriptor.buffer_ids,
                     selected=state.selected_history_units,
                     out=out,
                     stream=stream,
+                    **mask_kwargs,
                 )
             else:
                 # The layers an indexer selects for share one resident set, so the
@@ -1504,6 +1543,7 @@ class SparseOffloadCacheMixin:
                         buffers=descriptor.buffer_ids,
                         selected=state.selected_history_units,
                         stream=stream,
+                        **mask_kwargs,
                     )
                 state.batch.fetch_resolved_pages(
                     buffers=descriptor.buffer_ids,

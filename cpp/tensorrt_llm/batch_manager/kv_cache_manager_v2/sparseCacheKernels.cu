@@ -74,6 +74,13 @@ __device__ inline uint32_t* leaseMetadata(SparseArenaView const& arena, SparseLe
     return reinterpret_cast<uint32_t*>(arena.metadataBase + static_cast<uint64_t>(lease.value()) * arena.leaseStride);
 }
 
+//! A lease's validity bytes: one per entry, one bit per chunk of the unit the entry holds.
+__device__ inline uint8_t* leaseValid(SparseArenaView const& arena, SparseLeaseIndex lease)
+{
+    return reinterpret_cast<uint8_t*>(
+        arena.metadataBase + static_cast<uint64_t>(lease.value()) * arena.leaseStride + arena.validOffset);
+}
+
 //! What the resolve knows about an entry while it is choosing victims.
 constexpr uint8_t kFlagEvictable = 0; //!< Not selected this step and holding no in-flight unit.
 constexpr uint8_t kFlagMatched = 1;   //!< Selected this step, so its unit stays and its age resets.
@@ -100,7 +107,7 @@ struct SmemLayout
     size_t table = 0;
     size_t entry = 0;
     size_t flag = 0;
-    size_t missPosition = 0;
+    size_t listed = 0;
     size_t hist = 0;
     size_t total = 0;
 };
@@ -117,8 +124,11 @@ __host__ __device__ inline SmemLayout smemLayout(int32_t tableSize, int32_t entr
     offset = alignUp16(offset + sizeof(uint32_t) * static_cast<size_t>(entries));
     layout.flag = offset;
     offset = alignUp16(offset + sizeof(uint8_t) * static_cast<size_t>(entries));
-    // A miss is named by its position in the table alone, which also holds its ordinal.
-    layout.missPosition = offset;
+    // The positions of the virtual list that need an entry or chunks: the misses, from the
+    // front, and the resident units lacking chunks, from the back. A position is one or the
+    // other, so the two runs never meet. Everything else about a position -- its unit, the
+    // chunks it reads, the entry it holds -- is read again from where the probe found it.
+    layout.listed = offset;
     offset = alignUp16(offset + sizeof(uint16_t) * static_cast<size_t>(required));
     layout.hist = offset;
     offset = alignUp16(offset + sizeof(int32_t) * static_cast<size_t>(kAgeBuckets));
@@ -256,12 +266,13 @@ struct QueryTable
     }
 
     //! Take on the miss of `ordinal`, which must be keyed. True for the one caller that gets
-    //! it, when no entry holds the ordinal; `position` is then where setSlot() names the
-    //! entry given to it. False when an entry holds the ordinal or another caller took the
-    //! miss, so however many positions of a selection name a unit, one of them resolves it.
-    __device__ bool claimMiss(int32_t ordinal, uint32_t mask, uint32_t& position) const
+    //! it, when no entry holds the ordinal; setSlot() later names the entry given to it.
+    //! False when an entry holds the ordinal or another caller took the miss, so however many
+    //! positions of a selection name a unit, one of them resolves it.
+    __device__ bool claimMiss(int32_t ordinal, uint32_t mask) const
     {
         uint32_t const keyed = static_cast<uint32_t>(ordinal) << kTableSlotBits;
+        uint32_t position = 0;
         if (find(ordinal, mask, position) != (keyed | kTableSlotMask))
         {
             return false;
@@ -270,15 +281,13 @@ struct QueryTable
             == (keyed | kTableSlotMask);
     }
 
-    //! The ordinal keyed at `position`, which must be keyed.
-    __device__ int32_t ordinalAt(uint32_t position) const
+    //! Name `slot` as the entry holding `ordinal`, whose miss claimMiss() gave out. Only the
+    //! slot field changes, so a concurrent find() walking past the position still sees the
+    //! ordinal it keys.
+    __device__ void setSlot(int32_t ordinal, int32_t slot, uint32_t mask) const
     {
-        return static_cast<int32_t>(word[position] >> kTableSlotBits);
-    }
-
-    //! Name `slot` as the entry holding `ordinal`, at the position claimMiss() returned.
-    __device__ void setSlot(uint32_t position, int32_t ordinal, int32_t slot) const
-    {
+        uint32_t position = 0;
+        find(ordinal, mask, position);
         word[position] = (static_cast<uint32_t>(ordinal) << kTableSlotBits) | static_cast<uint32_t>(slot);
     }
 };
@@ -375,6 +384,10 @@ __global__ __launch_bounds__(kThreads) void sparsePrepareWriteKernel(SparseResol
         auto const slot = static_cast<int32_t>(matched != 0 ? matched - 1U : (victim & kVictimSlotMask));
         entry[slot]
             = SparseEntry::pack(SparseEntry::usedByte(stepAge, matched != 0), static_cast<uint32_t>(historyUnits));
+        // The model writes this unit through every chunk, and a restored prefix is copied
+        // through every chunk, so the cell is complete either way.
+        leaseValid(args.arena, lease)[static_cast<ptrdiff_t>(args.selectionSlot) * entries + slot]
+            = static_cast<uint8_t>(args.arena.fullChunkMask());
         args.inFlightSlot[row] = slot;
         // A newly reserved growing unit restores the host prefix its history already reached.
         if (matched == 0
@@ -434,15 +447,23 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
     QueryTable const table(smem + layout.table);
     auto* entryCache = reinterpret_cast<uint32_t*>(smem + layout.entry);
     auto* flag = reinterpret_cast<uint8_t*>(smem + layout.flag);
-    auto* missPosition = reinterpret_cast<uint16_t*>(smem + layout.missPosition);
+    auto* listed = reinterpret_cast<uint16_t*>(smem + layout.listed);
     auto* hist = reinterpret_cast<int32_t*>(smem + layout.hist);
+    // Every chunk of a unit, which is what an in-flight unit and an unmasked selection read.
+    auto const chunkFull = static_cast<uint8_t>(args.arena.fullChunkMask());
+    // Whether a resident unit can lack chunks a selection reads. Without masks, a unit of one
+    // chunk is complete in every entry it was given, so its validity is not read at all.
+    bool const checkChunks = args.unitMask != nullptr || chunkFull != 1;
 
     __shared__ typename Scan::TempStorage temp;
     __shared__ int32_t numMiss;
     __shared__ int32_t numCopy;
     __shared__ int32_t numResolved;
-    // Misses of the write unit's restored prefix, which the hit/miss statistics leave out.
-    __shared__ int32_t numRestoreMisses;
+    //! Resident units that lack chunks the selection reads, and the chunk copies the call asks for.
+    __shared__ int32_t numPartial;
+    __shared__ int32_t numSlices;
+    //! Misses with a copy to make, which precede the partial units in this row's run.
+    __shared__ int32_t claimedMisses;
     __shared__ int32_t copyBase;
     // The staleness at which the misses run out, and how many of the entries holding
     // exactly that staleness are wanted. A threshold past the histogram evicts nothing.
@@ -454,6 +475,7 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
     // The lease's own words belong to this row's allocation, so only the selection indexes
     // them.
     uint32_t* entry = leaseMetadata(args.arena, lease) + static_cast<ptrdiff_t>(selection) * entries;
+    uint8_t* validGlobal = leaseValid(args.arena, lease) + static_cast<ptrdiff_t>(selection) * entries;
     // The batch-wide arrays are indexed by row alone: the call is one selection, and every
     // buffer resolving within it shares the single result.
     auto const selectionBase = static_cast<ptrdiff_t>(row) * width;
@@ -461,13 +483,24 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
     int32_t const* selected = args.selected + selectionBase;
     int32_t* outSlot = args.outSlot + selectionBase;
     int32_t* inFlightSlot = args.inFlightSlot + inFlightBase;
+    // The unit at a position of the virtual list, and the chunks that position reads it
+    // through. An in-flight unit is written whole.
+    auto const unitAt = [&](int32_t i) { return i < inFlight ? historyUnits + i : selected[i - inFlight]; };
+    auto const chunksAt = [&](int32_t i)
+    {
+        return static_cast<uint8_t>(i < inFlight || args.unitMask == nullptr
+                ? chunkFull
+                : (args.unitMask[selectionBase + i - inFlight] & chunkFull));
+    };
 
     if (tid == 0)
     {
         numMiss = 0;
         numCopy = 0;
         numResolved = 0;
-        numRestoreMisses = 0;
+        numPartial = 0;
+        numSlices = 0;
+        claimedMisses = 0;
         thresholdStaleness = kAgeBuckets;
         neededAtThreshold = 0;
         takenAtThreshold = 0;
@@ -491,7 +524,7 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
     // The index size follows the selection width rather than the cache capacity.
     for (int32_t i = tid; i < required; i += kResolveThreads)
     {
-        int32_t const ord = i < inFlight ? historyUnits + i : selected[i - inFlight];
+        int32_t const ord = unitAt(i);
         if (ord < 0)
         {
             continue;
@@ -536,14 +569,15 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
     }
     __syncthreads();
 
-    // Probe once per required unit. A hit resolves immediately. A miss is taken on by one of
-    // the positions naming the unit, recorded against the unit's place in the index, and
-    // resolved once a victim is chosen; every position that missed reads the entry back from
-    // the index afterwards. So a unit named by several positions gets one entry and one copy.
+    // Probe once per required unit. A hit resolves immediately, though the entry may still
+    // lack chunks the position reads. A miss is taken on by one of the positions naming the
+    // unit and resolved once a victim is chosen; every position that missed reads the entry
+    // back from the index afterwards. So a unit named by several positions gets one entry and
+    // one copy.
     int32_t resolvedMine = 0;
     for (int32_t i = tid; i < required; i += kResolveThreads)
     {
-        int32_t const ord = i < inFlight ? historyUnits + i : selected[i - inFlight];
+        int32_t const ord = unitAt(i);
         if (ord < 0)
         {
             outSlot[i - inFlight] = kNoSparseSlot;
@@ -552,17 +586,33 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
         resolvedMine += i < inFlight ? 0 : 1;
         int32_t const slot = table.lookup(ord, mask);
         (i < inFlight ? inFlightSlot[i] : outSlot[i - inFlight]) = slot;
-        uint32_t position = 0;
-        if (slot == kNoSparseSlot && table.claimMiss(ord, mask, position))
+        if (slot != kNoSparseSlot)
         {
-            int32_t const j = atomicAdd(&numMiss, 1);
-            missPosition[j] = static_cast<uint16_t>(position);
-            // A selection names only complete history, so an in-flight position is the
-            // only one that can name a unit whose prefix is restored.
-            if (i < inFlight && ord < copyableUnits)
+            // Resident, but the entry may hold only some of the chunks this selection reads.
+            // The check reads the validity the call started with: nothing writes the bytes
+            // until the pass below, after every probe. An in-flight unit's entry holds every
+            // chunk from the moment it is reserved.
+            if (checkChunks && i >= inFlight && (chunksAt(i) & ~validGlobal[slot]) != 0)
             {
-                atomicAdd(&numRestoreMisses, 1);
+                listed[required - 1 - atomicAdd(&numPartial, 1)] = static_cast<uint16_t>(i);
             }
+        }
+        else if (i < inFlight && ord < copyableUnits)
+        {
+            // A growing unit with a host prefix is its write preparation's to reserve, which
+            // restores the prefix before the model writes. Queued here, the copy could land
+            // after a token written in between.
+        }
+        else if (table.claimMiss(ord, mask))
+        {
+            listed[atomicAdd(&numMiss, 1)] = static_cast<uint16_t>(i);
+        }
+        else
+        {
+            // Another position naming the unit took its miss on, and the copy brings the
+            // chunks that position reads. With masks those may not be this position's, so a
+            // row carrying masks must name each unit once.
+            KVCM2_SPARSE_REQUIRE(args.unitMask == nullptr);
         }
     }
     if (resolvedMine > 0)
@@ -572,29 +622,34 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
     __syncthreads();
 
     // Claim this row's run in the compacted list now that the miss set is final, so the
-    // eviction loop below can write straight into it. Copyable misses include a partial
-    // host prefix when configured. Hit/miss statistics count only selected entries,
-    // excluding the write unit's restore, and are added once per row.
+    // eviction loop below can write straight into it. Only complete history is copied, so
+    // every claimed entry is a selected miss. Hit/miss statistics count only selected
+    // entries, and are added once per row.
     {
         int32_t mine = 0;
         for (int32_t j = tid; j < numMiss; j += kResolveThreads)
         {
-            mine += table.ordinalAt(missPosition[j]) < copyableUnits ? 1 : 0;
+            mine += unitAt(listed[j]) < historyUnits ? 1 : 0;
         }
         int32_t scanned = 0;
         int32_t claimed = 0;
         Scan(temp).ExclusiveSum(mine, scanned, claimed);
         if (tid == 0)
         {
-            copyBase = claimed > 0 ? atomicAdd(args.work.total, claimed) : 0;
+            // A resident unit lacking chunks is copied like a miss, so it joins the run after
+            // the misses. A unit is one or the other, so the run never exceeds the selection
+            // plus the growing unit's prefix, which is what the list is sized for.
+            claimedMisses = claimed;
+            int32_t const total = claimed + numPartial;
+            copyBase = total > 0 ? atomicAdd(args.work.total, total) : 0;
             // The list is sized for every row missing its whole selection and, with partial
             // units, the growing unit's prefix, so a claim can only run past it if the caller
             // sized it from a different width.
-            KVCM2_SPARSE_REQUIRE(copyBase + claimed <= args.work.capacity);
+            KVCM2_SPARSE_REQUIRE(copyBase + total <= args.work.capacity);
             if (args.hitMiss != nullptr)
             {
                 atomicAdd(&args.hitMiss->resolved, static_cast<unsigned long long>(numResolved));
-                int32_t const selectedMisses = claimed - numRestoreMisses;
+                int32_t const selectedMisses = claimed + numPartial;
                 if (selectedMisses > 0)
                 {
                     atomicAdd(&args.hitMiss->misses, static_cast<unsigned long long>(selectedMisses));
@@ -603,6 +658,30 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
         }
     }
     __syncthreads();
+
+    // The resident units that need chunks. Their entries are matched, so the eviction pass
+    // below leaves them alone, and each names its own entry, so the writes do not overlap:
+    // a row with masks names a unit once, and without them every position reads the whole
+    // unit. The chunks needed are worked out again against the validity the probe read,
+    // which nothing has written since. They become valid for the launches after this one,
+    // which is when the copy has run.
+    for (int32_t k = tid; k < numPartial; k += kResolveThreads)
+    {
+        int32_t const i = listed[required - 1 - k];
+        int32_t const slot = outSlot[i - inFlight];
+        uint8_t const held = validGlobal[slot];
+        auto const need = static_cast<uint8_t>(chunksAt(i) & ~held);
+        validGlobal[slot] = static_cast<uint8_t>(held | need);
+        auto const c = copyBase + claimedMisses + k;
+        args.work.row[c] = row;
+        args.work.ordinal[c] = unitAt(i);
+        args.work.slot[c] = slot;
+        if (args.work.mask != nullptr)
+        {
+            args.work.mask[c] = need;
+        }
+        atomicAdd(&numSlices, __popc(static_cast<uint32_t>(need)));
+    }
 
     // Where the misses run out, walking the histogram down from its stalest bucket. One
     // thread per bucket, so the scan that totals them is the whole search.
@@ -658,19 +737,31 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
             continue;
         }
         int32_t const j = atomicAdd(&victimCounter, 1);
-        uint32_t const position = missPosition[j];
-        int32_t const ordinal = table.ordinalAt(position);
+        int32_t const position = listed[j];
+        int32_t const ordinal = unitAt(position);
         entry[s] = SparseEntry::pack(SparseEntry::usedByte(stepAge, false), static_cast<uint32_t>(ordinal));
-        table.setSlot(position, ordinal, s);
-        // Fetch complete history and, when configured, the host prefix of a newly
-        // reserved partial unit. Resident units are hits, so a fetch never overwrites
-        // the token the model has just appended to its reserved cell.
-        if (ordinal < copyableUnits)
+        table.setSlot(ordinal, s, mask);
+        // The cell holds nothing of its previous unit. An in-flight unit is whole once
+        // written; a selected one holds the chunks its copy brings.
+        uint8_t const chunks = chunksAt(position);
+        validGlobal[s] = chunks;
+        // Fetch complete history only. An in-flight miss is just reserved: the one with a
+        // host prefix was left to write preparation above, so no copy queued here can land
+        // on a token the model writes before the fetch runs.
+        if (ordinal < historyUnits)
         {
             auto const c = copyBase + atomicAdd(&numCopy, 1);
             args.work.row[c] = row;
             args.work.ordinal[c] = ordinal;
             args.work.slot[c] = s;
+            if (args.work.mask != nullptr)
+            {
+                args.work.mask[c] = chunks;
+            }
+            if (position >= inFlight)
+            {
+                atomicAdd(&numSlices, __popc(static_cast<uint32_t>(chunks)));
+            }
         }
     }
     __syncthreads();
@@ -685,7 +776,7 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
     {
         for (int32_t i = tid; i < required; i += kResolveThreads)
         {
-            int32_t const ord = i < inFlight ? historyUnits + i : selected[i - inFlight];
+            int32_t const ord = unitAt(i);
             if (ord < 0)
             {
                 continue;
@@ -700,7 +791,11 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
 
     if (tid == 0)
     {
-        args.missCount[row] = numCopy;
+        args.missCount[row] = numCopy + numPartial;
+        if (args.hitMiss != nullptr && numSlices > 0)
+        {
+            atomicAdd(&args.hitMiss->slices, static_cast<unsigned long long>(numSlices));
+        }
     }
 }
 
@@ -742,6 +837,13 @@ __device__ void copySparseUnitsImpl(
         int32_t const ordinal = args.work.ordinal[index];
         int32_t const slot = args.work.slot[index];
         if (slot == kNoSparseSlot)
+        {
+            continue;
+        }
+        // The chunks of the unit to move. A head-major page holds one chunk per head, and a
+        // head reads only its own, so a fetch moves just the heads that read the unit.
+        uint32_t const chunkMask = args.work.mask != nullptr ? static_cast<uint32_t>(args.work.mask[index]) : ~0U;
+        if (chunkMask == 0U)
         {
             continue;
         }
@@ -801,6 +903,10 @@ __device__ void copySparseUnitsImpl(
         }
         for (uint32_t c = 0; c < desc.layout.numChunks; ++c)
         {
+            if (((chunkMask >> c) & 1U) == 0U)
+            {
+                continue;
+            }
             auto const offset = static_cast<uint64_t>(c) * desc.layout.chunkStride + firstByte;
             copyChunk<Vec, kCopyThreads>(dst + offset, src + offset, bytes, lane);
         }
@@ -812,8 +918,9 @@ __device__ void copySparseUnits(
     SparseUnitCopyArgs const& args, SparseCopyDesc const& desc, int32_t list, int32_t globalWarp)
 {
     // Large host reads need enough independent loads to cover link latency. Small
-    // units and dirty-token writes keep a warp per item for batch parallelism.
-    if (args.direction == SparseCopyDirection::kFetch && desc.layout.chunkBytes >= 16 * 1024)
+    // units and dirty-token writes keep a warp per item for batch parallelism. The
+    // grid gives each large item a CTA of its own; see sparseCopyGridCtas.
+    if (args.direction == SparseCopyDirection::kFetch && desc.layout.chunkBytes >= kSparseCtaCopyMinChunkBytes)
     {
         copySparseUnitsImpl<Vec, kThreads>(args, desc, list, globalWarp);
     }
@@ -938,11 +1045,15 @@ __global__ __launch_bounds__(kThreads) void sparseFlushListKernel(SparseFlushLis
     // layer's buffers and each holds its own mirror of a shared entry.
     uint32_t const* entry
         = leaseMetadata(args.arena, lease) + static_cast<ptrdiff_t>(args.arena.layerSelection[layer]) * entries;
+    uint8_t const* validBytes
+        = leaseValid(args.arena, lease) + static_cast<ptrdiff_t>(args.arena.layerSelection[layer]) * entries;
     auto const ordinalAt = [&](int32_t slot) { return SparseEntry::ordinal(entry[slot]); };
+    // An entry holding no chunk has nothing to write back; one holding some is written back
+    // through exactly those, so a stale chunk never overwrites the host page's good copy.
     auto const crossed = [&](int32_t slot)
     {
         int32_t const ord = ordinalAt(slot);
-        return ord >= from && ord < to;
+        return ord >= from && ord < to && validBytes[slot] != 0;
     };
 
     // Two passes over the resident set, because the run cannot be claimed until its length
@@ -989,6 +1100,10 @@ __global__ __launch_bounds__(kThreads) void sparseFlushListKernel(SparseFlushLis
         args.work.row[j] = row;
         args.work.ordinal[j] = ordinalAt(s);
         args.work.slot[j] = s;
+        if (args.work.mask != nullptr)
+        {
+            args.work.mask[j] = validBytes[s];
+        }
     }
 
     // The list is the last thing this kernel writes, so the release only brings the copy's
@@ -1186,12 +1301,13 @@ int32_t sparseCopyMultiprocessors(CUdevice device)
     return std::max(smCount, 1);
 }
 
-int32_t sparseCopyGridCtas(int32_t workCapacity, int32_t smCount) noexcept
+int32_t sparseCopyGridCtas(int32_t workCapacity, int32_t smCount, bool ctaPerItem) noexcept
 {
     constexpr int32_t kCtasPerSm = 4;
 
     int32_t const full = std::max(smCount, 1) * kCtasPerSm;
-    int32_t const needed = (workCapacity + kWarpsPerCopyCta - 1) / kWarpsPerCopyCta;
+    int32_t const itemsPerCta = ctaPerItem ? 1 : kWarpsPerCopyCta;
+    int32_t const needed = (workCapacity + itemsPerCta - 1) / itemsPerCta;
     return std::max(1, std::min(full, needed));
 }
 
@@ -1288,8 +1404,8 @@ int resolveThreads(int32_t entriesPerSelection, int32_t selectionWidth, int32_t 
     return threads;
 }
 
-//! A miss is recorded by its 16-bit position in the probe table, which is twice the row
-//! rounded up to a power of two.
+//! A miss is recorded by its 16-bit position in the row, which is at most half the probe
+//! table: twice the row rounded up to a power of two.
 [[nodiscard]] bool probeTableIsIndexable(int32_t selectionWidth, int32_t maxInFlightUnits) noexcept
 {
     return nextPow2(2 * (maxInFlightUnits + selectionWidth)) <= (1 << 16);

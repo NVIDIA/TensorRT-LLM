@@ -536,6 +536,14 @@ def maybe_allgather_for_helix_cp(
     return hidden_states
 
 
+def _is_forward_metadata(attn_metadata: AttentionMetadata) -> bool:
+    """Whether ``attn_metadata`` is the metadata registered for the current model forward."""
+    extra_attrs = get_model_extra_attrs()
+    metadata_ref = (extra_attrs.get("attention_metadata")
+                    if extra_attrs is not None else None)
+    return metadata_ref is not None and metadata_ref() is attn_metadata
+
+
 class Attention(nn.Module):
     # A gated layer offers o_proj's static FP8 input scale to the KV-replica GQA decode, whose merge then writes
     # o_proj's E4M3 input (AttentionForwardArgs.gated_out_scale).
@@ -567,6 +575,7 @@ class Attention(nn.Module):
         cache_context_plan: bool = False,
         context_fmha_head_dim_per_stage_kv: int = 0,
         context_last_rows_only: bool = False,
+        register_to_config: bool = True,
     ):
         """
         Initialize the Attention module.
@@ -593,6 +602,9 @@ class Attention(nn.Module):
             cache_context_plan (bool): Let the TRTLLM backend plan a context-only forward once for all layers.
             context_fmha_head_dim_per_stage_kv (int): See TrtllmAttention; 0 keeps the default context kernel.
             context_last_rows_only (bool): See TrtllmAttention; the layer reads only each context request's last row.
+            register_to_config (bool): Register the layer in ``config.extra_attrs["attn_layers"]``, which the custom-op
+                path (torch.compile, breakable CUDA graph) uses to find it with the decoder's metadata. Encoder towers
+                that run with their own metadata pass False.
         """
         super().__init__()
         self.layer_idx = layer_idx
@@ -600,7 +612,7 @@ class Attention(nn.Module):
 
         self.register_to_config = False
         # We only register TRTLLM attention layers to config.
-        if config is not None:
+        if config is not None and register_to_config:
             if "attn_layers" not in config.extra_attrs:
                 config.extra_attrs["attn_layers"] = {}
             suffix = 0
@@ -1057,6 +1069,15 @@ class Attention(nn.Module):
         here), and kv_append is the KV-append plan of a GQA decode layer (see preprocess_qkv)."""
         num_tokens = attn_metadata.num_tokens
 
+        num_rows = q.shape[0]
+        if (mrope_rotary_cos_sin is not None and num_rows > num_tokens
+                and mrope_rotary_cos_sin.numel() % num_rows == 0):
+            # A padded prefill graph packs a cos/sin row for every row of q. Keep the live rows,
+            # as for q, k and v: locality-domain attention reads the row width from them.
+            row_width = mrope_rotary_cos_sin.numel() // num_rows
+            mrope_rotary_cos_sin = mrope_rotary_cos_sin.reshape(
+                -1)[:num_tokens * row_width].view(1, -1)
+
         q = q[:num_tokens, :]
         if k is not None:
             k = k[:num_tokens, :]
@@ -1221,7 +1242,7 @@ class Attention(nn.Module):
             if "mrope_position_deltas" in mrope_config:
                 mrope_position_deltas = mrope_config["mrope_position_deltas"]
 
-        use_custom_inplace_op = self._use_custom_inplace_op()
+        use_custom_inplace_op = self._use_custom_inplace_op(attn_metadata)
         # A GQA decode layer offers its output gate to the backend kernels; the custom op cannot carry it.
         backend_gate = (output_gate if self.use_gqa_decode_fmha
                         and self.sparse_attn_hooks is None
@@ -1277,14 +1298,21 @@ class Attention(nn.Module):
 
         return output
 
-    def _use_custom_inplace_op(self) -> bool:
+    def _use_custom_inplace_op(self, attn_metadata: AttentionMetadata) -> bool:
         """Whether forward_impl runs the backend through attn_custom_op_inplace (torch.compile or breakable CUDA
-        graph)."""
+        graph).
+
+        Under a breakable CUDA graph, metadata other than the forward's registered one (e.g. a draft
+        view) runs the backend directly when the backend needs no host-side plan for it.
+        """
         # Currently only TRTLLM and FLASHINFER support the custom inplace op.
         return (self.register_to_config
                 and (self.attn_backend == "TRTLLM"
                      or self.attn_backend == "FLASHINFER")
-                and (is_torch_compiling() or is_in_breakable_cuda_graph())
+                and (is_torch_compiling() or
+                     (is_in_breakable_cuda_graph() and
+                      (_is_forward_metadata(attn_metadata)
+                       or not self.attn.runs_without_host_plan(attn_metadata))))
                 and not self.is_marlin_enabled)
 
     def forward(
@@ -1351,7 +1379,7 @@ class Attention(nn.Module):
         # The custom op cannot carry a KV-append plan to the backend.
         q, k, v, gate, kv_append = self.preprocess_qkv(
             qkv, position_ids, attn_metadata if self.use_gqa_decode_fmha
-            and not self._use_custom_inplace_op() else None)
+            and not self._use_custom_inplace_op(attn_metadata) else None)
         q, k, v = self.convert_qkv(q, k, v)
 
         if attention_sinks is not None:
