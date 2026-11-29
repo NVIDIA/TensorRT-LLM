@@ -210,8 +210,12 @@ def _predicate_problems(func, call, parents):
     return problems
 
 
+_TERMINATORS = (ast.Return, ast.Raise, ast.Break, ast.Continue)
+
+
 def _waits_after(arrive, parents) -> bool:
-    """Whether a later statement of the arrive's own statement list is a bare `cluster_wait()`."""
+    """Whether a later statement of the arrive's own statement list is a bare `cluster_wait()`
+    that no `return` / `raise` / `break` / `continue` between the two skips."""
     stmt = parents[arrive]
     if not isinstance(stmt, ast.Expr):
         return False
@@ -219,13 +223,17 @@ def _waits_after(arrive, parents) -> bool:
     for field in ("body", "orelse", "finalbody"):
         stmts = getattr(block, field, None)
         if isinstance(stmts, list) and stmt in stmts:
-            return any(
-                isinstance(later, ast.Expr)
-                and isinstance(later.value, ast.Call)
-                and isinstance(later.value.func, (ast.Attribute, ast.Name))
-                and _callee(later.value) == "cluster_wait"
-                for later in stmts[stmts.index(stmt) + 1 :]
-            )
+            for later in stmts[stmts.index(stmt) + 1 :]:
+                if isinstance(later, _TERMINATORS):
+                    return False
+                if (
+                    isinstance(later, ast.Expr)
+                    and isinstance(later.value, ast.Call)
+                    and isinstance(later.value.func, (ast.Attribute, ast.Name))
+                    and _callee(later.value) == "cluster_wait"
+                ):
+                    return True
+            return False
     return False
 
 
@@ -350,6 +358,10 @@ _BAD_FIXTURES = {
     "unreachable_exit_wait": (
         "        cute.arch.cluster_arrive_relaxed()\n        cute.arch.cluster_wait()\n",
         "        cute.arch.cluster_arrive_relaxed()\n        if False:\n            cute.arch.cluster_wait()\n",
+    ),
+    "return_before_exit_wait": (
+        "        cute.arch.cluster_arrive_relaxed()\n        cute.arch.cluster_wait()\n",
+        "        cute.arch.cluster_arrive_relaxed()\n        return\n        cute.arch.cluster_wait()\n",
     ),
 }
 
