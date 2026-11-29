@@ -8,11 +8,14 @@ logits, the fused GDN input projection and the MoE routers that call
 ``use_deterministic_linear`` here. The small-batch router and projection
 kernels of GPT-OSS and DeepSeek-V3 step aside for the same calls.
 
-The K tile and the accumulation order are fixed, but the row tile changes with
-the token count (16, 64 or 128 rows). Equal bits across token counts therefore
-also need Triton to lower ``tl.dot`` for these tiles to Tensor Core
-instructions that round alike. The zero-tolerance tests pin that on SM100
-only, so the switches have no effect on other architectures.
+Two kernels compute the GEMM and give the same bits. DeepGEMM
+``bf16_gemm_nt`` in its deterministic mode takes the calls it supports; the
+Triton kernel below takes the rest (a strided weight, a K or N that DeepGEMM
+refuses, a build without DeepGEMM). Both accumulate K in FP32 in a fixed
+order, but their row tiles change with the token count. Equal bits across
+token counts and between the two kernels therefore also need the Tensor Core
+instructions of these tiles to round alike. The zero-tolerance tests pin that
+on SM100 only, so the switches have no effect on other architectures.
 """
 
 import functools
@@ -42,8 +45,7 @@ def _row_tile(rows: int) -> tuple[int, int]:
 
 
 def row_counts_per_tile() -> tuple[int, ...]:
-    """One token count for each row tile, so a caller can load every kernel
-    variant of a weight before it serves."""
+    """One token count for each row tile of the Triton kernel."""
     return (1, *(limit for limit, _, _ in _SMALL_ROW_TILES))
 
 
@@ -127,6 +129,115 @@ def warn_if_deterministic_linear_switch_changed() -> None:
         )
 
 
+@functools.lru_cache(maxsize=1)
+def _deep_gemm():
+    """The vendored DeepGEMM, or None when this build has no BF16 GEMM in it."""
+    try:
+        from tensorrt_llm import deep_gemm
+    except ImportError:
+        return None
+    return deep_gemm if hasattr(deep_gemm, "bf16_gemm_nt") else None
+
+
+# (K, N, output dtype) of the GEMMs DeepGEMM refused. They stay on the Triton
+# kernel for every token count.
+_DEEP_GEMM_REFUSED: set[tuple[int, int, torch.dtype]] = set()
+
+
+def _launch_deep_gemm(
+    x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor], output: torch.Tensor
+) -> bool:
+    """Run the GEMM with DeepGEMM ``bf16_gemm_nt``; False when it does not take it.
+
+    The deterministic mode keeps the GEMM off cuBLASLt. It is process-wide in
+    DeepGEMM, so it is set before every call. The bias is added in FP32
+    before rounding, as in the Triton kernel.
+
+    DeepGEMM picks its tiles from M and N and compiles a kernel the first
+    time it meets a tile layout. Without compiled dimensions the kernels are
+    shared by every weight shape, so their number is bounded for the process;
+    they are kept in the DeepGEMM disk cache.
+
+    Args:
+        x: ``[M, K]`` BF16 input.
+        weight: ``[N, K]`` BF16 weight.
+        bias: Optional ``[N]`` bias.
+        output: Contiguous ``[M, N]`` output.
+    """
+    deep_gemm = _deep_gemm()
+    if (
+        deep_gemm is None
+        or output.dtype not in (torch.bfloat16, torch.float32)
+        or not weight.is_contiguous()
+    ):
+        return False
+    key = (weight.shape[1], weight.shape[0], output.dtype)
+    if key in _DEEP_GEMM_REFUSED:
+        return False
+    target = output
+    if bias is not None and output.dtype != torch.float32:
+        target = torch.empty(output.shape, device=output.device, dtype=torch.float32)
+    deep_gemm.use_deterministic_algorithms(True)
+    try:
+        deep_gemm.bf16_gemm_nt(x.contiguous(), weight, target, compiled_dims="")
+    except RuntimeError as error:
+        _DEEP_GEMM_REFUSED.add(key)
+        logger.warning(
+            f"DeepGEMM does not take the BF16 GEMM with K={key[0]}, N={key[1]}, output "
+            f"{output.dtype} ({str(error)[:200]}); it stays on the Triton kernel."
+        )
+        return False
+    if bias is not None:
+        target += bias
+        if target is not output:
+            output.copy_(target)
+    return True
+
+
+def _launch_triton(
+    x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor], output: torch.Tensor
+) -> None:
+    """Run the GEMM with the Triton kernel; arguments as in ``_launch_deep_gemm``."""
+    m, k = x.shape
+    n = weight.shape[0]
+    bm, bn = _row_tile(m)
+    _linear_kernel[(triton.cdiv(m, bm), triton.cdiv(n, bn))](
+        x,
+        weight,
+        output,
+        bias,
+        m,
+        n,
+        k,
+        *x.stride(),
+        *weight.stride(),
+        bm,
+        bn,
+        _K_TILE,
+        bias is not None,
+        num_warps=4,
+        num_stages=3,
+    )
+
+
+def load_triton_kernels(weight: torch.Tensor, output_dtype: torch.dtype) -> None:
+    """Launch the Triton kernel once per row tile for this weight and output dtype.
+
+    A Triton variant is loaded on its first launch. A caller that must not
+    meet a load failure while it serves calls this first: a GEMM that
+    DeepGEMM does not take later then finds its kernel loaded.
+
+    Args:
+        weight: ``[N, K]`` BF16 weight on CUDA.
+        output_dtype: Dtype of the outputs that will be written.
+    """
+    n, k = weight.shape
+    for rows in row_counts_per_tile():
+        x = torch.zeros((rows, k), dtype=weight.dtype, device=weight.device)
+        output = torch.empty((rows, n), dtype=output_dtype, device=weight.device)
+        _launch_triton(x, weight, None, output)
+
+
 def use_deterministic_linear(x: torch.Tensor, weight: torch.Tensor) -> bool:
     """Whether ``x @ weight.T`` runs ``deterministic_linear``.
 
@@ -162,30 +273,13 @@ def _launch(
             )
         # The kernel reads the bias with unit stride.
         bias = bias.contiguous()
-    bm, bn = _row_tile(m)
     if out is None:
         output = torch.empty((m, n), device=x.device, dtype=output_dtype or x.dtype)
     else:
         assert out.shape == (m, n) and out.is_contiguous()
         output = out
-    if m and n:
-        _linear_kernel[(triton.cdiv(m, bm), triton.cdiv(n, bn))](
-            x,
-            weight,
-            output,
-            bias,
-            m,
-            n,
-            k,
-            *x.stride(),
-            *weight.stride(),
-            bm,
-            bn,
-            _K_TILE,
-            bias is not None,
-            num_warps=4,
-            num_stages=3,
-        )
+    if m and n and not _launch_deep_gemm(x, weight, bias, output):
+        _launch_triton(x, weight, bias, output)
     return output.view(*shape, n)
 
 
@@ -212,10 +306,10 @@ def deterministic_linear(
     output_dtype: Optional[torch.dtype] = None,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """BF16 linear with FP32 accumulation and a fixed 128-element K tile.
+    """BF16 linear with FP32 accumulation of K in an order independent of M.
 
-    Output tiles may vary with M; the reduction tile and accumulation order
-    are independent of M. Bias is added before rounding to the output dtype.
+    Output tiles may vary with M. Bias is added before rounding to the output
+    dtype.
     Routers can retain FP32 accumulation through ``output_dtype``.
 
     Args:

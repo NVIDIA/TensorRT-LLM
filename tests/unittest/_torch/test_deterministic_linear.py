@@ -248,17 +248,19 @@ def test_a_switch_change_after_the_first_read_is_reported(monkeypatch) -> None:
 
 @pytest.mark.parametrize("output_dtype", [None, torch.float32], ids=["bf16", "fp32"])
 @torch.inference_mode()
-def test_context_logits_warmup_loads_every_row_tile(monkeypatch, output_dtype) -> None:
-    """The warmup launches each row tile into the workspace dtype, so ``project``
-    loads no kernel variant while it serves."""
+def test_context_logits_warmup_loads_every_triton_row_tile(monkeypatch, output_dtype) -> None:
+    """The warmup launches each row tile of the Triton kernel into the workspace
+    dtype, so a GEMM that DeepGEMM does not take loads no kernel variant while
+    ``project`` serves."""
     monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
     launches = []
+    launch_triton = deterministic_linear_module._launch_triton
 
-    def recording(x, weight, bias=None, *, output_dtype=None, out=None):
-        launches.append((x.shape[0], out.dtype))
-        return deterministic_linear(x, weight, bias, output_dtype=output_dtype, out=out)
+    def recording(x, weight, bias, output):
+        launches.append((x.shape[0], output.dtype))
+        launch_triton(x, weight, bias, output)
 
-    monkeypatch.setattr(context_logits_module, "deterministic_linear", recording)
+    monkeypatch.setattr(deterministic_linear_module, "_launch_triton", recording)
     head = LMHead(512, 256, dtype=torch.bfloat16, output_dtype=output_dtype).cuda()
     head.weight.zero_()
     workspace = ContextLogitsWorkspace(head)
@@ -267,6 +269,58 @@ def test_context_logits_warmup_loads_every_row_tile(monkeypatch, output_dtype) -
     served = (1, 15, 16, 31, 32, 33, 255, 256, 257, 1024)
     assert {deterministic_linear_module._row_tile(rows) for rows in served} == warmed
     assert len(row_counts_per_tile()) == len(warmed) == 3
+
+
+@pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+@pytest.mark.parametrize("bias_enabled", [False, True])
+@pytest.mark.parametrize("k, n", [(4096, 4096), (2048, 128), (4096, 1024), (1024, 4096)])
+@torch.inference_mode()
+def test_deep_gemm_and_triton_kernels_agree(
+    k: int, n: int, bias_enabled: bool, output_dtype
+) -> None:
+    """DeepGEMM takes these GEMMs and gives the bits of the Triton kernel, so a
+    GEMM may run either kernel at any token count."""
+    if deterministic_linear_module._deep_gemm() is None:
+        pytest.skip("this build has no DeepGEMM BF16 GEMM")
+    torch.manual_seed(n + k)
+    weight = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    bias = torch.randn(n, device="cuda", dtype=torch.bfloat16) if bias_enabled else None
+    x = torch.randn(1100, k, device="cuda", dtype=torch.bfloat16)
+    for m in (1, 15, 16, 17, 64, 65, 129, 256, 257, 513, 1100):
+        triton_output = torch.empty(m, n, device="cuda", dtype=output_dtype)
+        deterministic_linear_module._launch_triton(x[:m], weight, bias, triton_output)
+        deep_gemm_output = torch.empty(m, n, device="cuda", dtype=output_dtype)
+        assert deterministic_linear_module._launch_deep_gemm(x[:m], weight, bias, deep_gemm_output)
+        torch.testing.assert_close(deep_gemm_output, triton_output, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_a_gemm_deep_gemm_refuses_stays_on_the_triton_kernel(monkeypatch) -> None:
+    """A refusal is remembered for the weight shape and output dtype, and the
+    Triton kernel computes that GEMM from then on."""
+    calls = []
+
+    def refusing(a, b, d, **kwargs):
+        calls.append(a.shape[0])
+        raise RuntimeError("Assertion error (gemm.hpp): unsupported shape")
+
+    monkeypatch.setattr(
+        deterministic_linear_module,
+        "_deep_gemm",
+        lambda: SimpleNamespace(
+            use_deterministic_algorithms=lambda enabled: None, bf16_gemm_nt=refusing
+        ),
+    )
+    monkeypatch.setattr(deterministic_linear_module, "_DEEP_GEMM_REFUSED", set())
+    torch.manual_seed(3)
+    weight = torch.randn(96, 512, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(40, 512, device="cuda", dtype=torch.bfloat16)
+    expected = torch.empty(40, 96, device="cuda", dtype=torch.bfloat16)
+    deterministic_linear_module._launch_triton(x, weight, None, expected)
+    torch.testing.assert_close(deterministic_linear(x, weight), expected, rtol=0, atol=0)
+    torch.testing.assert_close(deterministic_linear(x[:7], weight), expected[:7], rtol=0, atol=0)
+    assert calls == [40]
+    assert deterministic_linear_module._DEEP_GEMM_REFUSED == {(512, 96, torch.bfloat16)}
 
 
 @torch.inference_mode()

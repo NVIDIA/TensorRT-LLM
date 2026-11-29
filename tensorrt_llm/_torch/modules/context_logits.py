@@ -18,7 +18,7 @@ import torch
 
 from .deterministic_linear import (
     deterministic_linear,
-    row_counts_per_tile,
+    load_triton_kernels,
     use_deterministic_linear,
 )
 
@@ -94,7 +94,11 @@ class ContextLogitsWorkspace:
                 (self.MIN_ROWS, head.weight.shape[1]), dtype=head.weight.dtype, device=self.device
             )
             if use_deterministic_linear(hidden, head.weight):
-                self._load_deterministic_kernels(head)
+                # A kernel load that fails on one rank must fail in this vote.
+                # DeepGEMM compiles more kernels while it serves, but a GEMM
+                # it does not take runs the Triton kernel loaded here.
+                with torch.inference_mode():
+                    load_triton_kernels(head.weight, self.dtype)
         except RuntimeError as failure:  # torch.OutOfMemoryError included
             error = failure
         self._require_all_or_reraise(error, True, "context-logits warmup")
@@ -103,23 +107,6 @@ class ContextLogitsWorkspace:
         # Initialize GEMM and collective backends before serving consumes headroom.
         with torch.inference_mode():
             self.project(head, hidden, self.resident)
-
-    @torch.inference_mode()
-    def _load_deterministic_kernels(self, head: LMHead) -> None:
-        """Launch the fixed-K GEMM once per row tile into this workspace's dtype.
-
-        A kernel variant is loaded on its first launch, and a load that fails
-        on one rank must fail in a vote. This loads the variant of every row
-        tile that ``project`` launches.
-        """
-        for rows in row_counts_per_tile():
-            hidden = torch.zeros(
-                (rows, head.weight.shape[1]), dtype=head.weight.dtype, device=self.device
-            )
-            scratch = torch.empty(
-                (rows, self.local_vocab_size), dtype=self.dtype, device=self.device
-            )
-            deterministic_linear(hidden, head.weight, out=scratch)
 
     def _allgather(self, source: torch.Tensor, destination: torch.Tensor) -> None:
         from tensorrt_llm._utils import mpi_disabled
