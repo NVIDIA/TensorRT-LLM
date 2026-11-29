@@ -142,8 +142,11 @@ def _use_host_copies(monkeypatch):
     monkeypatch.setattr(mnnvl_memory, "cuda", copies)
     monkeypatch.setattr(mnnvl_host_exchange, "wait_for_slots", copies.wait_for_slots)
     monkeypatch.setattr(mnnvl_host_exchange, "prefer_pinned", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(
-        torch.cuda, "Stream", lambda: SimpleNamespace(cuda_stream=0, synchronize=lambda: None)
+        mnnvl_host_exchange,
+        "private_stream",
+        lambda device, purpose: SimpleNamespace(cuda_stream=0, synchronize=lambda: None),
     )
 
 
@@ -947,3 +950,27 @@ def test_cp_collectives_unavailable():
         dist.cp_allgather(0)
     with pytest.raises(NotImplementedError, match="no context-parallel group"):
         dist.cp_broadcast(0)
+
+
+def test_host_exchange_uses_private_stream(monkeypatch):
+    """MnnvlHostExchangeGroup uses a dedicated private stream rather than PyTorch's stream pool."""
+    _use_host_copies(monkeypatch)
+    seen = []
+    fake_stream = SimpleNamespace(cuda_stream=42, synchronize=lambda: None)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
+    monkeypatch.setattr(
+        torch.cuda,
+        "Stream",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("pool stream used")),
+    )
+
+    def fake_private_stream(device, purpose):
+        seen.append((device, purpose))
+        return fake_stream
+
+    monkeypatch.setattr(mnnvl_host_exchange, "private_stream", fake_private_stream)
+    stride = MnnvlHostExchangeGroup.buffer_bytes(2, _SLOT_BYTES)
+    memory = np.zeros(2 * stride, dtype=np.uint8)
+    group = MnnvlHostExchangeGroup(0, 2, _HostRows(memory, stride, 0), _SLOT_BYTES)
+    assert seen == [(3, "host_exchange")]
+    assert group._stream is fake_stream

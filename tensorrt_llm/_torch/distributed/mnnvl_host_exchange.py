@@ -38,6 +38,7 @@ from tensorrt_llm.bindings.internal.runtime import set_wake_word, wait_for_slots
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.math_utils import ceil_div
 
+from ..modules.multi_stream_utils import private_stream
 from . import mnnvl_memory
 from .membership import StoreGroup, has_rank, rank_mask
 from .membership_mnnvl_memory import MembershipMnnvlMemory, comm_members
@@ -200,7 +201,7 @@ class MnnvlHostExchangeGroup:
         # from another thread to end the wait.
         self._waiting = np.zeros(nranks, dtype=bool)
         self._wake = np.zeros(1, dtype=np.int32)
-        self._stream = torch.cuda.Stream()
+        self._stream = private_stream(torch.cuda.current_device(), "host_exchange")
         # The outgoing slot. Each send copies it to every row in a range with a source pitch of 0.
         self._send = self._pinned((1, 1 + self.words))
         self._recv = self._pinned((nranks, 1 + self.words))
