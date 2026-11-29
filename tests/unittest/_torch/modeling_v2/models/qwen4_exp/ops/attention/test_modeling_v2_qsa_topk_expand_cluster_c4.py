@@ -88,20 +88,21 @@ def test_clusters_of_four_are_bitwise_todays_placement(rows, cowrite):
 
 
 @_GPU
-@pytest.mark.parametrize("rows", [40, 48, 52, 64, 76])
-def test_clusters_of_four_replayed_from_a_graph(rows):
+@pytest.mark.parametrize("rows", [38, 40, 48, 52, 60, 64, 72, 76, 80, 96, 104])
+@pytest.mark.parametrize("cowrite", [False, True])
+def test_clusters_of_four_replayed_from_a_graph(rows, cowrite):
     device = torch.device("cuda")
     scores, ends, pos, seqlen = _operands(rows, 2000 + rows, device)
     s_scores = scores.clone()
     topk = torch.full((rows, K), -7, dtype=torch.int32, device=device)
     out = torch.empty((rows, TOKEN_TOPK + CR - 1), dtype=torch.int32, device=device)
-    _run(s_scores, ends, pos, seqlen, True, cluster=4)  # compile outside the capture
+    _run(s_scores, ends, pos, seqlen, cowrite, cluster=4)  # compile outside the capture
     graph = torch.cuda.CUDAGraph()
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
         op.qsa_topk_expand_cluster(
-            s_scores, ends, pos, seqlen, topk, CR, TOKEN_TOPK, out=out, cowrite=True, cluster=4
+            s_scores, ends, pos, seqlen, topk, CR, TOKEN_TOPK, out=out, cowrite=cowrite, cluster=4
         )
     torch.cuda.current_stream().wait_stream(stream)
     for k in range(2):
