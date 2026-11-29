@@ -428,42 +428,26 @@ TLLM_HALO_R_HOST_DEVICE inline void buildHelperTable(
 }
 
 //! Distinct moved experts in ascending order, one broadcast each. Returns the broadcast count.
+//! Each lane checks one expert against every move and a ballot packs the moved ones, so the cost is linear in moves.
 template <typename Warp>
-TLLM_HALO_R_HOST_DEVICE inline int collectBroadcastExperts(int moves, PlannerScratch* s)
+TLLM_HALO_R_HOST_DEVICE inline int collectBroadcastExperts(PlannerConfig const& cfg, int moves, PlannerScratch* s)
 {
     int const lane = Warp::lane();
     int broadcasts = 0;
-    for (int base = 0; base < kMaxHaloRBroadcasts; base += 32)
+    for (int base = 0; base < cfg.experts; base += 32)
     {
-        int const m = base + lane;
-        bool first = false;
-        int rank = 0;
-        if (m < moves)
+        int const expert = base + lane;
+        bool moved = false;
+        for (int m = 0; m < moves; ++m)
         {
-            int const expert = s->moveExpert[m];
-            first = true;
-            for (int q = 0; q < m; ++q)
-            {
-                first &= s->moveExpert[q] != expert;
-            }
-            if (first)
-            {
-                for (int q = 0; q < moves; ++q)
-                {
-                    bool firstOfItsExpert = true;
-                    for (int t = 0; t < q; ++t)
-                    {
-                        firstOfItsExpert &= s->moveExpert[t] != s->moveExpert[q];
-                    }
-                    rank += (firstOfItsExpert && s->moveExpert[q] < expert) ? 1 : 0;
-                }
-            }
+            moved |= s->moveExpert[m] == expert;
         }
-        if (first)
+        unsigned const bits = Warp::ballot(moved);
+        if (moved)
         {
-            s->broadcastExpert[rank] = s->moveExpert[m];
+            s->broadcastExpert[broadcasts + static_cast<int>(Warp::popCount(bits & ((1U << lane) - 1U)))] = expert;
         }
-        broadcasts += static_cast<int>(Warp::popCount(Warp::ballot(first)));
+        broadcasts += static_cast<int>(Warp::popCount(bits));
     }
     Warp::sync();
     return broadcasts;
@@ -549,7 +533,7 @@ TLLM_HALO_R_HOST_DEVICE inline void planHaloR(int const* histogram, PlannerConfi
     int moves = 0;
     runGreedyMoves<Warp>(histogram, cfg, target, s, &exports, &moves);
     buildHelperTable<Warp>(cfg, moves, resident, s);
-    int const broadcasts = collectBroadcastExperts<Warp>(moves, s);
+    int const broadcasts = collectBroadcastExperts<Warp>(cfg, moves, s);
     writeBroadcastTables<Warp>(histogram, cfg, moves, broadcasts, s, out.plan, out.quota);
 
     int const home = cfg.experts / cfg.ep;

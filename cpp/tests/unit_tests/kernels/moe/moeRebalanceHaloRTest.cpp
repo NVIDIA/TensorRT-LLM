@@ -655,3 +655,135 @@ TEST(MoeRebalanceHaloRPlannerTest, ResidentExpertsKeepTheirSlotsAndNothingElseCh
     }
     EXPECT_GT(hits, 0) << "the trials must cover resident experts";
 }
+
+namespace
+{
+
+//! The earlier collectBroadcastExperts: each lane takes one move, keeps it if it is the first move of its expert and
+//! ranks it among the first moves of smaller experts. Kept here as the reference for the per-expert ballot version.
+template <typename Warp>
+int collectBroadcastExpertsReference(int moves, haloR::PlannerScratch* s)
+{
+    int const lane = Warp::lane();
+    int broadcasts = 0;
+    for (int base = 0; base < haloR::kMaxHaloRBroadcasts; base += 32)
+    {
+        int const m = base + lane;
+        bool first = false;
+        int rank = 0;
+        if (m < moves)
+        {
+            int const expert = s->moveExpert[m];
+            first = true;
+            for (int q = 0; q < m; ++q)
+            {
+                first &= s->moveExpert[q] != expert;
+            }
+            if (first)
+            {
+                for (int q = 0; q < moves; ++q)
+                {
+                    bool firstOfItsExpert = true;
+                    for (int t = 0; t < q; ++t)
+                    {
+                        firstOfItsExpert &= s->moveExpert[t] != s->moveExpert[q];
+                    }
+                    rank += (firstOfItsExpert && s->moveExpert[q] < expert) ? 1 : 0;
+                }
+            }
+        }
+        if (first)
+        {
+            s->broadcastExpert[rank] = s->moveExpert[m];
+        }
+        broadcasts += static_cast<int>(Warp::popCount(Warp::ballot(first)));
+    }
+    Warp::sync();
+    return broadcasts;
+}
+
+//! Runs `body(lane)` on 32 lockstep host lanes; lane 0's return value is the result.
+template <typename Body>
+int runOnHostWarp(Body const& body)
+{
+    HostWarp::State state;
+    HostWarp::state = &state;
+    int result = -1;
+    std::vector<std::thread> lanes;
+    for (int lane = 0; lane < kWarpSize; ++lane)
+    {
+        lanes.emplace_back(
+            [&, lane]
+            {
+                HostWarp::laneId = lane;
+                int const r = body();
+                if (lane == 0)
+                {
+                    result = r;
+                }
+            });
+    }
+    for (auto& thread : lanes)
+    {
+        thread.join();
+    }
+    HostWarp::state = nullptr;
+    return result;
+}
+
+} // namespace
+
+TEST(MoeRebalanceHaloRPlannerTest, BroadcastExpertsMatchTheReferenceOnRandomMoves)
+{
+    constexpr int kSentinel = -12345;
+    std::mt19937 rng(7);
+    int cases = 0;
+    for (int trial = 0; trial < 2000; ++trial)
+    {
+        int const experts = 8 * (1 + static_cast<int>(rng() % (haloR::kPlanFieldStride / 8)));
+        // Random move counts up to the move table size; the first two trials take no moves and a full table.
+        int moves = static_cast<int>(rng() % (haloR::kMaxHaloRBroadcasts + 1));
+        moves = trial == 0 ? 0 : (trial == 1 ? haloR::kMaxHaloRBroadcasts : moves);
+        // A small pool gives many repeated experts; a pool as large as the experts gives mostly distinct ones.
+        int const pool
+            = 1 + static_cast<int>(rng() % std::min(experts, trial % 3 == 0 ? 4 : haloR::kMaxHaloRBroadcasts));
+        std::vector<int> candidates(experts);
+        for (int e = 0; e < experts; ++e)
+        {
+            candidates[e] = e;
+        }
+        std::shuffle(candidates.begin(), candidates.end(), rng);
+        candidates.resize(pool);
+        haloR::PlannerConfig const cfg{.ep = 8, .experts = experts, .helperSlots = 4, .sendCount = 1, .localRank = 0};
+
+        haloR::PlannerScratch base;
+        std::memset(&base, 0xA5, sizeof(base));
+        for (int m = 0; m < moves; ++m)
+        {
+            base.moveExpert[m] = candidates[rng() % pool];
+        }
+        std::fill(std::begin(base.broadcastExpert), std::end(base.broadcastExpert), kSentinel);
+        std::vector<int> expected(base.moveExpert, base.moveExpert + moves);
+        std::sort(expected.begin(), expected.end());
+        expected.erase(std::unique(expected.begin(), expected.end()), expected.end());
+
+        haloR::PlannerScratch ballot = base;
+        haloR::PlannerScratch reference = base;
+        int const count = runOnHostWarp([&] { return haloR::collectBroadcastExperts<HostWarp>(cfg, moves, &ballot); });
+        int const referenceCount
+            = runOnHostWarp([&] { return collectBroadcastExpertsReference<HostWarp>(moves, &reference); });
+
+        ASSERT_EQ(count, referenceCount) << "trial " << trial << " experts " << experts << " moves " << moves;
+        ASSERT_EQ(count, static_cast<int>(expected.size())) << "trial " << trial;
+        ASSERT_LE(count, haloR::kMaxHaloRBroadcasts) << "trial " << trial;
+        for (int b = 0; b < haloR::kMaxHaloRBroadcasts; ++b)
+        {
+            ASSERT_EQ(ballot.broadcastExpert[b], reference.broadcastExpert[b]) << "trial " << trial << " entry " << b;
+            ASSERT_EQ(ballot.broadcastExpert[b], b < count ? expected[b] : kSentinel)
+                << "trial " << trial << " entry " << b << ": nothing is written past the count";
+        }
+        ASSERT_EQ(std::memcmp(ballot.moveExpert, base.moveExpert, sizeof(base.moveExpert)), 0) << "moves are read only";
+        ++cases;
+    }
+    EXPECT_EQ(cases, 2000);
+}
