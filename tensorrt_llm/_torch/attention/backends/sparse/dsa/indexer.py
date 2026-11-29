@@ -122,6 +122,9 @@ _DSL_SINGLE_ATOM = os.environ.get("TRTLLM_DSA_SINGLE_ATOM", "1") == "1"
 # next. The logits are bitwise identical. TRTLLM_DSA_LOGITS_EVICT_FIRST=0 drops the hint.
 _DSL_LOGITS_EVICT_FIRST = os.environ.get("TRTLLM_DSA_LOGITS_EVICT_FIRST", "1") == "1"
 _DSL_MAX_ATOM_N = 256
+# TRTLLM_DSA_DEFER_MLA_Q=2: the key-sharded decode records the caller's "scored" event behind its local Top-K
+# kernel instead of behind its score kernel (see sparse/dsa/module.py, _DSA_DEFER_MLA_Q).
+_SCORED_EVENT_AFTER_TOPK = os.environ.get("TRTLLM_DSA_DEFER_MLA_Q", "1") == "2"
 # BF16-reduce prefill logits (Indexer.bf16_prefill_logits: Kimi K3.1 MXFP4 index keys on a disaggregated context
 # server, SM100 / SM103; lossy): the prefill logits take BF16 head weights and reduce the heads in BF16 (DeepGEMM's
 # BF16-reduce epilogue, the numerics of upstream DeepGEMM's SM100 MQA logits). With the CuTe DSL available the FP4 MQA
@@ -2977,6 +2980,11 @@ class Indexer(nn.Module):
                 logits,
                 kv_evict_first=_DSL_LOGITS_EVICT_FIRST,
             )
+        scored = getattr(metadata, "dsa_scored_event", None)
+        if scored is not None and not _SCORED_EVENT_AFTER_TOPK:
+            # The caller projects its MLA query behind the score kernel (MLA._launch_deferred_mla_q).
+            scored.record()
+            metadata.dsa_scored_event = None
         local_rows = metadata.key_shard_local_topk[:rows]
         # Exact local Top-L by score over each row's owned keys. The CuTe radix is fast on these short rows (context
         # / tp) and insensitive to ties; the merge certificate compares scores only, so its tie order is irrelevant.
@@ -2987,8 +2995,11 @@ class Indexer(nn.Module):
             torch.ops.trtllm.cute_dsl_indexer_topk_decode(
                 logits[:, :local_len], row_lens, local_rows, merge.local_k, 1
             )
-        merge.pack(local_rows, row_lens)
+        if scored is not None and _SCORED_EVENT_AFTER_TOPK:
+            scored.record()
+            metadata.dsa_scored_event = None
         if not helix:
+            merge.pack(local_rows, row_lens)
             merge.merge(decode_rows)
             return
         # The sparse MLA of a Helix rank reads only its own winners, as local token indices; the merge writes them
@@ -3006,7 +3017,8 @@ class Indexer(nn.Module):
         paged = None
         if allow_paged and counts is not None and not merge.owner_rows and not verify:
             paged = self._helix_paged_remap(metadata, rows)
-        merge.merge_owned(decode_rows, counts, empty, paged)
+        # One kernel for the pack and the merge where the workspace publishes by checksum (few rows).
+        merge.pack_merge_owned(local_rows, row_lens, decode_rows, counts, empty, paged)
         self.decode_topk_paged = paged is not None
         if verify and not torch.cuda.is_current_stream_capturing():
             full = None

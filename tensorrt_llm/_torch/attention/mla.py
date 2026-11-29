@@ -641,6 +641,12 @@ class MLA(nn.Module):
         )
         self.ln_events = [torch.cuda.Event(), torch.cuda.Event()]
         self._indexer_early_events = [torch.cuda.Event(), torch.cuda.Event()]
+        # A DSA generation step may leave its MLA query projection to the attention call (sparse/dsa/module.py,
+        # _DSA_DEFER_MLA_Q): (normed q_a, weight rows, output) of the pending GEMM, and the event the early indexer
+        # records behind its score kernel, which the GEMM then follows.
+        self._deferred_mla_q = None
+        self._indexer_scored_event = torch.cuda.Event()
+        self._indexer_scored_recorded = False
         # Kimi K3.1 on a generation server: predict the DSA Top-K of generation-only calls on the attention aux
         # stream (see _start_sparse_indexer_early) and, with the fused FP4 decode prologue, shorten the chain in front
         # of the indexer (see sparse/dsa/module.py).
@@ -2055,6 +2061,26 @@ class MLA(nn.Module):
         )
         return partial_v.view(num_tokens, self.num_heads_tp * self.v_head_dim)
 
+    def _defer_mla_q(self, qr: torch.Tensor, weight: torch.Tensor, out: torch.Tensor) -> None:
+        """Leave the MLA query projection ``out = qr @ weight^T`` of this step to ``_launch_deferred_mla_q``."""
+        self._deferred_mla_q = (qr, weight, out)
+
+    def _launch_deferred_mla_q(self) -> None:
+        """Launch the MLA query projection a DSA generation step deferred, on the calling stream.
+
+        When the early indexer of this call recorded ``_indexer_scored_event`` behind its score kernel, the GEMM
+        waits for it: it then runs beside the indexer's Top-K kernels, which leave most of the GPU idle, and not
+        beside the score kernel, which reads the index keys at the memory's bandwidth like the GEMM its weights.
+        """
+        pending, self._deferred_mla_q = self._deferred_mla_q, None
+        scored, self._indexer_scored_recorded = self._indexer_scored_recorded, False
+        if pending is None:
+            return
+        qr, weight, out = pending
+        if scored:
+            torch.cuda.current_stream().wait_event(self._indexer_scored_event)
+        torch.mm(qr, weight.t(), out=out)
+
     def _start_sparse_indexer_early(
         self, q: torch.Tensor, attn_metadata: AttentionMetadata, kwargs: dict
     ) -> bool:
@@ -2075,10 +2101,16 @@ class MLA(nn.Module):
         start, done = self._indexer_early_events
         main = torch.cuda.current_stream()
         start.record(main)
+        if self._deferred_mla_q is not None:
+            # The indexer records this event behind its score kernel and clears the attribute.
+            attn_metadata.dsa_scored_event = self._indexer_scored_event
         with torch.cuda.stream(self.aux_stream):
             start.wait(self.aux_stream)
             indices = predict_early(q, attn_metadata, sparse_backend_args)
             done.record(self.aux_stream)
+        if self._deferred_mla_q is not None:
+            self._indexer_scored_recorded = getattr(attn_metadata, "dsa_scored_event", None) is None
+            attn_metadata.dsa_scored_event = None
         if indices is None:
             main.wait_event(done)
             return False
@@ -2099,6 +2131,8 @@ class MLA(nn.Module):
         **kwargs,
     ) -> torch.Tensor:
         indexer_forked = self._start_sparse_indexer_early(q, attn_metadata, kwargs)
+        # q may still be the output of a projection this call launches (sparse/dsa/module.py, _DSA_DEFER_MLA_Q).
+        self._launch_deferred_mla_q()
         num_tokens = q.shape[0]
         q_nope, q_pe = q.view([-1, self.num_heads_tp, self.qk_head_dim]).split(
             [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
@@ -2288,7 +2322,8 @@ class MLA(nn.Module):
             # The V up-projection ran before the all-to-all; the combine already
             # produced the [num_tokens, num_heads_tp_cp * v_head_dim] output.
             assert attn_out_latent.shape == (q.shape[0], self.num_heads_tp_cp * self.v_head_dim)
-            output.view(attn_out_latent.shape).copy_(attn_out_latent)
+            if not self._helix_combined_output_override(attn_out_latent, output):
+                output.view(attn_out_latent.shape).copy_(attn_out_latent)
             return output
 
         # note: if we do not have CP, then num_heads_tp_cp == num_heads_tp
@@ -2328,6 +2363,15 @@ class MLA(nn.Module):
             raise NotImplementedError(f"Missing bmm impl for dtype: {self.v_b_proj.dtype}.")
 
         return output
+
+    def _helix_combined_output_override(self, combined: torch.Tensor, output: torch.Tensor) -> bool:
+        """Hook for the Helix combine's result when the V up-projection ran before the exchange.
+
+        ``combined`` is the ``[num_tokens, num_heads_tp_cp * v_head_dim]`` combined attention output and
+        ``output`` the buffer the generation step fills. An override that takes ``combined`` over itself
+        (``output`` is then left unwritten) returns ``True``; the base returns ``False`` and the caller copies.
+        """
+        return False
 
     def _absorption_v_up_override(
         self, attn_out_latent: torch.Tensor, output: torch.Tensor

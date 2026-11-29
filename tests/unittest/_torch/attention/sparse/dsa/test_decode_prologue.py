@@ -157,6 +157,19 @@ def test_split_projection_matches_packed(tokens):
     assert (
         dsa_fp4_decode_prologue(pq, num_mla_q, kvn, k_pe, k, w, 0.25, n_heads, indexer_q=iq) is None
     )
+    # The launch does not read the MLA query of the two-GEMM projection: without it the other outputs are the
+    # same and no query is returned. Without the indexer query there is nothing to quantize.
+    early = dsa_fp4_decode_prologue(None, num_mla_q, kvn, k_pe, k, w, 0.25, n_heads, indexer_q=iq)
+    assert early is not None and early[0] is None
+    for g, r in zip(early[1:], want[1:]):
+        assert torch.equal(g.view(torch.uint8), r.view(torch.uint8))
+    assert dsa_fp4_decode_prologue(None, num_mla_q, kvn, k_pe, k, w, 0.25, n_heads) is None
+    assert (
+        dsa_fp4_decode_prologue(
+            None, num_mla_q, kvn, k_pe, k, w, 0.25, n_heads, indexer_q=iq[:, :-128]
+        )
+        is None
+    )
 
 
 def test_k_cache_scatter_unserved_forms_return_none():
@@ -320,3 +333,95 @@ def test_forward_dsa_proj_indexer_early_is_bitwise(monkeypatch, tokens):
         assert g.shape == r.shape and g.dtype == r.dtype, i
         assert torch.equal(g.contiguous().view(torch.uint8), r.contiguous().view(torch.uint8)), i
     assert torch.equal(pools[0], pools[1])
+
+
+@pytest.mark.parametrize("tokens", [1, 6, 37])
+@torch.inference_mode()
+def test_forward_dsa_proj_defers_the_mla_query(monkeypatch, tokens):
+    """A call that may defer its MLA query projects only the indexer rows; ``MLA._launch_deferred_mla_q`` then
+    writes the MLA rows into the returned ``q``. The nine tensors and the indexer K cache are those of the
+    two-GEMM projection."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.attention.backends.sparse.dsa import module as dsa_module
+
+    mla = _packed_fp4_mla()
+    monkeypatch.setattr(mla, "_dsa_indexer_early", True, raising=False)
+    # The reference projects the two row slices of the packed weight in front of the prologue.
+    monkeypatch.setattr(dsa_module, "_DSA_SPLIT_Q_PROJ_MIN_TOKENS", 1)
+    torch.manual_seed(tokens)
+    dev = torch.device("cuda")
+    hidden = torch.randn(tokens, mla.kv_a_proj_with_mqa.weight.shape[1], device=dev).to(
+        torch.bfloat16
+    )
+    pos = torch.arange(tokens, dtype=torch.int32, device=dev)
+    gen = torch.Generator(device=dev).manual_seed(tokens)
+    pool, slot_k, slot_s = _k_cache_case(tokens, gen, dev)
+    pools = [pool, pool.clone()]
+
+    def metadata(p):
+        manager = SimpleNamespace(get_indexer_k_cache_buffers=lambda layer_idx: _layer_view(p))
+        return SimpleNamespace(
+            kv_cache_manager=manager,
+            slot_mapping_fp8=slot_k,
+            slot_mapping_scale=slot_s,
+            num_tokens=tokens,
+            num_generations=tokens,
+        )
+
+    outs = []
+    for defer, p in zip((False, True), pools):
+        monkeypatch.setattr(dsa_module, "_defer_mla_q_applies", lambda self, md, d=defer: d)
+        out = dsa_module.forward_dsa_proj(mla, pos, hidden, metadata(p))
+        assert mla.dsa_k_cache_written
+        if defer:
+            qr, weight, q = mla._deferred_mla_q
+            assert q is out[0]
+            num_mla_q = mla.dsa_packed_q_weight.shape[0] - mla.mqa.indexer.wq_b.weight.shape[0]
+            assert (
+                weight.shape[0] == num_mla_q
+                and weight.data_ptr() == mla.dsa_packed_q_weight.data_ptr()
+            )
+            mla._launch_deferred_mla_q()
+        assert mla._deferred_mla_q is None
+        outs.append(out)
+    torch.cuda.synchronize()
+    assert len(outs[0]) == len(outs[1]) == 9
+    for i, (r, g) in enumerate(zip(*outs)):
+        assert g.shape == r.shape and g.dtype == r.dtype, i
+        assert torch.equal(g.contiguous().view(torch.uint8), r.contiguous().view(torch.uint8)), i
+    assert torch.equal(pools[0], pools[1])
+
+
+def test_defer_mla_q_applies_to_helix_generation_steps(monkeypatch):
+    """Only a generation-only Helix step on SM100+ outside a breakable CUDA graph leaves its MLA query to the
+    attention call."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.attention.backends.sparse.dsa import module as dsa_module
+
+    monkeypatch.setattr(dsa_module, "get_sm_version", lambda: 103)
+    monkeypatch.setattr(dsa_module, "_DSA_DEFER_MLA_Q", True)
+
+    def applies(*, helix=True, aux=True, breakable=False, rope=False, contexts=0, generations=2):
+        monkeypatch.setattr(dsa_module, "is_in_breakable_cuda_graph", lambda: breakable)
+        mla = SimpleNamespace(
+            mapping=SimpleNamespace(has_cp_helix=lambda: helix),
+            aux_stream=object() if aux else None,
+            apply_rotary_emb=rope,
+        )
+        md = SimpleNamespace(num_contexts=contexts, num_generations=generations)
+        return dsa_module._defer_mla_q_applies(mla, md)
+
+    assert applies()
+    assert not applies(helix=False)
+    assert not applies(aux=False)
+    assert not applies(breakable=True)
+    assert not applies(rope=True)
+    assert not applies(contexts=1)
+    assert not applies(generations=0)
+    monkeypatch.setattr(dsa_module, "get_sm_version", lambda: 90)
+    assert not applies()
+    monkeypatch.setattr(dsa_module, "get_sm_version", lambda: 103)
+    monkeypatch.setattr(dsa_module, "_DSA_DEFER_MLA_Q", False)
+    assert not applies()
