@@ -29,7 +29,7 @@ By NVIDIA TensorRT-LLM team
   - [I-ExpCast](#i-expcast)
   - [Row Sum in the PV MMA](#row-sum-in-the-pv-mma)
   - [Lazy Rescale](#lazy-rescale)
-- [Why It Needs Co-Design](#why-it-needs-co-design)
+- [Why Co-Design](#why-co-design)
 - [Results](#results)
   - [Speedup](#speedup)
   - [Accuracy](#accuracy)
@@ -291,9 +291,9 @@ DeCo-Attention therefore uses *T* = 4 for both formats, as the balance of accura
 
 <p align="center"><sub><em>Figure 14. Attention time of a Wan2.2 call and relative L2 error (%) of the kernels with FP8 PV and NVFP4 PV on GB300 at three thresholds T of the lazy rescale.</em></sub></p>
 
-## Why It Needs Co-Design
+## Why Co-Design
 
-Figure 15 shows why the compensation and the kernel optimizations were designed together.
+Figure 15 shows why the compensation and the kernel optimizations require careful algorithm and system co-design.
 
 <p align="center">
   <img src="../media/tech_blog37_codesign_ablation.png" alt="Time, speedup, SM clock and error as the pieces are added" width="1000">
