@@ -118,7 +118,10 @@ Media that still need encoding must come from `LLM.preprocess()`.
 
 You can submit each result once, directly or after serialization and
 restoration while the producing process is alive, and build token-only
-inputs by hand.
+inputs by hand. A full-request encoder can determine output lengths during
+forward. When grouped assembly uses the request's item record, it requires
+exact output lengths at admission. The standalone encoder also requires them
+at admission to export per-item embeddings.
 
 Unknown costs or row counts remain `None`. Common metadata does not enable item
 scheduling: models can supply order and output rows with

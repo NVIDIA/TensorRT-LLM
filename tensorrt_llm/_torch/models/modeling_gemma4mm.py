@@ -51,6 +51,7 @@ from ...inputs.multimodal import (
     MultimodalItemMetadata,
     MultimodalItemPartition,
     MultimodalParams,
+    validate_multimodal_output_lengths,
 )
 from ...logger import logger
 from ...sampling_params import SamplingParams
@@ -1127,6 +1128,8 @@ class Gemma4MultimodalModelBase(MultimodalModelMixin, PreTrainedModel):
         video = mm_data.get("video")
         if video is not None and video.get("num_frames") is None:
             raise ValueError("Gemma4 video inputs require num_frames from LLM.preprocess().")
+        if any(mm_data.get(modality) is not None for modality in ("image", "video", "audio")):
+            validate_multimodal_output_lengths(mm_data)
 
     # TODO(TRTLLM-14981): Implement finer-grained caching for videos.
     @classmethod

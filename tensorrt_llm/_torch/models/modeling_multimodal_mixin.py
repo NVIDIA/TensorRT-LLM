@@ -54,6 +54,7 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalRuntimeData,
     get_multimodal_item_metadata,
     select_multimodal_fields,
+    validate_multimodal_output_lengths,
 )
 from tensorrt_llm.logger import logger
 
@@ -996,9 +997,14 @@ class MultimodalModelMixin:
         `ValueError` to reject just this request. Conditions a model would
         reject inside `forward` belong here instead: a forward-time failure
         is handled batch-wide and fails every request scheduled alongside
-        the bad one. Default: accept everything.
+        the bad one. Declared encoder groups consume the request's item lengths.
         """
-        return None
+        if mm_data.get("multimodal_embedding") is None and any(
+            mm_data.get(modality) is not None
+            for group in self.mm_encoder_groups
+            for modality in group.modalities
+        ):
+            validate_multimodal_output_lengths(mm_data)
 
     @final
     def _run_multimodal_encoder(

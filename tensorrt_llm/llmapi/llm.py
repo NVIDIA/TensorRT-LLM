@@ -357,7 +357,7 @@ class PreprocessedInputs:
 
     You can submit each result once, directly or after serialization and
     restoration while the producing process is alive, and build token-only
-    inputs by hand.
+    inputs by hand. Full-request encoders can determine output lengths in forward.
     """
 
     prompt_token_ids: List[int]
@@ -726,12 +726,10 @@ class BaseLLM:
         metadata = params.item_metadata
         if metadata is None and params.multimodal_input is None:
             return
-        if (metadata is None or not metadata.item_refs
-                or not metadata.output_embedding_lengths):
+        if metadata is None or not metadata.item_refs:
             raise ValueError(
-                "Prepared media inputs require item_metadata.item_refs and "
-                "item_metadata.output_embedding_lengths. Pass the result of "
-                "LLM.preprocess().")
+                "Prepared media inputs require nonempty item_metadata.item_refs. "
+                "Pass the result of LLM.preprocess().")
         metadata.validate()
 
     def generate(

@@ -191,10 +191,6 @@ class DeepseekV41ForConditionalGeneration(MultimodalModelMixin, PreTrainedModel)
         # Preserve lazy checkpoint metadata and consumable-weight ownership.
         self.llm.load_weights(weights)
 
-    @property
-    def mm_encoder_groups(self) -> tuple[EncoderGroup, ...]:
-        return (EncoderGroup(("image",), self._encode_images),)
-
     def _encode_images(self, pixel_values, image_grid_hw, llm_grid_hw):
         height, width = image_grid_hw
         grid_height, grid_width = llm_grid_hw
@@ -258,7 +254,8 @@ class DeepseekV41ForConditionalGeneration(MultimodalModelMixin, PreTrainedModel)
                 )
         if not views:
             raise ValueError("No images supplied to DeepSeek-V4.1 encoder")
-        return encode_multimodal_by_groups(self.mm_encoder_groups, views, self)
+        group = EncoderGroup(("image",), self._encode_images)
+        return encode_multimodal_by_groups((group,), views, self)
 
     def get_language_model_extra_forward_kwargs(
         self, *, raw_input_ids, position_ids, mm_inputs, **forward_kwargs

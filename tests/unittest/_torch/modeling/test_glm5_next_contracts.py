@@ -374,18 +374,14 @@ def test_mixed_processor_kwargs(overrides, image_rescale, video_rescale, sample_
     assert kwargs["videos_kwargs"] is not overrides.get("videos_kwargs")
 
 
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("tensor_images", [False, True], ids=["pil-image", "tensor-image"])
-def test_mixed_processor_matches_separate_inputs(tensor_images):
+@pytest.fixture
+def glm_processor():
     native = pytest.importorskip("transformers.models.glm5_next.processing_glm5_next")
-    from PIL import Image
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
     from transformers import Glm5NextImageProcessor, Glm5NextVideoProcessor, PreTrainedTokenizerFast
 
     from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
-    from tensorrt_llm.inputs.multimodal_data import VideoData
-    from tensorrt_llm.llmapi import SamplingParams
 
     special_tokens = ["[UNK]", "<|image|>", "<|video|>", "<|begin_of_video|>", "<|end_of_video|>"]
     tokenizer = PreTrainedTokenizerFast(
@@ -395,12 +391,26 @@ def test_mixed_processor_matches_separate_inputs(tensor_images):
         unk_token="[UNK]",
         additional_special_tokens=special_tokens[1:],
     )
-    processor = Glm5NextInputProcessor("unused", _config(), tokenizer=tokenizer)
+    config = _config()
+    config.image_token_id = tokenizer.convert_tokens_to_ids("<|image|>")
+    config.text_config.vocab_size = len(tokenizer)
+    processor = Glm5NextInputProcessor("unused", config, tokenizer=tokenizer)
     processor._processor = native.Glm5NextProcessor(
         image_processor=Glm5NextImageProcessor(do_resize=False),
         video_processor=Glm5NextVideoProcessor(do_resize=False),
         tokenizer=tokenizer,
     )
+    return processor
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("tensor_images", [False, True], ids=["pil-image", "tensor-image"])
+def test_mixed_processor_matches_separate_inputs(glm_processor, tensor_images):
+    from PIL import Image
+
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+    from tensorrt_llm.llmapi import SamplingParams
+
     pil_image = Image.new("RGB", (28, 28), (64, 128, 192))
     tensor_image = (
         torch.tensor([64, 128, 192], dtype=torch.float32)[:, None, None].expand(3, 28, 28) / 255
@@ -414,11 +424,11 @@ def test_mixed_processor_matches_separate_inputs(tensor_images):
             )
         ],
     }
-    _, mixed = processor.call_with_text_prompt(
+    _, mixed = glm_processor.call_with_text_prompt(
         {"prompt": "<|image|><|video|>", "multi_modal_data": media}, SamplingParams()
     )
     for modality in ("image", "video"):
-        _, separate = processor.call_with_text_prompt(
+        _, separate = glm_processor.call_with_text_prompt(
             {"prompt": f"<|{modality}|>", "multi_modal_data": {modality: media[modality]}},
             SamplingParams(),
         )
@@ -426,6 +436,36 @@ def test_mixed_processor_matches_separate_inputs(tensor_images):
             torch.testing.assert_close(
                 mixed["multimodal_data"][modality][key], expected, rtol=0, atol=0
             )
+
+
+@pytest.mark.cpu_only
+def test_processed_images_share_one_vision_call(glm_processor):
+    from PIL import Image
+
+    from tensorrt_llm.inputs.multimodal import MultimodalParams
+    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+    from tensorrt_llm.llmapi import SamplingParams
+
+    process = create_input_processor_with_hash(glm_processor)
+    params = []
+    for width, color in ((112, "red"), (140, "blue")):
+        image = Image.new("RGB", (width, 112), color)
+        _, extra = process(
+            {"prompt": "<|image|>", "multi_modal_data": {"image": [image]}}, SamplingParams()
+        )
+        assert extra is not None
+        params.append(MultimodalParams(multimodal_data=extra["multimodal_data"]))
+
+    assert [p.item_metadata.encoder_token_lengths for p in params] == [(64,), (80,)]
+    model = Glm5NextVisionModelBase.__new__(Glm5NextVisionModelBase)
+    torch.nn.Module.__init__(model)
+    model.model_config = SimpleNamespace(extra_attrs={"encoder_max_num_tokens": 144})
+    model.encode_batched = Mock(side_effect=lambda pixel_values, grid_thw: pixel_values[::4])
+    expected = torch.cat([model([item])[0] for item in params])
+    model.encode_batched.reset_mock()
+    (actual,) = model(params)
+    model.encode_batched.assert_called_once()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.cpu_only

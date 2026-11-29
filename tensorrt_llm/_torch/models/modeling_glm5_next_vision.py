@@ -26,6 +26,7 @@ version is documented in the deployment guide.
 
 import copy
 import re
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -877,6 +878,21 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             )["video_grid_thw"]
         grid = torch.as_tensor(video_grid_thw)
         return int(grid.prod(dim=-1).sum().item()) // self.spatial_merge_unit
+
+    def get_mm_item_metadata(
+        self,
+        prompt_token_ids: List[int],
+        multimodal_data: Dict[str, Any],
+        mm_item_order: Optional[List[Dict[str, Any]]] = None,
+    ) -> Optional[MultimodalItemMetadata]:
+        metadata = super().get_mm_item_metadata(prompt_token_ids, multimodal_data, mm_item_order)
+        image = multimodal_data.get("image")
+        if metadata is not None and image and all(m == "image" for m, _ in metadata.item_refs):
+            costs = image["image_grid_thw"].prod(dim=-1).tolist()
+            return replace(
+                metadata, encoder_token_lengths=[costs[i] for _, i in metadata.item_refs]
+            )
+        return metadata
 
     # -- profiling dummies ----------------------------------------------------
     def _max_grid_side(self, max_patches: int) -> int:

@@ -427,6 +427,7 @@ def _processed_video_data(video_processor):
 @pytest.mark.cpu_only
 def test_gemma4_video_requires_frame_counts():
     data = _processed_video_data(Gemma4VideoProcessor(max_soft_tokens=70, do_resize=False))
+    _with_item_metadata(data, _make_item_input_processor())
     model = Gemma4ForConditionalGeneration.__new__(Gemma4ForConditionalGeneration)
     model.validate_multimodal_request_data(data)
     assert data["video"].pop("num_frames") == [2]
@@ -448,6 +449,7 @@ def test_unified_vision_requires_position_ids(modality):
         data = output["multimodal_data"]
     else:
         data = _processed_video_data(Gemma4UnifiedVideoProcessor(do_resize=False))
+    _with_item_metadata(data, object.__new__(Gemma4UnifiedInputProcessor))
     model = Gemma4UnifiedForConditionalGeneration.__new__(Gemma4UnifiedForConditionalGeneration)
     model.validate_multimodal_request_data(data)
     del data[modality]["image_position_ids"]

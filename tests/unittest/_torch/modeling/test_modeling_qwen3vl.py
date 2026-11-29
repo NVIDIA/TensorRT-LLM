@@ -1814,10 +1814,10 @@ def _assert_rows_hold_item_grids(embedding, lengths, expected):
     "fields,hashed,error",
     [
         pytest.param(
-            {MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata([("image", 0)])},
+            {MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata([])},
             False,
-            r"output_embedding_lengths.*LLM\.preprocess",
-            id="refs-without-lengths",
+            r"item_refs.*LLM\.preprocess",
+            id="empty-refs",
         ),
         pytest.param({}, True, r"item_refs.*LLM\.preprocess", id="hash-without-record"),
         pytest.param({}, False, None, id="unhashed-without-record"),

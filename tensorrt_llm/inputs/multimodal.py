@@ -237,10 +237,14 @@ class MultimodalItemMetadata:
             minimum = 1 if name == "encoder_token_lengths" else 0
             if any(length < minimum for length in lengths):
                 raise ValueError(f"{name} values must be at least {minimum}")
+        if not isinstance(self.input_partitions, _Mapping):
+            raise TypeError("Input partitions must map modalities to fields")
         for modality, partitions in self.input_partitions.items():
             if modality not in indices_by_modality:
                 raise ValueError(
                     "Input partitions must refer to a present modality")
+            if not isinstance(partitions, _Mapping):
+                raise TypeError("Field partitions must be a mapping")
             for partition in partitions.values():
                 if not isinstance(partition, MultimodalItemPartition):
                     raise TypeError(
@@ -329,6 +333,14 @@ def get_multimodal_item_metadata(
             f"{MULTIMODAL_ENCODER_ITEM_METADATA_KEY} must be a MultimodalItemMetadata"
         )
     return metadata
+
+
+def validate_multimodal_output_lengths(multimodal_data: dict) -> None:
+    """Require one exact output length per item before splitting encoder embeddings."""
+    metadata = get_multimodal_item_metadata(multimodal_data)
+    if metadata is None or not metadata.output_embedding_lengths:
+        raise ValueError("Encoder output requires per-item output lengths")
+    metadata.validate()
 
 
 def split_multimodal_embedding_items(

@@ -251,6 +251,8 @@ def test_wrapper_encodes_image_spans_and_tracks_active_positions(
             )
         )
 
+    for param in params:
+        wrapper.validate_multimodal_request_data(param.multimodal_data)
     output = wrapper.encode_multimodal_inputs(params)
     torch.testing.assert_close(output, torch.cat(expected), rtol=2e-5, atol=2e-6)
 
