@@ -24,6 +24,8 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, Protocol
 if TYPE_CHECKING:
     import torch
 
+    from tensorrt_llm.mapping import Mapping
+
 
 class SpecStepFold(Protocol):
     """Speculative step-input staging folded into the previous step's forward.
@@ -167,6 +169,16 @@ class QsaRuntimePolicy:
     # on_update_kv_lens, or a decode prologue that writes the mapping), and a changed block table is copied
     # and unscaled in one launch (triton_qsa_copy_block_offsets) where the manager's copy is the plain one.
     steady_replay_gap: bool = False
+
+
+@dataclass(frozen=True)
+class DFlashRuntimePolicy:
+    """DFlash capabilities declared by the target."""
+
+    # Whether the standalone MLA drafter stores context in KV pages for this mapping and disaggregation mode.
+    uses_paged_context: Optional[Callable[[Mapping, bool], bool]] = None
+    # The target worker can do rejection sampling over the flattened Helix TP group.
+    supports_helix_rejection_sampling: bool = False
 
 
 class KvBalancedAdmissionPlanner(Protocol):
@@ -353,6 +365,11 @@ class RuntimeHooks:
     # KVCacheCompressionManager that provides a cold-page codec (`provides_cold_page_codec`), or
     # None. None keeps the default (no codec: pages leave the GPU as they are).
     cold_page_codec: Optional[Callable[[object], Optional[object]]] = None
+    # A subclass of the attention backend class the engine resolves for the model (``attn_backend`` and the model's
+    # sparse attention parameters); the engine uses this subclass instead, and with it the subclass's metadata class
+    # (resolve_attention_backend rejects a class that is not a subclass). None keeps the resolved class.
+    attention_backend_cls: Optional[type] = None
+    dflash_policy: DFlashRuntimePolicy = DFlashRuntimePolicy()
 
     @property
     def skips_unchanged_metadata_uploads(self) -> bool:
