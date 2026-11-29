@@ -50,7 +50,7 @@ import pytest
 import torch
 from _torch.helpers import per_block_cast_to_fp8
 from _torch.moe.moe_test_utils import begin_moe_refit, finalize_moe_refit
-from test_common.moe_tactics import fp8_block_scales_moe_tactic
+from test_common.moe_tactics import fp8_block_scales_moe_tactic, skip_unless_moe_tactic_runs_here
 from torch import nn
 from transformers import (
     AutoModelForCausalLM,
@@ -283,6 +283,48 @@ def bind_mapper(model, model_config, mapper):
     return model, mapper
 
 
+def moe_kwargs(moe_tactic: str | None, quant_config, architecture: str) -> dict:
+    """``ModelConfig`` arguments that pin the MoE implementations ``moe_tactic`` names, and the
+    ``moe_backend`` literal the model is built for. A tactic runs nothing else: a layer no named
+    implementation serves fails to build."""
+    if moe_tactic is None:
+        return {}
+    return dict(
+        moe_tactic=moe_tactic,
+        moe_backend=ModelConfig.pinned_moe_backend(
+            moe_tactic, quant_config, architecture=architecture
+        ),
+    )
+
+
+# The MoE implementations each precision's experts run on, one ``moe_config.tactic`` pins each. A
+# tactic that names no implementation of the experts' format fails to build, so a combination
+# listed here is one that builds on SM100 (checked there): CUTLASS has no FP8 block-scale kernel,
+# TRTLLM-Gen and CuteDSL have no MXFP8 or per-tensor FP8 one, CuteDSL has no BF16 one for these
+# layers. ``trtllm_gen``, ``cutedsl`` and ``deepgemm`` run on the SM100 family only.
+MOE_TACTICS = {
+    "bf16": ["cutlass", "trtllm_gen"],
+    "fp8": ["cutlass"],
+    "fp8_block_scales": ["trtllm_gen", "deepgemm.grouped_gemm"],
+    "mxfp8": ["cutlass"],
+    "nvfp4": ["cutlass", "trtllm_gen", "cutedsl.grouped_gemm"],
+}
+
+
+def moe_tactic_cases(precisions: list[str]) -> list:
+    """``(precision, moe_tactic)`` cases of ``MOE_TACTICS``, NVFP4 ones Blackwell-only."""
+    return [
+        pytest.param(
+            precision,
+            tactic,
+            marks=skip_pre_blackwell if precision == "nvfp4" else (),
+            id=f"{precision}-{tactic.split('.')[0]}",
+        )
+        for precision in precisions
+        for tactic in MOE_TACTICS[precision]
+    ]
+
+
 def check_bucketed_refit(make_model: Callable, checkpoint, reverse: bool = False) -> None:
     """A refit in per-weight-kind buckets leaves the model bitwise where a single-shot load of
     the same checkpoint does. ``make_model`` returns a fresh ``(model, mapper)``."""
@@ -390,22 +432,16 @@ QWEN3_PRECISIONS = [
 ]
 
 
-def _make_model(config, precision: str):
+def _make_model(config, precision: str, moe_tactic: str | None = None):
+    """``moe_tactic`` defaults to CUTLASS, or to what serves FP8 block scales on this GPU."""
     precision, _, kv_cache = precision.partition("+")
     quant_config = _QUANT_CONFIGS[precision]()
     if kv_cache == "kv_fp8":
         quant_config.kv_cache_quant_algo = QuantAlgo.FP8
     moe = config.architectures[0] == "Qwen3MoeForCausalLM"
     model_class = Qwen3MoeForCausalLM if moe else Qwen3ForCausalLM
-    moe_tactic = fp8_block_scales_moe_tactic() if precision == "fp8_block_scales" else "cutlass"
-    moe_kwargs = {}
-    if moe and moe_tactic is not None:
-        moe_kwargs = dict(
-            moe_tactic=moe_tactic,
-            moe_backend=ModelConfig.pinned_moe_backend(
-                moe_tactic, quant_config, architecture=config.architectures[0]
-            ),
-        )
+    if moe_tactic is None:
+        moe_tactic = fp8_block_scales_moe_tactic() if precision == "fp8_block_scales" else "cutlass"
     model_config = ModelConfig(
         pretrained_config=config,
         quant_config=quant_config,
@@ -413,7 +449,7 @@ def _make_model(config, precision: str):
         max_seq_len=32,
         max_num_tokens=8,
         force_dynamic_quantization=precision == "nvfp4",
-        **moe_kwargs,
+        **(moe_kwargs(moe_tactic, quant_config, config.architectures[0]) if moe else {}),
     )
     model = model_class(model_config).cuda()
     # The mapper the checkpoint loader picks for this architecture.
@@ -469,6 +505,21 @@ def test_qwen3_fp8_kv_scales_are_not_randomized_by_dummy_init_or_touched_by_refi
     assert_all_ones("after dummy initialization")
     refit(model, mapper, buckets_by_kind(_qwen3_checkpoint(config, precision)))
     assert_all_ones("after a refit")
+
+
+@requires_hopper
+@pytest.mark.parametrize(
+    "precision, moe_tactic", moe_tactic_cases(["bf16", "fp8_block_scales", "nvfp4"])
+)
+@pytest.mark.parametrize("reverse", [False, True], ids=["in_order", "reversed"])
+def test_qwen3_moe_backends_bucketed_refit_matches_single_shot_load(precision, moe_tactic, reverse):
+    skip_unless_moe_tactic_runs_here(moe_tactic)
+    config = _qwen3_config(True)
+    check_bucketed_refit(
+        lambda: _make_model(config, precision, moe_tactic),
+        _qwen3_checkpoint(config, precision),
+        reverse,
+    )
 
 
 # ---------------------------------------------------------------------------------------------
@@ -756,20 +807,14 @@ def _qwen35_checkpoint(precision: str) -> dict[str, torch.Tensor]:
     return quantize_mxfp8(state, _NO_GDN_INPUT, MXFP8_BLOCK_SIZE)
 
 
-def _qwen35_model_and_mapper(precision: str):
+def _qwen35_model_and_mapper(precision: str, moe_tactic: str | None = None):
+    """``moe_tactic`` defaults to what serves the precision here: AUTO for BF16, CUTLASS for MXFP8
+    and NVFP4, and what serves FP8 block scales on this GPU."""
     config, quant_config = _qwen35_config(precision)
-    moe_kwargs = {}
-    if precision == "fp8_block_scales":
-        tactic = fp8_block_scales_moe_tactic()
-        if tactic is not None:
-            moe_kwargs = dict(
-                moe_tactic=tactic,
-                moe_backend=ModelConfig.pinned_moe_backend(
-                    tactic, quant_config, architecture="Qwen3_5MoeForCausalLM"
-                ),
-            )
-    elif precision in ("mxfp8", "nvfp4"):
-        moe_kwargs = dict(moe_backend="CUTLASS")
+    if moe_tactic is None and precision == "fp8_block_scales":
+        moe_tactic = fp8_block_scales_moe_tactic()
+    elif moe_tactic is None and precision in ("mxfp8", "nvfp4"):
+        moe_tactic = "cutlass"
     model_config = ModelConfig(
         pretrained_config=config,
         quant_config=quant_config if quant_config is not None else QuantConfig(),
@@ -780,7 +825,7 @@ def _qwen35_model_and_mapper(precision: str):
         # As the model loader builds it: weights are created after the quant config's excluded
         # modules (conv1d, the router, ...) are known.
         skip_create_weights_in_init=True,
-        **moe_kwargs,
+        **moe_kwargs(moe_tactic, quant_config, "Qwen3_5MoeForCausalLM"),
     )
     model = Qwen3_5MoeForCausalLM(model_config).cuda()
     return bind_mapper(model, model_config, Qwen3_5MoeHfWeightMapper())
@@ -808,6 +853,23 @@ def test_qwen35_bucketed_refit_detects_an_undelivered_weight(precision):
         lambda: _qwen35_model_and_mapper(precision),
         _qwen35_checkpoint(precision),
         _is_expert_down_proj,
+    )
+
+
+@requires_cuda
+@skip_pre_blackwell
+@pytest.mark.parametrize(
+    "precision, moe_tactic", moe_tactic_cases(["bf16", "fp8_block_scales", "mxfp8", "nvfp4"])
+)
+@pytest.mark.parametrize("reverse", [False, True], ids=["in_order", "reversed"])
+def test_qwen35_moe_backends_bucketed_refit_matches_single_shot_load(
+    precision, moe_tactic, reverse
+):
+    skip_unless_moe_tactic_runs_here(moe_tactic)
+    check_bucketed_refit(
+        lambda: _qwen35_model_and_mapper(precision, moe_tactic),
+        _qwen35_checkpoint(precision),
+        reverse,
     )
 
 
@@ -888,17 +950,17 @@ def _nemotron_h_checkpoint(seed: int = 0, precision: str = "bf16") -> dict[str, 
     return state
 
 
-def _nemotron_h_model_and_mapper(precision: str = "bf16"):
+def _nemotron_h_model_and_mapper(precision: str = "bf16", moe_tactic: str = "cutlass"):
     config = _nemotron_h_config()
     quant_config = _QUANT_CONFIGS[precision]()
     model_config = ModelConfig(
         pretrained_config=config,
         quant_config=quant_config,
         attn_backend="TRTLLM",
-        moe_backend="CUTLASS",
         max_seq_len=64,
         max_num_tokens=8,
         force_dynamic_quantization=precision == "nvfp4",
+        **moe_kwargs(moe_tactic, quant_config, "NemotronHForCausalLM"),
         # As the model loader builds it: weights are created once the quant config's excluded
         # modules are known.
         skip_create_weights_in_init=True,
@@ -975,6 +1037,20 @@ def test_mamba_derived_state_follows_each_refit_in_place():
         second[prefix + "D"].float().view(-1, 1).expand_as(mixer._D_expanded),
         rtol=0,
         atol=0,
+    )
+
+
+@requires_hopper
+@pytest.mark.parametrize("precision, moe_tactic", moe_tactic_cases(["bf16", "fp8", "nvfp4"]))
+@pytest.mark.parametrize("reverse", [False, True], ids=["in_order", "reversed"])
+def test_nemotron_h_moe_backends_bucketed_refit_matches_single_shot_load(
+    precision, moe_tactic, reverse
+):
+    skip_unless_moe_tactic_runs_here(moe_tactic)
+    check_bucketed_refit(
+        lambda: _nemotron_h_model_and_mapper(precision, moe_tactic),
+        _nemotron_h_checkpoint(precision=precision),
+        reverse,
     )
 
 
