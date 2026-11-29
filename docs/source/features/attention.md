@@ -53,7 +53,9 @@ kernels, MLA generation included: it runs in the fallback FMHA library whenever
 that library can serve it, and stays on TRTLLM-Gen only when the fallback has
 no kernel for it (for example paged prefill with a model-specific KV page
 size). An explicit `TLLM_FMHA_LIBS` override must include `deterministic` to
-select this library.
+select this library. It must also keep a library that serves the batches this
+one declines (`fallback`, for example): with no such library enabled, an
+unsupported batch raises `RuntimeError` instead of falling back.
 
 The kernel uses Tensor Cores and rounds the attention probabilities to BF16
 before the value product, so its accuracy against an exact reference is that of

@@ -102,7 +102,7 @@ def _assert_same_bits(actual: torch.Tensor, expected: torch.Tensor) -> None:
         ({"attention_window_size": None}, "sliding attention window"),
     ],
 )
-def test_requests_the_kernel_cannot_serve_are_left_to_the_fallback(change, reason):
+def test_requests_the_kernel_cannot_serve_are_left_to_the_fallback(monkeypatch, change, reason):
     setup = dict(
         query_dtype=torch.bfloat16,
         kv_dtype=DataType.BF16,
@@ -143,6 +143,14 @@ def test_requests_the_kernel_cannot_serve_are_left_to_the_fallback(change, reaso
         assert actual is None
     else:
         assert reason in actual
+    # Selection declines the request for that reason alone: the inherited
+    # paged-KV check accepts every case here.
+    monkeypatch.setattr(
+        flashinfer_trtllm_gen.FlashInferTrtllmGenFmha,
+        "_is_supported",
+        lambda *args, **kwargs: True,
+    )
+    assert fmha._is_supported(query, None, None, metadata, forward_args) is (reason is None)
 
 
 @pytest.mark.parametrize("contexts", [1, 3])
