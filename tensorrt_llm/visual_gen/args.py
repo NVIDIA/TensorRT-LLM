@@ -72,7 +72,7 @@ class BaseQuantAttentionConfig(StrictBaseModel):
 class QuantAttentionConfig(BaseQuantAttentionConfig):
     """Attention quantization recipe (TRTLLM / CUDNN / FLASHINFER / CUTEDSL backends).
 
-    Specifies Q/K and V quantization formats and the optional V block size.
+    Specifies Q/K and V quantization formats and their optional block sizes.
 
     Bare QuantAttentionConfig() uses the Qk16Pv8 defaults. Recipe validity is
     backend-specific; FLASHINFER supports block-scaled MXFP8 or NVFP4 Q/K with FP8 V
@@ -81,6 +81,16 @@ class QuantAttentionConfig(BaseQuantAttentionConfig):
     AttentionConfig's validator with a ValueError.
     """
 
+    q_block_size: Literal[0] = Field(
+        0,
+        status="prototype",
+        description="Number of Q tokens per SageAttention quantization block; 0 otherwise.",
+    )
+    k_block_size: Literal[0] = Field(
+        0,
+        status="prototype",
+        description="Number of K tokens per SageAttention quantization block; 0 otherwise.",
+    )
     v_block_size: int = Field(
         0,
         ge=0,
@@ -96,7 +106,7 @@ class AlgorithmQuantAttentionConfig(BaseQuantAttentionConfig):
 
     Each algorithm subclasses this and pins a unique ``algorithm`` discriminator for the
     config union; a quant_attention_config without one is a QuantAttentionConfig, a recipe
-    given by its dtypes and V block size.
+    given by its dtypes and block sizes.
     """
 
     algorithm: str
@@ -293,7 +303,7 @@ def _quant_attention_tag(value: Any) -> Optional[str]:
 
 # Union of quantized attention configs. A config that names an algorithm is the config class of
 # that algorithm; a config without one is a QuantAttentionConfig, a recipe given by its dtypes
-# and V block size. A new algorithm adds its config class and tag here.
+# and block sizes. A new algorithm adds its config class and tag here.
 _QuantAttentionConfigUnion = Annotated[
     Union[
         Annotated[QuantAttentionConfig, Tag("QuantAttentionConfig")],
@@ -307,7 +317,7 @@ _QuantAttentionConfigUnion = Annotated[
         custom_error_message=(
             "Unknown quant_attention_config algorithm. Set algorithm to the name of a quantized "
             "attention algorithm with a config of its own, or omit it for a recipe given by its "
-            "dtypes and V block size."
+            "dtypes and block sizes."
         ),
     ),
 ]
@@ -474,9 +484,8 @@ class AttentionConfig(StrictBaseModel):
                     f"attention output and run on SM100 and SM103 only; got SM{sm_version}."
                 )
             return self
-        # A recipe given by its dtypes has no Q/K block sizes; the tables keep the block-size
-        # triple of the guide.
-        recipe = (q_config.qk_dtype, q_config.v_dtype, (0, 0, q_config.v_block_size))
+        block_sizes = (q_config.q_block_size, q_config.k_block_size, q_config.v_block_size)
+        recipe = (q_config.qk_dtype, q_config.v_dtype, block_sizes)
         if self.backend == "TRTLLM":
             sm_version = get_sm_version()
             recipes = PRIMSTS_RECIPES.get(sm_version, set())

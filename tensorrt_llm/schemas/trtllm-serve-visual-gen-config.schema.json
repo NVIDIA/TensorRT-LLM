@@ -583,8 +583,24 @@
     },
     "QuantAttentionConfig": {
       "additionalProperties": false,
-      "description": "Attention quantization recipe (TRTLLM / CUDNN / FLASHINFER / CUTEDSL backends).\n\nSpecifies Q/K and V quantization formats and the optional V block size.\n\nBare QuantAttentionConfig() uses the Qk16Pv8 defaults. Recipe validity is\nbackend-specific; FLASHINFER supports block-scaled MXFP8 or NVFP4 Q/K with FP8 V\non SM100/SM103, or NVFP4 Q/K/V on SM120/SM121. An algorithm with options of its own has\na config of its own, selected by ``algorithm``. Unsupported recipes are rejected by\nAttentionConfig's validator with a ValueError.",
+      "description": "Attention quantization recipe (TRTLLM / CUDNN / FLASHINFER / CUTEDSL backends).\n\nSpecifies Q/K and V quantization formats and their optional block sizes.\n\nBare QuantAttentionConfig() uses the Qk16Pv8 defaults. Recipe validity is\nbackend-specific; FLASHINFER supports block-scaled MXFP8 or NVFP4 Q/K with FP8 V\non SM100/SM103, or NVFP4 Q/K/V on SM120/SM121. An algorithm with options of its own has\na config of its own, selected by ``algorithm``. Unsupported recipes are rejected by\nAttentionConfig's validator with a ValueError.",
       "properties": {
+        "k_block_size": {
+          "const": 0,
+          "default": 0,
+          "description": "Number of K tokens per SageAttention quantization block; 0 otherwise.",
+          "status": "prototype",
+          "title": "K Block Size",
+          "type": "integer"
+        },
+        "q_block_size": {
+          "const": 0,
+          "default": 0,
+          "description": "Number of Q tokens per SageAttention quantization block; 0 otherwise.",
+          "status": "prototype",
+          "title": "Q Block Size",
+          "type": "integer"
+        },
         "qk_dtype": {
           "default": "bf16",
           "description": "Q/K quantization format. bf16 leaves Q/K unquantized; int8 and fp8 use 8-bit integer and floating-point element formats; mxfp8 and nvfp4 are block-scaled formats.",

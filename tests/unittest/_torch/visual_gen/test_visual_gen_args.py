@@ -448,8 +448,8 @@ class TestAttentionConfigQuantValidation:
         """A mapping that names an algorithm is the config of that algorithm, and one without an
         algorithm is a QuantAttentionConfig, also with the dtypes of DeCo-Attention or
         VC-Attention; an algorithm without a config class, a non-string algorithm, the fields of
-        an algorithm without its name (the SageAttention block sizes among them) and the former
-        booleans are rejected."""
+        an algorithm without its name, nonzero Q/K block sizes and the former booleans are
+        rejected."""
         plain = AttentionConfig(
             backend="CUTEDSL", quant_attention_config=dict(qk_dtype="nvfp4", v_dtype="fp8")
         )
@@ -470,7 +470,7 @@ class TestAttentionConfigQuantValidation:
         for quant, match in (
             (dict(algorithm="deco"), "Unknown quant_attention_config algorithm"),
             (dict(algorithm=1), "Unknown quant_attention_config algorithm"),
-            (dict(qk_dtype="int8", q_block_size=1, k_block_size=16), "Extra inputs are not"),
+            (dict(qk_dtype="int8", q_block_size=1, k_block_size=16), "Input should be 0"),
             (dict(qk_dtype="nvfp4", qk_comp_rank=32), "Extra inputs are not permitted"),
             (dict(qk_dtype="bf16", repair_budget=0.005), "Extra inputs are not permitted"),
             (dict(qk_dtype="nvfp4", deco_attention=True), "Extra inputs are not permitted"),
@@ -630,12 +630,12 @@ class TestAttentionConfigQuantValidation:
     def test_blockscaled_block_size_rejected_on_flashinfer(
         self, qk_dtype: str, block_field: str
     ) -> None:
-        """The block-scaled recipes take no V block size, and the Q/K block sizes are
-        SageAttention fields that a recipe given by its dtypes does not have."""
+        """The block-scaled recipes take no V block size, and the Q/K block sizes of a recipe
+        given by its dtypes are 0."""
         match = (
             "Unsupported quant_attention_config"
             if block_field == "v_block_size"
-            else "Extra inputs are not permitted"
+            else "Input should be 0"
         )
         with pytest.raises(ValidationError, match=match):
             AttentionConfig(
@@ -689,7 +689,7 @@ class TestAttentionConfigQuantValidation:
         assert attention.quant_attention_config.v_dtype == "mxfp8"
 
     def test_sage_qk_block_size_rejected_on_cute(self):
-        with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        with pytest.raises(ValidationError, match="Input should be 0"):
             AttentionConfig(
                 backend="CUTEDSL",
                 quant_attention_config=dict(qk_dtype="mxfp8", q_block_size=1),

@@ -46,7 +46,7 @@ A recipe is the tuple `(qk_dtype, v_dtype, (q_block_size, k_block_size, v_block_
 | `FLASHINFER` | `nvfp4` | `fp8` | `(0, 0, 0)` | NVFP4 Q/K |
 | `FLASHINFER` | `nvfp4` | `nvfp4` | `(0, 0, 0)` | NVFP4 Attention |
 
-The Q and K block sizes are fields of `SageAttentionConfig` and `VCAttentionConfig` only; a recipe given by its dtypes has `v_block_size` alone, `0` by default. On the `TRTLLM` backend, SageAttention (`algorithm: sage_attention`) quantizes per block, and the per-tensor recipes run on the PrimTS FMHA library, which `TLLM_FMHA_LIBS=+prims_ts` enables. VC-Attention (`algorithm: vc_attention`) fixes its block sizes to the recipe's scaling granularity; leave them at `0` and the validator sets them, see [VC-Attention in the `TRTLLM` backend](#vc-attention-in-the-trtllm-backend).
+On the `TRTLLM` backend, SageAttention (`algorithm: sage_attention`) quantizes per block, and the `(0, 0, 0)` per-tensor recipes run on the PrimTS FMHA library, which `TLLM_FMHA_LIBS=+prims_ts` enables. VC-Attention (`algorithm: vc_attention`) fixes its block sizes to the recipe's scaling granularity; leave them at `0` and the validator sets them, see [VC-Attention in the `TRTLLM` backend](#vc-attention-in-the-trtllm-backend).
 
 ### Choosing and Tuning a Recipe
 
@@ -71,8 +71,8 @@ After a recipe meets the quality target, benchmark its end-to-end throughput wit
 |---|---|---|---|
 | `qk_dtype` | `"bf16" \| "int8" \| "fp8" \| "mxfp8" \| "nvfp4"` | `"bf16"` | Q/K element format for BMM1. `bf16` leaves Q/K unquantized. |
 | `v_dtype` | `"fp8" \| "mxfp8" \| "nvfp4"` | `"fp8"` | V element or block-scaled format for BMM2. |
-| `q_block_size` | int ≥ 0 | `1` | Q tokens per SageAttention quantization block. `SageAttentionConfig` only; `VCAttentionConfig` fixes it. |
-| `k_block_size` | int ≥ 0 | `16` | K tokens per SageAttention quantization block. `SageAttentionConfig` only; `VCAttentionConfig` fixes it. |
+| `q_block_size` | int ≥ 0 | `0` | Q tokens per SageAttention quantization block. `0` outside SageAttention. |
+| `k_block_size` | int ≥ 0 | `0` | K tokens per SageAttention quantization block. `0` outside SageAttention. |
 | `v_block_size` | int ≥ 0 | `0` | V block size on the hidden dimension. `0` = one tensor-wide V scale; `1` = one scale per channel. Keep `0` if `v_dtype` defines its own scaling format (e.g., `mxfp8` or `nvfp4`) |
 | `smooth_k` | bool | `False` | SageAttention only. Subtract the per-channel K mean before quantizing K. |
 | `smooth_v` | bool | `False` | SageAttention only. Subtract the per-channel V mean before quantizing V and add it back to the output. Applied where attention runs on the PrimTS kernels; see [SageAttention in the `TRTLLM` backend](#sageattention-in-the-trtllm-backend). |
@@ -99,6 +99,8 @@ args = VisualGenArgs(
         quant_attention_config=QuantAttentionConfig(
             qk_dtype="bf16",
             v_dtype="fp8",
+            q_block_size=0,
+            k_block_size=0,
             v_block_size=0,
         ),
     ),
@@ -111,6 +113,8 @@ attention_config:
   quant_attention_config:
     qk_dtype: bf16
     v_dtype: fp8
+    q_block_size: 0
+    k_block_size: 0
     v_block_size: 0
 ```
 
@@ -238,6 +242,8 @@ args = VisualGenArgs(
         quant_attention_config=QuantAttentionConfig(
             qk_dtype="mxfp8",
             v_dtype="mxfp8",
+            q_block_size=0,
+            k_block_size=0,
             v_block_size=0,
         ),
     ),
@@ -250,6 +256,8 @@ attention_config:
   quant_attention_config:
     qk_dtype: mxfp8
     v_dtype: mxfp8
+    q_block_size: 0
+    k_block_size: 0
     v_block_size: 0
 ```
 
@@ -257,7 +265,7 @@ For per-tensor FP8, set both `qk_dtype` and `v_dtype` to `fp8`.
 
 ## MXFP8 and NVFP4 in the `CUTEDSL` and `FlashInfer` backends
 
-**What it does.** MXFP8 and NVFP4 quantize Q/K with fixed blocks of 32 and 16 elements, respectively, following specialized block-scaling schema which divide into both token dimensions and channel dimensions. V uses FP8 on `CUTEDSL` and FlashInfer SM10X, or NVFP4 on FlashInfer SM12X.
+**What it does.** MXFP8 and NVFP4 quantize Q/K with fixed blocks of 32 and 16 elements, respectively. `q_block_size` and `k_block_size` remain `0` because MXFP8 and NVFP4 follows specialized block-scaling schema which divide into both token dimensions and channel dimensions. V uses FP8 on `CUTEDSL` and FlashInfer SM10X, or NVFP4 on FlashInfer SM12X.
 
 **Requirements and behavior.**
 
@@ -280,6 +288,8 @@ args = VisualGenArgs(
         quant_attention_config=QuantAttentionConfig(
             qk_dtype="mxfp8",
             v_dtype="fp8",
+            q_block_size=0,
+            k_block_size=0,
             v_block_size=1,
         ),
     ),
@@ -292,6 +302,8 @@ attention_config:
   quant_attention_config:
     qk_dtype: mxfp8
     v_dtype: fp8
+    q_block_size: 0
+    k_block_size: 0
     v_block_size: 1
 ```
 
@@ -308,6 +320,8 @@ args = VisualGenArgs(
         quant_attention_config=QuantAttentionConfig(
             qk_dtype="nvfp4",
             v_dtype="nvfp4",
+            q_block_size=0,
+            k_block_size=0,
             v_block_size=0,
         ),
     ),
@@ -320,6 +334,8 @@ attention_config:
   quant_attention_config:
     qk_dtype: nvfp4
     v_dtype: nvfp4
+    q_block_size: 0
+    k_block_size: 0
     v_block_size: 0
 ```
 
