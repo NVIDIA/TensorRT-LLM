@@ -7808,9 +7808,13 @@ def _sparse_gqa_decode(
             q, kv.k, kv.v, block_table, selected, req_idx, tpb, core.softmax_scale, gate
         )
     min_requests = getattr(core, "dp_gqa_min_requests", _GROUPED_DECODE_MIN_REQUESTS)
+    # The grouped kernel reads each four-column quad of a row's selection as one four-token
+    # block, which is the expansion of a compress ratio of 4 only; another ratio's selection
+    # (two-token blocks, say) keeps the per-row kernel, which reads the token indices.
     if (
         p > 1
         and q.shape[0] >= min_requests * p
+        and core.compress_ratio == 4
         and qsa_sparse_gqa_grouped_cute.serves(q, kv.k, selected, p, min_groups=min_requests)
     ):
         return qsa_sparse_gqa_grouped_cute(
