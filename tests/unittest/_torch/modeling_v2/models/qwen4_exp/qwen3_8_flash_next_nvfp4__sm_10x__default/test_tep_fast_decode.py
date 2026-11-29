@@ -7,7 +7,9 @@
 * **Hyper-connection sites** (`DecodeTarget._hc_site` / `_hc_moe_site`, CPU, recorders): with
   `hc_decode_pairs` a decode site of one row takes the GEMV pair, of 2..`_HC_DECODE_ROWS_MAX`
   rows the tcgen05 rows pair (the MoE site with its NVFP4 epilogue), larger ones the
-  three-launch site; without it every site keeps the three launches.
+  three-launch site; without it every site keeps the three launches. On GPU, the tep4 trunk
+  and MoE sites take the same pair eagerly and captured, and a CUDA graph replayed over refilled
+  operands gives the eager call's bits (1, 2, 8 and 16 rows).
 * **Sparse GQA at the tep4 shard** (GPU): `qsa_sparse_gqa_splitk_cute` over 6 q heads on one
   e4m3 KV head, gated by the trunk's projection row, within the band every sparse GQA entry
   holds against its fp32 reference, eagerly and replayed from a CUDA graph; through the
@@ -214,7 +216,7 @@ def test_splitk_serves_the_tep4_shard(rows):
 
 
 @_GPU
-@pytest.mark.parametrize("rows", [4, 16])
+@pytest.mark.parametrize("rows", [4, 8, 16])
 def test_tep4_eager_step_and_its_replay_take_the_same_form(rows):
     """The tep4 shard's sparse GQA form is picked by the row count alone, as at one rank: an
     eager generation step takes split-K like a captured one. Through `_sparse_gqa_decode`, the
@@ -246,6 +248,118 @@ def test_tep4_eager_step_and_its_replay_take_the_same_form(rows):
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(captured, step())
+
+
+#: The hyper-connection site's operands (`ops/hc`'s tests): hidden 2560, four streams, low rank 320.
+_HC_HIDDEN, _HC_C, _HC_RANK = 2560, 4, 320
+
+
+def _hc_operands(rows: int, seed: int, device):
+    g = torch.Generator(device=device).manual_seed(seed)
+
+    def rnd(*shape, scale=1.0):
+        return (torch.randn(*shape, generator=g, device=device) * scale).to(torch.bfloat16)
+
+    width = _HC_HIDDEN * _HC_C
+    return dict(
+        first=rnd(384, width, scale=0.01).t(),
+        up=rnd(width, _HC_RANK, scale=0.05).t(),
+        norm=rnd(width, scale=0.1),
+        hc=rnd(rows, width, scale=0.5),
+        block=rnd(rows, _HC_HIDDEN, scale=0.5),
+        shared=rnd(rows, _HC_HIDDEN, scale=0.5),
+        gate=rnd(rows, 1),
+        inject=(torch.rand(rows, _HC_C, generator=g, device=device) * 2).to(torch.bfloat16),
+        gscale=torch.tensor([448.0 * 6 / 4.0], device=device),
+    )
+
+
+def _flat(out):
+    """A site's outputs as a flat tuple of tensors (the MoE site nests its NVFP4 pair)."""
+    flat = []
+    for t in out:
+        flat.extend(t if isinstance(t, tuple) else (t,))
+    return tuple(t.clone() for t in flat if t is not None)
+
+
+@_GPU
+@pytest.mark.parametrize("rows", [1, 2, 8, M._HC_DECODE_ROWS_MAX])
+@pytest.mark.parametrize("site", ["trunk", "moe"])
+def test_tep4_hc_site_eager_step_and_its_replay_take_the_same_form(monkeypatch, site, rows):
+    """A tep4 rank's hyper-connection sites (`hc_decode_pairs`) are picked by the row count
+    alone, as at one rank: an eager step runs the same pair as a captured one (the GEMV pair at
+    one row, the tcgen05 rows pair up to `_HC_DECODE_ROWS_MAX`), and a CUDA graph of the site
+    replayed over refilled operands gives the eager call's bits on them. `trunk`: the site after
+    a MoE block (the block output formed from the routed rows, the shared expert and its gate,
+    plus the injection); `moe`: the MoE site with the routed experts' NVFP4 input."""
+    device = torch.device("cuda")
+    calls = []
+    for name in (
+        "qwen4_exp_hc_decode_rows_first",
+        "qwen4_exp_hc_decode_rows_mix",
+        "qwen4_exp_hc_decode_first_cute",
+        "qwen4_exp_hc_decode_mix_cute",
+        "qwen4_exp_hc_decode_mix_fp4_cute",
+        "qwen4_exp_hc_inject_norm",
+    ):
+
+        def rec(*args, _name=name, _fn=getattr(M, name), **kw):
+            calls.append(_name)
+            return _fn(*args, **kw)
+
+        monkeypatch.setattr(M, name, rec)
+    target = M.DecodeTarget.__new__(M.DecodeTarget)
+    target.core = SimpleNamespace(
+        hc_decode_pairs=True, hc_lowrank=_HC_RANK, hc_count=_HC_C, eps=1e-6, dp_size=1
+    )
+    o = _hc_operands(rows, 6000 + rows, device)
+    L = SimpleNamespace(
+        mhc_norm=o["norm"], mhc_first=o["first"], mhc_up=o["up"], moe_gscale=o["gscale"]
+    )
+
+    def step():
+        if site == "moe":
+            return target._hc_moe_site(o["hc"], o["block"], o["inject"], L)
+        return target._hc_site(
+            o["hc"], o["block"], o["inject"], o["norm"], o["first"], o["up"], True,
+            moe=(o["gate"], o["shared"], None, None),
+        )  # fmt: skip
+
+    pair = "gemv" if rows == 1 else "rows"
+    expected = {
+        ("gemv", "trunk"): ["qwen4_exp_hc_decode_first_cute", "qwen4_exp_hc_decode_mix_cute"],
+        ("gemv", "moe"): ["qwen4_exp_hc_decode_first_cute", "qwen4_exp_hc_decode_mix_fp4_cute"],
+        ("rows", "trunk"): ["qwen4_exp_hc_decode_rows_first", "qwen4_exp_hc_decode_rows_mix"],
+        ("rows", "moe"): ["qwen4_exp_hc_decode_rows_first", "qwen4_exp_hc_decode_rows_mix"],
+    }[pair, site]
+    step()
+    torch.cuda.synchronize()
+    assert calls == expected, "the eager step's form"
+    calls.clear()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+        captured = step()
+    torch.cuda.current_stream().wait_stream(stream)
+    assert calls == expected, "the captured step's form"
+    fresh = _hc_operands(rows, 7000 + rows, device)
+    names = ("hc", "block", "inject", "shared", "gate")
+
+    def refill():
+        for name in names:
+            o[name].copy_(fresh[name])
+
+    refill()
+    graph.replay()
+    torch.cuda.synchronize()
+    replayed = _flat(captured)
+    refill()  # the eager call reads the same operands, whatever the replay wrote
+    eager = _flat(step())
+    torch.cuda.synchronize()
+    assert len(replayed) == len(eager) == (5 if site == "moe" else 3)
+    for a, b in zip(replayed, eager):
+        assert torch.equal(a, b), "replay bits == eager bits"
 
 
 def _splitk_compiled():
