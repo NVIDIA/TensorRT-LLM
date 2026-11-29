@@ -50,7 +50,7 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
             spec=dict(shape=(16, 256), dtype=torch.bfloat16, vec=16, swizzled=True),
         ),
     ),
-    "qwen4_exp/qwen3_8_flash_next_nvfp4__sm_103__default": (
+    "qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default": (
         Cell(
             why="qwen3.8 decode: 1 token, hidden 2560, linear -- its routed-expert input",
             spec=dict(shape=(1, 2560), dtype=torch.bfloat16, vec=16, swizzled=False),
@@ -84,6 +84,20 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
         Cell(
             why="glm-5.2 at its MoE chunk bound, 8192 rows at hidden 6144",
             spec=dict(shape=(8192, 6144), dtype=torch.bfloat16, vec=16, swizzled=False),
+        ),
+    ),
+    "kimi_k31/kimi_k31_pro_nvfp4__sm_10x__default": (
+        Cell(
+            why="k31 nvfp4 default decode: 1 row, latent MoE 3584, linear",
+            spec=dict(shape=(1, 3584), dtype=torch.bfloat16, vec=16, swizzled=False),
+        ),
+        Cell(
+            why="k31 nvfp4 default, 37 rows at 3584, linear: no row padding",
+            spec=dict(shape=(37, 3584), dtype=torch.bfloat16, vec=16, swizzled=False),
+        ),
+        Cell(
+            why="k31 nvfp4 default prefill, 8192 rows at 3584, linear",
+            spec=dict(shape=(8192, 3584), dtype=torch.bfloat16, vec=16, swizzled=False),
         ),
     ),
 }

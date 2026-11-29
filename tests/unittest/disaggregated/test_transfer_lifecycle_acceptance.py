@@ -50,12 +50,6 @@ _SENTINEL = b"new-data"
 _KV_RESULT_REPORT_TOKEN = b"report-token-123"
 
 
-def _publish_report_tokens(session, ranks=range(16)):
-    """Publish the per-writer report tokens that Receiver.dispatch_task mints."""
-    for task in getattr(session, "_kv_tasks", []):
-        task._kv_result_report_tokens = {int(r): _KV_RESULT_REPORT_TOKEN for r in ranks}
-
-
 class _Slot:
     def __init__(self) -> None:
         self.owner: int | None = None
@@ -199,6 +193,7 @@ class _ReceiveCase:
 
     def _publish(self, task: KVRecvTask) -> None:
         task.expected_transfers = 1
+        task._kv_result_report_tokens = {0: _KV_RESULT_REPORT_TOKEN}
         if self.session._enforce_physical_ownership:
             published: set[int] = set()
             assert self.session.try_begin_transfer(
@@ -268,7 +263,6 @@ class _ReceiveCase:
     def complete(self, resource: Literal["kv", "aux"]) -> None:
         if resource == "kv":
             self.kv.data[:] = b"old-data"
-            _publish_report_tokens(self.session)
             self.session.process_kv_agent_result(
                 0, 0, True, AgentResult.SUCCESS, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
             )
@@ -302,7 +296,6 @@ def test_cancelled_receive_retains_destinations_until_all_accessors_settle(
     assert case.kv.allocate(_NEW_REQUEST)
     assert case.aux.slot.allocate(_NEW_REQUEST)
     # Duplicate control-plane completion reports carry no new memory access.
-    _publish_report_tokens(case.session)
     case.session.process_kv_agent_result(
         0, 0, True, AgentResult.SUCCESS, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
     )
@@ -349,3 +342,12 @@ def test_blocking_aux_deadline(monkeypatch, bridge_enabled, aux_on_time):
         assert session.wait_complete() is WaitResult.FAILED
     assert session.close()
     assert case.aux.slot.release_count == 1
+
+
+@pytest.mark.parametrize("cause", ["user", "timeout"])
+def test_default_receive_cancellation_retains_pending_destinations(
+    monkeypatch: pytest.MonkeyPatch, cause: Literal["user", "timeout"]
+) -> None:
+    case = _ReceiveCase(monkeypatch, bridge_enabled=False)
+    case.cancel(cause)
+    case.assert_not_reusable()
