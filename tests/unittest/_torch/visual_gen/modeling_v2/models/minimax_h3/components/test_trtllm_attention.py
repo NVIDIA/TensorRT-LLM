@@ -55,7 +55,6 @@ def test_h3_sage_key_smoothing():
         v_dtype="fp8",
         q_block_size=1,
         k_block_size=16,
-        v_block_size=1,
         smooth_k=True,
     )
     args = dict(num_heads=heads, num_kv_heads=heads, head_dim=dim, dtype=q.dtype)
@@ -106,7 +105,6 @@ def test_h3_primts_unavailable_keeps_native_sage_fallback(monkeypatch):
         v_dtype="fp8",
         q_block_size=1,
         k_block_size=16,
-        v_block_size=1,
         smooth_v=True,
     )
     v1, v2 = _attention_pair(AttentionConfig(backend="TRTLLM", quant_attention_config=recipe))
@@ -203,7 +201,6 @@ def test_h3_sage_smoothing_with_skip_softmax_phases(monkeypatch, skip_first):
         v_dtype="fp8",
         q_block_size=1,
         k_block_size=16,
-        v_block_size=1,
         smooth_v=True,
     )
     skip = SkipSoftmaxAttentionConfig(threshold_scale_factor=8.0, disabled_until_timestep=0.6)

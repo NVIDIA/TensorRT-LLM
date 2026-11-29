@@ -109,7 +109,6 @@ def _logic_sage_ulysses_forward(rank, world_size, *, sage_attn_qk_int8: bool):
             qk_dtype="int8" if sage_attn_qk_int8 else "fp8",
             q_block_size=1,
             k_block_size=blk_k,
-            v_block_size=1,
         ),
         attention_metadata_state=ATTENTION_META_DICT.metadata,
     )
@@ -168,7 +167,6 @@ def _logic_sage_ulysses_vs_reference(
             qk_dtype="int8" if sage_attn_qk_int8 else "fp8",
             q_block_size=1,
             k_block_size=sage_attn_num_elts_per_blk_k,
-            v_block_size=1,
         ),
         attention_metadata_state=ATTENTION_META_DICT.metadata,
     )

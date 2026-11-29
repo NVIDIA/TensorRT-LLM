@@ -338,6 +338,25 @@ def schemas(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
                 "attention_config": {
                     "backend": "CUTEDSL",
                     "quant_attention_config": {
+                        "algorithm": "default",
+                        "qk_dtype": "mxfp8",
+                        "v_scale": "per_channel",
+                    },
+                }
+            },
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"attention_config": {"quant_attention_config": {"v_block_size": 0}}},
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "backend": "CUTEDSL",
+                    "quant_attention_config": {
                         "algorithm": "deco_attention",
                         "v_dtype": "nvfp4",
                         "qk_comp_rank": 64,
@@ -370,69 +389,11 @@ def schemas(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
             {"attention_config": {"quant_attention_config": {"algorithm": "vc_attention"}}},
             True,
         ),
-        # VC-Attention block sizes: omitted, all zero, or exactly those of the recipe.
-        (
-            generator.VISUAL_GEN_SCHEMA,
-            {
-                "attention_config": {
-                    "quant_attention_config": {
-                        "algorithm": "vc_attention",
-                        "qk_dtype": "fp8",
-                        "q_block_size": 128,
-                        "k_block_size": 128,
-                        "v_block_size": 1,
-                    }
-                }
-            },
-            True,
-        ),
         (
             generator.VISUAL_GEN_SCHEMA,
             {
                 "attention_config": {
                     "quant_attention_config": {"algorithm": "vc_attention", "v_block_size": 1}
-                }
-            },
-            True,
-        ),
-        (
-            generator.VISUAL_GEN_SCHEMA,
-            {
-                "attention_config": {
-                    "quant_attention_config": {
-                        "algorithm": "vc_attention",
-                        "qk_dtype": "fp8",
-                        "q_block_size": 128,
-                        "k_block_size": 128,
-                        "v_block_size": 0,
-                    }
-                }
-            },
-            False,
-        ),
-        (
-            generator.VISUAL_GEN_SCHEMA,
-            {
-                "attention_config": {
-                    "quant_attention_config": {
-                        "algorithm": "vc_attention",
-                        "qk_dtype": "fp8",
-                        "v_block_size": 1,
-                    }
-                }
-            },
-            False,
-        ),
-        (
-            generator.VISUAL_GEN_SCHEMA,
-            {
-                "attention_config": {
-                    "quant_attention_config": {
-                        "algorithm": "vc_attention",
-                        "q_block_size": 128,
-                        "k_block_size": 128,
-                        "v_block_size": 1,
-                    }
                 }
             },
             False,
@@ -493,7 +454,6 @@ def schemas(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
                         "qk_dtype": "int8",
                         "q_block_size": 1,
                         "k_block_size": 16,
-                        "v_block_size": 1,
                         "smooth_k": True,
                     },
                 }
@@ -548,16 +508,6 @@ def schemas(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
         (
             generator.VISUAL_GEN_SCHEMA,
             {"attention_config": {"quant_attention_config": {"algorithm": "mxfp8_attention"}}},
-            False,
-        ),
-        (
-            generator.VISUAL_GEN_SCHEMA,
-            {"attention_config": {"quant_attention_config": {"deco_attention": True}}},
-            False,
-        ),
-        (
-            generator.VISUAL_GEN_SCHEMA,
-            {"attention_config": {"quant_attention_config": {"vc_attention": True}}},
             False,
         ),
         (

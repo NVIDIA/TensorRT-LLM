@@ -230,7 +230,7 @@ def test_deco_selection(deco_recipe) -> None:
     which takes the padding of a call as a key padding mask with the padding of every sample
     behind its tokens."""
     plain = QuantAttentionConfig(qk_dtype="nvfp4")
-    assert get_quant_algorithm(None) is None and get_quant_algorithm(plain) is None
+    assert get_quant_algorithm(None) is None and get_quant_algorithm(plain) == "default"
     assert get_quant_algorithm(deco_recipe()) == "deco_attention"
     assert get_quant_algorithm(VCAttentionConfig()) == "vc_attention"
     assert get_visual_gen_attention_backend("CUTEDSL") is CuTeDSLAttention
@@ -845,15 +845,18 @@ def test_deco_token_tags_draw_the_basis_rows_by_modality(
     # The preparation takes a draw of fewer rows than twice its rank and rejects an empty one.
     lens = torch.tensor([seq_len], dtype=torch.int32, device=device)
     for short, valid_seq_lens in ((rows[:16], None), (rows[:16][None], lens)):
-        out_short = _kernels(q, k, v, rows=short, valid_seq_lens=valid_seq_lens)
+        out_short = _kernels(q, k, v, rows=short, valid_seq_lens=valid_seq_lens, rank=qk_comp_rank)
         assert torch.isfinite(out_short).all()
     with pytest.raises(ValueError, match="at least one token"):
-        _kernels(q, k, v, rows=rows[:0])
+        _kernels(q, k, v, rows=rows[:0], rank=qk_comp_rank)
 
     # A row outside the sequence stands for its nearest token.
     beyond, last = rows.clone(), rows.clone()
     beyond[0], last[0] = seq_len + 5, seq_len - 1
-    assert torch.equal(_kernels(q, k, v, rows=beyond), _kernels(q, k, v, rows=last))
+    assert torch.equal(
+        _kernels(q, k, v, rows=beyond, rank=qk_comp_rank),
+        _kernels(q, k, v, rows=last, rank=qk_comp_rank),
+    )
 
     # With a mask the rows come from the tokens of the mask.
     text_last = torch.zeros(seq_len, dtype=torch.int32, device=device)

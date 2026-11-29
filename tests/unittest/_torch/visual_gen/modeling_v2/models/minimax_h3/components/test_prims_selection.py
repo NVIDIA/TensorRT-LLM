@@ -76,9 +76,7 @@ def test_h3_dense_prims_policy(monkeypatch, prims_available, value, explicit_den
 
 def test_routed_sage_passes_quantization_recipe(monkeypatch, prims_available):
     monkeypatch.setenv("TLLM_FMHA_LIBS", "prims_ts_block_sparse")
-    recipe = SageAttentionConfig(
-        qk_dtype="fp8", v_dtype="fp8", q_block_size=1, k_block_size=16, v_block_size=1
-    )
+    recipe = SageAttentionConfig(qk_dtype="fp8", v_dtype="fp8", q_block_size=1, k_block_size=16)
     impl = prims.H3PrimTS(recipe, {})
     q = torch.empty(1, 128, 1, 128, dtype=torch.bfloat16)
     routes = prims.PrimsRoutes(
@@ -104,7 +102,6 @@ def test_optional_sage_plan_fallback(monkeypatch, prims_available):
         v_dtype="fp8",
         q_block_size=1,
         k_block_size=16,
-        v_block_size=1,
         smooth_v=True,
     )
     instance = prims.H3PrimTS(recipe, {})

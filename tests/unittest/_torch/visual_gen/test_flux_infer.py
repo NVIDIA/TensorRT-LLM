@@ -71,23 +71,23 @@ def test_batching_quantization_eligibility(
 
 @pytest.mark.parametrize("pipeline_cls", [FluxPipeline, Flux2Pipeline])
 @pytest.mark.parametrize(
-    "backend,qk_dtype,v_dtype,v_block_size,expected",
+    "backend,qk_dtype,v_dtype,v_scale,expected",
     [
-        ("CUDNN", None, None, 0, True),
-        ("CUDNN", "fp8", "fp8", 0, False),
-        ("CUDNN", "mxfp8", "mxfp8", 0, True),
-        ("FLASHINFER", None, None, 0, True),
-        ("FLASHINFER", "mxfp8", "fp8", 0, False),
-        ("FLASHINFER", "nvfp4", "fp8", 0, False),
-        ("FLASHINFER", "nvfp4", "nvfp4", 0, False),
-        ("TRTLLM", None, None, 0, True),
-        ("CUTEDSL", None, None, 0, True),
-        ("CUTEDSL", "bf16", "fp8", 0, False),
-        ("CUTEDSL", "fp8", "fp8", 0, False),
-        ("CUTEDSL", "mxfp8", "fp8", 0, False),
-        ("CUTEDSL", "mxfp8", "fp8", 1, False),
-        ("CUTEDSL", "nvfp4", "fp8", 0, False),
-        ("CUTEDSL", "nvfp4", "fp8", 1, False),
+        ("CUDNN", None, None, "per_tensor", True),
+        ("CUDNN", "fp8", "fp8", "per_tensor", False),
+        ("CUDNN", "mxfp8", "mxfp8", "per_tensor", True),
+        ("FLASHINFER", None, None, "per_tensor", True),
+        ("FLASHINFER", "mxfp8", "fp8", "per_tensor", False),
+        ("FLASHINFER", "nvfp4", "fp8", "per_tensor", False),
+        ("FLASHINFER", "nvfp4", "nvfp4", "per_tensor", False),
+        ("TRTLLM", None, None, "per_tensor", True),
+        ("CUTEDSL", None, None, "per_tensor", True),
+        ("CUTEDSL", "bf16", "fp8", "per_tensor", False),
+        ("CUTEDSL", "fp8", "fp8", "per_tensor", False),
+        ("CUTEDSL", "mxfp8", "fp8", "per_tensor", False),
+        ("CUTEDSL", "mxfp8", "fp8", "per_channel", False),
+        ("CUTEDSL", "nvfp4", "fp8", "per_tensor", False),
+        ("CUTEDSL", "nvfp4", "fp8", "per_channel", False),
     ],
 )
 def test_batching_attention_quantization_eligibility(
@@ -95,7 +95,7 @@ def test_batching_attention_quantization_eligibility(
     backend: str,
     qk_dtype: str | None,
     v_dtype: str | None,
-    v_block_size: int,
+    v_scale: str,
     expected: bool,
 ) -> None:
     pipeline = pipeline_cls.__new__(pipeline_cls)
@@ -106,7 +106,7 @@ def test_batching_attention_quantization_eligibility(
         attention=AttentionConfig(
             backend=backend,
             quant_attention_config=(
-                {"qk_dtype": qk_dtype, "v_dtype": v_dtype, "v_block_size": v_block_size}
+                {"qk_dtype": qk_dtype, "v_dtype": v_dtype, "v_scale": v_scale}
                 if qk_dtype is not None
                 else None
             ),

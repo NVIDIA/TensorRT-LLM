@@ -96,7 +96,6 @@ def _backend(
             v_dtype="fp8",
             q_block_size=1,
             k_block_size=k_block_size,
-            v_block_size=1,
             smooth_v=smooth_v,
         )
     return create_attention(

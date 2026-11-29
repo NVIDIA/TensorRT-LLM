@@ -451,7 +451,6 @@ def test_sage_attention_self_attention(qk_dtype: str, batch_size: int, seq_len: 
         qk_dtype=qk_dtype,
         q_block_size=1,
         k_block_size=16 if qk_dtype == "int8" else 1,
-        v_block_size=1,
     )
 
     # Create models

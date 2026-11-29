@@ -935,7 +935,7 @@ def test_sol_and_attention_quantization_compose_only_on_trtllm() -> None:
     """TRTLLM runs SOL with its Sage recipe; CUTEDSL rejects a recipe it accepts on its own."""
 
     with patch("tensorrt_llm.visual_gen.args.get_sm_version", return_value=100):
-        sage = SageAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=1, v_block_size=1)
+        sage = SageAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=1)
         attention = AttentionConfig(
             backend="TRTLLM",
             quant_attention_config=sage,
