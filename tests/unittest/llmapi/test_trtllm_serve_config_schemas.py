@@ -601,6 +601,56 @@ def test_connector_timeout_constraints(
 
 
 @pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
+def test_memory_monitor_config_matches_runtime(schemas: dict[str, dict], filename: str) -> None:
+    from pydantic import ValidationError
+
+    from tensorrt_llm.llmapi import MemoryMonitorConfig
+
+    cases = [
+        ({"mode": "full", "ranks": [0, 3], "periodic_report_interval_s": 30}, True),
+        ({"mode": "full", "record_stacks": True, "report_dir": "/tmp/reports"}, True),
+        ({"oom_report_interval_s": 0}, True),
+        ({"oom_report_interval_s": 7 * 24 * 3600}, True),
+        ({"mode": "on"}, False),
+        ({"mode": 2}, False),
+        ({"ranks": []}, False),
+        ({"ranks": [-1]}, False),
+        ({"periodic_report_interval_s": 0.5}, False),
+        ({"periodic_report_interval_s": 1e10}, False),
+        ({"oom_report_interval_s": -1}, False),
+        ({"oom_report_interval_s": 7 * 24 * 3600 + 1}, False),
+        ({"report_dir": ""}, False),
+        ({"interval": 5}, False),
+        ({"periodic_report_interval": 30}, False),
+    ]
+    # As a trtllm-serve --config file is read: yaml.safe_load turns unquoted
+    # off/on into booleans and .inf into an infinite float.
+    for text, valid in [
+        ("mode: off", True),
+        ("mode: on", True),
+        ("mode: 0", True),
+        ("mode: 1", True),
+        ("mode: '1'", True),
+        ("mode: full", True),
+        ("oom_report_interval_s: .inf", False),
+        ("periodic_report_interval_s: .inf", False),
+    ]:
+        cases.append((yaml.safe_load(text), valid))
+    for value, valid in cases:
+        config = {"memory_monitor_config": value}
+        if filename == generator.DISAGG_SCHEMA:
+            config = {"context_servers": config}
+        errors = list(Draft202012Validator(schemas[filename]).iter_errors(config))
+        assert (not errors) == valid, (value, [error.message for error in errors])
+        try:
+            MemoryMonitorConfig(**value)
+            runtime_valid = True
+        except ValidationError:
+            runtime_valid = False
+        assert runtime_valid == valid, value
+
+
+@pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
 @pytest.mark.parametrize("section", ["block_reuse_config", "mamba_state_config"])
 @pytest.mark.parametrize(("value", "valid"), [(True, True), (False, True), ("invalid", False)])
 def test_branch_snapshot_field_types(
@@ -1040,6 +1090,24 @@ _GIB = 1 << 30
             {"defer_generation_only_release": True, "use_kv_cache_manager_v2": False},
             False,
         ),
+        # BlockReuseConfig
+        (
+            "kv_cache_config",
+            {"block_reuse_config": {"policy": "per_conversation", "drop_extended_turns": True}},
+            True,
+        ),
+        (
+            "kv_cache_config",
+            {"block_reuse_config": {"policy": "per_request", "drop_extended_turns": False}},
+            True,
+        ),
+        ("kv_cache_config", {"block_reuse_config": {"drop_extended_turns": False}}, True),
+        ("kv_cache_config", {"block_reuse_config": {"drop_extended_turns": True}}, False),
+        (
+            "kv_cache_config",
+            {"block_reuse_config": {"policy": "per_request", "drop_extended_turns": True}},
+            False,
+        ),
         # AttentionDpConfig
         (
             "attention_dp_config",
@@ -1414,6 +1482,111 @@ def test_sparse_offload_indexer_default(
         assert not validator.is_valid(
             {"sparse_attention_config": {**sparse_config, field: invalid}}
         )
+
+
+@pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
+@pytest.mark.parametrize(
+    "values,valid",
+    [
+        ({}, True),
+        ({"enable_kv_cache_offload": False}, True),
+        ({"enable_kv_cache_offload": True}, False),
+        ({"implementation": "msa", "enable_kv_cache_offload": True}, True),
+        (
+            {
+                "implementation": "msa",
+                "enable_kv_cache_offload": True,
+                "kv_cache_offload_config": {"gpu_cache_factor": 1.0, "host_history_size": 1 << 30},
+            },
+            True,
+        ),
+        (
+            {
+                "implementation": "msa",
+                "enable_kv_cache_offload": True,
+                "sparse_disable_index_value": False,
+            },
+            False,
+        ),
+        (
+            {"implementation": "msa", "enable_kv_cache_offload": True, "sparse_topk_blocks": 16},
+            True,
+        ),
+        (
+            {"implementation": "msa", "enable_kv_cache_offload": True, "sparse_topk_blocks": 8},
+            False,
+        ),
+        (
+            {"implementation": "msa", "enable_kv_cache_offload": True, "sparse_topk_blocks": 0},
+            False,
+        ),
+        (
+            {"implementation": "msa", "enable_kv_cache_offload": True, "sparse_block_size": 64},
+            False,
+        ),
+        (
+            {
+                "implementation": "msa",
+                "enable_kv_cache_offload": True,
+                "kv_cache_offload_config": {"gpu_cache_factor": 0.5},
+            },
+            False,
+        ),
+        (
+            {"implementation": "msa", "kv_cache_offload_config": {"host_history_size": 1 << 30}},
+            False,
+        ),
+        ({"enable_kv_cache_offload": None}, False),
+        ({"enable_kv_cache_offload": "invalid"}, False),
+    ],
+)
+def test_minimax_m3_offload_schema_matches_validation(
+    schemas: dict[str, dict], filename: str, values: dict, valid: bool
+) -> None:
+    from tensorrt_llm.llmapi.llm_args import MiniMaxM3SparseAttentionConfig
+
+    sparse = {"algorithm": "minimax_m3", **values}
+    assert (
+        Draft202012Validator(schemas[filename]).is_valid({"sparse_attention_config": sparse})
+        == valid
+    )
+    if valid:
+        config = MiniMaxM3SparseAttentionConfig.model_validate(sparse)
+        assert (config.get_kv_cache_offload_config() is not None) == bool(
+            values.get("enable_kv_cache_offload")
+        )
+    else:
+        with pytest.raises(ValueError):
+            MiniMaxM3SparseAttentionConfig.model_validate(sparse)
+
+
+@pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
+@pytest.mark.parametrize(
+    "config_name", ["DeepSeekSparseAttentionConfig", "DeepSeekV4SparseAttentionConfig"]
+)
+@pytest.mark.parametrize("enabled", [None, False, True])
+@pytest.mark.parametrize("sizing", [{}, {"gpu_cache_factor": 3.0}, {"host_history_size": 1 << 30}])
+def test_shared_sparse_offload_sizing_rule(
+    schemas: dict[str, dict],
+    filename: str,
+    config_name: str,
+    enabled: bool | None,
+    sizing: dict,
+) -> None:
+    from tensorrt_llm.llmapi import llm_args
+
+    config_cls = getattr(llm_args, config_name)
+    values = {"kv_cache_offload_config": sizing}
+    if enabled is not None:
+        values["enable_kv_cache_offload"] = enabled
+    valid = not sizing or enabled is True
+    schema = {"$ref": f"#/$defs/{config_name}", "$defs": schemas[filename]["$defs"]}
+    assert Draft202012Validator(schema).is_valid(values) == valid
+    if valid:
+        assert (config_cls(**values).get_kv_cache_offload_config() is not None) == bool(enabled)
+    else:
+        with pytest.raises(ValueError, match="requires enable_kv_cache_offload"):
+            config_cls(**values)
 
 
 def test_model_field_guard_detects_missing_fields_and_aliases() -> None:

@@ -653,7 +653,14 @@ class _HistoryCache:
         self.calls: list[tuple[int | None, int | None]] = []
         self.fail_resize = False
 
-    def resize(self, capacity: int | None, history_length: int | None) -> bool:
+    def resize(
+        self,
+        capacity: int | None,
+        history_length: int | None,
+        *,
+        complete_optional_recovery: bool = False,
+    ) -> bool:
+        del complete_optional_recovery
         self.calls.append((capacity, history_length))
         if self.fail_resize:
             return False
@@ -4088,7 +4095,7 @@ def _v4_flash_offload_config(manager: DeepseekV4CacheManager) -> KVCacheManagerC
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(("cache_factor", "lease_bytes"), [(1.0, 3_747_200), (2.0, 7_273_856)])
+@pytest.mark.parametrize(("cache_factor", "lease_bytes"), [(1.0, 3_758_720), (2.0, 7_296_128)])
 def test_offload_splits_v4_flash_nvfp4_history_by_memory_kind(
     cache_factor: float, lease_bytes: int
 ) -> None:

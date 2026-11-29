@@ -33,7 +33,8 @@ from tensorrt_llm.logger import logger
 
 from .._torch.peft.lora.manager import LoraManager
 from .._torch.pyexecutor.iteration_stats import IterationStatsRecord
-from .._torch.pyexecutor.llm_request import LlmResponse
+from .._torch.pyexecutor.llm_request import (LlmResponse,
+                                             release_undelivered_response)
 from .._torch.pyexecutor.request_inputs import (ExecutorRequest,
                                                 PythonRequestInputs)
 from .._utils import (global_mpi_rank, global_mpi_size, mpi_rank,
@@ -405,6 +406,20 @@ class BaseWorker(GenerationExecutor):
                     self._lora_adapter_identities.setdefault(
                         adapter_id, identity)
 
+    def _max_seq_len_counts_whole_sequence(self) -> bool:
+        """Whether max_seq_len bounds the whole sequence, not a rank's share.
+
+        Helix on KVCacheManagerV2 sizes the cache in global tokens; the other
+        context-parallel layouts hold up to max_seq_len tokens on each rank.
+        """
+        mapping = getattr(self, "mapping", None)
+        if mapping is None or not mapping.has_cp_helix():
+            return False
+        from .._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
+            KVCacheManagerV2
+        return isinstance(getattr(self.engine, "kv_cache_manager", None),
+                          KVCacheManagerV2)
+
     def _enqueue_request(self,
                          request: GenerationRequest,
                          result_wait_queue=None) -> int:
@@ -498,27 +513,31 @@ class BaseWorker(GenerationExecutor):
                 else:
                     # use max_tokens if can't deduce default_max_tokens
                     return max_tokens
-            splited_prompt_len = int(prompt_len / cp_size)
+            if self._max_seq_len_counts_whole_sequence():
+                budgeted_prompt_len = prompt_len
+                max_context_length = max_seq_len
+            else:
+                # max_seq_len bounds the share of the prompt one CP rank holds.
+                budgeted_prompt_len = int(prompt_len / cp_size)
+                max_context_length = max_seq_len * cp_size
             if not self.engine.is_generation_model:
                 # The prompt runs in one forward and nothing is generated, so
                 # it may fill max_seq_len; max_tokens=1 has the request
                 # complete with that forward in every executor loop.
-                if prompt_len > max_seq_len * cp_size:
+                if prompt_len > max_context_length:
                     raise ValueError(
                         context_length_exceeded_message(
-                            max_context_length=max_seq_len * cp_size,
+                            max_context_length=max_context_length,
                             num_prompt_tokens=prompt_len))
                 return 1
-            default_max_tokens = max_seq_len - splited_prompt_len
+            default_max_tokens = max_seq_len - budgeted_prompt_len
             if default_max_tokens <= 0:
                 # Reject (never truncate): the prompt leaves no room for even
-                # one generated token. The message reports request-level
-                # totals, not per-CP-rank arithmetic: splited_prompt_len >=
-                # max_seq_len implies len(prompt_token_ids) >= max_seq_len *
-                # cp_size.
+                # one generated token. The message reports the request-level
+                # context limit, not the per-CP-rank arithmetic.
                 raise ValueError(
                     context_length_exceeded_message(
-                        max_context_length=max_seq_len * cp_size,
+                        max_context_length=max_context_length,
                         num_prompt_tokens=prompt_len))
 
             # default_max_tokens is the biggest available value
@@ -993,6 +1012,46 @@ class BaseWorker(GenerationExecutor):
         self._check_sleep_wakeup_preconditions("get_memory_status")
         return self.engine.get_memory_status()
 
+    def get_memory_report(self) -> list[str]:
+        """Explain where GPU memory is going, as readable reports.
+
+        Built by the GPU memory monitor (``tensorrt_llm._torch.memory.monitor``)
+        in every monitor mode, including ``off``. This worker's own report comes
+        first. Under the MPI executor only rank 0 is asked; it adds the other
+        ranks' reports in the monitor's full mode, and otherwise one line per
+        rank saying they were not gathered. A report that could not be built
+        is replaced by a line saying so.
+        """
+        from tensorrt_llm._torch.memory.monitor import current_rank
+        from tensorrt_llm._torch.memory.monitor.providers import NOT_MONITORED
+        from tensorrt_llm._torch.memory.monitor.triggers import report_now
+
+        token = getattr(self.engine, "_memory_monitor_token", None)
+        if token is not None and not token.monitored:
+            # Another executor in this process holds the monitor; a report
+            # would describe that executor's memory.
+            dist = getattr(self.engine, "dist", None)
+            world_size = dist.world_size if dist is not None else 1
+            return [
+                f"rank {rank}: {NOT_MONITORED}" for rank in range(world_size)
+            ]
+        # Answered on an RPC thread, whose current device is not necessarily
+        # the one this worker serves on; report_now selects it.
+        own = report_now(tag="on_demand",
+                         force=True,
+                         device_index=getattr(self.engine, "device_id", None),
+                         save=False)
+        if own is None:
+            dist = getattr(self.engine, "dist", None)
+            rank = dist.rank if dist is not None else current_rank()
+            own = (f"rank {rank}: the report could not be built; "
+                   "see this rank's log")
+        reports = [own]
+        gather = getattr(self.engine, "gather_memory_reports", None)
+        if gather is not None:
+            reports.extend(gather())
+        return reports
+
     def _prepare_sleep_tags(
         self,
         tags: list[ExecutorMemoryType],
@@ -1278,6 +1337,28 @@ class BaseWorker(GenerationExecutor):
             }
 
         return startup_metrics
+
+    def get_engine_config(self) -> dict:
+        """Return resolved model and KV-cache dtype metadata from the runtime."""
+        model_engine = getattr(self.engine, "model_engine", None)
+        model_config = getattr(getattr(model_engine, "model", None),
+                               "model_config", None)
+        if model_config is None:
+            return {}
+
+        from .._utils import torch_dtype_to_str
+        dtype = model_config.torch_dtype
+        pretrained_config = getattr(model_config, "pretrained_config", None)
+        if dtype is None and pretrained_config is not None:
+            dtype = pretrained_config.get_text_config().torch_dtype
+        quant_config = getattr(model_config, "quant_config", None)
+        kv_algo = getattr(quant_config, "kv_cache_quant_algo", None)
+        quant_algo = getattr(quant_config, "quant_algo", None)
+        return {
+            "dtype": None if dtype is None else torch_dtype_to_str(dtype),
+            "kv_cache_dtype": None if kv_algo is None else str(kv_algo),
+            "quantization": None if quant_algo is None else str(quant_algo),
+        }
 
     def start_profile(self,
                       output_dir: Optional[str] = None,
@@ -1625,6 +1706,7 @@ class AwaitResponseHelper:
             elif _drop_refused_response(self.worker, response):
                 continue
             elif self.worker._has_background_error():
+                release_undelivered_response(response)
                 response = self.worker._create_error_response(response)
             elif response.has_error():
                 # Convert to ErrorResponse, because tllm.Response cannot be
@@ -1850,6 +1932,7 @@ def _drop_refused_response(worker, response: LlmResponse) -> bool:
         return False
     if response.has_error() or response.result.is_final:
         worker._refused_client_ids.discard(response.client_id)
+    release_undelivered_response(response)
     return True
 
 
@@ -1867,7 +1950,13 @@ def _maybe_wrap_response(
             worker.abort_request(response.client_id)
         return ErrorResponse(response.client_id, str(error),
                              response.request_id)
-    req_perf_metrics = get_metrics_dict(response)
+    # Reading perf metrics deserializes the whole result, and the executor fills
+    # them only for requests that asked; an untracked request is always read.
+    generation_result = worker._results.get(response.client_id)
+    req_perf_metrics = None
+    if (generation_result is None
+            or generation_result.sampling_params.return_perf_metrics):
+        req_perf_metrics = get_metrics_dict(response)
     if logprobs_result or req_perf_metrics:
         response = ResponseWrapper(response, logprobs_result, req_perf_metrics)
     return response
