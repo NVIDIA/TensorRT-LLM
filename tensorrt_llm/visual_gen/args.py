@@ -94,7 +94,8 @@ class QuantAttentionConfig(BaseQuantAttentionConfig):
         status="prototype",
         description=(
             "Granularity of the V scale. per_tensor uses one V scale; per_channel one scale per "
-            "head and channel, with the mxfp8 and nvfp4 Q/K recipes of the CUTEDSL backend."
+            "head and channel, with the mxfp8 and nvfp4 Q/K recipes of the CUTEDSL backend. A "
+            "block-scaled v_dtype (mxfp8, nvfp4) carries its own scales; leave per_tensor."
         ),
     )
 

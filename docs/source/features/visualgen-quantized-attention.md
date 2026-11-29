@@ -24,7 +24,7 @@ Quantized attention is configured through `VisualGenArgs.attention_config.quant_
 
 ### Recipes
 
-A recipe is the tuple `(qk_dtype, v_dtype, v_scale)`, SageAttention's the tuple `(qk_dtype, v_dtype, (q_block_size, k_block_size))`. Only the combinations below are accepted; `AttentionConfig` validates the recipe against the selected backend at construction time and raises `ValueError` otherwise (`tensorrt_llm/visual_gen/args.py`, `_validate_quant_attention_config`). An algorithm with options of its own is selected by `algorithm` and has a config of its own, described in its section below.
+A recipe is the tuple `(qk_dtype, v_dtype, v_scale)`. A SageAttention recipe is the tuple `(qk_dtype, v_dtype, (q_block_size, k_block_size))`. Only the combinations below are accepted; `AttentionConfig` validates the recipe against the selected backend at construction time and raises `ValueError` otherwise (`tensorrt_llm/visual_gen/args.py`, `_validate_quant_attention_config`). An algorithm with options of its own is selected by `algorithm` and has a config of its own, described in its section below.
 
 | Backend | `qk_dtype` | `v_dtype` | `v_scale` or `(q, k)` block sizes | Common name |
 |---|---|---|---|---|
@@ -36,7 +36,7 @@ A recipe is the tuple `(qk_dtype, v_dtype, v_scale)`, SageAttention's the tuple 
 | `TRTLLM` | `bf16` | `fp8` | `per_channel` (fixed) | VC-Attention-QK16 for Blackwell, V as E4M3 tile residuals with per-channel scales (`algorithm: vc_attention`, `TLLM_FMHA_LIBS=+prims_ts`) |
 | `TRTLLM` | `fp8` | `fp8` | `per_channel` (fixed) | VC-Attention-QK8 for Blackwell, Hadamard-rotated E4M3 Q/K scaled per 128 tokens and the same V treatment (`algorithm: vc_attention`, `TLLM_FMHA_LIBS=+prims_ts`) |
 | `CUDNN` | `fp8` | `fp8` | `per_tensor` | cuDNN FP8 |
-| `CUDNN` | `mxfp8` | `mxfp8` | `per_tensor` | cuDNN MXFP8 |
+| `CUDNN` | `mxfp8` | `mxfp8` | `per_tensor` (V is block-scaled) | cuDNN MXFP8 |
 | `CUTEDSL` | `bf16` | `fp8` | `per_tensor` | QK16PV8 |
 | `CUTEDSL` | `mxfp8` | `fp8` | `per_tensor`, `per_channel` | MXFP8 Q/K |
 | `CUTEDSL` | `nvfp4` | `fp8` | `per_tensor`, `per_channel` | NVFP4 Q/K |
@@ -44,7 +44,7 @@ A recipe is the tuple `(qk_dtype, v_dtype, v_scale)`, SageAttention's the tuple 
 | `CUTEDSL` | `nvfp4` | `nvfp4` | block-scaled (fixed) | DeCo-Attention with NVFP4 PV for SM120 (`algorithm: deco_attention`) |
 | `FLASHINFER` | `mxfp8` | `fp8` | `per_tensor` | MXFP8 Q/K |
 | `FLASHINFER` | `nvfp4` | `fp8` | `per_tensor` | NVFP4 Q/K |
-| `FLASHINFER` | `nvfp4` | `nvfp4` | `per_tensor` | NVFP4 Attention |
+| `FLASHINFER` | `nvfp4` | `nvfp4` | `per_tensor` (V is block-scaled) | NVFP4 Attention |
 
 On the `TRTLLM` backend, SageAttention (`algorithm: sage_attention`) quantizes per block, and the `per_tensor` recipes run on the PrimTS FMHA library, which `TLLM_FMHA_LIBS=+prims_ts` enables. VC-Attention (`algorithm: vc_attention`) fixes its scaling granularities as part of the recipe, see [VC-Attention in the `TRTLLM` backend](#vc-attention-in-the-trtllm-backend).
 
@@ -72,7 +72,7 @@ After a recipe meets the quality target, benchmark its end-to-end throughput wit
 | `qk_dtype` | `"bf16" \| "int8" \| "fp8" \| "mxfp8" \| "nvfp4"` | `"bf16"` | Q/K element format for BMM1. `bf16` leaves Q/K unquantized. |
 | `v_dtype` | `"fp8" \| "mxfp8" \| "nvfp4"` | `"fp8"` | V element or block-scaled format for BMM2. |
 | `algorithm` | `"default" \| "sage_attention" \| "vc_attention" \| "deco_attention"` | `"default"` | Selects the config class. `default`, or unset, is a `QuantAttentionConfig`, a recipe given by `qk_dtype`, `v_dtype` and `v_scale`; the other values select the config of an algorithm with fields of its own, described in its section below. |
-| `v_scale` | `"per_tensor" \| "per_channel"` | `"per_tensor"` | Granularity of the V scale: one tensor-wide V scale, or one scale per head and channel. `QuantAttentionConfig` only. |
+| `v_scale` | `"per_tensor" \| "per_channel"` | `"per_tensor"` | Granularity of the V scale: one tensor-wide V scale, or one scale per head and channel. Leave `per_tensor` when `v_dtype` is a block-scaled format (`mxfp8`, `nvfp4`), which carries its own scales. `QuantAttentionConfig` only. |
 | `q_block_size` | int ≥ 1 | `1` | Q tokens per SageAttention quantization block. `SageAttentionConfig` only. |
 | `k_block_size` | int ≥ 1 | `16` | K tokens per SageAttention quantization block. `SageAttentionConfig` only. |
 | `smooth_k` | bool | `False` | SageAttention only. Subtract the per-channel K mean before quantizing K. |
