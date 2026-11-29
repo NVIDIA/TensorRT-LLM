@@ -1377,6 +1377,59 @@ def _unit_scales(device) -> torch.Tensor:
     return t
 
 
+def union_groups(
+    selected_tokens: torch.Tensor,
+    request_indices: torch.Tensor,
+    rows_per_request: int,
+    block_table: torch.Tensor,
+    tokens_per_block: int,
+) -> int:
+    """The largest union of four-token groups the grouped kernel lists in one pass (the rows of
+    one request inside a group of `rows_per_request` consecutive rows), counted on the device
+    and read back (a host sync). Only tokens the kernel's bitmap holds count (0 <= token < the
+    table's tokens rounded up to 128); rows of an invalid request (written as zeros) do not.
+    An expanded ratio-4 selection (`is_valid`) names at most `ceil(width / 4)` groups a row, so
+    its union never exceeds the plan's `ug_max`; a selection of smaller blocks can."""
+    rows = selected_tokens.shape[0]
+    if rows == 0:
+        return 0
+    num_requests = block_table.shape[0]
+    ntok = 128 * -(-(block_table.shape[1] * tokens_per_block) // 128)
+    span = ntok // 4
+    dev = selected_tokens.device
+    req = request_indices.to(device=dev, dtype=torch.int64)
+    live = (req >= 0) & (req < num_requests)
+    pair = torch.arange(rows, device=dev) // int(rows_per_request) * num_requests
+    pair = pair + req.clamp(0, num_requests - 1)
+    tok = selected_tokens.to(torch.int64)
+    keep = (tok >= 0) & (tok < ntok) & live[:, None]
+    keys = torch.unique((pair[:, None] * span + tok.div(4, rounding_mode="floor"))[keep])
+    if keys.numel() == 0:
+        return 0
+    _, counts = torch.unique_consecutive(keys.div(span, rounding_mode="floor"), return_counts=True)
+    return int(counts.max().item())
+
+
+def _check_union(selected_tokens, request_indices, rpr, block_table, tpb, ug_max) -> None:
+    """Raise where the grouped kernel would drop groups: its union list holds `ug_max` groups a
+    pass and it clamps the excess without an error. The check reads the selection on the host,
+    which a CUDA-graph capture cannot do: a captured call states the precondition itself
+    (`union_checked=True`)."""
+    if torch.cuda.is_current_stream_capturing():
+        raise ValueError(
+            "fp8_sparse_gqa_verify_grouped cannot check its selection's union under CUDA-graph "
+            "capture: pass union_checked=True when every row is an expanded ratio-4 selection "
+            "(see is_valid)"
+        )
+    n = union_groups(selected_tokens, request_indices, rpr, block_table, tpb)
+    if n > ug_max:
+        raise ValueError(
+            f"the selection names {n} four-token groups in one pass, more than the grouped "
+            f"kernel's union list holds ({ug_max}): it takes expanded ratio-4 selections only; "
+            "fp8_sparse_gqa_verify routes such a call to the per-row kernel"
+        )
+
+
 def fp8_sparse_gqa_verify_grouped(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -1391,11 +1444,17 @@ def fp8_sparse_gqa_verify_grouped(
     pdl: bool = True,
     splits: Optional[int] = None,
     min_groups: Optional[int] = None,
+    union_checked: bool = False,
 ) -> torch.Tensor:
     """The grouped kernel (and the merge with more than one split), whatever the row count;
     `splits` overrides the plan. `fp8_sparse_gqa_verify` is the routed entry. The first call of
     a geometry compiles the plans of `min_groups` (`MIN_GROUPS` by default) up to the block
     table's rows groups: the floor a caller routes from (`takes_grouped(..., min_groups)`).
+
+    `union_checked`: the caller guarantees an expanded ratio-4 selection (`is_valid`), whose
+    union fits the kernel's list; otherwise the call counts the union first (`union_groups`, a
+    host sync) and raises above the list's size instead of dropping groups, and refuses a
+    CUDA-graph capture.
     """
     rows, num_q_heads, head_dim = q.shape
     num_pages, num_kv_heads, tpb, packed = k_cache.shape
@@ -1428,9 +1487,12 @@ def fp8_sparse_gqa_verify_grouped(
         splits, n_whole = plan_launch(n_groups, num_kv_heads, width, _num_sms(q.device.index or 0))
     n_splits = max(1, min(MAX_SPLITS, int(splits)))
     tail = n_whole is not None
-    assert (
-        _layout(rpr, group, width, block_table.shape[1], tpb, 1 if tail else n_splits) is not None
-    ), "no shared-memory plan for this geometry: route through fp8_sparse_gqa_verify"
+    lay = _layout(rpr, group, width, block_table.shape[1], tpb, 1 if tail else n_splits)
+    assert lay is not None, (
+        "no shared-memory plan for this geometry: route through fp8_sparse_gqa_verify"
+    )
+    if not union_checked:
+        _check_union(selected_tokens, request_indices, rpr, block_table, tpb, lay.ug_max)
     use_pdl = bool(pdl and get_env_enable_pdl())
     unit = _unit_scales(q.device)
     gated = output_gate is not None
@@ -1591,16 +1653,23 @@ def fp8_sparse_gqa_verify(
     output_gate: Optional[torch.Tensor] = None,
     pdl: bool = True,
     min_groups: Optional[int] = None,
+    union_checked: bool = False,
 ) -> torch.Tensor:
     """The per-row e4m3 sparse GQA (`qsa_paged_sparse_gqa`, decode rows) for rows that come
     `rows_per_request` consecutive rows a request: the grouped kernel where `takes_grouped` (from
     `min_groups` groups), the per-row kernel and a separate gate launch otherwise. Returns
     `[rows, Hq, D]` bf16 (contiguous); with `output_gate` (`[rows, Hq * D]` bf16, unit column
-    stride) `bf16(attn) * sigmoid(gate)` rounded to bf16.
+    stride) `bf16(attn) * sigmoid(gate)` rounded to bf16. A selection whose union the grouped
+    kernel cannot list (`union_groups`, counted unless `union_checked`) takes the per-row kernel.
     """
     plan = _plan(
         q, k_cache, block_table, selected_tokens, tokens_per_block, rows_per_request, min_groups
     )
+    if plan is not None and not union_checked and not torch.cuda.is_current_stream_capturing():
+        n = union_groups(selected_tokens, request_indices, rows_per_request, block_table,
+                         tokens_per_block)  # fmt: skip
+        plan = None if n > plan[1].ug_max else plan
+        union_checked = plan is not None
     if plan is None:
         out = qsa_paged_sparse_gqa(
             q=q,
@@ -1632,6 +1701,7 @@ def fp8_sparse_gqa_verify(
         pdl=pdl,
         splits=None,
         min_groups=min_groups,
+        union_checked=union_checked,
     )
 
 
@@ -1742,7 +1812,10 @@ class QsaPagedSparseGqaFp8Verify(OpWrapper):
     Preconditions: bf16 q with head_dim 256 and 16-byte aligned rows; e4m3 K and V planes with
     the same strides and 16-byte aligned rows; power-of-two tokens per block; int32
     row-contiguous block table; contiguous int32 expanded selections (each four-column quad names
-    one four-token group at its own offsets, no group twice in a row).
+    one four-token group at its own offsets, no group twice in a row). An eager call counts
+    the union first (`union_groups`): the routed entry takes the per-row kernel where it does
+    not fit the grouped kernel's list, and `fp8_sparse_gqa_verify_grouped` raises; a captured
+    call needs `union_checked=True` (the model's dispatch passes it: ratio-4 selections).
 
     PDL: the first pass's bitmap clear, O = 0, the q copies and the request indices run before
     the kernel's wait. The launch in front must release its dependents only after its own wait
