@@ -349,6 +349,30 @@ def test_context_logits_kernel_failure_is_voted_before_it_is_raised(monkeypatch)
     assert votes == [0]
 
 
+def test_context_logits_warmup_kernel_load_failure_is_voted_before_it_is_raised(
+    monkeypatch,
+) -> None:
+    """A kernel load that fails while the workspace is built reaches the warmup
+    vote before the constructor raises it."""
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    head = LMHead(512, 256, dtype=torch.bfloat16).cuda()
+    votes = []
+    min_capacity = ContextLogitsWorkspace._min_capacity
+
+    def recording(self, capacity):
+        votes.append(capacity)
+        return min_capacity(self, capacity)
+
+    def failing(*args, **kwargs):
+        raise RuntimeError("Triton Error [CUDA]: out of memory")
+
+    monkeypatch.setattr(ContextLogitsWorkspace, "_min_capacity", recording)
+    monkeypatch.setattr(context_logits_module, "load_triton_kernels", failing)
+    with pytest.raises(RuntimeError, match="Triton Error"):
+        ContextLogitsWorkspace(head)
+    assert votes == [0]
+
+
 @torch.inference_mode()
 def test_compiled_linear_is_one_opaque_op(monkeypatch) -> None:
     """Under torch.compile the launch is a single op, so the graph neither
