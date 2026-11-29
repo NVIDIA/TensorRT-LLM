@@ -164,9 +164,6 @@ class BaseMambaCacheManager(ABC):
     def mamba_layer_cache(self, layer_idx: int) -> MambaLayerCache | None:
         """Return the typed recurrent cache payload for one layer."""
 
-    def on_state_transfer_complete(self, request_ids: list[int]) -> None:
-        """Notify a model manager after a disaggregated transfer."""
-
 
 class _PrefixReuseDiagnostics(Protocol):
     def _get_num_reusable_tokens_before_hybrid_pruning(self) -> int: ...
@@ -268,6 +265,15 @@ class MambaHybridCacheManager(BaseResourceManager, BaseMambaCacheManager):
     _supports_additional_snapshot_offsets = False
 
     @property
+    def commits_every_generation_step(self) -> bool:
+        """Whether every generation step, drafts or not, needs ``update_mamba_states``.
+
+        A family state that verifies one-token steps too returns True; the
+        speculative workers then commit their draft-free steps after sampling.
+        """
+        return False
+
+    @property
     def cuda_state_indices(self) -> torch.Tensor:
         return self._state_indices_buffer.tensor
 
@@ -277,6 +283,7 @@ class MambaHybridCacheManager(BaseResourceManager, BaseMambaCacheManager):
             return None
         return self._dummy_request_mask_buffer.tensor
 
+    @override
     def prepare_expect_snapshot_points(self, requests: List[LlmRequest]) -> None:
         """Set reusable Mamba snapshot boundaries before scheduling."""
         if not self.enable_block_reuse:

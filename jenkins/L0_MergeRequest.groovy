@@ -892,6 +892,12 @@ def launchReleaseCheck(pipeline, globalVars)
                     "*/3rdparty/*",
                     "*/cpp/tensorrt_llm/deep_ep/nvshmem_src_*.txz",
                     "*/examples/scaffolding/contrib/mcp/weather/weather.py",
+                    // Grafana's log datasource identifier and the config key that names it.
+                    "*/examples/serve/grafana/README.md",
+                    "*/examples/serve/grafana/dashboard.py",
+                    "*/examples/serve/grafana/example.config.json",
+                    "*/examples/serve/grafana/templates/logs.json",
+                    "*/tests/unittest/metrics/test_grafana_dashboard.py",
                     "*/tensorrt_llm_internal_cutlass_kernels_static.tar.xz",
                     "*/triton_kernels/*.py"
                 ]
@@ -1411,18 +1417,6 @@ def getCbtsResult(pipeline, testFilter, globalVars)
         return null
     }
 
-    // CBTS only activates on bare `/bot run`. If the user specified any
-    // stage-selection flag, defer entirely to their explicit choice.
-    def triggeredFlags = _cbtsTriggeredUserFlags(testFilter)
-    if (!triggeredFlags.isEmpty()) {
-        pipeline.echo("CBTS: deferring — user-specified /bot run flag(s): ${triggeredFlags.join(', ')}")
-        if (_cbtsEnsureCliDependencies(pipeline)) {
-            _cbtsReportDecision(pipeline, globalVars, "deferred",
-                                "user flags: ${triggeredFlags.join(', ')}", null)
-        }
-        return null
-    }
-
     def changedFiles = getMergeRequestChangedFileList(pipeline, globalVars).unique()
     if (!changedFiles) {
         pipeline.echo("CBTS: deferring — no changed files detected")
@@ -1431,7 +1425,7 @@ def getCbtsResult(pipeline, testFilter, globalVars)
 
     try {
         if (!_cbtsEnsureCliDependencies(pipeline)) {
-            pipeline.echo("CBTS: falling back to full run because CLI dependencies are unavailable")
+            pipeline.echo("CBTS: falling back to command-selected stages because CLI dependencies are unavailable")
             return null
         }
         def coveragePilotEligible = false
@@ -1458,7 +1452,6 @@ def getCbtsResult(pipeline, testFilter, globalVars)
         def inputJson = groovy.json.JsonOutput.toJson([
             changed_files: changedFiles,
             diffs: diffs,
-            post_merge: testFilter[(IS_POST_MERGE)] ?: false,
         ])
         def inputPath = "${LLM_ROOT}/cbts_input.json"
         writeFile file: inputPath, text: inputJson
@@ -1560,7 +1553,7 @@ def getCbtsResult(pipeline, testFilter, globalVars)
     } catch (InterruptedException e) {
         throw e
     } catch (Exception e) {
-        pipeline.echo("CBTS failed, falling back to full run: ${e}")
+        pipeline.echo("CBTS failed, falling back to command-selected stages: ${e}")
         return null
     }
 }
@@ -1813,19 +1806,6 @@ def _cbtsMatchesAnyPattern(String filePath, List patterns)
     return patterns.any { filePath ==~ _cbtsGlobToRegex(it) }
 }
 
-// Returns user-set stage-selection flags that should force CBTS to defer.
-// IS_POST_MERGE and orthogonal flags (REUSE_*, DEBUG_MODE, DETAILED_LOG, ...)
-// are intentionally absent.
-def _cbtsTriggeredUserFlags(testFilter)
-{
-    def deferFlags = [
-        ENABLE_SKIP_TEST, TEST_STAGE_LIST, EXTRA_STAGE_LIST, GPU_TYPE_LIST,
-        TEST_BACKEND, ADD_MULTI_GPU_TEST, ONLY_MULTI_GPU_TEST, DISABLE_MULTI_GPU_TEST,
-    ]
-    return deferFlags.findAll { testFilter[it] }
-                     .collect { "${it}=${testFilter[it]}" }
-}
-
 // Parse CBTS JSON stdout into a map. `scope == null` → no decision; caller
 // logs reasons and defers.
 def _cbtsParseSelectionResult(String text)
@@ -2002,6 +1982,7 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tensorrt_llm/serve/disagg_auto_scaling.py",
         "tensorrt_llm/serve/extensions/",
         "tensorrt_llm/serve/metadata_server.py",
+        "tensorrt_llm/serve/middleware/",
         "tensorrt_llm/serve/openai_client.py",
         "tensorrt_llm/serve/openai_disagg_server.py",
         "tensorrt_llm/serve/openai_disagg_service.py",
@@ -2096,7 +2077,7 @@ def getOnlyOneGroupChanged(pipeline, testFilter, globalVars) {
                 "tensorrt_llm/scaffolding/",
                 "tests/unittest/_torch/",
                 "tests/unittest/scaffolding/",
-                "tests/unittest/llmapi/test_llm_pytorch.py",
+                "tests/unittest/llmapi/test_llm_pytorch",
                 "tests/unittest/llmapi/test_llm_multi_gpu_pytorch.py",
                 "tests/integration/defs/accuracy/test_llm_api_pytorch.py",
                 "tests/integration/defs/disaggregated/",
