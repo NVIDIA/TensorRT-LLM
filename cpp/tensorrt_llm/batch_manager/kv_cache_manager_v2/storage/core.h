@@ -689,6 +689,10 @@ public:
     //! this pool's window, which must have the same size; groupIdBound bounds every group slot id.
     void bindInOrder(SlotWindow groupWindow, SlotCount groupIdBound);
 
+    //! Drop every binding of this bound pool and bind group slot ids [groupWindow.begin, groupWindow.end) in order
+    //! to its window again (a lane after a relayout, CoReba doc 44).
+    void rebindInOrder(SlotWindow groupWindow);
+
     //! The pool's own id bound to group slot id `slot`, if any.
     [[nodiscard]] std::optional<SlotId> localId(SlotId slot) const noexcept;
     //! The group slot id bound to this pool's id `local`, if any.
@@ -1102,9 +1106,12 @@ public:
     //! Arena-backed group: each pool is a window into the arena at [arenaBase, arenaBase + arenaBytes).
     //! Pool 0's window is the group's; the others, all the same size, are bound pools. Device pools
     //! only; sparse (host-backed) pools are rejected by ArenaGpuCacheLevelStorage.
+    //! With `lanes` (CoReba doc 44) every pool, pool 0 included, is bound in order to its window and the group's
+    //! slot ids are logical, [0, n): a block's cell in pool p is that pool's window start plus its id, so a run of
+    //! ids is a run in every pool. Otherwise pool 0's ids are the group's (arena-relative).
     GpuPoolGroup(TypedVec<PoolIndex, SlotWindow> const& poolWindows, SlotAllocator::Growth growth,
         TypedVec<PoolIndex, size_t> const& slotSizeList, MemAddress arenaBase, size_t arenaBytes,
-        size_t arenaGranularity);
+        size_t arenaGranularity, bool lanes = false);
 
     [[nodiscard]] CacheTier cacheTier() const noexcept override
     {
@@ -1589,7 +1596,8 @@ public:
     ArenaGpuCacheLevelStorage(TypedVec<PoolGroupIndex, SlotDesc> const& slotDescList, size_t arenaBytes,
         TypedVec<PoolGroupIndex, float> const& ratioList, TypedVec<PoolGroupIndex, SlotCount> const& minSlots,
         PooledPhysMemAllocator& physMemAllocator, FixedSlotCounts const& fixedSlots = {},
-        HostMemBackingOptions const& hostOptions = {}, std::optional<size_t> sparseReservation = std::nullopt);
+        HostMemBackingOptions const& hostOptions = {}, std::optional<size_t> sparseReservation = std::nullopt,
+        bool lanes = false);
     //! Destroys the pool groups before the arena they point into.
     ~ArenaGpuCacheLevelStorage() override;
 
@@ -1644,6 +1652,12 @@ public:
     //! Whether some pool group has more than one pool.
     [[nodiscard]] bool hasBoundPools() const noexcept;
 
+    //! Whether the arena's groups are lane groups (GpuPoolGroup `lanes`, CoReba doc 44).
+    [[nodiscard]] bool lanes() const noexcept
+    {
+        return mLanes;
+    }
+
     //! Incremented whenever a binding of a bound pool may have changed.
     [[nodiscard]] uint64_t bindingVersion() const noexcept
     {
@@ -1692,6 +1706,7 @@ private:
     size_t mArenaBytes;
     VirtMem mArena;
     uint64_t mBindingVersion = 0;
+    bool mLanes = false;
     TypedVec<PoolGroupIndex, std::uint8_t> mInArena; // not bool: TypedVec wraps std::vector
     std::vector<PoolGroupIndex> mElastic;            // the arena's groups, in layout order
 };

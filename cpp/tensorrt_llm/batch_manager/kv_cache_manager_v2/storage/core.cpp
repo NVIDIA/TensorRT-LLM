@@ -700,6 +700,19 @@ void ArenaGpuSlotPool::bindInOrder(SlotWindow groupWindow, SlotCount groupIdBoun
     }
 }
 
+void ArenaGpuSlotPool::rebindInOrder(SlotWindow groupWindow)
+{
+    TLLM_CHECK_WITH_INFO(mBound && groupWindow.size() == mWindow.size()
+            && toSizeT(groupWindow.end) <= mGroupToLocal.size(),
+        "ArenaGpuSlotPool::rebindInOrder: the group window must match this pool's window in size");
+    std::fill(mGroupToLocal.begin(), mGroupToLocal.end(), -1);
+    mLocalToGroup.assign(slotCountToSizeT(slotIdUpperBound()), -1);
+    for (SlotCount i = 0; i < groupWindow.size(); ++i)
+    {
+        bind(groupWindow.begin + i, mWindow.begin + i);
+    }
+}
+
 std::optional<SlotId> ArenaGpuSlotPool::localId(SlotId slot) const noexcept
 {
     if (slot < SlotId{0} || toSizeT(slot) >= mGroupToLocal.size() || mGroupToLocal[toSizeT(slot)] < 0)
@@ -1063,7 +1076,8 @@ ArenaGpuSlotPool const& PoolGroupBase::arenaPool(PoolIndex poolIdx) const
 
 void PoolGroupBase::swapBoundPoolBindings(SlotId dst, SlotId src)
 {
-    for (PoolIndex poolIdx{1}; poolIdx < mPools.size(); ++poolIdx)
+    // From pool 0: in a lane group (CoReba doc 44) it is bound too.
+    for (PoolIndex poolIdx{0}; poolIdx < mPools.size(); ++poolIdx)
     {
         if (mPools[poolIdx]->isBound())
             arenaPool(poolIdx).swapBindings(dst, src);
@@ -1073,7 +1087,7 @@ void PoolGroupBase::swapBoundPoolBindings(SlotId dst, SlotId src)
 void PoolGroupBase::completeBindings()
 {
     SlotWindow const window = mSlotAllocators[LocalityDomainId{0}]->window();
-    for (PoolIndex poolIdx{1}; poolIdx < mPools.size(); ++poolIdx)
+    for (PoolIndex poolIdx{0}; poolIdx < mPools.size(); ++poolIdx)
     {
         if (!mPools[poolIdx]->isBound())
             continue;
@@ -1419,9 +1433,30 @@ std::vector<HalfOpenRange<SlotCount>> GpuPoolGroup::slotRanges() const
 }
 
 GpuPoolGroup::GpuPoolGroup(TypedVec<PoolIndex, SlotWindow> const& poolWindows, SlotAllocator::Growth growth,
-    TypedVec<PoolIndex, size_t> const& slotSizeList, MemAddress arenaBase, size_t arenaBytes, size_t arenaGranularity)
-    : PoolGroupBase(poolWindows.at(PoolIndex{0}), growth)
+    TypedVec<PoolIndex, size_t> const& slotSizeList, MemAddress arenaBase, size_t arenaBytes, size_t arenaGranularity,
+    bool lanes)
+    : PoolGroupBase(lanes ? SlotWindow{SlotId{0}, SlotId{poolWindows.at(PoolIndex{0}).size()}}
+                          : poolWindows.at(PoolIndex{0}),
+        lanes ? SlotAllocator::Growth::kAscending : growth)
 {
+    if (lanes)
+    {
+        TLLM_CHECK_WITH_INFO(poolWindows.size() == slotSizeList.size() && !slotSizeList.empty(),
+            "GpuPoolGroup: one arena window per pool is required");
+        size_t perSlot = 0;
+        for (size_t const s : slotSizeList)
+            perSlot += s;
+        // Logical ids: at most as many as the whole arena holds of this group.
+        SlotCount const groupIdBound = slotCountValueFromSize(arenaBytes / perSlot + 1);
+        SlotWindow const groupWindow{SlotId{0}, SlotId{poolWindows[PoolIndex{0}].size()}};
+        for (PoolIndex poolIdx{0}; poolIdx < slotSizeList.size(); ++poolIdx)
+        {
+            mPools.push_back(std::make_unique<ArenaGpuSlotPool>(
+                slotSizeList[poolIdx], arenaBase, arenaBytes, poolWindows[poolIdx], arenaGranularity));
+            arenaPool(poolIdx).bindInOrder(groupWindow, groupIdBound);
+        }
+        return;
+    }
     TLLM_CHECK_WITH_INFO(poolWindows.size() == slotSizeList.size() && !slotSizeList.empty(),
         "GpuPoolGroup: one arena window per pool is required");
     SlotWindow const groupWindow = poolWindows[PoolIndex{0}];
@@ -1568,10 +1603,11 @@ ArenaGpuCacheLevelStorage::ArenaGpuCacheLevelStorage(TypedVec<PoolGroupIndex, Sl
     size_t arenaBytes, TypedVec<PoolGroupIndex, float> const& ratioList,
     TypedVec<PoolGroupIndex, SlotCount> const& minSlots, PooledPhysMemAllocator& physMemAllocator,
     FixedSlotCounts const& fixedSlots, HostMemBackingOptions const& hostOptions,
-    std::optional<size_t> sparseReservation)
+    std::optional<size_t> sparseReservation, bool lanes)
     : mArenaBytes(arenaBytes)
     // Mapped in full now and never remapped: rebalancing only moves windows.
     , mArena(arenaBytes, physMemAllocator, arenaBytes / physMemAllocator.physMemSize())
+    , mLanes(lanes)
 {
     PoolGroupIndex const numPg = slotDescList.size();
     TLLM_CHECK_WITH_INFO(arenaBytes > 0 && arenaBytes % physMemAllocator.physMemSize() == 0,
@@ -1630,7 +1666,7 @@ ArenaGpuCacheLevelStorage::ArenaGpuCacheLevelStorage(TypedVec<PoolGroupIndex, Sl
             continue;
         }
         mPoolGroups.push_back(std::make_unique<GpuPoolGroup>(windows[position], growthFor(position, numElastic),
-            sizes[pgIdx], arenaBase(), arenaBytes, physMemAllocator.physMemSize()));
+            sizes[pgIdx], arenaBase(), arenaBytes, physMemAllocator.physMemSize(), mLanes));
         ++position;
     }
 }

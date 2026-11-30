@@ -939,23 +939,30 @@ def _layer_major_coalescing_group(layer_id: int, role_idx: int) -> int:
     return 1 << 20 | (int(layer_id) << 4) | role_idx
 
 
-# Lane offsets per manager, valid while its page-index binding version holds.
-_LANE_OFFSET_CACHE: Dict[int, Dict[Any, int]] = {}
-
-
-def layer_major_lane_offset(impl: KVCacheManagerPy, layer_id, role) -> int:
+def layer_major_lane_offset(
+    impl: KVCacheManagerPy, layer_id, role, cache: Optional[Dict[Any, int]] = None
+) -> int:
     """Offset of a buffer's lane: its page index is the group slot id plus this.
 
     Pool 0 of a group uses the group's ids (offset 0). A bound pool's bindings must be in order
     (``local = slot + offset`` for every bound slot); anything else is not a lane layout.
     """
+    # `cache` belongs to one manager (never keyed by id(impl): a later manager may reuse the address) and is valid
+    # while its page-index binding version holds.
+    if cache is None:
+        cache = {}
     version = impl.get_page_index_binding_version()
-    cache = _LANE_OFFSET_CACHE.setdefault(id(impl), {})
     if cache.get("version") != version:
         cache.clear()
         cache["version"] = version
     key = (int(layer_id), str(role))
     if key in cache:
+        return cache[key]
+    if os.environ.get("COREBA_LANES_CHECK", "0") != "1":
+        # A lane binds the group's logical ids [0, n) in order to its window, so its offset is the window's start
+        # (cheap; the full binding table is only read to check, with COREBA_LANES_CHECK=1).
+        first, _ = impl.get_page_index_range(layer_id, role)
+        cache[key] = int(first)
         return cache[key]
     bindings = impl.get_page_index_bindings(layer_id, role)
     if bindings is None:
@@ -2574,6 +2581,8 @@ class KVCacheManagerV2(BaseResourceManager):
     _separate_nvfp4_coalescing: bool = True
     # Doc 44 step 2: every (layer, role) its own pool, laid out as arena lanes (COREBA_LAYER_MAJOR=1).
     _layer_major: bool = False
+    # Lane offsets of this manager by (layer, role), with the binding version they hold for.
+    _lane_offset_cache: Dict[Any, int]
     # Declared regions and, once laid out, the ownership of their buffers; see region_layout.
     _region_layout: Optional[RegionLayout] = None
     # In-flight prefix sharing counters, logged by managers that report them:
@@ -2808,8 +2817,11 @@ class KVCacheManagerV2(BaseResourceManager):
 
         # Set True by a compression manager; generation-step resize then leaves history untouched.
         self.kv_compression_manages_history: bool = False
+        # Layer-major lanes (doc 44) leave scratch out: a scratch page is slot * scale + (offset + layer offset) %
+        # scale, which drops a lane's offset (scale 1). Not in the prototype's scope.
         self.enable_swa_scratch_reuse = (
             kv_cache_config.enable_swa_scratch_reuse
+            and not _layer_major_requested()
             and not self.is_draft
             and not any(layer.owner is KVCacheLayerOwner.DRAFT for layer in draft_layer_specs or ())
         )
@@ -3587,6 +3599,13 @@ class KVCacheManagerV2(BaseResourceManager):
         if host_tier_numa_node is not None:
             logger.info(f"KV cache manager v2 host tier bound to NUMA node {host_tier_numa_node}")
         self._layer_major = _layer_major_requested()
+        self._lane_offset_cache = {}
+        if self._layer_major and not bound_pool_ids(candidate):
+            candidate.shutdown()
+            # Per-layer tables address K and V from one base pointer: only arena lanes share one.
+            raise ValueError(
+                "COREBA_LAYER_MAJOR=1 needs kv_pool_rebalance_config.copy_based_rebalancing (arena lanes)"
+            )
         if not self._translates_bound_pools and not self._layer_major:
             bound = bound_pool_ids(candidate)
             if bound:
@@ -4775,14 +4794,10 @@ class KVCacheManagerV2(BaseResourceManager):
                 pool_ids[local_layer_idx, role_idx] = pool_id
                 scales[local_layer_idx, role_idx] = int(converter.scale)
                 layer_offsets[local_layer_idx, role_idx] = int(converter.layer_offset)
-                if self._layer_major:
-                    if converter.scale != 1:
-                        raise RuntimeError(
-                            f"layer-major KV layout: layer {int(layer_id)} role {role} coalesces "
-                            f"{converter.scale} buffers per slot"
-                        )
-                    layer_offsets[local_layer_idx, role_idx] += layer_major_lane_offset(
-                        self.impl, layer_id, role
+                if self._layer_major and converter.scale != 1:
+                    raise RuntimeError(
+                        f"layer-major KV layout: layer {int(layer_id)} role {role} coalesces "
+                        f"{converter.scale} buffers per slot"
                     )
                 scratch_pages[local_layer_idx, role_idx] = int(converter.scratch_pages_per_block)
 
@@ -4803,6 +4818,10 @@ class KVCacheManagerV2(BaseResourceManager):
         self._device_num_contexts = torch.empty((), dtype=torch.int32, device=device)
         self._device_attention_op_pool_ids = pool_ids.to(device=device)
         self._device_attention_op_scales = scales.to(device=device)
+        if self._layer_major:
+            # Lane offsets move with every ratio change; _refresh_lane_offsets adds them (in place).
+            self._lane_base_layer_offsets = layer_offsets.clone()
+            self._lane_binding_version = None
         self._device_attention_op_layer_offsets = layer_offsets.to(device=device)
         if self.enable_swa_scratch_reuse:
             # Lane ``layer * 2 + role`` is relative to the full per-layer output.
@@ -4835,6 +4854,8 @@ class KVCacheManagerV2(BaseResourceManager):
         # never stale and so never scratch, and that reasoning belongs with the window and
         # rewind margins the manager already holds.
         self._max_scratch_slots = max(1, self.impl.max_scratch_slots(self.max_blocks_per_seq))
+        if self._layer_major:
+            self._refresh_lane_offsets()
         scratch_slots_shape = (
             self.num_pools,
             staging_capacity,
@@ -4958,6 +4979,28 @@ class KVCacheManagerV2(BaseResourceManager):
             stream.cuda_stream,
         )
 
+    def _lane_page_table_roles(self, layer_id: LayerId) -> List[Any]:
+        """The two roles of a layer's per-layer page table rows (K, then V or K again)."""
+        role_a, role_b = self._get_layer_page_table_roles(layer_id, self._get_layer_execution_group(layer_id))
+        return [role_a, role_a if role_b is None else role_b]
+
+    def _refresh_lane_offsets(self) -> None:
+        """Rewrite the per-layer offsets after the lanes moved (binding version changed); in place, so tensors
+        captured by CUDA graphs keep pointing at them."""
+        version = self.impl.get_page_index_binding_version()
+        if version == self._lane_binding_version:
+            return
+        offsets = self._lane_base_layer_offsets.clone()
+        for local in range(self.num_local_layers):
+            for role_idx, role in enumerate(self._lane_page_table_roles(LayerId(local))):
+                offsets[local, role_idx] += layer_major_lane_offset(self.impl, LayerId(local), role, self._lane_offset_cache)
+        self._device_attention_op_layer_offsets.copy_(offsets, non_blocking=False)
+        converters = getattr(self, "_device_attention_op_converters", None)
+        if converters is not None:
+            # The scratch-reuse path converts through (pool, scale, layer offset) triples instead.
+            converters[..., 2].copy_(offsets.to(dtype=converters.dtype), non_blocking=False)
+        self._lane_binding_version = version
+
     def _copy_batch_block_offsets_per_layer(
         self,
         dst_tensor: torch.Tensor,
@@ -4967,6 +5010,8 @@ class KVCacheManagerV2(BaseResourceManager):
         num_seqs: int,
         max_blocks: Optional[int],
     ) -> None:
+        if self._layer_major:
+            self._refresh_lane_offsets()
         if not self.enable_swa_scratch_reuse:
             self._device_kv_cache_block_offsets_input.copy_(
                 self.host_kv_cache_block_offsets, non_blocking=True
@@ -6609,7 +6654,7 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def _layer_major_slot_range(self, layer_offset: int) -> Tuple[int, int]:
         """Group slot ids [begin, end) of a layer-major layer: its K lane's window less its offset."""
-        off = layer_major_lane_offset(self.impl, LayerId(layer_offset), Role.KEY)
+        off = layer_major_lane_offset(self.impl, LayerId(layer_offset), Role.KEY, self._lane_offset_cache)
         first, last = self.impl.get_page_index_range(LayerId(layer_offset), Role.KEY)
         return first - off, last - off
 
@@ -6630,7 +6675,7 @@ class KVCacheManagerV2(BaseResourceManager):
 
         def lane_base(role):
             base = self.impl.get_mem_pool_base_address(layer_id, role, PageIndexMode.PER_LAYER)
-            return base + layer_major_lane_offset(self.impl, layer_id, role) * page_bytes
+            return base + layer_major_lane_offset(self.impl, layer_id, role, self._lane_offset_cache) * page_bytes
 
         base_k = lane_base(Role.KEY)
         heads, head_dim = self.num_kv_heads_per_layer[layer_offset], self.head_dim_per_layer[layer_offset]

@@ -731,6 +731,12 @@ private:
         TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> const* persistentPages,
         TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> const* lockedPages,
         TypedVec<PoolGroupIndex, ScratchSlotLockList> const* scratchSlots);
+    //! adjustArenaPools for lane groups (CoReba doc 44): logical windows resized through the usual relocation (which
+    //! only swaps bindings, every pool being bound), then every lane re-laid out in order by one relayout plan.
+    void adjustArenaLanes(TypedVec<PoolGroupIndex, TypedVec<PoolIndex, SlotWindow>> const& newWindows,
+        TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> const* persistentPages,
+        TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> const* lockedPages,
+        TypedVec<PoolGroupIndex, ScratchSlotLockList> const* scratchSlots);
     //! Drop the droppable (unreferenced) pages of a pool group whose slots lie outside `target`.
     //! Returns how many were dropped.
     SlotCount dropUnreferencedPagesOutside(CacheLevel level, PoolGroupIndex pgIdx, SlotWindow target);
@@ -829,6 +835,8 @@ private:
 
     // Copy-based rebalancing (StorageConfig::gpuArena / dropUnreferencedOnRebalance).
     bool mGpuArena = false;
+    //! Lane groups in the GPU arena (prototype switch COREBA_LAYER_MAJOR=1, CoReba doc 44).
+    bool mArenaLanes = false;
     bool mDropUnreferencedOnRebalance = false;
     bool mInPlaceRelocation = false;
     // During one arena adjust (adjustArenaLevel), a shrinking group does not wait for the copies out of the region
