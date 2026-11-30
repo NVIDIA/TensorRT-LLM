@@ -1562,17 +1562,26 @@ def test_external_cache_reservation_rejects_unusable_quota(monkeypatch, resize_s
 
 
 @pytest.mark.parametrize(
-    "gpu_quota,byte_limit,granularity,min_quota,expected_quota,max_resizes",
+    "gpu_quota,byte_limit,granularity,min_quota,fail_expand_above,expected_quota,max_resizes",
     [
-        (1024, 1500, 256, 768, None, None),
-        (1024, 1800, 256, 768, 768, None),
-        (4096, 7000, 256, 768, 3328, None),
+        (1024, 1500, 256, 768, None, None, None),
+        (1024, 1800, 256, 768, None, 768, None),
+        (4096, 7000, 256, 768, None, 3328, None),
+        # Failed upward probe that leaves a partially expanded pool must lower upper_quota and restore best_quota.
+        (4096, 7000, 256, 768, 2300, 2304, None),
         # GiB-scale case exercises the 1/4096 early stop; exact bisection needs ~38 resizes.
-        (80 << 30, (140 << 30) - 100, 16 << 20, 32 << 30, (70 << 30) - (16 << 20), 20),
+        (80 << 30, (140 << 30) - 100, 16 << 20, 32 << 30, None, (70 << 30) - (16 << 20), 20),
     ],
 )
 def test_external_cache_reservation_handles_native_minimum_and_rounding(
-    monkeypatch, gpu_quota, byte_limit, granularity, min_quota, expected_quota, max_resizes
+    monkeypatch,
+    gpu_quota,
+    byte_limit,
+    granularity,
+    min_quota,
+    fail_expand_above,
+    expected_quota,
+    max_resizes,
 ):
     from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as module
 
@@ -1582,6 +1591,7 @@ def test_external_cache_reservation_handles_native_minimum_and_rounding(
     class Pool:
         quota = gpu_quota
         resize_calls = 0
+        shrunk = False
         shutdown_called = False
 
         def get_quota(self, level):
@@ -1592,7 +1602,12 @@ def test_external_cache_reservation_handles_native_minimum_and_rounding(
             rounded = (quota + granularity - 1) // granularity * granularity
             if rounded < min_quota:
                 return False
+            if fail_expand_above is not None and self.shrunk and quota > fail_expand_above:
+                self.quota = gpu_quota - granularity
+                return False
             self.quota = rounded
+            if fail_expand_above is not None and quota <= fail_expand_above:
+                self.shrunk = True
             return True
 
         def shutdown(self):

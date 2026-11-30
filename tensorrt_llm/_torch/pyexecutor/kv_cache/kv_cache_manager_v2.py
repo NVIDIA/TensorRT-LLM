@@ -5243,9 +5243,14 @@ class KVCacheManagerV2(BaseResourceManager):
         resized_quota = None
         while lower_quota < pool_quota < upper_quota:
             if not cache.resize(GPU_LEVEL, pool_quota):
-                # A quota below the native minimum cannot be resized. Search
-                # above it before concluding that the combined budget cannot fit.
-                lower_quota = pool_quota
+                resized_quota = None
+                if best_quota is None:
+                    # A quota below the native minimum cannot be resized. Search
+                    # above it before concluding that the combined budget cannot fit.
+                    lower_quota = pool_quota
+                else:
+                    # A failed probe above a known fit cannot be below the native minimum.
+                    upper_quota = pool_quota
             else:
                 resized_quota = pool_quota
                 external_bytes = self._get_external_cache_bytes(cache)
@@ -5260,7 +5265,9 @@ class KVCacheManagerV2(BaseResourceManager):
         if best_quota is not None and (
             resized_quota == best_quota or cache.resize(GPU_LEVEL, best_quota)
         ):
-            return cache
+            external_bytes = self._get_external_cache_bytes(cache)
+            if cache.get_quota(GPU_LEVEL) + external_bytes <= max_gpu_total_bytes:
+                return cache
         cache.shutdown()
         raise ValueError(
             "The GPU cache quota cannot accommodate native pools and "
