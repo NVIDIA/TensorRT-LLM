@@ -36,6 +36,9 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.ref || github.ref }}
           persist-credentials: false
+          # Depth 2 keeps both parents of the PR merge commit, which is enough to
+          # find the diff base below without downloading the full history.
+          fetch-depth: 2
 
       - name: Test stale pull request cleanup workflow
         run: node .github/scripts/cleanup_stale_prs.test.js
@@ -79,15 +82,37 @@ jobs:
               out.write(f"use_files_from={str(use_files_from).lower()}\n")
           '
 
+      # Diff-based hooks (e.g. check-added-lines) inspect only lines the PR adds, so they
+      # need the base the PR is compared against. On pull_request, actions/checkout checks
+      # out the PR merge commit; its first parent is the target branch tip the PR was merged
+      # into, so `git diff <that parent>` is exactly the PR's changes.
+      - name: Resolve diff base
+        id: diff-base
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          if git rev-parse --verify --quiet HEAD^2 >/dev/null; then
+            base_sha=$(git rev-parse --verify HEAD^1)
+            echo "Diff base (target branch tip in the merge commit): ${base_sha}"
+            echo "base_sha=${base_sha}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::HEAD is not a merge commit; diff-based hooks will not get a base"
+          fi
+
       - name: Run pre-commit checks
         env:
           EVENT_NAME: ${{ github.event_name }}
           USE_FILES_FROM: ${{ steps.changed-files.outputs.use_files_from }}
           CHANGED_FILES_PATH: ${{ runner.temp }}/changed_files.txt
+          DIFF_BASE_SHA: ${{ steps.diff-base.outputs.base_sha }}
         run: |
           set -euo pipefail
+          diff_args=()
+          if [ -n "${DIFF_BASE_SHA}" ]; then
+            diff_args=(--diff-base "${DIFF_BASE_SHA}")
+          fi
           if [ "${EVENT_NAME}" = "pull_request" ] && [ "${USE_FILES_FROM}" = "true" ]; then
-            python3 -u scripts/release_check.py --files-from "${CHANGED_FILES_PATH}"
+            python3 -u scripts/release_check.py --files-from "${CHANGED_FILES_PATH}" "${diff_args[@]}"
           else
-            python3 -u scripts/release_check.py
+            python3 -u scripts/release_check.py "${diff_args[@]}"
           fi
