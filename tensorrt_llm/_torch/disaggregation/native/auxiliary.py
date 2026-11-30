@@ -346,7 +346,7 @@ class AuxBuffer(AuxBufferBase):
         if self._handoff_buffer is not None:
             self._handoff_buffer[slot].copy_(
                 torch.tensor(
-                    encode_handoff_record(getattr(request, "py_disagg_handoff", None)),
+                    encode_handoff_record(request.py_disagg_handoff),
                     dtype=torch.int64,
                     device=self._device,
                 )

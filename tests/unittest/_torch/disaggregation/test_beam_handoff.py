@@ -90,28 +90,35 @@ def test_handoff_record_round_trips_through_its_words():
         decode_handoff_record([0, 1, 2])
 
 
-def _context_request(record):
-    return types.SimpleNamespace(
-        get_last_tokens=lambda: [17],
-        py_draft_tokens=[0] * 7,
-        py_disaggregated_params=None,
-        prompt_len=PROMPT,
-        cached_tokens=0,
-        py_disagg_handoff=record,
-    )
-
-
 def test_aux_slot_carries_the_record_through_the_transfer_layout():
     """The record written into a sender slot reads back from the receiver slot after a copy of
     exactly the items the auxiliary transfer layout names, as the NIXL write moves them."""
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestType
+    from tensorrt_llm.bindings import executor as tllme
+
+    req = LlmRequest(
+        request_id=TRANSFER_ID,
+        max_new_tokens=8,
+        input_tokens=[1] * PROMPT,
+        sampling_config=tllme.SamplingConfig(),
+        is_streaming=False,
+        llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
+    )
+    req.add_new_token(17, 0)
+    req.py_draft_tokens = [0] * 7
     src = AuxBuffer(max_slot_num=4, beam_width=1, max_draft_len=7, transfer_handoff_aux=True)
     dst = AuxBuffer(max_slot_num=4, beam_width=1, max_draft_len=7, transfer_handoff_aux=True)
     assert len(src.meta.ptrs) == 5 and int(src.meta.item_sizes[4]) == 8 * HANDOFF_RECORD_WORDS
     layout = build_aux_transfer_layout(src.meta, dst.meta)
     src_slot, dst_slot = src.alloc_slot().id, dst.alloc_slot().id
     dst_slot = dst.alloc_slot().id  # a different slot index on the receiver
+    assert req.py_disagg_handoff is None
+    src.fill_slot(src_slot, req)
+    assert src.get_slot_handoff(src_slot) is None
+
     record = _record()
-    src.fill_slot(src_slot, _context_request(record))
+    req.py_disagg_handoff = record
+    src.fill_slot(src_slot, req)
     for base_s, base_d, size_s in zip(
         layout.src_base_ptrs, layout.dst_base_ptrs, layout.src_item_sizes
     ):
@@ -120,10 +127,9 @@ def test_aux_slot_carries_the_record_through_the_transfer_layout():
         )
     assert dst.get_slot_handoff(dst_slot) == {**record, "identity": record["identity"][:32]}
     assert dst.get_slot_tokens(dst_slot) == ([17], [0] * 7)
-    # A slot filled without a record reads back as none.
-    empty = src.alloc_slot().id
-    src.fill_slot(empty, _context_request(None))
-    assert src.get_slot_handoff(empty) is None
+    req.py_disagg_handoff = None
+    src.fill_slot(src_slot, req)
+    assert src.get_slot_handoff(src_slot) is None
 
 
 # ---------------------------------------------------------------------------------- identity

@@ -2208,7 +2208,7 @@ class DFlashWorker(SpecWorkerBase):
 
     def validate_generic_disagg_context(self, request: "LlmRequest") -> str | None:
         """Check the cursor against the completed transfer before exposing its pages."""
-        record = getattr(request, "py_disagg_handoff", None)
+        record = request.py_disagg_handoff
         prompt_len = request.prompt_len
         if record is not None:
             params = request.context_phase_params
@@ -2243,7 +2243,7 @@ class DFlashWorker(SpecWorkerBase):
         if not self.generic_disagg_handoff_enabled:
             return
         request_id = request.py_request_id
-        record = getattr(request, "py_disagg_handoff", None)
+        record = request.py_disagg_handoff
         draft = None if record is None else record["draft"]
         if draft is None or (self._ctx_buf_inited and request.prompt_len > self._max_ctx):
             self._pending_disagg_imports.pop(request_id, None)

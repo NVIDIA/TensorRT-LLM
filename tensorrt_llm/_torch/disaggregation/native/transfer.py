@@ -5633,7 +5633,7 @@ class RxSession(RxSessionBase):
         ``request.py_disagg_handoff`` (None when the sender attached none)."""
         assert self._aux_buffer is not None, "No aux_buffer set for this session"
         assert self.aux_slot is not None, "No aux_slot set for this session"
-        request.py_disagg_handoff = self._aux_buffer.get_slot_handoff(self.aux_slot)  # type: ignore[attr-defined]
+        request.py_disagg_handoff = self._aux_buffer.get_slot_handoff(self.aux_slot)
 
     def unpack_aux(self, request: LlmRequest) -> None:
         """Read token data from the aux buffer slot into the given request."""

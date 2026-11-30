@@ -688,7 +688,7 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
         a draft context covering the whole prompt. Anything else fails the request before
         any received state is read.
         """
-        record = getattr(req, "py_disagg_handoff", None)
+        record = req.py_disagg_handoff
         if record is None:
             return "no context handoff record arrived with the request"
         if record.get("version") != DISAGG_HANDOFF_VERSION:
@@ -735,7 +735,7 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
         """
         if self.spec_worker is None:
             return
-        record = getattr(req, "py_disagg_handoff", None)
+        record = req.py_disagg_handoff
         if record is None or record.get("draft") is None:
             raise RuntimeError(
                 f"request {req.py_request_id}: no validated draft-context record to import"
