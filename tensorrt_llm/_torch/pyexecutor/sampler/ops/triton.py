@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Triton kernels for finish reasons, compact stop words, and selected logprobs."""
+"""Triton kernels for finish reasons, compact stop words, selected logprobs, and embedding bias."""
 
 import functools
 
@@ -10,6 +10,7 @@ import triton.language as tl
 
 __all__ = [
     "MAX_FUSED_ELEMENTS_PER_REQUEST",
+    "apply_sparse_embedding_bias",
     "fused_write_finish_reasons",
     "compact_stop_words",
     "reorder_compact_stop_word_history",
@@ -860,4 +861,83 @@ def store_selected_logprobs(
         processed_rows,
         top_k,
         triton.next_power_of_2(max(32, top_k)),
+    )
+
+
+_SPARSE_BIAS_BLOCK = 256
+
+
+@triton.jit
+def _add_sparse_embedding_bias_kernel(
+    logits_ptr,
+    stride_logits_row,
+    stride_logits_col,
+    num_logit_rows,
+    vocab_size,
+    row_indices_ptr,
+    row_lengths_ptr,
+    row_bias_idx_ptrs_ptr,
+    row_bias_val_ptrs_ptr,
+    BLOCK: tl.constexpr,
+):
+    row_i = tl.program_id(0)
+    tile_j = tl.program_id(1)
+    length = tl.load(row_lengths_ptr + row_i)
+    base = tile_j * BLOCK
+    if base >= length:
+        return
+    offsets = base + tl.arange(0, BLOCK)
+    mask = offsets < length
+    bias_idx_ptr = tl.load(row_bias_idx_ptrs_ptr + row_i).to(tl.pointer_type(tl.int32))
+    bias_val_ptr = tl.load(row_bias_val_ptrs_ptr + row_i).to(logits_ptr.dtype)
+    token_ids = tl.load(bias_idx_ptr + offsets, mask=mask, other=0).to(tl.int64)
+    values = tl.load(bias_val_ptr + offsets, mask=mask, other=0.0)
+    logit_row = tl.load(row_indices_ptr + row_i).to(tl.int64)
+    in_bounds = (
+        mask
+        & (logit_row >= 0)
+        & (logit_row < num_logit_rows)
+        & (token_ids >= 0)
+        & (token_ids < vocab_size)
+    )
+    ptrs = logits_ptr + logit_row * stride_logits_row + token_ids * stride_logits_col
+    current = tl.load(ptrs, mask=in_bounds, other=0.0)
+    tl.store(ptrs, current + values.to(current.dtype), mask=in_bounds)
+
+
+def apply_sparse_embedding_bias(
+    *,
+    logits: torch.Tensor,
+    row_indices: torch.Tensor,
+    row_lengths: torch.Tensor,
+    row_bias_idx_ptrs: torch.Tensor,
+    row_bias_val_ptrs: torch.Tensor,
+    max_bias_len: int,
+) -> None:
+    """Add sparse per-row embedding biases to ``logits`` in place.
+
+    ``row_indices``, ``row_lengths``, ``row_bias_idx_ptrs``, and
+    ``row_bias_val_ptrs`` are contiguous 1-D int64 CUDA tensors of length
+    ``num_biased_rows``. Each biased row ``i`` adds the ``row_lengths[i]``
+    entries from the per-bias ``int32`` token-ID buffer at
+    ``row_bias_idx_ptrs[i]`` and ``logits.dtype`` value buffer at
+    ``row_bias_val_ptrs[i]`` into ``logits[row_indices[i]]``.
+    """
+    assert logits.ndim == 2, f"Expected 2-D logits tensor, got shape {tuple(logits.shape)}"
+    assert logits.is_cuda, "apply_sparse_embedding_bias requires CUDA logits"
+    num_rows = row_indices.numel()
+    if num_rows == 0 or max_bias_len <= 0:
+        return
+    num_tiles = triton.cdiv(max_bias_len, _SPARSE_BIAS_BLOCK)
+    _add_sparse_embedding_bias_kernel[(num_rows, num_tiles)](
+        logits,
+        logits.stride(0),
+        logits.stride(1),
+        logits.size(0),
+        logits.size(1),
+        row_indices,
+        row_lengths,
+        row_bias_idx_ptrs,
+        row_bias_val_ptrs,
+        BLOCK=_SPARSE_BIAS_BLOCK,
     )

@@ -44,7 +44,9 @@ from ...inputs import (BaseMultimodalDummyInputsBuilder,
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ..attention.backends import AttentionMetadata
+from ..distributed import allgather
 from ..modules.embedding import Embedding, LMHead
+from ..modules.linear import TensorParallelMode
 from .modeling_auto import AutoModelForCausalLM
 from .modeling_multimodal_encoder import (VisionTower, VisionTowerDynamicS2,
                                           VisionTowerS2)
@@ -594,6 +596,86 @@ def init_mm_projector(model_type_or_path: str,
         return mm_projector
 
 
+def _copy_resized_vocab_weights(old_module: LMHead, new_module: LMHead) -> None:
+    """Zero-initialize ``new_module`` and copy preserved rows by global token ID."""
+    new_module.weight.data.zero_()
+    old_num = old_module.num_embeddings
+    new_num = new_module.num_embeddings
+    preserved_num = min(old_num, new_num)
+    if (old_module.tp_size > 1
+            and old_module.tp_mode == TensorParallelMode.COLUMN):
+        tp_size = old_module.tp_size
+        tp_rank = old_module.tp_rank
+        old_slice = old_module.weight.shape[0]
+        new_slice = new_module.weight.shape[0]
+        my_old_start = tp_rank * old_slice
+        my_old_end = min((tp_rank + 1) * old_slice, preserved_num)
+        my_new_start = tp_rank * new_slice
+        my_new_end = min((tp_rank + 1) * new_slice, preserved_num)
+
+        # Copy rows that remain owned by this rank locally.
+        keep_start = max(my_old_start, my_new_start)
+        keep_end = min(my_old_end, my_new_end)
+        if keep_end > keep_start:
+            new_module.weight.data[keep_start - my_new_start:keep_end -
+                                   my_new_start] = old_module.weight.data[
+                                       keep_start - my_old_start:keep_end -
+                                       my_old_start]
+
+        if old_slice == new_slice:
+            return
+
+        # Exchange only rows whose owning TP rank changed (a single contiguous
+        # slice per rank because shard width changes monotonically).
+        mig_ranges: List[Tuple[int, int]] = []
+        mig_counts: List[int] = []
+        for rank in range(tp_size):
+            r_old_start = rank * old_slice
+            r_old_end = min((rank + 1) * old_slice, preserved_num)
+            r_new_start = rank * new_slice
+            r_new_end = min((rank + 1) * new_slice, preserved_num)
+            if new_slice > old_slice:
+                mig_start = r_old_start
+                mig_end = min(r_old_end, r_new_start)
+            else:
+                mig_start = max(r_old_start, r_new_end)
+                mig_end = r_old_end
+            mig_end = max(mig_start, mig_end)
+            mig_ranges.append((mig_start, mig_end))
+            mig_counts.append(mig_end - mig_start)
+
+        max_mig = max(mig_counts)
+        if max_mig == 0:
+            return
+
+        # Use a uniform non-empty (max_mig, hidden_dim) buffer on every rank so
+        # allgather always runs a uniform non-zero collective (never a zero-count
+        # broadcast with a null send pointer on non-contributing ranks).
+        local_mig = old_module.weight.data.new_zeros(
+            (max_mig, old_module.weight.shape[1]))
+        my_mig_start, my_mig_end = mig_ranges[tp_rank]
+        if my_mig_end > my_mig_start:
+            local_mig[:my_mig_end - my_mig_start] = old_module.weight.data[
+                my_mig_start - my_old_start:my_mig_end - my_old_start]
+
+        gathered_mig = allgather(local_mig, old_module.mapping, dim=0)
+
+        for rank, ((src_start, src_end),
+                   count) in enumerate(zip(mig_ranges, mig_counts)):
+            if count > 0:
+                seg_start = max(src_start, my_new_start)
+                seg_end = min(src_end, my_new_end)
+                if seg_end > seg_start:
+                    src_off = rank * max_mig + (seg_start - src_start)
+                    dst_off = seg_start - my_new_start
+                    seg_len = seg_end - seg_start
+                    new_module.weight.data[dst_off:dst_off + seg_len] = (
+                        gathered_mig[src_off:src_off + seg_len])
+    else:
+        new_module.weight.data[:preserved_num, :] = (
+            old_module.weight.data[:preserved_num, :])
+
+
 def _resize_embeds(old_embeddings: Embedding, new_num_tokens: int):
     # build new embeddings
     new_embeddings = Embedding(
@@ -603,15 +685,15 @@ def _resize_embeds(old_embeddings: Embedding, new_num_tokens: int):
         mapping=old_embeddings.mapping,
         tensor_parallel_mode=old_embeddings.tp_mode,
         gather_output=old_embeddings.gather_output,
-    ).to("cuda")
+    ).to(old_embeddings.weight.device)
 
-    # copy weights
-    num_tokens_to_copy = min(old_embeddings.num_embeddings, new_num_tokens)
-    new_embeddings.weight.data[:
-                               num_tokens_to_copy, :] = old_embeddings.weight.data[:
-                                                                                   num_tokens_to_copy, :]
+    _copy_resized_vocab_weights(old_embeddings, new_embeddings)
     old_embeddings.weight.data = new_embeddings.weight.data
-    old_embeddings.num_embeddings = new_embeddings.weight.data.shape[0]
+    old_embeddings.num_embeddings = new_embeddings.num_embeddings
+    old_embeddings.out_features = new_embeddings.out_features
+    old_embeddings.padding_size = new_embeddings.padding_size
+    old_embeddings.vocab_start_index = new_embeddings.vocab_start_index
+    old_embeddings.vocab_end_index = new_embeddings.vocab_end_index
     if hasattr(old_embeddings,
                "padding_idx") and old_embeddings.padding_idx is not None:
         if (new_num_tokens - 1) < old_embeddings.padding_idx:
@@ -628,22 +710,29 @@ def _resize_lm_head(old_lm_head: LMHead, new_num_tokens: int):
         mapping=old_lm_head.mapping,
         tensor_parallel_mode=old_lm_head.tp_mode,
         gather_output=old_lm_head.gather_output,
-    ).to("cuda")
+    ).to(old_lm_head.weight.device)
 
-    # copy weights
-    num_tokens_to_copy = min(old_lm_head.num_embeddings, new_num_tokens)
-    new_lm_head.weight.data[:
-                            num_tokens_to_copy, :] = old_lm_head.weight.data[:
-                                                                             num_tokens_to_copy, :]
+    _copy_resized_vocab_weights(old_lm_head, new_lm_head)
     old_lm_head.weight.data = new_lm_head.weight.data
+    old_lm_head.num_embeddings = new_lm_head.num_embeddings
+    old_lm_head.out_features = new_lm_head.out_features
+    old_lm_head.padding_size = new_lm_head.padding_size
 
     return old_lm_head
 
 
 def _resize_token_embeddings(llm, new_num_tokens: int):
+    has_lm_head = hasattr(llm, "lm_head")
+    tied = (has_lm_head and llm.lm_head.weight is llm.model.embed_tokens.weight)
     _resize_embeds(llm.model.embed_tokens, new_num_tokens)
-    if hasattr(llm, "lm_head"):
-        _resize_lm_head(llm.lm_head, new_num_tokens)
+    if has_lm_head:
+        if tied:
+            llm.lm_head.weight = llm.model.embed_tokens.weight
+            llm.lm_head.num_embeddings = llm.model.embed_tokens.num_embeddings
+            llm.lm_head.out_features = llm.model.embed_tokens.out_features
+            llm.lm_head.padding_size = llm.model.embed_tokens.padding_size
+        else:
+            _resize_lm_head(llm.lm_head, new_num_tokens)
 
 
 def init_llm(

@@ -5546,3 +5546,471 @@ def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() 
     executor._handle_responses(emit_first_iter=False)
     assert len(executor._response_channel.responses[42]) == 2
     assert executor._terminate_request.call_count == 1
+
+
+def test_embedding_bias_admission_wrapped_model_isolates_invalid_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CPU-only: real PyExecutor.__init__ resolves effective LMHead output width for wrapped
+    models (including VILA-resized heads at TP=1 and column-parallel TP=2), rejecting invalid
+    embedding biases per-request at admission while valid peers and resized tokens are admitted."""
+    from contextlib import nullcontext
+
+    import tensorrt_llm._torch.pyexecutor.py_executor as executor_module
+    from tensorrt_llm._torch.modules.embedding import LMHead
+    from tensorrt_llm._torch.modules.linear import TensorParallelMode
+    from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
+    from tensorrt_llm.mapping import Mapping
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    fake_stream = Mock()
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "Stream", Mock)
+    monkeypatch.setattr(torch.cuda, "Event", Mock)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_a, **_kw: fake_stream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: nullcontext())
+    monkeypatch.setattr(executor_module, "distributed_warmup_guard", lambda *_: nullcontext())
+    monkeypatch.setattr(executor_module, "ExecutorRequestQueue", Mock())
+    monkeypatch.setattr(executor_module, "mpi_disabled", lambda: True)
+    monkeypatch.setattr(PyExecutor, "_set_global_steady_clock_offset", lambda _self: None)
+    monkeypatch.setattr(PyExecutor, "_emit_initial_stats", lambda _self: None)
+    monkeypatch.setattr(PyExecutor, "start_worker", lambda _self: None)
+    monkeypatch.setenv("TRTLLM_GPU_KEEPALIVE", "0")
+
+    def _build_real_executor(model: torch.nn.Module) -> PyExecutor:
+        kv_manager = types.SimpleNamespace(
+            is_estimating_kv_cache=False,
+            event_buffer_max_size=0,
+            enable_block_reuse=False,
+            tokens_per_block=128,
+            get_kv_cache_stats=lambda: types.SimpleNamespace(max_num_blocks=0),
+            get_max_resource_count=lambda: 0,
+        )
+        resource_manager = types.SimpleNamespace(
+            resource_managers={ResourceManagerType.KV_CACHE_MANAGER: kv_manager},
+            get_request_kv_block_budgets=lambda _req: [],
+            get_resource_manager=lambda _rtype: None,
+            free_resources=Mock(),
+        )
+        scheduler = types.SimpleNamespace(
+            context_chunk_unit_size=None,
+            can_schedule=lambda *_a, **_kw: True,
+        )
+        dist = types.SimpleNamespace(
+            rank=0,
+            tp_rank=0,
+            tp_size=1,
+            world_size=1,
+            pp_size=1,
+            cp_size=1,
+            mapping=object(),
+            barrier=Mock(),
+        )
+        engine = types.SimpleNamespace(
+            enable_attention_dp=False,
+            spec_config=None,
+            is_spec_decode=False,
+            enable_in_graph_sampling=False,
+            enable_overlap_headroom=False,
+            mm_encoder_item_scheduling_enabled=False,
+            spec_decode_fast_paths=False,
+            uses_torch_compile=False,
+            cuda_graph_runner=types.SimpleNamespace(enabled=False, padding_enabled=False),
+            model=model,
+            max_num_tokens=32,
+            encoder_max_num_tokens=None,
+            llm_args=types.SimpleNamespace(
+                max_stats_len=1,
+                max_num_tokens=32,
+                print_iter_log=False,
+                enable_iter_perf_stats=False,
+                enable_iter_req_stats=False,
+                iter_perf_stats_interval=1,
+                stream_interval=1,
+                return_perf_metrics=False,
+                attention_dp_config=None,
+                kv_connector_config=None,
+                batch_wait_timeout_ms=0,
+                batch_wait_timeout_iters=0,
+                batch_wait_max_tokens_ratio=0,
+                enable_client_io_during_gpu_wait=False,
+            ),
+            get_max_num_sequences=lambda: 8,
+            warmup=lambda _resources: None,
+            warmup_scope=nullcontext,
+            register_beam_histories_callable=Mock(),
+            release_request=Mock(),
+        )
+        sampler = Mock(warmup=lambda _engine: None)
+        return PyExecutor(
+            resource_manager,
+            scheduler,
+            engine,
+            sampler,
+            dist,
+            max_num_sequences=8,
+        )
+
+    def _make_req(request_id: int, seq_slot: int, bias) -> LlmRequest:
+        return LlmRequest(
+            request_id=request_id,
+            max_new_tokens=4,
+            input_tokens=[1, 2],
+            sampling_config=SamplingConfig(SamplingParams()._get_sampling_config()),
+            seq_slot=seq_slot,
+            is_streaming=False,
+            embedding_bias=bias,
+        )
+
+    class _InnerLLM(torch.nn.Module):
+        def __init__(self, lm_head: LMHead) -> None:
+            super().__init__()
+            self.lm_head = lm_head
+
+    class _WrappedModel(torch.nn.Module):
+        def __init__(self, lm_head: LMHead) -> None:
+            super().__init__()
+            self.llm = _InnerLLM(lm_head)
+
+    # Case A: wrapped model without top-level lm_head (like HyperCLOVAX) isolates bad requests.
+    vocab_size = 128
+    wrapper = _WrappedModel(LMHead(num_embeddings=vocab_size, embedding_dim=16))
+    assert not hasattr(wrapper, "lm_head")
+
+    executor = _build_real_executor(wrapper)
+    bad_oob = _make_req(10, 0, ((vocab_size, 1.0),))
+    valid_peer = _make_req(11, 1, ((5, 10.0),))
+    bad_neg = _make_req(12, 2, ((-1, 1.0),))
+    bad_nan = _make_req(13, 3, ((3, float("nan")),))
+    executor._fetch_new_requests = Mock(return_value=[bad_oob, valid_peer, bad_neg, bad_nan])
+    executor._handle_errors = Mock()
+
+    admitted = executor._fetch_and_activate_new_requests()
+    assert admitted == [valid_peer]
+    assert executor.active_requests == [valid_peer]
+    assert executor._handle_errors.call_count == 3
+    failed_reqs = [call.kwargs["requests"] for call in executor._handle_errors.call_args_list]
+    assert failed_reqs == [[bad_oob], [bad_neg], [bad_nan]]
+    assert all(
+        call.kwargs["charge_budget"] is False for call in executor._handle_errors.call_args_list
+    )
+
+    # Case B: VILA _resize_token_embeddings preserves global token-ID correspondence in BOTH
+    # embed_tokens and lm_head across TP=1 and column-parallel TP=2 (both unchanged and shifted
+    # shard boundaries), updates input lookup bounds, and keeps dense/sparse admission consistent.
+    import tensorrt_llm._torch.distributed.ops as dist_ops
+    import tensorrt_llm._torch.models.modeling_vila as vila_module
+    from tensorrt_llm._torch.modules.embedding import Embedding, pre_comm_embedding_ops
+    from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
+    from tensorrt_llm.bindings import executor as tllm_executor
+
+    monkeypatch.setattr(dist_ops, "get_allreduce_workspace", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dist_ops.MNNVLAllReduce, "is_mnnvl", lambda *_a, **_kw: False)
+
+    def _make_tp_llm(
+        num_embeddings: int,
+        mapping: Mapping | None = None,
+        tp_mode: TensorParallelMode | None = None,
+        tied: bool = False,
+    ):
+        embed = Embedding(
+            num_embeddings=num_embeddings,
+            embedding_dim=4,
+            dtype=torch.float32,
+            mapping=mapping,
+            tensor_parallel_mode=tp_mode,
+            gather_output=False,
+        )
+        head = LMHead(
+            num_embeddings=num_embeddings,
+            embedding_dim=4,
+            dtype=torch.float32,
+            mapping=mapping,
+            tensor_parallel_mode=tp_mode,
+            gather_output=tp_mode == TensorParallelMode.COLUMN,
+        )
+        if tied:
+            head.weight = embed.weight
+        # Label every valid local row with its global token ID so any shift/misalignment is caught.
+        start = embed.vocab_start_index
+        end = embed.vocab_end_index
+        with torch.no_grad():
+            embed.weight.zero_()
+            if not tied:
+                head.weight.zero_()
+            for tok in range(start, end):
+                embed.weight[tok - start].fill_(float(tok + 1))
+                if not tied:
+                    head.weight[tok - start].fill_(float(tok + 101))
+        return types.SimpleNamespace(
+            model=types.SimpleNamespace(embed_tokens=embed),
+            lm_head=head,
+        )
+
+    def _lookup(emb: Embedding, tokens: torch.Tensor) -> torch.Tensor:
+        return pre_comm_embedding_ops(
+            input_=tokens.clone(),
+            weight=emb.weight,
+            tp_size=emb.tp_size,
+            tp_rank=emb.tp_rank,
+            tp_mode=emb.tp_mode,
+            vocab_start_index=emb.vocab_start_index,
+            vocab_end_index=emb.vocab_end_index,
+            gather_output=False,
+            padding_size=emb.padding_size,
+        )
+
+    real_torch_empty = torch.empty
+
+    def _nan_empty(*args, **kwargs):
+        out = real_torch_empty(*args, **kwargs)
+        if out.is_floating_point():
+            out.fill_(float("nan"))
+        return out
+
+    # B1: TP=1 expansion 8 -> 10 initializes newly exposed rows (no NaNs from torch.empty),
+    # preserves old weights, accepts newly added token 9, and rejects 10.
+    tp1_llm = _make_tp_llm(8)
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "empty", _nan_empty)
+        vila_module._resize_token_embeddings(tp1_llm, 10)
+    assert tp1_llm.lm_head.num_embeddings == 10
+    assert tp1_llm.model.embed_tokens.num_embeddings == 10
+    assert tp1_llm.model.embed_tokens.vocab_end_index == 10
+    assert torch.equal(tp1_llm.lm_head.weight[:8, 0], torch.arange(101.0, 109.0))
+    assert torch.equal(tp1_llm.lm_head.weight[8:, 0], torch.zeros(2))
+    assert torch.equal(tp1_llm.model.embed_tokens.weight[8:, 0], torch.zeros(2))
+    tp1_wrapper = types.SimpleNamespace(llm=tp1_llm)
+    tp1_exec = _build_real_executor(tp1_wrapper)
+    ok_9 = _make_req(20, 0, ((9, 2.0),))
+    bad_10 = _make_req(21, 1, ((10, 1.0),))
+    tp1_exec._fetch_new_requests = Mock(return_value=[ok_9, bad_10])
+    tp1_exec._handle_errors = Mock()
+    assert tp1_exec._fetch_and_activate_new_requests() == [ok_9]
+    assert tp1_exec._handle_errors.call_args.kwargs["requests"] == [bad_10]
+
+    # B2: TP=2 column-parallel expansion 8 -> 10 shifts shard boundary [0,4)/[4,8) -> [0,5)/[5,10),
+    # and shrink 10 -> 8 shifts it back [0,5)/[5,10) -> [0,4)/[4,8). Run both ranks concurrently
+    # through a collective mock that assembles the gathered tensor directly from each rank's real
+    # submitted slice (no preselected expected rows), asserting non-empty bounded transfers
+    # (1 row per rank, never the full 4-row shard / 8-row table) and exact weight preservation.
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _run_tp2_resize(
+        r0_llm,
+        r1_llm,
+        target_vocab: int,
+        max_expected_rows_per_rank: int,
+        fail_rank0_error: BaseException | None = None,
+    ):
+        barrier = threading.Barrier(2, timeout=5.0)
+        slots: dict[int, torch.Tensor] = {}
+        gathered_holder: list[torch.Tensor] = []
+        observed_rows: list[int] = []
+
+        def _real_allgather(
+            tensor: torch.Tensor, mapping: Mapping, dim: int = 0, sizes: list[int] | None = None
+        ) -> torch.Tensor:
+            if mapping.tp_rank == 0 and fail_rank0_error is not None:
+                raise fail_rank0_error
+            assert dim == 0
+            assert tensor.shape[0] > 0, "collective must not pass a zero-row empty tensor"
+            assert tensor.shape[0] <= max_expected_rows_per_rank, (
+                f"expected bounded boundary transfer <= {max_expected_rows_per_rank} rows, "
+                f"got {tensor.shape[0]}"
+            )
+            if sizes is not None:
+                assert all(s > 0 for s in sizes), f"zero-count collective size in {sizes}"
+                assert tensor.shape[0] == sizes[mapping.tp_rank]
+            slots[mapping.tp_rank] = tensor.detach().clone()
+            observed_rows.append(tensor.shape[0])
+            idx = barrier.wait()
+            if idx == 0:
+                gathered_holder.clear()
+                gathered_holder.append(torch.cat([slots[0], slots[1]], dim=0))
+            barrier.wait()
+            return gathered_holder[0].clone()
+
+        def _worker(llm_rank) -> BaseException | None:
+            try:
+                vila_module._resize_token_embeddings(llm_rank, target_vocab)
+            except BaseException as exc:
+                barrier.abort()
+                return exc
+            return None
+
+        with monkeypatch.context() as mp:
+            mp.setattr(torch, "empty", _nan_empty)
+            mp.setattr(vila_module, "allgather", _real_allgather)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f0 = pool.submit(_worker, r0_llm)
+                f1 = pool.submit(_worker, r1_llm)
+                errs = [err for err in (f0.result(), f1.result()) if err is not None]
+        if errs:
+            primary = next(
+                (err for err in errs if not isinstance(err, threading.BrokenBarrierError)),
+                errs[0],
+            )
+            raise primary
+        return observed_rows
+
+    tp2_m0 = Mapping(world_size=2, rank=0, tp_size=2)
+    tp2_m1 = Mapping(world_size=2, rank=1, tp_size=2)
+    r0_8to10 = _make_tp_llm(8, tp2_m0, TensorParallelMode.COLUMN)
+    r1_8to10 = _make_tp_llm(8, tp2_m1, TensorParallelMode.COLUMN)
+    grow_rows = _run_tp2_resize(r0_8to10, r1_8to10, 10, max_expected_rows_per_rank=1)
+    assert grow_rows and max(grow_rows) == 1
+    assert r0_8to10.model.embed_tokens.vocab_start_index == 0
+    assert r0_8to10.model.embed_tokens.vocab_end_index == 5
+    assert r1_8to10.model.embed_tokens.vocab_start_index == 5
+    assert r1_8to10.model.embed_tokens.vocab_end_index == 10
+    assert torch.equal(r0_8to10.model.embed_tokens.weight[:5, 0], torch.arange(1.0, 6.0))
+    assert torch.equal(r1_8to10.model.embed_tokens.weight[:3, 0], torch.arange(6.0, 9.0))
+    assert torch.equal(r1_8to10.model.embed_tokens.weight[3:, 0], torch.zeros(2))
+    assert torch.equal(r0_8to10.lm_head.weight[:5, 0], torch.arange(101.0, 106.0))
+    assert torch.equal(r1_8to10.lm_head.weight[:3, 0], torch.arange(106.0, 109.0))
+    assert torch.equal(r1_8to10.lm_head.weight[3:, 0], torch.zeros(2))
+
+    # Immediate lookup and logit projection without writing anything into the new rows:
+    # moved token 4 resolves on rank 0, token 5 on rank 1, and new token 9 is finite zero.
+    toks = torch.tensor([4, 5, 9], dtype=torch.int64)
+    summed = _lookup(r0_8to10.model.embed_tokens, toks) + _lookup(r1_8to10.model.embed_tokens, toks)
+    assert torch.all(torch.isfinite(summed))
+    assert torch.equal(summed[:, 0], torch.tensor([5.0, 6.0, 0.0]))
+    hidden = torch.ones((1, 4), dtype=torch.float32)
+    full_logits_10 = torch.cat(
+        [hidden @ r0_8to10.lm_head.weight.T, hidden @ r1_8to10.lm_head.weight.T], dim=-1
+    )
+    assert torch.all(torch.isfinite(full_logits_10))
+    assert torch.equal(full_logits_10[0, :8], torch.arange(101.0, 109.0) * 4.0)
+    assert torch.equal(full_logits_10[0, 8:], torch.zeros(2))
+
+    # B2b: TP=2 column-parallel shrink 10 -> 8 shifts shard boundary back [0,5)/[5,10) -> [0,4)/[4,8):
+    # rank 0 must supply actual token 4 (value 5.0 / 105.0) to rank 1 row 0.
+    shrink_rows = _run_tp2_resize(r0_8to10, r1_8to10, 8, max_expected_rows_per_rank=1)
+    assert shrink_rows and max(shrink_rows) == 1
+    assert torch.equal(r0_8to10.model.embed_tokens.weight[:, 0], torch.arange(1.0, 5.0))
+    assert torch.equal(r1_8to10.model.embed_tokens.weight[:, 0], torch.arange(5.0, 9.0))
+    assert torch.equal(r0_8to10.lm_head.weight[:, 0], torch.arange(101.0, 105.0))
+    assert torch.equal(r1_8to10.lm_head.weight[:, 0], torch.arange(105.0, 109.0))
+
+    # B2c: verify _run_tp2_resize aborts the barrier and propagates a rank-local error injected
+    # at the mocked collective boundary without hanging while the peer waits at the barrier.
+    r0_fail = _make_tp_llm(8, tp2_m0, TensorParallelMode.COLUMN)
+    r1_fail = _make_tp_llm(8, tp2_m1, TensorParallelMode.COLUMN)
+    with pytest.raises(RuntimeError, match="injected rank-0 collective failure"):
+        _run_tp2_resize(
+            r0_fail,
+            r1_fail,
+            10,
+            max_expected_rows_per_rank=1,
+            fail_rank0_error=RuntimeError("injected rank-0 collective failure"),
+        )
+
+    # B3: TP=2 column-parallel expansion 7 -> 8 (same shard row count 4, padding 1 -> 0), tested
+    # for BOTH untied and tied embed/head weights with NaN-poisoned torch.empty: newly exposed
+    # token 7 produces finite zero embedding and finite zero output logit immediately after resize
+    # (never NaN), preserves all 7 old weights and weight tying, and accepts token 7 at admission.
+    for tied_flag in (False, True):
+        r0_7to8 = _make_tp_llm(7, tp2_m0, TensorParallelMode.COLUMN, tied=tied_flag)
+        r1_7to8 = _make_tp_llm(7, tp2_m1, TensorParallelMode.COLUMN, tied=tied_flag)
+        assert r1_7to8.lm_head.padding_size == 1
+        assert r1_7to8.model.embed_tokens.vocab_end_index == 7
+        with monkeypatch.context() as mp:
+            mp.setattr(torch, "empty", _nan_empty)
+            vila_module._resize_token_embeddings(r0_7to8, 8)
+            vila_module._resize_token_embeddings(r1_7to8, 8)
+        assert r1_7to8.lm_head.num_embeddings == 8
+        assert r1_7to8.lm_head.padding_size == 0
+        assert r1_7to8.model.embed_tokens.vocab_end_index == 8
+        assert (r0_7to8.lm_head.weight is r0_7to8.model.embed_tokens.weight) is tied_flag
+        assert (r1_7to8.lm_head.weight is r1_7to8.model.embed_tokens.weight) is tied_flag
+        emb_tok7 = _lookup(
+            r0_7to8.model.embed_tokens, torch.tensor([7], dtype=torch.int64)
+        ) + _lookup(r1_7to8.model.embed_tokens, torch.tensor([7], dtype=torch.int64))
+        assert torch.all(torch.isfinite(emb_tok7))
+        assert torch.equal(emb_tok7, torch.zeros((1, 4)))
+        logits_8 = torch.cat(
+            [hidden @ r0_7to8.lm_head.weight.T, hidden @ r1_7to8.lm_head.weight.T], dim=-1
+        )
+        assert torch.all(torch.isfinite(logits_8))
+        expected_base = torch.arange(1.0, 8.0) if tied_flag else torch.arange(101.0, 108.0)
+        assert torch.equal(logits_8[0, :7], expected_base * 4.0)
+        assert float(logits_8[0, 7].detach()) == 0.0
+
+    tp2_exp_exec = _build_real_executor(types.SimpleNamespace(llm=r0_7to8))
+    ok_7 = _make_req(30, 0, ((7, 2.0),))
+    bad_8 = _make_req(31, 1, ((8, 1.0),))
+    tp2_exp_exec._fetch_new_requests = Mock(return_value=[ok_7, bad_8])
+    tp2_exp_exec._handle_errors = Mock()
+    assert tp2_exp_exec._fetch_and_activate_new_requests() == [ok_7]
+    assert tp2_exp_exec._handle_errors.call_args.kwargs["requests"] == [bad_8]
+
+    # Dense bias validation on wrapped model (width=8): length-2 dense bias must fail at
+    # PyExecutor._fetch_new_requests -> merge_requests -> _normalize_embedding_bias,
+    # while length-8 dense bias is normalized and admitted.
+    tp2_dense_exec = _build_real_executor(types.SimpleNamespace(llm=r0_7to8))
+    tp2_dense_exec.dist.cp_config = {}
+    tp2_dense_exec.dist.cp_rank = 0
+    tp2_dense_exec._fetch_and_enqueue_requests = Mock()
+    tp2_dense_exec._pop_from_waiting_queue = Mock(
+        return_value=(
+            [
+                RequestQueueItem(
+                    id=50,
+                    request=tllm_executor.Request(
+                        input_token_ids=[1, 2],
+                        max_tokens=4,
+                        streaming=False,
+                        sampling_config=tllm_executor.SamplingConfig(),
+                        embedding_bias=torch.tensor([0.0, 1.0]),
+                    ),
+                ),
+                RequestQueueItem(
+                    id=51,
+                    request=tllm_executor.Request(
+                        input_token_ids=[1, 2],
+                        max_tokens=4,
+                        streaming=False,
+                        sampling_config=tllm_executor.SamplingConfig(),
+                        embedding_bias=torch.tensor([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0]),
+                    ),
+                ),
+            ],
+            None,
+        )
+    )
+    tp2_dense_exec._handle_errors = Mock()
+    dense_admitted = tp2_dense_exec._fetch_and_activate_new_requests()
+    assert len(dense_admitted) == 1
+    assert dense_admitted[0].request_id == 51
+    assert dense_admitted[0].py_embedding_bias == ((7, 2.0),)
+    tp2_dense_exec._handle_errors.assert_called_once()
+    assert (
+        "Length of embedding bias tensor must match vocabulary size (8)"
+        in (tp2_dense_exec._handle_errors.call_args.args[0])
+    )
+    assert [r.request_id for r in tp2_dense_exec._handle_errors.call_args.kwargs["requests"]] == [
+        50
+    ]
+
+    # B4: TP=2 column-parallel shrink 8 -> 7 (same shard row count 4, padding 0 -> 1):
+    # removed token 7 is masked in embed_tokens on both ranks and rejected at admission.
+    r0_8to7 = _make_tp_llm(8, tp2_m0, TensorParallelMode.COLUMN)
+    r1_8to7 = _make_tp_llm(8, tp2_m1, TensorParallelMode.COLUMN)
+    vila_module._resize_token_embeddings(r0_8to7, 7)
+    vila_module._resize_token_embeddings(r1_8to7, 7)
+    assert r1_8to7.lm_head.num_embeddings == 7
+    assert r1_8to7.lm_head.padding_size == 1
+    assert r1_8to7.model.embed_tokens.vocab_end_index == 7
+    for emb in (r0_8to7.model.embed_tokens, r1_8to7.model.embed_tokens):
+        masked_tok7 = _lookup(emb, torch.tensor([7], dtype=torch.int64))
+        assert float(masked_tok7.abs().sum()) == 0.0
+    tp2_shr_exec = _build_real_executor(types.SimpleNamespace(llm=r0_8to7))
+    ok_6 = _make_req(40, 0, ((6, 2.0),))
+    bad_7 = _make_req(41, 1, ((7, 1.0),))
+    tp2_shr_exec._fetch_new_requests = Mock(return_value=[ok_6, bad_7])
+    tp2_shr_exec._handle_errors = Mock()
+    assert tp2_shr_exec._fetch_and_activate_new_requests() == [ok_6]
+    assert tp2_shr_exec._handle_errors.call_args.kwargs["requests"] == [bad_7]

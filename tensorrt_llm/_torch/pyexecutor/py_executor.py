@@ -921,6 +921,8 @@ class PyExecutor:
                 int, model.lm_head.num_embeddings)
         else:
             self._num_embeddings = None
+        self._embedding_bias_vocab_size: int | None = (
+            self._resolve_embedding_bias_vocab_size(model))
 
         hooks = runtime_hooks_of(model_engine.model)
         self._execution_stream_loop_armed = hooks.loop_on_execution_stream
@@ -9053,19 +9055,52 @@ class PyExecutor:
                     f"max_new_tokens={request.max_new_tokens}, "
                     f"beam_width={request.py_beam_width}).")
 
+    @staticmethod
+    def _resolve_embedding_bias_vocab_size(model: object) -> int | None:
+        if model is None:
+            return None
+        for candidate in (
+                model,
+                getattr(model, "llm", None),
+                getattr(model, "language_model", None),
+        ):
+            if candidate is None:
+                continue
+            lm_head = getattr(candidate, "lm_head", None)
+            num_embeddings = getattr(lm_head, "num_embeddings", None)
+            if isinstance(num_embeddings, int) and num_embeddings > 0:
+                return num_embeddings
+        if isinstance(model, torch.nn.Module):
+            from ..modules.embedding import Embedding, LMHead
+
+            for module in model.modules():
+                if isinstance(module,
+                              LMHead) and not isinstance(module, Embedding):
+                    num_embeddings = getattr(module, "num_embeddings", None)
+                    if isinstance(num_embeddings, int) and num_embeddings > 0:
+                        return num_embeddings
+        for attr in ("vocab_size", "vocab_size_padded"):
+            vocab_size = getattr(model, attr, None)
+            if isinstance(vocab_size, int) and vocab_size > 0:
+                return vocab_size
+        return None
+
     def _validate_embedding_bias(self, request: LlmRequest) -> None:
-        if self._num_embeddings is None:
+        embedding_bias = request.py_embedding_bias
+        if embedding_bias is None:
             return
 
-        embedding_bias = request.py_embedding_bias
-        if embedding_bias is not None:
-            for idx, val in embedding_bias:
-                if idx < 0 or idx >= self._num_embeddings:
+        vocab_size = getattr(self, "_embedding_bias_vocab_size",
+                             self._num_embeddings)
+        for idx, val in embedding_bias:
+            if idx < 0 or (vocab_size is not None and idx >= vocab_size):
+                if vocab_size is not None:
                     raise ValueError(
-                        f"Embedding bias index must be in [0, {self._num_embeddings - 1}]"
+                        f"Embedding bias index must be in [0, {vocab_size - 1}]"
                     )
-                if not math.isfinite(val):
-                    raise ValueError("Embedding bias values must be finite")
+                raise ValueError("Embedding bias index must be non-negative")
+            if not math.isfinite(val):
+                raise ValueError("Embedding bias values must be finite")
 
     def _validate_encoder_output_len(self, request: LlmRequest) -> None:
         """Reject an encoder input that no iteration can serve.
@@ -10453,7 +10488,8 @@ class PyExecutor:
             _should_exclude_last_generation_logits(),
             is_disagg=self.kv_cache_transceiver is not None,
             track_unique_tokens=self.track_unique_tokens,
-            vocab_size=self._num_embeddings,
+            vocab_size=getattr(self, "_embedding_bias_vocab_size",
+                               self._num_embeddings),
         )
         activity = getattr(self, "_conversation_activity", None)
         if activity is not None and admitted_requests:

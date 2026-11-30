@@ -32,13 +32,13 @@ and top-p decay already have.
 """
 
 import enum
+import math
 import sys
 from abc import ABC, abstractmethod
-from collections import defaultdict
+from collections import OrderedDict
 from concurrent import futures
 from contextlib import contextmanager
 from dataclasses import dataclass
-from itertools import repeat
 from typing import Any, Callable, Iterator, Optional, cast
 
 import torch
@@ -54,7 +54,7 @@ from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.sampling_params import EmbeddingBias
 
 from ..llm_request import LlmRequest
-from .ops.vanilla import Fusions
+from .ops.triton import apply_sparse_embedding_bias
 from .sampler_common import DEFAULT_BEAM_IDX
 
 if sys.version_info[:2] >= (3, 12):
@@ -513,107 +513,228 @@ def fast_greedy_sample_kernel(
     return next_tokens
 
 
+@dataclass(slots=True)
+class _CachedBiasPayload:
+    indices: torch.Tensor
+    values: torch.Tensor
+    idx_ptr: int
+    val_ptr: int
+    length: int
+
+
 class EmbeddingBiasCache:
+    """Sparse, deduplicated CUDA cache for per-request embedding biases.
+
+    Each distinct ``EmbeddingBias`` owns an independent contiguous
+    ``(indices, values)`` CUDA tensor pair allocated lazily on first use.
+    Live requests keep their payloads pinned by slot reference count; inactive
+    payloads are evicted in LRU order whenever total cached entries or inactive
+    distinct biases exceed their soft budgets, without copying surviving biases
+    or allocating GPU memory during request release.
+    """
+
+    # Soft caps on total cached sparse entries (~8 MiB at int32 + float32) and
+    # inactive distinct biases retained for reuse across consecutive requests.
+    _MAX_CACHED_ENTRIES = 1 << 20
+    _MAX_CACHED_BIASES = 256
+
     def __init__(
-        self, *, logit_dtype: torch.dtype, vocab_size: int, max_seq_slots: int, device: torch.device
+        self,
+        *,
+        logit_dtype: torch.dtype,
+        vocab_size: int,
+        max_seq_slots: int,
+        device: torch.device,
+        max_cached_entries: int = _MAX_CACHED_ENTRIES,
+        max_cached_biases: int = _MAX_CACHED_BIASES,
     ):
-        self._flat_cache = torch.empty(
-            (max_seq_slots, vocab_size), dtype=logit_dtype, device=device
-        )
-        self._device = device
+        resolved_device = torch.device(device)
+        if resolved_device.type != "cuda":
+            raise ValueError(f"EmbeddingBiasCache requires a CUDA device, got {resolved_device}")
+        if resolved_device.index is None:
+            resolved_device = torch.device("cuda", torch.cuda.current_device())
+        if vocab_size <= 0:
+            raise ValueError(f"vocab_size must be positive, got {vocab_size}")
+        if max_seq_slots <= 0:
+            raise ValueError(f"max_seq_slots must be positive, got {max_seq_slots}")
+
+        self._device = resolved_device
         self._logit_dtype = logit_dtype
         self._vocab_size = vocab_size
+        self._max_seq_slots = max_seq_slots
+        self._max_cached_entries = max(1, max_cached_entries)
+        self._max_cached_biases = max(1, max_cached_biases)
+
+        self._next_bias_id = 0
+        self._total_entries = 0
+
+        # Content deduplication maps EmbeddingBias -> bias_id only on cache misses so
+        # steady-state steps never hash or compare large bias tuples.
+        self._bias_payloads: dict[int, _CachedBiasPayload] = {}
+        self._bias_to_id: dict[EmbeddingBias, int] = {}
+        self._id_to_bias: dict[int, EmbeddingBias] = {}
 
         # Slots can be reused, but request_id is quasi unique (cf. MIN_GLOBAL_ID).
-        # Tracking which request_id is cached in each slot.
-        self._slot_to_request_id: dict[int, int] = {}
+        # Tracks (request_id, bias_id) per slot without retaining per-slot tuple copies.
+        self._slot_to_request: dict[int, tuple[int, int]] = {}
+        # Reference count of active slots per bias_id (present iff count > 0), and
+        # LRU-ordered inactive bias_ids eligible for immediate eviction.
+        self._bias_refcounts: dict[int, int] = {}
+        self._inactive_bias_ids: OrderedDict[int, int] = OrderedDict()
+
+    def _validate_slot(self, seq_slot: int | None) -> int:
+        if seq_slot is None or seq_slot < 0 or seq_slot >= self._max_seq_slots:
+            raise ValueError(
+                f"Embedding bias sequence slot must be in [0, {self._max_seq_slots - 1}], "
+                f"got {seq_slot}"
+            )
+        return seq_slot
 
     def _is_cached(self, req: LlmRequest) -> bool:
         # NB: LlmRequest.py_request_id is set from .request_id, which is an integer.
-        return self._slot_to_request_id.get(req.py_seq_slot) == req.py_request_id
+        entry = self._slot_to_request.get(req.py_seq_slot)
+        return (
+            entry is not None and entry[0] == req.py_request_id and entry[1] in self._bias_payloads
+        )
 
-    def _mark_cached(self, req: LlmRequest) -> None:
-        self._slot_to_request_id[req.py_seq_slot] = req.py_request_id
+    def _inc_bias_ref(self, bias_id: int) -> None:
+        prev = self._bias_refcounts.get(bias_id, 0)
+        self._bias_refcounts[bias_id] = prev + 1
+        if prev == 0:
+            self._inactive_bias_ids.pop(bias_id, None)
 
-    def _update(self, reqs: list[LlmRequest]) -> None:
-        # NB: This could be extended to allow reuse of equivalent rows in _flat_cache
-        #     (potentially relevant for output sequence length <~ batch size).
+    def _dec_bias_ref(self, bias_id: int) -> None:
+        prev = self._bias_refcounts.get(bias_id, 0)
+        if prev <= 1:
+            if prev == 1:
+                del self._bias_refcounts[bias_id]
+                payload = self._bias_payloads.get(bias_id)
+                if payload is not None:
+                    self._inactive_bias_ids[bias_id] = payload.length
+        else:
+            self._bias_refcounts[bias_id] = prev - 1
 
-        reqs_needing_update = [
-            req for req in reqs if req.py_embedding_bias and not self._is_cached(req)
-        ]
+    def _evict_inactive_to_budget(self) -> None:
+        """Drop LRU inactive payloads without GPU allocation or copying live biases."""
+        while self._inactive_bias_ids and (
+            self._total_entries > self._max_cached_entries
+            or len(self._inactive_bias_ids) > self._max_cached_biases
+        ):
+            evicted_id, evicted_len = self._inactive_bias_ids.popitem(last=False)
+            self._bias_payloads.pop(evicted_id, None)
+            evicted_bias = self._id_to_bias.pop(evicted_id, None)
+            if evicted_bias is not None:
+                self._bias_to_id.pop(evicted_bias, None)
+            self._total_entries -= evicted_len
+
+    def _bind_slot(self, seq_slot: int, request_id: int, bias_id: int) -> None:
+        old_entry = self._slot_to_request.get(seq_slot)
+        if old_entry is not None:
+            old_bias_id = old_entry[1]
+            if old_bias_id == bias_id:
+                self._slot_to_request[seq_slot] = (request_id, bias_id)
+                return
+            self._dec_bias_ref(old_bias_id)
+        self._slot_to_request[seq_slot] = (request_id, bias_id)
+        self._inc_bias_ref(bias_id)
+
+    def release_slot(self, seq_slot: int, *, request_id: int | None = None) -> None:
+        """Drop any cached bias association for ``seq_slot`` without allocating GPU memory."""
+        entry = self._slot_to_request.get(seq_slot)
+        if entry is None:
+            return
+        if request_id is not None and entry[0] != request_id:
+            return
+        del self._slot_to_request[seq_slot]
+        self._dec_bias_ref(entry[1])
+        self._evict_inactive_to_budget()
+
+    def _update(self, req_slots: list[tuple[LlmRequest, int]]) -> None:
+        reqs_needing_update: list[tuple[LlmRequest, int]] = []
+        for req, seq_slot in req_slots:
+            if not self._is_cached(req):
+                reqs_needing_update.append((req, seq_slot))
 
         if not reqs_needing_update:
             return
 
-        _next_bias_index = 0
+        # Plan and validate all misses locally before allocating or mutating state,
+        # so an invalid bias or allocation failure leaves the cache untouched.
+        pending_bias_to_id: dict[EmbeddingBias, int] = {}
+        next_bias_id = self._next_bias_id
+        new_biases: list[tuple[EmbeddingBias, int]] = []
+        req_bias_ids: list[tuple[LlmRequest, int, int]] = []
+        flat_indices: list[int] = []
+        flat_values: list[float] = []
 
-        def provision_bias_index() -> int:
-            nonlocal _next_bias_index
-            bias_index = _next_bias_index
-            _next_bias_index += 1
-            return bias_index
-
-        # Indices of unique bias rows
-        bias_to_index: dict[EmbeddingBias, int] = defaultdict(provision_bias_index)
-
-        # Source indices for bias cache update
-        bias_gather_indices: list[int] = []
-        # Destination indices for bias cache update
-        bias_scatter_indices: list[int] = []
-
-        # Collect bias information
-        for req in reqs_needing_update:
+        for req, seq_slot in reqs_needing_update:
             req_bias = req.py_embedding_bias
             assert req_bias is not None
-            bias_gather_indices.append(bias_to_index[req_bias])
-            seq_slot = req.py_seq_slot
-            assert seq_slot is not None
-            bias_scatter_indices.append(seq_slot)
+            existing_id = self._bias_to_id.get(req_bias)
+            if existing_id is not None and existing_id in self._bias_payloads:
+                bias_id = existing_id
+            elif req_bias in pending_bias_to_id:
+                bias_id = pending_bias_to_id[req_bias]
+            else:
+                for logit_idx, bias_value in req_bias:
+                    if logit_idx < 0 or logit_idx >= self._vocab_size:
+                        raise ValueError(
+                            f"Embedding bias index must be in [0, {self._vocab_size - 1}]"
+                        )
+                    if not math.isfinite(bias_value):
+                        raise ValueError("Embedding bias values must be finite")
+                    flat_indices.append(logit_idx)
+                    flat_values.append(bias_value)
+                bias_id = next_bias_id
+                next_bias_id += 1
+                pending_bias_to_id[req_bias] = bias_id
+                new_biases.append((req_bias, bias_id))
+            req_bias_ids.append((req, seq_slot, bias_id))
 
-        bias_gather_indices_cuda = torch.tensor(
-            bias_gather_indices, pin_memory=prefer_pinned(), dtype=torch.int32
-        ).to(self._device, non_blocking=True)
-        bias_scatter_indices_cuda = torch.tensor(
-            bias_scatter_indices, pin_memory=prefer_pinned(), dtype=torch.int32
-        ).to(self._device, non_blocking=True)
+        uploaded: list[tuple[EmbeddingBias, int, _CachedBiasPayload]] = []
+        if new_biases:
+            with torch.inference_mode(False):
+                indices_host = torch.tensor(
+                    flat_indices, pin_memory=prefer_pinned(), dtype=torch.int32
+                )
+                values_host = torch.tensor(
+                    flat_values, pin_memory=prefer_pinned(), dtype=self._logit_dtype
+                )
+                offset = 0
+                for bias, bias_id in new_biases:
+                    length = len(bias)
+                    idx_buf = torch.empty(length, dtype=torch.int32, device=self._device)
+                    val_buf = torch.empty(length, dtype=self._logit_dtype, device=self._device)
+                    idx_buf.copy_(indices_host[offset : offset + length], non_blocking=True)
+                    val_buf.copy_(values_host[offset : offset + length], non_blocking=True)
+                    uploaded.append(
+                        (
+                            bias,
+                            bias_id,
+                            _CachedBiasPayload(
+                                indices=idx_buf,
+                                values=val_buf,
+                                idx_ptr=idx_buf.data_ptr(),
+                                val_ptr=val_buf.data_ptr(),
+                                length=length,
+                            ),
+                        )
+                    )
+                    offset += length
 
-        unique_biases_tensor_cuda = torch.zeros(
-            (len(bias_to_index), self._vocab_size),
-            dtype=self._logit_dtype,
-            device=self._device,
-        )
-        unique_biases_flat_idx_cuda = torch.tensor(
-            [
-                self._vocab_size * unique_bias_idx + logit_idx
-                for sparse_bias, unique_bias_idx in bias_to_index.items()
-                for (logit_idx, bias_value) in sparse_bias
-            ],
-            pin_memory=prefer_pinned(),
-            dtype=torch.int32,
-        ).to(self._device, non_blocking=True)
-        unique_biases_flat_values_cuda = torch.tensor(
-            [
-                bias_value
-                for sparse_bias, unique_bias_idx in bias_to_index.items()
-                for (logit_idx, bias_value) in sparse_bias
-            ],
-            pin_memory=prefer_pinned(),
-            dtype=self._logit_dtype,
-        ).to(self._device, non_blocking=True)
+        # Commit only after all validations, allocations, and copies succeed.
+        for bias, bias_id, payload in uploaded:
+            self._bias_payloads[bias_id] = payload
+            self._bias_to_id[bias] = bias_id
+            self._id_to_bias[bias_id] = bias
+            self._total_entries += payload.length
+        if uploaded:
+            self._next_bias_id = next_bias_id
 
-        unique_biases_tensor_cuda.view(-1).scatter_(
-            dim=0,
-            index=unique_biases_flat_idx_cuda,
-            src=unique_biases_flat_values_cuda,
-        )
+        for req, seq_slot, bias_id in req_bias_ids:
+            self._bind_slot(seq_slot, req.py_request_id, bias_id)
 
-        self._flat_cache[bias_scatter_indices_cuda, :] = unique_biases_tensor_cuda[
-            bias_gather_indices_cuda, :
-        ]
-
-        for req in reqs_needing_update:
-            self._mark_cached(req)
+        self._evict_inactive_to_budget()
 
     def apply_bias(
         self,
@@ -621,71 +742,97 @@ class EmbeddingBiasCache:
         requests: list[LlmRequest],
         request_steps: torch.Tensor,
     ) -> None:
-        """Apply embedding bias (aka logit bias) to logits.
+        """Apply embedding bias (aka logit bias) to CUDA logits in place.
 
         Arguments:
         request_steps: Number of steps/tokens for each request.
-
-        Modifies logits in-place.
         """
-        # NB: Unfortunately, Torch provides no combination of torch.index_select (similar to
-        #     torch.Tensor.gather -- allows one-to-many mapping) and addition, analogous to how
-        #     torch.Tensor.scatter_add_ (and its variant torch.Tensor.index_add_ -- allows
-        #     many-to-one mapping) combine addition with torch.Tensor.scatter_.
-        #
-        #     Notwithstanding the previous point, there are two options:
-        #         (i)  materialize a permuted bias tensor with repeated consecutive rows via
-        #              torch.repeat_interleave and then use torch.Tensor.index_add_ (poor write
-        #              locality / risk of false sharing)
-        #        (ii)  materialize the correctly ordered bias tensor via torch.index_select and then
-        #              perform a masked addition (poor read locality for request batches randomly
-        #              mixing uniform and heterogeneous bias tensors, i.e., mixing slices with high
-        #              and low reuse).
-        #     Since read-caching is expected to help in typical cases, option (ii) is implemented here.
+        if not logits.is_cuda or logits.device != self._device:
+            raise ValueError(
+                f"EmbeddingBiasCache.apply_bias requires CUDA logits on {self._device}, "
+                f"got {logits.device}"
+            )
+        if logits.dtype != self._logit_dtype:
+            raise ValueError(f"Expected logits with dtype {self._logit_dtype}, got {logits.dtype}")
+        if logits.ndim != 2 or logits.size(-1) != self._vocab_size:
+            raise ValueError(
+                f"Expected logits with shape [rows, {self._vocab_size}], got {tuple(logits.shape)}"
+            )
 
-        if all(not req.py_embedding_bias for req in requests):
-            return
-
-        # Track which logits require logit bias application
-        request_steps_list = request_steps.tolist()
-        logits_bias_masks = [False] * logits.size(0)
-
-        # Source indices for bias application
-        bias_gather_indices: list[int] = []
-
-        # Collect bias information
-        #
-        # NB: the mask indexes rows of 'logits', not requests: a request contributes
+        # NB: row offsets index rows of 'logits', not requests: a request contributes
         #     'steps' consecutive rows (> 1 under speculative decoding), so the offset
         #     has to accumulate 'steps' rather than track the request index.
+        num_logit_rows = logits.size(0)
+        request_steps_list = request_steps.tolist()
+        biased_req_slots: list[tuple[LlmRequest, int]] = []
+        unbiased_slots: list[int] = []
+        row_indices: list[int] = []
+        row_slots: list[int] = []
+
         row_offset = 0
-        reqs_using_bias = []
-        for req, steps in zip(requests, request_steps_list):
+        for req, steps in zip(requests, request_steps_list, strict=True):
+            if steps < 0:
+                raise ValueError(f"Expected non-negative request steps, got {steps}")
             req_bias = req.py_embedding_bias
             if req_bias:
-                reqs_using_bias.append(req)
-                for j in range(row_offset, row_offset + steps):
-                    logits_bias_masks[j] = True
-                seq_slot = req.py_seq_slot
-                assert seq_slot is not None
-                bias_gather_indices.extend(repeat(seq_slot, steps))
+                seq_slot = self._validate_slot(req.py_seq_slot)
+                if steps > 0:
+                    if row_offset + steps > num_logit_rows:
+                        raise ValueError(
+                            f"Embedding bias rows [{row_offset}, {row_offset + steps}) "
+                            f"exceed logits height {num_logit_rows}"
+                        )
+                    biased_req_slots.append((req, seq_slot))
+                    for row_idx in range(row_offset, row_offset + steps):
+                        row_indices.append(row_idx)
+                        row_slots.append(seq_slot)
+            elif req.py_seq_slot is not None:
+                unbiased_slots.append(req.py_seq_slot)
             row_offset += steps
 
-        self._update(reqs_using_bias)
-        biases_by_slot_cuda = self._flat_cache  # indexed by seq_slot
+        for slot in unbiased_slots:
+            self.release_slot(slot)
 
-        bias_gather_indices_cuda = torch.tensor(
-            bias_gather_indices, pin_memory=prefer_pinned(), dtype=torch.int32
-        ).to(logits.device, non_blocking=True)
-        logits_bias_mask_cuda = torch.tensor(
-            logits_bias_masks, pin_memory=prefer_pinned(), dtype=torch.bool
-        ).to(logits.device, non_blocking=True)
+        if not row_indices:
+            return
 
-        Fusions.gather_masked_inplace_add(
-            summands_cuda=biases_by_slot_cuda,
-            summand_indices_cuda=bias_gather_indices_cuda,
-            output_cuda=logits,
-            output_mask_cuda=logits_bias_mask_cuda,
+        self._update(biased_req_slots)
+
+        row_lengths: list[int] = []
+        row_idx_ptrs: list[int] = []
+        row_val_ptrs: list[int] = []
+        unique_active_ids: set[int] = set()
+        max_bias_len = 0
+        for seq_slot in row_slots:
+            bias_id = self._slot_to_request[seq_slot][1]
+            unique_active_ids.add(bias_id)
+            payload = self._bias_payloads[bias_id]
+            row_lengths.append(payload.length)
+            row_idx_ptrs.append(payload.idx_ptr)
+            row_val_ptrs.append(payload.val_ptr)
+            if payload.length > max_bias_len:
+                max_bias_len = payload.length
+
+        meta_cuda = torch.tensor(
+            [row_indices, row_lengths, row_idx_ptrs, row_val_ptrs],
+            pin_memory=prefer_pinned(),
+            dtype=torch.int64,
+        ).to(logits.device, non_blocking=True)
+        # Record sampling-stream reads on every referenced payload so a later
+        # cross-stream release_slot (e.g., executor stream in PP mode) waits for
+        # this kernel before the caching allocator reuses the payload's memory.
+        current_stream = torch.cuda.current_stream(self._device)
+        for bias_id in unique_active_ids:
+            payload = self._bias_payloads[bias_id]
+            payload.indices.record_stream(current_stream)
+            payload.values.record_stream(current_stream)
+        apply_sparse_embedding_bias(
+            logits=logits,
+            row_indices=meta_cuda[0],
+            row_lengths=meta_cuda[1],
+            row_bias_idx_ptrs=meta_cuda[2],
+            row_bias_val_ptrs=meta_cuda[3],
+            max_bias_len=max_bias_len,
         )
 
 
