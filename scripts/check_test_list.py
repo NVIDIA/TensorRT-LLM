@@ -141,6 +141,33 @@ def _is_direct_unittest_wrapper_entry(line: str) -> bool:
     return os.path.normpath(file_part) == _UNITTEST_WRAPPER_FILE
 
 
+def _collect_bare_unittest_wrapper_errors(test_lists_dir: str) -> list[str]:
+    """Flag bare test_unittests.py entries that parse_test_entry ignores (no '::')."""
+    refs = []
+    for root, dirs, files in os.walk(test_lists_dir):
+        dirs.sort()
+        for fname in sorted(files):
+            if not (fname.endswith(".txt") or fname.endswith(".yml")):
+                continue
+            fpath = os.path.join(root, fname)
+            with open(fpath, encoding="utf-8") as f:
+                for lineno, line in enumerate(f, 1):
+                    if (parse_test_entry(line) is None
+                            and _is_direct_unittest_wrapper_entry(line)):
+                        refs.append(f"{fpath}:{lineno}")
+    if not refs:
+        return []
+    return [
+        "DIRECT UNITTEST WRAPPER ENTRY: {}\n"
+        "  Register unit tests via 'unittest/...' entries instead "
+        "of targeting {} directly.\n{}".format(
+            _UNITTEST_WRAPPER_FILE,
+            _UNITTEST_WRAPPER_FILE,
+            "\n".join(f"  -> {r}" for r in refs[:3]),
+        )
+    ]
+
+
 def _validate_unittest_wrapper_source(test_base_dir: str) -> list[str]:
     """Ensure test_unittests.py defines only the generic test_unittests_v2 runner."""
     wrapper_path = os.path.join(test_base_dir, _UNITTEST_WRAPPER_FILE)
@@ -699,6 +726,7 @@ def validate_test_lists(
 
     ast_cache = {}
     errors = _validate_unittest_wrapper_source(test_base_dir)
+    errors.extend(_collect_bare_unittest_wrapper_errors(test_lists_dir))
     # Active entries whose parametrize ID cannot be checked statically (runtime-
     # computed argvalues/ids). Collected for reporting/sweeping, not fatal by
     # default. Each item: (rel_path, class_name, func_name, param_id, reason,

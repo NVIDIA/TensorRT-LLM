@@ -914,6 +914,58 @@ def test_validate_rejects_direct_unittest_wrapper_entries_and_extra_tests(mod, t
     assert errors == []
 
 
+def test_validate_rejects_bare_unittest_wrapper_entries(mod, tmp_path):
+    lists_dir, base = _make_layout(
+        tmp_path,
+        "def test_ok(): pass\n",
+        ["test_sample.py::test_ok"],
+    )
+    l0_yml = Path(lists_dir) / "l0_sample.yml"
+    l0_yml.write_text(
+        "version: 0.0.1\n"
+        "l0_sample:\n"
+        "- condition: {}\n"
+        "  tests:\n"
+        "  - unittest/_torch/multi_gpu/test_csa2_tensor_parallel.py\n"
+        "  - test_unittests.py\n",
+        encoding="utf-8",
+    )
+    waives = Path(lists_dir) / "waives.txt"
+    waives.write_text("full:GB200/test_unittests.py SKIP (reason)\n", encoding="utf-8")
+
+    errors, _, _, _ = mod.validate_test_lists(lists_dir, base)
+    bare_errors = [e for e in errors if "DIRECT UNITTEST WRAPPER ENTRY: test_unittests.py\n" in e]
+    assert len(bare_errors) == 1
+    assert f"{l0_yml}:6" in bare_errors[0]
+    assert f"{waives}:1" in bare_errors[0]
+
+    # Parsed wrapper entries must not also trigger the bare-entry diagnostic.
+    l0_yml.write_text(
+        "version: 0.0.1\n"
+        "l0_sample:\n"
+        "- condition: {}\n"
+        "  tests:\n"
+        "  - test_unittests.py::test_custom\n",
+        encoding="utf-8",
+    )
+    waives.write_text("", encoding="utf-8")
+    errors, _, _, _ = mod.validate_test_lists(lists_dir, base)
+    assert not any("DIRECT UNITTEST WRAPPER ENTRY: test_unittests.py\n" in e for e in errors)
+    assert any("DIRECT UNITTEST WRAPPER ENTRY: test_unittests.py::test_custom" in e for e in errors)
+
+    # Ordinary unittest/... entries remain valid.
+    l0_yml.write_text(
+        "version: 0.0.1\n"
+        "l0_sample:\n"
+        "- condition: {}\n"
+        "  tests:\n"
+        "  - unittest/_torch/multi_gpu/test_csa2_tensor_parallel.py\n",
+        encoding="utf-8",
+    )
+    errors, _, _, _ = mod.validate_test_lists(lists_dir, base)
+    assert errors == []
+
+
 def test_list_test_db_names_rejects_direct_unittest_wrapper(mod, tmp_path):
     (tmp_path / "l0_a.yml").write_text(
         "version: 0.0.1\nl0_a:\n- condition: {}\n  tests:\n  - test_unittests.py::test_custom\n",

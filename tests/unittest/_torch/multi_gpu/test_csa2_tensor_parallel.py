@@ -15,13 +15,15 @@
 """Two-rank CSA2 and DeepSeek-V4.1 tensor-parallel unit tests.
 
 Run directly under pytest to spawn two local MPI workers, or under
-``mpirun -n 2 pytest ...`` to reuse the external two-rank communicator.
+``mpirun -n 2 pytest ...`` (or ``mpirun -n 4`` for the multi-rank indexer
+candidate test) to reuse the external MPI communicator.
 """
 
 import pickle
 import sys
 import traceback
 from collections.abc import Callable, Iterator
+from concurrent.futures import FIRST_EXCEPTION, wait
 from unittest.mock import patch
 
 import cloudpickle
@@ -40,6 +42,23 @@ MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCO
 pytestmark = pytest.mark.threadleak(enabled=False)
 
 _NATIVE_CSA2_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
+_WORKER_TIMEOUT_SECONDS = 300.0
+_PEER_DRAIN_GRACE_SECONDS = 5.0
+
+
+class _ManagedMpiPool:
+    """Module-scoped MPIPoolExecutor wrapper that avoids hanging teardown on a wedged peer."""
+
+    def __init__(self, executor: MPIPoolExecutor, num_workers: int) -> None:
+        self.executor = executor
+        self.num_workers = num_workers
+        self.broken = False
+        self._shutdown = False
+
+    def shutdown(self) -> None:
+        if not self._shutdown:
+            self._shutdown = True
+            self.executor.shutdown(wait=not self.broken, cancel_futures=self.broken)
 
 
 def _init_worker(paths: list[str]) -> None:
@@ -49,29 +68,34 @@ def _init_worker(paths: list[str]) -> None:
 
 
 @pytest.fixture(scope="module")
-def csa2_tp_executor() -> Iterator[MPIPoolExecutor | None]:
+def csa2_tp_executor() -> Iterator[_ManagedMpiPool | None]:
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     if mpi_world_size() > 1:
-        if mpi_world_size() != 2:
-            pytest.skip(f"Requires exactly two MPI ranks, got {mpi_world_size()}")
-        if torch.cuda.device_count() < 2:
-            pytest.skip(f"Requires at least 2 CUDA GPUs, got {torch.cuda.device_count()}")
+        world_size = mpi_world_size()
+        if world_size not in (2, 4):
+            pytest.skip(f"Requires two or four MPI ranks, got {world_size}")
+        if torch.cuda.device_count() < world_size:
+            pytest.skip(
+                f"Requires at least {world_size} CUDA GPUs, got {torch.cuda.device_count()}"
+            )
         torch.cuda.set_device(mpi_rank())
         yield None
         return
     if torch.cuda.device_count() < 2:
         pytest.skip(f"Requires at least 2 CUDA GPUs, got {torch.cuda.device_count()}")
-    with MPIPoolExecutor(
-        max_workers=2, initializer=_init_worker, initargs=(list(sys.path),)
-    ) as executor:
+    executor = MPIPoolExecutor(max_workers=2, initializer=_init_worker, initargs=(list(sys.path),))
+    pool = _ManagedMpiPool(executor, num_workers=2)
+    try:
         actual_num_workers = getattr(executor, "num_workers", 2)
         if actual_num_workers != 2:
             raise RuntimeError(
                 "MPIPoolExecutor worker count must match requested pool size: "
                 f"requested=2, reported={actual_num_workers}"
             )
-        yield executor
+        yield pool
+    finally:
+        pool.shutdown()
 
 
 def _run_worker(fn: Callable[..., None], *args: object) -> None:
@@ -85,17 +109,29 @@ def _run_worker(fn: Callable[..., None], *args: object) -> None:
         raise
 
 
-def _run_on_two_ranks(
-    executor: MPIPoolExecutor | None,
+def _run_on_ranks(
+    pool: _ManagedMpiPool | None,
     fn: Callable[..., None],
     *args: object,
 ) -> None:
-    if executor is None:
+    if pool is None:
         _run_worker(fn, *args)
         return
-    futures = [executor.submit(_run_worker, fn, *args) for _ in range(2)]
+    if pool.broken:
+        pytest.fail("MPI worker pool is unusable after an earlier worker hang or timeout")
+    futures = [pool.executor.submit(_run_worker, fn, *args) for _ in range(pool.num_workers)]
+    done, pending = wait(futures, timeout=_WORKER_TIMEOUT_SECONDS, return_when=FIRST_EXCEPTION)
+    if pending and done:
+        # Wait briefly for a peer finishing independently, but do not block forever on a wedged collective.
+        extra_done, pending = wait(pending, timeout=_PEER_DRAIN_GRACE_SECONDS)
+        done |= extra_done
+    if pending:
+        pool.broken = True
+        pool.shutdown()
     first_error: BaseException | None = None
     for future in futures:
+        if future not in done:
+            continue
         try:
             future.result()
         except BaseException as exc:
@@ -103,11 +139,40 @@ def _run_on_two_ranks(
                 first_error = exc
     if first_error is not None:
         raise first_error
+    if pending:
+        raise TimeoutError(f"MPI workers did not complete within {_WORKER_TIMEOUT_SECONDS:.0f}s")
 
 
-def _require_native_csa2_sm() -> None:
-    if torch.cuda.get_device_capability() not in _NATIVE_CSA2_CAPABILITIES:
-        pytest.skip("Native MXFP8 projections require SM100/SM103/SM107")
+def _skip_if_any_rank(pool: _ManagedMpiPool | None, reason: str | None) -> None:
+    """Agree on skip-or-run across all ranks before entering any collective."""
+    if pool is None:
+        reasons = [item for item in mpi_comm().allgather(reason) if item is not None]
+        if reasons:
+            pytest.skip(reasons[0])
+    elif reason is not None:
+        pytest.skip(reason)
+
+
+def _all_assigned_devices_match(
+    pool: _ManagedMpiPool | None,
+    predicate: Callable[[tuple[int, int]], bool],
+) -> bool:
+    if pool is None:
+        return predicate(torch.cuda.get_device_capability(mpi_rank()))
+    return all(predicate(torch.cuda.get_device_capability(dev)) for dev in range(pool.num_workers))
+
+
+def _require_two_ranks(pool: _ManagedMpiPool | None) -> None:
+    if pool is None and mpi_world_size() != 2:
+        pytest.skip(f"Requires exactly two MPI ranks, got {mpi_world_size()}")
+
+
+def _require_native_csa2_sm(pool: _ManagedMpiPool | None) -> None:
+    supported = _all_assigned_devices_match(pool, lambda cap: cap in _NATIVE_CSA2_CAPABILITIES)
+    _skip_if_any_rank(
+        pool,
+        None if supported else "Native MXFP8 projections require SM100/SM103/SM107",
+    )
 
 
 @torch.inference_mode()
@@ -394,19 +459,21 @@ def _run_attention_adapter_preserves_model_allreduce_strategy(strategy: str) -> 
 @skip_pre_blackwell
 @pytest.mark.parametrize("quantization", ["bf16", "mxfp8"])
 def test_two_rank_module_projection_parity(
-    csa2_tp_executor: MPIPoolExecutor | None, quantization: str
+    csa2_tp_executor: _ManagedMpiPool | None, quantization: str
 ) -> None:
-    _require_native_csa2_sm()
-    _run_on_two_ranks(csa2_tp_executor, _run_two_rank_module_projection_parity, quantization)
+    _require_two_ranks(csa2_tp_executor)
+    _require_native_csa2_sm(csa2_tp_executor)
+    _run_on_ranks(csa2_tp_executor, _run_two_rank_module_projection_parity, quantization)
 
 
 @skip_pre_blackwell
 @pytest.mark.parametrize("strategy", [None, "NCCL"], ids=["default-auto", "explicit-nccl"])
 def test_tp_output_projection_uses_requested_allreduce_strategy(
-    csa2_tp_executor: MPIPoolExecutor | None, strategy: str | None
+    csa2_tp_executor: _ManagedMpiPool | None, strategy: str | None
 ) -> None:
-    _require_native_csa2_sm()
-    _run_on_two_ranks(
+    _require_two_ranks(csa2_tp_executor)
+    _require_native_csa2_sm(csa2_tp_executor)
+    _run_on_ranks(
         csa2_tp_executor,
         _run_tp_output_projection_uses_requested_allreduce_strategy,
         strategy,
@@ -419,16 +486,20 @@ def test_tp_output_projection_uses_requested_allreduce_strategy(
 @pytest.mark.parametrize("chunk_size", [16, 2])
 @pytest.mark.parametrize("mixed", [False, True])
 def test_multi_rank_candidate_publication_and_reindex(
-    csa2_tp_executor: MPIPoolExecutor | None,
+    csa2_tp_executor: _ManagedMpiPool | None,
     count: int,
     chunk_size: int,
     mixed: bool,
 ) -> None:
     from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import _HAS_SPARSE_MQA_LOGITS
 
-    if torch.cuda.get_device_capability()[0] != 10 or not _HAS_SPARSE_MQA_LOGITS:
-        pytest.skip("DeepGEMM sparse MQA logits required")
-    _run_on_two_ranks(
+    sm100_family = _all_assigned_devices_match(csa2_tp_executor, lambda cap: cap[0] == 10)
+    _skip_if_any_rank(
+        csa2_tp_executor,
+        None if sm100_family else "DeepGEMM sparse MQA logits require SM100 family",
+    )
+    assert _HAS_SPARSE_MQA_LOGITS, "DeepGEMM sparse MQA logits required on SM100 family"
+    _run_on_ranks(
         csa2_tp_executor,
         _run_multi_rank_candidate_publication_and_reindex,
         count,
@@ -440,9 +511,10 @@ def test_multi_rank_candidate_publication_and_reindex(
 @skip_pre_blackwell
 @pytest.mark.parametrize("strategy", ["AUTO", "NCCL"])
 def test_attention_adapter_preserves_model_allreduce_strategy(
-    csa2_tp_executor: MPIPoolExecutor | None, strategy: str
+    csa2_tp_executor: _ManagedMpiPool | None, strategy: str
 ) -> None:
-    _run_on_two_ranks(
+    _require_two_ranks(csa2_tp_executor)
+    _run_on_ranks(
         csa2_tp_executor,
         _run_attention_adapter_preserves_model_allreduce_strategy,
         strategy,
