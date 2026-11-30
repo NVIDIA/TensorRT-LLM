@@ -20,6 +20,7 @@ from tensorrt_llm._torch.models.modeling_multimodal_utils import (
 from tensorrt_llm._torch.modules.multi_stream_utils import _record_stream
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.inputs.multimodal import get_multimodal_item_metadata
+from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.models.modeling_qwen2vl import Qwen2VLInputProcessorBase
@@ -335,6 +336,8 @@ def _check_item_order(grids, metadata, data, merge_unit: int) -> int:
                 f"item_refs entry {entry!r} must be a (modality, index) pair"
             ) from error
         if modality not in grids:
+            if modality not in MEDIA_MODALITIES:
+                raise ValueError(f"item_refs names an unknown media modality {modality!r}")
             if modality in _MEDIA_KEYS or data.get(modality) is None:
                 raise ValueError(
                     f"item_refs names {modality!r} but the request has no {modality} payload"

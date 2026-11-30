@@ -895,6 +895,30 @@ def test_qwen3vl_cache_and_scheduler_require_local_encoder(local_encoder):
     assert model.encoder_cache_active == local_encoder
 
 
+@pytest.mark.cpu_only
+def test_qwen4_exp_admission_rejects_non_media_item_refs():
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp._vision import _validate_request
+
+    tower = SimpleNamespace(merge=2, pixel_width=1, dtype=torch.float32)
+    data = {
+        "image": {"pixel_values": torch.zeros(4, 1), "image_grid_thw": torch.tensor([[1, 2, 2]])},
+        "mrope_config": {"mrope_position_ids": torch.zeros(3, 1, 2)},
+        "multimodal_embed_mask_cumsum": torch.tensor([1, 1]),
+        MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
+            [("image", 0)], output_embedding_lengths=[1]
+        ),
+    }
+    request = SimpleNamespace(py_multimodal_data=data, prompt_len=2)
+    _validate_request(tower, request, max_patches=4)
+
+    data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+        [("image", 0), ("mrope_config", 0)], output_embedding_lengths=[1, 1]
+    )
+    data["multimodal_embed_mask_cumsum"] = torch.tensor([1, 2])
+    with pytest.raises(ValueError, match="item_refs.*'mrope_config'"):
+        _validate_request(tower, request, max_patches=4)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_qwen3vl_deepstack_fusion_reuses_registered_buffer():
     hidden_size = 4
