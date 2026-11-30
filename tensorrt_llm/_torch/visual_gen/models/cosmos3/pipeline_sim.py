@@ -40,7 +40,11 @@ from tensorrt_llm.math_utils import ceil_div
 from ...cache import BlockCausalKVCacheManager, RolloutSpec
 from ...cuda_graph_runner import CUDAGraphRunner, CUDAGraphRunnerConfig
 from ...pipeline_registry import register_pipeline
-from ...utils import make_noise_generator, postprocess_video_tensor
+from ...utils import (
+    make_noise_generator,
+    postprocess_video_tensor,
+    synchronize_media_prepare_status,
+)
 from ..wan.vae_loader import load_wino_vae
 from .action import (
     ACTION_MODE_FORWARD_DYNAMICS,
@@ -971,30 +975,43 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         Hp, Wp, _, _ = tf._pad_to_patch_size(H, W)
         A = sim.action_tokens_per_frame
         tokens_per_frame = A + Hp * Wp
-        if self._is_warmup and not self._pool_settled:
-            self._fit_measuring_pool(tokens_per_frame, prepared.video_latents.shape[2])
-        kv_cache = self._kv_cache_manager()
-        history_frames = self._history_frames_for(tokens_per_frame)
         text_len = cond_ids.shape[1]
         if text_len > sim.text_cache_max_len:
             raise ValueError(
                 f"prompt of {text_len} tokens exceeds the checkpoint's text cache of "
                 f"{sim.text_cache_max_len} tokens"
             )
-        given_frames: tuple[int, ...] = ()
-        if prepared.velocity_mask is not None and prepared.condition_latents is not None:
-            # The frames a request with a first frame gives, by its action mode.
-            given_frames = tuple(
-                vision_condition_indexes(
-                    request.action_mode, request.num_frames, self.vae_scale_factor_temporal
+        if self._is_warmup and not self._pool_settled:
+            self._fit_measuring_pool(tokens_per_frame, prepared.video_latents.shape[2])
+        # Building the pool and opening the cache can fail on one rank alone (out of
+        # memory); the ranks agree on the outcome before the prompt tower's collectives.
+        kv_cache = None
+        setup_error: Optional[Exception] = None
+        try:
+            kv_cache = self._kv_cache_manager()
+            history_frames = self._history_frames_for(tokens_per_frame)
+            given_frames: tuple[int, ...] = ()
+            if prepared.velocity_mask is not None and prepared.condition_latents is not None:
+                # The frames a request with a first frame gives, by its action mode.
+                given_frames = tuple(
+                    vision_condition_indexes(
+                        request.action_mode, request.num_frames, self.vae_scale_factor_temporal
+                    )
                 )
+            steps = self._step_schedule(request)
+            kv_cache.open(
+                self._rollout_spec(history_frames, tokens_per_frame),
+                pin_tokens=text_len + sim.sink_frames * tokens_per_frame,
             )
-        steps = self._step_schedule(request)
+        except Exception as error:
+            setup_error = error
+        try:
+            synchronize_media_prepare_status(setup_error)
+        except Exception:
+            if kv_cache is not None and kv_cache.is_open:
+                kv_cache.close()
+            raise
         offload = self.offloader.context_if_requested
-        kv_cache.open(
-            self._rollout_spec(history_frames, tokens_per_frame),
-            pin_tokens=text_len + sim.sink_frames * tokens_per_frame,
-        )
         try:
             # The text tower runs over the whole text cache for every prompt: one
             # shape, so nothing about it is set up inside a request.
@@ -1117,7 +1134,15 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             )
         A = sim.action_tokens_per_frame
         self.transformer.reset_cache()
-        action_hidden = self._sim_action_hidden(prepared, num_latent_frames, A)
+        # A rank whose action rows fail (out of memory) must not leave the others in the
+        # next collective: the ranks agree on the outcome first.
+        action_hidden = None
+        setup_error: Optional[Exception] = None
+        try:
+            action_hidden = self._sim_action_hidden(prepared, num_latent_frames, A)
+        except Exception as error:
+            setup_error = error
+        synchronize_media_prepare_status(setup_error)
         timer.mark_denoise_start()
         ro = self._rollout_begin(
             request, prepared, cond_ids=cond_ids, seed=generator.initial_seed()
