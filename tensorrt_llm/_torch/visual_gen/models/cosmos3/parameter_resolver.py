@@ -253,6 +253,22 @@ class Cosmos3Embodiment:
     """Values per action row; ``None`` where the checkpoint does not say."""
 
 
+def _whole_number(value: Any, name: str, where: str, *, minimum: int) -> int:
+    """``value`` as an int of at least ``minimum``. An integral float (as some JSON
+    writers emit) is accepted; a fraction, a bool or anything else is refused."""
+    whole = (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and float(value).is_integer()
+    )
+    if not whole or int(value) < minimum:
+        raise ValueError(
+            f"Cosmos3 config: {name} ({where}) must be a whole number of at least {minimum}, "
+            f"got {value!r}."
+        )
+    return int(value)
+
+
 def _check_window(inference_size: Optional[int], sink_frames: int) -> None:
     if inference_size is None:
         if sink_frames:
@@ -307,8 +323,17 @@ class Cosmos3RolloutSettings:
         """These settings with ``inference_size`` and ``sink_frames`` in place of the
         checkpoint's; ``None`` keeps the checkpoint's value. Raises when the sinks do
         not fit the window."""
-        size = self.inference_size if inference_size is None else int(inference_size)
-        sinks = self.sink_frames if sink_frames is None else int(sink_frames)
+        where = "pipeline_config"
+        size = (
+            self.inference_size
+            if inference_size is None
+            else _whole_number(inference_size, "kv_cache_inference_size", where, minimum=1)
+        )
+        sinks = (
+            self.sink_frames
+            if sink_frames is None
+            else _whole_number(sink_frames, "attention_sink_size", where, minimum=0)
+        )
         _check_window(size, sinks)
         return replace(self, inference_size=size, sink_frames=sinks)
 
@@ -488,10 +513,10 @@ def _resolve_rollout(
         resolved[name] = r
         return r.value
 
-    if fixed_sigmas is None:
+    if not fixed_sigmas:
         raise ValueError(
             "Cosmos3 config: a Sim checkpoint needs its fixed denoising schedule, "
-            "fixed_step_sampler_config.t_list; none is declared."
+            "fixed_step_sampler_config.t_list; none is declared, or it is empty."
         )
     conditioning = (TRANSFORMER_FILE, CHECKPOINT_FILE)
     text_cache = read(
@@ -534,12 +559,10 @@ def _resolve_rollout(
         *_rollout_keys("video_temporal_causal", *_ROLLOUT_FILES),
         conflict=Conflict.ERROR,
     )
-    sinks = int(
-        read(
-            "rollout.sink_frames",
-            f"{CONFIG_FILE}:model.config.attention_sink_size",
-            *_rollout_keys("sink_frames", *_ROLLOUT_FILES),
-        )
+    sinks = read(
+        "rollout.sink_frames",
+        f"{CONFIG_FILE}:model.config.attention_sink_size",
+        *_rollout_keys("sink_frames", *_ROLLOUT_FILES),
     )
     # The training config's size and the block's window are the same quantity: the
     # frames a frame attends to, counting the sinks and the frame itself. A null in
@@ -562,24 +585,32 @@ def _resolve_rollout(
                 "Cosmos3 config: cannot resolve rollout.inference_size; the checkpoint "
                 "declares neither kv_cache_inference_size nor window_frames."
             )
-        size = None if window is None else int(window)
+        size = window
         resolved["rollout.inference_size"] = Resolved(
             size, CHECKPOINT, resolved["rollout.window_frames"].where
         )
 
-    if not causal:
+    def where(name: str) -> str:
+        return resolved[name].where
+
+    if causal is not True:
         raise ValueError(
-            "Cosmos3 config: a Sim checkpoint must declare video_temporal_causal; "
-            "this one declares it false."
+            "Cosmos3 config: a Sim checkpoint must declare video_temporal_causal true; "
+            f"this one declares {causal!r} ({where('rollout.video_temporal_causal')})."
         )
-    for name, value in (
-        ("rollout.chunk_frames", chunk_frames),
-        ("rollout.text_cache_max_len", text_cache),
-        ("rollout.action_tokens_per_frame", action_rows),
-    ):
-        if int(value) <= 0:
-            raise ValueError(f"Cosmos3 config: {name} must be positive, got {value}.")
-    chunk_frames = int(chunk_frames)
+    chunk_frames, text_cache, action_rows = (
+        _whole_number(value, name, where(name), minimum=1)
+        for name, value in (
+            ("rollout.chunk_frames", chunk_frames),
+            ("rollout.text_cache_max_len", text_cache),
+            ("rollout.action_tokens_per_frame", action_rows),
+        )
+    )
+    sinks = _whole_number(sinks, "rollout.sink_frames", where("rollout.sink_frames"), minimum=0)
+    if size is not None:
+        size = _whole_number(
+            size, "rollout.inference_size", where("rollout.inference_size"), minimum=1
+        )
     # A request carries one action row per pixel frame after the first, and the rotary
     # positions place a frame's rows on the pixel frames that lead into it.
     compression = resolved["vae.temporal_compression"]
@@ -595,13 +626,19 @@ def _resolve_rollout(
     reference = (1, chunk_frames)
     if partition is None:
         resolved["rollout.chunk_partition"] = Resolved(reference, DEFAULT, "reference rollout")
-    elif tuple(int(n) for n in partition) != reference:
+    elif (
+        not isinstance(partition, (list, tuple))
+        or tuple(
+            _whole_number(n, "rollout.chunk_partition", where("rollout.chunk_partition"), minimum=1)
+            for n in partition
+        )
+        != reference
+    ):
         raise ValueError(
-            f"Cosmos3 config: rollout.chunk_partition {list(partition)} from "
+            f"Cosmos3 config: rollout.chunk_partition {partition!r} from "
             f"{resolved['rollout.chunk_partition'].where} differs from the reference "
             f"rollout's [1, {chunk_frames}, ...]."
         )
-    size = None if size is None else int(size)
     _check_window(size, sinks)
 
     embodiments = {}
@@ -611,9 +648,14 @@ def _resolve_rollout(
         if width is None:
             width = spec.get("raw_action_dim", input_action_dim)
         domain_id = spec.get("domain_id")
+        source = f"{name!r} in {where('rollout.embodiments')}"
         embodiments[str(name).lower()] = Cosmos3Embodiment(
-            domain_id=None if domain_id is None else int(domain_id),
-            action_dim=None if width is None else int(width),
+            domain_id=None
+            if domain_id is None
+            else _whole_number(domain_id, "embodiment domain_id", source, minimum=0),
+            action_dim=None
+            if width is None
+            else _whole_number(width, "embodiment action width", source, minimum=1),
         )
     # A request that names no embodiment is projected with the default's weights, so
     # the default must be an embodiment with a domain id.
@@ -634,8 +676,8 @@ def _resolve_rollout(
         chunk_frames=chunk_frames,
         inference_size=size,
         sink_frames=sinks,
-        text_cache_max_len=int(text_cache),
-        action_tokens_per_frame=int(action_rows),
+        text_cache_max_len=text_cache,
+        action_tokens_per_frame=action_rows,
         embodiments=embodiments,
         default_embodiment=default_embodiment,
         resolution=None if resolution is None else str(resolution),

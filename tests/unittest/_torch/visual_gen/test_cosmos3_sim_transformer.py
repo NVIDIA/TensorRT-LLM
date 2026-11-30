@@ -26,6 +26,7 @@ os.environ["TLLM_DISABLE_MPI"] = "1"
 
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -43,6 +44,7 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3 import pipeline_sim
 from tensorrt_llm._torch.visual_gen.models.cosmos3.parameter_resolver import SIM_CONFIG_KEY
 from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3 import (
     _COSMOS3_DEFAULT_OFFLOAD_STAGES,
+    Cosmos3OmniMoTPipeline,
     _PreparedLatents,
 )
 from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_sim import (
@@ -621,9 +623,18 @@ def chunk_noise(model, seed, f0, f1):
     return generator, randn_tensor(shape, generator=generator, device=DEVICE, dtype=DTYPE)
 
 
-def run_request(pipe, num_latent_frames, seed, conditioned_first_frame=False, text_len=TEXT_LEN):
-    """One request through the chunk loop of ``pipe``; the K/V pool stays resident for
-    the next one. Returns the denoised latents, the latents the request arrived with
+def run_request(
+    pipe,
+    num_latent_frames,
+    seed,
+    conditioned_first_frame=False,
+    text_len=TEXT_LEN,
+    generic_preparation=None,
+):
+    """One request through the Sim request preparation and the chunk loop of ``pipe``;
+    the K/V pool stays resident for the next one. The generic preparation (decoding and
+    encoding the inputs) is replaced by the latents built here, handed over by
+    ``generic_preparation(prepared)`` when given. Returns the denoised latents, the latents the request arrived with
     and a record of the request: the noise its chunks started from, laid out as the
     clip, the K/V cache's state after the rollout and the video the pipeline decodes
     when it has a VAE."""
@@ -658,7 +669,19 @@ def run_request(pipe, num_latent_frames, seed, conditioned_first_frame=False, te
         num_frames=(num_latent_frames - 1) * VAE_TEMPORAL + 1,
         height=H * VAE_SPATIAL,
         width=W * VAE_SPATIAL,
+        do_action=conditioned_first_frame,
+        action_row_domain_ids=None,
+        domain_id=REQUEST_DOMAIN,
+        domain_name=None,
     )
+    built = prepared
+    handover = generic_preparation or (lambda prepared: prepared)
+    with patch.object(
+        Cosmos3OmniMoTPipeline,
+        "_prepare_request_latents",
+        lambda self, request, **kwargs: handover(built),
+    ):
+        prepared = pipe._prepare_request_latents(request)
     # The Sim pipeline tokenizes without padding.
     text_ids, text_mask = (t[:, :text_len] for t in prompt(text_len))
     # The chunks as the rollout produces them: the request's latents, whether or not the

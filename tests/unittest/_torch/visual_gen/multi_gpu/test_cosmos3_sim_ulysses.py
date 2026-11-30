@@ -24,8 +24,9 @@ finished chunk on GPU 1 and returns the video of the latents it generated. The
 decoder it puts there, WinoVae, gives on GPU 1 the frames it gives on GPU 0 while
 GPU 0 stays the process's current device.
 
-A request whose setup fails on one rank alone (out of memory while building its action
-rows, sizing the K/V pool on first use, or building and opening the K/V cache) fails on every rank, and the next
+A request whose setup fails on one rank alone (out of memory while preparing its latents,
+building its action rows, sizing the K/V pool on first use, or building and opening the
+K/V cache) fails on every rank, and the next
 request is served: no rank is left waiting in a collective of the other.
 """
 
@@ -138,7 +139,10 @@ def _setup_failure_worker(rank, world_size, port, where):
 
             return failing
 
-        if where == "action rows":
+        preparation = None
+        if where == "generic preparation":
+            preparation = fail_once_on_rank_1(lambda prepared: prepared)
+        elif where == "action rows":
             pipe._sim_action_hidden = fail_once_on_rank_1(pipe._sim_action_hidden)
         elif where == "pool sizing":
             # The free-memory query of the first request's pool sizing.
@@ -154,7 +158,7 @@ def _setup_failure_worker(rank, world_size, port, where):
             pipe._kv_cache_manager = build_and_fail_open
         try:
             with pytest.raises(MemoryError) as raised:
-                helpers.run_request(pipe, 5, seed=21)
+                helpers.run_request(pipe, 5, seed=21, generic_preparation=preparation)
             message = str(raised.value)
             assert (
                 message == "injected out of memory"
@@ -170,7 +174,9 @@ def _setup_failure_worker(rank, world_size, port, where):
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("where", ["action rows", "pool sizing", "cache open"])
+@pytest.mark.parametrize(
+    "where", ["generic preparation", "action rows", "pool sizing", "cache open"]
+)
 def test_setup_failure_on_one_rank_fails_the_request_on_every_rank(where):
     from ._visual_gen_dist_utils import spawn_with_retry
 

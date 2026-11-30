@@ -312,12 +312,73 @@ class TestSim:
         with pytest.raises(ValueError, match="reference rollout"):
             _resolve(tmp_path, files)
 
+    def test_partition_that_is_not_a_list_is_refused(self, tmp_path):
+        files = _sim_files()
+        files[CHECKPOINT_FILE][SIM_CONFIG_KEY]["chunk_partition"] = 2
+        with pytest.raises(ValueError, match="rollout.chunk_partition 2 from"):
+            _resolve(tmp_path, files)
+
+    def test_empty_fixed_schedule_is_refused(self, tmp_path):
+        """An empty t_list is no schedule: refused when the checkpoint is read, not by
+        the scheduler after the weights have loaded."""
+        files = _sim_files(fixed_step_sampler_config={"t_list": []})
+        files[SCHEDULER_FILE]["fixed_step_sampler_config"]["t_list"] = []
+        with pytest.raises(ValueError, match="t_list; none is declared, or it is empty"):
+            _resolve(tmp_path, files)
+
     def test_missing_partition_follows_the_reference_rollout(self, tmp_path):
         files = _sim_files()
         del files[CHECKPOINT_FILE][SIM_CONFIG_KEY]["chunk_partition"]
         cfg = _resolve(tmp_path, files)
         assert tuple(cfg.resolved["rollout.chunk_partition"].value) == (1, 2)
         assert cfg.resolved["rollout.chunk_partition"].source == "default (reference rollout)"
+
+    @pytest.mark.parametrize(
+        "override, field",
+        [
+            ({"chunk_size": 2.5}, "rollout.chunk_frames"),
+            ({"chunk_size": True}, "rollout.chunk_frames"),
+            ({"text_cache_max_len": 0}, "rollout.text_cache_max_len"),
+            ({"sink_frames": -1}, "rollout.sink_frames"),
+            ({"window_frames": 64.5}, "rollout.inference_size"),
+            (
+                {
+                    "conditioning": dict(
+                        SIM_CONDITIONING, embodiments={"agibotworld": {"domain_id": -1}}
+                    )
+                },
+                "embodiment domain_id",
+            ),
+            (
+                {
+                    "conditioning": dict(
+                        SIM_CONDITIONING,
+                        embodiments={"agibotworld": {"domain_id": 15, "input_action_dim": 1.5}},
+                    )
+                },
+                "embodiment action width",
+            ),
+        ],
+    )
+    def test_rollout_counts_must_be_whole_numbers(self, tmp_path, override, field):
+        """A fraction, a bool or a value below the field's minimum is refused with the
+        field's name, not truncated."""
+        files = _sim_files(**override)
+        files[CHECKPOINT_FILE][SIM_CONFIG_KEY].pop("text_cache_max_len")
+        files[MODEL_INDEX_FILE][f"_{SIM_CONFIG_KEY}"].pop("text_cache_max_len")
+        with pytest.raises(ValueError, match=f"{field} .* must be a whole number"):
+            _resolve(tmp_path, files)
+
+    def test_integral_floats_are_whole_numbers(self, tmp_path):
+        rollout = _resolve(tmp_path, _sim_files(chunk_size=2.0, sink_frames=0.0)).rollout
+        assert (rollout.chunk_frames, rollout.sink_frames) == (2, 0)
+        assert isinstance(rollout.chunk_frames, int)
+
+    @pytest.mark.parametrize("causal", [False, "false", "true", 1, None])
+    def test_causal_flag_must_be_true(self, tmp_path, causal):
+        files = _sim_files(video_temporal_causal=causal)
+        with pytest.raises(ValueError, match="video_temporal_causal"):
+            _resolve(tmp_path, files)
 
     def test_window_overrides_full_history(self, tmp_path):
         """The reference recipe: 64 frames counting 8 sinks and the frame itself."""

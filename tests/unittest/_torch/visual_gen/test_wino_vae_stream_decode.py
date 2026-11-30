@@ -297,8 +297,8 @@ def test_start_and_decode_reject_an_open_clip() -> None:
 
 
 def test_rejected_step_leaves_the_clip_as_it_was(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Latents a step refuses (wrong length, dtype or frame size, or a shard set on the
-    model) do not disturb the clip: the steps around them give the whole-clip decode."""
+    """Latents a step refuses (wrong length, shape, dtype or frame size, or a shard set
+    on the model) do not disturb the clip: the steps around them give the whole-clip decode."""
     vae = _model(identity_post_quant=True)
     latents = _latents(3)
     with torch.inference_mode():
@@ -306,6 +306,16 @@ def test_rejected_step_leaves_the_clip_as_it_was(monkeypatch: pytest.MonkeyPatch
         vae.decode_stream_start()
         with pytest.raises(ValueError, match="one latent frame"):
             vae.decode_stream_step(latents)
+        # A wrong channel count, an empty batch or frame, or a 4-D tensor is refused
+        # before the clip is touched, on the first step as on later ones.
+        for bad in (
+            latents[:, :-1, :1],
+            latents[:0, :, :1],
+            latents[:, :, :1, :0],
+            latents[:, :, 0],
+        ):
+            with pytest.raises(ValueError, match="takes latents"):
+                vae.decode_stream_step(bad)
         with pytest.raises(TypeError, match="bf16"):
             vae.decode_stream_step(latents[:, :, :1].float())
         parts = [vae.decode_stream_step(latents[:, :, :1])]
