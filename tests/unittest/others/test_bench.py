@@ -433,18 +433,19 @@ def _perf_item(rid, num_out, decoding_iteration):
 
 
 @pytest.mark.parametrize(
-    ("mode", "attention_dp", "autotune", "moe_option", "expected"),
+    ("mode", "attention_dp", "autotune", "moe_option", "kv_cache_dtype", "expected"),
     [
-        ("auto", True, False, "backend: MEGAMOE_CUTEDSL", QuantAlgo.NVFP4),
-        ("require", True, False, "backend: MEGAMOE_CUTEDSL", QuantAlgo.NVFP4),
-        ("auto", False, False, "backend: MEGAMOE_CUTEDSL", QuantAlgo.FP8),
-        ("auto", True, True, "backend: MEGAMOE_CUTEDSL", QuantAlgo.FP8),
-        ("off", True, False, "backend: MEGAMOE_CUTEDSL", QuantAlgo.FP8),
-        ("auto", True, False, "tactic: cutlass", QuantAlgo.FP8),
+        ("auto", True, False, "backend: MEGAMOE_CUTEDSL", "nvfp4", QuantAlgo.NVFP4),
+        ("require", True, False, "backend: MEGAMOE_CUTEDSL", "nvfp4", QuantAlgo.NVFP4),
+        ("auto", False, False, "backend: MEGAMOE_CUTEDSL", "nvfp4", QuantAlgo.FP8),
+        ("auto", True, True, "backend: MEGAMOE_CUTEDSL", "nvfp4", QuantAlgo.FP8),
+        ("off", True, False, "backend: MEGAMOE_CUTEDSL", "nvfp4", QuantAlgo.FP8),
+        ("auto", True, False, "tactic: cutlass", "nvfp4", QuantAlgo.FP8),
+        ("auto", True, False, "backend: MEGAMOE_CUTEDSL", "auto", QuantAlgo.NVFP4),
     ],
 )
 def test_bench_kv_cache_quant_uses_modeling_v2_target(
-    tmp_path, monkeypatch, mode, attention_dp, autotune, moe_option, expected
+    tmp_path, monkeypatch, mode, attention_dp, autotune, moe_option, kv_cache_dtype, expected
 ):
     """Automatic sizing uses the same target and effective KV dtype as the engine."""
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -460,7 +461,7 @@ def test_bench_kv_cache_quant_uses_modeling_v2_target(
         assert capability == (10, 7)
         assert config.mapping.tp_size == config.mapping.moe_ep_size == 4
         assert config.moe_backend == llm_args.moe_config.backend
-        assert llm_args.kv_cache_config.dtype == "nvfp4"
+        assert llm_args.kv_cache_config.dtype == kv_cache_dtype
         if not config.mapping.enable_attention_dp:
             raise _router_index.NoTarget("requires attention DP")
         if os.environ.get("MEGAMOE_TACTIC_AUTOTUNE") == "1":
@@ -476,7 +477,10 @@ def test_bench_kv_cache_quant_uses_modeling_v2_target(
             pretrained_config=SimpleNamespace(
                 architectures=["BenchTestArchitecture"], torch_dtype=torch.bfloat16
             ),
-            quant_config=QuantConfig(quant_algo=QuantAlgo.NVFP4),
+            quant_config=QuantConfig(
+                quant_algo=QuantAlgo.NVFP4,
+                kv_cache_quant_algo=QuantAlgo.NVFP4 if kv_cache_dtype == "auto" else None,
+            ),
             **kwargs,
         )
 
@@ -502,7 +506,7 @@ def test_bench_kv_cache_quant_uses_modeling_v2_target(
     yaml_options = tmp_path / "extra.yaml"
     yaml_options.write_text(
         f"modeling_v2: '{mode}'\nenable_attention_dp: {str(attention_dp).lower()}\n"
-        f"moe_config: {{{moe_option}}}\nkv_cache_config: {{dtype: nvfp4}}\n"
+        f"moe_config: {{{moe_option}}}\nkv_cache_config: {{dtype: {kv_cache_dtype}}}\n"
         "tensor_parallel_size: 2\nmoe_expert_parallel_size: 2\n"
         f"env_overrides: {{MEGAMOE_TACTIC_AUTOTUNE: '{int(autotune)}'}}\n"
     )
