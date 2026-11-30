@@ -16,7 +16,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 _Kind = Literal["swa", "swa_fp8", "main", "main_fp8"]
-_Probe = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], None]
+# A compiled probe takes (pool, indices, output); TVM-FFI supplies the current stream.
+_Probe = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None]
 _POOL_LAYOUTS = [
     pytest.param("swa", 528, id="swa-compact"),
     pytest.param("swa", 609, id="swa-odd-stride"),
