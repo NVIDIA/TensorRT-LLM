@@ -40,7 +40,7 @@ The curated recipes under `examples/configs/curated/` hold the qualified
 configuration: the NVFP4 target with the DFlash2 drafter and FP8 target/draft KV
 caches, aggregated (`beam-nvfp4-dflash2-fp8kv-aggregated.yaml`) or disaggregated
 (`beam-nvfp4-dflash2-fp8kv-disagg-ctx.yaml` and `-disagg-gen.yaml`). The
-[deployment guide](../../../../../../docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md)
+[deployment guide](../../../../../docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md)
 gives their inputs, limits, launch, request, verification and shutdown steps, and
 the equivalent `LLM()` example. Aggregated, after replacing `<DRAFTER_CHECKPOINT>`
 in a copy of the recipe:
@@ -75,10 +75,9 @@ particular response or token length.
 The recipes reach this target through TensorRT LLM's shared registries:
 
 - `checkpoint_format: beam_nvfp4` is registered in
-  `tensorrt_llm/_torch/models/checkpoints/beam/checkpoint_loader.py`, with the HF
-  weight and configuration loaders; it builds this target's checkpoint loader
-  (`full_model_nvfp4__sm_103__tp4/weights.py`), which reads the FP8 scale table
-  named by `TRTLLM_MODELING_V2_KV_CACHE_SCALES`.
+  `tensorrt_llm/_torch/models/checkpoints/beam/checkpoint_loader.py`, alongside the HF
+  weight and configuration loaders. The Beam checkpoint loader reads the FP8 scale
+  table named by `TRTLLM_MODELING_V2_KV_CACHE_SCALES`.
 - The standard tokenizer loader recognizes Beam through the shared config and tokenizer
   registries and loads the checkpoint's `tokenizer.json`.
 - `reasoning_parser: beam_harmony_text` is the channel parser in
@@ -140,7 +139,8 @@ index as a string. Each value is a positive scale `s`, shared by K and V:
 storage quantizes `x / s`, and reads recover `code * s`. Supply scales validated
 for the selected checkpoint and workload; NVFP4 weight scales are not KV-cache
 scales. The Beam 1.0 recipe includes the calibrated target and DFlash2 scales in
-`examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json`. Supply the checkpoints separately. Missing scales, a table given with a BF16 cache, unsupported cache formats,
+`examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json`. Supply the checkpoints
+separately. Missing scales, a table given with a BF16 cache, unsupported cache formats,
 ranks holding different tables, and scales or reciprocals that are not finite
 normal FP32 values are rejected.
 
@@ -165,7 +165,7 @@ The disaggregated recipes use **two nodes with four GB300 GPUs each**: one TP4
 context worker and one TP4 generation worker, both running the same target,
 drafter, tokenizer and FP8 KV scale table, behind the native
 `trtllm-serve disaggregated` router (see the
-[disaggregated serving guide](../../../../../../docs/source/features/disagg-serving.md)).
+[disaggregated serving guide](../../../../../docs/source/features/disagg-serving.md)).
 The Python NIXL transceiver moves each request's KV cache, including the drafter's
 layers, plus the draft-context cursor. The generation worker continues from that
 state without replaying the target prompt. Peer checks compare checkpoint
@@ -218,10 +218,10 @@ python -m pytest \
 The second command requires a compatible CUDA environment but no checkpoint.
 These unit tests do not reproduce the full 52-layer accuracy evaluation.
 The first-100 integration test is
-`tests/integration/defs/accuracy/test_nvfp4_serving_gsm8k.py`, listed with a
+`tests/integration/defs/accuracy/modeling_v2/beam/full_model_nvfp4__sm_103__tp4/test_nvfp4_serving_gsm8k.py`, listed with a
 45-minute timeout in `tests/integration/test_lists/qa/functional/llm_function_core.txt`.
-It uses the checked-in criterion and separately staged checkpoints, scales and dataset;
-see the [evaluator README](../../../../../../examples/llm-api/gsm8k_eval/README.md).
+It uses the checked-in criterion, staged checkpoints and dataset, and the bundled
+scale file unless QA stages or configures an override. See the [evaluator README](../../../../../examples/llm-api/gsm8k_eval/README.md).
 A test-list entry does not establish that a CI run selected or passed the test.
 
 For a generated-data four-rank load-error and collective check, with four GPUs
@@ -229,7 +229,7 @@ visible and working MPI peer communication:
 
 ```bash
 env -u TLLM_DISABLE_MPI mpirun -n 4 python -m pytest -q \
-  tests/unittest/_torch/modeling_v2/models/beam/test_distributed_loading.py
+  tests/integration/defs/beam/test_distributed_loading.py
 ```
 
 This manual check needs no checkpoint. Its communication capture/replay case does
@@ -241,19 +241,17 @@ manual-only and must not be registered in L0, nightly or long-running CI.
 
 ## File organization and limits
 
-- `full_model_nvfp4__sm_103__tp4/` contains the engine-facing target, full-depth
-  execution and the target's checkpoint loader (`weights.py`).
-- `tensorrt_llm/_torch/models/checkpoints/beam/` registers the `beam_nvfp4`
-  checkpoint format and holds the checkpoint's tokenizer class;
-  `tensorrt_llm/llmapi/reasoning_parser.py` holds the `beam_harmony_text` parser.
-- The full-model package also contains packed expert layout/provider code and the
-  shared BF16 helpers (`layout_bf16.py`, `loader_bf16.py`, `component_bf16.py`),
-  alongside `_attention.py` and `dispatch_combine.py`.
-- The TP1 router, expert, MoE, dense/sparse block and small-model packages contain
-  component implementations. Their generated-input tests live under
-  `tests/unittest/_torch/modeling_v2/models/beam/`.
-- `tensorrt_llm/_torch/models/modeling_beam.py` supplies `BeamConfig`. The recorded
-  accuracy result belongs to the routed ModelingV2 target.
+- [`full_model_nvfp4__sm_103__tp4/`](full_model_nvfp4__sm_103__tp4/) contains the
+  engine-facing target, full-model execution, NVFP4 expert layout and loading.
+- [`_tp4/`](_tp4/) holds the shared BF16 layout, loading and component helpers.
+  [`_attention.py`](_attention.py) and [`dispatch_combine.py`](dispatch_combine.py)
+  provide the family-level attention and expert dispatch helpers.
+- [`checkpoint_loader.py`](../../../models/checkpoints/beam/checkpoint_loader.py)
+  registers the `beam_nvfp4` checkpoint format.
+  [`beam.py`](../../../configs/beam.py) defines `BeamConfig`, and
+  [`reasoning_parser.py`](../../../../llmapi/reasoning_parser.py) registers `beam_harmony_text`.
+- The [TP1 components](../../../../../tests/unittest/_torch/modeling_v2/models/beam/_components/)
+  live in the test tree alongside their generated-input tests.
 
 Other GPU architectures, parallel layouts, other speculative modes,
 CUDA graphs, overlap scheduling, chunked prefill and tool calling are not

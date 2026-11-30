@@ -15,9 +15,10 @@
 """First-100 GSM8K regression for the aggregated NVFP4 serving recipe.
 
 QA/LR selects the first 100 questions on four GB300s with a 45-minute timeout
-and a minimum score of 95/100. Stage the optimized inputs under
+and a minimum score of 95/100. Stage the checkpoints under
 LLM_MODELS_ROOT/beam/nvfp4-dflash2-fp8kv or configure the relative input paths
-documented in the evaluator README. An explicit opt-out wins. Once enabled,
+documented in the evaluator README. The recipe supplies the default FP8 scales.
+An explicit opt-out wins. Once enabled,
 missing or invalid inputs fail the regression.
 Results and resumable records go below <--output-dir>/nvfp4_serving_gsm8k_first100.
 """
@@ -27,8 +28,8 @@ from pathlib import Path
 
 import pytest
 
-from ..conftest import get_device_count, get_llm_root, llm_models_root
-from .gsm8k_first100 import deployment, runner
+from .....conftest import get_device_count, get_llm_root, llm_models_root
+from ....gsm8k_first100 import deployment, runner
 
 
 @pytest.mark.skip_less_device(4)

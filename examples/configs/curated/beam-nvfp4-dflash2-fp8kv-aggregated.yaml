@@ -6,7 +6,7 @@
 # docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md
 #
 #   export TRTLLM_SKIP_KV_CACHE_ESTIMATION=1
-#   export TRTLLM_MODELING_V2_KV_CACHE_SCALES=<KV_SCALES>
+#   export TRTLLM_MODELING_V2_KV_CACHE_SCALES="$PWD/examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json"
 #   trtllm-serve <TARGET_CHECKPOINT> --config beam-nvfp4-dflash2-fp8kv-aggregated.yaml \
 #     --chat_template <TARGET_CHECKPOINT>/chat_template.jinja
 #

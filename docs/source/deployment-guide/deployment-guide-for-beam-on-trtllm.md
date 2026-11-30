@@ -35,14 +35,13 @@ or pass an empty list for text-only requests.
   libraries. Follow the [source build instructions](../installation/build-from-source.md) for
   the checkout containing this guide. An older release image may not contain this experimental
   target.
-- **Three inputs**, accessible to every rank of every worker. The commands below use these
-  placeholders:
+- **Two checkpoints and the bundled scale file** must be readable by every rank of every worker.
 
   | Placeholder | Input |
   |---|---|
   | `<TARGET_CHECKPOINT>` | An authorized, compatible Beam NVFP4 checkpoint directory containing `config.json`, the tokenizer files (`tokenizer.json`), `chat_template.jinja`, `model.safetensors.index.json` and all indexed weight shards, with the checkpoint's quantization metadata and scales preserved. |
   | `<DRAFTER_CHECKPOINT>` | The matching DFlash2 drafter checkpoint directory (`config.json` and weights) for this target. |
-  | `<KV_SCALES>` | Use the bundled `examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json` for the Beam 1.0 NVFP4 target and matching DFlash2 drafter. Make the file readable by all four ranks on each serving node. |
+  | `<KV_SCALES>` | Use `examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json` for the Beam 1.0 NVFP4 target and matching DFlash2 drafter. |
 
   The server does not download or convert weights.
 
@@ -475,10 +474,15 @@ Use the curated recipes as the worker's `--extra-engine-args`, with `<DRAFTER_CH
 and the `reasoning_parser` line removed (reasoning parsing belongs to the frontend here).
 Start from the curated engine configs so the private router key stays out of Dynamo's engine arguments. The commands
 below call the three prepared files `beam-dynamo-aggregated.yaml`, `beam-dynamo-disagg-ctx.yaml` and
-`beam-dynamo-disagg-gen.yaml`. Export the
-same environment variables as for `trtllm-serve` before starting each worker
-(`TRTLLM_SKIP_KV_CACHE_ESTIMATION=1`, `TRTLLM_MODELING_V2_KV_CACHE_SCALES=<KV_SCALES>`, and the UCX
-transports for disaggregation).
+`beam-dynamo-disagg-gen.yaml`. From the repository root, export the serving environment
+before starting each worker.
+
+```bash
+export TRTLLM_SKIP_KV_CACHE_ESTIMATION=1
+export TRTLLM_MODELING_V2_KV_CACHE_SCALES="$PWD/examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json"
+```
+
+For disaggregation, also set the UCX transports as described above.
 
 The tested steps use file-based discovery on a directory every process can read and write, and
 the TCP request plane:
@@ -616,6 +620,8 @@ evaluation protocol; its score is not interchangeable with the full evaluation b
 Neither this job nor full GSM8K runs in L0. Full GSM8K is excluded from all CI lists.
 
 See the [nightly staging layout and environment overrides](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/llm-api/gsm8k_eval/README.md#optimized-aggregated-recipe-test).
+Nightly reads the scale file from the recipe unless QA stages a `kv_cache_scales.json`
+beside the checkpoints or sets `TRTLLM_TEST_KV_SCALES_RELATIVE_PATH`.
 On a designated nightly worker, set `TRTLLM_RUN_NVFP4_SERVING_GSM8K100=1` so missing
 assets fail the run. Unconfigured workers skip the optimized recipe; an explicit `0`
 always skips it.
