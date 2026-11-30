@@ -15,6 +15,7 @@
 """Tests for the AgentX client's check that the installed aiperf is the agentx fork."""
 
 import importlib.util
+import json
 import subprocess
 import sys
 from contextlib import nullcontext
@@ -44,7 +45,13 @@ def client() -> ModuleType:
     return module
 
 
-def _write_stub_site(root: Path, *, fork: bool, datasets_version: str = "4.7.0") -> None:
+def _write_stub_site(
+    root: Path,
+    *,
+    fork: bool,
+    datasets_version: str = "4.7.0",
+    url: str = "https://github.com/SemiAnalysisAI/agentx-harness.git",
+) -> None:
     """Stand-in packages: PyPI aiperf 0.13+, or the fork installed from its repository.
 
     Both ship the AgentX scenario registry (PyPI aiperf does since 0.13.0); only
@@ -67,13 +74,11 @@ def _write_stub_site(root: Path, *, fork: bool, datasets_version: str = "4.7.0")
     dist_info.mkdir()
     (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: aiperf\nVersion: 0.13.0\n")
     if fork:
-        url = "https://github.com/SemiAnalysisAI/agentx-harness.git"
-        (dist_info / "direct_url.json").write_text(
-            f'{{"url": "{url}", "vcs_info": {{"vcs": "git", "commit_id": "754356e"}}}}'
-        )
+        record = {"url": url, "vcs_info": {"vcs": "git", "commit_id": "754356e"}}
+        (dist_info / "direct_url.json").write_text(json.dumps(record))
 
 
-def _probe(client: ModuleType, monkeypatch, site: Path) -> tuple[bool, str]:
+def _probe(client: ModuleType, monkeypatch, site: Path, ref: str = "") -> tuple[bool, str]:
     """Run aiperf_is_usable with only the stub packages importable; return (usable, log)."""
     real_run = subprocess.run
 
@@ -86,7 +91,10 @@ def _probe(client: ModuleType, monkeypatch, site: Path) -> tuple[bool, str]:
         )
 
     logged = []
-    monkeypatch.delenv("AGENTX_AIPERF_REF", raising=False)
+    if ref:
+        monkeypatch.setenv("AGENTX_AIPERF_REF", ref)
+    else:
+        monkeypatch.delenv("AGENTX_AIPERF_REF", raising=False)
     monkeypatch.setattr(client.subprocess, "run", run)
     monkeypatch.setattr(client, "_log", logged.append)
     return client.aiperf_is_usable(), "\n".join(logged)
@@ -107,6 +115,34 @@ def test_agentx_fork_is_usable(client: ModuleType, monkeypatch, tmp_path: Path):
     usable, log = _probe(client, monkeypatch, tmp_path)
     assert usable
     assert log == ""
+
+
+@pytest.mark.parametrize(
+    "ref, recorded",
+    [
+        # pip records the URL without credentials (and without the revision).
+        (
+            "git+https://user:token@git.example.com/org/agentx-harness.git@754356e",
+            "https://git.example.com/org/agentx-harness.git",
+        ),
+        (
+            "git+https://user:token@git.example.com/org/agentx-harness.git",
+            "https://git.example.com/org/agentx-harness.git",
+        ),
+        # Quotes and braces in the ref must not reach the probe's source.
+        (
+            "git+file:///data/o'neil/{x}/agentx-harness@754356e",
+            "file:///data/o'neil/{x}/agentx-harness",
+        ),
+    ],
+)
+def test_fork_from_an_overridden_ref_is_usable(
+    client: ModuleType, monkeypatch, tmp_path: Path, ref: str, recorded: str
+):
+    _write_stub_site(tmp_path, fork=True, url=recorded)
+    usable, log = _probe(client, monkeypatch, tmp_path, ref)
+    assert usable, log
+    assert "token" not in log
 
 
 def test_fork_without_the_scenario_is_reported(client: ModuleType, monkeypatch, tmp_path: Path):
@@ -134,7 +170,10 @@ def test_probe_timeout_attempts_one_recovery(
 ) -> None:
     """A timed-out probe allows one install and still rejects an unusable stack."""
     timeout = subprocess.TimeoutExpired([sys.executable, "-c", "probe"], timeout=120)
-    after_install = subprocess.CompletedProcess([], 0) if recovered_after_install else timeout
+    fork_url = "https://github.com/SemiAnalysisAI/agentx-harness.git\n"
+    after_install = (
+        subprocess.CompletedProcess([], 0, stdout=fork_url) if recovered_after_install else timeout
+    )
     run = Mock(side_effect=[timeout, after_install])
     install = Mock()
     heartbeat = Mock(return_value=nullcontext())

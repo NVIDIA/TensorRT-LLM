@@ -61,6 +61,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 # Pinned agentx-harness build. It installs *as* ``aiperf`` (shadowing any
@@ -182,6 +183,26 @@ def _env_float(name: str, default: float) -> float:
     return float(os.environ.get(name, default))
 
 
+def _source_repo(url: str) -> tuple[str, str]:
+    """Return ``(key, display)`` for the repository of a pip VCS ref or a PEP 610 URL.
+
+    ``key`` compares a ref with what pip records for it: pip writes
+    ``direct_url.json`` without the ``user:password@`` part of the host and
+    without the ``@<rev>`` suffix, so both are dropped here, along with a
+    trailing ``.git``. ``display`` is the same URL without credentials, safe to log.
+    """
+    parts = urllib.parse.urlsplit(url.removeprefix("git+"))
+    path = parts.path
+    head, _, last = path.rpartition("/")
+    if "@" in last:
+        path = f"{head}/{last.rsplit('@', 1)[0]}"
+    host = parts.hostname or ""
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    display = urllib.parse.urlunsplit((parts.scheme, host, path, "", ""))
+    return (host + path).removesuffix("/").removesuffix(".git"), display
+
+
 def aiperf_is_usable() -> bool:
     """Return whether the ambient interpreter already has a working agentx stack.
 
@@ -201,8 +222,8 @@ def aiperf_is_usable() -> bool:
     failed probe is logged, so a fork that moves that module shows up as such
     instead of as a reinstall on every run.
     """
-    ref = os.environ.get("AGENTX_AIPERF_REF", DEFAULT_AIPERF_REF)
-    repo = ref.removeprefix("git+").rsplit("@", 1)[0]
+    repo_key, repo = _source_repo(os.environ.get("AGENTX_AIPERF_REF", DEFAULT_AIPERF_REF))
+    # The probe prints where pip installed aiperf from; the ref never enters its source.
     probe = (
         "import sys\n"
         "try:\n"
@@ -214,9 +235,7 @@ def aiperf_is_usable() -> bool:
         "    source = importlib.metadata.distribution('aiperf').read_text('direct_url.json')\n"
         "except importlib.metadata.PackageNotFoundError:\n"
         "    source = None\n"
-        "url = json.loads(source).get('url', '') if source else ''\n"
-        f"if {repo!r} not in url:\n"
-        f"    sys.exit(f'aiperf is not installed from {repo} (installed from: {{url or \"PyPI\"}})')\n"
+        "print(json.loads(source).get('url', '') if source else '')\n"
         "try:\n"
         "    from aiperf.common.scenario.registry import get_scenario\n"
         "except ImportError:\n"
@@ -232,7 +251,7 @@ def aiperf_is_usable() -> bool:
     try:
         result = subprocess.run(
             [sys.executable, "-c", probe],
-            stdout=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             timeout=120,
@@ -243,7 +262,17 @@ def aiperf_is_usable() -> bool:
     if result.returncode != 0:
         lines = result.stderr.strip().splitlines()
         _log(f"aiperf stack not usable: {lines[-1] if lines else f'exit {result.returncode}'}")
-    return result.returncode == 0
+        return False
+    lines = result.stdout.strip().splitlines()
+    url = lines[-1] if lines else ""
+    if not url or _source_repo(url)[0] != repo_key:
+        installed = _source_repo(url)[1] if url else "PyPI"
+        _log(
+            f"aiperf stack not usable: aiperf is not installed from {repo} "
+            f"(installed from: {installed})"
+        )
+        return False
+    return True
 
 
 def _http_error_text(error: urllib.error.HTTPError) -> str:
