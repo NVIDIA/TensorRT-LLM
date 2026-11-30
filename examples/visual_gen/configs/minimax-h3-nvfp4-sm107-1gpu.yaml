@@ -5,7 +5,7 @@
 # Serve with: trtllm-serve <pre-quantized NVFP4 checkpoint> --visual_gen_args <this file>
 # The file holds VisualGenArgs fields only; the checkpoint path is a command-line argument.
 # Keep the checkpoint's exported quantization metadata: do not add quant_config.
-# See examples/visual_gen/minimax_h3_sm107_stack.md.
+# See examples/visual_gen/minimax_h3_rubin_recipe.md.
 attention_config:
   backend: CUDNN
   quant_attention_config:

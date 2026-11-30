@@ -6,7 +6,7 @@
 # The file holds VisualGenArgs fields only; the checkpoint path is a command-line argument.
 # Keep the checkpoint's exported quantization metadata: do not add quant_config.
 # Launch environment: NCCL_PROTO=Simple NCCL_MIN_CTAS=64 NCCL_MAX_CTAS=64.
-# See examples/visual_gen/minimax_h3_sm107_stack.md.
+# See examples/visual_gen/minimax_h3_rubin_recipe.md.
 attention_config:
   backend: CUDNN
   quant_attention_config:
