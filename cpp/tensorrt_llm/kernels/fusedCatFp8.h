@@ -53,10 +53,13 @@ namespace kernels
 ///                        views (e.g. from torch.split) it may be larger.
 /// @param nope_row_stride Stride (in elements) between consecutive rows of nope.
 /// @param use_ue8m0       If true, use UE8M0 (power-of-two) scale format.
+/// @param fp8_max         Largest quantized magnitude: scale = amax / fp8_max, so |fp8_out| <= fp8_max.
+///                        448 (the E4M3 maximum) uses the full range. A smaller value keeps the dot products
+///                        of two outputs within FP16 for FP16 MMA accumulation (128 * 14 * 14 < 65504 for 14).
 /// @param stream          CUDA stream.
 void invokeFusedCatFp8(__nv_fp8_e4m3* fp8_out, float* scale_out, __nv_bfloat16 const* pe, __nv_bfloat16 const* nope,
     int32_t M, int32_t pe_dim, int32_t nope_dim, int32_t head_dim, int32_t pe_row_stride, int32_t nope_row_stride,
-    bool use_ue8m0, cudaStream_t stream = 0);
+    bool use_ue8m0, float fp8_max = 448.0f, cudaStream_t stream = 0);
 
 } // namespace kernels
 

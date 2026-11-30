@@ -1,0 +1,45 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# fp8_fp4_mqa_logits with FP16 weights (the SM100 kernel with FP16 MMA accumulation and an FP16 epilogue):
+# accept FP16 logits. The kernel stores logits_dtype_t, so only the host checks and the dtype name change.
+
+diff --git a/csrc/apis/attention.hpp b/csrc/apis/attention.hpp
+index 57c09d9..5d9e665 100644
+--- a/csrc/apis/attention.hpp
++++ b/csrc/apis/attention.hpp
+@@ -148,7 +148,10 @@ static torch::Tensor fp8_fp4_mqa_logits(const std::tuple<torch::Tensor, std::opt
+         DG_HOST_ASSERT(seq_len > 0 and seq_len % 4 == 0 and seq_len_kv > 0);
+         DG_HOST_ASSERT(num_heads > 0 and num_heads <= 128 and 128 % num_heads == 0);
+         DG_HOST_ASSERT(max_seqlen_k >= 0);
+-        DG_HOST_ASSERT(logits_dtype == torch::kFloat32 or logits_dtype == torch::kBFloat16);
++        DG_HOST_ASSERT(logits_dtype == torch::kFloat32 or logits_dtype == torch::kBFloat16 or
++                       logits_dtype == torch::kFloat16);
++    } else {
++        DG_HOST_ASSERT(logits_dtype != torch::kFloat16 and "FP16 logits need FP16 weights");
+     }
+ 
+     // Check cu_seq_len_k_start
+diff --git a/csrc/jit_kernels/impls/runtime_utils.hpp b/csrc/jit_kernels/impls/runtime_utils.hpp
+index ec7cfda..9be4e94 100644
+--- a/csrc/jit_kernels/impls/runtime_utils.hpp
++++ b/csrc/jit_kernels/impls/runtime_utils.hpp
+@@ -64,6 +64,7 @@ static std::string to_string(const at::ScalarType& dtype, const bool& fp4_unpack
+         case torch::kInt:           return "int";
+         case torch::kFloat:         return "float";
+         case torch::kBFloat16:      return "cutlass::bfloat16_t";
++        case torch::kFloat16:       return "cutlass::half_t";
+         case torch::kFloat8_e4m3fn: return "cutlass::float_e4m3_t";
+         case kPackedFP4:            return fp4_unpacked_smem ? "cutlass::detail::float_e2m1_unpacksmem_t"
+                                                              : "cutlass::float_e2m1_t";

@@ -39,7 +39,7 @@ constexpr int HEAD_DIM = 128;       // Fixed for DSV3.2 indexer
 constexpr int WARP_SIZE = 32;       // One warp per row
 constexpr int ELEMS_PER_THREAD = 4; // 128 / 32 = 4 elements per thread
 constexpr int ROWS_PER_BLOCK = 8;   // Process 8 rows per block for occupancy
-constexpr float INV_FP8_E4M3_MAX = 1.0f / 448.0f;
+constexpr float FP8_E4M3_MAX = 448.0f;
 constexpr float MIN_AMAX = 1.0e-12f;
 
 /// Warp-wide max reduction
@@ -80,7 +80,7 @@ union FP8x4
 template <bool UseUe8m0>
 __global__ __launch_bounds__(WARP_SIZE* ROWS_PER_BLOCK) void fusedCatFp8Kernel(__nv_fp8_e4m3* __restrict__ fp8_out,
     float* __restrict__ scale_out, __nv_bfloat16 const* __restrict__ pe, __nv_bfloat16 const* __restrict__ nope,
-    int32_t M, int32_t pe_dim, int32_t nope_dim, int32_t pe_row_stride, int32_t nope_row_stride)
+    int32_t M, int32_t pe_dim, int32_t nope_dim, int32_t pe_row_stride, int32_t nope_row_stride, float inv_fp8_max)
 {
     int warp_in_block = threadIdx.x / WARP_SIZE;
     int lane = threadIdx.x % WARP_SIZE;
@@ -124,9 +124,9 @@ __global__ __launch_bounds__(WARP_SIZE* ROWS_PER_BLOCK) void fusedCatFp8Kernel(_
     float scale;
     if constexpr (UseUe8m0)
     {
-        // UE8M0: scale = 2^ceil(log2(amax / FP8_MAX)) via IEEE 754 bit manipulation.
+        // UE8M0: scale = 2^ceil(log2(amax / fp8_max)) via IEEE 754 bit manipulation.
         // This replaces ceilf(log2f(...)) + exp2f(...) with integer ops.
-        float ratio = amax * INV_FP8_E4M3_MAX;
+        float ratio = amax * inv_fp8_max;
         uint32_t bits = __float_as_uint(ratio);
         uint32_t mantissa = bits & 0x007FFFFFu;
         uint32_t exp_bits = bits & 0x7F800000u;
@@ -139,7 +139,7 @@ __global__ __launch_bounds__(WARP_SIZE* ROWS_PER_BLOCK) void fusedCatFp8Kernel(_
     }
     else
     {
-        scale = amax * INV_FP8_E4M3_MAX;
+        scale = amax * inv_fp8_max;
     }
 
     // Use hardware approximate reciprocal (MUFU.RCP, ~2^-23 relative error).
@@ -149,7 +149,7 @@ __global__ __launch_bounds__(WARP_SIZE* ROWS_PER_BLOCK) void fusedCatFp8Kernel(_
     asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(inv_scale) : "f"(scale));
 
     // Quantize to FP8 — clamp is mathematically redundant since
-    // |val/scale| <= amax/scale <= FP8_MAX by construction, but kept
+    // |val/scale| <= amax/scale <= fp8_max by construction, but kept
     // for safety against floating-point rounding edge cases.
     auto quantize = [&](float val) -> __nv_fp8_e4m3
     {
@@ -177,7 +177,7 @@ __global__ __launch_bounds__(WARP_SIZE* ROWS_PER_BLOCK) void fusedCatFp8Kernel(_
 
 void invokeFusedCatFp8(__nv_fp8_e4m3* fp8_out, float* scale_out, __nv_bfloat16 const* pe, __nv_bfloat16 const* nope,
     int32_t M, int32_t pe_dim, int32_t nope_dim, int32_t head_dim, int32_t pe_row_stride, int32_t nope_row_stride,
-    bool use_ue8m0, cudaStream_t stream)
+    bool use_ue8m0, float fp8_max, cudaStream_t stream)
 {
     if (M == 0)
     {
@@ -188,6 +188,8 @@ void invokeFusedCatFp8(__nv_fp8_e4m3* fp8_out, float* scale_out, __nv_bfloat16 c
     TLLM_CHECK_WITH_INFO(pe_dim + nope_dim == head_dim, "fusedCatFp8: pe_dim (%d) + nope_dim (%d) != head_dim (%d)",
         pe_dim, nope_dim, head_dim);
     TLLM_CHECK_WITH_INFO((head_dim & (head_dim - 1)) == 0, "fusedCatFp8: head_dim must be power of 2");
+    TLLM_CHECK_WITH_INFO(fp8_max > 0.0f && fp8_max <= FP8_E4M3_MAX, "fusedCatFp8: fp8_max (%f) must be in (0, %f]",
+        static_cast<double>(fp8_max), static_cast<double>(FP8_E4M3_MAX));
     TLLM_CHECK_WITH_INFO(pe_dim % ELEMS_PER_THREAD == 0,
         "fusedCatFp8: pe_dim (%d) must be a multiple of %d for vectorized access", pe_dim, ELEMS_PER_THREAD);
     TLLM_CHECK_WITH_INFO(
@@ -204,16 +206,17 @@ void invokeFusedCatFp8(__nv_fp8_e4m3* fp8_out, float* scale_out, __nv_bfloat16 c
     int num_blocks = (M + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK;
     dim3 grid(num_blocks);
     dim3 block(WARP_SIZE * ROWS_PER_BLOCK); // 256 threads per block
+    float const inv_fp8_max = 1.0f / fp8_max;
 
     if (use_ue8m0)
     {
         fusedCatFp8Kernel<true><<<grid, block, 0, stream>>>(
-            fp8_out, scale_out, pe, nope, M, pe_dim, nope_dim, pe_row_stride, nope_row_stride);
+            fp8_out, scale_out, pe, nope, M, pe_dim, nope_dim, pe_row_stride, nope_row_stride, inv_fp8_max);
     }
     else
     {
         fusedCatFp8Kernel<false><<<grid, block, 0, stream>>>(
-            fp8_out, scale_out, pe, nope, M, pe_dim, nope_dim, pe_row_stride, nope_row_stride);
+            fp8_out, scale_out, pe, nope, M, pe_dim, nope_dim, pe_row_stride, nope_row_stride, inv_fp8_max);
     }
 
     TLLM_CUDA_CHECK(cudaGetLastError());
