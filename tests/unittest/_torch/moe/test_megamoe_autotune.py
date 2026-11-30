@@ -791,18 +791,27 @@ def test_minimax_fused_route_quant_declines_only_while_tuning(monkeypatch, tunin
         (107, 4096, 2560),
         (107, 8192, 6144),
         (107, 8448, 6272),
+        (107, 16384, 10240),
+        (107, 20000, 12048),  # no 16384 rung below a 32768 cap
+        (107, 32768, 24576),  # above the 16384 rung
         (100, 256, 128),
         (100, 1024, 640),
         (103, 16384, 10240),
+        (100, 32768, 18432),  # no 16384 rung off SM107
     ],
 )
 def test_partial_fill_is_the_middle_of_the_bucket_live_window(sm_version, capacity, tokens) -> None:
     """Launches at a bucket carry (previous bucket, capacity] tokens per rank."""
-    previous = max(
-        (r for r in op_module.megamoe_ladder_buckets(sm_version) if r < capacity), default=0
-    )
+    previous = max(op_module.megamoe_ladder(sm_version, capacity)[:-1], default=0)
     assert op_module.megamoe_partial_fill_tokens(sm_version, capacity) == tokens
     assert previous < tokens <= capacity
+
+
+@pytest.mark.parametrize("sm_version,cap", [(107, 4096), (107, 32768), (100, 32768)])
+def test_backend_ladder_is_the_megamoe_ladder(monkeypatch, sm_version, cap) -> None:
+    """The backend's bucket ladder is ``megamoe_ladder`` of its architecture and cap."""
+    monkeypatch.setattr(backend_module, "get_sm_version", lambda: sm_version)
+    assert MegaMoECuteDsl._resolve_maxt_buckets(cap) == op_module.megamoe_ladder(sm_version, cap)
 
 
 def _all_routes(**kwargs):
@@ -924,11 +933,15 @@ def test_workload_live_tokens_set_the_shared_expert_rows(monkeypatch) -> None:
     def prepare(inputs, tactic, peer_offsets, shared_workspace, shared_num_tokens):
         rows.append(shared_num_tokens)
         return SimpleNamespace(
-            compiled=lambda **kwargs: None, runtime_kwargs={}, combine_output=None
+            compiled=lambda **kwargs: None,
+            runtime_kwargs={},
+            combine_output=None,
+            tmp_buffer=None,
+            unreduced_slot=None,
         )
 
     monkeypatch.setattr(runner, "_prepare_launch", prepare)
-    monkeypatch.setattr(runner, "_fence_workspace_pairing", lambda launch: None)
+    monkeypatch.setattr(runner, "_fence_workspace_pairing", lambda launch: (0, 0))
     inputs = _runner_inputs(capacity)
     for workload in runner.get_tuning_config().profiling_workloads:
         batch = workload(inputs)

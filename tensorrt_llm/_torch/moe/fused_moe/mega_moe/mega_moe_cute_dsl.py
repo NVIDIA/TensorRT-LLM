@@ -91,7 +91,7 @@ from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
     _SM107_GENPHASE_MAX_TOKENS_PER_RANK,
     _megamoe_ugpu_die_smid_mask,
     megamoe_activation_sf_bytes_per_row,
-    megamoe_ladder_buckets,
+    megamoe_ladder,
 )
 from tensorrt_llm._utils import get_sm_version, is_sm_100f
 from tensorrt_llm.logger import logger
@@ -956,19 +956,10 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
     # ------------------------------------------------------------------
     @staticmethod
     def _resolve_maxt_buckets(max_num_tokens: int) -> List[int]:
-        """Resolve the adaptive ``max_tokens_per_rank`` bucket ladder.
-
-        Every EP rank derives the same architecture-specific ladder (divergence
-        breaks the cross-rank NVLink barrier). Rubin adds generation-phase
-        buckets through 1024; Blackwell keeps the existing 256/1024/4096 ladder.
-        Kept small -- each bucket multiplies the compile/capture/memory surface.
-        """
-        full = int(max_num_tokens)
-        if full <= 0:
-            full = 4096
-        cand = {b for b in megamoe_ladder_buckets(get_sm_version()) if b < full}
-        cand.add(full)
-        return sorted(cand)
+        """The adaptive ``max_tokens_per_rank`` bucket ladder (``megamoe_ladder``). Every EP rank
+        derives the same one (divergence breaks the cross-rank NVLink barrier); at build,
+        ``_alloc_symm_provider`` may drop a rung (``plan_megamoe_ladder``)."""
+        return megamoe_ladder(get_sm_version(), max_num_tokens)
 
     def _select_launch_max_tokens(self, chunk_max_tokens: Optional[int]) -> int:
         """Pick the smallest ladder bucket that fits ``chunk_max_tokens``.
@@ -1541,7 +1532,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         """
         from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
             get_megamoe_symm_provider,
-            query_megamoe_kernel_properties,
+            plan_megamoe_ladder,
         )
 
         if self._ep_pg is None:
@@ -1554,43 +1545,12 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         self._profiling_scratch_provider_ref = None
         self._profiling_scratch_kwargs = None
         self._launch_buffers.clear()
-        largest_shared_workspace_bytes = 0
+        # The ladder keeps the buckets the plan keeps; their launches share one tmp buffer per device.
+        plan = plan_megamoe_ladder(self._maxt_buckets, self._query_bucket_kernel_properties, "cuda")
+        self._maxt_buckets = plan.buckets
+        self._genphase_direct_input_buckets.update(plan.direct_input_buckets)
+        self._padding_drop_buckets.update(plan.padding_drop_buckets)
         for max_T in self._maxt_buckets:
-            properties = query_megamoe_kernel_properties(
-                world_size=self.ep_size,
-                num_topk=top_k,
-                num_experts_per_rank=self.compute_slot_count,
-                hidden_size=self.hidden_size,
-                intermediate_size_per_partition=int(self.intermediate_size_per_partition),
-                expand_intermediate_size_per_partition=int(
-                    self.expand_intermediate_size_per_partition
-                ),
-                max_tokens_per_rank=max_T,
-                apply_topk_in_fc1=bool(self.apply_topk_in_fc1),
-                gate_up_clamp=self.act_clamp,
-                swiglu_alpha=(
-                    self.act_alpha if self.activation_type is ActivationType.SwigluBias else None
-                ),
-                swiglu_beta=(
-                    self.act_beta if self.activation_type is ActivationType.SwigluBias else None
-                ),
-                situ_beta=(self.act_alpha if self.activation_type is ActivationType.SiTu else None),
-                situ_linear_beta=(
-                    self.act_beta if self.activation_type is ActivationType.SiTu else None
-                ),
-                in_kernel_fc2_reduce=self._use_in_kernel_fc2_reduce(max_T),
-                combine_format=self.combine_format,
-                ugpu_weight_layout=self._ugpu_weight_layout,
-                tactic_autotune=self.tactic_autotune,
-            )
-            shared_workspace_bytes = properties.shared_workspace_bytes
-            largest_shared_workspace_bytes = max(
-                largest_shared_workspace_bytes, shared_workspace_bytes
-            )
-            if properties.supports_direct_inputs:
-                self._genphase_direct_input_buckets.add(max_T)
-            if properties.masks_invalid_routes:
-                self._padding_drop_buckets.add(max_T)
             provider = get_megamoe_symm_provider(
                 process_group=self._ep_pg,
                 world_size=self.ep_size,
@@ -1600,7 +1560,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 num_topk=top_k,
                 output_dtype=self.dtype or torch.bfloat16,
                 combine_format=self.combine_format,
-                shared_workspace_bytes=shared_workspace_bytes,
+                shared_workspace_bytes=plan.shared_workspace_bytes[max_T],
                 ugpu_weight_layout=self._ugpu_weight_layout,
             )
             self._symm_providers[max_T] = provider
@@ -1615,14 +1575,20 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 num_topk=top_k,
                 output_dtype=self.dtype or torch.bfloat16,
                 combine_format=self.combine_format,
-                shared_workspace_bytes=largest_shared_workspace_bytes,
+                shared_workspace_bytes=max(plan.shared_workspace_bytes.values()),
             )
-        if len(self._maxt_buckets) > 1 and self.ep_rank == 0:
+        if len(self._maxt_buckets) + len(plan.dropped) > 1 and self.ep_rank == 0:
             logger.info(
                 "[MegaMoECuteDsl] adaptive max_tokens_per_rank buckets=%s "
                 "(one symmetric provider + kernel per bucket; per-launch bucket "
-                "= smallest >= max(all_rank_num_tokens))",
+                "= smallest >= max(all_rank_num_tokens); shared tmp buffer %.2f GiB%s)",
                 self._maxt_buckets,
+                plan.tmp_bytes / 2**30,
+                (
+                    f"; left out {plan.dropped}, whose launches would grow it"
+                    if plan.dropped
+                    else ""
+                ),
             )
 
     def load_weights(self, weights: List[Dict], allow_partial_loading: bool = False) -> None:

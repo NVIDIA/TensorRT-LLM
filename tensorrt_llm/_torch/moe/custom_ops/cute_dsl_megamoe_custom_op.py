@@ -40,7 +40,7 @@ import functools
 import math
 import weakref
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 if TYPE_CHECKING:
     from contextvars import ContextVar, Token
@@ -77,6 +77,7 @@ __all__ = [
     "default_megamoe_tactic",
     "enumerate_megamoe_candidate_tactics",
     "megamoe_activation_sf_bytes_per_row",
+    "megamoe_ladder",
     "megamoe_ladder_buckets",
     "megamoe_partial_fill_tokens",
     "validate_megamoe_tactic",
@@ -283,9 +284,13 @@ def synthesize_profiling_topk(
 
 
 # Capacity buckets of a MegaMoE launch ladder below its top, which is the per-rank token cap
-# (see ``MegaMoECuteDsl._resolve_maxt_buckets``).
-_MEGAMOE_SM107_LADDER_BUCKETS = (32, 64, 128, 192, 256, 384, 512, 1024, 4096)
+# (``megamoe_ladder``). SM107 caps of at least 32768 (the cap it was measured with) also get a 16384
+# prefill rung, so that launches of 4097-16384 tokens per rank run a kernel sized for them instead of
+# the cap's. ``plan_megamoe_ladder`` drops a rung whose launches would grow the shared tmp buffer.
+_MEGAMOE_SM107_LADDER_BUCKETS = (32, 64, 128, 192, 256, 384, 512, 1024, 4096, 16384)
 _MEGAMOE_LADDER_BUCKETS = (256, 1024, 4096)
+_MEGAMOE_SM107_PREFILL_RUNG = 16384
+_MEGAMOE_SM107_PREFILL_RUNG_MIN_CAP = 32768
 
 
 def megamoe_ladder_buckets(sm_version: int) -> Tuple[int, ...]:
@@ -293,10 +298,26 @@ def megamoe_ladder_buckets(sm_version: int) -> Tuple[int, ...]:
     return _MEGAMOE_SM107_LADDER_BUCKETS if sm_version == 107 else _MEGAMOE_LADDER_BUCKETS
 
 
+def megamoe_ladder(sm_version: int, max_tokens_per_rank: int) -> List[int]:
+    """The launch ladder of a per-rank token cap (4096 if not positive): the architecture's fixed
+    buckets below the cap, then the cap; the SM107 16384 prefill rung only below caps of at least
+    32768. A pure function of rank-identical inputs, so every EP rank has the same ladder."""
+    cap = int(max_tokens_per_rank)
+    if cap <= 0:
+        cap = 4096
+    rungs = [
+        bucket
+        for bucket in megamoe_ladder_buckets(sm_version)
+        if bucket < cap
+        and (bucket != _MEGAMOE_SM107_PREFILL_RUNG or cap >= _MEGAMOE_SM107_PREFILL_RUNG_MIN_CAP)
+    ]
+    return rungs + [cap]
+
+
 def megamoe_partial_fill_tokens(sm_version: int, capacity: int) -> int:
     """Per-rank tokens of the partial-fill profiling workload: the middle of the live window
     (previous bucket, ``capacity``] of launches at this capacity."""
-    lowest = max((r for r in megamoe_ladder_buckets(sm_version) if r < capacity), default=0) + 1
+    lowest = max(megamoe_ladder(sm_version, capacity)[:-1], default=0) + 1
     return max(lowest, (lowest + int(capacity)) // 2)
 
 
@@ -1919,6 +1940,9 @@ class MegaMoeKernelProperties:
     # The kernel's top-k reduce masks routes with an invalid expert, so routes staged as -1
     # drop their rows.
     masks_invalid_routes: bool
+    # The largest caller-owned tmp buffer (``get_tmp_buffer_bytes``) of the kernels the bucket's
+    # launches may run, which they take from the device's shared tmp buffer; 0 without one.
+    tmp_buffer_bytes: int = 0
 
 
 def megamoe_activation_sf_bytes_per_row(hidden_size: int) -> int:
@@ -2558,10 +2582,133 @@ if IS_MEGAMOE_OP_AVAILABLE:
     # MegaMoeSymmMemProvider carves it out of the rendezvous'd buffer).
     _MEGAMOE_LOCAL_WORKSPACE_CACHE: dict = {}
     # Cache keys allocated during the autotune sweep. Each candidate has a
-    # DISTINCT key (workspace SIZE varies with the tactic) and a multi-GiB
-    # workspace; persisting all would OOM, so each candidate's workspace is
-    # freed when the next one allocates (only the winner is reused).
+    # DISTINCT key (workspace SIZE varies with the tactic) and its own workspace
+    # (a tmp tail too when it outgrows the shared tmp buffer); persisting all
+    # would OOM, so each candidate's workspace is freed when the next one
+    # allocates (only the winner is reused).
     _MEGAMOE_TUNING_WORKSPACE_KEYS: set = set()
+    # One buffer per device for the generic kernels' per-launch data, their
+    # caller-owned tmp buffer (``get_tmp_buffer_bytes``). No launch reads what
+    # an earlier one left there, and a rank runs its MegaMoE launches one at a
+    # time (a co-resident persistent grid; chunks and layers in stream order),
+    # so every bucket, tactic and layer shares it instead of each local
+    # workspace carrying its own. The first launch that needs it allocates the
+    # largest size a backend noted for the device; it grows to any larger
+    # request, but never once a CUDA graph may hold its address; a launch that
+    # needs more after that keeps a tmp tail of its own. A tuning candidate uses
+    # it when it fits and never grows it (the candidate's workspace is freed
+    # with it).
+    _MEGAMOE_TMP_ARENA: dict = {}
+    # Per device, the largest tmp buffer a backend's launches take. Backends note it when they are
+    # built, which the model loader does inside MetaInitMode, where an allocation would be a meta
+    # tensor (address 0) that nothing materializes later.
+    _MEGAMOE_TMP_ARENA_BYTES: dict = {}
+
+    def _megamoe_device_key(device: Union[str, torch.device]) -> str:
+        device = torch.device(device)
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        return str(device)
+
+    def note_megamoe_tmp_arena_bytes(nbytes: int, device: Union[str, torch.device]) -> None:
+        """Make the first allocation of ``device``'s shared tmp buffer at least ``nbytes``."""
+        key = _megamoe_device_key(device)
+        _MEGAMOE_TMP_ARENA_BYTES[key] = max(_MEGAMOE_TMP_ARENA_BYTES.get(key, 0), int(nbytes))
+
+    class MegaMoeLadderPlan(NamedTuple):
+        """The buckets a ladder keeps (ascending, the cap last), what each one's symmetric
+        provider takes, which ones read direct inputs or drop padding rows, and the buckets left
+        out (``plan_megamoe_ladder``)."""
+
+        buckets: List[int]
+        shared_workspace_bytes: Dict[int, int]
+        direct_input_buckets: List[int]
+        # Buckets whose kernel masks invalid routes, so routes staged as -1 drop their rows.
+        padding_drop_buckets: List[int]
+        tmp_bytes: int
+        dropped: List[int]
+
+    def plan_megamoe_ladder(
+        ladder: Sequence[int],
+        query: Callable[[int], MegaMoeKernelProperties],
+        device: Union[str, torch.device],
+    ) -> MegaMoeLadderPlan:
+        """Plan the buckets of ``ladder`` (``megamoe_ladder``) from each one's kernel properties
+        (``query(bucket)``, as ``query_megamoe_kernel_properties`` returns them for the kernels its
+        launches may run). A bucket below the cap whose launches take more tmp buffer than the
+        cap's leaves the ladder, so a rung never grows the shared tmp buffer, and the largest kept
+        bucket's tmp size is noted for ``device`` (``note_megamoe_tmp_arena_bytes``; "cuda" is the current
+        device): the first launch that needs the shared tmp buffer allocates it at that size, so the
+        KV-cache estimation run counts it.
+        The inputs are rank-identical, so every EP rank keeps the same buckets in the same order."""
+        properties = {int(bucket): query(int(bucket)) for bucket in ladder}
+        cap_tmp_bytes = properties[int(ladder[-1])].tmp_buffer_bytes
+        buckets = [
+            bucket
+            for bucket, bucket_properties in properties.items()
+            if bucket_properties.tmp_buffer_bytes <= cap_tmp_bytes
+        ]
+        tmp_bytes = int(max(properties[bucket].tmp_buffer_bytes for bucket in buckets))
+        if tmp_bytes:
+            note_megamoe_tmp_arena_bytes(tmp_bytes, device)
+        return MegaMoeLadderPlan(
+            buckets=buckets,
+            shared_workspace_bytes={
+                bucket: int(properties[bucket].shared_workspace_bytes) for bucket in buckets
+            },
+            direct_input_buckets=[
+                bucket for bucket in buckets if properties[bucket].supports_direct_inputs
+            ],
+            padding_drop_buckets=[
+                bucket for bucket in buckets if properties[bucket].masks_invalid_routes
+            ],
+            tmp_bytes=tmp_bytes,
+            dropped=[bucket for bucket in properties if bucket not in buckets],
+        )
+
+    def _cached_megamoe_tmp_arena(key: str) -> Optional[torch.Tensor]:
+        """The shared tmp buffer cached under device ``key``. One on another device, such as a
+        meta tensor made under MetaInitMode (address 0), does not count."""
+        arena = _MEGAMOE_TMP_ARENA.get(key)
+        return arena if arena is not None and str(arena.device) == key else None
+
+    def reserve_megamoe_tmp_arena(
+        nbytes: int, device: Union[str, torch.device]
+    ) -> Optional[torch.Tensor]:
+        """The shared tmp buffer of ``device``, grown to at least ``nbytes`` (allocated at least at
+        the size noted for the device); None when it is smaller and can no longer grow (a CUDA-graph
+        capture has seen a MegaMoE launch)."""
+        key = _megamoe_device_key(device)
+        arena = _cached_megamoe_tmp_arena(key)
+        if arena is not None and arena.numel() >= nbytes:
+            return arena
+        if _MEGAMOE_GRAPH_CAPTURE_SEEN or torch.cuda.is_current_stream_capturing():
+            return None
+        if arena is not None and arena.is_cuda:
+            # Earlier launches, on any stream, may still use the smaller buffer: wait for them
+            # before dropping it.
+            torch.cuda.synchronize(arena.device)
+        nbytes = max(int(nbytes), _MEGAMOE_TMP_ARENA_BYTES.get(key, 0))
+        arena = torch.empty(nbytes, dtype=torch.uint8, device=device)
+        if arena.is_cuda and arena.data_ptr() % 128 != 0:
+            raise RuntimeError("MegaMoE-CuteDSL: the shared tmp buffer must be 128-byte aligned.")
+        _MEGAMOE_TMP_ARENA[key] = arena
+        return arena
+
+    def _megamoe_tmp_view(local_workspace: torch.Tensor, kernel: Any) -> Optional[torch.Tensor]:
+        """The tmp buffer of a launch of ``kernel``: the tail of its local workspace if it has one,
+        else the shared buffer; None for a kernel without one."""
+        tmp_offset, tmp_bytes = _megamoe_tmp_buffer_span(kernel)
+        if not tmp_bytes:
+            return None
+        if local_workspace.numel() >= tmp_offset + tmp_bytes:
+            return local_workspace[tmp_offset:]
+        arena = reserve_megamoe_tmp_arena(tmp_bytes, local_workspace.device)
+        if arena is None:
+            raise RuntimeError(
+                "MegaMoE-CuteDSL: the shared tmp buffer shrank below a local workspace's need."
+            )
+        return arena
 
     # Cache runners by constructor inputs, except while the AutoTuner profiles
     # an autotune opt-in. Reset profiling scratch on reuse and overwrite READY
@@ -2676,16 +2823,27 @@ if IS_MEGAMOE_OP_AVAILABLE:
             _evict_latched_tuning_workspaces()
         local_bytes, _ = kernel.get_workspace_sizes()
         # The kernel's caller-owned tmp buffer (per-launch data, never zeroed)
-        # is the 128-byte-aligned tail of the same allocation, so it shares the
-        # local workspace's lifetime, cache eviction and captured address.
+        # comes from the shared tmp buffer (``reserve_megamoe_tmp_arena``). One
+        # the shared buffer cannot hold (a tuning candidate, which must not grow
+        # it, or a launch after a capture) is the 128-byte-aligned tail of this
+        # allocation instead, so it shares the local workspace's lifetime, cache
+        # eviction and captured address.
         tmp_offset, tmp_bytes = _megamoe_tmp_buffer_span(kernel)
+        latched = latch_in_tuning_mode and AutoTuner.get().is_tuning_mode
+        if not tmp_bytes:
+            own_tmp = False
+        elif latched:
+            arena = _cached_megamoe_tmp_arena(_megamoe_device_key(device))
+            own_tmp = arena is None or arena.numel() < tmp_bytes
+        else:
+            own_tmp = reserve_megamoe_tmp_arena(tmp_bytes, device) is None
         # Only the atomic counters need zeroing (a stray negative byte hangs
         # spin_wait at 100% SM); the multi-GiB bulk is overwritten every launch
         # (full ``torch.zeros`` = huge wasted memset). Zero the leading counter
         # prefix plus the persisted ``nvlink_barrier_counter``, deliberately
         # OUTSIDE that prefix so the device tail-reset never touches it.
         local_workspace = torch.empty(
-            tmp_offset + tmp_bytes if tmp_bytes else local_bytes, dtype=torch.uint8, device=device
+            tmp_offset + tmp_bytes if own_tmp else local_bytes, dtype=torch.uint8, device=device
         )
         if local_workspace.data_ptr() % 128 != 0:
             raise RuntimeError("MegaMoE-CuteDSL: the local workspace must be 128-byte aligned.")
@@ -2698,7 +2856,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
         # ``latch_in_tuning_mode=False`` (tactic_autotune opted OUT): launches
         # inside a global autotune() are real fallback-tactic runs, not sweep
         # candidates, so their workspaces must persist.
-        if latch_in_tuning_mode and AutoTuner.get().is_tuning_mode:
+        if latched:
             _MEGAMOE_TUNING_WORKSPACE_KEYS.add(cache_key)
         return local_workspace
 
@@ -3253,7 +3411,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
         (``masks_invalid_combine_slots``), so that routes staged as -1 drop their rows.
 
         With ``tactic_autotune`` the shared workspace also fits every tuning candidate of the key that
-        this op accepts (``_megamoe_offered_tactics``).
+        this op accepts (``_megamoe_offered_tactics``). ``tmp_buffer_bytes`` is the largest tmp
+        buffer those kernels take (``reserve_megamoe_tmp_arena``).
         """
 
         sm_version = get_sm_version()
@@ -3418,13 +3577,17 @@ if IS_MEGAMOE_OP_AVAILABLE:
         # otherwise the provider carves an undersized shared region and the
         # combine staging writes OOB (single-rank IMA; EP>1 looks like a hang).
         _, shared_bytes = probe.get_workspace_sizes()
+        tmp_bytes = _megamoe_tmp_buffer_span(probe)[1]
         for offered in offered_lists:
             for candidate in offered:
-                shared_bytes = max(shared_bytes, build_once(candidate).get_workspace_sizes()[1])
+                kernel = build_once(candidate)
+                shared_bytes = max(shared_bytes, kernel.get_workspace_sizes()[1])
+                tmp_bytes = max(tmp_bytes, _megamoe_tmp_buffer_span(kernel)[1])
         return MegaMoeKernelProperties(
             shared_workspace_bytes=int(shared_bytes),
             supports_direct_inputs=isinstance(probe, RubinInferenceGenphaseMegaMoE),
             masks_invalid_routes=bool(getattr(probe, "masks_invalid_combine_slots", False)),
+            tmp_buffer_bytes=int(tmp_bytes),
         )
 
     def _megamoe_autotune_num_tokens(shapes: List[torch.Size]) -> int:
@@ -3455,6 +3618,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
         combine_output: torch.Tensor
         capturing: bool
         unreduced_slot: Optional[List[Optional[MegaMoEUnreducedBF16]]]
+        tmp_buffer: Optional[torch.Tensor]
 
     class Sm100MegaMoENvfp4Runner(TunableRunner):
         """TunableRunner for the MegaMoE CuteDSL NVFP4 kernels.
@@ -4136,6 +4300,9 @@ if IS_MEGAMOE_OP_AVAILABLE:
             )
             _fkey = self._fence_workspace_pairing(launch)
             launch.compiled(**launch.runtime_kwargs)
+            # A different workspace pair may still reuse the tmp arena of a borrowed shared output.
+            if _MEGAMOE_LAUNCH_EPOCH and launch.tmp_buffer is not None:
+                _MEGAMOE_LAUNCH_EPOCH.pop(launch.tmp_buffer.data_ptr(), None)
             if launch.unreduced_slot is not None:
                 launch_kernel = launch.kernel
                 local_workspace = launch.local_workspace
@@ -4157,6 +4324,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                     tuple(int(s) for s in region["stride"]),
                 )
                 shared_out = None
+                shared_tmp_ptr = None
                 shared_live_word = None
                 shared_live_rows = None
                 if getattr(launch_kernel, "fuse_shared", False):
@@ -4164,7 +4332,11 @@ if IS_MEGAMOE_OP_AVAILABLE:
                     sh_reg = launch_kernel.shared_output_region
                     sh_base = local_workspace.view(torch.uint8)
                     if ws.region(sh_reg).buffer_space == "tmp":
-                        sh_base = sh_base[_megamoe_tmp_buffer_span(launch_kernel)[0] :]
+                        if launch.tmp_buffer is None:
+                            raise RuntimeError("The deferred shared output requires a tmp workspace.")
+                        sh_base = launch.tmp_buffer
+                        shared_tmp_ptr = sh_base.data_ptr()
+                        _MEGAMOE_LAUNCH_EPOCH[shared_tmp_ptr] = epoch
                     sh_off = int(ws.offset(sh_reg))
                     sh_nbytes = int(ws.nbytes(sh_reg))
                     sh_stride = tuple(int(s) for s in ws.stride(sh_reg))
@@ -4196,9 +4368,10 @@ if IS_MEGAMOE_OP_AVAILABLE:
                     topk_score=scores_view,
                     shared_output=shared_out,
                     is_live=(
-                        lambda _sp=shared_ws_ptr, _lp=local_ws_ptr, _ep=epoch: (
+                        lambda _sp=shared_ws_ptr, _lp=local_ws_ptr, _tp=shared_tmp_ptr, _ep=epoch: (
                             _MEGAMOE_LAUNCH_EPOCH.get(_sp) == _ep
                             and _MEGAMOE_LAUNCH_EPOCH.get(_lp) == _ep
+                            and (_tp is None or _MEGAMOE_LAUNCH_EPOCH.get(_tp) == _ep)
                         )
                     ),
                     shared_live_row_word=shared_live_word,
@@ -4399,10 +4572,11 @@ if IS_MEGAMOE_OP_AVAILABLE:
                     ),
                 )
             # The gen-phase entry has no tmp_buffer operand; the others require it.
+            tmp_buffer = None
             if hasattr(kernel, "get_tmp_buffer_bytes"):
-                tmp_offset, tmp_bytes = _megamoe_tmp_buffer_span(kernel)
+                tmp_buffer = _megamoe_tmp_view(local_workspace, kernel)
                 runtime_kwargs["tmp_buffer"] = (
-                    _to_cute_ptr_cached(local_workspace[tmp_offset:]) if tmp_bytes else None
+                    None if tmp_buffer is None else _to_cute_ptr_cached(tmp_buffer)
                 )
             runtime_kwargs.update(
                 topk_indices=cute_topk_idx,
@@ -4514,6 +4688,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 combine_output=combine_output,
                 capturing=_capturing,
                 unreduced_slot=unreduced_slot if skip_reduce else None,
+                tmp_buffer=tmp_buffer,
             )
 
         def _fence_workspace_pairing(self, launch: _MegaMoeLaunch) -> Tuple[int, int, int, str]:
