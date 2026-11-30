@@ -89,7 +89,7 @@ pytestmark = pytest.mark.cpu_only
 def _forward_step_executor(
     engine: Mock, *, enable_spec_decode: bool = False, runtime_draft_len: int = 0
 ) -> types.SimpleNamespace:
-    return types.SimpleNamespace(
+    executor = types.SimpleNamespace(
         model_engine=engine,
         enable_attention_dp=False,
         kv_connector_manager=None,
@@ -112,8 +112,12 @@ def _forward_step_executor(
         _stream_ordering_events=(Mock(), Mock()),
         _handle_errors=Mock(),
         _finish_inforward_snapshots=False,
+        _kv_host_helper=None,
         kv_cache_manager=Mock(),
     )
+    # _forward_step() runs the step through _forward_step_impl(), around the KV cache host helper.
+    executor._forward_step_impl = types.MethodType(PyExecutor._forward_step_impl, executor)
+    return executor
 
 
 def _run_forward_step(executor, batch, new_tensors=None):
@@ -717,6 +721,7 @@ def _make_admission_executor(model, requests):
         waiting_queue=object(),
         active_requests=[],
         _mm_encoder_item_scheduling_enabled=False,
+        _kv_host_helper=None,
         _fetch_new_requests=Mock(return_value=requests),
         _configure_csa2_remote_tail=Mock(),
         _validate_token_id_range=Mock(),
@@ -818,6 +823,56 @@ def test_model_validation_fails_only_the_request_it_rejects() -> None:
     assert [call.args[0] for call in model.validate_request.call_args_list] == requests
     # The checks after the model's still run for the requests it admitted.
     assert executor._validate_request_budget.call_count == 2
+
+
+@pytest.mark.parametrize("replicas", [None, 1, 2])
+def test_inline_encoder_admission_rejects_only_incomplete_distributed_requests(replicas):
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
+        MultimodalModelMixin,
+        make_multimodal_encoder_model_config,
+    )
+    from tensorrt_llm.inputs.multimodal import (
+        MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+        MultimodalItemMetadata,
+    )
+    from tensorrt_llm.llmapi.llm_args import MultimodalConfig
+    from tensorrt_llm.mapping import Mapping
+
+    config = ModelConfig(
+        mapping=Mapping(world_size=2, tp_size=2),
+        multimodal_config=MultimodalConfig(encoder_data_parallel_size=replicas),
+    )
+    make_multimodal_encoder_model_config(config)
+    record = MultimodalItemMetadata([("image", 0)], output_embedding_lengths=[1])
+    payloads = [
+        {"image": {}, MULTIMODAL_ENCODER_ITEM_METADATA_KEY: record},
+        {"image": {}},
+        {"image": {}, MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata([("image", 0)])},
+        {"image": {}, "video": {}, MULTIMODAL_ENCODER_ITEM_METADATA_KEY: record},
+        {"multimodal_embedding": torch.ones(1, 1)},
+    ]
+    requests = [_make_admission_request(i) for i in range(len(payloads))]
+    for request, data in zip(requests, payloads, strict=True):
+        request.py_multimodal_data = data
+
+    class Model(MultimodalModelMixin, torch.nn.Module):
+        supports_mm_encoder_data_parallel = True
+
+    model = Model()
+    model.model_config = config
+    executor = _make_admission_executor(torch.compile(model, backend="eager"), requests)
+
+    admitted = PyExecutor._fetch_and_activate_new_requests(executor)
+
+    if replicas == 2:
+        assert admitted == [requests[0], requests[4]]
+        errors = executor._handle_errors.call_args_list
+        assert [call.kwargs["requests"] for call in errors] == [[req] for req in requests[1:4]]
+        assert all("output_embedding_lengths" in call.args[0] for call in errors)
+    else:
+        assert admitted == requests
+        executor._handle_errors.assert_not_called()
 
 
 def test_encoder_input_above_max_num_tokens_fails_only_that_request() -> None:
