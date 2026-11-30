@@ -101,7 +101,7 @@ async function findReusableResult(github, issue) {
   if (!header || header[1] !== 'SUCCESS' || results.length !== 1 || results[0][3] !== 'SUCCESS') {
     throw new Error(`The latest CI result is not a full PASS: ${latest.html_url}`);
   }
-  if (/\b(?:partly tested|partial(?:ly)? (?:tested|pass(?:ed)?))\b/i.test(latest.body)) {
+  if (/\b(?:partly tested|partial(?:ly)? (?:tested|pass(?:ed)?)|test coverage reduced)\b/i.test(latest.body)) {
     throw new Error(`The latest CI result is partial and cannot be reused: ${latest.html_url}`);
   }
   const { node } = await github.graphql(`
