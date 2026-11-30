@@ -93,9 +93,9 @@ Each recipe selects the Beam target and its supporting pieces by name:
 - `checkpoint_format: beam_nvfp4` selects the target's checkpoint loader.
 - The standard tokenizer loader recognizes Beam checkpoints through the shared config
   and tokenizer registries; no `custom_tokenizer` setting is required.
-- `reasoning_parser: beam_harmony_text` separates the model's analysis channel from its final
-  answer. Set it in the recipe; the `--reasoning_parser` command-line flag lists only the
-  built-in parsers.
+- The recipe sets `reasoning_parser: beam_harmony_text` to separate the model's analysis
+  channel from its final answer. To select the same parser on the command line, pass
+  `--reasoning_parser beam_harmony_text` to `trtllm-serve`.
 - `speculative_config` adds the DFlash2 drafter. Its KV layers are placed in the target's KV
   cache after the target's layers, so `kv_cache_config.max_tokens` sizes one cache for both.
 
