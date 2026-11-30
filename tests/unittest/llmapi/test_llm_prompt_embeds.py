@@ -541,7 +541,8 @@ def test_cancel_releases_worker_rows(monkeypatch: pytest.MonkeyPatch) -> None:
             # The client keeps only the identity; the worker still owns both payloads.
             assert active._generation_request.prompt_embeds.embeds is None
             assert all(ref() is not None for ref in owned_rows)
-            for result in (active, queued):
+            # Abort the queued request first so it is cancelled before admission.
+            for result in (queued, active):
                 result.abort()
                 outputs = [output async for output in result]
                 assert outputs[-1].outputs[0].finish_reason == "cancelled"
