@@ -582,7 +582,7 @@ def make_sim_pipeline(model, cuda_graphs: bool = False, **window):
     pipe.sampling = Cosmos3SamplingPolicy.from_scheduler(
         pipe.scheduler, fixed_sigmas=tuple(SIM_BLOCK["fixed_step_sampler_config"]["t_list"])
     )
-    pipe._steps = pipe._steps_schedule = None
+    pipe._steps = None
     pipe._profiler = VisualGenProfiler(rank=0)
     pipe.offloader = SimpleNamespace(
         context_if_requested=lambda name: nullcontext(), stages=lambda: []

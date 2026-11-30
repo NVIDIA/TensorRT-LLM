@@ -189,11 +189,9 @@ def test_settings_read_the_embodiment_table():
 
 def test_resolve_embodiment_completes_and_guards_a_request():
     s = sim_settings(CHECKPOINT_BLOCK)
-    # by name, by id, by default
     assert s.resolve_embodiment("AgiBotWorld", None, None) == ("agibotworld", 15, 59)
     assert s.resolve_embodiment(None, 16, None) == ("abc_yam", 16, 59)
     assert s.resolve_embodiment(None, None, None) == ("agibotworld", 15, 59)
-    # consistent explicit values pass, contradicting ones do not
     assert s.resolve_embodiment("agibotworld", 15, 59) == ("agibotworld", 15, 59)
     with pytest.raises(ValueError, match="raw_action_dim=29 contradicts"):
         s.resolve_embodiment("agibotworld", None, 29)
@@ -1111,14 +1109,16 @@ def test_rollout_refuses_audio_and_a_prompt_longer_than_the_text_cache():
     pipe._kv_cache = cache
     pipe.transformer.write_prompt_kv = Mock()
     pipe.offloader = SimpleNamespace(context_if_requested=None)
-    pipe._steps, pipe._steps_schedule = FixedStochasticSchedule((), (), ()), None
+    pipe._steps = FixedStochasticSchedule((), (), ())
     prepared = SimpleNamespace(
         video_latents=torch.empty(1, 16, 6, 30, 52), velocity_mask=None, condition_latents=None
     )
 
     def begin(prompt_tokens, enable_audio=False, **request):
         return pipe._rollout_begin(
-            SimpleNamespace(enable_audio=enable_audio, schedule=None, **request),
+            SimpleNamespace(
+                enable_audio=enable_audio, schedule=SimpleNamespace(grid="fixed"), **request
+            ),
             prepared,
             # The length is the tensor's: a stand-in no tensor read accepts.
             cond_ids=SimpleNamespace(shape=(1, prompt_tokens)),

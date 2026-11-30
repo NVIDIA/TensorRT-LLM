@@ -183,7 +183,6 @@ class _ChunkDecoder:
         self.num_pixel_frames = num_pixel_frames
         self.host: Optional[torch.Tensor] = None
         self.written = 0
-        self.held: list[torch.Tensor] = []
         with self._on_decode_stream():
             vae.decode_stream_start()
         self.open = True
@@ -204,11 +203,13 @@ class _ChunkDecoder:
             if self.stream is not None:
                 ready.wait()
                 if chunk.device != self.stream.device:
+                    # A copy between GPUs runs on the source GPU's current stream, the
+                    # one the chunk's memory is reused from, so it is read before reuse.
                     chunk = chunk.to(self.stream.device, non_blocking=True)
                 else:
-                    # The decoding stream reads the caller's memory: keep it out of
-                    # the main stream's pool until close().
-                    self.held.append(chunk)
+                    # The decoding stream reads the caller's memory: it goes back to the
+                    # caller's pool only after that read.
+                    chunk.record_stream(self.stream)
             frames = postprocess_video_tensor(self.vae.decode_stream_step(chunk))
             if self.host is None:
                 _, _, height, width, channels = frames.shape
@@ -231,7 +232,6 @@ class _ChunkDecoder:
         with self._on_decode_stream():
             self.vae.decode_stream_end()
             torch.cuda.current_stream().synchronize()
-        self.held.clear()
 
     def finish(self) -> torch.Tensor:
         self.close()  # the CPU reads the host buffer next
@@ -298,9 +298,10 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         # The checkpoint's denoising schedule on the device and the request schedule
         # it was built for.
         self._steps: Optional[FixedStochasticSchedule] = None
-        self._steps_schedule: Any = None
-        self._settings = {**PIPELINE_CONFIG_DEFAULTS, **pipeline_config.extra_attrs}
-        fraction = self._settings["kv_cache_free_gpu_memory_fraction"]
+        settings = {**PIPELINE_CONFIG_DEFAULTS, **pipeline_config.extra_attrs}
+        # The serving config's history window, applied to the checkpoint's at load.
+        self._window = (settings["kv_cache_inference_size"], settings["attention_sink_size"])
+        fraction = settings["kv_cache_free_gpu_memory_fraction"]
         if (
             isinstance(fraction, bool)
             or not isinstance(fraction, (int, float))
@@ -311,7 +312,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 f"{fraction!r}."
             )
         self._kv_fraction = float(fraction)
-        decode_device = self._settings["vae_decode_device"]
+        decode_device = settings["vae_decode_device"]
         self._decode_device = None if decode_device is None else torch.device(decode_device)
         if self._decode_device is not None and self._decode_device.type != "cuda":
             raise ValueError(
@@ -430,13 +431,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
 
     def load_standard_components(self, checkpoint_dir, device, skip_components=None):
         super().load_standard_components(checkpoint_dir, device, skip_components)
-        self.sim = (
-            self.resolver.config()
-            .require_rollout()
-            .with_window(
-                self._settings["kv_cache_inference_size"], self._settings["attention_sink_size"]
-            )
-        )
+        self.sim = self.resolver.config().require_rollout().with_window(*self._window)
         if self.sim.history_frames is None:
             logger.info("Cosmos3 Sim: full history, the K/V cache is sized from free memory.")
         else:
@@ -1005,14 +1000,17 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         return make_noise_generator((int(seed) + first_frame) % 2**64, self.device)
 
     def _step_schedule(self, request) -> FixedStochasticSchedule:
-        """The checkpoint's denoising schedule on the device, built for the request's
-        resolved schedule and kept: requests of a distilled checkpoint resolve to the
-        same one."""
-        if self._steps is None or request.schedule != self._steps_schedule:
+        """The checkpoint's fixed denoising schedule on the device, built once: every
+        request samples it, whatever its mode."""
+        if request.schedule.grid != "fixed":
+            raise RuntimeError(
+                f"Cosmos3 Sim samples the checkpoint's fixed schedule, not the "
+                f"{request.schedule.grid!r} grid."
+            )
+        if self._steps is None:
             self._steps = self.sampling.fixed_stochastic_schedule(
                 self.scheduler, self.device, request.schedule
             )
-            self._steps_schedule = request.schedule
         return self._steps
 
     def _rollout_begin(self, request, prepared, *, cond_ids, seed) -> "_SimRollout":
@@ -1042,7 +1040,6 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             history_frames = self._history_frames_for(tokens_per_frame)
             given_frames: tuple[int, ...] = ()
             if prepared.velocity_mask is not None and prepared.condition_latents is not None:
-                # The frames a request with a first frame gives, by its action mode.
                 given_frames = tuple(
                     vision_condition_indexes(
                         request.action_mode, request.num_frames, self.vae_scale_factor_temporal
@@ -1138,9 +1135,6 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             kv_cache.commit()
         return x
 
-    def _rollout_end(self, ro: "_SimRollout") -> None:
-        ro.kv_cache.close()
-
     def _denoise_request(
         self,
         request,
@@ -1233,7 +1227,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 if decoder is not None:
                     decoder.close()
             finally:
-                self._rollout_end(ro)
+                ro.kv_cache.close()
         return latents, None, prepared.action_latents, False
 
     # ------------------------------------------------------------------ chunk VAE decode
