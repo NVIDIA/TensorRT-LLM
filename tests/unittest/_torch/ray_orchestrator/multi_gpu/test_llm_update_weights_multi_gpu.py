@@ -666,7 +666,6 @@ def test_llm_partial_update_weights_qwen35_35b_bf16_tp8_cuda_graph(
     _run_qwen35_35b_tp8_multinode_update()
 
 
-@pytest.mark.part5
 @pytest.mark.gpu4
 @pytest.mark.high_cuda_memory
 @skip_pre_blackwell

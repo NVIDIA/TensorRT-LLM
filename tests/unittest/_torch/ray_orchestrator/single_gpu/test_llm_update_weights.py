@@ -179,7 +179,6 @@ def run_generate(
     "model_dir",
     ["Qwen3/Qwen3-8B"],
 )
-@pytest.mark.part0
 def test_llm_update_weights(model_dir):
     """End to end ``update_weights`` into a dummy-initialized LLM, checked against HF.
 
