@@ -341,6 +341,8 @@ class DecoderWarmup:
         self._context_logits_heads = context_logits_heads
         # Token shape of the last autotuner warmup that ran a forward pass.
         self._completed_autotuner_warmup_num_tokens: int | None = None
+        # The model's context warmup shapes (``warmup_context_tokens``) a warmup pass ran.
+        self._completed_model_context_shapes: set[tuple[int, int]] = set()
         self._prims_ts_dense_mla_warmup = PrimsTSDenseMlaWarmup()
 
     @property
@@ -598,6 +600,7 @@ class DecoderWarmup:
             and not self.mapping.has_cp_helix()
             and not isinstance(kv_cache_manager, MambaHybridCacheManager)
         )
+        model_context_shapes = self._model_context_warmup_shapes(generation_only, kv_cache_manager)
 
         log_mem_snapshot("warmup/before_warmup")
         with self._warmup_timer.phase("fmha_module_prewarm"):
@@ -624,7 +627,8 @@ class DecoderWarmup:
                 self._torch_compile_bypass(),
             ):
                 self._run_attention_warmup(
-                    resource_manager, can_run_general_warmup and not generation_only
+                    resource_manager,
+                    (can_run_general_warmup or bool(model_context_shapes)) and not generation_only,
                 )
 
         if can_run_context_warmup:
@@ -689,6 +693,10 @@ class DecoderWarmup:
             # NVSHMEM).
             gc.collect()
             torch.cuda.empty_cache()
+        if model_context_shapes:
+            with self._warmup_timer.phase("model_context_rows"):
+                self._run_model_context_warmup(resource_manager, model_context_shapes)
+            log_mem_snapshot("warmup/after_model_context_rows")
         with self._warmup_timer.phase("lowm_mma_row_buckets"):
             self._prewarm_lowm_mma_row_buckets()
         if self._config.is_spec_decode:
@@ -1163,6 +1171,65 @@ class DecoderWarmup:
                 f"{time.perf_counter() - start:.1f} s)"
             )
 
+    def _model_context_warmup_shapes(
+        self, generation_only: bool, kv_cache_manager: KVCacheManager | KVCacheManagerV2
+    ) -> list[tuple[int, int]]:
+        """The one-request context steps the model's modules ask the warmup to run, ``(num_tokens, 0)``, ascending.
+
+        A module asks with ``warmup_context_tokens(max_num_tokens: int) -> Sequence[int]``: token counts whose
+        context forwards together reach every kernel variant that the module's context forwards of up to
+        ``max_num_tokens`` tokens select by their row count (the first token count of each row class). Where a
+        module asks, the attention warmup also runs its context and mixed shapes, on a Mamba hybrid cache too.
+        Empty where the worker serves no context step (generation-only, Helix context parallelism), and in the
+        warmup of the KV-cache estimate: the final executor's warmup follows it, what these steps build lasts for
+        the process, and a model may add memory-profiling work to the estimate's context steps. Whether a module
+        asks depends only on the model's module classes, so every rank of the group takes the same branch.
+        """
+        hooks = [
+            m.warmup_context_tokens
+            for m in self.model.modules()
+            if callable(getattr(m, "warmup_context_tokens", None))
+        ]
+        if not hooks or not self._agreement.agree_flag(
+            self._context_warmups_supported
+            and not generation_only
+            and not self.mapping.has_cp_helix()
+            and not getattr(kv_cache_manager, "is_estimating_kv_cache", False)
+        ):
+            return []
+        max_num_tokens = self._config.max_num_tokens
+        tokens = sorted(
+            {
+                int(num_tokens)
+                for hook in hooks
+                for num_tokens in hook(max_num_tokens)
+                if 0 < int(num_tokens) <= max_num_tokens
+            }
+        )
+        return self._agreement.agree_shapes([(num_tokens, 0) for num_tokens in tokens])
+
+    def _run_model_context_warmup(
+        self, resource_manager: ResourceManager, shapes: list[tuple[int, int]]
+    ) -> None:
+        """Run the model's context warmup shapes (``_model_context_warmup_shapes``) as eager context steps.
+
+        Each shape runs once per process: what its forward builds (JIT kernels, compiled graphs) is
+        process-wide, so a later warmup of this engine runs only the shapes no earlier one ran. Every rank
+        records the same shapes, since the ranks run or skip each shape together.
+        """
+        pending = [shape for shape in shapes if shape not in self._completed_model_context_shapes]
+        if pending:
+            logger.info(
+                f"Running model context warmup at {[num_tokens for num_tokens, _ in pending]} tokens"
+            )
+            self._general_warmup(
+                resource_manager, pending, ran=self._completed_model_context_shapes
+            )
+        # Release what the forwards cached, as after the other warmups, so it does not inflate the
+        # memory baseline.
+        clear_memory_buffers()
+        torch.cuda.empty_cache()
+
     def _prewarm_prims_ts_sparse_mla(
         self, resource_manager: ResourceManager, kv_cache_manager: KVCacheManager | KVCacheManagerV2
     ) -> None:
@@ -1246,20 +1313,27 @@ class DecoderWarmup:
                 )
 
     def _general_warmup(
-        self, resource_manager: ResourceManager, warmup_requests_configs: list[tuple[int, int]]
+        self,
+        resource_manager: ResourceManager,
+        warmup_requests_configs: list[tuple[int, int]],
+        ran: set[tuple[int, int]] | None = None,
     ) -> None:
         """
         Runs forward passes for each config in warmup_requests_configs.
 
         Serves both torch.compile graph specialization and memory pool pre-population.
+        ``ran``, when given, receives every config whose forward ran.
         """
         # Disable CUDA graph replay during general warmup to avoid replaying
         # graphs with stale KV cache block offsets from capture time.
         with self._graphs.no_cuda_graph():
-            self._general_warmup_impl(resource_manager, warmup_requests_configs)
+            self._general_warmup_impl(resource_manager, warmup_requests_configs, ran)
 
     def _general_warmup_impl(
-        self, resource_manager: ResourceManager, warmup_requests_configs: list[tuple[int, int]]
+        self,
+        resource_manager: ResourceManager,
+        warmup_requests_configs: list[tuple[int, int]],
+        ran: set[tuple[int, int]] | None = None,
     ) -> None:
         for num_tokens, num_gen_tokens in warmup_requests_configs:
             # General warmup builds no Helix context dummies; aggregated Helix
@@ -1297,6 +1371,8 @@ class DecoderWarmup:
                                 runtime_draft_len=get_static_draft_len(self._config.spec_config),
                             )
                         torch.cuda.synchronize()
+                    if ran is not None:
+                        ran.add((num_tokens, num_gen_tokens))
             except torch.OutOfMemoryError:
                 if self._agreement.is_distributed_forward():
                     # Peers are inside the same forward's collectives and
@@ -1367,9 +1443,10 @@ class DecoderWarmup:
         else:
             logger.debug("Skipped TRTLLM-Gen FMHA JIT warmup for Ctx kernels")
 
-        # Kimi K3 / Kimi Linear are warmed by ``_run_mamba_hybrid_warmup``, not
-        # here: they always run on a ``MambaHybridCacheManager``, so
-        # ``can_run_general_warmup`` is False and the configs above never run.
+        # On a ``MambaHybridCacheManager`` (Kimi K3, Kimi Linear) the general warmup
+        # does not run, so the caller passes True only for a model that lists context
+        # warmup shapes (``warmup_context_tokens``); the others warm their prefill in
+        # ``_run_mamba_hybrid_warmup``.
 
         if self.guided_decoder is None and supports_generation and can_run_general_warmup:
             # The cute_dsl_mla FMHA lib now only support the generation-only batch, we need to
