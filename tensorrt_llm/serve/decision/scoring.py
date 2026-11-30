@@ -13,6 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import anyio
 import torch
 
 from tensorrt_llm.executor.utils import context_length_exceeded_message
@@ -113,40 +114,41 @@ async def score_decision_questions(
     model_dir = generator._hf_model_dir
     config = _pplx_config(Path(model_dir)) if model_dir else None
     if config is not None:
-        limits = getattr(generator, "_encoder_executor", None)
-        architectures = getattr(getattr(limits, "pretrained_config", None), "architectures", ())
+        executor = getattr(generator, "_encoder_executor", None)
+        architectures = getattr(getattr(executor, "pretrained_config", None), "architectures", ())
         if server.encode_batcher is None or "PplxDeciderForDecision" not in (architectures or ()):
             raise ValueError("serve this decision checkpoint with trtllm-serve embeddings")
     elif server.encode_batcher is not None:
         raise ValueError("this embedding checkpoint has no decision head")
-    else:
-        limits = generator.args
-    # Bound outstanding reads from this request. The backend forms batches across callers.
-    window = limits.max_batch_size or 1
-    max_context = limits.max_seq_len
-    if config is None and max_context is not None:
-        max_context *= limits.context_parallel_size
-    rows = render_decisions(
-        RenderResources.from_server(server), state, questions, config["codes"] if config else None
-    )
-    pending, results = [], []
-    try:
-        async for row in rows:
+
+    max_context = generator.args.max_seq_len if config is None else None
+    if max_context is not None:
+        max_context *= generator.args.context_parallel_size
+
+    async def read(row: RenderedDecision) -> ReadResult:
+        try:
             if config is None:
                 if max_context is not None and len(row.token_ids) >= max_context:
                     raise ValueError(
                         context_length_exceeded_message(max_context, len(row.token_ids))
                     )
-                read = _generate_read(server, row)
-            else:
-                server.encode_batcher.validate_input(row.token_ids)
-                read = _pplx_read(server, row, config)
-            pending.append(asyncio.create_task(read))
-            if len(pending) == window or (not results and max_context is None):
-                results.extend(await asyncio.gather(*pending))
-                pending.clear()
-        results.extend(await asyncio.gather(*pending))
-        return results
+                return await _generate_read(server, row)
+            return await _pplx_read(server, row, config)
+        except Exception:
+            rendering.cancel()
+            raise
+
+    rows = render_decisions(
+        RenderResources.from_server(server), state, questions, config["codes"] if config else None
+    )
+    pending = []
+    try:
+        with anyio.CancelScope() as rendering:
+            async for row in rows:
+                pending.append(asyncio.create_task(read(row)))
+                # Submit this row before starting the next render.
+                await asyncio.sleep(0)
+        return await asyncio.gather(*pending)
     finally:
         for task in pending:
             task.cancel()
