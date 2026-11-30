@@ -11,6 +11,11 @@ from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     _padding_dummy_draft_token_capacity,
     cuda_graph_dummy_request_id,
 )
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    _GUARD_PAGE_REQUEST_ID,
+    is_cuda_graph_dummy_request_id,
+)
+from tensorrt_llm._torch.pyexecutor.llm_request import ATTENTION_DP_DUMMY_REQUEST_ID
 from tensorrt_llm._torch.speculative import dspark as dspark_module
 from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata, DSv4DSparkWorker
 
@@ -98,3 +103,20 @@ def test_padding_families_never_consume_real_worker_slots(monkeypatch, physical_
     DSparkSpecMetadata.prepare(metadata)
     assert worker._req_to_slot == {}
     assert sorted(worker._free_slots) == [0, 1, 2, 3]
+
+
+@pytest.mark.parametrize("max_draft_len", [0, 1, 3, 12])
+def test_every_padding_dummy_id_is_recognized(max_draft_len):
+    ids = {
+        cuda_graph_dummy_request_id(k, variant=variant, max_draft_len=max_draft_len)
+        for variant in (0, 1)
+        for k in range(max_draft_len + 1)
+    }
+    assert all(is_cuda_graph_dummy_request_id(request_id) for request_id in ids)
+
+
+@pytest.mark.parametrize(
+    "request_id", [ATTENTION_DP_DUMMY_REQUEST_ID, 1, 2**62, _GUARD_PAGE_REQUEST_ID]
+)
+def test_other_request_ids_are_not_padding_dummies(request_id):
+    assert not is_cuda_graph_dummy_request_id(request_id)

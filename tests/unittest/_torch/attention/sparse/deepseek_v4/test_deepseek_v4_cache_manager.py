@@ -44,8 +44,10 @@ from tensorrt_llm._torch.kv_cache_compression.quantization_for_cold_page.nvfp4_q
     Nvfp4ColdPageQuantizationCompression,
 )
 from tensorrt_llm._torch.pyexecutor._util import CacheCost
+from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import cuda_graph_dummy_request_id
 from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv_cache_v2_module
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    _GUARD_PAGE_REQUEST_ID,
     CUDA_GRAPH_DUMMY_REQUEST_ID,
     BlockReusePolicy,
     KVCacheManagerV2,
@@ -948,6 +950,10 @@ def sparse_scheduling_case():
         )
 
 
+# The padding dummy of a one-token draft, as MTP with one draft token uses.
+_MTP_PADDING_ID = cuda_graph_dummy_request_id(1, variant=0, max_draft_len=1)
+
+
 @pytest.mark.cpu_only
 def test_sparse_batch_publishes_schedule_and_reuses_allocation(sparse_scheduling_case):
     case = sparse_scheduling_case
@@ -1051,17 +1057,18 @@ def test_sparse_batch_metadata_joins_scheduler_or_prepares_warmup(sparse_schedul
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("padding_id", [CUDA_GRAPH_DUMMY_REQUEST_ID, _MTP_PADDING_ID])
 @pytest.mark.parametrize("dummy_count", [0, 1, 4])
-def test_sparse_batch_clears_rows_for_empty_or_padded_schedule(sparse_scheduling_case, dummy_count):
+def test_sparse_batch_clears_rows_for_empty_or_padded_schedule(
+    sparse_scheduling_case, dummy_count, padding_id
+):
     case = sparse_scheduling_case
     case.manager.prepare_resources(case.scheduled)
     case.scheduled.generation_requests = [
-        SimpleNamespace(
-            py_request_id=CUDA_GRAPH_DUMMY_REQUEST_ID, is_disagg_generation_init_state=False
-        )
+        SimpleNamespace(py_request_id=padding_id, is_disagg_generation_init_state=False)
     ] * dummy_count
     case.manager.prepare_resources(case.scheduled)
-    batch = case.manager.get_sparse_batch([CUDA_GRAPH_DUMMY_REQUEST_ID] * dummy_count)
+    batch = case.manager.get_sparse_batch([padding_id] * dummy_count)
     assert all(row == (None, 0, 0, (-1,) * 6) for row in batch.snapshots[-1])
     assert all(cache.page_index_owner == "runtime" for cache in case.manager.kv_cache_map.values())
 
@@ -1125,7 +1132,9 @@ def test_sparse_batch_rejects_invalid_schedule_before_binding(sparse_scheduling_
         [20, -1, 10],
         [20, 10] + [-1] * 3,
         [CUDA_GRAPH_DUMMY_REQUEST_ID, 20, 10],
+        [_MTP_PADDING_ID, 20, 10],
         [20, 10] + [CUDA_GRAPH_DUMMY_REQUEST_ID] * 3,
+        [20, 10, _GUARD_PAGE_REQUEST_ID],
     ],
 )
 def test_sparse_batch_checks_consumer_requests(sparse_scheduling_case, request_ids):
@@ -1136,7 +1145,17 @@ def test_sparse_batch_checks_consumer_requests(sparse_scheduling_case, request_i
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("request_ids", [[20, 10], [10, 20], [10, 20, CUDA_GRAPH_DUMMY_REQUEST_ID]])
+@pytest.mark.parametrize(
+    "request_ids",
+    [
+        [20, 10],
+        [10, 20],
+        [10, 20, CUDA_GRAPH_DUMMY_REQUEST_ID],
+        # Speculative decoding pads with one dummy ID per draft length.
+        [20, 10, _MTP_PADDING_ID, _MTP_PADDING_ID],
+        [10, 20, cuda_graph_dummy_request_id(3, variant=1, max_draft_len=3)],
+    ],
+)
 def test_sparse_batch_accepts_members_in_any_order(sparse_scheduling_case, request_ids):
     case = sparse_scheduling_case
     case.manager.prepare_resources(case.scheduled)

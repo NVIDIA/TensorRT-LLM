@@ -25,7 +25,9 @@ from typing import TYPE_CHECKING, Callable, Collection, Iterable, Mapping
 
 import torch
 
-from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import CUDA_GRAPH_DUMMY_REQUEST_ID
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    is_cuda_graph_dummy_request_id,
+)
 from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import (
     resolve_sparse_cache_factor,
     sparse_cache_config,
@@ -673,7 +675,7 @@ class SparseOffloadCacheMixin:
         caches = {}
         padding = False
         for request_id in request_ids:
-            if request_id == CUDA_GRAPH_DUMMY_REQUEST_ID:
+            if is_cuda_graph_dummy_request_id(request_id):
                 padding = True
                 continue
             if padding:
@@ -738,7 +740,7 @@ class SparseOffloadCacheMixin:
             len(request_ids) > self._sparse_batch.max_batch_size
             or len(live_ids) != len(members)
             or set(live_ids) != members.keys()
-            or any(req != CUDA_GRAPH_DUMMY_REQUEST_ID for req in request_ids[len(members) :])
+            or not all(is_cuda_graph_dummy_request_id(req) for req in request_ids[len(members) :])
         ):
             raise ValueError("Attention requests do not match the published sparse Batch")
         return self._sparse_batch

@@ -231,6 +231,18 @@ _GUARD_PAGE_REQUEST_ID = CUDA_GRAPH_DUMMY_REQUEST_ID - _CUDA_GRAPH_DUMMY_RESERVE
 # reasons about "no request is active" has to exclude these.
 _RESERVED_REQUEST_IDS = frozenset({_GUARD_PAGE_REQUEST_ID})
 
+
+def is_cuda_graph_dummy_request_id(request_id: int) -> bool:
+    """Whether ``request_id`` belongs to a CUDA-graph padding dummy.
+
+    Padding dummies take one ID per draft length and variant from the window
+    reserved below ``CUDA_GRAPH_DUMMY_REQUEST_ID`` (``cuda_graph_dummy_request_id``
+    in cuda_graph_runner.py), so with speculative decoding they are not all
+    ``CUDA_GRAPH_DUMMY_REQUEST_ID`` itself. The guard page sits below the window.
+    """
+    return _GUARD_PAGE_REQUEST_ID < request_id <= CUDA_GRAPH_DUMMY_REQUEST_ID
+
+
 # Storage dtypes accepted as the history half of a mixed-precision KV cache.
 _MIXED_PRECISION_LOW_DTYPES = {"nvfp4": DataType.NVFP4}
 
