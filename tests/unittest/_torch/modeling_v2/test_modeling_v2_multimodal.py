@@ -71,7 +71,7 @@ class _TinyTower(nn.Module):
 
 class _TinyModel(MultimodalModelForCausalLM):
     llm_class = _TinyLlm
-    mm_encoders = {"vision": MultimodalEncoderSpec(_TinyTower, "model.visual.", ("image",))}
+    mm_encoder_specs = {"vision": MultimodalEncoderSpec(_TinyTower, "model.visual.", ("image",))}
 
 
 class _InputIdsModel(_TinyModel):
@@ -87,6 +87,7 @@ def _model(cls=_TinyModel, disable=False):
         ModelConfig(
             pretrained_config=config,
             disable_mm_encoder=disable,
+            modeling_v2_target=cls,
             multimodal_config=MultimodalConfig(encoder_cache_max_bytes=4096),
         )
     )
@@ -97,20 +98,23 @@ def _params(*values, runtime=None):
         multimodal_data={
             "image": {"values": torch.tensor(values, dtype=torch.float32)[:, None]},
             MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
-                [("image", 0)], output_embedding_lengths=[len(values)]
+                [("image", 0)],
+                encoder_token_lengths=[len(values)],
+                output_embedding_lengths=[len(values)],
             ),
         },
         multimodal_runtime=runtime,
     )
 
 
-def _forward(model, params, indices=(1, 3)):
+def _forward(model, params, indices=(1, 3), **kwargs):
     return model(
         SimpleNamespace(num_contexts=1, num_generations=0),
         PROMPT,
         multimodal_params=[params],
         mm_token_indices=torch.tensor(indices),
         text_token_indices=torch.tensor([0, 2, 4]),
+        **kwargs,
     )
 
 
@@ -185,11 +189,9 @@ def test_composite_refuses_a_modality_without_a_local_tower() -> None:
         _model().validate_request(request)
 
 
-def test_attached_embeddings_require_encoder_prefill_disaggregation(monkeypatch):
+def test_aggregated_composite_rejects_attached_embeddings(monkeypatch):
     model = _model(disable=True)
     data = {"multimodal_embedding": torch.ones(2, 1)}
-    monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
-    _validate_multimodal_input(model, data)
     monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "0")
     with pytest.raises(ValueError, match="disaggregated"):
         _validate_multimodal_input(model, data)
@@ -200,8 +202,8 @@ def test_two_towers_restore_interleaved_prompt_order_across_requests():
         modality = "audio"
 
     class TwoTowers(_TinyModel):
-        mm_encoders = {
-            **_TinyModel.mm_encoders,
+        mm_encoder_specs = {
+            **_TinyModel.mm_encoder_specs,
             "audio": MultimodalEncoderSpec(Audio, "audio.", ("audio",)),
         }
 
@@ -210,6 +212,7 @@ def test_two_towers_restore_interleaved_prompt_order_across_requests():
     params.multimodal_data["audio"] = {"values": torch.tensor([[10.0], [20.0], [60.0]])}
     params.multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
         [("audio", 0), ("image", 0), ("audio", 1), ("image", 1)],
+        encoder_token_lengths=[2, 2, 1, 1],
         output_embedding_lengths=[2, 2, 1, 1],
     )
     embeds = model.encode_multimodal_inputs([params, _params(70)])
@@ -222,33 +225,23 @@ def test_registration_requires_an_encoder_packing_hook():
     with pytest.raises(TypeError, match="build_batched_input"):
 
         class Incomplete(_TinyModel):
-            mm_encoders = {"vision": MultimodalEncoderSpec(nn.Identity, "vision.", ("image",))}
+            mm_encoder_specs = {"vision": MultimodalEncoderSpec(nn.Identity, "vision.", ("image",))}
 
 
-def test_custom_forward_uses_shared_multimodal_preparation():
-    class Custom(_TinyModel):
-        def forward(self, input_ids, multimodal_params, num_context_requests=1):
-            prepared = super().prepare_multimodal_embeds(
-                input_ids=input_ids,
-                positions=None,
-                multimodal_params=multimodal_params,
-                num_context_requests=num_context_requests,
-            )
-            return prepared[1][0] if prepared is not None else None
-
-    class Bypass:
-        def forward(self, input_ids, multimodal_params):
+def test_registration_rejects_an_inherited_custom_forward():
+    class CustomForward:
+        def forward(self, *args, **kwargs):
             return None
 
-    class WithoutPreparation(Bypass, Custom):
-        pass
+    with pytest.raises(TypeError, match="forward"):
 
-    model = _model(Custom)
-    params = [_params(8, 9)]
-    assert model(PROMPT, params).tolist() == [[8], [9]]
-    assert model(PROMPT, params, num_context_requests=0) is None
-    with pytest.raises(RuntimeError, match="prepare_multimodal"):
-        _model(WithoutPreparation)(PROMPT, params)
+        class Bypass(CustomForward, _TinyModel):
+            pass
+
+
+def test_caller_and_multimodal_embeddings_conflict():
+    with pytest.raises(ValueError, match="inputs_embeds"):
+        _forward(_model(), _params(8, 9), inputs_embeds=torch.ones(len(PROMPT), 1))
 
 
 @pytest.mark.parametrize("cls", [_TinyModel, _InputIdsModel], ids=["fused", "input_ids"])

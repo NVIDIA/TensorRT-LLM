@@ -1081,9 +1081,9 @@ class Gemma4MultimodalModelBase(MultimodalModelMixin, PreTrainedModel):
     lora_owner = DecoderLoraOwner(module_path="language_model")
 
     @property
-    def _has_local_encoder(self) -> bool:
-        # Both Gemma variants project locally, including Unified without separate towers.
-        return self.embed_audio is not None or self.embed_vision is not None
+    def mm_encoder(self) -> nn.Module | None:
+        # Unified projects locally even without separate towers.
+        return self.embed_audio if self.embed_audio is not None else self.embed_vision
 
     @classmethod
     def get_model_defaults(cls, llm_args: "TorchLlmArgs") -> dict:

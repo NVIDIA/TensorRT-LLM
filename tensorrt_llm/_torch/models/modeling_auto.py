@@ -68,7 +68,7 @@ class AutoModelForCausalLM(Generic[TModel, TConfig]):
         # built-in architecture. Validate the class that will own the tower.
         target = config.modeling_v2_target
         specs = None if config.mm_encoder_only else getattr(
-            target, "mm_encoders", None)
+            target, "mm_encoder_specs", None)
         if specs is not None:
             for encoder in mm_config.encoder_attention_backend:
                 if encoder not in specs:

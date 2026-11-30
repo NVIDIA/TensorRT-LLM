@@ -27,7 +27,7 @@ the implementation steps below.
 
 ## Modeling V2 targets
 
-Route the target to a `MultimodalModelForCausalLM` subclass. Set `llm_class` to its V2 decoder and declare one `mm_encoders` entry per compatible tower with `MultimodalEncoderSpec(cls, weight_prefix, modalities)`. With `disable_mm_encoder`, the base skips tower construction and never looks up matching keys in the checkpoint mapping passed to `load_weights`.
+Route the target to a `MultimodalModelForCausalLM` subclass. Set `llm_class` to its V2 decoder and declare one `mm_encoder_specs` entry per compatible tower with `MultimodalEncoderSpec(cls, weight_prefix, modalities)`. With `disable_mm_encoder`, the base skips tower construction and never looks up matching keys in the checkpoint mapping passed to `load_weights`.
 
 | Feature | Shared behavior | What the target supplies |
 | --- | --- | --- |
@@ -39,9 +39,9 @@ Route the target to a `MultimodalModelForCausalLM` subclass. Set `llm_class` to 
 | GPU vision normalization | The base derives `supports_vision_gpu_normalize` across image and video towers. | The registered architecture must also opt in so the processor receives `_vision_gpu_normalize`. Supply uint8 pixels with `VisionNormalization` and call `normalize_vision_pixels` after transfer. |
 | Encoder attention | The base collects `supported_encoder_attention_backends` by spec name and passes a private `model_config` with explicit overrides applied. | Declare the supported set. An empty set indicates fixed attention. Use `get_encoder_attention_backend(name, default)` for a tower-specific default. |
 
-Both qwen4_exp targets declare `{"vision": MultimodalEncoderSpec(_vision.VisionTower, "model.visual.", ("image", "video"))}`. Their towers opt into caching, item scheduling and GPU normalization, stage pixels and M-RoPE positions for prefetch, and use fixed attention. FP8 and NVFP4 set `llm_requires_input_ids = True` for n-gram PLE. The shared forward uses `prepare_multimodal_embeds` and passes the original IDs, active `mm_embeds` and `mm_token_indices` to the decoder. See the [qwen4_exp implementations](../../../tensorrt_llm/_torch/modeling_v2/models/qwen4_exp).
+Both qwen4_exp targets declare `{"vision": MultimodalEncoderSpec(_vision.VisionTower, "model.visual.", ("image", "video"))}`. Their towers encode inline by default, opt into caching and GPU normalization, stage pixels and M-RoPE positions for prefetch, and use fixed attention. FP8 and NVFP4 set `llm_requires_input_ids = True` for n-gram PLE. The shared forward uses `prepare_multimodal_embeds` and passes the original IDs, active `mm_embeds` and `mm_token_indices` to the decoder. See the [qwen4_exp implementations](../../../tensorrt_llm/_torch/modeling_v2/models/qwen4_exp).
 
-P0 checks run at subclass definition. Give each modality and checkpoint prefix one owner. Keep the grouped encode and shared preparation methods, concrete tower packing and forward hooks, and concrete fusion for default placement. A cache opt-in requires every tower's support. A custom forward is checked on media steps and must reach `prepare_multimodal_inputs` or `prepare_multimodal_embeds`. See the [V2 target contract](../../../tensorrt_llm/_torch/modeling_v2/README.md#multimodal-targets).
+P0 checks run at subclass definition. Give each modality and checkpoint prefix one owner. Keep the grouped encode and shared preparation methods, concrete tower packing and forward hooks, and concrete fusion for default placement. A cache opt-in requires every tower's support. Composites inherit the shared forward. Customize decoder arguments with `get_language_model_extra_forward_kwargs`. See the [V2 target contract](../../../tensorrt_llm/_torch/modeling_v2/README.md#multimodal-targets).
 
 ## Modeling V1 wrappers
 
