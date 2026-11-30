@@ -20,6 +20,7 @@ from contextlib import ExitStack
 from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Union
 
 import torch
+from torch.utils._pytree import tree_flatten
 
 import tensorrt_llm
 import tensorrt_llm.bindings.executor as trtllm
@@ -58,10 +59,12 @@ from ..hostfunc import set_low_latency_dispatch
 from ..memory.monitor import names as monitor_names
 from ..memory.monitor import providers as monitor_providers
 from ..memory.monitor import startup as monitor_startup
-from ..memory.monitor.providers.kv_cache import \
-    KvCacheProvider as MonitorKvCacheProvider
+from ..memory.monitor.providers.kv_cache import (KvCacheProviderV1,
+                                                 KvCacheProviderV2)
 from ..model_config import ModelConfig, _get_kv_cache_layer_specs
-from ..models.modeling_multimodal_mixin import MultimodalModelMixin
+from ..models.modeling_multimodal_mixin import (MultimodalModelMixin,
+                                                _active_encoder_layout,
+                                                _run_encoder_on_replica)
 from ..modules.dwdp.dense.manager import DenseDwdpManager
 from ..nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from ..speculative import (draft_prompt_lookahead, get_draft_block_width,
@@ -210,8 +213,9 @@ def _register_kv_cache_monitor_providers(
         if manager is None or any(manager is other for other in seen):
             continue
         seen.append(manager)
-        monitor_providers.register_provider(
-            MonitorKvCacheProvider(manager, role))
+        provider_cls = KvCacheProviderV2 if isinstance(
+            manager, KVCacheManagerV2) else KvCacheProviderV1
+        monitor_providers.register_provider(provider_cls(manager, role))
 
 
 def _non_hybrid_kv_cache_manager_cls(model_config: ModelConfig,
@@ -1571,6 +1575,14 @@ class KvCacheCreator:
                 and _uses_gdn_mtp_replay(self._model_engine.model)):
             # Cost the GDN replay region of the state the manager will select.
             extra_kwargs = dict(extra_kwargs, gdn_mtp_replay=True)
+        from ..modules.kimi_kda.cache_manager import uses_kda_mtp_replay
+        if (not is_draft and self._speculative_config is not None
+                and isinstance(manager_cls, type)
+                and issubclass(manager_cls, MambaHybridCacheManagerV2)
+                and self._model_engine is not None
+                and uses_kda_mtp_replay(self._model_engine.model)):
+            # Cost the KDA replay region of the state the manager will select.
+            extra_kwargs = dict(extra_kwargs, kda_mtp_replay=True)
         cost = CacheCost.from_raw(
             manager_cls.get_cache_size_per_token(
                 model_config,
@@ -1889,17 +1901,22 @@ class KvCacheCreator:
 
     def _create_dummy_encoder_inputs(self) -> List[MultimodalParams]:
         """Build one processed MM encoder batch at its scheduling limits."""
-        if not isinstance(self._model_engine.model, MultimodalModelMixin):
+        model = self._model_engine.model
+        mm_config = getattr(self._llm_args, "multimodal_config", None)
+        explicit = mm_config is not None and mm_config.encoder_data_parallel_size is not None
+        if explicit:
+            model = getattr(model, "_orig_mod", model)
+        if not isinstance(model, MultimodalModelMixin):
             return []
         if isinstance(
                 self._profiling_stage_data,
                 dict) and not self._profiling_stage_data.get("enable_mm_reqs"):
             return []
-        if self._llm_args.disable_mm_encoder:
-            return []
-        # MM E/P disaggregation may remove an otherwise exposed encoder.
-        if (hasattr(self._model_engine.model, "mm_encoder")
-                and self._model_engine.model.mm_encoder is None):
+        if explicit:
+            if _active_encoder_layout(model) is None:
+                return []
+        elif self._llm_args.disable_mm_encoder or (hasattr(
+                model, "mm_encoder") and model.mm_encoder is None):
             return []
 
         input_processor = self._model_engine.input_processor
@@ -1936,7 +1953,7 @@ class KvCacheCreator:
             mm_data = input_processor.get_dummy_mm_data(
                 max_num_encoder_tokens=encoder_max_num_tokens,
                 mm_counts={modality: num_items},
-                dtype=self._model_engine.model.dtype,
+                dtype=model.dtype,
             )
         except NotImplementedError:
             logger.info("Multimodal memory profiling skipped: "
@@ -1957,6 +1974,8 @@ class KvCacheCreator:
             return None
 
         encoder_inputs = self._dummy_encoder_inputs
+        model = self._model_engine.model
+        model = getattr(model, "_orig_mod", model)
         try:
             with torch.inference_mode():
                 for encoder_input in encoder_inputs:
@@ -1964,17 +1983,25 @@ class KvCacheCreator:
                         "multimodal_data",
                         "cuda",
                         pin_memory=prefer_pinned(),
-                        target_keywords=getattr(
-                            self._model_engine.model,
-                            "multimodal_data_device_paths",
-                            None,
-                        ),
+                        target_keywords=getattr(model,
+                                                "multimodal_data_device_paths",
+                                                None),
                     )
                 # The clone is retained only for memory accounting; no tensor
                 # data is consumed after this profiling forward returns.
                 with discard_nccl_window_tensor_outputs(encoder_inputs):
-                    output = self._model_engine.model.encode_multimodal_inputs(
-                        encoder_inputs)
+                    # A shared encoder TP pass holds the gathered inputs of a
+                    # group, up to one step, beside this rank's own inputs.
+                    # Hold a second copy during the forward to count it.
+                    gathered_inputs = [
+                        leaf.clone() for leaf in tree_flatten(
+                            [p.multimodal_data for p in encoder_inputs])[0]
+                        if isinstance(leaf, torch.Tensor) and leaf.is_cuda
+                    ] if getattr(self._model_engine,
+                                 "mm_encoder_collective_required",
+                                 False) else ()
+                    output = _run_encoder_on_replica(model, encoder_inputs)
+                    del gathered_inputs
                     # The runtime store owns detached copies rather than views
                     # of an encoder batch. Reproduce that allocation boundary.
                     return output.detach().clone()
@@ -5062,6 +5089,12 @@ def _create_kv_cache_manager(
                 and issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2)
                 and getattr(backbone, "kda_draft_records", False)):
             kda_extra_kwargs["kda_draft_records"] = True
+        from ..modules.kimi_kda.cache_manager import uses_kda_mtp_replay
+        if (spec_config is not None
+                and issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2)
+                and model_engine is not None
+                and uses_kda_mtp_replay(model_engine.model)):
+            kda_extra_kwargs["kda_mtp_replay"] = True
         if (not is_glm5_next and issubclass(kv_cache_manager_cls,
                                             MambaHybridCacheManagerV2)):
             # The V2 manager reads the MLA geometry and the per-layer KV
