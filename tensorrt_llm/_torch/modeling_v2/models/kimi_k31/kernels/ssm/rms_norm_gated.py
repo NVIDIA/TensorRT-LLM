@@ -131,7 +131,8 @@ def _multirow_pdl(grid_size: int, device_index: int) -> bool:
 
 @triton.heuristics({"OUTPUT_FP8": lambda args: args["FP8_SCALE"] is not None})
 @triton.heuristics({"SAVE_RSTD": lambda args: args["Rstd"] is not None})
-@triton.jit
+# M (the token count times the heads per token) only bounds the row mask, so it is not part of the compile key.
+@triton.jit(do_not_specialize=["M"])
 def _rms_norm_gated_fwd_multirow_kernel(
     X,  # pointer to the input
     Y,  # pointer to the output

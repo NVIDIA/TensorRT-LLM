@@ -161,3 +161,17 @@ class LamportVocabGather(OpWrapper):
 
 
 lamport_vocab_gather = LamportVocabGather()
+
+
+def prewarm_lamport_vocab_gather(
+    shard: int, mapping: Mapping, all_reduce: Optional[AllReduce], device: torch.device
+) -> int:
+    """Compile every build of the multicast kernel ``lamport_vocab_gather`` runs for ``shard``-wide BF16 vocab
+    shards on ``mapping``'s TP group (one per vector width of its row counts), where it serves them; returns the
+    number of builds. Nothing is launched: a one-row scratch tensor only answers ``lamport_vocab_gather_serves``."""
+    if not lamport_vocab_gather_serves(
+        torch.empty((1, shard), dtype=torch.bfloat16, device=device), mapping, all_reduce
+    ):
+        return 0
+    world = mnnvl_group(all_reduce)[0].tp_size
+    return _ag.precompile_vocab_gather(world, shard, get_env_enable_pdl())
