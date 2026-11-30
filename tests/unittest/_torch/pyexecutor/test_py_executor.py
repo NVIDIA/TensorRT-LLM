@@ -732,6 +732,7 @@ def _make_admission_executor(model, requests):
 def _make_admission_request(request_id: int) -> types.SimpleNamespace:
     return types.SimpleNamespace(
         request_id=request_id,
+        py_embedding_bias=None,
         py_disaggregated_params=None,
         sampling_config=None,
         kv_cache_retention_config=None,
