@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import os
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -77,9 +76,13 @@ def mpirun_ranks(entry_file: str, world: int, args: Sequence[str], deadline_s: i
 def spawn_pg_ranks(entry_file: str, world: int, args: Sequence[str], deadline_s: int) -> None:
     """Start `entry_file` as `world` torch.distributed ranks (`env://` on a free local port), each
     in its own session; kill them all and raise on the first nonzero exit or past `deadline_s`."""
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    import torch.distributed as dist
+
+    # The launcher hosts the rendezvous store, so the port stays bound until
+    # the ranks are reaped. TORCHELASTIC_USE_AGENT_STORE makes every rank,
+    # rank 0 included, join it as a client (the switch torchrun sets).
+    store = dist.TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False)
+    port = store.port
     env = dict(
         os.environ,
         CUDA_VISIBLE_DEVICES=_claim(world),
@@ -87,6 +90,7 @@ def spawn_pg_ranks(entry_file: str, world: int, args: Sequence[str], deadline_s:
         MASTER_PORT=str(port),
         WORLD_SIZE=str(world),
         TLLM_DISABLE_MPI="1",
+        TORCHELASTIC_USE_AGENT_STORE="True",
     )
     # Drop the srun step's PMIx/PMI/OMPI namespace: a child that inherits it joins the step, and
     # its hard exit makes srun SIGKILL the whole step before any error is reported.

@@ -43,7 +43,6 @@ import functools
 import os
 import random
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -1411,18 +1410,23 @@ def _run_one_rank(device: Optional[int] = None) -> int:
 
 def _spawn_children(
     world_size: int, flag: str, extra_env: Optional[Dict[str, str]] = None
-) -> List[Any]:
+) -> Tuple[List[Any], Any]:
     """Start one worker per rank, each in its own session, rendezvousing over a
-    fresh port -- so a wedged job's sessions can all be killed."""
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    fresh port -- so a wedged job's sessions can all be killed. Returns the
+    workers and the store they rendezvous on; the caller keeps the store until
+    the workers are reaped."""
+    # The launcher hosts the rendezvous store, so the port stays bound until
+    # the ranks are reaped. TORCHELASTIC_USE_AGENT_STORE makes every rank,
+    # rank 0 included, join it as a client (the switch torchrun sets).
+    store = dist.TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False)
+    port = store.port
     env = dict(
         os.environ,
         MASTER_ADDR="127.0.0.1",
         MASTER_PORT=str(port),
         WORLD_SIZE=str(world_size),
         TLLM_DISABLE_MPI="1",
+        TORCHELASTIC_USE_AGENT_STORE="True",
         **(extra_env or {}),
     )
 
@@ -1434,7 +1438,7 @@ def _spawn_children(
     # torch.distributed's own env://, not pmix.
     env = {k: v for k, v in env.items() if not k.startswith(("PMIX_", "PMI_", "OMPI_", "SLURM_"))}
     print(f"[launcher] spawning {world_size} ranks ({flag}), rendezvous on :{port}", flush=True)
-    return [
+    children = [
         subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve()), flag],
             env=dict(env, RANK=str(r)),
@@ -1442,6 +1446,7 @@ def _spawn_children(
         )
         for r in range(world_size)
     ]
+    return children, store
 
 
 def _kill_children(children: List[Any]) -> None:
@@ -1465,7 +1470,7 @@ def _spawn_ranks() -> None:
     assert world_size >= 2, (
         f"CUDA_VISIBLE_DEVICES names {world_size} device(s); a collective test needs at least 2"
     )
-    children = _spawn_children(world_size, _WORKER_FLAG)
+    children, _store = _spawn_children(world_size, _WORKER_FLAG)
     deadline = time.monotonic() + DEADLINE_S
     live = set(range(world_size))
     failure = None
