@@ -19,9 +19,9 @@ standard TRT-LLM CuteDSL op pattern used by
   custom op that the ``MegaMoECuteDsl`` backend calls from
   ``run_moe``. ``tactic_autotune=True`` (bench-only, enabled via the
   ``MEGAMOE_TACTIC_AUTOTUNE=1`` env var read by the backend) runs
-  ``AutoTuner.choose_one`` per call; the default bypasses the AutoTuner
-  and uses a shape-tuned tactic when available, otherwise the deterministic
-  token-bucket heuristic tactic.
+  ``AutoTuner.choose_one`` per call over the key's default and its region
+  shortlist (BF16 combine); the default bypasses the AutoTuner and uses the
+  heuristic-v2 tactic of the runner key (``_heuristic_megamoe_tactic``).
 
 The backend never instantiates :class:`Sm100MegaMoENvfp4Runner`
 directly; this mirrors how ``CuteDslFusedMoE`` only consumes
@@ -146,7 +146,7 @@ _MEGAMOE_GRAPH_CAPTURE_SEEN: bool = False
 
 
 # ---------------------------------------------------------------------------
-# Tactic representation (v5: 11-tuple perf knobs)
+# Tactic representation (v7: 13-tuple perf knobs)
 # ---------------------------------------------------------------------------
 #
 # A tactic is a tuple of JSON-friendly primitives (lists / ints / bools /
@@ -166,8 +166,10 @@ _MEGAMOE_GRAPH_CAPTURE_SEEN: bool = False
 #    flag_batch,          # int >= 1 (standalone_warps requires == 1)
 #    epi_flag_batch,      # (int, int) fc1/fc2 done-counter publish batch
 #    token_back_ready_granularity,  # "expert" | "token_tile"
-#    combine_dedup)       # bool: one reduced FC2 row per destination rank
+#    combine_dedup,       # bool: one reduced FC2 row per destination rank
 #                         # (SM107 generic kernel only; never a gen-phase bucket)
+#    epilogue_warpgroups) # 1 | 2: epilogue warpgroups sharing each accumulator tile
+#                         # (2: SM107 generic kernel, epi_warps bulk FC2, no dedup)
 #
 # Derived / out-of-tuple:
 #   use_2cta_instrs      = (mma_tiler_mnk[0] == 256), derived in _build_kernel.
@@ -176,7 +178,8 @@ _MEGAMOE_GRAPH_CAPTURE_SEEN: bool = False
 # Tuple wrapping makes the tactic hashable, which AutoTuner needs for the
 # tactics cache.
 
-_TACTIC_LEN = 12
+_TACTIC_LEN = 13
+_TACTIC_LEN_V6 = 12
 _TACTIC_LEN_V5 = 11
 _TACTIC_LEN_V4 = 10
 _LEGACY_TACTIC_LEN = 8
@@ -300,7 +303,7 @@ def _parse_precomputed_tactic(tactic: str) -> Tuple:
 
 
 def _unpack_tactic(tactic: Tuple) -> Tuple:
-    """Return the canonical 12 fields, accepting the v5 11-, v4 10- and v3 8-tuples.
+    """Return the canonical 13 fields, accepting the v6 12-, v5 11-, v4 10- and v3 8-tuples.
 
     Legacy tactics map ``static`` to grid-stride work IDs and preserve their
     grouped scheduling hint. Their single-stage bulk store is represented
@@ -308,11 +311,13 @@ def _unpack_tactic(tactic: Tuple) -> Tuple:
     Pre-v5 tactics take ``token_back_ready_granularity="expert"`` -- the only
     value this op compiled before the field entered the tuple, so a cache
     written by an older build keeps its exact meaning. Pre-v6 tactics take
-    ``combine_dedup=False`` for the same reason.
+    ``combine_dedup=False`` and pre-v7 tactics ``epilogue_warpgroups=1`` for
+    the same reason.
     Validation remains centralized in :func:`validate_megamoe_tactic`.
     """
     token_back_ready_granularity = _DEFAULT_TOKEN_BACK_READY_GRANULARITY
     combine_dedup = False
+    epilogue_warpgroups = 1
     if len(tactic) == _LEGACY_TACTIC_LEN:
         (
             mma_tiler,
@@ -363,8 +368,10 @@ def _unpack_tactic(tactic: Tuple) -> Tuple:
             epi_flag_batch,
             token_back_ready_granularity,
         ) = tactic[:_TACTIC_LEN_V5]
-        if len(tactic) == _TACTIC_LEN:
+        if len(tactic) >= _TACTIC_LEN_V6:
             combine_dedup = tactic[_TACTIC_LEN_V5]
+        if len(tactic) == _TACTIC_LEN:
+            epilogue_warpgroups = tactic[_TACTIC_LEN_V6]
 
     return (
         mma_tiler,
@@ -379,6 +386,7 @@ def _unpack_tactic(tactic: Tuple) -> Tuple:
         epi_flag_batch,
         token_back_ready_granularity,
         combine_dedup,
+        epilogue_warpgroups,
     )
 
 
@@ -428,8 +436,8 @@ _DEFAULT_TACTIC_PREFILL_ATOMIC: Tuple = (
 
 
 def default_megamoe_tactic(num_tokens: int) -> Tuple:
-    """Deterministic token-bucket fallback when no shape-tuned default
-    exists; never profiled by the autotuner."""
+    """Deterministic token-bucket fallback for keys without a heuristic-v2
+    tactic; never profiled by the autotuner."""
     if num_tokens <= 1024:
         # Deterministic fallback for the smallest token bucket.
         return (
@@ -445,6 +453,7 @@ def default_megamoe_tactic(num_tokens: int) -> Tuple:
             (1, 1),
             _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
             False,
+            1,
         )
     if num_tokens <= 8192:
         return (
@@ -460,6 +469,7 @@ def default_megamoe_tactic(num_tokens: int) -> Tuple:
             (1, 1),
             _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
             False,
+            1,
         )
     # Use the atomic work distributor for the upper token bucket.
     return (
@@ -475,213 +485,171 @@ def default_megamoe_tactic(num_tokens: int) -> Tuple:
         (2, 4),
         _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
         False,
+        1,
     )
 
 
-# Static defaults for the explicitly keyed SM107 configurations. Routing is not
-# rank-identical, so each bucket uses one deterministic tactic. The complete
-# runner key prevents applying an entry to a different shape or codegen mode.
-def _sm107_dsv4_pro_problem_key(
-    world_size: int, num_experts_per_rank: int, max_tokens_per_rank: int
-) -> Tuple:
-    return (
-        107,
-        world_size,
-        6,
-        num_experts_per_rank,
-        7168,
-        3072,
-        6144,
-        max_tokens_per_rank,
-        str(torch.bfloat16),
-        True,
-        10.0,
-        None,
-        None,
-        False,
-        "bf16",
-        None,
-        None,
-        0,
-    )
-
-
-_SM107_DSV4_PRO_DEFAULT_TACTICS: dict[Tuple, Tuple] = {
-    _sm107_dsv4_pro_problem_key(world_size, num_experts_per_rank, max_tokens_per_rank): (
-        list(mma_tiler),
+# Default tactics for the BF16 combine, keyed on rank-invariant features of the runner key (heuristic
+# v2). Each region's entry is the tactic with the best worst-case regret, against the best tactic,
+# over the region's measured runner keys on SM107, SM100 and SM103. Rows per rank is
+# max_tokens_per_rank x top-k, so a key's tactic never depends on live tokens or routing, and every EP
+# rank selects the same one.
+# SM107 prefill (generic kernel). Top-k applied before the FC1 quantization: combine dedup with the
+# standalone token-back warps.
+_SM107_PREFILL_COMBINE_DEDUP_TACTIC: Tuple = (
+    [256, 256, 256],
+    [4, 1, 1],
+    [2, 1, 1],
+    ("phase_interleave", None),
+    "atomic_counter",
+    "standalone_warps",
+    True,
+    1,
+    1,
+    (1, 1),
+    _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
+    True,
+    1,
+)
+# Dedup holds world_size combine rows per token instead of top-k, so the shared workspace grows with the
+# world size. Up to this world size every top-k-at-FC1 prefill key may take it; past it only the
+# allowlisted shapes of _SM107_COMBINE_DEDUP_WIDE_EP_SHAPES do.
+_MEGAMOE_COMBINE_DEDUP_MAX_WORLD_SIZE = 8
+_SM107_PREFILL_TACTIC: Tuple = (
+    [256, 256, 256],
+    [4, 1, 1],
+    [2, 1, 1],
+    ("phase_interleave", 3),
+    "atomic_counter",
+    "epi_warps",
+    True,
+    2,
+    1,
+    (1, 1),
+    _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
+    False,
+    1,
+)
+# Above this many rows per rank the epilogue drains with two warpgroups.
+_SM107_PREFILL_TWO_WARPGROUP_MIN_ROWS_PER_RANK = 49152
+_SM107_PREFILL_TWO_WARPGROUP_TACTIC: Tuple = (
+    [256, 256, 256],
+    [4, 1, 1],
+    [2, 1, 1],
+    ("phase_interleave", 4),
+    "atomic_counter",
+    "epi_warps",
+    True,
+    2,
+    1,
+    (1, 4),
+    _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
+    False,
+    2,
+)
+# SM100 and SM103: one tactic at every bucket.
+_BLACKWELL_TACTIC: Tuple = (
+    [256, 256, 256],
+    [4, 1, 1],
+    [2, 1, 1],
+    ("phase_interleave", None),
+    "atomic_counter",
+    "epi_warps",
+    True,
+    1,
+    1,
+    (1, 1),
+    _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
+    False,
+    1,
+)
+# The grouped schedule SM103 DeepSeek-V4.1-Flash keeps at small rungs (``_SM103_SHAPE_TACTICS``).
+_SM103_GROUPED_SMALL_RUNG_TACTIC: Tuple = (
+    [256, 128, 256],
+    [4, 1, 1],
+    [2, 1, 1],
+    ("grouped", 512),
+    "atomic_counter",
+    "epi_warps",
+    True,
+    2,
+    1,
+    (1, 4),
+)
+# Autotune shortlists per region, offered with the key's default: at most one more compile per member
+# and within 2% of the best measured tactic on every measured key of the region.
+_SM107_PREFILL_SHORTLIST: Tuple[Tuple, ...] = (
+    (
+        [256, 256, 256],
         [4, 1, 1],
-        [2, 1, 1],
-        ("phase_interleave", phase_hint),
+        None,
+        ("phase_interleave", None),
         "atomic_counter",
         "epi_warps",
         True,
-        2,
-        flag_batch,
+        1,
+        1,
         (1, 4),
-    )
-    for (world_size, num_experts_per_rank), bucket_tactics in {
-        (4, 96): {
-            256: ((256, 128, 256), 4, 1),
-            1024: ((256, 128, 256), 3, 1),
-            2048: ((256, 256, 256), 3, 1),
-            4096: ((256, 256, 256), 4, 1),
-            8192: ((256, 256, 256), 3, 1),
-            16384: ((256, 256, 256), 3, 1),
-            32768: ((256, 256, 256), 3, 1),
-        },
-        (8, 48): {
-            256: ((256, 128, 256), 4, 1),
-            1024: ((256, 128, 256), 3, 1),
-            4096: ((256, 256, 256), 3, 1),
-            16384: ((256, 128, 256), 4, 1),
-        },
-    }.items()
-    for max_tokens_per_rank, (
-        mma_tiler,
-        phase_hint,
-        flag_batch,
-    ) in bucket_tactics.items()
-}
-
-# DSv4-Pro (world_size, num_experts_per_rank) -> inclusive max_tokens_per_rank range whose
-# default turns combine_dedup on. Only buckets measured faster are listed: dedup trims the
-# combine traffic by the duplicate-destination rate, which falls as the world size grows.
-# EP16 stays off: its best bucket gained ~4.5% but the dedup combine region holds 16 rows
-# per token instead of top-k's 6, about 1.2 GB more shared workspace per rank.
-_SM107_DSV4_PRO_COMBINE_DEDUP_TOKENS: dict[Tuple[int, int], Tuple[int, int]] = {
-    (4, 96): (8192, 32768),
-    (8, 48): (4096, 16384),
-}
-
-
-def _sm107_default_combine_dedup(problem_key: Tuple) -> bool:
-    tokens = _SM107_DSV4_PRO_COMBINE_DEDUP_TOKENS.get((problem_key[1], problem_key[3]))
-    return (
-        tokens is not None
-        and tokens[0] <= problem_key[7] <= tokens[1]
-        and _sm107_tactic_bucket(problem_key[7]) is None
-        and problem_key
-        == _sm107_dsv4_pro_problem_key(problem_key[1], problem_key[3], problem_key[7])
-    )
-
-
-def _with_combine_dedup(tactic: Tuple) -> Tuple:
-    """Return ``tactic`` with combine dedup and the token-back settings it needs.
-
-    Dedup pushes the reduced rows from the dispatch warps, which need the N256
-    tile and a bulk FC2 store; the remaining fields keep the shape default.
-    """
-    tactic = list(_unpack_tactic(tactic))
-    tactic[0] = [tactic[0][0], 256, tactic[0][2]]
-    tactic[5] = "reuse_dispatch_warps"
-    tactic[6] = True
-    if tactic[7] is None:
-        tactic[7] = 1
-    tactic[8] = 1
-    tactic[11] = True
-    return tuple(tactic)
-
-
-# Static defaults for the SM107 DeepSeek-V4.1-Flash DEP4/8/16 shapes.
-# Full runner keys keep selection rank-identical and limit it to the listed
-# launch capacities and activation modes, independently of routing or live rows.
-# A None phase hint selects the minimum safe FC1 prologue.
-_SM107_DSV41_FLASH_DEFAULT_TACTICS: dict[Tuple, Tuple] = {
-    (
-        107,
-        world_size,
-        6,
-        384 // world_size,
-        5120,
-        2304,
-        4608,
-        max_tokens_per_rank,
-        str(torch.bfloat16),
-        True,
-        gate_up_clamp,
-        None,
-        None,
+        _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
         False,
-        "bf16",
-        swiglu_alpha,
-        swiglu_beta,
-        0,
-    ): (
-        list(mma_tiler),
-        [cluster_m, 1, 1],
-        [fallback_cluster_m, 1, 1] if fallback_cluster_m is not None else None,
-        schedule_policy,
-        "atomic_counter" if schedule_policy[0] == "phase_interleave" else "grid_stride",
+        1,
+    ),
+    (
+        [256, 256, 256],
+        [2, 1, 1],
+        None,
+        ("grouped", 512),
+        "grid_stride",
+        "standalone_warps",
+        False,
+        None,
+        1,
+        (2, 4),
+        _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
+        False,
+        1,
+    ),
+)
+# Up to this many rows per rank the gen-phase shortlist offers decode tactics only
+# (_SM107_GENPHASE_DECODE_SHORTLIST): no phase or grouped tactic wins a measured key there.
+_SM107_GENPHASE_DECODE_ONLY_MAX_ROWS_PER_RANK = 6144
+_SM107_GENPHASE_SHORTLIST: Tuple[Tuple, ...] = (
+    (
+        [256, 128, 256],
+        [4, 1, 1],
+        None,
+        ("decode", 14),
+        "atomic_counter",
         "epi_warps",
         True,
         1,
-        flag_batch,
-        epi_flag_batch,
-    )
-    for world_size, bucket_tactics in {
-        4: {
-            2048: ((256, 256, 256), 4, None, ("phase_interleave", None), 1, (1, 4)),
-            4096: ((256, 256, 256), 4, None, ("phase_interleave", 3), 1, (1, 4)),
-            8192: ((256, 256, 256), 4, 2, ("phase_interleave", 3), 1, (1, 4)),
-            16384: ((256, 256, 256), 4, None, ("phase_interleave", 3), 1, (1, 1)),
-            32768: ((256, 256, 256), 4, None, ("phase_interleave", 3), 1, (1, 1)),
-        },
-        8: {
-            2048: ((256, 256, 256), 4, None, ("phase_interleave", 3), 1, (1, 4)),
-            4096: ((256, 256, 256), 4, None, ("phase_interleave", 3), 1, (1, 2)),
-            8192: ((256, 256, 256), 4, 2, ("phase_interleave", 3), 1, (1, 4)),
-            16384: ((256, 256, 256), 4, None, ("phase_interleave", 3), 1, (1, 4)),
-            32768: ((256, 128, 512), 4, None, ("phase_interleave", None), 4, (1, 4)),
-        },
-        16: {
-            2048: ((256, 128, 512), 4, None, ("phase_interleave", 3), 1, (1, 1)),
-            4096: ((256, 128, 512), 4, None, ("phase_interleave", 4), 1, (1, 4)),
-            8192: ((256, 256, 256), 4, 2, ("phase_interleave", 3), 1, (1, 2)),
-            16384: ((256, 128, 512), 4, None, ("phase_interleave", 3), 4, (1, 1)),
-            32768: ((256, 256, 256), 2, None, ("grouped", 512), 1, (1, 1)),
-        },
-    }.items()
-    for max_tokens_per_rank, (
-        mma_tiler,
-        cluster_m,
-        fallback_cluster_m,
-        schedule_policy,
-        flag_batch,
-        epi_flag_batch,
-    ) in bucket_tactics.items()
-    for gate_up_clamp, swiglu_alpha, swiglu_beta in (
-        (None, None, None),
-        (10.0, None, None),
-        (10.0, 1.0, 0.0),
-    )
-}
-
-
-# Static defaults for the SM103 DeepSeek-V4.1-Flash shapes at DEP2/4/8/16, also with one extra slot
-# per rank (warmup placement with hot-expert copies): above
-# _SM103_DSV41_FLASH_GROUPED_MAX_ROWS_PER_EXPERT, the phase-interleaved cluster-4 schedule with one FC2
-# TMA stage; the key omits max_tokens_per_rank (index 7 of the runner key) and covers every bucket.
-_SM103_DSV41_FLASH_DEFAULT_TACTICS: dict[Tuple, Tuple] = {
-    (
-        103,
-        world_size,
-        6,
-        384 // world_size + extra_slots,
-        5120,
-        2304,
-        4608,
-        str(torch.bfloat16),
-        True,
-        10.0,
-        None,
-        None,
+        1,
+        (2, 4),
+        _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
         False,
-        "bf16",
-        None,
-        None,
-        0,
-    ): (
-        [256, 128, 256],
+        1,
+    ),
+    (
+        [256, 256, 256],
+        [4, 1, 1],
+        [2, 1, 1],
+        ("phase_interleave", 4),
+        "atomic_counter",
+        "epi_warps",
+        True,
+        1,
+        1,
+        (2, 4),
+        _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
+        False,
+        1,
+    ),
+)
+# get_valid_tactics drops a member the op refuses for the key: the two dedup members until SM100 / SM103
+# have combine dedup, and a phase hint of 3 where the shape needs at least 4 (e.g. 896 experts, top-16).
+_BLACKWELL_SHORTLIST: Tuple[Tuple, ...] = (
+    (
+        [256, 256, 256],
         [4, 1, 1],
         [2, 1, 1],
         ("phase_interleave", 3),
@@ -690,30 +658,72 @@ _SM103_DSV41_FLASH_DEFAULT_TACTICS: dict[Tuple, Tuple] = {
         True,
         1,
         1,
-        (1, 4),
-    )
-    for world_size in (2, 4, 8, 16)
-    for extra_slots in (0, 1)
-}
-# Mean routed rows per local expert at the rung (max_tokens_per_rank x top-k / experts per rank) up to
-# which the grouped schedule of _SM103_DSV41_FLASH_SMALL_RUNG_TACTICS beats phase interleave.
-_SM103_DSV41_FLASH_GROUPED_MAX_ROWS_PER_EXPERT = 32
-
-_SM103_DSV41_FLASH_SMALL_RUNG_TACTICS: dict[Tuple, Tuple] = {
-    key: (
+        (2, 4),
+        _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
+        False,
+        1,
+    ),
+    (
         [256, 128, 256],
         [4, 1, 1],
         [2, 1, 1],
-        ("grouped", 512),
+        ("phase_interleave", 4),
         "atomic_counter",
         "epi_warps",
         True,
         2,
         1,
         (1, 4),
-    )
-    for key in _SM103_DSV41_FLASH_DEFAULT_TACTICS
-}
+        _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
+        False,
+        1,
+    ),
+    (
+        [256, 256, 128],
+        [4, 1, 1],
+        [2, 1, 1],
+        ("phase_interleave", 3),
+        "atomic_counter",
+        "epi_warps",
+        True,
+        1,
+        1,
+        (1, 1),
+        _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
+        False,
+        1,
+    ),
+    (
+        [256, 256, 256],
+        [4, 1, 1],
+        [2, 1, 1],
+        ("phase_interleave", 3),
+        "atomic_counter",
+        "standalone_warps",
+        True,
+        1,
+        2,
+        (1, 1),
+        _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
+        True,
+        1,
+    ),
+    (
+        [256, 256, 256],
+        [4, 1, 1],
+        [2, 1, 1],
+        ("phase_interleave", 3),
+        "atomic_counter",
+        "standalone_warps",
+        True,
+        1,
+        1,
+        (2, 4),
+        _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
+        True,
+        1,
+    ),
+)
 
 # The evict-first L2 hint on the expert-weight TMA loads pays while each weight tile is streamed
 # about once: through a mean of 96 received rows per expert (DEP32 at 192 tokens per rank), within
@@ -726,7 +736,7 @@ _WEIGHT_EVICT_FIRST_MAX_ROWS_PER_RANK = 3072  # 3K received rows
 def _megamoe_weight_evict_first(
     sm_version: int, max_tokens_per_rank: int, num_topk: int, num_experts_per_rank: int
 ) -> bool:
-    """Whether the expert-weight TMA loads of this rung take the evict-first L2 hint."""
+    """Whether the expert-weight TMA loads of this bucket take the evict-first L2 hint."""
     received_rows = max_tokens_per_rank * num_topk
     return (
         sm_version == 103
@@ -818,94 +828,24 @@ _MEGAMOE_NVFP4_COMBINE_BULK_TACTIC: Tuple = (
 
 # Generation-phase kernel tactics per max_tokens_per_rank bucket. The kernel runs the decode
 # scheduler only: ("decode", L) claims FC1 tiles up to L token blocks ahead of FC2 (None: every FC1
-# tile of a stream before its FC2 tiles; 65535 keeps that order on one shared counter). Each entry
-# is the decode tactic with the best worst case over DSv4-Pro and Kimi K3 at EP4 on VR200, under
-# balanced and power-law routing.
+# tile of a stream before its FC2 tiles; 65535 keeps that order on one shared counter). The keys are
+# the SM107 gen-phase ladder; the entries are the heuristic-v2 gen rule (see _SM107_PREFILL_TACTIC):
+# the N128 tile with an FC1 lead of 22 blocks up to 512 tokens per rank, the N256 tile with a lead of
+# 14 and two FC2 stages at 1024. A row of _SM107_GENPHASE_SHAPE_TACTICS replaces them for its key.
+_SM107_GENPHASE_SMALL_TACTIC: Tuple = (
+    [256, 128, 256],
+    [4, 1, 1],
+    None,
+    ("decode", 22),
+    "atomic_counter",
+    "epi_warps",
+    True,
+    1,
+    1,
+    (1, 1),
+)
 _SM107_GENPHASE_TACTICS: dict[int, Tuple] = {
-    32: (
-        [256, 128, 256],
-        [4, 1, 1],
-        None,
-        ("decode", None),
-        "atomic_counter",
-        "epi_warps",
-        True,
-        1,
-        1,
-        (2, 4),
-    ),
-    64: (
-        [256, 128, 256],
-        [4, 1, 1],
-        None,
-        ("decode", 22),
-        "atomic_counter",
-        "epi_warps",
-        True,
-        1,
-        1,
-        (2, 2),
-    ),
-    128: (
-        [256, 128, 256],
-        [4, 1, 1],
-        None,
-        ("decode", 27),
-        "atomic_counter",
-        "epi_warps",
-        True,
-        1,
-        1,
-        (1, 1),
-    ),
-    192: (
-        [256, 128, 256],
-        [4, 1, 1],
-        None,
-        ("decode", 65535),
-        "atomic_counter",
-        "epi_warps",
-        True,
-        1,
-        1,
-        (4, 4),
-    ),
-    256: (
-        [256, 128, 256],
-        [4, 1, 1],
-        None,
-        ("decode", 65535),
-        "atomic_counter",
-        "epi_warps",
-        True,
-        1,
-        1,
-        (4, 4),
-    ),
-    384: (
-        [256, 128, 256],
-        [4, 1, 1],
-        None,
-        ("decode", 91),
-        "atomic_counter",
-        "epi_warps",
-        True,
-        1,
-        1,
-        (2, 4),
-    ),
-    512: (
-        [256, 128, 256],
-        [4, 1, 1],
-        None,
-        ("decode", 91),
-        "atomic_counter",
-        "epi_warps",
-        True,
-        1,
-        1,
-        (2, 4),
-    ),
+    **{bucket: _SM107_GENPHASE_SMALL_TACTIC for bucket in (32, 64, 128, 192, 256, 384, 512)},
     1024: (
         [256, 256, 256],
         [4, 1, 1],
@@ -940,7 +880,9 @@ def _sm107_tactic_bucket(max_tokens_per_rank: int) -> Optional[int]:
 # tactic selected for its key and bucket on VR200: GLM 5.2 (top-8, hidden 6144, intermediate 2048,
 # top-k weights at FC1) at EP4 and EP16, DeepSeek-V4.1-Flash at EP16, and Kimi K3.1 at EP16 and
 # EP32.
-def _sm107_glm52_problem_key(world_size: int, num_experts_per_rank: int, bucket: int) -> Tuple:
+def _sm107_glm52_problem_key(
+    world_size: int, num_experts_per_rank: int, bucket: Optional[int]
+) -> Tuple:
     return (
         107,
         world_size,
@@ -1039,6 +981,117 @@ _SM107_GENPHASE_SHAPE_TACTICS: dict[Tuple, Tuple] = {
         for bucket in (192, 256, 384, 512)
     },
 }
+# The gen-phase shortlist up to _SM107_GENPHASE_DECODE_ONLY_MAX_ROWS_PER_RANK rows per rank: its decode
+# member and the N256 lead-14 tile (the 1024 bucket's tactic), which wins on receive-hotspot routing,
+# where the N128 default loses.
+_SM107_GENPHASE_DECODE_SHORTLIST: Tuple[Tuple, ...] = tuple(
+    t for t in _SM107_GENPHASE_SHORTLIST if t[3][0] == "decode"
+) + (_SM107_N256_LEAD14,)
+
+
+def _megamoe_shape_key(problem_key: Tuple) -> Tuple:
+    """``problem_key`` with max_tokens_per_rank set to None, the key of the shape tables."""
+    return problem_key[:7] + (None,) + problem_key[8:]
+
+
+def _tokens_per_rank_in(spans: Tuple[Tuple[int, int], ...], tokens_per_rank: int) -> bool:
+    """Whether ``tokens_per_rank`` lies in one of the inclusive ``(low, high)`` spans."""
+    return any(low <= tokens_per_rank <= high for low, high in spans)
+
+
+# Prefill exceptions of single shapes: shape key (the runner key with max_tokens_per_rank set to None)
+# -> (tactic, the inclusive tokens-per-rank spans it was measured at). Outside its spans the shape takes
+# the rule.
+_SM107_PREFILL_SHAPE_TACTICS: dict[Tuple, Tuple[Tuple, Tuple[Tuple[int, int], ...]]] = {
+    # GLM 5.2 at EP16 (16 experts per rank, top-k weights at FC1): the grouped schedule with
+    # standalone token-back warps, from 4096 tokens per rank.
+    _sm107_glm52_problem_key(16, 16, None): (
+        (
+            [256, 256, 256],
+            [2, 1, 1],
+            None,
+            ("grouped", 512),
+            "grid_stride",
+            "standalone_warps",
+            False,
+            None,
+            1,
+            (2, 4),
+            _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
+            False,
+            1,
+        ),
+        ((4096, 32768),),
+    ),
+}
+# Shapes past _MEGAMOE_COMBINE_DEDUP_MAX_WORLD_SIZE allowed combine dedup -> the inclusive
+# tokens-per-rank spans where it measured faster than the rule: DSv4.1-Flash at EP16 (with and without
+# explicit SwiGLU alpha / beta) from 4096 to 16384. Not at 32768 (slower on balanced full batches) and
+# not DSv4-Pro at EP16 (slower on every workload but the receiver hotspot).
+_SM107_COMBINE_DEDUP_WIDE_EP_SHAPES: dict[Tuple, Tuple[Tuple[int, int], ...]] = {
+    _megamoe_shape_key(_sm107_dsv41_flash_problem_key(16, 0, swiglu)): ((4096, 16384),)
+    for swiglu in (None, (1.0, 0.0))
+}
+
+
+# SM103 DeepSeek-V4.1-Flash at EP 2, 4, 8 and 16, with one copy per expert or one extra slot
+# per rank (the warmup placement's hot expert): the grouped schedule while the mean routed rows
+# per local expert (max_tokens_per_rank x top-k / experts per rank) stay at most 32. Same key
+# layout as above.
+_SM103_SHAPE_TACTICS: dict[Tuple, Tuple[Tuple, Tuple[Tuple[int, int], ...]]] = {
+    (
+        103,
+        world_size,
+        6,
+        experts,
+        5120,
+        2304,
+        4608,
+        None,
+        str(torch.bfloat16),
+        True,
+        10.0,
+        None,
+        None,
+        False,
+        "bf16",
+        None,
+        None,
+        0,
+    ): (_SM103_GROUPED_SMALL_RUNG_TACTIC, ((1, 32 * experts // 6),))
+    for world_size in (2, 4, 8, 16)
+    for experts in (384 // world_size, 384 // world_size + 1)
+}
+
+
+def _megamoe_shape_row_tactic(problem_key: Tuple) -> Optional[Tuple]:
+    """Exception row of ``problem_key``'s shape at its tokens per rank (SM107 prefill or SM103), or
+    None."""
+    tables = {107: _SM107_PREFILL_SHAPE_TACTICS, 103: _SM103_SHAPE_TACTICS}
+    row = tables.get(problem_key[0], {}).get(_megamoe_shape_key(problem_key))
+    if row is None or not _tokens_per_rank_in(row[1], problem_key[7]):
+        return None
+    return row[0]
+
+
+def _sm107_combine_dedup_allowed(problem_key: Tuple) -> bool:
+    """Whether an SM107 prefill key may run combine dedup: its default, its shortlist and the workspace
+    sizing all follow this one predicate. Top-k weights at FC1, BF16 combine, no in-kernel FC2 reduce,
+    no helper experts, up to EP8 or an allowlisted wider shape inside its spans, and no shape row."""
+    if (
+        problem_key[0] != 107
+        or not problem_key[9]
+        or problem_key[13]
+        or problem_key[14] != "bf16"
+        or problem_key[17] != 0
+        or _sm107_tactic_bucket(problem_key[7]) is not None
+        or _megamoe_shape_row_tactic(problem_key) is not None
+    ):
+        return False
+    if problem_key[1] <= _MEGAMOE_COMBINE_DEDUP_MAX_WORLD_SIZE:
+        return True
+    spans = _SM107_COMBINE_DEDUP_WIDE_EP_SHAPES.get(_megamoe_shape_key(problem_key))
+    return spans is not None and _tokens_per_rank_in(spans, problem_key[7])
 
 
 def _sm107_genphase_shape_tactic(problem_key: Tuple) -> Optional[Tuple]:
@@ -1103,20 +1156,46 @@ def _megamoe_problem_key(
     ) + ((True,) if ready_generation_from_device else ())
 
 
-def _shape_tuned_megamoe_tactic(problem_key: Tuple) -> Optional[Tuple]:
-    """Static default tactic of a measured runner key, or None."""
-    tactic = _SM107_DSV4_PRO_DEFAULT_TACTICS.get(problem_key)
-    if tactic is None:
-        tactic = _SM107_DSV41_FLASH_DEFAULT_TACTICS.get(problem_key)
-    if tactic is None:
-        rows_per_expert = problem_key[7] * problem_key[2] / problem_key[3]
-        table = (
-            _SM103_DSV41_FLASH_SMALL_RUNG_TACTICS
-            if rows_per_expert <= _SM103_DSV41_FLASH_GROUPED_MAX_ROWS_PER_EXPERT
-            else _SM103_DSV41_FLASH_DEFAULT_TACTICS
-        )
-        tactic = table.get(problem_key[:7] + problem_key[8:])
-    return tactic
+def _heuristic_megamoe_tactic(problem_key: Tuple) -> Optional[Tuple]:
+    """Heuristic-v2 default tactic of a BF16-combine runner key outside the SM107 gen-phase ladder.
+
+    Selects on the runner key alone: SM, world size, top-k, top-k before the FC1 quantization, helper
+    experts and rows per rank (max_tokens_per_rank x top-k). None for SMs without a rule.
+    """
+    # Precedence: a shape row inside its spans, then the region rule.
+    tactic = _megamoe_shape_row_tactic(problem_key)
+    if tactic is not None:
+        return tactic
+    sm_version, num_topk = problem_key[0], problem_key[2]
+    if sm_version in (100, 103):
+        return _BLACKWELL_TACTIC
+    if sm_version != 107:
+        return None
+    if _sm107_combine_dedup_allowed(problem_key):
+        return _SM107_PREFILL_COMBINE_DEDUP_TACTIC
+    if problem_key[7] * num_topk > _SM107_PREFILL_TWO_WARPGROUP_MIN_ROWS_PER_RANK:
+        return _SM107_PREFILL_TWO_WARPGROUP_TACTIC
+    return _SM107_PREFILL_TACTIC
+
+
+def _megamoe_shortlist_for_key(problem_key: Tuple) -> Tuple[Tuple, ...]:
+    """Heuristic-v2 autotune shortlist of a BF16-combine runner key, excluding its default."""
+    sm_version = problem_key[0]
+    if sm_version in (100, 103):
+        return _BLACKWELL_SHORTLIST
+    if sm_version != 107:
+        return ()
+    if _sm107_tactic_bucket(problem_key[7]) is not None:
+        if problem_key[7] * problem_key[2] <= _SM107_GENPHASE_DECODE_ONLY_MAX_ROWS_PER_RANK:
+            return _SM107_GENPHASE_DECODE_SHORTLIST
+        return _SM107_GENPHASE_SHORTLIST
+    if problem_key[1] > _MEGAMOE_COMBINE_DEDUP_MAX_WORLD_SIZE and _sm107_combine_dedup_allowed(
+        problem_key
+    ):
+        # Past EP8 offer dedup to the tuner only where the default may take it, so an autotuned key
+        # never sizes the larger dedup workspace that its default does not.
+        return _SM107_PREFILL_SHORTLIST + (_SM107_PREFILL_COMBINE_DEDUP_TACTIC,)
+    return _SM107_PREFILL_SHORTLIST
 
 
 def _default_megamoe_tactic_for_problem(
@@ -1127,7 +1206,7 @@ def _default_megamoe_tactic_for_problem(
     apply_topk_in_fc1: bool,
     in_kernel_fc2_reduce: bool,
     combine_format: str,
-    shape_tuned_tactic: Optional[Tuple] = None,
+    keyed_tactic: Optional[Tuple] = None,
     genphase_shape_tactic: Optional[Tuple] = None,
 ) -> Tuple:
     if combine_format != "bf16":
@@ -1151,28 +1230,23 @@ def _default_megamoe_tactic_for_problem(
         return _unpack_tactic(_SM107_GENPHASE_TACTICS[bucket])
     if in_kernel_fc2_reduce:
         return _unpack_tactic(_MEGAMOE_NONBULK_STANDALONE_TACTIC)
-    if shape_tuned_tactic is not None:
-        return _unpack_tactic(shape_tuned_tactic)
+    if keyed_tactic is not None:
+        return _unpack_tactic(keyed_tactic)
     return default_megamoe_tactic(num_tokens)
 
 
-def _default_megamoe_tactic_for_key(
-    problem_key: Tuple, *, num_tokens: int, combine_dedup: bool = True
-) -> Tuple:
-    """Default tactic for ``problem_key``; ``combine_dedup=False`` returns it without the dedup rule."""
-    tactic = _default_megamoe_tactic_for_problem(
+def _default_megamoe_tactic_for_key(problem_key: Tuple, *, num_tokens: int) -> Tuple:
+    """Default tactic for ``problem_key``."""
+    return _default_megamoe_tactic_for_problem(
         sm_version=problem_key[0],
         max_tokens_per_rank=problem_key[7],
         num_tokens=num_tokens,
         apply_topk_in_fc1=problem_key[9],
         in_kernel_fc2_reduce=problem_key[13],
         combine_format=problem_key[14],
-        shape_tuned_tactic=_shape_tuned_megamoe_tactic(problem_key),
+        keyed_tactic=_heuristic_megamoe_tactic(problem_key),
         genphase_shape_tactic=_sm107_genphase_shape_tactic(problem_key),
     )
-    if combine_dedup and _sm107_default_combine_dedup(problem_key):
-        return _with_combine_dedup(tactic)
-    return tactic
 
 
 def _megamoe_default_tactic_candidates(tactic: Tuple) -> Tuple[Tuple, ...]:
@@ -1188,10 +1262,21 @@ def _megamoe_default_tactic_candidates(tactic: Tuple) -> Tuple[Tuple, ...]:
         auto_hint_tactic = list(tactic)
         auto_hint_tactic[3] = ("phase_interleave", None)
         candidates.append(tuple(auto_hint_tactic))
+    if tactic[12] != 1:
+        # Keep the shape's bulk FC2 path before the non-bulk fallback.
+        candidates.append((*tactic[:12], 1))
+    if tactic[11]:
+        # A dedup default the kernel refuses keeps its tile and schedule without dedup.
+        candidates.append((*tactic[:11], False, tactic[12]))
     nonbulk_tactic = _unpack_tactic(_MEGAMOE_NONBULK_STANDALONE_TACTIC)
     if nonbulk_tactic not in candidates:
         candidates.append(nonbulk_tactic)
     return tuple(candidates)
+
+
+# What a kernel build raises for a tactic it refuses for the key; default resolution and the offered
+# tactic list both skip exactly these.
+_MEGAMOE_REFUSED_TACTIC_ERRORS = (ValueError, NotImplementedError)
 
 
 def _resolve_megamoe_kernel_tactic(
@@ -1203,7 +1288,7 @@ def _resolve_megamoe_kernel_tactic(
     for candidate in candidates:
         try:
             kernel = build(candidate)
-        except ValueError as exc:
+        except _MEGAMOE_REFUSED_TACTIC_ERRORS as exc:
             if first_error is None:
                 first_error = exc
             logger.debug(f"[MegaMoE] rejected tactic {candidate!r}: {type(exc).__name__}: {exc}")
@@ -1219,6 +1304,106 @@ def _resolve_megamoe_kernel_tactic(
     if first_error is None:
         raise RuntimeError("MegaMoE default tactic resolution had no candidates")
     raise first_error
+
+
+# (runner key, uGPU weight layout, tuning) -> the query's offered tactics; deterministic per key.
+_MEGAMOE_OFFERED_TACTICS_CACHE: dict = {}
+
+
+def _megamoe_tuned_members(problem_key: Tuple) -> Tuple[Tuple, ...]:
+    """The tuning candidates of a BF16-combine runner key besides its default, before the op builds
+    them: the region shortlist, or under the in-kernel FC2 reduce the curated non-bulk enumeration.
+    A load-balanced SM107 key also offers each with token_tile READY granularity, and the curated
+    token_tile bases. A load-balanced SM100 / SM103 key also offers what load balancing adds to the
+    curated candidates: the hand-written extras with atomic-counter work ids and token_tile READY
+    tactics, each with its expert-READY twin. The quantized combines tune the curated enumeration
+    instead (``get_valid_tactics``), whose shared workspace does not depend on the tactic."""
+    sm_version, load_balance = problem_key[0], problem_key[17] > 0
+    if problem_key[14] != "bf16":
+        return ()
+    if problem_key[13]:
+        # The curated enumeration already offers both READY granularities to a load-balanced key.
+        curated = enumerate_megamoe_candidate_tactics(
+            problem_key[7], sm_version=sm_version, load_balance=load_balance
+        )
+        return tuple(_unpack_tactic(t) for t in curated if not _unpack_tactic(t)[6])
+    members = [_unpack_tactic(t) for t in _megamoe_shortlist_for_key(problem_key)]
+    if load_balance and sm_version == 107:
+        bases = members + _expand_megamoe_ready_tactics([], sm_version, load_balance=True)
+        for base in bases:
+            fields = _unpack_tactic(base)
+            tactic = (*fields[:_TACTIC_LEN_V4], "token_tile", *fields[_TACTIC_LEN_V4 + 1 :])
+            try:
+                validate_megamoe_tactic(tactic, sm_version=sm_version)
+            except ValueError:
+                continue
+            if tactic not in members:
+                members.append(tactic)
+    elif load_balance and sm_version in _ATOMIC_COUNTER_TWIN_SM_VERSIONS:
+        # The autotuner picks the work ids and the READY mode per shape.
+        plain = {
+            repr(_unpack_tactic(t))
+            for t in enumerate_megamoe_candidate_tactics(problem_key[7], sm_version=sm_version)
+        }
+        for candidate in enumerate_megamoe_candidate_tactics(
+            problem_key[7], sm_version=sm_version, load_balance=True
+        ):
+            fields = _unpack_tactic(candidate)
+            if repr(fields) in plain:
+                continue
+            added = [fields]
+            if fields[_TACTIC_LEN_V4] == "token_tile":
+                added.insert(0, (*fields[:_TACTIC_LEN_V4], "expert", *fields[_TACTIC_LEN_V4 + 1 :]))
+            for tactic in added:
+                if tactic not in members:
+                    members.append(tactic)
+    return tuple(members)
+
+
+def _megamoe_offered_tactics(
+    problem_key: Tuple, *, build: Any, allow_fallback: bool = True, shortlist: bool = True
+) -> Tuple[Tuple, ...]:
+    """The tactics a runner key offers, in order: its default as resolved (a refused default falls
+    back like the launch does), then each tuning candidate (``_megamoe_tuned_members``) this op
+    builds for the key. ``get_valid_tactics`` tunes exactly this list for the BF16 combine, and
+    ``query_megamoe_kernel_properties`` sizes the shared workspace over it (over its default only,
+    ``shortlist=False``, when the runner does not tune)."""
+    default = _default_megamoe_tactic_for_key(problem_key, num_tokens=problem_key[7])
+    _, resolved = _resolve_megamoe_kernel_tactic(
+        default, allow_fallback=allow_fallback, build=build
+    )
+    offered = [_unpack_tactic(resolved)]
+    if shortlist:
+        members = list(_megamoe_tuned_members(problem_key))
+        if problem_key[17] > 0 and problem_key[0] in _ATOMIC_COUNTER_TWIN_SM_VERSIONS:
+            # A load-balanced SM100 / SM103 launch also tries its default with atomic-counter work
+            # ids.
+            try:
+                members.insert(0, _atomic_counter_twin(offered[0], problem_key[0]))
+            except ValueError:
+                pass
+        for tactic in members:
+            if tactic in offered:
+                continue
+            try:
+                build(tactic)
+            except _MEGAMOE_REFUSED_TACTIC_ERRORS as exc:
+                logger.debug(f"[MegaMoE] dropping tuning candidate {tactic!r}: {exc}")
+                continue
+            offered.append(tactic)
+    choices = _token_back_ready_granularity_choices(load_balance=problem_key[17] > 0)
+    return tuple(t for t in offered if t[10] in choices)
+
+
+def _megamoe_launch_variant_keys(problem_key: Tuple, *, tuning: bool = False) -> Tuple[Tuple, ...]:
+    """Runner keys one workspace serves: the helper-free key and, where helper experts may change
+    the tactics, the key of a load-balanced launch. Without tuning that is where combine dedup
+    needs a helper-free launch; a tuned load-balanced launch tunes its own list (token_tile READY
+    candidates, atomic-counter work ids on SM100 / SM103, the rule's default where a shape row is
+    helper-free only), so a tuned key always serves both."""
+    if problem_key[17] == 0 and (tuning or _sm107_combine_dedup_allowed(problem_key)):
+        return (problem_key, problem_key[:17] + (1,))
+    return (problem_key,)
 
 
 # group_hint saturates ~512; omission (-> ~74) is worst.
@@ -1447,6 +1632,20 @@ def _construct_megamoe_kernel(
         if sm_version != 107 or genphase:
             raise ValueError("combine_dedup applies to the SM107 generic MegaMoE kernel only.")
         impl_values["combine_dedup"] = True
+    if common.get("epilogue_warpgroups", 1) == 2:
+        # Same as combine_dedup: the gen-phase and Blackwell kernels would drop the option.
+        if (
+            sm_version != 107
+            or genphase
+            or (
+                ugpu_weight_layout != "none"
+                and _megamoe_ugpu_is_genphase(common["max_tokens_per_rank"])
+            )
+        ):
+            raise ValueError(
+                "epilogue_warpgroups=2 applies to the SM107 generic MegaMoE kernel only."
+            )
+        impl_values["epilogue_warpgroups"] = 2
     ugpu_kernel_cls = None
     if ugpu_weight_layout != "none":
         if _megamoe_ugpu_is_genphase(common["max_tokens_per_rank"]):
@@ -1501,7 +1700,7 @@ def _construct_megamoe_kernel(
     schedule_policy = tuple(common["schedule_policy"])
     if genphase and schedule_policy[0] == "decode":
         # The generic kernel has no decode scheduler, so a refusal here is the tactic's: the
-        # resolver catches ValueError only and moves to its next candidate.
+        # resolver catches it (_MEGAMOE_REFUSED_TACTIC_ERRORS) and moves to its next candidate.
         try:
             return construct_genphase()
         except (ValueError, TypeError, NotImplementedError) as exc:
@@ -1604,13 +1803,14 @@ def validate_megamoe_tactic(tactic: Tuple, sm_version: int = 100) -> None:
     """
     if (not isinstance(tactic, tuple)) or len(tactic) not in {
         _TACTIC_LEN,
+        _TACTIC_LEN_V6,
         _TACTIC_LEN_V5,
         _TACTIC_LEN_V4,
         _LEGACY_TACTIC_LEN,
     }:
         raise ValueError(
-            f"MegaMoE tactic must be a {_TACTIC_LEN}-tuple (or legacy {_TACTIC_LEN_V5}- / "
-            f"{_TACTIC_LEN_V4}- / {_LEGACY_TACTIC_LEN}-tuple), got "
+            f"MegaMoE tactic must be a {_TACTIC_LEN}-tuple (or legacy {_TACTIC_LEN_V6}- / "
+            f"{_TACTIC_LEN_V5}- / {_TACTIC_LEN_V4}- / {_LEGACY_TACTIC_LEN}-tuple), got "
             f"{type(tactic).__name__} len={len(tactic) if isinstance(tactic, tuple) else 'NA'}={tactic!r}"
         )
     is_legacy_tactic = len(tactic) == _LEGACY_TACTIC_LEN
@@ -1627,6 +1827,7 @@ def validate_megamoe_tactic(tactic: Tuple, sm_version: int = 100) -> None:
         epi_flag_batch,
         token_back_ready_granularity,
         combine_dedup,
+        epilogue_warpgroups,
     ) = _unpack_tactic(tactic)
 
     if (not isinstance(mma_tiler, (list, tuple))) or len(mma_tiler) != 3:
@@ -1856,6 +2057,24 @@ def validate_megamoe_tactic(tactic: Tuple, sm_version: int = 100) -> None:
         if unmet:
             raise ValueError("combine_dedup=True is unmet by: " + "; ".join(unmet))
 
+    # type() rather than isinstance(): bool is an int subclass and must not pass as 1.
+    if type(epilogue_warpgroups) is not int or epilogue_warpgroups not in (1, 2):
+        raise ValueError(f"epilogue_warpgroups must be 1 or 2, got {epilogue_warpgroups!r}.")
+    if epilogue_warpgroups == 2:
+        # Tactic-local half of the kernel's guard; the gen-phase buckets, whose kernel
+        # has one epilogue warpgroup, are refused at construction.
+        unmet = []
+        if sm_version != 107:
+            unmet.append(f"SM{sm_version} (need the SM107 generic kernel)")
+        if token_back_mode != "epi_warps":  # nosec B105 -- token-back mode name, not a credential
+            unmet.append(f"token_back_mode={token_back_mode!r} (need 'epi_warps')")
+        if not use_bulk_fc2_store:
+            unmet.append("use_bulk_fc2_store=False (need True, the BF16 FC2 bulk push)")
+        if combine_dedup:
+            unmet.append("combine_dedup=True (need False)")
+        if unmet:
+            raise ValueError("epilogue_warpgroups=2 is unmet by: " + "; ".join(unmet))
+
 
 def _load_balanced_work_ids(
     sm_version: int, load_balance: bool, work_id_mode: str
@@ -1915,7 +2134,7 @@ def _expand_megamoe_ready_tactics(
     expanded = []
     for base in candidates:
         for granularity in choices:
-            tactic = (*_unpack_tactic(base)[:_TACTIC_LEN_V4], granularity, False)
+            tactic = (*_unpack_tactic(base)[:_TACTIC_LEN_V4], granularity, False, 1)
             try:
                 validate_megamoe_tactic(tactic, sm_version=sm_version)
             except ValueError:
@@ -2841,10 +3060,15 @@ if IS_MEGAMOE_OP_AVAILABLE:
         in_kernel_fc2_reduce: bool = False,
         combine_format: str = "bf16",
         ugpu_weight_layout: str = "none",
+        tactic_autotune: bool = False,
     ) -> MegaMoeKernelProperties:
         """Probe the default kernel: its shared workspace bytes, whether it reads its inputs in
         place (direct inputs), and whether its top-k reduce masks routes with an invalid expert
-        (``masks_invalid_combine_slots``), so that routes staged as -1 drop their rows."""
+        (``masks_invalid_combine_slots``), so that routes staged as -1 drop their rows.
+
+        With ``tactic_autotune`` the shared workspace also fits every tuning candidate of the key that
+        this op accepts (``_megamoe_offered_tactics``).
+        """
 
         sm_version = get_sm_version()
         if ugpu_weight_layout != "none" and _megamoe_ugpu_is_genphase(max_tokens_per_rank):
@@ -2895,6 +3119,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 epi_flag_batch,
                 token_back_ready_granularity,
                 combine_dedup,
+                epilogue_warpgroups,
             ) = _unpack_tactic(candidate)
             mma_tiler = tuple(mma_tiler)
             (
@@ -2945,6 +3170,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 token_back_mode=str(token_back_mode),
                 token_back_ready_granularity=str(token_back_ready_granularity),
                 combine_dedup=bool(combine_dedup),
+                epilogue_warpgroups=int(epilogue_warpgroups),
                 non_ubulk_fc2_store=(not bool(use_bulk_fc2_store)),
                 flag_batch=int(flag_batch),
                 epi_flag_batch=tuple(epi_flag_batch),
@@ -2966,26 +3192,49 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 ugpu_weight_layout=ugpu_weight_layout,
             )
 
-        probe, resolved = _resolve_megamoe_kernel_tactic(
-            tactic,
-            allow_fallback=use_default_tactic and ugpu_weight_layout == "none",
-            build=build,
-        )
+        # One construction per tactic and query, a refusal included.
+        built = {}
+
+        def build_once(candidate: Tuple):
+            name = repr(_unpack_tactic(candidate))
+            if name not in built:
+                try:
+                    built[name] = build(candidate)
+                except _MEGAMOE_REFUSED_TACTIC_ERRORS as exc:
+                    built[name] = exc
+            if isinstance(built[name], Exception):
+                raise built[name]
+            return built[name]
+
+        offered_lists = []
+        if problem_key is None:
+            probe, _ = _resolve_megamoe_kernel_tactic(
+                tactic, allow_fallback=False, build=build_once
+            )
+        else:
+            # The workspace serves every tactic a launch of this key may run: the offered list's
+            # default, or the whole list when tuning, of each launch variant (helper experts are
+            # only known per launch). The key's own list, the first, starts with its default as
+            # resolved, so a refused default is resolved once and the probe is what launches.
+            for key in _megamoe_launch_variant_keys(problem_key, tuning=bool(tactic_autotune)):
+                cache_key = (key, ugpu_weight_layout, bool(tactic_autotune))
+                offered = _MEGAMOE_OFFERED_TACTICS_CACHE.get(cache_key)
+                if offered is None:
+                    offered = _MEGAMOE_OFFERED_TACTICS_CACHE[cache_key] = _megamoe_offered_tactics(
+                        key,
+                        build=build_once,
+                        allow_fallback=ugpu_weight_layout == "none",
+                        shortlist=bool(tactic_autotune),
+                    )
+                offered_lists.append(offered)
+            probe = build_once(offered_lists[0][0])
         # The probe MUST build the SAME kernel that runs (same combine_format):
         # otherwise the provider carves an undersized shared region and the
         # combine staging writes OOB (single-rank IMA; EP>1 looks like a hang).
         _, shared_bytes = probe.get_workspace_sizes()
-        if problem_key is not None and _unpack_tactic(resolved)[11]:
-            # A dedup default's combine region holds world_size rows per token, the
-            # non-dedup one top-k rows; autotuned tactics never dedup, so fit both.
-            plain, _ = _resolve_megamoe_kernel_tactic(
-                _default_megamoe_tactic_for_key(
-                    problem_key, num_tokens=max_tokens_per_rank, combine_dedup=False
-                ),
-                allow_fallback=True,
-                build=build,
-            )
-            shared_bytes = max(shared_bytes, plain.get_workspace_sizes()[1])
+        for offered in offered_lists:
+            for candidate in offered:
+                shared_bytes = max(shared_bytes, build_once(candidate).get_workspace_sizes()[1])
         return MegaMoeKernelProperties(
             shared_workspace_bytes=int(shared_bytes),
             supports_direct_inputs=isinstance(probe, RubinInferenceGenphaseMegaMoE),
@@ -3014,8 +3263,9 @@ if IS_MEGAMOE_OP_AVAILABLE:
         descriptor per (static shape + tactic + fallback policy) so
         ``forward`` does not rebuild the token-comm / scheduler / epilogue /
         workspace plan on every call.
-        ``get_valid_tactics`` enumerates the upstream-tested geometries
-        and validates each against the kernel-side constraints.
+        ``get_valid_tactics`` offers the key's default and, for the BF16
+        combine, its region shortlist (the curated enumeration for the other
+        combines), each validated against the kernel-side constraints.
         """
 
         # Keep metadata with its successful compiled kernel; failed traces are not cached.
@@ -3198,56 +3448,41 @@ if IS_MEGAMOE_OP_AVAILABLE:
         ) -> List[Tuple]:
             del profile, kwargs
             num_tokens = int(inputs[0].shape[0])
+            problem_key = self._tactic_lookup_key()
+            if self.combine_format == "bf16":
+                # The key's offered list (resolved default, then the tuning candidates this op
+                # builds for the key), resolved once per runner configuration;
+                # query_megamoe_kernel_properties(tactic_autotune=True) sizes the provider over it.
+                cache_key = ("offered", self.unique_id(), problem_key)
+                offered = self.__class__._kernel_descriptor_cache.get(cache_key)
+                if offered is None:
+                    offered = _megamoe_offered_tactics(
+                        problem_key,
+                        build=self._build_kernel_once,
+                        allow_fallback=self.ugpu_weight_layout == "none",
+                    )
+                    self.__class__._kernel_descriptor_cache[cache_key] = offered
+                return list(offered)
+            default_tactic = _default_megamoe_tactic_for_key(problem_key, num_tokens=num_tokens)
+            # The quantized combines tune the curated enumeration: their shared workspace does not
+            # depend on the tactic, so the provider sized for the default fits every candidate.
             candidates = enumerate_megamoe_candidate_tactics(
                 num_tokens,
                 sm_version=self.sm_version,
                 load_balance=self.helper_expert_count > 0,
             )
-            # Form-B remains non-bulk. FP4 only rejects peer UBLK; local TMA
-            # supports its packed payload. Fields 5/6 are token-back mode and
-            # use_bulk_fc2_store respectively.
-            if self.in_kernel_fc2_reduce:
-                candidates = [t for t in candidates if not _unpack_tactic(t)[6]]
-            elif self.combine_format.startswith("16e2m1"):
+            # FP4 only rejects peer UBLK; local TMA supports its packed payload. Fields 5/6 are
+            # token-back mode and use_bulk_fc2_store respectively.
+            if self.combine_format.startswith("16e2m1"):
                 candidates = [
                     t
                     for t in candidates
                     if not (_unpack_tactic(t)[6] and _unpack_tactic(t)[5] == "epi_warps")
                 ]
-            default_tactic = _default_megamoe_tactic_for_problem(
-                sm_version=self.sm_version,
-                max_tokens_per_rank=self.max_tokens_per_rank,
-                num_tokens=num_tokens,
-                apply_topk_in_fc1=self.apply_topk_in_fc1,
-                in_kernel_fc2_reduce=self.in_kernel_fc2_reduce,
-                combine_format=self.combine_format,
-            )
             defaults = [default_tactic]
             if self.helper_expert_count > 0 and self.sm_version in _ATOMIC_COUNTER_TWIN_SM_VERSIONS:
                 defaults.append(_atomic_counter_twin(default_tactic, self.sm_version))
             candidates.extend(tactic for tactic in defaults if tactic not in candidates)
-            # The static defaults are recorded without helper slots, so a runner with
-            # helper slots also looks its shape up under the helper-free key.
-            lookup_keys = [self._tactic_lookup_key()]
-            if self.helper_expert_count > 0:
-                lookup_keys.append(self._build_tactic_key(include_helpers=False))
-            for key in lookup_keys:
-                for default_tactic in (
-                    _shape_tuned_megamoe_tactic(key),
-                    _sm107_genphase_shape_tactic(key),
-                ):
-                    if default_tactic is not None:
-                        default_tactic = _unpack_tactic(default_tactic)
-                        if default_tactic not in candidates:
-                            candidates.append(default_tactic)
-            # The provider fits a dedup default and its non-dedup base (see
-            # query_megamoe_kernel_properties); no other dedup tactic is sized for.
-            if _sm107_default_combine_dedup(self.unique_id()):
-                default_tactic = _default_megamoe_tactic_for_key(
-                    self.unique_id(), num_tokens=num_tokens
-                )
-                if default_tactic not in candidates:
-                    candidates.append(default_tactic)
             choices = _token_back_ready_granularity_choices(
                 load_balance=self.helper_expert_count > 0
             )
@@ -3416,6 +3651,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 epi_flag_batch,
                 token_back_ready_granularity,
                 combine_dedup,
+                epilogue_warpgroups,
             ) = _unpack_tactic(tactic)
             (
                 launch_cluster_count,
@@ -3465,6 +3701,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 token_back_mode=str(token_back_mode),
                 token_back_ready_granularity=str(token_back_ready_granularity),
                 combine_dedup=bool(combine_dedup),
+                epilogue_warpgroups=int(epilogue_warpgroups),
                 non_ubulk_fc2_store=(not bool(use_bulk_fc2_store)),
                 flag_batch=int(flag_batch),
                 epi_flag_batch=tuple(epi_flag_batch),
@@ -3512,6 +3749,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 epi_flag_batch,
                 token_back_ready_granularity,
                 combine_dedup,
+                epilogue_warpgroups,
             ) = _unpack_tactic(tactic)
             launch_config = _launch_cluster_configuration(
                 cluster_shape,
@@ -3532,6 +3770,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 tuple(epi_flag_batch),
                 str(token_back_ready_granularity),
                 bool(combine_dedup),
+                int(epilogue_warpgroups),
                 launch_config,
                 self.weight_evict_first,
                 # The SM-to-die mask is per device, so it stays out of the rank-identical
