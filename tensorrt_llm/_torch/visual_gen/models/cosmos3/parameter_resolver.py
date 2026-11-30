@@ -273,10 +273,8 @@ class Cosmos3RolloutSettings:
     declares. Frames are latent frames."""
 
     chunk_frames: int
-    """Frames generated together once the leading chunks of ``chunk_partition`` are done."""
-    chunk_partition: tuple[int, ...]
-    """Leading chunk sizes; the last one repeats and the final chunk is cut to what
-    is left."""
+    """Frames generated together after frame 0, which is a chunk of its own; the last
+    chunk is cut to what is left."""
     inference_size: Optional[int]
     """Frames a generated frame attends to, counting the sinks and itself; ``None``:
     full history."""
@@ -315,18 +313,18 @@ class Cosmos3RolloutSettings:
         return replace(self, inference_size=size, sink_frames=sinks)
 
     def chunk_ranges(self, num_latent_frames: int) -> list[tuple[int, int]]:
-        """Frame ranges ``[f0, f1)`` of the rollout's chunks, in order: the partition's
-        chunks first, then ``chunk_frames`` at a time, the last possibly shorter."""
-        ranges: list[tuple[int, int]] = []
-        f0 = 0
-        sizes: Sequence[int] = self.chunk_partition
-        i = 0
-        while f0 < num_latent_frames:
-            size = sizes[i] if i < len(sizes) else self.chunk_frames
-            f1 = min(f0 + size, num_latent_frames)
-            ranges.append((f0, f1))
-            f0, i = f1, i + 1
-        return ranges
+        """Frame ranges ``[f0, f1)`` of the rollout's chunks, in order: frame 0 alone,
+        then ``chunk_frames`` at a time, the last possibly shorter."""
+        n, size = num_latent_frames, self.chunk_frames
+        if n <= 0:
+            return []
+        return [(0, 1)] + [(f0, min(f0 + size, n)) for f0 in range(1, n, size)]
+
+    def last_chunk_start(self, num_latent_frames: int) -> int:
+        """First frame of the last chunk of a rollout of ``num_latent_frames >= 1``."""
+        if num_latent_frames <= 1:
+            return 0
+        return 1 + (num_latent_frames - 2) // self.chunk_frames * self.chunk_frames
 
     def embodiment(
         self, domain_name: Optional[str], domain_id: Optional[int]
@@ -634,7 +632,6 @@ def _resolve_rollout(
         )
     return Cosmos3RolloutSettings(
         chunk_frames=chunk_frames,
-        chunk_partition=reference,
         inference_size=size,
         sink_frames=sinks,
         text_cache_max_len=int(text_cache),

@@ -35,7 +35,6 @@ from diffusers.utils.torch_utils import randn_tensor
 
 from tensorrt_llm._utils import nvtx_range, prefer_pinned
 from tensorrt_llm.logger import logger
-from tensorrt_llm.math_utils import ceil_div
 
 from ...cache import BlockCausalKVCacheManager, RolloutSpec
 from ...cuda_graph_runner import CUDAGraphRunner, CUDAGraphRunnerConfig
@@ -51,7 +50,6 @@ from .action import (
     crop_action_latent,
     normalize_action_mode,
     resolve_domain_id,
-    vision_condition_indexes,
 )
 from .defaults import VIDEO_RES_SIZE_INFO, resolve_raw_action_dim
 from .parameter_resolver import Cosmos3RolloutSettings
@@ -249,14 +247,14 @@ class _SimRollout:
     """One open rollout: the request, the opened K/V cache and what every chunk needs."""
 
     request: Any
-    prepared: Any
+    first_frame: Optional[torch.Tensor]
+    """Latent frame 0 ``[1, C, 1, H, W]`` when the request gives it (forward dynamics):
+    it keeps its latent and is not denoised. ``None`` for a prompt alone."""
     seed: int
     kv_cache: BlockCausalKVCacheManager
     text_len: int
     history_frames: int
     latent_shape: tuple[int, int, int]
-    given_frames: tuple[int, ...]
-    """Latent frames the request supplies: they keep their latents and are not denoised."""
     steps: FixedStochasticSchedule
     offload: Any
 
@@ -641,7 +639,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         run over a window nobody asked for."""
         if self.sim.history_frames is not None:
             return
-        needed = self.sim.chunk_ranges(num_latent_frames)[-1][0]
+        needed = self.sim.last_chunk_start(num_latent_frames)
         if needed <= history_frames:
             return
         requested = (num_latent_frames - 1) * self.vae_scale_factor_temporal + 1
@@ -661,12 +659,12 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
     @property
     def default_warmup_num_frames(self):
         """Pixel lengths whose rollouts run, between them, every chunk forward and every
-        decode step a rollout of any length runs: the partition's chunks followed by a
-        one-frame last chunk, then the first chunk followed by a last chunk of each
-        size between one frame and a full chunk."""
+        decode step a rollout of any length runs: frame 0 and a full chunk followed by a
+        one-frame last chunk, then frame 0 followed by a last chunk of each size between
+        two frames and one frame short of a full chunk."""
         sim = self.sim
-        latent = [sum(sim.chunk_partition) + 1]
-        latent += [sim.chunk_partition[0] + tail for tail in range(2, sim.chunk_frames)]
+        latent = [1 + sim.chunk_frames + 1]
+        latent += [1 + tail for tail in range(2, sim.chunk_frames)]
         return [(n - 1) * self.vae_scale_factor_temporal + 1 for n in latent]
 
     def validate_resolution(self, height: int, width: int, num_frames: int) -> None:
@@ -872,26 +870,20 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                     "pipeline_config.kv_cache_free_gpu_memory_fraction or use a smaller frame."
                 )
             return window
-        # The pool holds (ceil((pins + window + staged) / page) + 1 + private) pages, where
-        # the private pages of the causal blocks do not depend on the window: every page
-        # left after them, the spare and the fixed tokens is window.
-        tpp = KV_TOKENS_PER_PAGE
-        spec = self._rollout_spec(1, tokens_per_frame)
-        fixed = spec.max_pin_tokens + spec.max_staged_tokens
-        private_tokens = (
-            self.pool_tokens_for_history(1, tokens_per_frame)
-            - (ceil_div(fixed + tokens_per_frame, tpp) + 1) * tpp
+        window_tokens = BlockCausalKVCacheManager.window_tokens_for(
+            self._pool_tokens,
+            self._rollout_spec(1, tokens_per_frame),
+            tokens_per_page=KV_TOKENS_PER_PAGE,
         )
-        window_pages = (self._pool_tokens - private_tokens) // tpp - 1
-        return max(0, (window_pages * tpp - fixed) // tokens_per_frame)
+        return window_tokens // tokens_per_frame
 
     def _rollout_spec(self, history_frames: int, tokens_per_frame: int) -> RolloutSpec:
         """The rollout's cache geometry: the window, one chunk staged per forward, and the
         causal blocks a forward cuts it into. The clean pass is one causal block per
         frame, up to ``chunk_frames`` of them. A denoising step is one causal block of
-        its whole chunk, ``k`` frames for a chunk of ``k <= chunk_frames`` frames (the
-        partition's first chunks and the last one may be shorter), so every size above
-        one frame is declared once."""
+        its whole chunk, ``k`` frames for a chunk of ``k <= chunk_frames`` frames (frame 0
+        is a chunk of one and the last one may be shorter), so every size above one
+        frame is declared once."""
         sim = self.sim
         frames = sim.chunk_frames
         causal_blocks = {k * tokens_per_frame: 1 for k in range(2, frames + 1)}
@@ -1034,13 +1026,6 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         try:
             kv_cache = self._kv_cache_manager()
             history_frames = self._history_frames_for(tokens_per_frame)
-            given_frames: tuple[int, ...] = ()
-            if prepared.velocity_mask is not None and prepared.condition_latents is not None:
-                given_frames = tuple(
-                    vision_condition_indexes(
-                        request.action_mode, request.num_frames, self.vae_scale_factor_temporal
-                    )
-                )
             steps = self._step_schedule(request)
             kv_cache.open(
                 self._rollout_spec(history_frames, tokens_per_frame),
@@ -1065,15 +1050,16 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         except Exception:
             kv_cache.close()
             raise
+        given = prepared.velocity_mask is not None and prepared.condition_latents is not None
         return _SimRollout(
             request=request,
-            prepared=prepared,
+            # The request preparation encodes the given first frame alone: [1, C, 1, H, W].
+            first_frame=prepared.condition_latents if given else None,
             seed=int(seed),
             kv_cache=kv_cache,
             text_len=text_len,
             history_frames=history_frames,
             latent_shape=(C, H, W),
-            given_frames=given_frames,
             steps=steps,
             offload=offload,
         )
@@ -1089,8 +1075,8 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
     ) -> torch.Tensor:
         """Denoise latent frames ``[f0, f1)`` against the committed history and, with
         ``commit``, run the clean pass that writes their K/V. ``action_hidden`` are the
-        chunk's action tokens. A chunk of frames the request gives (the first frame)
-        keeps their latents and is not denoised. Returns the chunk's clean latents
+        chunk's action tokens. The first frame, when the request gives it, keeps its
+        latent and is not denoised. Returns the chunk's clean latents
         ``[1, C, f1 - f0, H, W]``."""
         tf, kv_cache, request, steps = self.transformer, ro.kv_cache, ro.request, ro.steps
         k = f1 - f0
@@ -1103,14 +1089,9 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             action_fps=request.action_fps,
             offload_context=ro.offload,
         )
-        given = sum(f0 <= f < f1 for f in ro.given_frames)
-        if given == k:
-            x = ro.prepared.condition_latents[:, :, f0:f1]
-        elif given:
-            raise ValueError(
-                f"Cosmos3 Sim: latent frames {f0}..{f1 - 1} hold given and generated frames; "
-                "a given frame must fill its chunk."
-            )
+        if f0 == 0 and ro.first_frame is not None:
+            # Frame 0 is a chunk of its own.
+            x = ro.first_frame
         else:
             C, H, W = ro.latent_shape
             generator = self._chunk_generator(ro.seed, f0)

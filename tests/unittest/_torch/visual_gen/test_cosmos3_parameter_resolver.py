@@ -299,7 +299,8 @@ class TestSim:
         cfg = _resolve(tmp_path, _sim_files())
         rollout = cfg.rollout
         assert rollout is not None
-        assert (rollout.chunk_frames, rollout.chunk_partition) == (2, (1, 2))
+        assert rollout.chunk_frames == 2
+        assert tuple(cfg.resolved["rollout.chunk_partition"].value) == (1, 2)
         assert (rollout.inference_size, rollout.sink_frames) == (None, 0)
         assert rollout.history_frames is None
         assert cfg.sampling.fixed_sigmas == tuple(T_LIST)
@@ -315,7 +316,7 @@ class TestSim:
         files = _sim_files()
         del files[CHECKPOINT_FILE][SIM_CONFIG_KEY]["chunk_partition"]
         cfg = _resolve(tmp_path, files)
-        assert cfg.rollout.chunk_partition == (1, 2)
+        assert tuple(cfg.resolved["rollout.chunk_partition"].value) == (1, 2)
         assert cfg.resolved["rollout.chunk_partition"].source == "default (reference rollout)"
 
     def test_window_overrides_full_history(self, tmp_path):
@@ -456,7 +457,6 @@ EXPECTED = {
 EXPECTED_ROLLOUT = {
     "nvidia/Cosmos3-Nano-Sim-Bimanual": Cosmos3RolloutSettings(
         chunk_frames=2,
-        chunk_partition=(1, 2),
         inference_size=None,
         sink_frames=0,
         text_cache_max_len=1024,
