@@ -1655,6 +1655,8 @@ class KimiK3MoERuntime(nn.Module):
 
     # SMs the shared expert's GEMMs keep to beside the routed experts (0: all; set in __init__).
     _shared_sms: int = 0
+    # The routed experts run under per-layer dynamic EPLB (set in __init__).
+    _per_layer_dynamic_eplb: bool = False
 
     def __init__(
         self,
@@ -1778,10 +1780,13 @@ class KimiK3MoERuntime(nn.Module):
             raise RuntimeError(
                 "Kimi K3 requires ConfigurableMoE; ENABLE_CONFIGURABLE_MOE must not be disabled."
             )
-        if self.routed_experts.layer_load_balancer is not None:
+        # Per-layer dynamic EPLB keeps the static resident experts that the checkpoint streams
+        # into and plans its helper slots on the GPU in every forward.
+        self._per_layer_dynamic_eplb = self.routed_experts._load_balancer_uses_replica_plan()
+        if self.routed_experts.layer_load_balancer is not None and not self._per_layer_dynamic_eplb:
             raise NotImplementedError(
                 "Kimi K3 packed-checkpoint streaming does not yet support "
-                "dynamic EPLB or replicated expert slots."
+                "standard EPLB or replicated expert slots."
             )
         local_expert_ids = list(self.routed_experts.backend.initial_local_expert_ids)
         if local_expert_ids != list(
@@ -1903,6 +1908,14 @@ class KimiK3MoERuntime(nn.Module):
         return torch.ops.trtllm.dsv3_fused_a_gemm_op(
             hidden_states, projection.weight.t(), None, None
         )
+
+    def _latent_down_into(self, hidden_states: torch.Tensor, latent: torch.Tensor) -> None:
+        """latent_down of ``hidden_states`` written into the preallocated ``latent``."""
+        down = self.routed_expert_down_proj
+        if isinstance(down, nn.Linear):
+            torch.mm(hidden_states, down.weight.t(), out=latent)
+        else:
+            latent.copy_(down(hidden_states))
 
     def _can_fuse_router_down(self, hidden_states: torch.Tensor) -> bool:
         """Whether one fused GEMM can produce the router logits and the latent
@@ -2077,10 +2090,11 @@ class KimiK3MoERuntime(nn.Module):
                 "CUTEDSL, CUTEDSL_FC12, MEGAMOE_DEEPGEMM, and MEGAMOE_CUTEDSL backends; "
                 f"got {model_config.moe_backend!r}."
             )
-        if model_config.moe_load_balancer is not None:
+        load_balancer = model_config.moe_load_balancer
+        if load_balancer is not None and load_balancer.mode != "per_layer_dynamic":
             raise NotImplementedError(
                 "Kimi K3 packed-checkpoint streaming does not yet support "
-                "EPLB or replicated expert slots."
+                "standard EPLB or replicated expert slots."
             )
         mapping = model_config.mapping
         if getattr(mapping, "_dwdp_size", 0) > 1:
@@ -2327,6 +2341,13 @@ class KimiK3MoERuntime(nn.Module):
                 router_logits = self.gate.compute_logits(hidden_states)
             if plan is not None and plan.shared_first:
                 shared_partial = self._issue_shared_gemms(identity)
+        # Per-layer dynamic EPLB: latent_down runs in the route's overlap (below), into this tensor.
+        # The routed experts read their input only after the route.
+        deferred_latent = (
+            hidden_states.new_empty((hidden_states.shape[0], self.moe_hidden_size))
+            if self._per_layer_dynamic_eplb and projected_input is None
+            else None
+        )
         moe_all_reduce = self.routed_experts.all_reduce if self._reduce_routed_output else None
         overlap_shared_allreduce = (
             self._defer_shared_allreduce
@@ -2359,6 +2380,8 @@ class KimiK3MoERuntime(nn.Module):
                         else self.moe_shared_gemm_event
                     )
                 }
+            elif deferred_latent is not None:
+                routed_in = deferred_latent
             else:
                 routed_in = self._routed_projection(hidden_states, self.routed_expert_down_proj)
             if isinstance(routed_in, Fp4QuantizedTensor):
@@ -2413,7 +2436,23 @@ class KimiK3MoERuntime(nn.Module):
         # MegaMoE). The final join includes the shared all-reduce, so it
         # precedes the routed all-reduce: concurrent collectives on different
         # streams can corrupt SYMM_MEM all-reduce state.
-        if shared_partial is not None:
+        if self._per_layer_dynamic_eplb:
+            # The route submits HALO-Q and the helper-weight copy on the copy stream and then
+            # calls ``_overlap``, so latent_down and the shared expert run beside them; MegaMoE
+            # follows without a host wait.
+            shared_box = []
+
+            def _overlap():
+                if deferred_latent is not None:
+                    self._latent_down_into(hidden_states, deferred_latent)
+                shared_box.append(_shared_output())
+
+            with self.routed_experts.load_balancer_overlap(_overlap):
+                routed_out = _routed_output()
+            if not shared_box:
+                raise RuntimeError("Kimi K3 routed experts did not run the load-balancer overlap")
+            shared_out = shared_box[0]
+        elif shared_partial is not None:
             routed_out = _routed_output()
             with torch.cuda.stream(self.shared_expert_stream):
                 shared_out = shared_partial

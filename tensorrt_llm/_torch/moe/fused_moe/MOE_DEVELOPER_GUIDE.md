@@ -1411,7 +1411,9 @@ set wrong has a test that catches it:
   HALO-Q spin bound changes, as described above. Model code passes independent
   main-stream work such as shared experts through
   `MoE.load_balancer_overlap(fn)`; the route runs it once, after submitting the
-  copy stream.
+  copy stream. Kimi K3 routes from the block input, so its overlap also runs
+  latent_down, into the routed input it preallocated: a layer that routes in a
+  launch of its own reads that input only after the route.
 - HALO-Q plans a layer of up to 1024 experts
   (`MEGAMOE_TMA_GPU_PLAN_MAX_EXPERTS`) and replicates at most 384 of them per
   plan (`MEGAMOE_TMA_GPU_PLAN_MAX_BROADCASTS`, at least `min(EP * S, experts)`).
