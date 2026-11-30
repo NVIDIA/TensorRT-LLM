@@ -182,21 +182,28 @@ def main():
     parser.add_argument(
         "--diff-base",
         default=None,
-        help="Base commit/ref for diff-based hooks (e.g. check-added-lines). "
-        "Exported to hooks as DIFF_BASE_REF; hooks then check only lines "
-        "added since the merge-base with this ref.",
+        help="PR fork point. Passed to pre-commit as --from-ref; hooks then "
+        "check only lines added between --diff-base and --diff-head.",
+    )
+    parser.add_argument(
+        "--diff-head",
+        default=None,
+        help="PR head commit. Passed to pre-commit as --to-ref.",
     )
     args = parser.parse_args()
+    if bool(args.diff_base) != bool(args.diff_head):
+        parser.error("--diff-base and --diff-head must be given together")
 
     print(f"args: {args}")
 
-    if args.diff_base:
-        # Inherited by the pre-commit subprocess and the hooks it spawns.
-        os.environ["DIFF_BASE_REF"] = args.diff_base
-        print(f"=== Diff-based hooks will compare against {args.diff_base} ===")
-
     # Build pre-commit command as a list to avoid ARG_MAX limits with many files.
     base_cmd = ["pre-commit", "run", "--show-diff-on-failure", "--verbose"]
+    if args.diff_base:
+        # pre-commit takes the file list from this range, so --files is not used.
+        precommit_cmd = base_cmd + [
+            "--from-ref", args.diff_base, "--to-ref", args.diff_head
+        ]
+
     if args.files_from:
         with open(args.files_from) as f:
             changed_files = [line.strip() for line in f if line.strip()]
