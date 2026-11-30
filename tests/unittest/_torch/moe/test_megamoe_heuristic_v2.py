@@ -24,22 +24,14 @@ tactics the op accepts.
 
 from __future__ import annotations
 
-import ast
-import dataclasses
-import functools
-import inspect
-import sys
 import types
-import weakref
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from _torch.moe.megamoe_host_defs import SM107_CLUSTER_OCCUPANCY, load_megamoe_host_definitions
 
 pytestmark = pytest.mark.cpu_only
 
-_ROOT = Path(__file__).resolve().parents[4]
-_OP = _ROOT / "tensorrt_llm/_torch/moe/custom_ops/cute_dsl_megamoe_custom_op.py"
 
 # Priority MoE shapes: (experts, top-k, hidden, intermediate, top-k at FC1, gate/up clamp,
 # SiTU beta, SiTU linear beta, SwiGLU alpha, SwiGLU beta).
@@ -94,68 +86,14 @@ class _GenphaseKernel(_Kernel):
 @pytest.fixture
 def op(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     """Load host definitions without importing TRT-LLM or any CUDA package."""
-    tree = ast.parse(_OP.read_text())
-    selected = (ast.Assign, ast.AnnAssign, ast.FunctionDef, ast.ClassDef)
-    nodes = [ast.parse("from __future__ import annotations").body[0]]
-    for node in tree.body:
-        if isinstance(node, selected):
-            nodes.append(node)
-        elif (
-            isinstance(node, ast.If)
-            and isinstance(node.test, ast.Name)
-            and node.test.id == "IS_MEGAMOE_OP_AVAILABLE"
-        ):
-            for child in node.body:
-                # The torch op registration needs real torch; the host definitions do not.
-                if isinstance(child, ast.Assign) and ast.unparse(child.value).startswith(
-                    "torch.library."
-                ):
-                    continue
-                if isinstance(child, selected):
-                    if isinstance(child, ast.FunctionDef) and child.name == "_":
-                        child.decorator_list = []
-                    nodes.append(child)
-    module = types.ModuleType("_megamoe_heuristic_v2_cpu")
-    monkeypatch.setitem(sys.modules, module.__name__, module)
-    module.__dict__.update(
-        dataclasses=dataclasses,
-        functools=functools,
-        inspect=inspect,
-        weakref=weakref,
-        torch=SimpleNamespace(bfloat16="torch.bfloat16"),
-        cutlass=SimpleNamespace(BFloat16="torch.bfloat16", Int32="int32", Int64="int64"),
-        TunableRunner=object,
-        logger=SimpleNamespace(debug=lambda *args: None, warning_once=lambda *args, **kw: None),
-        get_sm_version=lambda: 107,
-        ceil_div=lambda a, b: (a + b - 1) // b,
-        pad_up=lambda a, b: (a + b - 1) // b * b,
+    module = load_megamoe_host_definitions(
+        monkeypatch,
+        "_megamoe_heuristic_v2_cpu",
+        generic_kernel=_GenericKernel,
+        genphase_kernel=_GenphaseKernel,
+        max_active_clusters=lambda size, *args: SM107_CLUSTER_OCCUPANCY[size],
     )
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(_OP), "exec"), module.__dict__)
-    module.IS_MEGAMOE_OP_AVAILABLE = True
-    module.RubinInferenceGenphaseMegaMoE = _GenphaseKernel
-    module.RubinInferenceMegaMoE = _GenericKernel
     monkeypatch.setattr(_GenphaseKernel, "sf_row_bytes", module.megamoe_activation_sf_bytes_per_row)
-    # Measured SM107 cluster occupancy (212 SMs; GPC packing gives 46 four-CTA clusters).
-    occupancy = {1: 212, 2: 106, 4: 46, 8: 22}
-    monkeypatch.setattr(module, "_max_active_clusters", lambda size, *args: occupancy[size])
-    package = "tensorrt_llm._torch.moe.kernels.cutedsl_megamoe"
-    imports = {
-        "cutlass.cute.nvgpu": {"OperandMajorMode": SimpleNamespace(K="K")},
-        "tensorrt_llm._torch.moe.kernels.megamoe_kernels": {
-            "BlackwellInferenceMegaMoE": _GenericKernel,
-            "RubinInferenceMegaMoE": _GenericKernel,
-            "RubinInferenceGenphaseMegaMoE": _GenphaseKernel,
-        },
-        package + ".api": {"ImplDesc": dict, "ProblemDesc": dict},
-        package + ".quant_def": {
-            "CombineFormat": SimpleNamespace(parse=lambda value: value),
-            "QuantKind": SimpleNamespace(nvfp4=SimpleNamespace(instruction_k=lambda mode: 128)),
-        },
-    }
-    for name, values in imports.items():
-        stub = types.ModuleType(name)
-        stub.__dict__.update(values)
-        monkeypatch.setitem(sys.modules, name, stub)
     return module
 
 

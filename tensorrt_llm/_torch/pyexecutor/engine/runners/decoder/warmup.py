@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import gc
 import os
+import sys
 import time
 from collections.abc import Callable
 from enum import Enum, auto
@@ -630,6 +631,10 @@ class DecoderWarmup:
             # NVSHMEM).
             gc.collect()
             torch.cuda.empty_cache()
+        # A MegaMoE backend with the autotune opt-in allocates its profiling scratch at build; an
+        # engine whose warmup did not tune (autotuner disabled, no context warmup) frees it here,
+        # before graph capture. The autotuner warmup frees it right after tuning.
+        self._release_megamoe_profiling_scratch()
         with self._warmup_timer.phase("lowm_mma_row_buckets"):
             self._prewarm_lowm_mma_row_buckets()
         with self._warmup_timer.phase("fp8_low_m_gemms"):
@@ -1391,8 +1396,10 @@ class DecoderWarmup:
         # MegaMoE tuning resources are shared across layers, so only the engine
         # can release them after its full autotune warmup and before graph
         # capture. Later eviction could invalidate a captured workspace pointer.
-        from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as _megamoe_op
-
+        # A model without a MegaMoE backend never imported the op module.
+        _megamoe_op = sys.modules.get(
+            "tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op"
+        )
         release_megamoe_scratch = getattr(_megamoe_op, "release_megamoe_profiling_scratch", None)
         if release_megamoe_scratch is not None:
             release_megamoe_scratch()

@@ -136,8 +136,8 @@ class RubinMegaMoE(MegaMoECuteDsl):
             )
             self._symm_providers[max_T] = provider
             # AutoTuner profiling scratch: record only the request kwargs
-            # (full bucket only, matching tuning mode's forced top bucket);
-            # the multi-GiB allocation itself is deferred to the op's
+            # (largest bucket only: one scratch serves every bucket); the
+            # multi-GiB allocation itself is deferred to the op's
             # profiling pre-hook via the factory in ``_launch_megamoe_kernel``,
             # so a process that never tunes never pays it.
             if max_T == full_T and self.tactic_autotune:
@@ -306,12 +306,7 @@ class RubinMegaMoE(MegaMoECuteDsl):
                 raise RuntimeError(
                     "GLM MegaMoE direct stage does not match the lockstep launch bucket"
                 )
-            if (
-                self.ep_size > 1
-                and not self.tactic_autotune
-                and _MEGAMOE_PRIME_LADDER
-                and AutoTuner.get().is_tuning_mode
-            ):
+            if self.ep_size > 1 and _MEGAMOE_PRIME_LADDER and AutoTuner.get().is_tuning_mode:
                 # The ladder launches the fused kernel too (MoERunContext.before_launch).
                 if kwargs.get("before_launch") is not None:
                     kwargs["before_launch"]()

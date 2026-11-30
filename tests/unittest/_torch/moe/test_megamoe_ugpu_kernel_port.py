@@ -22,21 +22,17 @@ they do not establish generated kernel numerics or GPU synchronization.
 from __future__ import annotations
 
 import ast
-import dataclasses
-import functools
-import inspect
 import sys
 import types
-import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from _torch.moe.megamoe_host_defs import SM107_CLUSTER_OCCUPANCY, load_megamoe_host_definitions
 
 pytestmark = pytest.mark.cpu_only
 
 _ROOT = Path(__file__).resolve().parents[4]
-_OP = _ROOT / "tensorrt_llm/_torch/moe/custom_ops/cute_dsl_megamoe_custom_op.py"
 _MEGA = _ROOT / ("tensorrt_llm/_torch/moe/kernels/cutedsl_megamoe/kernel_src/rubin/inference/mega")
 _GEN = _MEGA / "block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py"
 _EPI = _MEGA / "block_scaled_swap_ab_fc12_epilogue.py"
@@ -78,53 +74,13 @@ class _GenericMetadata(_KernelMetadata):
 @pytest.fixture
 def op(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     """Load host definitions without importing TRT-LLM or any CUDA package."""
-    tree = ast.parse(_OP.read_text())
-    selected = (ast.Assign, ast.AnnAssign, ast.FunctionDef, ast.ClassDef)
-    nodes = [ast.parse("from __future__ import annotations").body[0]]
-    for node in tree.body:
-        if isinstance(node, selected):
-            nodes.append(node)
-        elif (
-            isinstance(node, ast.If)
-            and isinstance(node.test, ast.Name)
-            and node.test.id == "IS_MEGAMOE_OP_AVAILABLE"
-        ):
-            for child in node.body:
-                # The torch op registration needs real torch; the host definitions do not.
-                if isinstance(child, ast.Assign) and ast.unparse(child.value).startswith(
-                    "torch.library."
-                ):
-                    continue
-                if isinstance(child, selected):
-                    if isinstance(child, ast.FunctionDef) and child.name in (
-                        "cute_dsl_megamoe_nvfp4_blackwell",
-                        "_",
-                    ):
-                        child.decorator_list = []
-                    nodes.append(child)
-    module = types.ModuleType("_megamoe_kernel_port_cpu")
-    monkeypatch.setitem(sys.modules, module.__name__, module)
-    module.__dict__.update(
-        dataclasses=dataclasses,
-        functools=functools,
-        inspect=inspect,
-        weakref=weakref,
-        torch=SimpleNamespace(bfloat16="torch.bfloat16"),
-        cutlass=SimpleNamespace(BFloat16="torch.bfloat16", Int32="int32", Int64="int64"),
-        TunableRunner=object,
-        logger=SimpleNamespace(debug=lambda *args: None),
-        get_sm_version=lambda: 107,
-        ceil_div=lambda a, b: (a + b - 1) // b,
-        pad_up=lambda a, b: (a + b - 1) // b * b,
+    return load_megamoe_host_definitions(
+        monkeypatch,
+        "_megamoe_kernel_port_cpu",
+        generic_kernel=_GenericMetadata,
+        genphase_kernel=_GenphaseMetadata,
+        max_active_clusters=lambda size, *args: SM107_CLUSTER_OCCUPANCY[size],
     )
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(_OP), "exec"), module.__dict__)
-    module.IS_MEGAMOE_OP_AVAILABLE = True
-    module.RubinInferenceGenphaseMegaMoE = _GenphaseMetadata
-    module.RubinInferenceMegaMoE = _GenericMetadata
-    # Measured SM107 cluster occupancy: the [2, 1, 1] fallback of the [4, 1, 1] defaults holds more CTAs.
-    occupancy = {1: 212, 2: 106, 4: 46, 8: 22}
-    monkeypatch.setattr(module, "_max_active_clusters", lambda size, *args: occupancy[size])
-    return module
 
 
 def _problem(**overrides: object) -> dict:
