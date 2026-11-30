@@ -744,5 +744,3 @@ def _qwen35_mxfp8_model_kwargs() -> dict:
         ],
     }
     return kwargs
-
-
