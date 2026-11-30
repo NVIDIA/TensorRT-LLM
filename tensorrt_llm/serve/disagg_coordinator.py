@@ -174,6 +174,7 @@ def context_cancellation_enabled(config: DisaggServerConfig) -> bool:
     """
     enabled = (
         config.schedule_style != "generation_first"
+        and os.getenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY") != "1"
         and os.getenv("TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT", "0") == "1"
     )
     if enabled:

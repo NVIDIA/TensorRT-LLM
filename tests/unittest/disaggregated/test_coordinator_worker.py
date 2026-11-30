@@ -1210,6 +1210,31 @@ def _context_cancellation_config(
 
 
 @pytest.mark.asyncio
+async def test_gen_only_benchmark_starts_without_context_admission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Poll the configured GEN without requiring a CTX grant in the GEN-only benchmark."""
+    monkeypatch.setenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY", "1")
+    owner = DisaggCoordinatorService(
+        _context_cancellation_config(monkeypatch), Mock(), server_start_timeout_secs=1
+    )
+    ctx = Mock(check_ready=AsyncMock())
+    gen = Mock(check_ready=AsyncMock(return_value=(["gen:8001"], [])))
+    owner.set_clients(ctx, gen)
+    owner.ctx_router._fetch_server_info = AsyncMock()
+    owner.gen_router._fetch_server_info = AsyncMock(return_value={})
+    try:
+        await owner.start()
+        assert await owner.is_ready()
+        assert not (await owner.cluster_info())["context_cancellation_enabled"]
+        ctx.check_ready.assert_not_awaited()
+        owner.ctx_router._fetch_server_info.assert_not_awaited()
+        gen.check_ready.assert_awaited_once()
+    finally:
+        await owner.stop()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("capability", [None, False, 1, "true"])
 async def test_protected_static_start_rejects_incompatible_context(
     monkeypatch: pytest.MonkeyPatch, capability: object
