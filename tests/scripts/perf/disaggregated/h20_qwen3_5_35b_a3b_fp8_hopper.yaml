@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Single-GPU Qwen3.5-35B-A3B FP8, 1k/2k: the qwen3.5_35b_a3b_fp8 cases of
+# qa/llm_perf_core.yml run through trtllm-serve.
+metadata:
+  model_name: qwen3.5_35b_a3b_fp8
+  supported_gpus:
+  - H20
+hardware:
+  gpus_per_node: 8
+server_configs:
+  - name: "qwen3_5_35b_a3b_fp8_tp1_1k2k"
+    model_name: "qwen3.5_35b_a3b_fp8"
+    tensor_parallel_size: 1
+    moe_expert_parallel_size: 1
+    pipeline_parallel_size: 1
+    max_batch_size: 256
+    max_num_tokens: 8192
+    trust_remote_code: true
+    cuda_graph_config:
+      enable_padding: true
+      max_batch_size: 256
+    kv_cache_config:
+      dtype: fp8
+      enable_block_reuse: false
+    client_configs:
+      - name: "con1_iter10_1k2k"
+        concurrency: 1
+        iterations: 10
+        isl: 1000
+        osl: 2000
+        backend: "openai"
+      - name: "con256_iter2_1k2k"
+        concurrency: 256
+        iterations: 2
+        isl: 1000
+        osl: 2000
+        backend: "openai"

@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# 8-GPU Qwen3-235B-A22B FP8 with attention DP and EP8, 1k/2k con256: the
+# qwen3_235b_a22b_fp8 ep:8 case of qa/llm_perf_core.yml run through trtllm-serve.
+metadata:
+  model_name: qwen3_235b_a22b_fp8
+  supported_gpus:
+  - H100
+hardware:
+  gpus_per_node: 8
+server_configs:
+  - name: "qwen3_235b_a22b_fp8_dep8_1k2k"
+    model_name: "qwen3_235b_a22b_fp8"
+    tensor_parallel_size: 8
+    moe_expert_parallel_size: 8
+    pipeline_parallel_size: 1
+    max_batch_size: 256
+    max_num_tokens: 8192
+    enable_attention_dp: true
+    cuda_graph_config:
+      enable_padding: true
+      max_batch_size: 256
+    kv_cache_config:
+      dtype: fp8
+      enable_block_reuse: false
+    client_configs:
+      - name: "con256_iter2_1k2k"
+        concurrency: 256
+        iterations: 2
+        isl: 1000
+        osl: 2000
+        backend: "openai"

@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Single-GPU GPT-OSS-20B FP4, 512/512: the gpt_oss_20b_fp4 case of
+# qa/llm_perf_core.yml run through trtllm-serve.
+metadata:
+  model_name: gpt_oss_20b_fp4
+  supported_gpus:
+  - B300
+hardware:
+  gpus_per_node: 8
+server_configs:
+  - name: "gpt_oss_20b_fp4_tp1_512_512"
+    model_name: "gpt_oss_20b_fp4"
+    tensor_parallel_size: 1
+    moe_expert_parallel_size: 1
+    pipeline_parallel_size: 1
+    max_batch_size: 512
+    max_num_tokens: 8192
+    cuda_graph_config:
+      enable_padding: true
+      max_batch_size: 512
+    kv_cache_config:
+      dtype: fp8
+      enable_block_reuse: false
+    client_configs:
+      - name: "con1_iter10_512_512"
+        concurrency: 1
+        iterations: 10
+        isl: 512
+        osl: 512
+        backend: "openai"
+      - name: "con256_iter4_512_512"
+        concurrency: 256
+        iterations: 4
+        isl: 512
+        osl: 512
+        backend: "openai"
