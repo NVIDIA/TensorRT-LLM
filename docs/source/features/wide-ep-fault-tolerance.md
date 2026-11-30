@@ -31,7 +31,8 @@ reason, but not all of them: see [Limitations](#limitations) for what it checks 
   back to Cutlass and logs a warning that names fault tolerance and the reason. Other quantizations, FP8 among them,
   are rejected when the model loads.
 - Attention DP with tensor and expert parallelism over all ranks, `NVLinkOneSided` MoE communication, EPLB, KV cache
-  manager V2, the overlap scheduler, speculative decoding whose configuration supports fault tolerance
+  manager V2 with its default block commits (a manager that overrides `KVCacheManagerV2.try_commit_blocks` is
+  rejected, because a step's block commits wait until the step is accepted), the overlap scheduler, speculative decoding whose configuration supports fault tolerance
   (`wide_ep_fault_tolerance_blocker()` is None: MTP without `sa_config`) with a fixed draft length, or no speculative
   decoding, no `torch_compile_config`
   and no piecewise prefill CUDA graphs (`prefill_cuda_graph_backend: piecewise`), and `enable_chunked_prefill` or a
@@ -225,6 +226,9 @@ record was read, and `last_change_pause_seconds` once a membership change ended.
   fit. A further failure before a replacement rejoins is recovered only if the spare slots and host weights still hold
   every expert. Each membership change maps the all-to-all workspace on new device memory, and the KV cache pool
   gives that memory back once the processes that held the old pages have released them.
+- After each membership change, a rejoin included, every rank releases its empty spare slots while it serves, and the
+  KV cache pool grows back into that memory by at most 1 GiB per step boundary, so the KV cache capacity returns over
+  several steps rather than at once.
 - After a failure, serving pauses until the survivors have removed the failed ranks, and their output throughput is
   lower while degraded, because each survivor carries more requests. A rejoin pauses serving again for one membership
   change.
