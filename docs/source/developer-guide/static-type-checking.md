@@ -168,6 +168,8 @@ The configured diagnostic categories are in
 | --- | --- |
 | `parse-error` | Correct invalid Python syntax first; subsequent diagnostics may be consequences of the parse failure. |
 | `missing-import` | Check spelling and the module's location. Install a declared dependency in the checking environment, correct the import, or expose an existing local test-helper directory as described below. Do not add a search path for a module that does not exist. |
+| `missing-module-attribute` | Check that the module defines or exports the symbol. Update a stale import or attribute access to the symbol's current location, or declare an intended re-export. |
+| `missing-attribute` | Check the receiver's inferred type and the member's definition. Update a stale access, narrow the receiver to a type that exposes the member, or declare and initialize the intended instance field. |
 | `unknown-name` | Import or define the referenced symbol. For annotations that must not import a dependency at runtime, use a `TYPE_CHECKING` import. A `global` declaration is appropriate only when referring to an actual module-level binding; it does not initialize a missing value. |
 | `unbound-name` | Find a path that reaches the use before assignment. Initialize a meaningful value, handle the missing-value branch, or keep the use within the branch that assigns it. Do not invent defaults or add new exceptions solely to silence the checker. |
 | `missing-argument` | Compare the call with the current constructor/function signature and supply the required value. For a factory whose return type is too broad, correct its annotation or narrow the factory before adding arguments that some alternatives do not accept. |
@@ -279,10 +281,11 @@ instance created without its real constructor. The mock check compares member
 names, initialization, and callable signatures. For a check limited to direct
 member presence and initialization, use `members_only=True`.
 
-The configured Pyrefly diagnostics cover parse errors, missing imports, unknown
-and unbound names, incorrect argument counts, missing arguments, and unexpected
-keyword or positional arguments. Argument-type checking is disabled, so an
-incompatible mock member type can pass both checks.
+The configured Pyrefly diagnostics cover parse errors, missing imports,
+missing module and object attributes, unknown and unbound names, incorrect
+argument counts, missing arguments, and unexpected keyword or positional
+arguments. Argument-type checking is disabled, so an incompatible mock member
+type can pass both checks.
 
 A missing field or incompatible signature should normally be fixed in the test
 double to reflect the real interface. Do not change production interfaces just
