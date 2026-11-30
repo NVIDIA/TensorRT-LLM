@@ -1172,19 +1172,17 @@ class OpenAIServer(_VideoRoutesMixin):
     @staticmethod
     def _attach_multimodal_data(
             prompt: Dict[str, Any],
-            request: Any,
             mm_data: Any,
             mm_item_order: Optional[List[Any]] = None) -> None:
         """Attach decoded media to the prompt dict handed to the engine.
 
-        When the request carried no ``prompt_token_ids``, ``prompt`` is the
-        chat template's output with one placeholder per media item already in
-        it, so ``chat_template_applied`` tells the input processor to use it
-        verbatim instead of rendering the template a second time.
+        Text prompts already contain the chat template's output with one
+        placeholder per media item. Mark them so the input processor uses
+        them verbatim instead of rendering the template a second time.
+        Token-ID prompts bypass text rendering and do not need the marker.
         """
         prompt["multi_modal_data"] = mm_data
-        if (request.prompt_token_ids is None
-                and not getattr(request, "prompt_token_ids_b64", None)):
+        if "prompt" in prompt:
             prompt["chat_template_applied"] = True
         if mm_item_order:
             prompt["mm_item_order"] = mm_item_order
@@ -2646,8 +2644,7 @@ class OpenAIServer(_VideoRoutesMixin):
                     or relayed_prompt_token_ids is not None):
                 mm_data, mm_embeddings = await mm_coroutines
             if mm_data:
-                self._attach_multimodal_data(prompt, request, mm_data,
-                                             mm_item_order)
+                self._attach_multimodal_data(prompt, mm_data, mm_item_order)
             if mm_embeddings:
                 prompt["multi_modal_embeddings"] = mm_embeddings
             if mm_data and mm_embeddings:
@@ -3237,8 +3234,7 @@ class OpenAIServer(_VideoRoutesMixin):
             if mm_embeddings:
                 raise ValueError("Cannot use multimodal embeddings as input")
             if mm_data is not None:
-                self._attach_multimodal_data(prompt, request, mm_data,
-                                             mm_item_order)
+                self._attach_multimodal_data(prompt, mm_data, mm_item_order)
 
             promise = self.generator.generate_async(inputs=prompt, )
             _record_input_processing("total", input_started)
