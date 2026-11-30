@@ -4,9 +4,10 @@
 
 import math
 from types import MethodType, SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
+from _torch.pyexecutor.executor_test_utils import make_partial_executor
 
 from tensorrt_llm._torch.pyexecutor._util import compute_max_num_sequences
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
@@ -388,6 +389,41 @@ def test_startup(failure, wrapped):
         result = create_gen_preemption(ex, GenPreemptionConfig() if failure == "off" else ON)
     assert (result is not None) == (failure is None)
     assert log.warning.called == (failure not in (None, "off"))
+
+
+def test_fetch_delivers_pause_and_resume_to_wrapped_scheduler() -> None:
+    p = policy()
+    active = running(p, n=1, start_id=7)
+    inner = Mock(spec=["set_gen_paused_ids"])
+    executor = make_partial_executor(
+        scheduler=MultimodalScheduler(
+            inner,
+            max_batch_size=1,
+            max_num_tokens=8,
+            encoder_cache=Mock(),
+            get_item_cache_keys=Mock(),
+            bytes_per_encoder_embedding=4,
+            retain_cache_entries=False,
+        ),
+        _gen_preemption=p,
+        max_num_active_requests=1,
+        request_broadcaster=SimpleNamespace(rank0_now=100.0),
+        dist=SimpleNamespace(rank=0, cp_rank=0, cp_size=1, cp_config={}),
+        adp_router=SimpleNamespace(exclude_retiring_requests=False),
+        _kv_load_tracker=Mock(enabled=False),
+        _kv_cache_capacity={},
+        _fetch_and_enqueue_requests=Mock(),
+        _pop_from_waiting_queue=Mock(return_value=([], {})),
+        enable_iter_perf_stats=False,
+        num_fetch_requests=0,
+        should_exclude_last_generation_logits=False,
+        track_unique_tokens=False,
+    )
+
+    executor._fetch_new_requests(queue([(1.0, 9.2)]), active)
+    executor.request_broadcaster.rank0_now = 100.1
+    executor._fetch_new_requests(queue(), active)
+    assert inner.set_gen_paused_ids.call_args_list == [call({7}, set()), call(set(), {7})]
 
 
 def drafter(kind, num_slots=4):

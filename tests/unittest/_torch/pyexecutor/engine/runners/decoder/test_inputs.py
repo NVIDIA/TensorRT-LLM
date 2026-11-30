@@ -1175,7 +1175,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         config = decoder_config(
             **{
                 "max_num_tokens": max_num_tokens,
-                "num_seq_slots": 32,
+                "num_seq_slots": 40,
                 "spec_config": spec_config,
                 "use_mrope": True,
                 **config_changes,
@@ -1283,8 +1283,8 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
             [[[13, 14, 4, 5, 25, 26, 1, 2]]] * 3, dtype=torch.int32, device="cuda"
         )
         torch.testing.assert_close(position_ids, expected, atol=0, rtol=0)
-        # Slot 32 is the reserved zero slot (after the real seats).
-        self.assertEqual(result["mrope_delta_read_seq_slots"].cpu().tolist(), [0, 32, 2, 32])
+        # Text-only and padding requests read the reserved zero slot.
+        self.assertEqual(result["mrope_delta_read_seq_slots"].cpu().tolist(), [0, 40, 2, 40])
         self.assertEqual(result["mrope_delta_write_seq_slots"].cpu().tolist(), [0, 2])
         self.assertEqual(
             [request.py_mrope_delta_cache_slot for request in multimodal_requests], [0, 2]
@@ -1322,7 +1322,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         # The host packs positions from the stale base (past_seen + delta).
         stale = torch.tensor([[[13, 14, 4, 5, 25, 26, 1, 2]]] * 3, dtype=torch.int32, device="cuda")
         torch.testing.assert_close(inputs["position_ids"], stale, atol=0, rtol=0)
-        self.assertEqual(inputs["mrope_delta_read_seq_slots"].cpu().tolist(), [0, 32, 2, 32])
+        self.assertEqual(inputs["mrope_delta_read_seq_slots"].cpu().tolist(), [0, 40, 2, 40])
         # The delta cache already holds both multimodal requests' deltas.
         self.assertNotIn("mrope_delta_write_seq_slots", inputs)
 
@@ -1422,9 +1422,8 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         # Packed order: verify_mm, verify_text, plain_mm, plain_text. The
         # verify groups hold two rows each, the plain requests one.
         self._assert_mrope_positions(result, [13, 14, 2, 3, 25, 4])
-        # Slot 32 is the reserved zero slot (after the real seats) read by
-        # the text-only requests.
-        self.assertEqual(result["mrope_delta_read_seq_slots"].cpu().tolist(), [1, 32, 0, 32])
+        # The text-only requests read the reserved zero slot.
+        self.assertEqual(result["mrope_delta_read_seq_slots"].cpu().tolist(), [1, 40, 0, 40])
         self.assertEqual(result["mrope_delta_write_seq_slots"].cpu().tolist(), [1, 0])
 
     def test_prepare_inputs_spec_decode_mrope_context_takes_no_read_slot(self) -> None:
@@ -1777,7 +1776,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         )
 
         self._assert_mrope_positions(result, [13, 14, 2, 3, 25, 4])
-        self.assertEqual(result["mrope_delta_read_seq_slots"].cpu().tolist(), [2, 32])
+        self.assertEqual(result["mrope_delta_read_seq_slots"].cpu().tolist(), [2, 40])
         # The verify group still seeds the delta cache for the plain steps
         # that follow it.
         self.assertEqual(result["mrope_delta_write_seq_slots"].cpu().tolist(), [0, 2])
