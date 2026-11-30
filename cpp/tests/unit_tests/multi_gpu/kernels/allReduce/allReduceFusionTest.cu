@@ -18,6 +18,8 @@
 #include <gtest/gtest.h>
 #include <nccl.h>
 
+#include <bit>
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <functional>
@@ -68,7 +70,7 @@ void quantize_to_fp8(DType* data, __nv_fp8_e4m3* data_fp8, int size, float* scal
     quantize_to_fp8_kernel<<<(size + 127) / 128, 128, 0, stream>>>(data, data_fp8, size, scale_factor);
 }
 
-template <typename T>
+template <typename T, bool AllowAdjacentBf16 = false>
 bool compare(int rank, void* p_real, void* p_ref, int size, std::string const& cmp_info = "", float atol = 1e-3)
 {
     auto ptr_real = reinterpret_cast<T*>(p_real);
@@ -108,8 +110,16 @@ bool compare(int rank, void* p_real, void* p_ref, int size, std::string const& c
             max_error_value_ref = v_ref;
         }
 
-        bool is_error = diff > atol;
-        if (diff > atol)
+        bool is_error = !(diff <= atol);
+        if constexpr (AllowAdjacentBf16 && std::is_same_v<T, __nv_bfloat16>)
+        {
+            // Different FP32 reduction orders can round to adjacent BF16 outputs.
+            if (is_error && std::isfinite(v_real) && std::isfinite(v_ref))
+            {
+                is_error = std::abs(std::bit_cast<uint16_t>(ptr_real[n]) - std::bit_cast<uint16_t>(ptr_ref[n])) > 1;
+            }
+        }
+        if (is_error)
         {
             tot_diff += diff;
             ++error_cnt;
@@ -410,8 +420,8 @@ public:
                 tensorrt_llm::common::QuantMode(), 0);
             if constexpr (ar_fusion::HasNormOut<Pattern>)
             {
-                TLLM_CHECK(compare<DType>(
-                    m_rank, m_norm_out.host_data(), ref_output.host_data(), message_size, "norm out", 1e-2));
+                TLLM_CHECK((compare<DType, true>(
+                    m_rank, m_norm_out.host_data(), ref_output.host_data(), message_size, "norm out", 1e-2)));
             }
         }
         if constexpr (ar_fusion::GetQuantType<Pattern> == ar_fusion::QuantType::kFP4)
