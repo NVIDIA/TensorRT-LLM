@@ -45,6 +45,14 @@ def test_save_pretrained_preserves_beam_rope(tmp_path, sliding):
     assert BeamConfig.from_pretrained(tmp_path).rope_parameters == config.rope_parameters
 
 
+@pytest.mark.parametrize("kv_heads", [0, -8, 5])
+def test_beam_requires_positive_kv_heads_dividing_attention_heads(kv_heads):
+    from tensorrt_llm._torch.configs.beam import BeamConfig
+
+    with pytest.raises(ValueError, match="must be divisible by a positive num_key_value_heads"):
+        BeamConfig(num_key_value_heads=kv_heads)
+
+
 def test_default_config_matches_supported_layout():
     from tensorrt_llm._torch.configs.beam import BeamConfig
     from tensorrt_llm._torch.modeling_v2.models.beam._constants import SUPPORTED_CONFIG
@@ -189,6 +197,7 @@ def test_engine_resolver_honors_effective_kv_format(
     monkeypatch.setattr(_router_index, "_device_compute_capability", lambda: (10, 3))
     config = SimpleNamespace(
         mm_encoder_only=False,
+        moe_load_balancer=None,
         moe_tactic=None,
         modeling_v2_target=None,
         pretrained_config=_beam_config(),
@@ -204,10 +213,8 @@ def test_engine_resolver_honors_effective_kv_format(
     if supported:
         target = _router_index.modeling_v2_resolve(config, args)
         assert target.__name__ == "ModelingV2BeamFullModelNvfp4Sm103Tp4"
-    elif mode == "auto":
-        assert _router_index.modeling_v2_resolve(config, args) is None
     else:
-        with pytest.raises(ValueError, match="KV cache"):
+        with pytest.raises(NoTarget if mode == "auto" else ValueError, match="KV cache"):
             _router_index.modeling_v2_resolve(config, args)
 
 
@@ -433,7 +440,7 @@ def test_selection_and_construction_refuse_the_same_checkpoint(tmp_path, config,
 
 
 @pytest.mark.parametrize("mode", ["auto", "require"])
-def test_resolver_falls_back_or_fails_with_the_checkpoint_reason(monkeypatch, tmp_path, mode):
+def test_resolver_reports_the_checkpoint_refusal(monkeypatch, tmp_path, mode):
     monkeypatch.setattr(_router_index, "_device_compute_capability", lambda: (10, 3))
     directory = write_checkpoint(tmp_path / "ckpt", config={**checkpoint_config(), "head_dim": 64})
     config = SimpleNamespace(
@@ -450,11 +457,8 @@ def test_resolver_falls_back_or_fails_with_the_checkpoint_reason(monkeypatch, tm
         checkpoint_format="beam_nvfp4",
         kv_cache_config=SimpleNamespace(dtype="auto"),
     )
-    if mode == "auto":
-        assert _router_index.modeling_v2_resolve(config, args) is None
-    else:
-        with pytest.raises(ValueError, match="unsupported head_dim=64"):
-            _router_index.modeling_v2_resolve(config, args)
+    with pytest.raises(NoTarget if mode == "auto" else ValueError, match="unsupported head_dim=64"):
+        _router_index.modeling_v2_resolve(config, args)
 
 
 @pytest.mark.parametrize(

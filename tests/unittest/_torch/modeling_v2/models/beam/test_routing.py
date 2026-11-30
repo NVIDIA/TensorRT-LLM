@@ -12,7 +12,6 @@ import pytest
 
 from tensorrt_llm._torch.modeling_v2 import _router_index
 from tensorrt_llm._torch.modeling_v2.models.beam import routing
-from tensorrt_llm._torch.models.modeling_auto import AutoModelForCausalLM
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 __extra_import_path__ = ["."]
@@ -57,12 +56,8 @@ def _dflash(**overrides):
     return NS(**fields)
 
 
-@pytest.mark.parametrize("builtin", [None, object])
-def test_auto_refusal_warns_only_when_no_builtin_exists(monkeypatch, builtin):
+def test_auto_refusal_reports_beam_target_requirements(monkeypatch):
     monkeypatch.setattr(_router_index, "_device_compute_capability", lambda: (10, 3))
-    monkeypatch.setattr(AutoModelForCausalLM, "_resolve_class", lambda config: builtin)
-    log = Mock()
-    monkeypatch.setattr(_router_index, "logger", log)
     reads = Mock(side_effect=AssertionError("unsupported options must not read checkpoints"))
     monkeypatch.setattr(routing, "checkpoint_refusal", reads)
     args = NS(
@@ -72,16 +67,17 @@ def test_auto_refusal_warns_only_when_no_builtin_exists(monkeypatch, builtin):
         disable_overlap_scheduler=False,
         max_num_tokens=8193,
     )
-    assert _router_index.modeling_v2_resolve(_config(), args) is None
-    message = (log.warning if builtin is None else log.info).call_args.args[0]
-    for reason in ("CUDA graphs", "overlap scheduler", "max_num_tokens 8193"):
-        assert reason in message
-    if builtin is None:
-        assert "no built-in implementation" in message
-        log.info.assert_not_called()
-    else:
-        assert "using the built-in implementation" in message
-        log.warning.assert_not_called()
+    with pytest.raises(
+        _router_index.NoTarget, match="BeamForCausalLM.*no built-in fallback"
+    ) as error:
+        _router_index.modeling_v2_resolve(_config(), args)
+    for reason in (
+        "modeling_v2='require'",
+        "CUDA graphs",
+        "overlap scheduler",
+        "max_num_tokens 8193",
+    ):
+        assert reason in str(error.value)
     reads.assert_not_called()
 
 

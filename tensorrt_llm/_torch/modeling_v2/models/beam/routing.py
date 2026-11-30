@@ -146,7 +146,7 @@ def checkpoint_refusal(pretrained_config: Any, spec_config: Optional[Any]) -> Op
     return None
 
 
-@routes("BeamForCausalLM")
+@routes("BeamForCausalLM", has_builtin=False)
 def route(
     model_config: ModelConfig, llm_args: TorchLlmArgs, compute_capability: tuple[int, int]
 ) -> type:
@@ -228,7 +228,8 @@ def route(
         f"{f' ({speculation})' if speculation else ''}; "
         f"KV cache {kv_cache_quant_algo or 'bf16'}; "
         f"{f'{engine}; ' if engine else ''}"
-        "the one Beam target is the 52-layer NVFP4 checkpoint on sm103, attention TP4, MoE "
+        "use modeling_v2='require' with the supported Beam target: the 52-layer NVFP4 "
+        "checkpoint on sm103, attention TP4, MoE "
         f"TP4/EP1, PP1, with a BF16 or FP8 KV cache and without attention DP, at most {MAX_NUM_TOKENS} "
         "tokens per engine step, with speculative decoding "
         f"off or DFlash (TRTLLM draft attention, max_draft_len {DFLASH_MAX_DRAFT_LEN}, strict "
