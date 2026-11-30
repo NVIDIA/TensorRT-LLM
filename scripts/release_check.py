@@ -188,6 +188,8 @@ def main():
     )
     args = parser.parse_args()
 
+    print(f"args: {args}")
+
     if args.diff_base:
         # Inherited by the pre-commit subprocess and the hooks it spawns.
         os.environ["DIFF_BASE_REF"] = args.diff_base
