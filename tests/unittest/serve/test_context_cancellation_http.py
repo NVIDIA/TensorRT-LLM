@@ -123,7 +123,11 @@ def _service(
         cancel_context_cancellation=AsyncMock(return_value="queued"),
         send_request=AsyncMock(return_value=_response()),
     )
-    service._gen_client = SimpleNamespace(send_request=AsyncMock(return_value=_response("stop")))
+    service._gen_client = SimpleNamespace(
+        send_request=AsyncMock(return_value=_response("stop")),
+        start_reservation_renewal=Mock(return_value=None),
+        stop_reservation_renewal=AsyncMock(),
+    )
     return service
 
 
@@ -399,6 +403,8 @@ async def test_cancel_releases_pre_reserved_gen_without_creating_cleanup_gen(
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, 2)
+    service._gen_client.start_reservation_renewal.assert_called_once()
+    service._gen_client.stop_reservation_renewal.assert_awaited_once_with(42, None)
     service._gen_router.finish_request.assert_awaited_once()
     assert service._gen_router.finish_request.call_args.args[0] is request
     assert service._gen_router.finish_request.call_args.kwargs["req_id"] == 42

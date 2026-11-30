@@ -392,7 +392,8 @@ def test_anthropic_messages_still_counts_like_chat(tmp_path):
     with isolated_serve_env(tmp_path) as env:
         server, counters = _server_with_counters(env)
         server._service = SimpleNamespace(
-            openai_chat_completion=AsyncMock(return_value=_chat_response())
+            openai_chat_completion=AsyncMock(return_value=_chat_response()),
+            context_cancellation_enabled=False,
         )
         client = env.client(server.app, lifespan=False)
 
