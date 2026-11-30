@@ -4,6 +4,7 @@
 import asyncio
 import atexit
 import contextlib
+import math
 import os
 import queue
 import socket
@@ -15,7 +16,7 @@ from collections import OrderedDict, deque
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 import torch
 import torch.distributed as dist
@@ -528,6 +529,11 @@ class DiffusionExecutor:
                     socket_type=zmq.PULL,
                     use_hmac_encryption=True,
                 )
+            # Wakes this rank when the request or the control socket has a message.
+            self._command_poller = zmq.Poller()
+            self._command_poller.register(self.requests_ipc.socket, zmq.POLLIN)
+            if self.controls_ipc is not None:
+                self._command_poller.register(self.controls_ipc.socket, zmq.POLLIN)
             self.sender_thread = threading.Thread(target=self._sender_loop, daemon=True)
             self.sender_thread.start()
 
@@ -723,9 +729,14 @@ class DiffusionExecutor:
             for command in self._drain_controls():
                 self._answer_stray_command(command)
             try:
-                return self.requests_ipc.get(timeout=POLL_TIMEOUT)
+                return self.requests_ipc.get(timeout=0)
             except queue.Empty:
-                continue
+                self._wait_for_message(None)
+
+    def _wait_for_message(self, timeout: Optional[float]) -> None:
+        """Rank 0: block until the request or the control socket has a message,
+        for at most ``timeout`` seconds (``None``: no limit)."""
+        self._command_poller.poll(None if timeout is None else max(1, math.ceil(timeout * 1000)))
 
     def _drain_controls(self) -> List[Any]:
         if self.controls_ipc is None:
@@ -899,20 +910,19 @@ class DiffusionExecutor:
     def _wait_for_commands(self, deadline: Optional[float]) -> List[Any]:
         """Wait until ``deadline`` on the monotonic clock (``None``: no limit) for
         a command on either socket. Returns it with everything behind it, or an
-        empty list when nothing arrived in time. Both sockets are watched in
-        slices of ``POLL_TIMEOUT``, so a slot return or a close is seen whatever
-        sits unread on the request socket."""
+        empty list when nothing arrived in time. Both sockets wake the wait, so
+        a slot return or a close is seen whatever sits unread on the request
+        socket."""
         while True:
             commands = self._waiting_commands()
             if commands:
                 return commands
-            if deadline is not None and time.monotonic() >= deadline:
-                return []
-            try:
-                message = self.requests_ipc.get(timeout=POLL_TIMEOUT)
-            except queue.Empty:
-                continue
-            return [message] + self._waiting_commands()
+            remaining = None
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return []
+            self._wait_for_message(remaining)
 
     def _refuse_request(self, message: Any, error: str) -> bool:
         """Rank 0: answer a generation request with a capacity refusal that says
@@ -1041,6 +1051,18 @@ def run_diffusion_worker(
         raise
 
 
+class _WakingQueue(queue.Queue):
+    """A queue whose ``put`` also wakes the loop that drains it."""
+
+    def __init__(self, wake: Callable[[], None]):
+        super().__init__()
+        self._wake = wake
+
+    def put(self, item: Any, block: bool = True, timeout: Optional[float] = None) -> None:
+        super().put(item, block, timeout)
+        self._wake()
+
+
 def _consume_exception(fut: "asyncio.Future") -> None:
     if not fut.cancelled():
         fut.exception()
@@ -1144,7 +1166,7 @@ class DiffusionRemoteClient:
             self.requests_ipc = None
             self.responses_ipc = None
             self.controls_ipc = None
-            self.pending_requests = queue.Queue()
+            self.pending_requests = _WakingQueue(self._wake_loop)
             # Session control commands (slot returns, close, keep-alive): their own
             # outbox and socket, so a request parked on a non-writable request socket
             # never holds them up. Keyed by (session_id, type, slot_id), so repeats
@@ -1388,6 +1410,34 @@ class DiffusionRemoteClient:
         )
         return future.result(timeout=timeout if timeout else None)
 
+    # None until ``_init_ipc`` has set up the sockets the loop waits on.
+    _traffic: Optional[asyncio.Event] = None
+
+    def _wake_loop(self) -> None:
+        """Any thread: the background loop has something new to send."""
+        traffic = self._traffic
+        if traffic is None:
+            return  # the loop is not waiting yet; its first pass sends what is queued
+        try:
+            self._event_loop.call_soon_threadsafe(traffic.set)
+        except RuntimeError:
+            pass  # the loop has closed: nothing is left to wake
+
+    async def _wait_for_traffic(self) -> None:
+        """Let the event loop run until a response may be readable, something was
+        enqueued for this loop, or ``POLL_TIMEOUT`` passed. The timeout bounds
+        how late a dead worker is noticed and a send the socket refused is
+        retried."""
+        traffic = self._traffic
+        if traffic is None:
+            await asyncio.sleep(0.001)
+            return
+        try:
+            await asyncio.wait_for(traffic.wait(), timeout=POLL_TIMEOUT)
+        except asyncio.TimeoutError:
+            pass
+        traffic.clear()
+
     def _init_ipc(self) -> bool:
         """Initialize IPC queues."""
         try:
@@ -1410,6 +1460,11 @@ class DiffusionRemoteClient:
                 socket_type=zmq.PUSH,
                 use_hmac_encryption=True,
             )
+            # Set when a response may be readable or something was enqueued for
+            # the background loop, which waits on it between passes.
+            self._traffic = asyncio.Event()
+            self._responses_fd = self.responses_ipc.socket.getsockopt(zmq.FD)
+            asyncio.get_running_loop().add_reader(self._responses_fd, self._traffic.set)
             logger.info("DiffusionClient: IPC ready")
             return True
         except Exception as e:
@@ -1446,7 +1501,7 @@ class DiffusionRemoteClient:
         try:
             for index in range(max_requests):
                 if self._request_to_send is None:
-                    req = self.pending_requests.get(timeout=POLL_TIMEOUT if index == 0 else 0)
+                    req = self.pending_requests.get(timeout=0)
                     if req is None:
                         try:
                             self._send_shutdown()
@@ -1511,35 +1566,37 @@ class DiffusionRemoteClient:
         with self._controls_lock:
             if key not in self._controls:
                 self._controls[key] = command
+        self._wake_loop()
 
     def _process_controls(self):
-        """Send the first pending session control command, if any: the control
+        """Send every pending session control command, oldest first: the control
         socket's counterpart of ``_process_requests``, with the same ``Again``
-        retry and the same containment on any other failure. The entry is
-        removed by its key after the send, never by position: a close or a
-        failure may have retired it meanwhile."""
-        with self._controls_lock:
-            if not self._controls:
+        retry and the same containment on any other failure, either of which
+        ends the pass. An entry is removed by its key after the send, never by
+        position: a close or a failure may have retired it meanwhile."""
+        while True:
+            with self._controls_lock:
+                if not self._controls:
+                    return
+                key, command = next(iter(self._controls.items()))
+            try:
+                self.controls_ipc.put_nowait(command)
+            except zmq.Again:
+                worker_failure = self._check_worker_liveness()
+                if worker_failure is not None:
+                    self._abort_worker_group(worker_failure)
                 return
-            key, command = next(iter(self._controls.items()))
-        try:
-            self.controls_ipc.put_nowait(command)
-        except zmq.Again:
-            worker_failure = self._check_worker_liveness()
-            if worker_failure is not None:
-                self._abort_worker_group(worker_failure)
-            return
-        except Exception as e:
-            logger.error(f"DiffusionClient: Error sending session control: {e}")
-            logger.error(traceback.format_exc())
+            except Exception as e:
+                logger.error(f"DiffusionClient: Error sending session control: {e}")
+                logger.error(traceback.format_exc())
+                with self._controls_lock:
+                    if self._controls.get(key) is command:
+                        del self._controls[key]
+                self._session_send_failed(command, e)
+                return
             with self._controls_lock:
                 if self._controls.get(key) is command:
                     del self._controls[key]
-            self._session_send_failed(command, e)
-            return
-        with self._controls_lock:
-            if self._controls.get(key) is command:
-                del self._controls[key]
 
     def _session_send_failed(self, req: Any, exc: Exception) -> None:
         """A session command did not leave the process. The socket serializes a
@@ -1577,12 +1634,13 @@ class DiffusionRemoteClient:
                 ValueError(f"Session open failed: request cannot be serialized: {exc}")
             )
 
-    def _process_responses(self, max_responses: int = 1):
-        """Poll once, then drain a bounded burst of already-ready responses."""
+    def _process_responses(self, max_responses: int = 1) -> bool:
+        """Drain a bounded burst of already-ready responses. Returns whether the
+        burst ended at its bound, with more responses possibly ready."""
         try:
-            for index in range(max_responses):
-                if not self.responses_ipc.poll(timeout=POLL_TIMEOUT if index == 0 else 0):
-                    break
+            for _ in range(max_responses):
+                if not self.responses_ipc.poll(timeout=0):
+                    return False
                 response = self.responses_ipc.get()
                 if isinstance(response, SessionReply):
                     self._dispatch_session_reply(response)
@@ -1599,6 +1657,8 @@ class DiffusionRemoteClient:
                     )
         except Exception as e:
             logger.error(f"DiffusionClient: Error processing response: {e}")
+            return False
+        return True
 
     async def _store_response(self, response: DiffusionResponse):
         """Store response in the completed_responses dict (async helper).
@@ -1827,6 +1887,9 @@ class DiffusionRemoteClient:
     def _cleanup_ipc(self):
         """Cleanup IPC."""
         logger.info("DiffusionClient: Cleaning up IPC")
+        if self._traffic is not None:
+            self._event_loop.remove_reader(self._responses_fd)
+            self._traffic = None
         self._close_socket(self.requests_ipc)
         self._close_socket(self.responses_ipc)
         self._close_socket(self.controls_ipc)
@@ -1862,14 +1925,23 @@ class DiffusionRemoteClient:
             worker_failure = self._check_worker_liveness()
             if worker_failure is not None:
                 self._abort_worker_group(worker_failure)
+            more = False
             if self._worker_failure is None:
                 # Controls first: they never wait behind a request. The burst of
                 # at most ``max_batch_size`` requests serialized per pass bounds
                 # how long they wait.
                 self._process_controls()
                 self._process_requests(max_requests=self.args.batching_config.max_batch_size)
-                self._process_responses(max_responses=self.args.batching_config.max_batch_size)
-            await asyncio.sleep(0.001)  # Yield control to allow other coroutines to run
+                more = self._process_responses(
+                    max_responses=self.args.batching_config.max_batch_size
+                )
+                # A request still queued behind this pass's burst goes out in the
+                # next one; one the socket refused waits for the retry instead.
+                more = more or (self._request_to_send is None and not self.pending_requests.empty())
+            if more:
+                await asyncio.sleep(0)  # let other coroutines run, then go on
+            else:
+                await self._wait_for_traffic()
 
         self._fail_open_sessions(SessionEnded("the engine shut down"))
         self._cleanup_ipc()

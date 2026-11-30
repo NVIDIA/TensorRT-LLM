@@ -202,6 +202,30 @@ class FakeRequestSocket:
                 return items
 
 
+class FakeCommandPoller:
+    """Stands in for the worker's poller over its two sockets, whichever the
+    test has put there: returns once either holds a message, or after
+    ``timeout`` milliseconds."""
+
+    def __init__(self, executor):
+        self.executor = executor
+
+    def _ready(self, sock):
+        if isinstance(sock, FakeRequestSocket):
+            return not sock.q.empty()
+        return sock.poll(0)  # a real socket a test swapped in
+
+    def poll(self, timeout=None):
+        deadline = None if timeout is None else time.monotonic() + timeout / 1000
+        while True:
+            ex = self.executor
+            if self._ready(ex.requests_ipc) or self._ready(ex.controls_ipc):
+                return
+            if deadline is not None and time.monotonic() >= deadline:
+                return
+            time.sleep(0.001)
+
+
 def _make_executor(pipeline, session_config=None, *, rank=0, world_size=1, in_client_process=True):
     ex = DiffusionExecutor.__new__(DiffusionExecutor)
     ex.pipeline = pipeline
@@ -212,6 +236,7 @@ def _make_executor(pipeline, session_config=None, *, rank=0, world_size=1, in_cl
     ex.response_queue = queue.Queue()
     ex.requests_ipc = FakeRequestSocket()
     ex.controls_ipc = FakeRequestSocket()
+    ex._command_poller = FakeCommandPoller(ex)
     ex.session_config = session_config
     ex.session_worker = SessionWorker(ex)
     return ex
