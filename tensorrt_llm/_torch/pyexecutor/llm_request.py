@@ -1846,10 +1846,14 @@ def get_mm_pending_items(
         context_chunk_unit_size: Optional[int] = None) -> List[int]:
     """Return unready items during local prefill and an empty list otherwise.
 
-    A chunk unit limits the search to the current or next chunk. Without a
-    unit the search covers the remaining prompt.
-    Items wholly inside a confirmed reusable KV prefix or behind completed
-    prefill progress are not pending. Estimated reuse cannot skip encoder work.
+    The search starts at the confirmed prefill position, including reused KV
+    tokens. Estimated reuse cannot skip encoder work.
+
+    Args:
+        request: The request whose encoder items are checked.
+        context_chunk_unit_size: With None, search the remaining prompt.
+            Otherwise use the current chunk size, falling back to one unit
+            when that size is zero after a chunk completes.
     """
     state = request.py_mm_encoder_state
     if state is None or not request.is_context_init_state:
