@@ -1562,11 +1562,17 @@ def test_external_cache_reservation_rejects_unusable_quota(monkeypatch, resize_s
 
 
 @pytest.mark.parametrize(
-    "gpu_quota,byte_limit,expected_quota",
-    [(1024, 1500, None), (1024, 1800, 768), (4096, 7000, 3328)],
+    "gpu_quota,byte_limit,granularity,min_quota,expected_quota,max_resizes",
+    [
+        (1024, 1500, 256, 768, None, None),
+        (1024, 1800, 256, 768, 768, None),
+        (4096, 7000, 256, 768, 3328, None),
+        # GiB-scale case exercises the 1/4096 early stop; exact bisection needs ~38 resizes.
+        (80 << 30, (140 << 30) - 100, 16 << 20, 32 << 30, (70 << 30) - (16 << 20), 20),
+    ],
 )
 def test_external_cache_reservation_handles_native_minimum_and_rounding(
-    monkeypatch, gpu_quota, byte_limit, expected_quota
+    monkeypatch, gpu_quota, byte_limit, granularity, min_quota, expected_quota, max_resizes
 ):
     from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as module
 
@@ -1575,14 +1581,16 @@ def test_external_cache_reservation_handles_native_minimum_and_rounding(
 
     class Pool:
         quota = gpu_quota
+        resize_calls = 0
         shutdown_called = False
 
         def get_quota(self, level):
             return self.quota
 
         def resize(self, level, quota):
-            rounded = (quota + 255) // 256 * 256
-            if rounded < 768:
+            self.resize_calls += 1
+            rounded = (quota + granularity - 1) // granularity * granularity
+            if rounded < min_quota:
                 return False
             self.quota = rounded
             return True
@@ -1605,7 +1613,10 @@ def test_external_cache_reservation_handles_native_minimum_and_rounding(
         manager._allocate_cache_pools(
             config, event_manager=None, cold_page_codec=None, max_gpu_total_bytes=byte_limit
         )
+        assert pool.quota + manager._get_external_cache_bytes(pool) <= byte_limit
         assert pool.quota == expected_quota
+        if max_resizes is not None:
+            assert pool.resize_calls <= max_resizes
         assert not pool.shutdown_called
 
 

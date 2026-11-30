@@ -5909,11 +5909,23 @@ def test_v2_hybrid_intermediate_states_size_by_tokens_per_gen_step():
 
 
 @skip_no_cuda
-@pytest.mark.parametrize("max_tokens,byte_limit", [(512, 0), (None, 16 << 20), (512, 16 << 20)])
-def test_v2_kda_replay_policy_allocates_logical_slot_caches(max_tokens, byte_limit):
+@pytest.mark.parametrize(
+    "max_tokens,byte_limit,stochastic_rounding,expected_quota",
+    [
+        (512, 0, False, None),
+        (None, 16 << 20, False, None),
+        (512, 16 << 20, False, None),
+        # Non-multiple of the 2 MiB native granularity forces initial rounding over budget.
+        (None, 25 << 20, True, 24 << 20),
+    ],
+)
+def test_v2_kda_replay_policy_allocates_logical_slot_caches(
+    max_tokens, byte_limit, stochastic_rounding, expected_quota
+):
     spec_config = MTPDecodingConfig(max_draft_len=2)
     policy = KDAReplayState(
         num_speculative_tokens=2,
+        stochastic_rounding=stochastic_rounding,
     )
     mgr = _build_v2_hybrid_with_mamba_layer(
         max_batch_size=4,
@@ -5934,9 +5946,15 @@ def test_v2_kda_replay_policy_allocates_logical_slot_caches(max_tokens, byte_lim
         assert not hasattr(mgr, "get_replay_state_update_metadata")
 
         native_bytes = mgr.impl.get_quota(GPU_LEVEL)
-        assert mgr._get_external_cache_bytes(mgr.impl) == 0
+        external_bytes = mgr._get_external_cache_bytes(mgr.impl)
+        if stochastic_rounding:
+            assert external_bytes > 0
+        else:
+            assert external_bytes == 0
         if byte_limit:
-            assert native_bytes <= byte_limit
+            assert native_bytes + external_bytes <= byte_limit
+        if expected_quota is not None:
+            assert native_bytes == expected_quota
         assert mgr.kv_cache_manager_py_config.cache_tiers[0].quota <= native_bytes
 
         layer_cache = mgr.mamba_layer_cache(0)
