@@ -470,8 +470,8 @@ def sim_rotary_positions(
             f"grid {grid_h}x{grid_w} has {grid_h * grid_w} tokens, packing expects "
             f"{packing.vision_tokens}"
         )
-    _, text_end = compute_mrope_position_ids_text(text_len, temporal_offset=0)
-    media_offset = text_end + temporal_modality_margin
+    # The prompt's text positions run 0 .. text_len - 1 on every axis.
+    media_offset = text_len + temporal_modality_margin
     n, a = packing.num_frames, packing.action_tokens
     vision, _ = compute_mrope_position_ids_vision(
         n,
