@@ -12,10 +12,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU-only unit tests for the native-disagg KV ``bounce`` module.
+"""Unit tests for the native-disagg KV ``bounce`` module, CPU-only except where they need a GPU.
 
 Covers sizing/OOM-guard math, the KV_AGENT_RESULT wire format, the NoBounceTransport
-no-op fallback, and the TP fan-in reserve/record/settle logic (GPU allocators/streams mocked).
+no-op fallback, the TP fan-in reserve/record/settle logic (GPU allocators/streams mocked), and,
+on a GPU, the stream ordering of the batched gather/scatter copy.
 """
 
 import queue
@@ -439,6 +440,65 @@ def test_transport_streams_do_not_sync_with_default_stream(monkeypatch):
 
     assert created == [btr.cudart.cudaStreamNonBlocking] * 2
     assert {transport._send_stream, transport._scatter_stream} == {0x1001, 0x1002}
+
+
+@pytest.mark.skipif(not _HAVE_TRANSPORT, reason="bounce.transport import needs CUDA bindings")
+def test_batched_copy_buffers_not_shared_with_pending_default_stream_work(monkeypatch):
+    """The batched copy's address buffer must not alias work pending on the default stream.
+
+    The copy runs on a non-blocking stream, which does not wait for that work.
+    """
+    torch = pytest.importorskip("torch")
+    from tensorrt_llm._torch.disaggregation.native.bounce import gather_scatter as gs
+
+    if not torch.cuda.is_available() or not gs._HAVE_TRITON:
+        pytest.skip("needs a GPU and Triton")
+    cudart = btr.cudart
+    monkeypatch.setattr(gs, "_meta_buffers", {})
+    # 1501 fragments need an address buffer of 3 * 1501 int64: an unusual size, so the next
+    # allocation of that size reuses the block freed below (`probe` checks this).
+    n, frag = 1501, 64
+    meta_elems = 3 * n
+    src = torch.randint(0, 256, (n, 2 * frag), dtype=torch.uint8, device="cuda")
+    dst = torch.zeros(n * frag, dtype=torch.uint8, device="cuda")
+    src_ptrs = src.data_ptr() + 2 * frag * np.arange(n, dtype=np.int64)
+    sizes = np.full(n, frag, dtype=np.int64)
+    offsets = frag * np.arange(n, dtype=np.int64)
+    warm_stream = btr.CUASSERT(cudart.cudaStreamCreateWithFlags(cudart.cudaStreamNonBlocking))[0]
+    stream = btr.CUASSERT(cudart.cudaStreamCreateWithFlags(cudart.cudaStreamNonBlocking))[0]
+    try:
+        # Compile the kernel on another stream first, so the call under test launches at once.
+        gs.gather_contiguous(dst.data_ptr(), src_ptrs, sizes, offsets, stream=warm_stream)
+        btr.CUASSERT(cudart.cudaStreamSynchronize(warm_stream))
+        dst.zero_()
+        victim = torch.full((meta_elems,), 7, dtype=torch.int64, device="cuda")
+        victim_ptr = victim.data_ptr()
+        torch.cuda.synchronize()
+
+        # Hold the default stream busy, queue a read of `victim` behind it, then free `victim`:
+        # the allocator hands its block to the next default-stream allocation of its size.
+        torch.cuda._sleep(int(5e8))
+        snapshot = victim.clone()
+        del victim
+        probe = torch.empty(meta_elems, dtype=torch.int64, device="cuda")
+        if probe.data_ptr() != victim_ptr:
+            torch.cuda.synchronize()
+            pytest.skip("the allocator did not reuse the freed block")
+        del probe
+
+        gs.gather_contiguous(dst.data_ptr(), src_ptrs, sizes, offsets, stream=stream)
+        btr.CUASSERT(cudart.cudaStreamSynchronize(stream))
+        torch.cuda.synchronize()
+
+        assert torch.equal(dst, src[:, :frag].reshape(-1))
+        assert bool((snapshot == 7).all()), "the copy's address buffer overwrote a pending read"
+    finally:
+        torch.cuda.synchronize()
+        # Free the cached buffers while their streams exist: freeing a pinned buffer records an
+        # event on every stream that used it.
+        gs._meta_buffers.clear()
+        btr.CUASSERT(cudart.cudaStreamDestroy(stream))
+        btr.CUASSERT(cudart.cudaStreamDestroy(warm_stream))
 
 
 def _recv_req(block_counts, rid=1, slice_id=0):
