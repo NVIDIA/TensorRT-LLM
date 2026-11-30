@@ -179,6 +179,7 @@ def _generate(
     return result
 
 
+@pytest.mark.skip_less_device(2)
 @pytest.mark.parametrize(
     ("beam_width", "enable_block_reuse"),
     [(2, True), (4, False)],
@@ -186,12 +187,10 @@ def _generate(
 )
 def test_disaggregated_beam_search_v2(beam_width: int, enable_block_reuse: bool) -> None:
     """Preserve every beam across aligned, partial-block, and repeated transfers."""
-    import torch
     from transformers import AutoTokenizer
 
     from tensorrt_llm import DisaggregatedParams
 
-    assert torch.cuda.device_count() >= 2, "This regression requires two GPUs"
     visible_gpus = os.environ.get("CUDA_VISIBLE_DEVICES")
     gpus = visible_gpus.split(",") if visible_gpus else ["0", "1"]
     model = str(Path(os.environ["LLM_MODELS_ROOT"]) / "llama-models-v2/TinyLlama-1.1B-Chat-v1.0")
