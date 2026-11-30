@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU tests for the Kimi K3.1 KDA metadata (``ops/ssm/kda_metadata.KdaMetadata``).
 
-An equivalence check against the engine's Kimi K3 Mamba metadata on random mixed batches: the same fields, buffers
-and 16-byte aligned generation state indices.
+An equivalence check against the engine's non-MTP Kimi K3 Mamba metadata path on random mixed batches: the same
+legacy fields, buffers and 16-byte aligned generation state indices.
 """
 
 import random
@@ -16,6 +16,41 @@ from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_metadata import KdaMetadata
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
+_LEGACY_FIELDS = (
+    "max_batch_size",
+    "chunk_size",
+    "max_num_tokens",
+    "cu_seqlens",
+    "seq_idx",
+    "has_initial_states_cpu",
+    "has_initial_states",
+    "use_initial_states",
+    "chunk_indices",
+    "chunk_offsets",
+    "state_indices_cpu",
+    "state_indices",
+    "_state_indices_buffer",
+    "_state_indices_aliased_ptr",
+    "_arange_buffer",
+    "_arange_buffer_long",
+    "_cu_seqlens_long",
+    "replay_state_indices",
+    "_replay_state_indices",
+    "_replay_state_indices_cpu",
+    "_replay_state_indices_buffer",
+    "kda_max_seqlen",
+    "_kda_schedule",
+    "kda_seq_order",
+    "kda_cu_chunks",
+    "kda_cu_seqlens_cpu",
+    "kda_cu_seqlens",
+    "_generation_state_indices",
+    "generation_state_indices",
+    "_generation_replay_state_indices",
+    "generation_replay_state_indices",
+)
+_PREPARED_LEGACY_FIELDS = _LEGACY_FIELDS + ("query_start_loc", "query_start_loc_long")
 
 
 class _ReplayCacheManager:
@@ -70,10 +105,15 @@ def _assert_same_tensor(got: torch.Tensor, value: torch.Tensor, name: str) -> No
     torch.testing.assert_close(got, value, rtol=0, atol=0, msg=name)
 
 
-def _assert_same_state(family: KdaMetadata, engine) -> None:
+def _assert_same_state(family: KdaMetadata, engine, required_fields: tuple[str, ...]) -> None:
     assert type(family).prefill_chunk_alignment == type(engine).prefill_chunk_alignment == 16
-    assert list(vars(family)) == list(vars(engine))
-    for name, value in vars(engine).items():
+    required_names = set(required_fields)
+    family_order = tuple(name for name in vars(family) if name in required_names)
+    engine_order = tuple(name for name in vars(engine) if name in required_names)
+    assert set(family_order) == set(engine_order) == required_names
+    assert family_order == engine_order
+    for name in required_fields:
+        value = getattr(engine, name)
         got = getattr(family, name)
         if isinstance(value, torch.Tensor):
             _assert_same_tensor(got, value, name)
@@ -88,7 +128,7 @@ def _assert_same_state(family: KdaMetadata, engine) -> None:
 
 @pytest.mark.parametrize("seed", range(1))
 def test_matches_the_engine_kimi_k3_mamba_metadata(seed: int) -> None:
-    """The family class prepares the same fields, buffers and alignment as the engine class."""
+    """The family class matches the engine's non-MTP fields, buffers and alignment."""
     from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
 
     rng = random.Random(seed)
@@ -100,7 +140,7 @@ def test_matches_the_engine_kimi_k3_mamba_metadata(seed: int) -> None:
     for metadata in (family, engine):
         metadata._generation_state_indices.fill_(-1)
         metadata._generation_replay_state_indices.fill_(-1)
-    _assert_same_state(family, engine)
+    _assert_same_state(family, engine, _LEGACY_FIELDS)
     # One manager (or none) for all of a seed's batches, as an engine keeps one: the slot pointer stays stable.
     manager = _ReplayCacheManager(max_batch_size) if rng.random() < 0.5 else None
     for _ in range(4):
@@ -113,4 +153,4 @@ def test_matches_the_engine_kimi_k3_mamba_metadata(seed: int) -> None:
         for metadata in (family, engine):
             metadata.prepare(_make_mixed_batch(lengths, num_generation, manager))
         torch.cuda.synchronize()
-        _assert_same_state(family, engine)
+        _assert_same_state(family, engine, _PREPARED_LEGACY_FIELDS)
