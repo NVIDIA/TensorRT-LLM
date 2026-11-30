@@ -1354,20 +1354,21 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             image_nums = int((vision_tokens == image_token_id).sum())
             video_nums = int((vision_tokens == video_token_id).sum())
             seq_list = seq.tolist()
-            has_image = image_token_id in seq_list
-            has_video = video_token_id in seq_list
             llm_pos_ids_list = []
             st = 0
             remain_images, remain_videos = image_nums, video_nums
+            # A video can have many frame spans before the next image. Reuse
+            # either modality's next position until the cursor passes it.
+            ed_image = ed_video = -1
             for _ in range(image_nums + video_nums):
-                if has_image and remain_images > 0:
-                    ed_image = seq_list.index(image_token_id, st)
-                else:
+                if remain_images == 0:
                     ed_image = len(seq_list) + 1
-                if has_video and remain_videos > 0:
-                    ed_video = seq_list.index(video_token_id, st)
-                else:
+                elif ed_image < st:
+                    ed_image = seq_list.index(image_token_id, st)
+                if remain_videos == 0:
                     ed_video = len(seq_list) + 1
+                elif ed_video < st:
+                    ed_video = seq_list.index(video_token_id, st)
                 if ed_image < ed_video:
                     t = int(image_grid_np[image_index][0])
                     h = int(image_grid_np[image_index][1])
