@@ -1446,3 +1446,39 @@ def test_preallocation_preserves_legacy_and_byte_size_signatures():
         fake_input = torch.ones((3, 8), dtype=torch.float32)
         assert op(fake_input, [0, 1], 2) is None
         assert op.bytes(fake_input, [0, 1], 2, 1024) is False
+
+
+def test_first_request_lease_release_survives_fake_tracing_and_aot():
+    from torch._functorch.aot_autograd import aot_module_simplified
+
+    class ScopeReleaseModel(torch.nn.Module):
+        def forward(self, hidden_states):
+            output = hidden_states + 1
+            torch.ops.trtllm.release_nccl_window_tensor_scope_leases([hidden_states], [output])
+            return (output,)
+
+    aot_graphs = []
+
+    def compile_graph(graph_module, example_inputs):
+        def record_graph(aot_graph, aot_inputs):
+            aot_graph.graph.lint()
+            aot_graphs.append(aot_graph)
+            return aot_graph.forward
+
+        return aot_module_simplified(graph_module, example_inputs, fw_compiler=record_graph)
+
+    torch._dynamo.reset()
+    try:
+        compiled = torch.compile(ScopeReleaseModel(), backend=compile_graph, fullgraph=True)
+        (result,) = compiled(torch.ones(1))
+    finally:
+        torch._dynamo.reset()
+
+    assert torch.equal(result, torch.full((1,), 2.0))
+    assert len(aot_graphs) == 1
+    effect_ops = [
+        node.args[1]
+        for node in aot_graphs[0].graph.nodes
+        if node.target is torch.ops.higher_order.with_effects
+    ]
+    assert effect_ops == [torch.ops.trtllm.release_nccl_window_tensor_scope_leases.default]
