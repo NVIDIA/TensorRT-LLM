@@ -3718,7 +3718,7 @@ def test_pending_group_cancel_is_excluded_by_real_schedule(
     cancelled.state = state
     healthy.state = LlmRequestState.GENERATION_IN_PROGRESS
     executor.active_requests = [cancelled, healthy]
-    executor.kv_cache_manager = SimpleNamespace()
+    executor.kv_cache_manager = SimpleNamespace(prepare_expect_snapshot_points=Mock())
     executor.inflight_req_ids = set()
     executor.ctx_decoder_batcher = None
     executor.scheduler = Mock()
@@ -3931,7 +3931,9 @@ def test_protected_tp_cancel_with_capacity_connector_never_enters_receive_admiss
             defer_load_termination=Mock(return_value=False),
             has_pending_load=Mock(return_value=False),
         )
-        engine.kv_cache_manager = SimpleNamespace(is_preemption_pending=Mock(return_value=False))
+        engine.kv_cache_manager = SimpleNamespace(
+            prepare_expect_snapshot_points=Mock(), is_preemption_pending=Mock(return_value=False)
+        )
         engine.active_requests = [request, healthy]
         engine.inflight_req_ids = set()
         engine.ctx_decoder_batcher = None
@@ -4408,6 +4410,51 @@ def test_deferred_receive_reaps_prior_cancel_before_executor_abort(
         [op for op, _ in engine.dist.calls] == [op for op, _ in engines[0].dist.calls]
         for engine in engines
     )
+
+
+@pytest.mark.parametrize(
+    ("peer_first", "queue_abort"),
+    [(True, True), (False, True), (True, False)],
+    ids=["peer-first", "client-first", "peer-only"],
+)
+def test_fp4_reaped_receive_keeps_first_outcome(
+    executor: PyExecutor, peer_first: bool, queue_abort: bool
+) -> None:
+    """The FP4 owner must not need a live session to process a subsequent abort."""
+    request, next_request = _request(1), _request(2)
+    executor._fatal_error = None
+    executor.enable_attention_dp = executor.disagg._enable_attention_dp = True
+    executor.active_requests = [request, next_request]
+    tc = executor.kv_cache_transceiver
+    session, aux = _published_receive(executor, request)
+    assert session.cancel_local(by_peer=peer_first)
+    if queue_abort:
+        _abort(executor, request)
+        assert not session.cancel_local(by_peer=not peer_first)
+    session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
+    executor.disagg.reap_gen_receives()
+    assert tc._recv_sessions[1] is session
+    aux.free_slot.assert_not_called()
+    executor.resource_manager.free_resources.assert_not_called()
+
+    session.process_aux_agent_result(0, AgentResult.SUCCESS)
+    executor.disagg._deferred_gen_receives.append(next_request)
+    tc.request_and_receive_async = Mock(side_effect=lambda req: _published_receive(executor, req))
+    executor.disagg.start_deferred_gen_receives()
+    assert tc._recv_reqs == {2: next_request}
+    if queue_abort:
+        assert executor.canceled_req_ids == [1]
+    for _ in range(2):
+        executor._cancel_waiting_disagg_requests([])
+        executor.disagg.reap_gen_receives()
+        executor._flush_pending_transfer_responses()
+    (response,) = executor.await_responses(timeout=timedelta(0))
+    assert (response.error_msg is not None) is peer_first
+    assert request.is_finished_due_to_cancellation is not peer_first
+    assert executor.active_requests == [next_request]
+    aux.free_slot.assert_called_once_with(0)
+    executor.resource_manager.free_resources.assert_called_once_with(request)
+    tc._gen_allgather.assert_not_called()
 
 
 def test_keyed_start_failure_without_session_on_one_rank_survives_queued_abort(

@@ -2438,6 +2438,15 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             session = self._recv_sessions[rid]
             req = self._recv_reqs[rid]
             self._close_session_or_raise(session, rid, "cancelled")
+            # A queued client abort can run after this poll drops the FP4 receive.
+            # Preserve the peer-first failure without changing the transport outcome.
+            if (
+                getattr(self, "_fp4_mla_bridge_enabled", False) is True
+                and isinstance(session, RxSession)
+                and session.cancelled_by_peer
+                and req.py_kv_receive_cancel_disposition is None
+            ):
+                req.py_kv_receive_cancel_disposition = ReceiveCancellation.FAILED
             cancelled_reqs.append(req)
             del self._recv_reqs[rid]
             del self._recv_sessions[rid]
