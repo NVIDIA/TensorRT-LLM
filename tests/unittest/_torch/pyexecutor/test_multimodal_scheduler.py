@@ -1161,8 +1161,11 @@ def _executor_for_mm_admission(active_requests, *, max_batch_size=8, max_num_tok
 
 
 def _waiting_item(
-    request_id, costs=None, *, request_type=RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION
-):
+    request_id: int,
+    costs: list[int] | None = None,
+    *,
+    request_type: RequestType = RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION,
+) -> RequestQueueItem:
     multimodal_data = None
     if costs is not None:
         multimodal_data = {
@@ -1216,7 +1219,9 @@ def test_mm_admission_generation_only_leaves_capacity_in_fcfs_order() -> None:
         (LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER, 4),
     ],
 )
-def test_mm_admission_charges_active_request_only_during_local_prefill(state, chunk_unit) -> None:
+def test_mm_admission_charges_active_request_only_during_local_prefill(
+    state: LlmRequestState, chunk_unit: int | None
+) -> None:
     parked_context = state == LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER
     request_type = (
         RequestType.REQUEST_TYPE_CONTEXT_ONLY
