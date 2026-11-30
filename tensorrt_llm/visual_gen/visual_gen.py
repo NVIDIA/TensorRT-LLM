@@ -50,6 +50,17 @@ from tensorrt_llm.logger import logger
 
 
 @set_api_status("prototype")
+def _release_unsent_request(preparing: "asyncio.Future[DiffusionRequest]") -> None:
+    """Release the shared-memory payload of a prepared request nobody will send."""
+    if preparing.cancelled() or preparing.exception() is not None:
+        return
+    try:
+        # Rebuilding the references from shared memory drops the producer's hold.
+        preparing.result().refs_from_shm()
+    except RuntimeError as e:
+        logger.warning(f"VisualGen: failed to release an unsent session request: {e}")
+
+
 class VisualGenResult:
     """Future-like awaitable handle for a VisualGen request.
 
@@ -521,7 +532,16 @@ class VisualGen:
         Cancelling the awaiting task relinquishes the session: an open that
         completes anyway is closed on the worker and its capacity released.
         """
-        request = self._session_request(prompt, params)
+        # Preparing the request validates the params and loads reference media
+        # (network and file reads), so it runs off the caller's event loop.
+        preparing = asyncio.ensure_future(asyncio.to_thread(self._session_request, prompt, params))
+        try:
+            request = await asyncio.shield(preparing)
+        except asyncio.CancelledError:
+            # The thread runs on; the request it produces was never queued, so
+            # its shared-memory payload is released here.
+            preparing.add_done_callback(_release_unsent_request)
+            raise
         channel = await self.executor.open_session_async(request)
         return VisualGenSession(self.executor, channel)
 

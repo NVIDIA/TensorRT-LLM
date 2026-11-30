@@ -1030,6 +1030,76 @@ def test_interrupted_open_gives_the_session_up(harness, monkeypatch):
             engine.executor = None  # nothing for ``VisualGen.__del__`` to shut down
 
 
+def test_async_open_prepares_the_request_off_the_event_loop(harness, monkeypatch):
+    """The preparation loads reference media and may block for seconds: it runs
+    on another thread, and the caller's loop keeps running meanwhile."""
+    pipe = CountingPipeline(initial=False)
+    with harness(pipe) as h:
+        engine = VisualGen.__new__(VisualGen)
+        engine.executor = h.client
+        prepared_on = []
+        release = threading.Event()
+
+        def prepare(prompt, params):
+            prepared_on.append(threading.get_ident())
+            assert release.wait(timeout=10)
+            return _request(1)
+
+        monkeypatch.setattr(engine, "_session_request", prepare)
+        try:
+
+            async def run():
+                opening = asyncio.ensure_future(engine.open_session_async("p"))
+                while not prepared_on:
+                    await asyncio.sleep(0.001)  # only runs if the loop is not blocked
+                release.set()
+                session = await opening
+                assert (await session.advance_async(1)).advance_index == 0
+                await session.close_async()
+
+            asyncio.run(run())
+            assert prepared_on != [threading.get_ident()]
+        finally:
+            engine.executor = None  # nothing for ``VisualGen.__del__`` to shut down
+
+
+def test_async_open_cancelled_during_preparation_releases_the_request(harness, monkeypatch):
+    """The preparing thread cannot be cancelled; the request it finishes after
+    its caller left is never queued, and its shared-memory payload is released."""
+    pipe = CountingPipeline(initial=False)
+    with harness(pipe) as h:
+        engine = VisualGen.__new__(VisualGen)
+        engine.executor = h.client
+        started, release = threading.Event(), threading.Event()
+        released = []
+        request = SimpleNamespace(refs_from_shm=lambda: released.append(True))
+
+        def prepare(prompt, params):
+            started.set()
+            assert release.wait(timeout=10)
+            return request
+
+        monkeypatch.setattr(engine, "_session_request", prepare)
+        try:
+
+            async def run():
+                opening = asyncio.ensure_future(engine.open_session_async("p"))
+                while not started.is_set():
+                    await asyncio.sleep(0.001)
+                opening.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await opening
+                release.set()
+                while not released:
+                    await asyncio.sleep(0.001)
+
+            asyncio.run(asyncio.wait_for(run(), timeout=10))
+            assert released == [True]
+            assert h.client._sessions == {} and pipe.opened == 0
+        finally:
+            engine.executor = None
+
+
 def test_generation_requests_queue_under_the_session_lock():
     """A session's retirement filters the queue under ``_sessions_lock``; a
     generation request enqueued meanwhile waits for it instead of landing in the
