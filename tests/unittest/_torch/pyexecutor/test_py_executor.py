@@ -868,17 +868,18 @@ def test_failed_sequence_group_gets_one_error_response(
         _pending_response_terminations=[],
     )
     executor._transfer_owns_request_blocks.return_value = False
+    executor._held_transfer_failures.return_value = {}
 
     failed = [child, parent] if child_first else [parent, child]
     for requests in [failed[:1], failed[1:]] if separate_calls else [failed]:
         PyExecutor._handle_errors(executor, "over budget", requests=requests, charge_budget=False)
 
     responses = [
-        (req_id, response.request_id)
+        (req_id, response.request_id, response.has_error(), response.error_msg)
         for call in executor._enqueue_responses.call_args_list
         for req_id, response in call.args[0]
     ]
-    assert responses == [(1, 1)]
+    assert responses == [(1, 1, True, "over budget")]
     assert executor.active_requests == []
     assert [call.args[0] for call in executor._terminate_request.call_args_list] == failed
 
