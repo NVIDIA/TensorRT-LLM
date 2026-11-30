@@ -225,8 +225,10 @@ Avoid habitually using `--disable-fail-fast` as it wastes scarce hardware resour
 
 ## Experimental disaggregated QA timeout budgets
 
-Selected disaggregated cases in L0 pre-merge and post-merge use
-`@pytest.mark.disagg_weight_loading(seconds)` to separate two wall-clock budgets:
+Four disaggregated cases in the QA functional list
+(`tests/integration/test_lists/qa/functional/llm_function_core.txt`) use
+`@pytest.mark.disagg_weight_loading(seconds)` to give loading and execution
+separate wall-clock budgets.
 
 1. From pytest setup until every context and generation rank has returned from
    loading its main model, including checkpoint preparation and weight finalization.
@@ -237,8 +239,7 @@ Selected disaggregated cases in L0 pre-merge and post-merge use
 
 The opt-in markers on individual tests define the loading budgets. Set
 `TRTLLM_TEST_WEIGHT_LOADING_TIMEOUT` to a positive number of seconds to override
-the loading budget for every marked test. Selected standalone tests specify
-their execution budgets explicitly so Jenkins can provide a larger group timeout.
+the loading budget for every marked test.
 
 While any rank's loading event is missing, the launchers reserve up to 60
 seconds or one quarter of the loading budget, whichever is smaller, to report
