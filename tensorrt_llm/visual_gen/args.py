@@ -72,8 +72,10 @@ class LinearQuantConfig(QuantConfig):
 
 
 class BaseQuantAttentionConfig(StrictBaseModel):
-    """Base of the quantized attention configs: the algorithm, the Q/K and V formats and the
-    layer and step exclusions."""
+    """Base of the quantized attention configs.
+
+    The algorithm, the Q/K and V formats and the layer and step exclusions.
+    """
 
     algorithm: str
     qk_dtype: Literal["bf16", "int8", "fp8", "mxfp8", "nvfp4"] = Field(
