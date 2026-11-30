@@ -139,11 +139,15 @@ class _FmhaCacheKey(NamedTuple):
     has_variable_window: bool
     use_spec_decoding: bool
     has_block_sparse_inputs: bool
+<<<<<<< HEAD
     # Skip-softmax thresholds can turn on mid-run, and only some kernels support them.
     has_skip_softmax_prefill: bool
     has_skip_softmax_decode: bool
     # Only libraries that add the SageAttention V mean back serve smoothed-V calls.
     sage_attn_smooth_v: bool
+=======
+    has_skip_softmax: bool
+>>>>>>> origin/main
     # LoRA can change the effective output from packed NVFP4 to unpacked BF16
     # without changing the request shape. Keep those selection regimes apart.
     output_dtype: torch.dtype | None
@@ -464,8 +468,12 @@ class FmhaManager:
                 generation_seq_len_q, _FMHA_CACHE_SEQ_LEN_Q_GRID
             )
 
+<<<<<<< HEAD
         sparse_runtime_params = forward_args.sparse_runtime_params
         block_sparse_inputs = sparse_runtime_params.block_sparse_inputs
+=======
+        sparse = forward_args.sparse_runtime_params
+>>>>>>> origin/main
         return _FmhaCacheKey(
             context_batch_size=context_batch_size,
             generation_batch_size=generation_batch_size,
@@ -474,10 +482,17 @@ class FmhaManager:
             attention_mask_type=attention_mask_type,
             has_variable_window=forward_args.variable_window_token_starts is not None,
             use_spec_decoding=metadata.use_spec_decoding,
+<<<<<<< HEAD
             has_block_sparse_inputs=block_sparse_inputs is not None,
             has_skip_softmax_prefill=bool(sparse_runtime_params.threshold_scale_factor_prefill),
             has_skip_softmax_decode=bool(sparse_runtime_params.threshold_scale_factor_decode),
             sage_attn_smooth_v=forward_args.sage_attn_smooth_v,
+=======
+            has_block_sparse_inputs=sparse.block_sparse_inputs is not None,
+            has_skip_softmax=bool(
+                sparse.threshold_scale_factor_prefill or sparse.threshold_scale_factor_decode
+            ),
+>>>>>>> origin/main
             output_dtype=output_dtype,
             output_sf_dtype=output_sf_dtype,
             deferred_prologue=(

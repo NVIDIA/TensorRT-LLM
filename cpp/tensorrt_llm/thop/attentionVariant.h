@@ -372,11 +372,51 @@ public:
     void enqueueContext(FmhaParams& p, PhasedFmha<MHA>& fmha);
     void enqueueGeneration(FmhaParams& p, PhasedFmha<MHA>& fmha);
 
+<<<<<<< HEAD
     /// Whether the enabled libraries hold fused context and generation kernels for this
     /// configuration; builds the runners if they have not been built yet.
     [[nodiscard]] bool supportsNvFp4Output(bool useTrtllmGen, bool useFmhaV2, bool useXqa);
     /// Whether an enabled library holds a variable-window context kernel for this configuration.
     [[nodiscard]] bool supportsVariableWindow(bool useTrtllmGen, bool useFmhaV2);
+=======
+    /// Whether the fused context and generation kernels for this configuration exist;
+    /// builds the runners if they have not been built yet.
+    [[nodiscard]] bool supportsNvFp4Output();
+    /// Whether a variable-window context kernel exists for this configuration.
+    [[nodiscard]] bool supportsVariableWindow();
+
+    [[nodiscard]] int getMaxNumSeqLenTile(FmhaParams const& p, int batch_beam_size = 1) const;
+    /// Context-phase bytes from the prepared params: num_seqs, input_seq_length, num_tokens,
+    /// total_kv_len and the cross-KV extent.
+    [[nodiscard]] size_t getWorkspaceSizeForContext(FmhaParams const& p) const;
+    /// The context workspace layout for this call: the one place its slices are sized.
+    [[nodiscard]] tensorrt_llm::common::op::AttentionContextWorkspaceLayout contextWorkspaceLayout(
+        FmhaParams const& p) const;
+    /// Generation-phase bytes from the prepared params: the batch bound (sum of beam widths),
+    /// the attention window, num_gen_tokens and the block-table width.
+    [[nodiscard]] size_t getWorkspaceSizeForGeneration(FmhaParams const& p) const noexcept;
+
+    template <typename T, typename KVCacheBuffer>
+    int enqueueContext(FmhaParams const& p, cudaStream_t stream);
+
+    template <typename T, typename KVCacheBuffer>
+    int enqueueGeneration(FmhaParams const& p, cudaStream_t stream);
+
+    template <typename T>
+    [[nodiscard]] int getKvCacheElemSizeInBits(FmhaParams const& p) const
+    {
+        return kvCacheElemSizeInBits(quant_mode, sizeof(T));
+    }
+
+    /// Defaulted so the dtype dispatch can name this directly; paged KV is the only
+    /// layout the generation path prepares for.
+    template <typename T, typename KVCacheBuffer = kernels::KVBlockArray>
+    void prepareEnqueueGeneration(FmhaParams const& p);
+
+    template <typename T, typename KVCacheBuffer>
+    bool convertMMHAParamsToXQAParams(
+        tensorrt_llm::kernels::XQAParams& xqaParams, FmhaParams const& p, bool forConfigurePlugin);
+>>>>>>> origin/main
 
     /// The op's own derived state, for debugging a dispatch decision.
     [[nodiscard]] std::string toString() const;
