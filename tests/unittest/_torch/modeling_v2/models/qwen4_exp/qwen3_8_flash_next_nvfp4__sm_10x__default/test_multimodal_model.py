@@ -24,6 +24,7 @@ def test_the_class_declares_what_the_shared_base_needs() -> None:
     check_declarations(
         modeling.ModelingV2Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGeneration,
         modeling.ModelingV2Qwen38FlashNextNvfp4Sm10xDefault,
+        modeling.Qwen4ExpDefaultModelingV2,
         vision.VisionTower,
     )
 

@@ -3,14 +3,16 @@
 """Declarations and grouped vision encoding shared by both Qwen3.8-Flash-Next targets."""
 
 from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from _torch.helpers import check_breakable_prefill_startup, make_breakable_prefill_runner
 from _torch.pyexecutor.executor_test_utils import make_partial_executor
 
 from tensorrt_llm._torch.configs import Qwen4ExpVisionConfig
 from tensorrt_llm._torch.modeling_v2.multimodal import MultimodalModelForCausalLM
+from tensorrt_llm._torch.models.modeling_multimodal_mixin import EncoderGroup
 from tensorrt_llm._torch.pyexecutor.engine.multimodal import mm_item_scheduling_enabled
 from tensorrt_llm._utils import get_sm_version
 
@@ -49,13 +51,14 @@ def one_block_tower(vision: ModuleType) -> torch.nn.Module:
     return tower
 
 
-def check_declarations(model: type[MultimodalModelForCausalLM], llm: type, tower: type) -> None:
+def check_declarations(
+    model: type[MultimodalModelForCausalLM], llm: type, body: type, tower: type
+) -> None:
     assert issubclass(model, MultimodalModelForCausalLM)
     assert model.llm_class is llm
     spec = model.mm_encoder_specs["vision"]
     assert spec.cls is tower
     assert spec.weight_prefix == "model.visual." and spec.modalities == ("image", "video")
-    assert model.llm_requires_input_ids
     assert model.supports_encoder_cache
     assert not model.supports_mm_encoder_item_scheduling
     assert model.supports_vision_gpu_normalize
@@ -63,7 +66,27 @@ def check_declarations(model: type[MultimodalModelForCausalLM], llm: type, tower
 
     shell = model.__new__(model)
     torch.nn.Module.__init__(shell)
-    shell.mm_encoders = torch.nn.ModuleDict({"vision": torch.nn.Identity()})
+    shell.llm = llm.__new__(llm)
+    torch.nn.Module.__init__(shell.llm)
+    shell.llm.model = body.__new__(body)
+    torch.nn.Module.__init__(shell.llm.model)
+    shell.llm.model.embed_tokens = torch.nn.Embedding.from_pretrained(torch.arange(4.0)[:, None])
+    with torch.device("meta"):
+        shell.mm_encoders = torch.nn.ModuleDict(
+            {"vision": tower(Qwen4ExpVisionConfig(**_VISION), torch.bfloat16)}
+        )
+    shell.model_config = SimpleNamespace(disable_mm_encoder=False, extra_attrs={})
+    check_breakable_prefill_startup(shell)
+    with patch.object(torch.cuda, "Stream"):
+        runner = make_breakable_prefill_runner(shell, 4)
+    assert runner.stages_inputs and runner.layer_model is shell.llm.model
+    ids = torch.arange(4)
+    fused = torch.full((4, 1), -1.0)
+    text = runner._prepare_body_inputs((), {"attn_metadata": None, "input_ids": ids})
+    media = runner._prepare_body_inputs((), {"attn_metadata": None, "inputs_embeds": fused})
+    assert text["input_ids"] is media["input_ids"] is None
+    assert torch.equal(text["inputs_embeds"], ids.float()[:, None])
+    assert media["inputs_embeds"] is fused
     args = SimpleNamespace(disable_mm_encoder=False, pipeline_parallel_size=1)
     executor = make_partial_executor(
         _execution_stream_loop_armed=True,
@@ -75,6 +98,75 @@ def check_declarations(model: type[MultimodalModelForCausalLM], llm: type, tower
     with patch.object(torch.cuda, "stream") as stream, executor._overlap_loop_stream_scope():
         assert executor._loop_on_execution_stream
     stream.assert_called_once_with(executor.execution_stream)
+
+
+def decoder_prompt_embeddings(cls, tower, params, num_mm_tokens, hidden_size):
+    """Run the composite and decoder shell with two text tokens around the media placeholders."""
+    shell = cls.__new__(cls)
+    torch.nn.Module.__init__(shell)
+    shell.mm_encoders = torch.nn.ModuleDict({"vision": tower})
+    shell.mm_encoder_groups = (EncoderGroup(("image", "video"), tower, tower.build_batched_input),)
+    llm = cls.llm_class.__new__(cls.llm_class)
+    torch.nn.Module.__init__(llm)
+    shell.llm = llm
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp._vision import QwenTokenEmbedding
+
+    # The weight loader materializes the embedding after the core is built on meta.
+    sample = next(tower.parameters(), torch.empty(0))
+    table = sample.new_full((2, hidden_size), -1)
+    table[1].fill_(-2)
+    weights = torch.nn.ParameterDict({"embed": torch.empty_like(table, device="meta")})
+    llm.model = Mock(embed_tokens=QwenTokenEmbedding(weights))
+    weights["embed"] = table
+    llm._mm_token_ids_cache = torch.tensor([1], device=sample.device)
+    num_tokens = num_mm_tokens + 2
+    ids = torch.zeros(num_tokens + 2, dtype=torch.int32, device=sample.device)
+    ids[1 : 1 + num_mm_tokens] = 1
+    positions = torch.arange(len(ids), device=ids.device)
+    metadata = SimpleNamespace(
+        num_contexts=1, num_generations=0, num_tokens=num_tokens, padded_num_tokens=len(ids)
+    )
+    spec = SimpleNamespace(gather_ids=positions[:1])
+    resource_manager = object()
+    llm.one_rank = True
+    llm.model.split_spec_output.return_value = (table, table.new_empty((len(ids), 1)))
+    llm.logits_processor = Mock()
+    llm.lm_head = torch.nn.Identity()
+    llm.draft_model = SimpleNamespace(mtp_layers=[SimpleNamespace()])
+    llm.spec_worker = Mock(key_exchange=None)
+    shell(
+        metadata,
+        ids,
+        position_ids=positions,
+        spec_metadata=spec,
+        resource_manager=resource_manager,
+        mrope_delta_write_seq_slots=positions[:1],
+        mrope_delta_read_seq_slots=positions[1:2],
+        multimodal_params=[params],
+        text_token_indices=positions[ids == 0],
+        mm_token_indices=positions[ids == 1],
+    )
+    assert llm.model.begin_step.call_args.args[1] is ids
+    draft = llm.spec_worker.call_args.kwargs
+    assert draft["resource_manager"] is resource_manager and draft["spec_metadata"] is spec
+    torch.testing.assert_close(draft["input_ids"], ids[:num_tokens], rtol=0, atol=0)
+    body = llm.model.call_args.kwargs
+    assert set(body) == {
+        "attn_metadata",
+        "input_ids",
+        "position_ids",
+        "inputs_embeds",
+        "lora_params",
+        "spec_metadata",
+    }
+    assert body["spec_metadata"] is spec
+    if num_mm_tokens == 0:
+        assert body["input_ids"] is ids and body["inputs_embeds"] is None
+        return None
+    assert body["input_ids"] is None
+    fused = body["inputs_embeds"]
+    assert torch.all(fused[ids == 0] == -1)
+    return fused[1 : 1 + num_mm_tokens]
 
 
 @torch.inference_mode()
