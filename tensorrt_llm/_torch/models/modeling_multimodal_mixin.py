@@ -80,11 +80,6 @@ from .multimodal_encoder_data_parallel import (
     release_error_frames,
 )
 
-_INPUTS_EMBEDS_CONFLICT = (
-    "MultimodalModelMixin.forward cannot use caller-supplied inputs_embeds when the language "
-    "model requires input_ids or multimodal inputs already provide embeddings."
-)
-
 
 def resolve_mm_encoder_embedding_dtype(model: "MultimodalModelMixin") -> torch.dtype:
     """Use the configured dtype on workers without encoder embedding metadata."""
@@ -935,9 +930,6 @@ class MultimodalModelMixin:
       `get_multimodal_item_partitions`. Undeclared models retain legacy stacked/packed inference.
     """
 
-    llm_requires_input_ids: ClassVar[bool] = False
-    """Pass the original IDs and active multimodal embeddings to a decoder that places them."""
-
     supports_vision_gpu_normalize: ClassVar[bool] = False
     """Whether the model accepts processor-described raw vision pixels."""
 
@@ -1734,10 +1726,6 @@ class MultimodalModelMixin:
             "inputs_embeds": inputs_embeds,
             "return_context_logits": return_context_logits,
         }
-        if self.llm_requires_input_ids:
-            llm_kwargs["mm_embeds"] = forward_kwargs.get("mm_embeds")
-            if "mm_token_indices" in forward_kwargs:
-                llm_kwargs["mm_token_indices"] = forward_kwargs["mm_token_indices"]
         llm_kwargs.update(
             self.get_language_model_extra_forward_kwargs(
                 attn_metadata=attn_metadata,
@@ -1763,7 +1751,7 @@ class MultimodalModelMixin:
         """Prepare multimodal inputs and dispatch them to the language model."""
         multimodal_params = kwargs.pop("multimodal_params", [])
         prompt_embeds_overlay = kwargs.pop("prompt_embeds_overlay", None)
-        prepare_kwargs = dict(
+        mm_inputs = self.prepare_multimodal_inputs(
             input_ids=input_ids,
             positions=position_ids,
             multimodal_params=multimodal_params,
@@ -1771,38 +1759,18 @@ class MultimodalModelMixin:
             attn_metadata=attn_metadata,
             **kwargs,
         )
-        if self.llm_requires_input_ids:
-            if inputs_embeds is not None:
-                raise ValueError(_INPUTS_EMBEDS_CONFLICT)
-            prepared = self.prepare_multimodal_embeds(**prepare_kwargs)
-            _, active_embeddings, extra_embeds = prepared or (input_ids, [], ())
-            mm_embeds = None
-            if active_embeddings:
-                mm_embeds = (
-                    active_embeddings[0]
-                    if len(active_embeddings) == 1
-                    else torch.cat(active_embeddings)
+        if inputs_embeds is not None:
+            if mm_inputs.inputs_embeds is not None:
+                raise ValueError(
+                    "MultimodalModelMixin.forward received both caller-supplied inputs_embeds "
+                    "and multimodal-derived inputs_embeds. These paths are mutually exclusive; "
+                    "pass at most one."
                 )
-                mm_token_indices = kwargs.get("mm_token_indices")
-                assert (
-                    mm_token_indices is not None and mm_token_indices.shape[0] == mm_embeds.shape[0]
-                ), (
-                    f"the step has {mm_embeds.shape[0]} multimodal tokens and "
-                    f"{None if mm_token_indices is None else mm_token_indices.shape[0]} "
-                    "placeholder indices (mm_token_indices)"
-                )
-            kwargs["mm_embeds"] = mm_embeds
-            mm_inputs = PreparedLlmInputs(input_ids, None, extra_embeds)
-        else:
-            mm_inputs = self.prepare_multimodal_inputs(**prepare_kwargs)
-            if inputs_embeds is not None:
-                if mm_inputs.inputs_embeds is not None:
-                    raise ValueError(_INPUTS_EMBEDS_CONFLICT)
-                mm_inputs = PreparedLlmInputs(
-                    input_ids=None,
-                    inputs_embeds=inputs_embeds,
-                    extra_embeds=mm_inputs.extra_embeds,
-                )
+            mm_inputs = PreparedLlmInputs(
+                input_ids=None,
+                inputs_embeds=inputs_embeds,
+                extra_embeds=mm_inputs.extra_embeds,
+            )
         if prompt_embeds_overlay is not None:
             mm_inputs = PreparedLlmInputs(
                 input_ids=None,
@@ -2040,7 +2008,7 @@ class MultimodalModelMixin:
                 sliced[key] = [value[i] for i in item_indices]
         return sliced
 
-    def prepare_multimodal_embeds(
+    def prepare_multimodal_inputs(
         self,
         *,
         input_ids: torch.Tensor,
@@ -2048,16 +2016,8 @@ class MultimodalModelMixin:
         multimodal_params: Optional[Sequence[MultimodalParams]],
         num_context_requests: int,
         **forward_kwargs: Any,
-    ) -> Optional[tuple[torch.Tensor, list[torch.Tensor], Sequence[torch.Tensor]]]:
-        """Return this step's multimodal embeddings before fusion.
-
-        Selects the params, retrieves or encodes their embeddings, runs the two
-        embedding hooks and keeps the embeddings for this chunk. Returns
-        ``(input_ids, active_embeddings, extra_embeds)``, or None when the step
-        has no multimodal params. A model whose language model places the embeddings
-        itself (for example at the step's ``mm_token_indices``) calls this
-        instead of `prepare_multimodal_inputs`.
-        """
+    ) -> PreparedLlmInputs:
+        """Retrieve or encode media, select the active chunk and fuse its embeddings with text."""
         context_params = list(
             self.select_multimodal_params(
                 multimodal_params or [],
@@ -2065,7 +2025,7 @@ class MultimodalModelMixin:
             )
         )
         if not context_params:
-            return None
+            return PreparedLlmInputs(input_ids=input_ids, inputs_embeds=None)
 
         embeddings = self._get_or_encode_multimodal_embeddings(context_params)
 
@@ -2082,32 +2042,6 @@ class MultimodalModelMixin:
             multimodal_params=context_params,
             **forward_kwargs,
         )
-        return input_ids, active_embeddings, extra_embeds
-
-    def prepare_multimodal_inputs(
-        self,
-        *,
-        input_ids: torch.Tensor,
-        positions: Optional[torch.Tensor],
-        multimodal_params: Optional[Sequence[MultimodalParams]],
-        num_context_requests: int,
-        **forward_kwargs: Any,
-    ) -> PreparedLlmInputs:
-        """Prepare multimodal inputs for a concrete model forward.
-
-        Fuse the active multimodal embeddings from `prepare_multimodal_embeds`
-        into the text embeddings.
-        """
-        prepared = self.prepare_multimodal_embeds(
-            input_ids=input_ids,
-            positions=positions,
-            multimodal_params=multimodal_params,
-            num_context_requests=num_context_requests,
-            **forward_kwargs,
-        )
-        if prepared is None:
-            return PreparedLlmInputs(input_ids=input_ids, inputs_embeds=None)
-        input_ids, active_embeddings, extra_embeds = prepared
 
         fused_input_ids, inputs_embeds, fused_extra_embeds = self._fuse_multimodal_embeddings(
             input_ids=input_ids,

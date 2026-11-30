@@ -262,7 +262,6 @@ stores the local towers in `self.mm_encoders`, an `nn.ModuleDict` keyed by their
 ```python
 class ModelingV2MyTargetForConditionalGeneration(MultimodalModelForCausalLM):
     llm_class = ModelingV2MyTarget
-    llm_requires_input_ids = True  # The decoder places the media embeddings.
     mm_encoder_specs = {
         "vision": MultimodalEncoderSpec(
             cls=MyTower, weight_prefix="model.visual.", modalities=("image", "video")
@@ -288,13 +287,13 @@ can still load an entire shard before calling the model.
 | GPU vision normalization | Image and video towers opt in with `supports_vision_gpu_normalize`. The architecture's processor must support raw pixels with `VisionNormalization`. The packer calls `normalize_vision_pixels` after staging. |
 | Encoder attention | The model exposes each tower's `supported_encoder_attention_backends` by spec name. An empty set declares fixed attention. Configurable towers receive a private `model_config` with explicit selections applied. Use `get_encoder_attention_backend(name, default)` when the tower's default differs from the decoder's. |
 
-The default fusion uses the decoder's text embedding layer. If the decoder
-needs the original IDs, set `llm_requires_input_ids = True` on the composite.
-The decoder then receives `input_ids`, the current `mm_embeds` and their `mm_token_indices`.
-Both Qwen targets use this path for PLE. Their processor supplies M-RoPE
-positions, item partitions and merged lengths. Their towers use fixed attention.
+The mixin uses the decoder's `model.embed_tokens` to fuse text and media into
+`inputs_embeds`. Both Qwen composites declare `supports_multimodal_breakable_cuda_graph`
+so the runner can stage these embeddings for breakable prefill with the tower enabled.
+`get_language_model_extra_forward_kwargs` supplies the original token IDs for
+per-layer embeddings and one-model MTP, including image placeholder IDs.
+The Qwen processor supplies M-RoPE positions, item partitions and merged lengths.
 
-A target can customize decoder arguments with `get_language_model_extra_forward_kwargs`.
 Composites inherit the shared forward, grouped encoder and input preparation methods.
 Subclass registration checks all three.
 

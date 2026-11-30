@@ -35,7 +35,6 @@ server_configs:
   pipeline_parallel_size: 1
   trust_remote_code: true
   modeling_v2: require
-  disable_mm_encoder: true
   max_batch_size: 256
   max_seq_len: 10240
   max_num_tokens: 16384
