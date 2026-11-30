@@ -455,6 +455,16 @@ def test_batched_copy_buffers_not_shared_with_pending_default_stream_work(monkey
         pytest.skip("needs a GPU and Triton")
     cudart = btr.cudart
     monkeypatch.setattr(gs, "_meta_buffers", {})
+    # Record the stream that is current when the buffers are allocated; it must be the copy
+    # stream, whether or not the overlap below happens.
+    alloc_streams = []
+    get_meta_buffers = gs._get_meta_buffers
+
+    def recording_get_meta_buffers(stream_handle, need, dev):
+        alloc_streams.append((torch.cuda.current_stream().cuda_stream, stream_handle))
+        return get_meta_buffers(stream_handle, need, dev)
+
+    monkeypatch.setattr(gs, "_get_meta_buffers", recording_get_meta_buffers)
     # 1501 fragments need an address buffer of 3 * 1501 int64: an unusual size, so the next
     # allocation of that size reuses the block freed below (`probe` checks this).
     n, frag = 1501, 64
@@ -481,17 +491,20 @@ def test_batched_copy_buffers_not_shared_with_pending_default_stream_work(monkey
         snapshot = victim.clone()
         del victim
         probe = torch.empty(meta_elems, dtype=torch.int64, device="cuda")
-        if probe.data_ptr() != victim_ptr:
-            torch.cuda.synchronize()
-            pytest.skip("the allocator did not reuse the freed block")
+        reused = probe.data_ptr() == victim_ptr
         del probe
 
         gs.gather_contiguous(dst.data_ptr(), src_ptrs, sizes, offsets, stream=stream)
         btr.CUASSERT(cudart.cudaStreamSynchronize(stream))
         torch.cuda.synchronize()
 
+        assert len(alloc_streams) == 2
+        assert all(current == copy for current, copy in alloc_streams), (
+            "the address buffers were allocated with another stream current, not the copy stream"
+        )
         assert torch.equal(dst, src[:, :frag].reshape(-1))
-        assert bool((snapshot == 7).all()), "the copy's address buffer overwrote a pending read"
+        if reused:
+            assert bool((snapshot == 7).all()), "the copy's address buffer overwrote a pending read"
     finally:
         torch.cuda.synchronize()
         # Free the cached buffers while their streams exist: freeing a pinned buffer records an
