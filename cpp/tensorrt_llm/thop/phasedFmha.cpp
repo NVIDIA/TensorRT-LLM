@@ -2053,11 +2053,15 @@ bool FlashMlaFmha::isAvailable(AttentionBase const& key)
     return tc::getSMVersion() == 90 && key.tokens_per_block == 64 && key.head_size == 576;
 }
 
+namespace
+{
+constexpr int kBlockSizeM = 64;
+} // namespace
+
 int FlashMlaFmha::getNumSmParts(int s_q, int numHeads, int numKvHeads, int multiProcessorCount)
 {
-    static constexpr int block_size_m = 64;
     int const num_heads_per_head_k = s_q * numHeads / numKvHeads;
-    return multiProcessorCount / numKvHeads / divUp(num_heads_per_head_k, block_size_m);
+    return multiProcessorCount / numKvHeads / divUp(num_heads_per_head_k, kBlockSizeM);
 }
 
 bool FlashMlaFmha::isSupported(FmhaParams const& p, bool isGen) const
@@ -2080,14 +2084,21 @@ std::size_t FlashMlaFmha::getWorkspaceSize(MLA const& op, FmhaParams const& p, b
     int const head_size_v = (op.use_sparse_attention && !op.mMLAParams.rope_append)
         ? op.mMLAParams.kv_lora_rank + op.mMLAParams.qk_rope_head_dim
         : op.mMLAParams.kv_lora_rank;
-    int const num_sm_parts = getNumSmParts(s_q, num_q_heads, num_kv_heads, op.mMultiProcessorCount);
+    // The launch takes s_q from the call, which predicted_tokens_per_seq does not bound: size the
+    // query rows by the call's generation tokens as well, and the split rows (num_sm_parts * s_q)
+    // and the SM parts by their largest values over s_q.
+    std::size_t const q_rows
+        = std::max<std::size_t>(static_cast<std::size_t>(batch_beam) * s_q, static_cast<std::size_t>(p.num_gen_tokens));
+    std::size_t const split_rows
+        = divUp(op.mMultiProcessorCount * kBlockSizeM / num_kv_heads, num_q_heads / num_kv_heads);
+    int const max_sm_parts = getNumSmParts(1, num_q_heads, num_kv_heads, op.mMultiProcessorCount);
 
     AttentionFlashMlaWorkspaceSizes flashMlaWorkspaceSizes{};
-    flashMlaWorkspaceSizes.tileSchedulerMetadata = sizeof(int) * (num_sm_parts * TileSchedulerMetaDataSize);
+    flashMlaWorkspaceSizes.tileSchedulerMetadata = sizeof(int) * (max_sm_parts * TileSchedulerMetaDataSize);
     flashMlaWorkspaceSizes.numSplits = sizeof(int) * (batch_beam + 1);
-    flashMlaWorkspaceSizes.softmaxLse = sizeof(float) * (batch_beam * s_q * num_q_heads);
-    flashMlaWorkspaceSizes.softmaxLseAccum = sizeof(float) * ((batch_beam + num_sm_parts) * num_q_heads * s_q);
-    flashMlaWorkspaceSizes.outAccum = sizeof(float) * ((batch_beam + num_sm_parts) * num_q_heads * s_q * head_size_v);
+    flashMlaWorkspaceSizes.softmaxLse = sizeof(float) * (q_rows * num_q_heads);
+    flashMlaWorkspaceSizes.softmaxLseAccum = sizeof(float) * ((q_rows + split_rows) * num_q_heads);
+    flashMlaWorkspaceSizes.outAccum = sizeof(float) * ((q_rows + split_rows) * num_q_heads * head_size_v);
     return op.getGenerationWorkspaceSize(p,
         AttentionWorkspaceManager::buildFlashMlaLayout(flashMlaWorkspaceSizes).totalSize,
         /*needsMultiCtasKvScratch=*/false);
