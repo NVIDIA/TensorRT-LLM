@@ -2,8 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qwen4-Exp vision input layout and admission for both checkpoint precisions."""
 
+from __future__ import annotations
+
 import math
+from collections.abc import Callable, Mapping
 from functools import partial
+from typing import TYPE_CHECKING, Any, Protocol
 
 import torch
 
@@ -16,6 +20,15 @@ from tensorrt_llm._torch.models.modeling_multimodal_utils import (
 from tensorrt_llm._torch.modules.multi_stream_utils import _record_stream
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.inputs.multimodal import get_multimodal_item_metadata
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.models.modeling_qwen2vl import Qwen2VLInputProcessorBase
+
+    class _PrefillStep(Protocol):
+        num_tokens: int
+        mm_embeds: torch.Tensor | None
+        mm_token_indices: torch.Tensor | None
+
 
 _MEDIA_KEYS = {
     "image": ("pixel_values", "image_grid_thw"),
@@ -52,7 +65,7 @@ def _frame_calls(
     return calls
 
 
-def _splice_embeddings(step, h):
+def _splice_embeddings(step: _PrefillStep, h: torch.Tensor) -> None:
     """Write the active embeddings and release the prefill step's references to the inputs."""
     if step.mm_embeds is not None:
         h.index_copy_(0, step.mm_token_indices, step.mm_embeds)
@@ -64,14 +77,21 @@ def _splice_embeddings(step, h):
     h[step.num_tokens :].zero_()
 
 
-def _project_items(op, inputs, lengths, *weights):
+def _project_items(
+    op: Callable[..., torch.Tensor],
+    inputs: torch.Tensor,
+    lengths: list[int],
+    *weights: torch.Tensor,
+) -> torch.Tensor:
     """Keep each cuBLASLt projection at its independent item's matrix dimensions."""
     if len(lengths) == 1:
         return op(inputs, *weights)
     return torch.cat([op(item, *weights) for item in inputs.split(lengths)])
 
 
-def _item_attention_args(grid, device):
+def _item_attention_args(
+    grid: list[tuple[int, int, int]], device: torch.device
+) -> list[tuple[slice, dict[str, torch.Tensor | int]]]:
     """Prepare encoder-only lengths once; each item keeps its own attention launch shape."""
     frame_lengths = [h * w for t, h, w in grid for _ in range(t)]
     host_lengths = torch.tensor(
@@ -113,6 +133,10 @@ def _item_attention_args(grid, device):
 
 
 class _VisionInputs(MultimodalEncoderMixin):
+    merge: int
+    patch: int
+    pixel_width: int
+    dtype: torch.dtype
     supports_encoder_cache = True
     supports_mm_encoder_item_scheduling = True
     supports_vision_gpu_normalize = True
@@ -129,7 +153,12 @@ class _VisionInputs(MultimodalEncoderMixin):
 
     build_batched_input = staticmethod(_qwen3vl_build_batched_input)
 
-    def _dummy_grid(self, input_processor, modality, max_num_encoder_tokens):
+    def _dummy_grid(
+        self,
+        input_processor: Qwen2VLInputProcessorBase,
+        modality: str,
+        max_num_encoder_tokens: int | None,
+    ) -> tuple[int, int, int] | None:
         if modality == "image":
             budget = VISION_CALL_MAX_PATCHES
             if max_num_encoder_tokens is not None:
@@ -180,7 +209,15 @@ class _VisionInputs(MultimodalEncoderMixin):
                 break
         return best
 
-    def get_mm_max_tokens_per_item(self, input_processor, max_num_encoder_tokens=None):
+    def get_mm_max_tokens_per_item(
+        self, input_processor: Qwen2VLInputProcessorBase, max_num_encoder_tokens: int | None = None
+    ) -> dict[str, int]:
+        """Return the largest legal patch count per modality.
+
+        Args:
+            input_processor: Qwen processor supplying the minimum and maximum item sizes.
+            max_num_encoder_tokens: Optional patch budget for one item.
+        """
         sizes = {}
         for modality in _MEDIA_KEYS:
             grid = self._dummy_grid(input_processor, modality, max_num_encoder_tokens)
@@ -188,7 +225,22 @@ class _VisionInputs(MultimodalEncoderMixin):
                 sizes[modality] = math.prod(grid)
         return sizes
 
-    def get_dummy_mm_data(self, input_processor, *, max_num_encoder_tokens, mm_counts, dtype=None):
+    def get_dummy_mm_data(
+        self,
+        input_processor: Qwen2VLInputProcessorBase,
+        *,
+        max_num_encoder_tokens: int,
+        mm_counts: Mapping[str, int],
+        dtype: torch.dtype | None = None,
+    ) -> dict[str, Any]:
+        """Build the profiler payload using tower-legal grids.
+
+        Args:
+            input_processor: Qwen processor that builds the pixel tensors and item metadata.
+            max_num_encoder_tokens: Total patch budget for the payload.
+            mm_counts: Number of items per modality.
+            dtype: Floating-point pixel type.
+        """
         return input_processor._dummy_mm_data_for_grids(
             max_num_encoder_tokens, mm_counts, dtype, partial(self._dummy_grid, input_processor)
         )
@@ -238,7 +290,14 @@ def _validate_request(tower, request, max_patches: int) -> None:
             )
 
 
-def _media_grid(tower, modality, media, pixel_key, grid_key, max_patches):
+def _media_grid(
+    tower: _VisionInputs,
+    modality: str,
+    media: dict[str, Any],
+    pixel_key: str,
+    grid_key: str,
+    max_patches: int,
+) -> list[tuple[int, int, int]]:
     """One modality's `(frames, height, width)` rows, checked on the host."""
     pixel_values, grid_thw = media.get(pixel_key), media.get(grid_key)
     if pixel_values is None or grid_thw is None:
@@ -294,19 +353,28 @@ def _check_item_order(grids, metadata, data, merge_unit: int) -> int:
     listed = {modality: [] for modality in grids}
     if metadata.output_embedding_lengths is None:
         raise ValueError("Grouped vision encoding needs item output embedding lengths")
+    if len(metadata.item_refs) != len(metadata.output_embedding_lengths):
+        raise ValueError("item_refs and output_embedding_lengths must have the same length")
     other_tokens = 0
     for entry, length in zip(metadata.item_refs, metadata.output_embedding_lengths, strict=True):
         try:
             modality, index = entry
         except (TypeError, ValueError) as error:
-            raise ValueError(f"item_refs entry {entry!r} is not an item of this request") from error
+            raise ValueError(
+                f"item_refs entry {entry!r} must be a (modality, index) pair"
+            ) from error
         if modality not in grids:
             if modality in _MEDIA_KEYS or data.get(modality) is None:
-                raise ValueError(f"item_refs entry {entry!r} is not an item of this request")
+                raise ValueError(
+                    f"item_refs names {modality!r} but the request has no {modality} payload"
+                )
             other_tokens += length
             continue
         if not isinstance(index, int) or not 0 <= index < len(grids[modality]):
-            raise ValueError(f"item_refs entry {entry!r} is not an item of this request")
+            raise ValueError(
+                f"item_refs index {index!r} must be an integer in [0, {len(grids[modality])}) "
+                f"for {modality}"
+            )
         listed[modality].append(index)
         t, h, w = grids[modality][index]
         expected = t * h * w // merge_unit

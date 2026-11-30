@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import torch
 
-from tensorrt_llm._torch.configs import Qwen4ExpVisionConfig
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default import (  # noqa: E501
     vision as V,
 )
@@ -23,24 +22,11 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__
 )
 from tensorrt_llm._torch.modules.fla.layernorm_gated import _layer_norm_fwd_1pass_kernel
 
+__extra_import_path__ = [".."]
+from _multimodal import one_block_tower  # noqa: E402
+
 assert torch.cuda.is_available(), "the vision tower runs on a CUDA device"
 
-# Qwen3.8-Flash-Next's vision config, one block deep.
-_VISION = dict(
-    deepstack_visual_indexes=[],
-    depth=1,
-    dtype="bfloat16",
-    hidden_act="gelu_pytorch_tanh",
-    hidden_size=1152,
-    in_channels=3,
-    intermediate_size=4304,
-    num_heads=16,
-    num_position_embeddings=2304,
-    out_hidden_size=2560,
-    patch_size=16,
-    spatial_merge_size=2,
-    temporal_patch_size=2,
-)
 HIDDEN_OUT = 2560
 
 #: Every Triton kernel the tower launches.
@@ -49,17 +35,6 @@ _KERNELS = {
     "pos_embed": _bilinear_pos_embed_kernel,
     "layer_norm": _layer_norm_fwd_1pass_kernel,
 }
-
-
-def _tower(vision=V):
-    vcfg = Qwen4ExpVisionConfig(**_VISION)
-    with torch.device("cuda"):
-        tower = vision.VisionTower(vcfg, torch.bfloat16)
-    gen = torch.Generator(device="cuda").manual_seed(7)
-    for param in tower.w.values():
-        param.data.copy_(torch.randn(param.shape, generator=gen, device="cuda") * 0.02)
-    tower._w = vision._vision_views(tower.w, tower.depth)
-    return tower
 
 
 def _variants() -> dict:
@@ -74,7 +49,7 @@ def _variants() -> dict:
 
 
 def test_after_warm_up_no_grid_compiles_a_kernel():
-    tower = _tower()
+    tower = one_block_tower(V)
     tower.warm_up()
     torch.cuda.synchronize()
     warmed = _variants()

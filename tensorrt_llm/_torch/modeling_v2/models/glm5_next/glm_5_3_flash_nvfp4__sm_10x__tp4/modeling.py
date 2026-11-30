@@ -10,8 +10,8 @@ Sinkhorn-normalized mixing at every sublayer boundary), dense MLPs in layers 0-2
 12288) and 288-expert MoE layers 3-44 (top 8 sigmoid noaux_tc routing, scale 2.5, one shared
 expert of 2048), clamped SwiGLU (10), and one MTP layer (index 45). Routed experts and the dense
 MLPs are W4A4 NVFP4; attention, router, shared experts and the whole MTP layer are BF16. The
-checkpoint is the text half of `Glm5NextForConditionalGeneration`; the vision tower is not built,
-and a request that carries media is refused at admission (`validate_multimodal_request_data`).
+checkpoint is the text half of `Glm5NextForConditionalGeneration`; it builds only the language model. The executor
+rejects requests carrying multimodal input at admission.
 
 A forward is one call into this target's step program (`csrc/`: the decoder layers, the
 vocabulary-parallel LM head and the MTP draft chain as CUDA kernels, built for sm_100a and sm_103a

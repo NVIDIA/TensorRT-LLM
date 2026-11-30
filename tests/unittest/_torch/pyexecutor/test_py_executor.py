@@ -19,6 +19,7 @@ import types
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
+from pkgutil import resolve_name
 from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
@@ -1489,20 +1490,37 @@ def test_encoder_input_above_max_num_tokens_fails_only_that_request() -> None:
 
 
 @pytest.mark.parametrize(
+    "target",
+    [
+        "glm_5_3_flash_fp8__sm_10x__tp4.modeling:ModelingV2Glm53FlashFp8Sm10xTp4",
+        "glm_5_3_flash_nvfp4__sm_10x__tp4.modeling:ModelingV2Glm53FlashNvfp4Sm10xTp4",
+        "glm_5_3_flash_nvfp4__sm_100__default.modeling:ModelingV2Glm53FlashNvfp4Sm100Default",
+        "glm_5_3_flash_nvfp4__sm_100__default_mtp_fused.modeling:"
+        "ModelingV2Glm53FlashNvfp4Sm100DefaultMtpFused",
+    ],
+    ids=["fp8-tp4", "nvfp4-tp4", "default", "default-mtp-fused"],
+)
+@pytest.mark.parametrize(
     "payload, error",
     [
-        ({"image": {"pixel_values": torch.zeros(1)}}, "no local multimodal encoder"),
+        ({"image": {"pixel_values": torch.zeros(1)}}, "no local multimodal encoder for image"),
+        (
+            {"video": {"pixel_values_videos": torch.zeros(1)}},
+            "no local multimodal encoder for video",
+        ),
+        ({"audio": object()}, "no local multimodal encoder for audio"),
+        ({"image": object(), "video": object()}, "no local multimodal encoder for image, video"),
         ({"multimodal_embedding": torch.zeros(1, 4)}, "Precomputed multimodal embeddings"),
+        ({"image": None}, None),
     ],
-    ids=["raw-image", "attached-embeddings"],
+    ids=["image", "video", "audio", "image-and-video", "attached-embeddings", "empty-media"],
 )
-def test_text_only_model_fails_only_the_media_request(payload, error, monkeypatch) -> None:
-    from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_nvfp4__sm_10x__tp4.modeling import (  # noqa: E501
-        ModelingV2Glm53FlashNvfp4Sm10xTp4 as Target,
-    )
-
+def test_text_only_model_fails_only_the_media_request(
+    target: str, payload: dict, error: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cls = resolve_name(f"tensorrt_llm._torch.modeling_v2.models.glm5_next.{target}")
     monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
-    model = Target.__new__(Target)
+    model = cls.__new__(cls)
     torch.nn.Module.__init__(model)
     model.spec_config = None
     media, text = [_make_admission_request(i) for i in range(2)]
@@ -1510,8 +1528,12 @@ def test_text_only_model_fails_only_the_media_request(payload, error, monkeypatc
     text.py_multimodal_data = {"mrope_config": {"mrope_position_deltas": torch.zeros(1, 1)}}
     executor = _make_admission_executor(model, [media, text])
 
-    assert PyExecutor._fetch_and_activate_new_requests(executor) == [text]
-    assert executor.active_requests == [text]
+    expected = [media, text] if error is None else [text]
+    assert PyExecutor._fetch_and_activate_new_requests(executor) == expected
+    assert executor.active_requests == expected
+    if error is None:
+        executor._handle_errors.assert_not_called()
+        return
     executor._handle_errors.assert_called_once()
     (message,), kwargs = executor._handle_errors.call_args
     assert error in message

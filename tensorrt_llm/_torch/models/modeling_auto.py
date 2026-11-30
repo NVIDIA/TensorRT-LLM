@@ -69,6 +69,12 @@ class AutoModelForCausalLM(Generic[TModel, TConfig]):
         target = config.modeling_v2_target
         specs = None if config.mm_encoder_only else getattr(
             target, "mm_encoders", None)
+        if specs is not None:
+            for encoder in mm_config.encoder_attention_backend:
+                if encoder not in specs:
+                    raise ValueError(
+                        f"Unknown encoder {encoder!r} for {target.__name__}; "
+                        f"available encoders: {sorted(specs)}")
         _validate_encoder_attention_backend_enabled(
             mm_config,
             config.pretrained_config,

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Construction, weight ownership and forward behavior of a V2 multimodal model."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +17,7 @@ from tensorrt_llm._torch.modeling_v2.multimodal import (
 )
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import ConsumableWeightsDict
 from tensorrt_llm._torch.pyexecutor.engine.multimodal import _validate_multimodal_input
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalItemMetadata,
@@ -38,6 +40,7 @@ class _TinyLlm(nn.Module):
         model_config.pretrained_config = self.config
         self.model = nn.Module()
         self.model.embed_tokens = nn.Embedding.from_pretrained(torch.arange(8.0)[:, None])
+        self.lm_head = self.model.embed_tokens
         self.multimodal_token_ids = torch.tensor([IMAGE_TOKEN], dtype=torch.int32)
 
     def forward(self, **kwargs):
@@ -151,6 +154,35 @@ def test_decoder_kv_layer_specs_reach_engine_config(monkeypatch: pytest.MonkeyPa
     model = _model()
     assert model.model_config is not model.llm.model_config
     assert model.model_config.kv_cache_layer_specs == specs
+
+
+@pytest.mark.parametrize("cached", [True, False], ids=["cached-bound", "scan-prompt"])
+def test_prompt_token_bound_uses_decoder_vocabulary(cached: bool) -> None:
+    model = _model()
+    vocab_size = model.lm_head.num_embeddings
+    for token, expected in (
+        (vocab_size - 1, nullcontext()),
+        (vocab_size, pytest.raises(ValueError, match="Token ID out of range")),
+    ):
+        request = LlmRequest(
+            request_id=1,
+            max_new_tokens=1,
+            input_tokens=[token],
+            sampling_config=SamplingConfig(1),
+            is_streaming=False,
+        )
+        if cached:
+            request.py_prompt_token_bound = token
+        with expected:
+            model.validate_request(request)
+
+
+def test_composite_refuses_a_modality_without_a_local_tower() -> None:
+    request = SimpleNamespace(
+        py_prompt_token_bound=0, py_multimodal_data={"image": {}, "audio": {}}
+    )
+    with pytest.raises(ValueError, match=r"No local multimodal encoder supports \['audio'\]"):
+        _model().validate_request(request)
 
 
 def test_attached_embeddings_require_encoder_prefill_disaggregation(monkeypatch):
