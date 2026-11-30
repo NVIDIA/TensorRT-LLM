@@ -1260,6 +1260,8 @@ def _make_v2_multimodal_scheduler(
 ):
     kv_allocated = {}
     manager = Mock(spec=KVCacheManagerV2)
+    manager.mapping = Mapping()
+    manager.has_cache_tier_below_gpu = True
     manager.context_replay_tokens.return_value = None
     manager.can_share_inflight_prefix = False
     manager.tokens_per_block = 10
