@@ -17,6 +17,10 @@ are built: its lookups load them. The plan, split-KV reduction and sparse top-k 
 k2q CSR extension the sparse prefill loads, need nothing from a call: they build with the
 variants of the first run in build mode. A variant, module or extension the package loads built
 ahead of time (``BUILD_MSA_AOT``, its ``_prebuilt``) is not built.
+
+In a KernelBuilder rehearsal the builds are queued and the run is itself such a replay: it
+compiles and launches nothing, and its outputs hold what a run over no keys gives, zeros and a
+maximum score of -inf.
 """
 
 from __future__ import annotations
@@ -71,7 +75,10 @@ def _k2q_csr_scope() -> str:
 _QUERY_LEN = DynamicSpec("qo_len", _query_len_buckets)
 # A variant or module takes 35-60 s to compile on GB300, which repays a worker.
 _SHARED = dict(
-    strategy=BuildStrategy.SHARED, share_scope=_cache_scope, use_build_pool_in_warmup=True
+    strategy=BuildStrategy.SHARED,
+    share_scope=_cache_scope,
+    use_build_pool_in_warmup=True,
+    use_build_pool_in_rehearsal=True,
 )
 # A call's query segment lengths.
 _CONFIG = BuildConfig((_QUERY_LEN,), **_SHARED)
@@ -81,7 +88,10 @@ _PROXY_CONFIG = BuildConfig((_QUERY_LEN, DynamicSpec("num_kv_splits", (1, 2))), 
 # The k2q CSR extension builds into PyTorch's extension directory: the ranks that share it
 # split the build.
 _K2Q_CONFIG = BuildConfig(
-    strategy=BuildStrategy.SHARED, share_scope=_k2q_csr_scope, use_build_pool_in_warmup=True
+    strategy=BuildStrategy.SHARED,
+    share_scope=_k2q_csr_scope,
+    use_build_pool_in_warmup=True,
+    use_build_pool_in_rehearsal=True,
 )
 # Plan options a replay does not pass through: it plans its own lengths and offsets, and a
 # swept split count.
@@ -219,7 +229,28 @@ class _Package:
                         self._list, q, k, v, plan_args, plan_options, num_kv_splits, run_options
                     ),
                 )
+        if builder.rehearsing():
+            return self._rehearse(q, k, v, plan_info, *args, **kwargs)
         return self.run_fn(q, k, v, plan_info, *args, **kwargs)
+
+    def _rehearse(self, q, k, v, plan_info, *args, **kwargs):
+        """The package's run with its variant and split-KV reduction stubbed; its outputs are set
+        to what a run over no keys gives: zeros and a maximum score of -inf."""
+        _replay.found = {}
+        try:
+            result = self.run_fn(q, k, v, plan_info, *args, **kwargs)
+        finally:
+            _replay.found = None
+        out, max_score = result if isinstance(result, tuple) else (result, None)
+        for tensor, value in (
+            (out, 0.0),
+            (kwargs.get("out"), 0.0),
+            (max_score, float("-inf")),
+            (kwargs.get("max_score"), float("-inf")),
+        ):
+            if isinstance(tensor, torch.Tensor):
+                tensor.fill_(value)
+        return result
 
     def _list(
         self, q, k, v, plan_args, plan_options, num_kv_splits, run_options, shapes

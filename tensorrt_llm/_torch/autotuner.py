@@ -39,8 +39,8 @@ from cuda.bindings import driver
 
 import tensorrt_llm
 from tensorrt_llm import _jit_share as jit_share
-from tensorrt_llm._torch.build_pool import (FAILED, REFUSED, Build, BuildPool,
-                                            BuildStrategy)
+from tensorrt_llm._torch.build_pool import (BUILT, FAILED, REFUSED, Build,
+                                            BuildPool, BuildStrategy)
 from tensorrt_llm._torch.distributed import Distributed
 from tensorrt_llm._torch.modules.multi_stream_utils import no_eager_forks
 from tensorrt_llm._torch.nccl_window_graph import (
@@ -185,6 +185,10 @@ class TuningConfig:
             (``TunableRunner.build``; tensorrt_llm._torch.build_pool), then profiles. For ops whose
             builds are long enough to repay a worker. The runners and tactics must pickle and must
             not be collective. Warmups without a build pass build as without it.
+        use_build_pool_in_rehearsal (bool): In a rehearsal (the warmup's forwards on dummy weights,
+            beside the checkpoint load), queue every (profile, runner, tactic) build of the op on
+            the build pool's worker processes. The warmup's tuning then finds the kernels built.
+            The runners and tactics must pickle and must not be collective.
     """
     dynamic_tensor_specs: Tuple[DynamicTensorSpec, ...] = ()
     constraint_specs: Tuple[ConstraintSpec, ...] = ()
@@ -198,6 +202,7 @@ class TuningConfig:
     build_strategy: BuildStrategy = BuildStrategy.PER_RANK
     cold_l2_flush_bytes: int = 0
     use_build_pool_in_warmup: bool = False
+    use_build_pool_in_rehearsal: bool = False
 
 
 @dataclass(frozen=True)
@@ -492,6 +497,25 @@ def _build_in_worker(runner: "TunableRunner", tactic: Any, specs: List[Any],
             runner(tensors, tactic=-1, do_preparation=True, **made)
         runner.build(tensors, tactic=tactic, **made)
         torch.cuda.synchronize()
+
+
+@contextlib.contextmanager
+def build_kernels():
+    """The autotuner's build state, for forwards whose outputs are discarded: a rehearsal's.
+
+    An op that tunes has three states: it tunes inside ``autotune()``, it builds here, and
+    otherwise it runs its tuned tactic. Here ``choose_one`` queues the builds of every profile,
+    runner and tactic the op's tuning would time (``AutoTuner._rehearse_builds``), times none,
+    and returns the tactic the op would run now; an op whose builds it queued may return zeros of
+    its output's shape instead of running. ``AutoTuner.join_builds`` waits for the builds.
+    """
+    autotuner = AutoTuner.get()
+    old_mode = autotuner.is_build_mode
+    autotuner.is_build_mode = True
+    try:
+        yield
+    finally:
+        autotuner.is_build_mode = old_mode
 
 
 @contextlib.contextmanager
@@ -1265,6 +1289,11 @@ class AutoTuner:
         # The build keys of the tune-mode builds asked of the rank's worker processes.
         self._pool_build_keys: set[str] = set()
         self.is_tuning_mode = False
+        # The build state (build_kernels): the choose_one calls that queued their builds, and
+        # the batches of builds the workers still make.
+        self.is_build_mode = False
+        self._build_calls: set[Tuple] = set()
+        self._build_batches: List[Tuple[str, Any, int]] = []
         self.skip_dynamic_tuning_buckets = False
         # nvMatmulHeuristics guidance for CuTe DSL GEMM/BMM runners; None
         # profiles their full tactic space.
@@ -1475,6 +1504,19 @@ class AutoTuner:
             })
 
         input_shapes = tuple(self._get_input_sizes(inputs))
+
+        if self.is_build_mode:
+            # Build what the tuning would time, and return what the op runs now. Nothing is
+            # profiled or cached, and no rank waits for another.
+            self._rehearse_builds(custom_op, runners, tuning_config, inputs,
+                                  **kwargs)
+            _, best_runner_id, best_tactic, _ = self.profiling_cache.search_cache(
+                custom_op,
+                runners,
+                input_shapes,
+                tuning_config,
+                apply_map_to_tuning_buckets=True)
+            return (runners[best_runner_id], best_tactic)
 
         # For ops opted out of the persistent cache (e.g. JIT-driven
         # kernels whose "tuning" triggers compilation as a side effect),
@@ -1755,6 +1797,40 @@ class AutoTuner:
             "do_preparation" in inspect.signature(r.forward).parameters
             for r in runners
         ]
+        chosen, specs, sweep, n_items = self._pool_items(
+            custom_op, runners, pending, inputs, tuning_config, keep_values,
+            share_builds, **kwargs)
+        if not n_items:
+            return True
+        builds = [
+            Build("tensorrt_llm._torch.autotuner:_build_in_worker",
+                  (runners[r], tactic, specs[i], kwarg_specs, prepares[r]),
+                  families[r]) for _, i, r, tactic in chosen
+        ]
+        claimed = [k for k, *_ in chosen]
+        begin = time.perf_counter()
+        # Each item ends, built or left to the profiling, for the ranks that wait for it.
+        results = pool.build(builds,
+                             on_done=(lambda j, _: sweep.done(claimed[j]))
+                             if sweep is not None else None)
+        failed = sum(result.status == FAILED for result in results)
+        refused = sum(result.status == REFUSED for result in results)
+        self._debug_logger(
+            f"[Autotuner] {custom_op}: {len(builds) - refused} of {n_items} (profile, "
+            f"runner, tactic) items of {len(pending)} profiles built in worker processes "
+            f"({failed} failed, {refused} left to profiling) in "
+            f"{time.perf_counter() - begin:.1f}s")
+        return True
+
+    def _pool_items(self, custom_op: str, runners: List[TunableRunner],
+                    pending: List[OptimizationProfile],
+                    inputs: List[torch.Tensor], tuning_config: TuningConfig,
+                    keep_values: bool, share_builds: bool, **kwargs):
+        """The (profile, runner, tactic) items of ``pending`` that this rank builds ahead: those
+        one per build key not asked for before, and, with shared
+        builds, those this rank claims. Returns them as ``(k, i, r, tactic)`` (``k`` the item's
+        index in the sweep, ``i`` its profile's), the specs of each profile's inputs, the sweep
+        (None without shared builds) and its number of items."""
         items = []
         specs: Dict[int, List[Any]] = {}
         for i, p in enumerate(pending):
@@ -1766,14 +1842,14 @@ class AutoTuner:
                                  tensors, p, **kwargs))
             del tensors
         if not items:
-            return True
+            return [], specs, None, 0
         sweep = (jit_share.SharedSweep(
             repr((custom_op, [p.get_opt_shapes() for p in pending],
                   items))) if share_builds else None)
         start = int(jit_share.start_fraction() *
                     len(items)) if share_builds else 0
         order = list(range(start, len(items))) + list(range(start))
-        builds, claimed = [], []
+        chosen = []
         for k in order:
             i, r, tactic = items[k]
             runner = runners[r]
@@ -1785,24 +1861,103 @@ class AutoTuner:
             if sweep is not None and not sweep.claim(k):
                 continue
             self._pool_build_keys.add(key)
-            builds.append(
-                Build("tensorrt_llm._torch.autotuner:_build_in_worker",
-                      (runner, tactic, specs[i], kwarg_specs, prepares[r]),
-                      families[r]))
-            claimed.append(k)
-        begin = time.perf_counter()
-        # Each item ends, built or left to the profiling, for the ranks that wait for it.
-        results = pool.build(builds,
-                             on_done=(lambda j, _: sweep.done(claimed[j]))
-                             if sweep is not None else None)
-        failed = sum(result.status == FAILED for result in results)
-        refused = sum(result.status == REFUSED for result in results)
+            chosen.append((k, i, r, tactic))
+        return chosen, specs, sweep, len(items)
+
+    def _rehearse_builds(self, custom_op: str, runners: List[TunableRunner],
+                         tuning_config: TuningConfig,
+                         inputs: List[torch.Tensor], **kwargs) -> None:
+        """In the build state, queue on the worker processes the builds of every (profile,
+        runner, tactic) the op's tuning would time for ``inputs`` and the cache lacks, and return
+        at once; for an op that sets ``use_build_pool_in_rehearsal`` and whose runners are not
+        collective (MERGE), while workers take builds.
+
+        Builds that do not go to a worker are left to the warmup's tuning. The builds hold specs
+        of the inputs, not the inputs. :meth:`join_builds` waits for them. A call with the
+        runners and input shapes of an earlier one returns at once.
+        """
+        pool = BuildPool.get()
+        if (not tuning_config.use_build_pool_in_rehearsal
+                or tuning_config.distributed_tuning_strategy
+                == DistributedTuningStrategy.MERGE or not pool.accepting()):
+            return
+        runner_ids = tuple((type(runner).__name__, str(runner.unique_id()))
+                           for runner in runners)
+        call = (custom_op, runner_ids, tuple(self._get_input_sizes(inputs)),
+                tuple(getattr(t, "dtype", None) for t in inputs))
+        if call in self._build_calls:
+            return
+        self._build_calls.add(call)
+        families = [
+            f"{custom_op}|{type(runner).__name__}" for runner in runners
+        ]
+        keep_values = not all(r.builds_from_shapes for r in runners)
+        kwarg_specs = {
+            k: _TensorSpec.of(v, keep_values)
+            for k, v in kwargs.items()
+        }
+        if not all(pool.takes((runner, kwarg_specs)) for runner in runners):
+            # They do not go to a worker: the warmup's tuning builds them.
+            return
+        pending = [
+            p for p in self._optimization_profiles(tuning_config, inputs)
+            if not self.profiling_cache.search_cache(
+                custom_op,
+                runners,
+                p.get_opt_shapes(),
+                tuning_config,
+                apply_map_to_tuning_buckets=False)[0]
+        ]
+        if not pending:
+            return
+        prepares = [
+            "do_preparation" in inspect.signature(r.forward).parameters
+            for r in runners
+        ]
+        share_builds = (tuning_config.build_strategy is BuildStrategy.SHARED
+                        and jit_share.enabled())
+        with torch.inference_mode():
+            chosen, specs, sweep, n_items = self._pool_items(
+                custom_op, runners, pending, inputs, tuning_config, keep_values,
+                share_builds, **kwargs)
+        builds = [
+            Build("tensorrt_llm._torch.autotuner:_build_in_worker",
+                  (runners[r], tactic, specs[i], kwarg_specs, prepares[r]),
+                  families[r]) for _, i, r, tactic in chosen
+        ]
+        claimed = [k for k, *_ in chosen]
+        if builds:
+            batch = pool.submit(builds,
+                                on_done=(lambda j, _: sweep.done(claimed[j]))
+                                if sweep is not None else None)
+            self._build_batches.append((custom_op, batch, len(builds)))
         self._debug_logger(
-            f"[Autotuner] {custom_op}: {len(builds) - refused} of {len(items)} (profile, "
-            f"runner, tactic) items of {len(pending)} profiles built in worker processes "
-            f"({failed} failed, {refused} left to profiling) in "
-            f"{time.perf_counter() - begin:.1f}s")
-        return True
+            f"[Autotuner] {custom_op}: of {n_items} (profile, runner, tactic) items of "
+            f"{len(pending)} profiles, {len(builds)} queued for worker processes"
+        )
+
+    def join_builds(self, wait: bool = True) -> Dict[str, int]:
+        """Wait for the builds the build state queued for the worker processes, and return how
+        many ended each way; with ``wait`` False, forget them (a rehearsal that failed). The
+        next build state queues every call again."""
+        batches, self._build_batches = self._build_batches, []
+        self._build_calls.clear()
+        if not wait:
+            return {}
+        counts: Counter = Counter()
+        for custom_op, batch, size in batches:
+            op_counts = Counter(result.status for result in batch.wait())
+            counts.update(op_counts)
+            self._debug_logger(
+                f"[Autotuner] {custom_op}: {op_counts[BUILT]} of {size} builds made in "
+                f"worker processes ahead ({op_counts[FAILED]} failed, "
+                f"{op_counts[REFUSED]} left to the tuning)")
+        if batches:
+            logger.info(
+                f"[Autotuner] the build state's {sum(counts.values())} worker builds: "
+                f"{counts[BUILT]} built, {counts[FAILED]} failed, {counts[REFUSED]} left to "
+                "the tuning")
+        return dict(counts)
 
     def _build_across_ranks(self, custom_op: str, runners: List[TunableRunner],
                             profiles: List[OptimizationProfile],
