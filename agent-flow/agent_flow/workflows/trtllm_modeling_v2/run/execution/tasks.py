@@ -152,6 +152,7 @@ class ExecutionStage:
             stage_notes=self._take_stage_notes,
             narrow=getattr(self.workflow, "_narrowed", None),
             holds=getattr(self.workflow, "_verdict_holds", None),
+            judge_digest=getattr(self.workflow, "_judge_digest", None),
         )
         self._own_paths = self._target_paths()
         orchestrator = GraphOrchestrator(
@@ -202,11 +203,13 @@ class ExecutionStage:
             if gate is not None:
                 gate.side_limit = None
         marker = self.workflow._target_marker()
+        judge_fn = getattr(self.workflow, "_judge_digest", None)
         evaluation = contract_mod.evaluate(
             contract,
             self.workflow._contract_status(),
             marker=marker,
             holds=getattr(self.workflow, "_verdict_holds", None),
+            judge_digest=(lambda c: judge_fn(c)) if judge_fn is not None else None,
         )
         self.workflow.journal.section(
             f"execution stage: {verdict}",
@@ -682,6 +685,12 @@ class ExecutionStage:
                             "judging file modified",
                             f"{task.id}: commit(s) modified extra-check file(s): "
                             f"{', '.join(edited_judges)}",
+                        )
+                        deliver.record_judge_edit(
+                            self.workflow.workspace,
+                            task.id,
+                            edited_judges,
+                            tip=integration.integrated_tip(task.id),
                         )
                 integration.close(task.id)
                 # How many commits went in: the receipt lists them.

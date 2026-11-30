@@ -127,7 +127,7 @@ def _late(signum, frame):  # noqa: ARG001
     raise SystemExit("the timeout was up before the benchmark ended")
 
 
-def score(url: str, model: str, name: str, arguments: list[str]) -> None:
+def score(url: str, model: str, name: str, arguments: list[str]) -> float | None:
     """``trtllm-eval``'s command of benchmark ``name``, its ``LLM`` the endpoint at ``url``."""
     from tensorrt_llm.commands.eval import main as trtllm_eval
     from tensorrt_llm.llmapi.tokenizer import load_hf_tokenizer
@@ -135,7 +135,14 @@ def score(url: str, model: str, name: str, arguments: list[str]) -> None:
 
     logger.set_level("info")  # as `trtllm-eval` sets it: the scores are logged
     llm = EndpointLLM(url, model, load_hf_tokenizer(model))
-    trtllm_eval.commands[name].main(args=arguments, prog_name=name, obj=llm, standalone_mode=False)
+    returned = trtllm_eval.commands[name].main(
+        args=arguments, prog_name=name, obj=llm, standalone_mode=False
+    )
+    return (
+        float(returned)
+        if isinstance(returned, (int, float)) and not isinstance(returned, bool)
+        else None
+    )
 
 
 def run(options: argparse.Namespace) -> int:
@@ -186,7 +193,11 @@ def run(options: argparse.Namespace) -> int:
         proxy = runtime.start_server(argv, directory / "proxy.log", env)
         report.update(started=True, url="http://" + healthy("proxy"))
         signal.alarm(int(left()))
-        score(report["url"], options.model, *options.benchmark[:1], options.benchmark[1:])
+        measured = score(
+            report["url"], options.model, *options.benchmark[:1], options.benchmark[1:]
+        )
+        if measured is not None:
+            report["score"] = measured
     except SystemExit as exc:
         if not isinstance(exc.code, str):
             raise  # a signal, not a server: see runtime._terminate

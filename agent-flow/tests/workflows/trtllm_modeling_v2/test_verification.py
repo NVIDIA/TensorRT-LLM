@@ -872,6 +872,213 @@ def test_preflight_checks_sparse_topk_exceeded_precondition(tmp_path):
     )
     preflight.check_tests(data, 4, family=FAMILY, target_rel=TARGET)
 
+    # Variant-level llm_api_options.sparse_attention_config.index_topk also satisfies preflight.
+    (ckpt / "config.json").write_text(json.dumps({"architectures": ["Qwen2ForCausalLM"]}))
+    vspec = _spec(
+        tmp_path,
+        {"sparse_v": {"e2e": {"datasets": ["gsm8k"], "extra_checks": [SPARSE]}}},
+    )
+    vspec["checkpoint_path"] = str(ckpt)
+    vspec["variants"] = {
+        "sparse_v": {
+            "unit": "core",
+            "llm_api_options": {"sparse_attention_config": {"index_topk": 2048}},
+        }
+    }
+    vdata = _load(tmp_path, vspec)
+    preflight.check_tests(vdata, 4, family=FAMILY, target_rel=TARGET)
+
+
+def test_editing_extra_checks_invalidates_prior_pass_and_survives_revert_in_audit(tmp_path):
+    from agent_flow.workflows.trtllm_modeling_v2.run.validation.completion import (
+        extra_checks_audit_check,
+        record_judge_edit,
+    )
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    identity = {
+        "GIT_AUTHOR_NAME": "Run",
+        "GIT_AUTHOR_EMAIL": "run@example.com",
+        "GIT_COMMITTER_NAME": "Run",
+        "GIT_COMMITTER_EMAIL": "run@example.com",
+    }
+    target_extra, shared_extra = e2e.extra_check_files(FAMILY, TARGET)
+    shared = repo / shared_extra
+    shared.parent.mkdir(parents=True, exist_ok=True)
+    shared.write_text("def sparse_topk_exceeded(r):\n    return 'v1'\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", shared_extra], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-q", "-s", "-m", "base"], check=True, env=identity
+    )
+    base_sha = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+
+    check_plain = contract_mod.Check("core", "e2e", "tep4", contract_mod.STAGE_LANDING, scores=True)
+    check_sparse = contract_mod.Check(
+        "core",
+        "sparse_long",
+        "tep4",
+        contract_mod.STAGE_LANDING,
+        scores=True,
+        extra_checks=(SPARSE,),
+    )
+    contract = contract_mod.Contract(checks=(check_plain, check_sparse), confirm="core:e2e@tep4")
+    status = contract_mod.ContractStatus.load(tmp_path / "ws")
+
+    def judge_at(c, rev=None):
+        return e2e.extra_checks_digest(repo, FAMILY, TARGET, c.extra_checks, commit=rev)
+
+    # Both checks pass at base_sha (v1).
+    v1_digest = judge_at(check_sparse, base_sha)
+    status.record(
+        "core", SimpleNamespace(name="e2e", member="tep4", passed=True, detail="ok"), marker="m1"
+    )
+    status.record(
+        "core",
+        SimpleNamespace(name="sparse_long", member="tep4", passed=True, detail="ok"),
+        marker="m1",
+        judge_digest=v1_digest,
+    )
+    ev1 = contract_mod.evaluate(contract, status, marker="m1", judge_digest=lambda c: judge_at(c))
+    assert ev1.holds
+
+    # Commit B modifies _extra_checks.py; only core:e2e passes at m2.
+    shared.write_text("def sparse_topk_exceeded(r):\n    assert False\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", shared_extra], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-q", "-s", "-m", "tighten"], check=True, env=identity
+    )
+    record_judge_edit(tmp_path / "ws", "t1", [shared_extra])
+    status.record(
+        "core", SimpleNamespace(name="e2e", member="tep4", passed=True, detail="ok"), marker="m2"
+    )
+
+    # Even though sparse_long previously PASSED and core:e2e passed at m2, sparse_long is now MISSING!
+    ev2 = contract_mod.evaluate(contract, status, marker="m2", judge_digest=lambda c: judge_at(c))
+    assert not ev2.holds
+    assert [c.key for c in ev2.missing] == ["core:sparse_long@tep4"]
+
+    # Even if a later commit reverts _extra_checks.py back to v1, audit still flags it!
+    shared.write_text("def sparse_topk_exceeded(r):\n    return 'v1'\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", shared_extra], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-q", "-s", "-m", "revert"], check=True, env=identity
+    )
+    audit = extra_checks_audit_check(
+        repo, FAMILY, TARGET, CommitPolicy(base_ref=base_sha), workspace=tmp_path / "ws"
+    )
+    assert audit is not None and audit.passed
+    assert "WARNING" in audit.detail and shared_extra in audit.detail
+    assert "reverted before HEAD" in audit.detail
+
+
+def test_answered_by_does_not_reuse_superset_for_subset_with_extra_checks(tmp_path):
+    spec = _spec(
+        tmp_path,
+        {
+            "core": {
+                "short_sparse": {
+                    "purpose": "short dataset with extra check",
+                    "datasets": ["gsm8k"],
+                    "extra_checks": [SPARSE],
+                    "members": "tep4",
+                },
+                "long_sparse": {
+                    "purpose": "superset dataset with same extra check",
+                    "datasets": ["gsm8k", "longbench_v2"],
+                    "extra_checks": [SPARSE],
+                    "members": "tep4",
+                },
+            }
+        },
+    )
+    data = _load(tmp_path, spec)
+    checks = _contract(data)
+    assert checks["core:short_sparse@tep4"].answered_by == ""
+
+
+def test_bare_disagg_pytest_respects_session_gpus_per_node_for_wide_and_narrow_members(tmp_path):
+    # Wide tep8 on 4-GPU sessions splits into 2 nodes x 4 devices (passes placement check).
+    spec = _spec(
+        tmp_path,
+        {"disagg": {"e2e": {"pytest": "tests/integration/defs/accuracy/test_disagg.py::test_x"}}},
+        features=["disagg"],
+        members=["tep8"],
+    )
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    spec["environment"] = {
+        "kind": "session_spool",
+        "python": "/usr/bin/python3",
+        "spool": str(spool),
+        "step_args": ["--container-image=/img.sqsh", "--container-name=c"],
+        "sessions": [
+            {"name": "g", "spool": str(spool), "role": "gates", "nodes": 2, "gpus_per_node": 4}
+        ],
+        "env": {"TMPDIR": "/scratch/tmp", "CLAUDE_CODE_TMPDIR": "/scratch/tmp"},
+    }
+    data = _load(tmp_path, spec)
+    tests = {(t.feature, t.name): t for t in contract_mod.run_tests(data, world_size=8)}
+    disagg_test = tests[("disagg", "e2e")]
+    assert not disagg_test.whole_model
+    assert disagg_test.devices == 4 and disagg_test.gang_nodes == 2
+    assert preflight.check_disagg_placement(data, 8)
+
+    # Narrow tp1 on 4-GPU node reserves 2 devices for context + generation engines.
+    spec2 = _spec(
+        tmp_path,
+        {"disagg": {"e2e": {"pytest": "tests/integration/defs/accuracy/test_disagg.py::test_x"}}},
+        features=["disagg"],
+        members=["tp1"],
+    )
+    spec2["environment"]["gpus_per_node"] = 4
+    data2 = _load(tmp_path, spec2)
+    t2 = {(t.feature, t.name): t for t in contract_mod.run_tests(data2, world_size=1)}[
+        ("disagg", "e2e")
+    ]
+    assert not t2.whole_model and t2.devices == 2 and t2.gang_nodes == 1
+
+
+def test_reference_lookup_first_match_and_extra_acc_spec_propagation(tmp_path):
+    from agent_flow.workflows.trtllm_modeling_v2.checks import accuracy as accuracy_mod
+
+    refs = tmp_path / "tests" / "integration" / "defs" / "accuracy" / "references"
+    refs.mkdir(parents=True)
+    # First-match behavior matching accuracy_core (e.g. Nemotron-Super-V3 duplicate 5-key rows).
+    (refs / "gsm8k.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "nvidia/Nemotron-Super-V3": [
+                    {"quant_algo": "NVFP4", "kv_cache_quant_algo": "FP8", "accuracy": 91.5},
+                    {
+                        "quant_algo": "NVFP4",
+                        "kv_cache_quant_algo": "FP8",
+                        "mtp_enabled": True,
+                        "accuracy": 90.0,
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    row = accuracy_mod.load_reference_entry(
+        refs / "gsm8k.yaml",
+        "nvidia/Nemotron-Super-V3",
+        discriminators={"quant_algo": "NVFP4", "kv_cache_quant_algo": "FP8"},
+    )
+    assert row["accuracy"] == 91.5
+
+    # extra_acc_spec in accuracy.discriminators is written into the e2e benchmark dataset.
+    spec = _spec(tmp_path)
+    spec["accuracy"]["discriminators"] = {"quant_algo": "FP8", "extra_acc_spec": "h20"}
+    data = _load(tmp_path, spec)
+    case = e2e.build_case(_environment(), data, _test(data, "core", "e2e"), "tep4", [])
+    bench = next(d for d in case["datasets"] if d["kind"] == "benchmark")
+    assert bench["extra_acc_spec"] == "h20"
+
 
 def test_gate_cli_disagg_receives_staged_dataset(tmp_path, monkeypatch):
     from agent_flow.workflows.trtllm_modeling_v2.checks import disagg as disagg_mod

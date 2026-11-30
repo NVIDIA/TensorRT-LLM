@@ -103,6 +103,8 @@ def write(workflow, log) -> list[str]:
         )
         print_message(f"[bold yellow]⚠ e2e test: {escape_markup(note)}[/bold yellow]", log)
     if workflow.dry_run:
+        if note and getattr(workflow, "journal", None) is not None:
+            workflow.journal.event("e2e test (dry-run)", note)
         print_message(
             f"[bold cyan]→ --dry-run: the run would write {len(document['cases'])} e2e case(s) "
             f"to {escape_markup(paths[1])}[/bold cyan]",

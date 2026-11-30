@@ -245,12 +245,13 @@ def test_the_specs_of_the_real_cases_load_and_size_their_checks_jobs(
     assert disagg.job_span(task, boot_test, wide) == ((4, True) if wide > 1 else (1, False))
     assert preflight.check_disagg_placement(task, 4) == []
     # A stated deployment reads the staged data of its own benchmark.
+    from agent_flow.workflows.trtllm_modeling_v2.checks import gate_cli
+
     staged = {"gsm8k": "/staged/gsm8k", "mmlu": "/staged/mmlu"}
     monkeypatch.setattr(datasets, "status", lambda workspace: staged)
     monkeypatch.setattr(datasets, "wait", lambda workspace, name: staged[name])
-    runner.workspace = tmp_path
     mmlu_test = replace(disagg_test, datasets=("mmlu",))
-    given = runner._with_dataset(task, "disagg", mmlu_test)
+    given = gate_cli.with_staged_dataset(tmp_path, task, mmlu_test)
     assert given["accuracy"]["dataset_path"] == "/staged/mmlu"
 
 
@@ -540,7 +541,7 @@ def test_a_deployment_on_one_node_is_served_and_scored_with_no_lead_and_no_step(
     # Its side's file with the gate's mode.
     config = yaml.safe_load((directory / "options.gen.yaml").read_text())
     assert config == dict(tensor_parallel_size=2, moe_expert_parallel_size=2, modeling_v2="require")
-    assert "--servers ctx0,gen0 --timeout 120 gsm8k'" in client
+    assert "--servers ctx0,gen0 --timeout 120 gsm8k --num_samples 1319'" in client
     # The unit's protocol reaches the evaluator as trtllm-eval's flags; the score is the last
     # lm-eval line, the average.
     turns = {
@@ -1028,6 +1029,7 @@ def test_verification_unifies_custom_disagg_deployments_gang_pytests_and_serve(s
         test=alt_test,
     )
     assert res.passed and res.reference == 72.0 and res.name == "alt_mmlu", res.detail
+    assert res.samples == 16
     client = _lines(tmp_path / "gates" / "alt_mmlu.disagg.tep4")[-1]
     assert " mmlu --apply_chat_template --num_samples 16'" in client
     # Custom gang pytest has nodes=2 and lead=False.

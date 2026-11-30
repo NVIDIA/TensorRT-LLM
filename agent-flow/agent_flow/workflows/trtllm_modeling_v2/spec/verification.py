@@ -159,7 +159,7 @@ DEFAULT_BENCHMARK = "gsm8k"
 #: The benchmarks, by their ``accuracy_core`` dataset name (the stem of their
 #: ``references/<name>.yaml``), and their ``accuracy_core`` task.
 BENCHMARKS: dict[str, str] = {
-    DEFAULT_BENCHMARK: "GSM8K",
+    "gsm8k": "GSM8K",
     "mmlu": "MMLU",
     "gpqa_diamond": "GPQADiamond",
     "mmmu": "MMMU",
@@ -181,7 +181,7 @@ DATASET_REF_MINUTES: dict[str, float] = {
     DATASET_ACCEPTANCE: 2.0,
     "json_mode_eval": 2.0,
     "cnn_dailymail": 3.0,
-    DEFAULT_BENCHMARK: 6.0,
+    "gsm8k": 6.0,
     "mmlu": 10.0,
     "mmmu": 12.0,
     "passkey_retrieval_64k": 8.0,
@@ -473,7 +473,13 @@ def _with_fields(base: Test, entry: Mapping[str, Any], *, per_node: int = 0) -> 
             if base.runner == RUN_DISAGG and not base.devices and base.members:
                 width = _member_width(base.members[0])
                 if width:
-                    default_devices = min(width, per_node) if per_node else width
+                    if per_node and width > per_node:
+                        fields["gang_nodes"] = -(-width // per_node)
+                        default_devices = per_node
+                    elif per_node:
+                        default_devices = min(2 * width, per_node)
+                    else:
+                        default_devices = width
             fields["devices"] = fields.get("devices") or default_devices
     if entry.get("prompt") is not None:
         fields["prompt"] = str(entry["prompt"])
@@ -503,8 +509,17 @@ def apply(flow: list[Test], data: Mapping[str, Any]) -> list[Test]:
     """
     declared_entries = entries(data)
     env = data.get("environment") or {}
-    raw_per_node = env.get("gpus_per_node") if isinstance(env, Mapping) else None
-    per_node = int(raw_per_node) if isinstance(raw_per_node, int) and raw_per_node > 0 else 0
+    sizes: list[int] = []
+    if isinstance(env, Mapping):
+        top_gpn = env.get("gpus_per_node")
+        if isinstance(top_gpn, int) and not isinstance(top_gpn, bool) and top_gpn > 0:
+            sizes.append(top_gpn)
+        for session in env.get("sessions") or ():
+            if isinstance(session, Mapping):
+                sg = session.get("gpus_per_node")
+                if isinstance(sg, int) and not isinstance(sg, bool) and sg > 0:
+                    sizes.append(sg)
+    per_node = max(sizes) if sizes else 0
     out: list[Test] = []
     for test in flow:
         entry = declared_entries.get((test.feature, test.name))

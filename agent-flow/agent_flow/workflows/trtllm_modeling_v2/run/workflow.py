@@ -670,6 +670,21 @@ class TrtllmModelingV2Workflow:
         marker = self._commit_marker(commits.pop(), reads)
         return (ident, marker) if marker else ("", "")
 
+    def _judge_digest(self, check: contract_mod.Check, commit: str | None = None) -> str:
+        """Content digest of the extra-check files judging ``check`` at ``commit`` (or HEAD)."""
+        if not check.extra_checks:
+            return ""
+        preflight = getattr(self, "_preflight", None)
+        if preflight is None or not getattr(preflight, "target_rel", ""):
+            return ""
+        repo = str(self.task_data.get("trtllm_repo_path") or "")
+        if not repo:
+            return ""
+        rev = commit or self._head() or None
+        return e2e.extra_checks_digest(
+            repo, preflight.family, preflight.target_rel, check.extra_checks, commit=rev
+        )
+
     def _verdict_holds(self, verdict: contract_mod.Verdict, workspace: Path | None = None) -> bool:
         """Whether ``verdict`` holds on the target as it is.
 

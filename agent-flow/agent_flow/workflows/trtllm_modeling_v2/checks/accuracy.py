@@ -138,28 +138,31 @@ def load_reference_entry(
         )
 
     wanted = {k: v for k, v in (discriminators or {}).items() if v is not None}
-    keys = tuple(dict.fromkeys((*DISCRIMINATOR_KEYS, *wanted)))
-    expected = _row_discriminators(wanted, keys)
+    unknown = sorted(set(wanted) - set(DISCRIMINATOR_KEYS))
+    if unknown:
+        raise KeyError(
+            f"{path}:{model_key}: accuracy_core only matches discriminator keys "
+            f"{list(DISCRIMINATOR_KEYS)}, not {unknown}"
+        )
+    expected = _row_discriminators(wanted, DISCRIMINATOR_KEYS)
     entries = data[model_key] or []
     matches = [
         dict(entry)
         for entry in entries
-        if isinstance(entry, dict) and _row_discriminators(entry, keys) == expected
+        if isinstance(entry, dict) and _row_discriminators(entry, DISCRIMINATOR_KEYS) == expected
     ]
 
     if not matches:
         available = [
-            {k: v for k, v in e.items() if k in keys} for e in entries if isinstance(e, dict)
+            {k: v for k, v in e.items() if k in DISCRIMINATOR_KEYS}
+            for e in entries
+            if isinstance(e, dict)
         ]
         raise KeyError(
             f"{path}:{model_key} has no entry matching {wanted or '{}'}. Available "
             f"discriminator sets: {available}"
         )
-    if len(matches) > 1:
-        raise KeyError(
-            f"{path}:{model_key} has {len(matches)} entries matching {wanted or '{}'}; "
-            f"the anchor must be unambiguous"
-        )
+    # Match accuracy_core.get_hypothesis_testing_params: first matching row in file order wins.
     return matches[0]
 
 

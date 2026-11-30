@@ -184,6 +184,8 @@ class Services:
     #: Whether a verdict recorded on another state of the target holds on it as it
     #: is now: what it read of the tree is unchanged.
     holds: Callable[[contract_mod.Verdict], bool] | None = None
+    #: Content digest of the extra-check files judging a check at a commit (None = current tree).
+    judge_digest: Callable[[contract_mod.Check, str | None], str] | None = None
 
 
 #: What a ``check`` task ends with once its checks are in; no worker writes it.
@@ -554,6 +556,9 @@ class GraphOrchestrator:
                 self._owed.add(key)
                 self._claims[key] = self._claims.get(key, 0) + 1
 
+    def _judge(self, check: contract_mod.Check, commit: str | None = None) -> str:
+        return self.s.judge_digest(check, commit) if self.s.judge_digest is not None else ""
+
     def _run_check_once(
         self, check: contract_mod.Check, answer: contract_mod.Check | None = None
     ) -> bool:
@@ -562,9 +567,10 @@ class GraphOrchestrator:
         with self._status_lock:
             claims = self._claims.get(check.key, 0)
         marker = self.s.marker()
+        judge_fn = (lambda c: self._judge(c)) if self.s.judge_digest is not None else None
         with self._status_lock:
             here = bool(marker) and contract_mod.passed_here(
-                self.contract, self.status, check, marker, self.s.holds
+                self.contract, self.status, check, marker, self.s.holds, judge_fn
             )
             if here and self._claims.get(check.key, 0) == claims:
                 self._owed.discard(check.key)
@@ -574,8 +580,22 @@ class GraphOrchestrator:
             return True
         result = self.s.check(check)
         reads = self.s.narrow(result) if self.s.narrow is not None else ("", "")
+        imported = {str(c) for c in getattr(result, "imported", ()) or () if c}
+        measured_commit = (
+            next(iter(imported))
+            if len(imported) == 1
+            else (str(getattr(result, "tree_state", "") or "") or None)
+        )
+        judge = self._judge(check, measured_commit) if check.extra_checks else ""
         with self._status_lock:
-            self.status.record(check.unit, result, marker=marker, inputs=check.inputs, reads=reads)
+            self.status.record(
+                check.unit,
+                result,
+                marker=marker,
+                inputs=check.inputs,
+                reads=reads,
+                judge_digest=judge,
+            )
             if self._claims.get(check.key, 0) == claims:
                 self._owed.discard(check.key)
         return bool(result.passed)
@@ -588,6 +608,7 @@ class GraphOrchestrator:
         The verdict is ``answer``'s, under its name: the same state of the target,
         the same files read, the same score.
         """
+        cur_judge = self._judge(check) if check.extra_checks else ""
         with self._status_lock:
             verdict = contract_mod.verdict_on(self.status, answer.key, marker, self.s.holds)
             if (
@@ -595,6 +616,7 @@ class GraphOrchestrator:
                 or verdict is None
                 or not verdict.passed
                 or (verdict.inputs and answer.inputs and verdict.inputs != answer.inputs)
+                or (cur_judge and verdict.judge_digest != cur_judge)
             ):
                 return False
             said = SimpleNamespace(
@@ -608,7 +630,14 @@ class GraphOrchestrator:
                 measured=verdict.measured if check.scores else None,
             )
             reads = (verdict.reads, verdict.reads_marker)
-            self.status.record(check.unit, said, marker=marker, inputs=check.inputs, reads=reads)
+            self.status.record(
+                check.unit,
+                said,
+                marker=marker,
+                inputs=check.inputs,
+                reads=reads,
+                judge_digest=verdict.judge_digest,
+            )
             if self._claims.get(check.key, 0) == claims:
                 self._owed.discard(check.key)
         self.s.log(f"[check] {check.key}: answered by {answer.key}'s pass on this tree")
@@ -704,9 +733,14 @@ class GraphOrchestrator:
     def _evaluated(self) -> tuple[str, contract_mod.Evaluation]:
         """The target's marker now, and the contract evaluated on it."""
         marker = self.s.marker()
+        judge_fn = (lambda c: self._judge(c)) if self.s.judge_digest is not None else None
         with self._status_lock:
             return marker, contract_mod.evaluate(
-                self.contract, self.status, marker=marker, holds=self.s.holds
+                self.contract,
+                self.status,
+                marker=marker,
+                holds=self.s.holds,
+                judge_digest=judge_fn,
             )
 
     def _completion(
@@ -745,8 +779,11 @@ class GraphOrchestrator:
 
     def _confirmed(self, marker: str) -> bool:
         """Whether the target as it is was measured before delivery (``contract.confirmed``)."""
+        judge_fn = (lambda c: self._judge(c)) if self.s.judge_digest is not None else None
         with self._status_lock:
-            return contract_mod.confirmed(self.contract, self.status, marker, self.s.holds)
+            return contract_mod.confirmed(
+                self.contract, self.status, marker, self.s.holds, judge_fn
+            )
 
     def completion(self, files: Sequence[str]) -> Completion:
         """Final delivery re-evaluates current verdicts and the graph."""
