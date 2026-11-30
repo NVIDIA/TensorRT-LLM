@@ -14,8 +14,8 @@
 # limitations under the License.
 """The CI deployment: explicit trigger, staged inputs, recipe, hardware and criterion.
 
-QA stages the optimized bundle under ``LLM_MODELS_ROOT/beam/nvfp4-dflash2-fp8kv``.
-Three optional relative paths override the defaults:
+QA stages the checkpoints under ``LLM_MODELS_ROOT/beam/nvfp4-dflash2-fp8kv``.
+The recipe supplies FP8 KV-cache scales. Three optional paths below the models root override the defaults:
 the target checkpoint (``TRTLLM_TEST_TARGET_RELATIVE_PATH``), the DFlash2 drafter checkpoint
 (``TRTLLM_TEST_DRAFTER_RELATIVE_PATH``) and the FP8 KV-cache scale table
 (``TRTLLM_TEST_KV_SCALES_RELATIVE_PATH``). The dataset is read from
@@ -58,6 +58,7 @@ STAGED_INPUTS = {
 DATASET_RELATIVE_DIR = "datasets/openai/gsm8k"
 
 RECIPE_RELATIVE_PATH = "examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated.yaml"
+BUNDLED_KV_SCALES = "examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json"
 DRAFTER_PLACEHOLDER = "<DRAFTER_CHECKPOINT>"
 REASONING_PARSER = "beam_harmony_text"
 #: The server environment the recipe documents; the scale table path is added per run.
@@ -127,16 +128,19 @@ def _relative(environ: Mapping[str, str], name: str) -> str:
     return path.as_posix()
 
 
-def resolve_inputs(environ: Mapping[str, str], models_root: str) -> Inputs:
-    """The staged target, drafter, scale table and dataset directory below ``models_root``."""
+def resolve_inputs(environ: Mapping[str, str], models_root: str, repo_root: str) -> Inputs:
+    """Resolve staged assets and use the recipe scales when QA has no scale override or file."""
     relative = {name: _relative(environ, name) for name in (TARGET_ENV, DRAFTER_ENV, KV_SCALES_ENV)}
     relative["dataset"] = DATASET_RELATIVE_DIR
     paths = {key: os.path.join(models_root, value) for key, value in relative.items()}
     for key in (TARGET_ENV, DRAFTER_ENV, "dataset"):
         if not os.path.isdir(paths[key]):
             raise FileNotFoundError(f"staged input {relative[key]!r} ({key}) is not a directory")
+    if KV_SCALES_ENV not in environ and not os.path.lexists(paths[KV_SCALES_ENV]):
+        relative[KV_SCALES_ENV] = BUNDLED_KV_SCALES
+        paths[KV_SCALES_ENV] = os.path.join(repo_root, BUNDLED_KV_SCALES)
     if not os.path.isfile(paths[KV_SCALES_ENV]):
-        raise FileNotFoundError(f"staged scale table {relative[KV_SCALES_ENV]!r} is not a file")
+        raise FileNotFoundError(f"scale table {paths[KV_SCALES_ENV]!r} is not a file")
     return Inputs(
         target=paths[TARGET_ENV],
         drafter=paths[DRAFTER_ENV],

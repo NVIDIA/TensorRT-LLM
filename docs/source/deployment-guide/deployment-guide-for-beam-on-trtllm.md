@@ -42,7 +42,7 @@ or pass an empty list for text-only requests.
   |---|---|
   | `<TARGET_CHECKPOINT>` | An authorized, compatible Beam NVFP4 checkpoint directory containing `config.json`, the tokenizer files (`tokenizer.json`), `chat_template.jinja`, `model.safetensors.index.json` and all indexed weight shards, with the checkpoint's quantization metadata and scales preserved. |
   | `<DRAFTER_CHECKPOINT>` | The matching DFlash2 drafter checkpoint directory (`config.json` and weights) for this target. |
-  | `<KV_SCALES>` | The FP8 KV-cache scale table: a JSON file with one scale per logical layer for the target and for the drafter (format below). The checkpoints hold no KV-cache scales and none are assumed. |
+  | `<KV_SCALES>` | Use the bundled `examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json` for the Beam 1.0 NVFP4 target and matching DFlash2 drafter. Make the file readable by all four ranks on each serving node. |
 
   The server does not download or convert weights.
 
@@ -56,18 +56,10 @@ or pass an empty list for text-only requests.
   `trtllm-serve <TARGET_CHECKPOINT> --config examples/configs/curated/beam-nvfp4-bf16kv-baseline.yaml`
   from the repository root. Its batch size of one is the accuracy baseline setting.
 
-The scale table maps `"target"` (52 layers) and `"draft"` (5 layers) to their per-layer scales.
-Each scale is a finite positive value whose FP32 value and reciprocal are normal; it is shared by
-K and V (a value `x` is stored as `e4m3(x / s)` and read as `code * s`):
-
-```json
-{
-  "target": {"layers": 52, "scales": {"0": 1.0, "1": 1.0, "...": 1.0, "51": 1.0}},
-  "draft": {"layers": 5, "scales": {"0": 2.0, "1": 2.0, "2": 2.0, "3": 8.0, "4": 4.0}}
-}
-```
-
-The values above illustrate the format only; use the calibrated table for your checkpoints.
+The bundled table supplies one FP8 KV-cache scale per logical layer for the target and drafter.
+Each layer shares its scale between keys and values. Use a separately calibrated table when
+serving a different checkpoint. The commands below assume the repository root as the working
+directory on each worker.
 
 ## Deployment configuration
 
@@ -158,7 +150,7 @@ directory.
 
 ```bash
 export TRTLLM_SKIP_KV_CACHE_ESTIMATION=1
-export TRTLLM_MODELING_V2_KV_CACHE_SCALES=<KV_SCALES>
+export TRTLLM_MODELING_V2_KV_CACHE_SCALES="$PWD/examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json"
 
 trtllm-serve <TARGET_CHECKPOINT> \
   --config beam-nvfp4-dflash2-fp8kv-aggregated.yaml \
@@ -229,7 +221,9 @@ splits the reply:
 import os
 
 os.environ["TRTLLM_SKIP_KV_CACHE_ESTIMATION"] = "1"
-os.environ["TRTLLM_MODELING_V2_KV_CACHE_SCALES"] = "<KV_SCALES>"
+os.environ["TRTLLM_MODELING_V2_KV_CACHE_SCALES"] = os.path.abspath(
+    "examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json"
+)
 
 from tensorrt_llm import LLM, SamplingParams
 from tensorrt_llm.llmapi import DFlashDecodingConfig, KvCacheConfig
@@ -346,7 +340,7 @@ On the context node, use the prepared context config:
 ```bash
 export TRTLLM_DISAGG_SHARED_DRAFT_KV=1
 export TRTLLM_SKIP_KV_CACHE_ESTIMATION=1
-export TRTLLM_MODELING_V2_KV_CACHE_SCALES=<KV_SCALES>
+export TRTLLM_MODELING_V2_KV_CACHE_SCALES="$PWD/examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json"
 
 trtllm-serve <TARGET_CHECKPOINT> \
   --config private/beam-nvfp4-dflash2-fp8kv-disagg-ctx.yaml \
@@ -361,7 +355,7 @@ On the generation node, with the disaggregated generation recipe:
 ```bash
 export TRTLLM_DISAGG_SHARED_DRAFT_KV=1
 export TRTLLM_SKIP_KV_CACHE_ESTIMATION=1
-export TRTLLM_MODELING_V2_KV_CACHE_SCALES=<KV_SCALES>
+export TRTLLM_MODELING_V2_KV_CACHE_SCALES="$PWD/examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json"
 
 trtllm-serve <TARGET_CHECKPOINT> \
   --config private/beam-nvfp4-dflash2-fp8kv-disagg-gen.yaml \
@@ -602,7 +596,7 @@ python examples/llm-api/eval_gsm8k.py \
   --model <TARGET_CHECKPOINT> --config beam-nvfp4-dflash2-fp8kv-aggregated.yaml \
   --chat-template <TARGET_CHECKPOINT>/chat_template.jinja \
   --server-env TRTLLM_SKIP_KV_CACHE_ESTIMATION=1 \
-  --server-env TRTLLM_MODELING_V2_KV_CACHE_SCALES=<KV_SCALES> \
+  --server-env TRTLLM_MODELING_V2_KV_CACHE_SCALES="$PWD/examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json" \
   --monitor-gpus 0,1,2,3 \
   --chat-template-kwargs '{"reasoning_effort":128}' \
   --dataset-dir <DATASET> --num-questions 100 --output-dir <RESULTS>

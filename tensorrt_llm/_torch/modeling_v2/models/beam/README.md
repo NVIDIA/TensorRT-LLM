@@ -47,7 +47,7 @@ in a copy of the recipe:
 
 ```bash
 export TRTLLM_SKIP_KV_CACHE_ESTIMATION=1
-export TRTLLM_MODELING_V2_KV_CACHE_SCALES=/path/to/kv-scales.json
+export TRTLLM_MODELING_V2_KV_CACHE_SCALES="$PWD/examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json"
 trtllm-serve /path/to/checkpoint \
   --config beam-nvfp4-dflash2-fp8kv-aggregated.yaml \
   --chat_template /path/to/checkpoint/chat_template.jinja \
@@ -139,8 +139,8 @@ object. Each contains `layers` and a `scales` map keyed by every logical layer
 index as a string. Each value is a positive scale `s`, shared by K and V:
 storage quantizes `x / s`, and reads recover `code * s`. Supply scales validated
 for the selected checkpoint and workload; NVFP4 weight scales are not KV-cache
-scales. Neither checkpoint weights nor a calibrated scale artifact are included
-here. Missing scales, a table given with a BF16 cache, unsupported cache formats,
+scales. The Beam 1.0 recipe includes the calibrated target and DFlash2 scales in
+`examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json`. Supply the checkpoints separately. Missing scales, a table given with a BF16 cache, unsupported cache formats,
 ranks holding different tables, and scales or reciprocals that are not finite
 normal FP32 values are rejected.
 

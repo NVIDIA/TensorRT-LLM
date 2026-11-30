@@ -232,8 +232,8 @@ on four GB300 GPUs. QA selects it separately in
 `tests/integration/test_lists/qa/functional/llm_function_core.txt`.
 
 For nightly evaluation, stage the authorized target and matching drafter in
-`LLM_MODELS_ROOT/beam/nvfp4-dflash2-fp8kv/{target,drafter}/` and the calibrated
-table at `beam/nvfp4-dflash2-fp8kv/kv_cache_scales.json` under the same models root.
+`LLM_MODELS_ROOT/beam/nvfp4-dflash2-fp8kv/{target,drafter}/`. The test uses the Beam recipe’s
+bundled FP8 scales by default. A staged `kv_cache_scales.json` beside those directories takes precedence.
 The public dataset belongs at `datasets/openai/gsm8k`. QA can override the three
 asset paths with `TRTLLM_TEST_TARGET_RELATIVE_PATH`, `TRTLLM_TEST_DRAFTER_RELATIVE_PATH`
 and `TRTLLM_TEST_KV_SCALES_RELATIVE_PATH`. Relative paths are resolved below the models root.

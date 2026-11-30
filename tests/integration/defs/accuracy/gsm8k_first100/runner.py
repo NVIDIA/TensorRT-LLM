@@ -193,7 +193,7 @@ def run_first100(
             _fail(f"regression mode refused: {error}")
 
     try:
-        inputs = deployment.resolve_inputs(environ, models_root())
+        inputs = deployment.resolve_inputs(environ, models_root(), repo_root())
         target = deployment.describe_checkpoint(
             inputs.target, deployment.TARGET_FILES, deployment.TARGET_OPTIONAL_FILES
         )
