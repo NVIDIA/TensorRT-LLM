@@ -377,17 +377,28 @@ class BasePipeline(nn.Module):
         """Run model-specific inference within shared request profiler boundaries."""
         return self._run_scoped(self.infer, req)
 
-    def run_session_call(self, hook: Callable[..., Any], *args: Any, keep: Any = None) -> Any:
+    def run_session_call(
+        self, hook: Callable[..., Any], *args: Any, keep: Any = None, capture: bool
+    ) -> Any:
         """Run a session hook (``open_session``, ``advance``, ``close_session``)
         within the boundaries ``run_inference`` gives ``infer``. NCCL window
         tensors the call produced are released when it returns, except those
-        reachable from its return value or from ``keep``."""
-        return self._run_scoped(hook, *args, keep=keep)
+        reachable from its return value or from ``keep``. With ``capture``
+        false, no CUDA graph is captured during the call: inputs without a
+        captured graph run without one."""
+        return self._run_scoped(hook, *args, keep=keep, capture=capture)
 
-    def _run_scoped(self, call: Callable[..., Any], *args: Any, keep: Any = None) -> Any:
+    def _run_scoped(
+        self, call: Callable[..., Any], *args: Any, keep: Any = None, capture: bool = True
+    ) -> Any:
         profiler_scope = (
             contextlib.nullcontext() if self._is_warmup else self._profiler.request_scope()
         )
+        held = []
+        if not capture:
+            for runner in getattr(self, "_cuda_graph_runners", {}).values():
+                held.append((runner, runner.allow_capture))
+                runner.allow_capture = False
         try:
             with profiler_scope:
                 anchor_fn = getattr(self, "_nccl_window_tensor_scope_anchor", None)
@@ -399,6 +410,9 @@ class BasePipeline(nn.Module):
                     scope.escape(keep)
                     return result
         finally:
+            # Restored first, so closing block capture below is not undone.
+            for runner, allowed in held:
+                runner.allow_capture = allowed
             if not self._is_warmup:
                 # Without a warmup, block graphs are captured during the first call
                 # only. Close on every rank, also when the call failed on this one.
@@ -767,7 +781,9 @@ class BasePipeline(nn.Module):
     # caches, decoder history, random state and device events and never sees
     # queues, sockets or consumers. ``open_session``, ``advance`` and
     # ``close_session`` run under ``torch.inference_mode()`` and through
-    # ``run_session_call``, so within the boundaries ``infer`` runs in. A session
+    # ``run_session_call``, so within the boundaries ``infer`` runs in. CUDA
+    # graphs are captured during ``open_session`` only: an input that
+    # ``advance`` or ``close_session`` is the first to see runs without a graph. A session
     # state that holds NCCL window tensors from one call to the next is a tuple,
     # list, dict or dataclass that reaches them; other objects hide them from the
     # release at the end of each call.

@@ -113,7 +113,7 @@ class SessionWorker:
             with torch.inference_mode():
                 pipeline = self.executor.pipeline
                 pipeline_state, outcome = pipeline.run_session_call(
-                    pipeline.open_session, req, slot
+                    pipeline.open_session, req, slot, capture=True
                 )
         except Exception as e:
             logger.error(f"Worker {self.executor.device_id}: {what} failed: {e}")
@@ -143,7 +143,12 @@ class SessionWorker:
             with torch.inference_mode():
                 pipeline = self.executor.pipeline
                 outcome = pipeline.run_session_call(
-                    pipeline.advance, pipeline_state, inputs, slot, keep=pipeline_state
+                    pipeline.advance,
+                    pipeline_state,
+                    inputs,
+                    slot,
+                    keep=pipeline_state,
+                    capture=False,
                 )
         except Exception as e:
             logger.error(f"Worker {self.executor.device_id}: {what} failed: {e}")
@@ -164,7 +169,7 @@ class SessionWorker:
             try:
                 with torch.inference_mode():
                     pipeline = self.executor.pipeline
-                    pipeline.run_session_call(pipeline.close_session, pipeline_state)
+                    pipeline.run_session_call(pipeline.close_session, pipeline_state, capture=False)
             except Exception as e:
                 logger.error(f"Worker {self.executor.device_id}: {what}: close failed: {e}")
                 logger.error(traceback.format_exc())

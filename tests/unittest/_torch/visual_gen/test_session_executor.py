@@ -710,6 +710,49 @@ def test_session_hooks_run_within_the_request_scopes(harness, monkeypatch):
     assert calls[2][3:5] == [("keep", None), ("keep", None)]
 
 
+def test_graphs_are_captured_at_open_only(harness):
+    """Capture is allowed while the session opens and switched off on every graph
+    runner during advances and the close; afterwards each runner is as it was."""
+    seen = []
+
+    class Graphed(CountingPipeline):
+        def __init__(self):
+            super().__init__(initial=False)
+            self._cuda_graph_runners = {
+                "transformer": SimpleNamespace(allow_capture=True),
+                "transformer_2": SimpleNamespace(allow_capture=True),
+            }
+
+        def _capture_allowed(self, hook):
+            seen.append((hook, [r.allow_capture for r in self._cuda_graph_runners.values()]))
+
+        def open_session(self, req, initial_slot):
+            self._capture_allowed("open")
+            return super().open_session(req, initial_slot)
+
+        def advance(self, state, inputs, slot):
+            self._capture_allowed("advance")
+            return super().advance(state, inputs, slot)
+
+        def close_session(self, state):
+            self._capture_allowed("close")
+            return super().close_session(state)
+
+    pipe = Graphed()
+    with harness(pipe) as h:
+        with h.open() as s:
+            s.advance(1)
+            s.advance(2)
+        _wait_until(lambda: pipe.closed == 1, what="the close")
+    assert seen == [
+        ("open", [True, True]),
+        ("advance", [False, False]),
+        ("advance", [False, False]),
+        ("close", [False, False]),
+    ]
+    assert [r.allow_capture for r in pipe._cuda_graph_runners.values()] == [True, True]
+
+
 def test_execution_error_ends_the_session_with_a_terminal_error(harness):
     pipe = CountingPipeline(initial=False, fail_at=1)
     with harness(pipe) as h:
