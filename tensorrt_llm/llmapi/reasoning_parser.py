@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import json
 from abc import ABC, abstractmethod
 from collections.abc import KeysView
@@ -139,6 +140,12 @@ class ReasoningParserFactory:
         return cls._parsers.keys()
 
     @classmethod
+    def compacts_special_tokens(cls, reasoning_parser: str) -> bool:
+        """See ``BaseReasoningParser.compact_special_tokens``."""
+        entry = cls._parsers.get(reasoning_parser.lower())
+        return bool(entry) and entry[0].compact_special_tokens
+
+    @classmethod
     def needs_raw_special_tokens(cls, reasoning_parser: str) -> bool:
         """Whether the registered parser must see special tokens.
 
@@ -157,6 +164,9 @@ class BaseReasoningParser(ABC):
     # ``BaseToolParser.needs_raw_special_tokens``, which only takes effect
     # when the request carries tools).
     needs_raw_special_tokens: bool = False
+    # Special tokens detokenized without spaces between them, for markups that
+    # put ordinary-text tag names directly between special tokens.
+    compact_special_tokens: ClassVar[bool] = False
 
     # Opt in on parsers whose template prefills the reasoning marker into the
     # prompt and that select their mode from `enable_thinking`. Only those can
@@ -721,8 +731,10 @@ MODEL_TYPE_TO_REASONING_PARSER: dict[str, str] = {
     "kimi_k2": "kimi_k2",
     "kimi_k25": "kimi_k25",
     "kimi_k3": "kimi_k3",
+    "kimi_k31": "kimi_k31",
     "minimax_m3": "minimax_m3",
     "minimax_m3_vl": "minimax_m3",
+    "muse_spark": "musespark",
 }
 
 _QWEN3_MODEL_TYPES = frozenset({
@@ -912,10 +924,15 @@ class NemotronV3ReasoningParser(DeepSeekR1Parser):
         as reasoning_content since we are still in reasoning mode.
 
         If the closing tag was already found (or reasoning was never
-        entered), flushes any remaining buffer as content."""
+        entered), flushes any remaining buffer as content.
+
+        A buffer holding exactly a complete tag is a delimiter rather than
+        model output, so it is discarded."""
+        remaining = self._buffer
+        self._buffer = ""
+        if remaining in (self.reasoning_start, self.reasoning_end):
+            remaining = ""
         if self.in_reasoning and not self._found_closing_tag:
-            remaining = self._buffer
-            self._buffer = ""
             if self._force_nonempty_content:
                 all_content = self._accumulated_reasoning + remaining
                 self._accumulated_reasoning = ""
@@ -926,8 +943,6 @@ class NemotronV3ReasoningParser(DeepSeekR1Parser):
             if remaining:
                 return ReasoningParserResult(reasoning_content=remaining)
             return ReasoningParserResult()
-        remaining = self._buffer
-        self._buffer = ""
         if remaining:
             return ReasoningParserResult(content=remaining)
         return ReasoningParserResult()
@@ -1248,6 +1263,7 @@ class KimiK3ReasoningParser(BaseReasoningParser):
     """
 
     needs_raw_special_tokens = True
+    compact_special_tokens = True
 
     OPEN = "<|open|>"
     CLOSE = "<|close|>"
@@ -1390,3 +1406,39 @@ class KimiK3ReasoningParser(BaseReasoningParser):
                 return ReasoningParserResult(content=remaining)
         # Header fragments and structural-gap text are dropped.
         return ReasoningParserResult()
+
+
+@register_reasoning_parser("kimi_k31")
+class KimiK31ReasoningParser(KimiK3ReasoningParser):
+    """Kimi K3's parser; Kimi K3.1's chat template ends the generation prompt inside the think
+    channel when thinking is on and inside the response channel when it is off, so the mode is
+    read off the rendered prompt."""
+
+    resolves_thinking_from_prompt = True
+    reasoning_start = "<|open|>think<|sep|>"
+    reasoning_end = "<|close|>think<|sep|>"
+
+    @classmethod
+    def resolve_unmarked_prompt(cls, tail: str) -> Optional[bool]:
+        """A prompt that opens the response channel has thinking off."""
+        return False if tail.endswith(cls.OPEN + "response" + cls.SEP) else None
+
+
+# Model-specific parsers live in tensorrt_llm.llmapi.reasoning; importing a
+# module runs its register_reasoning_parser decorators. It is imported by
+# module rather than by name: a model module imported first imports this one,
+# and a from-import would then ask the half-initialized model module for a
+# class it has not defined yet. The classes are re-exported lazily below so
+# callers can import every parser from this module.
+_MODEL_REASONING_PARSERS = {
+    "MuseSparkReasoningParser": "tensorrt_llm.llmapi.reasoning.musespark",
+}
+for _module in set(_MODEL_REASONING_PARSERS.values()):
+    importlib.import_module(_module)
+
+
+def __getattr__(name: str) -> Any:
+    module = _MODEL_REASONING_PARSERS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return getattr(importlib.import_module(module), name)

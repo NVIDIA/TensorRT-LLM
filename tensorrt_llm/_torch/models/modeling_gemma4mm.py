@@ -20,7 +20,6 @@ is native TRT-LLM (``modeling_gemma4_audio.py``). Both replace the previous
 ``AutoModel.from_config()`` HF fallback (requires transformers>=5.5.0).
 """
 
-import copy
 import dataclasses
 import math
 from collections.abc import Mapping
@@ -50,7 +49,6 @@ from ...inputs import (
 from ...inputs.multimodal import MultimodalItemMetadata, MultimodalItemPartition, MultimodalParams
 from ...logger import logger
 from ...sampling_params import SamplingParams
-from ..modules.embedding import Embedding
 from ..modules.linear import Linear
 from ..peft.lora.ownership import DecoderLoraOwner
 from .modeling_gemma4 import Gemma4ForCausalLM
@@ -985,14 +983,22 @@ def _normalize_vision_patches(
 class Gemma4MultimodalModelBase(MultimodalModelMixin, PreTrainedModel):
     """Shared multimodal encoder flow for Gemma4 conditional generation models."""
 
+    supported_encoder_attention_backends = {
+        "vision": frozenset({"VANILLA", "TRTLLM", "FLASHINFER"}),
+        "audio": frozenset(),  # Chunked local attention with relative-position bias.
+    }
+
     supports_encoder_cache = True
+    supports_multimodal_breakable_cuda_graph = True
     supports_vision_gpu_normalize: ClassVar[bool] = True
     lora_owner = DecoderLoraOwner(module_path="language_model")
 
     @classmethod
     def get_model_defaults(cls, llm_args: "TorchLlmArgs") -> dict:
         """Gemma4-specific defaults — see Gemma4ForCausalLM.get_model_defaults."""
-        return Gemma4ForCausalLM.get_model_defaults(llm_args)
+        defaults = Gemma4ForCausalLM.get_model_defaults(llm_args)
+        defaults.setdefault("kv_cache_config", {})["enable_swa_scratch_reuse"] = False
+        return defaults
 
     @classmethod
     def get_preferred_kv_cache_manager_version(cls, pretrained_config: Any = None) -> Literal["V2"]:
@@ -1246,7 +1252,11 @@ class Gemma4MultimodalModelBase(MultimodalModelMixin, PreTrainedModel):
         )
         pretrained_config = getattr(model_config.pretrained_config, name)
         quant_config = model_config.quant_config if name == "text_config" else None
-        attn_backend = model_config.attn_backend if name == "text_config" else "TRTLLM"
+        attn_backend = (
+            model_config.attn_backend
+            if name == "text_config"
+            else model_config.get_encoder_attention_backend(name.removesuffix("_config"), "TRTLLM")
+        )
         sub_config: ModelConfig = dataclasses.replace(
             model_config,
             pretrained_config=pretrained_config,
@@ -1281,9 +1291,14 @@ class Gemma4MultimodalModelBase(MultimodalModelMixin, PreTrainedModel):
     def load_draft_weights(self, weights, weight_mapper=None):
         self.llm.load_draft_weights(weights, weight_mapper)
 
-    @property
-    def language_model(self) -> torch.nn.Module:
-        return self.llm
+    def prepare_breakable_cuda_graph_inputs(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
+        prepared_inputs = super().prepare_breakable_cuda_graph_inputs(inputs)
+        if (
+            self.llm.model.hidden_size_per_layer_input
+            and prepared_inputs.get("ple_input_ids") is None
+        ):
+            prepared_inputs["ple_input_ids"] = inputs.get("input_ids")
+        return prepared_inputs
 
     def get_language_model_extra_forward_kwargs(
         self,
@@ -1339,10 +1354,6 @@ class Gemma4MultimodalModelBase(MultimodalModelMixin, PreTrainedModel):
         return self._mm_token_ids
 
     @property
-    def text_embedding_layer(self) -> Embedding:
-        return self.llm.model.embed_tokens
-
-    @property
     def embedding_dim(self) -> int:
         return self.text_embedding_layer.embedding_dim
 
@@ -1388,6 +1399,10 @@ class Gemma4ForConditionalGeneration(Gemma4MultimodalModelBase):
     - Support for image_position_ids (2D patch coordinates)
     - mm_token_type_ids-based bidirectional masking
     """
+
+    # fmt: off
+    supported_encoder_attention_backends = Gemma4MultimodalModelBase.supported_encoder_attention_backends
+    # fmt: on
 
     build_mtp_draft_model_from_config = True
     supports_mm_encoder_item_scheduling = True
@@ -1435,8 +1450,7 @@ class Gemma4ForConditionalGeneration(Gemma4MultimodalModelBase):
             _mm_ids.append(config.video_token_id)
         self._mm_token_ids = torch.tensor(_mm_ids, dtype=torch.int32)
 
-        model_config_cp = copy.deepcopy(model_config)
-        model_config_cp.extra_attrs = model_config.extra_attrs
+        model_config_cp = model_config.deepcopy_with_shared_extra_attrs()
         self.model_config = model_config_cp
 
         # --- Language model ---
