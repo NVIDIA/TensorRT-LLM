@@ -595,10 +595,9 @@
         },
         "qk_dtype": {
           "default": "bf16",
-          "description": "Q/K quantization format. bf16 leaves Q/K unquantized; int8 and fp8 use 8-bit integer and floating-point element formats; mxfp8 and nvfp4 are block-scaled formats.",
+          "description": "Q/K quantization format. bf16 leaves Q/K unquantized; fp8 is the 8-bit floating-point element format; mxfp8 and nvfp4 are block-scaled formats.",
           "enum": [
             "bf16",
-            "int8",
             "fp8",
             "mxfp8",
             "nvfp4"
@@ -827,7 +826,7 @@
     },
     "SageAttentionConfig": {
       "additionalProperties": false,
-      "description": "SageAttention recipe of the TRTLLM backend (``algorithm: sage_attention``).\n\nQ/K are quantized to int8 or fp8 with one scale per token block per head, V to fp8 with\none scale per head and channel. Supported on Hopper (SM90) and Blackwell (SM100, SM103),\nwith a recipe table per architecture.",
+      "description": "SageAttention recipe of the TRTLLM backend (``algorithm: sage_attention``).\n\nQ/K are quantized to int8 or fp8 with one scale per token block per head, V to fp8 with\none scale per head and channel. Supported on Hopper (SM90) and Blackwell (SM100, SM103),\nwith a recipe table per architecture; the defaults are the SM100 int8 recipe with block\nsizes (1, 16).",
       "properties": {
         "algorithm": {
           "const": "sage_attention",

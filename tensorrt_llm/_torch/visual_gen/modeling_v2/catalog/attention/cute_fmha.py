@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
+from typing import Literal
 
 import torch
 
@@ -59,7 +60,7 @@ class CuteFMHA(OpWrapper):
         *,
         sm_scale: float,
         qk_dtype: str | None = None,
-        v_scale: str | None = None,
+        v_scale: Literal["per_tensor", "per_channel"] | None = None,
         skip_softmax_threshold_scale_factor: float | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         _check_cute_runtime_available()
@@ -118,7 +119,7 @@ class CuteFMHA(OpWrapper):
         *,
         sm_scale: float,
         qk_dtype: str | None = None,
-        v_scale: str | None = None,
+        v_scale: Literal["per_tensor", "per_channel"] | None = None,
         skip_softmax_threshold_scale_factor: float | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Dense attention before lossy quantization or softmax skipping."""
@@ -138,13 +139,14 @@ class CuteFMHA(OpWrapper):
         *,
         sm_scale: float,
         qk_dtype: str | None = None,
-        v_scale: str | None = None,
+        v_scale: Literal["per_tensor", "per_channel"] | None = None,
         skip_softmax_threshold_scale_factor: float | None = None,
     ) -> None:
         assert q.ndim == 4 and q.shape == k.shape == v.shape
         assert q.dtype == k.dtype == v.dtype and q.dtype in (torch.bfloat16, torch.float16)
         assert q.device == k.device == v.device
         assert qk_dtype in (None, "bf16", "fp8", "mxfp8", "nvfp4")
+        assert v_scale in (None, "per_tensor", "per_channel")
 
 
 cute_fmha = CuteFMHA()

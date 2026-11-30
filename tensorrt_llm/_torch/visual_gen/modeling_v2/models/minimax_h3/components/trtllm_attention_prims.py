@@ -50,7 +50,7 @@ class PrimTSValueGrouping:
 class H3PrimTS:
     """Own the attention plans, compression schedule and provider selection for an H3 instance."""
 
-    def __init__(self, recipe: BaseQuantAttentionConfig | None, metadata_state: dict):
+    def __init__(self, recipe: BaseQuantAttentionConfig | None, metadata_state: dict) -> None:
         from tensorrt_llm._torch.attention.backends.fmha.registry import (
             FMHA_LIBS,
             get_enabled_fmha_lib_classes,

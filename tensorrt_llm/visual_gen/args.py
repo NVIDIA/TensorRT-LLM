@@ -89,6 +89,14 @@ class QuantAttentionConfig(BaseQuantAttentionConfig):
             "Quantized attention algorithm discriminator; a config without one is this recipe."
         ),
     )
+    qk_dtype: Literal["bf16", "fp8", "mxfp8", "nvfp4"] = Field(
+        "bf16",
+        status="prototype",
+        description=(
+            "Q/K quantization format. bf16 leaves Q/K unquantized; fp8 is the 8-bit "
+            "floating-point element format; mxfp8 and nvfp4 are block-scaled formats."
+        ),
+    )
     v_scale: Literal["per_tensor", "per_channel"] = Field(
         "per_tensor",
         status="prototype",
@@ -105,7 +113,8 @@ class SageAttentionConfig(BaseQuantAttentionConfig):
 
     Q/K are quantized to int8 or fp8 with one scale per token block per head, V to fp8 with
     one scale per head and channel. Supported on Hopper (SM90) and Blackwell (SM100, SM103),
-    with a recipe table per architecture.
+    with a recipe table per architecture; the defaults are the SM100 int8 recipe with block
+    sizes (1, 16).
     """
 
     algorithm: Literal["sage_attention"] = Field(
@@ -270,9 +279,9 @@ _QuantAttentionConfigUnion = Annotated[
         _quant_attention_tag,
         custom_error_type="quant_attention_algorithm",
         custom_error_message=(
-            "Unknown quant_attention_config algorithm. Set algorithm to the name of a quantized "
-            "attention algorithm with a config of its own, or omit it for a recipe given by its "
-            "dtypes and V scale granularity."
+            "Unknown quant_attention_config algorithm. Expected 'default', 'sage_attention', "
+            "'vc_attention' or 'deco_attention'; omit it for a recipe given by its dtypes and V "
+            "scale granularity."
         ),
     ),
 ]

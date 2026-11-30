@@ -8,7 +8,12 @@ from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIBS
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
     trtllm_attention_prims as prims,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.dense_attention import (
+    H3DenseAttention,
+)
 from tensorrt_llm.visual_gen.args import (
+    AttentionConfig,
+    DeCoAttentionConfig,
     QuantAttentionConfig,
     SageAttentionConfig,
     VCAttentionConfig,
@@ -21,6 +26,15 @@ pytestmark = pytest.mark.cpu_only
 def prims_available(monkeypatch):
     for name in ("prims_ts", "prims_ts_block_sparse"):
         monkeypatch.setattr(FMHA_LIBS[name], "is_available", staticmethod(lambda layer: True))
+
+
+def test_v2_dense_attention_rejects_deco_on_cute():
+    """V2 has no DeCo-Attention path; the recipe is refused when the attention is built."""
+    from types import SimpleNamespace
+
+    attention = AttentionConfig(backend="CUTEDSL", quant_attention_config=DeCoAttentionConfig())
+    with pytest.raises(NotImplementedError, match="deco_attention"):
+        H3DenseAttention(SimpleNamespace(attention=attention), "CUTEDSL", 8, 128, 0, None)
 
 
 def test_h3_rejects_unknown_fmha_provider(monkeypatch):

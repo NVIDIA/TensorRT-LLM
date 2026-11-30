@@ -26,6 +26,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from typing import get_args
 
 import yaml
 
@@ -200,17 +201,17 @@ def dump_fields(only):
     from pydantic import BaseModel
     from tensorrt_llm.visual_gen.args import VisualGenArgs  # isort: skip
 
+    def models(ann):
+        """The BaseModel classes of an annotation, through Optional, Annotated and Union."""
+        if isinstance(ann, type) and issubclass(ann, BaseModel):
+            yield ann
+        for arg in get_args(ann):
+            yield from models(arg)
+
     def rows(model, prefix=""):
         for name, f in model.model_fields.items():
             ann = f.annotation
-            inner = next(
-                (
-                    x
-                    for x in ([ann] + list(getattr(ann, "__args__", [])))
-                    if isinstance(x, type) and issubclass(x, BaseModel)
-                ),
-                None,
-            )
+            inner = next(models(ann), None)
             default = f.get_default(call_default_factory=False)
             yield prefix + name, ann, default, (f.description or "").replace("\n", " ")
             if inner is not None:

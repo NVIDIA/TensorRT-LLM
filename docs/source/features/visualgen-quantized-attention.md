@@ -41,7 +41,7 @@ A recipe names its algorithm and the Q/K and V formats; the fields column lists 
 | `CUTEDSL` | `mxfp8` | `fp8` | `v_scale`: `per_tensor`, `per_channel` | MXFP8 Q/K |
 | `CUTEDSL` | `nvfp4` | `fp8` | `v_scale`: `per_tensor`, `per_channel` | NVFP4 Q/K |
 | `CUTEDSL` | `nvfp4` | `fp8` | `qk_comp_rank`: `32`, `64` (SM107 only) | DeCo-Attention with FP8 PV, NVFP4 Q/K with compensation channels (`algorithm: deco_attention`) |
-| `CUTEDSL` | `nvfp4` | `nvfp4` | `qk_comp_rank`: `32`, `64` (SM107 only) | DeCo-Attention with NVFP4 PV for SM120 (`algorithm: deco_attention`) |
+| `CUTEDSL` | `nvfp4` | `nvfp4` | `qk_comp_rank`: `32` | DeCo-Attention with NVFP4 PV for SM120 (`algorithm: deco_attention`) |
 | `FLASHINFER` | `mxfp8` | `fp8` | — | MXFP8 Q/K |
 | `FLASHINFER` | `nvfp4` | `fp8` | — | NVFP4 Q/K |
 | `FLASHINFER` | `nvfp4` | `nvfp4` | — | NVFP4 Attention |
@@ -69,8 +69,8 @@ After a recipe meets the quality target, benchmark its end-to-end throughput wit
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `qk_dtype` | `"bf16" \| "int8" \| "fp8" \| "mxfp8" \| "nvfp4"` | `"bf16"` | Q/K element format for BMM1. `bf16` leaves Q/K unquantized. |
-| `v_dtype` | `"fp8" \| "mxfp8" \| "nvfp4"` | `"fp8"` | V element or block-scaled format for BMM2. |
+| `qk_dtype` | `"bf16" \| "fp8" \| "mxfp8" \| "nvfp4"` | `"bf16"` | Q/K element format for BMM1. `bf16` leaves Q/K unquantized. `SageAttentionConfig`: `"int8" \| "fp8"`, default `"int8"`; `VCAttentionConfig`: `"bf16" \| "fp8"`; `DeCoAttentionConfig`: `"nvfp4"`. |
+| `v_dtype` | `"fp8" \| "mxfp8" \| "nvfp4"` | `"fp8"` | V element or block-scaled format for BMM2. `SageAttentionConfig` and `VCAttentionConfig`: `"fp8"`; `DeCoAttentionConfig`: `"fp8" \| "nvfp4"`. |
 | `algorithm` | `"default" \| "sage_attention" \| "vc_attention" \| "deco_attention"` | `"default"` | Selects the config class. `default`, or unset, is a `QuantAttentionConfig`, a recipe given by `qk_dtype`, `v_dtype` and `v_scale`; the other values select the config of an algorithm with fields of its own, described in its section below. |
 | `v_scale` | `"per_tensor" \| "per_channel"` | `"per_tensor"` | Granularity of the V scale: one tensor-wide V scale, or one scale per head and channel. Only the `CUTEDSL` MXFP8 and NVFP4 recipes take `per_channel`; the other recipes fix their V scale, see the recipe table. `QuantAttentionConfig` only. |
 | `q_block_size` | int ≥ 1 | `1` | Q tokens per SageAttention quantization block. `SageAttentionConfig` only. |
@@ -79,6 +79,8 @@ After a recipe meets the quality target, benchmark its end-to-end throughput wit
 | `smooth_v` | bool | `False` | SageAttention only. Subtract the per-channel V mean before quantizing V and add it back to the output. Applied where attention runs on the PrimTS kernels; see [SageAttention in the `TRTLLM` backend](#sageattention-in-the-trtllm-backend). |
 | `repair_budget` | float in `[0, 1)` | `0.0` | Fraction of tokens VC-Attention appends as V repair rows instead of restoring tile means. `0` restores the means. `VCAttentionConfig` only. |
 | `qk_comp_rank` | `32 \| 64` | `32` | Rank of the compensation per head, the number of directions along which the quantization error of the scores of Q and of K is compensated. `64` is an option on SM107 only. `DeCoAttentionConfig` only; see [DeCo-Attention in the `CUTEDSL` backend](#deco-attention-in-the-cutedsl-backend). |
+
+A configuration written for an earlier release maps onto these fields as follows: a recipe with nonzero `q_block_size`/`k_block_size` adds `algorithm: sage_attention`; `v_block_size: 1` becomes `v_scale: per_channel` and `v_block_size: 0` is dropped; `vc_attention: true` becomes `algorithm: vc_attention` and `vc_repair_budget` becomes `repair_budget`; `deco_attention: true` becomes `algorithm: deco_attention`.
 
 Routing (`tensorrt_llm/_torch/visual_gen/attention/backends/utils.py`) forwards the validated `quant_attention_config` into the backend constructor: `TrtllmAttention` for `TRTLLM`, `CuDNNAttention` for `CUDNN`, `FlashInferAttention` for `FLASHINFER`, and for `CUTEDSL` the dense `CuTeDSLAttention` FMHA backend, or `DeCoAttention` for a `DeCoAttentionConfig`.
 
