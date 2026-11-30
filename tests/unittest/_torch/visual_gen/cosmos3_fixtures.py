@@ -33,6 +33,7 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.parameter_resolver import (
     Cosmos3ActionSettings,
     Cosmos3CheckpointSettings,
     Cosmos3PromptSettings,
+    Cosmos3RolloutSettings,
     Cosmos3SamplingSettings,
     Cosmos3VAESettings,
     ParameterResolver,
@@ -121,3 +122,18 @@ def rollout_config(
     with tempfile.TemporaryDirectory(prefix="cosmos3-rollout-") as checkpoint_dir:
         write_checkpoint_files(Path(checkpoint_dir), files, vae=True)
         return resolve_checkpoint(checkpoint_dir)
+
+
+def sim_settings(
+    rollout_block: Optional[Mapping[str, Any]],
+    *,
+    resolution: Optional[str] = None,
+    inference_size: Optional[int] = None,
+    sink_frames: Optional[int] = None,
+) -> Cosmos3RolloutSettings:
+    """The rollout settings a checkpoint with this rollout block resolves to, with the
+    serving config's window (``inference_size``, ``sink_frames``) applied. Its training
+    config declares the ``resolution`` tier unless that is ``None``."""
+    model_config = None if resolution is None else {"resolution": resolution}
+    config = rollout_config(rollout_block, model_config=model_config)
+    return config.require_rollout().with_window(inference_size, sink_frames)
