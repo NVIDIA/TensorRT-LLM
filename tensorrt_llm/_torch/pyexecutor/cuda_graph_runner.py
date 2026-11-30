@@ -183,6 +183,13 @@ def _decoder_graph_workflow_metadata(
         operation: str) -> dict[str, MetadataValue]:
     """Observe graph specialization and physical rows, never live occupancy."""
     key = KeyType(*key)
+    kv_regime = None
+    packed_split = None
+    for variant, value in zip(runner.graph_variants, key.variants):
+        if variant.name == "kv_regime":
+            kv_regime = value
+        elif variant.name == "packed_split":
+            packed_split = bool(value)
     fields: dict[str, MetadataValue] = {
         "workflow.graph.kind":
         "decoder",
@@ -224,9 +231,9 @@ def _decoder_graph_workflow_metadata(
         "workflow.graph.key.ragged_verify_bucket":
         key.ragged_verify_bucket,
         "workflow.graph.key.kv_regime":
-        key.kv_regime,
+        kv_regime,
         "workflow.graph.key.packed_split":
-        key.packed_split,
+        packed_split,
     }
     for name, field_name in (("input_ids", "input_token_rows"),
                              ("encoder_hidden_states",

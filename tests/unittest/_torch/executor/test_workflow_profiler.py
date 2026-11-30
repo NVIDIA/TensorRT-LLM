@@ -584,7 +584,7 @@ def test_decoder_capture_and_replay_named_capacity(
 def test_decoder_graph_metadata_distinguishes_kv_graph_families(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, operation: str
 ) -> None:
-    """Retain distinct identities for regime-only and split-only graph families."""
+    """Record optional graph variants by their registered names on capture and replay."""
     select_regions(monkeypatch, "workflow")
     owner = SimpleNamespace(
         padding_enabled=True,
@@ -594,12 +594,15 @@ def test_decoder_graph_metadata_distinguishes_kv_graph_families(
         _get_num_tokens_for_key=lambda key: 4,
     )
     inputs = {"input_ids": torch.arange(4)}
-    keys = [
-        cuda_graph_runner.KeyType(4, 0),
-        cuda_graph_runner.KeyType(4, 0, kv_regime=1024),
-        cuda_graph_runner.KeyType(4, 0, kv_regime=2048),
-        cuda_graph_runner.KeyType(4, 0, packed_split=False),
-        cuda_graph_runner.KeyType(4, 0, packed_split=True),
+    regime = SimpleNamespace(name="kv_regime")
+    split = SimpleNamespace(name="packed_split")
+    cases = [
+        ((), (), None, None),
+        ((regime,), (1024,), 1024, None),
+        ((regime,), (2048,), 2048, None),
+        ((split,), (0,), None, False),
+        ((split,), (1,), None, True),
+        ((split, regime), (0, 2048), 2048, False),
     ]
     factory = getattr(cuda_graph_runner, f"_decoder_{operation}_workflow_metadata")
     path = tmp_path / "graph-families.json"
@@ -609,7 +612,9 @@ def test_decoder_graph_metadata_distinguishes_kv_graph_families(
             activities=[torch.profiler.ProfilerActivity.CPU], execution_trace_observer=observer
         ),
     ):
-        for key in keys:
+        for variants, values, _, _ in cases:
+            owner.graph_variants = variants
+            key = cuda_graph_runner.KeyType(4, 0, variants=values)
             args = (
                 (owner, key, lambda inputs: None, inputs)
                 if operation == "capture"
@@ -624,10 +629,9 @@ def test_decoder_graph_metadata_distinguishes_kv_graph_families(
         for node in profiler_nodes(path)
         if node["name"] == "decoder::family"
     ]
-    assert [
-        (item["workflow.graph.key.kv_regime"], item["workflow.graph.key.packed_split"])
-        for item in fields
-    ] == [(None, None), (1024, None), (2048, None), (None, False), (None, True)]
+    for item, (_, _, kv_regime, packed_split) in zip(fields, cases, strict=True):
+        assert item["workflow.graph.key.kv_regime"] == kv_regime
+        assert item["workflow.graph.key.packed_split"] is packed_split
 
 
 @pytest.mark.parametrize("kind", ["decoder", "encoder"])
@@ -640,6 +644,7 @@ def test_graph_metadata_accepts_additive_call_keywords(kind: str, operation: str
         WARMUP_STEPS=1,
         max_beam_width=1,
         feature_mode=True,
+        graph_variants=(),
         _get_num_tokens_for_key=lambda key: 12,
     )
     key = cuda_graph_runner.KeyType(4, 2) if kind == "decoder" else (4, 12, 3)
