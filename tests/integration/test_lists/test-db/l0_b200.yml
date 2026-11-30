@@ -66,8 +66,8 @@ l0_b200:
   # numerics on CUTLASS; MXFP8 index-projection scales per simulated TP4 rank.
   - unittest/_torch/models/test_minimax_m3.py::test_packaged_nvfp4_experts_load_and_run_on_cutlass
   - unittest/_torch/models/test_minimax_m3.py::test_packaged_index_projection_keeps_mxfp8_scales_per_tp4_rank
-  - unittest/others/test_kv_cache_transceiver.py::test_cpp_nixl_sync_transfer_stress
-  - unittest/others/test_kv_cache_transceiver.py::test_cpp_nixl_hybrid_receive_counts_attention_and_recurrent_bytes
+  # C++ cache transceiver logic regressions and MLA transfers, in one pytest process (-k: see l0_sanity_check).
+  - unittest/others/test_kv_cache_transceiver.py -k "test_cpp_nixl_sync_transfer_stress or test_cancel_request_in_transmission or test_async_transfer_keeps_llm_request_alive or test_kv_transfer_timeout or test_context_transfer_bounded_poll_keeps_request_in_progress or test_cpp_nixl_hybrid_receive_counts_attention_and_recurrent_bytes or test_kv_cache_transceiver_single_process and mla and ctx_fp8_gen_fp8"
   - unittest/others/test_lora_manager.py
   - accuracy/test_llm_api_pytorch.py::TestLagunaXS::test_nvfp4
   - accuracy/test_llm_api_pytorch.py::TestLagunaXS_2_1::test_bf16_dflash
@@ -487,6 +487,10 @@ l0_b200:
   - unittest/_torch/visual_gen/test_cache_dit.py
   - unittest/_torch/visual_gen/test_blockwise_cuda_graph.py
   - unittest/_torch/visual_gen/test_quant_ops.py
+  - unittest/_torch/visual_gen/test_quant_ignore_runtime.py::test_execution_mode_preserves_quantization_routes
+  - unittest/_torch/visual_gen/test_quant_ignore_runtime.py::test_native_linear_instances_keep_fusions_and_survive_offload
+  - visual_gen/test_quant_ignore.py::test_flux2_quant_ignore_compile_cuda_graph TIMEOUT (30)
+  - visual_gen/test_quant_ignore.py::test_flux2_quant_ignore[attention_cutedsl_step] TIMEOUT (20)
   - unittest/_torch/visual_gen/test_pertoken_adaln.py
   - unittest/_torch/visual_gen/test_attention_cute_dsl.py
   - unittest/_torch/visual_gen/test_attention_deco.py
@@ -651,6 +655,12 @@ l0_b200:
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_edge_fp8_t2i_smoke TIMEOUT (20)
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_edge_fp8_t2v_smoke TIMEOUT (20)
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_edge_fp8_i2v_smoke TIMEOUT (20)
+  - visual_gen/test_quant_ignore.py::test_flux2_quant_ignore[linear_fp8_block_layer] TIMEOUT (20)
+  - visual_gen/test_quant_ignore.py::test_flux2_quant_ignore[linear_nvfp4_step] TIMEOUT (20)
+  - visual_gen/test_quant_ignore.py::test_flux2_quant_ignore[attention_flashinfer_step] TIMEOUT (20)
+  - visual_gen/test_quant_ignore.py::test_flux2_quant_ignore[attention_trtllm_sage_layer] TIMEOUT (20)
+  - visual_gen/test_quant_ignore.py::test_flux2_quant_ignore[attention_cudnn_layer] TIMEOUT (20)
+  - visual_gen/test_quant_ignore.py::test_ltx2_two_stage_linear_step_ignore_compile_cuda_graph TIMEOUT (40)
 - condition:
     ranges:
       system_gpu_count:
