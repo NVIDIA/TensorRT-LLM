@@ -515,7 +515,6 @@ KV_POOL_REBALANCE_DISAGG_PEER_WAIT_S = 0.2
 KV_POOL_REBALANCE_DISAGG_BACKOFF_S = 1.0
 KV_POOL_REBALANCE_DISAGG_BACKOFF_MAX_S = 60.0
 
-
 # How often an idle engine publishes an idle heartbeat when iteration stats
 # are enabled (see PyExecutor._plan_idle_heartbeat_wait).
 IDLE_HEARTBEAT_PERIOD_S = 1.0
