@@ -16,7 +16,7 @@ Only the pieces needed for the architectures TensorRT-LLM ships are carried:
 |---|---|
 | `interface.py`, `preprocess.py`, `common/` | `sm89/`, `sm90/` (incl. `sm90/_compat/`) |
 | `sm100/` — serves SM100 (B200/GB200) and SM103 (B300/GB300) | `triton_ref/` Triton reference attention |
-| | `sm120/` (RTX Blackwell) |
+| `sm120/` — serves SM120 (RTX Blackwell) | |
 | | `_vendor/flash_attn/` (see below) |
 
 `../sol_attn_backend.py` is not part of the vendored package but is a
@@ -33,13 +33,12 @@ in the module docstrings of `../sol_attn_backend.py` and
 ## Licensing
 
 The upstream package vendored a copy of FlashAttention's CuTe DSL helpers
-under `sol_attn/_vendor/flash_attn/cute/`. That copy is **not** carried here:
-TensorRT-LLM already depends on
-[`flash-attn-4`](https://github.com/Dao-AILab/flash-attention) (pinned in
-`requirements.txt`), which provides the same `flash_attn.cute` modules, and
-the SM100 kernels import them from that dependency directly. FlashAttention's
-BSD-3-Clause license is retained at `sol_attn/sm100/LICENSE.flash-attention`
-because portions of the SM100 design scaffold still derive from that project.
+under `sol_attn/_vendor/flash_attn/cute/`. That copy is **not** carried here.
+The SM100 kernels use the installed `flash-attn-4` package. The SM120 kernel
+uses only the small reductions in `sm120/reductions.py`, adapted from the
+upstream helper's reduction formulas. FlashAttention's BSD-3-Clause license is
+retained at `sol_attn/sm100/LICENSE.flash-attention` for these reductions and
+for portions of the SM100 design scaffold.
 
 `preprocess.py` implements the routing/threshold stage in Triton, so Triton is
 a required runtime dependency on every Sol-Attn path, not only a fallback.

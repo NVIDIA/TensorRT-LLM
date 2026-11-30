@@ -91,7 +91,7 @@ def _load_sol_attn() -> Callable:
 # SM versions with a Sol-Attn CuTe kernel, in ``get_sm_version()`` form
 # (major * 10 + minor). Kept in sync with ``sol_attn/interface.py::_CUTE_BACKENDS``;
 # duplicated here so the eligibility check does not have to import the CuTe DSL.
-SUPPORTED_ARCHS = frozenset({100, 103})
+SUPPORTED_ARCHS = frozenset({100, 103, 120})
 
 
 def sol_attn_ineligible_reason(q) -> Optional[str]:
@@ -217,7 +217,7 @@ def _run_sol_attn_bthd(
         v0,
         tau=float(tau),
         thresh_type=str(thresh_type),
-        # Only 1 split exists on the shipped sm100/sm103 kernels (2/4 was an
+        # Only 1 split exists on the shipped Blackwell kernels (2/4 was an
         # SM90-only path), so this is not a user-facing knob; the kernel
         # interface rejects anything else.
         kv_splits=int(kv_splits),
