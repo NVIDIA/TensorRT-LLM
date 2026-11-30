@@ -222,7 +222,6 @@ TESTER_MEMORY = "96Gi"
 // Single-GPU test pods of these GPU types use the values below instead of
 // TESTER_CORES / TESTER_MEMORY, so that the pod fits on the smallest nodes of the type.
 TESTER_RESOURCE_OVERRIDES = [
-    "a10": [memory: "56Gi"],
     "a30": [memory: "56Gi"],
     "b100-ts2": [cpu: "6"],
 ]
