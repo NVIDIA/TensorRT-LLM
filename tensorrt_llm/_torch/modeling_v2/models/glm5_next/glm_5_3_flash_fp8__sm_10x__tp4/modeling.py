@@ -65,7 +65,7 @@ from .layers.mla import MlaLayer, SparseAttentionScratch
 from .layers.streams import AuxStream
 from .ops.comm.mhc_ar_boundary import WORLD as _FUSED_BOUNDARY_WORLD
 from .ops.comm.mhc_ar_boundary import mhc_ar_boundary
-from .ops.gemm.low_m_bf16_gemm import low_m_bf16_gemm
+from .ops.gemm.low_m_bf16_gemm import low_m_bf16_gemm, prewarm_low_m_bf16_gemm
 from .ops.moe.decode_moe import MAX_ROWS as _DECODE_MOE_ROWS
 from .ops.moe.prefill_moe import PrefillMoeWorkspace
 from .ops.quantization.fp8_quantize_1x128 import fp8_quantize_1x128
@@ -520,6 +520,47 @@ class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
         self._prefill = PrefillTarget(self)
         self._decode = DecodeTarget(self)
 
+    @torch.no_grad()
+    def prewarm(self, lm_head_weight: torch.Tensor, max_seq_len: int) -> int:
+        """Compile, ahead of serving, the kernels whose compile key follows a step's row count or
+        KV length where the engine's warmup forwards (long prefills, the generation steps of the
+        CUDA-graph batch sizes) do not reach every value:
+
+        - every kernel of ``low_m_bf16_gemm``'s table for each weight shape it multiplies,
+          ``lm_head_weight`` (the vocabulary shard) included: eager prefill and mixed steps run
+          row counts the generation steps do not;
+        - the KDA output norm's launch with PDL, which a prefill of few tokens takes;
+        - the indexer's pool top-k at every score width up to the pools of a ``max_seq_len``
+          prefix: context rows score the complete pools of their visible prefix.
+
+        Every kernel runs on zeros into temporaries, outside CUDA-graph capture. Returns the
+        number of GEMM calls, norm launches and top-k widths it ran."""
+        if self._decode is None:
+            self.post_load_weights()
+        attentions = [layer.attention for layer in self.layers]
+        weights = [lm_head_weight]
+        if self.mtp is not None:
+            attentions.append(self.mtp.attention)
+            weights.append(self.mtp.w.eh_proj)
+        for attention in attentions:
+            w = attention.w
+            if isinstance(attention, KdaLayer):
+                weights += [w.fa_ga_b, w.o_proj]
+            else:
+                weights += [w.qkv_a_bf16, w.index_kgw, w.index_q, w.q_b_bf16, w.o_bf16]
+        calls = prewarm_low_m_bf16_gemm(weights)
+        kda = next((layer.attention for layer in self.layers if layer.is_kda), None)
+        if kda is not None:
+            calls += kda.prewarm_output_norm()
+        from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import (
+            warmup_cute_dsl_radix_topk_decode_widths,
+        )
+
+        calls += warmup_cute_dsl_radix_topk_decode_widths(
+            self.dims.select_k, max_seq_len // self.dims.index_kpool
+        )
+        return calls
+
     def select_target(self, attn_metadata: AttentionMetadata) -> "PrefillTarget | DecodeTarget":
         """A step with any context row is the prefill target's (mixed steps included); a
         generation-only step is the decode target's. One host int read, so a captured decode
@@ -749,6 +790,14 @@ class ModelingV2Glm53FlashFp8Sm10xTp4(
     def infer_max_seq_len(self) -> int:
         """The text config's context limit; the model has no RoPE (NoPE MLA, KDA)."""
         return int(self.text_config.max_position_embeddings)
+
+    def prewarm_decode_kernels(self, max_num_tokens: int, verify_batches: bool) -> int:
+        """The decode-kernel prewarm hook the engine's warmup calls on every module that defines
+        it, before its warmup forwards and CUDA-graph capture: ``Glm53FlashFp8Sm10xTp4Core.prewarm``
+        at the configured sequence length. Returns what that returns."""
+        del max_num_tokens, verify_batches  # bounded by the GEMM table and the sequence length
+        max_seq_len = self.model_config.max_seq_len or self.infer_max_seq_len()
+        return self.model.prewarm(self.lm_head.weight, int(max_seq_len))
 
     def validate_request(self, request: LlmRequest) -> None:
         """Reject media on admission, as that request's own error: the vision tower is not built,

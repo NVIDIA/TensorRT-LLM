@@ -737,6 +737,7 @@ class DecoderWarmup:
             log_mem_snapshot("warmup/after_dg_paged_mqa_logits_metadata")
             with timing_metric("cute_dsl_radix_topk_warmup_seconds", self._metrics):
                 self._warmup_cute_dsl_radix_topk()
+            self._warmup_cute_dsl_paged_mqa_logits()
         log_mem_snapshot("warmup/after_cute_dsl_radix_topk")
         if can_run_general_warmup:
             # Pre-populate the memory pool with max-shape allocations to reduce
@@ -1311,6 +1312,49 @@ class DecoderWarmup:
                 attn_meta.warmup_selfsampling_topk(
                     next_n, batch_sizes=self._config.cuda_graph_batch_sizes
                 )
+
+    def _warmup_cute_dsl_paged_mqa_logits(self) -> None:
+        """Pre-compile the DSA indexer's CuTe DSL paged MQA logits kernel for every next_n split
+        a decode step can take, before serving.
+
+        The DSA metadata picks each step's split from its batch size and longest context, so a
+        mixed or eager step whose shape no warmup forward had would compile its split on a live
+        request. Every module that defines ``prewarm_cute_dsl_paged_mqa_logits(metadata, next_n,
+        max_batch_size)`` (the DSA indexers) compiles the splits of the configured bounds; the
+        layers share the kernels, so only the first one compiles. A failed prewarm only logs.
+        No-op on non-DSA models.
+        """
+        attn_meta = self._metadata.attn_metadata
+        if attn_meta is None:
+            return
+        try:
+            from tensorrt_llm._torch.attention.backends.sparse.dsa import DSAtrtllmAttentionMetadata
+        except ImportError:
+            return
+        if not isinstance(attn_meta, DSAtrtllmAttentionMetadata):
+            return
+        next_n = 1 + self._config.original_max_draft_len
+        compiled = 0
+        start = time.perf_counter()
+        with torch.inference_mode():
+            for module in self.model.modules():
+                prewarm = getattr(module, "prewarm_cute_dsl_paged_mqa_logits", None)
+                if not callable(prewarm):
+                    continue
+                try:
+                    compiled += prewarm(attn_meta, next_n, self._config.max_batch_size)
+                except (RuntimeError, ValueError) as e:
+                    # A prewarm miss only defers the compile to the first step that needs it.
+                    logger.warning(
+                        f"{type(module).__name__} paged MQA logits prewarm skipped. "
+                        f"{type(e).__name__}: {e}"
+                    )
+                    break
+        if compiled:
+            logger.info(
+                f"CuTe DSL paged MQA logits prewarm complete ({compiled} kernels, "
+                f"{time.perf_counter() - start:.1f} s)"
+            )
 
     def _general_warmup(
         self,

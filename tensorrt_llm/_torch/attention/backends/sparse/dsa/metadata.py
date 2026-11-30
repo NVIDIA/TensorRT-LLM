@@ -31,6 +31,8 @@ from ..params import use_self_sampling_gvr
 from .cache_manager import is_dsa_cache_manager
 from .indexer import (
     _DG_SCHEDULE_BLOCK_KV,
+    DSL_FP4_KERNEL_ATOMS,
+    DSL_FP8_KERNEL_ATOMS,
     Indexer,
     IndexerPrefillChunkMetadata,
     _atom_ctx_offsets,
@@ -1774,7 +1776,9 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         )
         if self.expand_for_dsl and self.num_generations > 0:
             next_n = self.gen_token_stride
-            kernel_atoms = (1, 2, 3) if self.kv_cache_manager.use_fp4 else (1, 2, 3, 4)
+            kernel_atoms = (
+                DSL_FP4_KERNEL_ATOMS if self.kv_cache_manager.use_fp4 else DSL_FP8_KERNEL_ATOMS
+            )
             gen_kv_lens = self.get_indexer_kv_lens(kv_lens[self.num_contexts : self.num_seqs])
             max_ctx = int(gen_kv_lens.max().item()) if gen_kv_lens.numel() else 0
             expand_factor, atom, kernel_split_atoms = _pick_dsl_split(

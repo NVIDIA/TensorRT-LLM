@@ -31,7 +31,11 @@ from ..quantization.fp8_quantize_1x128 import fp8_quantize_1x128
 _FP8_MAX = 448.0
 
 
-@triton.jit
+# Both kernels leave R (the row count) unspecialized, so one compiled variant serves every row
+# count: R bounds the rows and scales the head offset of rows addressed in whole multiples of
+# the constexpr D, whose alignment does not depend on R; only _quantize_kernel's few scale
+# stores per program (BR x D / 128 values) stride by R.
+@triton.jit(do_not_specialize=["R"])
 def _saturate_kernel(x_ptr, out_ptr, R, H: tl.constexpr, D: tl.constexpr, BR: tl.constexpr):
     h = tl.program_id(1)
     r = tl.program_id(0) * BR + tl.arange(0, BR)
@@ -44,7 +48,7 @@ def _saturate_kernel(x_ptr, out_ptr, R, H: tl.constexpr, D: tl.constexpr, BR: tl
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["R"])
 def _quantize_kernel(
     x_ptr, out_ptr, scale_ptr, R, H: tl.constexpr, D: tl.constexpr, BR: tl.constexpr
 ):
