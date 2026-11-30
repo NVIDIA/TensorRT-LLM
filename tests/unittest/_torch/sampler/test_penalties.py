@@ -789,3 +789,96 @@ def test_single_beam_slot_sharing_a_beam_engine_is_routed_correctly() -> None:
         other = 1 + ((beam + 1) % 4)  # a token belonging to a different beam
         if other != token:
             torch.testing.assert_close(logits[beam, other], original[beam, other], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "max_tokens,max_beam_width", [(1, 1), (3, 1), (1, 2)], ids=["regular", "speculative", "beam"]
+)
+def test_prewarm_leaves_no_penalty_graph_to_compile(max_tokens: int, max_beam_width: int) -> None:
+    """After the prewarm, penalized batches of 1 and 3 requests compile nothing.
+
+    Each batch size runs without and then with an ignored prompt prefix, twice so that the
+    second step folds a pending token. The prewarm must leave the handler's own buffers
+    alone, including the lazily allocated workspace.
+    """
+    import torch._dynamo
+    from torch._dynamo.utils import counters
+
+    from tensorrt_llm._torch.pyexecutor.sampler.sampler_features import _PackedStepIndexer
+
+    torch._dynamo.reset()
+    vocab, num_slots = 40, 6
+    handler = PenaltyHandler(
+        max_num_sequences=num_slots, max_beam_width=max_beam_width, device="cuda"
+    )
+    # TorchSampler's buffers: new_tokens carries a scratch row past the slots.
+    new_tokens = torch.zeros(
+        (max_tokens, num_slots + 1, max_beam_width), dtype=torch.int32, device="cuda"
+    )
+    predecessor_beams = None
+    if max_beam_width > 1:
+        predecessor_beams = torch.zeros(
+            (num_slots, max_beam_width), dtype=torch.int32, device="cuda"
+        )
+    store = handler.store
+    buffers = (
+        store.repetition_cuda,
+        store.presence_cuda,
+        store.frequency_cuda,
+        store.active_cuda,
+        store.has_previous_token_cuda,
+        store.beam_slot_cuda,
+    )
+    snapshots = [buffer.clone() for buffer in buffers]
+    compiled = counters["stats"]["unique_graphs"]
+    handler.prewarm_kernels(
+        vocab_size=vocab, new_tokens=new_tokens, predecessor_beams=predecessor_beams
+    )
+    torch.cuda.synchronize()
+    prewarmed = counters["stats"]["unique_graphs"]
+    assert prewarmed > compiled
+    assert store.counts_cuda is None and store.presence_prefix_cuda is None
+    assert store.request_offsets_cuda is None
+    for buffer, snapshot in zip(buffers, snapshots):
+        assert torch.equal(buffer, snapshot)
+
+    for prompt_ignore_length in (0, 2):
+        for num_requests in (1, 3):
+            requests = [
+                _make_handler_request(
+                    slot=slot,
+                    tokens=[1, 2, 3, 4 + slot],
+                    prompt_ignore_length=prompt_ignore_length,
+                    beam_width=max_beam_width,
+                )
+                for slot in range(num_requests)
+            ]
+            for slot, request in enumerate(requests):
+                handler.prepare_for_new_request(request, slot=slot)
+            handler.update_for_new_requests(
+                new_seq_slots_cuda_long=torch.arange(num_requests, device="cuda")
+            )
+            # As TorchSampler lays out a step: a context request owns one row, the others
+            # one per draft token and beam.
+            num_steps = torch.full((num_requests,), max_tokens, dtype=torch.int32)
+            num_beams = torch.full((num_requests,), max_beam_width, dtype=torch.int32)
+            if num_requests > 1:
+                num_steps[0] = 1
+                num_beams[0] = 1
+            offsets, num_rows = _PackedStepIndexer.calculate_request_offsets(num_steps * num_beams)
+            for _ in range(2):
+                with torch.inference_mode():
+                    logits = torch.randn((num_rows, vocab), device="cuda")[0:]
+                    seq_slots = torch.arange(num_requests, dtype=torch.int64, device="cuda")
+                handler.apply(
+                    logits,
+                    requests,
+                    new_tokens=new_tokens,
+                    seq_slots=seq_slots,
+                    request_offsets=offsets,
+                    request_num_steps=num_steps,
+                    request_num_beams=num_beams,
+                    predecessor_beams=predecessor_beams,
+                )
+    torch.cuda.synchronize()
+    assert counters["stats"]["unique_graphs"] == prewarmed
