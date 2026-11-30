@@ -16,7 +16,7 @@
 import json
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -1117,11 +1117,13 @@ def _run_tiny_eagle3(context: SpawnProcessContext, tmp_path: Path,
     dynamic_tree_max_top_k = 10
     max_total_draft_tokens = 60
     kv_cache_config = KvCacheConfig(enable_block_reuse=False, max_tokens=1024)
-    # The chain's sampled requests deliberately fall back to eager execution;
-    # its greedy LoRA requests replay the padded graph in the same engine.
+    # The chain exercises eager and sampled/greedy graph execution in one engine.
+    # Three greedy LoRA requests also exercise padding to graph batch size four.
     cuda_graph_config = (CudaGraphConfig(
         batch_sizes=[1, 2]) if use_dynamic_tree else CudaGraphConfig(
-            batch_sizes=[4], enable_padding=True, sampling_variants=["greedy"]))
+            batch_sizes=[4],
+            enable_padding=True,
+            sampling_variants=["greedy", "advanced"]))
 
     llm_common_config = dict(
         model=target_model_dir,
@@ -1167,7 +1169,8 @@ def _run_tiny_eagle3(context: SpawnProcessContext, tmp_path: Path,
         with LLM(**llm_common_config,
                  speculative_config=Eagle3DecodingConfig(
                      **spec_config_kwargs)) as llm_spec:
-            runner = llm_spec._executor.engine.model_engine.cuda_graph_runner
+            model_engine = llm_spec._executor.engine.model_engine
+            runner = model_engine.cuda_graph_runner
             replay = runner.replay
             replayed: list[KeyType] = []
 
@@ -1177,7 +1180,9 @@ def _run_tiny_eagle3(context: SpawnProcessContext, tmp_path: Path,
                 return replay(key, current_inputs, **kwargs)
 
             patch.setattr(runner, "replay", record_replay)
-            results = llm_spec.generate(prompts, sampling_params)
+            with (nullcontext() if use_dynamic_tree else
+                  model_engine._runner._graphs.no_cuda_graph()):
+                results = llm_spec.generate(prompts, sampling_params)
             assert len(results) == len(prompts)
             for result in results:
                 assert len(result.outputs) == 1
@@ -1191,11 +1196,12 @@ def _run_tiny_eagle3(context: SpawnProcessContext, tmp_path: Path,
             else:
                 assert not replayed, "Sampled chain requests must exercise eager decoding"
                 replayed.clear()
-                eager_adapted = llm_spec.generate(
-                    prompts,
-                    sampling_params,
-                    lora_request=[LoRARequest("tiny", 1, str(adapter_dir))] *
-                    len(prompts))
+                with model_engine._runner._graphs.no_cuda_graph():
+                    eager_adapted = llm_spec.generate(
+                        prompts,
+                        sampling_params,
+                        lora_request=[LoRARequest("tiny", 1, str(adapter_dir))
+                                      ] * len(prompts))
                 assert not replayed
                 assert len(eager_adapted) == len(prompts)
                 for result in eager_adapted:
@@ -1203,6 +1209,19 @@ def _run_tiny_eagle3(context: SpawnProcessContext, tmp_path: Path,
                                ) == sampling_params.max_tokens
                     assert all(0 <= t < vocab_size
                                for t in result.outputs[0].token_ids)
+                replayed.clear()
+                sampled_graph = llm_spec.generate(prompts, sampling_params)
+                assert replayed
+                assert all(key.batch_size == 4 and not key.is_all_greedy_sample
+                           for key in replayed)
+                assert len(sampled_graph) == len(prompts)
+                for result in sampled_graph:
+                    assert len(result.outputs) == 1
+                    token_ids = result.outputs[0].token_ids
+                    assert token_ids is not None
+                    assert len(token_ids) == sampling_params.max_tokens
+                    assert all(0 <= token < vocab_size for token in token_ids)
+                replayed.clear()
                 lora_prompts = prompts + [[1, 9, 11, 13]]
                 greedy = SamplingParams(max_tokens=8, temperature=0, end_id=-1)
                 baseline = llm_spec.generate(lora_prompts, greedy)
