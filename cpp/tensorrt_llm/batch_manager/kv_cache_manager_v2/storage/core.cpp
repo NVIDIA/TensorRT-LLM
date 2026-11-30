@@ -281,6 +281,53 @@ std::vector<Slot> SlotAllocator::allocateMultiple(SlotCount numSlots)
     return result;
 }
 
+Slot SlotAllocator::takeFree(SlotId slotId)
+{
+    auto const local = toLocal(slotId);
+    TLLM_CHECK_WITH_INFO(local.has_value() && mTarget.contains(*local) && !mOccupiedMask.get(toSizeT(*local)),
+        "SlotAllocator::takeFree: id %ld is not a free id of the target window", static_cast<long>(slotId.value()));
+    for (auto it = mRecycledSlots.begin(); it != mRecycledSlots.end(); ++it)
+    {
+        if (it->slotId() != slotId)
+            continue;
+        auto const index = static_cast<SlotCount>(it - mRecycledSlots.begin());
+        Slot slot = std::move(*it);
+        mRecycledSlots.erase(it);
+        if (index < mNumReadyRecycledSlots)
+            --mNumReadyRecycledSlots; // ready slots are a prefix of the deque
+        mOccupiedMask.set(toSizeT(*local));
+        TLLM_CHECK_DEBUG(check());
+        return slot;
+    }
+    // Never issued: issue fresh ids up to it; the ones passed over are free, so recycle them.
+    while (true)
+    {
+        TLLM_CHECK_WITH_INFO(mIssued.size() < mTarget.size(), "SlotAllocator::takeFree: id %ld cannot be issued",
+            static_cast<long>(slotId.value()));
+        SlotId const fresh = issueFreshId();
+        Slot slot;
+        slot.setSlotId(toGlobal(fresh));
+        if (!mFreshIdEvent.isClosed() && mFreshIdEventRange.contains(fresh))
+            slot.readyEvent = mFreshIdEvent;
+        if (fresh == *local)
+        {
+            mOccupiedMask.set(toSizeT(*local));
+            TLLM_CHECK_DEBUG(check());
+            return slot;
+        }
+        if (slot.readyEvent.isClosed())
+        {
+            // Keep the ready slots a prefix of the deque.
+            mRecycledSlots.insert(mRecycledSlots.begin() + mNumReadyRecycledSlots, std::move(slot));
+            ++mNumReadyRecycledSlots;
+        }
+        else
+        {
+            mRecycledSlots.push_back(std::move(slot));
+        }
+    }
+}
+
 void SlotAllocator::release(Slot slot)
 {
     if (!slot.hasValidSlot())

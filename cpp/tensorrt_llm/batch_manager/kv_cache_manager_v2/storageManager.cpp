@@ -3929,6 +3929,47 @@ void StorageManager::adjustArenaPools(TypedVec<PoolGroupIndex, TypedVec<PoolInde
     arena.bumpBindingVersion();
 }
 
+std::optional<SlotCount> StorageManager::lanePosition(LifeCycleId lc, SlotId slot) const
+{
+    auto const& pg = mLevels.at(kHotLevel).storage->poolGroup(getPoolGroupIndex(kHotLevel, lc));
+    auto const& pool0 = pg.arenaPool(PoolIndex{0});
+    auto const local = pool0.localId(slot);
+    if (!local.has_value())
+        return std::nullopt;
+    return local->value() - pool0.window().begin.value();
+}
+
+std::optional<SlotId> StorageManager::laneIdAt(LifeCycleId lc, SlotCount pos) const
+{
+    auto const& pg = mLevels.at(kHotLevel).storage->poolGroup(getPoolGroupIndex(kHotLevel, lc));
+    auto const& pool0 = pg.arenaPool(PoolIndex{0});
+    if (pos < 0 || pos >= pool0.window().size())
+        return std::nullopt;
+    return pool0.groupId(pool0.window().begin + pos);
+}
+
+bool StorageManager::exchangeForLanePosition(LifeCycleId lc, Slot& slot, SlotCount pos)
+{
+    auto& pg = mLevels.at(kHotLevel).storage->poolGroup(getPoolGroupIndex(kHotLevel, lc));
+    auto const& pool0 = pg.arenaPool(PoolIndex{0});
+    if (pos < 0 || pos >= pool0.window().size())
+        return false;
+    auto const target = pool0.groupId(pool0.window().begin + pos);
+    if (!target.has_value())
+        return false;
+    if (*target == slot.slotId())
+        return true;
+    auto& allocator = pg.slotAllocator();
+    auto const occupied = allocator.occupiedSlotIds();
+    if (std::ranges::binary_search(occupied, *target))
+        return false; // someone holds that position: the block goes where it was allocated
+    Slot taken = allocator.takeFree(*target);
+    // The slot given back was never written: it returns as it came, with its ready event.
+    allocator.release(std::move(slot));
+    slot = std::move(taken);
+    return true;
+}
+
 void StorageManager::adjustArenaLanes(TypedVec<PoolGroupIndex, TypedVec<PoolIndex, SlotWindow>> const& newWindows,
     TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> const* persistentPages,
     TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> const* lockedPages,

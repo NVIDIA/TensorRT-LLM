@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import array
+import bisect
 import functools
 import hashlib
 import math
@@ -978,6 +979,31 @@ def layer_major_lane_offset(
         )
     cache[key] = int(offsets[0])
     return cache[key]
+
+
+class _LaneExtents:
+    """Extents of one lane group in position space [0, n) (doc 44 step 3b): sorted (begin, end, request id).
+
+    Placed in the highest gap that fits: unplaced allocations (warmup and padding dummies) take low positions.
+    """
+
+    def __init__(self, n: int):
+        self.n = n
+        self.ext: List[Tuple[int, int, int]] = []
+
+    def find(self, size: int) -> Optional[int]:
+        top = self.n
+        for begin, end, _ in reversed(self.ext):
+            if top - end >= size:
+                return top - size
+            top = begin
+        return top - size if top >= size else None
+
+    def add(self, begin: int, size: int, rid: int) -> None:
+        bisect.insort(self.ext, (begin, begin + size, rid))
+
+    def free(self, rid: int) -> None:
+        self.ext = [e for e in self.ext if e[2] != rid]
 
 
 def bound_pool_ids(impl: KVCacheManagerPy) -> List[Tuple[int, int]]:
@@ -3621,6 +3647,11 @@ class KVCacheManagerV2(BaseResourceManager):
             logger.info(f"KV cache manager v2 host tier bound to NUMA node {host_tier_numa_node}")
         self._layer_major = _layer_major_requested()
         self._lane_offset_cache = {}
+        self._lane_owned: set = set()
+        self._lane_group_info = None
+        self._lane_extents: Dict[int, _LaneExtents] = {}
+        self._lane_check = [0, 0]  # (blocks checked, violations), COREBA_LANES_CHECK=1
+        self._lane_check_reports = 0
         if self._layer_major and not bound_pool_ids(candidate):
             candidate.shutdown()
             # Per-layer tables address K and V from one base pointer: only arena lanes share one.
@@ -5005,6 +5036,44 @@ class KVCacheManagerV2(BaseResourceManager):
         role_a, role_b = self._get_layer_page_table_roles(layer_id, self._get_layer_execution_group(layer_id))
         return [role_a, role_a if role_b is None else role_b]
 
+    def _lane_groups(self) -> Dict[int, Tuple[int, Optional[int]]]:
+        """Per lane group (layer group id): (positions, sliding window or None), from one representative layer."""
+        if self._lane_group_info is None:
+            info = {}
+            for local in range(self.num_local_layers):
+                group = self._get_layer_execution_group(LayerId(local))
+                if group in info:
+                    continue
+                first, last = self.impl.get_page_index_range(LayerId(local), self._lane_page_table_roles(LayerId(local))[0])
+                window = self.max_attention_window_vec[local]
+                info[group] = (last - first, window if window is not None and window < self.max_seq_len else None)
+            self._lane_group_info = info
+            self._lane_extents = {g: _LaneExtents(n) for g, (n, _) in info.items()}
+        return self._lane_group_info
+
+    def _place_lane_extents(self, req: LlmRequest, kv_cache: Any) -> bool:
+        """Give a new request one extent per lane group, room for the whole request (doc 44 step 3b, v1)."""
+        T = self.tokens_per_block
+        groups = self._lane_groups()
+        tokens = req.prompt_len + req.max_new_tokens
+        chunk = min(req.prompt_len, self.max_num_tokens) if getattr(self, "max_num_tokens", None) else req.prompt_len
+        plan = {}
+        for group, (n, window) in groups.items():
+            if window is None:
+                size, ring = -(-tokens // T) + 1, False
+            else:
+                # Live window plus a prefill chunk, as a ring: block ordinal o at begin + o % size.
+                size, ring = min(-(-tokens // T) + 1, -(-(window + chunk) // T) + 2), True
+            begin = self._lane_extents[group].find(size)
+            if begin is None:
+                return False
+            plan[group] = (begin, size, ring)
+        for group, (begin, size, ring) in plan.items():
+            self._lane_extents[group].add(begin, size, req.py_request_id)
+            kv_cache.set_lane_placement(group, begin, size, 0, ring)
+        self._lane_owned.add(req.py_request_id)
+        return True
+
     def _refresh_lane_offsets(self) -> None:
         """Rewrite the per-layer offsets after the lanes moved (binding version changed); in place, so tensors
         captured by CUDA graphs keep pointing at them."""
@@ -5054,6 +5123,22 @@ class KVCacheManagerV2(BaseResourceManager):
     ) -> None:
         if self._layer_major:
             self._refresh_lane_offsets()
+            if os.environ.get("COREBA_LANES_CHECK", "0") == "1":
+                for rid in request_ids:
+                    if rid in self._lane_owned:
+                        cache = self.kv_cache_map[rid]
+                        self._lane_check[0] += int(cache.num_blocks)
+                        v = cache.lane_violations()
+                        self._lane_check[1] += v
+                        if v and self._lane_check_reports < 8:
+                            self._lane_check_reports += 1
+                            ext = {g: [e for e in x.ext if e[2] == rid] for g, x in self._lane_extents.items()}
+                            print(
+                                f"[coreba-lanes] violation rid {rid}: {v} blocks, num_blocks {int(cache.num_blocks)} "
+                                f"capacity {cache.capacity} history {cache.history_length} extents {ext} "
+                                f"pages {[list(cache.get_base_page_indices(g)) for g in self._lane_extents]}",
+                                flush=True,
+                            )
             self._device_kv_cache_block_offsets_input.copy_(
                 self.host_kv_cache_block_offsets, non_blocking=True
             )
@@ -7775,6 +7860,15 @@ class KVCacheManagerV2(BaseResourceManager):
                     # path leaves locality_domain_id None and has nothing to check.
                     assert getattr(kv_cache, "locality_domain_id", None) == locality_domain_id
                 kv_cache.cuda_stream = self._cache_stream(req.py_request_id)
+                if (
+                    self._layer_major
+                    and not req.is_dummy
+                    and req.py_request_id not in self._lane_owned
+                    and not self._place_lane_extents(req, kv_cache)
+                ):
+                    # No gap in some lane group: before any page exists, so drop the cache and wait.
+                    self._remove_kv_cache(req.py_request_id)
+                    return None
 
             if not self.enable_block_reuse:
                 kv_cache.stop_committing()
@@ -7888,6 +7982,9 @@ class KVCacheManagerV2(BaseResourceManager):
         kv_cache = self.kv_cache_map.get(req.py_request_id)
         if kv_cache is None:
             return False
+        if self._layer_major and not req.is_dummy and req.py_request_id not in self._lane_owned:
+            if not self._place_lane_extents(req, kv_cache):
+                return False  # no gap in some lane group: wait like an allocation failure
 
         target = req.context_current_position + num_tokens + self._kv_alloc_extra_tokens
         capacity = max(kv_cache.capacity, target)
@@ -10244,6 +10341,10 @@ class KVCacheManagerV2(BaseResourceManager):
         close it, clear its stats exclusion and free its index slot. Calling
         this again for the same id does nothing."""
         kv_cache = self.kv_cache_map.pop(request_id, None)
+        if self._layer_major and request_id in self._lane_owned:
+            self._lane_owned.discard(request_id)
+            for extents in self._lane_extents.values():
+                extents.free(request_id)
         if kv_cache is None:
             self.impl.clear_stats_excluded(request_id)
             return

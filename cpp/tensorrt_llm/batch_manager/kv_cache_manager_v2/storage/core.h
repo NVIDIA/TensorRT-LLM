@@ -343,6 +343,11 @@ public:
     std::vector<Slot> allocateMultiple(SlotCount numSlots);
     void release(Slot slot);
 
+    //! Take the free id `slotId` itself (CoReba doc 44: the id that sits at a wanted lane position). A recycled id
+    //! keeps its ready event; a fresh one is issued, with any fresh ids before it recycled. Throws unless the id is
+    //! free and inside the target window.
+    Slot takeFree(SlotId slotId);
+
     //! Grow the window to newNumSlots, keeping its begin.
     void expand(SlotCount newNumSlots);
     //! Grow the window to `window`, which must contain the current one.

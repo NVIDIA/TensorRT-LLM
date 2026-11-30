@@ -350,6 +350,19 @@ public:
     bool resize(std::optional<int> capacity, std::optional<int> historyLength = std::nullopt,
         bool completeOptionalRecovery = false);
 
+    // ---- Lane placement (CoReba doc 44) --------------------------------------
+
+    //! Where this cache's blocks of life cycle `lc` go in its lane group: block ordinal `ord` at position
+    //! begin + (ord - firstOrdinal), or, as a ring, begin + ord % size. begin < 0 clears it.
+    void setLanePlacement(LifeCycleId lc, int begin, int size, int firstOrdinal, bool ring);
+    //! The position block `ord` of life cycle `lc` should have; nullopt without a placement or outside it.
+    [[nodiscard]] std::optional<SlotCount> wantedLanePosition(LifeCycleId lc, BlockOrdinal ord) const;
+    //! Blocks of this cache whose position differs from wantedLanePosition (the contiguity checker).
+    [[nodiscard]] int laneViolations() const;
+    //! Give each (ordinal, unwritten slot) of `assignment` the id at its wanted lane position: by swapping slots
+    //! within the batch where the wanted id is in it, else by exchanging with the free id.
+    void _placeLaneSlots(LifeCycleId lc, std::vector<std::pair<BlockOrdinal, Slot*>> const& assignment);
+
     // ---- Sparse history cache ----------------------------------------------
 
     //! Bound on capacity - history_length: how far capacity may outrun the watermark.
@@ -978,6 +991,16 @@ private:
     // SWA scratch slot support.
     bool mEnableSwaScratchReuse = false;
     TypedVec<LifeCycleId, ScratchSlots> mScratchSlots;
+
+    // Lane placement per life cycle (CoReba doc 44); begin < 0 = none.
+    struct LanePlacement
+    {
+        int begin = -1;
+        int size = 0;
+        int firstOrdinal = 0;
+        bool ring = false;
+    };
+    std::vector<LanePlacement> mLanePlacement;
 
     // This request's slot in the sparse cache arenas, which addresses its cells and the
     // device-resident residency, recency and write-back scratch describing them in every

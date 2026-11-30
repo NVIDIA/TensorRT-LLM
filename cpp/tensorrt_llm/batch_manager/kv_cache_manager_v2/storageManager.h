@@ -194,6 +194,19 @@ public:
 
     // Release a slot back to its pool.
     void releaseSlot(LifeCycleId lc, CacheLevel level, Slot slot);
+
+    //! Whether the GPU arena holds lane groups (CoReba doc 44).
+    [[nodiscard]] bool arenaLanes() const noexcept
+    {
+        return mArenaLanes;
+    }
+    //! Position of hot slot id `slot` in its lane group (life cycle `lc`), or nullopt if unbound.
+    [[nodiscard]] std::optional<SlotCount> lanePosition(LifeCycleId lc, SlotId slot) const;
+    //! Swap a just-allocated, unwritten `slot` of life cycle `lc` for the free id at lane position `pos`, so the
+    //! block lands there. False (slot unchanged) when that id is not free.
+    bool exchangeForLanePosition(LifeCycleId lc, Slot& slot, SlotCount pos);
+    //! The id bound to lane position `pos` of life cycle `lc`'s lane group, or nullopt.
+    [[nodiscard]] std::optional<SlotId> laneIdAt(LifeCycleId lc, SlotCount pos) const;
     // Locality domain whose memory backs a slot of this life cycle at this level; nullopt when not localized.
     [[nodiscard]] std::optional<LocalityDomainId> localityDomainOf(CacheLevel level, LifeCycleId lc, SlotId slot) const;
 

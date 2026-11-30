@@ -2205,6 +2205,13 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "per step, because fetch_sparse_pages resolves one selection per request while an "
             "attention kernel indexes its selection per query token. Prefill and speculative "
             "decoding give a request several and are out of scope; this is the guard.")
+        .def(
+            "set_lane_placement",
+            [](kv::KvCache& self, int lc, int begin, int size, int firstOrdinal, bool ring)
+            { self.setLanePlacement(kv::LifeCycleId{lc}, begin, size, firstOrdinal, ring); },
+            nb::arg("layer_group_id"), nb::arg("begin"), nb::arg("size"), nb::arg("first_ordinal") = 0,
+            nb::arg("ring") = false)
+        .def("lane_violations", &kv::KvCache::laneViolations)
         .def("resize", &kv::KvCache::resize, nb::arg("capacity") = std::nullopt,
             nb::arg("history_length") = std::nullopt, nb::kw_only(), nb::arg("complete_optional_recovery") = false,
             nb::call_guard<nb::gil_scoped_release>())
