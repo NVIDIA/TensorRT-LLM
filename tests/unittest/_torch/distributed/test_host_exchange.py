@@ -340,6 +340,7 @@ def test_waiting_for_during_flag_rewrites(monkeypatch):
         waiting_for,
         wake,
         spin_s,
+        host_accessible=False,
     ):
         repeated = as_strided(waiting_for, (repeats, nranks), (0, waiting_for.strides[0]))
         rewriting.set()
