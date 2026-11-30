@@ -95,6 +95,7 @@ class CountingPipeline:
     # The worker calls the hooks through the wrapper a real pipeline has.
     run_session_call = BasePipeline.run_session_call
     _run_scoped = BasePipeline._run_scoped
+    _stop_block_graph_capture = BasePipeline._stop_block_graph_capture
     _is_warmup = False
     _profiler = SimpleNamespace(request_scope=contextlib.nullcontext)
 
