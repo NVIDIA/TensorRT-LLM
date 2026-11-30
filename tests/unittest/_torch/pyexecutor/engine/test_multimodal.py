@@ -310,9 +310,6 @@ def test_engine_captures_encoder_graphs_with_original_token_budget(
     monkeypatch.setattr(_util, "compute_max_num_sequences", Mock(return_value=4))
     monkeypatch.setattr(model_setup, "_configure_deep_gemm_pdl", Mock())
     monkeypatch.setattr(model_engine, "create_input_processor", Mock(return_value=object()))
-    monkeypatch.setattr(
-        model_engine, "resolve_mrope_position_deltas_cache", Mock(return_value=None)
-    )
     monkeypatch.setattr(model_engine, "declares_recurrent_state", Mock(return_value=False))
     scheduler = (
         SimpleNamespace(

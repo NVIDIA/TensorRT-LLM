@@ -6,7 +6,7 @@ import copy
 import math
 import re
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, FrozenSet,
                     List, Mapping, Optional, Tuple, Union)
 
@@ -133,6 +133,26 @@ def _qwen_processor_for_media(processor, kwargs, images, videos):
             component.do_rescale = value
             setattr(local, attr, component)
     return local
+
+
+class _QwenVLMropeCacheMixin(nn.Module):
+
+    @cached_property
+    def mrope_position_deltas_cache(self) -> torch.Tensor:
+        """Default for direct model use. ModelEngine supplies its own slot capacity."""
+        workspace = self.mrope_rotary_cos_sin_workspace
+        config = self.model_config
+        return workspace.new_zeros(
+            config.max_num_tokens * config.mapping.pp_size + 1,
+            dtype=torch.int32)
+
+    def _apply(self, fn, recurse=True):
+        super()._apply(fn, recurse)
+        # Keep materialized engine state on the model device across module moves.
+        if "mrope_position_deltas_cache" in vars(self):
+            self.mrope_position_deltas_cache = fn(
+                self.mrope_position_deltas_cache)
+        return self
 
 
 def _prepare_qwen_vl_mrope_config(
@@ -2731,7 +2751,8 @@ def _check_prompt_mrope_positions_fit_table(request: "LlmRequest",
             "scale (second_per_grid_ts) or shorten the prompt")
 
 
-class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
+class Qwen2VLModelBase(_QwenVLMropeCacheMixin, PreTrainedModel,
+                       MultimodalModelMixin):
     supported_encoder_attention_backends = {
         "vision": frozenset({"VANILLA", "TRTLLM", "FLASHINFER"})
     }
@@ -2790,14 +2811,6 @@ class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
             raise ValueError("Qwen2/2.5-VL only supports TRTLLM backend now")
         if not disable_fuse_rope:
             self.init_mrope_embedding(model_config)
-            # Extra slot is reserved for CUDA graph / warmup dummy requests.
-            max_mrope_delta_slots = (
-                model_config.max_num_tokens * model_config.mapping.pp_size + 1)
-            self.register_buffer('mrope_position_deltas_cache',
-                                 torch.zeros(max_mrope_delta_slots,
-                                             dtype=torch.int32,
-                                             device='cuda'),
-                                 persistent=False)
             rotary_dim = self.rotary_emb.rotary_cos_sin.shape[-1]
             self.register_buffer(
                 'mrope_rotary_cos_sin_workspace',

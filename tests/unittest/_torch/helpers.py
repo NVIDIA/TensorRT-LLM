@@ -258,6 +258,7 @@ def create_mock_cuda_graph_runner(
                                    batch_size=batch_size,
                                    max_beam_width=1,
                                    max_num_tokens=max_num_tokens,
+                                   num_seq_slots=batch_size,
                                    use_mrope=use_mrope,
                                    spec_config=None,
                                    enable_attention_dp=False,

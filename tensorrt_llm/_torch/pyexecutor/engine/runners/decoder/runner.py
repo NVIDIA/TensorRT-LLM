@@ -633,6 +633,7 @@ class DecoderRunner(ScheduledModelRunner):
             spec_config=self._config.spec_config,
             dynamic_draft_len_mapping=self._dynamic_draft_len_mapping,
             max_num_tokens=self._config.max_num_tokens,
+            num_seq_slots=self._config.num_seq_slots,
             use_mrope=self._config.use_mrope,
             original_max_total_draft_tokens=self._config.original_max_total_draft_tokens,
             enable_attention_dp=self._config.enable_attention_dp,

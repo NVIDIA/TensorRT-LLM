@@ -30,10 +30,7 @@ from tensorrt_llm._torch.models.modeling_multimodal_mixin import _build_request_
 from tensorrt_llm._torch.pyexecutor import device_copy, step_inputs
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import enable_breakable_cuda_graph
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import BreakableCUDAGraphRunner
-from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
-    CUDAGraphRunner,
-    get_mrope_dummy_seq_slot,
-)
+from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner
 from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
 from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -1444,9 +1441,7 @@ class DecoderInputPreparer:
 
         host = HostInputs(
             use_mrope=self._config.use_mrope,
-            mrope_dummy_seq_slot=get_mrope_dummy_seq_slot(
-                self._config.max_num_tokens, self.mapping.pp_size
-            ),
+            mrope_dummy_seq_slot=self._config.num_seq_slots,
             extra_inputs=self._new_extra_inputs(),
             context_prompt_lookahead=(
                 []

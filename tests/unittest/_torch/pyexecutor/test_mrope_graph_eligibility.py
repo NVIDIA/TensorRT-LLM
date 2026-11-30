@@ -39,6 +39,7 @@ def _captured_runner(batch: ScheduledRequests) -> tuple[CUDAGraphRunner, tuple]:
         max_cuda_graph_batch_size=batch.batch_size,
         max_beam_width=1,
         max_num_tokens=batch.batch_size,
+        num_seq_slots=batch.batch_size,
         spec_config=None,
         use_mrope=True,
         original_max_total_draft_tokens=0,
