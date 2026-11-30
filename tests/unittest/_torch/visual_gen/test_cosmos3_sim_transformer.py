@@ -556,7 +556,6 @@ def make_sim_pipeline(model, cuda_graphs: bool = False, **window):
     pipe._decode_stream = None
     pipe._decode_device = None
     pipe._decode_vae = None
-    pipe._decoded_video = None
     pipe.vae = None  # the rollout decodes nothing unless a test sets a VAE
     pipe._parallel_vae_enabled = False
     pipe.sim = sim_settings(SIM_BLOCK, **window)
@@ -696,8 +695,11 @@ def run_request(pipe, num_latent_frames, seed, conditioned_first_frame=False, te
                 generator=generator,
                 timer=CudaPhaseTimer(),
             )
-            streamed = pipe._decoded_video is not None
-            video = None if pipe.vae is None else pipe._decode_latents(returned)
+            streamed = prepared.decoded_video is not None
+            if streamed:
+                video = prepared.decoded_video
+            else:
+                video = None if pipe.vae is None else pipe._decode_latents(returned)
             out = torch.cat(chunks, dim=2)
     finally:
         pipe._rollout_chunk = rollout_chunk
@@ -1301,7 +1303,6 @@ def assert_rollout_decodes_its_chunks(model, decode_device=None):
     assert video.device.type == "cpu" and video.is_pinned() == prefer_pinned()
     assert video.shape == (1, 8 * VAE_TEMPORAL + 1, H * VAE_SPATIAL, W * VAE_SPATIAL, 3)
     torch.testing.assert_close(video, whole_clip_video(decoding, latents).cpu(), rtol=0, atol=0)
-    assert pipe._decoded_video is None, "the pipeline hands the video over once"
     decode_on = latents.device if decode_device is None else torch.device(decode_device)
     assert decoding.steps == [(1, decode_on), (CHUNK_FRAMES, decode_on), (CHUNK_FRAMES, decode_on)]
     assert not decoding.clip_open
@@ -1369,7 +1370,6 @@ def test_decode_failure_ends_the_rollout_first_when_other_ranks_run_it(model, ra
         assert chunks_run == ({0, 1} if ranks == 1 else {0, 1, 5})
         assert [count for count, _ in vae.steps] == [1], "only the first chunk was decoded"
         assert not vae.clip_open and not pipe._kv_cache.is_open
-        assert pipe._decoded_video is None
     finally:
         release_pool(pipe)
 
@@ -1400,7 +1400,6 @@ def test_request_failing_mid_rollout_leaves_the_pipeline_serving(model):
         assert not vae.clip_open
         pool = pipe._kv_cache
         assert not pool.is_open and not pool.is_shut_down
-        assert pipe._decoded_video is None
         latents, _, left = run_request(pipe, 9, seed=41)
         assert pipe._kv_cache is pool, "the pool was rebuilt"
     finally:

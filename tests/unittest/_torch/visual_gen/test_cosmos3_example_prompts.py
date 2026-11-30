@@ -279,9 +279,75 @@ class TestActionJson:
         payload = {"trajectory": self.ROWS, "domain_names": ["agibotworld"]}
         with pytest.raises(
             ValueError,
-            match=r"object without an 'action' key \(keys: \['domain_names', 'trajectory'\]\)",
+            match=r"without an 'action' or 'data' key \(keys: \['domain_names', 'trajectory'\]\)",
         ):
             self._extra_params(tmp_path, payload)
+
+    @pytest.mark.parametrize(
+        "command_line",
+        [
+            {"domain_id": 16},
+            {"domain_name": "abc_yam"},
+            {"domain_name": "abc_yam", "domain_id": 16},
+        ],
+    )
+    @pytest.mark.parametrize(
+        "in_file",
+        [{"domain_names": ["agibotworld", "agibotworld", "abc_yam"]}, {"domain_id": 15}],
+    )
+    def test_file_embodiment_replaces_the_command_lines(self, tmp_path, command_line, in_file):
+        """Whichever selector each source uses, the request ends with the file's alone."""
+        path = tmp_path / "action.json"
+        path.write_text(json.dumps({"action": self.ROWS, **in_file}), encoding="utf-8")
+        extra_params = {"action_mode": "forward_dynamics", **command_line}
+        cosmos3._apply_action_json(extra_params, str(path))
+        expected = (
+            {"domain_name": in_file["domain_names"]} if "domain_names" in in_file else in_file
+        )
+        assert extra_params == {"action_mode": "forward_dynamics", "action": self.ROWS, **expected}
+
+    def test_file_without_embodiment_keeps_the_command_lines(self, tmp_path):
+        path = tmp_path / "action.json"
+        path.write_text(json.dumps(self.ROWS), encoding="utf-8")
+        extra_params = {"domain_name": "abc_yam", "domain_id": 16}
+        cosmos3._apply_action_json(extra_params, str(path))
+        assert extra_params == {"domain_name": "abc_yam", "domain_id": 16, "action": self.ROWS}
+
+    def test_request_shaped_object_keeps_its_embodiment(self, tmp_path):
+        """``domain_name`` (one name or one per row) and ``domain_id`` are request keys;
+        a file that uses them keeps its embodiment."""
+        assert self._extra_params(tmp_path, {"action": self.ROWS, "domain_name": "abc_yam"}) == {
+            "action": self.ROWS,
+            "domain_name": "abc_yam",
+        }
+        assert self._extra_params(tmp_path, {"action": self.ROWS, "domain_id": 16}) == {
+            "action": self.ROWS,
+            "domain_id": 16,
+        }
+
+    @pytest.mark.parametrize(
+        "request_embodiment",
+        [
+            {"domain_name": ["agibotworld", "agibotworld", "abc_yam"]},
+            {"domain_name": "agibotworld"},
+            {"domain_id": 15},
+            {"domain_name": "agibotworld", "domain_id": 15},
+        ],
+    )
+    def test_saved_action_file_reads_back(self, tmp_path, request_embodiment):
+        """What ``_save_action_output`` writes for a request, ``--action_json`` reads back
+        as that request's trajectory and embodiment."""
+        import torch
+
+        path = tmp_path / "saved.json"
+        output = type("Output", (), {"action": torch.tensor([self.ROWS])})()
+        cosmos3._save_action_output(
+            output, str(path), dict(request_embodiment), action_mode="forward_dynamics"
+        )
+        assert cosmos3._action_extra_params(str(path)) == {
+            "action": self.ROWS,
+            **request_embodiment,
+        }
 
 
 class TestShippedPromptFiles:

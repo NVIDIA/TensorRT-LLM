@@ -379,6 +379,9 @@ class _PreparedLatents:
     action_state_rows: int = 0
     raw_action_dim: Optional[int] = None
     action_row_domain_ids: Optional[tuple[int, ...]] = None
+    decoded_video: Optional[torch.Tensor] = None
+    """Pixel frames the denoise step already decoded, ``[B, T, H, W, C]`` uint8; output
+    assembly takes them in place of decoding the latents."""
 
 
 @register_pipeline(
@@ -2435,7 +2438,10 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
             _assert_anchor_matches(prepared.image_latent, latents)
             latents[:, :, 0:1] = prepared.image_latent
 
-        video = self.decode_latents(latents, self._decode_latents)
+        if prepared.decoded_video is not None:
+            video = prepared.decoded_video
+        else:
+            video = self.decode_latents(latents, self._decode_latents)
         waveform = None
         if do_audio and audio_latents is not None:
             logger.info("Decoding audio...")
