@@ -19,7 +19,9 @@ import triton.language as tl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 
-@triton.jit
+# REQ is read one element per program, so its alignment is not specialized: a rank's slice of the
+# request ids starts at any row, and one compiled variant serves every slice.
+@triton.jit(do_not_specialize_on_alignment=["REQ"])
 def _kpool_expand_kernel(
     SEL,
     KV_LENS,

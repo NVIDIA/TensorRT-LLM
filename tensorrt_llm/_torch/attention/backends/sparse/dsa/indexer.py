@@ -4,10 +4,11 @@
 
 from __future__ import annotations
 
+import functools
 import os
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -227,6 +228,56 @@ def _pick_dsl_split(
         if waves_split >= waves_atom1 or waves_atom1 < 16:
             return factor, atom, 1
     return 1, -(-next_n // num_atoms), num_atoms
+
+
+# The atoms (kernel next_n) the CuTe DSL paged MQA logits kernels take, which the metadata's split
+# choice (``_pick_dsl_split``) is given, by index-key format.
+DSL_FP8_KERNEL_ATOMS = (1, 2, 3, 4)
+DSL_FP4_KERNEL_ATOMS = (1, 2, 3)
+
+
+@functools.lru_cache(maxsize=None)
+def dsl_logits_launches(
+    pick_split: Callable[..., Tuple[int, int, int]],
+    kernel_atoms: Tuple[int, ...],
+    next_n: int,
+    max_batch_size: int,
+    max_ctx: int,
+    num_sms: int,
+) -> Tuple[Tuple[int, int, Optional[int], bool], ...]:
+    """Every ``(next_n, num_next_n_atoms, atom, native)`` launch of the CuTe DSL paged MQA
+    logits kernel the decode steps of a deployment make, as ``sparse_attn_indexer`` presents
+    them, in a fixed order; ``native`` marks a launch of the step's own rows per request (no
+    caller-side reshape, no in-kernel split).
+
+    ``pick_split(next_n, num_sms, batch_size, max_ctx, kernel_atoms)`` is the metadata's split
+    choice ``(expand_factor, atom, num_kernel_atoms)`` (``_pick_dsl_split``), probed at every
+    batch size up to ``max_batch_size`` and every longest context, in 256-token tiles, up to
+    ``max_ctx``. It weighs the work ``batch_size * tiles`` in waves of ``num_sms``, and once every
+    split it weighs needs 16 waves or more its choice no longer changes with the work, so each
+    batch size is probed up to that work, and the largest workload once. The launch of one row
+    per request (draft steps, steps without drafts) is included.
+    """
+    launches = {(1, 1, None, True)}
+    if next_n > 1:
+        tile_tokens = 256
+        max_tiles = max(1, -(-max_ctx // tile_tokens))
+        stable_work = 16 * num_sms
+        probes = {(max_batch_size, max_tiles)}
+        for batch_size in range(1, max_batch_size + 1):
+            for tiles in range(1, min(max_tiles, -(-stable_work // batch_size)) + 1):
+                probes.add((batch_size, tiles))
+        for batch_size, tiles in probes:
+            factor, atom, num_atoms = pick_split(
+                next_n, num_sms, batch_size, tiles * tile_tokens, kernel_atoms
+            )
+            if num_atoms > 1:
+                launches.add((next_n, num_atoms, atom, False))
+            elif factor > 1:
+                launches.add((atom, 1, None, False))
+            else:
+                launches.add((next_n, 1, None, True))
+    return tuple(sorted(launches, key=lambda s: (s[0], s[1], s[2] or 0, s[3])))
 
 
 def _compute_slot_mappings(
@@ -1760,6 +1811,52 @@ class Indexer(nn.Module):
         ):
             return False
         return self._throwaway_topk.warmup()
+
+    def prewarm_cute_dsl_paged_mqa_logits(
+        self, metadata: DSAtrtllmAttentionMetadata, next_n: int, max_batch_size: int
+    ) -> int:
+        """Compiles the CuTe DSL paged MQA logits kernel of every decode launch before serving.
+
+        The metadata picks each step's next_n split from its batch size and longest context,
+        and the warmup forwards reach only the splits of their own shapes, so a step of another
+        shape (a mixed step, say) would compile its split inside a live request. Compiles the
+        splits of every batch up to ``max_batch_size`` and context up to the indexer's maximum
+        sequence length (``dsl_logits_launches``); layers share the kernels, so only the first
+        call compiles. FP8 index keys only. Run it outside CUDA-graph capture.
+
+        Args:
+            metadata: The DSA attention metadata of the engine.
+            next_n: Rows per request of a verify step (1 + the draft length).
+            max_batch_size: Most requests of a step.
+
+        Returns:
+            The number of kernels compiled.
+        """
+        manager = metadata.kv_cache_manager
+        if (
+            self.use_fp4
+            or not self.use_cute_dsl_paged_mqa_logits
+            or not metadata.use_cute_dsl_paged_mqa_logits
+            or manager is None
+        ):
+            return 0
+        from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import CuteDSLPagedMQALogitsRunner
+
+        launches = dsl_logits_launches(
+            _pick_dsl_split,
+            DSL_FP8_KERNEL_ATOMS,
+            next_n,
+            max_batch_size,
+            metadata.get_indexer_max_seq_len(),
+            metadata.num_sms,
+        )
+        page = manager.get_indexer_k_cache_buffers(self.layer_idx).shape[1]
+        compiled = 0
+        for launch_next_n, num_atoms, atom, _ in launches:
+            compiled += CuteDSLPagedMQALogitsRunner.precompile(
+                page, self.n_heads, self.head_dim, launch_next_n, num_atoms, atom
+            )
+        return compiled
 
     def _run_throwaway_chunk(
         self,
