@@ -736,6 +736,7 @@ def mergeWaiveList(pipeline, globalVars)
         // Failed stages only trust waives recorded after this TOT download.
         writeFile file: "waives_TOT_initial_${env.gitlabCommit}.txt",
             text: "# snapshot-time: ${snapshotTime}\n" +
+                "# target-branch: ${targetBranch}\n" +
                 "# target-branch-commit: ${targetBranchTOTCommit ?: 'unknown'}\n" + readFile(waiveTot)
         def primary = llmArtifactsPrimary()
         def waiveListTarget = primary == "aws" ?

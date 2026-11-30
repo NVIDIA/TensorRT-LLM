@@ -2401,13 +2401,18 @@ def prefetchBuildArtifact(pipeline, Map prefetched, String artifactPath, String 
 
 // Makes the reads that runLLMTestlistOnPlatformImpl makes for stageName's tests besides the
 // package, so that a step can make them before code from a wheel runs on the node: the merged
-// waives, the CBTS test-db archive when CBTS narrowed the run, and the archives of the stage's
-// earlier attempts when postTag names a retry. Returns them for fetchOrUsePrefetched.
+// waives and initial TOT snapshot, the CBTS test-db archive when CBTS narrowed the run, and the
+// archives of the stage's earlier attempts when postTag names a retry. Returns them for
+// fetchOrUsePrefetched.
 def prefetchTestlistReads(pipeline, String stageName, String postTag, String dir)
 {
     def prefetched = [:]
     pipeline.sh "mkdir -p '${dir}'"
     prefetchBuildArtifact(pipeline, prefetched, "${ARTIFACT_PATH}/waive_list/waives.txt", dir)
+    if (env.gitlabCommit) {
+        prefetchBuildArtifact(pipeline, prefetched,
+            "${ARTIFACT_PATH}/waive_list/waives_TOT_initial_${env.gitlabCommit}.txt", dir)
+    }
     def cbts = testFilter[(CBTS_RESULT)]
     if (cbts != null && cbts.test_db_dir_override && cbts.cbts_test_db_artifact_path) {
         prefetchBuildArtifact(pipeline, prefetched, "${cbts.cbts_test_db_artifact_path}", dir, false, 10)
@@ -4713,9 +4718,8 @@ def cacheErrorAndUploadResult(pipeline, stageName, taskRunner, finallyRunner, no
             if (stageIsFailed && !suppressTestReporting) {
                 if (stageIsInterrupted) {
                     echo "Stage is interrupted, skip to generate terminated unexpectedly test result."
-                } else if (collectTimeoutResult) {
-                    // Regenerate authoritatively after all regular, rerun, and
-                    // isolated test work; an earlier snapshot may be stale.
+                } else if (collectTimeoutResult && !fileExists("${stageName}/waive_refresh/report.json")) {
+                    // A completed waive review already used the final timeout XML.
                     generateTimeoutTestResultXml(pipeline, stageName)
                 }
                 // Generate stage fail test result xml if the stage failed and there is no result*.xml
@@ -5963,7 +5967,7 @@ def mergeWaivesTxt(pipeline, llmSrc, stageName, Map prefetched=null) {
 }
 
 // Python handles waive rules and report formatting; Jenkins owns stage marking and interruptions.
-boolean refreshFailedTestWaives(String llmSrc, String stageName, Map options = [:]) {
+boolean refreshFailedTestWaives(String llmSrc, String stageName, Map options = [:], Map prefetched = null) {
     if (isInfraDryRun() || !env.gitlabCommit) {
         return false
     }
@@ -5972,7 +5976,7 @@ boolean refreshFailedTestWaives(String llmSrc, String stageName, Map options = [
         def auditDir = "${WORKSPACE}/${stageName}/waive_refresh"
         def initialWaives = "${auditDir}/initial_tot_waives.txt"
         sh "mkdir -p ${auditDir}"
-        fetchBuildArtifact(this,
+        fetchOrUsePrefetched(this, prefetched,
             "${ARTIFACT_PATH}/waive_list/waives_TOT_initial_${env.gitlabCommit}.txt", initialWaives)
         withEnv([
             "WAIVE_REFRESH_SCRIPT=${llmSrc}/jenkins/scripts/refresh_test_waives.py",
@@ -6894,10 +6898,9 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
             throw infraFailure
         }
 
-        def unfinishedTests = fileExists("${stageName}/results-timeout.xml") ||
-            generateTimeoutTestResultXml(pipeline, stageName)
+        def unfinishedTests = generateTimeoutTestResultXml(pipeline, stageName)
         if ((rerunFailed || hasUnrerunFailure || unfinishedTests) &&
-                refreshFailedTestWaives(llmSrc, stageName, preprocessedLists)) {
+                refreshFailedTestWaives(llmSrc, stageName, preprocessedLists, prefetchedReads)) {
             return
         }
 

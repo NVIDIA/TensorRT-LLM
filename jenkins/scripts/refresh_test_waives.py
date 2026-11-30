@@ -431,7 +431,8 @@ def reclassify_failures(
     """Replace newly waived failures with audited skips; retain all other errors.
 
     A new waive must be absent from the initial TOT and recorded after its
-    snapshot. Every expected test needs a result, including setup/body timeouts.
+    snapshot. Every expected test needs a result, including confirmed pytest
+    timeouts. Unconfirmed terminations cannot prove a complete run.
     All reports are parsed before any are changed; originals are backed up with
     a .original suffix, outside Jenkins results*.xml globs.
 
@@ -469,6 +470,7 @@ def reclassify_failures(
 
     recorded = set()
     timeouts = set()
+    unconfirmed_terminations = set()
     for path, tree in trees.items():
         recorded.update(
             name
@@ -479,10 +481,22 @@ def reclassify_failures(
         if path.name == _TIMEOUT_REPORT:
             cases = _failed_cases(tree.getroot())
             timeouts.update(filter(None, (_test_name(case, stage_name) for case in cases)))
+            unconfirmed_terminations.update(
+                case
+                for case in cases
+                if case.get("timeout") != "1"
+                or case.get("terminated_unexpectedly") != "0"
+                or case.find("error[@message='pytest_timeout']") is None
+            )
     expected = set(expected_tests or ()) or None
     missing = sorted(expected - recorded) if expected is not None else []
     # Timed-out tests outside the lists mean the lists do not describe this run.
-    run_complete = expected is not None and not missing and timeouts <= expected
+    run_complete = (
+        expected is not None
+        and not missing
+        and timeouts <= expected
+        and not unconfirmed_terminations
+    )
 
     report = {
         "stage_name": stage_name,
@@ -500,6 +514,9 @@ def reclassify_failures(
             for name, rule in sorted(added_rules.items())
         ],
         "unfinished_tests": sorted(timeouts),
+        "unconfirmed_terminations": sorted(
+            {_test_name(case, stage_name) for case in unconfirmed_terminations}
+        ),
         "missing_tests": missing,
         "waived": [],
         "remaining_failures": [],
@@ -542,12 +559,14 @@ def reclassify_failures(
             rule, reason = parent_rules[path], ""
         if path.name == "results-stage.xml":
             rule, reason = None, "synthetic failure"
+        if case in unconfirmed_terminations:
+            rule, reason = None, "unconfirmed test termination"
         if rule is not None and not run_complete:
             rule = None
             reason = (
                 "cannot prove every test ran: no shard test list"
                 if expected is None
-                else "cannot prove every test ran: some shard tests have no result"
+                else "cannot prove every test ran: missing results or unconfirmed terminations"
             )
         if rule is not None:
             report["waived"].append(_apply_waive(case, rule, path, stage_name, source))
@@ -591,9 +610,12 @@ def _jenkins_arguments() -> argparse.Namespace:
     stage_name = os.environ["WAIVE_REFRESH_STAGE"]
     result_dir = Path(os.environ["WORKSPACE"]) / stage_name
     options = json.loads(os.environ["WAIVE_REFRESH_OPTIONS"])
-    branch = os.environ.get("gitlabTargetBranch")
-    if not branch:
-        branch = json.loads(os.environ.get("globalVars") or "{}").get("target_branch")
+    initial_waives = result_dir / "waive_refresh" / "initial_tot_waives.txt"
+    branch = re.search(
+        r"^# target-branch: (\S+)$", initial_waives.read_text(encoding="utf-8"), re.MULTILINE
+    )
+    if branch is None:
+        raise ValueError("Initial TOT snapshot has no target branch")
     lists = options.get("expectedTestLists")
     if lists is None:
         lists = [
@@ -608,8 +630,8 @@ def _jenkins_arguments() -> argparse.Namespace:
     return argparse.Namespace(
         result_dir=result_dir,
         stage_name=stage_name,
-        target_branch=branch,
-        initial_waives=result_dir / "waive_refresh" / "initial_tot_waives.txt",
+        target_branch=branch.group(1),
+        initial_waives=initial_waives,
         sm_version=int(sm_version) if sm_version is not None else None,
         expected_tests=os.pathsep.join(lists),
         isolated_tests=options.get("isolatedTestList") or options.get("isolate", ""),
