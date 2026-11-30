@@ -34,10 +34,14 @@ def sol_attention_ineligible_reason(q, k, v) -> str | None:
 class SolAttention(OpWrapper):
     """Noncausal attention with exact 64-token tiles and pooled K/V for the other tiles."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_120})
     CELLS = (
         Cell("diagonal threshold and partial final tile", dict(tokens=321, thresh_type="diag")),
         Cell("exact score variance", dict(tokens=384, thresh_type="exact")),
+        Cell(
+            "second 64-block route group, its K/V handoff and a partial final tile",
+            dict(tokens=4161, thresh_type="diag"),
+        ),
     )
 
     @torch.compiler.disable

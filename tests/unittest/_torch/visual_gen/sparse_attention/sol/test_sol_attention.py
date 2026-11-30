@@ -825,6 +825,10 @@ def test_cutedsl_blackwell_archs_are_supported() -> None:
         assert kernel in interface._CUTE_BACKENDS.values()
         assert isinstance(kernel, str) and kernel
     assert interface._backend_for_arch((12, 0), cute_available=True) == "cute_sm120"
+    # Every kernel name has its own compiler, so an architecture added to the
+    # map compiles the kernel it names rather than a default.
+    assert set(interface._COMPILERS) == set(interface._CUTE_BACKENDS.values())
+    assert interface._COMPILERS["cute_sm120"] is interface._compile_sm120
 
 
 @_CPU_ONLY
