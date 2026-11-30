@@ -763,6 +763,17 @@ class BaseMultimodalInputProcessor(ABC):
         return MULTIMODAL_PLACEHOLDER_REGISTRY.get_content_format(
             model_type) != ContentFormat.PASSTHROUGH
 
+    def get_alternative_placeholder_token_ids(
+            self, modality: str) -> Tuple[Tuple[int, ...], ...]:
+        """Return additional valid placeholder token-ID sequences for tokenized prompts.
+
+        Models whose tokenized prompts may carry a canonical single-token marker
+        instead of the raw-text placeholder registered in
+        ``MULTIMODAL_PLACEHOLDER_REGISTRY`` override this hook so validation
+        accepts either representation.
+        """
+        return ()
+
     def get_mm_token_ids(self) -> Optional[Tensor]:
         """Token IDs for a logical multimodal unit; include framing tokens for one contiguous span per unit.
 

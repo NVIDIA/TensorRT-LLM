@@ -690,22 +690,42 @@ def _validate_media_placeholders(
     processor = llm.input_processor
     if not isinstance(processor, BaseMultimodalInputProcessor):
         return
-    if not processor.requires_input_placeholders(tokenized=not isinstance(prepared.inputs, str)):
+    is_tokenized = not isinstance(prepared.inputs, str)
+    if not processor.requires_input_placeholders(tokenized=is_tokenized):
         return
     tokenizer = llm.tokenizer
     prompt_ids = (
         tokenizer.encode(prepared.inputs, add_special_tokens=add_special_tokens)
-        if isinstance(prepared.inputs, str)
+        if not is_tokenized
         else prepared.inputs["prompt_token_ids"]
     )
+    selected_alt_sequence: dict[str, tuple[int, ...]] = {}
+    if is_tokenized:
+        for modality in {handler.name for _, handler in prepared.media}:
+            alt_sequences = tuple(
+                tuple(sequence)
+                for sequence in processor.get_alternative_placeholder_token_ids(modality)
+                if sequence
+            )
+            if not alt_sequences:
+                continue
+            alt_counts = _count_token_sequences(prompt_ids, alt_sequences)
+            present_alts = [sequence for sequence in alt_sequences if alt_counts[sequence] > 0]
+            if len(present_alts) > 1:
+                raise ValueError(f"mixed {modality} placeholder token sequences in prompt")
+            if len(present_alts) == 1:
+                selected_alt_sequence[modality] = present_alts[0]
+
     item_counts: Counter[str] = Counter()
     expected_sequences: Counter[tuple[int, ...]] = Counter()
     for _, handler in prepared.media:
         item_counts[handler.name] += 1
-        placeholder = prepared.capabilities.placeholder(handler.name, item_counts[handler.name])
-        sequence = tuple(tokenizer.encode(placeholder, add_special_tokens=False))
-        if not sequence:
-            raise ValueError(f"{handler.name} placeholder must encode to at least one token")
+        sequence = selected_alt_sequence.get(handler.name)
+        if sequence is None:
+            placeholder = prepared.capabilities.placeholder(handler.name, item_counts[handler.name])
+            sequence = tuple(tokenizer.encode(placeholder, add_special_tokens=False))
+            if not sequence:
+                raise ValueError(f"{handler.name} placeholder must encode to at least one token")
         expected_sequences[sequence] += 1
 
     actual_sequences = _count_token_sequences(prompt_ids, expected_sequences)

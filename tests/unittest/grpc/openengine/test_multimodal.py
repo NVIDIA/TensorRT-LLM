@@ -2570,3 +2570,276 @@ async def test_raw_audio_mime_type_is_validated(image_video_audio_llm):
 
     with pytest.raises(ValueError, match="must start with audio/"):
         await request_mapping._input_from_request(request, image_video_audio_llm)
+
+
+def test_validate_media_placeholders_accepts_alternative_tokenized_placeholder(monkeypatch):
+    import torch
+
+    media_pad_id = 163605
+    native_placeholder_ids = [27, 91, 74, 30223, 11947, 114136, 91, 29]
+
+    class _KimiLikeConfig:
+        model_type = "openengine_test_kimi_alt"
+
+    class _KimiLikeTokenizer:
+        def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+            if text == "<|kimi_image_placeholder|>":
+                return list(native_placeholder_ids)
+            ids: list[int] = []
+            idx = 0
+            while idx < len(text):
+                if text.startswith("<|kimi_image_placeholder|>", idx):
+                    ids.extend(native_placeholder_ids)
+                    idx += len("<|kimi_image_placeholder|>")
+                elif text.startswith("<|media_pad|>", idx):
+                    ids.append(media_pad_id)
+                    idx += len("<|media_pad|>")
+                else:
+                    ids.append(1000 + ord(text[idx]))
+                    idx += 1
+            return ids
+
+    class _KimiLikeProcessor(_ImageInputProcessor):
+        supports_token_id_mm_expansion = True
+
+        @property
+        def supported_modalities(self):
+            return frozenset({"image"})
+
+        def get_mm_token_ids(self):
+            return torch.tensor([media_pad_id], dtype=torch.int32)
+
+        def get_alternative_placeholder_token_ids(self, modality: str):
+            return ((media_pad_id,),) if modality == "image" else ()
+
+    config = _KimiLikeConfig()
+    monkeypatch.setattr(
+        MULTIMODAL_PLACEHOLDER_REGISTRY,
+        "is_valid",
+        lambda model_type, modality: model_type == config.model_type and modality == "image",
+    )
+    monkeypatch.setattr(
+        MULTIMODAL_PLACEHOLDER_REGISTRY,
+        "get_placeholder",
+        lambda model_type, modality: "<|kimi_image_placeholder|>",
+    )
+    monkeypatch.setattr(
+        MULTIMODAL_PLACEHOLDER_REGISTRY,
+        "get_content_format",
+        lambda model_type: None,
+    )
+
+    llm = _ImageLlm(_KimiLikeProcessor(config), config)
+    llm.tokenizer = _KimiLikeTokenizer()
+
+    def make_request(*, prompt: str | None = None, token_ids: list[int] | None = None, count: int):
+        req = generation_pb2.GenerateRequest(
+            media=[
+                generation_pb2.MediaItem(modality=generation_pb2.MODALITY_IMAGE, raw_bytes=b"image")
+                for _ in range(count)
+            ]
+        )
+        if prompt is not None:
+            req.prompt = prompt
+        else:
+            req.token_ids.ids.extend(token_ids or [])
+        return request_mapping._prepare_input_from_request(req, llm)
+
+    # Single and adjacent <|media_pad|> token IDs pass validation.
+    single_pad = [10, media_pad_id, 20]
+    assert (
+        request_mapping._validate_media_placeholders(
+            make_request(token_ids=single_pad, count=1), llm
+        )
+        == single_pad
+    )
+
+    adjacent_pads = [10, media_pad_id, media_pad_id, 20]
+    assert (
+        request_mapping._validate_media_placeholders(
+            make_request(token_ids=adjacent_pads, count=2), llm
+        )
+        == adjacent_pads
+    )
+
+    # Literal <|kimi_image_placeholder|> in user text does not conflict with <|media_pad|>.
+    pad_with_literal = [10, media_pad_id, 20, *native_placeholder_ids]
+    assert (
+        request_mapping._validate_media_placeholders(
+            make_request(token_ids=pad_with_literal, count=1), llm
+        )
+        == pad_with_literal
+    )
+
+    # Pre-tokenized legacy <|kimi_image_placeholder|> sequence remains accepted.
+    legacy_tokens = [10, *native_placeholder_ids, 20]
+    assert (
+        request_mapping._validate_media_placeholders(
+            make_request(token_ids=legacy_tokens, count=1), llm
+        )
+        == legacy_tokens
+    )
+
+    # Raw text prompt with <|kimi_image_placeholder|> passes, while raw text <|media_pad|> fails.
+    assert (
+        request_mapping._validate_media_placeholders(
+            make_request(prompt="<|kimi_image_placeholder|>describe", count=1), llm
+        )
+        is not None
+    )
+    with pytest.raises(ValueError, match="placeholder count"):
+        request_mapping._validate_media_placeholders(
+            make_request(prompt="<|media_pad|>describe", count=1), llm
+        )
+
+    # Mismatched counts, missing placeholders, and mixed formats are rejected.
+    for bad_tokens, count in [
+        ([10, media_pad_id, 20], 2),
+        ([10, media_pad_id, media_pad_id, 20], 1),
+        ([10, 20], 1),
+        ([10, media_pad_id, *native_placeholder_ids], 2),
+    ]:
+        with pytest.raises(ValueError, match="placeholder count"):
+            request_mapping._validate_media_placeholders(
+                make_request(token_ids=bad_tokens, count=count), llm
+            )
+
+
+@pytest.mark.asyncio
+async def test_openengine_generate_accepts_kimi_media_pad_token_ids(monkeypatch):
+    import torch
+    from PIL import Image
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.input_processor import K31InputProcessor
+
+    media_pad_id = 163605
+    media_begin_id = 163602
+    media_content_id = 163603
+    media_end_id = 163604
+    sep_id = 163588
+    native_placeholder_ids = [27, 91, 74, 30223, 11947, 114136, 91, 29]
+
+    class _KimiConfig:
+        model_type = "kimi_k31"
+        vocab_size = 163840
+        media_placeholder_token_id = media_pad_id
+        image_placeholder = "<|kimi_image_placeholder|>"
+        vision_config = SimpleNamespace(patch_size=14, merge_kernel_size=(2, 2))
+
+    class _KimiTokenizer:
+        _added = {
+            "<|sep|>": sep_id,
+            "<|media_begin|>": media_begin_id,
+            "<|media_content|>": media_content_id,
+            "<|media_end|>": media_end_id,
+            "<|media_pad|>": media_pad_id,
+        }
+        all_special_tokens = list(_added)
+
+        def get_added_vocab(self) -> dict[str, int]:
+            return dict(self._added)
+
+        def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+            ids: list[int] = []
+            idx = 0
+            while idx < len(text):
+                if text.startswith("<|kimi_image_placeholder|>", idx):
+                    ids.extend(native_placeholder_ids)
+                    idx += len("<|kimi_image_placeholder|>")
+                    continue
+                matched = next((tok for tok in self._added if text.startswith(tok, idx)), None)
+                if matched is not None:
+                    ids.append(self._added[matched])
+                    idx += len(matched)
+                else:
+                    ids.append(1000 + ord(text[idx]))
+                    idx += 1
+            return ids
+
+    class _FakeHFProcessor:
+        def __init__(self, tok: _KimiTokenizer) -> None:
+            self.tokenizer = tok
+            self.image_processor = SimpleNamespace(
+                media_proc_cfg={"patch_size": 14, "merge_kernel_size": 2}
+            )
+
+        def __call__(self, *, medias, text: str, return_tensors: str = "pt"):
+            updated = text
+            grids = []
+            for media in medias:
+                w, h = media["image"].size
+                grids.append((1, max(2, h // 14), max(2, w // 14)))
+                block = f"<|media_begin|>image {w}x{h}<|media_content|><|media_pad|><|media_end|>"
+                updated = updated.replace("<|kimi_image_placeholder|>", block, 1)
+            encoded = self.tokenizer.encode(updated, add_special_tokens=False)
+            total_patches = sum(t * gh * gw for t, gh, gw in grids)
+            return {
+                "input_ids": torch.tensor([encoded], dtype=torch.long),
+                "pixel_values": torch.zeros((total_patches, 3, 14, 14), dtype=torch.float32),
+                "grid_thws": torch.tensor(grids, dtype=torch.int64),
+            }
+
+    tokenizer = _KimiTokenizer()
+    config = _KimiConfig()
+    processor = K31InputProcessor.__new__(K31InputProcessor)
+    processor._config = config
+    processor._tokenizer = tokenizer
+    processor._processor = _FakeHFProcessor(tokenizer)
+    processor._dtype = torch.bfloat16
+    processor._media_placeholder_token_id = media_pad_id
+
+    monkeypatch.setattr(
+        MULTIMODAL_PLACEHOLDER_REGISTRY,
+        "is_valid",
+        lambda model_type, modality: model_type == "kimi_k31" and modality == "image",
+    )
+    monkeypatch.setattr(
+        MULTIMODAL_PLACEHOLDER_REGISTRY,
+        "get_placeholder",
+        lambda model_type, modality: "<|kimi_image_placeholder|>",
+    )
+    monkeypatch.setattr(
+        MULTIMODAL_PLACEHOLDER_REGISTRY,
+        "get_registered_modalities",
+        lambda model_type: frozenset({"image"}) if model_type == "kimi_k31" else frozenset(),
+    )
+    monkeypatch.setattr(
+        MULTIMODAL_PLACEHOLDER_REGISTRY,
+        "get_content_format",
+        lambda model_type: None,
+    )
+
+    class _PilImageIo:
+        @classmethod
+        def create(cls, defaults, runtime):
+            return cls()
+
+        async def async_load_bytes(self, data):
+            return Image.new("RGB", (56, 28), color=(1, 2, 3))
+
+    monkeypatch.setattr(request_mapping, "ImageMediaIO", _PilImageIo)
+
+    llm = _ImageLlm(processor, config)
+    llm.tokenizer = tokenizer
+    llm.preprocess = lambda inputs, sampling_params, disaggregated_params=None: processor(
+        inputs, sampling_params
+    )
+
+    request = generation_pb2.GenerateRequest(
+        request_id="kimi-media-pad-e2e",
+        model="kimi-k31",
+        media=[generation_pb2.MediaItem(modality=generation_pb2.MODALITY_IMAGE, raw_bytes=b"img")],
+    )
+    request.token_ids.ids.extend([10, media_pad_id, 20])
+
+    service = OpenEngineInferenceServicer(llm, "kimi-k31")
+    responses = [item async for item in service.Generate(request, FakeServicerContext())]
+    assert responses[-1].HasField("finished")
+    expanded_ids, extra = llm.generate_kwargs["inputs"]
+    assert expanded_ids[0] == 10
+    assert expanded_ids[-1] == 20
+    assert media_begin_id in expanded_ids
+    assert media_content_id in expanded_ids
+    assert media_end_id in expanded_ids
+    assert expanded_ids.count(media_pad_id) == 2
+    assert "image" in extra["multimodal_data"]
