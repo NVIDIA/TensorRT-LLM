@@ -2,11 +2,10 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import gc
-import json
 import os
 import re
 import time
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional
 
 import pytest
 import torch
@@ -15,7 +14,6 @@ from _torch.ray_orchestrator.single_gpu.test_llm_update_weights import (
     compare_logits,
     run_generate,
 )
-from safetensors import safe_open
 from test_common.moe_tactics import sm100f_moe_tactic_or_cutlass
 from transformers import AutoConfig, AutoTokenizer, Qwen3_5MoeForConditionalGeneration
 from utils.llm_data import llm_models_root
@@ -23,9 +21,7 @@ from utils.torch_ref import RefHFModel
 from utils.util import skip_pre_blackwell
 
 from tensorrt_llm import LLM
-from tensorrt_llm._torch.modules.mxfp8_utils import dequant_mxfp8_weight, quant_bf16_to_mxfp8
 from tensorrt_llm._torch.utils import get_device_uuid
-from tensorrt_llm.executor.ray.utils import control_action_decorator
 from tensorrt_llm.llmapi import (
     CudaGraphConfig,
     KvCacheConfig,
@@ -33,7 +29,6 @@ from tensorrt_llm.llmapi import (
     SamplingParams,
     TorchCompileConfig,
 )
-from tensorrt_llm.llmapi.rlhf_utils import WorkerExtension
 
 # Ray-backed LLM teardown only fires from RayExecutor.shutdown(), which runs
 # after pytest-threadleak's per-test snapshot — see the matching docstring in
@@ -129,7 +124,6 @@ def _run_multi_gpu_update_weights(
             compare_logits(llm_logits, ref_logits, threshold=threshold)
 
 
-_QWEN35_35B_TP8 = 8
 _QWEN35_35B_REDUCED_LAYERS = 4
 _QWEN35_35B_LAYER_TYPES = [
     "linear_attention",
@@ -137,21 +131,6 @@ _QWEN35_35B_LAYER_TYPES = [
     "linear_attention",
     "full_attention",
 ]
-
-
-def _mxfp8_397b_model_dir() -> str:
-    """BF16 397B checkpoint, for reproducing the 397B MXFP8 shapes cheaply.
-
-    Same architecture family and layer_types pattern as the 35B model, so the
-    reduced-depth config applies unchanged; what differs is the width and
-    expert count (hidden 4096 vs 2048, moe_intermediate 1024 vs 512, 512
-    experts vs 256) and the TP8/MEP8 split the 397B recipe runs. Four layers of
-    it fit on two nodes, which is the point: the full e2e needs sixteen.
-    """
-    model_dir = os.environ.get("MXFP8_397B_MODEL_DIR")
-    if model_dir:
-        return model_dir
-    return str(llm_models_root() / "Qwen3.5-397B-A17B")
 
 
 def _qwen35_35b_bf16_model_dir() -> str:
@@ -218,14 +197,6 @@ def _qwen35_35b_sampling_params() -> SamplingParams:
     return SamplingParams(temperature=0, return_generation_logits=True, max_tokens=32)
 
 
-def _qwen35_35b_is_test_weight(name: str) -> bool:
-    """Select checkpoint weights used by the reduced-depth text model."""
-    if name.startswith("model.visual.") or ".mtp." in name:
-        return False
-    layer_match = re.search(r"\.layers\.(\d+)\.", name)
-    return not (layer_match and int(layer_match.group(1)) >= _QWEN35_35B_REDUCED_LAYERS)
-
-
 class RefQwen35_35BModelWithIPCHandles(RefHFModelWithIPCHandles):
     """Production-width BF16 35B reference model for exact-logit comparison.
 
@@ -285,138 +256,6 @@ def _qwen35_35b_weight_group(name: str) -> str:
     name = re.sub(r"(\.blocks\.)\d+\.", r"\1*.", name)
     name = re.sub(r"(\.experts\.)\d+\.", r"\1*.", name)
     return name
-
-
-def _qwen35_35b_selected_checkpoint_names(model_dir: str) -> List[str]:
-    """Return the production-width text weights used by the reduced-depth test."""
-    with open(os.path.join(model_dir, "model.safetensors.index.json")) as f:
-        weight_map = json.load(f)["weight_map"]
-
-    return sorted(name for name in weight_map if _qwen35_35b_is_test_weight(name))
-
-
-def _qwen35_35b_load_checkpoint_group(
-    model_dir: str, weight_group: str, device: torch.device
-) -> List[Tuple[str, torch.Tensor]]:
-    """Load one incremental update group onto a Ray worker's local GPU."""
-    with open(os.path.join(model_dir, "model.safetensors.index.json")) as f:
-        weight_map = json.load(f)["weight_map"]
-
-    selected_by_shard = {}
-    for name in _qwen35_35b_selected_checkpoint_names(model_dir):
-        if _qwen35_35b_weight_group(name) == weight_group:
-            selected_by_shard.setdefault(weight_map[name], []).append(name)
-
-    weights = []
-    for shard, names in sorted(selected_by_shard.items()):
-        with safe_open(os.path.join(model_dir, shard), framework="pt", device="cpu") as checkpoint:
-            weights.extend((name, checkpoint.get_tensor(name).to(device)) for name in sorted(names))
-    return weights
-
-
-def _return_local_weight(tensor: torch.Tensor, *_: object) -> torch.Tensor:
-    """Return a worker-local tensor through the refit handle interface."""
-    return tensor
-
-
-class Qwen35_35BTP8WorkerExtension(WorkerExtension):
-    """Refit helpers that also work when TP8 spans two Ray nodes."""
-
-    def get_test_device_name(self) -> str:
-        return torch.cuda.get_device_name(self.device_id)
-
-    @control_action_decorator
-    def update_weights_from_local_checkpoint(
-        self, model_dir: str, weight_group: Optional[str] = None
-    ) -> None:
-        """Load a bucket beside each worker, avoiding cross-node CUDA IPC."""
-        if weight_group is None:
-            WorkerExtension.update_weights.__wrapped__(self, None)
-            return
-
-        local_weights = _qwen35_35b_load_checkpoint_group(
-            model_dir,
-            weight_group,
-            torch.device("cuda", self.device_id),
-        )
-        device_uuid = get_device_uuid(self.device_id)
-        handles = {
-            device_uuid: [
-                (
-                    name,
-                    (
-                        _return_local_weight,
-                        (weight, None, None, None, None, None, None),
-                    ),
-                )
-                for name, weight in local_weights
-            ]
-        }
-        WorkerExtension.update_weights.__wrapped__(self, handles)
-
-    @control_action_decorator
-    def update_mxfp8_weights_from_local_checkpoint(
-        self, model_dir: str, weight_group: Optional[str] = None
-    ) -> None:
-        """Load and quantize a worker-local MXFP8 bucket."""
-        if weight_group is None:
-            WorkerExtension.update_weights.__wrapped__(self, None)
-            return
-
-        checkpoint_weights = _qwen35_35b_load_checkpoint_group(
-            model_dir,
-            weight_group,
-            torch.device("cuda", self.device_id),
-        )
-        local_weights = []
-        for name, weight in checkpoint_weights:
-            match = re.fullmatch(
-                r"(?P<prefix>.*\.mlp\.experts)\.(?P<projection>gate_up_proj|down_proj)",
-                name,
-            )
-            if match is None:
-                local_weights.append((name, weight))
-                continue
-
-            prefix = match.group("prefix")
-            projection = match.group("projection")
-            for start in range(0, weight.shape[0], 8):
-                end = min(start + 8, weight.shape[0])
-                if projection == "gate_up_proj":
-                    intermediate_size = weight.shape[1] // 2
-                    projections = (
-                        ("gate_proj", weight[start:end, :intermediate_size]),
-                        ("up_proj", weight[start:end, intermediate_size:]),
-                    )
-                else:
-                    projections = (("down_proj", weight[start:end]),)
-
-                for projection_name, projection_weight in projections:
-                    data, scale = RefQwen35MXFP8ModelWithIPCHandles._quantize_2d(projection_weight)
-                    for offset, expert_id in enumerate(range(start, end)):
-                        weight_name = f"{prefix}.{expert_id}.{projection_name}.weight"
-                        local_weights.append((weight_name, data[offset]))
-                        local_weights.append(
-                            (
-                                weight_name.removesuffix(".weight") + ".weight_scale_inv",
-                                scale[offset],
-                            )
-                        )
-
-        device_uuid = get_device_uuid(self.device_id)
-        handles = {
-            device_uuid: [
-                (
-                    name,
-                    (
-                        _return_local_weight,
-                        (weight, None, None, None, None, None, None),
-                    ),
-                )
-                for name, weight in local_weights
-            ]
-        }
-        WorkerExtension.update_weights.__wrapped__(self, handles)
 
 
 def _run_generate_qwen35_35b(llm, hf_model, prompts, sampling_params):
@@ -534,31 +373,6 @@ def _run_qwen35_35b_bf16_update(
     )
 
 
-def _attach_to_tp8_ray_cluster(monkeypatch) -> None:
-    """Attach to a cluster with eight GPUs when the driver has only four."""
-    test_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
-    python_path = os.environ.get("PYTHONPATH")
-    monkeypatch.setenv(
-        "PYTHONPATH",
-        f"{test_root}{os.pathsep}{python_path}" if python_path else test_root,
-    )
-    monkeypatch.setenv("TLLM_RAY_FORCE_LOCAL_CLUSTER", "0")
-
-    import ray
-
-    if not ray.is_initialized():
-        try:
-            ray.init(address="auto", ignore_reinit_error=True)
-        except ConnectionError:
-            pytest.skip(
-                "TP8 requires either eight local B200s or an attached Ray cluster with eight B200s"
-            )
-
-    available_gpus = int(ray.cluster_resources().get("GPU", 0))
-    if available_gpus < _QWEN35_35B_TP8:
-        pytest.skip(f"TP8 requires eight cluster GPUs, found {available_gpus}")
-
-
 @pytest.mark.gpu4
 @pytest.mark.high_cuda_memory
 @skip_pre_blackwell
@@ -570,177 +384,3 @@ def test_llm_update_weights_qwen35_35b_bf16():
     are replayed after each refit.
     """
     _run_qwen35_35b_bf16_update(partial=False, full_after_partial=True, piecewise_cuda_graph=True)
-
-
-class RefQwen35MXFP8ModelWithIPCHandles(RefQwen35_35BModelWithIPCHandles):
-    """Qwen3.5 MoE reference whose weights are quantized to MXFP8 in place.
-
-    Built on the Qwen3.5 reference rather than the NVFP4 one because the
-    checkpoint is a Qwen3_5MoeForConditionalGeneration: its vocab_size and
-    num_hidden_layers live under `text_config`, so the generic
-    AutoModelForCausalLM path fails with "no attribute 'vocab_size'".
-
-    Routed MoE experts only, matching the production contract
-    (FP8_BLOCK_QUANT_KWARGS.modules_to_not_convert in NeMo-RL): attention,
-    shared experts, routers, GDN, embeddings, lm_head and the vision tower
-    stay BF16. `_qwen35_mxfp8_model_kwargs` passes the matching
-    `ignored_layers`, since a module the engine quantizes but the reference
-    does not would be fed BF16 bytes as if they were e4m3.
-
-    Deliberately not "quantize everything": a fused QKV Linear under MXFP8
-    hits a separate, unrelated limitation. With an attention output gate the
-    fused 'q' slot spans 2*q_size rows while the checkpoint's q_proj scale
-    has q_size, so the scale cannot be sliced to match the weight ("scale
-    has 128 rows but the shard spans 256"). No NeMo-RL recipe quantizes
-    attention, so that path is out of scope here; MXFP8LinearMethod now
-    asserts the mismatch instead of failing deep inside a tensor copy.
-    """
-
-    MXFP8_BLOCK_SIZE = 32
-
-    EXCLUDE_PATTERNS = [
-        "embed_tokens",
-        "lm_head",
-        "layernorm",
-        "norm",
-        "ln_",
-        "embeddings",
-        "mlp.gate.weight",  # MoE router stays BF16
-        "visual",
-        "vision",
-    ]
-    # Routed experts only. "mlp.experts." is what separates them from the
-    # shared expert, whose projections carry the same leaf names.
-    INCLUDE_PATTERNS = [
-        "mlp.experts.",
-    ]
-
-    @classmethod
-    def _should_quantize(cls, name: str, param: torch.Tensor) -> bool:
-        name_lower = name.lower()
-        if any(pattern in name_lower for pattern in cls.EXCLUDE_PATTERNS):
-            return False
-        if not any(pattern in name_lower for pattern in cls.INCLUDE_PATTERNS):
-            return False
-        # 1x32 blocks run along K; anything whose last dim is not a multiple of
-        # the block size (or that is not at least 2D) cannot be MXFP8.
-        return param.dim() >= 2 and param.shape[-1] % cls.MXFP8_BLOCK_SIZE == 0
-
-    @classmethod
-    def _quantize_2d(cls, w: torch.Tensor):
-        """MXFP8-quantize a [..., K] tensor; blocks run along the last dim."""
-        flat = w.reshape(-1, w.shape[-1]).to(torch.bfloat16)
-        q, s = quant_bf16_to_mxfp8(flat, cls.MXFP8_BLOCK_SIZE)
-        return (q.reshape(w.shape), s.reshape(*w.shape[:-1], w.shape[-1] // cls.MXFP8_BLOCK_SIZE))
-
-    def _emit_expert_projection(self, out, prefix, expert_id, leaf, tensor):
-        """Emit one per-expert projection in NeMo-RL refit naming.
-
-        Returns the dequantized tensor so the caller can restore it into the
-        reference model.
-        """
-        q, s = self._quantize_2d(tensor)
-        name = f"{prefix}.{expert_id}.{leaf}.weight"
-        out.append((name, q))
-        out.append((name.removesuffix(".weight") + ".weight_scale_inv", s))
-        return dequant_mxfp8_weight(q, s, self.MXFP8_BLOCK_SIZE).to(torch.bfloat16)
-
-    def _replicate_weights_to_devices(self, device_ids: List[int]) -> None:
-        """Mirror what NeMo-RL sends at refit time.
-
-        nemo_rl's fp8._convert_fused_expert_weight expands the stacked expert
-        tensors into per-expert gate_proj/up_proj/down_proj names and quantizes
-        each one, so TRT-LLM never sees a fused expert tensor from a refit.
-        This test guards that contract, not the raw-checkpoint layout: loading a
-        Qwen3.5 BF16 checkpoint directly puts the MoE in FUSED_GATE_UP_PROJ
-        mode, a path no NeMo-RL recipe takes.
-
-        Layout, read from the checkpoint rather than assumed: gate_up_proj is
-        [E, 2I, H] and down_proj is [E, H, I] -- i.e. [E, out, in], so the
-        contraction dim is already last and no transpose is needed. MXFP8
-        blocks run along that dim. This matches what
-        fp8._convert_fused_expert_weight slices (`tensor[start:end,
-        :intermediate_size, :]`).
-        """
-        source_weights = []
-        quantized = 0
-        with torch.no_grad():
-            for name, parameter in self.model.named_parameters():
-                lowered = name.lower()
-                is_expert = (
-                    ".mlp.experts." in lowered
-                    and parameter.dim() == 3
-                    and not any(p in lowered for p in self.EXCLUDE_PATTERNS)
-                )
-                if not is_expert:
-                    source_weights.append((name, parameter.detach()))
-                    continue
-
-                prefix, leaf = name.rsplit(".", 1)
-                stacked = parameter.detach()
-                rebuilt = []
-                for expert_id in range(stacked.shape[0]):
-                    per_expert = stacked[expert_id]
-                    if leaf == "gate_up_proj":
-                        half = per_expert.shape[0] // 2
-                        gate = self._emit_expert_projection(
-                            source_weights, prefix, expert_id, "gate_proj", per_expert[:half]
-                        )
-                        up = self._emit_expert_projection(
-                            source_weights, prefix, expert_id, "up_proj", per_expert[half:]
-                        )
-                        rebuilt.append(torch.cat((gate, up), dim=0))
-                    else:
-                        rebuilt.append(
-                            self._emit_expert_projection(
-                                source_weights, prefix, expert_id, "down_proj", per_expert
-                            )
-                        )
-                # Put the dequantized values back so the reference logits carry
-                # the same MXFP8 rounding as the engine's.
-                parameter.copy_(torch.stack(rebuilt, dim=0).to(parameter.dtype))
-                quantized += 1
-        assert quantized > 0, "no stacked expert tensor matched the filter"
-
-        self.all_weights[self.device_id] = source_weights
-        for device_id in device_ids:
-            if device_id == self.device_id:
-                continue
-            self.all_weights[device_id] = [
-                (n, t.to(f"cuda:{device_id}")) for n, t in source_weights
-            ]
-
-
-def _qwen35_mxfp8_model_kwargs() -> dict:
-    """Qwen3.5 test-shape kwargs plus the MXFP8 quantization config.
-
-    model_config.py maps quant_method="mxfp8" to QuantAlgo.MXFP8 and asserts
-    the block size is exactly [1, 32].
-    """
-    kwargs = _qwen35_35b_model_kwargs()
-    kwargs["quantization_config"] = {
-        "quant_method": "mxfp8",
-        "weight_block_size": [1, 32],
-        # Must mirror RefQwen35MXFP8ModelWithIPCHandles' filter exactly: a
-        # module the engine quantizes but the reference does not would be fed
-        # BF16 bytes as if they were e4m3, and vice versa.
-        #
-        # linear_attn is not merely a convention here -- the GDN mixer's
-        # in_proj_ba projects to N=16, and the MXFP8 GEMM requires N % 32 == 0
-        # ("RuntimeError: N (16) must be divisible by 32"), so those layers
-        # cannot be MXFP8 at all. The production recipe keeps them BF16 for the
-        # same reason (see modules_to_not_convert in the 397B fp8 recipe).
-        # Mirror of the reference filter: everything except routed experts,
-        # the same scope as NeMo-RL's FP8_BLOCK_QUANT_KWARGS.
-        "ignored_layers": [
-            "*self_attn*",
-            "*linear_attn*",
-            "*mlp.gate",
-            "*mlp.shared_expert*",
-            "*visual*",
-            "*vision*",
-            "*embed_tokens*",
-            "lm_head",
-        ],
-    }
-    return kwargs
