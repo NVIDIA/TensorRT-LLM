@@ -342,6 +342,9 @@ class SolAttnForwardSm120:
             )
         Q_pipeline.consumer_release(Q_consumer)
         Q_consumer.advance()
+        # Q_smem becomes route scratch next; every warp must finish reading Q
+        # into registers before any warp writes route_sums over it.
+        cute.arch.sync_threads()
 
         for route_group in cutlass.range(
             0, num_route_groups, 1, unroll=1
@@ -671,6 +674,10 @@ class SolAttnForwardSm120:
 
         tOrO_cvt = cute.make_rmem_tensor_like(tOrO, self.O_dtype)
         tOrO_cvt.store(tOrO.load().to(self.O_dtype))
+        # sO aliases the route scratch in Q_smem. A warp that finishes early
+        # must not overwrite column_masks/route_indices while a slower warp
+        # is still reading them in the last route group.
+        cute.arch.sync_threads()
         sO = storage.Q_smem.get_tensor(
             O_smem_layout.outer, swizzle=O_smem_layout.inner
         )

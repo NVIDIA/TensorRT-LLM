@@ -189,6 +189,14 @@ def _compile_sm120(
     return compiled, args
 
 
+# Compiler per kernel name in _CUTE_BACKENDS, so a new architecture mapped to
+# an existing kernel name compiles that kernel rather than a default.
+_COMPILERS = {
+    "cute_sm100": _compile_sm100,
+    "cute_sm120": _compile_sm120,
+}
+
+
 def _sol_attn_cute(
     q,
     k,
@@ -225,6 +233,9 @@ def _sol_attn_cute(
         key = (q.device.index, arch, batch, tokens, heads, kv_splits)
 
         if arch not in _CUTE_BACKENDS:
+            # Unreachable via sol_attn(): _backend_for_arch raises first. Kept
+            # explicit so a missed guard cannot return the uninitialised
+            # `output` buffer. Keyed off _CUTE_BACKENDS, not a literal.
             raise ValueError(f"no Sol-Attn CuTe kernel for SM{arch[0]}{arch[1]}")
         sink_start_block, sink_end_block = _sink_block_range(
             tokens,
@@ -234,7 +245,7 @@ def _sol_attn_cute(
         tensors = [q, k, v, output, kc, vc, threshold, lse]
         compiled = _compiled.get(key)
         if compiled is None:
-            compile_kernel = _compile_sm120 if arch == (12, 0) else _compile_sm100
+            compile_kernel = _COMPILERS[_CUTE_BACKENDS[arch]]
             compiled, args = compile_kernel(
                 key,
                 tensors,

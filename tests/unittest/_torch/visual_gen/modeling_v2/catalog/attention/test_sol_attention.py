@@ -11,16 +11,16 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention.sol_attention 
 
 @pytest.mark.parametrize("cell", sol_attention.CELLS, ids=lambda cell: cell.why)
 def test_sol_attention(cell):
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
-        (10, 0),
-        (10, 3),
-    ):
-        pytest.skip("CuTe SOL attention requires SM100 or SM103")
+    if not torch.cuda.is_available():
+        pytest.skip("CuTe SOL attention requires CUDA")
+    major, minor = torch.cuda.get_device_capability()
+    if f"sm_{major}{minor}" not in sol_attention.ARCHS:
+        pytest.skip(f"CuTe SOL attention has no kernel for SM{major}{minor}")
     tokens = cell.spec["tokens"]
     shape = (1, tokens, 2, 128)
     rng = torch.Generator(device="cuda").manual_seed(31)
     block = torch.arange(tokens, device="cuda") // 64
-    centers = torch.tensor([1, -1, 0.5, -0.5, 0.125, -0.125], device="cuda")[block]
+    centers = torch.tensor([1, -1, 0.5, -0.5, 0.125, -0.125], device="cuda")[block % 6]
     q = (1 + torch.randn(shape, device="cuda", generator=rng) / 8).bfloat16()
     k = (
         centers.view(1, -1, 1, 1) + torch.randn(shape, device="cuda", generator=rng) / 8
