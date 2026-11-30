@@ -20,6 +20,7 @@ from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, Trtll
 from tensorrt_llm._torch.autotuner import AutoTuner, autotune
 from tensorrt_llm._torch.distributed import Distributed
 from tensorrt_llm._torch.distributed.ops import warmup_named_allreduce_topologies
+from tensorrt_llm._torch.kernel_builder import KernelBuilder
 from tensorrt_llm._torch.memory_buffer_utils import clear_memory_buffers
 from tensorrt_llm._torch.models.modeling_utils import timing_metric
 from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
@@ -75,6 +76,18 @@ class AutotunerWarmupMode(Enum):
     # Only a max_batch_size generation batch: helix ranks on a disaggregated
     # generation server never prefill.
     GENERATION_ONLY = auto()
+
+
+def _gather_prewarm_errors(
+    dist: Distributed | None, mapping: Mapping, error: str | None = None
+) -> list[str | None]:
+    """Align the tensor and context parallel peers after local kernel preparation."""
+    if dist is not None:
+        if mapping.cp_size > 1:
+            return dist.tp_cp_allgather(error)
+        if mapping.tp_size > 1:
+            return dist.tp_allgather(error)
+    return [error]
 
 
 class WarmupAgreement:
@@ -339,9 +352,14 @@ class DecoderWarmup:
         )
         # Warm here, not in AllReduce.__init__, to scope it to the LLM executor's graph capture.
         warmup_named_allreduce_topologies(self.model)
+        # Retain a partial summary when a phase raises. The memory-profiling warmup is
+        # KernelBuilder's build mode: as calls reach new shapes, ops build their kernels on
+        # worker processes before they go on, and the workers stop when the pass ends.
         try:
-            # Retain a partial summary when a phase raises.
-            with self._warmup_timer:
+            with (
+                self._warmup_timer,
+                KernelBuilder.get().warmup_pass(self._warmup_timer.purpose),
+            ):
                 return self._warmup_scheduled(resource_manager, kv_cache_manager)
         finally:
             # Serving runs on the executor's worker thread, whose padded low-M GEMM launches stage
@@ -512,6 +530,8 @@ class DecoderWarmup:
         # reaches with every variant (e.g. Kimi-K3's attention-residual kernels).
         with self._warmup_timer.phase("model_decode_kernels"):
             self._prewarm_model_decode_kernels(kv_cache_manager)
+        with self._warmup_timer.phase("prims_ts_sparse_mla"):
+            self._prewarm_prims_ts_sparse_mla(resource_manager, kv_cache_manager)
         if self._context_warmups_supported:
             with (
                 self._warmup_timer.phase(
@@ -960,11 +980,7 @@ class DecoderWarmup:
                     logger.warning(f"Throwaway Top-K prewarm skipped. {type(e).__name__}: {e}")
                     break
         torch.cuda.synchronize()
-        if self.dist is not None:
-            if self.mapping.cp_size > 1:
-                self.dist.tp_cp_allgather(1)
-            elif self.mapping.tp_size > 1:
-                self.dist.tp_allgather(1)
+        _gather_prewarm_errors(self.dist, self.mapping)
         if ready:
             logger.info(f"Throwaway Top-K prewarm complete ({time.perf_counter() - start:.1f} s)")
 
@@ -1045,16 +1061,47 @@ class DecoderWarmup:
         torch.cuda.synchronize()
         # Hold the TP (x CP) group, as the indexer-Q prewarm does, so these compiles add no skew
         # between the peers of the first collective.
-        if self.dist is not None:
-            if self.mapping.cp_size > 1:
-                self.dist.tp_cp_allgather(1)
-            elif self.mapping.tp_size > 1:
-                self.dist.tp_allgather(1)
+        _gather_prewarm_errors(self.dist, self.mapping)
         if compiled:
             logger.info(
                 f"Decode kernel prewarm complete ({compiled} kernels, "
                 f"{time.perf_counter() - start:.1f} s)"
             )
+
+    def _prewarm_prims_ts_sparse_mla(
+        self, resource_manager: ResourceManager, kv_cache_manager: KVCacheManager | KVCacheManagerV2
+    ) -> None:
+        """Prepare sparse MLA before forward using the target KV cache manager and
+        any one-engine draft cache provided by the resource manager.
+        """
+        from tensorrt_llm._torch.attention.backends.fmha.prims_ts_sparse_mla import (
+            warmup_prims_ts_sparse_mla,
+        )
+        from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.metadata import (
+            DeepseekV4TrtllmAttentionMetadata,
+        )
+
+        if not issubclass(
+            self._config.attention_backend.Metadata, DeepseekV4TrtllmAttentionMetadata
+        ):
+            return
+        try:
+            with torch.inference_mode():
+                metadata = self._metadata.setup_attention(
+                    kv_cache_manager,
+                    get_draft_kv_cache_manager(self._config.spec_config, resource_manager),
+                )
+                warmup_prims_ts_sparse_mla(self.model, metadata)
+            torch.cuda.synchronize()
+        except Exception as exc:
+            # A CUDA error can also break the communicator. Preserve the original
+            # failure for the executor's distributed warmup guard in that case.
+            with contextlib.suppress(Exception):
+                _gather_prewarm_errors(self.dist, self.mapping, f"{type(exc).__name__}: {exc}")
+            raise
+        for peer_error in _gather_prewarm_errors(self.dist, self.mapping):
+            if peer_error is not None:
+                raise RuntimeError(f"PrimTS sparse MLA warmup failed on a peer: {peer_error}")
 
     def _ensure_dsa_attn_metadata_for_warmup(self, resource_manager: ResourceManager) -> None:
         """Build the DSA attention metadata if no warmup forward created it, so
