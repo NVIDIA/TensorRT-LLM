@@ -702,6 +702,15 @@ def test_reference_decoding_applies_exif_orientation_and_drops_alpha():
         load_reference_images(["/path/to/image.png"])
 
 
+@pytest.mark.cpu_only
+def test_reference_decoding_rejects_16_bit_grayscale():
+    buffer = io.BytesIO()
+    PIL.Image.fromarray(np.full((8, 8), 40000, dtype=np.uint16)).save(buffer, format="PNG")
+    assert PIL.Image.open(io.BytesIO(buffer.getvalue())).mode == "I;16"
+    with pytest.raises(ValueError, match="rescale it to 8 bits"):
+        load_reference_images(buffer.getvalue())
+
+
 # =============================================================================
 # Scheduler and text encoder
 # =============================================================================

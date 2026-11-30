@@ -108,6 +108,10 @@ class Flux3References:
 # =============================================================================
 
 
+# Grayscale modes deeper than 8 bits, which .convert("RGB") clips instead of rescaling.
+_HIGH_BIT_DEPTH_GRAY_MODES = ("I", "I;16", "I;16B", "I;16L", "I;16N")
+
+
 def load_reference_images(
     images: Union[ReferenceInput, Sequence[ReferenceInput]],
 ) -> List[PIL.Image.Image]:
@@ -122,6 +126,11 @@ def load_reference_images(
             )
         try:
             image = PIL.Image.open(BytesIO(item)) if isinstance(item, bytes) else item
+            if image.mode in _HIGH_BIT_DEPTH_GRAY_MODES:
+                raise ValueError(
+                    f"FLUX 3 reference image {index} is {image.mode} (16- or 32-bit grayscale), "
+                    "which RGB conversion would clip; rescale it to 8 bits first."
+                )
             decoded.append(ImageOps.exif_transpose(image).convert("RGB"))
         except (OSError, PIL.Image.DecompressionBombError) as exc:
             raise ValueError(f"Unable to decode FLUX 3 reference image {index}: {exc}") from exc
