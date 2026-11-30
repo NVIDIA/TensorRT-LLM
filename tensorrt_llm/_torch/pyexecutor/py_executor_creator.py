@@ -47,6 +47,9 @@ if TYPE_CHECKING:
 
     from ..models.checkpoints.base_checkpoint_loader import BaseCheckpointLoader
 
+from ..attention.backends.fp4_mla.config import \
+    FP4_BLOCK_SIZE as FP4_MLA_QUANTIZATION_TILE_SIZE
+from ..attention.backends.fp4_mla.config import FP4_MLA_TOKENS_PER_BLOCK
 from ..attention.backends.interface import AttentionRuntimeFeatures
 from ..attention.backends.utils import get_attention_backend
 from ..distributed import Distributed
@@ -90,9 +93,6 @@ _MLA_KV_CACHE_REUSE_SUPPORTED_SM_VERSIONS_STR = "/".join(
 _MLA_CHUNKED_PREFILL_SUPPORTED_SM_VERSIONS_STR = "/".join(
     f"SM{sm_version}"
     for sm_version in _MLA_CHUNKED_PREFILL_SUPPORTED_SM_VERSIONS)
-FP4_MLA_TOKENS_PER_BLOCK = 128
-# NVFP4 MLA quantizes the latent cache in 16-token tiles.
-FP4_MLA_QUANTIZATION_TILE_SIZE = 16
 
 
 def _validate_fp4_mla_chunk_unit(
@@ -770,6 +770,7 @@ def _move_model_engine_metrics(py_executor: PyExecutor,
 def _create_py_executor_impl(
     llm_args: TorchLlmArgs,
     _startup_timer: _StartupTimer,
+    _model_engine_slot: list[Optional[ModelEngine]],
     checkpoint_dir: Optional[str] = None,
     tokenizer: Optional[TokenizerBase] = None,
     profiling_stage_data: Optional[dict] = None,
@@ -783,6 +784,8 @@ def _create_py_executor_impl(
 
     Args:
         llm_args: Configuration arguments for the PyTorch-based LLM executor.
+        _model_engine_slot: Its one entry is set to the model engine once it
+            is built.
         checkpoint_dir: Path to the model checkpoint directory. If None, uses
             the path specified in llm_args.
         tokenizer: Optional tokenizer instance. If None, loaded from checkpoint.
@@ -800,6 +803,7 @@ def _create_py_executor_impl(
         py_executor = _create_py_executor(
             llm_args=llm_args,
             _startup_timer=_startup_timer,
+            model_engine_slot=_model_engine_slot,
             creation_metrics=creation_metrics,
             checkpoint_dir=checkpoint_dir,
             tokenizer=tokenizer,
@@ -813,6 +817,7 @@ def _create_py_executor_impl(
 def _create_py_executor(
     llm_args: TorchLlmArgs,
     _startup_timer: _StartupTimer,
+    model_engine_slot: list[Optional[ModelEngine]],
     creation_metrics: dict[str, float],
     checkpoint_dir: Optional[str] = None,
     tokenizer: Optional[TokenizerBase] = None,
@@ -1114,6 +1119,7 @@ def _create_py_executor(
             model_weights_memory_tag=model_weights_memory_tag,
             model_weights_restore_mode=model_weights_restore_mode,
         )
+        model_engine_slot[0] = model_engine
 
     # Model loading can disable reuse after runtime features were created.
     model_engine.attn_runtime_features.cache_reuse = (
@@ -1735,12 +1741,14 @@ def create_py_executor(
     # The memory monitor follows one executor per process, the first one
     # alive; the others are built and served without it.
     monitor_token = _begin_monitor(llm_args)
+    model_engine_slot: list[Optional[ModelEngine]] = [None]
     try:
         with _monitor_startup_scope(
                 monitor_token.monitored), monitor_executor_initialization(
                 ), _StartupTimer("executor_creation") as startup_timer:
             py_executor = _create_py_executor_impl(
                 _startup_timer=startup_timer,
+                _model_engine_slot=model_engine_slot,
                 llm_args=llm_args,
                 checkpoint_dir=checkpoint_dir,
                 tokenizer=tokenizer,
@@ -1768,6 +1776,12 @@ def create_py_executor(
                 logger.error(
                     "Failed to roll back dense DWDP after PyExecutor construction "
                     f"error\n{traceback.format_exc()}")
+        try:
+            _release_host_resident_weights(model_engine_slot[0])
+        except BaseException:
+            logger.error(
+                "Failed to release host-resident weights after PyExecutor "
+                f"construction error\n{traceback.format_exc()}")
         raise
     py_executor._memory_monitor_token = monitor_token
     if monitor_token.monitored:
@@ -1785,6 +1799,22 @@ def create_py_executor(
     # thread, or a report request answered next to the serving loop.
     monitor_pools.prime()
     return py_executor
+
+
+def _release_host_resident_weights(model_engine: Optional[ModelEngine]) -> None:
+    """Release now what the built model keeps in host memory outside PyTorch's
+    allocator: the construction error's traceback keeps the model alive."""
+    if model_engine is None:
+        return
+    releases = [
+        module.release_host_resident_weights
+        for module in model_engine.model.modules()
+        if hasattr(module, "release_host_resident_weights")
+    ]
+    if releases and torch.cuda.is_available():
+        torch.cuda.synchronize()  # The failed step may have queued reads.
+    for release in releases:
+        release()
 
 
 def _begin_monitor(llm_args: TorchLlmArgs) -> "monitor_providers.ExecutorToken":
