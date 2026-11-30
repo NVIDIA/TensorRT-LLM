@@ -43,7 +43,7 @@ class _RacingRpcClient:
         self._proxy = proxy
         self.sent = []
 
-    def submit_from_proxy(self, request):
+    def submit(self, request):
         client = self
 
         class _Call:
@@ -55,7 +55,7 @@ class _RacingRpcClient:
 
 
 class _FailingRpcClient:
-    def submit_from_proxy(self, request):
+    def submit(self, request):
         class _Call:
             def remote(self, need_response=False):
                 raise RuntimeError("send failed")
