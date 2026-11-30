@@ -47,6 +47,7 @@ class H3PrimTS:
 
     def __init__(self, recipe: QuantAttentionConfig | None, metadata_state: dict):
         from tensorrt_llm._torch.attention.backends.fmha.registry import (
+            FMHA_LIB_GROUPS,
             FMHA_LIBS,
             get_enabled_fmha_lib_classes,
         )
@@ -54,17 +55,21 @@ class H3PrimTS:
         self.recipe = recipe
         self.metadata_state = metadata_state
         enabled = get_enabled_fmha_lib_classes()
-        fallback = FMHA_LIBS["fallback"]
+        fallback_positions = [
+            enabled.index(FMHA_LIBS[name])
+            for name in FMHA_LIB_GROUPS["fallback"]
+            if FMHA_LIBS[name] in enabled
+        ]
         sparse = FMHA_LIBS["prims_ts_block_sparse"]
         self._enabled = enabled
         self._available: dict[str, bool] = {}
-        self.fallback_enabled = fallback in enabled
+        self.fallback_enabled = bool(fallback_positions)
         self.dense_explicitly_enabled = FMHA_LIBS["prims_ts"] in enabled and any(
             token.strip().removeprefix("+").strip() == "prims_ts"
             for token in os.environ.get("TLLM_FMHA_LIBS", "").split(",")
         )
         self.smooth_v_plan = sparse in enabled and (
-            not self.fallback_enabled or enabled.index(sparse) < enabled.index(fallback)
+            not self.fallback_enabled or enabled.index(sparse) < min(fallback_positions)
         )
         if recipe is not None and recipe.vc_attention and not self._has_prims("prims_ts"):
             raise RuntimeError(
