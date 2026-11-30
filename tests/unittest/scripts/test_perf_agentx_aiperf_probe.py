@@ -118,31 +118,49 @@ def test_agentx_fork_is_usable(client: ModuleType, monkeypatch, tmp_path: Path):
 
 
 @pytest.mark.parametrize(
-    "ref, recorded",
+    "ref, recorded, usable",
     [
         # pip records the URL without credentials (and without the revision).
         (
             "git+https://user:token@git.example.com/org/agentx-harness.git@754356e",
             "https://git.example.com/org/agentx-harness.git",
+            True,
         ),
         (
             "git+https://user:token@git.example.com/org/agentx-harness.git",
             "https://git.example.com/org/agentx-harness.git",
+            True,
+        ),
+        # A revision may contain slashes.
+        (
+            "git+https://github.com/SemiAnalysisAI/agentx-harness.git@refs/pull/123/head",
+            "https://github.com/SemiAnalysisAI/agentx-harness.git",
+            True,
         ),
         # Quotes and braces in the ref must not reach the probe's source.
         (
             "git+file:///data/o'neil/{x}/agentx-harness@754356e",
             "file:///data/o'neil/{x}/agentx-harness",
+            True,
+        ),
+        # Another repository is rejected, and the diagnostic carries no credentials.
+        (
+            "git+https://user:token@git.example.com/org/agentx-harness.git@754356e",
+            "https://git:secret@other.example.com/org/agentx-harness.git",
+            False,
         ),
     ],
 )
-def test_fork_from_an_overridden_ref_is_usable(
-    client: ModuleType, monkeypatch, tmp_path: Path, ref: str, recorded: str
+def test_fork_from_an_overridden_ref(
+    client: ModuleType, monkeypatch, tmp_path: Path, ref: str, recorded: str, usable: bool
 ):
     _write_stub_site(tmp_path, fork=True, url=recorded)
-    usable, log = _probe(client, monkeypatch, tmp_path, ref)
-    assert usable, log
-    assert "token" not in log
+    result, log = _probe(client, monkeypatch, tmp_path, ref)
+    assert result is usable, log
+    if not usable:
+        assert "not installed from https://git.example.com/org/agentx-harness.git" in log
+        assert "installed from: https://other.example.com/org/agentx-harness.git" in log
+    assert "token" not in log and "secret" not in log
 
 
 def test_fork_without_the_scenario_is_reported(client: ModuleType, monkeypatch, tmp_path: Path):

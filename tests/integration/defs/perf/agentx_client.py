@@ -183,19 +183,18 @@ def _env_float(name: str, default: float) -> float:
     return float(os.environ.get(name, default))
 
 
-def _source_repo(url: str) -> tuple[str, str]:
+def _source_repo(url: str, *, ref: bool = False) -> tuple[str, str]:
     """Return ``(key, display)`` for the repository of a pip VCS ref or a PEP 610 URL.
 
     ``key`` compares a ref with what pip records for it: pip writes
     ``direct_url.json`` without the ``user:password@`` part of the host and
     without the ``@<rev>`` suffix, so both are dropped here, along with a
-    trailing ``.git``. ``display`` is the same URL without credentials, safe to log.
+    trailing ``.git``. As pip does, a ref's revision is everything after the last
+    ``@`` of its path, so ``@refs/pull/1/head`` is one revision; a recorded URL has
+    no revision. ``display`` is the same URL without credentials, safe to log.
     """
     parts = urllib.parse.urlsplit(url.removeprefix("git+"))
-    path = parts.path
-    head, _, last = path.rpartition("/")
-    if "@" in last:
-        path = f"{head}/{last.rsplit('@', 1)[0]}"
+    path = parts.path.rsplit("@", 1)[0] if ref else parts.path
     host = parts.hostname or ""
     if parts.port:
         host = f"{host}:{parts.port}"
@@ -222,7 +221,7 @@ def aiperf_is_usable() -> bool:
     failed probe is logged, so a fork that moves that module shows up as such
     instead of as a reinstall on every run.
     """
-    repo_key, repo = _source_repo(os.environ.get("AGENTX_AIPERF_REF", DEFAULT_AIPERF_REF))
+    repo_key, repo = _source_repo(os.environ.get("AGENTX_AIPERF_REF", DEFAULT_AIPERF_REF), ref=True)
     # The probe prints where pip installed aiperf from; the ref never enters its source.
     probe = (
         "import sys\n"
