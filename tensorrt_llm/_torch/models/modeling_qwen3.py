@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import copy
 import json
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -9,6 +10,7 @@ import torch
 from torch import nn
 from transformers import Qwen3Config
 
+from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.mapping import Mapping
 
@@ -17,7 +19,8 @@ from ..attention.attention import (maybe_allgather_for_helix_cp,
 from ..attention.backends import AttentionMetadata
 from ..attention.backends.interface import PositionalEmbeddingParams, RopeParams
 from ..attention.qk_norm_attention import QKNormRoPEAttention
-from ..distributed import AllReduceParams
+from ..distributed import AllReduceFusionOp, AllReduceParams, AllReduceStrategy
+from ..distributed.allreduce_helper import force_all_reduce_deterministic
 from ..model_config import ModelConfig
 from ..modules.decoder_layer import DecoderLayer
 from ..modules.embedding import Embedding
@@ -154,6 +157,17 @@ class Qwen3DecoderLayer(DecoderLayer):
         can_skip_attn_for_dp = self.enable_attention_dp and not has_cp
         self.disable_attn_allreduce = (self.mapping.tp_size == 1
                                        or can_skip_attn_for_dp)
+        self.fuse_attn_residual_norm = (
+            needs_tp_reduce and not has_cp and self.mapping.cp_size == 1
+            and model_config.is_generation and config.model_type == "qwen3"
+            and config.torch_dtype == torch.bfloat16
+            and config.hidden_size > 4096
+            and self.self_attn.sparse_attn_hooks is None
+            and model_config.quant_config.quant_algo is None
+            and model_config.allreduce_strategy == AllReduceStrategy.AUTO
+            and not force_all_reduce_deterministic()
+            and not mpi_disabled() and os.environ.get(
+                "TRTLLM_QWEN3_EAGER_FUSION_DISABLED", "0") == "0")
 
         # MLP allreduce: when enable_attention_dp, MLP uses
         # overridden_tp_size=1 (data-parallel), so no all-reduce is needed.
@@ -179,22 +193,34 @@ class Qwen3DecoderLayer(DecoderLayer):
                 hidden_states, residual)
 
         # Self Attention
+        fuse_norm = self.fuse_attn_residual_norm and not torch.compiler.is_compiling(
+        )
+        if fuse_norm:
+            all_reduce_params = AllReduceParams(
+                fusion_op=AllReduceFusionOp.RESIDUAL_RMS_NORM,
+                residual=residual,
+                norm_weight=self.post_attention_layernorm.weight,
+                eps=self.post_attention_layernorm.variance_epsilon)
+        else:
+            all_reduce_params = AllReduceParams(
+                enable_allreduce=not self.disable_attn_allreduce)
         hidden_states = self.self_attn(
             position_ids=position_ids,
             hidden_states=hidden_states,
             attn_metadata=attn_metadata,
-            all_reduce_params=AllReduceParams(
-                enable_allreduce=not self.disable_attn_allreduce),
+            all_reduce_params=all_reduce_params,
             mrope_config=mrope_config,
             **kwargs,
         )
-        residual = maybe_slice_for_helix_cp(residual, attn_metadata,
-                                            self.mapping_with_cp,
-                                            self.layer_idx)
-
         # Fully Connected
-        hidden_states, residual = self.post_attention_layernorm(
-            hidden_states, residual)
+        if fuse_norm:
+            hidden_states, residual = hidden_states
+        else:
+            residual = maybe_slice_for_helix_cp(residual, attn_metadata,
+                                                self.mapping_with_cp,
+                                                self.layer_idx)
+            hidden_states, residual = self.post_attention_layernorm(
+                hidden_states, residual)
         hidden_states = self.mlp(
             hidden_states,
             all_rank_num_tokens=attn_metadata.all_rank_num_tokens,
