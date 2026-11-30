@@ -390,6 +390,9 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             vae.fold_latent_affine(
                 torch.tensor(vae.config.latents_mean), torch.tensor(vae.config.latents_std)
             )
+            # The folded weights are written on the device's current stream; a decode
+            # GPU decodes on a stream of its own, which must not read them early.
+            torch.cuda.synchronize(device)
         return vae
 
     def load_standard_components(self, checkpoint_dir, device, skip_components=None):
@@ -457,13 +460,14 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 "Cosmos3 Sim takes a first frame together with an action trajectory: set "
                 f"action_mode={ACTION_MODE_FORWARD_DYNAMICS!r}."
             )
+        per_row = isinstance(domain_name, (list, tuple)) or isinstance(domain_id, (list, tuple))
+        if per_row and domain_name is not None and domain_id is not None:
+            raise ValueError(
+                "Cosmos3 Sim takes the embodiment of each action row as domain_name or "
+                "as domain_id, not both."
+            )
         domain_id, row_ids = split_row_domain_ids(domain_id)
         if isinstance(domain_name, (list, tuple)):
-            if row_ids is not None:
-                raise ValueError(
-                    "Cosmos3 Sim takes the embodiment of each action row as domain_name or "
-                    "as domain_id, not both."
-                )
             row_ids = self.sim.row_domain_ids(domain_name)
             domain_name, domain_id = domain_name[0], row_ids[0]
         # Every request has an embodiment: without an action stream its null action
@@ -943,7 +947,8 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
     def _chunk_generator(self, seed: int, first_frame: int) -> torch.Generator:
         """The random stream of one chunk, seeded by the request seed and the chunk's
         first latent frame: a chunk's noise does not depend on the chunks before it."""
-        return make_noise_generator(int(seed) + first_frame, self.device)
+        # Seeds are unsigned 64-bit: the request's may be the top of that range.
+        return make_noise_generator((int(seed) + first_frame) % 2**64, self.device)
 
     def _step_schedule(self, request) -> FixedStochasticSchedule:
         """The checkpoint's denoising schedule on the device, built for the request's

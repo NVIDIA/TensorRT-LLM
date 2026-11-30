@@ -45,7 +45,10 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.parameter_resolver import (
     SIM_CONFIG_KEY,
     Cosmos3RolloutSettings,
 )
-from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3 import _PreparedLatents
+from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3 import (
+    _COSMOS3_DEFAULT_OFFLOAD_STAGES,
+    _PreparedLatents,
+)
 from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_sim import (
     PIPELINE_CONFIG_DEFAULTS,
     Cosmos3SimPipeline,
@@ -56,6 +59,7 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.sampling import (
     resolve_sampling_schedule,
 )
 from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import Cosmos3VFMTransformer
+from tensorrt_llm._torch.visual_gen.offloading import OffloadPipeline
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer
 from tensorrt_llm._torch.visual_gen.profiler import VisualGenProfiler
 from tensorrt_llm._torch.visual_gen.utils import make_noise_generator, postprocess_video_tensor
@@ -784,6 +788,30 @@ def test_chunk_loop_runs_the_rollout(model):
     torch.testing.assert_close(again, out, rtol=0, atol=0)
     other, _, _ = rollout(model, 9, seed=12)
     assert not torch.equal(other, out)
+
+
+@pytest.mark.parametrize("model", ["TRTLLM"], indirect=True)
+def test_rollout_runs_with_the_towers_offloaded_to_the_cpu(model):
+    """The default offload stages: the prompt's K/V are written with the reasoner on
+    the GPU and the generator on the CPU, so each chunk forward has to bring the
+    generator back before it reads any of its weights. The frames are the frames of
+    the rollout without offloading."""
+    expected, _, _ = rollout(model, 9, seed=11)
+    offload = OffloadPipeline(
+        stages=_COSMOS3_DEFAULT_OFFLOAD_STAGES,
+        components={"reasoner": model.language_model.layers, "generator": model.gen_layers},
+        device=DEVICE,
+    )
+    offload.initialize()
+    pipe = make_sim_pipeline(model)
+    pipe.offloader = SimpleNamespace(
+        context_if_requested=offload.context, stages=lambda: offload.stages
+    )
+    try:
+        out, _, _ = rollout(model, 9, seed=11, pipe=pipe)
+    finally:
+        offload.cleanup()
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
 # The sampler does not depend on the attention backend.
