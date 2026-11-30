@@ -92,9 +92,13 @@ class DatasetConfig(BaseModel):
             )
         return req[self.input_key]
 
+    @property
+    def image_keys(self):
+        return [self.image_key] + [f"{self.image_key}_{i}" for i in range(1, 8)]
+
     def get_images(self, req):
         """Get the images from the given request."""
-        image_keys = [self.image_key] + [f"{self.image_key}_{i}" for i in range(1, 8)]
+        image_keys = self.image_keys
         if not any(key in req for key in image_keys):
             raise ValueError(
                 f"Dataset {self.name} does not have key '{self.image_key}'. "
@@ -222,8 +226,8 @@ def real_dataset(root_args, **kwargs):
     2. **Multi-turn conversation**: The value is a list of strings (e.g.
        MT-Bench ``turns`` field).  Each list element is one conversation turn.
        No --dataset-prompt-key / --dataset-prompt is required.
-    3. **Multimodal**: Detected when the row contains ``image`` / ``video``
-       keys.
+    3. **Multimodal**: Detected from the configured image key, its numbered
+       variants, or the standard image/video columns.
     """
     dataset_config = DatasetConfig(
         **{k[8:]: v for k, v in kwargs.items() if k.startswith("dataset_")}
@@ -240,8 +244,9 @@ def real_dataset(root_args, **kwargs):
     multimodal_image_paths = []
     all_turns = []
     all_metadata = []
+    multimodal_keys = {"image", "image_1", "video", *dataset_config.image_keys}
     for req in load_dataset_from_hf(dataset_config):
-        if any(key in req for key in ["image", "image_1", "video"]):
+        if not multimodal_keys.isdisjoint(req):
             # multimodal input
             if "video" in req and req["video"] is not None:
                 # Video inputs are not supported yet; warn and fall through to
