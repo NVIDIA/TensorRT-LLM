@@ -14,8 +14,8 @@
 # limitations under the License.
 """CPU-only tests for PeriodicJUnitXML reporting and hang tracebacks.
 
-These exercise the pure-Python wiring only (timeout resolution and the watchdog
-that writes output-dir/hang_traceback.txt and stderr); they need no GPU or model access.
+These exercise the pure-Python wiring only, including timeout resolution and the watchdog
+that writes output-dir/hang_traceback.txt with stderr as a fallback.
 
 The module under test lives in the integration-test helper package, which is not
 importable as a package here (its ``__init__`` pulls in torch), so it is imported
@@ -162,18 +162,16 @@ def test_hang_dumps_traceback(
     reporter = make_reporter(hang_dump_fraction=0.1)
     # timeout 2s * 0.1 -> dump after ~0.2s.
     reporter.pytest_runtest_setup(_Item(timeout_opt=2.0))
-    path = reporter._hang_traceback_path()
-    assert _wait_until(lambda: "hang watchdog fired for pkg/test_x.py::test_y" in _read(path))
-    reporter._hang_timer.join(_POLL_TIMEOUT)
-    assert not reporter._hang_timer.is_alive()
-    content = _read(path)
-    assert "Thread" in content or 'File "' in content
-    stderr = capfd.readouterr().err
-    assert "hang watchdog fired for pkg/test_x.py::test_y" in stderr
-    assert "_dump_hang" in stderr
-    # The test thread is not the watchdog thread, so this proves all threads were dumped.
-    assert "test_hang_dumps_traceback" in stderr
-    assert 'File "' in stderr
+    timer = reporter._hang_timer
+    assert timer is not None
+    timer.join(_POLL_TIMEOUT)
+    assert not timer.is_alive()
+
+    content = _read(reporter._hang_traceback_path())
+    assert "hang watchdog fired for pkg/test_x.py::test_y" in content
+    assert "_dump_hang" in content
+    assert "test_hang_dumps_traceback" in content
+    assert "hang watchdog fired" not in capfd.readouterr().err
 
 
 def test_hang_watchdog_arms_when_sidecar_cannot_open(
@@ -207,6 +205,8 @@ def test_hang_dump_to_stderr_without_fileno(
 ) -> None:
     # capsys swaps sys.stderr for an in-memory stream that faulthandler cannot use.
     reporter = make_reporter(hang_dump_fraction=0.1)
+    assert reporter._hang_file is not None
+    reporter._hang_file.close()
     reporter.pytest_runtest_setup(_Item(timeout_opt=2.0))
     timer = reporter._hang_timer
     assert timer is not None
@@ -217,7 +217,6 @@ def test_hang_dump_to_stderr_without_fileno(
     # The test thread is distinct from the watchdog running the no-fileno fallback.
     assert "test_hang_dump_to_stderr_without_fileno" in stderr
     assert 'File "' in stderr
-    assert 'File "' in _read(reporter._hang_traceback_path())
 
 
 def test_hang_dump_reaches_stderr_when_sidecar_fails(

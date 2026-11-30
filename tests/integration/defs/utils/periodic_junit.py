@@ -249,8 +249,8 @@ class PeriodicJUnitXML:
                 reads.
             dump_hang_traceback: If True, dump every thread's stack to
                 output-dir/hang_traceback.txt when a test overruns its timeout or the
-                process is signalled. Watchdog dumps also go to stderr so timeout
-                output includes the traceback without a separate artifact upload.
+                process is signalled. Watchdog dumps fall back to stderr if the
+                sidecar is unavailable or writing to it fails.
             hang_dump_fraction: Dump the traceback after this fraction of a test's
                 timeout elapses (default: 0.9), i.e. just before the test is killed.
         """
@@ -612,7 +612,7 @@ class PeriodicJUnitXML:
             return None
 
     def _dump_hang(self, nodeid: str) -> None:
-        """Write every thread's stack to the sidecar and stderr from the timer."""
+        """Write every thread's stack to the sidecar, falling back to stderr."""
         for output in (self._hang_file, sys.stderr):
             if output is None:
                 continue
@@ -623,7 +623,8 @@ class PeriodicJUnitXML:
                 _dump_all_thread_stacks(output)
                 output.flush()
             except (OSError, RuntimeError, ValueError):
-                pass
+                continue
+            return
 
     def _cancel_hang_timer(self) -> None:
         """Cancel the pending watchdog timer, if any."""
