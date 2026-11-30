@@ -362,8 +362,9 @@ acceptance themselves does not raise the event either.
    `get_recurrent_kv_cache_manager_cls` on the model class. Derive any family-specific attention
    geometry or constructor options from `model_config`, `model` and `sparse_attention_config`
    in `__init__` before calling `super().__init__`. A family whose recurrent layers keep no SSM
-   state declares its buffers in `_get_recurrent_buffer_configs` and names one of them
-   `_state_anchor_role`.
+   state declares its buffers in `_get_recurrent_buffer_configs`, names one of them
+   `_state_anchor_role`, and overrides `_setup_states()` to bind its buffers through
+   `_get_state_buffer()`: the inherited `_setup_states()` binds the SSM and convolution state.
 3. In every VLM wrapper around the model, forward `get_recurrent_state_spec` and
    `get_recurrent_kv_cache_manager_cls` with the config the wrapper builds the language model
    from, and accept that config as well as the composite one. Forward
