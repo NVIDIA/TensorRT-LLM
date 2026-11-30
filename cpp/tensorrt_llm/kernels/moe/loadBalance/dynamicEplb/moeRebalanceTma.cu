@@ -1261,9 +1261,10 @@ extern "C" int megamoe_tma_copy_configure_gpu_plan(MegamoeTmaCopyState* state, M
         || c.home_count != c.global_experts / c.world || c.plan_abi_version != MEGAMOE_TMA_GPU_PLAN_ABI_VERSION
         || (c.route_features & ~MEGAMOE_TMA_GPU_PLAN_ROUTE_MASK) || c.tma_route < 0 || c.tma_route > 2
         || c.tma_source_load_percent < 1 || c.tma_source_load_percent > 199 || c.helper_count <= 0
-        || c.helper_count > (INT32_MAX - 25) / 7 || c.global_experts <= 0 || c.global_experts > 384 || c.planes <= 0
-        || c.planes > 32 || c.level_count <= 0 || c.level_count > 4 || c.target_count < 0 || c.target_count > 32
-        || !c.src_table || !c.dst_table || !c.plane_bytes || ((c.route_features & external) && !c.foreign_dst_table)
+        || c.helper_count > (INT32_MAX - 25) / 7 || c.global_experts <= 0
+        || c.global_experts > MEGAMOE_TMA_GPU_PLAN_MAX_EXPERTS || c.planes <= 0 || c.planes > 32 || c.level_count <= 0
+        || c.level_count > 4 || c.target_count < 0 || c.target_count > 32 || !c.src_table || !c.dst_table
+        || !c.plane_bytes || ((c.route_features & external) && !c.foreign_dst_table)
         || (bool(c.route_features & unicast) != (c.uc_dst_table != nullptr))
         || (bool(c.route_features & pair) != (c.pair_dst_table != nullptr))
         || ((c.route_features & pair) && !(c.route_features & (unicast | balanced))))
@@ -1412,8 +1413,8 @@ extern "C" int megamoe_tma_copy_bind_gpu_direct(MegamoeTmaCopyState* state, uint
     uint64_t owners, uint64_t workspace, uint64_t status, uint64_t grid_sync, int capacity, int helper_residency)
 {
     if (!state || !ids || !levels || !owners || !workspace || !status || !grid_sync
-        || (ids | levels | owners | workspace | status | grid_sync) % alignof(int) || capacity < 1 || capacity > 384
-        || (helper_residency != 0 && helper_residency != 1))
+        || (ids | levels | owners | workspace | status | grid_sync) % alignof(int) || capacity < 1
+        || capacity > MEGAMOE_TMA_GPU_PLAN_MAX_BROADCASTS || (helper_residency != 0 && helper_residency != 1))
         return cudaErrorInvalidValue;
     std::lock_guard<std::mutex> lock(state->submit_mutex);
     if (!state->direct_configured || state->direct_bound || state->work_queued)

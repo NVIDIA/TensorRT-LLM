@@ -144,7 +144,8 @@ public:
         int const routeFeaturesValue = checkedInt(routeFeatures, "route_features");
         TORCH_CHECK(worldValue > 0 && helperCountValue > 0 && planesValue > 0 && globalExpertsValue > 0,
             "world, helper_count, planes, and global_experts must be positive");
-        TORCH_CHECK(worldValue <= MEGAMOE_TMA_GPU_PLAN_MAX_WORLD && planesValue <= 32 && globalExpertsValue <= 384,
+        TORCH_CHECK(worldValue <= MEGAMOE_TMA_GPU_PLAN_MAX_WORLD && planesValue <= 32
+                && globalExpertsValue <= MEGAMOE_TMA_GPU_PLAN_MAX_EXPERTS,
             "world, planes, or global_experts exceeds the GPU plan ABI");
         TORCH_CHECK(
             helperCountValue <= (std::numeric_limits<int>::max() - 25) / 7, "helper_count exceeds the GPU plan ABI");

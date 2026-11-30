@@ -363,7 +363,8 @@ TEST_P(HaloQPlannerTest, PlanInvariantsAndGolden)
     }
 
     // Levels: the multicast ladder ep >> level, then, for EP >= 4, aligned rank pairs.  A rank sends at most
-    // candidate_count() = min(S, home, 32) experts; a multicast group may include its owner or not.
+    // candidate_count() experts (max(S, kHeldCandidates) within min(4 * S, home, 32)); a multicast group may include
+    // its owner or not.
     int const depth = planner_depth(ep);
     int const pairLevel = pair_level_of(ep);
     std::vector<int64_t> mass(experts, 0), resident(ep, 0), loadPre(ep, 0), loadPost(ep, 0);
@@ -496,9 +497,9 @@ TEST_P(HaloQPlannerTest, PlanInvariantsAndGolden)
         }
     }
 
-    // The exact placement of these inputs, from a reference model of the planner with planner_targets() targets.  The
-    // repair is checked by its invariants, the coloring by the host recomputation above.  An intended policy change
-    // updates the values printed below.
+    // The exact placement of these inputs, as this kernel places them: the pins catch an unintended change of the
+    // policy.  The repair is checked by its invariants, the coloring by the host recomputation above.  An intended
+    // policy change updates the values printed below.
     uint64_t const hash = placementHash(plan, pre, ep);
     char hex[32];
     std::snprintf(hex, sizeof(hex), "0x%016llx", static_cast<unsigned long long>(hash));
@@ -506,35 +507,39 @@ TEST_P(HaloQPlannerTest, PlanInvariantsAndGolden)
     EXPECT_EQ(hash, c.golden) << c.name << ": placement hash " << hex << " (" << broadcasts << " broadcasts)";
 }
 
-// Inputs make 1 to 69 broadcasts. EP8/16/32 at S = 2 and 3 take the compile-time placement shapes. EP32 S2 uses
-// four dense plans, EP32 S3 writes one plan directly and three in scratch, and the smaller cases fit five dense
-// plans. EP2 (no pair level), EP4, EP8 S6 and S16, EP12 and EP24 (not powers of two; EP24 has groups of 24, 12, 6
-// and pairs) take place_halo_q's runtime-shape path with dense plans. EP32 S40 uses two compact plans. More than
-// kHeldCandidates candidates per owner (EP8 S6 and S16, EP32 S40) plan with plan_halo_q_impl and narrow keys, a
-// total above kNarrowKeyMaxTotal (EP12 at 128 times the counts) with plan_halo_q_impl and wide keys, and the other
-// cases with plan_halo_q_group_lanes, which on the runtime-shape path still has the shape at compile time for EP2
-// S2 and EP4 S3. EP <= 8 prepares in registers (homes up to 64 experts), except EP2 and EP4 with 384 experts (192-
-// and 96-expert homes, a warp per owner). Up to 32 broadcasts take the scheduled pair repair and warp coloring; EP8
-// S6 hot-half runs it for EP <= 8 with 12 broadcasts. EP32 S40 takes the generic repair and serial coloring.
+// Inputs make 1 to 69 broadcasts. EP8/16/32 at S = 2 and 3 take the compile-time placement shapes where a home has
+// kHeldCandidates experts (not EP32 with 96 experts). EP32 S2 uses four dense plans, EP32 S3 writes one plan
+// directly and three in scratch, and the smaller cases fit five dense plans. EP2 (no pair level), EP4, EP8 S6 and
+// S16, EP12 and EP24 (not powers of two; EP24 has groups of 24, 12, 6 and pairs) take place_halo_q's runtime-shape
+// path with dense plans. EP32 S40 uses two compact plans. More than kHeldCandidates candidates per owner (EP8 S16,
+// EP32 S40) plan with plan_halo_q_impl and narrow keys, a total above kNarrowKeyMaxTotal (EP12 at 128 times the
+// counts) with plan_halo_q_impl and wide keys, and the other cases with plan_halo_q_group_lanes, which on the
+// runtime-shape path still has the shape at compile time for EP2 S2, EP4 S3 and EP32 S3 with 96 experts. EP <= 8
+// prepares in registers (homes up to 64 experts), except EP2 and EP4 with 384 experts and EP8 with 896 (192-, 96-
+// and 112-expert homes, a warp per owner). Up to 32 broadcasts take the scheduled pair repair and warp coloring; EP8
+// S6 hot-half runs it for EP <= 8 with 12 broadcasts. EP32 S40 takes the generic repair and serial coloring. The
+// 896-expert cases are Kimi K3's layer at EP8 and EP16.
 std::vector<Case> allCases()
 {
     return {Case{"ep2_e384_s2", 2, 384, 2, false, 1, 0x6289361b7d1c018aULL, false},
         Case{"ep4_e96_s4_hot_half", 4, 96, 4, true, 4, 0x20ef4247f37f6409ULL, true},
         Case{"ep4_e384_s3", 4, 384, 3, false, 3, 0xe4d307b5233330bdULL, true},
-        Case{"ep8_e384_s2", 8, 384, 2, false, 4, 0x5a329ac8c069c55cULL, true},
-        Case{"ep8_e384_s3", 8, 384, 3, false, 4, 0xb782d125f316ad9eULL, true},
+        Case{"ep8_e384_s2", 8, 384, 2, false, 4, 0x8a6549e409013f30ULL, true},
+        Case{"ep8_e384_s3", 8, 384, 3, false, 4, 0x893a6a6fe1d788b6ULL, true},
         Case{"ep8_e384_s6_hot_half", 8, 384, 6, true, 12, 0x6f8dbb4be2edd1b4ULL, true},
         Case{"ep8_e384_s16", 8, 384, 16, false, 5, 0xf46a992ac17e401eULL, true},
-        Case{"ep12_e384_s3", 12, 384, 3, false, 7, 0xf302a409d0dcf032ULL, true},
+        Case{"ep8_e896_s2", 8, 896, 2, false, 5, 0x6184b9d8f5ea6cb3ULL, true},
+        Case{"ep12_e384_s3", 12, 384, 3, false, 7, 0x8b0c8bfbd05e3bdaULL, true},
         Case{"ep12_e384_s3_wide", 12, 384, 3, false, 7, 0x2e91f9e962ab3559ULL, true, nullptr, std::nullopt, 128},
-        Case{"ep16_e384_s2", 16, 384, 2, false, 2, 0xe6e786693a67baf7ULL, false},
-        Case{"ep16_e384_s2_standard_l7", 16, 384, 2, false, 7, 0xd6e0d5ed4a2d490cULL, true, makeStandardL7Counts,
-            50'627},
-        Case{"ep16_e384_s3", 16, 384, 3, false, 7, 0x62fc8a7e4f55da36ULL, true},
-        Case{"ep24_e384_s3", 24, 384, 3, false, 12, 0xa7cdfafb9397106dULL, true},
-        Case{"ep32_e384_s2", 32, 384, 2, false, 12, 0x2a8aa6ecb253137cULL, true},
-        Case{"ep32_e384_s3", 32, 384, 3, false, 13, 0x0d5cf5f85749022dULL, true},
-        Case{"ep32_e96_s3", 32, 96, 3, false, 12, 0x9cbc33c7e91f9ab2ULL, true},
+        Case{"ep16_e384_s2", 16, 384, 2, false, 5, 0x1e7d12971a4cedf1ULL, true},
+        Case{"ep16_e384_s2_standard_l7", 16, 384, 2, false, 7, 0x35f02f784c11ed24ULL, true, makeStandardL7Counts,
+            49'152},
+        Case{"ep16_e384_s3", 16, 384, 3, false, 7, 0xbdd1a69a08a85c23ULL, true},
+        Case{"ep16_e896_s3", 16, 896, 3, false, 10, 0x1511a755bd52fdd6ULL, true},
+        Case{"ep24_e384_s3", 24, 384, 3, false, 12, 0xf20f96169bc1dbefULL, true},
+        Case{"ep32_e384_s2", 32, 384, 2, false, 12, 0xcddb810ce7385559ULL, true},
+        Case{"ep32_e384_s3", 32, 384, 3, false, 15, 0x7543fdca5bd36664ULL, true},
+        Case{"ep32_e96_s3", 32, 96, 3, false, 13, 0x08c635393df9fb94ULL, true},
         Case{"ep32_e384_s40_hot_half", 32, 384, 40, true, 69, 0xda1f5369e873e662ULL, true}};
 }
 
@@ -677,26 +682,35 @@ TEST_P(HaloQPlacementTest, ImplementationsAgree)
         }
     }
     int64_t total = 0;
-    int64_t floorLoad = 0;
+    int64_t floorAll = 0; // the most an owner keeps after all its candidates
+    int64_t floorS = 0;   // and after its first S
     for (int owner = 0; owner < ep; ++owner)
     {
         std::vector<int> order(home);
         std::iota(order.begin(), order.end(), owner * home);
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return histogram[a] > histogram[b]; });
         load[owner] = std::accumulate(histogram.begin() + owner * home, histogram.begin() + (owner + 1) * home, 0);
-        int64_t kept = load[owner];
+        int64_t keptAll = load[owner];
+        int64_t keptS = load[owner];
         for (int k = 0; k < count; ++k)
         {
             candidates[owner * count + k] = order[k];
-            kept -= histogram[order[k]];
+            keptAll -= histogram[order[k]];
+            keptS -= k < helpers ? histogram[order[k]] : 0;
         }
         total += load[owner];
-        floorLoad = std::max(floorLoad, kept);
+        floorAll = std::max(floorAll, keptAll);
+        floorS = std::max(floorS, keptS);
     }
     ASSERT_LE(total, kNarrowKeyMaxTotal);
-    floorLoad = std::max(floorLoad, (total + ep - 1) / ep);
+    floorAll = std::max(floorAll, (total + ep - 1) / ep);
+    floorS = std::max(floorS, (total + ep - 1) / ep);
     for (int warp = 0; warp < targetCount; ++warp)
     {
+        int64_t const floorLoad = warp == 0 && targetCount >= 2 ? floorAll
+            : warp == 1 && targetCount >= 4                     ? floorAll + (floorS - floorAll) / 3
+            : warp == 2 && targetCount >= 4                     ? floorAll + 2 * ((floorS - floorAll) / 3)
+                                                                : floorS;
         int64_t const share = (total * (400 + target_margin_400(warp)) + 400 * ep - 1) / (400 * ep);
         targets[warp] = static_cast<int>(std::max(floorLoad, share));
     }

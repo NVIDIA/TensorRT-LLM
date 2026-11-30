@@ -453,7 +453,7 @@ static MEGAMOE_GP_HD inline size_t build_descriptors(Builder* c, int* plan_error
     int* owners = levels + slots;
     int* modes = owners + slots;
     int owner_counts[MEGAMOE_TMA_GPU_PLAN_MAX_WORLD] = {0};
-    unsigned char seen_experts[384] = {0};
+    unsigned char seen_experts[MEGAMOE_TMA_GPU_PLAN_MAX_EXPERTS] = {0};
     int incoming_slots = 0;
     int active = 0, common_level = -1;
     int global_max_send = plan[1];
@@ -602,8 +602,9 @@ static MEGAMOE_GP_HD inline int megamoe_tma_build_gpu_plan(MegamoeTmaGpuPlanConf
         return 1;
     MegamoeTmaGpuPlanConfig const& g = *config;
     if (g.world < 2 || g.world > MEGAMOE_TMA_GPU_PLAN_MAX_WORLD || (g.world & 1) || g.rank < 0 || g.rank >= g.world
-        || g.helper_count <= 0 || g.planes <= 0 || g.global_experts <= 0 || g.global_experts > 384
-        || g.global_experts % g.world || g.home_count != g.global_experts / g.world || g.level_count <= 0
+        || g.helper_count <= 0 || g.planes <= 0 || g.global_experts <= 0
+        || g.global_experts > MEGAMOE_TMA_GPU_PLAN_MAX_EXPERTS || g.global_experts % g.world
+        || g.home_count != g.global_experts / g.world || g.level_count <= 0
         || g.level_count > MEGAMOE_TMA_GPU_PLAN_MAX_LEVELS
         || g.owner_stride != megamoe_tma_gpu_plan_stride(g.helper_count)
         || int64_t(g.plan_words) != 4 + 7 * int64_t(g.owner_stride)

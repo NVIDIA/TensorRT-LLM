@@ -27,6 +27,10 @@
 
 #define MEGAMOE_TMA_GPU_PLAN_MAX_WORLD 32
 #define MEGAMOE_TMA_GPU_PLAN_MAX_LEVELS 4
+/* Experts of a layer, and the most of them one HALO-Q plan replicates: every replicated
+ * expert takes a helper slot on some rank, so a plan holds min(world * S, experts) of them. */
+#define MEGAMOE_TMA_GPU_PLAN_MAX_EXPERTS 1024
+#define MEGAMOE_TMA_GPU_PLAN_MAX_BROADCASTS 384
 /* Version of the plan channel: pair-level records are owner-direct (slot mode
  * 3), the channel stride holds an owner's outgoing records beside the helper
  * rows (megamoe_tma_gpu_plan_stride), and under ROUTE_PAIR_MULTICAST a

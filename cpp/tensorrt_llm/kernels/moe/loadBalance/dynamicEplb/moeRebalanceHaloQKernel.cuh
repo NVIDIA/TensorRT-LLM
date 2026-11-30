@@ -43,8 +43,9 @@ using sami_copy::imax;
 using sami_copy::imin;
 using sami_copy::kMaxEp;
 using sami_copy::kMinGroup;
-constexpr int kMaxExperts = 384;
-constexpr int kMaxBroadcasts = kMaxExperts;
+constexpr int kMaxExperts = MEGAMOE_TMA_GPU_PLAN_MAX_EXPERTS;
+/* Stride of the plan fields and of the route prefix. */
+constexpr int kMaxBroadcasts = MEGAMOE_TMA_GPU_PLAN_MAX_BROADCASTS;
 constexpr int kHelperMaskWords = (kMaxBroadcasts + 31) / 32;
 /* Rank loops run in fully unrolled chunks of this many predicated ranks, so
  * every load of a chunk is independent and in flight together. */
@@ -224,13 +225,22 @@ __host__ __device__ __forceinline__ int div_by_ep(int x, int ep)
     return x >> log2_pow2_runtime(ep);
 }
 
-/* Exports per owner: its heaviest S experts, at most a warp of them, so a rank
- * sends at most S distinct experts as it receives at most S. */
+/* Candidates per owner the planner keeps in registers. */
+constexpr int kHeldCandidates = 6;
+/* Plans of up to this many broadcasts take the scheduled pair repair and the
+ * warp coloring; an owner's exports past its first S never take a plan past it. */
+constexpr int kFastBroadcasts = 32;
+
+/* Exports per owner: its heaviest max(S, kHeldCandidates) experts, within the
+ * records an owner may publish (min(4 * S, home, 32)).  A rank receives at
+ * most S experts, in its S helper slots, but its exports take slots on other
+ * ranks: a rank whose load is spread over many experts sheds it with more
+ * than S of them. */
 __host__ __device__ __forceinline__ int candidate_count(int ep, int experts, int helpers)
 {
-    int const home = div_by_ep(experts, ep);
-    int const wanted = helpers < home ? helpers : home;
-    return wanted < 32 ? wanted : 32;
+    int const budget = helpers > kHeldCandidates ? helpers : kHeldCandidates;
+    int const records = megamoe_tma_gpu_plan_owner_records(helpers, div_by_ep(experts, ep));
+    return budget < records ? budget : records;
 }
 
 /* Distinct experts and total receive capacity independently bound broadcasts:
@@ -669,7 +679,7 @@ __device__ void prepare_halo_m_register(
     asm volatile("bar.sync 4, %0;" ::"r"(ep * 32) : "memory");
 }
 
-/* Rounds of 32 home experts per lane; EP2 has the largest home, 192 experts. */
+/* Rounds of 32 home experts per lane; EP2 has the largest home, kMaxExperts / 2 experts. */
 constexpr int kMaxHomeRounds = (kMaxExperts / 2 + 31) / 32;
 
 /* Dense histogram, rank loads and per-owner hot lists for every other
@@ -732,9 +742,6 @@ __device__ void prepare_halo_m(
     __syncthreads();
 }
 
-/* Candidates per owner the planner keeps in registers: S <= 4 needs no read. */
-constexpr int kHeldCandidates = 4;
-
 /* The largest total of all rank loads that placement plans with narrow keys: a 27-bit value, a rank's load or a
  * group's room, above a 5-bit lane index.  A load is at most the total.  The room keys are what need the 27th bit:
  * a group's room is the sum of its members' max(0, target - load), which for the group of all ranks at a target of
@@ -763,14 +770,17 @@ __device__ __forceinline__ int append_compact_receivers(
  * EP >= 4, aligned rank pairs (planner_depth).  A pair is a multicast group:
  * both members hold the expert and pay a helper slot (an owner outside it pays
  * none).  Each owner exports up to candidate_count() of its heaviest experts
- * to a group: a = the finest level of at least ceil(mass / target) ranks, or a
- * coarser one, whose best group has room; c = the finest level whose best
- * group takes the whole excess, else the one with the most room.  A coarser c
- * that takes the excess wins only if a needs more helper slots (its size plus
- * two per follow-up export).  A level's best group has the most room, then the
- * lowest index.  The plan goes to `out` in planner_warp_ints() layout and
- * *max_load gets the highest rank load left.  NarrowKeys packs a load or room
- * with a 5-bit index (kNarrowKeyMaxTotal). */
+ * to a group, its excess over the target, or into a rank pair the export
+ * closes as many of the expert's tokens as the pair takes (what moves past
+ * the excess leaves the owner room for other owners' exports): a = the finest
+ * level of at least ceil(mass / target) ranks, or a coarser one, whose best
+ * group has room; c = the finest level whose best group takes the whole
+ * excess, else the one with the most room.  A coarser c that takes the excess
+ * wins only if a needs more helper slots (its size plus two per follow-up
+ * export).  A level's best group has the most room, then the lowest index.
+ * The plan goes to `out` in planner_warp_ints() layout and *max_load gets the
+ * highest rank load left.  NarrowKeys packs a load or room with a 5-bit index
+ * (kNarrowKeyMaxTotal). */
 template <bool NarrowKeys, int Depth>
 __device__ __forceinline__ int plan_halo_q_impl(int const* histogram, int lane_load, int target, int const* candidates,
     int* out, int ep, int experts, int helpers, bool dense, int* max_load)
@@ -856,7 +866,8 @@ __device__ __forceinline__ int plan_halo_q_impl(int const* histogram, int lane_l
     bool stale = true;
     for (int guard = 0; guard < ep * (count + 2); ++guard)
     {
-        bool const eligible = is_rank && !lane_frozen && lane_load > target;
+        bool const eligible
+            = is_rank && !lane_frozen && lane_load > target && (lane_send < helpers || broadcasts < kFastBroadcasts);
         int owner, owner_load;
         if constexpr (NarrowKeys)
         {
@@ -945,14 +956,16 @@ __device__ __forceinline__ int plan_halo_q_impl(int const* histogram, int lane_l
         {
             /* Lane j: the owner's next j + 1 candidates' mass. */
             int const next = owner_send + 1 + lane;
-            int sum = next < count ? histogram[candidates[owner * count + next]] : 0;
+            // Follow-ups among the owner's first S candidates: the ones any receiver's slots hold.
+            int const follow_count = imin(count, helpers);
+            int sum = next < follow_count ? histogram[candidates[owner * count + next]] : 0;
 #pragma unroll
             for (int offset = 1; offset < 32; offset <<= 1)
             {
                 int const other = __shfl_up_sync(mask, sum, offset);
                 sum += lane >= offset ? other : 0;
             }
-            sum = next < count ? sum : -1;
+            sum = next < follow_count ? sum : -1;
             int const excess = owner_load - target;
             int const after_a = excess - room_a;
             int const after_c = excess - give;
@@ -979,7 +992,12 @@ __device__ __forceinline__ int plan_halo_q_impl(int const* histogram, int lane_l
          * rising load, so the first one without room ends the spread. */
         bool const member = is_rank && in_group && lane != owner;
         int lane_quota = lane == owner ? mass : 0;
-        int remaining = give;
+        /* A rank pair this export closes (a member takes its last slot) strands its room, as every group
+         * of its ranks closes with it: move as much of the expert as the pair takes.  Else only the owner's
+         * excess, leaving the room to other owners. */
+        bool const closes = size == 2 && __ballot_sync(mask, is_rank && in_group && lane_recv + 1 >= helpers) != 0;
+        int const wanted = closes ? mass : give;
+        int remaining = wanted;
         auto const take = [&](int destination, int amount)
         {
             lane_quota += lane == destination ? amount : lane == owner ? -amount : 0;
@@ -1035,11 +1053,18 @@ __device__ __forceinline__ int plan_halo_q_impl(int const* histogram, int lane_l
                 break;
             take(destination, imin(room, remaining));
         }
-        int const moved = give - remaining;
+        int const moved = wanted - remaining;
         if (moved <= 0)
         {
             lane_frozen |= lane == owner;
             continue;
+        }
+        {
+            // An owner left below target has room for other owners' exports.
+            int const slack = imax(0, target - (owner_load - moved));
+#pragma unroll
+            for (int level = 0; level < Depth; ++level)
+                group_room[level] += (group_ranks[level] >> owner) & 1u ? slack : 0;
         }
 
         int const b = broadcasts++;
@@ -1102,14 +1127,15 @@ __device__ __forceinline__ int plan_halo_q_group_lanes(int const* histogram, int
     // Compile-time shape when the caller has one (kEp, kS > 0): EP = 2^Depth and S slots.
     int const ep = kEp > 0 ? kEp : ep_arg;
     int const helpers = kS > 0 ? kS : helpers_arg;
-    constexpr int kHeld = kS > 0 ? kS : kHeldCandidates;
+    static_assert(kS <= kHeldCandidates, "a compile-time shape holds its candidates in registers");
+    constexpr int kHeld = kHeldCandidates;
     // Specialized shapes have a direct warp 0 and four or five targets: dense iff three dense plans fit.
     bool const dense = kS > 0 ? (kPlannerWarps - 1) * shape_dense_ints(kEp, kS) <= kPlannerScratchInts : dense_arg;
     constexpr unsigned mask = 0xffffffffu;
     constexpr unsigned kNoKey = 0xffffffffu;
     int const lane = threadIdx.x & 31;
     bool const is_rank = lane < ep;
-    int const count = kS > 0 ? kS : candidate_count(ep, experts, helpers);
+    int const count = kS > 0 ? kHeldCandidates : candidate_count(ep, experts, helpers);
     int const plan_capacity = kS > 0 ? kEp * kS : broadcast_capacity(ep, experts, helpers);
     int const pair_level = pair_level_of(ep);
     auto const group_size = [ep, pair_level](int level) { return level == pair_level ? 2 : ep >> level; };
@@ -1222,7 +1248,8 @@ __device__ __forceinline__ int plan_halo_q_group_lanes(int const* histogram, int
             for (int h = 1; h < kHeld; ++h)
                 next = index == h ? held_mass[h] : next;
             sum += next;
-            follow[k - 1] = index < count ? sum : -1;
+            // Follow-ups among the first S candidates only, as plan_halo_q_impl.
+            follow[k - 1] = index < imin(count, helpers) ? sum : -1;
         }
     };
     refresh_follow(0, lane_follow);
@@ -1233,7 +1260,8 @@ __device__ __forceinline__ int plan_halo_q_group_lanes(int const* histogram, int
         refresh_follow(send, follow_after[send]);
     for (int guard = 0; guard < ep * (count + 2); ++guard)
     {
-        bool const eligible = is_rank && !lane_frozen && lane_load > target;
+        bool const eligible
+            = is_rank && !lane_frozen && lane_load > target && (lane_send < helpers || broadcasts < kFastBroadcasts);
         unsigned const owner_key = __reduce_max_sync(
             mask, eligible ? ((static_cast<unsigned>(lane_load) << 5) | (31u - static_cast<unsigned>(lane))) : 0u);
         /* Each level's best group: open (every member, the owner too, has a
@@ -1334,8 +1362,11 @@ __device__ __forceinline__ int plan_halo_q_group_lanes(int const* histogram, int
         unsigned const second_key = __reduce_min_sync(mask, in_pick && lane_key != first_key ? lane_key : kNoKey);
         int const first_rank = static_cast<int>(first_key & 31u);
         int const first_room = first_key == kNoKey ? 0 : target - static_cast<int>(first_key >> 5);
-        int const first_amount = first_room > 0 ? imin(first_room, give) : 0;
-        int remaining = give - first_amount;
+        // A pair this export closes takes as much of the expert as fits (see plan_halo_q_impl).
+        bool const closes = size == 2 && __ballot_sync(mask, in_pick && lane_recv + 1 >= helpers) != 0;
+        int const wanted = closes ? mass : give;
+        int const first_amount = first_room > 0 ? imin(first_room, wanted) : 0;
+        int remaining = wanted - first_amount;
         int const second_room = second_key == kNoKey ? 0 : target - static_cast<int>(second_key >> 5);
         bool const takes_second = remaining > 0 && first_amount > 0 && second_room > 0;
         int const second_rank = takes_second ? static_cast<int>(second_key & 31u) : -1;
@@ -1373,13 +1404,15 @@ __device__ __forceinline__ int plan_halo_q_group_lanes(int const* histogram, int
                 g_room -= (g_ranks >> destination) & 1u ? amount : 0;
             }
         }
-        int const moved = give - remaining;
+        int const moved = wanted - remaining;
         if (moved <= 0)
         {
             lane_frozen |= lane == owner;
             continue;
         }
         lane_quota = lane == owner ? mass - moved : lane_quota;
+        // An owner left below target has room for other owners' exports.
+        g_room += (g_ranks >> owner) & 1u ? imax(0, target - (owner_load - moved)) : 0;
 
         int const b = broadcasts++;
         if (lane == 0)
@@ -1457,10 +1490,11 @@ __device__ int plan_halo_q(int const* histogram, int const* load, int const* can
     int const helpers = kS > 0 ? kS : helpers_arg;
     int const warp = threadIdx.x >> 5;
     int const lane = threadIdx.x & 31;
-    int const count = kS > 0 ? kS : candidate_count(ep, experts, helpers);
+    int const count = kS > 0 ? kHeldCandidates : candidate_count(ep, experts, helpers);
     int const lane_load = lane < ep ? load[lane] : 0;
     int const total = __reduce_add_sync(0xffffffffu, lane_load);
     int held = 0;
+    int held_s = 0;
     int held_expert[kHeldCandidates];
     int held_mass[kHeldCandidates];
 #pragma unroll
@@ -1474,16 +1508,31 @@ __device__ int plan_halo_q(int const* histogram, int const* load, int const* can
             held_expert[k] = lane < ep && k < count ? candidates[lane * count + k] : 0;
             held_mass[k] = lane < ep && k < count ? histogram[held_expert[k]] : 0;
             held += held_mass[k];
+            held_s += k < helpers ? held_mass[k] : 0;
         }
     }
     else
     {
         for (int k = 0; lane < ep && k < count; ++k)
-            held += histogram[candidates[lane * count + k]];
+        {
+            int const mass = histogram[candidates[lane * count + k]];
+            held += mass;
+            held_s += k < helpers ? mass : 0;
+        }
     }
-    int const shed = lane < ep ? lane_load - held : 0;
+    /* The load an owner cannot shed bounds the target from below.  With its first S exports, which the slots of
+     * any receiver hold, that floor is within reach; with its whole export budget it is lower but the receivers'
+     * slots may not allow it, and a receiver takes only up to the target, so a target out of reach leaves load
+     * behind.  Warp 0 aims at the floor of the whole budget, warps 1 and 2 a third and two thirds of the way up
+     * to the floor of S exports, the others at that floor; the best plan wins. */
     int const mean = kEp > 0 ? total >> kShapeDepth : div_by_ep(total, ep);
-    int const floor_load = imax(mean + (total != mean * ep), __reduce_max_sync(0xffffffffu, shed));
+    int const mean_up = mean + (total != mean * ep);
+    int const floor_all = imax(mean_up, __reduce_max_sync(0xffffffffu, lane < ep ? lane_load - held : 0));
+    int const floor_s = imax(mean_up, __reduce_max_sync(0xffffffffu, lane < ep ? lane_load - held_s : 0));
+    int const floor_load = warp == 0 && targets >= 2 ? floor_all
+        : warp == 1 && targets >= 4                  ? floor_all + (floor_s - floor_all) / 3
+        : warp == 2 && targets >= 4                  ? floor_all + 2 * ((floor_s - floor_all) / 3)
+                                                     : floor_s;
     int const margin = 400 + target_margin_400(warp);
     unsigned const divisor = 400u * static_cast<unsigned>(ep);
     // 32-bit when total * 412 + divisor fits; the 64-bit division is slow.  At power-of-two EP,
@@ -1707,8 +1756,8 @@ __device__ int place_halo_q_shape(int const* histogram, int const* load, int* qu
 __device__ int place_halo_q(int const* histogram, int const* load, int* quota, int const* candidates, int* running,
     int* plan, int ep, int experts, int helpers)
 {
-    // The shape at compile time where S candidates a rank fit: EP8/16/32 at S = 2 or 3.
-    if (experts >= ep * helpers)
+    // The shape at compile time where a rank has kHeldCandidates candidates: EP8/16/32 at S = 2 or 3.
+    if (experts >= ep * kHeldCandidates)
     {
         if (ep == 8 && helpers == 2)
             return place_halo_q_shape<8, 2>(histogram, load, quota, candidates, running, plan, ep, experts, helpers);
@@ -1896,7 +1945,7 @@ __device__ __forceinline__ void halo_q_build_order_and_masks(int const* p_expert
     int const* p_owner, int* order, int* host_mask, int broadcasts)
 {
     int const lane = threadIdx.x & 31;
-    if (broadcasts > 32)
+    if (broadcasts > kFastBroadcasts)
     {
         for (int b = lane; b < broadcasts; b += 32)
         {
@@ -1985,7 +2034,7 @@ __device__ void run_halo_q(int const* counts, int* quota, int* plan, int broadca
     int* p_begin = plan_field(plan, kPlanGroupBegin);
     int* p_size = plan_field(plan, kPlanGroupSize);
     int* p_owner = plan_field(plan, kPlanOwner);
-    if (broadcasts <= 32)
+    if (broadcasts <= kFastBroadcasts)
     {
         /* Two rounds of the round-robin pair tournament.  A pair moves quota only between two broadcasts that both
          * ranks host, so a pair that shares fewer is dropped.  A pair runs as soon as neither of its ranks has an
@@ -2167,7 +2216,7 @@ __device__ void color_and_publish_local(int* plan, int broadcasts, int ep, int h
     int* p_owner = plan_field(plan, kPlanOwner);
     int* p_helper = plan_field(plan, kPlanHelper);
     int const lane = threadIdx.x & 31;
-    if (broadcasts <= 32 && helpers >= 1 && helpers <= 32)
+    if (broadcasts <= kFastBroadcasts && helpers >= 1 && helpers <= 32)
     {
         bool const is_broadcast = lane < broadcasts;
         int const level_of = is_broadcast ? p_level[lane] : -1;

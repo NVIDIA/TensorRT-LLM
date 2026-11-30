@@ -1412,6 +1412,9 @@ set wrong has a test that catches it:
   main-stream work such as shared experts through
   `MoE.load_balancer_overlap(fn)`; the route runs it once, after submitting the
   copy stream.
+- HALO-Q plans a layer of up to 1024 experts
+  (`MEGAMOE_TMA_GPU_PLAN_MAX_EXPERTS`) and replicates at most 384 of them per
+  plan (`MEGAMOE_TMA_GPU_PLAN_MAX_BROADCASTS`, at least `min(EP * S, experts)`).
 - The quant method owns the seven live kernel planes. Its `create_weights`
   allocates them from its plane spec through the layer handle's
   `allocate_arena` and binds them; its `cache_derived_state` checks them and
