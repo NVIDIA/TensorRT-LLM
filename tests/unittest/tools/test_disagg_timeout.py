@@ -12,11 +12,7 @@ import time
 from pathlib import Path
 
 import pytest
-from test_common.disagg_timeout import (
-    PhaseBudget,
-    configure_weight_loading,
-    require_worker_startup_events,
-)
+from test_common.disagg_timeout import PhaseBudget, ReadinessBudget, configure_weight_loading
 
 _ROOT = Path(__file__).resolve().parents[3]
 
@@ -115,11 +111,34 @@ def test_disabled_does_not_mutate_worker_env(monkeypatch: pytest.MonkeyPatch) ->
     assert configure_weight_loading([(env, 2)]) is None
     assert env == {"EXISTING": "value"}
 
-    def unexpected_probe(*args: object, **kwargs: object) -> None:
-        pytest.fail("unmarked worker ran a probe")
 
-    monkeypatch.setattr(subprocess, "run", unexpected_probe)
-    require_worker_startup_events({"TRTLLM_STARTUP_EVENT_DIR": "/tmp"})
+@pytest.mark.parametrize("probe_timed_out", [False, True], ids=["late_success", "probe_timeout"])
+def test_worker_probe_leaves_time_for_loading_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe_timed_out: bool
+) -> None:
+    readiness = ReadinessBudget(tmp_path, loading=600, execution=60, started=0)
+    now = 539.5
+    probe_limits = []
+
+    def run_probe(
+        args: list[str], *, timeout: float, **kwargs: object
+    ) -> subprocess.CompletedProcess:
+        nonlocal now
+        probe_limits.append(timeout)
+        now += timeout
+        if probe_timed_out:
+            raise subprocess.TimeoutExpired(args, timeout)
+        return subprocess.CompletedProcess(args, returncode=0)
+
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(subprocess, "run", run_probe)
+    with pytest.raises(TimeoutError, match="Weight loading did not finish within 540s"):
+        readiness.require_worker_startup_events({})
+    assert probe_limits == [0.5]
+
+    with pytest.raises(TimeoutError, match="Weight loading did not finish within 540s"):
+        readiness.require_worker_startup_events({})
+    assert probe_limits == [0.5]  # The second worker never started its probe.
 
 
 @pytest.mark.parametrize("supports_events", [False, True], ids=["stale_wheel", "current_wheel"])
@@ -177,7 +196,7 @@ def main():
         )
 
     (tmp_path / "budgets.json").write_text(
-        '{"loading": 10, "execution": 20, "started": 0}', encoding="utf-8"
+        json.dumps({"loading": 10, "execution": 20, "started": time.monotonic()}), encoding="utf-8"
     )
     monkeypatch.setenv("TRTLLM_TEST_DISAGG_TIMEOUT_DIR", str(tmp_path))
     env = dict(os.environ, PYTHONPATH=str(package.parent))
@@ -187,11 +206,11 @@ def main():
         with pytest.raises(
             RuntimeError, match="Install a TensorRT-LLM wheel built from this checkout"
         ):
-            require_worker_startup_events(env)
+            readiness.require_worker_startup_events(env)
         assert "preflight imported" not in capfd.readouterr().err
         return
 
-    require_worker_startup_events(env)
+    readiness.require_worker_startup_events(env)
     script = tmp_path / "trtllm-serve"
     script.write_text("from tensorrt_llm.commands.serve import main\nmain()\n", encoding="utf-8")
     cmd = [sys.executable, str(script), "serve", "model"]
@@ -289,6 +308,52 @@ def test_loading_does_not_consume_execution_budget(pytester: pytest.Pytester) ->
     result.stdout.fnmatch_lines(["*phase=post_loading*"])
 
 
+def test_watchdog_retries_transient_event_read_errors(pytester: pytest.Pytester) -> None:
+    _prepare_pytester(pytester)
+    pytester.makepyfile("""
+        import errno
+        import threading
+        from pathlib import Path
+
+        import pytest
+        from rank_event import publish
+        from test_common.disagg_timeout import configure_weight_loading
+
+        @pytest.mark.disagg_weight_loading(10)
+        def test_transient_read_errors(monkeypatch):
+            recovered = threading.Event()
+            unreadable_once = {"expected.json", "model_weight_loading.rank-0.done"}
+            read_text = Path.read_text
+
+            def read_with_transient_error(path, *args, **kwargs):
+                name = path.name
+                if name in unreadable_once:
+                    unreadable_once.remove(name)
+                    raise OSError(errno.EIO, "injected event read error")
+                contents = read_text(path, *args, **kwargs)
+                if name == "model_weight_loading.rank-0.done":
+                    recovered.set()
+                return contents
+
+            monkeypatch.setattr(Path, "read_text", read_with_transient_error)
+            env = {}
+            configure_weight_loading([(env, 1)])
+            publish(env)
+            assert recovered.wait(5)
+            assert not unreadable_once
+
+        def test_session_continues():
+            pass
+    """)
+    result = pytester.runpytest_subprocess(
+        "--timeout=2", "--timeout-method=thread", "-s", timeout=20
+    )
+    result.assert_outcomes(passed=2)
+    assert result.stdout.str().count("Cannot read weight-loading events:") == 1
+    assert "[disagg-timeout] phase=post_loading" in result.stdout.str()
+    assert "TRTLLM_PYTEST_TIMEOUT " not in result.stderr.str()
+
+
 def test_cancelling_before_first_poll_still_reports_the_phase(
     pytester: pytest.Pytester,
 ) -> None:
@@ -320,21 +385,39 @@ def test_cancelling_before_first_poll_still_reports_the_phase(
     assert "TRTLLM_PYTEST_TIMEOUT " not in result.stderr.str()
 
 
-@pytest.mark.parametrize("phase", ["weight_loading", "post_loading"])
-def test_hard_timeout_in_each_phase(pytester: pytest.Pytester, phase: str) -> None:
+@pytest.mark.parametrize(
+    ("phase", "persistent_read_error"),
+    [("weight_loading", False), ("weight_loading", True), ("post_loading", False)],
+    ids=["weight_loading", "persistent_read_error", "post_loading"],
+)
+def test_hard_timeout_in_each_phase(
+    pytester: pytest.Pytester, phase: str, persistent_read_error: bool
+) -> None:
     _prepare_pytester(pytester)
     pytester.makepyfile(f"""
+        import errno
         import time
+        from pathlib import Path
+
         import pytest
         from rank_event import publish
         from test_common.disagg_timeout import configure_weight_loading
 
         @pytest.mark.disagg_weight_loading({0.5 if phase == "weight_loading" else 5})
-        def test_hangs(request):
+        def test_hangs(request, monkeypatch):
             reporter = request.config.pluginmanager.get_plugin("periodic_junit")
             assert reporter._hang_timer is None
             env = {{}}
             configure_weight_loading([(env, 1)])
+            if {persistent_read_error}:
+                read_text = Path.read_text
+
+                def fail_event_read(path, *args, **kwargs):
+                    if path.suffix == ".done":
+                        raise OSError(errno.EIO, "persistent event read error")
+                    return read_text(path, *args, **kwargs)
+
+                monkeypatch.setattr(Path, "read_text", fail_event_read)
             if {phase == "post_loading"}:
                 publish(env)
             time.sleep(10)
@@ -344,6 +427,8 @@ def test_hard_timeout_in_each_phase(pytester: pytest.Pytester, phase: str) -> No
     )
     assert result.ret != 0
     assert f"[disagg-timeout] {phase} timeout:" in result.stdout.str()
+    if persistent_read_error:
+        assert result.stdout.str().count("Cannot read weight-loading events:") == 1
     marker = "TRTLLM_PYTEST_TIMEOUT "
     evidence = [
         json.loads(line[len(marker) :]) for line in result.stderr.lines if line.startswith(marker)

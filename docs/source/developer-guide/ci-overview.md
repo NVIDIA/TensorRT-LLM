@@ -242,11 +242,11 @@ their execution budgets explicitly so Jenkins can provide a larger group timeout
 
 While any rank's loading event is missing, the launchers reserve up to 60
 seconds or one quarter of the loading budget, whichever is smaller, to report
-the failure and clean up workers. The coordinator's address wait also observes
-this deadline. The watchdog still enforces the hard loading budget if a
-blocked launcher or a short override leaves too little time for cleanup. After
-all ranks have loaded, the test's service readiness limit applies within the
-execution budget.
+the failure and clean up workers. The coordinator's address wait and each
+initial worker's startup probe also observe this deadline. The watchdog still
+enforces the hard loading budget if a blocked launcher or a short override
+leaves too little time for cleanup. After all ranks have loaded, the test's
+service readiness limit applies within the execution budget.
 
 This version supports one cluster launch per test attempt and single-host
 PyTorch workers with the main/one-model checkpoint. It does not separate the

@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Generator, Mapping
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -48,31 +49,6 @@ sys.exit(package is None or not package.submodule_search_locations
          or PathFinder.find_spec("tensorrt_llm._startup_events",
                                  package.submodule_search_locations) is None)
 """
-
-
-def require_worker_startup_events(env: Mapping[str, str]) -> None:
-    """Check an opted-in worker's runtime before its console script starts.
-
-    The worker's PATH must select Python 3 and trtllm-serve from the same
-    environment. The console script remains the worker's main module so MPI
-    workers can use its directory to resolve imports.
-
-    Args:
-        env: The same environment passed to the worker subprocess.
-
-    Raises:
-        RuntimeError: The worker's Python environment lacks startup phase events.
-    """
-    if not os.environ.get(_ATTEMPT_ENV) or not env.get(_WORKER_ENV):
-        return
-    probe = subprocess.run(
-        ["python3", "-c", _STARTUP_EVENTS_PROBE], env=env, timeout=120, check=False
-    )
-    if probe.returncode:
-        raise RuntimeError(
-            "Disaggregated weight-loading supervision requires startup phase events. "
-            "Install a TensorRT-LLM wheel built from this checkout."
-        )
 
 
 def configure_weight_loading(workers: list[tuple[dict[str, str], int]]) -> ReadinessBudget | None:
@@ -192,6 +168,36 @@ class ReadinessBudget:
         """
         return min(timeout, self._loading_remaining(now))
 
+    def require_worker_startup_events(self, env: Mapping[str, str]) -> None:
+        """Check an initial worker's runtime within the remaining loading time.
+
+        The worker's PATH must select Python 3 and trtllm-serve from the same
+        environment. The console script remains the worker's main module so MPI
+        workers can use its directory to resolve imports.
+
+        Args:
+            env: The environment passed to the worker subprocess.
+
+        Raises:
+            TimeoutError: The launcher reached its loading deadline.
+            subprocess.TimeoutExpired: The probe exceeded its own 120-second limit.
+            RuntimeError: The worker's Python environment lacks startup phase events.
+        """
+        timeout = min(120, self._loading_remaining(time.monotonic()))
+        try:
+            probe = subprocess.run(
+                ["python3", "-c", _STARTUP_EVENTS_PROBE], env=env, timeout=timeout, check=False
+            )
+        except subprocess.TimeoutExpired:
+            self._loading_remaining(time.monotonic())
+            raise
+        self._loading_remaining(time.monotonic())
+        if probe.returncode:
+            raise RuntimeError(
+                "Disaggregated weight-loading supervision requires startup phase events. "
+                "Install a TensorRT-LLM wheel built from this checkout."
+            )
+
     def remaining(self, wait_start: float, timeout: float, now: float) -> float | None:
         """Check the deadline and return seconds remaining, or None while loading.
 
@@ -304,11 +310,24 @@ class _Watchdog:
     def _run(self) -> None:
         previous_phase = None
         next_log = 0.0
+        read_error_reported = False
         while True:
             now = time.monotonic()
             try:
                 phase, remaining = self.budget.remaining(now)
-            except (OSError, ValueError, TypeError) as error:
+            except OSError as error:
+                if self.stop.is_set():
+                    return
+                if not read_error_reported:
+                    read_error_reported = True
+                    with suppress(OSError, ValueError):
+                        print(
+                            f"[disagg-timeout] Cannot read weight-loading events: {error}",
+                            flush=True,
+                        )
+                now = time.monotonic()
+                phase, remaining = "weight_loading", self.budget.start + self.budget.loading - now
+            except (ValueError, TypeError) as error:
                 print(f"[disagg-timeout] Invalid loading state: {error}", flush=True)
                 if not self.stop.is_set():
                     self._expire("weight_loading")

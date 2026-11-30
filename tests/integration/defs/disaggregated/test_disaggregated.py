@@ -1008,7 +1008,8 @@ def setup_disagg_cluster(
                                device=device_ids,
                                env=context_environments[i],
                                save_log=save_log,
-                               worker_index=i)
+                               worker_index=i,
+                               startup_budget=readiness)
             ctx_workers.append(w)
             log_suffix = f", logging to {w.log_path}" if w.log_path else ""
             print(
@@ -1029,7 +1030,8 @@ def setup_disagg_cluster(
                                device=device_ids,
                                env=generation_environments[i],
                                save_log=save_log,
-                               worker_index=i)
+                               worker_index=i,
+                               startup_budget=readiness)
             gen_workers.append(w)
             log_suffix = f", logging to {w.log_path}" if w.log_path else ""
             print(

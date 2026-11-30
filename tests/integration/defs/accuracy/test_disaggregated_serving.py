@@ -39,8 +39,7 @@ import requests
 import yaml
 from datasets import load_dataset
 from defs.common import single_host_ucx_env, wait_for_reported_addr
-from test_common.disagg_timeout import (configure_weight_loading,
-                                        require_worker_startup_events)
+from test_common.disagg_timeout import configure_weight_loading
 from test_common.moe_tactics import (cutedsl_grouped_gemm_moe_tactic,
                                      sm100f_moe_tactic_or_cutlass)
 
@@ -507,25 +506,24 @@ def launch_disaggregated_llm(
         processes = []
         log_files = []
         try:
-            for i, (env, args) in enumerate(server_configs):
-                if server_name in ("ctx", "gen"):
-                    require_worker_startup_events(env)
-                if enable_redirect_log:
-                    log_path = os.path.join(temp_dir.name,
-                                            f"output_{server_name}_{i}.log")
-                    f = open(log_path, "w+", encoding="utf-8", errors="replace")
-                    log_files.append(f)
-                    worker_log_paths.append(log_path)
-                    proc = popen(args, env=env, stdout=f, stderr=f)
-                else:
-                    proc = popen(args, env=env)
-                processes.append(proc)
-
             with contextlib.ExitStack() as stack:
-                opened_processes = [
-                    stack.enter_context(proc) for proc in processes
-                ]
-                yield opened_processes
+                for i, (env, args) in enumerate(server_configs):
+                    if readiness is not None and server_name in ("ctx", "gen"):
+                        readiness.require_worker_startup_events(env)
+                    if enable_redirect_log:
+                        log_path = os.path.join(
+                            temp_dir.name, f"output_{server_name}_{i}.log")
+                        f = open(log_path,
+                                 "w+",
+                                 encoding="utf-8",
+                                 errors="replace")
+                        log_files.append(f)
+                        worker_log_paths.append(log_path)
+                        proc = popen(args, env=env, stdout=f, stderr=f)
+                    else:
+                        proc = popen(args, env=env)
+                    processes.append(stack.enter_context(proc))
+                yield processes
         except Exception as e:
             print(
                 f"Failed to start disaggregated server processes in multi_popen: {e}"
