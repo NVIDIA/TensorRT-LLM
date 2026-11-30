@@ -29,7 +29,7 @@ if [[ -n "${GITHUB_MIRROR:-}" ]]; then
     GO_DOWNLOAD_BASE=https://artifactory.nvidia.com/artifactory/hw-hmc-dl-google-remote/go
     export GOPROXY=https://artifactory.nvidia.com/artifactory/proxy-golang-org-remote
     export GOSUMDB="sum.golang.org https://artifactory.pdx.nvidia.com/artifactory/proxygolangorg-go-virtual/sumdb/sum.golang.org"
-    ETCD_SOURCE_URL="https://artifactory.pdx.nvidia.com/artifactory/github-releases-remote/etcd-io/etcd/archive/${ETCD_COMMIT}.tar.gz"
+    ETCD_SOURCE_URL="https://artifactory.nvidia.com/artifactory/github-releases-remote/etcd-io/etcd/archive/${ETCD_COMMIT}.tar.gz"
 fi
 
 case "$(uname -m)" in
