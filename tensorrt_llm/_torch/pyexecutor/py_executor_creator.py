@@ -631,6 +631,38 @@ def _rank_dspark_on_host_without_overlap(
 CUDA_OBJECT_COLLECTIVES_ENV_VAR = "TLLM_CUDA_OBJECT_COLLECTIVES"
 
 
+def _megamoe_selection(llm_args) -> Optional[str]:
+    """The MoE setting that can run MegaMoE, as ``field=value``, or None.
+
+    A backend literal names its family. A tactic names implementations and
+    the checkpoint's formats pick among them only when the model loads
+    (``mega_moe`` is MegaMoE CuteDSL on NVFP4 and MegaMoE DeepGEMM on MXFP4),
+    so a tactic matching any MegaMoE implementation counts: missing one
+    deadlocks, while counting one that resolves elsewhere only moves the votes
+    off the NCCL kernels. A draft model or embedded MTP layers select their
+    own MoE through ``speculative_config``.
+    """
+    from tensorrt_llm._torch.moe.fused_moe.moe_resolution import (
+        backend_family_of, moe_impl_request)
+
+    spec = getattr(llm_args, "speculative_config", None)
+    selections = (
+        ("moe_config.backend", getattr(llm_args.moe_config, "backend",
+                                       None), "moe_config.tactic",
+         getattr(llm_args.moe_config, "tactic", None)),
+        ("speculative_config.moe_backend", getattr(spec, "moe_backend", None),
+         "speculative_config.moe_tactic", getattr(spec, "moe_tactic", None)),
+    )
+    for backend_field, backend, tactic_field, tactic in selections:
+        if backend is not None and str(backend).upper().startswith("MEGAMOE"):
+            return f"{backend_field}={str(backend).upper()}"
+        if tactic is not None and any(
+            (backend_family_of(impl) or "").startswith("MEGAMOE")
+                for impl in moe_impl_request(tactic=tactic).impls):
+            return f"{tactic_field}={tactic!r}"
+    return None
+
+
 def _keep_votes_off_sms_for_megamoe_overlap(llm_args, dist) -> None:
     """Keep the executor's host votes from needing the SMs MegaMoE holds.
 
@@ -650,14 +682,14 @@ def _keep_votes_off_sms_for_megamoe_overlap(llm_args, dist) -> None:
     """
     if not mpi_disabled() or llm_args.disable_overlap_scheduler:
         return
-    backend = str(getattr(llm_args.moe_config, "backend", "")).upper()
-    if not backend.startswith("MEGAMOE"):
+    megamoe = _megamoe_selection(llm_args)
+    if megamoe is None:
         return
     if not dist.cuda_object_collectives_enabled:
         return  # CPU backend already (TLLM_CUDA_OBJECT_COLLECTIVES=0)
     if dist.use_sm_free_object_collectives():
         logger.info(
-            f"moe_config.backend={backend} with the overlap scheduler under "
+            f"{megamoe} with the overlap scheduler under "
             "the Ray orchestrator: the executor's host votes run on the SM-free "
             "transport, beside MegaMoE's persistent kernel.")
         return
@@ -666,7 +698,7 @@ def _keep_votes_off_sms_for_megamoe_overlap(llm_args, dist) -> None:
     requested_nccl = os.environ.get(CUDA_OBJECT_COLLECTIVES_ENV_VAR) == "1"
     if any(dist.allgather(requested_nccl)):
         raise ValueError(
-            f"moe_config.backend={backend} with the overlap scheduler under "
+            f"{megamoe} with the overlap scheduler under "
             f"the Ray orchestrator deadlocks with "
             f"{CUDA_OBJECT_COLLECTIVES_ENV_VAR}=1 unless the votes run on the "
             "SM-free transport, which this stack cannot "
@@ -675,7 +707,7 @@ def _keep_votes_off_sms_for_megamoe_overlap(llm_args, dist) -> None:
             "SM while it waits for its peers. Unset the variable (the votes "
             "then use the CPU backend) or pass disable_overlap_scheduler=True.")
     logger.warning(
-        f"moe_config.backend={backend} with the overlap scheduler under the "
+        f"{megamoe} with the overlap scheduler under the "
         "Ray orchestrator: the executor's host votes use the CPU backend; this "
         f"stack cannot run the SM-free transport "
         f"({dist.sm_free_object_collectives_status}), and on NCCL kernels they "

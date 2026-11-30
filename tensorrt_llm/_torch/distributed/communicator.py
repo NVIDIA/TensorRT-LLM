@@ -43,9 +43,10 @@ from tensorrt_llm._profiler import (MISSING_METADATA, MetadataValue,
                                     tensor_metadata)
 from tensorrt_llm._torch.distributed.mnnvl_memory import init_helix_cp_comm
 from tensorrt_llm._torch.distributed.sm_free_votes import (SmFreeVoteStaging,
-                                                           SmSaturator, drain,
+                                                           SmSaturator,
+                                                           StreamOps,
                                                            host_reduce,
-                                                           verify_sm_free)
+                                                           run_self_test)
 from tensorrt_llm._torch.memory.monitor import names as monitor_names
 from tensorrt_llm._torch.memory.monitor import startup as monitor_startup
 from tensorrt_llm._utils import (local_mpi_size, mpi_allgather, mpi_barrier,
@@ -1480,12 +1481,14 @@ class TorchDist(Distributed):
             self._cpu_vote_pg = dist.new_group(backend="gloo")
         return self._cpu_vote_pg
 
-    def _world_agrees(self, local_ok: bool) -> bool:
+    def _world_gather(self, value) -> list:
+        """Every rank's ``value``, over the gloo group (never the GPU)."""
         gathered = [None] * dist.get_world_size()
-        dist.all_gather_object(gathered,
-                               bool(local_ok),
-                               group=self._cpu_vote_group())
-        return all(gathered)
+        dist.all_gather_object(gathered, value, group=self._cpu_vote_group())
+        return gathered
+
+    def _world_agrees(self, local_ok: bool) -> bool:
+        return all(self._world_gather(bool(local_ok)))
 
     @property
     def sm_free_object_collectives_status(self) -> str:
@@ -1504,14 +1507,17 @@ class TorchDist(Distributed):
         peer ranks -- a persistent MegaMoE grid under the overlap scheduler --
         beside which a vote's NCCL kernel on the side stream deadlocks (see
         ``sm_free_votes``). Maps a symmetric buffer per vote group, and switches
-        the groups' object collectives to it only after ``verify_sm_free`` saw
-        every kind of round finish while a kernel held every SM.
+        the groups' object collectives to it only after the self-test
+        (``sm_free_votes.run_self_test``) saw every kind of round finish while
+        a kernel held every SM, with every byte read back as its peer sent it.
 
         Collective over the world; idempotent. Returns True when the object
         collectives now need no SM; False when they keep their NCCL kernels
         (no NCCL object path, or this stack cannot run the transport). Every
         step is decided by world consensus, so every rank returns the same
         value; ``sm_free_object_collectives_status`` says why on this rank.
+        Raises on every rank when the self-test leaves a rank's vote stream
+        unable to drain (no rank could fall back then).
         """
         if not self._cuda_obj_pgs:
             self._sm_free_status = "off: object collectives on the CPU path"
@@ -1553,22 +1559,17 @@ class TorchDist(Distributed):
         if not self._world_agrees(not local_reason):
             return self._sm_free_unavailable(
                 local_reason or "another rank cannot map the vote buffers")
-        rounds = [
-            issue for pg in groups for issue in staging[pg].self_test_rounds()
-        ]
-        with self._cuda_obj_stream_ctx():
-            # Unsaturated first: lazy setup is not under test.
-            for issue in rounds:
-                issue()
-        drain(self._cuda_obj_stream,
-              "the SM-free vote transport's first rounds")
-        cpu_pg = self._cpu_vote_group()
-        sm_free, detail = verify_sm_free(rounds, self._cuda_obj_stream,
-                                         saturator,
-                                         lambda: dist.barrier(group=cpu_pg))
-        if not self._world_agrees(sm_free):
-            return self._sm_free_unavailable(
-                f"the self-test failed (this rank: {detail})")
+        if self._cuda_obj_stream is None:
+            self._cuda_obj_stream = torch.cuda.Stream()
+        # torch hands streams out of a 32-entry round-robin pool: a spinning
+        # grid on the vote stream itself would hold the rounds back.
+        while saturator.spin_stream.cuda_stream == self._cuda_obj_stream.cuda_stream:
+            saturator.spin_stream = torch.cuda.Stream(device)
+        sm_free, detail = run_self_test([staging[pg] for pg in groups],
+                                        StreamOps(self._cuda_obj_stream),
+                                        self._world_gather, saturator)
+        if not sm_free:
+            return self._sm_free_unavailable(f"the self-test failed ({detail})")
         self._cuda_obj_sm_free = staging
         multicast = all(s.multicast for s in staging.values())
         self._sm_free_status = (f"on: {'multicast' if multicast else 'unicast'}"
@@ -1861,7 +1862,11 @@ class TorchDist(Distributed):
                 nbytes = tensor.numel() * tensor.element_size()
                 if nbytes == 0:
                     return [torch.empty_like(tensor) for _ in range(group_size)]
-                local = tensor.contiguous().view(-1).view(torch.uint8)
+                # The bytes of the logical values: a byte view refuses a
+                # tensor with its conjugate or negative bit set, and a rank
+                # that raised here would leave its peers in the call.
+                local = (tensor.resolve_conj().resolve_neg().contiguous().view(
+                    -1).view(torch.uint8))
                 flat = sm_free.allgather_bytes(local, nbytes, nbytes)
                 host = flat.view(tensor.dtype).view((group_size, ) +
                                                     tuple(tensor.shape))
@@ -1920,15 +1925,9 @@ class TorchDist(Distributed):
         with self._cuda_obj_guard(), self._cuda_obj_stream_ctx():
             sm_free = self._cuda_obj_sm_free.get(pg)
             if sm_free is not None:
-                if header is None:
-                    return self._sm_free_broadcast_object(
-                        sm_free, obj, pg, root, is_root, allow_none)
-                # The header rides in the same payload, so the call stays
-                # one round; the pair is never None, so no allow_none.
-                received_header, received = self._sm_free_broadcast_object(
-                    sm_free, ([int(v) for v in header], obj), pg, root, is_root,
-                    False)
-                return list(received_header), received
+                return self._sm_free_broadcast_object(sm_free, obj, pg, root,
+                                                      is_root, allow_none,
+                                                      header)
             staging = self._cuda_obj_staging_for(pg)
             size, pinned_size = self._cuda_bcast_size_buffers(
                 staging, 1 + (len(header) if header is not None else 0))
@@ -2003,25 +2002,28 @@ class TorchDist(Distributed):
         return buffers
 
     def _sm_free_broadcast_object(self, sm_free: SmFreeVoteStaging, obj, pg,
-                                  root: int, is_root: bool, allow_none: bool):
+                                  root: int, is_root: bool, allow_none: bool,
+                                  header):
         """``_cuda_broadcast_object`` on the SM-free transport (lock held).
 
         The root keeps the default path's contract: it never waits on the call
         it is issuing (``SmFreeVoteStaging.broadcast_bytes``). A size-0 payload
-        is the ``allow_none`` sentinel, as on the default path.
+        is the ``allow_none`` sentinel, as on the default path, and the header
+        rides in the first round with the size, so a call without a payload
+        is one round with or without it.
         """
         root_index = dist.get_group_rank(pg, root)
+        words = () if header is None else [int(v) for v in header]
         if is_root:
             if allow_none and obj is None:
                 data = b""
             else:
                 data = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
-            sm_free.broadcast_bytes(data, root_index)
-            return obj
-        data = sm_free.broadcast_bytes(None, root_index)
-        if not data:
-            return None
-        return pickle.loads(data)  # nosec B301
+            sm_free.broadcast_bytes(data, root_index, words)
+            return obj if header is None else (list(words), obj)
+        received_header, data = sm_free.broadcast_bytes(None, root_index, words)
+        received = pickle.loads(data) if data else None  # nosec B301
+        return received if header is None else (received_header, received)
 
     @log_op
     def broadcast(self, obj, root=0, prefer_cpu=False):
