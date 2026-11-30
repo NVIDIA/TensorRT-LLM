@@ -116,6 +116,39 @@ class MyLogitsProcessor(LogitsProcessor):
             logits[..., self.biased_word_id] = 0
 
 
+def _logits_processor_request() -> tuple[SamplingParams, str]:
+    """Sampling params whose logits processor forces token "Z" every step.
+
+    Returns:
+        The sampling params and the output text they must produce.
+    """
+    tokenizer = TransformersTokenizer.from_pretrained(llama_model_path)
+    biased_word_id = tokenizer.encode("Z", add_special_tokens=False)[-1]
+    max_tokens = 6
+    sampling_params = SamplingParams(
+        max_tokens=max_tokens, logits_processor=MyLogitsProcessor(biased_word_id)
+    )
+
+    # The biased token's decoded text (e.g. with or without a leading space)
+    # is tokenizer-specific, so derive the expected repeated-token output
+    # rather than hardcoding a particular tokenizer's rendering.
+    return sampling_params, tokenizer.decode([biased_word_id] * max_tokens)
+
+
+def check_logits_processor(llm: LLM) -> None:
+    """Check that a per-request logits processor steers generation.
+
+    The request's processor forces token "Z" at every step, and the output
+    text must closely match that token repeated (the similarity check of
+    ``llm_check_output``).
+
+    Args:
+        llm: An LLM of ``llama_model_path``.
+    """
+    sampling_params, expected_output = _logits_processor_request()
+    llm_check_output(llm, ["A B C"], [expected_output], sampling_params=sampling_params)
+
+
 def tinyllama_logits_processor_test_harness(backend=None, **llm_kwargs):
     tp_size = llm_kwargs.get("tensor_parallel_size", 1)
     pp_size = llm_kwargs.get("pipeline_parallel_size", 1)

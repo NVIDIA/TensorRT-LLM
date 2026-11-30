@@ -2,11 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-import contextlib
 import time
 
 import pytest
-from utils.util import altered_env
 
 from tensorrt_llm import LLM
 from tensorrt_llm.sampling_params import SamplingParams
@@ -192,24 +190,13 @@ def llm_get_stats_test_harness(
             )
         )
 
-    # Since we need to check pp's internal states, we disable the async broadcast
-    # to get a deterministic behavior.
-    env_ctx = (
-        altered_env(TLLM_PP_ASYNC_BROADCAST_SAMPLE_STATE="0")
-        if pp_size > 1
-        else contextlib.nullcontext()
-    )
-
-    with (
-        env_ctx,
-        LLM(
-            model=llama_model_path,
-            kv_cache_config=global_kvcache_config,
-            tensor_parallel_size=tp_size,
-            pipeline_parallel_size=pp_size,
-            **llm_args_extra,
-        ) as llm,
-    ):
+    with LLM(
+        model=llama_model_path,
+        kv_cache_config=global_kvcache_config,
+        tensor_parallel_size=tp_size,
+        pipeline_parallel_size=pp_size,
+        **llm_args_extra,
+    ) as llm:
         max_tokens = 5
         sampling_params = SamplingParams(max_tokens=max_tokens, **sampling_args_extra)
 
