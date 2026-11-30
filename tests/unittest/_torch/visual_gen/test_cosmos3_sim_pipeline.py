@@ -848,6 +848,27 @@ def test_domain_parameters_take_one_value_or_one_per_row():
             validate(domain_name=domain_name)
 
 
+def test_chunk_noise_seeds_wrap_at_64_bits(monkeypatch):
+    """A chunk's noise is seeded with the request's seed plus the chunk's first frame,
+    in unsigned 64-bit arithmetic: a seed at the top of the range wraps instead of
+    failing at a later chunk, and an ordinary seed is the plain sum."""
+    seeds = []
+
+    def generator(seed, device):
+        seeds.append(seed)
+        return torch.Generator(device="cpu").manual_seed(seed)
+
+    monkeypatch.setattr(pipeline_sim, "make_noise_generator", generator)
+    pipe = _envelope_pipe()
+    pipe._device = torch.device("cpu")
+    top = torch.Generator().manual_seed(-1).initial_seed()
+    assert top == 2**64 - 1
+    for first_frame in (0, 1, 5):
+        pipe._chunk_generator(top, first_frame)
+        pipe._chunk_generator(42, first_frame)
+    assert seeds == [2**64 - 1, 42, 0, 43, 4, 47]
+
+
 def test_advertised_inputs_are_the_ones_the_rollout_takes():
     """What a caller discovers through ``extra_param_specs`` and ``ref_slot_specs`` is
     what a rollout runs: a prompt alone, or forward dynamics from a first frame. The
@@ -948,8 +969,15 @@ def test_request_resolves_the_embodiment_of_each_action_row(monkeypatch):
     )
     assert resolve(None, [15, 15, 16, 16]).action_row_domain_ids == (15, 15, 16, 16)
     assert resolve("abc_yam", None).action_row_domain_ids is None
-    with pytest.raises(ValueError, match="domain_name or as domain_id, not both"):
-        resolve(names, [15, 15, 16, 16])
+    # A list in either field leaves the other one unset, whatever the order or the values.
+    for name_and_id in (
+        (names, [15, 15, 16, 16]),
+        (names, 16),
+        (names, 15),
+        ("agibotworld", [15, 15, 16, 16]),
+    ):
+        with pytest.raises(ValueError, match="domain_name or as domain_id, not both"):
+            resolve(*name_and_id)
     with pytest.raises(ValueError, match="got 2 domain ids for 4 action rows"):
         resolve(names[:2], None)
     # Rows of one request share the action width.

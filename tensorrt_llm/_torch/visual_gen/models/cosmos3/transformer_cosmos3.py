@@ -2108,13 +2108,13 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         # kernel, including the final norm.
         residual = hidden.contiguous()
         D = residual.shape[-1]
-        x = torch.ops.trtllm.flashinfer_rmsnorm(
-            residual.view(-1, D),
-            self.gen_layers[0].input_layernorm.weight,
-            self.gen_layers[0].input_layernorm.variance_epsilon,
-        ).view_as(residual)
         last = len(self.gen_layers) - 1
         with offload_context("generator"):
+            x = torch.ops.trtllm.flashinfer_rmsnorm(
+                residual.view(-1, D),
+                self.gen_layers[0].input_layernorm.weight,
+                self.gen_layers[0].input_layernorm.variance_epsilon,
+            ).view_as(residual)
             for i, layer in enumerate(self.gen_layers):
                 if clean_pass and i == last:
                     # Nothing reads the last layer's output on a clean pass; the cache
