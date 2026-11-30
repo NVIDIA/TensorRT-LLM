@@ -11358,7 +11358,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             groups. Decode buckets favour ``(True, 2, 2, True)``; prefill
             buckets ``(False, 0, 0, False)`` with the 2CTA 256x256 tile.
             """
-            kernel_class = Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel
+            # Bound here: a failed import above clears the availability flag.
+            kernel_class = Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel  # pyrefly: ignore[unbound-name]
             kernel_cache = dict()
             tuning_config_cache = dict()
             sf_vec_size = MXFP8_FUSED_FC12_BW_SF_VEC_SIZE
