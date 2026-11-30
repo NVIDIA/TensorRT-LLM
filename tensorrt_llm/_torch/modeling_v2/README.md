@@ -303,8 +303,7 @@ MiniMax-M3.1 DEP uses its registered model's vision tower.
 The Qwen vision towers support side-stream prefetch and decline encoder CUDA graphs.
 
 Name a new composite `ModelingV2<Target>ForConditionalGeneration`. Its decoder
-keeps the name `ModelingV2<Target>`. The naming test checks routed composites
-against the shared base and their class suffix.
+keeps the name `ModelingV2<Target>`.
 
 ## Routing
 

@@ -126,7 +126,6 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4_
     native_ops,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.add_rmsnorm import m31_fused_add_rmsnorm
-from tensorrt_llm._torch.models.modeling_multimodal_utils import has_multimodal_input
 from tensorrt_llm._torch.models.modeling_speculative import (
     _draft_loader_moe_kwargs,
     _draft_moe_selection,
@@ -161,6 +160,7 @@ from tensorrt_llm._torch.speculative.interface import (
 from tensorrt_llm._torch.utils import ActType_TrtllmGen, is_torch_compiling
 from tensorrt_llm._utils import mpi_rank, prefer_pinned
 from tensorrt_llm.functional import PositionEmbeddingType
+from tensorrt_llm.inputs.multimodal_data import has_multimodal_input
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 

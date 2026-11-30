@@ -614,3 +614,16 @@ def test_encoder_cuda_graph_requires_a_supported_tower():
     mm = MultimodalConfig(encoder_cuda_graph=graph)
     _declined(config, match="encoder_cuda_graph", multimodal_config=mm)
     _claimed(replace(config, disable_mm_encoder=True), multimodal_config=mm)
+
+
+def test_route_claims_vision_gpu_normalize() -> None:
+    mm = MultimodalConfig(vision_gpu_normalize=True)
+    _claimed(replace(_model_config(), multimodal_config=mm), multimodal_config=mm)
+
+
+def test_side_stream_prefetch_requires_tower_device_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    mm = MultimodalConfig(encoder_side_stream_max_ahead=1)
+    config = replace(_model_config(), multimodal_config=mm)
+    target = modeling_v2_resolve(config, _llm_args("require", multimodal_config=mm))
+    monkeypatch.setattr(target.mm_encoders["vision"].cls, "multimodal_data_device_paths", None)
+    _declined(config, match="without multimodal_data_device_paths", multimodal_config=mm)

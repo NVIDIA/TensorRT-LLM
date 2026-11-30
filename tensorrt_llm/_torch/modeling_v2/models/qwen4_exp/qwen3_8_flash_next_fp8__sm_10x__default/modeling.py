@@ -912,7 +912,7 @@ class _DraftBound(NamedTuple):
 
 class Qwen4ExpDefaultModelingV2(DecoderModel):
     def __init__(self, model_config: ModelConfig, composite_config: PretrainedConfig):
-        """`composite_config` carries the vision config and media ids the text config lacks."""
+        """`composite_config` supplies the media token IDs used by the text decoder."""
         super().__init__(model_config)
         cfg = model_config.pretrained_config
         mapping = model_config.mapping
@@ -7080,8 +7080,7 @@ class ModelingV2Qwen38FlashNextFp8Sm10xDefault(
     def __init__(self, model_config: ModelConfig):
         cfg = model_config.pretrained_config
         assert cfg is not None
-        # Adopt the normalized text tower as the config in place: the pools are sized from it,
-        # and the engine keeps its own reference to this `ModelConfig`.
+        # Adopt the text config on the decoder's copy. The composite publishes it for pool sizing.
         text = getattr(cfg, "text_config", None)
         assert text is not None, (
             "this target is the language tower of the composite Qwen4-Exp export; "

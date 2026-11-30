@@ -34,7 +34,8 @@ from transformers.image_processing_backends import TorchvisionBackend
 
 from tensorrt_llm._torch.modules.embedding import Embedding
 from tensorrt_llm.inputs.multimodal import MultimodalParams
-from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
+from tensorrt_llm.inputs.multimodal_data import (MEDIA_MODALITIES,
+                                                 has_multimodal_input)
 from tensorrt_llm.logger import logger
 
 
@@ -213,14 +214,6 @@ _MULTIMODAL_ENV_NAME = "TLLM_MULTIMODAL_DISAGGREGATED"
 # MM E/P split flag. Not generic disaggregated serving.
 def _is_mm_disagg() -> bool:
     return os.getenv(_MULTIMODAL_ENV_NAME, "0") == "1"
-
-
-def has_multimodal_input(
-    mm_data: dict | None,
-    keys: tuple[str, ...] = (*MEDIA_MODALITIES, "multimodal_embedding")
-) -> bool:
-    """Whether processed input carries raw media or precomputed embeddings."""
-    return bool(mm_data) and any(mm_data.get(key) is not None for key in keys)
 
 
 def has_raw_multimodal_payload(param: MultimodalParams) -> bool:

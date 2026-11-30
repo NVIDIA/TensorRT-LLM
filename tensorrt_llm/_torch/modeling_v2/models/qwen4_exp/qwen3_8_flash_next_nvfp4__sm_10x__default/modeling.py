@@ -7027,10 +7027,7 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
     def __init__(self, model_config: ModelConfig):
         cfg = model_config.pretrained_config
         assert cfg is not None
-        # Adopt the engine-normalized text tower (`Qwen4ExpTextConfig`) as the model's config:
-        # everything that sizes the pools reads `model_engine.model.model_config.
-        # pretrained_config`. The swap is in place because the engine keeps its own reference
-        # to this `ModelConfig`.
+        # Adopt the text config on the decoder's copy. The composite publishes it for pool sizing.
         text = getattr(cfg, "text_config", None)
         assert text is not None, (
             "this target is the language tower of the composite Qwen4-Exp export; "
