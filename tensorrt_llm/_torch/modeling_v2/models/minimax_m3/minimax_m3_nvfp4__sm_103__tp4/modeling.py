@@ -17,8 +17,8 @@ at that precision (``M3Eagle3Worker``).
 
 **The core** (``MiniMaxM3Tp4ModelingV2``) holds the weights (``weights.MODEL_WEIGHTS``) and the runtime resources the
 steps use -- one MSA attention backend per layer, the TP all-reduce communicator, the RoPE table, the MXFP8 GEMM
-dispatch state the engine tunes -- and dispatches each step, on the host, from its context count alone
-(``_select_target``):
+dispatch state the engine tunes. The shell passes the step's phase as ``has_context``; direct core calls can derive
+it from the attention metadata (``_select_target``):
 
 * ``DecodeTarget`` takes every pure generation step. Up to ``DECODE_MAX_TOKENS`` tokens (up to 8 requests, each one
   token or a draft verify of 1 + 3 rows) with 1-D input ids it runs the decode-step kernels and picks each layer
@@ -48,8 +48,9 @@ exchange) are passed explicitly from the layer to the producer and back.
 **What this target asserts rather than adapts**: SM 10.3, the topology and checkpoint (``routing.py``); the
 MiniMax-M3 MSA sparse attention runtime, an FP8 indexer and an FP8 or NVFP4 KV cache (``_validate_runtime``);
 text-only input (the vision tower is not built and a step carrying image
-input raises). Piecewise fullgraph compilation serves eligible prefill and mixed batches; decode and above-ceiling
-prefill retain their eager paths. Breakable prefill CUDA graphs without compilation are not supported.
+input raises). ``torch.compile`` is supported only with ``prefill_cuda_graph_backend='piecewise'``: eligible prefill
+and mixed batches compile; decode and above-ceiling prefill retain their eager paths. Breakable prefill CUDA graphs
+are not supported.
 """
 
 from __future__ import annotations
@@ -745,7 +746,7 @@ _VALUES: set = set()
 
 
 def _record(*meta: Hashable) -> None:
-    if _VALUE_DUMP:
+    if _VALUE_DUMP and not torch.compiler.is_compiling():
         _VALUES.add(meta)
 
 
@@ -1668,6 +1669,8 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         self.fused_projection = bool(
             getattr(model_config.sparse_attention_config, "fuse_qkv_index_projection", False)
         )
+        if require_mode() and not self.fused_projection and _producer_covered(self):
+            missed(PRODUCER.path, None, "fuse_qkv_index_projection is disabled")
 
         self.w = _weights.MODEL_WEIGHTS.declare(d)
 
@@ -2272,7 +2275,8 @@ class PrefillTarget:
         core = self.core
         if not is_torch_compiling() and is_in_breakable_cuda_graph():
             raise RuntimeError(
-                "this MiniMax-M3 target does not run under piecewise (breakable) prefill CUDA graphs"
+                "This MiniMax-M3 target does not support prefill_cuda_graph_backend='breakable'. "
+                "Use prefill_cuda_graph_backend='piecewise'."
             )
         self._check_step_contract(attn_metadata)
         step = self.step_args(attn_metadata)
@@ -2304,8 +2308,8 @@ class PrefillTarget:
         return _run_routed_chunks(core, i, x, router_logits)
 
     def _routed(self, i: int, h: torch.Tensor):
-        """Router + routed experts, finalized: the fused router with the NVFP4 activation up to 48 rows, else the
-        router logits and the experts quantizing their bf16 input (chunked)."""
+        """Router + finalized routed experts. Compiled prefill always uses the fp32 router and the experts quantize
+        their bf16 input (chunked). Eager prefill fuses the router and NVFP4 activation up to 48 rows."""
         core = self.core
         if is_torch_compiling():
             router_logits = m3_fp32_linear(h, core.w[f"l{i}_router"])
@@ -2483,11 +2487,21 @@ class PrefillTarget:
         return _linear(core, o, f"l{i}_o_w", f"l{i}_o_s", True)
 
     def _attention_core(
-        self, i: int, q, k, v, idx_q, step, *, idx_qk=None, position_ids=None
+        self,
+        i: int,
+        q,
+        k,
+        v,
+        idx_q,
+        step,
+        *,
+        idx_qk: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """The attention core over the step's live tokens (a padded step's pad rows are left as allocated): the MSA
         backend (``m3_msa_attention``: the KV write unless a producer wrote the caches, the sparse layers' top-k block
-        selection, the FMHA over the context rows and any generation rows beside them)."""
+        selection, the FMHA over the context rows and any generation rows beside them). Compiled attention takes
+        ``idx_qk`` and ``position_ids`` for its prefill boundary; eager attention uses ``idx_q`` instead."""
         core = self.core
         output = q.new_empty((q.shape[0], core.heads * core.head_dim), dtype=torch.bfloat16)
         if is_torch_compiling():
@@ -2577,7 +2591,8 @@ class DecodeTarget:
         else:
             if is_in_breakable_cuda_graph():
                 raise RuntimeError(
-                    "this MiniMax-M3 target does not run under piecewise (breakable) CUDA graphs"
+                    "This MiniMax-M3 target does not support prefill_cuda_graph_backend='breakable'. "
+                    "Use prefill_cuda_graph_backend='piecewise'."
                 )
             plan = None
             _record("decode", int(step["num_tokens"]), "generic")

@@ -14,6 +14,7 @@ from torch._dynamo.testing import CompileCounter
 
 from tensorrt_llm._torch.attention.backends.interface import RopeParams
 from tensorrt_llm._torch.compilation.backend import Backend
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp4 import (
     modeling as sm103_tp4,
 )
@@ -36,6 +37,7 @@ from tensorrt_llm._torch.modules.linear import (
 )
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import enable_breakable_cuda_graph
 from tensorrt_llm._torch.pyexecutor.engine import model_setup
+from tensorrt_llm._torch.pyexecutor.engine.runners.common import pad_input_tokens
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import PrefillCompiledModel
 from tensorrt_llm._torch.utils import (
     get_per_request_prefill_cuda_graph_flag,
@@ -77,15 +79,18 @@ _TARGETS = {
 
 
 @pytest.fixture
-def make_cpu_model(monkeypatch, make_m3_config):
+def make_cpu_model(
+    monkeypatch: pytest.MonkeyPatch, make_m3_config: Callable[..., ModelConfig]
+) -> Callable[..., torch.nn.Module]:
     def make_model(
-        modeling,
+        modeling: ModuleType,
         *,
-        fused_projection=False,
-        shell=False,
-        nvfp4=False,
-        max_num_tokens=32,
-    ):
+        fused_projection: bool = False,
+        shell: bool = False,
+        nvfp4: bool = False,
+        max_num_tokens: int = 32,
+        moe_max_num_tokens: int | None = None,
+    ) -> torch.nn.Module:
         core_type, shell_type, tp, prefetch_flag = _TARGETS[modeling]
         config = make_m3_config(
             tp,
@@ -96,6 +101,8 @@ def make_cpu_model(monkeypatch, make_m3_config):
             config.quant_config.kv_cache_quant_algo = QuantAlgo.NVFP4
             config.pretrained_config.num_attention_heads = 16 * tp
         config.max_num_tokens = max_num_tokens
+        if moe_max_num_tokens is not None:
+            config.moe_max_num_tokens = moe_max_num_tokens
         # The constructors allocate CUDA resources that the host dispatch tests never use.
         with monkeypatch.context() as setup:
             if prefetch_flag is not None:
@@ -113,8 +120,7 @@ def make_cpu_model(monkeypatch, make_m3_config):
                 lambda *args, **kwargs: Mock(spec=modeling.MiniMaxM3MsaSparseAttention),
             )
             if shell:
-                capability = (10, 3) if modeling is sm103_tp4 else (10, 7)
-                setup.setattr(torch.cuda, "get_device_capability", lambda *args: capability)
+                setup.setattr(torch.cuda, "get_device_capability", lambda *args: modeling._SM)
                 setup.setattr(modeling, "_require", [False])
                 return shell_type(config)
             return core_type(config)
@@ -205,6 +211,8 @@ def test_prefill_fullgraph_keeps_token_rows_dynamic(
         assert (v is None) is fused
         assert (idx_q is not None) is sparse
         assert q.shape[0] == step.num_tokens
+        assert inv_scale is (core.inv_kv_scales[layer] if nvfp4 else None)
+        assert scale is (core.kv_scales[layer] if nvfp4 else None)
         if sparse and not fused:
             torch.testing.assert_close(metadata.index_cache[: step.num_tokens], idx_q)
             assert (metadata.index_cache[step.num_tokens :] == sentinel).all()
@@ -273,12 +281,11 @@ def test_prefill_fullgraph_keeps_token_rows_dynamic(
         torch.testing.assert_close(forward(hidden[:rows]), hidden[:rows] + 1)
         if nvfp4 and sparse and not fused:
             assert len(warnings) == 1
+            assert "fuse_qkv_index_projection is disabled" in warnings[0]
             torch.testing.assert_close(forward(hidden[:rows]), hidden[:rows] + 1)
             assert len(warnings) == 1
             modeling._require[0] = True
-            with pytest.raises(
-                modeling.FastPathUnavailable, match="five-way|fuse_qkv_index_projection"
-            ):
+            with pytest.raises(modeling.FastPathUnavailable, match="fuse_qkv_index_projection"):
                 forward(hidden[:rows])
 
             def catches_required_failure(inputs_embeds: torch.Tensor) -> torch.Tensor:
@@ -289,6 +296,17 @@ def test_prefill_fullgraph_keeps_token_rows_dynamic(
 
             required = torch.compile(catches_required_failure, fullgraph=True, backend="eager")
             torch.testing.assert_close(required(hidden[:rows]), hidden[:rows] - 1)
+
+
+def test_require_refuses_unfused_nvfp4_before_compile(
+    monkeypatch: pytest.MonkeyPatch,
+    make_cpu_model: Callable[..., torch.nn.Module],
+) -> None:
+    monkeypatch.setattr(sm103_tp4, "_require", [True])
+    make_cpu_model(sm103_tp4, nvfp4=True, fused_projection=True)
+    make_cpu_model(sm103_tp4)
+    with pytest.raises(sm103_tp4.FastPathUnavailable, match="fuse_qkv_index_projection"):
+        make_cpu_model(sm103_tp4, nvfp4=True)
 
 
 def test_compiled_mxfp8_mode_is_fixed_at_construction() -> None:
@@ -314,9 +332,11 @@ def test_compiled_mxfp8_mode_is_fixed_at_construction() -> None:
 
 
 @pytest.fixture
-def make_meta_core(make_cpu_model):
-    """A real core with its weights on the meta device. Tracing it runs every op's fake, so the compiled prefill
-    dispatch runs exactly as written, with no GPU kernel and nothing stubbed."""
+def make_meta_model(
+    make_cpu_model: Callable[..., torch.nn.Module],
+) -> Callable[..., torch.nn.Module]:
+    """A real core or shell with meta weights. Tracing runs every op's fake, so compiled prefill dispatch runs
+    exactly as written, with no GPU kernel and nothing stubbed."""
 
     def make_core(
         modeling: ModuleType,
@@ -386,7 +406,15 @@ _SERVING_TOKENS = {"max_num_tokens": 8192, "moe_max_num_tokens": 8192}
 
 
 @pytest.mark.parametrize(
-    ("modeling", "fused_projection", "core_attrs", "buckets", "op", "calls_per_graph"),
+    (
+        "modeling",
+        "fused_projection",
+        "core_attrs",
+        "buckets",
+        "op",
+        "calls_per_graph",
+        "value_dump",
+    ),
     [
         # Descending buckets across the eager dispatch's row thresholds (8, 9..48, 32) share one graph.
         *(
@@ -397,6 +425,7 @@ _SERVING_TOKENS = {"max_num_tokens": 8192, "moe_max_num_tokens": 8192}
                 (64, 48, 33, 32, 9, 8, 2),
                 _ATTENTION,
                 [2],
+                False,
                 id=f"{name}-{'fused' if fused else 'unfused'}",
             )
             for modeling, name in _TARGET_IDS
@@ -410,6 +439,7 @@ _SERVING_TOKENS = {"max_num_tokens": 8192, "moe_max_num_tokens": 8192}
             (64, 48, 9, 8, 2),
             "trtllm.minimax_m3_router_tc",
             [0, 1],
+            False,
             id="tp2-router-tc",
         ),
         # 16-row MoE chunks over the default capture buckets: the chunk loop is one op per MoE layer, so no chunk
@@ -425,22 +455,40 @@ _SERVING_TOKENS = {"max_num_tokens": 8192, "moe_max_num_tokens": 8192}
                 sorted(_DEFAULT_PREFILL_CAPTURE_NUM_TOKENS, reverse=True),
                 _ROUTED_EXPERTS,
                 [1, 1],
+                False,
                 id=f"{name}-moe-chunks",
             )
             for modeling, name in _TARGET_IDS
         ),
+        pytest.param(
+            sm103_tp4,
+            True,
+            {
+                "moe_max_num_tokens": 16,
+                "max_num_tokens": max(_DEFAULT_PREFILL_CAPTURE_NUM_TOKENS),
+            },
+            sorted(_DEFAULT_PREFILL_CAPTURE_NUM_TOKENS, reverse=True),
+            _ROUTED_EXPERTS,
+            [1, 1],
+            True,
+            id="sm103-tp4-value-dump",
+        ),
     ],
 )
 def test_compiled_prefill_core_graphs(
-    make_meta_core,
+    monkeypatch: pytest.MonkeyPatch,
+    make_meta_model: Callable[..., torch.nn.Module],
     modeling: ModuleType,
     fused_projection: bool,
     core_attrs: dict,
     buckets: tuple[int, ...],
     op: str,
     calls_per_graph: list[int],
+    value_dump: bool,
 ) -> None:
-    core = make_meta_core(modeling, fused_projection=fused_projection)
+    monkeypatch.setattr(modeling, "_VALUE_DUMP", value_dump)
+    monkeypatch.setattr(modeling, "_VALUES", set())
+    core = make_meta_model(modeling, fused_projection=fused_projection)
     for name, value in core_attrs.items():
         setattr(core, name, value)
     # TRTLLM_MODELING_V2_VALIDATE's step-contract check is pending until the first eager prefill clears it.
@@ -464,6 +512,9 @@ def test_compiled_prefill_core_graphs(
             core._prefill._contract_pending = False
 
     assert [recorder.ops(graph).count(op) for graph in recorder.graphs] == calls_per_graph
+    assert not modeling._VALUES
+    modeling._record("eager-control", 5)
+    assert modeling._VALUES == ({("eager-control", 5)} if value_dump else set())
     for graph in recorder.graphs:
         ops = recorder.ops(graph)
         # Request-dependent attention runs at a piecewise boundary, once per layer.
@@ -476,16 +527,24 @@ def test_compiled_prefill_core_graphs(
     "modeling", [sm103_tp4, tp2, tp4, tp8], ids=["sm103-tp4", "tp2", "tp4", "tp8"]
 )
 def test_shell_compiles_only_eligible_prefill(
-    monkeypatch: pytest.MonkeyPatch, make_meta_core, modeling: ModuleType
+    monkeypatch: pytest.MonkeyPatch,
+    make_meta_model: Callable[..., torch.nn.Module],
+    modeling: ModuleType,
 ) -> None:
     monkeypatch.setattr(modeling, "_require", [False])
     monkeypatch.setattr(modeling, "_logged", set())
     monkeypatch.setattr(modeling, "_VALUES", set())
-    shell = make_meta_core(modeling, shell=True, fused_projection=True, max_num_tokens=8192)
+    shell = make_meta_model(modeling, shell=True, fused_projection=True, max_num_tokens=8192)
     core = shell.model
     original_embedding = modeling.m3_embedding
 
-    def embedding_owner(table, weight, eps, rows, id_dtype):
+    def embedding_owner(
+        table: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        rows: int,
+        id_dtype: torch.dtype,
+    ) -> SimpleNamespace:
         return SimpleNamespace(
             table=table,
             weight=weight,
@@ -504,7 +563,7 @@ def test_shell_compiles_only_eligible_prefill(
             return original_embedding(input_ids, weight)
         raise _EagerPrefillEmbedding
 
-    def decode_embedding(*args, **kwargs):
+    def decode_embedding(*args: object, **kwargs: object) -> torch.Tensor:
         raise _EagerDecodeEmbedding
 
     monkeypatch.setattr(modeling, "m3_embedding", embedding)
@@ -532,13 +591,28 @@ def test_shell_compiles_only_eligible_prefill(
             (1, 0, 65, False, 1),
         ):
             metadata = _ShellStep(contexts, generations, rows)
-            set_per_request_prefill_cuda_graph_flag(eligible)
+            buffer_rows = max(rows, max(args.prefill_capture_num_tokens))
+            input_ids = torch.empty(buffer_rows, dtype=torch.long, device="meta")
+            position_ids = torch.empty(1, buffer_rows, dtype=torch.int32, device="meta")
+            padded_rows = pad_input_tokens(
+                metadata,
+                rows,
+                contexts,
+                None,
+                input_ids=input_ids,
+                position_ids=position_ids,
+                dist=None,
+                enable_attention_dp=False,
+                prefill_cuda_graph_backend=args.prefill_cuda_graph_backend,
+                prefill_cuda_graph_num_tokens=args.prefill_capture_num_tokens,
+            )
+            assert get_per_request_prefill_cuda_graph_flag() is eligible
             with torch_compiling(eligible):
                 if eligible:
                     output = model(
                         attn_metadata=metadata,
-                        input_ids=torch.empty(rows, dtype=torch.long, device="meta"),
-                        position_ids=torch.empty(1, rows, dtype=torch.int32, device="meta"),
+                        input_ids=input_ids[:padded_rows],
+                        position_ids=position_ids[..., :padded_rows],
                     )
                     assert output.shape == (rows, core.hidden)
                 else:
@@ -548,12 +622,58 @@ def test_shell_compiles_only_eligible_prefill(
                     with pytest.raises(expected_kernel):
                         model(
                             attn_metadata=metadata,
-                            input_ids=torch.empty(rows, dtype=torch.long, device="meta"),
-                            position_ids=torch.empty(1, rows, dtype=torch.int32, device="meta"),
+                            input_ids=input_ids[:padded_rows],
+                            position_ids=position_ids[..., :padded_rows],
                         )
             assert len(recorder.graphs) == expected_graphs
     finally:
         set_per_request_prefill_cuda_graph_flag(previous_flag)
+
+
+def test_compiled_prefill_routed_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+    make_cpu_model: Callable[..., torch.nn.Module],
+) -> None:
+    core = make_cpu_model(
+        sm103_tp4, fused_projection=True, max_num_tokens=64, moe_max_num_tokens=16
+    )
+    routed_layer = min(core.moe_layers)
+    target = sm103_tp4.PrefillTarget(core)
+    chunk_rows: list[int] = []
+
+    def experts(
+        owner: torch.nn.Module,
+        layer: int,
+        hidden: torch.Tensor,
+        scales: torch.Tensor | None,
+        logits: torch.Tensor,
+        finalize: bool,
+    ) -> torch.Tensor:
+        assert owner is core and layer == routed_layer and scales is None and finalize
+        assert hidden.shape[0] <= core.moe_max_num_tokens
+        chunk_rows.append(hidden.shape[0])
+        return hidden * 2 + logits[:, :1]
+
+    monkeypatch.setattr(sm103_tp4, "_routed_experts", experts)
+    monkeypatch.setattr(sm103_tp4, "m3_fp32_linear", lambda hidden, weight: hidden[:, :8])
+
+    def forward(hidden: torch.Tensor) -> torch.Tensor:
+        return target._routed(routed_layer, hidden)
+
+    recorder = _GraphRecorder()
+    torch._dynamo.reset()
+    compiled = torch.compile(forward, fullgraph=True, dynamic=True, backend=recorder)
+    with torch_compiling(True):
+        for offset in (0, 7):
+            hidden = (
+                torch.arange(33, dtype=torch.bfloat16)[:, None].expand(-1, core.hidden).contiguous()
+                + offset
+            )
+            chunk_rows.clear()
+            torch.testing.assert_close(compiled(hidden), hidden * 2 + hidden[:, :1])
+            assert chunk_rows == [11, 11, 11]
+    assert len(recorder.graphs) == 1
+    assert recorder.ops(recorder.graphs[0]).count(_ROUTED_EXPERTS) == 1
 
 
 class _EagerPrefillEmbedding(RuntimeError):
