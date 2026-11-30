@@ -610,13 +610,6 @@
     return curatedEntries.filter((entry) => entry.model === model);
   }
 
-  // Recipe-page records name no model, so a selector limited to some models (data-models)
-  // shows none of them; they carry links only, never a command.
-  function curatedPagesForSelector(payload, allowedModels) {
-    if (allowedModels) return [];
-    return Array.isArray(payload && payload.curated_pages) ? payload.curated_pages : [];
-  }
-
   // The rendered page lives next to the config DB's _static directory in the docs build.
   function recipePageHref(page, dbUrl) {
     if (page.recipe_page_html && dbUrl) {
@@ -685,6 +678,11 @@
   }
 
   function initOne(container, payload, dbUrl) {
+    if (container.hasAttribute("data-deployments-only")) {
+      const pages = payload.curated_pages || [];
+      if (pages.length) container.appendChild(renderCuratedPages(pages, dbUrl));
+      return;
+    }
     const allowedModels = parseCsvModels(container.getAttribute("data-models"));
 
     const allEntries = Array.isArray(payload.entries) ? payload.entries : [];
@@ -860,8 +858,6 @@
     container.appendChild(form);
     container.appendChild(output);
     container.appendChild(errorBox);
-    const pages = curatedPagesForSelector(payload, allowedModels);
-    if (pages.length) container.appendChild(renderCuratedPages(pages, dbUrl));
 
     const yamlCache = new Map();
     let currentEntry = null;
@@ -1354,7 +1350,6 @@
       buildDomains,
       createSelectorViewModel,
       curatedEntriesForModel,
-      curatedPagesForSelector,
       filterEntriesByState,
       formatCommand,
       formatCuratedCommand: formatCommand,

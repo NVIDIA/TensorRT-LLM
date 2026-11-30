@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ class TRTLLMConfigSelector(Directive):
     has_content = False
     option_spec = {
         "models": directives.unchanged,
+        "deployments-only": directives.flag,
         "config_db": directives.unchanged,
     }
 
@@ -27,6 +28,8 @@ class TRTLLMConfigSelector(Directive):
         config_db = (self.options.get("config_db") or "").strip()
 
         attrs = ['data-trtllm-config-selector="1"']
+        if "deployments-only" in self.options:
+            attrs.append("data-deployments-only")
         if models:
             attrs.append(f'data-models="{models}"')
         if config_db:
@@ -58,7 +61,12 @@ def _write_config_db_json(app) -> None:
     out_static.mkdir(parents=True, exist_ok=True)
     out_path = out_static / "config_db.json"
     curated_path = CURATED_LIST_PATH if CURATED_LIST_PATH.exists() else None
-    generate_json(Path(DATABASE_LIST_PATH), output_file=out_path, curated_yaml_path=curated_path)
+    generate_json(
+        Path(DATABASE_LIST_PATH),
+        output_file=out_path,
+        curated_yaml_path=curated_path,
+        page_uri=builder.get_target_uri,
+    )
     LOGGER.info("Wrote config selector database: %s", out_path)
 
 

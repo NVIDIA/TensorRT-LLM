@@ -59,6 +59,13 @@ def _relative_repo_path(v: str) -> str:
     return v
 
 
+def _existing_repo_file(value: str) -> str:
+    path = _relative_repo_path(value)
+    if not (REPO_ROOT / path).is_file():
+        raise ValueError(f"Missing recipe file: {path}")
+    return path
+
+
 class CuratedRecipe(BaseModel):
     """A curated (hand-tuned) recipe entry."""
 
@@ -95,14 +102,14 @@ class CuratedRecipePage(BaseModel):
     @field_validator("config_paths")
     @classmethod
     def _validate_config_paths(cls, v: list[str]) -> list[str]:
-        return [_relative_repo_path(path) for path in v]
+        return [_existing_repo_file(path) for path in v]
 
     @field_validator("recipe_page")
     @classmethod
     def _validate_recipe_page(cls, v: str) -> str:
         if not v.startswith("docs/source/") or not v.endswith(".md"):
             raise ValueError(f"recipe_page must be a docs/source/**.md page: {v}")
-        return _relative_repo_path(v)
+        return _existing_repo_file(v)
 
 
 def _curated_kind(entry: Any) -> str:

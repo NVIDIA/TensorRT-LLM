@@ -361,7 +361,7 @@ const BEAM_PAGE = "docs/source/deployment-guide/deployment-guide-for-beam-on-trt
 test("recipe-page records link the page and configs and never form a command", () => {
   const selector = loadSelectorExports();
   const payload = loadConfigDb();
-  const pages = selector.curatedPagesForSelector(payload, null);
+  const pages = payload.curated_pages;
   const beam = pages.filter((page) => page.recipe_page === BEAM_PAGE);
   assert.equal(beam.length, 1);
   const page = beam[0];
@@ -387,18 +387,6 @@ test("recipe-page records link the page and configs and never form a command", (
   assert.equal(selector.recipePageHref(page, ""), page.recipe_page_github_url);
   assert.ok(!payload.curated_entries.some((entry) => entry.config_path.includes("beam-nvfp4")));
   assert.ok(!Object.keys(payload.models).some((model) => /beam/i.test(model)));
-});
-
-test("a model-filtered selector shows no recipe-page records", () => {
-  const selector = loadSelectorExports();
-  const payload = loadConfigDb();
-  for (const pages of [
-    selector.curatedPagesForSelector(payload, [DEEPSEEK_MODEL]),
-    selector.curatedPagesForSelector({}, null),
-  ]) {
-    assert.ok(Array.isArray(pages));
-    assert.equal(pages.length, 0);
-  }
 });
 
 test("data-models filter applies to curated entries too", () => {

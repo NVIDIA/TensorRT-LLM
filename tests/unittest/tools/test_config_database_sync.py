@@ -318,6 +318,17 @@ class TestConfigDatabaseSync(unittest.TestCase):
                 curated_yaml_path=curated,
             )
             payload = json.loads(output.read_text(encoding="utf-8"))
+            generate_json(
+                REPO_ROOT / "examples/configs/database/lookup.yaml",
+                output_file=output,
+                curated_yaml_path=curated,
+                page_uri=lambda docname: f"{docname}/",
+            )
+            dirhtml_pages = json.loads(output.read_text(encoding="utf-8"))["curated_pages"]
+        self.assertIn(
+            {**page, "recipe_page_html": "deployment-guide/deployment-guide-for-beam-on-trtllm/"},
+            dirhtml_pages,
+        )
         self.assertIn(page, payload["curated_pages"])
         self.assertEqual(len(payload["curated_entries"]), len(rows))
         page_text = json.dumps(payload["curated_pages"])
@@ -331,8 +342,8 @@ class TestConfigDatabaseSync(unittest.TestCase):
     def test_curated_recipe_page_record_validation(self):
         page = {
             "title": "A documented deployment",
-            "recipe_page": "docs/source/deployment-guide/example.md",
-            "config_paths": ["examples/configs/curated/example.yaml"],
+            "recipe_page": "docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md",
+            "config_paths": ["examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated.yaml"],
             "gpu_compatibility": "GB300",
         }
         parsed = list(_module.CuratedRecipeList.model_validate([page]))
@@ -340,6 +351,14 @@ class TestConfigDatabaseSync(unittest.TestCase):
         for change, reason in [
             ({"model": "org/model"}, "Extra inputs are not permitted"),
             ({"recipe_page": "README.md"}, "docs/source"),
+            (
+                {"recipe_page": "docs/source/missing.md"},
+                "Missing recipe file: docs/source/missing.md",
+            ),
+            (
+                {"config_paths": ["examples/configs/missing.yaml"]},
+                "Missing recipe file: examples/configs/missing.yaml",
+            ),
             ({"config_paths": []}, "at least 1 item"),
             ({"config_paths": ["/abs/example.yaml"]}, "Invalid config path"),
             ({"title": ""}, "at least 1 character"),
