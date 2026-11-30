@@ -851,36 +851,9 @@ class MultimodalScheduler(RequestScheduler):
     def scheduling_state_range(self) -> tuple[LlmRequestState, LlmRequestState]:
         return self.scheduler.scheduling_state_range
 
-    def set_disagg_transfer_admission_controller(self, controller) -> None:
-        self.scheduler.set_disagg_transfer_admission_controller(controller)
-
-    def take_lost_kv_requests(self) -> list[tuple[LlmRequest, str]]:
-        return self.scheduler.take_lost_kv_requests()
-
-    def set_transfer_held_requests(self, requests: RequestList) -> None:
-        self.scheduler.set_transfer_held_requests(requests)
-
-    def set_retiring_gen_receives_probe(self, probe: Callable[[], bool]) -> None:
-        """Forward the local retirement probe to the wrapped scheduler.
-
-        Args:
-            probe: Whether cancelled receives still retain local resources.
-        """
-        self.scheduler.set_retiring_gen_receives_probe(probe)
-
-    def set_async_transfer_manager(self, mgr) -> None:
-        self.scheduler.set_async_transfer_manager(mgr)
-
-    @property
-    def ctx_demote_uncached_tokens(self) -> int:
-        return self.scheduler.ctx_demote_uncached_tokens
-
     @property
     def uncharged_park_ids(self) -> frozenset[int]:
         return self.scheduler.uncharged_park_ids
-
-    def take_decision_counters(self) -> tuple[int, int, int, int]:
-        return self.scheduler.take_decision_counters()
 
     def set_adp_prefill_hold(self, hold: bool) -> None:
         self.scheduler.set_adp_prefill_hold(hold)
@@ -1437,7 +1410,7 @@ class MultimodalScheduler(RequestScheduler):
             else:
                 output_capacity_blocked = request.py_request_id in output_capacity_blocked_ids
             if output_capacity_blocked:
-                self.scheduler.release_context_admission(request)
+                get_llm_scheduler(self.scheduler).release_context_admission(request)
         self.encoder_cache.ensure_capacity(step.output_bytes)
         return scheduler_output._replace(
             context_requests=[
@@ -1464,6 +1437,13 @@ class MultimodalEagerEncoderScheduler(MultimodalScheduler):
     """
 
     prepares_future_items = True
+
+
+def get_llm_scheduler(scheduler: RequestScheduler) -> RequestScheduler:
+    """Return the scheduler that owns LLM admission hooks and token limits."""
+    while isinstance(scheduler, MultimodalScheduler):
+        scheduler = scheduler.scheduler
+    return scheduler
 
 
 class ChunkingPolicy(Enum):

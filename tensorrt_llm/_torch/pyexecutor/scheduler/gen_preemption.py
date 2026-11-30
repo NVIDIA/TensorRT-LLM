@@ -18,6 +18,7 @@ from tensorrt_llm.logger import logger
 
 from ..llm_request import LlmRequest, LlmRequestState
 from .gen_admission_queue import STATS_LOG_PERIOD_S, GenAdmissionConfig, GenAdmissionWaitingQueue
+from .scheduler import get_llm_scheduler
 
 
 def paused_cap(max_num_active_requests: int) -> int:
@@ -386,7 +387,7 @@ class GenPreemption:
 
 
 def _unsupported(ex) -> Optional[str]:
-    if not hasattr(ex.scheduler, "set_gen_paused_ids"):
+    if not hasattr(get_llm_scheduler(ex.scheduler), "set_gen_paused_ids"):
         return "needs the KV cache manager V2 scheduler"
     if not ex._gen_admission.needs_clock:
         return "needs the auto GEN admission policy (0 < TLLM_GEN_ADMISSION_TTFT_PERCENTILE < 99)"

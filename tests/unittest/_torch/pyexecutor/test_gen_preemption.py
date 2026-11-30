@@ -24,6 +24,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler.gen_preemption import (
     _Req,
     create_gen_preemption,
 )
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import MultimodalScheduler
 from tensorrt_llm.llmapi.llm_args import GenPreemptionConfig
 
 pytestmark = pytest.mark.cpu_only
@@ -344,9 +345,21 @@ def test_decisions_are_rank_identical(settings):
 
 
 @pytest.mark.parametrize(
-    "failure", [None, "off", "scheduler", "admission", "slots", "draft", "recurrent", "draft_state"]
+    "failure, wrapped",
+    [
+        (None, False),
+        (None, True),
+        ("scheduler", False),
+        ("scheduler", True),
+        ("off", False),
+        ("admission", False),
+        ("slots", False),
+        ("draft", False),
+        ("recurrent", False),
+        ("draft_state", False),
+    ],
 )
-def test_startup(failure):
+def test_startup(failure, wrapped):
     slots = Mock()
     slots.get_max_resource_count.return_value = 176
     target = object.__new__(KVCacheManagerV2)
@@ -383,6 +396,8 @@ def test_startup(failure):
             ex.draft_kv_cache_manager = SimpleNamespace(
                 max_admissible_sequences=176, recurrent_sequence_capacity=0
             )
+    if wrapped:
+        ex.scheduler = Mock(spec=MultimodalScheduler, scheduler=ex.scheduler)
     with patch.object(gen_preemption, "logger") as log:
         result = create_gen_preemption(ex, GenPreemptionConfig() if failure == "off" else ON)
     assert (result is not None) == (failure is None)

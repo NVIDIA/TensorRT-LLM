@@ -99,11 +99,6 @@ def _padding_dummy_draft_token_capacity(
 ENC_DEC_CUDA_GRAPH_DUMMY_TOKEN_NUM = 2
 
 
-def get_mrope_dummy_seq_slot(max_num_tokens: int, pp_size: int) -> int:
-    """Cache slot index reserved for MRoPE dummy/no-delta requests."""
-    return max_num_tokens * pp_size
-
-
 @dataclass(frozen=True)
 class ADPShapeAgreement:
     """One DSpark policy collective's queue and graph-shape agreement.
@@ -342,6 +337,7 @@ class CUDAGraphRunnerConfig:
     max_cuda_graph_batch_size: int
     max_beam_width: int
     max_num_tokens: int
+    num_seq_slots: int
     spec_config: Optional[DecodingBaseConfig]
     use_mrope: bool
     original_max_total_draft_tokens: int
@@ -1707,11 +1703,9 @@ class CUDAGraphRunner:
                     "replay() got no mrope_delta_read_seq_slots for a "
                     "use_mrope graph; filling the static buffer with the "
                     "dummy seq slot instead of copying real values.")
-                mrope_dummy_seq_slot = get_mrope_dummy_seq_slot(
-                    self.config.max_num_tokens, self.config.mapping.pp_size)
                 self._fill_mrope_dummy_slots(
                     static_tensors['mrope_delta_read_seq_slots'], num_slots,
-                    mrope_dummy_seq_slot)
+                    self.config.num_seq_slots)
         else:
             expected_position_ids_shape = (1, seqlen)
             if tuple(position_ids.shape) != expected_position_ids_shape:
