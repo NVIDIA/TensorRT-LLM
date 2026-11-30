@@ -691,6 +691,9 @@ class DecoderWarmup:
             torch.cuda.empty_cache()
         with self._warmup_timer.phase("lowm_mma_row_buckets"):
             self._prewarm_lowm_mma_row_buckets()
+        if self._config.is_spec_decode:
+            with self._warmup_timer.phase("spec_step_copies"):
+                self._prewarm_spec_step_copies()
         with self._warmup_timer.phase("cuda_graph_capture"):
             # KV-cache estimation always uses both passes, so the KV-cache size ignores the switch.
             self._graphs.warmup_and_capture(
@@ -1102,6 +1105,20 @@ class DecoderWarmup:
                 f"Low-M MMA GEMM row-bucket prewarm complete ({compiled} kernels for {gemms} GEMMs, "
                 f"{time.perf_counter() - start:.1f} s)"
             )
+
+    def _prewarm_spec_step_copies(self) -> None:
+        """Compile the speculative step's copy kernels (``spec_step_copies``).
+
+        Each compiles once per process, and the overlap gather is first launched by the first decode step whose
+        requests ran in the step before, which no warmup step is; without this, that served step pays the compile.
+        """
+        from tensorrt_llm._torch.kernels.spec_step_copies import op as spec_step_copies
+
+        try:
+            spec_step_copies.prewarm()
+        except Exception as e:
+            # A prewarm miss only defers a compile to the first launch that needs it, so it must not fail startup.
+            logger.warning(f"spec_step_copies prewarm stopped. {type(e).__name__}: {e}")
 
     def _prewarm_model_decode_kernels(self, kv_cache_manager) -> None:
         """Call ``prewarm_decode_kernels`` on every module of the model that defines it, then
