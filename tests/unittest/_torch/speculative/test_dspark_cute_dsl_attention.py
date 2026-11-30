@@ -486,6 +486,7 @@ def test_context_page_writer_supports_more_than_65535_tokens():
     values = torch.randn(batch, tokens, dim, device="cuda", dtype=torch.bfloat16)
     positions = torch.arange(1, tokens + 1, device="cuda").expand(batch, -1).clone()
     positions[:, 0] = 0
+    positions[0, -1] = tokens + 1
     mask = torch.ones_like(positions, dtype=torch.bool)
     mask[:, 1::17] = False
     tables = torch.arange(batch * tokens // page_size, device="cuda", dtype=torch.int32).view(
@@ -493,12 +494,21 @@ def test_context_page_writer_supports_more_than_65535_tokens():
     )
     tables = F.pad(tables, (0, 1), value=-1)[:, :-1]
     tables[0, 5] = -1
-    capacities = torch.tensor([tokens, tokens - 5], device="cuda")
+    capacities = torch.tensor([tokens + 1, tokens - 5], device="cuda")
     pool = torch.full((tables.numel(), page_size, dim), -1.0, device="cuda", dtype=values.dtype)
+    tables[0, 6] = pool.shape[0]
     expected = pool.clone()
     logical = (positions - 1).clamp(min=0)
-    pages = tables.gather(1, logical // page_size).long()
-    valid = mask & (positions > 0) & (logical < capacities[:, None]) & (pages >= 0)
+    columns = logical // page_size
+    pages = tables.gather(1, columns.clamp_max(tables.shape[1] - 1)).long()
+    valid = (
+        mask
+        & (positions > 0)
+        & (logical < capacities[:, None])
+        & (columns < tables.shape[1])
+        & (pages >= 0)
+        & (pages < pool.shape[0])
+    )
     expected[pages[valid], (logical % page_size)[valid]] = values[valid]
     write_dspark_context(values, positions, mask, pool, tables, capacities)
     torch.testing.assert_close(pool, expected, rtol=0, atol=0)

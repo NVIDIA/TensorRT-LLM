@@ -331,6 +331,14 @@ def test_embedded_draft_layers_preserve_target_mapping_and_native_transfer(monke
             assert CSA2CacheManager.draft_layers_share_pool_group(
                 model_config, mapping, layer_specs=draft_specs, **sizing
             ) == (bounded_replay == "1")
+            if bounded_replay == "0":
+                _, windows, _ = CSA2CacheManager._cache_sizing_components(
+                    model_config,
+                    mapping,
+                    layer_specs=draft_specs,
+                    **{**sizing, "spec_config": DSparkDecodingConfig(max_draft_len=5)},
+                )
+                assert windows[-len(draft_specs) :] == [129 + 5] * len(draft_specs)
     target_layers, full_tokens = CSA2CacheManager._get_per_request_layer_tokens(
         model_config, mapping, max_seq_len=1024, **sizing
     )

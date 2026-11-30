@@ -44,11 +44,18 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
         self._draft_slot_block_tables = None
         self._draft_table_storage = None
         self._draft_capacities = None
+        self._draft_reuse_policy = None
+        self._slot_upload = None
+        self._capacity_upload = None
+        self._host_slots = None
+        self._host_capacities = None
         self._draft_page_versions = {}
         self._draft_page_indices = {}
         self._draft_prepared_batch = None
         self._managed_residency = {}
         self._chunking_ids: set[int] = set()
+        # A suspended context can retain its draft pages after releasing its GPU slot.
+        self._private_context_history = {}
         self._draft_metadata_host_buffers = []
         self._table_slots = None
         self._draft_updates_device = None
@@ -64,7 +71,7 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
             and draft_model.dspark_model._tp_attention_ready
         )
 
-    def prepare_draft_context(
+    def prepare_managed_draft_cache(
         self,
         draft_model: "DSv41DSparkForCausalLM",
         spec_metadata: DSparkSpecMetadata | None,
@@ -144,6 +151,7 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
             self._draft_prepared_batch = None
             self._managed_residency.clear()
             self._chunking_ids.clear()
+            self._private_context_history.clear()
             self._table_slots = None
             self._draft_kv_manager = manager
         spec_metadata._dspark_worker = self
@@ -217,6 +225,8 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
         paused_in_place_ids: frozenset[int] = frozenset(),
         context_chunking_ids: frozenset[int] = frozenset(),
     ) -> None:
+        if len(request_ids) > self._batch_to_slot.shape[0]:
+            raise ValueError("DSpark batch exceeds the allocated page-table rows")
         manager = self._draft_kv_manager
         private = self._draft_reuse_policy == ReusePolicy.PRIVATE
         native = private and not num_contexts
@@ -270,12 +280,18 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
             self._managed_residency.pop(rid, None)
         self._chunking_ids.difference_update(released | real_ids)
         self._chunking_ids.update(context_chunking_ids & real_ids)
+        history = self._private_context_history
+        for rid, (cache, _) in tuple(history.items()):
+            if manager.kv_cache_map.get(rid) is not cache:
+                del history[rid]
         slots = [self._scratch_slot] * len(request_ids)
         updates = []
         page_records = []
+        residency_records = []
         capacities = [0] * self._draft_capacities.shape[0]
-        # Unmapped native pages are BAD_PAGE_INDEX. The published table's fixed
-        # width bounds addressing; zero capacities keep synthetic rows masked.
+        # Native capacity bounds addressing by the fixed table width. For real
+        # GEN rows, the manager maps every page in the retained attention window.
+        # Synthetic rows have zero capacity and no live context keys.
         native_capacity = table.shape[1] * manager.tokens_per_block if managed else 0
         for row in real_rows:
             rid = request_ids[row]
@@ -344,13 +360,13 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
                 position = cache.history_length
                 length = min(position, self._win)
                 if row < num_contexts and self._draft_reuse_policy == ReusePolicy.PRIVATE:
-                    length = 0
+                    length = history.get(rid, (cache, 0))[1]
                 self._ctx_len[slot].fill_(position)
                 self._valid_len[slot].fill_(length)
                 # Cache history can lag when overlap suspends a request before
                 # its resource update. Fresh GEN slots use this step's positions.
                 self._position_initialized[slot].fill_(row < num_contexts)
-                self._managed_residency[rid] = cache
+                residency_records.append((rid, cache))
         # Generation preparation resets scratch state inside the graph before
         # consuming it. Context seeding still needs the eager reset.
         if num_contexts or not private:
@@ -408,6 +424,9 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
                 device_copy.copy(
                     DSparkCopySite.PAGE_TABLE_ENTRIES, values_device, host["values"][:count]
                 )
+                if device_copy.CHECK_MODE:
+                    device_copy.expect_landed(DSparkCopySite.PAGE_TABLE_OFFSETS, indices_device)
+                    device_copy.expect_landed(DSparkCopySite.PAGE_TABLE_ENTRIES, values_device)
                 self._draft_table_storage.view(-1).index_copy_(0, indices_device, values_device)
             finally:
                 host["event"].record()
@@ -417,10 +436,13 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
             self._draft_page_indices[slot] = page_indices
         if not managed and not direct and (updates or gather_table):
             self._table_slots = None
+            if device_copy.CHECK_MODE:
+                device_copy.expect_landed(DSparkCopySite.REQUEST_SLOTS, self._batch_to_slot)
             with manager.overwrite_draft_page_table(table.shape[0]) if native else nullcontext():
                 torch.index_select(self._draft_slot_block_tables, 0, self._batch_to_slot, out=table)
             if not native:
                 self._table_slots = slot_values
+        self._managed_residency.update(residency_records)
         self._draft_prepared_batch = batch_snapshot
 
     def _seed_context_windows(
@@ -442,6 +464,12 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
             raise ValueError("DSpark capture lengths must match the context requests")
         flat_position_ids = position_ids.reshape(-1)
         private = self._draft_reuse_policy == ReusePolicy.PRIVATE
+        manager = self._draft_kv_manager
+        host_positions = None
+        if not private and manager.enable_block_reuse and manager.enable_swa_scratch_reuse:
+            # Context inputs have consecutive absolute positions. Use the host
+            # copy to trim scratch blocks without synchronizing with the device.
+            host_positions = spec_metadata.host_position_ids
         private_rows = []
         end = 0
         for i in range(attn_metadata.num_contexts):
@@ -452,7 +480,8 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
             end += chunk_len
             if chunk_len == 0:
                 continue
-            slot = self._req_to_slot.get(spec_metadata.request_ids[i], self._scratch_slot)
+            rid = spec_metadata.request_ids[i]
+            slot = self._req_to_slot.get(rid, self._scratch_slot)
             if slot == self._scratch_slot:
                 continue
             if captured is None:
@@ -460,11 +489,22 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
                     "Embedded DSpark requires captured context to initialize KV history"
                 )
             keep = min(self._win, capture_len)
-            if private and keep:
-                private_rows.append((i, end, keep))
-                continue
+            if private:
+                if keep:
+                    private_rows.append((i, end, keep))
+                    continue
+                if rid not in self._chunking_ids:
+                    self._private_context_history.pop(rid, None)
             if keep:
-                count = capture_len if self._draft_kv_manager.enable_block_reuse else keep
+                count = capture_len if manager.enable_block_reuse else keep
+                if host_positions is not None:
+                    first, pages = self._draft_page_indices[slot]
+                    first += next(j for j, page in enumerate(pages) if page != BAD_PAGE_INDEX)
+                    first_mapped_pos = first * manager.tokens_per_block
+                    count = min(count, max(0, int(host_positions[end - 1]) + 1 - first_mapped_pos))
+            else:
+                count = 0
+            if count:
                 frames = (flat_position_ids[end - count : end].long() + 1).unsqueeze(0)
                 draft_model.write_context_pages(
                     captured[end - count : end].unsqueeze(0),
@@ -474,7 +514,9 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
                     self._draft_block_tables[i : i + 1],
                     self._draft_capacities[i : i + 1],
                 )
-                self._valid_len[slot] = (self._valid_len[slot] + keep).clamp(max=self._win)
+                self._valid_len[slot] = (self._valid_len[slot] + min(keep, count)).clamp(
+                    max=self._win
+                )
             self._ctx_len[slot] = flat_position_ids[end - 1] + 1
 
         # Group similar suffix lengths to limit padding. Each projection is
@@ -530,6 +572,18 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
             self._ctx_len.index_copy_(0, slots, ends)
             valid_len = (self._valid_len.index_select(0, slots) + num_valid).clamp(max=self._win)
             self._valid_len.index_copy_(0, slots, valid_len)
+            if self._chunking_ids or self._private_context_history:
+                for row, _, keep in rows:
+                    rid = spec_metadata.request_ids[row]
+                    if rid in self._chunking_ids:
+                        cache = self._managed_residency[rid]
+                        previous_len = self._private_context_history.get(rid, (cache, 0))[1]
+                        self._private_context_history[rid] = (
+                            cache,
+                            min(self._win, previous_len + keep),
+                        )
+                    else:
+                        self._private_context_history.pop(rid, None)
             first = last
 
     def _follow_target_step(
@@ -640,7 +694,9 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
         tables = self._draft_block_tables[num_contexts:batch_size]
         capacities = self._draft_capacities[num_contexts:batch_size]
 
-        def write_backfill(**projection):
+        def write_backfill(
+            *, main_x: torch.Tensor | None = None, kv: torch.Tensor | None = None
+        ) -> None:
             draft_model.write_context_pages(
                 None,
                 interim_pos,
@@ -648,7 +704,8 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
                 self._draft_kv_buffers,
                 tables,
                 capacities,
-                **projection,
+                main_x=main_x,
+                kv=kv,
             )
 
         windows_ready = main_x_rows = None
@@ -665,7 +722,7 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
                 side.wait_stream(main)
                 with torch.cuda.stream(side):
                     positions, valid = main_kv_backfill_inputs(
-                        start_pos,
+                        interim_pos[:, 0],
                         num_accepted_tokens[num_contexts:batch_size],
                         kv.shape[1],
                     )
@@ -676,7 +733,7 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
                     windows_ready.record(side)
                 for tensor in (
                     num_accepted_tokens,
-                    start_pos,
+                    interim_pos,
                     kv,
                     tables,
                     capacities,

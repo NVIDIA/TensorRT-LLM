@@ -431,7 +431,8 @@ Launch context ranks with `--server_role context`, or set
 `TRTLLM_DISAGG_ROLE=context` before creating a context worker in Python or when
 launching the ranks separately. Without an MoE load balancer
 (`moe_config.load_balancer`), context workers omit the draft head and MoE weights.
-DeepSeek-V4.1 DSpark does not support confidence scheduling.
+Context workers skip DSpark confidence scheduling. Generation workers can enable
+it with a cost table calibrated for their topology and CUDA graph sizes.
 
 With `bounded_replay_on_generation: false` (the default), a generation-only
 DSpark configuration leaves the prompt's draft KV unset. Native transfer rejects

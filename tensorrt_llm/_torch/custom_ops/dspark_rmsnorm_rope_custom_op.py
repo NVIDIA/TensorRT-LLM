@@ -4,6 +4,7 @@
 """Torch custom op for fused DSpark RMSNorm and RoPE."""
 
 import functools
+from collections.abc import Callable
 
 import cutlass
 import cutlass.cute as cute
@@ -456,7 +457,9 @@ def _compile_dspark_backfill(num_stages: int, eps: float):
 
 
 @functools.cache
-def _compile_dspark_paged_backfill(num_stages: int, page_size: int, eps: float, device: int):
+def _compile_dspark_paged_backfill(
+    num_stages: int, page_size: int, eps: float, device: int
+) -> Callable[..., None]:
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("DSpark paged backfill must be warmed up before CUDA graph capture")
     tokens = cute.sym_int()
@@ -1125,7 +1128,9 @@ def _(
 
 
 @functools.cache
-def _compile_dspark_rmsnorm_rope_page_write(page_size: int, eps: float, device: int):
+def _compile_dspark_rmsnorm_rope_page_write(
+    page_size: int, eps: float, device: int
+) -> Callable[..., None]:
     # Device identity scopes compilation to the active CUDA target.
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError(

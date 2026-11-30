@@ -5,6 +5,8 @@
 import functools
 import uuid
 from collections.abc import Sequence
+from contextlib import ExitStack
+from urllib.parse import urlsplit
 
 import pytest
 import torch
@@ -27,6 +29,7 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import (
     CSA2CacheRole,
 )
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout
+from tensorrt_llm._torch.disaggregation.native.transfer import PeerIncompatibleError, RankInfoServer
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheLayerOwner,
     KVCacheLayerSpec,
@@ -259,6 +262,111 @@ def test_csa2_shared_draft_kv_handoff(monkeypatch, ctx_tp, gen_tp):
         init_fn=_init_csa2_pool_data,
         verify_fn=verify,
     )
+
+
+@pytest.mark.timeout(120)
+def test_csa2_draft_handoff_requires_gen_restart_after_same_endpoint_rollout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An incompatible reply remains cached until a fresh generation worker validates CTX."""
+    monkeypatch.setenv("TRTLLM_V41_DECODER_BOUNDED_REPLAY", "0")
+    layout = CSA2Layout((0, 2, 2, 1, 1, 1), (1, 3), (1, 3, 4), candidate_source_layer_id=3)
+    config = CacheTransceiverConfig(
+        backend="NIXL", transceiver_runtime="PYTHON", max_tokens_in_buffer=512
+    )
+    prompt_len = 2 * TOKENS_PER_BLOCK
+
+    def make_request(req_id: int, kind: LlmRequestType) -> LlmRequest:
+        return LlmRequest(
+            request_id=req_id,
+            max_new_tokens=1,
+            input_tokens=list(range(prompt_len)),
+            sampling_config=SamplingConfig(),
+            is_streaming=False,
+            llm_request_type=kind,
+        )
+
+    with ExitStack() as workers:
+
+        def start(draft_stages):
+            (manager,) = _managers(1, 1, False, layout, draft_stages=draft_stages)
+            workers.callback(manager.shutdown)
+            (tc,) = create_instance_transceivers(1, 1, False, [manager], config)
+            workers.callback(tc.shutdown)
+            return manager, tc
+
+        _, incompatible_ctx = start(0)
+        _, gen = start(3)
+        endpoint = get_ctx_info_endpoint(incompatible_ctx)
+        assert endpoint
+        gen_req = make_request(1, LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY)
+        gen_req.py_disaggregated_params = DisaggregatedParams(
+            ctx_request_id=0,
+            ctx_dp_rank=0,
+            ctx_info_endpoint=endpoint,
+            disagg_request_id=uuid.uuid4().int & 0x7FFFFFFFFFFFFFFF,
+        )
+
+        with pytest.raises(
+            PeerIncompatibleError, match=r"layer count differs \(local=3, peer=0\)"
+        ) as first:
+            gen._transfer_worker.prepare_rank_info(gen_req)
+
+        incompatible_ctx.shutdown()
+        source, ctx = start(3)
+        sender = ctx._transfer_worker
+        sender._rank_info_server.shutdown()
+        address = urlsplit(endpoint)
+        sender._rank_info_server = RankInfoServer(
+            sender._rank_info, addr=address.hostname, port=address.port
+        )
+        assert sender.rank_info_server_endpoint == endpoint
+
+        with pytest.raises(PeerIncompatibleError, match="restart this generation worker") as cached:
+            gen._transfer_worker.prepare_rank_info(gen_req)
+        assert str(cached.value) == str(first.value)
+
+        gen.shutdown()
+        target, fresh_gen = start(3)
+        ctx_req = make_request(0, LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY)
+        ctx_req.py_disaggregated_params = DisaggregatedParams(
+            disagg_request_id=gen_req.py_disaggregated_params.disagg_request_id
+        )
+        assert source.prepare_context(ctx_req)
+        assert source.resize_context(ctx_req, prompt_len)
+        _init_csa2_pool_data([source], 1)
+        ctx_req.context_current_position = prompt_len
+        ctx_req.add_new_token(prompt_len, 0)
+        batch = ScheduledRequests()
+        batch.context_requests_last_chunk = [ctx_req]
+        source.update_context_resources(batch)
+        assert target.prepare_disagg_gen_init(gen_req)
+        gen_req.context_current_position = prompt_len
+        gen_req.add_new_token(prompt_len, 0)
+        _init_csa2_pool_data([target], 1, fill_random=False)
+        for stage, layer in enumerate(source.draft_layer_ids, start=1):
+            source.get_buffers(layer, kv_layout="HND").fill_(stage)
+
+        fresh_gen.request_and_receive_async(gen_req)
+        ctx.respond_and_send_async(ctx_req)
+        ctx.check_context_transfer_status(None, mark_complete=True)
+        result = fresh_gen.check_gen_transfer_status(None)
+        assert result.completed_request_ids == [gen_req.py_disaggregated_params.disagg_request_id]
+        _verify([prompt_len], [source], [target], 1, 1, 1, 1, False, False, [0], [1])
+        assert len(source.draft_layer_ids) == 3
+        for layer in source.draft_layer_ids:
+            src_pages = source.get_batch_cache_indices([0], layer)[0]
+            dst_pages = target.get_batch_cache_indices([1], layer)[0]
+            src = source.get_buffers(layer, kv_layout="HND")
+            dst = target.get_buffers(layer, kv_layout="HND")
+            window = target.get_layer_cache_spec(layer).sliding_window_size
+            assert window is not None
+            first = max(0, prompt_len + 1 - window) // TOKENS_PER_BLOCK
+            end = prompt_len // TOKENS_PER_BLOCK
+            for logical in range(first, end):
+                src_page, dst_page = src_pages[logical], dst_pages[logical]
+                assert src_page >= 0 and dst_page >= 0
+                torch.testing.assert_close(dst[dst_page], src[src_page], rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

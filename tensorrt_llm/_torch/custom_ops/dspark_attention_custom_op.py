@@ -155,7 +155,12 @@ def fused_dsv4_dspark_attention(
     inverse_rope_freqs: torch.Tensor,
     softmax_scale: float,
 ) -> torch.Tensor:
-    """Attend to a 128-token context window and fuse the inverse-RoPE epilogue."""
+    """Attend to a 128-token context window and fuse the inverse-RoPE epilogue.
+
+    Every page intersecting the live context interval
+    ``[max(0, position - valid_length), min(position, capacity))`` must be mapped.
+    ``BAD_PAGE_INDEX`` is allowed outside that interval.
+    """
     arch_str = _get_dspark_arch_str()
     if arch_str is None:
         raise RuntimeError("Embedded DSpark attention requires SM100, SM103, or SM107")

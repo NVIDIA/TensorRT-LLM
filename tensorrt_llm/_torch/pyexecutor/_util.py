@@ -86,6 +86,7 @@ from .dwdp import DwdpManager
 from .engine.lora import make_lora_model_config
 from .engine.multimodal import (_set_mm_encoder_capacity, is_multimodal,
                                 use_mrope)
+from .engine.runners.common import get_speculative_model
 from .guided_decoder import CapturableGuidedDecoder, GuidedDecoder
 from .kv_cache.kv_cache_manager_v2 import (KVCacheLayerOwner, KVCacheLayerSpec,
                                            KVCacheManagerV2, Role,
@@ -2802,8 +2803,9 @@ class KvCacheCreator:
         if not self._kv_cache_manager_cls.accepts_appended_draft_layers():
             raise ValueError(
                 "The target KV cache manager cannot hold draft layers")
-        draft = self._model_engine.model.draft_model
-        first_layer = self._model_engine.model.model_config.pretrained_config.num_hidden_layers
+        model = get_speculative_model(self._model_engine.model)
+        first_layer = model.model_config.pretrained_config.num_hidden_layers
+        draft = model.draft_model
         return draft.managed_context_layer_specs(first_layer,
                                                  self._tokens_per_block)
 

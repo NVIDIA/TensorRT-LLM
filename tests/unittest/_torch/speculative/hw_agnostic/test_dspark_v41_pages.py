@@ -47,6 +47,7 @@ def test_context_worker_rebinds_managed_pages_without_draft_decode():
         _draft_page_indices={0: (0, (1,))},
         _managed_residency={42: object()},
         _chunking_ids={42},
+        _private_context_history={42: (object(), 100)},
         _table_slots=(0,),
         _prepare_page_tables=Mock(),
         get_draft_kv_cache_manager=lambda _: manager,
@@ -75,14 +76,15 @@ def test_context_worker_rebinds_managed_pages_without_draft_decode():
         patch.object(torch, "full", side_effect=torch.OutOfMemoryError("draft page table")),
         pytest.raises(torch.OutOfMemoryError, match="draft page table"),
     ):
-        DSv41DSparkWorker.prepare_draft_context(*prepare_args)
+        DSv41DSparkWorker.prepare_managed_draft_cache(*prepare_args)
     assert worker._draft_kv_manager is None
     worker._prepare_page_tables.assert_not_called()
 
-    DSv41DSparkWorker.prepare_draft_context(*prepare_args)
+    DSv41DSparkWorker.prepare_managed_draft_cache(*prepare_args)
     assert worker._draft_kv_manager is manager
     assert worker._draft_prepared_batch is None
     assert not worker._managed_residency
+    assert not worker._private_context_history
     assert torch.all(worker._draft_block_tables == BAD_PAGE_INDEX)
     worker._prepare_page_tables.assert_called_once_with(
         [42], 1, paused_in_place_ids=frozenset(), context_chunking_ids=frozenset()
@@ -143,6 +145,7 @@ def test_private_page_tables_follow_request_lifetime_and_batch_order(monkeypatch
         _draft_kv_manager=SimpleNamespace(
             kv_cache_map=caches,
             tokens_per_block=128,
+            enable_block_reuse=True,
             draft_page_table_prepared=lambda _: False,
             overwrite_draft_page_table=Mock(side_effect=lambda _: nullcontext()),
         ),
@@ -151,6 +154,7 @@ def test_private_page_tables_follow_request_lifetime_and_batch_order(monkeypatch
         _req_to_slot={42: 0, 43: 1},
         _managed_residency=dict(caches),
         _chunking_ids=set(),
+        _private_context_history={},
         _free_slots=deque(),
         _scratch_slot=2,
         _win=128,
@@ -162,6 +166,7 @@ def test_private_page_tables_follow_request_lifetime_and_batch_order(monkeypatch
         _kv_windows=None,
         _confidence_logits=None,
         _draft_capacities=torch.zeros(3, dtype=torch.long),
+        _draft_kv_buffers=(),
         _batch_to_slot=torch.full((3,), 2, dtype=torch.long),
         _draft_table_storage=storage,
         _draft_slot_block_tables=storage[:3],
@@ -201,7 +206,15 @@ def test_private_page_tables_follow_request_lifetime_and_batch_order(monkeypatch
     assert worker._draft_capacities.tolist() == [384, 256, 0]
     worker._draft_kv_manager.overwrite_draft_page_table.assert_called_with(3)
 
-    caches[42].page_storage_version += 1
+    with pytest.raises(ValueError, match="exceeds the allocated page-table rows"):
+        DSv41DSparkWorker._prepare_page_tables(worker, [42, 0, 0, 0], 0)
+    assert worker._batch_to_slot.tolist() == [1, 0, 2]
+    assert worker._req_to_slot == {42: 0, 43: 1}
+
+    previous_cache = caches[42]
+    caches[42] = SimpleNamespace(
+        history_length=141, page_storage_version=2, num_blocks=2, is_active=True
+    )
     tables[id(caches[42])] = (0, (7, 11))
     original_copy = device_copy.copy
 
@@ -217,9 +230,13 @@ def test_private_page_tables_follow_request_lifetime_and_batch_order(monkeypatch
         patch.setattr(device_copy, "copy", fail_page_upload)
         DSv41DSparkWorker._prepare_page_tables(worker, [43, 42], 0)
     assert worker._draft_block_tables[1, :2].tolist() == [7, 8]
+    assert worker._managed_residency[42] is previous_cache
 
+    caches[42].history_length = 144
     DSv41DSparkWorker._prepare_page_tables(worker, [43, 42], 0)
     assert worker._draft_block_tables[1, :2].tolist() == [7, 11]
+    assert worker._managed_residency[42] is caches[42]
+    assert worker._ctx_len[worker._req_to_slot[42]] == 144
 
     DSv41DSparkWorker._prepare_page_tables(worker, [43], 0, paused_in_place_ids=frozenset({42}))
     assert worker._req_to_slot[42] == 0
@@ -286,17 +303,51 @@ def test_private_page_tables_follow_request_lifetime_and_batch_order(monkeypatch
     DSv41DSparkWorker._prepare_page_tables(worker, [44], 1)
     assert 42 not in worker._req_to_slot
 
+    draft = SimpleNamespace(write_context_pages=Mock())
+
+    def seed_chunk(start, end, capture_len):
+        positions = torch.arange(start, end)
+        DSv41DSparkWorker._seed_context_windows(
+            worker,
+            draft,
+            SimpleNamespace(
+                request_ids=[42],
+                context_capture_lens=(capture_len,),
+                get_hidden_states=lambda _: positions[:, None].float(),
+            ),
+            SimpleNamespace(num_contexts=1, _seq_lens=[positions.numel()]),
+            positions,
+            positions.numel(),
+        )
+
+    caches[42].history_length = 0
+    DSv41DSparkWorker._prepare_page_tables(worker, [42], 1, context_chunking_ids=frozenset({42}))
+    seed_chunk(0, 160, 100)
+    caches[42].history_length = 160
+    caches[42].is_active = False
+    DSv41DSparkWorker._prepare_page_tables(worker, [44], 1)
+    assert 42 not in worker._req_to_slot
+    caches[42].is_active = True
+    DSv41DSparkWorker._prepare_page_tables(worker, [42], 1)
+    seed_chunk(160, 200, 40)
+    slot = worker._req_to_slot[42]
+    assert worker._ctx_len[slot] == 200
+    assert worker._valid_len[slot] == 128
+
 
 @pytest.mark.parametrize(
-    "chunks,captures,policy",
+    "chunks,captures,policy,swa_scratch",
     [
-        ([100, 80], [100, 80], ReusePolicy.PRIVATE),
-        ([40, 140], [0, 140], ReusePolicy.PRIVATE),
-        ([180], [180], ReusePolicy.REQUIRED),
+        ([100, 80], [100, 80], ReusePolicy.PRIVATE, False),
+        ([40, 140], [0, 140], ReusePolicy.PRIVATE, False),
+        ([180], [180], ReusePolicy.REQUIRED, False),
+        ([512], [512], ReusePolicy.REQUIRED, True),
     ],
-    ids=["chunked", "held-tail", "required-reusable"],
+    ids=["chunked", "held-tail", "required-reusable", "required-swa-scratch"],
 )
-def test_context_seed_preserves_draft_pages_for_their_reuse_policy(chunks, captures, policy):
+def test_context_seed_preserves_draft_pages_for_their_reuse_policy(
+    chunks, captures, policy, swa_scratch
+):
     if captures[0] == 0:
         from tensorrt_llm._torch.pyexecutor.scheduler.ctx_decoder_batch import CtxDecoderBatcher
         from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
@@ -337,18 +388,29 @@ def test_context_seed_preserves_draft_pages_for_their_reuse_policy(chunks, captu
         batcher.after_schedule()
         assert scheduler._ctx_decoder_hold_window == 0
         assert scheduler._num_ctx_decoder_hold_passes == 1
+    page_size = 128 if swa_scratch else 256
+    first_pages = (BAD_PAGE_INDEX, BAD_PAGE_INDEX, 7, 8) if swa_scratch else (7, BAD_PAGE_INDEX)
+    peer_pages = (BAD_PAGE_INDEX, BAD_PAGE_INDEX, 31, BAD_PAGE_INDEX) if swa_scratch else (19, 31)
+    block_tables = torch.tensor([first_pages, peer_pages], dtype=torch.int32)
     worker = SimpleNamespace(
         _draft_reuse_policy=policy,
-        _draft_kv_manager=SimpleNamespace(enable_block_reuse=True),
+        _draft_kv_manager=SimpleNamespace(
+            enable_block_reuse=True,
+            enable_swa_scratch_reuse=swa_scratch,
+            tokens_per_block=page_size,
+        ),
         _win=128,
         _req_to_slot={42: 0, 43: 1},
         _scratch_slot=2,
+        _chunking_ids=set(),
+        _private_context_history={},
         _ctx_len=torch.zeros(3, dtype=torch.long),
         _valid_len=torch.zeros(3, dtype=torch.long),
         _batch_to_slot=torch.tensor([0, 1]),
         _draft_kv_buffers=(),
-        _draft_block_tables=torch.tensor([[7, BAD_PAGE_INDEX], [19, 31]], dtype=torch.int32),
-        _draft_capacities=torch.tensor([256, 512]),
+        _draft_block_tables=block_tables,
+        _draft_page_indices={0: (0, first_pages), 1: (0, peer_pages)},
+        _draft_capacities=torch.tensor([len(first_pages), len(peer_pages)]) * page_size,
     )
     written = {}
 
@@ -359,7 +421,8 @@ def test_context_seed_preserves_draft_pages_for_their_reuse_policy(chunks, captu
             for frame, value in zip(frame_row[live].tolist(), values[live, 0].tolist()):
                 token = frame - 1
                 assert 0 <= token < capacity
-                page, local_token = divmod(token, 256)
+                page, local_token = divmod(token, page_size)
+                assert table[page] != BAD_PAGE_INDEX
                 written[int(table[page]), local_token] = value
 
     draft = SimpleNamespace(write_context_pages=Mock(side_effect=write))
@@ -376,6 +439,7 @@ def test_context_seed_preserves_draft_pages_for_their_reuse_policy(chunks, captu
         metadata = SimpleNamespace(
             context_capture_lens=tuple(capture_lens),
             request_ids=request_ids,
+            host_position_ids=positions,
             get_hidden_states=lambda count: positions[:, None].float(),
         )
         DSv41DSparkWorker._seed_context_windows(
@@ -391,8 +455,13 @@ def test_context_seed_preserves_draft_pages_for_their_reuse_policy(chunks, captu
             assert not written
             assert worker._ctx_len[0] == offset
             assert worker._valid_len[0] == 0
-    assert worker._ctx_len.tolist() == [180, 384, 0]
+    assert worker._ctx_len.tolist() == [sum(chunks), 384, 0]
     assert worker._valid_len.tolist() == [128, 128, 0]
+    if swa_scratch:
+        assert [written[7, token] for token in range(128)] == list(range(256, 384))
+        assert [written[8, token] for token in range(128)] == list(range(384, 512))
+        assert {page for page, _ in written} == {7, 8, 31}
+        return
     first = 0 if policy is ReusePolicy.REQUIRED else 52
     assert [written[7, token] for token in range(first, 180)] == list(range(first, 180))
     assert [written[31, token] for token in range(128)] == list(range(256, 384))

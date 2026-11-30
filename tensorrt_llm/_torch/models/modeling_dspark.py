@@ -3194,10 +3194,10 @@ class DSv4DSparkDraftModel(nn.Module):
         start_pos: int,
         *,
         kv_windows: Optional[torch.Tensor] = None,
-        kv_pages=None,
-        block_tables=None,
-        capacities=None,
-        valid_len=None,
+        kv_pages: Optional[tuple[torch.Tensor, ...]] = None,
+        block_tables: Optional[torch.Tensor] = None,
+        capacities: Optional[torch.Tensor] = None,
+        valid_len: Optional[torch.Tensor] = None,
         temperature: float = 0.0,
         return_confidence: bool = False,
         return_logits: bool = False,
@@ -3903,11 +3903,20 @@ class DSv4DSparkForCausalLM(nn.Module):
             self.dspark_model.lm_head = target_model.lm_head
 
     def write_context_pages(
-        self, main_hidden, positions, mask, pools, block_tables, capacities, **kwargs
-    ):
+        self,
+        main_hidden: Optional[torch.Tensor],
+        positions: torch.Tensor,
+        mask: torch.Tensor,
+        pools: tuple[torch.Tensor, ...],
+        block_tables: torch.Tensor,
+        capacities: torch.Tensor,
+        *,
+        main_x: Optional[torch.Tensor] = None,
+        kv: Optional[torch.Tensor] = None,
+    ) -> None:
         """Write captured context into manager-owned draft pages."""
-        return self.dspark_model.write_context_pages(
-            main_hidden, positions, mask, pools, block_tables, capacities, **kwargs
+        self.dspark_model.write_context_pages(
+            main_hidden, positions, mask, pools, block_tables, capacities, main_x=main_x, kv=kv
         )
 
 

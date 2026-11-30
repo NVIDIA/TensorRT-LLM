@@ -187,7 +187,6 @@ class DecoderRunner(ScheduledModelRunner):
     # Whether a batch may keep the greedy tokens a forward sampled in place of the logits. False when the executor
     # runs a guided decoder, which reads the logits of every batch.
     keep_greedy_only_outputs = True
-    _draft_context_preparer = None
 
     # Optional execution paths that a subclass can turn off.
     _context_warmups_supported = True
@@ -214,14 +213,6 @@ class DecoderRunner(ScheduledModelRunner):
         mm_item_scheduler: MultimodalItemScheduler | None = None,
     ) -> None:
         self._model = model
-        speculative_model = get_speculative_model(model)
-        worker = getattr(speculative_model, "spec_worker", None)
-        prepare_context = getattr(worker, "prepare_draft_context", None)
-        if prepare_context is not None:
-            self._draft_context_preparer = (
-                prepare_context,
-                speculative_model.draft_model,
-            )
         if config.compile_only_piecewise_graphs:
             assert isinstance(model, DecoderModelForCausalLM), (
                 "compile_only_piecewise_graphs requires DecoderModelForCausalLM"
@@ -405,6 +396,7 @@ class DecoderRunner(ScheduledModelRunner):
     def _input_preparer_kwargs(
         self, mm_item_scheduler: MultimodalItemScheduler | None
     ) -> dict[str, Any]:
+        draft_model = getattr(get_speculative_model(self._model), "draft_model", None)
         return dict(
             buffers=self._buffers,
             config=self._config,
@@ -418,11 +410,7 @@ class DecoderRunner(ScheduledModelRunner):
             steady_gen_cache_supported=self._steady_gen_cache_supported,
             mm_item_scheduler=mm_item_scheduler,
             host_uploader=self._host_uploader,
-            dspark_context_worker=(
-                self._draft_context_preparer is not None
-                and getattr(self._draft_context_preparer[1], "is_dspark_context_worker", False)
-                is True
-            ),
+            dspark_context_worker=getattr(draft_model, "is_dspark_context_worker", False) is True,
         )
 
     def _cuda_graphs_kwargs(self) -> dict[str, Any]:
@@ -960,9 +948,6 @@ class DecoderRunner(ScheduledModelRunner):
             if self._step_pack is not None and self._step_pack.issue_after_prepare:
                 # The model's pack is issued here, before the input-copy event below (no-op when it is not open).
                 step_inputs.flush()
-            if enable_spec_decode and self._draft_context_preparer is not None:
-                prepare_context, draft_model = self._draft_context_preparer
-                prepare_context(draft_model, spec_metadata, attn_metadata, resource_manager)
             inputs = prepared.kwargs
             runtime_draft_len = prepared.runtime_draft_len
             if moe_warmup_placement.active() and not torch.cuda.is_current_stream_capturing():
@@ -971,14 +956,17 @@ class DecoderRunner(ScheduledModelRunner):
                 moe_warmup_placement.set_live_rows(execution_requests, runtime_draft_len)
             # A drafter that keeps its context KV in the target's KV cache manager binds this step's
             # requests to their draft pages from host state, so outside CUDA graphs.
-            spec_worker = self._get_spec_worker() if spec_metadata is not None else None
-            if spec_worker is not None:
-                spec_worker.prepare_managed_draft_cache(
-                    getattr(self._model, "draft_model", None),
-                    spec_metadata,
-                    attn_metadata,
-                    resource_manager,
-                )
+            spec_worker = None
+            if spec_metadata is not None:
+                speculative_model = get_speculative_model(self._model)
+                spec_worker = getattr(speculative_model, "spec_worker", None)
+                if spec_worker is not None:
+                    spec_worker.prepare_managed_draft_cache(
+                        getattr(speculative_model, "draft_model", None),
+                        spec_metadata,
+                        attn_metadata,
+                        resource_manager,
+                    )
             if execution_promoted_context_ids:
                 self._inputs.record_promoted_iter_states(scheduled_requests)
             self._inputs.record_input_copy()
@@ -1509,7 +1497,3 @@ class DecoderRunner(ScheduledModelRunner):
 
     def fit_ragged_verify_lens(self, *args, **kwargs):
         return self._inputs.fit_ragged_verify_lens(*args, **kwargs)
-
-    def _get_spec_worker(self):
-        """Return the one-model speculative worker when it is initialized."""
-        return getattr(get_speculative_model(self._model), "spec_worker", None)

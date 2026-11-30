@@ -219,9 +219,11 @@ def _swa_cache_window(
 def _draft_retention_window(
     window: int | None, swa_window: int, replay_window: int, reserve: int
 ) -> int | None:
-    """Let bounded draft pages share the decoder's PRIVATE lifecycle."""
-    if window is None or not replay_window:
-        return window
+    """Retain draft rewind headroom and share the bounded decoder lifecycle when possible."""
+    if window is None:
+        return None
+    if not replay_window:
+        return window + reserve
     # Physical retention may exceed the drafter's attention window. Matching
     # the decoder avoids a separate pool and independent page retirements.
     return max(window, max(swa_window, replay_window + 1) + reserve)

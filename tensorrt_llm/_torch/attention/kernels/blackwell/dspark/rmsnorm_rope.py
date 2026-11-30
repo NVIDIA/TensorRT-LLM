@@ -680,7 +680,7 @@ class DSparkPagedBackfillKernel(DSparkRMSNormRoPEKernel):
                             weight[selected, None],
                             freqs,
                             frame,
-                            pool[page, position % self.page_size, None],
+                            pool[cutlass.Int64(page), position % self.page_size, None],
                         )
 
 
