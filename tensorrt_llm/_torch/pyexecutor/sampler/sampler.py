@@ -21,9 +21,10 @@ held here as a handler, driven through ``setup_sampler_step`` /
 ``sample_async`` / ``update_requests``.
 """
 
+import functools
 import sys
 from abc import ABC, abstractmethod
-from collections.abc import Hashable, Iterable
+from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Generic, Optional, TypeVar, cast
 
@@ -1289,14 +1290,35 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
     @torch.inference_mode()
     def prewarm_kernels(self, *, vocab_size: int | None) -> None:
         # Finish reasons and stop words compile once per deployment; raw logprobs once per class
-        # of top-logprob counts, for the vocabulary the logits have.
-        try:
-            self._finish_reasons_handler.prewarm_kernels()
-            if vocab_size is not None:
-                self._log_probs.prewarm_kernels(vocab_size)
-        except (TritonError, RuntimeError) as e:
-            # A miss only defers a compile to the first request that needs the kernel.
-            logger.warning(f"Sampler kernel prewarm stopped. {type(e).__name__}: {e}")
+        # of top-logprob counts and the occurrence penalties once per class of batch shapes,
+        # both for the vocabulary the logits have.
+        prewarms: list[tuple[str, Callable[[], None]]] = [
+            ("finish reason", self._finish_reasons_handler.prewarm_kernels)
+        ]
+        if vocab_size is not None:
+            beam_search_store = self.store.beam_search_store
+            prewarms += [
+                ("logprob", functools.partial(self._log_probs.prewarm_kernels, vocab_size)),
+                (
+                    "penalty",
+                    functools.partial(
+                        self._penalty_handler.prewarm_kernels,
+                        vocab_size=vocab_size,
+                        new_tokens=self.store.new_tokens,
+                        predecessor_beams=(
+                            beam_search_store.predecessor_beams
+                            if beam_search_store is not None
+                            else None
+                        ),
+                    ),
+                ),
+            ]
+        for name, prewarm in prewarms:
+            try:
+                prewarm()
+            except (TritonError, RuntimeError) as e:
+                # A miss only defers a compile to the first request that needs the kernel.
+                logger.warning(f"Sampler {name} kernel prewarm stopped. {type(e).__name__}: {e}")
 
     @override
     def release_request(self, request: LlmRequest) -> None:

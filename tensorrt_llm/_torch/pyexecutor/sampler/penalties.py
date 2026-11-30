@@ -40,6 +40,7 @@ from tensorrt_llm._utils import nvtx_range, prefer_pinned
 from ..llm_request import LlmRequest
 from .ops.vanilla import Fusions, occurrence_penalized_logits
 from .sampler_common import _get_max_beam_width
+from .sampler_features import _PackedStepIndexer
 
 __all__ = [
     "PenaltyHandler",
@@ -605,6 +606,92 @@ class PenaltyHandler:
         )
         self._arm_pending_tokens(requests, request_num_steps)
 
+    @torch.inference_mode()
+    def prewarm_kernels(
+        self,
+        *,
+        vocab_size: int,
+        new_tokens: torch.Tensor,
+        predecessor_beams: torch.Tensor | None,
+    ) -> None:
+        """Compile the penalty graphs ``apply`` can launch, for every batch it can receive.
+
+        Dynamo keys the graphs on the prefix mask being None or a tensor, on whether each
+        batch-varying dim is 1, and on the exact shapes of all other tensors, including the
+        vocab-sized workspace. The calls below therefore pass ``new_tokens`` and
+        ``predecessor_beams``, the sampler's own buffers, which the graphs only read, and
+        write only to a throwaway :class:`PenaltyStore` laid out like ``self.store``. That
+        keeps ``self.store``'s workspace unallocated until the first penalized request.
+
+        Args:
+            vocab_size: Width of the logits ``apply`` receives.
+            new_tokens / predecessor_beams: As passed to ``apply``; ``predecessor_beams``
+                is None on a single-beam engine.
+        """
+        store = PenaltyStore.create(
+            max_num_sequences=self._max_num_sequences,
+            max_beam_width=self._max_beam_width,
+            device=self._device,
+        )
+        store.ensure_workspace(vocab_size=vocab_size, needs_prefix=True)
+        counts_cuda = store.counts_cuda
+        assert counts_cuda is not None
+        beam_engine = self._max_beam_width > 1
+        # (requests, logits rows): a lone request with one row, a lone request with draft or
+        # beam rows, and a batch with every batch-varying dim past 1 and more rows than
+        # requests, so that its graph holds for any row count. Rows that no request owns are
+        # left alone, so one row per request lays out each batch.
+        shapes = [(1, 1)]
+        if new_tokens.size(0) > 1 or beam_engine:
+            shapes.append((1, 2))
+        if self._max_num_sequences > 1:
+            shapes.append((2, 3))
+        for prefix_cuda in (None, store.presence_prefix_cuda):
+            for num_requests, num_rows in shapes:
+                # The host metadata TorchSampler._select_generated_logits builds.
+                ones = torch.ones(num_requests, dtype=torch.int32, pin_memory=prefer_pinned())
+                offsets, _ = _PackedStepIndexer.calculate_request_offsets(
+                    ones, pin_memory=prefer_pinned()
+                )
+                offsets_cuda, num_steps_cuda, num_beams_cuda = store.stage_request_metadata(
+                    offsets, ones, ones if beam_engine else None
+                )
+                seq_slots = torch.arange(num_requests, dtype=torch.int64, device=self._device)
+                # Like the sampler's logits, a slice of the model's output.
+                logits = torch.zeros(
+                    (num_rows, vocab_size), dtype=torch.float32, device=self._device
+                )[0:]
+                if beam_engine:
+                    assert predecessor_beams is not None and num_beams_cuda is not None
+                    Fusions.update_beam_occurrence_counts(
+                        counts_cuda,
+                        store.active_cuda,
+                        store.has_previous_token_cuda,
+                        store.beam_slot_cuda,
+                        new_tokens,
+                        predecessor_beams,
+                        seq_slots,
+                        num_beams_cuda,
+                        self._max_beam_width,
+                    )
+                Fusions.apply_batched_occurrence_penalties(
+                    logits,
+                    counts_cuda,
+                    prefix_cuda,
+                    store.active_cuda,
+                    store.has_previous_token_cuda,
+                    new_tokens,
+                    seq_slots,
+                    offsets_cuda,
+                    num_steps_cuda,
+                    store.repetition_cuda,
+                    store.presence_cuda,
+                    store.frequency_cuda,
+                    num_beams_cuda,
+                    self._max_beam_width,
+                    not beam_engine,
+                )
+
     def _arm_pending_tokens(
         self, requests: list[LlmRequest], request_num_steps: torch.Tensor
     ) -> None:
@@ -775,7 +862,7 @@ def _apply_penalties_impl(
     * dims the caller marked dynamic must not be read back as concrete sizes, or
       dynamo specializes them and later batch shapes fall out of the graph.
 
-    Callers pass a private copy of ``logits``: see ``_apply_occurrence_penalties``.
+    Callers pass a private copy of ``logits``: see ``SpecWorkerBase._edit_target_logits``.
     """
     # Fold this step's earlier speculative positions into the counts each row sees.
     # Position k must be penalized against positions 0..k-1 of the SAME step, which
