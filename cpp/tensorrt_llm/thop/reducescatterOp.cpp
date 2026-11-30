@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/common/opUtils.h"
 #include "tensorrt_llm/runtime/torchUtils.h"
 #include "tensorrt_llm/runtime/utils/mpiUtils.h"
@@ -60,8 +61,9 @@ public:
         TLLM_LOG_TRACE("%s start for rank %d", __PRETTY_FUNCTION__, -1);
         mNcclComm = getComm(mGroup);
 #if NCCL_VERSION_CODE >= NCCL_VERSION(2, 29, 0)
+        static bool const enablePrefill = common::getBoolEnv("TRTLLM_ENABLE_PREFILL_REDUCESCATTER");
         constexpr size_t kMinGroupSize = 8;
-        if (mGroup.size() >= kMinGroupSize)
+        if (enablePrefill && mGroup.size() >= kMinGroupSize)
         {
             static std::map<std::set<int>, std::shared_ptr<ncclComm_t>> prefillComms;
             static std::mutex prefillMutex;
@@ -81,12 +83,14 @@ public:
                 constexpr int kTargetSmMajor = 10;
                 constexpr int kTargetSmMinor = 3;
                 constexpr int kMinRuntimeVersion = NCCL_VERSION(2, 31, 0);
+                constexpr int kMaxRuntimeVersionExclusive = NCCL_VERSION(2, 32, 0);
+                // TODO: Remove this tuning once the upstream NCCL ReduceScatter regression is fixed.
                 constexpr int kPrefillCtas = 64;
                 auto const* properties = at::cuda::getCurrentDeviceProperties();
                 int runtimeVersion = 0;
                 NCCLCHECK_THROW(ncclGetVersion(&runtimeVersion));
                 bool const locallyEligible = properties->major == kTargetSmMajor && properties->minor == kTargetSmMinor
-                    && runtimeVersion >= kMinRuntimeVersion;
+                    && runtimeVersion >= kMinRuntimeVersion && runtimeVersion < kMaxRuntimeVersionExclusive;
                 auto eligible = torch::full(
                     {1}, locallyEligible ? 1 : 0, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
                 NCCLCHECK_THROW(ncclAllReduce(eligible.data_ptr(), eligible.mutable_data_ptr(), 1, ncclInt32, ncclMin,
