@@ -39,6 +39,8 @@ from tensorrt_llm.visual_gen.args import (
 from ._worker_pool import run_distributed
 
 WORLD_SIZE = 2
+# Head size 64 enables the fused QK-norm/RoPE op; two heads per TP rank keep its per-head kernel.
+BF16_OVERRIDES = dict(num_attention_heads=4, attention_head_dim=64, axes_dims_rope=[16] * 4)
 # Head size 64 gives the NVFP4 GEMMs 128-wide inputs; the last single block stays BF16.
 NVFP4_OVERRIDES = dict(attention_head_dim=64, axes_dims_rope=[16] * 4, num_single_layers=3)
 # Collectives reorder BF16 sums, which NVFP4 activation quantization can amplify.
@@ -119,7 +121,7 @@ def test_parallel_pipeline_matches_single_gpu(
 ) -> None:
     if torch.cuda.device_count() < WORLD_SIZE:
         pytest.skip(f"Requires {WORLD_SIZE} CUDA GPUs, only {torch.cuda.device_count()} available")
-    overrides: dict[str, Any] = NVFP4_OVERRIDES if variant else {}
+    overrides: dict[str, Any] = NVFP4_OVERRIDES if variant else BF16_OVERRIDES
     weights = write_gpu_checkpoint(tmp_path, flow_map, num_layers=2, **overrides)
     if variant:
         config = gpu_transformer_config(flow_map, num_layers=2, **overrides)

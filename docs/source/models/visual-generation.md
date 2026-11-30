@@ -230,9 +230,19 @@ are not supported. See the
   `variants/<variant>/*`, then pass the local directory.
 - SOL-Attn is recommended with `tau: 1.0` and `disabled_until_timestep: 0.96`. It requires
   `parallel_config.ulysses_size: 1`.
+- VC-Attention is recommended with `vc_repair_budget: 0.005`; see
+  [VC-Attention](../features/visualgen-quantized-attention.md#vc-attention-in-the-trtllm-backend).
+- For tuned SOL-Attn and VC-Attention configs, see the
+  [FLUX 3 Image Klein blog](https://developer.nvidia.com/blog/speed-up-image-generation-with-flux-3-image-klein-on-nvidia-blackwell-gpus/).
+  Its commands target the `feat/flux3-image-klein` container; on main, remove
+  `compilation_config.modes` from its YAMLs.
 - The checkpoints ship only `modular_model_index.json`, so `trtllm-serve` needs
   `--visual_gen_args` or `--enable_visual_gen`.
 - 16-bit grayscale PNG references without alpha are clipped to 8 bits; rescale them first.
+- Each request takes one prompt and returns one image (`n` / `num_images_per_prompt` must be 1),
+  and requests are not dynamically batched.
+- Under Ulysses, `ulysses_size` must divide the output and total reference token counts (one
+  token per 16x16 pixels, after reference resizing).
 
 ## Optimizations
 
