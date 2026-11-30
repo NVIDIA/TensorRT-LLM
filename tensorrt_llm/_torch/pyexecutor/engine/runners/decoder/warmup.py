@@ -38,6 +38,7 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import (
 )
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import runtime_hooks_of
 from tensorrt_llm._torch.pyexecutor.sampler.ops.flashinfer import (
+    queue_sampling_module_build,
     warmup_sampling_module,
     warmup_topk_module,
 )
@@ -376,7 +377,11 @@ class DecoderWarmup:
         They supply the largest shapes: each op the forwards reach sweeps its own shapes
         down from them, and an op that tunes queues the builds its tuning will time.
         Every rank calls it. Its requests are released and its workspaces freed.
+
+        First it queues the build of the sampling kernels the warmup's sampling module prewarm
+        loads, which, like that prewarm, needs no forward.
         """
+        queue_sampling_module_build()
         kv_cache_manager = resource_manager.get_resource_manager(
             ResourceManagerType.KV_CACHE_MANAGER
         )
