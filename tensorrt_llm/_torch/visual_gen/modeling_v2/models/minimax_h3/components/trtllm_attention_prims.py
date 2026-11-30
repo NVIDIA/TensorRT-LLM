@@ -13,8 +13,8 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import (
     BaseQuantAttentionConfig,
     QuantAttentionConfig,
-    SageAttentionConfig,
-    VCAttentionConfig,
+    SageQuantAttentionConfig,
+    VCQuantAttentionConfig,
 )
 
 from ....catalog.attention.prims_dense_attention import prims_dense_attention, vc_token_permutation
@@ -71,7 +71,7 @@ class H3PrimTS:
         self.smooth_v_plan = sparse in enabled and (
             not self.fallback_enabled or enabled.index(sparse) < enabled.index(fallback)
         )
-        if isinstance(recipe, VCAttentionConfig) and not self._has_prims("prims_ts"):
+        if isinstance(recipe, VCQuantAttentionConfig) and not self._has_prims("prims_ts"):
             raise RuntimeError(
                 "VC attention requires an available dense PrimTS provider (TLLM_FMHA_LIBS=+prims_ts)."
             )
@@ -114,12 +114,12 @@ class H3PrimTS:
                 raise RuntimeError(
                     "H3 sparse attention requires an available PrimTS block-sparse FMHA library."
                 )
-            if isinstance(recipe, VCAttentionConfig):
+            if isinstance(recipe, VCQuantAttentionConfig):
                 raise ValueError("VC-Attention requires a dense attention plan.")
             return self._block_sparse(q, k, v, routes)
         if recipe is None:
             return None
-        if not isinstance(recipe, SageAttentionConfig):
+        if not isinstance(recipe, SageQuantAttentionConfig):
             if not self.dense_explicitly_enabled or not self._has_prims("prims_ts"):
                 raise RuntimeError(
                     "The per-tensor FP8 recipe requires an available dense PrimTS provider (TLLM_FMHA_LIBS=+prims_ts)."
@@ -146,7 +146,7 @@ class H3PrimTS:
     def _block_sparse(self, q, k, v, routes):
         recipe = self.recipe
         quantization = None
-        if isinstance(recipe, SageAttentionConfig):
+        if isinstance(recipe, SageQuantAttentionConfig):
             quantization = PrimsSageQuantization(
                 qk_dtype=torch.int8 if recipe.qk_dtype == "int8" else torch.float8_e4m3fn,
                 q_block_size=recipe.q_block_size,
@@ -168,7 +168,7 @@ class H3PrimTS:
     def _dense_fp8(self, q, k, v):
         recipe = self.recipe
         vc = {}
-        if isinstance(recipe, VCAttentionConfig):
+        if isinstance(recipe, VCQuantAttentionConfig):
             if recipe.repair_budget:
                 vc["vc_repair_budget"] = recipe.repair_budget
             else:

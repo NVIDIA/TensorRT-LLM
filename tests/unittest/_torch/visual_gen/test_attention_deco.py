@@ -19,10 +19,8 @@ and fails it when the kernel package does not import.
 """
 
 import importlib
-import inspect
 import itertools
 import multiprocessing
-from typing import Callable
 
 import pytest
 import torch
@@ -45,9 +43,9 @@ from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention.ru
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
     BaseQuantAttentionConfig,
-    DeCoAttentionConfig,
+    DeCoQuantAttentionConfig,
     QuantAttentionConfig,
-    VCAttentionConfig,
+    VCQuantAttentionConfig,
 )
 
 HEAD_DIM = 128
@@ -72,34 +70,6 @@ def kernel_calls(monkeypatch: pytest.MonkeyPatch) -> list:
 
 
 @pytest.fixture
-def kernel_ranks(monkeypatch: pytest.MonkeyPatch) -> list:
-    """The ``rank`` the backend passes to the kernels' ``sample_rows``, ``workspace_size`` and
-    ``prepare`` during the test, in call order."""
-    ranks: list = []
-    package = deco_backend.deco_attention
-
-    def spied(fn: Callable, signature: inspect.Signature) -> Callable:
-        def spy(*args, **kwargs):
-            # The rank the caller passed; None when it left the kernel default to apply.
-            ranks.append(signature.bind(*args, **kwargs).arguments.get("rank"))
-            return fn(*args, **kwargs)
-
-        return spy
-
-    # The signatures of the kernel functions themselves: another fixture may have wrapped the
-    # package attributes in (*args, **kwargs) spies already.
-    for name, original in (
-        ("sample_rows", deco_attention.inputs.sample_rows),
-        ("workspace_size", deco_attention.api.workspace_size),
-        ("prepare", deco_attention.api.prepare),
-    ):
-        monkeypatch.setattr(
-            package, name, spied(getattr(package, name), inspect.signature(original))
-        )
-    return ranks
-
-
-@pytest.fixture
 def kernel_inputs(monkeypatch: pytest.MonkeyPatch) -> list:
     """The ``(rows, valid_seq_lens)`` of the calls of the kernels' ``prepare`` during the test,
     newest last."""
@@ -121,7 +91,7 @@ def _kernels_serve_short_calls(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(deco_backend, "MIN_SEQ_LEN", 1)
 
 
-def _backend(num_heads: int, recipe: DeCoAttentionConfig) -> DeCoAttention:
+def _backend(num_heads: int, recipe: DeCoQuantAttentionConfig) -> DeCoAttention:
     """A DeCo layer from the factory."""
     attn = create_attention(
         backend="CUTEDSL",
@@ -236,7 +206,7 @@ def test_deco_selection(deco_recipe) -> None:
     plain = QuantAttentionConfig(qk_dtype="nvfp4")
     assert get_quant_algorithm(None) is None and get_quant_algorithm(plain) == "default"
     assert get_quant_algorithm(deco_recipe()) == "deco_attention"
-    assert get_quant_algorithm(VCAttentionConfig()) == "vc_attention"
+    assert get_quant_algorithm(VCQuantAttentionConfig()) == "vc_attention"
     assert get_visual_gen_attention_backend("CUTEDSL") is CuTeDSLAttention
     assert (
         get_visual_gen_attention_backend("CUTEDSL", quant_algorithm="deco_attention")
@@ -317,25 +287,16 @@ def test_deco_cross_attention_layers_run_on_vanilla(require_deco_kernels, deco_r
 
 
 def test_deco_layer_construction(require_deco_kernels, deco_recipe, kernel_calls: list) -> None:
-    """A layer needs a DeCoAttentionConfig with a kernel on this GPU (NVFP4 PV: SM120 only; 64
-    compensation channels: SM107 only). A layer whose head dimension or K/V head count the
-    kernels do not take is built and runs all its calls on VANILLA."""
+    """A layer needs a DeCoQuantAttentionConfig with a kernel on this GPU (NVFP4 PV: SM120
+    only). A layer whose head dimension or K/V head count the kernels do not take is built and
+    runs all its calls on VANILLA."""
     device = require_deco_kernels()
     args = dict(num_heads=4, head_dim=HEAD_DIM, quant_attention_config=deco_recipe())
-    with pytest.raises(ValueError, match="needs a DeCoAttentionConfig"):
+    with pytest.raises(ValueError, match="needs a DeCoQuantAttentionConfig"):
         DeCoAttention(**{**args, "quant_attention_config": QuantAttentionConfig(qk_dtype="nvfp4")})
     if "nvfp4" not in deco_backend.supported_v_dtypes():
         with pytest.raises(ValueError, match="no kernel for v_dtype='nvfp4'"):
             DeCoAttention(**{**args, "quant_attention_config": deco_recipe("nvfp4")})
-    # Rank 64 needs the K = 128 NVFP4 MMA of SM107.
-    offers_rank64 = torch.cuda.get_device_capability() == (10, 7)
-    assert (64 in deco_backend.deco_attention.ranks()) == offers_rank64
-    wide = {**args, "quant_attention_config": deco_recipe(qk_comp_rank=64)}
-    if offers_rank64:
-        assert DeCoAttention(**wide).quant_attention_config.qk_comp_rank == 64
-    else:
-        with pytest.raises(ValueError, match="no kernel for qk_comp_rank=64"):
-            DeCoAttention(**wide)
 
     for geometry in ({"head_dim": 64}, {"num_kv_heads": 2}):
         attn = DeCoAttention(**{**args, **geometry})
@@ -780,30 +741,25 @@ def test_deco_delegates_short_calls(
     assert kernel_calls == [(1, MIN_SEQ_LEN, num_heads, 128)]
 
 
-@pytest.mark.parametrize("qk_comp_rank", [32, 64])
 def test_deco_token_tags_draw_the_basis_rows_by_modality(
-    require_deco_kernels, deco_recipe, kernel_inputs: list, kernel_ranks: list, qk_comp_rank: int
+    require_deco_kernels, deco_recipe, kernel_inputs: list
 ) -> None:
     """With the token tags of a packed sequence the preparation takes half of its rows from the
     text and audio tokens and none from the padding. The rows are drawn on the device, the same
     for the same tags, and kept while the tags tensor stays as it is; with a mask they come from
-    the tokens of the mask. The rank of the config reaches the draw, the workspace and the
-    preparation."""
+    the tokens of the mask."""
     device = require_deco_kernels()
-    if qk_comp_rank == 64 and torch.cuda.get_device_capability() != (10, 7):
-        pytest.skip("Rank 64 has a kernel on SM107 only.")
     batch_size, seq_len, num_heads = 1, 4096, 2
     q, k, v = _random_qkv(batch_size, seq_len, num_heads, device, q_scale=4.0)
     token_tags = torch.zeros(seq_len, dtype=torch.int32, device=device)
     token_tags[:100] = 1  # text
     token_tags[100:160] = 2  # audio
     token_tags[-8:] = -1  # padding
-    num_rows = deco_attention.inputs.sample_count(seq_len, qk_comp_rank)
-    attn = _backend(num_heads, deco_recipe(qk_comp_rank=qk_comp_rank))
+    num_rows = deco_attention.inputs.sample_count(seq_len)
+    attn = _backend(num_heads, deco_recipe())
 
     out = attn.forward(q, k, v, token_tags=token_tags)
 
-    assert kernel_ranks == [qk_comp_rank] * 3
     rows, valid_seq_lens = kernel_inputs[-1]
     assert valid_seq_lens is None and rows.shape == (num_rows,)
     drawn = token_tags[rows.long()]
@@ -811,7 +767,7 @@ def test_deco_token_tags_draw_the_basis_rows_by_modality(
     assert int((drawn > 0).sum()) == num_rows // 2
 
     # The kernels give the same output for these rows, and another one for their own draw.
-    assert torch.equal(out, _kernels(q, k, v, rows=rows, rank=qk_comp_rank))
+    assert torch.equal(out, _kernels(q, k, v, rows=rows))
     assert not torch.equal(out, attn.forward(q, k, v))
 
     # The same tags in another tensor give the same rows, in inference mode as well.
@@ -835,7 +791,7 @@ def test_deco_token_tags_draw_the_basis_rows_by_modality(
     # with fewer tokens than the draw repeat them; a sequence of padding draws row 0.
     mostly_text = torch.ones(seq_len, dtype=torch.int32, device=device)
     mostly_text[:5] = 0
-    draw = deco_attention.sample_rows(seq_len, device, mostly_text, qk_comp_rank)
+    draw = deco_attention.sample_rows(seq_len, device, mostly_text)
     assert draw.unique().numel() == num_rows
     assert int((mostly_text[draw.long()] == 0).sum()) == 5
     few_tokens = torch.full((seq_len,), -1, dtype=torch.int32, device=device)
@@ -843,24 +799,21 @@ def test_deco_token_tags_draw_the_basis_rows_by_modality(
     assert torch.isfinite(attn.forward(q, k, v, token_tags=few_tokens)).all()
     assert kernel_inputs[-1][0].unique().tolist() == list(range(50))
     padding = torch.full((seq_len,), -1, dtype=torch.int32, device=device)
-    draw = deco_attention.sample_rows(seq_len, device, padding, qk_comp_rank)
+    draw = deco_attention.sample_rows(seq_len, device, padding)
     assert draw.numel() == num_rows and not draw.any()
 
     # The preparation takes a draw of fewer rows than twice its rank and rejects an empty one.
     lens = torch.tensor([seq_len], dtype=torch.int32, device=device)
     for short, valid_seq_lens in ((rows[:16], None), (rows[:16][None], lens)):
-        out_short = _kernels(q, k, v, rows=short, valid_seq_lens=valid_seq_lens, rank=qk_comp_rank)
+        out_short = _kernels(q, k, v, rows=short, valid_seq_lens=valid_seq_lens)
         assert torch.isfinite(out_short).all()
     with pytest.raises(ValueError, match="at least one token"):
-        _kernels(q, k, v, rows=rows[:0], rank=qk_comp_rank)
+        _kernels(q, k, v, rows=rows[:0])
 
     # A row outside the sequence stands for its nearest token.
     beyond, last = rows.clone(), rows.clone()
     beyond[0], last[0] = seq_len + 5, seq_len - 1
-    assert torch.equal(
-        _kernels(q, k, v, rows=beyond, rank=qk_comp_rank),
-        _kernels(q, k, v, rows=last, rank=qk_comp_rank),
-    )
+    assert torch.equal(_kernels(q, k, v, rows=beyond), _kernels(q, k, v, rows=last))
 
     # With a mask the rows come from the tokens of the mask.
     text_last = torch.zeros(seq_len, dtype=torch.int32, device=device)

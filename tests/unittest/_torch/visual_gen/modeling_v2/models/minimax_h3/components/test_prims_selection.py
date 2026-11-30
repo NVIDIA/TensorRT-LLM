@@ -15,10 +15,10 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.den
 )
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
-    DeCoAttentionConfig,
+    DeCoQuantAttentionConfig,
     QuantAttentionConfig,
-    SageAttentionConfig,
-    VCAttentionConfig,
+    SageQuantAttentionConfig,
+    VCQuantAttentionConfig,
 )
 
 pytestmark = pytest.mark.cpu_only
@@ -47,12 +47,14 @@ def test_sparse_only_admission_for_fp8_and_vc(monkeypatch):
     monkeypatch.setattr(FMHA_LIBS["prims_ts_block_sparse"], "is_available", staticmethod(available))
     prims.H3PrimTS(None, {})
     with pytest.raises(RuntimeError, match="VC attention requires an available dense PrimTS"):
-        prims.H3PrimTS(VCAttentionConfig(qk_dtype="bf16", v_dtype="fp8"), {})
+        prims.H3PrimTS(VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"), {})
     assert not probes
     prims.H3PrimTS(QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"), {})
     assert probes == [False]
     # V2 has no DeCo-Attention path; the recipe is refused when the attention is built.
-    attention = AttentionConfig(backend="CUTEDSL", quant_attention_config=DeCoAttentionConfig())
+    attention = AttentionConfig(
+        backend="CUTEDSL", quant_attention_config=DeCoQuantAttentionConfig()
+    )
     with pytest.raises(NotImplementedError, match="deco_attention"):
         H3DenseAttention(SimpleNamespace(attention=attention), "CUTEDSL", 8, 128, 0, None)
 
@@ -87,7 +89,9 @@ def test_h3_dense_prims_policy(monkeypatch, prims_available, value, explicit_den
 
 def test_routed_sage_passes_quantization_recipe(monkeypatch, prims_available):
     monkeypatch.setenv("TLLM_FMHA_LIBS", "prims_ts_block_sparse")
-    recipe = SageAttentionConfig(qk_dtype="fp8", v_dtype="fp8", q_block_size=1, k_block_size=16)
+    recipe = SageQuantAttentionConfig(
+        qk_dtype="fp8", v_dtype="fp8", q_block_size=1, k_block_size=16
+    )
     impl = prims.H3PrimTS(recipe, {})
     q = torch.empty(1, 128, 1, 128, dtype=torch.bfloat16)
     routes = prims.PrimsRoutes(
@@ -108,7 +112,7 @@ def test_routed_sage_passes_quantization_recipe(monkeypatch, prims_available):
 
 def test_optional_sage_plan_fallback(monkeypatch, prims_available):
     monkeypatch.setenv("TLLM_FMHA_LIBS", "prims_ts_block_sparse,fallback")
-    recipe = SageAttentionConfig(
+    recipe = SageQuantAttentionConfig(
         qk_dtype="fp8",
         v_dtype="fp8",
         q_block_size=1,
@@ -144,7 +148,7 @@ def test_vc_denoising_schedule(monkeypatch, prims_available, steps):
     )
 
     monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
-    recipe = VCAttentionConfig(qk_dtype="bf16", v_dtype="fp8")
+    recipe = VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8")
     state = {}
     impl = prims.H3PrimTS(recipe, state)
     reference = provider.VCAttentionPreprocessor()

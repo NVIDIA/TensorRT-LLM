@@ -71,7 +71,7 @@ def test_batching_quantization_eligibility(
 
 @pytest.mark.parametrize("pipeline_cls", [FluxPipeline, Flux2Pipeline])
 @pytest.mark.parametrize(
-    "backend,qk_dtype,v_dtype,v_scale,expected",
+    "backend,qk_dtype,v_dtype,v_scale_granularity,expected",
     [
         ("CUDNN", None, None, "per_tensor", True),
         ("CUDNN", "fp8", "fp8", "per_tensor", False),
@@ -95,7 +95,7 @@ def test_batching_attention_quantization_eligibility(
     backend: str,
     qk_dtype: str | None,
     v_dtype: str | None,
-    v_scale: str,
+    v_scale_granularity: str,
     expected: bool,
 ) -> None:
     pipeline = pipeline_cls.__new__(pipeline_cls)
@@ -106,7 +106,11 @@ def test_batching_attention_quantization_eligibility(
         attention=AttentionConfig(
             backend=backend,
             quant_attention_config=(
-                {"qk_dtype": qk_dtype, "v_dtype": v_dtype, "v_scale": v_scale}
+                {
+                    "qk_dtype": qk_dtype,
+                    "v_dtype": v_dtype,
+                    "v_scale_granularity": v_scale_granularity,
+                }
                 if qk_dtype is not None
                 else None
             ),

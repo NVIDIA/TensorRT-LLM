@@ -22,7 +22,7 @@ import torch.nn as nn
 from tensorrt_llm._torch.attention.backends.sparse.timestep_phase import graph_phase_for_timestep
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.token_order import require_native_token_order
-from tensorrt_llm.visual_gen.args import VCAttentionConfig
+from tensorrt_llm.visual_gen.args import VCQuantAttentionConfig
 from tensorrt_llm.visual_gen.sparse_attention import BaseSparseAttentionConfig
 
 if TYPE_CHECKING:
@@ -102,7 +102,7 @@ class BaseDiffusionModel(nn.Module):
         the shared registrations.
         """
         quant_config = self.model_config.attention.quant_attention_config
-        if isinstance(quant_config, VCAttentionConfig) and not quant_config.repair_budget:
+        if isinstance(quant_config, VCQuantAttentionConfig) and not quant_config.repair_budget:
             from tensorrt_llm._torch.visual_gen.attention.backends.trtllm import vc_smooth_phase
 
             # The tile-mean VC-Attention recipe switches its V-Smooth path by

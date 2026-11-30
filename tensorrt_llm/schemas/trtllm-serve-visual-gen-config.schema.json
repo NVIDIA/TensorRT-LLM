@@ -28,19 +28,19 @@
                   "$ref": "#/$defs/QuantAttentionConfig"
                 },
                 {
-                  "$ref": "#/$defs/SageAttentionConfig",
+                  "$ref": "#/$defs/SageQuantAttentionConfig",
                   "required": [
                     "algorithm"
                   ]
                 },
                 {
-                  "$ref": "#/$defs/VCAttentionConfig",
+                  "$ref": "#/$defs/VCQuantAttentionConfig",
                   "required": [
                     "algorithm"
                   ]
                 },
                 {
-                  "$ref": "#/$defs/DeCoAttentionConfig",
+                  "$ref": "#/$defs/DeCoQuantAttentionConfig",
                   "required": [
                     "algorithm"
                   ]
@@ -386,9 +386,9 @@
       "title": "CudaGraphConfig",
       "type": "object"
     },
-    "DeCoAttentionConfig": {
+    "DeCoQuantAttentionConfig": {
       "additionalProperties": false,
-      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nnvfp4 Q/K are Hadamard-rotated and carry compensation channels for the first-order\nquantization error of the scores; V is smoothed over blocks of keys and quantized to fp8,\nor to nvfp4 on SM120. The recipe sets every scaling granularity itself, so the config\nnames only the element formats and the rank of the compensation.",
+      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nnvfp4 Q/K are Hadamard-rotated and carry compensation channels for the first-order\nquantization error of the scores; V is smoothed over blocks of keys and quantized to fp8,\nor to nvfp4 on SM120. The recipe sets every scaling granularity itself, so the config\nnames only the element formats.",
       "properties": {
         "algorithm": {
           "const": "deco_attention",
@@ -397,17 +397,6 @@
           "status": "prototype",
           "title": "Algorithm",
           "type": "string"
-        },
-        "qk_comp_rank": {
-          "default": 32,
-          "description": "Rank of the compensation per head: the number of directions along which the quantization error of the scores of Q and of K is compensated, each a compensation channel of Q and of K. The default 32 runs on every GPU with the kernels; 64 is an option on SM107 only. The backend rejects a rank the GPU does not offer when the model is built.",
-          "enum": [
-            32,
-            64
-          ],
-          "status": "prototype",
-          "title": "Qk Comp Rank",
-          "type": "integer"
         },
         "qk_dtype": {
           "const": "nvfp4",
@@ -429,7 +418,7 @@
           "type": "string"
         }
       },
-      "title": "DeCoAttentionConfig",
+      "title": "DeCoQuantAttentionConfig",
       "type": "object"
     },
     "ParallelConfig": {
@@ -618,7 +607,7 @@
           "title": "V Dtype",
           "type": "string"
         },
-        "v_scale": {
+        "v_scale_granularity": {
           "default": "per_tensor",
           "description": "Granularity of the V scale. per_tensor uses one V scale; per_channel one scale per head and channel. Only the mxfp8 and nvfp4 Q/K recipes of the CUTEDSL backend take per_channel; the other recipes fix their V scale.",
           "enum": [
@@ -626,7 +615,7 @@
             "per_channel"
           ],
           "status": "prototype",
-          "title": "V Scale",
+          "title": "V Scale Granularity",
           "type": "string"
         }
       },
@@ -824,9 +813,9 @@
       "title": "RuntimeLoRAConfig",
       "type": "object"
     },
-    "SageAttentionConfig": {
+    "SageQuantAttentionConfig": {
       "additionalProperties": false,
-      "description": "SageAttention recipe of the TRTLLM backend (``algorithm: sage_attention``).\n\nQ/K are quantized to int8 or fp8 with one scale per token block per head, V to fp8 with\none scale per head and channel. Supported on Hopper (SM90) and Blackwell (SM100, SM103),\nwith a recipe table per architecture; the defaults are the SM100 int8 recipe with block\nsizes (1, 16).",
+      "description": "SageAttention recipe of the TRTLLM backend (``algorithm: sage_attention``).\n\nQ/K are quantized to int8 or fp8 with one scale per token block per head, V to fp8 with\none scale per head and channel. Supported on Hopper (SM90) and Blackwell (SM100, SM103),\nwith a recipe table per architecture. A format or block size left unset takes the\nrecommended recipe of the GPU: int8 with block sizes (2, 16) on SM90, int8 with (1, 16)\non SM100, fp8 with (1, 16) on SM103.",
       "properties": {
         "algorithm": {
           "const": "sage_attention",
@@ -837,31 +826,52 @@
           "type": "string"
         },
         "k_block_size": {
-          "default": 16,
-          "description": "Number of K tokens per quantization block.",
-          "minimum": 1,
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Number of K tokens per quantization block. Unset, that of the GPU's recipe.",
           "status": "prototype",
-          "title": "K Block Size",
-          "type": "integer"
+          "title": "K Block Size"
         },
         "q_block_size": {
-          "default": 1,
-          "description": "Number of Q tokens per quantization block.",
-          "minimum": 1,
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Number of Q tokens per quantization block. Unset, that of the GPU's recipe.",
           "status": "prototype",
-          "title": "Q Block Size",
-          "type": "integer"
+          "title": "Q Block Size"
         },
         "qk_dtype": {
-          "default": "int8",
-          "description": "Q/K quantization format. int8 and fp8 use 8-bit integer and floating-point element formats with one scale per token block.",
-          "enum": [
-            "int8",
-            "fp8"
+          "anyOf": [
+            {
+              "enum": [
+                "int8",
+                "fp8"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
           ],
+          "default": null,
+          "description": "Q/K quantization format. int8 and fp8 use 8-bit integer and floating-point element formats with one scale per token block. Unset, the recommended format of the GPU.",
           "status": "prototype",
-          "title": "Qk Dtype",
-          "type": "string"
+          "title": "Qk Dtype"
         },
         "smooth_k": {
           "default": false,
@@ -886,7 +896,7 @@
           "type": "string"
         }
       },
-      "title": "SageAttentionConfig",
+      "title": "SageQuantAttentionConfig",
       "type": "object"
     },
     "SeaCacheConfig": {
@@ -1170,7 +1180,7 @@
       "title": "VAEConfig",
       "type": "object"
     },
-    "VCAttentionConfig": {
+    "VCQuantAttentionConfig": {
       "additionalProperties": false,
       "description": "VC-Attention recipe of the TRTLLM backend (``algorithm: vc_attention``).\n\nV is stored as E4M3 residuals around 128-token tile means with one scale per channel;\nfp8 Q/K are Hadamard-rotated with one scale per 128 tokens. The recipe fixes these\ngranularities, so the config names only the element formats. Requires\nTLLM_FMHA_LIBS=+prims_ts.",
       "properties": {
@@ -1211,7 +1221,7 @@
           "type": "string"
         }
       },
-      "title": "VCAttentionConfig",
+      "title": "VCQuantAttentionConfig",
       "type": "object"
     },
     "VideoSparseAttentionConfig": {

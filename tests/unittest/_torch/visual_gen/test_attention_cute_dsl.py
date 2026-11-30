@@ -225,12 +225,12 @@ def test_cute_dsl_fmha_context_forward(
         pytest.param(4, 2, id="gqa"),
     ],
 )
-@pytest.mark.parametrize("v_scale", ["per_tensor", "per_channel"])
+@pytest.mark.parametrize("v_scale_granularity", ["per_tensor", "per_channel"])
 def test_cute_dsl_fmha_blockscaled_forward(
     batch_size: int,
     seq_len_q: int,
     seq_len_kv: int,
-    v_scale: str,
+    v_scale_granularity: str,
     is_causal: bool,
     qk_sf_vec: int,
     qk_cutlass_dtype_name: str,
@@ -291,7 +291,7 @@ def test_cute_dsl_fmha_blockscaled_forward(
     q_q, q_sf, scale_q = _quantize_blockscaled_one(q_bf16, qk_sf_vec)
     k_q, k_sf, scale_k = _quantize_blockscaled_one(k_bf16, qk_sf_vec)
     v_q, scale_v, scale_v_channels = _quantize_fp8(
-        v_bf16, per_head_channel=v_scale == "per_channel"
+        v_bf16, per_head_channel=v_scale_granularity == "per_channel"
     )
     qk_cutlass_dtype = getattr(cutlass, qk_cutlass_dtype_name)
 

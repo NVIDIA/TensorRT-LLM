@@ -216,7 +216,7 @@ def _assert_resolved_single_device_feature_config(
         assert quant_attention_config is not None
         assert quant_attention_config.qk_dtype == "fp8"
         assert quant_attention_config.v_dtype == "fp8"
-        assert quant_attention_config.v_scale == "per_tensor"
+        assert quant_attention_config.v_scale_granularity == "per_tensor"
     else:
         assert quant_attention_config is None
     assert config.attention.sparse_attention_config is None

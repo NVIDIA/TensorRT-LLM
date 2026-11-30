@@ -38,7 +38,7 @@ from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
     BaseQuantAttentionConfig,
     QuantAttentionConfig,
-    SageAttentionConfig,
+    SageQuantAttentionConfig,
     VideoSparseAttentionConfig,
 )
 
@@ -447,7 +447,7 @@ def test_sage_attention_self_attention(qk_dtype: str, batch_size: int, seq_len: 
     print(f"Config: B={batch_size}, S={seq_len}, H={hidden_size}, heads={num_heads}, D={head_dim}")
     print(f"Device: {device}, dtype: {dtype}")
 
-    quant_cfg = SageAttentionConfig(
+    quant_cfg = SageQuantAttentionConfig(
         qk_dtype=qk_dtype,
         q_block_size=1,
         k_block_size=16 if qk_dtype == "int8" else 1,

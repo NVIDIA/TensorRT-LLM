@@ -78,7 +78,7 @@ def get_visual_gen_attention_backend(
         - "FA4": Flash Attention 4; provides higher speedup on Blackwell GPUs (sm100)
                  Requires flash-attn package with cute interface
         - "CUTEDSL": CuTe DSL kernels: dense/SkipSoftmax FMHA, VSA or SOL depending on
-                     ``sparse_algorithm``. A DeCoAttentionConfig as quant_attention_config
+                     ``sparse_algorithm``. A DeCoQuantAttentionConfig as quant_attention_config
                      selects DeCo-Attention (NVFP4 Q/K, FP8 or NVFP4 PV).
         - "CUDNN": cuDNN fused SDPA. Unquantized by default; quant_attention_config
                    selects per-tensor FP8 or block-scaled MXFP8 (Blackwell).

@@ -340,7 +340,7 @@ def schemas(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
                     "quant_attention_config": {
                         "algorithm": "default",
                         "qk_dtype": "mxfp8",
-                        "v_scale": "per_channel",
+                        "v_scale_granularity": "per_channel",
                     },
                 }
             },
@@ -359,7 +359,6 @@ def schemas(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
                     "quant_attention_config": {
                         "algorithm": "deco_attention",
                         "v_dtype": "nvfp4",
-                        "qk_comp_rank": 64,
                     },
                 }
             },
@@ -402,15 +401,6 @@ def schemas(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
             generator.VISUAL_GEN_SCHEMA,
             {
                 "attention_config": {
-                    "quant_attention_config": {"algorithm": "deco_attention", "qk_comp_rank": 48}
-                }
-            },
-            False,
-        ),
-        (
-            generator.VISUAL_GEN_SCHEMA,
-            {
-                "attention_config": {
                     "quant_attention_config": {"algorithm": "deco_attention", "qk_dtype": "fp8"}
                 }
             },
@@ -432,11 +422,6 @@ def schemas(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
                     "quant_attention_config": {"algorithm": "vc_attention", "repair_budget": 1.0}
                 }
             },
-            False,
-        ),
-        (
-            generator.VISUAL_GEN_SCHEMA,
-            {"attention_config": {"quant_attention_config": {"qk_comp_rank": 32}}},
             False,
         ),
         (

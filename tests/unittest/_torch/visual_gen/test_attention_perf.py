@@ -60,7 +60,7 @@ from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
     BaseQuantAttentionConfig,
     QuantAttentionConfig,
-    SageAttentionConfig,
+    SageQuantAttentionConfig,
     VideoSparseAttentionConfig,
 )
 
@@ -1272,11 +1272,11 @@ _sm100_only = pytest.mark.skipif(
 
 # All five supported SageAttention (qk_dtype, v_dtype, (q_block_size, k_block_size)) recipes.
 _QUANT_CONFIGS = [
-    SageAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=1),
-    SageAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=4),
-    SageAttentionConfig(qk_dtype="int8", q_block_size=1, k_block_size=1),
-    SageAttentionConfig(qk_dtype="int8", q_block_size=1, k_block_size=4),
-    SageAttentionConfig(qk_dtype="int8", q_block_size=1, k_block_size=16),
+    SageQuantAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=1),
+    SageQuantAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=4),
+    SageQuantAttentionConfig(qk_dtype="int8", q_block_size=1, k_block_size=1),
+    SageQuantAttentionConfig(qk_dtype="int8", q_block_size=1, k_block_size=4),
+    SageQuantAttentionConfig(qk_dtype="int8", q_block_size=1, k_block_size=16),
 ]
 
 # Human-readable labels for the five configs.

@@ -32,8 +32,8 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.visual_gen.args import (
     BaseQuantAttentionConfig,
     QuantAttentionConfig,
-    SageAttentionConfig,
-    VCAttentionConfig,
+    SageQuantAttentionConfig,
+    VCQuantAttentionConfig,
 )
 
 if TYPE_CHECKING:
@@ -375,9 +375,10 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
     - Fused QKV requirement for TRTLLM kernel (used when no quant_attention_config is provided)
     - Metadata creation and preparation
     - No KV cache operation
-    - SageAttention per-block QKV quantization (a SageAttentionConfig as quant_attention_config, requires unfused QKV)
+    - SageAttention per-block QKV quantization (a SageQuantAttentionConfig as quant_attention_config,
+      requires unfused QKV)
     - PrimTS per-tensor FP8 recipes (a QuantAttentionConfig as quant_attention_config, requires unfused QKV)
-    - VC-Attention recipes (a VCAttentionConfig as quant_attention_config, requires unfused QKV)
+    - VC-Attention recipes (a VCQuantAttentionConfig as quant_attention_config, requires unfused QKV)
     - Separate-QKV forwarding for generic block-sparse attention and backends that reject fused QKV
     """
 
@@ -432,7 +433,7 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         # The K/V shapes the runner prepared, and the one the eager preprocessor holds.
         self._vc_graph_shapes: set[tuple[int, int, int]] = set()
         self._vc_shape: Optional[tuple[int, int, int]] = None
-        if isinstance(quant_attention_config, VCAttentionConfig):
+        if isinstance(quant_attention_config, VCQuantAttentionConfig):
             if sparse_params is not None:
                 raise ValueError("VC-Attention does not compose with sparse attention.")
             if not any(fmha.supports_vc_attention for fmha in self._fmha_manager.fmha_libs):
@@ -769,14 +770,14 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         if use_separate_qkv:
             q, k, v = self._compact_qkv(q, k, v, batch_size, seq_len, kv_seq_len)
             quant_cfg = self.quant_attention_config
-            if isinstance(quant_cfg, VCAttentionConfig):
+            if isinstance(quant_cfg, VCQuantAttentionConfig):
                 quantization_kwargs = {
                     "vc_attention": True,
                     "vc_operands": self._vc_operands(
                         q, k, v, batch_size, seq_len, kv_seq_len, timestep, grouped_tokens
                     ),
                 }
-            elif isinstance(quant_cfg, SageAttentionConfig):
+            elif isinstance(quant_cfg, SageQuantAttentionConfig):
                 quantization_kwargs = {
                     "sage_attn_num_elts_per_blk_q": quant_cfg.q_block_size,
                     "sage_attn_num_elts_per_blk_k": quant_cfg.k_block_size,
