@@ -191,6 +191,21 @@ test('reuse accepts a full unedited SUCCESS and links its source on current head
   assert.equal(calls.lists, 2);
 });
 
+test('maintenance-reduced SUCCESS blocks reuse of an older full PASS', async () => {
+  const reduced = ciComment(2);
+  reduced.body += '\n⚠️ **Resource Maintenance — Test Coverage Reduced:**\n\n' +
+    '<b>Affected stages:</b><br/>GB200-4_GPUs-PyTorch-1\n';
+  const { calls, args } = reuseFixture({ comments: [ciComment(1), reduced] });
+  await handleCommand(args);
+  assert.equal(calls.failures.length, 1);
+  assert.match(calls.failures[0], /partial and cannot be reused/);
+  assert.ok(calls.failures[0].includes(reduced.html_url));
+  assert.deepEqual(calls.statuses.map((s) => s.state), ['pending', 'failure']);
+  assert.equal(calls.graphql, 0);
+  assert.equal(calls.comments.length, 1);
+  assert.match(calls.comments[0].body, /^Cannot reuse CI:/);
+});
+
 for (const [name, options] of [
   ['no CI result', { comments: [] }],
   ['wrapper SUCCESS does not mask L0 FAILURE', { comments: [ciComment(1, { status: 'FAILURE' })] }],
