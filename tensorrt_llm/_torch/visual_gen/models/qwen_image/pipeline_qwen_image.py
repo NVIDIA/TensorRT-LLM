@@ -17,13 +17,34 @@ from typing import List, Optional, Tuple, Union
 
 import numpy as np
 import torch
+import torch.distributed as dist
+from torch.distributed import ProcessGroup
 
+from tensorrt_llm._torch.visual_gen.batching import BatchInfo, randn_tensor_for_batch
+from tensorrt_llm._torch.visual_gen.cache.teacache import (
+    ExtractorConfig,
+    register_extractor_from_config,
+)
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent, register_pipeline
+from tensorrt_llm._torch.visual_gen.utils import make_noise_generator
 from tensorrt_llm.logger import logger
 
+from .request_batch import QwenImageBatchLayout, collate_prompt_encodings
 from .transformer_qwen_image import QwenImageTransformer2DModel
+
+# TeaCache polynomial coefficients for Qwen-Image.
+# Reference: https://github.com/vllm-project/vllm-omni/blob/main/vllm_omni/diffusion/cache/teacache/config.py#L30
+QWEN_IMAGE_TEACACHE_COEFFICIENTS = {
+    "qwen": [
+        -4.50000000e02,
+        2.80000000e02,
+        -4.50000000e01,
+        3.20000000e00,
+        -2.00000000e-02,
+    ],
+}
 
 # ``self.prompt_template_encode`` from diffusers.QwenImagePipeline.
 _PROMPT_TEMPLATE = (
@@ -84,10 +105,23 @@ class QwenImagePipeline(BasePipeline):
         # load_standard_components() once the VAE is loaded.
         self.vae_scale_factor = 8
         self.tokenizer_max_length = 1024
+        self._logged_cfg_disabled_parallel_warning = False
 
     @property
     def dtype(self):
         return self.pipeline_config.torch_dtype
+
+    @property
+    def supports_dynamic_batching(self) -> bool:
+        config = self.pipeline_config
+        return (
+            config.mapping.world_size == 1
+            and config.attention.backend == "VANILLA"
+            and config.quant_config.quant_algo is None
+            and not config.quant_config_dict
+            and not config.dynamic_weight_quant
+            and not self.scheduler.config.get("stochastic_sampling", False)
+        )
 
     @property
     def device(self):
@@ -154,13 +188,16 @@ class QwenImagePipeline(BasePipeline):
         ``forward`` path so CUDA graphs / torch.compile / VAE kernels
         all get triggered with the runtime shape.
         """
+        vgm = self.pipeline_config.visual_gen_mapping
+        cfg_size = vgm.cfg_size if vgm else 1
+        warmup_cfg_scale = 4.0 if cfg_size > 1 else 1.0
         with torch.no_grad():
             self.forward(
                 prompt="warmup",
                 height=height,
                 width=width,
                 num_inference_steps=max(steps, 2),
-                true_cfg_scale=1.0,
+                negative_prompt_cfg_scale=warmup_cfg_scale,
                 seed=42,
                 max_sequence_length=64,
             )
@@ -234,6 +271,38 @@ class QwenImagePipeline(BasePipeline):
             self.transformer.to_inference_dtype().eval()
         self._target_dtype = self.pipeline_config.torch_dtype
 
+    @staticmethod
+    def _compute_qwen_image_timestep_embedding(module, hidden_states=None, timestep=None, **kwargs):
+        """Compute modulated timestep embedding for TeaCache distance calculation.
+
+        Mirrors the first three steps of QwenImageTransformer2DModel.forward():
+        project image tokens → cast dtype → compute time_text_embed (temb).
+        """
+        hidden_states = module.img_in(hidden_states)
+        timestep = timestep.to(hidden_states.dtype)
+        return module.time_text_embed(timestep, hidden_states)
+
+    def post_load_weights(self) -> None:
+        super().post_load_weights()
+        if self.transformer is not None:
+            register_extractor_from_config(
+                ExtractorConfig(
+                    model_class_name="QwenImageTransformer2DModel",
+                    timestep_embed_fn=self._compute_qwen_image_timestep_embedding,
+                    forward_params=[
+                        "hidden_states",
+                        "encoder_hidden_states",
+                        "encoder_hidden_states_mask",
+                        "timestep",
+                        "img_shapes",
+                        "txt_seq_lens",
+                        "return_dict",
+                    ],
+                    return_dict_default=False,
+                )
+            )
+            self._apply_teacache_coefficients(QWEN_IMAGE_TEACACHE_COEFFICIENTS)
+
     # ------------------------------------------------------------------
     # Prompt encoding (Qwen2.5-VL chat template).
     # ------------------------------------------------------------------
@@ -251,12 +320,12 @@ class QwenImagePipeline(BasePipeline):
         prompt: List[str],
         device: torch.device,
         max_sequence_length: int,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Encode a list of prompts via Qwen2.5-VL + chat template.
 
         Returns:
             prompt_embeds: ``(B, S, 3584)`` in transformer dtype.
-            prompt_embeds_mask: ``(B, S)`` bool mask.
+            prompt_embeds_mask: Optional ``(B, S)`` mask. ``None`` means all tokens are valid.
         """
         drop_idx = _PROMPT_TEMPLATE_START_IDX
         txt = [_PROMPT_TEMPLATE.format(e) for e in prompt]
@@ -266,7 +335,11 @@ class QwenImagePipeline(BasePipeline):
             padding=True,
             truncation=True,
             return_tensors="pt",
-        ).to(device)
+        )
+        token_mask = tok.attention_mask.bool()
+        valid_lengths = token_mask.sum(dim=1).tolist()
+        token_indices = token_mask.flatten().nonzero(as_tuple=True)[0].to(device)
+        tok = tok.to(device)
 
         encoder_outputs = self.text_encoder(
             input_ids=tok.input_ids,
@@ -275,11 +348,10 @@ class QwenImagePipeline(BasePipeline):
         )
         hidden_states = encoder_outputs.hidden_states[-1]
 
-        split_hidden = self._extract_masked_hidden(hidden_states, tok.attention_mask)
+        selected = hidden_states.flatten(0, 1).index_select(0, token_indices)
+        split_hidden = torch.split(selected, valid_lengths, dim=0)
         split_hidden = [h[drop_idx:] for h in split_hidden]
-        attn_masks = [
-            torch.ones(h.size(0), dtype=torch.long, device=h.device) for h in split_hidden
-        ]
+        attn_masks = [torch.ones(h.size(0), dtype=torch.long, device="cpu") for h in split_hidden]
         max_len = max(h.size(0) for h in split_hidden)
         prompt_embeds = torch.stack(
             [torch.cat([h, h.new_zeros(max_len - h.size(0), h.size(1))]) for h in split_hidden]
@@ -292,7 +364,30 @@ class QwenImagePipeline(BasePipeline):
         prompt_embeds = prompt_embeds[:, :max_sequence_length]
         prompt_embeds_mask = prompt_embeds_mask[:, :max_sequence_length]
         prompt_embeds = prompt_embeds.to(dtype=self.dtype, device=device)
-        return prompt_embeds, prompt_embeds_mask
+        if prompt_embeds_mask.bool().all():
+            return prompt_embeds, None
+        return prompt_embeds, prompt_embeds_mask.to(device)
+
+    def _encode_prompt_for_requests(
+        self,
+        prompt: list[str],
+        device: torch.device,
+        max_sequence_length: int,
+        batch_info: BatchInfo | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, QwenImageBatchLayout | None]:
+        if batch_info is None:
+            embeds, mask = self._encode_prompt(prompt, device, max_sequence_length)
+            return embeds, mask, None
+        if sum(batch_info.sample_counts) != len(prompt):
+            raise ValueError("Qwen batch sample counts do not match the expanded prompts")
+        encodings = []
+        offset = 0
+        for count in batch_info.sample_counts:
+            encodings.append(
+                self._encode_prompt(prompt[offset : offset + count], device, max_sequence_length)
+            )
+            offset += count
+        return collate_prompt_encodings(encodings, batch_info.sample_counts)
 
     # ------------------------------------------------------------------
     # Latent prep / packing (identical shape to FLUX).
@@ -332,13 +427,14 @@ class QwenImagePipeline(BasePipeline):
         dtype: torch.dtype,
         device: torch.device,
         generator: Optional[torch.Generator],
+        batch_info: BatchInfo | None = None,
     ) -> torch.Tensor:
-        from diffusers.utils.torch_utils import randn_tensor
-
         h = 2 * (int(height) // (self.vae_scale_factor * 2))
         w = 2 * (int(width) // (self.vae_scale_factor * 2))
         shape = (batch_size, 1, num_channels_latents, h, w)
-        latents = randn_tensor(shape, generator=generator, device=device, dtype=dtype)
+        latents = randn_tensor_for_batch(
+            shape, generator=generator, device=device, dtype=dtype, batch_info=batch_info
+        )
         return self._pack_latents(latents, batch_size, num_channels_latents, h, w)
 
     def _decode_latents(self, latents: torch.Tensor, height: int, width: int) -> torch.Tensor:
@@ -369,6 +465,78 @@ class QwenImagePipeline(BasePipeline):
     def default_generation_params(self) -> dict:
         return dict(_DEFAULT_GENERATION_PARAMS)
 
+    @staticmethod
+    def _normalize_negative_prompt(
+        negative_prompt: Optional[Union[str, List[str]]], batch_size: int
+    ) -> List[str]:
+        if negative_prompt is None:
+            return [""] * batch_size
+        if isinstance(negative_prompt, str):
+            return [negative_prompt] * batch_size
+
+        negative_prompt = list(negative_prompt)
+        if len(negative_prompt) == 1 and batch_size != 1:
+            return negative_prompt * batch_size
+        if len(negative_prompt) != batch_size:
+            raise ValueError(
+                "negative_prompt must be a string, a singleton list, "
+                "or a list with the same length as prompt"
+            )
+        return negative_prompt
+
+    @staticmethod
+    def _select_cfg_inputs(
+        cfg_rank: int,
+        prompt_embeds: torch.Tensor,
+        prompt_embeds_mask: torch.Tensor,
+        neg_prompt_embeds: torch.Tensor,
+        neg_prompt_embeds_mask: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if cfg_rank == 0:
+            return prompt_embeds, prompt_embeds_mask
+        return neg_prompt_embeds, neg_prompt_embeds_mask
+
+    @staticmethod
+    def _combine_negative_prompt_cfg(
+        noise_pred: torch.Tensor, neg_noise_pred: torch.Tensor, cfg_scale: float
+    ) -> torch.Tensor:
+        comb = neg_noise_pred + cfg_scale * (noise_pred - neg_noise_pred)
+        cond_norm = torch.norm(noise_pred, dim=-1, keepdim=True)
+        noise_norm = torch.norm(comb, dim=-1, keepdim=True)
+        return comb * (cond_norm / noise_norm)
+
+    def _cfg_parallel_state(
+        self, use_negative_prompt_cfg: bool
+    ) -> Tuple[bool, int, int, Optional[ProcessGroup]]:
+        vgm = self.pipeline_config.visual_gen_mapping
+        cfg_size = vgm.cfg_size if vgm else 1
+        cfg_rank = vgm.cfg_rank if vgm else 0
+        cfg_pg = vgm.cfg_group if vgm else None
+        do_cfg_parallel = use_negative_prompt_cfg and cfg_size > 1
+        if (
+            cfg_size > 1
+            and not use_negative_prompt_cfg
+            and cfg_rank == 0
+            and not getattr(self, "_logged_cfg_disabled_parallel_warning", False)
+        ):
+            logger.warning(
+                "Qwen-Image configured with cfg_size=%d but negative-prompt CFG is disabled; "
+                "CFG-parallel ranks will redundantly compute the same request path.",
+                cfg_size,
+            )
+            self._logged_cfg_disabled_parallel_warning = True
+        if do_cfg_parallel:
+            if cfg_size != 2:
+                raise ValueError(
+                    f"Qwen-Image CFG parallel only supports cfg_size=2 "
+                    f"(cond/uncond), got cfg_size={cfg_size}"
+                )
+            if not dist.is_initialized():
+                raise RuntimeError("Qwen-Image CFG parallel requires torch.distributed")
+            if cfg_rank == 0:
+                logger.info("CFG parallel: cfg_size=2")
+        return do_cfg_parallel, cfg_size, cfg_rank, cfg_pg
+
     def infer(self, req):
         # Fan out by num_images_per_prompt so ``n > 1`` produces multiple
         # images in a single batched forward. Qwen-Image supports this
@@ -395,9 +563,10 @@ class QwenImagePipeline(BasePipeline):
             height=params.height,
             width=params.width,
             num_inference_steps=params.num_inference_steps,
-            true_cfg_scale=params.guidance_scale,
+            negative_prompt_cfg_scale=params.guidance_scale,
             seed=params.seed,
             max_sequence_length=params.max_sequence_length,
+            _batch_info=getattr(req, "batch_info", None),
         )
 
     @torch.inference_mode()
@@ -408,15 +577,16 @@ class QwenImagePipeline(BasePipeline):
         height: int = 1328,
         width: int = 1328,
         num_inference_steps: int = 50,
-        true_cfg_scale: float = 4.0,
+        negative_prompt_cfg_scale: float = 4.0,
         seed: int = 42,
         max_sequence_length: int = 1024,
         sigmas: Optional[list] = None,
+        _batch_info: BatchInfo | None = None,
     ) -> PipelineOutput:
         """Text-to-image generation.
 
         Implementation mirrors ``diffusers.QwenImagePipeline.__call__``
-        with the FlowMatchEuler sampler and real CFG (``true_cfg_scale``).
+        with the FlowMatchEuler sampler and negative-prompt CFG.
         """
         pipeline_start = time.time()
         timer = CudaPhaseTimer()
@@ -426,22 +596,29 @@ class QwenImagePipeline(BasePipeline):
             prompt = [prompt]
         batch_size = len(prompt)
 
-        has_neg = negative_prompt is not None
-        do_true_cfg = true_cfg_scale > 1.0 and has_neg
+        use_negative_prompt_cfg = negative_prompt_cfg_scale > 1.0
+        do_cfg_parallel, cfg_size, cfg_rank, cfg_pg = self._cfg_parallel_state(
+            use_negative_prompt_cfg
+        )
 
         device = self.device
-        generator = torch.Generator(device=device).manual_seed(seed)
+        generator = make_noise_generator(seed, device)
 
         # Text encoding.
         logger.info("Encoding prompt...")
-        prompt_embeds, prompt_embeds_mask = self._encode_prompt(prompt, device, max_sequence_length)
+        prompt_embeds, prompt_embeds_mask, prompt_batch = self._encode_prompt_for_requests(
+            prompt, device, max_sequence_length, _batch_info
+        )
+        prompt_batch_kwargs = {"request_batch": prompt_batch} if prompt_batch is not None else {}
         neg_prompt_embeds = neg_prompt_embeds_mask = None
-        if do_true_cfg:
-            if isinstance(negative_prompt, str):
-                negative_prompt = [negative_prompt] * batch_size
-            neg_prompt_embeds, neg_prompt_embeds_mask = self._encode_prompt(
-                negative_prompt, device, max_sequence_length
+        neg_batch_kwargs = {}
+        if use_negative_prompt_cfg:
+            negative_prompt = self._normalize_negative_prompt(negative_prompt, batch_size)
+            neg_prompt_embeds, neg_prompt_embeds_mask, neg_batch = self._encode_prompt_for_requests(
+                negative_prompt, device, max_sequence_length, _batch_info
             )
+            if neg_batch is not None:
+                neg_batch_kwargs = {"request_batch": neg_batch}
 
         # Latents.
         num_channels_latents = self.transformer.in_channels // 4  # 16
@@ -453,6 +630,7 @@ class QwenImagePipeline(BasePipeline):
             prompt_embeds.dtype,
             device,
             generator,
+            batch_info=_batch_info,
         )
         # img_shapes: list-of-list-of-(frame, h_patch, w_patch), one per batch item.
         img_shapes = [
@@ -486,49 +664,101 @@ class QwenImagePipeline(BasePipeline):
         # Denoise loop.
         timer.mark_denoise_start()
         logger.info("Denoising (%d steps)...", len(timesteps))
-        pipeline_config = getattr(self, "pipeline_config", None)
-        cuda_graph_enabled = getattr(getattr(pipeline_config, "cuda_graph", None), "enable", False)
-        for i, t in enumerate(timesteps):
+        cuda_graph_enabled = self.pipeline_config.cuda_graph.enable
+
+        cache_acc = getattr(self, "cache_accelerator", None)
+        # Cache-DiT counts steps by call parity when enable_separate_cfg=True.
+        # Sequential non-parallel CFG makes 2 transformer calls per step; all
+        # other modes make 1. Pass the actual count so the step counter is correct.
+        if cache_acc is not None and cache_acc.is_enabled():
+            separate_cfg = use_negative_prompt_cfg and not do_cfg_parallel
+            cache_acc.refresh(len(timesteps), separate_cfg=separate_cfg)
+
+        for i, t in self._profile_denoise_steps(timesteps):
             timestep = t.expand(latents.shape[0]).to(latents.dtype)
-            noise_pred = self.transformer(
-                hidden_states=latents,
-                timestep=timestep / 1000,
-                encoder_hidden_states_mask=prompt_embeds_mask,
-                encoder_hidden_states=prompt_embeds,
-                img_shapes=img_shapes,
-                return_dict=False,
-            )[0]
-
-            if do_true_cfg and cuda_graph_enabled:
-                # CUDA graph outputs are graph-owned buffers; the negative CFG
-                # replay may reuse the same pool before guidance consumes this one.
-                noise_pred = noise_pred.clone()
-
-            if do_true_cfg:
-                neg_noise_pred = self.transformer(
+            if do_cfg_parallel:
+                if cache_acc is not None:
+                    self.transformer._cache_branch = "cond" if cfg_rank == 0 else "uncond"
+                local_embeds, local_mask = self._select_cfg_inputs(
+                    cfg_rank,
+                    prompt_embeds,
+                    prompt_embeds_mask,
+                    neg_prompt_embeds,
+                    neg_prompt_embeds_mask,
+                )
+                noise_pred_local = self.transformer(
                     hidden_states=latents,
                     timestep=timestep / 1000,
-                    encoder_hidden_states_mask=neg_prompt_embeds_mask,
-                    encoder_hidden_states=neg_prompt_embeds,
+                    encoder_hidden_states_mask=local_mask,
+                    encoder_hidden_states=local_embeds,
                     img_shapes=img_shapes,
                     return_dict=False,
+                    **(prompt_batch_kwargs if cfg_rank == 0 else neg_batch_kwargs),
+                )[0].contiguous()
+                gather_list = [torch.empty_like(noise_pred_local) for _ in range(cfg_size)]
+                dist.all_gather(gather_list, noise_pred_local, group=cfg_pg)
+                noise_pred = self._combine_negative_prompt_cfg(
+                    gather_list[0], gather_list[1], negative_prompt_cfg_scale
+                )
+            else:
+                if cache_acc is not None:
+                    self.transformer._cache_branch = None
+                noise_pred = self.transformer(
+                    hidden_states=latents,
+                    timestep=timestep / 1000,
+                    encoder_hidden_states_mask=prompt_embeds_mask,
+                    encoder_hidden_states=prompt_embeds,
+                    img_shapes=img_shapes,
+                    return_dict=False,
+                    **prompt_batch_kwargs,
                 )[0]
-                comb = neg_noise_pred + true_cfg_scale * (noise_pred - neg_noise_pred)
-                cond_norm = torch.norm(noise_pred, dim=-1, keepdim=True)
-                noise_norm = torch.norm(comb, dim=-1, keepdim=True)
-                noise_pred = comb * (cond_norm / noise_norm)
+
+                if use_negative_prompt_cfg:
+                    if cuda_graph_enabled:
+                        # CUDA graph outputs are graph-owned buffers; the negative CFG
+                        # replay may reuse the same pool before guidance consumes this one.
+                        noise_pred = noise_pred.clone()
+                    if cache_acc is not None:
+                        self.transformer._cache_branch = "uncond"
+                    neg_noise_pred = self.transformer(
+                        hidden_states=latents,
+                        timestep=timestep / 1000,
+                        encoder_hidden_states_mask=neg_prompt_embeds_mask,
+                        encoder_hidden_states=neg_prompt_embeds,
+                        img_shapes=img_shapes,
+                        return_dict=False,
+                        **neg_batch_kwargs,
+                    )[0]
+                    if cache_acc is not None:
+                        self.transformer._cache_branch = None
+                    noise_pred = self._combine_negative_prompt_cfg(
+                        noise_pred, neg_noise_pred, negative_prompt_cfg_scale
+                    )
 
             latents_dtype = latents.dtype
             latents = self.scheduler.step(noise_pred, t, latents, return_dict=False)[0]
             if latents.dtype != latents_dtype:
                 latents = latents.to(latents_dtype)
 
+        if getattr(self, "rank", 0) == 0:
+            if cache_acc is not None and cache_acc.is_enabled():
+                stats = cache_acc.get_stats()
+                if stats:
+                    if self.pipeline_config.cache_backend == "cache_dit":
+                        logger.info(f"Cache-DiT stats: {stats}")
+                    elif self.pipeline_config.cache_backend == "teacache":
+                        if "hit_rate" in stats:
+                            logger.info(
+                                f"TeaCache: {stats['hit_rate']:.1%} hit rate "
+                                f"({stats['cached']}/{stats['total']} steps)"
+                            )
+
         timer.mark_post_start()
         logger.info("Decoding...")
         image = self._decode_latents(latents, height, width)
 
         if getattr(self, "rank", 0) == 0:
-            logger.info("Pipeline total: %.2fs", time.time() - pipeline_start)
+            logger.info(f"Pipeline total: {time.time() - pipeline_start:.2f}s")
 
         timer.mark_end()
         return timer.fill(PipelineOutput(image=image))

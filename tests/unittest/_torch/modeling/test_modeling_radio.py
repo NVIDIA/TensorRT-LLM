@@ -1,4 +1,5 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+import weakref
 from unittest import mock
 
 import pytest
@@ -8,7 +9,10 @@ from transformers import PretrainedConfig
 from tensorrt_llm._torch import model_config as model_config_lib
 from tensorrt_llm._torch.models import modeling_radio
 from tensorrt_llm._torch.models.modeling_multimodal_encoder import MultimodalEncoderMixin
-from tensorrt_llm._torch.models.modeling_radio import RADIOVisionModel
+from tensorrt_llm._torch.models.modeling_radio import RADIOVisionModel, VisionTransformer
+from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import enable_breakable_cuda_graph
+from tensorrt_llm._torch.pyexecutor.model_loader import initialize_dummy_weights
+from tensorrt_llm._torch.utils import is_torch_compiling, model_extra_attrs, torch_compiling
 from tensorrt_llm.llmapi.llm_args import MultimodalEncoderCudaGraphConfig
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -21,14 +25,22 @@ _TINY_VIT = modeling_radio.VITTIMMConfig(
     img_size=32,
 )
 
-# Mirror the engine's encoder runtime sizes (``get_encoder_runtime_sizes`` ->
-# ``encoder_max_batch_size`` / ``encoder_max_num_tokens``, defaulting to
-# ``max_batch_size`` / ``max_num_tokens``). The encoder ``AttentionMetadata`` is
-# sized once at load to this max budget; each forward re-preps it with the real
-# per-image seq lens. Two distinct axes: requests = image/sequence count budget,
-# tokens = total patch budget.
-_ENCODER_TEST_MAX_NUM_REQUESTS = 2048
+# Mirror the engine's ``encoder_max_num_tokens`` runtime budget. The encoder
+# ``AttentionMetadata`` is sized once at load to this maximum; each forward
+# re-preps it with the real per-image sequence lengths.
 _ENCODER_TEST_MAX_NUM_TOKENS = 8192
+
+
+def _setup_encoder_attn_metadata(model: torch.nn.Module) -> None:
+    """Build the encoder attention metadata the way the engine does after load.
+
+    The engine walks `model.modules()` for `MultimodalEncoderMixin` instances (the mixin lives on
+    the inner `VisionTransformer`, not the `RADIOVisionModel` wrapper); standalone tests must
+    mirror that themselves.
+    """
+    for module in model.modules():
+        if isinstance(module, MultimodalEncoderMixin):
+            module.setup_attn_metadata(max_num_tokens=_ENCODER_TEST_MAX_NUM_TOKENS)
 
 
 def _make_vision_config():
@@ -91,16 +103,7 @@ def test_radio_fp8_parent_kv_cache_does_not_leak_into_vit(tiny_vit_config):
     vision tower, FlashInfer raises at forward time about it not being supported.
     """
     vision_model = RADIOVisionModel(_make_fp8_model_config(), disable_quantization=True)
-    # Engine normally calls this after model load by walking `model.modules()`
-    # for `MultimodalEncoderMixin` instances (the mixin lives on the inner
-    # `VisionTransformer`, not the `RADIOVisionModel` wrapper); standalone tests
-    # must mirror that themselves.
-    for module in vision_model.modules():
-        if isinstance(module, MultimodalEncoderMixin):
-            module.setup_attn_metadata(
-                max_num_requests=_ENCODER_TEST_MAX_NUM_REQUESTS,
-                max_num_tokens=_ENCODER_TEST_MAX_NUM_TOKENS,
-            )
+    _setup_encoder_attn_metadata(vision_model)
 
     device = torch.device("cuda")
     dtype = torch.bfloat16
@@ -139,8 +142,44 @@ def _init_finite_weights(model: torch.nn.Module) -> None:
                 param.zero_()
 
 
+def test_radio_run_blocks_lowers_torch_compiling_for_eager_fallback():
+    """A graph miss must keep RADIO attention off the compiled LM path."""
+    x = torch.zeros(1, 4)
+    attn_metadata = mock.Mock()
+    attn_metadata.seq_lens.tolist.return_value = [1]
+
+    observed = []
+    vision_tower = mock.Mock()
+    vision_tower._blocks_graph_runner.maybe_run.side_effect = lambda **_: observed.append(
+        is_torch_compiling()
+    )
+    vision_tower._run_blocks_eager.side_effect = (
+        lambda x, _: observed.append(is_torch_compiling()) or x
+    )
+
+    with torch_compiling(True):
+        output = VisionTransformer._run_blocks(vision_tower, x, attn_metadata)
+        assert is_torch_compiling(), "RADIO must restore the engine's compile flag"
+
+    assert output is x
+    assert observed == [False, False]
+    assert not is_torch_compiling()
+
+
+def test_clear_blocks_cuda_graph_releases_only_at_explicit_boundary():
+    runner = mock.Mock()
+    tower = mock.Mock(_blocks_graph_runner=runner)
+
+    VisionTransformer.clear_blocks_cuda_graph(tower)
+    VisionTransformer.clear_blocks_cuda_graph(tower)
+
+    runner.clear.assert_called_once_with(release_nccl_window_owners=True)
+    assert tower._blocks_graph_runner is None
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_radio_blocks_cuda_graph_matches_eager(tiny_vit_config):
+@pytest.mark.parametrize("automatic", [False, True], ids=["explicit", "automatic"])
+def test_radio_blocks_cuda_graph_matches_eager(tiny_vit_config, automatic):
     """Block-loop CUDA graph wiring must produce the same output as eager.
 
     Runs the tiny ViT once in eager mode to capture a reference, then enables the encoder graph
@@ -157,10 +196,14 @@ def test_radio_blocks_cuda_graph_matches_eager(tiny_vit_config):
         RADIOVisionModel(
             _make_bf16_model_config(),
             disable_quantization=True,
-            encoder_cuda_graph_config=MultimodalEncoderCudaGraphConfig(
-                buckets=[(16, 1)],
-                enable_padding=True,
-                warmup_steps=2,
+            encoder_cuda_graph_config=(
+                MultimodalEncoderCudaGraphConfig(max_batch_size=2, max_num_tokens=16)
+                if automatic
+                else MultimodalEncoderCudaGraphConfig(
+                    buckets=[(16, 1)],
+                    enable_padding=True,
+                    warmup_steps=2,
+                )
             ),
         )
         .to(device)
@@ -169,6 +212,10 @@ def test_radio_blocks_cuda_graph_matches_eager(tiny_vit_config):
     model.eval()
     _init_finite_weights(model)
     assert model.model_config.attn_backend == "FLASHINFER"
+    if automatic:
+        from tensorrt_llm._torch.pyexecutor.engine.multimodal import setup_mm_encoder_attn_metadata
+
+        setup_mm_encoder_attn_metadata(model, object(), 16, None)
 
     with torch.no_grad():
         eager_out = model.forward(pixel_values).clone()
@@ -292,3 +339,99 @@ def test_radio_blocks_cuda_graph_matches_eager_multi_context(tiny_vit_config):
     maybe_run.assert_called_once()
 
     torch.testing.assert_close(graph_out, eager_out, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("vision_attn_backend", ["FLASHINFER", "TRTLLM"])
+def test_radio_forward_under_breakable_cuda_graph_uses_tower_metadata(
+    tiny_vit_config, vision_attn_backend
+):
+    """An inline RADIO tower under the breakable graph flag keeps its own metadata.
+
+    The decoder's forward installs its metadata for registered attention layers;
+    RADIO attention must not pick it up.
+    """
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+
+    torch.manual_seed(0)
+    pixel_values = torch.randn(1, 3, 32, 32, device=device, dtype=dtype)
+
+    def build():
+        model = RADIOVisionModel(
+            _make_bf16_model_config(),
+            disable_quantization=True,
+            vision_attn_backend=vision_attn_backend,
+        )
+        return model.to(device).to(dtype).eval()
+
+    model = build()
+    # Its attention layers left the attention layer map.
+    assert not model.model_config.extra_attrs.get("attn_layers")
+    _init_finite_weights(model)
+    # Stand-in for the decoder's metadata: same backend, different length.
+    other_tower = build().radio_model.model
+    decoder_metadata = other_tower.prepare_attn_metadata(1, [4], other_tower.attn_metadata)
+    attrs = {
+        **model.model_config.extra_attrs,
+        "attention_metadata": weakref.ref(decoder_metadata),
+    }
+
+    with torch.inference_mode():
+        expected = model.forward(pixel_values).clone()
+        with model_extra_attrs(attrs), enable_breakable_cuda_graph():
+            actual = model.forward(pixel_values)
+    assert not expected.isnan().any(), "eager fixture produced NaN; tighten init"
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def _make_temporal_model_config() -> model_config_lib.ModelConfig:
+    """bf16 ModelConfig whose vision config groups video frames in pairs (tubelets)."""
+    vision_config = _make_vision_config()
+    vision_config.video_temporal_patch_size = 2
+    return model_config_lib.ModelConfig(
+        pretrained_config=vision_config,
+        quant_config=QuantConfig(),
+    )
+
+
+@pytest.mark.usefixtures("tiny_vit_config")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_radio_video_forward_after_dummy_weight_init() -> None:
+    """A video forward runs on the weights the dummy loader fills.
+
+    ``load_format="dummy"`` fills every parameter, ``video_embedder`` included, with
+    ``initialize_dummy_weights`` and never calls ``load_weights``.
+    """
+    device = torch.device("cuda")
+    model = RADIOVisionModel(_make_temporal_model_config(), disable_quantization=True)
+    _setup_encoder_attn_metadata(model)
+    model = model.to(device).to(torch.bfloat16)
+    model.eval()
+    initialize_dummy_weights(model)
+
+    # Three frames make two tubelets; the second one repeats the last frame.
+    num_frames = 3
+    frames = torch.randn(num_frames, 3, 32, 32, device=device, dtype=torch.bfloat16)
+    with torch.inference_mode():
+        features = model.forward(frames, num_frames=num_frames)
+
+    num_patches = (32 // 16) ** 2
+    assert features.shape == (2, num_patches, _TINY_VIT.embed_dim)
+    assert features.isfinite().all()
+
+
+@pytest.mark.usefixtures("tiny_vit_config")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_radio_load_weights_requires_video_embedder_weights() -> None:
+    """A checkpoint without ``video_embedder`` weights is refused when it is loaded."""
+    model = RADIOVisionModel(_make_temporal_model_config(), disable_quantization=True)
+    weights = {
+        f"radio_model.{name}": tensor
+        for name, tensor in model.radio_model.state_dict().items()
+        if ".video_embedder." not in name
+    }
+
+    with pytest.raises(ValueError, match="requires video_embedder weights"):
+        model.load_weights(weights)

@@ -153,13 +153,17 @@ _DEFAULT_PROFILE_CONFIG: Dict[str, Dict[Optional[str], List[str]]] = {
             "_enqueue_responses",
         ],
     },
+    f"{_PYEXEC}.scheduled_encoder_executor": {
+        "ScheduledEncoderExecutor": ["_receive", "_run", "_complete", "_publish"],
+        None: ["fit_batch"],
+    },
     f"{_PYEXEC}.sampler": {
         "TorchSampler": [
             "sample_async",
             "update_requests",
             "_process_requests",
             "_write_finish_reasons",
-            "_prepare_beam_search",
+            "prepare_beam_search",
             "_select_generated_logits",
             "_sample_batched_by_strategy",
         ],

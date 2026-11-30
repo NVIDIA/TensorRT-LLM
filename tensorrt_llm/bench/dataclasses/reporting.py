@@ -1,6 +1,19 @@
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 from __future__ import annotations
 
-import json
 import os
 from collections import defaultdict
 from typing import Any, Dict, List, NamedTuple, Optional
@@ -12,8 +25,6 @@ try:
 except ImportError:
     pynvml = None
 
-from tensorrt_llm._torch.pyexecutor.model_loader import \
-    validate_and_set_kv_cache_quant
 from tensorrt_llm.bench.dataclasses.configuration import RuntimeConfig
 from tensorrt_llm.bench.dataclasses.general import DatasetMetadata
 from tensorrt_llm.bench.dataclasses.statistics import (BenchmarkStatistics,
@@ -257,13 +268,41 @@ class StatsKeeper:
 class ReportUtility:
     """A utility for reporting statistics."""
 
+    @staticmethod
+    def _format_startup_metrics(
+            startup_metrics: Optional[Dict[str, Any]]) -> str:
+        """Format startup metrics for terminal output."""
+        if not startup_metrics:
+            return ""
+
+        def format_metrics(metrics: Dict[str, Any], prefix: str = "") -> str:
+            lines = []
+            for name, value in metrics.items():
+                metric_name = f"{prefix}.{name}" if prefix else name
+                if isinstance(value, dict):
+                    lines.append(format_metrics(value, metric_name))
+                elif isinstance(value,
+                                (int, float)) and not isinstance(value, bool):
+                    lines.append(f"{metric_name}: {value:.4f}\n")
+                else:
+                    lines.append(f"{metric_name}: {value}\n")
+            return "".join(lines)
+
+        metric_lines = format_metrics(startup_metrics)
+        return ("===========================================================\n"
+                "= STARTUP METRICS\n"
+                "===========================================================\n"
+                f"{metric_lines}\n")
+
     def __init__(self,
                  statistics: StatsKeeper,
                  dataset_metadata: DatasetMetadata,
                  rt_cfg: RuntimeConfig,
                  logger: Logger,
                  kwargs: Dict[str, Any],
-                 streaming: bool = False) -> None:
+                 streaming: bool = False,
+                 startup_metrics: Optional[Dict[str, Any]] = None,
+                 engine_config: Optional[Dict[str, Any]] = None) -> None:
         """Initialize the ReportingController.
 
         Args:
@@ -272,6 +311,10 @@ class ReportUtility:
             rt_cfg (RuntimeConfig): Configuration for the run.
             logger (Logger): A logger for logging.
             streaming (bool, optional): Streaming benchmark used. Defaults to False.
+            startup_metrics (Dict[str, Any], optional): Metrics captured while
+                initializing the model.
+            engine_config (Dict[str, Any], optional): Resolved model and
+                KV-cache dtype metadata from the runtime.
         """
         self.dataset_metadata = dataset_metadata
         self.rt_cfg = rt_cfg
@@ -282,6 +325,8 @@ class ReportUtility:
             self.get_max_draft_len(),
             self.rt_cfg.settings_config.max_batch_size)
         self.streaming = streaming
+        self.startup_metrics = startup_metrics
+        self.engine_config = engine_config
 
     def _query_gpu_info(self) -> Dict[str, Any]:
         """Query first GPU info (all GPUs must be identical for TRT-LLM)."""
@@ -397,11 +442,12 @@ class ReportUtility:
             "engine": {
                 "model": self.rt_cfg.model,
                 "model_path": str(self.rt_cfg.model_path),
-                "engine_dir": str(self.rt_cfg.engine_dir),
                 "revision": self.rt_cfg.revision,
                 "version": self.rt_cfg.sw_version,
             },
         }
+        if self.startup_metrics:
+            stats_dict["startup_metrics"] = self.startup_metrics
 
         # Machine / GPU details - query only first GPU (all GPUs must be identical)
         stats_dict["machine"] = self._query_gpu_info()
@@ -409,10 +455,8 @@ class ReportUtility:
         # Retrieve KV cache information.
         kv_cache_config = self.kwargs.get("kv_cache_config", KvCacheConfig())
         if isinstance(kv_cache_config, KvCacheConfig):
-            kv_cache_dtype = kv_cache_config.dtype
             kv_cache_mem_percent = kv_cache_config.free_gpu_memory_fraction
         elif isinstance(kv_cache_config, dict):
-            kv_cache_dtype = kv_cache_config.get("dtype", "auto")
             kv_cache_mem_percent = kv_cache_config.get(
                 "free_gpu_memory_fraction")
         else:
@@ -423,49 +467,13 @@ class ReportUtility:
             if kv_cache_mem_percent is not None else None
 
         # Engine/Backend details
-        if self.rt_cfg.backend not in ('pytorch', '_autodeploy'):
-            config_path = self.rt_cfg.engine_dir / "config.json"
-            with open(config_path, "r") as config:
-                engine_config = json.load(config)
-            build_cfg = engine_config["build_config"]
-            pretrain_cfg = engine_config["pretrained_config"]
-
-            stats_dict["engine"] |= {
-                "backend":
-                "TRT",
-                "dtype":
-                pretrain_cfg["dtype"],
-                "kv_cache_dtype":
-                pretrain_cfg["quantization"]["kv_cache_quant_algo"],
-                "quantization":
-                pretrain_cfg["quantization"]["quant_algo"],
-                "max_input_length":
-                build_cfg["max_input_len"],
-                "max_sequence_length":
-                build_cfg["max_seq_len"]
-            }
-        else:
-            from tensorrt_llm._torch.model_config import ModelConfig
-            from tensorrt_llm._utils import torch_dtype_to_str
-
-            model = self.rt_cfg.model_path or self.rt_cfg.model
-            model_config = ModelConfig.from_pretrained(model,
-                                                       trust_remote_code=True)
-
-            validate_and_set_kv_cache_quant(model_config, kv_cache_dtype)
-
-            stats_dict["engine"] |= {
-                "backend":
-                "Pytorch",
-                "dtype":
-                torch_dtype_to_str(model_config.torch_dtype
-                                   or model_config.pretrained_config.
-                                   get_text_config().torch_dtype),
-                "kv_cache_dtype":
-                model_config.quant_config.kv_cache_quant_algo,
-                "quantization":
-                model_config.quant_config.quant_algo
-            }
+        engine_config = self.engine_config or {}
+        stats_dict["engine"] |= {
+            "backend": "Pytorch",
+            "dtype": engine_config.get("dtype"),
+            "kv_cache_dtype": engine_config.get("kv_cache_dtype"),
+            "quantization": engine_config.get("quantization"),
+        }
 
         # World and runtime info
         stats_dict["world_info"] = {
@@ -636,46 +644,21 @@ class ReportUtility:
         perf = stats_dict["performance"]
         streaming = stats_dict.get("streaming_metrics")
         decoding = stats_dict.get("decoding_stats", None)
+        startup_metrics_info = self._format_startup_metrics(
+            stats_dict.get("startup_metrics"))
 
-        backend_info = ""
-        if self.rt_cfg.backend not in ('pytorch', '_autodeploy'):
-            config_path = self.rt_cfg.engine_dir / "config.json"
-            with open(config_path, "r") as config:
-                engine_config = json.load(config)
-            build_cfg = engine_config["build_config"]
-            pretrain_cfg = engine_config["pretrained_config"]
-
-            backend_info = (
-                "\n\n===========================================================\n"
-                "= ENGINE DETAILS\n"
-                "===========================================================\n"
-                f"Model:\t\t\t{engine['model']}\n"
-                f"Model Path:\t\t{engine['model_path']}\n"
-                f"Revision:\t\t{engine['revision'] or 'N/A'}\n"
-                f"Engine Directory:\t{engine['engine_dir']}\n"
-                f"TensorRT LLM Version:\t{engine['version']}\n"
-                f"Dtype:\t\t\t{pretrain_cfg['dtype']}\n"
-                f"KV Cache Dtype:\t\t{pretrain_cfg['quantization']['kv_cache_quant_algo']}\n"
-                f"Quantization:\t\t{pretrain_cfg['quantization']['quant_algo']}\n"
-                f"Max Input Length:\t{build_cfg['max_input_len']}\n"
-                f"Max Sequence Length:\t{build_cfg['max_seq_len']}\n"
-                f"\n")
-        else:
-            backend_info = (
-                "\n\n===========================================================\n"
-                f"= {self.rt_cfg.backend.upper()} BACKEND\n"
-                "===========================================================\n"
-                f"Model:\t\t\t{engine['model']}\n"
-                f"Model Path:\t\t{engine['model_path']}\n"
-                f"Revision:\t\t{engine['revision'] or 'N/A'}\n"
-                f"TensorRT LLM Version:\t{engine['version']}\n"
-                f"Dtype:\t\t\t{engine['dtype']}\n"
-                f"KV Cache Dtype:\t\t{engine['kv_cache_dtype']}\n"
-                f"Quantization:\t\t{engine['quantization']}\n"
-                # TODO
-                # f"Max Input Length:\t{build_cfg['max_input_len']}\n"
-                # f"Max Sequence Length:\t{build_cfg['max_seq_len']}\n"
-                f"\n")
+        backend_info = (
+            "\n\n===========================================================\n"
+            f"= {self.rt_cfg.backend.upper()} BACKEND\n"
+            "===========================================================\n"
+            f"Model:\t\t\t{engine['model']}\n"
+            f"Model Path:\t\t{engine['model_path']}\n"
+            f"Revision:\t\t{engine['revision'] or 'N/A'}\n"
+            f"TensorRT LLM Version:\t{engine['version']}\n"
+            f"Dtype:\t\t\t{engine['dtype']}\n"
+            f"KV Cache Dtype:\t\t{engine['kv_cache_dtype']}\n"
+            f"Quantization:\t\t{engine['quantization']}\n"
+            f"\n")
 
         kv_cache_percentage = world_info.get("kv_cache_percentage", None)
         if kv_cache_percentage is not None:
@@ -847,6 +830,7 @@ class ReportUtility:
                 )
 
         logging_info = (f"{backend_info}"
+                        f"{startup_metrics_info}"
                         f"{machine_info}"
                         f"{request_info}"
                         f"{world_info}"

@@ -13,7 +13,11 @@ Example usage::
        "unittest/_torch/sampler/test_beam_search.py"
    python scripts/test_to_stage_mapping.py --tests test_beam_search
    python scripts/test_to_stage_mapping.py --stages \\
-       A100X-Triton-Post-Merge-1
+       A100X-PyTorch-Post-Merge-1
+
+Stage names passed to ``--stages`` must exactly match a key of the stage map in
+``jenkins/L0_Test.groovy``. Unrecognized names, and known names that map to no
+tests, are reported on stderr.
 
 Tests can also be provided via ``--test-list`` pointing to either a plain text
 file or a YAML list file. Quote individual test names on the command line so
@@ -21,8 +25,10 @@ the shell does not interpret ``[`` and ``]`` characters.
 """
 
 import argparse
+import difflib
 import os
 import re
+import sys
 from collections import defaultdict
 from glob import glob
 from typing import List
@@ -63,6 +69,12 @@ _STAGE_RE = re.compile(
     r'"(?P<stage>[^"]+)"\s*:\s*\["[^"]+",\s*"(?P<yml>[^"]+)"(?:,\s*(?:\d+|true|false))*\s*\]'
 )
 
+_STAGE_BUILDER_RE = re.compile(
+    r'\w+\s*\+=\s*buildStageConfigs\(\s*"(?P<stage>[^"]+)"\s*,'
+    r'\s*"[^"]+"\s*,\s*"(?P<yml>[^"]+)"\s*,'
+    r'\s*(?P<splits>\d+)\s*,\s*\d+\s*,\s*\d+'
+    r'(?:\s*,\s*(?:true|false|\d+))*\s*\)')
+
 
 def _extract_terms(entry):
     """Extract terms from either direct 'terms' or 'condition.terms'."""
@@ -86,15 +98,23 @@ class StageQuery:
         stage_to_yaml = {}
         yaml_to_stages = defaultdict(list)
         with open(path, 'r') as f:
-            for line in f:
-                if line.lstrip().startswith('//'):
-                    continue
+            source = '\n'.join(line for line in f
+                               if not line.lstrip().startswith('//'))
+            for line in source.splitlines():
                 m = _STAGE_RE.search(line)
                 if m:
                     stage = m.group('stage')
                     yml = m.group('yml') + '.yml'
                     stage_to_yaml[stage] = yml
                     yaml_to_stages[yml].append(stage)
+        for match in _STAGE_BUILDER_RE.finditer(source):
+            yml = match.group('yml') + '.yml'
+            for split_id in range(1, int(match.group('splits')) + 1):
+                prefix = match.group('stage')
+                stage = (prefix.replace('{split}', str(split_id))
+                         if '{split}' in prefix else f'{prefix}-{split_id}')
+                stage_to_yaml[stage] = yml
+                yaml_to_stages[yml].append(stage)
         return stage_to_yaml, yaml_to_stages
 
     def _parse_tests(self, db_dir):
@@ -121,7 +141,9 @@ class StageQuery:
                     backend = terms.get('backend', '')  # Default to empty
 
                     tests = entry.get('tests', [])
-                    yml = os.path.basename(path)
+                    # A stage names a test-db context (top-level key), and one
+                    # file may hold several, so key by context, not file name.
+                    yml = f'{key}.yml'
                     for t in tests:
                         test_map[t].append((yml, stage, backend))
                         yaml_stage_tests[yml][stage].append(t)
@@ -188,6 +210,10 @@ class StageQuery:
 
                     result.add(s)
         return sorted(result)
+
+    def suggest_stages(self, stage):
+        """Return live stage names spelled similarly to an unknown one."""
+        return difflib.get_close_matches(stage, self.stage_to_yaml)
 
     def stages_to_tests(self, stages):
         result = set()
@@ -261,9 +287,23 @@ def main():
         for s in stages:
             print(s)
     else:
+        unknown = [s for s in args.stages if s not in query.stage_to_yaml]
+        for s in unknown:
+            sys.stderr.write(f'unknown stage: {s}\n')
+            for hint in query.suggest_stages(s):
+                sys.stderr.write(f'  did you mean: {hint}\n')
+        # Report each known-but-empty stage on its own, so it stays visible when
+        # another requested stage does contribute tests, instead of printing
+        # nothing at all for it.
+        empty = [
+            s for s in args.stages
+            if s not in unknown and not query.stages_to_tests([s])
+        ]
         tests = query.stages_to_tests(args.stages)
         for t in tests:
             print(t)
+        if empty:
+            sys.stderr.write(f'no tests mapped to: {", ".join(empty)}\n')
 
 
 if __name__ == '__main__':

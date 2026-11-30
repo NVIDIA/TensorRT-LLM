@@ -45,7 +45,6 @@
 #include "tensorrt_llm/batch_manager/mlaCacheFormatter.h"
 #include "tensorrt_llm/batch_manager/rnnCacheFormatter.h"
 #include "tensorrt_llm/batch_manager/rnnCacheTransBuffer.h"
-#include "tensorrt_llm/batch_manager/rnnStateManager.h"
 #include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/common/logger.h"
 #include "tensorrt_llm/common/tllmDataType.h"
@@ -53,6 +52,7 @@
 #include "tensorrt_llm/executor/dataTransceiverState.h"
 #include "tensorrt_llm/executor/serialization.h"
 #include "tensorrt_llm/executor/serializeUtils.h"
+#include "tensorrt_llm/executor/transferAgent.h"
 #include "tensorrt_llm/runtime/utils/mpiUtils.h"
 #include "tensorrt_llm/runtime/utils/pgUtils.h"
 #include <algorithm>
@@ -64,6 +64,7 @@
 #include <numeric>
 #include <random>
 #include <sstream>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -102,6 +103,20 @@ using RequestIdType = LlmRequest::RequestIdType;
 
 constexpr int kTransferFuturePollIntervalMs = 10;
 
+char const* cacheTransceiverBackendName(executor::CacheTransceiverConfig::BackendType backendType)
+{
+    using BackendType = executor::CacheTransceiverConfig::BackendType;
+    switch (backendType)
+    {
+    case BackendType::DEFAULT: return "DEFAULT";
+    case BackendType::MPI: return "MPI";
+    case BackendType::UCX: return "UCX";
+    case BackendType::NIXL: return "NIXL";
+    case BackendType::MOONCAKE: return "MOONCAKE";
+    }
+    return "UNKNOWN";
+}
+
 // Finite status checks are scheduler polls, not terminal deadlines. Pure polls
 // use short slices; calls that ask for at least one completion keep bounded
 // backpressure by waiting up to the configured future timeout.
@@ -116,27 +131,6 @@ std::chrono::milliseconds getTransferFutureWaitInterval(
     }
     return std::chrono::milliseconds(std::max(1, waitMs));
 }
-
-enum class TransferConsensusState : std::uint64_t
-{
-    kCompleted = 1,
-    kFailed = 2,
-    kTimedOut = 3,
-};
-
-struct TransferStateCounts
-{
-    int completedCount{0};
-    int failedCount{0};
-    int timedOutCount{0};
-};
-
-struct TransferConsensusOutcome
-{
-    std::unordered_set<RequestIdType> completedRequestIds;
-    std::unordered_set<RequestIdType> failedRequestIds;
-    std::unordered_set<RequestIdType> timedOutRequestIds;
-};
 
 template <typename CancelFn>
 bool requestCancellationNoThrow(RequestIdType requestId, char const* transferKind, CancelFn&& cancelFn) noexcept
@@ -212,7 +206,8 @@ std::vector<std::uint64_t> gatherPackedTransferStates(
 TransferConsensusOutcome reduceTransferStates(std::shared_ptr<CacheTransceiverComm> const& comm,
     std::unordered_set<RequestIdType> const& completedRequestIds,
     std::unordered_set<RequestIdType> const& failedRequestIds,
-    std::unordered_set<RequestIdType> const& timedOutRequestIds)
+    std::unordered_set<RequestIdType> const& timedOutRequestIds, bool const timeoutIsFailure,
+    std::unordered_set<RequestIdType> const& cancelledRequestIds = {})
 {
     std::vector<std::uint64_t> localStates;
     localStates.reserve((completedRequestIds.size() + failedRequestIds.size() + timedOutRequestIds.size()) * 2);
@@ -225,7 +220,9 @@ TransferConsensusOutcome reduceTransferStates(std::shared_ptr<CacheTransceiverCo
     }
     for (auto const requestId : failedRequestIds)
     {
-        appendPackedTransferState(localStates, requestId, TransferConsensusState::kFailed);
+        appendPackedTransferState(localStates, requestId,
+            cancelledRequestIds.count(requestId) ? TransferConsensusState::kCancelled
+                                                 : TransferConsensusState::kFailed);
     }
     for (auto const requestId : timedOutRequestIds)
     {
@@ -236,54 +233,19 @@ TransferConsensusOutcome reduceTransferStates(std::shared_ptr<CacheTransceiverCo
     auto const gatheredStates
         = ((comm != nullptr) && syncSize > 1) ? gatherPackedTransferStates(comm, localStates) : std::move(localStates);
 
-    constexpr size_t kPackedStateFields = 2;
-    TLLM_CHECK_WITH_INFO(gatheredStates.size() % kPackedStateFields == 0,
-        "Packed transfer state consensus payload must contain request/state pairs.");
-
-    std::unordered_map<RequestIdType, TransferStateCounts> stateCounts;
-    for (size_t idx = 0; idx < gatheredStates.size(); idx += kPackedStateFields)
-    {
-        auto const requestId = gatheredStates.at(idx);
-        auto const state = static_cast<TransferConsensusState>(gatheredStates.at(idx + 1));
-        auto& counts = stateCounts[requestId];
-        switch (state)
-        {
-        case TransferConsensusState::kCompleted: counts.completedCount++; break;
-        case TransferConsensusState::kFailed: counts.failedCount++; break;
-        case TransferConsensusState::kTimedOut: counts.timedOutCount++; break;
-        }
-    }
-
-    TransferConsensusOutcome outcome;
-    for (auto const& [requestId, counts] : stateCounts)
-    {
-        auto const terminalCount = counts.completedCount + counts.failedCount;
-        if (counts.timedOutCount > 0)
-        {
-            outcome.timedOutRequestIds.insert(requestId);
-        }
-        if (terminalCount == syncSize && (counts.failedCount > 0 || counts.timedOutCount > 0))
-        {
-            outcome.failedRequestIds.insert(requestId);
-        }
-        else if (counts.completedCount == syncSize)
-        {
-            outcome.completedRequestIds.insert(requestId);
-        }
-    }
-    return outcome;
+    return reducePackedTransferStates(gatheredStates, syncSize, timeoutIsFailure);
 }
 
 TransferConsensusOutcome reduceTransferStates(std::shared_ptr<CacheTransceiverComm> const& firstComm,
     std::shared_ptr<CacheTransceiverComm> const& secondComm,
     std::unordered_set<RequestIdType> const& completedRequestIds,
     std::unordered_set<RequestIdType> const& failedRequestIds,
-    std::unordered_set<RequestIdType> const& timedOutRequestIds)
+    std::unordered_set<RequestIdType> const& timedOutRequestIds, bool const timeoutIsFailure)
 {
     auto const firstOutcome
-        = reduceTransferStates(firstComm, completedRequestIds, failedRequestIds, timedOutRequestIds);
-    return reduceTransferStates(
-        secondComm, firstOutcome.completedRequestIds, firstOutcome.failedRequestIds, firstOutcome.timedOutRequestIds);
+        = reduceTransferStates(firstComm, completedRequestIds, failedRequestIds, timedOutRequestIds, timeoutIsFailure);
+    return reduceTransferStates(secondComm, firstOutcome.completedRequestIds, firstOutcome.failedRequestIds,
+        firstOutcome.timedOutRequestIds, timeoutIsFailure);
 }
 
 void recordLocalTransferOutcome(RequestIdType requestId, std::shared_ptr<LlmRequest> request, bool failed,
@@ -377,7 +339,7 @@ CacheTransceiver::CacheTransceiver(kv_cache_manager::BaseKVCacheManager* cacheMa
     std::vector<SizeType32> const& attentionLayerNumPerPP, tensorrt_llm::DataType dataType,
     executor::kv_cache::CacheState::AttentionType attentionType,
     std::optional<executor::CacheTransceiverConfig> cacheTransceiverConfig,
-    std::vector<SizeType32> const& rnnLayerNumPerPP)
+    std::vector<SizeType32> const& rnnLayerNumPerPP, std::vector<SizeType32> const& indexerLayerNumPerPP)
     : mCacheTransceiverConfig{cacheTransceiverConfig}
 {
     using tensorrt_llm::batch_manager::kv_cache_manager::CacheFormatter;
@@ -445,7 +407,7 @@ CacheTransceiver::CacheTransceiver(kv_cache_manager::BaseKVCacheManager* cacheMa
     }
 
     // Calibrate steady_clock across ranks so that cross-node allgather
-    // in batchUpdateKVCacheTransferBW can compare time points.
+    // in batchGenTransferSummary can compare time points.
     // globalSteadyClockOffset() reads a single process-global copy shared with
     // the nanobind module, so if the Python runtime already calibrated the offset
     // (PyExecutor::_set_global_steady_clock_offset) it is visible here and we skip;
@@ -514,11 +476,11 @@ CacheTransceiver::CacheTransceiver(kv_cache_manager::BaseKVCacheManager* cacheMa
     {
         kvFactor = 1;
     }
-    mCacheState
-        = std::make_unique<executor::kv_cache::CacheState>(cacheStateModelCfg, worldConfig, attentionLayerNumPerPP,
-            dataType, attentionType, kvFactor, cacheManager->isEnableBlockReuse(), cacheManager->isEnablePartialReuse(),
-            cacheManager->isEnableIndexerKCache(), cacheManager->getIndexerKCacheIndexHeadDim(),
-            cacheManager->getIndexerKCacheQuantBlockSize(), cacheManager->getIndexerKCacheUseFp4());
+    mCacheState = std::make_unique<executor::kv_cache::CacheState>(cacheStateModelCfg, worldConfig,
+        attentionLayerNumPerPP, dataType, attentionType, kvFactor, cacheManager->isEnableBlockReuse(),
+        cacheManager->isEnablePartialReuse(), cacheManager->isEnableIndexerKCache(),
+        cacheManager->getIndexerKCacheIndexHeadDim(), cacheManager->getIndexerKCacheQuantBlockSize(),
+        cacheManager->getIndexerKCacheUseFp4(), indexerLayerNumPerPP);
 
     if (mCacheState->getParallelConfig().mEnableAttentionDP)
     {
@@ -544,6 +506,21 @@ CacheTransceiver::CacheTransceiver(kv_cache_manager::BaseKVCacheManager* cacheMa
         std::make_unique<kv_cache_manager::CacheTransBufferManager>(cacheManager, maxNumTokens));
     if (isMLA && cacheManager->isEnableIndexerKCache())
     {
+        // The advertised per-PP indexer layer counts must match the local pool. A rank
+        // without any indexer rows is not supported by the transfer machinery, so reject
+        // it up front.
+        auto const indexerPool = cacheManager->getIndexerKCachePool();
+        TLLM_CHECK_WITH_INFO(indexerPool != nullptr,
+            "The KV cache transceiver does not support a rank without indexer K cache rows (every local layer "
+            "uses cross-layer indexer sharing).");
+        auto const selfPPRank = worldConfig.getPipelineParallelRank();
+        auto const advertisedIndexerLayerNum = indexerLayerNumPerPP.empty() ? attentionLayerNumPerPP.at(selfPPRank)
+                                                                            : indexerLayerNumPerPP.at(selfPPRank);
+        auto const numIndexerLayers = indexerPool->getShape().d[1];
+        TLLM_CHECK_WITH_INFO(numIndexerLayers == static_cast<int64_t>(advertisedIndexerLayerNum),
+            "The indexer K cache pool holds %ld layer rows but indexerLayerNumPerPP advertises %d for PP rank "
+            "%d. Pass the per-PP indexer layer counts matching the (masked) indexer pool layout.",
+            static_cast<long>(numIndexerLayers), advertisedIndexerLayerNum, selfPPRank);
         mCacheTransBufferManagers.push_back(
             std::make_unique<kv_cache_manager::CacheTransBufferManager>(cacheManager, maxNumTokens, true));
     }
@@ -611,6 +588,7 @@ CacheTransceiver::CacheTransceiver(kv_cache_manager::BaseKVCacheManager* cacheMa
     if (backendType.value() == executor::CacheTransceiverConfig::BackendType::UCX)
     {
         std::lock_guard<std::mutex> lock(mDllMutex);
+        executor::kv_cache::promoteHostLibraryToGlobalScope();
         mWrapperLibHandle = dllOpen(UCX_WRAPPER_LIB_NAME);
         TLLM_CHECK_WITH_INFO(
             mWrapperLibHandle != nullptr, "UCX wrapper library is not open correctly. error : %s", dlerror());
@@ -691,7 +669,7 @@ CacheTransceiver::CacheTransceiver(kv_cache_manager::BaseKVCacheManager* cacheMa
     if (worldConfig.getPipelineParallelism() > 1 && useMPI())
     {
         TLLM_CHECK(mGroupPipeParaComm != nullptr);
-        constexpr std::uint64_t kCoordinatorProtocolVersion = 1;
+        constexpr std::uint64_t kCoordinatorProtocolVersion = 2;
         std::uint64_t const localVersion = coordinatorTopologyEligible ? kCoordinatorProtocolVersion : 0;
         bool const cancellationEnabled = common::getEnvDisaggEnableInflightCancel();
         std::uint64_t const localProtocolMode = (localVersion << 1) | static_cast<std::uint64_t>(cancellationEnabled);
@@ -702,7 +680,8 @@ CacheTransceiver::CacheTransceiver(kv_cache_manager::BaseKVCacheManager* cacheMa
             "Context-transfer consensus protocol version or cancellation mode differs across PP ranks.");
         if (localVersion != 0)
         {
-            mContextTransferCoordinator = std::make_unique<ContextTransferCoordinator>(mGroupPipeParaComm);
+            mContextTransferCoordinator
+                = std::make_unique<ContextTransferCoordinator>(mGroupPipeParaComm, cancellationEnabled);
             TLLM_LOG_INFO(
                 "Enable asynchronous context-transfer consensus version %llu for PP group of size %d; in-flight "
                 "cancellation=%s.",
@@ -727,6 +706,73 @@ CacheTransceiver::~CacheTransceiver()
         std::lock_guard<std::mutex> lock(mDllMutex);
         dllClose(mWrapperLibHandle);
     }
+}
+
+std::string CacheTransceiver::getStatusDump() const
+{
+    auto const backendType = mCacheTransceiverConfig->getBackendType().value();
+    auto const requesterSyncActive = mSyncRequesterActive.load(std::memory_order_relaxed);
+    StatusSnapshot snapshot;
+    {
+        std::unique_lock<std::mutex> lock(mStatusSnapshotMutex, std::try_to_lock);
+        if (!lock.owns_lock())
+        {
+            std::ostringstream oss;
+            oss << "KV cache transceiver | backend=" << cacheTransceiverBackendName(backendType)
+                << " | snapshot=unavailable | RX(sync_active=" << requesterSyncActive
+                << ") | poisoned=" << (hasPoisonedTransferBuffer() ? "yes" : "no");
+            return oss.str();
+        }
+        snapshot = mStatusSnapshot;
+    }
+    std::ostringstream oss;
+    oss << "KV cache transceiver | backend=" << cacheTransceiverBackendName(backendType)
+        << " | TX(async_active=" << snapshot.senderAsyncActive << ", timed_out=" << snapshot.timedOutSenders
+        << ", cancel_requested=" << snapshot.cancelingSenders << ", local_completed=" << snapshot.completedSenders
+        << ", local_failed=" << snapshot.failedSenders << ", awaiting_consensus=" << snapshot.sendersAwaitingConsensus
+        << ") | RX(async_active=" << snapshot.requesterAsyncActive << ", sync_active=" << requesterSyncActive
+        << ", timed_out=" << snapshot.timedOutRequesters << ", cancel_requested=" << snapshot.cancelingRequesters
+        << ", local_completed=" << snapshot.completedRequesters << ", local_failed=" << snapshot.failedRequesters
+        << ", awaiting_consensus=" << snapshot.requestersAwaitingConsensus
+        << ") | poisoned=" << (hasPoisonedTransferBuffer() ? "yes" : "no");
+    return oss.str();
+}
+
+void CacheTransceiver::publishStatusSnapshot() noexcept
+{
+    StatusSnapshot snapshot;
+    snapshot.senderAsyncActive = mSenderFutures.size();
+    snapshot.requesterAsyncActive = mRequesterFutures.size();
+    snapshot.timedOutSenders = mTimedOutSenderIds.size();
+    snapshot.timedOutRequesters = mTimedOutRequesterIds.size();
+    snapshot.cancelingSenders = mCancelRequestedSenderIds.size();
+    snapshot.cancelingRequesters = mCancelRequestedRequesterIds.size();
+    snapshot.completedSenders = mCompletedSenderRequestIds.size();
+    snapshot.completedRequesters = mCompletedRequesterRequestIds.size();
+    snapshot.failedSenders = mFailedSenderRequestIds.size();
+    snapshot.failedRequesters = mFailedRequesterRequestIds.size();
+    snapshot.sendersAwaitingConsensus = mSenderRequestsAwaitingConsensus.size();
+    snapshot.requestersAwaitingConsensus = mRequesterRequestsAwaitingConsensus.size();
+    try
+    {
+        std::lock_guard<std::mutex> lock(mStatusSnapshotMutex);
+        mStatusSnapshot = snapshot;
+    }
+    catch (std::system_error const&)
+    {
+        // Status publication is best-effort and must never fail a transfer path.
+    }
+}
+
+CacheTransceiver::SyncRequesterStatusGuard::SyncRequesterStatusGuard(CacheTransceiver& transceiver)
+    : mTransceiver{transceiver}
+{
+    mTransceiver.mSyncRequesterActive.fetch_add(1, std::memory_order_relaxed);
+}
+
+CacheTransceiver::SyncRequesterStatusGuard::~SyncRequesterStatusGuard() noexcept
+{
+    mTransceiver.mSyncRequesterActive.fetch_sub(1, std::memory_order_relaxed);
 }
 
 void CacheTransceiver::initializeCommState()
@@ -780,6 +826,7 @@ void CacheTransceiver::respondAndSendAsync(std::shared_ptr<LlmRequest> llmReques
     setContextState(llmRequest.get());
     auto future = mCacheSender->sendAsync(llmRequest);
     mSenderFutures.emplace_back(std::move(llmRequest), std::move(future));
+    publishStatusSnapshot();
 }
 
 void CacheTransceiver::respondAndSendLayerWise(
@@ -797,6 +844,7 @@ void CacheTransceiver::respondAndSendLayerWise(
         auto future = mCacheSender->sendAsync(llmRequest);
         mSenderFutures.emplace_back(llmRequest, std::move(future));
     }
+    publishStatusSnapshot();
 }
 
 void CacheTransceiver::requestAndReceiveSync(std::shared_ptr<LlmRequest> llmRequest)
@@ -806,6 +854,7 @@ void CacheTransceiver::requestAndReceiveSync(std::shared_ptr<LlmRequest> llmRequ
     auto const contextRequestId = llmRequest->getContextPhaseParams().value().getReqId();
     TLLM_LOG_DEBUG("Synchronous KV cache receive request %zu, context request %zu waiting for native completion.",
         requestId, contextRequestId);
+    SyncRequesterStatusGuard statusGuard{*this};
     try
     {
         auto future = mCacheReceiver->receiveAsync(llmRequest);
@@ -833,6 +882,7 @@ void CacheTransceiver::requestAndReceiveSync(std::shared_ptr<LlmRequest> llmRequ
             requestId, contextRequestId);
         return;
     }
+    llmRequest->setKvCacheTransferLocalSize(llmRequest->getKvCacheSize());
     llmRequest->setState(LlmRequestState::kDISAGG_GENERATION_TRANS_COMPLETE);
 }
 
@@ -854,6 +904,7 @@ void CacheTransceiver::requestAndReceiveAsync(std::shared_ptr<LlmRequest> llmReq
     auto* requestPtr = llmRequest.get();
     mRequesterFutures.emplace_back(std::move(llmRequest), std::move(future));
     requestPtr->setState(LlmRequestState::kDISAGG_GENERATION_TRANS_IN_PROGRESS);
+    publishStatusSnapshot();
 }
 
 std::vector<LlmRequest::RequestIdType> gatherRequestIds(
@@ -886,7 +937,7 @@ std::vector<LlmRequest::RequestIdType> gatherRequestIds(
     return retData;
 }
 
-void batchUpdateKVCacheTransferBW(
+std::vector<executor::DisServingRequestStats> batchGenTransferSummary(
     std::shared_ptr<CacheTransceiverComm> const& comm, std::vector<LlmRequest*> const& requests)
 {
     // Key-based merge: each rank serializes (requestId, start, end, size)
@@ -978,18 +1029,20 @@ void batchUpdateKVCacheTransferBW(
         }
     }
 
-    // --- Step 4: Update local requests ---
+    std::vector<executor::DisServingRequestStats> summary;
+    summary.reserve(requests.size());
     for (auto* req : requests)
     {
         auto reqId = req->getContextPhaseParams().value().getReqId();
-        auto it = merged.find(reqId);
-        if (it != merged.end())
-        {
-            req->setKvCacheTransferStart(it->second.minStart);
-            req->setKvCacheTransferEnd(it->second.maxEnd);
-            req->setKvCacheSize(it->second.totalSize);
-        }
+        auto const& entry = merged.at(reqId);
+        req->setKvCacheTransferLocalDuration(req->getKvCacheTransferTimeMS() / 1000.0);
+        req->setKvCacheTransferStart(entry.minStart);
+        req->setKvCacheTransferEnd(entry.maxEnd);
+        req->setKvCacheSize(entry.totalSize);
+        auto const ms = std::chrono::duration<double, std::milli>(entry.maxEnd - entry.minStart).count();
+        summary.push_back({ms, entry.totalSize});
     }
+    return summary;
 }
 
 RequestStatuses CacheTransceiver::checkContextTransferStatus(
@@ -1024,7 +1077,7 @@ RequestStatuses CacheTransceiver::checkContextTransferStatus(
             contextCompleteRequestIds.push_back(request->mRequestId);
         }
     }
-
+    publishStatusSnapshot();
     std::unordered_map<LlmRequest::RequestIdType, int> frequencyMap;
     if ((syncComm) && syncComm->getSize() > 1)
     {
@@ -1067,7 +1120,7 @@ RequestStatuses CacheTransceiver::checkContextTransferStatus(
     auto recordTimeout = [&](RequestIdType const requestId)
     {
         bool const inserted = mTimedOutSenderIds.insert(requestId).second;
-        if (inserted && inflightCancelEnabled && mContextTransferCoordinator)
+        if (inserted && mContextTransferCoordinator)
         {
             mContextTransferCoordinator->publishTimeout(requestId);
         }
@@ -1113,13 +1166,17 @@ RequestStatuses CacheTransceiver::checkContextTransferStatus(
             bool failed = false;
             try
             {
+                if (blockAll)
+                {
+                    future.wait();
+                }
                 auto const status = blockAll ? std::future_status::ready : future.wait_for(futureWaitInterval);
                 if (status == std::future_status::ready)
                 {
-                    future.get();
-                    if (kvTransferTimeoutMs.has_value())
+                    auto const transferEnd = request->getKvCacheTransferEnd();
+                    if (kvTransferTimeoutMs.has_value() && transferEnd != LlmRequest::TimePoint{})
                     {
-                        auto const elapsedMs = getTransferElapsedMs(request, request->getKvCacheTransferEnd());
+                        auto const elapsedMs = getTransferElapsedMs(request, transferEnd);
                         if (elapsedMs > kvTransferTimeoutMs.value() && recordTimeout(requestId))
                         {
                             TLLM_LOG_WARNING(
@@ -1129,6 +1186,7 @@ RequestStatuses CacheTransceiver::checkContextTransferStatus(
                                 inflightCancelEnabled ? "failing request" : "observe-only");
                         }
                     }
+                    future.get();
                     failed = request->getState() == LlmRequestState::kDISAGG_TRANS_ERROR;
                     terminal = true;
                 }
@@ -1174,6 +1232,8 @@ RequestStatuses CacheTransceiver::checkContextTransferStatus(
         }
     }
 
+    // Publish after local polling and before consensus, which may be the point at which a rank hangs.
+    publishStatusSnapshot();
     RequestStatuses requestsStatus{};
     TransferConsensusOutcome consensusOutcome;
     if (mContextTransferCoordinator)
@@ -1201,6 +1261,8 @@ RequestStatuses CacheTransceiver::checkContextTransferStatus(
             && consensusOutcome.completedRequestIds.size() + consensusOutcome.failedRequestIds.size()
                 < mSenderRequestsAwaitingConsensus.size());
 
+        mTimedOutSenderIds.insert(
+            consensusOutcome.timedOutRequestIds.begin(), consensusOutcome.timedOutRequestIds.end());
         if (inflightCancelEnabled)
         {
             // A timeout update is transmitted once, but cancellation may be declined transiently. Keep the globally
@@ -1211,7 +1273,7 @@ RequestStatuses CacheTransceiver::checkContextTransferStatus(
     else
     {
         consensusOutcome = reduceTransferStates(syncComm, mGroupPipeParaComm, mCompletedSenderRequestIds,
-            mFailedSenderRequestIds, inflightCancelEnabled ? mTimedOutSenderIds : std::unordered_set<RequestIdType>{});
+            mFailedSenderRequestIds, mTimedOutSenderIds, inflightCancelEnabled);
     }
     if (inflightCancelEnabled)
     {
@@ -1246,6 +1308,10 @@ RequestStatuses CacheTransceiver::checkContextTransferStatus(
         {
             continue;
         }
+        if (mTimedOutSenderIds.count(requestId) || consensusOutcome.timedOutRequestIds.count(requestId))
+        {
+            requestIt->second->setKvCacheTransferTimedOut();
+        }
         requestIt->second->setState(LlmRequestState::kDISAGG_TRANS_ERROR);
         requestsStatus.errorRequestIds.insert(requestId);
         mTimedOutSenderIds.erase(requestId);
@@ -1260,6 +1326,10 @@ RequestStatuses CacheTransceiver::checkContextTransferStatus(
         {
             continue;
         }
+        if (mTimedOutSenderIds.count(requestId) || consensusOutcome.timedOutRequestIds.count(requestId))
+        {
+            requestIt->second->setKvCacheTransferTimedOut();
+        }
         requestsStatus.completedRequestIds.insert(requestId);
         if (markComplete)
         {
@@ -1271,6 +1341,7 @@ RequestStatuses CacheTransceiver::checkContextTransferStatus(
             requestId, mCompletedSenderRequestIds, mFailedSenderRequestIds, mSenderRequestsAwaitingConsensus);
     }
 
+    publishStatusSnapshot();
     return requestsStatus;
 }
 
@@ -1313,6 +1384,7 @@ void CacheTransceiver::checkGenTransferStatus(std::optional<int> const& atLeastR
             collectReadyRequestIds();
         }
     }
+    publishStatusSnapshot();
     std::unordered_map<LlmRequest::RequestIdType, int> frequencyMap;
 
     std::vector<LlmRequest::RequestIdType> toBlockRequestIds;
@@ -1399,13 +1471,17 @@ void CacheTransceiver::checkGenTransferStatus(std::optional<int> const& atLeastR
         {
             try
             {
+                if (blockAll)
+                {
+                    it->second.wait();
+                }
                 auto const status = blockAll ? std::future_status::ready : it->second.wait_for(futureWaitInterval);
                 if (status == std::future_status::ready)
                 {
-                    it->second.get();
-                    if (kvTransferTimeoutMs.has_value())
+                    auto const transferEnd = request->getKvCacheTransferEnd();
+                    if (kvTransferTimeoutMs.has_value() && transferEnd != LlmRequest::TimePoint{})
                     {
-                        auto const elapsedMs = getTransferElapsedMs(request, request->getKvCacheTransferEnd());
+                        auto const elapsedMs = getTransferElapsedMs(request, transferEnd);
                         if (elapsedMs > kvTransferTimeoutMs.value() && mTimedOutRequesterIds.insert(requestId).second)
                         {
                             TLLM_LOG_WARNING(
@@ -1415,6 +1491,7 @@ void CacheTransceiver::checkGenTransferStatus(std::optional<int> const& atLeastR
                                 inflightCancelEnabled ? "failing request" : "observe-only");
                         }
                     }
+                    it->second.get();
                     recordLocalTransferOutcome(requestId, request, /*failed=*/false, mCompletedRequesterRequestIds,
                         mFailedRequesterRequestIds, mRequesterRequestsAwaitingConsensus);
                 }
@@ -1466,9 +1543,18 @@ void CacheTransceiver::checkGenTransferStatus(std::optional<int> const& atLeastR
         }
     }
 
-    auto const consensusOutcome
-        = reduceTransferStates(syncComm, mCompletedRequesterRequestIds, mFailedRequesterRequestIds,
-            inflightCancelEnabled ? mTimedOutRequesterIds : std::unordered_set<RequestIdType>{});
+    // Publish after local polling and before collectives, which may be the point at which a rank hangs.
+    publishStatusSnapshot();
+    std::unordered_set<RequestIdType> cancelledRequestIds;
+    for (auto const requestId : mFailedRequesterRequestIds)
+    {
+        if (mRequesterRequestsAwaitingConsensus.at(requestId)->getKvCacheTransferCancelled())
+        {
+            cancelledRequestIds.insert(requestId);
+        }
+    }
+    auto const consensusOutcome = reduceTransferStates(syncComm, mCompletedRequesterRequestIds,
+        mFailedRequesterRequestIds, mTimedOutRequesterIds, inflightCancelEnabled, cancelledRequestIds);
     if (inflightCancelEnabled)
     {
         for (auto const requestId : consensusOutcome.timedOutRequestIds)
@@ -1500,6 +1586,14 @@ void CacheTransceiver::checkGenTransferStatus(std::optional<int> const& atLeastR
         {
             continue;
         }
+        if (consensusOutcome.timedOutRequestIds.count(requestId))
+        {
+            requestIt->second->setKvCacheTransferTimedOut();
+        }
+        else if (consensusOutcome.backendFailedRequestIds.count(requestId))
+        {
+            requestIt->second->markKvCacheTransferFailed();
+        }
         requestIt->second->setState(LlmRequestState::kDISAGG_TRANS_ERROR);
         mTimedOutRequesterIds.erase(requestId);
         mCancelRequestedRequesterIds.erase(requestId);
@@ -1517,6 +1611,11 @@ void CacheTransceiver::checkGenTransferStatus(std::optional<int> const& atLeastR
         {
             continue;
         }
+        if (consensusOutcome.timedOutRequestIds.count(requestId))
+        {
+            requestIt->second->setKvCacheTransferTimedOut();
+        }
+        requestIt->second->setKvCacheTransferLocalSize(requestIt->second->getKvCacheSize());
         requestIt->second->setState(LlmRequestState::kDISAGG_GENERATION_TRANS_COMPLETE);
         completedRequests.push_back(requestIt->second.get());
         mTimedOutRequesterIds.erase(requestId);
@@ -1524,17 +1623,18 @@ void CacheTransceiver::checkGenTransferStatus(std::optional<int> const& atLeastR
         eraseLocalTransferOutcome(
             requestId, mCompletedRequesterRequestIds, mFailedRequesterRequestIds, mRequesterRequestsAwaitingConsensus);
     }
+    publishStatusSnapshot();
 
     // Batch-sync timing across ranks in one allgather (instead of per-request), then write
     // the gen-side transfer summary CSV.
     if (!completedRequests.empty() && !common::getEnvKVCacheTimeOutputPath().empty())
     {
-        batchUpdateKVCacheTransferBW(syncComm, completedRequests);
-        writeGenTransferSummary(completedRequests);
+        writeGenTransferSummary(completedRequests, batchGenTransferSummary(syncComm, completedRequests));
     }
 }
 
-void CacheTransceiver::writeGenTransferSummary(std::vector<LlmRequest*> const& completedRequests)
+void CacheTransceiver::writeGenTransferSummary(
+    std::vector<LlmRequest*> const& completedRequests, std::vector<executor::DisServingRequestStats> const& summary)
 {
     std::lock_guard<std::mutex> lock(mGenTransferSummaryMutex);
     if (!mGenTransferSummaryFile.is_open())
@@ -1549,10 +1649,11 @@ void CacheTransceiver::writeGenTransferSummary(std::vector<LlmRequest*> const& c
             filePath.string().c_str());
         mGenTransferSummaryFile << "RequestID,gen_side_transfer_time(ms),kv_cache_size" << '\n';
     }
-    for (auto* req : completedRequests)
+    for (size_t i = 0; i < completedRequests.size(); ++i)
     {
+        auto* req = completedRequests[i];
         auto reqId = req->getContextPhaseParams().value().getReqId();
-        mGenTransferSummaryFile << reqId << "," << req->getKvCacheTransferTimeMS() << "," << req->getKvCacheSize()
+        mGenTransferSummaryFile << reqId << "," << summary[i].kvCacheTransferMS << "," << summary[i].kvCacheSize
                                 << '\n';
     }
     mGenTransferSummaryFile << std::flush;
@@ -1578,11 +1679,28 @@ bool CacheTransceiver::cancelRequest(std::shared_ptr<LlmRequest> llmRequest)
     }
     if (llmRequest->isContextOnlyRequest())
     {
-        return mCacheSender->cancelRequest(*llmRequest);
+        if (mCacheSender->cancelRequest(*llmRequest))
+        {
+            llmRequest->markKvCacheTransferCancelled();
+            return true;
+        }
     }
     else if (llmRequest->isGenerationOnlyRequest())
     {
-        return mCacheReceiver->cancelRequest(*llmRequest);
+        auto const requestId = llmRequest->mRequestId;
+        auto const future = std::find_if(mRequesterFutures.begin(), mRequesterFutures.end(),
+            [requestId](auto const& entry) { return entry.first->mRequestId == requestId; });
+        if (mRequesterRequestsAwaitingConsensus.count(requestId)
+            || (future != mRequesterFutures.end()
+                && future->second.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready))
+        {
+            return false;
+        }
+        if (mCacheReceiver->cancelRequest(*llmRequest))
+        {
+            llmRequest->markKvCacheTransferCancelled();
+            return true;
+        }
     }
     return false;
 }

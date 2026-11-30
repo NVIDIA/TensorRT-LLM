@@ -44,13 +44,20 @@ host-overhead-dominant YAML configs in `tests/scripts/perf-sanity/aggregated/hos
 ```bash
 # Run a specific host perf config through perf_sanity
 pytest tests/integration/defs/perf/test_perf_sanity.py -v \
-    -k "host_perf_llama8b-llama8b_fp16_bs8_128_256" \
+    -k "host_perf_deepseek_v3_lite-v3lite_fp8_bs8_128_256" \
     --output-dir ./host_perf_results
 ```
 
 Requires: GPU access (1 GPU), `LLM_MODELS_ROOT` set to model weights directory.
 
 ## Layer 2: Module Tests
+> **Post-merge only.** The Layer 2 module benchmarks run in the post-merge block of
+> `l0_b200.yml` (`DGX_B200-PyTorch-Post-Merge` stages), not on pre-merge. Their
+> medians are uploaded to OpenSearch for history tracking. They are not a merge
+> gate: `check_regression()` only prints a `REGRESSION DETECTED` line, and no stage
+> fails on it. The Layer 1 DeepSeek-V3-Lite E2E case was retired from pre-merge in
+> #22874 and is not listed in any L0 test-db list, so no host-perf benchmark runs
+> pre-merge.
 
 ### Scheduler (`test_module_scheduler.py`)
 

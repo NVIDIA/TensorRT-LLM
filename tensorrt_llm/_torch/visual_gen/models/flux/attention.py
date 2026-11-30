@@ -21,12 +21,16 @@ from tensorrt_llm._torch.modules.linear import (
 )
 from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 from tensorrt_llm._torch.modules.swiglu import swiglu
+from tensorrt_llm._torch.utils import Fp4QuantizedTensor
+from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMode, apply_rotary_emb
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.models.flux.joint_proj import (
     FluxJointAttnMLPProj,
     FluxJointQKVMLPProj,
 )
-from tensorrt_llm._torch.visual_gen.modules.attention import Attention, QKVMode, apply_rotary_emb
+from tensorrt_llm._torch.visual_gen.quantization.ops import FP8_E4M3_MAX
+from tensorrt_llm._utils import is_sm_100f
+from tensorrt_llm.quantization.mode import QuantAlgo
 
 # =============================================================================
 # Joint Attention (shared by FLUX.1 and FLUX.2 dual-stream blocks)
@@ -60,7 +64,27 @@ class FluxJointAttention(Attention):
         config: Optional[DiffusionModelConfig] = None,
         layer_idx: int = 0,
         module_name: Optional[str] = None,
+        supports_static_e4m3_attention: bool = True,
     ):
+        quant_attention_config = (
+            config.attention.quant_attention_config if config is not None else None
+        )
+        requests_static_e4m3_attention = bool(
+            config is not None
+            and config.attention.backend == "CUTEDSL"
+            and quant_attention_config is not None
+            and quant_attention_config.qk_dtype == "fp8"
+            and quant_attention_config.v_dtype == "fp8"
+            and quant_attention_config.q_block_size == 0
+            and quant_attention_config.k_block_size == 0
+            and quant_attention_config.v_block_size == 0
+        )
+        if requests_static_e4m3_attention and not supports_static_e4m3_attention:
+            raise ValueError(
+                "Static CUTEDSL E4M3 attention is not yet implemented for FLUX.2 because "
+                "its attention paths do not load or forward the required Q/K/V scales."
+            )
+
         # Opt in to the fused DiT QK-norm + RoPE kernel (per-head template), but
         # only when TP=1: the fused op asserts tp_size == 1
         # (apply_packed_qk_norm_rope), so under TP>1 we fall back to the unfused
@@ -81,6 +105,20 @@ class FluxJointAttention(Attention):
             layer_idx=layer_idx,
             module_name=module_name,
         )
+
+        self.requires_static_e4m3_attention = bool(
+            requests_static_e4m3_attention and self.attn_backend == "CUTEDSL"
+        )
+        self.register_buffer(
+            "_static_q_dequant_scale", torch.empty((), dtype=torch.float32), persistent=False
+        )
+        self.register_buffer(
+            "_static_k_dequant_scale", torch.empty((), dtype=torch.float32), persistent=False
+        )
+        self.register_buffer(
+            "_static_v_dequant_scale", torch.empty((), dtype=torch.float32), persistent=False
+        )
+        self._static_e4m3_attention_scales_loaded = False
 
         self.pre_only = pre_only
         self.added_kv_proj_dim = added_kv_proj_dim
@@ -145,6 +183,22 @@ class FluxJointAttention(Attention):
                 reduce_output=True,
                 override_tp_sharding=(self.local_kv_dim_start, self.local_kv_dim_end),
             )
+
+    def load_static_e4m3_attention_scales(
+        self,
+        q_amax: torch.Tensor,
+        k_amax: torch.Tensor,
+        v_amax: torch.Tensor,
+    ) -> None:
+        """Install calibrated ModelOpt Q/K/V scales before CUDA Graph capture."""
+        self._static_q_dequant_scale.copy_(q_amax.float().reshape(()) / FP8_E4M3_MAX)
+        self._static_k_dequant_scale.copy_(k_amax.float().reshape(()) / FP8_E4M3_MAX)
+        self._static_v_dequant_scale.copy_(v_amax.float().reshape(()) / FP8_E4M3_MAX)
+        self._static_e4m3_attention_scales_loaded = True
+
+    @property
+    def static_e4m3_attention_scales_loaded(self) -> bool:
+        return self._static_e4m3_attention_scales_loaded
 
     def apply_qk_norm(self, q: torch.Tensor, k: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """Override: use F.rms_norm for per-head norm
@@ -231,6 +285,35 @@ class FluxJointAttention(Attention):
 
         q_add = self.norm_added_q.weight if hasattr(self, "norm_added_q") else None
         k_add = self.norm_added_k.weight if hasattr(self, "norm_added_k") else None
+
+        if self.requires_static_e4m3_attention:
+            batch_size, seq_len, _ = qkv.shape
+            query, key, value = torch.ops.trtllm.fused_dit_qk_norm_rope_quant_fp8(
+                qkv.view(batch_size * seq_len, -1),
+                self.num_attention_heads,
+                self.num_key_value_heads,
+                self.num_key_value_heads,
+                self.head_dim,
+                self.eps,
+                self.norm_q.weight,
+                self.norm_k.weight,
+                q_add,
+                k_add,
+                self._static_q_dequant_scale,
+                self._static_k_dequant_scale,
+                self._static_v_dequant_scale,
+                freqs_cos,
+                freqs_sin,
+                num_txt,
+                self.interleave,
+                seq_len if num_txt > 0 else 0,
+            )
+            return (
+                query.view(batch_size, seq_len, -1),
+                key.view(batch_size, seq_len, -1),
+                value.view(batch_size, seq_len, -1),
+            )
+
         self.apply_packed_qk_norm_rope(
             qkv,
             freqs_cos,
@@ -263,6 +346,7 @@ class FluxJointAttention(Attention):
         attention_mask: Optional[torch.Tensor] = None,
         image_rotary_emb: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         timestep: Optional[torch.Tensor] = None,
+        qkv_hidden_states: Optional[Union[torch.Tensor, Fp4QuantizedTensor]] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """Forward pass of joint attention.
 
@@ -279,12 +363,31 @@ class FluxJointAttention(Attention):
         is_dual_stream = encoder_hidden_states is not None and self.added_kv_proj_dim is not None
         txt_seq_len = encoder_hidden_states.shape[1] if is_dual_stream else 0
 
+        projection_hidden_states = (
+            qkv_hidden_states if qkv_hidden_states is not None else hidden_states
+        )
+        if self.requires_static_e4m3_attention and not self.static_e4m3_attention_scales_loaded:
+            raise RuntimeError(
+                "Static CUTEDSL FP8 attention scales were not loaded. Quantize the "
+                "checkpoint with ModelOpt --quantize-mha and preserve the Q/K/V amax tensors."
+            )
+        output_dtype = hidden_states.dtype
         query, key, value = self._prepare_qkv(
-            hidden_states, encoder_hidden_states, image_rotary_emb
+            projection_hidden_states, encoder_hidden_states, image_rotary_emb
         )
 
-        hidden_states = self._attn_impl(query, key, value, timestep=timestep)
-        hidden_states = hidden_states.to(query.dtype)
+        attention_kwargs = {"timestep": timestep}
+        if self.requires_static_e4m3_attention:
+            attention_kwargs.update(
+                {
+                    "static_q_scale": self._static_q_dequant_scale,
+                    "static_k_scale": self._static_k_dequant_scale,
+                    "static_v_scale": self._static_v_dequant_scale,
+                }
+            )
+
+        hidden_states = self._attn_impl(query, key, value, **attention_kwargs)
+        hidden_states = hidden_states.to(output_dtype)
 
         if is_dual_stream:
             encoder_hidden_states_out, hidden_states = hidden_states.split(
@@ -320,6 +423,9 @@ class Flux2ParallelSelfAttention(FluxJointAttention):
     - FLUX.2: Fused QKV+MLP projection for efficiency
     """
 
+    _SWIGLU_FP4_TILE_SIZE = 128
+    _SWIGLU_WEIGHT_INTERLEAVE_SIZE = 128
+
     def __init__(
         self,
         hidden_size: int,
@@ -351,6 +457,7 @@ class Flux2ParallelSelfAttention(FluxJointAttention):
             config=config,
             layer_idx=layer_idx,
             module_name=module_name,
+            supports_static_e4m3_attention=False,
         )
 
         # Output projection needs FULL dims (ROW parallel divides internally)
@@ -370,6 +477,24 @@ class Flux2ParallelSelfAttention(FluxJointAttention):
     def _init_qkv_proj(self):
         """Override: fused QKV+MLP projection instead of standard QKV."""
         mlp_in_dim = self.mlp_hidden_dim * self.mlp_mult_factor
+        local_mlp_hidden_start = Linear._calc_shard(
+            self.mlp_hidden_dim, self.mapping.tp_size, self.mapping.tp_rank
+        )
+        local_mlp_hidden_end = Linear._calc_shard(
+            self.mlp_hidden_dim, self.mapping.tp_size, self.mapping.tp_rank + 1
+        )
+        self.local_mlp_hidden_dim = local_mlp_hidden_end - local_mlp_hidden_start
+        use_cute_dsl_swiglu = (
+            torch.cuda.is_available()
+            and is_sm_100f()
+            and getattr(self.quant_config, "quant_algo", None) == QuantAlgo.NVFP4
+            and not self.bias
+            and self._is_cute_dsl_swiglu_layout_compatible(
+                self.mapping.tp_size,
+                self.local_mlp_hidden_dim * self.mlp_mult_factor,
+                self.local_mlp_hidden_dim,
+            )
+        )
         self.to_qkv_mlp_proj = FluxJointQKVMLPProj(
             in_dim=self.hidden_size,
             q_dim=self.q_dim,
@@ -380,12 +505,27 @@ class Flux2ParallelSelfAttention(FluxJointAttention):
             quant_config=self.quant_config,
             skip_create_weights_in_init=self.skip_create_weights_in_init,
             force_dynamic_quantization=self.force_dynamic_quantization,
+            use_cute_dsl_blockscaling_mm=use_cute_dsl_swiglu,
             mapping=self.mapping,
             override_qkv_sharding={
                 "q": (self.local_q_dim_start, self.local_q_dim_end),
                 "k": (self.local_kv_dim_start, self.local_kv_dim_end),
                 "v": (self.local_kv_dim_start, self.local_kv_dim_end),
             },
+        )
+
+    @staticmethod
+    def _is_cute_dsl_swiglu_layout_compatible(
+        tp_size: int,
+        gate_up_out_features: int,
+        down_in_features: int,
+    ) -> bool:
+        return (
+            tp_size > 1
+            and gate_up_out_features % Flux2ParallelSelfAttention._SWIGLU_WEIGHT_INTERLEAVE_SIZE
+            == 0
+            and down_in_features % 2 == 0
+            and gate_up_out_features // 4 == down_in_features // 2
         )
 
     def _apply_norm_rope_unfused(
@@ -437,6 +577,159 @@ class Flux2ParallelSelfAttention(FluxJointAttention):
             return self._apply_norm_rope_fused(qkv, image_rotary_emb)
         return self._apply_norm_rope_unfused(qkv, image_rotary_emb)
 
+    def _can_project_mlp_out_from_fp4(self) -> bool:
+        if self.to_qkv_mlp_proj.tp_size <= 1 or not hasattr(self.to_out, "mlp_proj"):
+            return False
+        if not torch.cuda.is_available() or not is_sm_100f():
+            return False
+
+        mlp_proj = self.to_out.mlp_proj
+        if not getattr(mlp_proj, "_weights_created", False):
+            return False
+
+        return (
+            mlp_proj.has_nvfp4
+            and mlp_proj.input_scale is not None
+            and mlp_proj.pre_quant_scale is None
+            and not mlp_proj.force_dynamic_quantization
+        )
+
+    def _can_project_hidden_mlp_with_cute_dsl(self) -> bool:
+        if (
+            self.to_qkv_mlp_proj.tp_size <= 1
+            or not hasattr(self.to_qkv_mlp_proj, "qkv_proj")
+            or not hasattr(self.to_qkv_mlp_proj, "mlp_proj")
+            or not hasattr(self.to_out, "mlp_proj")
+        ):
+            return False
+        if not torch.cuda.is_available() or not is_sm_100f():
+            return False
+
+        gate_up_proj = self.to_qkv_mlp_proj.mlp_proj
+        down_proj = self.to_out.mlp_proj
+        if not getattr(gate_up_proj, "_weights_created", False) or not getattr(
+            down_proj, "_weights_created", False
+        ):
+            return False
+
+        return (
+            # Same predicate the weight transform uses, so dispatch can never
+            # consume a layout the loader did not produce.
+            gate_up_proj.can_use_cute_dsl_nvfp4_swiglu_blackwell()
+            and gate_up_proj.has_nvfp4
+            and not gate_up_proj.has_bias
+            and self._is_cute_dsl_swiglu_layout_compatible(
+                self.to_qkv_mlp_proj.tp_size,
+                gate_up_proj.out_features,
+                down_proj.in_features,
+            )
+        )
+
+    def _can_project_hidden_mlp_with_fp4out(self, hidden_states: torch.Tensor) -> bool:
+        if not self._can_project_hidden_mlp_with_cute_dsl():
+            return False
+
+        gate_up_proj = self.to_qkv_mlp_proj.mlp_proj
+        down_proj = self.to_out.mlp_proj
+
+        if not torch.compiler.is_compiling():
+            num_tokens = hidden_states.reshape(-1, hidden_states.shape[-1]).shape[0]
+            if num_tokens < Flux2ParallelSelfAttention._SWIGLU_FP4_TILE_SIZE:
+                return False
+
+        return (
+            gate_up_proj.has_nvfp4
+            and not gate_up_proj.has_bias
+            and gate_up_proj.input_scale is not None
+            and gate_up_proj.pre_quant_scale is None
+            and not gate_up_proj.force_dynamic_quantization
+            and down_proj.has_nvfp4
+            and down_proj.input_scale is not None
+            and down_proj.pre_quant_scale is None
+            and not down_proj.force_dynamic_quantization
+        )
+
+    def _project_hidden_mlp_with_cute_dsl(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        gate_up_proj = self.to_qkv_mlp_proj.mlp_proj
+        down_proj = self.to_out.mlp_proj
+
+        original_shape = hidden_states.shape
+        hidden_states = hidden_states.reshape(-1, hidden_states.shape[-1])
+        act_fp4, act_sf, alpha = gate_up_proj.quant_method._input_prepare(
+            gate_up_proj, hidden_states
+        )
+        if self._can_project_hidden_mlp_with_fp4out(hidden_states):
+            mlp_fp4, mlp_sf = torch.ops.trtllm.cute_dsl_nvfp4_dense_gemm_swiglu_fp4out_blackwell(
+                act_fp4,
+                gate_up_proj.weight,
+                act_sf,
+                gate_up_proj.weight_scale,
+                alpha,
+                down_proj.input_scale,
+            )
+            mlp_fp4 = mlp_fp4.reshape(*original_shape[:-1], mlp_fp4.shape[-1])
+            return down_proj(Fp4QuantizedTensor(mlp_fp4, mlp_sf))
+
+        mlp_hidden = torch.ops.trtllm.cute_dsl_nvfp4_dense_gemm_swiglu_blackwell(
+            act_fp4,
+            gate_up_proj.weight,
+            act_sf,
+            gate_up_proj.weight_scale,
+            alpha,
+            gate_up_proj.dtype,
+        )
+        expected_out = gate_up_proj.out_features // 2
+        if mlp_hidden.shape[-1] > expected_out:
+            mlp_hidden = mlp_hidden[..., :expected_out].contiguous()
+        mlp_hidden = mlp_hidden.reshape(*original_shape[:-1], mlp_hidden.shape[-1])
+        return down_proj(mlp_hidden)
+
+    def _combine_split_projection(
+        self,
+        attn_out: torch.Tensor,
+        mlp_projected: torch.Tensor,
+    ) -> torch.Tensor:
+        out = self.to_out.allreduce(self.to_out.attn_proj(attn_out) + mlp_projected)
+        if self.to_out.has_bias:
+            out = out + self.to_out.bias
+        return out
+
+    def _project_split_output_with_fp4_mlp(
+        self,
+        attn_out: torch.Tensor,
+        mlp_hidden: torch.Tensor,
+    ) -> torch.Tensor:
+        shape = mlp_hidden.shape
+        gate, up = mlp_hidden.chunk(2, dim=-1)
+        mlp_hidden = torch.cat((up, gate), dim=-1)
+        mlp_hidden = mlp_hidden.reshape(-1, shape[-1])
+        tile_size = Flux2ParallelSelfAttention._SWIGLU_FP4_TILE_SIZE
+        num_tokens = mlp_hidden.shape[0]
+        num_tiles = (num_tokens + tile_size - 1) // tile_size
+        padded_tokens = num_tiles * tile_size
+        if padded_tokens != num_tokens:
+            mlp_hidden = F.pad(mlp_hidden, (0, 0, 0, padded_tokens - num_tokens))
+
+        tile_idx_to_mn_limit = (
+            torch.arange(1, num_tiles + 1, dtype=torch.int32, device=mlp_hidden.device) * tile_size
+        )
+        num_non_exiting_tiles = torch.tensor(
+            [num_tiles], dtype=torch.int32, device=mlp_hidden.device
+        )
+        mlp_fp4, mlp_sf = torch.ops.trtllm.moe_swiglu_nvfp4_quantize(
+            mlp_hidden,
+            self.to_out.mlp_proj.input_scale,
+            tile_idx_to_mn_limit,
+            num_non_exiting_tiles,
+            tile_size,
+        )
+        mlp_fp4 = mlp_fp4.view(torch.uint8)
+        mlp_out = self.to_out.mlp_proj(Fp4QuantizedTensor(mlp_fp4, mlp_sf))
+        if padded_tokens != num_tokens:
+            mlp_out = mlp_out[:num_tokens]
+        mlp_out = mlp_out.reshape(*shape[:-1], mlp_out.shape[-1])
+        return self._combine_split_projection(attn_out, mlp_out)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -453,6 +746,14 @@ class Flux2ParallelSelfAttention(FluxJointAttention):
         Returns:
             hidden_states [batch, seq, dim]
         """
+        if self._can_project_hidden_mlp_with_cute_dsl():
+            qkv = self.to_qkv_mlp_proj.qkv_proj(hidden_states)
+            q, k, v = self._apply_norm_rope(qkv, image_rotary_emb)
+            attn_out = self._attn_impl(q, k, v, timestep=timestep)
+            attn_out = attn_out.to(q.dtype)
+            mlp_out = self._project_hidden_mlp_with_cute_dsl(hidden_states)
+            return self._combine_split_projection(attn_out, mlp_out)
+
         # Fused QKV + MLP projection
         qkv, mlp_hidden = self.to_qkv_mlp_proj(hidden_states)
 
@@ -463,6 +764,9 @@ class Flux2ParallelSelfAttention(FluxJointAttention):
 
         # Parallel MLP path (reshape to 2D for Triton kernel, then back)
         shape = mlp_hidden.shape
+        if self._can_project_mlp_out_from_fp4():
+            return self._project_split_output_with_fp4_mlp(attn_out, mlp_hidden)
+
         mlp_out = swiglu(mlp_hidden.reshape(-1, shape[-1])).reshape(*shape[:-1], -1)
 
         # Concatenate + project

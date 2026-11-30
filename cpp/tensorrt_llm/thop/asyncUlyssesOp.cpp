@@ -18,7 +18,7 @@
 // Async Ulysses A2A — PyTorch _SymmetricMemory CUDA-IPC backend.
 //
 // Pipeline (paired with UlyssesAttention.forward_async in
-// tensorrt_llm/_torch/visual_gen/attention_backend/parallel.py):
+// tensorrt_llm/_torch/visual_gen/attention/backends/parallel.py):
 //
 //   recv, send_h = ulysses_a2a_async_prepare(input, pg)   # default stream
 //   ev.record()
@@ -45,6 +45,7 @@
 //
 
 #include "tensorrt_llm/common/cudaUtils.h"
+#include "tensorrt_llm/common/nativeMemory.h"
 #include "tensorrt_llm/kernels/ulyssesPermuteScatterKernel.h"
 #include "tensorrt_llm/thop/thUtils.h"
 
@@ -237,15 +238,16 @@ public:
 
     // Phase 2 (fence): PT symm-mem barrier on the current CUDA stream.
     // Any allocated slot's handle works — they all belong to the same group.
-    void emitBarrier()
+    void emitBarrier(int64_t timeoutMs)
     {
         TLLM_CHECK_WITH_INFO(
             mCanonicalHandle, "emitBarrier: no slot allocated yet — _prepare must precede the first _async barrier.");
-        // 10s timeout: on hang, the kernel traps with rank+channel diagnostic instead of spinning silently
-        // until SLURM wall-clock kills. Generous enough to absorb first-touch IPC + first cuda_graph
-        // capture jitter. channel=0: V/Q/K issues all run on the same per-device side stream so
-        // they FIFO-serialize; channel multiplexing only matters across distinct streams.
-        mCanonicalHandle->barrier(/*channel=*/0, /*timeout_ms=*/10000);
+        // barrier() takes MILLISECONDS (its "microseconds" timeout-error text is mislabeled).
+        // Default 60 s absorbs the one-time first-touch warmup barrier stall (~10-20 s on
+        // 16-GPU cfg2xuly8) and still traps a real hang with a rank+channel diagnostic before
+        // the SLURM wall-clock. channel=0: V/Q/K issues share one per-device side stream and
+        // FIFO-serialize, so channel multiplexing (needed only across distinct streams) is moot.
+        mCanonicalHandle->barrier(/*channel=*/0, /*timeout_ms=*/timeoutMs);
     }
 
 private:
@@ -287,6 +289,9 @@ private:
         mNextIdx = (mNextIdx + 1) % kNumSlots;
         return idx;
     }
+
+    // Neither buffer comes from the PyTorch caching allocator.
+    static constexpr char const* kSlotMemoryLabel = tensorrt_llm::common::nativeMemoryLabels::kUlyssesA2aSlots;
 
     // Lazy collective allocator. Cached when size is sufficient; reallocates
     // (releasing the old handle) on size-up. All ranks must reach this in the
@@ -350,7 +355,21 @@ private:
         if (slot.sendBuf != nullptr)
         {
             (void) cudaFree(slot.sendBuf);
+            // A slot holds a send buffer and a symmetric receive buffer, both slot.size bytes, recorded as one
+            // allocation. mCanonicalHandle keeps the receive buffer of the handle it was taken from mapped, so
+            // replacing that slot frees only the send buffer and the receive buffer stays a live allocation.
+            auto const slotBytes = static_cast<std::int64_t>(slot.size);
+            if (slot.handle.get() == mCanonicalHandle.get())
+            {
+                tensorrt_llm::common::adjustNativeAllocation(kSlotMemoryLabel, currentDev, -slotBytes);
+            }
+            else
+            {
+                tensorrt_llm::common::recordNativeRelease(kSlotMemoryLabel, currentDev, 2 * slotBytes);
+            }
         }
+        tensorrt_llm::common::recordNativeAllocation(
+            kSlotMemoryLabel, currentDev, 2 * static_cast<std::int64_t>(requiredSize));
         slot.symm_tensor = std::move(newSymmTensor);
         slot.handle = std::move(newHandle);
         slot.basePtr = slot.symm_tensor.data_ptr();
@@ -475,10 +494,10 @@ void ulysses_a2a_async_push(
 // Step 2b (caller's comm stream): emit a symm-mem barrier on channel 0.
 // Pairs with `ulysses_a2a_async_push`; one call per deferred push (e.g.
 // V/Q/K -> 3 barriers at join).
-void ulysses_a2a_async_barrier(c10::intrusive_ptr<c10d::ProcessGroup> const& pg)
+void ulysses_a2a_async_barrier(c10::intrusive_ptr<c10d::ProcessGroup> const& pg, int64_t timeout_ms)
 {
     auto op = getOrCreateOp(pg);
-    op->emitBarrier();
+    op->emitBarrier(timeout_ms);
 }
 
 } // namespace
@@ -500,7 +519,7 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
     m.def(
         "ulysses_a2a_async_push(__torch__.torch.classes.trtllm.SendHandle send_h, "
         "__torch__.torch.classes.c10d.ProcessGroup pg) -> ()");
-    m.def("ulysses_a2a_async_barrier(__torch__.torch.classes.c10d.ProcessGroup pg) -> ()");
+    m.def("ulysses_a2a_async_barrier(__torch__.torch.classes.c10d.ProcessGroup pg, int timeout_ms=60000) -> ()");
 }
 
 // Both ops take/return a custom-class handle, not tensors, so the dispatcher

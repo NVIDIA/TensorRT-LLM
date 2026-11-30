@@ -112,6 +112,7 @@ def _expected_video() -> torch.Tensor:
 class _StubPipeline:
     """Stand-in for BasePipeline covering exactly what the executor touches."""
 
+    supports_dynamic_batching = False
     default_generation_params: dict = {}
     extra_param_specs: dict = {}
     _warmed_up_shapes: set = set()
@@ -119,8 +120,17 @@ class _StubPipeline:
     def warmup_cache_key(self, height, width, num_frames):
         return (height, width, num_frames)
 
+    def prepare_request(self, req):
+        pass
+
+    def request_warmup_cache_key(self, req):
+        return (req.params.height, req.params.width, req.params.num_frames)
+
     def infer(self, req):
         return PipelineOutput(video=_expected_video(), frame_rate=24.0)
+
+    def run_inference(self, req):
+        return self.infer(req)
 
     def cleanup(self):
         pass

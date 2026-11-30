@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import json
 import os
 import struct
@@ -19,6 +22,26 @@ from tensorrt_llm._torch.pyexecutor.config_utils import (
     load_pretrained_config,
 )
 
+# Model types that use Multi-Head Latent Attention (MLA). The runtime KV-cache
+# formula for these is a single compressed head with
+# head_dim = kv_lora_rank + qk_rope_head_dim, kv_factor = 1 -- matching the MLA
+# branch in tensorrt_llm/_torch/pyexecutor/kv_cache/kv_cache_manager_v2.py.
+_MLA_MODEL_TYPES = frozenset(
+    {
+        "deepseek_v2",
+        "deepseek_v3",
+        "deepseek_v32",
+        "kimi_k2",
+        "glm_moe_dsa",
+    }
+)
+
+# Standard DeepSeek-family MLA head geometry (see
+# tensorrt_llm/_torch/configs/deepseek_v3.py). Used only when a known-MLA
+# model_type is set but the HF config we parsed did not surface these fields.
+_MLA_DEFAULT_KV_LORA_RANK = 512
+_MLA_DEFAULT_QK_ROPE_HEAD_DIM = 64
+
 # Mapping from safetensors dtype strings to bytes per element.
 # Used to compute checkpoint size from per-dtype element counts.
 SAFETENSORS_DTYPE_BYTES = {
@@ -34,6 +57,10 @@ SAFETENSORS_DTYPE_BYTES = {
     "BOOL": 1,
     "F8_E4M3": 1,
 }
+
+# Weight files of a Mistral-native checkpoint, next to its params.json.
+CONSOLIDATED_SAFETENSORS_SINGLE_FILE = "consolidated.safetensors"
+CONSOLIDATED_SAFETENSORS_INDEX_FILE = "consolidated.safetensors.index.json"
 
 
 def parse_safetensors_file_metadata(model_path, filename):
@@ -78,24 +105,45 @@ def parse_safetensors_file_metadata(model_path, filename):
         ) from e
 
 
-def get_safetensors_metadata(model_name_or_path):
-    """Read the safetensors metadata from HF model."""
+def get_safetensors_metadata(model_name_or_path, consolidated: bool = False):
+    """Read the safetensors metadata from HF model.
+
+    Args:
+        model_name_or_path: Hugging Face model name or local checkpoint directory.
+        consolidated: Read the consolidated*.safetensors files of a local Mistral-native
+            checkpoint instead of the model*.safetensors files.
+    """
+    single_file, index_file = (
+        (CONSOLIDATED_SAFETENSORS_SINGLE_FILE, CONSOLIDATED_SAFETENSORS_INDEX_FILE)
+        if consolidated
+        else (SAFETENSORS_SINGLE_FILE, SAFETENSORS_INDEX_FILE)
+    )
     if os.path.isdir(model_name_or_path):
-        if os.path.exists(os.path.join(model_name_or_path, SAFETENSORS_SINGLE_FILE)):
+        # A consolidated checkpoint may come as shards without an index, which the
+        # runtime finds by name.
+        unindexed_shards = (
+            sorted(
+                name
+                for name in os.listdir(model_name_or_path)
+                if "consolidated" in name and name.endswith(".safetensors")
+            )
+            if consolidated
+            else []
+        )
+        if os.path.exists(os.path.join(model_name_or_path, single_file)):
             file_metadata = parse_safetensors_file_metadata(
-                model_path=model_name_or_path, filename=SAFETENSORS_SINGLE_FILE
+                model_path=model_name_or_path, filename=single_file
             )
             return SafetensorsRepoMetadata(
                 metadata=None,
                 sharded=False,
                 weight_map={
-                    tensor_name: SAFETENSORS_SINGLE_FILE
-                    for tensor_name in file_metadata.tensors.keys()
+                    tensor_name: single_file for tensor_name in file_metadata.tensors.keys()
                 },
-                files_metadata={SAFETENSORS_SINGLE_FILE: file_metadata},
+                files_metadata={single_file: file_metadata},
             )
-        elif os.path.exists(os.path.join(model_name_or_path, SAFETENSORS_INDEX_FILE)):
-            with open(os.path.join(model_name_or_path, SAFETENSORS_INDEX_FILE)) as f:
+        elif os.path.exists(os.path.join(model_name_or_path, index_file)):
+            with open(os.path.join(model_name_or_path, index_file)) as f:
                 index = json.load(f)
 
             weight_map = index.get("weight_map", {})
@@ -121,12 +169,34 @@ def get_safetensors_metadata(model_name_or_path):
                 weight_map=weight_map,
                 files_metadata=files_metadata,
             )
+        elif unindexed_shards:
+            files_metadata = {
+                filename: parse_safetensors_file_metadata(
+                    model_path=model_name_or_path, filename=filename
+                )
+                for filename in unindexed_shards
+            }
+            return SafetensorsRepoMetadata(
+                metadata=None,
+                sharded=True,
+                weight_map={
+                    tensor_name: filename
+                    for filename, file_metadata in files_metadata.items()
+                    for tensor_name in file_metadata.tensors.keys()
+                },
+                files_metadata=files_metadata,
+            )
         else:
             # Not a safetensors repo
             raise RuntimeError(
                 f"'{model_name_or_path}' is not a safetensors repo. Couldn't find "
-                f"'{SAFETENSORS_INDEX_FILE}' or '{SAFETENSORS_SINGLE_FILE}' files."
+                f"'{index_file}' or '{single_file}' files."
             )
+    elif consolidated:
+        raise RuntimeError(
+            f"'{model_name_or_path}' is not a local directory; consolidated safetensors "
+            "files are read from local checkpoints only."
+        )
     else:
         return huggingface_hub.get_safetensors_metadata(model_name_or_path)
 
@@ -194,6 +264,26 @@ class ModelConfig(BaseModel):
     dtype: Literal["float16", "bfloat16", "float32", None] = Field(
         default="float16", validation_alias=AliasChoices("dtype", "torch_dtype")
     )
+    # MLA-specific attention geometry. Present on DeepSeek V2/V3/V3.2, Kimi-K2,
+    # and other MLA checkpoints; None for standard MHA / GQA models. When set,
+    # KV bytes/token uses a single compressed head:
+    # head_dim = kv_lora_rank + qk_rope_head_dim, kv_factor = 1.
+    kv_lora_rank: Optional[int] = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "kv_lora_rank",
+            AliasPath("text_config", "kv_lora_rank"),
+            AliasPath("language_config", "kv_lora_rank"),
+        ),
+    )
+    qk_rope_head_dim: Optional[int] = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "qk_rope_head_dim",
+            AliasPath("text_config", "qk_rope_head_dim"),
+            AliasPath("language_config", "qk_rope_head_dim"),
+        ),
+    )
 
     @model_validator(mode="after")
     def set_values_if_none(self):
@@ -206,11 +296,34 @@ class ModelConfig(BaseModel):
             self.head_size = self.hidden_size // self.num_attention_heads
         if self.num_attention_layers is None:
             self.num_attention_layers = self.num_hidden_layers
+        # For known MLA model_types whose HF configs didn't surface
+        # kv_lora_rank / qk_rope_head_dim, backfill the standard
+        # DeepSeek-family geometry so the bench heuristic can still use
+        # the MLA formula instead of falling back to MHA.
+        if self.model_type in _MLA_MODEL_TYPES:
+            if self.kv_lora_rank is None:
+                self.kv_lora_rank = _MLA_DEFAULT_KV_LORA_RANK
+            if self.qk_rope_head_dim is None:
+                self.qk_rope_head_dim = _MLA_DEFAULT_QK_ROPE_HEAD_DIM
         return self
 
+    def is_mla(self) -> bool:
+        """True when this model uses Multi-Head Latent Attention.
+
+        `set_values_if_none` backfills the MLA head geometry for known
+        MLA `model_type`s, so checking the parsed fields alone is sufficient.
+        """
+        return bool(self.kv_lora_rank and self.qk_rope_head_dim)
+
     @classmethod
-    def get_param_count_and_checkpoint_size(cls, model_hf_name, hf_model_path):
+    def get_param_count_and_checkpoint_size(cls, model_hf_name, hf_model_path, consolidated=False):
         """Read parameter count and checkpoint size from safetensors metadata.
+
+        Args:
+            model_hf_name: Hugging Face model name.
+            hf_model_path: Local checkpoint directory, or None to read model_hf_name.
+            consolidated: Read the consolidated*.safetensors files of a Mistral-native
+                checkpoint.
 
         Returns:
             Tuple[int, float]: (param_count, checkpoint_size_in_gb).
@@ -225,7 +338,7 @@ class ModelConfig(BaseModel):
             checkpoint_size_in_gb = param_count / (1024**3)
         else:
             model_name_or_path = hf_model_path or model_hf_name
-            metadata = get_safetensors_metadata(model_name_or_path)
+            metadata = get_safetensors_metadata(model_name_or_path, consolidated=consolidated)
             param_count = sum(metadata.parameter_count.values())
             # Compute actual checkpoint size using per-dtype byte sizes.
             # This is critical for quantized models (e.g. NVFP4) where
@@ -258,6 +371,34 @@ class ModelConfig(BaseModel):
             param_count=param_count,
             checkpoint_size_in_gb=checkpoint_size_in_gb,
             **hf_config,
+        )
+
+    @classmethod
+    def from_mistral(cls, model_name, model_path, checkpoint_format):
+        """Read a Mistral-native checkpoint the way the runtime loads it.
+
+        The configuration comes from params.json through the Mistral config loader, and the
+        parameter count and checkpoint size from the consolidated safetensors files.
+
+        Args:
+            model_name: Model name.
+            model_path: Local checkpoint directory, or None to read model_name.
+            checkpoint_format: The Mistral-native checkpoint format.
+        """
+        pretrained_config = load_pretrained_config(
+            model_path or model_name, checkpoint_format=checkpoint_format
+        )
+        config = pretrained_config.to_dict()
+        # to_dict() writes the model_type of the config class, not the one the loader sets.
+        config["model_type"] = pretrained_config.model_type
+        param_count, checkpoint_size_in_gb = cls.get_param_count_and_checkpoint_size(
+            model_name, model_path, consolidated=True
+        )
+        return cls(
+            name=model_name,
+            param_count=param_count,
+            checkpoint_size_in_gb=checkpoint_size_in_gb,
+            **config,
         )
 
     def extra_model_cache_in_gb(self, bytes_per_elem, target_seq_len=None):

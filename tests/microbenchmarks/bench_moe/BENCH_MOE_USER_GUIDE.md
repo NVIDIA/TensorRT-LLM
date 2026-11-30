@@ -53,7 +53,7 @@ For single-rank sanity checks:
 ```bash
 PYTHONPATH=tests/microbenchmarks:${PYTHONPATH:-} python3 -m bench_moe \
   --world_size 1 \
-  --model mixtral_8x7b \
+  --model deepseek_v4_flash \
   --backend CUTLASS \
   --balanced_total_num_tokens 8 \
   --no_cuda_graph \
@@ -87,7 +87,7 @@ every MPI rank to execute the benchmark worker.
 ```bash
 PYTHONPATH=tests/microbenchmarks:${PYTHONPATH:-} python3 -m bench_moe \
   --world_size 1 \
-  --model mixtral_8x7b \
+  --model deepseek_v4_flash \
   --backend CUTLASS \
   --balanced_total_num_tokens 8 \
   --no_cuda_graph \
@@ -181,7 +181,6 @@ mpirun --allow-run-as-root --oversubscribe --bind-to none --map-by slot -np 4 \
   --model deepseek_v3 \
   --parallel_mode DEP \
   --backend TRTLLM \
-  --balanced_total_num_tokens 896 \
   --per_rank_num_tokens 128 128 512 128 \
   --routing_dump_matrix \
   --output_file out/per_rank_skew.json
@@ -369,7 +368,7 @@ parallel mapping checks, and forced-communication validity checks.
 | `backend` | Backends. If `--backend` is omitted, all backends are searched. | Find the fastest backend. |
 | `comm` | Forced communication methods: `NVLINK_ONE_SIDED`, `NVLINK_TWO_SIDED`, `DEEPEP`, `DEEPEPLOWLATENCY`, and `ALLGATHER`. `AUTO` is filtered out. | Compare concrete communication strategies. |
 | `backend comm` | Backend x forced-communication product; other axes use the base config. | Most common combined search. |
-| `parallel` | Parallel layouts: `DEP`, `TEP`, `DTP`, `TTP`, or a subset. | Compare EP/TP layout effects. |
+| `parallel` | Parallel layouts: `DEP`, `TEP`, `DTP`, `TTP` plus the even-split hybrids for the current `world_size`, or a subset. Other `(D\|T)TP<k>EP<m>` grids must be listed explicitly on `--parallel_mode`. | Compare EP/TP layout effects. |
 | `full` | Backend, parallel layout, communication, and CUDA Graph on/off. | Full runtime sweep; can be large. |
 
 Passing more than one value to `--backend`, `--comm_method`, or
@@ -414,7 +413,7 @@ materialize supplied top-k inputs (`forced`) for exact control experiments.
 | `--balanced_total_num_tokens` | Global token counts to sweep. Tokens are distributed as evenly as possible across ranks. |
 | `--per_rank_num_tokens` | Explicit token count per rank. Length must equal `world_size`; mutually exclusive with `--balanced_total_num_tokens`. |
 | `--comm_pattern` | Source-to-target slot traffic shape. Examples: `balanced_alltoall`, `receiver_hotspot`, `pair_hotspot`, `local_only`, `ring`, `random`. |
-| `--expert_pattern` | Local expert distribution on each target rank. Examples: `balanced`, `hotspot,hotness=0.5`, `hotspot,active_experts=2`, `random`. |
+| `--expert_pattern` | Local expert distribution on each target rank. Examples: `balanced`, `hotspot,hotness=0.5`, `hotspot,active_experts=2`, `powerlaw,alpha=0.8`, `random`. |
 | `--routing_pattern_file` | JSON file that fixes both dispatch and expert matrices. |
 | `--routing_mode native` | Keep model-native logits/fused routing while projecting toward the requested shape. |
 | `--routing_mode forced` | Supply top-k ids/scales directly for exact control experiments. |
@@ -444,6 +443,7 @@ experts of each target rank.
 | `balanced` | Slots are approximately balanced across local experts. | `--expert_pattern balanced` |
 | `hotspot,hotness=...` | A chosen fraction of slots goes to one local expert on each target rank. | `--expert_pattern hotspot,hotness=0.5` |
 | `hotspot,active_experts=...` | Only a chosen number of local experts receive all slots. | `--expert_pattern hotspot,active_experts=2` |
+| `powerlaw,alpha=...` | Slots follow a Zipf-style power law over hotness ranks `i=0,1,...` (rank 0 = hottest): `p_i = (i+1)^-alpha / sum_j (j+1)^-alpha`. This ranking is then shuffled onto local expert ids with a seeded RNG controlled by `--routing_seed`, so the hottest rank is not pinned to expert id 0. `alpha` defaults to `0.8`; higher `alpha` concentrates more slots on fewer experts. | `--expert_pattern powerlaw,alpha=0.8` |
 | `random` | Generate deterministic pseudo-random local expert histograms with `--routing_seed`. | `--expert_pattern random --routing_seed 42` |
 
 Common routing-control combinations:
@@ -477,7 +477,10 @@ Routing-method projection capability:
 | SigmoidRenorm | `exact_ids` | Expert ids can be exact; scales are limited by sigmoid behavior. |
 | Llama4 | `top1_exact` | Only top-1 is exact; `top_k > 1` may project. |
 | MiniMax2 | `exact_with_zero_bias` | Exact ids when score-correction bias is zero. |
+| MiniMax3 | `exact_ids` | Exact ids with zero synthetic correction bias; weights follow native routing. |
+| MuseSparkOpen | `exact_ids` | Exact ids with zero synthetic correction bias; weights follow native routing. |
 | DeepSeekV3 | `projected_or_exact` | `n_group` / `topk_group` constraints can force projection. |
+| DeepSeekV4 | `exact_ids` | Exact ids with zero synthetic correction bias; weights follow native routing. |
 | SparseMixer | `unsupported` | Current routing-control projection treats it as projected. |
 
 `--enable_perfect_router` is normally not needed for routing-control experiments:
@@ -488,12 +491,34 @@ Routing-method projection capability:
 | `native` | Any custom comm or expert pattern | Keep off to avoid conflicting with projection. |
 | `forced` | Any pattern | Keep off; the supplied-topk path already owns the routing inputs. |
 
-In `forced` mode, `routing_control.actual.observation_source` is `plan_exact`
-because the benchmark patches the kernel inputs to consume the materialized
-plan. In `native` mode, it is `plan_simulation`: observed matrix fields are
-deterministic re-materializations of the requested plan, not a runtime capture
-of the kernel's final selected experts. Use `routing_realization.status` and
-`max_abs_slot_error` to decide whether the projection is close enough.
+`routing_control.actual.observation_source` records where the observed matrices
+come from:
+
+| Value | When | Meaning |
+|---|---|---|
+| `plan_exact` | `forced` mode | The benchmark patches the kernel inputs to consume the materialized plan, so observed == plan by construction. |
+| `plan_simulation` | `native` mode | The matrices are deterministic re-materializations of the requested plan, not a runtime capture of the kernel's final selected experts. |
+
+`max_abs_slot_error` / `max_relative_slot_error` compare the observed matrix
+with the requested plan, so they are only published under `plan_exact`, where
+the kernel really consumes that plan. Under `plan_simulation` they are `null`,
+because comparing a re-materialized plan with itself would always yield `0` and
+read as "the projection was perfect" even for a request the routing method could
+not realize. In native mode, judge a run by `routing_realization.status`
+instead (`exact` means the projected logits drive the kernel to the plan), and
+treat a `null` error as "not measured", not as "no error".
+
+Grouped routing methods (DeepSeek-V3 style `noaux_tc`) constrain each token to
+at most `topk_group` expert groups. The materializer packs the requested plan
+to respect that constraint. The per-expert slot counts are always preserved
+exactly: a balanced plan stays balanced and a hotspot plan stays a hotspot;
+the packing only changes which experts share a token row.
+
+If the requested histogram cannot be packed within `topk_group` groups, packing
+falls back to column-major. `routing_realization.status` is then decided by the
+ids the fallback actually produced: it stays `exact` when those rows happen to
+respect the constraint anyway (typical at small token counts), and becomes
+`projected` when they do not.
 
 ## Reading Outputs
 
@@ -543,13 +568,13 @@ not run."
 | `rankings` | Best candidates grouped by `(num_tokens, parallel_mode)`. |
 | `workload` | Token settings, per-rank token list, and routing-control request. |
 | `requested_config` | User-requested or search-expanded candidate configuration. |
-| `actual_config` | Backend, communication method, scheduler, EP/TP layout, and chunk count that actually ran. |
+| `actual_config` | Backend, communication method, scheduler, EP/TP layout, chunk count, and `epilogue_activation` (`swiglu`, `swiglu_bias`, or `situ`) that actually ran. |
 | `status` / `skip_reason` | Candidate outcome and the reason for pruning, skipping, timeout, or failure. |
 | `latency_ms.score` | Ranking score based on slowest-rank latency with robust outlier handling. |
 | `latency_ms.raw_score` | Unfiltered slowest-rank mean. |
 | `latency_ms.iter_max_stats` | Mean, median, p90, min, max, and stdev over per-iteration slowest-rank latency. |
 | `latency_ms.iter_max_outliers` | Outliers detected by robust scoring, including index, value, center, and modified z-score. |
-| `kernel_breakdown` | CUDA kernel-name statistics when `--analysis kernels` succeeds. |
+| `kernel_breakdown` | CUDA kernel-name statistics when `--analysis kernels` succeeds and `--nsys` is off (`--nsys` disables CUPTI collection). |
 | `raw_data.forward_times_ms` | Per-rank forward latency samples for every timed iteration. |
 | `raw_data.kernel_times_ms` | Per-rank per-kernel samples when CUPTI collection succeeds. |
 | `routing_control` | Requested routing shape and observed/planned routing shape. |
@@ -581,27 +606,35 @@ per-iteration samples.
   "routing_path": "logits_projected",
   "routing_realization": {
     "status": "projected",
-    "reason": "DeepSeekV3 grouped routing: ...",
-    "max_abs_slot_error": 3,
-    "max_relative_slot_error": 0.004
+    "reason": "DeepSeekV3 grouped routing: row needs experts in 8 groups but topk_group=4",
+    "max_abs_slot_error": null,
+    "max_relative_slot_error": null
   },
   "enable_perfect_router": false,
+  "effective_src_axis": "dp_rank",
   "max_num_tokens_per_rank": 256,
   "num_chunks_observed": 1,
+  "use_dp_padding": false,
+  "observation_source": "plan_simulation",
   "observed_dispatch_matrix_summary": {
     "row_sums": [2048, 2048, 2048, 2048],
-    "col_sums": [6144, 682, 683, 683],
+    "col_sums": [2048, 2048, 2048, 2048],
     "off_diagonal_ratio": 0.75,
-    "max_abs_slot_error": 3
-  }
+    "max_abs_slot_error": null,
+    "matrix_dump_path": null
+  },
+  "observed_expert_histogram_summary": { "min": 30, "max": 34, "active_experts": 256 },
+  "selected_scales": { "distribution": "uniform", "dtype": "torch.float32", "seed": 0 },
+  "warnings": ["observed_* fields are derived from RoutingPlan re-materialisation, ..."]
 }
 ```
 
 `routing_path` can be `logits_native`, `logits_projected`,
 `supplied_topk_apply`, or `supplied_topk_run_moe`. `routing_realization.status`
-can be `exact`, `projected`, `rejected`, or `forced_exact`. With
-`--routing_dump_matrix`, the row also includes full requested and observed
-dispatch/expert matrices.
+can be `exact`, `projected`, `rejected`, or `forced_exact`. The
+`max_abs_slot_error` fields are `null` when `observation_source` is
+`plan_simulation` (see above). With `--routing_dump_matrix`, the row also
+includes full requested and observed dispatch/expert matrices.
 
 ## Pitfalls and Limitations
 
@@ -609,7 +642,7 @@ dispatch/expert matrices.
 |---|---|
 | `Custom shapes ... AUTO has no safe default` | Custom shapes must explicitly set `--routing_method`. |
 | Forced communication candidate is skipped | Some communication methods do not make sense for non-DP layouts, MoE TP, or `world_size=1`. |
-| `routing_realization.status="projected"` | The routing method cannot exactly express the requested shape. Inspect `max_abs_slot_error`. |
+| `routing_realization.status="projected"` | The routing method cannot exactly express the requested shape, so the expert load is NOT the requested pattern. `max_abs_slot_error` is `null` here (see `observation_source`); it is only reported in `forced` mode. |
 | `routing_realization.status="rejected"` | `--projection_policy reject` was used with an inexact native-routing request. The skipped row still keeps routing-control context. |
 | Forced mode under TEP is not directly comparable with native | `forced` supplies top-k inputs and skips fused scoring; use it for controlled execution-path experiments. |
 | Routing pattern file row-sum error | Each dispatch row must equal `per_rank_num_tokens[src] * top_k`, and `ep_size` must match runtime EP size. |
@@ -618,6 +651,7 @@ dispatch/expert matrices.
 | `phase_times_ms` is empty | Scheduler-side phase markers are not implemented yet; use latency and kernel breakdown. |
 | Backend appears as skipped | Backend `can_implement()`, mapping, or communication capability gates rejected the candidate. Read `skip_reason`. |
 | CUDA Graph timing has no kernel breakdown | CUPTI must initialize before CUDA context creation. If that fails, breakdown is unavailable. |
+| `--analysis kernels` produced no kernel breakdown | `--nsys` disables CUPTI collection (CUPTI and Nsight Systems cannot trace the same process), so the two are mutually exclusive in practice. Drop `--nsys` to get `kernel_breakdown`, or keep it and read kernel statistics from the `.nsys-rep` instead. Latency measurement is unaffected either way. |
 | Excel `raw_data` sheet only has headers | The JSON may come from an older run without raw data, or the run had no successful candidate. Rerun with current code to capture raw samples. |
 | `--search comm` does not include `AUTO` | This is intentional: `AUTO` is a runtime alias, not a concrete forced strategy. Run a separate base case with `--comm_method AUTO` when you need that number. |
 | Bare `python3 -m bench_moe --world_size 4` hangs or reports `MPI_ERR_SPAWN` | This path calls `MPI.COMM_SELF.Spawn`. Many Slurm/Pyxis systems disable MPI dynamic spawn. Use external `mpirun` or `srun --mpi=pmix`. |
@@ -628,14 +662,88 @@ dispatch/expert matrices.
 
 | Model | Experts | `top_k` | Hidden | Intermediate | Default quant | Default routing |
 |---|---:|---:|---:|---:|---|---|
-| `qwen1.5_moe` | 60 | 4 | 2048 | 1408 | `FP8` | `RENORMALIZE` |
 | `deepseek_v2_lite` | 64 | 6 | 2048 | 1408 | `FP8_BLOCK_SCALES` | `DEEPSEEK_V3` |
 | `deepseek_v3` | 256 | 8 | 7168 | 2048 | `FP8_BLOCK_SCALES` | `DEEPSEEK_V3` |
+| `deepseek_r1` | 256 | 8 | 7168 | 2048 | `FP8_BLOCK_SCALES` | `DEEPSEEK_V3` |
 | `kimi_k2` | 384 | 8 | 7168 | 2048 | `FP8_BLOCK_SCALES` | `DEEPSEEK_V3` |
+| `kimi_k3` | 896 | 16 | 3584 † | 3072 | pass `--quant` | `DEEPSEEK_V3` |
+| `inkling_2_small` | 384 | 8 | 4608 | 2304 | pass `--quant` | `DEEPSEEK_V3` |
+| `kimi_k3_1_pro` | 896 | 16 | 3584 † | 3072 | pass `--quant` | `DEEPSEEK_V3` |
+| `glm_5_3_flash` | 288 | 8 | 4096 | 2048 | pass `--quant` | `DEEPSEEK_V3` |
+| `minimax_m3_1_flash` | 128 | 4 | 6144 | 3072 | pass `--quant` | `MINIMAX_M3` |
+| `glm_5_3` | 256 | 8 | 6144 | 2048 | pass `--quant` | `DEEPSEEK_V3` |
+| `muse_spark_open` | 256 | 8 | 4096 † | 4096 | pass `--quant` | `MUSE_SPARK_OPEN` |
+| `mistral_large_4` | 128 | 4 | 6144 | 6144 | pass `--quant` | `RENORMALIZE` |
+| `reflection_beam` | 256 | 8 | 5120 | 2560 | pass `--quant` | `DEEPSEEK_V3` |
+| `glm_5` | 256 | 8 | 6144 | 2048 | pass `--quant` | `DEEPSEEK_V3` |
 | `deepseek_v4_pro` | 384 | 6 | 7168 | 3072 | pass `--quant` | `RENORMALIZE` |
 | `deepseek_v4_flash` | 256 | 6 | 4096 | 2048 | pass `--quant` | `RENORMALIZE` |
-| `mixtral_8x7b` | 8 | 2 | 4096 | 14336 | `FP8` | `RENORMALIZE` |
+| `deepseek_v4_1_flash` | 384 | 6 | 5120 | 2304 | pass `--quant` | `DEEPSEEK_V4` |
+| `qwen3_8` | 512 | 10 | 8192 | 2048 | pass `--quant` | `RENORMALIZE` |
 | `gpt_oss_120b` | 128 | 4 | 2880 | 2880 | `W4A8_MXFP4_MXFP8` | `RENORMALIZE` |
+
+† **Latent / pooled MoE.** Some models project tokens down to a smaller latent
+or pooled width before dispatch and back up after combine, so the routed experts
+never see the model's `hidden_size`. For those, `Hidden` is the expert input
+width — that is what both the expert GEMMs and the all-to-all payload actually
+run at. The outer
+down/up projections sit outside the MoE layer and are not benchmarked.
+
+`deepseek_v4_1_flash` uses the learned sqrt-softplus gate with zero synthetic
+score-correction bias, routed scaling factor 1.5, and SwiGLU clamp 10. It benchmarks
+the routed-expert branch; the checkpoint's separate shared expert, vision encoder,
+and DSpark draft experts are outside this preset.
+
+`inkling_2_small` uses FP32 sigmoid routing with a single expert group,
+normalized top-8 weights scaled by 8, and SiTU gate/linear softcaps 4/25.
+The routed-expert width is 4608. The benchmark records the actual epilogue;
+backend/quantization paths without SiTU retain the existing SwiGLU proxy.
+The explicit `--quant` selects the module's quantization; it does not reproduce
+the checkpoint's mixed layer precisions or checkpoint-specific quantization recipe.
+
+`kimi_k3_1_pro` uses the checkpoint's latent routed-expert width 3584 and
+SiTU gate/linear softcaps 4/25. The benchmark records the actual epilogue;
+backend/quantization paths without SiTU retain the existing SwiGLU proxy.
+Its routed-expert geometry and SiTU parameters match `kimi_k3`.
+Latent projections, outer normalization, and the separate shared expert are
+outside this routed-expert preset.
+
+`glm_5_3_flash` measures the routed-expert core with sigmoid DeepSeek routing,
+normalized top-8 weights scaled by 2.5, and plain SwiGLU clamped at 10.
+The separate shared expert and the surrounding transformer block are excluded.
+
+`minimax_m3_1_flash` uses FP32 sigmoid routing with normalized top-4 weights
+scaled by 2. Its SwiGLU-OAI activation uses gate sigmoid scale 1.702, linear
+offset 1, and clamp 7, without expert FC1/FC2 linear biases. The separate
+shared expert and the surrounding transformer block are excluded.
+
+`glm_5_3` measures the routed-expert core with sigmoid DeepSeek routing,
+normalized top-8 weights scaled by 2.5, and plain SwiGLU without a clamp.
+Its routed-expert geometry matches `glm_5`; the routing scale differs.
+The separate shared expert and the surrounding transformer block are excluded.
+
+`muse_spark_open` measures routed experts at the pooled MoE width 4096
+(the residual-stream width is 8192), with FP32 sigmoid routing and the native
+weight-first per-expert RMSNorm before weighted combine. The production finalize
+also reduces FC2 partials before this nonlinear norm under pure MoE TP.
+Supported layouts are pure EP and pure MoE TP without attention DP; the pooler,
+unpooler, and dense router projection are outside the routed-expert benchmark.
+Per-expert post-norm requires unfinalized expert outputs. This preset supports
+the `TRTLLM` backend with `NVFP4`, `W4A8_NVFP4_FP8` (SM100/SM103 only), or
+unquantized BF16 (omit `--quant`); other backend/quantization combinations are skipped.
+Do not substitute a norm of the combined output for the per-expert norm.
+Its NCCL reduction rejects element counts above signed int32 so that
+overflowing counts cannot be reported as successful performance measurements.
+
+`mistral_large_4` uses FP32 softmax routing, normalized top-4 weights and
+plain SwiGLU. Its routed intermediate size is 6144; the dense MLP width
+24576 and the separate shared expert are outside this routed-expert preset.
+
+`reflection_beam` uses FP32 sigmoid routing with 8 groups, group top-2 score
+sums, 4 selected groups and normalized top-8 weights. The checkpoint's 2.5
+routed scaling is applied after expert aggregation, rather than folded into
+low-precision routing weights. The native grouping constraint can project
+a requested synthetic traffic plan; retain the routing observation metadata.
 
 Custom shapes can be used instead of `--model`:
 
@@ -671,11 +779,75 @@ Parallel modes:
 | `TEP` | `world_size` | 1 | false | Tensor-parallel attention with expert-parallel MoE. |
 | `DTP` | 1 | `world_size` | true | Data-parallel attention with MoE tensor parallelism. |
 | `TTP` | 1 | `world_size` | false | Tensor-parallel attention with MoE tensor parallelism. |
+| `DTP<k>EP<m>` | `m` | `k` | true | Hybrid MoE TP x EP with data-parallel attention, e.g. `DTP2EP2`. |
+| `TTP<k>EP<m>` | `m` | `k` | false | Hybrid MoE TP x EP with tensor-parallel attention, e.g. `TTP2EP4`. |
 | `CUSTOM` | user-specified | user-specified | user-specified | Advanced layout through explicit mapping flags. |
 
-`CUSTOM` is not part of the default `--search parallel` expansion. A bare
-`--search parallel` expands only `DEP`, `TEP`, `DTP`, and `TTP`. Use `CUSTOM`
-when you need an EP/TP split that is not covered by the four presets.
+### Hybrid `(D|T)TP<k>EP<m>` modes
+
+The hybrid names spell the MoE grid out in the mode itself: `k` is `moe_tp_size`,
+`m` is `moe_ep_size`, and the leading letter keeps the meaning it has in the four
+presets (`D` = attention DP, `T` = attention TP). `DTP2EP2` therefore means
+"attention DP, MoE TP=2, MoE EP=2" and is valid at `world_size=4`.
+
+Unlike `CUSTOM`, a hybrid name carries its whole layout, so it can take part in a
+multi-value `--parallel_mode` sweep and gets its own group in the report rankings:
+
+```bash
+PYTHONPATH=tests/microbenchmarks:${PYTHONPATH:-} \
+mpirun --allow-run-as-root --oversubscribe --bind-to none --map-by slot -np 4 \
+  python3 -m bench_moe \
+  --world_size 4 \
+  --model deepseek_v3 \
+  --parallel_mode DEP TEP DTP2EP2 TTP2EP2 \
+  --backend TRTLLM \
+  --balanced_total_num_tokens 256
+```
+
+Notes:
+
+- The usual invariant applies: `k * m` must equal `world_size`. `DTP2EP2` on 8
+  ranks is rejected with an explicit error.
+- Do not pass `--moe_ep_size` / `--moe_tp_size` alongside a hybrid mode; the two
+  would describe the layout twice. Use `CUSTOM` if you want the flag form.
+- The even-split hybrids **are** part of the default `--search parallel`
+  expansion (see below). Any *other* grid must be listed explicitly on
+  `--parallel_mode` or in the JSON `search.parallel_mode`.
+- Any layout with `moe_tp_size != 1` cannot use alltoall communication;
+  TensorRT-LLM routes it through `AllGatherReduceScatter`. Consequently the only
+  legal *forced* `--comm_method` for a hybrid mode is `ALLGATHER`, and only with
+  attention DP (i.e. the `DTP<k>EP<m>` flavor). `TTP<k>EP<m>` collapses the comm
+  axis to `AUTO`.
+- `DENSEGEMM` (no EP) and `MEGAMOE_DEEPGEMM` (no MoE TP) cannot run hybrid
+  layouts; sweeps record them as `skipped` rows with the reason.
+- Quantization caps `k`: `intermediate_size / k` must be a multiple of 128 for
+  both `FP8_BLOCK_SCALES` (all backends) and `NVFP4` (CUTEDSL / TRTLLM). So
+  `intermediate_size=2048` allows `k <= 16` and `3072` allows `k <= 24`;
+  larger `k` is pruned as `skipped`.
+
+### Default `--search parallel` expansion
+
+A bare `--search parallel` expands to the four presets plus the hybrid grids
+that split the world as evenly as possible, so a sweep compares pure EP, pure
+MoE-TP and the balanced middle instead of only the extremes. When `world_size`
+is a perfect square the even split is unique; otherwise both neighbouring grids
+are offered (rounded down and rounded up on the MoE-TP axis). Both attention
+flavours are emitted for every grid, keeping the axis symmetric.
+
+| `world_size` | Added to the four presets | Total |
+|---|---|---|
+| 1, 2 | *(none — every split degenerates to a preset)* | 4 |
+| 4 | `DTP2EP2`, `TTP2EP2` | 6 |
+| 8 | `DTP2EP4`, `TTP2EP4`, `DTP4EP2`, `TTP4EP2` | 8 |
+| 16 | `DTP4EP4`, `TTP4EP4` | 6 |
+| 32 | `DTP4EP8`, `TTP4EP8`, `DTP8EP4`, `TTP8EP4` | 8 |
+| 64 | `DTP8EP8`, `TTP8EP8` | 6 |
+
+Passing `--parallel_mode` explicitly (or `search.parallel_mode` in the JSON
+config) replaces this set entirely.
+
+`CUSTOM` is never part of the default expansion. Use a hybrid name — or
+`CUSTOM` — when you need an EP/TP split outside the defaults.
 
 Users provide a custom layout through these flags:
 
@@ -736,6 +908,9 @@ mpirun --allow-run-as-root --oversubscribe --bind-to none --map-by slot -np 4 \
   --backend TRTLLM \
   --balanced_total_num_tokens 256
 ```
+
+This particular layout also has a named equivalent — `--parallel_mode DTP2EP2`
+with no size flags — which is preferable when you want it in a sweep.
 
 Communication methods are `AUTO`, `NVLINK_ONE_SIDED`, `NVLINK_TWO_SIDED`,
 `DEEPEP`, `DEEPEPLOWLATENCY`, and `ALLGATHER`. For a single candidate, `AUTO`

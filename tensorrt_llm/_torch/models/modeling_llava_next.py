@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
 import copy
 from typing import Any, ClassVar, Dict, List, Optional, Tuple, Union
 
@@ -15,8 +18,9 @@ from tensorrt_llm._torch.models.checkpoints.base_weight_mapper import \
 from tensorrt_llm._torch.models.checkpoints.hf.llava_next_weight_mapper import \
     LlavaNextHfWeightMapper
 from tensorrt_llm._torch.models.modeling_multimodal_utils import _is_mm_disagg
-from tensorrt_llm.inputs.multimodal import (DisaggPrefillMultimodalInputs,
-                                            MultimodalParams)
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
+    MultimodalParams, split_multimodal_embedding_items)
 
 from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        BaseMultimodalInputProcessor, ContentFormat,
@@ -25,7 +29,7 @@ from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        support_multimodal_disaggregated)
 from ...logger import logger
 from ...sampling_params import SamplingParams
-from ..attention_backend import AttentionMetadata
+from ..attention.backends import AttentionMetadata
 from ..model_config import ModelConfig
 from .modeling_auto import AutoModelForCausalLM
 from .modeling_clip import CLIPVisionModel
@@ -198,7 +202,21 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
     def _postprocess(
         self, input_ids: torch.Tensor, mm_features: Union[torch.Tensor,
                                                           List[torch.Tensor]]
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, List[int]]:
+        """Expand image placeholders and flatten the attached features.
+
+        Args:
+            input_ids: Prompt token IDs with one placeholder per image.
+            mm_features: A list with one `[rows, hidden]` or
+                `[frames, rows, hidden]` tensor per placeholder, or one tensor
+                split into equal parts along its first dimension, one per
+                placeholder. A single placeholder takes one
+                `[frames, rows, hidden]` tensor.
+
+        Returns:
+            The expanded input IDs, the features as `[total_rows, hidden]`,
+            and each image's row count in prompt order.
+        """
         # Define model specific variables here before shared logic
         mm_tokens = torch.tensor([self.config.image_token_index
                                   ]).to(input_ids.device)
@@ -280,11 +298,15 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
 
         # [num_frames, feature_length, hidden_dim] -> [num_frames * feature_length, hidden_dim]
         mm_features = mm_features.view(-1, mm_features.shape[-1])
-        return fused_input_ids, mm_features
+        return fused_input_ids, mm_features, mm_lengths_per_split
 
     def build_disagg_prefill_multimodal_inputs(
-            self, inputs: Union[TextPrompt, TokensPrompt],
-            mm_handles: List[Dict[str, Any]]) -> DisaggPrefillMultimodalInputs:
+        self,
+        inputs: Union[TextPrompt, TokensPrompt],
+        mm_handles: List[Dict[str, Any]],
+        *,
+        mm_hashes: list[list[int]] | None = None,
+    ) -> tuple[list[int], MultimodalParams]:
         """
         Build disaggregated prefill inputs from multimodal embedding handles.
 
@@ -293,13 +315,12 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
         Args:
             inputs: Inputs containing an already tokenized text prompt or a text prompt string.
             mm_handles: List of multimodal embedding handles.
+            mm_hashes: Optional prompt-ordered hashes for KV-cache reuse.
 
         Returns:
-            DisaggPrefillMultimodalInputs containing expanded token IDs,
-            prompt-side MM positions/lengths, exact runs, and encoder-output
-            embedding lengths.
+            Expanded token IDs and common multimodal params containing
+            prompt layout, item metadata, and embedding handles.
         """
-        # TODO: Move this function to the base input processor class when extending for more models
         text_prompt = inputs.get("prompt")
         prompt_token_ids = inputs.get("prompt_token_ids")
         if text_prompt:
@@ -339,13 +360,17 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
                 f"({mm_token_length[-1] + mm_token_offsets[-1]}) should be less "
                 f"than or equal to final_length ({final_length})")
 
-        return DisaggPrefillMultimodalInputs(
-            prompt_token_ids=expanded_ids,
+        return expanded_ids, MultimodalParams.from_embeddings(
+            mm_handles,
+            MultimodalItemMetadata(
+                [("image", i) for i in range(len(mm_handles))],
+                output_embedding_lengths=[
+                    handle["tensor_size"][0] for handle in mm_handles
+                ],
+            ),
+            multimodal_hashes=mm_hashes,
             multimodal_lengths=mm_token_length,
             multimodal_positions=mm_token_offsets,
-            multimodal_embedding_lengths=[
-                mm_handle["tensor_size"][0] for mm_handle in mm_handles
-            ],
             multimodal_item_run_cu_offsets=list(range(len(mm_token_length) +
                                                       1)),
             multimodal_run_positions=mm_token_offsets,
@@ -391,9 +416,22 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
                                        return_tensors="pt").input_ids[0]
 
         mm_features = multimodal_embedding["image"]
-        fused_input_ids, mm_features = self._postprocess(input_ids, mm_features)
-        multimodal_data = {}
-        multimodal_data["multimodal_embedding"] = mm_features
+        if not isinstance(mm_features, torch.Tensor):
+            # Items may be dicts that also hold metadata such as
+            # image_grid_thw, which LLaVA-NeXT does not use. A bare tensor is
+            # left as is: _postprocess splits it across the images.
+            mm_features, _ = split_multimodal_embedding_items(mm_features)
+        fused_input_ids, mm_features, mm_lengths = self._postprocess(
+            input_ids, mm_features)
+        multimodal_data = {
+            "multimodal_embedding":
+            mm_features,
+            MULTIMODAL_ENCODER_ITEM_METADATA_KEY:
+            MultimodalItemMetadata(
+                [("image", i) for i in range(len(mm_lengths))],
+                output_embedding_lengths=mm_lengths,
+            ),
+        }
         return fused_input_ids.to(torch.int32).tolist(), {
             "multimodal_data": multimodal_data
         }
@@ -632,6 +670,10 @@ class LlavaNextVisionModel(nn.Module):
                               content_format=ContentFormat.OPENAI,
                           ))
 class LlavaNextModel(PreTrainedModel):
+
+    # The native vision path does not apply encoder overrides.
+    supported_encoder_attention_backends = {"vision": frozenset()}
+
     config_class = LlavaNextConfig
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig], *args,
@@ -664,7 +706,7 @@ class LlavaNextModel(PreTrainedModel):
         self.llm = AutoModelForCausalLM.from_config(llm_model_config)
 
         # Surface the in-vocab image placeholder to the model engine's
-        # ``_prepare_multimodal_indices``.
+        # ``runners.prepare_multimodal_indices``.
         self._mm_token_ids = torch.tensor(
             [model_config.pretrained_config.image_token_index],
             dtype=torch.int32)

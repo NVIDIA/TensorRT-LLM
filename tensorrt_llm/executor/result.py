@@ -1,8 +1,12 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import asyncio
 import dataclasses
 import json
 import math
 import time
+import traceback
 import weakref
 from dataclasses import dataclass, field
 from queue import Empty, Queue
@@ -15,22 +19,20 @@ import torch.nn.functional as F
 
 from tensorrt_llm.llmapi import tracing
 
-try:
-    pass
-except ModuleNotFoundError:
-    pass
-
 from .._utils import nvtx_range_debug
 from ..bindings import executor as tllm
 from ..disaggregated_params import DisaggregatedParams
 from ..llmapi.tracer import global_tracer
 from ..llmapi.utils import AsyncQueue, print_traceback_on_error
 from ..logger import logger
-from ..metrics import MetricNames, MetricsCollector, RequestEventTiming
+from ..metrics import MetricNames, RequestEventTiming
+from ..metrics.perf import (FINISH_REASON_LABEL, PerfMetricsCollector,
+                            PerfMetricsRecord)
 from ..metrics.perf_utils import \
     process_req_perf_metrics as _process_req_perf_metrics
 from ..sampling_params import LogprobParams, SamplingParams
-from .postprocessor_hook import PostProcessorHook, apply_post_processor_hook
+from .postprocessor_hook import (PostProcessorHook, apply_post_processor_hook,
+                                 end_post_processor_hook)
 from .utils import (EngineDeadError, ErrorResponse, has_event_loop,
                     is_llm_response)
 
@@ -65,9 +67,18 @@ SimpleTokenLogprobs: TypeAlias = list[float]
 
 
 class LogProbsResult(NamedTuple):
-    """Optional log probability outputs computed post runtime."""
+    """Optional prompt log probabilities computed post runtime."""
     prompt: Optional[TokenLogprobs | SimpleTokenLogprobs] = None
-    generation: Optional[TokenLogprobs | SimpleTokenLogprobs] = None
+
+
+class _SpecDecCounters(NamedTuple):
+    """Speculative-decoding counters reported by the request behind one sequence.
+
+    Field names match the executor response so a formatter can read either.
+    """
+    per_pos_drafted: Optional[List[int]] = None
+    per_pos_accepted: Optional[List[int]] = None
+    spec_dec_totals: Optional[tuple[int, int]] = None
 
 
 class ResponseWrapper:
@@ -82,11 +93,6 @@ class ResponseWrapper:
         self._response = response
         self.logprobs = logprobs
         self.request_perf_metrics = request_perf_metrics
-
-    @property
-    def _is_llm_response(self):
-        response = object.__getattribute__(self, '_response')
-        return isinstance(response, tllm.Response)
 
     def __getattr__(self, name):
         response = object.__getattribute__(self, '_response')
@@ -125,6 +131,7 @@ class CompletionOutput:
         token_ids_diff (List[int]): Newly generated token ids.
         logprobs_diff (TokenLogprobs | SimpleTokenLogprobs): Logprobs of newly generated tokens.
         text_diff (str): Newly generated tokens.
+        routed_experts (Optional[torch.Tensor]): Per-token pre-EPLB logical top-k MoE expert ids (Router Replay / R3), or None when not requested.
     """
     index: int
     text: str = ""
@@ -153,10 +160,53 @@ class CompletionOutput:
                                                 repr=False)
     # the result of result_handler passed to postprocess workers
     _postprocess_result: Any = None
+    # this sequence's own spec-decode counters; see _handle_sequence
+    _spec_dec_counters: Optional[_SpecDecCounters] = field(default=None,
+                                                           init=False,
+                                                           repr=False)
+
+    def __getstate__(self) -> dict:
+        # _incremental_states holds a tokenizers.DecodeStream (a Rust object,
+        # not picklable) used for process-local incremental detokenization.
+        # Receivers never need it, so drop it when this output crosses a
+        # process boundary — e.g. a PostprocWorker streaming a raw
+        # CompletionOutput (no postproc_params) back over IPC.
+        # Built explicitly from __slots__ (walking the MRO) rather than via
+        # object.__getstate__, which does not exist on Python 3.10.
+        state = {
+            name: getattr(self, name)
+            for klass in type(self).__mro__
+            for name in getattr(klass, "__slots__", ()) if hasattr(self, name)
+        }
+        state["_incremental_states"] = None
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        for name, value in state.items():
+            object.__setattr__(self, name, value)
 
     @property
     def length(self) -> int:
         return len(self.token_ids)
+
+    @property
+    def routed_experts(self) -> Optional[torch.Tensor]:
+        """Per-token pre-EPLB logical top-k MoE expert ids (Router Replay / R3).
+
+        Shape ``[seq_len - 1, num_moe_layers, top_k]`` when requested via
+        ``SamplingParams.return_routed_experts`` (with the engine-level
+        ``enable_return_routed_experts``); ``None`` otherwise. Surfaced from
+        ``additional_generation_outputs["routed_experts"]``.
+        """
+        outs = self.additional_generation_outputs
+        if not outs or "routed_experts" not in outs:
+            return None
+        val = outs["routed_experts"]
+        if isinstance(val, (list, tuple)):
+            if not val:
+                return None
+            return val[0] if len(val) == 1 else torch.cat(list(val), dim=0)
+        return val
 
     @property
     def text_diff(self) -> str:
@@ -186,8 +236,15 @@ class GenerationResultBase:
         self._disaggregated_params = None
         self.decoding_iter = 0
         self.cached_tokens = 0
+        self.ctx_computed_tokens = 0
+        self.ctx_first_begin = -1
+        self.ctx_num_chunks = 0
         self.per_pos_drafted = None
         self.per_pos_accepted = None
+        # Cumulative (accepted, drafted) draft-token totals attached by the
+        # PyTorch executor (LlmResult.spec_dec_totals); backfills
+        # RequestPerfMetrics.speculative_decoding in _handle_sequence.
+        self.spec_dec_totals = None
         # Average decoded tokens per runtime iteration; set when the first LLM response arrives.
         # None indicates not yet available (e.g., before first step/stream).
         self.avg_decoded_tokens_per_iter: Optional[float] = None
@@ -199,9 +256,13 @@ class GenerationResultBase:
         self._aborted = False
         self.metrics_dict = {}
         self.candidate_metrics: list[dict] = []
+        self.candidate_metric_records: list[PerfMetricsRecord] = []
         self.trace_headers: Optional[dict[str, str]] = None
-        # torch backend will use trtllm sampler in beam search mode, but it does not support return logprobs incrementally
-        self.use_trtllm_sampler = sampling_params.use_beam_search and sampling_params.best_of > 1
+        # Multi-beam search does not report logprobs incrementally: each response
+        # carries the full list, so it is sliced against _last_logprobs_len rather
+        # than appended wholesale.
+        self._logprobs_reported_cumulatively = (sampling_params.use_beam_search
+                                                and sampling_params.best_of > 1)
 
         if has_event_loop():
             self.aqueue = AsyncQueue()
@@ -281,21 +342,55 @@ class GenerationResultBase:
         """Return the error message if this result completed with an error."""
         return self._error_msg
 
+    def _maybe_fill_spec_dec_perf_metrics(
+            self, perf_metrics: "tllm.RequestPerfMetrics") -> None:
+        """Backfill RequestPerfMetrics.speculative_decoding in the PyTorch flow.
+
+        Nothing populates that section runtime-side, so it arrives zeroed even
+        when drafting ran. The PyTorch executor instead attaches cumulative
+        (accepted, drafted) totals to the response (LlmResult.spec_dec_totals,
+        stashed on self in _handle_response); fill the section from them.
+        No-op when no drafting occurred.
+        """
+        if not self.spec_dec_totals:
+            return
+        accepted, drafted = self.spec_dec_totals
+        if drafted <= 0:
+            return
+        spec_dec = tllm.SpeculativeDecodingMetrics()
+        spec_dec.total_accepted_draft_tokens = accepted
+        spec_dec.total_draft_tokens = drafted
+        spec_dec.acceptance_rate = accepted / drafted
+        perf_metrics.speculative_decoding = spec_dec
+
     def _handle_sequence(self,
                          finish_reasons,
                          response_tensors,
                          sequence_index,
                          logprobs_result=None,
                          req_perf_metrics_dict: Optional[dict[str,
-                                                              float]] = None):
-        """Handle a single sequence in the response."""
+                                                              float]] = None,
+                         *,
+                         output_token_ids=None,
+                         request_perf_metrics=None):
+        """Handle a single sequence in the response.
+
+        ``output_token_ids`` and ``request_perf_metrics`` are the
+        corresponding ``response_tensors`` attributes, pre-read by the caller
+        so a per-beam loop does not re-read (and re-convert) them per beam.
+        """
         seq_idx = sequence_index
         src_idx = sequence_index if self.sampling_params.use_beam_search else 0
+        if output_token_ids is None:
+            output_token_ids = response_tensors.output_token_ids
+        if request_perf_metrics is None:
+            request_perf_metrics = response_tensors.request_perf_metrics
 
         output = self._outputs[seq_idx]
         output.disaggregated_params = self.disaggregated_params
         output._last_token_ids_len = len(output.token_ids)
         output._last_logprobs_len = len(output.logprobs)
+        output._spec_dec_counters = _SpecDecCounters()
         decoder_output_prefix = ()
         if (self.sampling_params.exclude_input_from_output
                 or getattr(self, "_streaming", False)):
@@ -305,46 +400,46 @@ class GenerationResultBase:
             # Beam search enforces returning all generated tokens
             output.token_ids = [
                 *decoder_output_prefix,
-                *response_tensors.output_token_ids[src_idx],
+                *output_token_ids[src_idx],
             ]
         else:
             if decoder_output_prefix and not output.token_ids:
                 output.token_ids.extend(decoder_output_prefix)
-            output.token_ids.extend(response_tensors.output_token_ids[src_idx])
+            output.token_ids.extend(output_token_ids[src_idx])
 
-        if response_tensors.cum_log_probs is not None:
-            output.cumulative_logprob = response_tensors.cum_log_probs[src_idx]
+        # Sampler logprobs belong to the Python result. Native results carry
+        # token/lifecycle metadata and can also reach this response handler.
+        has_sampler_outputs = not isinstance(response_tensors, tllm.Result)
+        if has_sampler_outputs and (cum_log_probs :=
+                                    response_tensors.cum_log_probs) is not None:
+            output.cumulative_logprob = cum_log_probs[src_idx]
 
         # prompt logprobs handling
-        if logprobs_result and logprobs_result.prompt is not None:  # both backends
+        if logprobs_result and logprobs_result.prompt is not None:
             output.prompt_logprobs = logprobs_result.prompt
-        # generation logprobs handling (provenance varies by backend)
-        if logprobs_result and logprobs_result.generation is not None:  # TRT backend
-            # update logprobs from ResponseWrapper (TRT top logprobs WAR)
-            output.logprobs += logprobs_result.generation
-        elif response_tensors.log_probs is not None:  # PyTorch backend
+        # Generation logprobs are computed by the sampler.
+        if has_sampler_outputs and (log_probs :=
+                                    response_tensors.log_probs) is not None:
             # handle logprobs directly from response tensors given by sampler
             if decoder_output_prefix and self.sampling_params.use_beam_search:
                 output.logprobs = [
                     *self._get_decoder_output_prefix_logprobs(),
-                    *response_tensors.log_probs[src_idx],
+                    *log_probs[src_idx],
                 ]
-            elif self.use_trtllm_sampler:
-                assert output._last_logprobs_len <= len(
-                    response_tensors.log_probs[src_idx]
-                ), (f"_last_logprobs_len ({output._last_logprobs_len}) > log_probs length ("
-                    f"{len(response_tensors.log_probs[src_idx])})")
-                output.logprobs += response_tensors.log_probs[src_idx][
-                    output._last_logprobs_len:]
+            elif self._logprobs_reported_cumulatively:
+                assert output._last_logprobs_len <= len(log_probs[src_idx]), (
+                    f"_last_logprobs_len ({output._last_logprobs_len}) > log_probs length ("
+                    f"{len(log_probs[src_idx])})")
+                output.logprobs += log_probs[src_idx][output.
+                                                      _last_logprobs_len:]
             else:
                 if decoder_output_prefix and not output.logprobs:
                     output.logprobs.extend(
                         self._get_decoder_output_prefix_logprobs())
-                output.logprobs += response_tensors.log_probs[src_idx]
+                output.logprobs += log_probs[src_idx]
 
-            # overcome some WAR in the cpp executor
             if finish_reasons[src_idx] != tllm.FinishReason.CANCELLED:
-                if self.use_trtllm_sampler and len(
+                if self._logprobs_reported_cumulatively and len(
                         output.logprobs) > output.length:
                     # LlmResult holds a reference to LogProbStorage, which may be updated by the worker before the result is serialized.
                     # Therefore, we treat extra logprobs/logits as expected and only consume what's needed.
@@ -371,17 +466,32 @@ class GenerationResultBase:
                         f"logprobs length: {len(output.logprobs)} != "
                         f"output.length: {output.length}")
 
-        if response_tensors.generation_logits is not None:
-            output.generation_logits = response_tensors.generation_logits[
-                src_idx, :output.length]
+        if not isinstance(response_tensors, tllm.Result):
+            # With n > 1 each candidate is its own child request with its own
+            # counters, while the request-level copies on self are overwritten by
+            # every candidate's response. Capture this sequence's here so a choice
+            # never reports whichever candidate happened to respond last.
+            output._spec_dec_counters = _SpecDecCounters(
+                per_pos_drafted=response_tensors.per_pos_drafted,
+                per_pos_accepted=response_tensors.per_pos_accepted,
+                spec_dec_totals=response_tensors.spec_dec_totals)
 
-        if getattr(response_tensors, 'additional_context_outputs',
-                   None) is not None:
-            output.additional_context_outputs = response_tensors.additional_context_outputs
+            if (generation_logits :=
+                    response_tensors.generation_logits) is not None:
+                output.generation_logits = generation_logits[
+                    src_idx, :output.length]
 
-        if getattr(response_tensors, 'additional_generation_outputs',
-                   None) is not None:
-            output.additional_generation_outputs = response_tensors.additional_generation_outputs
+            if (additional_context_outputs :=
+                    response_tensors.additional_context_outputs) is not None:
+                output.additional_context_outputs = additional_context_outputs
+
+            if (additional_generation_outputs :=
+                    response_tensors.additional_generation_outputs) is not None:
+                output.additional_generation_outputs = additional_generation_outputs
+
+            if (time_breakdown_metrics :=
+                    response_tensors.time_breakdown_metrics) is not None:
+                self.time_breakdown_metrics = time_breakdown_metrics
 
         # when sampling_params.n > 1 and is cancelled, make sure all the outputs
         # be marked as cancelled.
@@ -389,13 +499,9 @@ class GenerationResultBase:
                 src_idx] == tllm.FinishReason.CANCELLED:
             output.finish_reason = 'cancelled'
 
-        if response_tensors.request_perf_metrics is not None:
-            output.request_perf_metrics = response_tensors.request_perf_metrics
-
-        # Request-level time breakdown (e.g. from PyTorch LlmResult); kept on result, not CompletionOutput.
-        if hasattr(response_tensors, 'time_breakdown_metrics'
-                   ) and response_tensors.time_breakdown_metrics is not None:
-            self.time_breakdown_metrics = response_tensors.time_breakdown_metrics
+        if request_perf_metrics is not None:
+            output.request_perf_metrics = request_perf_metrics
+            self._maybe_fill_spec_dec_perf_metrics(output.request_perf_metrics)
 
         # Check if this specific sequence is finished (not just if the entire request is done)
         # This is important for best_of > n sampling where sequences finish at different times
@@ -414,7 +520,7 @@ class GenerationResultBase:
                     if output.token_ids[-len(stop_ids):] == stop_ids:
                         output.stop_reason = stop_reason
                         if not self.sampling_params.include_stop_str_in_output:
-                            output.token_ids = output.token_ids[:-len(stop_ids)]
+                            self._trim_stop_word_outputs(output, len(stop_ids))
                         break
             elif finish_reasons[src_idx] == tllm.FinishReason.LENGTH:
                 output.finish_reason = 'length'
@@ -440,6 +546,34 @@ class GenerationResultBase:
         if self._done:
             self.do_tracing(output, req_perf_metrics_dict)
 
+    @staticmethod
+    def _trim_stop_word_outputs(output: CompletionOutput,
+                                num_stop_ids: int) -> None:
+        """Drop the trailing stop-word tokens and their per-token outputs.
+
+        ``logprobs``, ``generation_logits`` and every value of
+        ``additional_generation_outputs`` are indexed along their first axis by
+        the same positions as ``token_ids``, so trimming only ``token_ids``
+        leaves them one entry per stop token too long and breaks every consumer
+        that zips them together -- e.g. the OpenAI server's
+        ``create_logprobs``, which turns the mismatch into a 400 for the whole
+        request. ``additional_context_outputs`` is prompt-aligned and is left
+        alone.
+        """
+        output.token_ids = output.token_ids[:-num_stop_ids]
+        if output.logprobs:
+            output.logprobs = output.logprobs[:-num_stop_ids]
+        if output.generation_logits is not None:
+            output.generation_logits = output.generation_logits[:-num_stop_ids]
+        if output.additional_generation_outputs:
+            # HandleAdditionalOutputs concatenates one [1, beam_width, ...]
+            # slice per generated token, so axis 0 is the token axis for every
+            # entry regardless of the output's name or beam width.
+            output.additional_generation_outputs = {
+                name: value[:-num_stop_ids]
+                for name, value in output.additional_generation_outputs.items()
+            }
+
     def _get_decoder_output_prefix_logprobs(
             self) -> TokenLogprobs | SimpleTokenLogprobs:
         prefix = self.sampling_params._decoder_output_token_prefix
@@ -454,6 +588,11 @@ class GenerationResultBase:
     def _handle_response(self,
                          response: Union["PostprocWorker.Output", tllm.Response,
                                          ResponseWrapper, ErrorResponse]):
+        """Update outputs, completion state, and handoff metadata from a response.
+
+        Args:
+            response: Executor or postprocessing result for this request.
+        """
         req_perf_metrics_dict = None
         if isinstance(response, ResponseWrapper):
             req_perf_metrics_dict = response.request_perf_metrics
@@ -464,6 +603,14 @@ class GenerationResultBase:
 
         if isinstance(response, PostprocWorker.Output):
             self._done = response.is_final
+            self.decoding_iter = response.decoding_iter
+            self.avg_decoded_tokens_per_iter = (
+                response.avg_decoded_tokens_per_iter)
+            self.cached_tokens = response.cached_tokens
+            self.ctx_computed_tokens = getattr(response, 'ctx_computed_tokens',
+                                               0)
+            self.ctx_first_begin = getattr(response, 'ctx_first_begin', -1)
+            self.ctx_num_chunks = getattr(response, 'ctx_num_chunks', 0)
             if isinstance(response.res, CompletionOutput):
                 # in streaming mode
                 self._outputs[0] = response.res
@@ -483,6 +630,16 @@ class GenerationResultBase:
 
             if response.metrics:
                 self.metrics_dict.update(response.metrics)
+                # The postprocess worker's record carries no prompt, so it cannot
+                # count prompt tokens. It reports cached tokens only for a
+                # request's finished first candidate, which is where
+                # `record_stats` counts the prompt too.
+                prompt_token_ids = getattr(self, "prompt_token_ids", None)
+                if (MetricNames.PROMPT_CACHE_CACHED_TOKENS in response.metrics
+                        and MetricNames.PROMPT_TOKENS not in self.metrics_dict
+                        and prompt_token_ids):
+                    self.metrics_dict[MetricNames.PROMPT_TOKENS] = len(
+                        prompt_token_ids)
 
             if self._done:
                 req_perf_metrics_dict = _build_perf_metrics_dict(
@@ -519,10 +676,17 @@ class GenerationResultBase:
             context_phase_params = response_result.context_phase_params
             self.decoding_iter = response_result.decoding_iter
             self.cached_tokens = getattr(response_result, 'cached_tokens', 0)
+            self.ctx_computed_tokens = getattr(response_result,
+                                               'ctx_computed_tokens', 0)
+            self.ctx_first_begin = getattr(response_result, 'ctx_first_begin',
+                                           -1)
+            self.ctx_num_chunks = getattr(response_result, 'ctx_num_chunks', 0)
             self.per_pos_drafted = getattr(response_result, 'per_pos_drafted',
                                            None)
             self.per_pos_accepted = getattr(response_result, 'per_pos_accepted',
                                             None)
+            self.spec_dec_totals = getattr(response_result, 'spec_dec_totals',
+                                           None)
             self.avg_decoded_tokens_per_iter = response_result.avg_decoded_tokens_per_iter
             # Expose gen-first ctx usage so the postprocessor
             # (_ctx_usage_from_outputs) can adopt the context-side accounting.
@@ -537,38 +701,59 @@ class GenerationResultBase:
                 )
             if context_phase_params is not None:
                 existing_disagg_params = self.disaggregated_params
+                remote_tail_start = getattr(response_result,
+                                            "remote_tail_start", None)
                 # Use `replace` to preserve things like `mrope_position_ids_handle` and
                 # `mrope_position_deltas_handle`. However, explicitly set
                 # `multimodal_embedding_handles=None` since they should no longer be needed.
                 self._disaggregated_params = dataclasses.replace(
                     existing_disagg_params or DisaggregatedParams(),
                     request_type="context_only",
-                    first_gen_tokens=context_phase_params.first_gen_tokens,
+                    first_gen_tokens=[] if remote_tail_start is not None else
+                    context_phase_params.first_gen_tokens,
                     ctx_request_id=context_phase_params.req_id,
                     opaque_state=context_phase_params.opaque_state,
-                    draft_tokens=context_phase_params.draft_tokens,
+                    draft_tokens=[] if remote_tail_start is not None else
+                    context_phase_params.draft_tokens,
                     ctx_dp_rank=context_phase_params.ctx_dp_rank,
                     ctx_info_endpoint=context_phase_params.disagg_info_endpoint,
+                    remote_tail_start=remote_tail_start,
                     multimodal_embedding_handles=None,
+                    multimodal_input_layout=None,
                 )
 
             finish_reasons = response_result.finish_reasons
-            # output_token_ids = (beams, tokens)
+            # output_token_ids = (beams, tokens). Read the attribute once: on
+            # the C++-backed result every access converts the whole
+            # per-beam vector of vectors, which the per-beam loop below would
+            # otherwise repeat beam_width times.
+            output_token_ids = response_result.output_token_ids
+            request_perf_metrics = response_result.request_perf_metrics
             if self.sampling_params.use_beam_search:
-                for beam_idx, _ in enumerate(response_result.output_token_ids):
-                    self._handle_sequence(finish_reasons, response_result,
-                                          beam_idx, logprobs_result,
-                                          req_perf_metrics_dict)
+                for beam_idx in range(len(output_token_ids)):
+                    self._handle_sequence(
+                        finish_reasons,
+                        response_result,
+                        beam_idx,
+                        logprobs_result,
+                        req_perf_metrics_dict,
+                        output_token_ids=output_token_ids,
+                        request_perf_metrics=request_perf_metrics)
             else:
-                self._handle_sequence(finish_reasons, response_result,
+                self._handle_sequence(finish_reasons,
+                                      response_result,
                                       response_result.sequence_index,
-                                      logprobs_result, req_perf_metrics_dict)
+                                      logprobs_result,
+                                      req_perf_metrics_dict,
+                                      output_token_ids=output_token_ids,
+                                      request_perf_metrics=request_perf_metrics)
 
             # For context_only responses, carry the first gen token's
             # logprobs and generation logits so the generation_only side
             # can prepend them.
             if (context_phase_params is not None
-                    and self._disaggregated_params is not None):
+                    and self._disaggregated_params is not None
+                    and self._disaggregated_params.remote_tail_start is None):
                 first_gen_lp = getattr(response_result, "first_gen_log_probs",
                                        None)
                 if first_gen_lp is None:
@@ -587,12 +772,14 @@ class GenerationResultBase:
                     self._disaggregated_params.first_gen_logits = \
                         first_gen_logits
 
-            if response_result.context_logits is not None:
-                self._context_logits = response_result.context_logits
+            if not isinstance(response_result, tllm.Result) and (
+                    context_logits :=
+                    response_result.context_logits) is not None:
+                self._context_logits = context_logits
 
-            if hasattr(response_result, "mm_embedding_handles"
-                       ) and response_result.mm_embedding_handles is not None:
-                mm_embedding_handles = response_result.mm_embedding_handles
+            if (mm_embedding_handles :=
+                    getattr(response_result, "mm_embedding_handles",
+                            None)) is not None:
                 if self._disaggregated_params is not None:
                     self._disaggregated_params.multimodal_embedding_handles = mm_embedding_handles
                     self._disaggregated_params.multimodal_hashes = self._multimodal_hashes
@@ -625,6 +812,15 @@ class GenerationResultBase:
         else:
             raise ValueError(f"Unknown response type: {response}")
 
+    def _num_prompt_tokens(self) -> int:
+        """Prompt length without expanding an int32-buffer prompt into a list."""
+        num = getattr(getattr(self, "_generation_request", None),
+                      "num_prompt_tokens", None)
+        if isinstance(num, int):
+            return num
+        prompt_token_ids = getattr(self, "prompt_token_ids", None)
+        return len(prompt_token_ids) if prompt_token_ids is not None else 0
+
     def record_stats(self,
                      output: CompletionOutput,
                      stats: Optional[dict[str, float]] = None,
@@ -645,20 +841,24 @@ class GenerationResultBase:
             return
         metrics_stats = {}
         if output.finish_reason:
-            metrics_stats.update({
-                MetricsCollector.labelname_finish_reason:
-                output.finish_reason
-            })
+            metrics_stats.update({FINISH_REASON_LABEL: output.finish_reason})
         processed_metrics_stat = _process_req_perf_metrics(
             stats, len(output.token_ids))
+        # Count the transfer once on the generation endpoint.
+        if sequence_index != 0 or (self.disaggregated_params is not None
+                                   and self.disaggregated_params.request_type
+                                   == "context_only"):
+            processed_metrics_stat.pop(MetricNames.KV_CACHE_TRANSFER_TIME, None)
+            processed_metrics_stat.pop(MetricNames.KV_CACHE_TRANSFER_BYTES,
+                                       None)
         if processed_metrics_stat:
             metrics_stats.update(processed_metrics_stat)
         # Record prompt tokens only for the first candidate to avoid
         # double-counting the shared prompt across n candidates.
-        prompt_token_ids = getattr(self, "prompt_token_ids", None)
         if output.finish_reason and sequence_index == 0:
-            if prompt_token_ids is not None and len(prompt_token_ids) > 0:
-                metrics_stats[MetricNames.PROMPT_TOKENS] = len(prompt_token_ids)
+            num_prompt_tokens = self._num_prompt_tokens()
+            if num_prompt_tokens > 0:
+                metrics_stats[MetricNames.PROMPT_TOKENS] = num_prompt_tokens
 
         # Request-scoped metrics: only record for the first candidate to avoid
         # double-counting across n candidates.
@@ -669,10 +869,11 @@ class GenerationResultBase:
             spec_dec_logged = False
             if self.per_pos_drafted is not None and any(
                     d > 0 for d in self.per_pos_drafted):
-                metrics_stats[MetricNames.SPEC_DEC_ACCEPTED_PER_POS] = \
-                    self.per_pos_accepted
-                metrics_stats[MetricNames.SPEC_DEC_DRAFTED_PER_POS] = \
-                    self.per_pos_drafted
+                metrics_stats[MetricNames.SPEC_DEC_ACCEPTED_PER_POS] = (
+                    list(self.per_pos_accepted)
+                    if self.per_pos_accepted is not None else None)
+                metrics_stats[MetricNames.SPEC_DEC_DRAFTED_PER_POS] = list(
+                    self.per_pos_drafted)
                 spec_dec_logged = True
             if not spec_dec_logged and output.request_perf_metrics is not None:
                 spec_dec = output.request_perf_metrics.speculative_decoding
@@ -682,6 +883,9 @@ class GenerationResultBase:
                     metrics_stats[MetricNames.SPEC_DEC_DRAFTED_PER_POS] = \
                         [spec_dec.total_draft_tokens]
 
+            # The ids themselves are needed only here, for prompt logprobs.
+            prompt_token_ids = (getattr(self, "prompt_token_ids", None)
+                                if output.prompt_logprobs else None)
             if output.prompt_logprobs and prompt_token_ids:
                 try:
                     prompt_lps = []
@@ -703,8 +907,8 @@ class GenerationResultBase:
                         if math.isfinite(ppl):
                             metrics_stats[MetricNames.PREFILL_PERPLEXITY] = ppl
                 except (ValueError, TypeError):
-                    logger.debug("Failed to compute prefill perplexity",
-                                 exc_info=True)
+                    logger.debug("Failed to compute prefill perplexity:\n"
+                                 f"{traceback.format_exc()}")
 
         # Candidate-scoped metric: generation perplexity is computed per candidate
         # from this candidate's logprobs.
@@ -731,11 +935,13 @@ class GenerationResultBase:
                         mean_lp = sum(gen_lps) / len(gen_lps)
                         gen_ppl = math.exp(-mean_lp)
                 except (ValueError, TypeError):
-                    logger.debug("Failed to compute generation perplexity",
-                                 exc_info=True)
+                    logger.debug("Failed to compute generation perplexity:\n"
+                                 f"{traceback.format_exc()}")
             if gen_ppl is not None and math.isfinite(gen_ppl):
                 metrics_stats[MetricNames.GENERATION_PERPLEXITY] = gen_ppl
 
+        record = PerfMetricsCollector.collect_request(metrics_stats)
+        self.candidate_metric_records.append(record)
         self.candidate_metrics.append(metrics_stats)
         self.metrics_dict.update(metrics_stats)
 
@@ -795,10 +1001,10 @@ class GenerationResultBase:
                           sampling_params.n)
             safe_set_attr(span, tracing.SpanAttributes.GEN_AI_REQUEST_ID,
                           self.id)
-            if prompt_token_ids := getattr(self, "prompt_token_ids", None):
+            if num_prompt_tokens := self._num_prompt_tokens():
                 safe_set_attr(span,
                               tracing.SpanAttributes.GEN_AI_USAGE_PROMPT_TOKENS,
-                              len(prompt_token_ids))
+                              num_prompt_tokens)
             safe_set_attr(span,
                           tracing.SpanAttributes.GEN_AI_USAGE_COMPLETION_TOKENS,
                           output.length)
@@ -869,10 +1075,20 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
         self._post_processor_hook = post_processor_hook
 
     def _handle_response(self, response: "GenerationExecutor.Response"):
-        GenerationResultBase._handle_response(self, response)
+        try:
+            GenerationResultBase._handle_response(self, response)
+        finally:
+            # An executor error ends this owner's request without a final chunk,
+            # whether its background error handler returns or raises.
+            if (not isinstance(response, PostprocWorker.Output)
+                    and self._error_msg is not None):
+                end_post_processor_hook(self._post_processor_hook, self.id,
+                                        "error")
 
         # The postprocess has been performed, return directly
         if isinstance(response, PostprocWorker.Output):
+            return
+        if self._error_msg is not None:
             return
 
         kwargs = {
@@ -889,11 +1105,30 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                 is not None) and self.tokenizer is not None:
             for beam_output in self.outputs:
                 beam_output._last_text_len = len(beam_output.text)
-                if hasattr(
-                        self.tokenizer, 'decode_incrementally'
-                ) and self._streaming and not self.sampling_params.use_beam_search:
+                # A stop word matched by token id is trimmed from token_ids in
+                # _handle_sequence. If some of its ids came in earlier streamed
+                # responses, the incremental decoder has already turned them
+                # into text, or holds the lead bytes of a character that the
+                # final flush would emit as U+FFFD. Decode the kept ids afresh
+                # instead, as the non-streaming path does.
+                trimmed_streamed_ids = (len(beam_output.token_ids)
+                                        < beam_output._last_token_ids_len)
+                use_incremental = (self._streaming
+                                   and not self.sampling_params.use_beam_search
+                                   and not trimmed_streamed_ids and hasattr(
+                                       self.tokenizer, 'decode_incrementally'))
+                token_ids = beam_output.token_ids_diff if use_incremental else beam_output.token_ids
+                if (self.sampling_params._omit_chat_eos
+                        and not self.sampling_params.skip_special_tokens
+                        and not self.sampling_params.include_stop_str_in_output
+                        and beam_output.finish_reason == 'stop'
+                        and beam_output.stop_reason is None and token_ids
+                        and token_ids[-1] == self.sampling_params.end_id
+                        and token_ids[-1] == self.tokenizer.eos_token_id):
+                    token_ids = token_ids[:-1]
+                if use_incremental:
                     beam_output.text, beam_output._incremental_states = self.tokenizer.decode_incrementally(
-                        beam_output.token_ids_diff,
+                        token_ids,
                         prev_text=beam_output.text,
                         states=beam_output._incremental_states,
                         flush=self._done,
@@ -901,7 +1136,14 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                         **kwargs)
                 else:
                     beam_output.text = self.tokenizer.decode(
-                        beam_output.token_ids, **kwargs)
+                        token_ids, **kwargs)
+                    if trimmed_streamed_ids:
+                        # Drop the pending flush, and move the watermark to the
+                        # kept ids so that later responses for sibling
+                        # candidates (n > 1) do not decode this output again.
+                        beam_output._incremental_states = None
+                        beam_output._last_token_ids_len = len(
+                            beam_output.token_ids)
 
                 is_generating = not self._done
                 is_finished_with_stop_or_length = (
@@ -980,11 +1222,21 @@ class GenerationResult(GenerationResultBase):
         self._executor: Optional[weakref.ReferenceType[
             "GenerationExecutor"]] = weakref.ref(executor) if executor else None
 
-        # Pipelined multimodal hashes from request to result
-        mm_hashes = getattr(
-            getattr(getattr(generation_request, "multimodal_params", None),
-                    "multimodal_input", None), "multimodal_hashes", None)
-        self._multimodal_hashes = mm_hashes
+        mm_input = getattr(
+            getattr(generation_request, "multimodal_params", None),
+            "multimodal_input", None)
+        self._multimodal_hashes = getattr(mm_input, "multimodal_hashes", None)
+        mm_positions = getattr(mm_input, "multimodal_positions", None)
+        mm_lengths = getattr(mm_input, "multimodal_lengths", None)
+        if (self._disaggregated_params is not None
+                and self._disaggregated_params.request_type == "context_only"
+                and mm_positions is not None):
+            # Seed before postprocessing workers receive the request metadata.
+            self._disaggregated_params = dataclasses.replace(
+                self._disaggregated_params,
+                multimodal_positions=list(mm_positions),
+                multimodal_lengths=list(mm_lengths),
+            )
 
     @property
     def request_id(self) -> int:
@@ -1010,9 +1262,6 @@ class GenerationResult(GenerationResultBase):
         # for a cleaner external-facing output.
         if hasattr(self, "_logprob_params"):
             del self._logprob_params
-
-    def _handle_ray_response(self, response: Any):
-        return response
 
     def _result_step(self, timeout: Optional[float] = None):
         # Honor `timeout`: a bounded `queue.get()` lets the caller regain control if the executor
@@ -1193,103 +1442,140 @@ class IterationResult:
             raise StopAsyncIteration
 
 
-def compute_logprobs(
-    k_prompt_logprobs: int,
-    k_logprobs: int,
-    context_logits: Optional[torch.Tensor],
-    generation_logits: Optional[torch.Tensor],
-    output_token_ids: Optional[list[int]],
-    prompt_token_ids: Optional[list[int]] = None,
-    simple_prompt_logprobs: bool = False,
-    simple_logprobs: bool = False,
-) -> LogProbsResult:
-    """Compute top-K logprobs from logits when engine doesn't provide them directly.
+def _reduce_prompt_logprobs_chunk(logits: torch.Tensor,
+                                  token_ids: Optional[list[int]], top_k: int,
+                                  normalized: bool) -> torch.Tensor:
+    logprobs = logits.to(dtype=torch.float32)
+    if not normalized:
+        logprobs = F.log_softmax(logprobs, dim=-1)
+    columns = []
+    if token_ids is not None:
+        targets = torch.tensor(token_ids,
+                               dtype=torch.int64,
+                               device=logprobs.device).unsqueeze(1)
+        target_logprobs = logprobs.gather(1, targets)
+        ranks = (logprobs > target_logprobs).sum(dim=1, keepdim=True) + 1
+        columns += [target_logprobs, ranks]
+    if top_k > 0:
+        top_values, top_ids = torch.topk(logprobs, k=top_k, dim=-1)
+        columns += [top_values, top_ids]
+    if not columns:
+        return torch.empty((logprobs.shape[0], 0), dtype=torch.float64)
+    # FP64 holds FP32 logprobs and integer ranks/token ids exactly.
+    return torch.cat([column.to(torch.float64) for column in columns],
+                     dim=1).cpu()
 
-    Used for post-processing logits into logprobs.
-    - Prompt logprobs (from context_logits): always used.
-    - Generation logprobs (from generation_logits, TRT backend): used when backend doesn't compute them in sampler (e.g., TRT).
-    - Generation logprobs (PyTorch backend): not used; computed in sampler, not here.
 
-    When `simple_prompt_logprobs` / `simple_logprobs` is True and the corresponding
-    `k_*` is 0, the result is a flat ``SimpleTokenLogprobs`` (``list[float]``,
-    one logprob per token) instead of ``TokenLogprobs``. This avoids the
-    per-token dict allocation overhead when only the sampled-token logprob is
-    needed.
+def reduce_prompt_logprobs(logits: torch.Tensor,
+                           token_ids: Optional[list[int]],
+                           top_k: int,
+                           *,
+                           normalized: bool = False) -> torch.Tensor:
+    """Reduce context logits to the values reported as prompt logprobs.
+
+    The reduction runs on the logits' device and copies one small host tensor
+    per bounded chunk, so no per-token host synchronization is needed.
+
+    Args:
+        logits: ``[rows, vocab]`` (or ``[1, rows, vocab]``) logits of any
+            floating dtype; row ``t`` predicts ``token_ids[t]``.
+        token_ids: Target token ids, one per used row, or None to report only
+            the top-k tokens.
+        top_k: Number of most likely tokens to report per row.
+        normalized: ``logits`` already hold log probabilities, so they are
+            reported as is instead of being log-softmaxed again.
 
     Returns:
-        LogProbsResult, a NamedTuple containing:
-            - prompt: Optional[TokenLogprobs | SimpleTokenLogprobs] logprobs for prompt tokens.
-            - generation: Optional[TokenLogprobs | SimpleTokenLogprobs] logprobs for generated tokens.
+        ``[rows, columns]`` FP64 host tensor. With ``token_ids``, the columns
+        start with the target logprob and its 1-based vocabulary rank; ``top_k``
+        logprobs and then ``top_k`` token ids follow.
     """
+    if logits.dim() == 3:
+        logits = logits.squeeze(0)
+    if token_ids is not None:
+        logits = logits[:len(token_ids)]
+    # Bound softmax scratch independently of prompt length. On the GPU, a
+    # slice can fall back to CPU without retaining a full-vocabulary GPU result.
+    rows_per_chunk = max(1, (16 * 1024 * 1024) // (4 * logits.shape[-1]))
+    chunks = []
+    for start in range(0, logits.shape[0], rows_per_chunk):
+        chunk = logits[start:start + rows_per_chunk]
+        tokens = None if token_ids is None else token_ids[start:start +
+                                                          chunk.shape[0]]
+        try:
+            reduced = _reduce_prompt_logprobs_chunk(chunk, tokens, top_k,
+                                                    normalized)
+        except torch.OutOfMemoryError:
+            if not chunk.is_cuda:
+                raise
+            reduced = None
+        if reduced is None:
+            reduced = _reduce_prompt_logprobs_chunk(chunk.cpu(), tokens, top_k,
+                                                    normalized)
+        chunks.append(reduced)
+    if not chunks:
+        columns = (0 if token_ids is None else 2) + 2 * top_k
+        return torch.empty((0, columns), dtype=torch.float64)
+    return torch.cat(chunks)
 
-    def _topk_logprobs(logits: torch.Tensor, top_k: int,
-                       tokens: Optional[list[int]],
-                       simple: bool) -> TokenLogprobs | SimpleTokenLogprobs:
-        if logits.dim() == 3:
-            # reshape from [1, T, V] to [T, V]
-            logits = logits.squeeze(0)
 
-        if tokens is not None and logits.size(0) > len(tokens):
-            # WAR for nvbug 5324291 where TRT backend might return more logits
-            # than output tokens.
-            logits = logits[:len(tokens)]
+def prompt_logprobs_from_reduced(
+        reduced: torch.Tensor, token_ids: Optional[list[int]], top_k: int,
+        simple: bool) -> TokenLogprobs | SimpleTokenLogprobs:
+    """Build the user-facing prompt logprobs from ``reduce_prompt_logprobs`` rows.
 
-        logprobs = F.log_softmax(logits.to("cuda", dtype=torch.float32), dim=-1)
+    Args:
+        reduced: ``[rows, columns]`` FP64 host tensor from
+            ``reduce_prompt_logprobs`` with the same ``token_ids`` presence
+            and ``top_k``.
+        token_ids: The target token ids the rows were reduced against, or None.
+        top_k: Number of top tokens reduced per row.
+        simple: Return a flat list of target logprobs when ``top_k`` is 0.
+    """
+    rows = reduced.tolist()
+    if top_k == 0:
+        if token_ids is None:
+            return []
+        if simple:
+            return [row[0] for row in rows]
+        return [{
+            token_id: Logprob(logprob=row[0], rank=int(row[1]))
+        } for token_id, row in zip(token_ids, rows)]
+    first = 0 if token_ids is None else 2
+    results: TokenLogprobs = []
+    for index, row in enumerate(rows):
+        values = row[first:first + top_k]
+        ids = row[first + top_k:first + 2 * top_k]
+        token_dict = {
+            int(token_id): Logprob(logprob=value, rank=rank + 1)
+            for rank, (value, token_id) in enumerate(zip(values, ids))
+        }
+        if token_ids is not None and token_ids[index] not in token_dict:
+            token_dict[token_ids[index]] = Logprob(logprob=row[0],
+                                                   rank=int(row[1]))
+        results.append(token_dict)
+    return results
 
-        # only return sampled token
-        if top_k == 0:
-            if simple:
-                simple_results: list[float] = []
-                if tokens is not None:
-                    for t in range(logprobs.size(0)):
-                        simple_results.append(logprobs[t, tokens[t]].item())
-                return simple_results
 
-            results: TokenLogprobs = []
-            if tokens is not None:
-                for t in range(logprobs.size(0)):
-                    token_id = tokens[t]
-                    token_logprob = logprobs[t, token_id].item()
-                    rank = (logprobs[t] > token_logprob).sum().item() + 1
-                    token_dict = {
-                        token_id: Logprob(logprob=token_logprob, rank=rank)
-                    }
-                    results.append(token_dict)
-            return results
+def compute_prompt_logprobs(
+    k_prompt_logprobs: int,
+    context_logits: Optional[torch.Tensor],
+    prompt_token_ids: Optional[list[int]] = None,
+    simple_prompt_logprobs: bool = False,
+) -> LogProbsResult:
+    """Compute prompt token logprobs from context logits.
 
-        topk_vals, topk_indices = torch.topk(logprobs, k=top_k, dim=-1)
-
-        results: TokenLogprobs = []
-        # for each token position
-        for t in range(logprobs.size(0)):
-            token_dict = {
-                idx.item(): Logprob(logprob=val.item(), rank=r + 1)
-                for r, (val,
-                        idx) in enumerate(zip(topk_vals[t], topk_indices[t]))
-            }
-
-            # If we have the sampled token list and it's not in top-k, add it
-            if tokens is not None:
-                token_id = tokens[t]
-                if token_id not in token_dict:
-                    token_logprob = logprobs[t, token_id].item()
-                    rank = (logprobs[t] > token_logprob).sum().item() + 1
-                    token_dict[token_id] = Logprob(logprob=token_logprob,
-                                                   rank=rank)
-
-            results.append(token_dict)
-        return results
-
-    prompt_logprobs = _topk_logprobs(
-        context_logits, k_prompt_logprobs, prompt_token_ids,
-        simple_prompt_logprobs
-    ) if k_prompt_logprobs is not None and context_logits is not None else None
-    generation_logprobs = _topk_logprobs(
-        generation_logits, k_logprobs, output_token_ids, simple_logprobs
-    ) if k_logprobs is not None and generation_logits is not None else None
-
-    return LogProbsResult(prompt=prompt_logprobs,
-                          generation=generation_logprobs)
+    When ``simple_prompt_logprobs`` is True and ``k_prompt_logprobs`` is 0,
+    return a flat list of sampled-token logprobs instead of per-token dicts.
+    """
+    if k_prompt_logprobs is None or context_logits is None:
+        return LogProbsResult(prompt=None)
+    reduced = reduce_prompt_logprobs(context_logits, prompt_token_ids,
+                                     k_prompt_logprobs)
+    tokens = None if prompt_token_ids is None else prompt_token_ids[:reduced.
+                                                                    shape[0]]
+    return LogProbsResult(prompt=prompt_logprobs_from_reduced(
+        reduced, tokens, k_prompt_logprobs, simple_prompt_logprobs))
 
 
 def _build_perf_metrics_dict(
@@ -1297,7 +1583,7 @@ def _build_perf_metrics_dict(
 ) -> dict[RequestEventTiming, float]:
     if not (req_perf_metrics and req_perf_metrics.timing_metrics):
         return {}
-    return {
+    metrics = {
         RequestEventTiming.ARRIVAL_TIME:
         req_perf_metrics.timing_metrics.arrival_time.total_seconds(),
         RequestEventTiming.FIRST_TOKEN_TIME:
@@ -1313,6 +1599,16 @@ def _build_perf_metrics_dict(
         RequestEventTiming.KV_CACHE_SIZE:
         req_perf_metrics.timing_metrics.kv_cache_size,
     }
+    local_size = getattr(req_perf_metrics.timing_metrics,
+                         "kv_cache_transfer_local_size", None)
+    if local_size is not None:
+        metrics[RequestEventTiming.KV_CACHE_TRANSFER_LOCAL_SIZE] = local_size
+    local_duration = getattr(req_perf_metrics.timing_metrics,
+                             "kv_cache_transfer_local_duration", None)
+    if local_duration is not None:
+        metrics[RequestEventTiming.
+                KV_CACHE_TRANSFER_LOCAL_DURATION] = local_duration
+    return metrics
 
 
 def get_metrics_dict(

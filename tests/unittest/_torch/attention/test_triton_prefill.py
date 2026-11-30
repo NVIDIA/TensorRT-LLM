@@ -15,6 +15,7 @@
 """Tests for Triton prefill attention kernel with custom mask and paged KV cache."""
 
 import math
+from unittest import mock
 
 import pytest
 import torch
@@ -34,7 +35,8 @@ def _import_triton_prefill():
         "..",
         "tensorrt_llm",
         "_torch",
-        "attention_backend",
+        "attention",
+        "backends",
         "triton_prefill.py",
     )
     spec = importlib.util.spec_from_file_location("triton_prefill", os.path.abspath(path))
@@ -335,24 +337,24 @@ class TestTritonPrefillNoPrefix:
     def test_batch_bidirectional_mixed(self, device):
         """Batch with some seqs having image tokens, some text-only."""
         torch.manual_seed(42)
-        num_heads, num_kv_heads, head_dim = 8, 4, 512
-        sm_scale = 1.0
-        seq_lens = [48, 64]
+        num_heads, num_kv_heads, head_dim = 8, 4, 256
+        sm_scale = head_dim**-0.5
+        seq_lens = [48, 512]
         total = sum(seq_lens)
 
         q = torch.randn(total, num_heads, head_dim, dtype=torch.bfloat16, device=device)
         k = torch.randn(total, num_kv_heads, head_dim, dtype=torch.bfloat16, device=device)
         v = torch.randn(total, num_kv_heads, head_dim, dtype=torch.bfloat16, device=device)
 
-        # Seq 0: pure causal, Seq 1: image tokens at 5-25
+        # Seq 0: pure causal, Seq 1: image tokens at 120-160
         masks = [
             _make_causal_mask(48).to(device),
-            _make_bidirectional_mask(64, 5, 25).to(device),
+            _make_bidirectional_mask(512, 120, 160).to(device),
         ]
         mask_flat = _flatten_masks(masks)
 
         output = torch.zeros_like(q)
-        qo_indptr = torch.tensor([0, 48, 112], dtype=torch.int32, device=device)
+        qo_indptr = torch.tensor([0, 48, total], dtype=torch.int32, device=device)
         num_ctx = 2
         prefix_lens = torch.zeros(num_ctx, dtype=torch.int32, device=device)
         page_table_indptr = torch.zeros(num_ctx + 1, dtype=torch.int32, device=device)
@@ -376,6 +378,94 @@ class TestTritonPrefillNoPrefix:
         ref = _sdpa_reference(q, k, v, mask=masks, sm_scale=sm_scale)
         torch.testing.assert_close(output, ref, atol=1e-2, rtol=1e-2)
 
+        # Reuse the image/text batch to check compact global and sliding-window
+        # masks against the dense kernel and the same independent SDPA reference.
+        for window_left in (-1, 63):
+            window_masks = []
+            for length, mask in zip(seq_lens, masks):
+                positions = torch.arange(length, device=device)
+                distance = positions[:, None] - positions[None, :]
+                causal = distance >= 0
+                same_image = mask & ~causal
+                same_image = same_image | same_image.T
+                if window_left >= 0:
+                    causal &= distance <= window_left
+                window_masks.append(causal | same_image)
+            args = dict(
+                q=q,
+                k=k,
+                v=v,
+                qo_indptr=qo_indptr,
+                kv_cache=None,
+                prefix_lens=prefix_lens,
+                page_table_indptr=page_table_indptr,
+                page_table_indices=page_table_indices,
+                page_size=1,
+                sm_scale=sm_scale,
+            )
+            # Derive interval bounds from the independent dense masks, without
+            # sharing the model's interval builder with this kernel reference.
+            starts, ends = [], []
+            for mask in window_masks:
+                positions = torch.arange(mask.shape[1], device=device)
+                starts.append(torch.where(mask, positions, mask.shape[1]).min(dim=1).values)
+                ends.append(torch.where(mask, positions, -1).max(dim=1).values)
+            dense_output = torch.empty_like(q)
+            triton_prefill_with_custom_mask(
+                **args,
+                output=dense_output,
+                custom_mask=_flatten_masks(window_masks),
+            )
+            triton_prefill_with_custom_mask(
+                **args,
+                output=output,
+                custom_mask=None,
+                variable_window_token_starts=torch.cat(starts).to(torch.int32),
+                variable_window_token_ends=torch.cat(ends).to(torch.int32),
+                window_left=window_left,
+                max_len_extend=max(seq_lens),
+            )
+            # Compact and dense kernels can differ in floating-point rounding.
+            torch.testing.assert_close(output, dense_output, atol=1e-2, rtol=1e-2)
+            ref = _sdpa_reference(q, k, v, mask=window_masks, sm_scale=sm_scale)
+            torch.testing.assert_close(output, ref, atol=1e-2, rtol=1e-2)
+
+        # Reuse the same tensors to validate the bounds contract before launch.
+        valid_starts = torch.cat(starts).to(torch.int32)
+        valid_ends = torch.cat(ends).to(torch.int32)
+        invalid_bounds = (
+            valid_starts.to(torch.int64),
+            valid_starts.unsqueeze(0),
+            valid_starts[:-1],
+            torch.stack((valid_starts, valid_starts), dim=1)[:, 0],
+            valid_starts.cpu(),
+        )
+        invalid_arguments = [
+            dict(variable_window_token_starts=None, variable_window_token_ends=valid_ends),
+            dict(variable_window_token_starts=valid_starts, variable_window_token_ends=None),
+            dict(
+                variable_window_token_starts=valid_starts,
+                variable_window_token_ends=valid_ends,
+                custom_mask=mask_flat,
+            ),
+        ]
+        for name in ("variable_window_token_starts", "variable_window_token_ends"):
+            for bounds in invalid_bounds:
+                invalid_arguments.append(
+                    dict(
+                        variable_window_token_starts=valid_starts,
+                        variable_window_token_ends=valid_ends,
+                    )
+                    | {name: bounds}
+                )
+        with mock.patch.object(triton_prefill, "_extend_attention_fwd") as launch:
+            for invalid in invalid_arguments:
+                with pytest.raises(ValueError):
+                    triton_prefill_with_custom_mask(
+                        **(args | dict(output=output, custom_mask=None) | invalid)
+                    )
+            launch.assert_not_called()
+
     def test_head_dim_256(self, device):
         """Also works for smaller head_dim (not just 512)."""
         torch.manual_seed(42)
@@ -393,6 +483,44 @@ class TestTritonPrefillNoPrefix:
         ref = _sdpa_reference(q, k, v, mask=[mask], sm_scale=sm_scale)
 
         torch.testing.assert_close(output, ref, atol=1e-2, rtol=1e-2)
+
+        # Check a request whose V rows begin beyond the signed int32 offset limit.
+        # At BF16 the strided V needs 4 GiB; using one head keeps Q/K/output near 128 MiB each.
+        packed_start = 2**18
+        rows = packed_start + seq_len
+        packed_v = torch.empty_strided(
+            (rows, 1, head_dim), (8192, head_dim, 1), dtype=v.dtype, device=device
+        )
+        packed_v[packed_start:].copy_(v[:, :1])
+        # The first request attends only to itself, keeping this check linear.
+        positions = torch.arange(rows, dtype=torch.int32, device=device)
+        starts = positions.clone()
+        starts[packed_start:] = 0
+        positions[packed_start:] -= packed_start
+        packed_q = q[:1, :1].expand(rows, -1, -1).clone()
+        packed_q[packed_start:] = q[:, :1]
+        packed_k = torch.empty_like(packed_q)
+        packed_k[:packed_start].zero_()
+        packed_k[packed_start:] = k[:, :1]
+        packed_out = torch.empty_like(packed_q)
+        triton_prefill_with_custom_mask(
+            q=packed_q,
+            k=packed_k,
+            v=packed_v,
+            output=packed_out,
+            qo_indptr=torch.tensor([0, packed_start, rows], dtype=torch.int32, device=device),
+            kv_cache=None,
+            prefix_lens=positions.new_zeros(2),
+            page_table_indptr=positions.new_zeros(3),
+            page_table_indices=positions.new_zeros(1),
+            page_size=1,
+            custom_mask=None,
+            variable_window_token_starts=starts,
+            variable_window_token_ends=positions,
+            max_len_extend=packed_start,
+            sm_scale=sm_scale,
+        )
+        torch.testing.assert_close(packed_out[packed_start:], output[:, :1], atol=1e-2, rtol=1e-2)
 
 
 # ===========================================================================
@@ -600,7 +728,7 @@ class TestTritonPrefillWithPrefix:
         num_heads, num_kv_heads, head_dim = 8, 4, 512
         sm_scale = 1.0
         page_size = 16
-        prefix_len, extend_len = 48, 16
+        prefix_len, extend_len = 144, 16
 
         prefix_k = torch.randn(
             prefix_len, num_kv_heads, head_dim, dtype=torch.bfloat16, device=device
@@ -659,6 +787,60 @@ class TestTritonPrefillWithPrefix:
         )
 
         torch.testing.assert_close(output, ref, atol=1e-2, rtol=1e-2)
+
+        # Reuse the paged cache for a blob spanning prefix and new tokens,
+        # then for generic bounds whose upper limit lies inside the prefix.
+        for prefix_only in (False, True):
+            starts = (q_pos - 7).clamp_min(0).to(torch.int32)
+            ends = q_pos.to(torch.int32)
+            if prefix_only:
+                starts.fill_(69)
+                ends.fill_(95)
+            else:
+                in_blob = q_pos < prefix_len + 8
+                starts[in_blob] = 64
+                ends[in_blob] = prefix_len + 7
+            interval_mask = (kv_pos[None, :] >= starts[:, None]) & (
+                kv_pos[None, :] <= ends[:, None]
+            )
+            args = dict(
+                q=q,
+                k=k,
+                v=v,
+                qo_indptr=qo_indptr,
+                kv_cache=kv_cache,
+                prefix_lens=prefix_lens_t,
+                page_table_indptr=pt_indptr,
+                page_table_indices=pt_indices,
+                page_size=page_size,
+                sm_scale=sm_scale,
+                max_len_extend=extend_len,
+            )
+            dense = torch.empty_like(q)
+            compact = torch.empty_like(q)
+            triton_prefill_with_custom_mask(
+                **args, output=dense, custom_mask=interval_mask.flatten().contiguous()
+            )
+            triton_prefill_with_custom_mask(
+                **args,
+                output=compact,
+                custom_mask=None,
+                variable_window_token_starts=starts,
+                variable_window_token_ends=ends,
+            )
+            reference = _sdpa_reference_with_prefix(
+                q,
+                k,
+                v,
+                prefix_k=[prefix_k],
+                prefix_v=[prefix_v],
+                seq_lens=[extend_len],
+                prefix_lens=[prefix_len],
+                mask=[interval_mask],
+                sm_scale=sm_scale,
+            )
+            torch.testing.assert_close(dense, reference, atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(compact, reference, atol=1e-2, rtol=1e-2)
 
     def test_batch_mixed_prefix_lengths(self, device):
         """Batch: seq 0 has no prefix, seq 1 has prefix."""
@@ -744,6 +926,134 @@ class TestTritonPrefillWithPrefix:
         )
 
         torch.testing.assert_close(output, ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("kv_scale_value", [None, 0.25, 2.0])
+@pytest.mark.parametrize("fp8_output", [False, True])
+@pytest.mark.parametrize("head_dim", [256, 512])
+def test_paged_cache_tile_cast(
+    kv_scale_value: float | None, fp8_output: bool, head_dim: int
+) -> None:
+    """FP8 prefix attention must not allocate a BF16 copy of the KV pool."""
+    if not torch.cuda.is_available():
+        pytest.skip("This test requires CUDA")
+    if torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("Triton FP8 E4M3 cache loads require SM89 or newer")
+
+    torch.manual_seed(42)
+    device = "cuda"
+    page_size, num_pages, num_heads, num_kv_heads = 16, 128, 4, 2
+    compute_dtype = torch.bfloat16
+    extend_lens = [7, 19, 5]
+    prefix_lens = [47, 17, 0]
+    # Noncontiguous physical pages, a shared page, and a partial last page.
+    page_ids = [113, 7, 113, 7, 91]
+    cache = torch.randn(
+        num_pages,
+        2,
+        num_kv_heads,
+        page_size,
+        head_dim,
+        device=device,
+        dtype=compute_dtype,
+    ).to(torch.float8_e4m3fn)
+    q = torch.randn(sum(extend_lens), num_heads, head_dim, device=device, dtype=compute_dtype)
+    k = torch.randn(sum(extend_lens), num_kv_heads, head_dim, device=device, dtype=compute_dtype)
+    v = torch.randn_like(k)
+    output = torch.empty_like(q, dtype=torch.float8_e4m3fn if fp8_output else compute_dtype)
+    kv_scale = (
+        torch.tensor([kv_scale_value], dtype=torch.float32, device=device)
+        if kv_scale_value is not None
+        else None
+    )
+    out_scale = torch.tensor([8.0], dtype=torch.float32, device=device) if fp8_output else None
+    masks = [
+        torch.ones(ext, pre + ext, dtype=torch.bool, device=device)
+        for ext, pre in zip(extend_lens, prefix_lens)
+    ]
+    for mask in masks:
+        mask[:, 0] = False
+    kwargs = dict(
+        q=q,
+        k=k,
+        v=v,
+        output=output,
+        kv_cache=cache,
+        qo_indptr=torch.tensor([0, 7, 26, 31], dtype=torch.int32, device=device),
+        prefix_lens=torch.tensor(prefix_lens, dtype=torch.int32, device=device),
+        page_table_indptr=torch.tensor([0, 3, 5, 5], dtype=torch.int32, device=device),
+        page_table_indices=torch.tensor(page_ids, dtype=torch.int32, device=device),
+        page_size=page_size,
+        custom_mask=_flatten_masks(masks),
+        sm_scale=head_dim**-0.5,
+        kv_scale_quant_orig=kv_scale,
+        out_scale=out_scale,
+    )
+    triton_prefill_with_custom_mask(**kwargs)  # Compile before measuring.
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    before = torch.cuda.memory_allocated()
+    triton_prefill_with_custom_mask(**kwargs)
+    torch.cuda.synchronize()
+    extra = torch.cuda.max_memory_allocated() - before
+    compute_pool_bytes = cache.numel() * q.element_size()
+    assert extra < compute_pool_bytes // 2
+
+    # Reference uses the quantized cache values, not the pre-quantization input.
+    prefix_k, prefix_v = [], []
+    for ids, length in zip([page_ids[:3], page_ids[3:], []], prefix_lens):
+        pages = cache[ids].float()
+        if kv_scale_value is not None:
+            pages *= kv_scale_value
+        pages = pages.to(compute_dtype)
+        prefix_k.append(
+            pages[:, 0].permute(0, 2, 1, 3).reshape(-1, num_kv_heads, head_dim)[:length]
+        )
+        prefix_v.append(
+            pages[:, 1].permute(0, 2, 1, 3).reshape(-1, num_kv_heads, head_dim)[:length]
+        )
+    ref = _sdpa_reference_with_prefix(
+        q,
+        k,
+        v,
+        prefix_k,
+        prefix_v,
+        extend_lens,
+        prefix_lens,
+        mask=masks,
+        sm_scale=head_dim**-0.5,
+    )
+    if fp8_output:
+        # Compare in compute units so the absolute tolerance is independent of out_scale.
+        torch.testing.assert_close(output.float() / out_scale, ref.float(), atol=1e-2, rtol=8e-2)
+    else:
+        torch.testing.assert_close(output, ref, atol=1e-2, rtol=1e-2)
+
+
+def test_fp8_output_saturates() -> None:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("FP8 output requires SM89 or newer")
+    q = torch.ones((3, 2, 64), dtype=torch.bfloat16, device="cuda")
+    k = torch.ones((3, 1, 64), dtype=torch.bfloat16, device="cuda")
+    v = torch.full_like(k, 300.0)
+    v[:, :, 32:] = -300.0
+    output = torch.empty_like(q, dtype=torch.float8_e4m3fn)
+    triton_prefill_with_custom_mask(
+        q=q,
+        k=k,
+        v=v,
+        output=output,
+        qo_indptr=torch.tensor([0, 3], dtype=torch.int32, device="cuda"),
+        kv_cache=None,
+        prefix_lens=torch.zeros(1, dtype=torch.int32, device="cuda"),
+        page_table_indptr=torch.zeros(2, dtype=torch.int32, device="cuda"),
+        page_table_indices=torch.empty(0, dtype=torch.int32, device="cuda"),
+        page_size=16,
+        custom_mask=torch.ones(9, dtype=torch.bool, device="cuda"),
+        sm_scale=0.125,
+        out_scale=torch.tensor([2.0], dtype=torch.float32, device="cuda"),
+    )
+    torch.testing.assert_close(output.float(), v.expand_as(q).float().sign() * 448)
 
 
 if __name__ == "__main__":

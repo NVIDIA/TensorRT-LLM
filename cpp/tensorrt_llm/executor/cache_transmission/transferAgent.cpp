@@ -22,12 +22,40 @@
 #include <algorithm>
 #include <cuda.h>
 #include <dlfcn.h>
+#include <mutex>
 #include <numeric>
 #include <sstream>
 #include <tuple>
 
 namespace tensorrt_llm::executor::kv_cache
 {
+
+void promoteHostLibraryToGlobalScope()
+{
+    static std::once_flag once;
+    std::call_once(once,
+        []()
+        {
+            Dl_info info{};
+            if (dladdr(reinterpret_cast<void*>(&promoteHostLibraryToGlobalScope), &info) == 0
+                || info.dli_fname == nullptr)
+            {
+                TLLM_LOG_DEBUG("dladdr failed; skipping global-scope promotion");
+                return;
+            }
+            // RTLD_NOLOAD promotes the visibility of the already-loaded library without
+            // loading a second copy. It fails when this code is statically linked into an
+            // executable (e.g. unit tests) — nothing to promote there.
+            void* handle = dlopen(info.dli_fname, RTLD_NOW | RTLD_GLOBAL | RTLD_NOLOAD);
+            if (handle == nullptr)
+            {
+                TLLM_LOG_DEBUG("global-scope promotion skipped for %s: %s", info.dli_fname, dlerror());
+                return;
+            }
+            TLLM_LOG_DEBUG("promoted %s to the global symbol scope", info.dli_fname);
+            // Keep the extra reference: the library must stay resident for the wrappers.
+        });
+}
 
 [[nodiscard]] DynLibLoader& DynLibLoader::getInstance()
 {
@@ -37,6 +65,7 @@ namespace tensorrt_llm::executor::kv_cache
 
 [[nodiscard]] void* DynLibLoader::getHandle(std::string const& name)
 {
+    promoteHostLibraryToGlobalScope();
     std::lock_guard<std::mutex> lock(mDllMutex);
     auto it = mHandlers.find(name);
     if (it != mHandlers.end())
@@ -77,6 +106,7 @@ std::string AgentDesc::serialize() const
         su::serialize(r.totalLen, os);
         su::serialize(r.chunkSize, os);
     }
+    su::serialize(mBounceHandshake, os); // NIXL-bounce capability handshake (empty when bounce disabled)
     return os.str();
 }
 
@@ -95,10 +125,17 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
         auto chunkSize = su::deserialize<size_t>(is);
         regions.push_back({baseAddr, totalLen, chunkSize});
     }
+    // Peers built before the handshake field existed end the stream right after the regions. An empty handshake
+    // means "bounce not advertised" and the peer stays on standard NIXL (registerPeerHandshake treats it that way).
+    std::string bounceHandshake;
+    if (is.peek() != std::char_traits<char>::eof())
+    {
+        bounceHandshake = su::deserialize<std::string>(is);
+    }
     TLLM_CHECK_WITH_INFO(!is.fail(),
         "AgentDesc::deserialize failed: stream error after reading %zu/%zu regions (data size=%zu)", regions.size(),
         numRegions, data.size());
-    return AgentDesc{std::move(backendAgentDesc), std::move(regions)};
+    return AgentDesc{std::move(backendAgentDesc), std::move(regions), std::move(bounceHandshake)};
 }
 
 // ── VmmDescSplitter utilities (backend-agnostic, no NIXL dependency) ──

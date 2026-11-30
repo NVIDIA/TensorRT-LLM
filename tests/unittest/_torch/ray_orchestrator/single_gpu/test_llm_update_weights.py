@@ -6,11 +6,12 @@ from typing import Callable, List, Optional, Tuple
 
 import pytest
 import torch
+from test_common.moe_tactics import fp8_block_scales_moe_config
 from torch.multiprocessing.reductions import reduce_tensor
-from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer
 from utils.llm_data import llm_models_root
 from utils.torch_ref import RefHFModel
-from utils.util import getSMVersion, skip_pre_hopper
+from utils.util import skip_pre_hopper
 
 from tensorrt_llm import LLM
 from tensorrt_llm._torch.utils import get_device_uuid
@@ -41,13 +42,36 @@ def release_shared_cuda_memory():
 
 
 class RefHFModelWithIPCHandles(RefHFModel):
-    def __init__(self, model_dir: str, device_id: int = 0, num_hidden_layers: int = 4):
+    def __init__(
+        self,
+        model_dir: str,
+        device_id: int = 0,
+        *,
+        num_hidden_layers: Optional[int] = None,
+        layers_block_type: Optional[List[str]] = None,
+    ):
         self.device_id = device_id
-        config = AutoConfig.from_pretrained(model_dir)
-        config.num_hidden_layers = num_hidden_layers
+        model_kwargs = {}
+        if num_hidden_layers is not None:
+            model_kwargs["num_hidden_layers"] = num_hidden_layers
+        if layers_block_type is not None:
+            model_kwargs["layers_block_type"] = layers_block_type
         self.model = AutoModelForCausalLM.from_pretrained(
-            model_dir, config=config, torch_dtype=torch.bfloat16, attn_implementation="eager"
+            model_dir,
+            torch_dtype=torch.bfloat16,
+            attn_implementation="eager",
+            **model_kwargs,
         ).to(f"cuda:{device_id}")
+        # Hybrid configs (e.g. NemotronH) derive num_hidden_layers from
+        # ``layers_block_type`` and silently ignore the num_hidden_layers
+        # override; callers must pass a truncated ``layers_block_type`` for
+        # such models. Catch a silently ignored override loudly here.
+        if num_hidden_layers is not None:
+            assert self.model.config.num_hidden_layers == num_hidden_layers, (
+                f"num_hidden_layers override silently ignored: "
+                f"HF loaded {self.model.config.num_hidden_layers}, "
+                f"expected {num_hidden_layers}"
+            )
         self.all_weights = {}
         self.device_uuid = [get_device_uuid(i) for i in range(torch.cuda.device_count())]
         self._replicate_weights()
@@ -114,16 +138,16 @@ def compare_logits(
         assert logits_list[i].shape == ref_logits_list[i].shape
         lhs_idx = torch.topk(logits_list[i], topk, dim=-1).indices
         rhs_idx = torch.topk(ref_logits_list[i], topk, dim=-1).indices
-        # Token wise comparison
-        ratios = []
+        # Token wise comparison. Sum integer overlaps so a ratio exactly at the
+        # threshold (e.g. 144/160) compares equal instead of off by an ulp.
+        num_overlap = 0
         for j in range(lhs_idx.shape[0]):
             lhs_idx_j = lhs_idx[j].tolist()
             rhs_idx_j = rhs_idx[j].tolist()
-            overlap = set(lhs_idx_j) & set(rhs_idx_j)
-            ratios.append(len(overlap) / len(lhs_idx_j))
+            num_overlap += len(set(lhs_idx_j) & set(rhs_idx_j))
 
-        mean_ratio = sum(ratios) / len(ratios)
-        assert mean_ratio > threshold, (
+        mean_ratio = num_overlap / lhs_idx.numel()
+        assert mean_ratio >= threshold, (
             f"Prompt {i}: overlap ratio: {mean_ratio:.2%} is less than {threshold:.2%}"
         )
 
@@ -147,12 +171,18 @@ def run_generate(
     return llm_logits, ref_logits
 
 
+def _moe_config(model_dir: str) -> MoeConfig:
+    """``MoeConfig`` for ``model_dir``: the FP8 checkpoints use block scales, the others BF16."""
+    if model_dir.endswith("-FP8"):
+        return fp8_block_scales_moe_config()
+    return MoeConfig(tactic="cutlass")
+
+
 @skip_pre_hopper
 @pytest.mark.parametrize(
     "model_dir",
     [
-        "llama-models-v2/TinyLlama-1.1B-Chat-v1.0",
-        "Qwen2.5-0.5B-Instruct",
+        "Qwen3/Qwen3-0.6B",
         "Qwen3/Qwen3-8B",
         "Qwen3/Qwen3-30B-A3B",
         "Qwen3/Qwen3-8B-FP8",
@@ -166,7 +196,7 @@ def test_llm_update_weights(model_dir):
     hf_model = RefHFModelWithIPCHandles(model_dir, num_hidden_layers=num_hidden_layers)
     tokenizer = AutoTokenizer.from_pretrained(model_dir)
     kv_cache_config = KvCacheConfig(enable_block_reuse=True, free_gpu_memory_fraction=0.1)
-    moe_config = MoeConfig(backend="DEEPGEMM" if getSMVersion() >= 100 else "CUTLASS")
+    moe_config = _moe_config(model_dir)
     with LLM(
         model=model_dir,
         ray_worker_extension_cls="tensorrt_llm.llmapi.rlhf_utils.WorkerExtension",
@@ -206,8 +236,7 @@ def test_llm_update_weights(model_dir):
 @pytest.mark.parametrize(
     "model_dir",
     [
-        "llama-models-v2/TinyLlama-1.1B-Chat-v1.0",
-        "Qwen2.5-0.5B-Instruct",
+        "Qwen3/Qwen3-0.6B",
         "Qwen3/Qwen3-8B",
         "Qwen3/Qwen3-30B-A3B",
         "Qwen3/Qwen3-8B-FP8",
@@ -221,7 +250,7 @@ def test_llm_partial_update_weights(model_dir):
     hf_model = RefHFModelWithIPCHandles(model_dir, num_hidden_layers=num_hidden_layers)
     tokenizer = AutoTokenizer.from_pretrained(model_dir)
     kv_cache_config = KvCacheConfig(enable_block_reuse=True, free_gpu_memory_fraction=0.1)
-    moe_config = MoeConfig(backend="DEEPGEMM" if getSMVersion() >= 100 else "CUTLASS")
+    moe_config = _moe_config(model_dir)
     with LLM(
         model=model_dir,
         ray_worker_extension_cls="tensorrt_llm.llmapi.rlhf_utils.WorkerExtension",
@@ -295,7 +324,7 @@ def test_llm_update_weights_with_quant_config(model_dir, fp8_model_dir, kv_cache
     kv_cache_config = KvCacheConfig(
         enable_block_reuse=True, free_gpu_memory_fraction=0.1, dtype=kv_cache_dtype
     )
-    moe_config = MoeConfig(backend="DEEPGEMM" if getSMVersion() >= 100 else "CUTLASS")
+    moe_config = fp8_block_scales_moe_config()
     with LLM(
         model=model_dir,
         ray_worker_extension_cls="tensorrt_llm.llmapi.rlhf_utils.WorkerExtension",
