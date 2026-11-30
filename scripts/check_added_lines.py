@@ -21,9 +21,12 @@ as PRE_COMMIT_FROM_REF / PRE_COMMIT_TO_REF:
     and the PR head as B.
   * Not set (local commit): ``git diff HEAD``. pre-commit stashes unstaged
     changes, so this is exactly the staged change.
+  * ``--from-ref`` / ``--to-ref`` are the same range for a direct run, used
+    when the environment variables are absent.
 
-Usage (via pre-commit, which appends the file names):
+Usage:
   pre-commit run check-added-lines --from-ref A --to-ref B
+  python scripts/check_added_lines.py [--from-ref A --to-ref B] FILE [FILE ...]
 """
 
 import argparse
@@ -38,11 +41,16 @@ def git(*args: str) -> subprocess.CompletedProcess:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--from-ref", help="range start; used when PRE_COMMIT_FROM_REF is unset")
+    parser.add_argument("--to-ref", help="range end; used when PRE_COMMIT_TO_REF is unset")
     parser.add_argument("files", nargs="*")
     args = parser.parse_args()
 
-    from_ref = os.environ.get("PRE_COMMIT_FROM_REF")
-    to_ref = os.environ.get("PRE_COMMIT_TO_REF")
+    from_ref = os.environ.get("PRE_COMMIT_FROM_REF") or args.from_ref
+    to_ref = os.environ.get("PRE_COMMIT_TO_REF") or args.to_ref
+    if bool(from_ref) != bool(to_ref):
+        print("error: from-ref and to-ref must be given together", file=sys.stderr)
+        return 2
     revs = [from_ref, to_ref] if from_ref and to_ref else ["HEAD"]
     print(f"[check_added_lines] diff range: git diff {' '.join(revs)}", file=sys.stderr)
 
