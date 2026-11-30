@@ -1,8 +1,8 @@
 diff --git a/sol_attn/THIRD_PARTY_NOTICES.md b/sol_attn/THIRD_PARTY_NOTICES.md
-index d3755083d1e7622ff509351594157dd879865e56..b226f77f96bc2316e902ddf91765b35c915a8a6c 100644
+index d3755083d1e7622ff509351594157dd879865e56..afdbe2517844ec4d36e40f7c18ed57cc46b93793 100644
 --- a/sol_attn/THIRD_PARTY_NOTICES.md
 +++ b/sol_attn/THIRD_PARTY_NOTICES.md
-@@ -1,15 +1,49 @@
+@@ -1,15 +1,55 @@
  # Third-party notices
  
 -The files under `sol_attn/_vendor/flash_attn/cute/` and portions of the SM89,
@@ -28,7 +28,7 @@ index d3755083d1e7622ff509351594157dd879865e56..b226f77f96bc2316e902ddf91765b35c
 +|---|---|
 +| `interface.py`, `preprocess.py`, `common/` | `sm89/`, `sm90/` (incl. `sm90/_compat/`) |
 +| `sm100/` — serves SM100 (B200/GB200) and SM103 (B300/GB300) | `triton_ref/` Triton reference attention |
-+| | `sm120/` (RTX Blackwell) |
++| `sm120/` — serves SM120 (RTX Blackwell) | |
 +| | `_vendor/flash_attn/` (see below) |
 +
 +`../sol_attn_backend.py` is not part of the vendored package but is a
@@ -49,13 +49,19 @@ index d3755083d1e7622ff509351594157dd879865e56..b226f77f96bc2316e902ddf91765b35c
 +## Licensing
 +
 +The upstream package vendored a copy of FlashAttention's CuTe DSL helpers
-+under `sol_attn/_vendor/flash_attn/cute/`. That copy is **not** carried here:
-+TensorRT-LLM already depends on
-+[`flash-attn-4`](https://github.com/Dao-AILab/flash-attention) (pinned in
-+`requirements.txt`), which provides the same `flash_attn.cute` modules, and
-+the SM100 kernels import them from that dependency directly. FlashAttention's
-+BSD-3-Clause license is retained at `sol_attn/sm100/LICENSE.flash-attention`
-+because portions of the SM100 design scaffold still derive from that project.
++under `sol_attn/_vendor/flash_attn/cute/`. That copy is **not** carried here.
++The SM100 kernels use the installed `flash-attn-4` package. The SM120 kernel
++uses only the small reductions in `sm120/reductions.py`, adapted from the
++upstream helper's reduction formulas. FlashAttention's BSD-3-Clause license is
++retained at `sol_attn/sm100/LICENSE.flash-attention` for these reductions and
++for portions of the SM100 design scaffold.
++
++`sm120/mainloop.py` keeps upstream's attribution: its warp-MMA/TMA execution
++skeleton and online-softmax helpers are adapted from the SM120
++block-sparse-attention kernel in
++[NVIDIA cuDNN Frontend](https://github.com/NVIDIA/cudnn-frontend) (MIT
++license). The Sol-specific routing, exact-index compaction, approximate block
++mass and mixed approximate/exact mainloop come from upstream Sana.
 +
 +`preprocess.py` implements the routing/threshold stage in Triton, so Triton is
 +a required runtime dependency on every Sol-Attn path, not only a fallback.
@@ -64,16 +70,15 @@ index d3755083d1e7622ff509351594157dd879865e56..b226f77f96bc2316e902ddf91765b35c
 +PyTorch. Those dependencies are not redistributed by this repository and
 +remain subject to their respective licenses.
 diff --git a/sol_attn/interface.py b/sol_attn/interface.py
-index 43e9267b931c4f87620739182e596f1fe63b2475..2da4ea383947f5cd25bea439d7748d8ab5e4f28c 100644
+index 43e9267b931c4f87620739182e596f1fe63b2475..bf85e62bbc3f177926110d2c4a420f137dc1513c 100644
 --- a/sol_attn/interface.py
 +++ b/sol_attn/interface.py
 @@ -7,11 +7,12 @@ import functools
  import torch
  
  BLOCK_SIZE = 64
-+# TensorRT-LLM ships the SM100 kernel only. It serves both datacenter Blackwell
-+# steppings: the CuTe DSL JIT targets the device it compiles on and the kernel
-+# body uses no SM100-exclusive construct (measured identical on B200 and B300).
++# The SM100 kernel serves both datacenter Blackwell steppings; RTX Blackwell
++# uses its own warp-MMA kernel.
  _CUTE_BACKENDS = {
 -    (8, 9): "cute_sm89",
 -    (9, 0): "cute_sm90",
@@ -81,6 +86,7 @@ index 43e9267b931c4f87620739182e596f1fe63b2475..2da4ea383947f5cd25bea439d7748d8a
 -    (12, 0): "cute_sm120",
 +    (10, 0): "cute_sm100",  # B200 / GB200
 +    (10, 3): "cute_sm100",  # B300 / GB300
++    (12, 0): "cute_sm120",  # RTX Blackwell
  }
  _compiled = {}
  
@@ -136,8 +142,8 @@ index 43e9267b931c4f87620739182e596f1fe63b2475..2da4ea383947f5cd25bea439d7748d8a
 -        raise ValueError("kv_splits=2/4 is currently available on SM90 only")
 +    if kv_splits != 1:
 +        raise ValueError(
-+            "kv_splits=2/4 was an SM90-only path; this build ships the SM100 "
-+            "kernel only, so kv_splits must be 1."
++            "kv_splits=2/4 was an SM90-only path; the shipped Blackwell "
++            "kernels require kv_splits=1."
 +        )
      route_groups = ((tokens + 63) // 64 + 63) // 64
      if kv_splits > route_groups:
@@ -203,41 +209,34 @@ index 43e9267b931c4f87620739182e596f1fe63b2475..2da4ea383947f5cd25bea439d7748d8a
  def _compile_sm100(
      key,
      tensors,
-@@ -206,33 +163,6 @@ def _compile_sm100(
+@@ -218,10 +175,9 @@ def _compile_sm120(
+ 
+     from .sm120 import make_kernel
+ 
+-    operator = make_kernel()
+     args = _to_cute_tensors(tensors)
+     compiled = cute.compile(
+-        operator,
++        make_kernel(),
+         *args,
+         scale,
+         sink_start_block,
+@@ -233,6 +189,14 @@ def _compile_sm120(
      return compiled, args
  
  
--def _compile_sm120(
--    key,
--    tensors,
--    scale,
--    sink_start_block,
--    sink_end_block,
--    stream,
--):
--    import cutlass.cute as cute
--
--    from .sm120 import make_kernel
--
--    operator = make_kernel()
--    args = _to_cute_tensors(tensors)
--    compiled = cute.compile(
--        operator,
--        *args,
--        scale,
--        sink_start_block,
--        sink_end_block,
--        stream=stream,
--        options="--enable-tvm-ffi",
--    )
--    _compiled[key] = compiled
--    return compiled, args
--
--
++# Compiler per kernel name in _CUTE_BACKENDS, so a new architecture mapped to
++# an existing kernel name compiles that kernel rather than a default.
++_COMPILERS = {
++    "cute_sm100": _compile_sm100,
++    "cute_sm120": _compile_sm120,
++}
++
++
  def _sol_attn_cute(
      q,
      k,
-@@ -268,129 +198,36 @@ def _sol_attn_cute(
+@@ -268,129 +232,37 @@ def _sol_attn_cute(
          stream = _stream(q.device)
          key = (q.device.index, arch, batch, tokens, heads, kv_splits)
  
@@ -346,7 +345,8 @@ index 43e9267b931c4f87620739182e596f1fe63b2475..2da4ea383947f5cd25bea439d7748d8a
 +        tensors = [q, k, v, output, kc, vc, threshold, lse]
 +        compiled = _compiled.get(key)
 +        if compiled is None:
-+            compiled, args = _compile_sm100(
++            compile_kernel = _COMPILERS[_CUTE_BACKENDS[arch]]
++            compiled, args = compile_kernel(
 +                key,
 +                tensors,
                  scale,
@@ -392,7 +392,7 @@ index 43e9267b931c4f87620739182e596f1fe63b2475..2da4ea383947f5cd25bea439d7748d8a
      return output
  
  
-@@ -421,28 +258,15 @@ def sol_attn(
+@@ -421,28 +293,15 @@ def sol_attn(
          sink_tokens,
          sink_start,
      )
@@ -402,7 +402,7 @@ index 43e9267b931c4f87620739182e596f1fe63b2475..2da4ea383947f5cd25bea439d7748d8a
 +    if kv_splits != 1:
 +        raise ValueError(
 +            "kv_splits must be 1; the 2/4 path was SM90-only and this build "
-+            "ships SM100 kernels only."
++            "ships Blackwell kernels with one split only."
 +        )
 +    _backend_for_arch(arch)  # raises on an architecture with no kernel
      scale = q.shape[-1] ** -0.5 if scale is None else float(scale)
@@ -472,3 +472,169 @@ index 876ef8007e12eb855cdaee1f1ee40c18775ae143..71b11f0e6ece8cabd7d6182bd1759e09
  
  from .tmem import (
      _add_physical_tmem_base,
+diff --git a/sol_attn/sm120/__init__.py b/sol_attn/sm120/__init__.py
+index 7206072033c0a71bf4e157b221a249148e903eba..bff12d64e3fd61beb574edd3ffee6a08e3afca72 100644
+--- a/sol_attn/sm120/__init__.py
++++ b/sol_attn/sm120/__init__.py
+@@ -1,3 +1,17 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
+ """GeForce Blackwell (SM120) backend."""
+ 
+ from .kernel import make_kernel
+diff --git a/sol_attn/sm120/kernel.py b/sol_attn/sm120/kernel.py
+index 1af031bd63ecadbe3a030d4755a48fec226aeb25..3ebc877a6e3ae59b029e4dda74e885ccf2a3a79a 100644
+--- a/sol_attn/sm120/kernel.py
++++ b/sol_attn/sm120/kernel.py
+@@ -1,3 +1,17 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
+ """SM120 kernel recipe."""
+ 
+ from .mainloop import SolAttnForwardSm120
+diff --git a/sol_attn/sm120/mainloop.py b/sol_attn/sm120/mainloop.py
+index 68b8aba7818419d669a842541e1be8b643a902fa..8d9e3cd670538ab4fb7280e54dd0425b6e13b6ce 100644
+--- a/sol_attn/sm120/mainloop.py
++++ b/sol_attn/sm120/mainloop.py
+@@ -1,5 +1,17 @@
+-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+-# SPDX-License-Identifier: Apache-2.0
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
+ """Fused Sol-Attn forward kernel for GeForce Blackwell SM120.
+ 
+ The warp-MMA/TMA execution skeleton and online-softmax helpers are adapted
+@@ -19,9 +31,9 @@ import cutlass.pipeline as pipeline
+ import cutlass.utils as utils
+ import cutlass.utils.hopper_helpers as sm90_utils
+ 
+-from sol_attn._vendor.flash_attn.cute import utils as kernel_utils
+-from sol_attn.common import layout_utils
+-from sol_attn.common.selector import (
++from . import reductions as kernel_utils
++from ..common import layout_utils
++from ..common.selector import (
+     sol_attn_popc_b32,
+     sol_attn_route_is_exact,
+ )
+@@ -330,6 +342,9 @@ class SolAttnForwardSm120:
+             )
+         Q_pipeline.consumer_release(Q_consumer)
+         Q_consumer.advance()
++        # Q_smem becomes route scratch next; every warp must finish reading Q
++        # into registers before any warp writes route_sums over it.
++        cute.arch.sync_threads()
+ 
+         for route_group in cutlass.range(
+             0, num_route_groups, 1, unroll=1
+@@ -659,6 +674,10 @@ class SolAttnForwardSm120:
+ 
+         tOrO_cvt = cute.make_rmem_tensor_like(tOrO, self.O_dtype)
+         tOrO_cvt.store(tOrO.load().to(self.O_dtype))
++        # sO aliases the route scratch in Q_smem. A warp that finishes early
++        # must not overwrite column_masks/route_indices while a slower warp
++        # is still reading them in the last route group.
++        cute.arch.sync_threads()
+         sO = storage.Q_smem.get_tensor(
+             O_smem_layout.outer, swizzle=O_smem_layout.inner
+         )
+diff --git a/sol_attn/sm120/reductions.py b/sol_attn/sm120/reductions.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..87b34056cd9afa0eda167165e6546ebb2fc9ee99
+--- /dev/null
++++ b/sol_attn/sm120/reductions.py
+@@ -0,0 +1,58 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Small CuTe reductions needed by the SM120 Sol-Attn softmax."""
++
++from __future__ import annotations
++
++import math
++from typing import Callable
++
++import cutlass
++import cutlass.cute as cute
++
++
++@cute.jit
++def warp_reduce(
++    value: cute.TensorSSA | cute.Numeric,
++    operation: Callable,
++    width: cutlass.Constexpr[int] = cute.arch.WARP_SIZE,
++) -> cute.TensorSSA | cute.Numeric:
++    if cutlass.const_expr(isinstance(value, cute.TensorSSA)):
++        result = cute.make_rmem_tensor(value.shape, value.dtype)
++        result.store(value)
++        for index in cutlass.range_constexpr(cute.size(value.shape)):
++            result[index] = warp_reduce(result[index], operation, width)
++        return result.load()
++    for index in cutlass.range_constexpr(int(math.log2(width))):
++        value = operation(value, cute.arch.shuffle_sync_bfly(value, offset=1 << index))
++    return value
++
++
++@cute.jit
++def fmax_reduce(
++    values: cute.TensorSSA,
++    init_val: cutlass.Float32,
++    arch: cutlass.Constexpr[int] = 80,
++) -> cutlass.Float32:
++    return values.reduce(cute.ReductionOp.MAX, init_val, 0)
++
++
++@cute.jit
++def fadd_reduce(
++    values: cute.TensorSSA,
++    init_val: cutlass.Float32,
++    arch: cutlass.Constexpr[int] = 80,
++) -> cutlass.Float32:
++    return values.reduce(cute.ReductionOp.ADD, init_val, 0)
