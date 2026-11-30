@@ -1617,16 +1617,18 @@ def test_call_that_fails_on_every_rank_ends_that_session_only(start_rank, fail_p
     first = next(m for m in published if isinstance(m, SessionOpened) and m.session_id == 1)
     if phase == "open":
         assert f"{phase} refused by every rank" in first.error
-    else:
+    elif phase == "advance":
         assert first.error is None
-    if phase == "close":
-        assert any(isinstance(m, SessionClosed) and m.session_id == 1 for m in published)
         terminal = next(
             m
             for m in published
             if isinstance(m, SessionResultMessage) and m.type is ResultType.TERMINAL
         )
         assert terminal.session_id == 1 and f"{phase} refused by every rank" in terminal.error
+        assert any(isinstance(m, SessionClosed) and m.session_id == 1 for m in published)
+    else:
+        # Closed by its client: no terminal; the failed close is still confirmed.
+        assert first.error is None
         assert any(isinstance(m, SessionClosed) and m.session_id == 1 for m in published)
     opened = next(m for m in published if isinstance(m, SessionOpened) and m.session_id == 2)
     assert opened.error is None
