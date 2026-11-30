@@ -123,6 +123,40 @@ def test_only_a_decoder_runner_with_context_warmups_rehearses():
 
 
 @pytest.mark.cpu_only
+def test_a_rehearsal_queues_the_sampling_kernels_without_a_forward(monkeypatch):
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import warmup
+
+    queued = []
+    monkeypatch.setattr(warmup, "queue_sampling_module_build", lambda: queued.append(True))
+    # No KV cache manager: the rehearsal runs no forward, as the warmup's early returns do.
+    no_kv_cache = SimpleNamespace(get_resource_manager=lambda _: None)
+    warmup.DecoderWarmup.rehearse(SimpleNamespace(), no_kv_cache)
+    assert queued == [True]
+
+
+@pytest.mark.cpu_only
+def test_the_rehearsal_builds_the_sampling_module_the_sampler_loads(monkeypatch):
+    from tensorrt_llm._torch import flashinfer_utils
+    from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as sampler_ops
+
+    if not flashinfer_utils.IS_FLASHINFER_AVAILABLE:
+        pytest.skip("flashinfer is not installed")
+    import flashinfer.sampling
+
+    queued = []
+    monkeypatch.setattr(
+        flashinfer_utils,
+        "queue_flashinfer_module_build",
+        lambda name, gen_spec: queued.append((name, gen_spec)),
+    )
+    sampler_ops.queue_sampling_module_build()
+    # The spec whose module flashinfer's own get_sampling_module builds and loads.
+    assert queued == [("sampling", flashinfer.sampling.gen_sampling_module)]
+
+
+@pytest.mark.cpu_only
 def test_the_module_tree_goes_back_as_created():
     draft = torch.nn.Module()
     draft.embed_tokens = None  # an attribute, not a submodule
