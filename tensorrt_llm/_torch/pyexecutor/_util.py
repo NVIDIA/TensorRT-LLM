@@ -2825,7 +2825,7 @@ class KvCacheCreator:
             shared_draft_block_width=shared_draft_block_width,
             remote_donor=remote_donor,
             guaranteed_no_evict=_honours_guaranteed_no_evict(
-                self._llm_args.scheduler_config),
+                getattr(self._llm_args, "scheduler_config", None)),
             **self._unified_draft_cache_kwargs,
         )
 
@@ -3850,7 +3850,7 @@ class KvCacheCreator:
             joint_kv_cache_reuse=self._joint_kv_cache_reuse,
             remote_donor=remote_donor,
             guaranteed_no_evict=_honours_guaranteed_no_evict(
-                self._llm_args.scheduler_config),
+                getattr(self._llm_args, "scheduler_config", None)),
         )
 
     def _get_target_and_draft_cache_costs(
