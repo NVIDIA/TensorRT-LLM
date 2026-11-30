@@ -395,6 +395,8 @@ def test_registrations_belong_to_their_executor(monkeypatch):
             m.setattr(deep_ep_utils.torch.cuda, "current_device", lambda: 0)
             deep_ep_wrapper = object.__new__(deep_ep_utils.VariableLengthBuffer)
             deep_ep_wrapper.comm = types.SimpleNamespace(Get_size=lambda: 2, Free=lambda: None)
+            deep_ep_wrapper.group = None
+            deep_ep_wrapper.world_size = 2
             deep_ep_wrapper.buffer = None
             with reg.building_executor(first), ThreadPoolExecutor(1) as workers:
                 second = workers.submit(build_second).result()
@@ -438,6 +440,8 @@ def test_registrations_belong_to_their_executor(monkeypatch):
 
         ll_wrapper = object.__new__(deep_ep_utils.VariableLengthLowLatencyBuffer)
         ll_wrapper.comm = types.SimpleNamespace(Get_size=lambda: 2, Free=lambda: None)
+        ll_wrapper.group = None
+        ll_wrapper.world_size = 2
         ll_wrapper.buffer = None
         ll_wrapper.num_experts = None
         ll_wrapper._monitor_record = None
