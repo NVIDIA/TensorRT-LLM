@@ -90,7 +90,7 @@ class _HostCopies:
 
     def wait_for_slots(self, stream, sends, slots, received, active, readers, epoch, *rest):
         """Wait as ``wait_for_slots`` does, polling every slot whole."""
-        header_packets, stale, wake, spin_s = rest
+        header_packets, stale, wake, spin_s, *_ = rest
         for copy in sends:
             self._copy(*copy)
         pitch = received.strides[0]
@@ -974,3 +974,149 @@ def test_host_exchange_uses_private_stream(monkeypatch):
     group = MnnvlHostExchangeGroup(0, 2, _HostRows(memory, stride, 0), _SLOT_BYTES)
     assert seen == [(3, "host_exchange")]
     assert group._stream is fake_stream
+
+
+def test_wait_for_slots_host_accessible_direct_poll():
+    """Native wait_for_slots(host_accessible=True) polls coherent host rows directly without CUDA."""
+    nranks, slot_packets = 2, 6
+    slots = np.zeros((nranks, slot_packets), dtype=np.uint64)
+    recv = np.zeros((nranks, slot_packets), dtype=np.uint64)
+    active = np.array([True, True], dtype=bool)
+    readers = np.array([False, True], dtype=bool)
+    waiting = np.zeros(nranks, dtype=bool)
+    wake = np.zeros(1, dtype=np.int32)
+    epoch = 7
+
+    def writer():
+        time.sleep(2e-3)
+        # Rank 0 sends header only; rank 1 sends header + 4 payload packets (16 bytes).
+        slots[0, 0] = (np.uint64(epoch) << np.uint64(32)) | np.uint64(0)
+        slots[1, 0] = (np.uint64(epoch) << np.uint64(32)) | np.uint64(16)
+        time.sleep(2e-3)
+        for i in range(1, 5):
+            slots[1, i] = (np.uint64(epoch) << np.uint64(32)) | np.uint64(0x100 + i)
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    try:
+        done = mnnvl_host_exchange.wait_for_slots(
+            0,
+            [],
+            slots.ctypes.data,
+            recv,
+            active,
+            readers,
+            epoch,
+            2,
+            waiting,
+            wake,
+            0.05,
+            True,
+        )
+    finally:
+        thread.join(timeout=JOIN_TIMEOUT_S)
+    assert done is True
+    assert not waiting.any()
+    assert int(recv[0, 0] >> np.uint64(32)) == epoch
+    assert [int(recv[1, i] & np.uint64(0xFFFFFFFF)) for i in range(1, 5)] == [
+        0x101,
+        0x102,
+        0x103,
+        0x104,
+    ]
+
+    # Cancellation during Phase 1 reports the missing rank accurately.
+    slots[1, 0] = 0
+    wake[0] = 0
+
+    def canceller():
+        time.sleep(2e-3)
+        wake[0] = 1
+
+    thread = threading.Thread(target=canceller)
+    thread.start()
+    try:
+        done = mnnvl_host_exchange.wait_for_slots(
+            0,
+            [],
+            slots.ctypes.data,
+            recv,
+            active,
+            readers,
+            epoch + 1,
+            2,
+            waiting,
+            wake,
+            0.05,
+            True,
+        )
+    finally:
+        thread.join(timeout=JOIN_TIMEOUT_S)
+    assert done is False
+    assert waiting.tolist() == [True, True]
+
+
+def test_host_exchange_host_accessible_double_buffers_sends(monkeypatch):
+    """Host-accessible mode passes host_accessible=True, double-buffers sends, and syncs on install."""
+    _use_host_copies(monkeypatch)
+    events = []
+
+    class _FakeEvent:
+        def __init__(self):
+            self.recorded = 0
+            self.synced = 0
+            events.append(self)
+
+        def record(self, stream):
+            self.recorded += 1
+
+        def query(self):
+            return False
+
+        def synchronize(self):
+            self.synced += 1
+
+    stream_syncs = []
+    monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
+    monkeypatch.setattr(
+        mnnvl_host_exchange,
+        "private_stream",
+        lambda device, purpose: SimpleNamespace(
+            cuda_stream=0, synchronize=lambda: stream_syncs.append(1)
+        ),
+    )
+
+    seen_flags = []
+    seen_src_ptrs = []
+    orig_wait = mnnvl_host_exchange.wait_for_slots
+
+    def spy_wait(stream, sends, slots, received, active, readers, epoch, *rest):
+        if sends:
+            seen_src_ptrs.append(sends[0][2])
+        if len(rest) >= 5:
+            seen_flags.append(rest[4])
+        return orig_wait(stream, sends, slots, received, active, readers, epoch, *rest)
+
+    monkeypatch.setattr(mnnvl_host_exchange, "wait_for_slots", spy_wait)
+    stride = MnnvlHostExchangeGroup.buffer_bytes(1, _SLOT_BYTES)
+    memory = np.zeros(stride, dtype=np.uint8)
+    rows = _HostRows(memory, stride, 0)
+    rows.host_accessible = True
+    group = MnnvlHostExchangeGroup(0, 1, rows, _SLOT_BYTES)
+    active = np.array([True], dtype=bool)
+    readers = np.array([True], dtype=bool)
+    payload = np.array([42], dtype=np.uint32)
+
+    for epoch in (1, 2, 3):
+        group.start_round(epoch, payload, 4, None)
+        assert group.wait(epoch, active, readers) is not None
+
+    assert seen_flags == [True, True, True]
+    assert seen_src_ptrs[0] != seen_src_ptrs[1]
+    assert seen_src_ptrs[0] == seen_src_ptrs[2]
+    # Epoch 1 -> slot_set 1, epoch 2 -> slot_set 0, epoch 3 -> reuses slot_set 1 (syncs event 1).
+    assert events[1].recorded == 2 and events[1].synced == 1
+    assert events[0].recorded == 1 and events[0].synced == 0
+
+    group.install(None, 1)
+    assert len(stream_syncs) == 1

@@ -631,7 +631,7 @@ class MnnvlMemory:
                     f"Different dev_id found dev_id={dev_id} but "
                     f"MnnvlMemory.dev_id={MnnvlMemory.dev_id}"
                 )
-                allocation_prop = MnnvlMemory.get_allocation_prop(dev_id)
+                allocation_prop = cls.get_allocation_prop(dev_id)
                 is_fabric = (
                     allocation_prop.requestedHandleTypes
                     == cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
@@ -735,7 +735,8 @@ class MnnvlMemory:
                     all_handles_data[rank] = remote_fd
 
             access_desc = cuda.CUmemAccessDesc()
-            access_desc.location = allocation_prop.location
+            access_desc.location.type = cuda.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+            access_desc.location.id = dev_id
             access_desc.flags = cuda.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
             if absent_rows_on_scratch and len(active) < len(all_handles_data):
                 scratch_handle = _check_cu_result(

@@ -28,6 +28,7 @@ slot needs no ready flag.
 
 from __future__ import annotations
 
+import ctypes
 from typing import Optional
 
 import numpy as np
@@ -74,8 +75,39 @@ class HostExchangeMnnvlMemory(MembershipMnnvlMemory):
         ``MnnvlMemory.get_allocation_prop`` requests fabric handles on aarch64 hosts only, so this
         tells the host's CPU architecture; it does not test that IMEX can export the handles.
         """
-        handle_type = cls.get_allocation_prop(dev_id).requestedHandleTypes
+        handle_type = MnnvlMemory.get_allocation_prop(dev_id).requestedHandleTypes
         return handle_type == mnnvl_memory.cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+
+    @classmethod
+    def _host_numa_id(cls, dev_id: int) -> Optional[int]:
+        """Return the host NUMA id for coherent fabric host-memory rows, or None if unsupported."""
+        if not cls.uses_fabric_handles(dev_id):
+            return None
+        cuda = mnnvl_memory.cuda
+        err, dev = cuda.cuDeviceGet(dev_id)
+        if err != cuda.CUresult.CUDA_SUCCESS:
+            return None
+        err, numa_id = cuda.cuDeviceGetAttribute(
+            cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, dev
+        )
+        if err != cuda.CUresult.CUDA_SUCCESS or numa_id < 0:
+            return None
+        prop = MnnvlMemory.get_allocation_prop(dev_id)
+        prop.location.type = cuda.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST_NUMA
+        prop.location.id = numa_id
+        err, _ = cuda.cuMemGetAllocationGranularity(
+            prop, cuda.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_RECOMMENDED
+        )
+        return int(numa_id) if err == cuda.CUresult.CUDA_SUCCESS else None
+
+    @classmethod
+    def get_allocation_prop(cls, dev_id: int):
+        prop = MnnvlMemory.get_allocation_prop(dev_id)
+        numa_id = cls._host_numa_id(dev_id)
+        if numa_id is not None:
+            prop.location.type = mnnvl_memory.cuda.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST_NUMA
+            prop.location.id = numa_id
+        return prop
 
     def __init__(self, comm: StoreGroup, nbytes: int) -> None:
         """Reserve a row of ``nbytes`` per member of ``comm`` and map it among the active members.
@@ -99,6 +131,8 @@ class HostExchangeMnnvlMemory(MembershipMnnvlMemory):
                 "HostExchangeMnnvlMemory requires fabric memory handles, which MNNVL memory uses "
                 "on aarch64 hosts only"
             )
+        self._dev_id = dev_id
+        self._host_numa = cls._host_numa_id(dev_id)
         granularity = cls.get_allocation_granularity(dev_id)
         stride = granularity * ceil_div(nbytes, granularity)
         nranks, comm_rank, members = comm.Get_size(), comm.Get_rank(), comm_members(comm)
@@ -130,12 +164,32 @@ class HostExchangeMnnvlMemory(MembershipMnnvlMemory):
             self.close()
             raise
 
+    @property
+    def host_accessible(self) -> bool:
+        """Return whether this rank's own row is directly readable by the host CPU."""
+        return self._host_numa is not None
+
+    @property
+    def local_device_bytes(self) -> int:
+        """Return the GPU device memory bytes of this rank's row (0 when backed by host NUMA RAM)."""
+        return 0 if self.host_accessible else super().local_device_bytes
+
     def _reset_own_row(self) -> None:
-        _check_cu_result(
-            mnnvl_memory.cuda.cuMemsetD8(
-                self.row(type(self).allocated_map[self.ptr].comm_rank), 0, self.stride
-            )
-        )
+        own_row = self.row(type(self).allocated_map[self.ptr].comm_rank)
+        if self._host_numa is not None:
+            cuda = mnnvl_memory.cuda
+            dev_desc = cuda.CUmemAccessDesc()
+            dev_desc.location.type = cuda.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+            dev_desc.location.id = self._dev_id
+            dev_desc.flags = cuda.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+            host_desc = cuda.CUmemAccessDesc()
+            host_desc.location.type = cuda.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST_NUMA
+            host_desc.location.id = self._host_numa
+            host_desc.flags = cuda.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+            _check_cu_result(cuda.cuMemSetAccess(own_row, self.stride, [dev_desc, host_desc], 2))
+            ctypes.memset(own_row, 0, self.stride)
+            return
+        _check_cu_result(mnnvl_memory.cuda.cuMemsetD8(own_row, 0, self.stride))
         torch.cuda.synchronize()
 
     @property
@@ -202,11 +256,18 @@ class MnnvlHostExchangeGroup:
         self._waiting = np.zeros(nranks, dtype=bool)
         self._wake = np.zeros(1, dtype=np.int32)
         self._stream = private_stream(torch.cuda.current_device(), "host_exchange")
-        # The outgoing slot. Each send copies it to every row in a range with a source pitch of 0.
-        self._send = self._pinned((1, 1 + self.words))
+        self._host_accessible = bool(getattr(rows, "host_accessible", False))
+        # Double-buffered outgoing slots so async sends in host-accessible mode (which skip
+        # per-poll stream syncs) never collide with the next round's staging buffer.
+        self._send_bufs = (self._pinned((1, 1 + self.words)), self._pinned((1, 1 + self.words)))
+        self._send_halves = tuple(buf.view(np.uint32)[0] for buf in self._send_bufs)
+        self._send_ptrs = tuple(buf.ctypes.data for buf in self._send_bufs)
+        self._send_events = (
+            (torch.cuda.Event(), torch.cuda.Event()) if self._host_accessible else ()
+        )
+        self._send_in_flight = [False, False]
+        self._send_slot_set = 0
         self._recv = self._pinned((nranks, 1 + self.words))
-        self._send_halves = self._send.view(np.uint32)[0]
-        self._send_ptr = self._send.ctypes.data
         # The copies of the staged slot, which the next wait sends.
         self._sends: list[SlotCopy] = []
         # Cached _send_runs results, keyed by recipient mask.
@@ -280,9 +341,15 @@ class MnnvlHostExchangeGroup:
     def start_round(
         self, epoch: int, payload: np.ndarray, length: int, recipients: Optional[int]
     ) -> None:
+        slot_set = epoch & 1
+        if self._host_accessible and self._send_in_flight[slot_set]:
+            event = self._send_events[slot_set]
+            if not event.query():
+                event.synchronize()
+            self._send_in_flight[slot_set] = False
         # The header goes to every row, the payload to the recipients' rows.
         packets = 1 + payload.size
-        halves = self._send_halves[: 2 * packets]
+        halves = self._send_halves[slot_set][: 2 * packets]
         halves[0] = length
         halves[1::2] = epoch
         halves[2::2] = payload
@@ -291,12 +358,14 @@ class MnnvlHostExchangeGroup:
             runs = self._send_runs_to_all
         else:
             runs = self._send_runs(recipients)
-        own_slot = (epoch & 1) * self._slot_set_bytes + self.rank * self._slot_bytes
+        own_slot = slot_set * self._slot_set_bytes + self.rank * self._slot_bytes
+        send_ptr = self._send_ptrs[slot_set]
+        self._send_slot_set = slot_set
         self._sends = [
             (
                 self.rows.row(first) + own_slot,
                 self.rows.stride,
-                self._send_ptr,
+                send_ptr,
                 0,
                 8 * (packets if with_payload else 1),
                 count,
@@ -313,6 +382,7 @@ class MnnvlHostExchangeGroup:
         received: Optional[np.ndarray] = None,
     ) -> Optional[np.ndarray]:
         sends, self._sends = self._sends, []
+        slot_set = self._send_slot_set
         if received is not None:
             done = wait_for_slots(
                 self._stream.cuda_stream,
@@ -327,8 +397,11 @@ class MnnvlHostExchangeGroup:
                 self._wake,
                 0.0,
             )
+            if sends and self._host_accessible:
+                self._send_events[slot_set].record(self._stream)
+                self._send_in_flight[slot_set] = True
             return received if done else None
-        if wait_for_slots(
+        done = wait_for_slots(
             self._stream.cuda_stream,
             sends,
             self.rows.row(self.rank) + (epoch & 1) * self._slot_set_bytes,
@@ -340,7 +413,12 @@ class MnnvlHostExchangeGroup:
             self._waiting,
             self._wake,
             self._IDLE_SPIN_S if idle else self._SPIN_S,
-        ):
+            self._host_accessible,
+        )
+        if sends and self._host_accessible:
+            self._send_events[slot_set].record(self._stream)
+            self._send_in_flight[slot_set] = True
+        if done:
             return self._recv
         # Clear the word before the caller checks why, so that a later cancel ends the next wait.
         set_wake_word(self._wake, 0)
@@ -365,6 +443,10 @@ class MnnvlHostExchangeGroup:
         active_mask: int,
         incomplete: Optional[tuple[int, np.ndarray, np.ndarray]] = None,
     ) -> Optional[np.ndarray]:
+        if self._host_accessible:
+            # Drain any async sends launched without a per-poll sync before reading or remapping.
+            self._stream.synchronize()
+            self._send_in_flight = [False, False]
         # The rows a former member may still write to get fresh pages.
         fresh_rows = self.rows.rows_needing_fresh_pages(comm)
         if incomplete is None:

@@ -181,13 +181,153 @@ SlotCheck checkSlots(uint64_t const* slots, size_t ranks, size_t slotPackets, bo
     return check;
 }
 
-//! Enqueue ``sends`` on ``stream``, then poll the device ``slots`` into ``received`` until the round's packets arrive.
-//! ``slots`` holds one slot per rank, with the pitch of ``received``'s rows. Return true once the packets arrive, or
-//! false once ``wake`` is set while packets are missing. Without ``slots``, the round was already completed from the
-//! peers' rows during a membership change, so only send, wait for the sends to finish, and check ``received`` once.
+//! Poll the host-accessible ``deviceSlots`` directly via 64-bit atomic acquire loads until every active rank's header
+//! and every active reader's payload packets carry ``epoch``. Arrived packets are written into ``received`` once.
+//! Return true when the round completes, or false if ``wakeWord`` is set first.
+bool waitForHostSlots(uint64_t const* deviceSlots, uint64_t* received, size_t ranks, size_t slotPackets,
+    bool const* active, bool const* readers, uint32_t epoch, bool* waitingFor, std::atomic_ref<int32_t> const& wakeWord,
+    double spinSeconds)
+{
+    auto const isCurrent = [epoch](uint64_t packet) { return static_cast<uint32_t>(packet >> 32) == epoch; };
+    auto const cpuRelax = []()
+    {
+#if defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+        __builtin_ia32_pause();
+#endif
+    };
+
+    std::vector<uint8_t> headerDone(ranks, 0);
+    auto spinEnd = std::chrono::steady_clock::now() + Seconds(spinSeconds);
+    auto sleep = kMinSleep;
+    while (true)
+    {
+        bool allHeaders = true;
+        for (size_t rank = 0; rank < ranks; ++rank)
+        {
+            if (!active[rank] || headerDone[rank])
+            {
+                waitingFor[rank] = false;
+                continue;
+            }
+            uint64_t const hdr = __atomic_load_n(deviceSlots + rank * slotPackets, __ATOMIC_ACQUIRE);
+            if (isCurrent(hdr))
+            {
+                received[rank * slotPackets] = hdr;
+                headerDone[rank] = 1;
+                waitingFor[rank] = false;
+            }
+            else
+            {
+                waitingFor[rank] = true;
+                allHeaders = false;
+            }
+        }
+        if (allHeaders)
+        {
+            break;
+        }
+        if (wakeWord.load(std::memory_order_relaxed) != 0)
+        {
+            return false;
+        }
+        if (std::chrono::steady_clock::now() >= spinEnd)
+        {
+            std::this_thread::sleep_for(sleep);
+            sleep = std::min(2 * sleep, kMaxSleep);
+        }
+        else
+        {
+            cpuRelax();
+        }
+    }
+
+    std::vector<size_t> targetPackets(ranks, 1);
+    std::vector<size_t> nextPacket(ranks, 1);
+    bool anyPayload = false;
+    for (size_t rank = 0; rank < ranks; ++rank)
+    {
+        if (active[rank] && readers[rank])
+        {
+            size_t const payloadWords = (static_cast<size_t>(static_cast<uint32_t>(received[rank * slotPackets]))
+                                            + kPayloadBytesPerPacket - 1)
+                / kPayloadBytesPerPacket;
+            size_t const packets = 1 + std::min(slotPackets - 1, payloadWords);
+            targetPackets[rank] = packets;
+            if (packets > 1)
+            {
+                anyPayload = true;
+            }
+        }
+    }
+    if (!anyPayload)
+    {
+        return true;
+    }
+
+    spinEnd = std::chrono::steady_clock::now() + Seconds(spinSeconds);
+    sleep = kMinSleep;
+    while (true)
+    {
+        bool allPayloads = true;
+        for (size_t rank = 0; rank < ranks; ++rank)
+        {
+            size_t const target = targetPackets[rank];
+            size_t idx = nextPacket[rank];
+            if (idx >= target)
+            {
+                waitingFor[rank] = false;
+                continue;
+            }
+            uint64_t const* const srcSlot = deviceSlots + rank * slotPackets;
+            uint64_t* const dstSlot = received + rank * slotPackets;
+            while (idx < target)
+            {
+                uint64_t const pkt = __atomic_load_n(srcSlot + idx, __ATOMIC_ACQUIRE);
+                if (!isCurrent(pkt))
+                {
+                    break;
+                }
+                dstSlot[idx] = pkt;
+                ++idx;
+            }
+            nextPacket[rank] = idx;
+            waitingFor[rank] = idx < target;
+            if (idx < target)
+            {
+                allPayloads = false;
+            }
+        }
+        if (allPayloads)
+        {
+            return true;
+        }
+        if (wakeWord.load(std::memory_order_relaxed) != 0)
+        {
+            return false;
+        }
+        if (std::chrono::steady_clock::now() >= spinEnd)
+        {
+            std::this_thread::sleep_for(sleep);
+            sleep = std::min(2 * sleep, kMaxSleep);
+        }
+        else
+        {
+            cpuRelax();
+        }
+    }
+}
+
+//! Enqueue ``sends`` on ``stream``, then poll ``slots`` into ``received`` until the round's packets arrive.
+//! ``slots`` holds one slot per rank, with the pitch of ``received``'s rows. When ``hostAccessible`` is true, poll
+//! ``slots`` directly with CPU atomic loads without copy-engine reads or stream synchronizations. Return true once
+//! the packets arrive, or false once ``wake`` is set while packets are missing. Without ``slots``, the round was
+//! already completed from the peers' rows during a membership change, so only send, wait for the sends to finish,
+//! and check ``received`` once.
 bool waitForSlots(uintptr_t streamPtr, std::vector<SlotCopy> const& sends, std::optional<uintptr_t> slots,
     HostPackets const& received, RankMask const& active, RankMask const& readers, uint32_t epoch, size_t headerPackets,
-    RankFlags const& waitingFor, WakeWord const& wake, double spinSeconds)
+    RankFlags const& waitingFor, WakeWord const& wake, double spinSeconds, bool hostAccessible = false)
 {
     size_t const ranks = received.shape(0);
     size_t const slotPackets = received.shape(1);
@@ -206,6 +346,12 @@ bool waitForSlots(uintptr_t streamPtr, std::vector<SlotCopy> const& sends, std::
         TLLM_CUDA_CHECK(cudaStreamSynchronize(stream));
         return check(slotPackets, false).arrived;
     }
+    std::atomic_ref<int32_t> const wakeWord(*wake.data());
+    if (hostAccessible)
+    {
+        return waitForHostSlots(reinterpret_cast<uint64_t const*>(*slots), received.data(), ranks, slotPackets,
+            active.data(), readers.data(), epoch, waitingFor.data(), wakeWord, spinSeconds);
+    }
     // One 2D copy is cheaper than one copy per rank, so copy the slots of the ranks from the first to the last one set
     // in ``flags``, the ranks between them included, ``packets`` wide. Copying an arrived slot again leaves it as is.
     auto const pollCopy = [&](bool const* flags, size_t packets)
@@ -220,7 +366,6 @@ bool waitForSlots(uintptr_t streamPtr, std::vector<SlotCopy> const& sends, std::
         return SlotCopy{reinterpret_cast<uintptr_t>(received.data() + first * slotPackets), slotBytes,
             *slots + first * slotBytes, slotBytes, packets * sizeof(uint64_t), last - first};
     };
-    std::atomic_ref<int32_t> const wakeWord(*wake.data());
     size_t polled = std::min(headerPackets, slotPackets);
     SlotCopy poll = pollCopy(active.data(), polled);
     bool pollingPayloads = false;
@@ -328,6 +473,7 @@ void initHostExchangeBindings(nb::module_& m)
     m.def("wait_for_slots", &waitForSlots, nb::arg("stream"), nb::arg("sends"), nb::arg("slots").none(),
         nb::arg("received").noconvert(), nb::arg("active"), nb::arg("readers"), nb::arg("epoch"),
         nb::arg("header_packets"), nb::arg("waiting_for").noconvert(), nb::arg("wake").noconvert(), nb::arg("spin_s"),
+        nb::arg("host_accessible") = false,
         "Enqueue the sends of one host exchange round and poll until the packets this rank reads arrive. Runs without "
         "the GIL. Returns false if the wake word is set first.",
         nb::call_guard<nb::gil_scoped_release>());
