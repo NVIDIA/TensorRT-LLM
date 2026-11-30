@@ -704,8 +704,9 @@ def run_request(pipe, num_latent_frames, seed, conditioned_first_frame=False, te
     torch.cuda.synchronize()
     assert audio is None and do_audio is False and actions_out is prepared.action_latents
     # A decode after the rollout reads the returned latents; chunks decoded as they
-    # finish are not copied there as well.
-    assert torch.isnan(returned).all() if streamed else torch.equal(returned, out)
+    # finish are not copied there as well, and a rank that decodes nothing keeps none.
+    keeps_latents = not streamed and pipe.rank == 0
+    assert torch.equal(returned, out) if keeps_latents else torch.isnan(returned).all()
     cache = pipe._kv_cache
     assert cache.pool_tokens == pipe._pool_tokens
     chunks = pipe.sim.chunk_ranges(num_latent_frames)

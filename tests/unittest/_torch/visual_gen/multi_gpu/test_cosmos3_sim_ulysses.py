@@ -23,11 +23,16 @@ With the VAE on the second GPU, one process generates on GPU 0, decodes each
 finished chunk on GPU 1 and returns the video of the latents it generated. The
 decoder it puts there, WinoVae, gives on GPU 1 the frames it gives on GPU 0 while
 GPU 0 stays the process's current device.
+
+A request whose setup fails on one rank alone (out of memory while building its action
+rows, or while building and opening the K/V cache) fails on every rank, and the next
+request is served: no rank is left waiting in a collective of the other.
 """
 
 import importlib.util
 import os
 import sys
+from datetime import timedelta
 from pathlib import Path
 
 os.environ["TLLM_DISABLE_MPI"] = "1"
@@ -100,6 +105,77 @@ def test_sim_rollout_under_ulysses_matches_one_rank():
     from ._visual_gen_dist_utils import spawn_with_retry
 
     spawn_with_retry(lambda port: mp.spawn(_worker, args=(WORLD, port), nprocs=WORLD, join=True))
+
+
+def _setup_failure_worker(rank, world_size, port, where):
+    os.environ["MASTER_ADDR"] = "localhost"
+    os.environ["MASTER_PORT"] = str(port)
+    torch.cuda.set_device(rank)
+    # A rank stuck in a collective fails the test at the timeout instead of hanging it.
+    dist.init_process_group(
+        backend="cuda:nccl,cpu:gloo",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=120),
+    )
+    try:
+        helpers = _sim_helpers()
+        mapping = VisualGenMapping(world_size=world_size, rank=rank, ulysses_size=world_size)
+        model = helpers.build_model("TRTLLM", mapping=mapping)
+        expected, _, _ = helpers.rollout(model, 5, seed=21)
+        pipe = helpers.make_sim_pipeline(model)
+        # Served without warmup: the first request sizes the pool, a collective.
+        pipe._pool_tokens, pipe._pool_settled, pipe._kv_fraction = None, False, 0.05
+        pipe._setup_cuda_graphs()
+        failures = []
+
+        def fail_once_on_rank_1(call):
+            def failing(*args, **kwargs):
+                if rank == 1 and not failures:
+                    failures.append(where)
+                    raise MemoryError("injected out of memory")
+                return call(*args, **kwargs)
+
+            return failing
+
+        if where == "action rows":
+            pipe._sim_action_hidden = fail_once_on_rank_1(pipe._sim_action_hidden)
+        else:
+            build = pipe._kv_cache_manager
+
+            def build_and_fail_open():
+                cache = build()
+                cache.open = fail_once_on_rank_1(type(cache).open.__get__(cache))
+                return cache
+
+            pipe._kv_cache_manager = build_and_fail_open
+        try:
+            with pytest.raises(MemoryError) as raised:
+                helpers.run_request(pipe, 5, seed=21)
+            message = str(raised.value)
+            assert (
+                message == "injected out of memory"
+                if rank == 1
+                else message.startswith("[rank 1] injected out of memory")
+            ), message
+            assert pipe._kv_cache is None or not pipe._kv_cache.is_open
+            out, _, _ = helpers.run_request(pipe, 5, seed=21)
+        finally:
+            helpers.release_pool(pipe)
+        helpers.assert_same_model_output(out, expected, label=f"rank {rank}, next request")
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("where", ["action rows", "cache open"])
+def test_setup_failure_on_one_rank_fails_the_request_on_every_rank(where):
+    from ._visual_gen_dist_utils import spawn_with_retry
+
+    spawn_with_retry(
+        lambda port: mp.spawn(
+            _setup_failure_worker, args=(WORLD, port, where), nprocs=WORLD, join=True
+        )
+    )
 
 
 def _decode_worker(index):
