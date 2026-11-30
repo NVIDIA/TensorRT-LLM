@@ -618,19 +618,22 @@ still recompute-pause a victim when needed. Context-path preemption is unchanged
 
 `TLLM_V2_RECOMPUTE_PAUSE_MAX_WAIT_ITERS` controls this wait:
 
-- **Unset:** wait without a limit when the manager has a cache tier below GPU.
-  In a GPU-only pool, do not wait: suspension cannot reclaim GPU pages there.
+- **Unset:** wait without a limit when the manager has a cache tier below GPU
+  and attention DP is disabled. Attention-DP pools use immediate recompute-pause
+  to avoid withholding reclaim that would restore the decode batch. In a GPU-only
+  pool, do not wait: suspension cannot reclaim GPU pages there.
   This includes `host_cache_size=0`, GPU-only aggregated Helix, and connectors
   whose page-address registration requires a GPU-only pool.
-- **Negative integer:** explicitly wait without a limit, including in GPU-only
-  pools. This can reduce the decode batch when suspended requests retain their
-  pages, so use it only after measuring the workload.
+- **Negative integer:** explicitly wait without a limit, including in attention-DP
+  and GPU-only pools. This can reduce the decode batch when suspended requests
+  retain their pages, so use it only after measuring the workload.
 - **`0`:** do not wait; use the previous recompute-pause behavior immediately.
   Unlike `TLLM_V2_CTX_DEMOTE_MAX_ITERS`, zero does not mean unbounded here.
 - **Positive integer `k`:** allow `k` consecutive passes as the first blocked
   generation request before trying to recompute-pause a victim. There is one
   waiter slot, not a per-request deadline: another blocked request taking the
-  slot restarts the count. Scheduling the waiter or giving up its KV, including
+  slot or a pass in which the waiter does not qualify restarts the count.
+  Scheduling the waiter or giving up its KV, including
   a preemption deferred for connector saves, ends that wait.
 
 The setting is parsed once when the scheduler is constructed. Empty or
@@ -640,9 +643,10 @@ wait and its count. Disabling recompute pause also disables this wait.
 
 Waiting trades less re-prefill work for potentially smaller decode batches.
 Attention-DP/MTP workloads can prefer earlier recompute-pause even with a host
-tier; `0` restores the previous behavior, and a small positive bound is an
-intermediate option. Measure throughput and scheduled generation requests per
-iteration for the target workload rather than assuming that less re-prefill is
+tier; attention DP therefore defaults to `0`, restoring the previous behavior.
+A small positive bound is an intermediate option. Measure throughput and
+scheduled generation requests per iteration for the target workload rather than
+assuming that less re-prefill is
 always faster. Aggregated Helix without a lower tier skips ordinary suspension
 and relies on recompute-pause for reclaiming pages; it therefore defaults to `0`
 as well. A disaggregated generation server cannot replay its prefill and keeps

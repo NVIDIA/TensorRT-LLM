@@ -44,6 +44,7 @@ from tensorrt_llm.llmapi.llm_args import (
     ContextChunkingPolicy,
     ContextSchedulingPolicy,
 )
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import RemoteMemError
 
 pytestmark = pytest.mark.cpu_only
@@ -513,6 +514,7 @@ def make_kv_cache_manager(
     has_cache_tier_below_gpu=True,
 ):
     mgr = Mock()
+    mgr.mapping = Mapping()
     mgr.kv_connector_manager = None
     mgr.tokens_per_block = tokens_per_block
     # A real policy, not an auto-created Mock attribute: the prefix-aware skip
@@ -1174,6 +1176,7 @@ class TestKVCacheFailuresGen:
         gpu_only: bool = False,
         fits: set[int] | None = None,
         helix: bool = False,
+        attention_dp: bool = False,
     ) -> tuple[KVCacheV2Scheduler, Mock, list[Mock]]:
         """Scheduler and requests [0, 1, 99] where 1 fits only once 99 is torn down.
 
@@ -1194,6 +1197,8 @@ class TestKVCacheFailuresGen:
         )
         mgr.free_resources.side_effect = lambda req: freed_request_ids.add(req.request_id)
         mgr._has_cp_helix = helix
+        if attention_dp:
+            mgr.mapping = Mapping(world_size=2, tp_size=2, enable_attention_dp=True)
         env = (
             {"TLLM_V2_RECOMPUTE_PAUSE_MAX_WAIT_ITERS": str(max_wait_iters)}
             if max_wait_iters is not None
@@ -1229,6 +1234,45 @@ class TestKVCacheFailuresGen:
         out = sched.schedule_request(reqs, set())
         assert ids(out.generation_requests) == [0, 1]
         assert out.paused_requests == []
+        assert ids(out.recompute_paused_requests) == [99]
+        mgr.free_resources.assert_called_once_with(reqs[2])
+
+    @pytest.mark.parametrize(("max_wait_iters", "wait_passes"), [(None, 0), (-1, None), (2, 2)])
+    def test_attention_dp_recompute_pause_wait_policy(
+        self, max_wait_iters: int | None, wait_passes: int | None
+    ) -> None:
+        sched, mgr, reqs = self._bounded_wait_case(max_wait_iters, attention_dp=True)
+        for _wait_pass in range(3 if wait_passes is None else wait_passes):
+            out = sched.schedule_request(reqs, set())
+            assert ids(out.generation_requests) == [0]
+            assert out.recompute_paused_requests == []
+        mgr.free_resources.assert_not_called()
+
+        if wait_passes is not None:
+            out = sched.schedule_request(reqs, set())
+            assert ids(out.generation_requests) == [0, 1]
+            assert ids(out.recompute_paused_requests) == [99]
+            mgr.free_resources.assert_called_once_with(reqs[2])
+
+    @pytest.mark.parametrize("gpu_only", [False, True])
+    def test_wait_restarts_after_a_token_budget_gap(self, gpu_only: bool) -> None:
+        sched, mgr, reqs = self._bounded_wait_case(1, gpu_only=gpu_only, fits={0, 7})
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.generation_requests) == [0]
+        assert out.recompute_paused_requests == []
+
+        budget_filler = make_gen_request(7, num_draft_tokens=99)
+        out = sched.schedule_request([budget_filler, *reqs], set())
+        assert ids(out.generation_requests) == [7]
+        assert out.recompute_paused_requests == []
+
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.generation_requests) == [0]
+        assert out.recompute_paused_requests == []
+        mgr.free_resources.assert_not_called()
+
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.generation_requests) == [0, 1]
         assert ids(out.recompute_paused_requests) == [99]
         mgr.free_resources.assert_called_once_with(reqs[2])
 

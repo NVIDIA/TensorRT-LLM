@@ -265,10 +265,15 @@ class KVCacheV2Scheduler(RequestScheduler):
         # scheduled ahead of it in the pass, waits up to this many consecutive
         # passes as the first blocked generation request. Another waiter restarts
         # the count. 0 recompute-pauses right away; a negative value is unbounded.
-        # By default, wait only with a tier below GPU, where suspension frees pages.
+        # Default to immediate reclaim for attention DP and GPU-only pools.
         wait_env = os.environ.get("TLLM_V2_RECOMPUTE_PAUSE_MAX_WAIT_ITERS")
         if wait_env is None:
-            max_wait_iters = -1 if kv_cache_manager.has_cache_tier_below_gpu else 0
+            max_wait_iters = (
+                -1
+                if kv_cache_manager.has_cache_tier_below_gpu
+                and not kv_cache_manager.mapping.enable_attention_dp
+                else 0
+            )
         else:
             try:
                 max_wait_iters = int(wait_env)
@@ -286,6 +291,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # request is scheduled or its KV cache is given up.
         self._recompute_pause_waiter_id: int | None = None
         self._recompute_pause_wait_iters = 0
+        self._recompute_pause_last_qualifying_iter: int | None = None
         # Every input to the prefix-aware skip is fixed for this scheduler's
         # lifetime: the knob is a constructor argument, and both manager
         # attributes are assigned once in ``KVCacheManagerV2.__init__``. Resolve
@@ -3172,6 +3178,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         if req.py_request_id == self._recompute_pause_waiter_id:
             self._recompute_pause_waiter_id = None
             self._recompute_pause_wait_iters = 0
+            self._recompute_pause_last_qualifying_iter = None
 
     def _try_wait_for_pages(self, req: LlmRequest) -> bool:
         """Count one more iteration of *req* waiting for pages, if its wait is not over.
@@ -3181,17 +3188,20 @@ class KVCacheV2Scheduler(RequestScheduler):
         Scheduled requests release pages as they finish, so *req* waits rather
         than tearing down a victim, which would cost the victim a re-prefill.
         The bound counts consecutive passes as the first blocked generation
-        request; another waiter restarts the count. Once the count reaches
-        `_recompute_pause_max_wait_iters` (never, when None), *req* tears down a
-        victim as it would with nothing else scheduled.
+        request; another waiter or a nonqualifying pass restarts the count.
+        Once the count reaches `_recompute_pause_max_wait_iters` (never, when
+        None), *req* tears down a victim as it would with nothing else scheduled.
 
         Returns True if *req* waits in this iteration.
         """
         waited = (
             self._recompute_pause_wait_iters
             if req.py_request_id == self._recompute_pause_waiter_id
+            and self._recompute_pause_last_qualifying_iter
+            in (self._sched_iter - 1, self._sched_iter)
             else 0
         )
+        self._recompute_pause_last_qualifying_iter = self._sched_iter
         bound = self._recompute_pause_max_wait_iters
         if bound is not None and waited >= bound:
             return False
