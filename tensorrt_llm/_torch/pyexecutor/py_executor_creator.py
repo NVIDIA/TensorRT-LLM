@@ -633,37 +633,51 @@ def _snapshot_ctx_chunk_config(
     tokens_per_block: int,
     configured_policy: Optional[ContextChunkingPolicy] = None
 ) -> Optional[tuple]:
-    """Force chunk boundaries at the snapshot points of the built manager, if it needs them.
+    """Force chunk boundaries at the built manager's snapshot points, if needed.
 
-    Decided on the built manager, which alone knows whether its snapshot points
-    need chunk boundaries: SWA branch points it records (SWA layers present, no
-    joint target/draft reuse), and recurrent-state snapshots under block reuse,
-    also of a manager a model declares for a configuration that
-    `is_hybrid_linear` does not recognize. Otherwise the configured chunking is
-    kept unchanged.
+    The built manager says whether its snapshot points need chunk boundaries:
+    SWA branch points it records (SWA layers present, no joint target/draft
+    reuse), and recurrent-state snapshots under block reuse. For a
+    configuration that `is_hybrid_linear` recognizes, `_create_py_executor`
+    has already forced `(FORCE_CHUNK, tokens_per_block)` before building the
+    manager; this also forces a manager a model declares for a configuration
+    the predicate does not recognize, with the same unit. A configuration
+    already forced is not reported again. Otherwise the configured chunking
+    is kept unchanged.
     """
     if not isinstance(kv_cache_manager, KVCacheManagerV2):
         return ctx_chunk_config
     if kv_cache_manager.records_branch_snapshots:
         reason = "block_reuse_config.enable_branch_snapshot"
+        key = "branch_snapshot"
+        # Keep the unit chosen for this model; it only aligns the chunks
+        # that the scheduling budget shortens.
+        chunk_unit_size = (tokens_per_block
+                           if ctx_chunk_config is None else ctx_chunk_config[1])
     elif kv_cache_manager.chunks_at_snapshot_points:
         reason = "KV cache block reuse of recurrent state"
+        key = "recurrent_snapshot"
+        # Shortened chunks end on cache blocks, as for the configurations
+        # `is_hybrid_linear` recognizes.
+        chunk_unit_size = tokens_per_block
     else:
         return ctx_chunk_config
-    if ctx_chunk_config is None:
+    if (ctx_chunk_config is not None
+            and ctx_chunk_config[0] == ContextChunkingPolicy.FORCE_CHUNK):
+        # Forced already: by the configured policy, or before the manager
+        # was built.
+        pass
+    elif ctx_chunk_config is None:
         logger.warning_once(
             f"{reason} turns on chunked prefill with the FORCE_CHUNK policy, "
             "although enable_chunked_prefill is False.",
-            key="snapshot_points_enable_chunking")
+            key=f"{key}_enables_chunking")
     elif (configured_policy is not None
           and configured_policy != ContextChunkingPolicy.FORCE_CHUNK):
         logger.warning_once(
             f"{reason} replaces scheduler_config.context_chunking_policy="
             f"{configured_policy} with FORCE_CHUNK.",
-            key="snapshot_points_replace_chunking_policy")
-    # Keep the unit chosen for this model; it only aligns budget-shortened chunks.
-    chunk_unit_size = (ctx_chunk_config[1]
-                       if ctx_chunk_config is not None else tokens_per_block)
+            key=f"{key}_replaces_chunking_policy")
     return (ContextChunkingPolicy.FORCE_CHUNK, chunk_unit_size)
 
 
