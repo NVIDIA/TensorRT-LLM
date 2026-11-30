@@ -90,37 +90,39 @@ def test_labels_must_extend_the_actual_prompt_and_remain_distinct():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("engine_batch", "expected_window"), [(None, 1), (2, 2), (16, 16), (2048, 20)]
-)
-async def test_decision_rendering_and_reads_are_bounded_in_request_order(
-    monkeypatch, engine_batch, expected_window
-):
-    args = SimpleNamespace(max_batch_size=engine_batch, max_seq_len=4096, context_parallel_size=1)
+@pytest.mark.parametrize("max_context", [None, 4096])
+async def test_ready_questions_reach_backend_before_earlier_reads_finish(monkeypatch, max_context):
+    args = SimpleNamespace(max_batch_size=2, max_seq_len=max_context, context_parallel_size=1)
     server = SimpleNamespace(
         generator=SimpleNamespace(_hf_model_dir=None, args=args), encode_batcher=None
     )
-    completed = 0
-    max_outstanding = 0
-    count = 20
+    release = [asyncio.Event() for _ in range(3)]
+    started = [asyncio.Event() for _ in release]
+    finished = []
 
     async def render(*args):
-        nonlocal max_outstanding
-        for i in range(count):
-            max_outstanding = max(max_outstanding, i + 1 - completed)
+        for i in range(len(release)):
+            if i:
+                await started[i - 1].wait()
             yield RenderedDecision([i], [1], None)
 
-    async def read(server, row, *args):
-        nonlocal completed
-        await asyncio.sleep(0)
-        completed += 1
-        return scoring.ReadResult([1.0], input_tokens=row.token_ids[0])
+    async def read(server, row):
+        i = row.token_ids[0]
+        started[i].set()
+        await release[i].wait()
+        finished.append(i)
+        if i:
+            release[i - 1].set()
+        return scoring.ReadResult([1.0], input_tokens=i)
 
     monkeypatch.setattr(scoring, "render_decisions", render)
     monkeypatch.setattr(scoring, "_generate_read", read)
-    results = await scoring.score_decision_questions(server, state="shared", questions=[])
-    assert [r.input_tokens for r in results] == list(range(count))
-    assert max_outstanding == expected_window
+    release[-1].set()
+    results = await asyncio.wait_for(
+        scoring.score_decision_questions(server, state="shared", questions=[]), timeout=5
+    )
+    assert finished == [2, 1, 0]
+    assert [r.input_tokens for r in results] == [0, 1, 2]
 
 
 @pytest.mark.asyncio
@@ -152,3 +154,45 @@ async def test_first_oversize_prompt_stops_rendering_later_questions(
         await scoring.score_decision_questions(server, state="shared", questions=[])
     assert rendered == [0]
     assert len(submitted) == int(configured_context is None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["render", "read"])
+async def test_failure_stops_rendering_and_cancels_submitted_reads(monkeypatch, failure):
+    args = SimpleNamespace(max_seq_len=128, context_parallel_size=1)
+    server = SimpleNamespace(
+        generator=SimpleNamespace(_hf_model_dir=None, args=args), encode_batcher=None
+    )
+    rendering = asyncio.Event()
+    renderer_closed = asyncio.Event()
+    read_cancelled = asyncio.Event()
+
+    async def render(*args):
+        try:
+            yield RenderedDecision([0], [1], None)
+            yield RenderedDecision([1], [1], None)
+            rendering.set()
+            if failure == "render":
+                raise ValueError("invalid question")
+            await asyncio.Future()
+        finally:
+            renderer_closed.set()
+
+    async def read(server, row):
+        if row.token_ids == [1]:
+            await rendering.wait()
+            raise ValueError("invalid question")
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            read_cancelled.set()
+            raise
+
+    monkeypatch.setattr(scoring, "render_decisions", render)
+    monkeypatch.setattr(scoring, "_generate_read", read)
+    with pytest.raises(ValueError, match="invalid question"):
+        await asyncio.wait_for(
+            scoring.score_decision_questions(server, state="shared", questions=[]), timeout=5
+        )
+    assert renderer_closed.is_set()
+    assert read_cancelled.is_set()
