@@ -37,7 +37,6 @@ By NVIDIA TensorRT-LLM team
 - [Usage in TensorRT-LLM VisualGen](#usage-in-tensorrt-llm-visualgen)
 - [Conclusion and Future Work](#conclusion-and-future-work)
 - [Acknowledgements](#acknowledgements)
-- [References](#references)
 
 ## Introduction
 
@@ -397,13 +396,3 @@ DeCo-Attention shows that the 4-bit tensor cores can serve the QK product of att
 ## Acknowledgements
 
 DeCo-Attention is a joint effort across several NVIDIA teams, from the algorithm and the numerical analysis to the CuTe DSL kernels, the integration in TensorRT-LLM VisualGen, and the evaluation. We thank everyone who took part in this work, and the colleagues who reviewed the work and shared feedback along the way.
-
-## References
-
-- Y. He et al. DeCo-Attention: Decompose to Compensate for Low-Precision Attention. [arXiv:2611.32035](https://arxiv.org/abs/2611.32035), 2026.
-- T. Zadouri et al. FlashAttention-4: Algorithm and Kernel Pipelining Co-Design for Asymmetric Hardware Scaling. [arXiv:2603.05451](https://arxiv.org/abs/2603.05451), MLSys, 2026.
-- J. Zhang et al. SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization. [arXiv:2411.10958](https://arxiv.org/abs/2411.10958), ICML, 2025.
-- J. Zhang et al. SageAttention3: Microscaling FP4 Attention for Inference and An Exploration of 8-Bit Training. [arXiv:2505.11594](https://arxiv.org/abs/2505.11594), NeurIPS, 2025.
-- X. Li et al. VC-Attention: Value Smoothing and Softmax Casting for Low-bit Attention. [arXiv:2609.15810](https://arxiv.org/abs/2609.15810), 2026.
-- P. Zhang et al. Attn-QAT: 4-Bit Attention With Quantization-Aware Training. [arXiv:2603.00040](https://arxiv.org/abs/2603.00040), ICML, 2026.
-- R. Hu. Hardware-Aware FP4 FlashAttention-4 (Direct-P). [arXiv:2609.04105](https://arxiv.org/abs/2609.04105), 2026.
