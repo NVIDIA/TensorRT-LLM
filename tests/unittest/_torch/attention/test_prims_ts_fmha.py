@@ -29,6 +29,7 @@ import tensorrt_llm._torch.attention.backends.prims_ts as prims_ts_package
 import tensorrt_llm._torch.attention.backends.prims_ts.context as prims_context_module
 import tensorrt_llm._torch.attention.backends.prims_ts.decode as prims_decode_module
 import tensorrt_llm._torch.attention.backends.prims_ts.mla_decode as prims_mla_module
+from tensorrt_llm._torch.attention.backends.fmha import phased
 from tensorrt_llm._torch.attention.backends.fmha.fallback import FallbackFmha
 from tensorrt_llm._torch.attention.backends.fmha.interface import FmhaPhase
 from tensorrt_llm._torch.attention.backends.fmha.phased import FmhaParams
@@ -47,6 +48,16 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.quantization.mode import QuantMode
+
+
+@pytest.fixture(autouse=True)
+def _no_kv_pool_growth_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin the V2 page extent to the current page bound, without a CUDA device.
+
+    ``_get_total_num_blocks`` takes the larger of the current bound and a growth bound
+    no pool can outgrow; test_phased_fmha_kv_extent.py covers the growth bound.
+    """
+    monkeypatch.setattr(phased, "get_current_kv_pool_growth_bound_bytes", lambda: 0)
 
 
 @pytest.fixture(autouse=True)
@@ -140,6 +151,10 @@ def _make_v2_manager(**attributes: object) -> KVCacheManagerV2:
     manager._use_per_layer_page_tables = False
     for name, value in attributes.items():
         setattr(manager, name, value)
+    impl = attributes.get("impl")
+    if impl is not None and not hasattr(impl, "get_page_stride"):
+        # Read with the growth bound, which _no_kv_pool_growth_bound pins to zero.
+        impl.get_page_stride = lambda *args: 1
     return manager
 
 
