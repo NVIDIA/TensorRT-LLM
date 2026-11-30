@@ -44,8 +44,8 @@ from tensorrt_llm.serve.router import (CONVERSATION_CONTENT_STRIDE,
                                        KvCacheAwareRouter,
                                        KvCacheAwareServerState,
                                        LoadBalancingRouter, RoundRobinRouter,
-                                       block_key_hasher, create_router,
-                                       responses_request_text)
+                                       _BlockHashTrie, block_key_hasher,
+                                       create_router, responses_request_text)
 
 # yapf: enable
 
@@ -1866,6 +1866,45 @@ async def test_get_next_server_exclude_server_insufficient(router_class):
 
 
 # ── ConversationRouter tests ──
+
+
+def test_block_hash_trie_matches_within_edges_and_across_forks():
+    trie = _BlockHashTrie()
+    left = [1, 2, 3, 4, 5, 6]
+    right = [1, 2, 3, 7, 8]
+    stop = [1, 2]
+    trie.insert("left", left)
+    trie.insert("right", right)
+    trie.insert("stop", stop)
+
+    assert trie.session_count([1]) == 3
+    assert trie.session_count([1, 2, 3]) == 2
+    assert trie.session_count([1, 2, 3, 7]) == 1
+    assert trie.session_count([1, 2, 3, 7, 0]) == 0
+    assert trie.find_longest_prefix_match([1, 2, 3, 4, 0]) == ("left", 4)
+    for session_id, depth in [("right", 3), ("stop", 2)]:
+        match = trie.find_longest_prefix_match(left, session_id.__eq__)
+        assert match == (session_id, depth)
+
+    # The shorter terminal remains reachable after removing its sibling;
+    # removing it leaves just the longer surviving edge.
+    trie.remove("right", right)
+    assert trie.session_count(stop) == 2
+    trie.remove("stop", stop)
+    assert trie.find_longest_prefix_match(right) == ("left", 3)
+    assert trie.session_count([1, 2, 3, 4, 5]) == 1
+    trie.remove("left", left)
+    assert trie.find_longest_prefix_match(left) == (None, 0)
+
+
+def test_block_hash_trie_sessions_with_identical_hashes():
+    trie = _BlockHashTrie()
+    hashes = [1, 2, 3, 4]
+    trie.insert("a", hashes)
+    trie.insert("b", hashes)
+    assert trie.session_count(hashes[:2]) == 2
+    trie.remove("a", hashes)
+    assert trie.find_longest_prefix_match(hashes) == ("b", 4)
 
 
 def _make_request(conversation_id=None, prompt="the " * 100):
