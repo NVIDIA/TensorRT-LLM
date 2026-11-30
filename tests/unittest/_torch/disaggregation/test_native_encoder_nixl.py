@@ -74,12 +74,14 @@ def _blocked_write(monkeypatch, complete=True):
 
 @pytest.mark.parametrize("supplied", [False, True])
 def test_nixl_handoff_restores_hash_validation_and_missing_hash_fallback(pair, supplied):
-    _check_handoff_hash_initialization(*pair, supplied)
+    producer, consumer = pair
+    _check_handoff_hash_initialization(producer, consumer, supplied)
 
 
 @pytest.mark.parametrize("hashes", [[], [[1] * 7], [[1.0] * 8], ["bad"], 42, [[1] * 8] * 2])
 def test_nixl_handoff_rejects_malformed_hashes_before_import(pair, monkeypatch, hashes):
-    _check_malformed_handoff_hashes(*pair, hashes, monkeypatch)
+    producer, consumer = pair
+    _check_malformed_handoff_hashes(producer, consumer, hashes, monkeypatch)
 
 
 def test_nixl_roundtrip_retains_tensors_metadata_and_mrope(pair):
