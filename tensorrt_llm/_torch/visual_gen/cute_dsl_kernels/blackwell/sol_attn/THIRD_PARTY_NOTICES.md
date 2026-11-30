@@ -40,6 +40,13 @@ upstream helper's reduction formulas. FlashAttention's BSD-3-Clause license is
 retained at `sol_attn/sm100/LICENSE.flash-attention` for these reductions and
 for portions of the SM100 design scaffold.
 
+`sm120/mainloop.py` keeps upstream's attribution: its warp-MMA/TMA execution
+skeleton and online-softmax helpers are adapted from the SM120
+block-sparse-attention kernel in
+[NVIDIA cuDNN Frontend](https://github.com/NVIDIA/cudnn-frontend) (MIT
+license). The Sol-specific routing, exact-index compaction, approximate block
+mass and mixed approximate/exact mainloop come from upstream Sana.
+
 `preprocess.py` implements the routing/threshold stage in Triton, so Triton is
 a required runtime dependency on every Sol-Attn path, not only a fallback.
 
