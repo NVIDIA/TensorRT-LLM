@@ -417,6 +417,12 @@ Limitations:
 2. Capture more information
    1. Enable GPU metrics: set the `GPU_METRICS=1` environment variable
    2. Enable backtrace: set the `BACKTRACE=1` environment variable
+3. Select the CUDA tracing mode
+
+   Set `NSYS_CUDA_TRACE_MODE=cuda-sw` to force software CUDA tracing instead of
+   Nsight's default `cuda` mode, which uses hardware tracing on supported GPUs.
+   This applies to both `run.sh` and `sample_performance_alignment.sh`. Software
+   tracing preserves CUDA graphs and per-kernel/NVTX events, but can add profiling overhead.
 
 ## Troubleshooting
 
