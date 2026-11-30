@@ -67,6 +67,9 @@ class LogicError(Exception):
 
 class OutOfPagesError(Exception): ...
 
+class RemoteMemError(Exception):
+    """A remote cache level failed a transfer or claim; its contents can no longer be trusted."""
+
 def poison_reason() -> str | None:
     """First recorded invariant violation, or None. Never clears, so it is safe to poll."""
 
@@ -80,6 +83,11 @@ class CacheTier(enum.IntEnum):
     GPU_MEM = 0
     HOST_MEM = 1
     DISK = 2
+    REMOTE = 3
+
+class RemoteTransport(enum.Enum):
+    NIXL = 0
+    FABRIC = 1
 
 class PageStatus(enum.Enum):
     LOCKED = enum.auto()
@@ -174,9 +182,19 @@ class StorageStatistics:
     @property
     def evictable(self) -> int: ...
     @property
+    def retained_copies(self) -> int: ...
+    @property
     def available(self) -> int: ...
     @property
     def unavailable(self) -> int: ...
+    @property
+    def restored_blocks(self) -> int: ...
+    @property
+    def evicted_blocks(self) -> int: ...
+    @property
+    def capacity_dropped_blocks(self) -> int: ...
+    @property
+    def priority_dropped_blocks(self) -> int: ...
 
 # From _stats.py
 @dataclass(slots=True)
@@ -214,6 +232,7 @@ class ReusedBlocksByLevel:
     full: list[int]
     partial: list[int]
 
+@dataclass(slots=True)
 class SsmSnapshotIterationStatsDelta:
     iter_snapshot_lookups: int = 0
     iter_snapshot_hits: int = 0
@@ -258,6 +277,7 @@ class CacheTierConfig(Protocol):
 @dataclass(slots=True)
 class GpuCacheTierConfig:
     quota: int
+    enable_locality_domains: bool = False
     @property
     def tier(self) -> CacheTier: ...
     def validate(self) -> None: ...
@@ -266,6 +286,7 @@ class GpuCacheTierConfig:
 class HostCacheTierConfig:
     quota: int
     max_quota: int | None = None
+    # Deprecated: set KVCacheManagerConfig.host_mem_backing. False still makes the placement strict.
     allow_remote_numa_fallback: bool = True
     @property
     def tier(self) -> CacheTier: ...
@@ -275,6 +296,30 @@ class HostCacheTierConfig:
 class DiskCacheTierConfig:
     quota: int
     path: str
+    num_io_threads: int = 0
+    keep_copy_after_restore: bool = False
+    write_through: bool = False
+    protected_copy_fraction: float = 1.0
+    @property
+    def tier(self) -> CacheTier: ...
+    def validate(self) -> None: ...
+
+@dataclass(slots=True)
+class RemoteTransferConfig:
+    """How a remote tier's pages move, apart from the memory it declares."""
+
+    transport: RemoteTransport = RemoteTransport.NIXL
+    timeout_ms: int = ...  # how long one batch may take before the level fails
+    backend_params: dict[str, str] = ...  # NIXL only: e.g. {"device_list": "mlx5_0"}
+
+@dataclass(slots=True)
+class RemoteCacheTierConfig:
+    quota: int
+    path: str  # the rendezvous directory
+    wait_timeout_ms: int = ...
+    expected_donors: int = 0  # 0: unknown
+    pool_ratio: list[float] = ...  # empty: the hot level's split
+    transfer: RemoteTransferConfig = ...
     @property
     def tier(self) -> CacheTier: ...
     def validate(self) -> None: ...
@@ -352,6 +397,14 @@ class BufferConfig:
     """
     reuse_policy: ReusePolicy | None = None
 
+    sparse_write_back_granularity: int = 0
+    """Contiguous token group copied by partial sparse writeback, or zero for whole units.
+
+    A positive value declares that each chunk stores groups of this many tokens
+    consecutively. Dirty token ranges round outward to group boundaries. Use one
+    for token-major chunks and the swizzle group size for grouped scale buffers.
+    """
+
 @dataclass(slots=True)
 class SparseCacheConfig:
     """One layer's sparse fetch path.
@@ -369,6 +422,11 @@ class SparseCacheConfig:
     the rounded cache capacity and selection width against the resolve kernel's available
     shared memory on the current device.
     """
+
+    @property
+    def max_unit_ordinal(self) -> int:
+        """Largest zero-based unit ordinal supported by the sparse probe index."""
+        ...
 
     num_selected_blocks: int
     """Selection width: units a sparse-attention step selects for this layer."""
@@ -396,7 +454,7 @@ class SparseCacheConfig:
     Setting both on one buffer is rejected.
     """
 
-    selection_id: int | None
+    selection_id: int | None = None
     """Layers whose selection is one selection, named so they can say so.
 
     A model running one indexer across several layers hands them all the same units every
@@ -409,6 +467,16 @@ class SparseCacheConfig:
     ``max_cached_units`` and ``unit_tokens``.
     """
 
+    include_partial_units: bool = False
+    """Cache a growing block before its last token is written.
+
+    On reservation, the block's host prefix is restored into its cell; each flush writes
+    back only the tokens appended since the previous one, in the buffer's
+    ``sparse_write_back_granularity`` groups. False for compressed units that are produced
+    only when complete. Partial units
+    require an independent selection per layer (``selection_id=None``).
+    """
+
 class ReusePolicy(enum.IntEnum):
     REQUIRED = 0
     PRIVATE = 1
@@ -418,6 +486,8 @@ class ReusePolicy(enum.IntEnum):
 @dataclass(slots=True)
 class AttentionLayerConfig:
     """One attention layer's buffers and its history rules.
+
+    Buffers with an effective OPTIONAL reuse policy require a sliding window.
 
     A sparse layer may also declare a sliding window, though the combination is unusual:
     sparsity already bounds how much history a step reads. Where both apply, the window
@@ -454,6 +524,39 @@ class SsmLayerConfig:
 
 LayerConfig = AttentionLayerConfig | SsmLayerConfig
 
+class RegionAllocationUnit(enum.IntEnum):
+    # One slot per KV cache and beam, held for the cache's lifetime.
+    REQUEST = 0
+    # One page per token block. Not supported yet.
+    TOKEN_BLOCK = 1
+
+@dataclass(slots=True)
+class RegionBuffer:
+    """One buffer of a region; the layer id places it in the per-layer address space."""
+
+    layer_id: LayerId
+    buffer: BufferConfig
+
+@dataclass(slots=True)
+class RegionConfig:
+    """Buffers that share a life cycle of the region's own, never merged with another one.
+
+    Only REQUEST regions with the PRIVATE reuse policy are supported: one slot per living
+    KV cache and beam, never published for reuse, returned when the cache closes. Each
+    buffer sits on a layer that has an SsmLayerConfig and sets no reuse policy of its own.
+
+    ``fixed_slot_count`` set gives the region a pool group of its own with exactly that many
+    GPU slots, which ratio-based sizing (construction, resize(), adjust() and the tuner)
+    leaves alone; a GPU quota too small to hold it is raised. None sizes it by ratio.
+    """
+
+    name: str
+    buffers: list[RegionBuffer]
+    allocation_unit: RegionAllocationUnit = RegionAllocationUnit.REQUEST
+    reuse_policy: ReusePolicy = ReusePolicy.PRIVATE
+    fixed_slot_count: int | None = None
+    def validate(self) -> None: ...
+
 @dataclass(slots=True)
 class KVCacheDesc:
     capacity: int
@@ -477,6 +580,16 @@ class PoolRebalanceConfig:
     target_ratio_update_interval: int = 100
     ratio_tolerance: float = 0.25
     moving_average_decay: float = 0.9999
+
+# Host bytes held by live page slabs in this process.
+def live_slab_bytes() -> int: ...
+
+# How the manager backs the host cache tier's memory; the tier does not read it.
+@dataclass(slots=True)
+class HostMemBackingConfig:
+    numa_node: int | None = None
+    allow_remote_numa_fallback: bool = True
+    def validate(self) -> None: ...
 
 @dataclass(slots=True)
 class KVCacheManagerConfig:
@@ -510,6 +623,13 @@ class KVCacheManagerConfig:
     # gives way between them. The two can only conflict if the floors alone exceed this
     # budget, which construction rejects.
     host_sparse_pool_quota: int | None = None
+    # Regions, each with a life cycle of its own, numbered after every layer life cycle in
+    # declaration order. A (layer, role) pair belongs to one layer config or one region.
+    regions: list[RegionConfig] = ...
+    host_mem_backing: HostMemBackingConfig = ...
+    # Typical step that sizes the cold (host / disk) tiers' pool groups. None keeps the hot tier's
+    # per-layer-group slot-count proportions at cold page sizes.
+    cold_typical_step: BatchDesc | None = None
     @property
     def enable_swa_scratch_reuse(self) -> bool: ...
 
@@ -681,25 +801,24 @@ KvCacheStatus: TypeAlias = _Status
 IndexSeq = array.array[int] | memoryview[int]
 
 class ReuseGroupStatus:
-    """Group availability at the initial prefix claim, not subsequent request progress."""
+    """Creation-time matches, narrowed to selected state at initial resume."""
 
-    # Lifecycle group from get_layer_group_id(layer_id), not a physical pool index.
     @property
     def group_id(self) -> LayerGroupId: ...
-    # REQUIRED constrains the match; OPTIONAL is selected at resume; PRIVATE is never reused.
     @property
     def policy(self) -> ReusePolicy: ...
-    # Exclusive token endpoint claimed by REQUIRED groups, shared by all groups.
+    # Latest available endpoint at creation; selected endpoint after resume.
     @property
     def endpoint(self) -> int: ...
-    # All needed state is available, not necessarily on GPU or selected for reuse.
-    # False for an empty prefix, PRIVATE groups, or missing/discarded OPTIONAL candidates.
+    # Complete state at endpoint, independent of the REQUIRED prefix endpoint.
     @property
     def complete(self) -> bool: ...
-    # Retained [begin, end) ranges, including block-rounded SWA windows and sinks.
-    # SSM uses (endpoint, endpoint) for its exact state; empty when complete is false.
     @property
     def coverage(self) -> Sequence[tuple[int, int]]: ...
+    # Ascending half-open ranges of selectable token endpoints, independent of page alignment.
+    # The required pages are protected until initial resume.
+    @property
+    def endpoint_ranges(self) -> Sequence[tuple[int, int]]: ...
 
 class _KVCache:
     Status: ClassVar[Type[_Status]]
@@ -714,6 +833,7 @@ class _KVCache:
         expected_prompt_length: int | None = None,
         text_only: bool | None = None,
         enable_request_stats: bool = False,
+        optional_reuse_max_backtrack: int = 0,
     ) -> None: ...
     def set_base_page_index_buf(
         self, beam_idx: BeamIndex, layer_group_id: LayerGroupId, buf: memoryview | None
@@ -736,6 +856,9 @@ class _KVCache:
     def cuda_stream(self, cuda_stream: CudaStream) -> None: ...
     @property
     def num_blocks(self) -> int: ...
+    @property
+    def page_storage_version(self) -> int:
+        """Changes whenever this cache's page indices, block count, beam width or history block change."""
     @property
     def batch_row(self) -> BatchRow | None:
         """Row this cache occupies in its :class:`Batch`, or ``None`` when it belongs to none.
@@ -769,7 +892,22 @@ class _KVCache:
         beam_id: BeamIndex = DEFAULT_BEAM_INDEX,
         valid_only: bool = False,
     ) -> Iterator[int]: ...
-    def resize(self, capacity: int | None, history_length: int | None = None) -> bool: ...
+    def resize(
+        self,
+        capacity: int | None = None,
+        history_length: int | None = None,
+        *,
+        complete_optional_recovery: bool = False,
+    ) -> bool:
+        """Resize capacity and/or history, preserving OPTIONAL recovery by default.
+
+        Set ``complete_optional_recovery`` only after submitting all recovery KV
+        accesses on the cache stream through the resulting history length. This
+        reclaims stale recovery pages even at unchanged history length. Returns
+        False on page exhaustion, rolling back capacity, history, and recovery
+        state together. ``commit`` also reports completed recovery.
+        """
+        ...
     @property
     def max_input_length(self) -> int | None:
         """Bound on ``capacity - history_length``: how far capacity may outrun the watermark.
@@ -798,13 +936,20 @@ class _KVCache:
     @property
     def history_length(self) -> int: ...
     @history_length.setter
-    def history_length(self, history_length: int) -> None: ...
+    def history_length(self, history_length: int) -> None:
+        """Set history length; pending OPTIONAL recovery requires an explicit resize call."""
+        ...
     def commit(
         self,
         accepted_input_tokens: Sequence[TokenIdExt],
         beam_search_indices: Sequence[int] | None = None,
         is_end: bool = False,
+        ssm_from_pending: bool = False,
     ) -> None: ...
+    def acquire_ssm_snapshot_slot(self) -> int | None: ...
+    @property
+    def pending_ssm_snapshot_slot(self) -> int | None: ...
+    def release_ssm_snapshot_slot(self) -> None: ...
     @property
     def num_committed_tokens(self) -> int: ...
     @property
@@ -816,6 +961,8 @@ class _KVCache:
     def committed_tokens(self) -> list[TokenIdExt]: ...
     @property
     def reuse_scope(self) -> ReuseScope: ...
+    @property
+    def locality_domain_id(self) -> int | None: ...
     def plan_committed_block_drop(self) -> PlannedDropHandle | None: ...
     def stop_committing(self) -> None: ...
     def suspend(self) -> None:
@@ -829,8 +976,8 @@ class _KVCache:
     def resume(
         self,
         cuda_stream: CudaStream | None = None,
-        is_decoding: bool | None = None,
         optional_reuse_groups: Sequence[LayerGroupId] | None = None,
+        optional_reuse_endpoints: dict[LayerGroupId, int] | None = None,
     ) -> bool:
         """Lock this cache's pages at their required levels.
 
@@ -840,10 +987,6 @@ class _KVCache:
 
         Takes no sparse cache arena lease: that follows membership, so a request receiving
         its history costs the GPU cache nothing until it is seated.
-
-        ``is_decoding`` is accepted and ignored. Resuming no longer distinguishes a decoding
-        request; the parameter is kept so callers that still pass it keep working, and goes
-        with the full sparse attention support.
         """
     def prefetch(self, target: CacheLevel) -> bool: ...
     def get_swa_scratch_range(self, layer_group_id: LayerGroupId) -> HalfOpenRange:
@@ -884,6 +1027,7 @@ class PoolDesc:
     pool_index: PoolIndex
     base_address: MemAddress
     slot_bytes: int
+    mapped_ranges: list[tuple[int, int]]
 
     storage_medium: CacheTier
     """What this pool's pages actually are.
@@ -958,11 +1102,6 @@ class HalfOpenRange:
     def __len__(self) -> int: ...
     def __eq__(self, other: object) -> bool: ...
 
-class ScratchDesc:
-    range: HalfOpenRange
-    slot_ids: Sequence[int]
-    def __bool__(self) -> bool: ...
-
 @dataclass(slots=True, frozen=True)
 class PageIndexConverter:
     scale: int
@@ -974,7 +1113,7 @@ class PageIndexConverter:
         self,
         base_indices: Sequence[int],
         index_mode: PageIndexMode | None = None,
-        scratch_range: HalfOpenRange | ScratchDesc | None = None,
+        scratch_range: HalfOpenRange | None = None,
         scratch_slots: Sequence[int] = (),
     ) -> list[int]: ...
 
@@ -1320,10 +1459,17 @@ class Batch:
         after**: a block must be in its host page before it can be selected, and
         :meth:`_KVCache.resize` refuses a history this has not covered.
 
-        Bounded by the capacity each row started from, not by how far history travels, so
-        a resumed request moving history across a whole prompt writes back nothing -- its
-        units reached their host pages directly rather than through a cell. A move wider
-        than the in-flight headroom is refused.
+        Only flush a history that is final -- one the row is going to take up. A history
+        past the row's capacity is refused: those units were never written, so they have
+        no cell to write back from.
+
+        Bounded by what was in flight, not by how far history travels, so a resumed request
+        moving history across a whole prompt writes back nothing -- its units reached their
+        host pages directly rather than through a cell. The bound is aggregate: the units
+        crossed, summed over rows, must fit the per-layer write-back list, which is sized
+        from ``max_total_input_tokens``. One prefilling row may therefore use the budget
+        several decoding rows leave unspent, and a batch that exceeds it is refused before
+        any work is issued.
 
         Reads the index table as of the last :meth:`publish`, which covers the blocks in
         range because they were allocated by an earlier step.
@@ -1338,10 +1484,10 @@ class Batch:
         """Give each request's in-flight unit a cell, and report where to write it.
 
         The unit between the two watermarks is the one the model is about to produce. It
-        has no host copy yet -- a unit reaches its page only when :meth:`_KVCache.resize`
-        carries the watermark past it -- so nothing is fetched here. The call assigns a
-        cell and leaves its bytes to the model; reading one before the model writes it
-        yields whatever the cell last held.
+        has no complete host copy yet. By default the call assigns a cell and leaves
+        its bytes to the model. With ``SparseCacheConfig.include_partial_units=True``,
+        a newly reserved partial block restores its host prefix before returning the
+        write index. A block already resident keeps its live writes.
 
         Separate from :meth:`fetch_sparse_pages` because the orders differ. A fetch needs
         the selection, which the indexer produces from the previous layer's output; a write
@@ -1352,8 +1498,7 @@ class Batch:
         residency before taking a victim, so a later call -- including the one inside
         :meth:`fetch_sparse_pages` -- finds the entry and reuses it rather than assigning a
         second. The entry is pinned for as long as its unit is in flight, so no fetch can
-        evict it, and a fetch never copies over it: a unit at or above the watermark has no
-        written-back host page, so there is nothing it could be refilled from.
+        evict it. Subsequent fetches see it as a hit and never copy over the model's writes.
 
         The Batch's published rows own the arena leases; each seated cache uses its row's
         lease until it leaves the Batch.
@@ -1371,9 +1516,10 @@ class Batch:
                 is ever in flight.
 
                 ``BAD_PAGE_INDEX`` is an ordinary outcome, not an error. A unit is in flight
-                only once it is whole: with ``SparseCacheConfig.unit_tokens`` of 4, that is one
+                only once it is whole by default: with ``SparseCacheConfig.unit_tokens`` of 4, that is one
                 step in four, which is also the only step on which a ratio-4 compressor has
-                produced anything to write. With one token per unit it is every step.
+                produced anything to write. With one token per unit or with
+                ``include_partial_units=True`` it is every step.
             stream: the CUDA stream to enqueue on.
 
         Indices are in the same expanded index space :meth:`fetch_sparse_pages` produces
@@ -1539,10 +1685,12 @@ class Batch:
         which member is passed makes no difference -- but it must still be a whole
         layer's sparse buffers, as :meth:`fetch_sparse_pages` requires.
 
-        The miss list this leaves behind is read by every :meth:`fetch_resolved_pages`
-        that follows and is overwritten by the next resolve of the same selection, so
-        fetch each member layer before resolving the selection again. Both run on
-        ``stream``, so that ordering is the caller's only across streams.
+        The miss list and per-slot cell mapping this leaves behind are read by every
+        :meth:`fetch_resolved_pages` that follows, and they belong to the life cycle rather
+        than to the selection: the next resolve of *any* selection in the same life cycle
+        overwrites them. Fetch every member layer before resolving another selection there,
+        or those fetches copy the later selection's units. Both run on ``stream``, so that
+        ordering is the caller's only across streams.
         """
 
     def fetch_resolved_pages(
@@ -1779,6 +1927,8 @@ class KVCacheManager:
         text_only: bool | None = None,
         enable_request_stats: bool = False,
         kv_cache_retention_config: KvCacheRetentionConfig | None = None,
+        locality_domain_id: int | None = None,
+        optional_reuse_max_backtrack: int = 0,
     ) -> _KVCache:
         """Create a suspended cache with a prefill-to-generation boundary.
 
@@ -1788,6 +1938,10 @@ class KVCacheManager:
         It defaults to the non-empty input length; without either value, the beam
         sharing boundary is zero and the statistics boundary is unset. When set,
         it also marks generation-phase allocation stats.
+
+        ``optional_reuse_max_backtrack`` bounds selectable OPTIONAL endpoints to
+        [max(1, P - max_backtrack), P], where P is the REQUIRED match. Only their
+        lookback pages are held until initial resume. Defaults to zero (P only).
         """
         ...
     def refresh_retention(self) -> None: ...
@@ -1800,6 +1954,10 @@ class KVCacheManager:
         reuse_scope: ReuseScope | None = None,
         input_tokens: Sequence[TokenIdExt] | None = None,
     ) -> int: ...
+    def probe_reuse_domains(
+        self, reuse_scope: ReuseScope, input_tokens: Sequence[TokenIdExt]
+    ) -> list[int]:
+        """GPU-resident pages of the reuse match for input_tokens, counted per locality domain."""
     def probe_first_new_block_key(
         self,
         reuse_scope: ReuseScope | None = None,
@@ -1841,7 +1999,16 @@ class KVCacheManager:
     @property
     def cache_tier_list(self) -> Sequence[CacheTier]: ...
     @property
+    def any_remote_level_failed(self) -> bool:
+        """Whether any remote level failed on this rank (a transfer, or its donor went away). Lock-free."""
+        ...
+    @property
     def tokens_per_block(self) -> int: ...
+    @property
+    def num_locality_domains(self) -> int: ...
+    def get_mapped_buffer_views(
+        self, layer_id: LayerId, role: DataRole
+    ) -> list[tuple[MemAddress, int]]: ...
     @property
     def event_manager(self) -> Any | None: ...
     @property
@@ -1879,6 +2046,8 @@ class KVCacheManager:
     # Deprecated: use get_buffer_group_id. Raises RuntimeError for a split layer.
     def get_layer_group_id(self, layer_id: LayerId) -> LayerGroupId: ...
     def get_buffer_group_id(self, layer_id: LayerId, role: DataRole) -> CacheGroupId: ...
+    # Raises IndexError for a name no region declares.
+    def get_region_group_id(self, name: str) -> CacheGroupId: ...
     # Deprecated: use buffer_grouping. Raises RuntimeError if any layer is split.
     @property
     def layer_grouping(self) -> Sequence[Sequence[LayerId]]: ...

@@ -6,6 +6,7 @@ import sys
 import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from pathlib import Path
 from threading import Event, Lock
 from types import MethodType, ModuleType, SimpleNamespace
@@ -14,6 +15,8 @@ from unittest.mock import MagicMock, Mock, patch
 import pytest
 import torch
 
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
+    KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._utils import mpi_comm, mpi_rank, mpi_world_size
 from tensorrt_llm.bindings.executor import FinishReason
@@ -30,12 +33,45 @@ from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.executor.request import GenerationRequest, LoRARequest
 from tensorrt_llm.executor.result import GenerationResult, LogProbsResult
 from tensorrt_llm.executor.rpc_proxy_mixin import RpcExecutorMixin
-from tensorrt_llm.executor.utils import RequestError
+from tensorrt_llm.executor.utils import (RequestError,
+                                         context_length_exceeded_message)
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.sampling_params import LogprobParams, SamplingParams
 
 default_model_name = "Qwen3/Qwen3-0.6B"
 model_path = llm_models_root() / default_model_name
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("return_metrics", [False, True, None],
+                         ids=["opt_out", "opt_in", "untracked"])
+def test_response_metrics_are_deserialized_only_when_requested(
+        monkeypatch: pytest.MonkeyPatch, return_metrics: bool | None) -> None:
+    metrics = {"latency": 0.125}
+    deserialize = Mock(return_value=SimpleNamespace(
+        request_perf_metrics=metrics))
+    response = SimpleNamespace(client_id=7,
+                               result=SimpleNamespace(is_final=False,
+                                                      _result=None,
+                                                      get_result=deserialize))
+    results = {} if return_metrics is None else {
+        7:
+        SimpleNamespace(sampling_params=SimpleNamespace(
+            return_perf_metrics=return_metrics))
+    }
+    monkeypatch.setattr("tensorrt_llm.executor.result._build_perf_metrics_dict",
+                        lambda value: value)
+
+    wrapped = base_worker._maybe_wrap_response(
+        SimpleNamespace(_results=results), response)
+
+    if return_metrics is False:
+        assert wrapped is response
+        deserialize.assert_not_called()
+    else:
+        assert wrapped.request_perf_metrics is metrics
+        deserialize.assert_called_once_with()
 
 
 @pytest.mark.cpu_only
@@ -282,6 +318,57 @@ def test_get_startup_metrics_promotes_model_engine_stages() -> None:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("primary_observed", [False, True])
+def test_get_startup_metrics_preserves_loader_policy_metadata(
+        primary_observed: bool) -> None:
+    """Forward nested target and draft policies without conflating their status."""
+    primary_policy = {
+        "requested": "auto",
+        "selected": "rank_striped_read_ahead",
+        "activated": True,
+        "effective": "native",
+        "fallback_reason": "reader failed after activation",
+    } if primary_observed else None
+    draft_policy = {
+        "requested": "native",
+        "selected": "native",
+        "activated": False,
+        "effective": "native",
+        "fallback_reason": None,
+    }
+    target_metadata = {
+        "checkpoint_io_policy": primary_policy,
+        "draft_checkpoint_io_policy": draft_policy,
+    }
+    draft_metadata = {"checkpoint_io_policy": draft_policy}
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker.engine = SimpleNamespace(
+        metrics={},
+        model_engine=SimpleNamespace(model_loader=SimpleNamespace(
+            metrics={"total_model_loading_seconds": 1.5},
+            startup_metadata=target_metadata)),
+        draft_model_engine=SimpleNamespace(model_loader=SimpleNamespace(
+            metrics={"total_model_loading_seconds": 0.75},
+            startup_metadata=draft_metadata)),
+    )
+
+    expected = deepcopy({
+        "py_executor": {},
+        "model_loader": {
+            "total_model_loading_seconds": 1.5,
+            **target_metadata,
+        },
+        "draft_model_loader": {
+            "total_model_loading_seconds": 0.75,
+            **draft_metadata,
+        },
+    })
+
+    assert worker.get_startup_metrics() == expected
+
+
+@pytest.mark.cpu_only
 def test_enqueue_request_wraps_lora_load_error():
 
     def raise_load_error(lora_request):
@@ -304,6 +391,39 @@ def test_enqueue_request_wraps_lora_load_error():
     with pytest.raises(RequestError,
                        match="Failed to load LoRA adapter: bad adapter"):
         worker._enqueue_request(request)
+
+
+@pytest.mark.cpu_only
+def test_helix_v2_generation_budget_at_sequence_limit():
+    """A Helix prompt on KVCacheManagerV2 counts whole against max_seq_len."""
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    worker.max_seq_len = 1024
+    worker.mapping = Mapping(world_size=8,
+                             cp_size=8,
+                             cp_config={"cp_type": "HELIX"})
+    worker.engine = SimpleNamespace(
+        is_generation_model=True,
+        kv_cache_manager=Mock(spec=KVCacheManagerV2),
+        enqueue_request=Mock(return_value=1),
+    )
+    request = GenerationRequest(
+        prompt_token_ids=[1] * 1024,
+        sampling_params=SamplingParams(max_tokens=1)).set_id(3)
+
+    with pytest.raises(RequestError) as error:
+        worker._enqueue_request(request)
+
+    assert str(error.value) == context_length_exceeded_message(1024, 1024)
+    worker.engine.enqueue_request.assert_not_called()
+
+    request = GenerationRequest(
+        prompt_token_ids=[1] * 1023,
+        sampling_params=SamplingParams(max_tokens=8)).set_id(4)
+    assert worker._enqueue_request(request) == 1
+    worker.engine.enqueue_request.assert_called_once()
+    assert worker.engine.enqueue_request.call_args.args[0].max_tokens == 1
 
 
 def test_lora_request_does_not_probe_filesystem_on_init(tmp_path):
