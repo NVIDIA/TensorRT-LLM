@@ -153,21 +153,23 @@ For the native V2 cold-storage representation and codec extension contract, see
 ### Capacity Scheduling Policy with KV Cache Manager V2
 
 The V2 scheduler runs `MAX_UTILIZATION` unless
-`scheduler_config.capacity_scheduler_policy` is set to `GUARANTEED_NO_EVICT`
-explicitly. Leaving the field at its default keeps `MAX_UTILIZATION`, which
-admits greedily and suspends or preempts requests when pages run short.
+`scheduler_config.capacity_scheduler_policy` sets `GUARANTEED_NO_EVICT`
+explicitly; the field's default keeps `MAX_UTILIZATION`.
 
-With `GUARANTEED_NO_EVICT`, a request is admitted only while the pages every
-admitted request needs to finish (its prompt, its output up to `max_new_tokens`,
-and speculative padding) still fit on the GPU, so admitted requests are not
-suspended or preempted for pages. A request that cannot fit waits, and newer
-requests wait behind it; a request that can never fit is rejected on its own. The automatic
-host tier is not provisioned, because nothing spills to it.
+With `GUARANTEED_NO_EVICT`, a request is admitted only while every admitted
+request can still finish on the GPU: its prompt, its output up to
+`max_new_tokens`, and speculative padding. Admitted requests are then never
+suspended or preempted for pages. A request that does not fit waits, and newer
+requests wait behind it; a request that can never fit is rejected. No automatic
+host tier is provisioned.
 
-`GUARANTEED_NO_EVICT` requires `max_beam_width: 1`, pipeline parallelism size 1,
-attention layers only (no recurrent state) without a sliding window, and no
-cache tier below GPU (leave `host_cache_size` unset or 0, with no disk or remote
-level). Otherwise the V2 scheduler logs the reason and runs `MAX_UTILIZATION`.
+The V2 scheduler logs a warning and runs `MAX_UTILIZATION` instead when the
+deployment has any of the following:
+
+* `max_beam_width` above 1, or pipeline parallelism.
+* Sliding-window or recurrent (Mamba) layers.
+* A separate draft KV cache or a cross-attention KV cache.
+* A cache tier below GPU (`host_cache_size` above 0, or a disk or remote level).
 
 ### Mixed-Precision KV Cache (Prototype)
 

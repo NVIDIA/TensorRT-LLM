@@ -63,14 +63,6 @@ def test_only_an_explicit_policy_is_honoured(
     assert _honours_guaranteed_no_evict(scheduler_config) is honoured
 
 
-def _attention_layer(sliding_window_size: int | None) -> AttentionLayerConfig:
-    return AttentionLayerConfig(
-        layer_id=0,
-        buffers=[BufferConfig(role="key", size=256)],
-        sliding_window_size=sliding_window_size,
-    )
-
-
 def _blocker_manager(**overrides: object) -> KVCacheManagerV2:
     manager = object.__new__(KVCacheManagerV2)
     fields = dict(
@@ -82,12 +74,20 @@ def _blocker_manager(**overrides: object) -> KVCacheManagerV2:
         max_beam_width=1,
         mapping=SimpleNamespace(pp_size=1),
         max_seq_len=64,
-        kv_cache_manager_py_config=SimpleNamespace(layers=[_attention_layer(None)]),
+        max_attention_window_vec=[None],
+        kv_cache_manager_py_config=SimpleNamespace(
+            layers=[AttentionLayerConfig(layer_id=0, buffers=[BufferConfig(role="key", size=256)])]
+        ),
     )
     fields.update(overrides)
     for name, value in fields.items():
         setattr(manager, name, value)
     return manager
+
+
+_RECURRENT_LAYERS = SimpleNamespace(
+    layers=[SsmLayerConfig(layer_id=1, buffers=[BufferConfig(role="ssm_state", size=256)])]
+)
 
 
 @pytest.mark.cpu_only
@@ -96,38 +96,30 @@ def _blocker_manager(**overrides: object) -> KVCacheManagerV2:
     [
         ({}, True),
         # A window that covers max_seq_len behaves as full attention.
-        (dict(kv_cache_manager_py_config=SimpleNamespace(layers=[_attention_layer(64)])), True),
-        (dict(_can_evict=True), False),
+        (dict(max_attention_window_vec=[64]), True),
+        (dict(max_attention_window_vec=[16]), False),
         (dict(max_beam_width=2), False),
         (dict(mapping=SimpleNamespace(pp_size=2)), False),
-        (dict(kv_cache_manager_py_config=SimpleNamespace(layers=[_attention_layer(16)])), False),
-        (
-            dict(
-                kv_cache_manager_py_config=SimpleNamespace(
-                    layers=[
-                        _attention_layer(None),
-                        SsmLayerConfig(
-                            layer_id=1, buffers=[BufferConfig(role="ssm_state", size=256)]
-                        ),
-                    ]
-                )
-            ),
-            False,
-        ),
     ],
-    ids=[
-        "full_attention",
-        "window_covers_max_seq_len",
-        "lower_cache_tier",
-        "beam_search",
-        "pipeline_parallel",
-        "sliding_window",
-        "recurrent_layer",
+    ids=["full_attention", "window_covers_max_seq_len", "sliding_window", "beam", "pp"],
+)
+def test_completion_layout_blocker(overrides: dict, applies: bool) -> None:
+    """Checked before the tiers are sized, so a fallback keeps its host tier."""
+    assert (_blocker_manager(**overrides)._completion_layout_blocker() is None) is applies
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "overrides, applies",
+    [
+        ({}, True),
+        (dict(_can_evict=True), False),
+        (dict(kv_cache_manager_py_config=_RECURRENT_LAYERS), False),
     ],
+    ids=["full_attention", "lower_cache_tier", "recurrent_layer"],
 )
 def test_completion_reservation_blocker(overrides: dict, applies: bool) -> None:
-    blocker = _blocker_manager(**overrides)._completion_reservation_blocker()
-    assert (blocker is None) is applies
+    assert (_blocker_manager(**overrides)._completion_reservation_blocker() is None) is applies
 
 
 # --- The ledger ----------------------------------------------------------------------------------
@@ -294,7 +286,7 @@ def test_helix_context_reservation_sizes_off_the_full_prompt(
     assert manager.reserve_context_completion(request)
     # Sizing off the 8-token slice would reserve only 2 ledger blocks.
     assert manager._completion_limits == {7: 3}
-    assert manager._completion_blocks_required(request) == (2 if is_context_only_request else 3)
+    assert manager._completion_blocks_required(request) == 3
 
 
 @pytest.mark.cpu_only
@@ -304,8 +296,21 @@ def test_completion_bound_covers_a_prompt_longer_than_max_seq_len() -> None:
     manager.max_seq_len = 32
     request = _first_chunk(prompt_len=40, max_new_tokens=8, is_context_only_request=False)
 
-    # Capping at max_seq_len would count only 8 blocks.
-    assert manager._completion_blocks_required(request) == 10
+    # 40 prompt tokens + 1 lead; capping at max_seq_len would count only 9 blocks.
+    assert manager._completion_blocks_required(request) == 11
+
+
+@pytest.mark.cpu_only
+def test_a_request_whose_speculative_headroom_cannot_fit_is_rejected() -> None:
+    """The headroom counts at arrival, so the reservation is never truncated to fit."""
+    manager = _context_reservation_manager(available=100)
+    manager._completion_capacity = 4
+    manager._generation_kv_capacity_headroom = 6  # 1 extra KV token + 5 draft tokens
+    request = _first_chunk(prompt_len=10, max_new_tokens=3, is_context_only_request=False)
+
+    # 10 + 3 + 6 tokens need five 4-token blocks; four are idle.
+    with pytest.raises(CompletionCapacityError):
+        manager.validate_completion_capacity(request)
 
 
 @pytest.mark.cpu_only
@@ -342,7 +347,7 @@ def test_context_only_reservation_bound_covers_speculative_padding() -> None:
 @pytest.mark.cpu_only
 def test_admission_rejects_a_request_whose_capacity_shrank_after_arrival() -> None:
     manager = _context_reservation_manager(available=100)
-    manager._completion_capacity = 4
+    manager._completion_capacity = 5
     request = _first_chunk(prompt_len=16)
     manager.validate_completion_capacity(request)
     # Padding allocations grow after arrival and take half the idle capacity.
@@ -421,6 +426,18 @@ def _request(request_id: int, prompt: int, output: int, state: LlmRequestState) 
     )
     request.state = state
     return request
+
+
+def test_unsupported_layout_keeps_the_automatic_host_tier() -> None:
+    """A windowed layout falls back to MAX_UTILIZATION, which needs the tier to spill to."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    manager = _real_manager(KvCacheConfig(**_SMALL_POOL, max_attention_window=[16]))
+    try:
+        assert not manager.reserves_completion
+        assert manager.can_evict
+    finally:
+        manager.shutdown()
 
 
 @pytest.mark.parametrize(
@@ -520,5 +537,41 @@ def test_generation_server_progress_under_real_gpu_page_pressure(
         manager.free_resources(short)
         assert not manager._completion_limits
         assert manager.get_kv_cache_stats().free_num_blocks == total_blocks
+    finally:
+        manager.shutdown()
+
+
+def test_padding_request_cannot_take_an_admitted_requests_growth() -> None:
+    """A padding cache is refused when its next step needs a block an admitted bound holds."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    manager = _real_manager()
+    try:
+        tokens_per_block = manager.tokens_per_block
+        idle = manager.completion_capacity()
+        # Size the first request's completion to leave exactly one idle block.
+        output = (
+            (idle - 1) * tokens_per_block
+            - manager._generation_kv_capacity_headroom
+            - tokens_per_block
+        )
+        first = _request(1, tokens_per_block, output, LlmRequestState.CONTEXT_INIT)
+        assert manager.prepare_context(first)
+        assert manager.reserve_context_completion(first)
+        assert manager._completion_limits == {1: idle - 1}
+
+        # The dummy's generation step crosses into a second block.
+        assert manager.add_dummy_requests([99], token_nums=[tokens_per_block], is_gen=True) is None
+        assert 99 not in manager.kv_cache_map
+        assert 99 not in manager._completion_dummy_limits
+        assert manager.completion_capacity() == idle
+
+        # A dummy whose step stays within the idle block is admitted.
+        padding = manager.add_dummy_requests([99], token_nums=[tokens_per_block - 2], is_gen=True)
+        assert padding is not None
+        assert 99 in manager._completion_dummy_ids
+        for request in (*padding, first):
+            manager.free_resources(request)
+        assert not manager._completion_limits
     finally:
         manager.shutdown()

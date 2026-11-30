@@ -752,12 +752,16 @@ class TestGuaranteedNoEvict:
     """The scheduler consults the manager's completion ledger only under GUARANTEED_NO_EVICT."""
 
     @staticmethod
-    def make(reserves: bool = True, policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT):
+    def make(
+        reserves: bool = True,
+        policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT,
+        ctx_chunk_config: tuple | None = None,
+    ):
         mgr = make_kv_cache_manager()
         mgr.reserves_completion = reserves
         mgr.completion_admission_blocked.return_value = False
         mgr.reserve_context_completion.return_value = True
-        return mgr, make_scheduler(mgr, scheduler_policy=policy)
+        return mgr, make_scheduler(mgr, scheduler_policy=policy, ctx_chunk_config=ctx_chunk_config)
 
     @pytest.mark.parametrize("reserves", [True, False])
     def test_policy_needs_a_manager_that_reserves(self, reserves):
@@ -769,8 +773,9 @@ class TestGuaranteedNoEvict:
         )
         assert sched.policy == expected
 
-    def test_a_request_without_completion_headroom_waits(self):
-        mgr, sched = self.make()
+    @pytest.mark.parametrize("ctx_chunk_config", [None, (None, 64)], ids=["full", "chunked"])
+    def test_a_request_without_completion_headroom_waits(self, ctx_chunk_config):
+        mgr, sched = self.make(ctx_chunk_config=ctx_chunk_config)
         mgr.reserve_context_completion.return_value = False
         req = make_ctx_request(0, 64)
 
@@ -780,12 +785,13 @@ class TestGuaranteedNoEvict:
         mgr.resize_context.assert_not_called()
         assert sched.take_lost_kv_requests() == []
 
-    def test_a_request_that_can_never_fit_fails_alone(self):
+    @pytest.mark.parametrize("ctx_chunk_config", [None, (None, 64)], ids=["full", "chunked"])
+    def test_a_request_that_can_never_fit_fails_alone(self, ctx_chunk_config):
         from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
             CompletionCapacityError,
         )
 
-        mgr, sched = self.make()
+        mgr, sched = self.make(ctx_chunk_config=ctx_chunk_config)
         doomed, fits = make_ctx_request(0, 64), make_ctx_request(1, 64)
 
         def reserve(req):

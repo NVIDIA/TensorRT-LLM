@@ -338,6 +338,39 @@ def test_report_engine_config_from_worker(
     assert {k: engine[k] for k in expected} == expected
 
 
+@pytest.mark.parametrize(
+    "policy, kv_cache_config, expected",
+    [
+        (None, {}, "MAX_UTILIZATION"),
+        (None, {"use_kv_cache_manager_v2": False}, "GUARANTEED_NO_EVICT"),
+        ("GUARANTEED_NO_EVICT", {}, "GUARANTEED_NO_EVICT"),
+    ],
+    ids=["implicit_v2", "implicit_v1", "explicit"],
+)
+def test_report_shows_the_policy_the_manager_runs(
+    monkeypatch, policy, kv_cache_config, expected
+) -> None:
+    monkeypatch.setattr(ReportUtility, "_query_gpu_info", lambda _self: None)
+    keeper = StatsKeeper()
+    keeper.register_request_perf_item(_perf_item(0, num_out=4, decoding_iteration=3))
+    lengths = PercentileStats.from_iterable([8])
+    rt_cfg = _benchmark_runtime_config("pytorch")
+    rt_cfg.model = "nonexistent/checkpoint"
+    rt_cfg.mapping["world_size"] = 1
+    rt_cfg.settings_config.scheduler_policy = policy
+    report = ReportUtility(
+        keeper,
+        DatasetMetadata(
+            isl_stats=lengths, osl_stats=lengths, seq_len_stats=lengths, num_requests=1
+        ),
+        rt_cfg,
+        mock.MagicMock(),
+        {"kv_cache_config": kv_cache_config},
+    )
+
+    assert report.get_statistics_dict()["world_info"]["scheduling_policy"] == expected
+
+
 def test_empty_stream_raises_dataset_format_error():
     tokenizer = _FakeTokenizer()
     empty_stream = io.StringIO("")

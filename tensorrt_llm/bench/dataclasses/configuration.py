@@ -123,8 +123,7 @@ class DecodingConfig(BaseModel):
 
 class ExecutorSettingsConfig(BaseModel):
     chunking: bool = True
-    # None keeps the LLM API's default; only an explicit policy reaches the
-    # scheduler config, which the KV cache manager V2 scheduler requires.
+    # None leaves the policy unset: V1 runs its default, V2 runs MAX_UTILIZATION.
     scheduler_policy: Optional[CapacitySchedulerPolicy] = None
     max_batch_size: int
     max_num_tokens: int

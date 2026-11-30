@@ -2406,7 +2406,7 @@ class KVCacheManagerV2(BaseResourceManager):
     # connector-reservation cap read it on instances tests build without
     # running __init__. Zero disables the spec recompute tail.
     _spec_recompute_tail: int = 0
-    # GUARANTEED_NO_EVICT completion ledger; see `_completion_reservation_blocker`.
+    # GUARANTEED_NO_EVICT ledger state, declared on the class for the same reason.
     _reserves_completion: bool = False
     _completion_capacity: int | None = None
     _completion_waiter: int | None = None
@@ -3265,6 +3265,15 @@ class KVCacheManagerV2(BaseResourceManager):
         # A capacity-only connector registers nothing for migration to
         # invalidate, so it keeps the tier the scheduler spills to. The
         # rejection of non-GPU tiers in `PyExecutor` exempts it to match.
+        if self._guaranteed_no_evict:
+            layout_blocker = self._completion_layout_blocker()
+            if layout_blocker is not None:
+                if not self.is_draft and not self.is_estimating_kv_cache:
+                    logger.warning(
+                        f"GUARANTEED_NO_EVICT is not supported here ({layout_blocker}); "
+                        "KV cache manager v2 schedules with MAX_UTILIZATION instead."
+                    )
+                self._guaranteed_no_evict = False
         connector_registers_pages = (
             kv_connector_manager is not None and not kv_connector_manager.capacity_only
         )
@@ -3582,7 +3591,7 @@ class KVCacheManagerV2(BaseResourceManager):
         self._reserves_completion = blocker is None
         if self._reserves_completion:
             self._completion_pool_counts = self._gpu_slots_per_block()
-        elif self._guaranteed_no_evict and not self.is_draft and not self.is_estimating_kv_cache:
+        elif self._guaranteed_no_evict:
             logger.warning(
                 f"GUARANTEED_NO_EVICT is not supported here ({blocker}); "
                 "KV cache manager v2 schedules with MAX_UTILIZATION instead."
@@ -7798,30 +7807,38 @@ class KVCacheManagerV2(BaseResourceManager):
             counts[int(pool_id)] += 1
         return dict(counts)
 
-    def _completion_reservation_blocker(self) -> str | None:
-        """Why GUARANTEED_NO_EVICT cannot be honoured here, or None when it can."""
-        if not self._guaranteed_no_evict:
-            return "the scheduler does not run GUARANTEED_NO_EVICT"
+    def _completion_layout_blocker(self) -> str | None:
+        """Why this layout cannot reserve completion capacity, or None.
+
+        Checked before the cache tiers are sized, so a fallback to
+        MAX_UTILIZATION keeps the automatic host tier it spills to.
+        """
         if self.is_draft:
             return "only the target cache reserves completion capacity"
         if self.is_estimating_kv_cache:
-            return "the KV cache size estimation pass does not admit requests"
-        if self.can_evict:
-            return "a cache tier below GPU is configured; set host_cache_size=0 and disable lower tiers"
+            return "the KV cache size estimation pass admits no requests"
         if self.max_beam_width != 1:
             return "requires max_beam_width=1"
         if self.mapping.pp_size != 1:
             return "requires pipeline parallelism size 1"
         if any(
+            window is not None and window < self.max_seq_len
+            for window in self.max_attention_window_vec
+        ):
+            return "windowed layers are unsupported"
+        return None
+
+    def _completion_reservation_blocker(self) -> str | None:
+        """Why the built cache cannot reserve completion capacity, or None."""
+        if not self._guaranteed_no_evict:
+            return "the scheduler does not run GUARANTEED_NO_EVICT"
+        if self.can_evict:
+            return "a cache tier below GPU is configured; set host_cache_size=0 and disable lower tiers"
+        if any(
             not isinstance(layer, AttentionLayerConfig)
             for layer in self.kv_cache_manager_py_config.layers
         ):
             return "recurrent layers are unsupported"
-        if any(
-            layer.sliding_window_size is not None and layer.sliding_window_size < self.max_seq_len
-            for layer in self.kv_cache_manager_py_config.layers
-        ):
-            return "windowed layers are unsupported"
         return None
 
     def begin_completion_admission(self, active_requests: list[LlmRequest]) -> None:
@@ -7898,11 +7915,10 @@ class KVCacheManagerV2(BaseResourceManager):
         return req.total_input_len_cp if self._has_cp_helix else req.prompt_len
 
     def completion_capacity(self) -> int | None:
-        """Idle ledger capacity, excluding live padding allocations.
+        """Idle ledger capacity, excluding live padding caches.
 
-        Padding caches allocated during warmup or at runtime must not be promised
-        to user requests; a padding cache counts the generation step it still
-        takes. User allocations are accounted for at admission instead.
+        A padding cache also counts the generation step it still takes. User
+        requests are accounted for at admission instead.
         """
         if self._completion_capacity is None:
             return None
@@ -7916,15 +7932,19 @@ class KVCacheManagerV2(BaseResourceManager):
         )
         return max(0, self._completion_capacity - dummy_blocks)
 
+    def _completion_blocks(self, end: int) -> int:
+        """Ledger blocks to reach `end`, plus the maximum generation lead."""
+        return ceil_div(end + self._generation_kv_capacity_headroom, self._ledger_tokens_per_block)
+
     def _completion_blocks_required(self, req: LlmRequest) -> int:
-        """Ledger blocks `req` needs to complete, excluding headroom."""
+        """Ledger blocks `req` needs to complete, generation lead included."""
         prompt_len = self._completion_prompt_len(req)
         end = (
             self._context_only_completion_end(prompt_len)
             if req.is_context_only_request
             else self._generation_completion_end(req, prompt_len)
         )
-        return ceil_div(end, self._ledger_tokens_per_block)
+        return self._completion_blocks(end)
 
     def validate_completion_capacity(self, req: LlmRequest) -> None:
         """Reject a request whose completion can never fit.
@@ -7949,13 +7969,8 @@ class KVCacheManagerV2(BaseResourceManager):
             )
 
     def _completion_limit(self, end: int) -> int:
-        """Ledger blocks to reach `end`, plus the maximum generation lead."""
-        blocks = ceil_div(
-            end + self._generation_kv_capacity_headroom, self._ledger_tokens_per_block
-        )
-        # A match can share a partial tail page; reserve its private copy.
-        bound = blocks + int(self.enable_block_reuse)
-        # Reserving more than the whole idle pool cannot improve isolation.
+        """Blocks to reach `end` plus a private copy of a shared tail page, capped at idle capacity."""
+        bound = self._completion_blocks(end) + int(self.enable_block_reuse)
         idle_capacity = self.completion_capacity()
         return min(bound, idle_capacity) if idle_capacity is not None else bound
 

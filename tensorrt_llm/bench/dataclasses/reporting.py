@@ -30,7 +30,8 @@ from tensorrt_llm.bench.dataclasses.general import DatasetMetadata
 from tensorrt_llm.bench.dataclasses.statistics import (BenchmarkStatistics,
                                                        PercentileStats,
                                                        RequestRecord)
-from tensorrt_llm.llmapi import KvCacheConfig, SchedulerConfig
+from tensorrt_llm.llmapi import (CapacitySchedulerPolicy, KvCacheConfig,
+                                 SchedulerConfig)
 from tensorrt_llm.logger import Logger
 from tensorrt_llm.models.modeling_utils import SpeculativeDecodingMode
 
@@ -469,6 +470,17 @@ class ReportUtility:
 
         kv_cache_mem_percent = kv_cache_mem_percent \
             if kv_cache_mem_percent is not None else None
+        use_kv_cache_manager_v2 = (kv_cache_config.use_kv_cache_manager_v2
+                                   if isinstance(kv_cache_config, KvCacheConfig)
+                                   else kv_cache_config.get(
+                                       "use_kv_cache_manager_v2",
+                                       KvCacheConfig().use_kv_cache_manager_v2))
+        # An unset policy runs as MAX_UTILIZATION on V2 and as the default on V1.
+        scheduling_policy = self.rt_cfg.settings_config.scheduler_policy
+        if scheduling_policy is None:
+            scheduling_policy = (CapacitySchedulerPolicy.MAX_UTILIZATION
+                                 if use_kv_cache_manager_v2 is True else
+                                 SchedulerConfig().capacity_scheduler_policy)
 
         # Engine/Backend details
         engine_config = self.engine_config or {}
@@ -481,25 +493,15 @@ class ReportUtility:
 
         # World and runtime info
         stats_dict["world_info"] = {
-            "tp_size":
-            self.rt_cfg.mapping["tp_size"],
-            "pp_size":
-            self.rt_cfg.mapping["pp_size"],
-            "ep_size":
-            self.rt_cfg.mapping["moe_ep_size"],
-            "world_size":
-            self.rt_cfg.mapping["world_size"],
-            "max_batch_size":
-            self.rt_cfg.settings_config.max_batch_size,
-            "max_num_tokens":
-            self.rt_cfg.settings_config.max_num_tokens,
-            "scheduling_policy":
-            (self.rt_cfg.settings_config.scheduler_policy
-             or SchedulerConfig().capacity_scheduler_policy),
-            "kv_cache_percentage":
-            kv_cache_mem_percent,
-            "issue_rate":
-            self.convert_rate_to_s(self.statistics.issue_rate_ns)
+            "tp_size": self.rt_cfg.mapping["tp_size"],
+            "pp_size": self.rt_cfg.mapping["pp_size"],
+            "ep_size": self.rt_cfg.mapping["moe_ep_size"],
+            "world_size": self.rt_cfg.mapping["world_size"],
+            "max_batch_size": self.rt_cfg.settings_config.max_batch_size,
+            "max_num_tokens": self.rt_cfg.settings_config.max_num_tokens,
+            "scheduling_policy": scheduling_policy,
+            "kv_cache_percentage": kv_cache_mem_percent,
+            "issue_rate": self.convert_rate_to_s(self.statistics.issue_rate_ns)
         }
 
         # Request details
