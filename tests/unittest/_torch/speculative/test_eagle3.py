@@ -1190,6 +1190,19 @@ def _run_tiny_eagle3(context: SpawnProcessContext, tmp_path: Path,
                 assert all(not key.is_all_greedy_sample for key in replayed)
             else:
                 assert not replayed, "Sampled chain requests must exercise eager decoding"
+                replayed.clear()
+                eager_adapted = llm_spec.generate(
+                    prompts,
+                    sampling_params,
+                    lora_request=[LoRARequest("tiny", 1, str(adapter_dir))] *
+                    len(prompts))
+                assert not replayed
+                assert len(eager_adapted) == len(prompts)
+                for result in eager_adapted:
+                    assert len(result.outputs[0].token_ids
+                               ) == sampling_params.max_tokens
+                    assert all(0 <= t < vocab_size
+                               for t in result.outputs[0].token_ids)
                 lora_prompts = prompts + [[1, 9, 11, 13]]
                 greedy = SamplingParams(max_tokens=8, temperature=0, end_id=-1)
                 baseline = llm_spec.generate(lora_prompts, greedy)
