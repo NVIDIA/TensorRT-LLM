@@ -69,8 +69,9 @@ checks still run independently. PRs authored by non-members also require
 `--ok-to-test-commit <full PR head SHA>`. Existing Jenkins runs are not stopped.
 `/bot reuse-pipeline` is also handled entirely by GHA. It uses the latest actual
 CI result comment from `tensorrt-cicd`, requiring both the bot job and its L0
-pipeline to report `SUCCESS`, with no `(Partly Tested)` marker. That comment
-must never have been edited; GitHub's `lastEditedAt` metadata is checked before
+pipeline to report `SUCCESS`, with no `(Partly Tested)` marker or resource
+maintenance warning that test coverage was reduced. That comment must never
+have been edited; GitHub's `lastEditedAt` metadata is checked before
 reuse. A newer failed, aborted, partial or edited result prevents falling back
 to an older PASS. A successful reuse marks `blossom-ci` successful on the current
 PR head and links to the original result comment; it does not start or stop
