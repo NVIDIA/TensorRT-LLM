@@ -25,7 +25,7 @@ out = llm.generate(["Write a short note about GPUs."], SamplingParams(temperatur
 | Field | Default | Meaning |
 |-------|---------|---------|
 | `algorithm` | `"gumbel"` | `"gumbel"` or `"gumbel_dual_key"`. Dual-key additionally supports speculative decoding with rejection sampling (see below). |
-| `alpha` | 0.1 | Only used by `"gumbel_dual_key"`; range `[0, 1]`. Probability that a token of ordinary or exact-match speculative decoding is drawn under the second key instead of the first. Requests with the same prompt diverge for `0 < alpha < 1` (most at `0.5`), and a request `seed` reproduces the choice. `0` uses the first key only (the earlier behavior); `1` uses the second key only, so identical prompts repeat again. A larger `alpha` lowers detection power. The default `0.1` changes the output of existing runs; set `alpha=0` to keep it. Rejection-sampling speculative decoding ignores it. |
+| `alpha` | 0.1 | Only used by `"gumbel_dual_key"`; range `[0, 1]`. Probability that a token of ordinary or exact-match speculative decoding is drawn under the second key instead of the first. Requests with the same prompt diverge for `0 < alpha < 1` (most at `0.5`), and a request `seed` reproduces the choice. `0` uses the first key only (the earlier behavior); `1` uses the second key only, so identical prompts repeat again, apart from tokens that deduplication samples normally. A larger `alpha` lowers detection power. The default `0.1` changes the output of existing runs; set `alpha=0` to keep it. Rejection-sampling speculative decoding ignores it. |
 | `key` | required | Secret integer in `[0, 2**64)`. Detection needs the same value. Excluded from `repr`. |
 | `context_width` | 4 | Number of preceding tokens that seed each decision, 1 to 64. Larger values are less robust to edits; above 16 a warning is logged. |
 | `deduplicate_contexts` | `"single_turn"` | A repeated context would repeat its token and count as independent evidence, so it falls back to ordinary sampling. `"none"` disables this; `"single_turn"` searches the tokens the request generates; `"all"` also searches the prompt (for example earlier turns of a conversation) and leaves the first `context_width` generated tokens unwatermarked. |
@@ -117,7 +117,7 @@ specific combinations:
   diverge: give them different seeds, or none. Without a seed, a request's stream follows its
   request id, which is unique within a serving process and the same on every rank, so identical
   prompts diverge within one process, while replicas or restarts number their requests from the
-  same start. With `alpha=0`, repeated requests agree up to numerical differences between batches,
+  same start. With `alpha=0`, repeated requests agree up to the tokens that deduplication samples normally and to numerical differences between batches,
   which can flip a near-tied token late in the text; likewise a seed reproduces a request's routing, but the text can still differ between runs whose batches differ numerically. A context that recurs is judged by its
   first-key draw alone, so a recurrence under the other key also falls back to ordinary sampling.
   Speculative decoding with rejection sampling ignores `alpha`, so this
