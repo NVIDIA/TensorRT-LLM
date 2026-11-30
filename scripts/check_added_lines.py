@@ -81,7 +81,7 @@ def diff_spec() -> list[str]:
     to_ref = os.environ.get("PRE_COMMIT_TO_REF")
     if from_ref and to_ref:
         return [f"{from_ref}...{to_ref}"]
-    base_ref = ARGS.base_ref or os.environ.get("DIFF_BASE_REF")
+    base_ref = os.environ.get("DIFF_BASE_REF") or ARGS.base_ref
     if base_ref:
         # Working tree vs merge-base: identical to REF...HEAD on a clean CI
         # checkout, but locally it also covers staged/uncommitted changes.
@@ -149,8 +149,10 @@ def main() -> int:
     # shallow CI clone) must be an error, not a silent pass.
     for rev in spec[0].replace("...", " ").split():
         if git("rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}").returncode != 0:
-            print(f"error: ref '{rev}' not found; fetch it first (e.g. git fetch origin {rev})",
-                  file=sys.stderr)
+            print(
+                f"error: ref '{rev}' not found; fetch it first (e.g. git fetch origin {rev})",
+                file=sys.stderr,
+            )
             return 2
 
     print(f"[check_added_lines] base commit: {base_commit(spec)}", file=sys.stderr)
