@@ -580,6 +580,10 @@ def test_sparse_warmup_cleanup_covers_arenas_and_leaves_host_history(
     manager.impl.get_page_index_upper_bound = Mock(
         return_value=host_rows // manager.compressed_block_sizes[2]
     )
+    # Without copy-based rebalancing a pool's window is its whole extent.
+    manager.impl.get_page_index_range = Mock(
+        return_value=(0, host_rows // manager.compressed_block_sizes[2])
+    )
     by_address = {buffer.data_ptr(): buffer for buffer in storage.values()}
     convert = deepseek_v4_cache.convert_to_torch_tensor
 
@@ -4095,7 +4099,7 @@ def _v4_flash_offload_config(manager: DeepseekV4CacheManager) -> KVCacheManagerC
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(("cache_factor", "lease_bytes"), [(1.0, 3_747_200), (2.0, 7_273_856)])
+@pytest.mark.parametrize(("cache_factor", "lease_bytes"), [(1.0, 3_758_720), (2.0, 7_296_128)])
 def test_offload_splits_v4_flash_nvfp4_history_by_memory_kind(
     cache_factor: float, lease_bytes: int
 ) -> None:

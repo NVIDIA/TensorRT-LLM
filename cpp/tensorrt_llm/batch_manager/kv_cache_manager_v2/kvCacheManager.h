@@ -99,6 +99,8 @@ struct SparseCacheShape
     //! Sub-slots one page divides into. One when the life cycle has no fetch path, so the
     //! page and the unit coincide.
     int unitsPerPage = 1;
+    //! Whether a partially written unit is resident and written back each step.
+    bool includePartialUnits = false;
     //! Sparse buffers this life cycle has.
     int buffers = 0;
     //! Units a step selects per buffer.
@@ -439,16 +441,19 @@ public:
 
     // Mirrors Python's need_adjustment property and adjust() method.
     // All KvCaches must be suspended before calling adjust(), unless adjustNeedsSuspend() is false.
+    //! Whether to call adjust(): enough sampled caches, the cooldown passed, the target ratios recomputed
+    //! (or set) since the last adjust() attempt, and some level off its target by more than the tolerance.
+    //! A target adjust() could not reach is not retried until the next recompute.
     bool needAdjustment() const;
     void adjust();
     // False when adjust() may run with ACTIVE KvCaches: with in-place relocation, or when only host arena levels
     // need adjusting (copy-based rebalancing) and no ACTIVE cache locks a page there. A host-only re-split moves
     // cached host pages only; the GPU pages ACTIVE caches hold keep their slots.
     bool adjustNeedsSuspend() const;
-    // Raise the hot-level slot floors that pool rebalancing (tuner targets, adjust()) must respect to what
-    // `batch` needs, capped at the current slot counts (see StorageManager::raiseHotMinSlots). Meant for the
-    // executor right after it clamps max_seq_len to the initial split, so that rebalancing keeps one request
-    // of that length (and its prefill chunks) schedulable. Returns the hot-level floors.
+    //! Raise the hot-level slot floors that pool rebalancing (tuner targets, adjust()) must respect to what
+    //! `batch` needs, capped at the current slot counts (see StorageManager::raiseHotMinSlots). Meant for the
+    //! executor right after it clamps max_seq_len to the initial split, so that rebalancing keeps one request
+    //! of that length (and its prefill chunks) schedulable. Returns the hot-level floors.
     TypedVec<PoolGroupIndex, SlotCount> raiseHotMinSlots(BatchDesc const& batch);
     // Hot-level slot count per pool group after the next adjust(): the current counts when it
     // would leave the hot level alone. Valid until the tuner's state changes (a new sample).
@@ -505,6 +510,20 @@ public:
     [[nodiscard]] int sparseCacheUnitsPerPage(LifeCycleId lifeCycle) const noexcept
     {
         return _sparseCacheShape(lifeCycle).unitsPerPage;
+    }
+
+    //! Tokens in one selection unit of this life cycle's sparse cache: tokens_per_block
+    //! divided by sparseCacheUnitsPerPage.
+    [[nodiscard]] int sparseCacheUnitTokens(LifeCycleId lifeCycle) const noexcept
+    {
+        return config().tokensPerBlock / sparseCacheUnitsPerPage(lifeCycle);
+    }
+
+    //! Whether this life cycle's sparse cache holds a growing unit before it is complete,
+    //! restoring its prefix on reservation and writing back appended tokens on flush.
+    [[nodiscard]] bool sparseCacheIncludesPartialUnits(LifeCycleId lifeCycle) const noexcept
+    {
+        return _sparseCacheShape(lifeCycle).includePartialUnits;
     }
 
     //! Sparse buffers this life cycle has, one per (layer, role). Cells and cold-page
@@ -801,11 +820,12 @@ private:
 
     TypedVec<PoolGroupIndex, float> mTargetRatioListHot;
     TypedVec<PoolGroupIndex, float> mTargetRatioListCold;
-    // Bumped whenever the target ratios are recomputed or set. adjust() records the generation it acted
-    // on and needAdjustment() waits for a newer one, so a target the pools cannot reach within the
-    // tolerance (min slots, granularity, the arena's clamping) is attempted once per recompute instead of
-    // on every check.
+    //! Bumped whenever the target ratios are recomputed or set. adjust() records the generation it acted
+    //! on, even when it throws, and needAdjustment() waits for a newer one, so a target the pools cannot
+    //! reach within the tolerance (slot floors, fixed groups, allocation granularity) is attempted once per
+    //! recompute instead of on every check.
     std::uint64_t mTargetRatioGeneration{0};
+    //! The generation the last adjust() attempted; empty before the first.
     std::optional<std::uint64_t> mAdjustedTargetRatioGeneration;
 
     int mNumCreatedKvCaches{0};

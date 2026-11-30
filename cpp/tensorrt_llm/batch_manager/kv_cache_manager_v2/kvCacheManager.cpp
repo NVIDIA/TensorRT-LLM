@@ -146,7 +146,7 @@ KvCacheManager::KvCacheManager(KVCacheManagerConfig const& config, std::shared_p
     mStorage
         = std::make_shared<StorageManager>(mLifeCycles, storageConfig, mConfig.tokensPerBlock, std::move(coldPageCodec),
             mConfig.swaScratchReuse, mConfig.typicalStep, mConfig.constraints, mConfig.initialPoolRatio, mEventSink,
-            mConfig.maxUtilForResume, mConfig.coldTierOffloadMinPriority, mConfig.coldTypicalStep);
+            mConfig.maxUtilForResume, mConfig.coldTierOffloadMinPriority, mConfig.coldTypicalStep, mConfig.enableStats);
     // The context the storage above lives in; teardown pushes it on threads that have none.
     cuCheck(cuCtxGetCurrent(&mCudaContext));
     TLLM_CHECK_WITH_INFO(mCudaContext != nullptr, "KVCacheManagerV2 requires a current CUDA context");
@@ -260,12 +260,13 @@ void KvCacheManager::_computeSparseCacheShape()
         if (shape.layers > 0)
         {
             TLLM_CHECK_WITH_INFO(shape.maxUnits == cache.maxCachedUnits && shape.selection == cache.numSelectedBlocks
-                    && shape.unitsPerPage == unitsPerPage,
+                    && shape.unitsPerPage == unitsPerPage && shape.includePartialUnits == cache.includePartialUnits,
                 "Layers sharing a life cycle must declare the same sparse_cache; they share one arena");
         }
         shape.maxUnits = cache.maxCachedUnits;
         shape.selection = cache.numSelectedBlocks;
         shape.unitsPerPage = unitsPerPage;
+        shape.includePartialUnits = cache.includePartialUnits;
 
         bool layerCounted = false;
         for (auto const& buf : attn->buffers)
@@ -1857,8 +1858,9 @@ bool KvCacheManager::needAdjustment() const
 
 TypedVec<PoolGroupIndex, SlotCount> KvCacheManager::raiseHotMinSlots(BatchDesc const& batch)
 {
+    KVCM2_API_GUARD();
     auto const apiLock = lockExclusive();
-    return mStorage->raiseHotMinSlots(batch, tokensPerBlock());
+    return mStorage->raiseHotMinSlots(batch, tokensPerBlock(), mConfig.maxUtilForResume);
 }
 
 bool KvCacheManager::_adjustNeedsSuspend() const
@@ -1921,14 +1923,22 @@ void KvCacheManager::adjust()
                 "defragment, which relocates pages and invalidates indices an ACTIVE cache holds");
     }
 
+    // An attempt counts whether or not it completes. A shrink throws OutOfPagesError when the pages
+    // it would evict have nowhere to go, which is most likely under the very pressure that set this
+    // target; the executor only logs that, so without recording it here every later check would pass
+    // the gate and the cooldown again and repeat the full suspend/adjust/resume pause.
+    auto recordAttempt = FuncGuard(
+        [this]() noexcept
+        {
+            mLastAdjustmentTime = nowSeconds();
+            mAdjustedTargetRatioGeneration = mTargetRatioGeneration;
+        });
     CacheLevel numLevels = mStorage->numCacheLevels();
     for (CacheLevel level{0}; level < numLevels; ++level)
     {
         if (_needAdjustment(level))
             _adjustLevel(level, getQuota(level));
     }
-    mLastAdjustmentTime = nowSeconds();
-    mAdjustedTargetRatioGeneration = mTargetRatioGeneration;
 }
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

@@ -5169,6 +5169,7 @@ def test_live_storage_stats_use_the_manager_api() -> None:
         core.shutdown()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "kv_connector_manager, expected_connector_cached_tokens",
     [(None, None), (SimpleNamespace(capacity_only=False), 9)],
@@ -5181,6 +5182,7 @@ def test_iteration_stats_reports_physical_pool_groups_without_window_metadata(
     manager.enable_stats = True
     manager.is_draft = False
     manager.kv_connector_manager = kv_connector_manager
+    manager.conversation_manager = None
     snapshot_delta = SimpleNamespace(
         iter_snapshot_lookups=2,
         iter_snapshot_hits=1,
@@ -5206,12 +5208,26 @@ def test_iteration_stats_reports_physical_pool_groups_without_window_metadata(
     manager._get_and_reset_iteration_peak_block_stats_by_level = lambda num_levels: [
         [None, None] for _ in range(num_levels)
     ]
-    manager._get_storage_statistics = lambda _level: [object(), object()]
+    manager._get_storage_statistics = lambda _level: [
+        SimpleNamespace(slot_sizes=[64], total=10, free=3, evictable=6),
+        SimpleNamespace(slot_sizes=[1024], total=20, free=10, evictable=5),
+    ]
     manager._build_pool_group_iteration_stats = lambda pool_group_id, *_args: pool_group_id
 
     stats = manager.get_iteration_stats()
 
     assert stats.by_pool_group == {0: 0, 1: 1}
+    assert [
+        (
+            s["cacheLevel"],
+            s["poolGroupId"],
+            s["totalNumBlocks"],
+            s["freeNumBlocks"],
+            s["evictableNumBlocks"],
+        )
+        for s in stats.storage_stats
+    ] == [(0, 0, 10, 3, 6), (0, 1, 20, 10, 5)]
+    assert all("restoredBlocks" not in s for s in stats.storage_stats)
     ssm_stats = stats.by_life_cycle[3]
     assert ssm_stats.kind == "ssm"
     assert ssm_stats.pool_group_id == 1
@@ -8527,3 +8543,87 @@ class TestVetoedContextChunk:
         assert cache.capacity == cache.history_length == long_turn.context_current_position
         for request in (long_turn, short_turn):
             manager.free_resources(request)
+
+
+def _rebalance_floor_manager(*, rebalance: bool, beam_width: int) -> KVCacheManagerV2:
+    """A VSWA manager (full attention and a 32-token window) for the rebalancing floor tests."""
+    return KVCacheManagerV2(
+        KvCacheConfig(
+            max_gpu_total_bytes=64 << 20,
+            host_cache_size=0,
+            enable_block_reuse=False,
+            enable_kv_pool_rebalance=rebalance,
+            max_attention_window=[1024, 32],
+        ),
+        CacheType.SELF,
+        num_layers=4,
+        num_kv_heads=2,
+        head_dim=64,
+        tokens_per_block=TOKENS_PER_BLOCK,
+        max_seq_len=1024,
+        max_batch_size=4,
+        max_beam_width=beam_width,
+        max_num_tokens=256,
+        mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+        dtype=DataType.HALF,
+        vocab_size=16,
+    )
+
+
+def _hot_floors(manager: KVCacheManagerV2) -> list[int]:
+    # Floors never drop, so raising them to an empty request reads them back.
+    return list(
+        manager.impl.raise_hot_min_slots(BatchDesc([KVCacheDesc(capacity=0, history_length=0)]))
+    )
+
+
+@pytest.mark.parametrize("beam_width", [1, 2])
+def test_rebalance_floors_cover_one_max_seq_len_request(beam_width: int) -> None:
+    """With pool rebalancing, construction floors every pool group at one max_seq_len request
+    at its last prefill chunk, at the configured beam width, with the extra KV tokens, and with
+    one block of margin for a chunk that starts inside a block."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    manager = _rebalance_floor_manager(rebalance=True, beam_width=beam_width)
+    plain = _rebalance_floor_manager(rebalance=False, beam_width=beam_width)
+    try:
+        floors = _hot_floors(manager)
+        before = _hot_floors(plain)
+        slots = {d.pool_group_index: d.num_slots for d in manager.impl.pool_group_descs}
+        assert floors != before, "rebalancing must raise the construction floors"
+        chunk = manager.max_num_tokens
+        capacity = manager.max_seq_len + manager._kv_alloc_extra_tokens
+        # What the last chunk itself needs: starting at max_seq_len - chunk, the full capacity.
+        need = list(
+            plain.impl.raise_hot_min_slots(
+                BatchDesc(
+                    [
+                        KVCacheDesc(
+                            capacity=capacity,
+                            history_length=manager.max_seq_len - chunk,
+                            beam_width=beam_width,
+                        )
+                    ]
+                )
+            )
+        )
+        for pg, floor in enumerate(floors):
+            assert floor >= min(need[pg], slots[pg]), (pg, floors, need)
+    finally:
+        manager.shutdown()
+        plain.shutdown()
+
+
+def test_rebalance_floors_follow_the_beam_width() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    single = _rebalance_floor_manager(rebalance=True, beam_width=1)
+    beams = _rebalance_floor_manager(rebalance=True, beam_width=2)
+    try:
+        one, two = _hot_floors(single), _hot_floors(beams)
+        assert all(b >= a for a, b in zip(one, two)) and two != one, (one, two)
+    finally:
+        single.shutdown()
+        beams.shutdown()

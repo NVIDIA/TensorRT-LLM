@@ -82,6 +82,14 @@ private:
 // ---------------------------------------------------------------------------
 // StorageStatistics — per-pool-group slot counts.
 // ---------------------------------------------------------------------------
+struct StorageMovementStatistics
+{
+    int64_t restoredBlocks = 0;
+    int64_t evictedBlocks = 0;
+    int64_t capacityDroppedBlocks = 0;
+    int64_t priorityDroppedBlocks = 0;
+};
+
 struct StorageStatistics
 {
     TypedVec<PoolIndex, size_t> slotSizes;
@@ -90,6 +98,7 @@ struct StorageStatistics
     SlotCount evictable; // scheduled for eviction
     // Retained disk copies: duplicates of pages that live in a hotter level, released when the level needs the room.
     SlotCount retainedCopies{0};
+    StorageMovementStatistics movement{}; // cumulative storage-slot movement, never reset
 
     SlotCount available() const noexcept
     {
@@ -146,7 +155,7 @@ public:
         std::optional<std::vector<float>> const& initialPoolRatio = std::nullopt,
         std::shared_ptr<EventSink> eventSink = nullptr, float maxUtilForResume = 1.0f,
         Priority coldTierOffloadMinPriority = kDefaultColdTierOffloadMinPriority,
-        std::optional<BatchDesc> const& coldTypicalBatch = std::nullopt);
+        std::optional<BatchDesc> const& coldTypicalBatch = std::nullopt, bool enableStats = false);
     ~StorageManager();
 
     StorageManager(StorageManager const&) = delete;
@@ -605,7 +614,8 @@ private:
     //! scaled by 1/maxUtilForResume like the construction constraints. Each raised floor is capped at the
     //! group's current slot count, so the current layout stays feasible and nothing has to move. Floors
     //! never drop. Returns the resulting hot-level floors.
-    TypedVec<PoolGroupIndex, SlotCount> raiseHotMinSlots(BatchDesc const& batch, int tokensPerBlock);
+    TypedVec<PoolGroupIndex, SlotCount> raiseHotMinSlots(
+        BatchDesc const& batch, int tokensPerBlock, float maxUtilForResume);
 
     //! Slot counts `quota` buys at `ratio`, for a level that exists. Fixed hot-tier groups keep
     //! their fixed slot count.
@@ -750,6 +760,12 @@ private:
         return level == kHotLevel ? mHotPoolGroupMapping : mColdPoolGroupMapping;
     }
 
+    void recordMigration(CacheLevel dstLevel, CacheLevel srcLevel, LayerGroupId lifeCycle, size_t numPages);
+    void recordDroppedPages(std::vector<SharedPtr<Page>> const& pages, bool belowPriorityThreshold = false);
+    void recordDroppedPage(Page const& page, bool belowPriorityThreshold = false);
+
+    bool mEnableStats;
+    std::map<std::pair<CacheLevel, PoolGroupIndex>, StorageMovementStatistics> mMovementStats;
     LifeCycleRegistry const& mLifeCycles;
     std::shared_ptr<EventSink> mEventSink;
     Priority mColdTierOffloadMinPriority;
@@ -813,13 +829,15 @@ private:
     TypedVec<CacheLevel, TypedVec<PoolGroupIndex, SlotDesc>> mSlotDescLists;
     // Slot sizes per (level, pool group), built from mSlotDescLists.
     TypedVec<CacheLevel, TypedVec<PoolGroupIndex, TypedVec<PoolIndex, size_t>>> mSlotSizes;
-    //! Hot-level slot floors, from the batch constraints and scaled by 1/maxUtilForResume. A
-    //! fixed-capacity group's floor is its fixed slot count.
+    //! Hot-level slot floors: the batch constraints (warmup, model constraints) scaled by
+    //! 1/maxUtilForResume, the structural window floors, a fixed-capacity group's fixed slot count,
+    //! and whatever raiseHotMinSlots() adds after construction. Rebalancing never goes below them.
     TypedVec<PoolGroupIndex, SlotCount> mHotMinSlots;
+    //! KvCache::resume rejects a pool group above this utilization; an arena resize keeps each group's
+    //! unevictable pages below it.
+    float mMaxUtilForResume{1.f};
     //! Hot-level fixed slot counts, one entry per pool group.
     FixedSlotCounts mFixedSlots;
-    // KvCache::resume rejects a pool group above this utilization; floors are scaled by its inverse.
-    float mMaxUtilForResume{1.f};
 
     //! Host memory the hot level's host-backed pools may take: the configured quota, or the
     //! default construction fills in when it is unset. Kept because a rebalance moves the

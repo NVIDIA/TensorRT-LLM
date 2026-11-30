@@ -131,6 +131,7 @@ from tensorrt_llm.sampling_params import SamplingParams
 
 from ..config_utils import get_layer_attention_window, uses_vswa_kv_cache_layout
 from ..connectors.kv_cache_connector import KvCacheConnectorManager
+from ..conversation_activity import request_conversation_key
 from ..kv_cache_events import StreamingKVCacheEventManager, validate_streaming_support
 from ..kv_cache_stats import (
     KVCacheV2IterationStatsReport,
@@ -509,6 +510,20 @@ PagePriorityCallback = Callable[[int, object], int]
 """Maps (block ordinal, life cycle) to the eviction priority of a page created by one cache."""
 
 
+def _kept_generation_capacity(
+    capacity: int, rewind: int, growth: int, tokens_per_block: int
+) -> int:
+    """``capacity - rewind``, raised to the first slot of the last allocated block when that shrink
+    would release the block and the next growth by ``growth`` slots would allocate it again."""
+    new_capacity = capacity - rewind
+    if rewind <= 0 or capacity <= 0:
+        return new_capacity
+    last_start = ((capacity - 1) // tokens_per_block) * tokens_per_block
+    if new_capacity <= last_start < new_capacity + growth:
+        return last_start + 1
+    return new_capacity
+
+
 def _swa_endpoint_priority(
     prompt_length: int, tokens_per_block: int, rewind_tokens: int
 ) -> Callable[[int, object], int]:
@@ -531,16 +546,6 @@ def _swa_endpoint_priority(
         return 0
 
     return priority
-
-
-def _request_conversation_id(request: LlmRequest) -> Optional[str]:
-    if request.is_dummy_request:
-        return None
-    conversation_params = request.py_conversation_params
-    if conversation_params is None:
-        return None
-    conversation_id = conversation_params.conversation_id.strip()
-    return conversation_id or None
 
 
 _TOKEN_WORD_BYTES = 8
@@ -585,14 +590,6 @@ class _RetainedTurn:
     committed_digest: bytes = b""
 
 
-def _request_conversation_key(request: LlmRequest) -> tuple[str, int | None, str | None] | None:
-    conversation_id = _request_conversation_id(request)
-    if conversation_id is None:
-        return None
-    # Retention plans must use the same namespace as prefix reuse.
-    return conversation_id, request.lora_task_id, request.cache_salt
-
-
 @dataclass(slots=True)
 class _ConversationState:
     current_request_id: Optional[int] = None
@@ -602,17 +599,22 @@ class _ConversationState:
 
 
 class ConversationManager:
-    """Track the current request and drop plan for each conversation."""
+    """Own conversation KV retention state."""
 
     def __init__(self, max_num_turns: int, drop_extended_turns: bool = False) -> None:
         self._max_num_turns = max_num_turns
         self._drop_extended_turns = drop_extended_turns
         self._conversation_states: Dict[tuple[str, int | None, str | None], _ConversationState] = {}
 
+    @property
+    def num_conversations(self) -> int:
+        """Number of tracked conversation IDs scoped by LoRA task and cache salt."""
+        return len(self._conversation_states)
+
     def save_drop_plan(self, request: LlmRequest, kv_cache: _KVCache) -> None:
         """Save a completed context's drop plan and apply the preceding plan on success."""
         request_id = request.py_request_id
-        conversation_key = _request_conversation_key(request)
+        conversation_key = request_conversation_key(request)
         if conversation_key is None:
             return
 
@@ -695,7 +697,7 @@ class ConversationManager:
 
     def prepare_request(self, request: LlmRequest) -> None:
         """Register a context request unless its conversation has another active one."""
-        conversation_key = _request_conversation_key(request)
+        conversation_key = request_conversation_key(request)
         if conversation_key is None:
             return
         request_id = request.py_request_id
@@ -713,7 +715,7 @@ class ConversationManager:
 
     def finish_request(self, request: LlmRequest) -> None:
         """Clear a request as active while preserving any saved drop plan."""
-        conversation_key = _request_conversation_key(request)
+        conversation_key = request_conversation_key(request)
         if conversation_key is None:
             return
         state = self._conversation_states.get(conversation_key)
@@ -725,7 +727,7 @@ class ConversationManager:
             self._conversation_states.pop(conversation_key)
 
     def clear(self) -> None:
-        """Clear state after reusable KV-cache blocks have been cleared."""
+        """Clear retention state after a KV-cache clear, preserving admission history."""
         self._conversation_states.clear()
 
 
@@ -2574,6 +2576,11 @@ class KVCacheManagerV2(BaseResourceManager):
     # get_page_index_bindings (see bound_pool_ids). Copy-based rebalancing with
     # multi-pool pool groups is rejected for managers that do not.
     _translates_bound_pools = False
+    # On the class for instances built without running __init__.
+    _keep_growth_block = False
+    # Whether pool rebalancing (kv_cache_config.enable_kv_pool_rebalance) tunes this
+    # manager's pool ratios from closed caches; see free_unadmitted.
+    _kv_pool_rebalance = False
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -3647,6 +3654,10 @@ class KVCacheManagerV2(BaseResourceManager):
         # so the latest width in _allocated_draft_lens belongs to step N+1;
         # update_resources must rewind step N by the width step N was given.
         self._inflight_draft_lens: dict[int, list[int]] = {}
+        # Armed by keep_growth_blocks().
+        self._keep_growth_block = False
+        # Per request, the slots kept above the rewound capacity; the next update gives them back.
+        self._kept_growth_slack: dict[int, int] = {}
         # Defensive cap for get_num_available_tokens: when host cache is
         # enabled, clamp_max_seq_len_for_mem may return a value that spans
         # both GPU and host tiers.  Storing the explicit max_tokens (if set)
@@ -3670,7 +3681,8 @@ class KVCacheManagerV2(BaseResourceManager):
             # stay int.
             self.max_seq_len = int(max_num_tokens)
 
-        if kv_cache_config.enable_kv_pool_rebalance:
+        self._kv_pool_rebalance = kv_cache_config.enable_kv_pool_rebalance
+        if self._kv_pool_rebalance:
             self._raise_rebalance_floors()
 
         self.max_blocks_per_seq = self._get_max_blocks_per_seq(self.max_seq_len)
@@ -4642,6 +4654,28 @@ class KVCacheManagerV2(BaseResourceManager):
                             )
         return f"role={role!s}, pool_group_id=?, layer_group_id=?"
 
+    def get_gpu_pool_bytes(self) -> list[int]:
+        """Return the device-backed bytes of each GPU pool group: slot count times slot bytes.
+
+        With sparse KV cache offload a GPU-level pool group also holds pools of pinned host
+        memory mapped into the device. The storage statistics give a slot size for every pool
+        of the group, so the host-backed pools' slot bytes are left out.
+        """
+        host_slot_bytes = {
+            int(group.pool_group_index): sum(
+                int(pool.slot_bytes)
+                for pool in group.pools
+                if pool.storage_medium != CacheTier.GPU_MEM
+            )
+            for group in self.impl.pool_group_descs
+        }
+        pool_bytes = []
+        for pool_group_id, stat in enumerate(self._get_storage_statistics(GPU_LEVEL)):
+            slot_bytes = sum(int(size) for size in stat.slot_sizes)
+            slot_bytes -= host_slot_bytes.get(pool_group_id, 0)
+            pool_bytes.append(int(stat.total) * slot_bytes)
+        return pool_bytes
+
     def _log_kv_cache_pool_lifecycle_mapping(self) -> None:
         entries = OrderedDict()
         for layer in self.kv_cache_manager_py_config.layers:
@@ -5258,17 +5292,35 @@ class KVCacheManagerV2(BaseResourceManager):
             upper_quota - 1,
             native_bytes * max_gpu_total_bytes // (native_bytes + external_bytes),
         )
+        best_quota = None
+        resized_quota = None
         while lower_quota < pool_quota < upper_quota:
             if not cache.resize(GPU_LEVEL, pool_quota):
-                # A quota below the native minimum cannot be resized. Search
-                # above it before concluding that the combined budget cannot fit.
-                lower_quota = pool_quota
+                resized_quota = None
+                if best_quota is None:
+                    # A quota below the native minimum cannot be resized. Search
+                    # above it before concluding that the combined budget cannot fit.
+                    lower_quota = pool_quota
+                else:
+                    # A failed probe above a known fit cannot be below the native minimum.
+                    upper_quota = pool_quota
             else:
+                resized_quota = pool_quota
                 external_bytes = self._get_external_cache_bytes(cache)
                 if cache.get_quota(GPU_LEVEL) + external_bytes <= max_gpu_total_bytes:
-                    return cache
-                upper_quota = pool_quota
+                    best_quota = lower_quota = pool_quota
+                else:
+                    upper_quota = pool_quota
+            # Keep searching above a fitting quota until the bracket is within 1/4096 of its top.
+            if best_quota is not None and upper_quota - lower_quota <= upper_quota >> 12:
+                break
             pool_quota = (lower_quota + upper_quota) // 2
+        if best_quota is not None and (
+            resized_quota == best_quota or cache.resize(GPU_LEVEL, best_quota)
+        ):
+            external_bytes = self._get_external_cache_bytes(cache)
+            if cache.get_quota(GPU_LEVEL) + external_bytes <= max_gpu_total_bytes:
+                return cache
         cache.shutdown()
         raise ValueError(
             "The GPU cache quota cannot accommodate native pools and "
@@ -6704,25 +6756,58 @@ class KVCacheManagerV2(BaseResourceManager):
         """Keep one ``max_seq_len`` request schedulable under pool rebalancing.
 
         Construction clamps ``max_seq_len`` to what the initial split holds, but the
-        only floor rebalancing respects comes from the warmup constraint (one fresh
-        ``max_num_tokens`` chunk). The tuner could then shrink a pool group below one
-        request, and the V2 scheduler deadlocks once a request needs more than the
-        group holds (seen with Gemma-3-12B at TP1 under a KV cap). The floor
-        here is one request at its last prefill chunk: ``max_seq_len`` blocks in
-        full-attention groups, window + one chunk in sliding-window groups. The
-        manager caps it at the current slot counts, so nothing moves now.
+        hot-level floors rebalancing respects (the construction constraints such as
+        the warmup chunk and model constraints, structural window floors, fixed
+        groups) need not cover one such request. The tuner could then shrink a pool
+        group below it, and the V2 scheduler deadlocks once a request needs more than
+        the group holds. The floor added here is one request at its last prefill
+        chunk, at the configured beam width: ``max_seq_len`` blocks in full-attention
+        groups, window + one chunk + one block in sliding-window groups. The manager
+        caps each floor at the group's current slot count, so nothing moves now, and
+        a capped floor covers less than the request.
+
+        Not covered: pages the CUDA-graph padding dummies hold, which the
+        ``1 / max_util_for_resume`` scaling of the floors absorbs only while
+        ``max_util_for_resume`` stays below about 0.99.
         """
         # The same extra tokens the max_seq_len clamp counts (get_num_available_tokens).
         capacity = self.max_seq_len + self._kv_alloc_extra_tokens
         chunk = self.max_num_tokens if self.max_num_tokens is not None else capacity
-        history = max(0, capacity - chunk)
-        floors = self.impl.raise_hot_min_slots(
-            BatchDesc([KVCacheDesc(capacity=capacity, history_length=history)])
+        # The last chunk starts at max_seq_len - chunk; the extra tokens extend the
+        # capacity, not the chunk start. One block of margin covers a chunk that
+        # starts inside a block (after a partial prefix reuse), which needs one more
+        # window block.
+        history = max(0, self.max_seq_len - chunk - self.tokens_per_block)
+        floors = list(
+            self.impl.raise_hot_min_slots(
+                BatchDesc(
+                    [
+                        KVCacheDesc(
+                            capacity=capacity,
+                            history_length=history,
+                            beam_width=self.max_beam_width,
+                        )
+                    ]
+                )
+            )
         )
+        if self.is_draft or self.is_estimating_kv_cache:
+            return
+        slots = {d.pool_group_index: d.num_slots for d in self.impl.pool_group_descs}
+        capped = [pg for pg, floor in enumerate(floors) if floor >= slots.get(pg, floor + 1)]
         logger.info(
-            f"KV pool rebalancing: per-pool-group slot floors {list(floors)} keep one "
-            f"{self.max_seq_len}-token request schedulable (prefill chunk {chunk})"
+            f"KV pool rebalancing: per-pool-group slot floors {floors} for one "
+            f"{self.max_seq_len}-token request (prefill chunk {chunk}, beam width "
+            f"{self.max_beam_width})"
         )
+        if capped:
+            logger.warning(
+                f"KV pool rebalancing: the slot floors of pool groups {capped} are capped at "
+                "their current size, which may be less than one "
+                f"{self.max_seq_len}-token request needs at max_util_for_resume; "
+                "rebalancing does not shrink them, but a request of that length may wait "
+                "for other requests to finish"
+            )
 
     def get_num_available_tokens(
         self, *, token_num_upper_bound: int, batch_size: int = 1, max_num_draft_tokens: int = 0
@@ -6986,11 +7071,12 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def revert_allocate_context(self, req: LlmRequest) -> bool:
         """Undo this iteration's context resize. False means the cache was dropped,
-        not shrunk; the caller drops any draft pool.
+        not shrunk; the caller drops any draft pool (with ``free_unadmitted``, as the
+        dropped cache is: the request replays and is sampled when it completes).
         """
         if self._connector_reservations_enabled():
             if self.kv_connector_manager.get_prefix_reservation(req) is not None:
-                self.free_resources(req)
+                self.free_unadmitted(req)
                 rewind_context_after_cache_drop(req, self.tokens_per_block)
                 return False
         pre_cap = getattr(req, "py_ctx_pre_resize_cap", None)
@@ -7003,7 +7089,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if pre_cap >= kv_cache.capacity:
             return True
         if kv_cache.history_length > pre_cap:
-            self.free_resources(req)
+            self.free_unadmitted(req)
             rewind_context_after_cache_drop(req, self.tokens_per_block)
             return False
         history_length = min(kv_cache.history_length, pre_cap)
@@ -9084,6 +9170,36 @@ class KVCacheManagerV2(BaseResourceManager):
         """Return and reset the page-table conversions: reused, row updates, full builds, full ms."""
         return (0, 0, 0, 0.0)
 
+    @staticmethod
+    def _utilization(total: int, remaining: int) -> float | None:
+        """Return ``1 - remaining / total``, or ``None`` for a pool without capacity."""
+        return 1.0 - remaining / total if total else None
+
+    def get_kv_cache_pool_utilization(self) -> dict[str, list[float | None] | None]:
+        """Read per-pool-group utilization from CPU-side counters.
+
+        Returns:
+            ``"gpu"`` maps to ``1 - available / total`` per GPU pool group, where
+            ``available`` counts free and evictable slots. ``"host"`` maps to the occupancy
+            ``1 - free / total`` per host pool group, including evictable cached pages, or to
+            ``None`` when there is no host tier. List positions are tier-local pool group ids;
+            zero-capacity groups read ``None``. Disk tiers are not reported.
+        """
+        pool_utilization: dict[str, list[float | None] | None] = {
+            "gpu": [
+                self._utilization(stat.total, stat.available)
+                for stat in self._get_storage_statistics(GPU_LEVEL)
+            ],
+            "host": None,
+        }
+        for level, tier in enumerate(self.impl.cache_tier_list):
+            if tier == CacheTier.HOST_MEM:
+                pool_utilization["host"] = [
+                    self._utilization(stat.total, stat.free)
+                    for stat in self._get_storage_statistics(CacheLevel(level))
+                ]
+        return pool_utilization
+
     def get_kv_cache_stats(self):
         kv_cache_stats = KvCacheStats()
         pool_group_stats = self._get_storage_statistics(GPU_LEVEL)
@@ -9512,6 +9628,33 @@ class KVCacheManagerV2(BaseResourceManager):
             disk_prefetch_blocks=disk_prefetch_blocks,
             cached_tokens_by_level=list(cached_tokens_by_level),
             cache_level_tiers=self._stats_cache_level_tier_names(),
+            num_conversations=(
+                self.conversation_manager.num_conversations
+                if self.conversation_manager is not None
+                else None
+            ),
+            storage_stats=[
+                {
+                    "cacheLevel": level,
+                    "poolGroupId": pool_group_id,
+                    "slotSize": self._stats_slot_sizes(stats),
+                    "totalNumBlocks": int(stats.total),
+                    "freeNumBlocks": int(stats.free),
+                    "evictableNumBlocks": int(stats.evictable),
+                    **{
+                        key: value
+                        for key, attr in (
+                            ("restoredBlocks", "restored_blocks"),
+                            ("evictedBlocks", "evicted_blocks"),
+                            ("capacityDroppedBlocks", "capacity_dropped_blocks"),
+                            ("priorityDroppedBlocks", "priority_dropped_blocks"),
+                        )
+                        if (value := getattr(stats, attr, None)) is not None
+                    },
+                }
+                for level, level_stats in enumerate([primary_stats, *secondary_stats_by_level])
+                for pool_group_id, stats in enumerate(level_stats)
+            ],
             connector_cached_tokens=(
                 connector_cached_tokens if self._connector_reports_cached_tokens() else None
             ),
@@ -10041,6 +10184,38 @@ class KVCacheManagerV2(BaseResourceManager):
                 self.impl.clear_stats_excluded(request_id)
         return True
 
+    def free_unadmitted(self, request: LlmRequest) -> None:
+        """Free ``request``'s cache in this pool without feeding the pool-ratio tuner.
+
+        For a cache whose admission did not go through: a first context chunk that
+        was not scheduled, a paired target/draft claim one pool refused, or a context
+        resize reverted by dropping the cache. The request is admitted again later and
+        its real cache is sampled when that one closes. Sampled, these closes would add
+        the aborted attempt's small length on every retry of a waiting request, shrink
+        the tuner's target for the pools it waits for, and can keep long prompts
+        starved.
+
+        With pool rebalancing the cache is marked stats-excluded before it is freed;
+        ``_remove_kv_cache`` clears the mark after ``close()``. If freeing raises, the
+        cache is kept (e.g. a connector load is pending) and a mark set here is cleared
+        again, so its later, real close is still sampled. Without pool rebalancing
+        nothing reads the samples, and this is ``free_resources``, stats included.
+        """
+        rid = request.py_request_id
+        if not self._kv_pool_rebalance or rid not in self.kv_cache_map:
+            self.free_resources(request)
+            return
+        was_excluded = self.impl.is_stats_excluded(rid)
+        self.impl.mark_stats_excluded(rid)
+        try:
+            self.free_resources(request)
+        except BaseException:
+            # Kept, or gone with a close() that raised: either way the request's
+            # next cache under this id must be sampled.
+            if not was_excluded:
+                self.impl.clear_stats_excluded(rid)
+            raise
+
     def free_resources(self, request: LlmRequest, pin_on_release: bool = False):
         # A request awaiting preemption can still be cancelled or fail while
         # its saves drain, and a dead entry here would block every later
@@ -10070,6 +10245,8 @@ class KVCacheManagerV2(BaseResourceManager):
             self._waiter_snapshot_points.pop(request.py_request_id, None)
         self._allocated_draft_lens.pop(request.py_request_id, None)
         self._inflight_draft_lens.pop(request.py_request_id, None)
+        if self._keep_growth_block:
+            self._kept_growth_slack.pop(request.py_request_id, None)
         self._request_stats_enabled_ids.discard(request.py_request_id)
         # The next owner of these pages fills them again; keeping the set would
         # both leak and let a recycled page skip its fill.
@@ -11109,11 +11286,14 @@ class KVCacheManagerV2(BaseResourceManager):
             # Reclaim every reserved slot that was not occupied by an accepted
             # draft token.
             rewind_len = max(allocated_draft_slots - accepted_draft_len, 0)
-            new_capacity = (
-                None
-                if req.state in (LlmRequestState.GENERATION_COMPLETE, LlmRequestState.CONTEXT_INIT)
-                else kv_cache.capacity - rewind_len
-            )
+            if req.state in (LlmRequestState.GENERATION_COMPLETE, LlmRequestState.CONTEXT_INIT):
+                new_capacity = None
+            elif self._keep_growth_block and not self.kv_compression_manages_history:
+                new_capacity = self._kept_generation_update(
+                    req.py_request_id, kv_cache.capacity, rewind_len, allocated_draft_slots
+                )
+            else:
+                new_capacity = kv_cache.capacity - rewind_len
             history_length = self._generation_history_length(req)
             success = kv_cache.resize(new_capacity, history_length)
             if not success:
@@ -11127,6 +11307,26 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._after_shrink(req.py_request_id, kv_cache)
             self._allocated_draft_lens.pop(req.py_request_id, None)
             self.try_commit_generation_blocks(req)
+
+    def keep_growth_blocks(self) -> None:
+        """Keep a decoding request's growth block across a draft shrink (``_kept_generation_capacity``),
+        except in a draft pool, under helix or under attention DP. Call before any request runs."""
+        self._keep_growth_block = (
+            not self.is_draft and not self._has_cp_helix and not self.mapping.enable_attention_dp
+        )
+
+    def _kept_generation_update(
+        self, request_id: int, capacity: int, rewind_len: int, draft_slots: int
+    ) -> int:
+        """The capacity a generation update shrinks to when it keeps its growth block (see
+        ``_kept_generation_capacity``); records the slack it keeps, gives back the previous one."""
+        rewind = rewind_len + self._kept_growth_slack.pop(request_id, 0)
+        # The next growth takes the width of the latest allocation.
+        growth = 1 + self._allocated_draft_lens.get(request_id, draft_slots)
+        new_capacity = _kept_generation_capacity(capacity, rewind, growth, self.tokens_per_block)
+        if new_capacity > capacity - rewind:
+            self._kept_growth_slack[request_id] = new_capacity - (capacity - rewind)
+        return new_capacity
 
     def copy_batch_block_offsets(
         self,

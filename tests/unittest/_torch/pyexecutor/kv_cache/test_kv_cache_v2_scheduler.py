@@ -528,6 +528,10 @@ def make_kv_cache_manager(
     # Default: no request contributes a full new block, so the prefix-aware
     # skip never fires and tests that don't care about it are unaffected.
     mgr.probe_first_new_block_key.side_effect = first_new_block_fn or (lambda req: None)
+    # The real free_unadmitted only adds the stats-exclusion mark around
+    # free_resources (covered by the free_unadmitted tests below); keep the frees
+    # visible to the assertions on free_resources.
+    mgr.free_unadmitted.side_effect = lambda req: mgr.free_resources(req)
     mgr.can_share_inflight_prefix = False
     mgr.kv_cache_map = _KVCacheMap()
     mgr.prepare_context.side_effect = prepare_context_fn or (lambda req, reuse_limit=None: True)
@@ -937,8 +941,8 @@ class TestInflightPrefixWait:
         reqs = [owner, self.make_request(1)]
         for _ in range(2):
             sched.schedule_request(reqs, {owner.request_id})
-        with pytest.raises(RuntimeError, match="V2 scheduler deadlock"):
-            sched.schedule_request(reqs, {owner.request_id})
+        out = sched.schedule_request(reqs, {owner.request_id})
+        assert ids(out.failed_requests) == [1]
 
     def test_pipeline_ranks_agree_on_each_wait_through_its_expiry(self):
         """Under attention DP with pipeline parallelism, the first PP rank of
@@ -2818,7 +2822,7 @@ class TestDeadlockDetection:
     burns a job's whole wall clock.
     """
 
-    def test_raises_after_repeated_stalls_with_context_candidates(self):
+    def test_fails_requests_after_repeated_stalls_with_context_candidates(self):
         """A prefill-only worker has no generation requests to count."""
         mgr = make_kv_cache_manager(
             resize_context_fn=lambda req, n: False,
@@ -2830,10 +2834,10 @@ class TestDeadlockDetection:
 
         for _ in range(2):
             sched.schedule_request(reqs, set())
-        with pytest.raises(RuntimeError, match="V2 scheduler deadlock"):
-            sched.schedule_request(reqs, set())
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.failed_requests) == [req.py_request_id for req in reqs]
 
-    def test_raises_after_repeated_stalls_with_generation_candidates(self):
+    def test_fails_requests_after_repeated_stalls_with_generation_candidates(self):
         mgr = make_kv_cache_manager(try_allocate_generation_fn=lambda req: False, can_evict=True)
         sched = make_scheduler(mgr, max_num_tokens=100)
         sched._DEADLOCK_STALL_ITERS = 3
@@ -2843,8 +2847,51 @@ class TestDeadlockDetection:
 
         for _ in range(3):
             sched.schedule_request(reqs, set())
-        with pytest.raises(RuntimeError, match="V2 scheduler deadlock"):
-            sched.schedule_request(reqs, set())
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.failed_requests) == [req.py_request_id for req in reqs]
+
+    def test_two_context_init_failures_do_not_poison_the_next_request(self):
+        mgr = make_kv_cache_manager(
+            resize_context_fn=lambda req, n: req.py_request_id == 2,
+            has_cache_tier_below_gpu=False,
+        )
+        sched = make_scheduler(mgr, max_num_tokens=1000)
+        sched._DEADLOCK_STALL_ITERS = 2
+        blocked = [make_ctx_request(0, 100), make_ctx_request(1, 100)]
+        assert sched.schedule_request(blocked, set()).failed_requests == []
+        assert ids(sched.schedule_request(blocked, set()).failed_requests) == [1]
+        # One victim per window; the older context retains its opportunity.
+        assert sched.schedule_request(blocked[:1], set()).failed_requests == []
+        assert ids(sched.schedule_request(blocked[:1], set()).failed_requests) == [0]
+        healthy = make_ctx_request(2, 100)
+        out = sched.schedule_request([healthy], set())
+        assert ids(out.context_requests) == [2]
+        assert out.failed_requests == []
+
+    def test_starved_contexts_remain_candidates_and_only_newest_holder_fails(self):
+        mgr = make_kv_cache_manager(
+            resize_context_fn=lambda req, n: False, has_cache_tier_below_gpu=False
+        )
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=1000,
+            ctx_chunk_config=(None, 16),
+            context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+            context_starvation_iterations=1,
+            enable_recompute_pause=False,
+        )
+        sched._DEADLOCK_STALL_ITERS = 4
+        older = make_ctx_request(0, 100, prompt_len=116, is_first_context_chunk=False)
+        newest = make_ctx_request(1, 100, prompt_len=116, is_first_context_chunk=False)
+        # These are partial prefills with KV already owned. A fresh arrival
+        # must not be sacrificed while these page holders remain stranded.
+        older.context_current_position = newest.context_current_position = 16
+        fresh = make_ctx_request(2, 100)
+        reqs = [older, newest, fresh]
+        for _ in range(3):
+            assert sched.schedule_request(reqs, set()).failed_requests == []
+        assert older.py_ctx_sched_since_iter is not None
+        assert ids(sched.schedule_request(reqs, set()).failed_requests) == [1]
 
     def test_transient_stall_does_not_raise(self):
         """One bad iteration is normal; the counter has to reset."""
@@ -2926,8 +2973,8 @@ class TestDeadlockDetection:
         # full, so the stall is now the scheduler's to report.
         for _ in range(sched._DEADLOCK_STALL_ITERS - 1):
             sched.schedule_request([blocked], set())
-        with pytest.raises(RuntimeError, match="V2 scheduler deadlock"):
-            sched.schedule_request([blocked], set())
+        out = sched.schedule_request([blocked], set())
+        assert ids(out.failed_requests) == [blocked.py_request_id]
 
     def test_inflight_send_that_left_active_list_is_not_a_deadlock(self):
         """A sender off the active list but still in flight is not a deadlock.
@@ -2997,8 +3044,24 @@ class TestDeadlockDetection:
 
         for _ in range(sched._DEADLOCK_STALL_ITERS - 1):
             sched.schedule_request([blocked], set())
-        with pytest.raises(RuntimeError, match="V2 scheduler deadlock"):
-            sched.schedule_request([blocked], set())
+        out = sched.schedule_request([blocked], set())
+        assert ids(out.failed_requests) == [blocked.py_request_id]
+
+    def test_filtered_held_receive_prevents_false_capacity_failures(self):
+        mgr = make_kv_cache_manager(
+            resize_context_fn=lambda req, n: False, has_cache_tier_below_gpu=False
+        )
+        sched = make_scheduler(mgr, max_num_tokens=1000)
+        sched._DEADLOCK_STALL_ITERS = 3
+        held = {7}
+        sched.set_retiring_gen_receives_probe(lambda: bool(held))
+        blocked = make_ctx_request(0, 100, is_first_context_chunk=False)
+        for _ in range(6):
+            assert sched.schedule_request([blocked], set()).failed_requests == []
+        held.clear()
+        for _ in range(2):
+            assert sched.schedule_request([blocked], set()).failed_requests == []
+        assert ids(sched.schedule_request([blocked], set()).failed_requests) == [0]
 
     @pytest.mark.parametrize("pages_available_after_retirement", [False, True])
     def test_cancelled_receive_holds_pages_only_until_retirement(
@@ -3036,8 +3099,8 @@ class TestDeadlockDetection:
             with patch(
                 "tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2.logger.warning"
             ) as warning:
-                with pytest.raises(RuntimeError, match="V2 scheduler deadlock"):
-                    sched.schedule_request([blocked], set())
+                out = sched.schedule_request([blocked], set())
+                assert ids(out.failed_requests) == [blocked.py_request_id]
             warning.assert_called_once()
             assert "local_retiring_gen_receives=False" in warning.call_args.args[0]
 
@@ -3100,6 +3163,26 @@ class TestPEFT:
             engine.active_requests.remove(held)
         batch, _, _ = engine._schedule()
         assert ids(batch.context_requests) == [2, 1]
+
+    @pytest.mark.parametrize("resident", [False, True])
+    @pytest.mark.parametrize("transfer_held", [False, True])
+    def test_inflight_transfer_only_claims_device_resident_adapter(self, resident, transfer_held):
+        peft = make_peft_cache_manager(max_device_pages=1, pages_per_task=1)
+        peft.is_task_cached_device = lambda task_id: resident and task_id == 10
+        sched = make_scheduler(make_kv_cache_manager(), peft_cache_manager=peft)
+        held = (
+            make_ctx_request(0, 100, is_first_context_chunk=False, lora_task_id=10)
+            if resident
+            else make_disagg_request(0, lora_task_id=10)
+        )
+        other = make_ctx_request(1, 100, lora_task_id=20)
+        if transfer_held:
+            sched.set_transfer_held_requests([held])
+            out = sched.schedule_request([other], set())
+        else:
+            out = sched.schedule_request([held, other], {held.request_id})
+        assert ids(out.context_requests) == ([] if resident else [1])
+        assert out.fitting_disagg_gen_init_requests == []
 
     def test_no_peft_manager(self):
         mgr = make_kv_cache_manager()
@@ -6500,3 +6583,285 @@ class TestDisaggAdmitBeforeAlloc:
         base, gated = self._both(64, reqs)
         assert ids(base.out.generation_requests) == ids(gated.out.generation_requests) == [2, 4]
         assert gated.admitted == [0] and gated.allocated == [0, 1]
+
+
+# --------------------------------------------------------------------------- #
+# Aborted admissions do not feed the pool-ratio auto-tuner (free_unadmitted).
+#
+# The tuner samples a KvCache when it closes, unless its id is stats-excluded
+# (kvCache.cpp, close()). Sampled, every retry of a waiting long prompt adds the
+# aborted attempt's small capacity to the averages, which can shrink the target
+# for exactly the pools that prompt waits for. These tests run the real
+# free_unadmitted / free_resources / _remove_kv_cache teardown on a mock cache
+# whose close() records whether the tuner would have sampled it.
+# --------------------------------------------------------------------------- #
+
+
+class _StatsExclusion:
+    """The stats-exclusion set of the native KVCacheManager."""
+
+    def __init__(self) -> None:
+        self.excluded: set[int] = set()
+        self.marks: list[int] = []
+
+    def mark_stats_excluded(self, request_id: int) -> None:
+        self.marks.append(request_id)
+        self.excluded.add(request_id)
+
+    def clear_stats_excluded(self, request_id: int | None) -> None:
+        self.excluded.discard(request_id)
+
+    def is_stats_excluded(self, request_id: int | None) -> bool:
+        return request_id in self.excluded
+
+
+class _Closes:
+    """Which caches' close() fed the tuner (sampled) and which were stats-excluded."""
+
+    def __init__(self) -> None:
+        self.sampled: list[int] = []
+        self.unsampled: list[int] = []
+
+
+def _give_cache(manager: KVCacheManagerV2, request_id: int, closes: _Closes) -> Mock:
+    cache = Mock(beam_width=1)
+    cache.close.side_effect = lambda: (
+        closes.unsampled if manager.impl.is_stats_excluded(request_id) else closes.sampled
+    ).append(request_id)
+    manager.kv_cache_map[request_id] = cache
+    return cache
+
+
+def _tuned_manager(
+    request_id: int, closes: _Closes, *, rebalance: bool = True, is_draft: bool = False
+) -> KVCacheManagerV2:
+    """A real-teardown manager (see _manager_for_release) with pool rebalancing on."""
+    manager, _ = _manager_for_release(request_id, is_draft)
+    manager.impl = _StatsExclusion()
+    manager._kv_pool_rebalance = rebalance
+    _give_cache(manager, request_id, closes)
+    return manager
+
+
+def _context_request(request_id: int, first_chunk: bool = True) -> Mock:
+    return Mock(
+        py_request_id=request_id,
+        is_first_context_chunk=first_chunk,
+        is_generation_only_request=False,
+        is_dummy=False,
+    )
+
+
+def _release_scheduler(target, draft=None, cross=None):
+    """A KVCacheV2Scheduler with only what the admission/release paths read."""
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+
+    sched = object.__new__(KVCacheV2Scheduler)
+    sched.kv_cache_manager = target
+    sched.draft_kv_cache_manager = draft
+    sched.cross_kv_cache_manager = cross
+    sched._joint_draft_manager = draft
+    sched.tokens_per_block = 32
+    sched.chunking_enabled = False
+    sched._ctx_shortest_first = False
+    return sched
+
+
+@pytest.fixture
+def rewinds(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
+    from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2
+    from tensorrt_llm._torch.pyexecutor.scheduler import scheduler_v2
+
+    calls: list[tuple[int, int]] = []
+
+    def record(req, tokens_per_block: int) -> None:
+        calls.append((req.py_request_id, tokens_per_block))
+
+    monkeypatch.setattr(scheduler_v2, "rewind_context_after_cache_drop", record)
+    monkeypatch.setattr(kv_cache_manager_v2, "rewind_context_after_cache_drop", record)
+    return calls
+
+
+class TestFreeUnadmitted:
+    def test_closes_unsampled_and_clears_the_mark(self) -> None:
+        closes = _Closes()
+        manager = _tuned_manager(7, closes)
+
+        manager.free_unadmitted(_context_request(7))
+
+        assert closes.unsampled == [7] and closes.sampled == []
+        assert 7 not in manager.kv_cache_map
+        assert not manager.impl.is_stats_excluded(7), "the mark must not outlive the cache"
+
+    def test_without_rebalancing_it_is_free_resources(self) -> None:
+        closes = _Closes()
+        manager = _tuned_manager(7, closes, rebalance=False)
+
+        manager.free_unadmitted(_context_request(7))
+
+        assert closes.sampled == [7] and manager.impl.marks == []
+        assert 7 not in manager.kv_cache_map
+
+    def test_failed_free_keeps_the_cache_sampled(self) -> None:
+        closes = _Closes()
+        manager = _tuned_manager(9, closes)
+        manager.kv_connector_manager = Mock()
+        manager.kv_connector_manager.has_pending_load.return_value = True
+
+        with pytest.raises(RuntimeError, match="loading"):
+            manager.free_unadmitted(_context_request(9))
+
+        assert 9 in manager.kv_cache_map
+        assert not manager.impl.is_stats_excluded(9), "a kept cache's real close must be sampled"
+
+    def test_failed_free_keeps_a_preexisting_mark(self) -> None:
+        closes = _Closes()
+        manager = _tuned_manager(9, closes)
+        manager.impl.mark_stats_excluded(9)  # e.g. a dummy request
+        manager.kv_connector_manager = Mock()
+        manager.kv_connector_manager.has_pending_load.return_value = True
+
+        with pytest.raises(RuntimeError):
+            manager.free_unadmitted(_context_request(9))
+
+        assert manager.impl.is_stats_excluded(9)
+
+    def test_readmitted_request_is_sampled_at_completion(self) -> None:
+        """Only the aborted attempt is excluded; the same request's real close is sampled."""
+        closes = _Closes()
+        manager = _tuned_manager(5, closes)
+        manager.free_unadmitted(_context_request(5))
+        _give_cache(manager, 5, closes)  # admitted on a later iteration
+
+        manager.free_resources(_finished_request(5, generation_only=False))
+
+        assert closes.unsampled == [5] and closes.sampled == [5]
+
+    def test_reverted_context_drop_is_unsampled(self, rewinds: list[tuple[int, int]]) -> None:
+        """revert_allocate_context drops a cache it cannot shrink; the request replays."""
+        closes = _Closes()
+        manager = _tuned_manager(4, closes)
+        cache = manager.kv_cache_map[4]
+        cache.is_active = True
+        cache.capacity = 20
+        cache.history_length = 15
+        manager.tokens_per_block = 32
+        req = _context_request(4, first_chunk=False)
+        req.py_ctx_pre_resize_cap = 10
+
+        assert manager.revert_allocate_context(req) is False
+
+        assert closes.unsampled == [4] and closes.sampled == []
+        assert rewinds == [(4, 32)]
+
+
+class TestReleaseContextAdmission:
+    @pytest.mark.parametrize("with_draft", [False, True])
+    def test_closes_every_pool_unsampled(
+        self, rewinds: list[tuple[int, int]], with_draft: bool
+    ) -> None:
+        closes = _Closes()
+        target = _tuned_manager(7, closes)
+        draft = _tuned_manager(7, closes, is_draft=True) if with_draft else None
+        cross, _ = _manager_for_release(99)  # holds no cache for request 7
+        sched = _release_scheduler(target, draft, cross)
+
+        sched.release_context_admission(_context_request(7))
+
+        assert closes.unsampled == ([7, 7] if with_draft else [7]) and closes.sampled == []
+        assert cross.kv_cache_map.keys() == {99}
+        cross.impl.mark_stats_excluded.assert_not_called()
+        assert rewinds == [(7, 32)]
+
+    def test_second_pool_failing_leaves_the_first_freed_and_no_mark(
+        self, rewinds: list[tuple[int, int]]
+    ) -> None:
+        closes = _Closes()
+        target = _tuned_manager(8, closes)
+        draft = _tuned_manager(8, closes, is_draft=True)
+        draft.free_resources = Mock(side_effect=RuntimeError("draft pool busy"))
+        sched = _release_scheduler(target, draft)
+
+        with pytest.raises(RuntimeError, match="draft pool busy"):
+            sched.release_context_admission(_context_request(8))
+
+        assert closes.unsampled == [8] and 8 not in target.kv_cache_map
+        assert 8 in draft.kv_cache_map and not draft.impl.is_stats_excluded(8)
+        assert rewinds == []
+
+    @pytest.mark.parametrize(
+        "action, first_chunk, released",
+        [
+            (ScheduleAction.SKIP, True, True),  # failed first-chunk admission
+            (ScheduleAction.STOP, True, True),
+            (ScheduleAction.SCHEDULED, True, False),  # admitted: cache kept
+            (ScheduleAction.SKIP, False, False),  # later chunk: not released here
+        ],
+    )
+    def test_try_schedule_context_releases_failed_first_admission(
+        self,
+        rewinds: list[tuple[int, int]],
+        monkeypatch: pytest.MonkeyPatch,
+        action: ScheduleAction,
+        first_chunk: bool,
+        released: bool,
+    ) -> None:
+        from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+
+        closes = _Closes()
+        target = _tuned_manager(11, closes)
+        sched = _release_scheduler(target)
+        monkeypatch.setattr(
+            KVCacheV2Scheduler,
+            "_try_schedule_context_full",
+            lambda self, req, budget, preempt: (action, 0, False),
+        )
+
+        result = sched._try_schedule_context(
+            _context_request(11, first_chunk), budget=None, preempt_for_pages=lambda r: False
+        )
+
+        assert result[0] is action
+        if released:
+            assert closes.unsampled == [11] and closes.sampled == [] and rewinds == [(11, 32)]
+        else:
+            assert 11 in target.kv_cache_map and closes.unsampled == [] and rewinds == []
+
+
+class TestJointPairAdmission:
+    """One-model MTP/Eagle3: a paired claim one pool refuses frees both caches unsampled."""
+
+    def _pair(self, closes: _Closes, *, target_reuse, draft_reuse):
+        target = _tuned_manager(3, closes)
+        draft = _tuned_manager(3, closes, is_draft=True)
+        target.kv_cache_map.clear()
+        draft.kv_cache_map.clear()
+
+        def claim(manager, reuse):
+            def prepare_context_cache(req, reuse_limit=None):
+                # The claim creates the reuse-matched cache even when it then refuses.
+                _give_cache(manager, req.py_request_id, closes)
+                return reuse
+
+            return prepare_context_cache
+
+        target.prepare_context_cache = claim(target, target_reuse)
+        draft.prepare_context_cache = claim(draft, draft_reuse)
+        sched = _release_scheduler(target, draft)
+        sched._reuse_claim_limit = lambda req: None
+        return sched, target, draft
+
+    @pytest.mark.parametrize(
+        "target_reuse, draft_reuse", [(None, 0), (0, None)], ids=["target_refuses", "draft_refuses"]
+    )
+    def test_refused_claim_is_unsampled(self, target_reuse, draft_reuse) -> None:
+        closes = _Closes()
+        sched, target, draft = self._pair(
+            closes, target_reuse=target_reuse, draft_reuse=draft_reuse
+        )
+
+        assert sched._prepare_context_pair(_context_request(3)) is False
+
+        assert closes.sampled == []
+        assert closes.unsampled, "the refused admission held a cache"
+        assert not target.kv_cache_map and not draft.kv_cache_map
