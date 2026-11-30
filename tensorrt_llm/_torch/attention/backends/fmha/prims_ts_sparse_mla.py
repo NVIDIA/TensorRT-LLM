@@ -68,7 +68,7 @@ from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, get_sm_v
 from tensorrt_llm.logger import logger
 
 from .interface import Fmha
-from .utils import MAX_KV_POOL_INDEX, get_kv_pool_growth_bound_bytes
+from .utils import MAX_KV_POOL_INDEX, get_current_kv_pool_growth_bound_bytes
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.prims_ts.mla_decode import (
@@ -513,7 +513,7 @@ class PrimsTSSparseMlaFmha(Fmha):
             max_offset_rows = max(max_offset_rows, offset // row_bytes)
             max_span_rows = max(max_span_rows, span_rows)
         if row_bytes:
-            growth_rows = get_kv_pool_growth_bound_bytes(torch.cuda.current_device()) // row_bytes
+            growth_rows = get_current_kv_pool_growth_bound_bytes() // row_bytes
             stable_rows = max_offset_rows + max_span_rows + growth_rows
             total_rows = min(MAX_KV_POOL_INDEX, max(total_rows, stable_rows))
         view = convert_to_torch_tensor(

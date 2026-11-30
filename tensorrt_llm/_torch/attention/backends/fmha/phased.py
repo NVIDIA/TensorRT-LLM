@@ -30,7 +30,7 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._utils import get_sm_version
 
 from .interface import Fmha
-from .utils import MAX_KV_POOL_INDEX, get_kv_pool_growth_bound_bytes
+from .utils import MAX_KV_POOL_INDEX, get_current_kv_pool_growth_bound_bytes
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import (
@@ -190,7 +190,7 @@ class PhasedFmha(Fmha):
             impl = kv_cache_manager.impl
             current = int(impl.get_page_index_upper_bound(local_layer_idx, Role.KEY))
             stride = int(impl.get_page_stride(local_layer_idx, Role.KEY))
-            stable = get_kv_pool_growth_bound_bytes(torch.cuda.current_device()) // stride
+            stable = get_current_kv_pool_growth_bound_bytes() // stride
             upper_bound = max(current, stable)
             if kv_cache_manager._use_per_layer_page_tables:
                 # Per-layer tables include the layer offset and address the pool root.

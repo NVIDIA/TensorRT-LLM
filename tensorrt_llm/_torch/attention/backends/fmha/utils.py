@@ -200,6 +200,11 @@ def get_kv_pool_growth_bound_bytes(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).total_memory + (1 << 30)
 
 
+def get_current_kv_pool_growth_bound_bytes() -> int:
+    """``get_kv_pool_growth_bound_bytes`` for the current CUDA device."""
+    return get_kv_pool_growth_bound_bytes(torch.cuda.current_device())
+
+
 def get_bmm1_scale(attn: "TrtllmAttention") -> float:
     return 1.0 / (math.sqrt(attn.head_dim) * attn.q_scaling)
 
