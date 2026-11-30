@@ -873,13 +873,18 @@ def test_write_unverifiable_report_empty(mod, tmp_path):
         ("full:GB200/test_unittests.py", True),
         ("./test_unittests.py::test_custom", True),
         ("sub/test_unittests.py::test_custom", False),
-        ("unittest/_torch/multi_gpu/test_csa2_tensor_parallel.py", False),
+        ("unittest/_torch/multi_gpu/test_engram_sharding.py", False),
         ("# note about test_unittests.py", False),
         ("accuracy/test_other.py::test_unittests", False),
     ],
 )
 def test_is_direct_unittest_wrapper_entry(mod, line, expected):
     assert mod._is_direct_unittest_wrapper_entry(line) is expected
+
+
+@pytest.mark.parametrize("line", ['- ""', '- "   "', "- ''", "- '   '", "- "])
+def test_parse_test_entry_ignores_empty_quoted_list_scalars(mod, line):
+    assert mod.parse_test_entry(line) is None
 
 
 def test_validate_rejects_direct_unittest_wrapper_entries_and_extra_tests(mod, tmp_path):
@@ -930,7 +935,7 @@ def test_validate_rejects_bare_unittest_wrapper_entries(mod, tmp_path):
         "l0_sample:\n"
         "- condition: {}\n"
         "  tests:\n"
-        "  - unittest/_torch/multi_gpu/test_csa2_tensor_parallel.py\n"
+        "  - unittest/_torch/multi_gpu/test_engram_sharding.py\n"
         "  - test_unittests.py\n",
         encoding="utf-8",
     )
@@ -983,7 +988,7 @@ def test_validate_rejects_bare_unittest_wrapper_entries(mod, tmp_path):
         "l0_sample:\n"
         "- condition: {}\n"
         "  tests:\n"
-        "  - unittest/_torch/multi_gpu/test_csa2_tensor_parallel.py\n",
+        "  - unittest/_torch/multi_gpu/test_engram_sharding.py\n",
         encoding="utf-8",
     )
     errors, _, _, _ = mod.validate_test_lists(lists_dir, base)

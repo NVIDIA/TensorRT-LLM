@@ -1650,6 +1650,122 @@ def test_packed_output_inverse_rope_module_and_graph(
     torch.cuda.synchronize()
 
 
+@skip_pre_blackwell
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("quantization", ["bf16", "mxfp8"])
+@torch.inference_mode()
+def test_two_rank_module_projection_parity(monkeypatch, quantization):
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import CSA2CacheManager
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout
+    from tensorrt_llm._torch.metadata import KVCacheParams
+    from tensorrt_llm._torch.nccl_window_tensor_scope import nccl_window_tensor_scope
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+    from tensorrt_llm._utils import mpi_rank, mpi_world_size
+    from tensorrt_llm.bindings import DataType, SamplingConfig
+    from tensorrt_llm.bindings.internal.batch_manager import CacheType
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+    from tensorrt_llm.mapping import Mapping
+
+    if mpi_world_size() != 2:
+        pytest.skip("Requires exactly two MPI ranks, each bound to its own GPU")
+    torch.manual_seed(951)
+    layout = CSA2Layout((1,), (0,), (0,), index_topk=32, window_size=4)
+    tp_mapping = Mapping(world_size=2, rank=mpi_rank(), tp_size=2)
+    model, checkpoint = _native_model(
+        layout=layout,
+        attention_heads=16,
+        num_groups=4,
+        mapping=tp_mapping,
+        projection_quantization=quantization,
+    )
+    reference, _ = _native_model(
+        layout=layout,
+        attention_heads=16,
+        num_groups=4,
+        mapping=Mapping(),
+        projection_quantization=quantization,
+    )
+    reference.load_hf_weights(checkpoint)
+    assert model.wq_b.out_features * 2 == reference.wq_b.out_features
+    assert model.o_b_proj.in_features * 2 == reference.o_b_proj.in_features
+    assert model.o_b_proj.all_reduce is not None
+    reductions = []
+    native_reduce = model.o_b_proj.all_reduce.forward
+
+    def observe_reduction(*args, **kwargs):
+        reductions.append(args[0].shape)
+        return native_reduce(*args, **kwargs)
+
+    monkeypatch.setattr(model.o_b_proj.all_reduce, "forward", observe_reduction)
+    generator = torch.Generator(device="cuda").manual_seed(952)
+    hidden = torch.randn(3, 128, device="cuda", dtype=torch.bfloat16, generator=generator)
+    resources = []
+
+    def fresh_metadata(mapping):
+        manager = CSA2CacheManager(
+            KvCacheConfig(
+                enable_block_reuse=False,
+                max_gpu_total_bytes=128 << 20,
+                enable_swa_scratch_reuse=True,
+                dtype="fp8",
+            ),
+            CacheType.SELFKONLY,
+            num_layers=1,
+            tokens_per_block=128,
+            max_seq_len=128,
+            max_batch_size=1,
+            max_input_len=3,
+            max_num_tokens=3,
+            mapping=mapping,
+            dtype=DataType.BF16,
+            vocab_size=128,
+            layout=layout,
+        )
+        assert not manager._encoder_replay_enabled
+        request = LlmRequest(
+            request_id=953,
+            max_new_tokens=1,
+            input_tokens=[1, 2, 3],
+            sampling_config=SamplingConfig(),
+            is_streaming=False,
+        )
+        resources.append((manager, request))
+        assert manager.prepare_context(request)
+        assert manager.resize_context(request, request.context_chunk_size)
+        manager._stream.synchronize()
+        metadata = CSA2TrtllmMetadata(
+            max_num_requests=1, max_num_tokens=3, kv_cache_manager=manager
+        )
+        metadata.request_ids = [request.py_request_id]
+        metadata.seq_lens = torch.tensor([3], dtype=torch.int32, device="cpu")
+        metadata.num_contexts = 1
+        metadata.prompt_lens = [3]
+        metadata.kv_cache_params = KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[0])
+        metadata.prepare()
+        return metadata
+
+    try:
+        tp_metadata = fresh_metadata(tp_mapping)
+        reference_metadata = fresh_metadata(Mapping())
+        # The eager TP=2 O-B all-reduce may return an NCCL window tensor, whose
+        # lease must end at a scope rather than at its tensor destructor.
+        with nccl_window_tensor_scope(hidden):
+            # Both ranks execute both calls, including any shared startup/tuning
+            # collectives. The reference has replicated heads and no TP reduction.
+            actual = model(hidden, tp_metadata.csa2_positions, tp_metadata)
+            expected = reference(hidden, reference_metadata.csa2_positions, reference_metadata)
+            torch.cuda.synchronize()
+            assert reductions == [torch.Size([3, 128])]
+            # Each TP shard rounds its O-B accumulation to BF16 before summation;
+            # the reference rounds once after a full-width accumulation.
+            torch.testing.assert_close(actual, expected, atol=0.04, rtol=0.04)
+    finally:
+        for manager, request in resources:
+            manager.free_resources(request)
+            manager.shutdown()
+
+
 @pytest.fixture
 def replay_module_factory():
     from tensorrt_llm._torch.attention.backends.interface import (
@@ -2023,6 +2139,31 @@ def test_bounded_replay_full_module_graph_changes_hit_position(replay_module_fac
         torch.testing.assert_close(
             read_index_rows(manager.get_index_pages(0), slots), old_index, atol=0, rtol=0
         )
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("strategy", [None, "NCCL"], ids=["default-auto", "explicit-nccl"])
+def test_tp_output_projection_uses_requested_allreduce_strategy(strategy):
+    from tensorrt_llm._torch.distributed import AllReduceStrategy
+    from tensorrt_llm._utils import mpi_rank, mpi_world_size
+    from tensorrt_llm.mapping import Mapping
+
+    if mpi_world_size() != 2:
+        pytest.skip("Requires two MPI ranks")
+    torch.cuda.set_device(mpi_rank())
+    requested = None if strategy is None else AllReduceStrategy.NCCL
+    model, _ = _native_model(
+        fused=False,
+        projection_quantization="bf16",
+        mapping=Mapping(world_size=2, rank=mpi_rank(), tp_size=2),
+        allreduce_strategy=requested,
+    )
+    assert model.o_b_proj.all_reduce is not None
+    assert model.o_b_proj.all_reduce.strategy == (
+        AllReduceStrategy.AUTO if requested is None else requested
+    )
+    assert not model.o_b_proj.use_fused_gemm_allreduce
 
 
 def test_checkpoint_owned_config_and_cache_factory():

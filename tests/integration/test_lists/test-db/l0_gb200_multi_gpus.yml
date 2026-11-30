@@ -46,7 +46,6 @@ l0_gb200_multi_gpus:
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_engram[world4-head-groups]
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_engram[world4-head-sharded-mxfp4]
   - unittest/_torch/misc/test_autotuner.py::test_rank_disagreeing_cache_does_not_deadlock
-  - unittest/_torch/multi_gpu/test_csa2_tensor_parallel.py
   # MegaMoE serving path, online expert placement and combine tactics on four ranks.
   - unittest/_torch/moe/test_megamoe_e2e.py
   - unittest/_torch/moe/test_moe_warmup_placement.py::test_megamoe_placement[mid]

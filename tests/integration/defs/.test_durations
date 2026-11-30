@@ -3020,8 +3020,6 @@
    "test_unittests.py::test_unittests_v2[unittest/_torch/multi_gpu/test_allreduce.py::test_minimax_allreduce_rms_odd_tokens]": 39.903633663366335,
    "unittest/_torch/multi_gpu/test_allreduce.py::test_nccl_symmetric_unregistered_small_input": 32.63984403669725,
    "test_unittests.py::test_unittests_v2[unittest/_torch/multi_gpu/test_allreduce.py::test_nccl_symmetric_unregistered_small_input]": 32.63984403669725,
-   "unittest/_torch/multi_gpu/test_csa2_tensor_parallel.py": 61.57578991596639,
-   "test_unittests.py::test_unittests_v2[unittest/_torch/multi_gpu/test_csa2_tensor_parallel.py]": 61.57578991596639,
    "unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_decoder_bounded_replay[world2]": 38.718041916167664,
    "test_unittests.py::test_unittests_v2[unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_decoder_bounded_replay[world2]]": 38.718041916167664,
    "unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_decoder_pass_graph[world2]": 66.75835384615384,

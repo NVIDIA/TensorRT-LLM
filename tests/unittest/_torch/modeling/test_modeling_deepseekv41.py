@@ -3114,6 +3114,31 @@ def test_v41_attention_topology_has_no_per_head_query_norm() -> None:
     assert not issubclass(DeepseekV41Attention, DeepseekV4Attention)
 
 
+@skip_pre_blackwell
+@pytest.mark.parametrize("strategy", ["AUTO", "NCCL"])
+def test_attention_adapter_preserves_model_allreduce_strategy(strategy):
+    from tensorrt_llm._torch.distributed import AllReduceStrategy
+    from tensorrt_llm._utils import mpi_rank, mpi_world_size
+
+    if mpi_world_size() != 2:
+        pytest.skip("Requires two MPI ranks")
+    torch.cuda.set_device(mpi_rank())
+    original, sparse = _tiny_v41_model_config()
+    requested = AllReduceStrategy.AUTO if strategy == "AUTO" else AllReduceStrategy.NCCL
+    config = ModelConfig(
+        pretrained_config=original.pretrained_config,
+        sparse_attention_config=sparse,
+        mapping=Mapping(world_size=2, rank=mpi_rank(), tp_size=2),
+        attn_backend="TRTLLM",
+        quant_config=original.quant_config,
+        allreduce_strategy=requested,
+    )
+    attention = DeepseekV41Attention(config, layer_idx=0)
+    assert attention.o_b_proj.all_reduce is not None
+    assert attention.o_b_proj.all_reduce.strategy == requested
+    assert not attention.o_b_proj.use_fused_gemm_allreduce
+
+
 def test_model_boundary_resets_routing_and_preserves_layer_guard(monkeypatch):
     """Test only the model boundary with real routing and a controlled body."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout
