@@ -251,10 +251,12 @@ also carry incomplete diagnostics; in that case the exit status is `2` and the
 JSON retains both findings.
 
 The wrapper runs the static mock scan with the installed `python3`. Discrepancies
-and incomplete checks appear in the combined JSON report. The
-`mock_interfaces.check_exit_code` field records the mock check status. Use
-`scripts/run_pyrefly.sh --strict` with file paths to fail on diagnostics or
-incomplete checks.
+and incomplete checks appear in the combined report, `pyrefly_final_report.json`
+by default. Review
+`mock_interfaces.counts` for result totals and `mock_interfaces.analysis_errors`
+for analysis failures. The `mock_interfaces.check_exit_code` field records the
+mock check status. Use `scripts/run_pyrefly.sh --strict` with file paths to fail
+on diagnostics or incomplete checks.
 
 ## Current analysis boundaries
 
@@ -262,29 +264,3 @@ The checker can verify explicit functions and classes and track simple instance
 setup. Unregistered mocks are outside its scope. Dynamic mocks, unresolved
 bases, generated interfaces, nonliteral defaults, and helper calls that can
 mutate tracked instances can leave a registration unverified.
-
-The CPU regression tests are in
-`tests/unittest/scripts/test_mock_interface_registrations.py`:
-
-```sh
-python3 -m pytest --noconftest -c /dev/null -o 'markers=cpu_only: CPU-only tests' \
-    tests/unittest/scripts/test_mock_interface_registrations.py -q
-```
-
-## Initial coverage on verify_mocks
-
-The first 15 test files were selected by the number of distinct patterns in
-`test_mocks_standins_inventory.html`, with evidence count breaking ties.
-Registrations cover selected callbacks, inherited stand-ins, and batch state;
-other doubles in those files are not automatically verified.
-
-Run all registered checks with:
-
-```bash
-python3 scripts/check_mock_interfaces.py --report mock_interface_report.json
-```
-
-Pre-commit runs the same scan in advisory mode when product or test Python
-files change. A successful advisory hook does not mean that every registration
-matched; inspect `mock_interfaces.counts` and `mock_interfaces.analysis_errors`
-in `pyrefly_final_report.json`.
