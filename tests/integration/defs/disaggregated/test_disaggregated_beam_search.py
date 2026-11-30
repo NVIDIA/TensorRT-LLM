@@ -207,6 +207,13 @@ def test_disaggregated_beam_search_v2(beam_width: int, enable_block_reuse: bool)
     # Keep the reference separate so both transfer peers begin with cold caches.
     with _worker(gpus[0], model, beam_width, enable_block_reuse, disaggregated=False) as aggregate:
         expected = [_generate(aggregate, prompt)[0] for prompt in prompts]
+        if enable_block_reuse:
+            for prompt, reference in zip(prompts, expected):
+                reused, cached_tokens, _ = _generate(aggregate, prompt)
+                assert cached_tokens >= _TOKENS_PER_BLOCK, (
+                    "Repeated aggregate request did not reuse KV"
+                )
+                assert reused == reference, "KV reuse changed the aggregated beam outputs"
     assert all(len(beams) == beam_width for beams in expected)
     assert all(len(beam) == _NEW_TOKENS for beams in expected for beam in beams)
 
