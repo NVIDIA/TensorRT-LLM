@@ -1525,8 +1525,10 @@ def _create_py_executor(
     if not skip_est:
         log_memory_usage("after loading weights")
 
+    profiling_model = getattr(model_engine.model, "_orig_mod",
+                              model_engine.model)
     estimation_scope = (allocation_scope(ExecutorMemoryType.MODEL_EXTRA)
-                        if isinstance(model_engine.model, MultimodalModelMixin)
+                        if isinstance(profiling_model, MultimodalModelMixin)
                         else nullcontext())
     with estimation_scope:
         estimating_kv_cache = kv_cache_creator.try_prepare_estimation()

@@ -23,7 +23,10 @@ import torch
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
+from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
+    MultimodalModelMixin,
+    make_multimodal_encoder_model_config,
+)
 from tensorrt_llm._torch.pyexecutor import py_executor_creator
 from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
@@ -40,6 +43,7 @@ from tensorrt_llm.llmapi.llm_args import (
     ContextChunkingPolicy,
     ExecutorMemoryType,
     MultimodalConfig,
+    SleepConfig,
     TorchLlmArgs,
 )
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -541,8 +545,27 @@ def test_total_py_executor_creation_metric_finishes_on_success_and_error(monkeyp
     }
 
 
-@pytest.mark.parametrize("failure_stage", ["manager", "executor"])
-def test_executor_startup_releases_encoder_profile_after_failure(monkeypatch, failure_stage):
+@pytest.mark.parametrize(
+    ("failure_stage", "compiled_encoder"),
+    [
+        pytest.param("manager", False, id="manager"),
+        pytest.param("executor", False, id="executor"),
+        pytest.param("manager", True, id="compiled_encoder_parallel"),
+    ],
+)
+def test_executor_startup_releases_encoder_profile_after_failure(
+    monkeypatch, failure_stage, compiled_encoder
+):
+    memory_scopes = []
+
+    @contextmanager
+    def record_memory_scope(stage, _restore_mode):
+        memory_scopes.append(stage)
+        try:
+            yield SimpleNamespace()
+        finally:
+            memory_scopes.pop()
+
     class InputProcessor:
         def get_mm_max_tokens_per_item(self, max_num_encoder_tokens=None):
             return {"image": 4}
@@ -553,6 +576,7 @@ def test_executor_startup_releases_encoder_profile_after_failure(monkeypatch, fa
     class Model(MultimodalModelMixin, torch.nn.Module):
         dtype = torch.float32
         mm_encoder = object()
+        supports_mm_encoder_data_parallel = True
 
         def __init__(self):
             super().__init__()
@@ -566,13 +590,26 @@ def test_executor_startup_releases_encoder_profile_after_failure(monkeypatch, fa
                     max_position_embeddings=128,
                 ),
                 attn_backend="TRTLLM",
-                multimodal_config=MultimodalConfig(encoder_cache_max_bytes=0),
+                multimodal_config=MultimodalConfig(
+                    encoder_cache_max_bytes=0,
+                    encoder_data_parallel_size=1 if compiled_encoder else None,
+                ),
             )
+            if compiled_encoder:
+                make_multimodal_encoder_model_config(self.model_config)
+            self.encoder_resident_tensor = None
+            self.encoder_tensor_scope = None
 
         def encode_multimodal_inputs(self, multimodal_params):
-            return torch.zeros((2, 128), dtype=self.dtype)
+            self.encoder_resident_tensor = torch.zeros((2, 128), dtype=self.dtype)
+            self.encoder_tensor_scope = memory_scopes[-1] if memory_scopes else None
+            return self.encoder_resident_tensor
 
     model = Model()
+    executor_model = torch.compile(model, backend="eager") if compiled_encoder else model
+    if compiled_encoder:
+        assert executor_model._orig_mod is model
+        assert not isinstance(executor_model, MultimodalModelMixin)
     llm_args = TorchLlmArgs(
         model="dummy",
         checkpoint_format="HF",
@@ -581,11 +618,13 @@ def test_executor_startup_releases_encoder_profile_after_failure(monkeypatch, fa
         max_seq_len=128,
         enable_chunked_prefill=False,
         disable_overlap_scheduler=True,
+        multimodal_config=model.model_config.multimodal_config,
+        sleep_config=SleepConfig(),
     )
 
     def create_model_engine(**kwargs):
         return SimpleNamespace(
-            model=model,
+            model=executor_model,
             input_processor=InputProcessor(),
             encoder_batch_size=2,
             encoder_max_num_tokens=8,
@@ -623,6 +662,7 @@ def test_executor_startup_releases_encoder_profile_after_failure(monkeypatch, fa
     monkeypatch.setattr(py_executor_creator, "_get_mapping", lambda mapping: mapping)
     monkeypatch.setattr(py_executor_creator.Distributed, "get", lambda mapping: SimpleNamespace())
     monkeypatch.setattr(py_executor_creator, "ModelEngine", create_model_engine)
+    monkeypatch.setattr(py_executor_creator, "virtual_memory_scope", record_memory_scope)
     monkeypatch.setattr(py_executor_creator, "get_calibrator", lambda: _DummyCalibrator())
     monkeypatch.setattr(py_executor_creator, "instantiate_sampler", lambda *args, **kwargs: None)
     monkeypatch.setattr(KvCacheCreator, "build_managers", build_managers)
@@ -653,6 +693,9 @@ def test_executor_startup_releases_encoder_profile_after_failure(monkeypatch, fa
     assert raised.value.__traceback__ is not None
     assert len(output_refs) == 1
     assert output_refs[0]() is None
+    assert isinstance(model.encoder_resident_tensor, torch.Tensor)
+    assert model.encoder_tensor_scope == ExecutorMemoryType.MODEL_EXTRA.value
+    assert memory_scopes == []
 
 
 @pytest.mark.parametrize("failing_step", [None, "synchronize", "release"])
