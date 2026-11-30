@@ -369,8 +369,11 @@ class FixedStochasticSchedule:
         ``sample - sigmas[i] * velocity``, mixed with noise drawn from ``generator``
         unless the next level is 0. Returns a new tensor in ``velocity``'s dtype and
         leaves ``sample`` unchanged. The arithmetic, its order and its precision are
-        those of ``FlowMatchEulerDiscreteScheduler.step`` with stochastic sampling,
-        which also draws the noise it multiplies by a next level of 0."""
+        those of ``FlowMatchEulerDiscreteScheduler.step`` with stochastic sampling.
+        That scheduler also draws noise for a next level of 0 and multiplies it by 0;
+        this step draws none, so the output is the same but ``generator`` advances one
+        draw less per schedule, and a caller that reuses it afterwards sees a different
+        stream than after that scheduler."""
         clean = sample.to(torch.float32, copy=True)
         clean.sub_(self.sigmas[i] * velocity)
         mix = self.mixes[i]
