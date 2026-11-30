@@ -3,9 +3,11 @@
 
 import copy
 import os
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import replace
-from typing import Any, Callable, Optional, Tuple
+from typing import Any, Callable, Iterator, Optional, Tuple
 
 import torch
 
@@ -39,10 +41,12 @@ from tensorrt_llm.quantization.utils.fp4_utils import float4_e2m1x2
 
 from ...llmapi.llm_args import CheckpointIOPolicy, LoadFormat
 from ..locality_domain.policy import LocalityDomainPolicy
+from ..memory.monitor import claims as monitor_claims
+from ..memory.monitor import names as monitor_names
 from ..mmap_utils import (page_cache_bytes, release_file_page_cache,
                           wait_for_page_migration_to_settle)
 from ..model_config import ModelConfig
-from ..modeling_v2 import modeling_v2_resolve_on_all_ranks
+from ..modeling_v2 import modeling_v2_resolve, modeling_v2_resolve_on_all_ranks
 from ..models import AutoModelForCausalLM
 from ..models.checkpoints import memory_init, model_hooks
 from ..models.checkpoints.base_weight_mapper import BaseWeightMapper
@@ -79,6 +83,7 @@ _VALID_KV_CACHE_DTYPES = ("fp8", "fp8_ds_mla", "nvfp4", "auto",
                           "mixed_nvfp4_fp8", "mixed_nvfp4_float16",
                           "mixed_nvfp4_bfloat16")
 _SHADOW_WEIGHT_LOAD_PLAN_ENV = "TRTLLM_SHADOW_WEIGHT_LOAD_PLAN"
+_WEIGHT_LOAD_THREADS_ENV = "TLLM_WEIGHT_LOAD_THREADS"
 
 # TorchLlmArgs fields that only the model classes listing them in
 # `model_specific_llm_args` implement.
@@ -394,6 +399,28 @@ def validate_encoder_decoder_tp_scope(model_config: ModelConfig) -> None:
             f"attn_backend='{model_config.attn_backend}'.")
 
 
+def release_localized_moe_weights(model: torch.nn.Module) -> None:
+    """Unmap every die-local MoE weight bank (MEGAMOE_UGPU_LAYOUT) under ``model``.
+
+    The banks are driver mappings outside PyTorch's allocator, so dropping the
+    model does not free them. Call only once no CUDA graph can replay them.
+    """
+    errors = []
+    for module in model.modules():
+        release = getattr(module, "release_ugpu_localized_weights", None)
+        if release is not None:
+            # Keep going: a module that fails must not strand the banks after it.
+            try:
+                release()
+            except Exception as error:  # noqa: BLE001 - re-raised below
+                errors.append(error)
+    for error in errors[1:]:
+        logger.error(
+            f"Releasing a localized MoE weight bank also failed: {error!r}")
+    if errors:
+        raise errors[0]
+
+
 def validate_lm_head_output_dtype(model: torch.nn.Module,
                                   requested_dtype: str) -> None:
     """Reject an explicit output dtype that the constructed LM heads ignore."""
@@ -634,6 +661,59 @@ def construct_checkpoint_loader(
         **extra_kwargs)
 
     return checkpoint_loader
+
+
+def _weight_load_num_threads() -> Optional[int]:
+    """Threads ``TLLM_WEIGHT_LOAD_THREADS`` asks for, capped at usable CPUs."""
+    value = os.environ.get(_WEIGHT_LOAD_THREADS_ENV)
+    if value is None or not value.strip():
+        return None
+    try:
+        requested = int(value)
+    except ValueError as error:
+        raise ConfigInputError(f"{_WEIGHT_LOAD_THREADS_ENV} must be a positive "
+                               f"integer, got {value!r}") from error
+    if requested <= 0:
+        raise ConfigInputError(f"{_WEIGHT_LOAD_THREADS_ENV} must be a positive "
+                               f"integer, got {value!r}")
+    try:
+        available = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        available = os.cpu_count() or 1
+    return min(requested, available)
+
+
+@contextmanager
+def _weight_load_threads(requested: Optional[int]) -> Iterator[None]:
+    """Run this thread's load on ``requested`` torch threads.
+
+    None keeps the process's count. Only raises; restores on exit and on error.
+    """
+    previous = torch.get_num_threads()
+    if requested is None or requested <= previous:
+        yield
+        return
+    # The native backend sets one count per process, once; a raise would stay.
+    if "ATen parallel backend: OpenMP" not in torch.__config__.parallel_info():
+        logger.warning(f"Ignoring {_WEIGHT_LOAD_THREADS_ENV}: only torch's "
+                       "OpenMP backend can restore the thread count")
+        yield
+        return
+    logger.info(f"Weight loading uses {requested} torch threads (was "
+                f"{previous}), as {_WEIGHT_LOAD_THREADS_ENV} asks")
+    try:
+        # The first call also sizes torch's pthreadpool for good; keep its size.
+        torch.set_num_threads(previous)
+        torch.set_num_threads(requested)
+        # New threads start from torch's process-wide count; set it back from
+        # another thread so this one keeps the raise and loader pools do not.
+        setter = threading.Thread(target=torch.set_num_threads,
+                                  args=(previous, ))
+        setter.start()
+        setter.join()
+        yield
+    finally:
+        torch.set_num_threads(previous)
 
 
 def _inspect_shadow_weight_load_plan(
@@ -890,7 +970,7 @@ def _load_checkpoint_into_model(
         # MX indicate weights to be preloaded successfully by returning
         # `weights` as empty. It does not yet support draft model.
         if (weights or is_draft_model
-                or not checkpoint_loader.is_weights_preloaded()):
+                or not mx_loading.is_mx_weights_preloaded(checkpoint_loader)):
             _copy_weights_into_model(
                 model_load_weights,
                 model_hooks.select_draft_weights(weights, key_prefixes),
@@ -902,7 +982,9 @@ def _load_checkpoint_into_model(
     # Take the policy after the weight session finished, which can turn
     # read-ahead into native I/O, and before a draft read with the same loader
     # resets it.
-    return checkpoint_io_policy_metadata(checkpoint_loader)
+    return checkpoint_io_policy_metadata(
+        checkpoint_loader,
+        weights_preloaded=mx_loading.is_mx_weights_preloaded(checkpoint_loader))
 
 
 def _copy_weights_into_model(model_load_weights: Callable[..., None],
@@ -983,7 +1065,7 @@ def load_model_from_auto_load_format(
         metrics=metrics)
     # Read before the draft load: an MX draft read without MX state resets
     # this flag.
-    weights_preloaded = checkpoint_loader.is_weights_preloaded()
+    weights_preloaded = mx_loading.is_mx_weights_preloaded(checkpoint_loader)
 
     # load separate draft weights
     if spec_config is not None and spec_config.needs_separate_draft_weights:
@@ -1121,6 +1203,9 @@ class ModelLoader:
     This class isolates model loading logic from the main execution engine.
     """
 
+    # Loaders built without __init__ keep the process's torch thread count.
+    _weight_load_num_threads: Optional[int] = None
+
     def __init__(self,
                  llm_args: TorchLlmArgs,
                  mapping: Mapping,
@@ -1156,6 +1241,7 @@ class ModelLoader:
         self.lora_config = lora_config
         self.model_weights_memory_tag = model_weights_memory_tag
         self.model_weights_restore_mode = model_weights_restore_mode
+        self._weight_load_num_threads = _weight_load_num_threads()
         self.weight_mapper = None
         self._weight_pool_proxy = None
         self._gms_backend = None
@@ -1240,6 +1326,12 @@ class ModelLoader:
         if architectures:
             preference_cls = get_registered_model_class(
                 architectures[0]) or model_cls
+        if preference_cls is None:
+            # An architecture served only by modeling_v2 targets: the target
+            # supplies the model defaults and engine preferences.
+            preference_cls = model_cls = modeling_v2_resolve(config, llm_args)
+            if model_cls is not None:
+                _reject_unsupported_model_llm_args(llm_args, model_cls)
 
         _validate_encoder_attention_backend_support(preference_cls,
                                                     llm_args.multimodal_config)
@@ -1381,22 +1473,42 @@ class ModelLoader:
         self._metrics = {}
         # Directories _timed_load read checkpoint files from.
         self._checkpoint_dirs_read: list[str] = []
-        with timing_metric(
-                ModelLoaderMetricNames.TOTAL_MODEL_LOADING_SECONDS.value,
-                self._metrics):
-            model, moe_load_balancer = self._timed_load(checkpoint_dir,
-                                                        checkpoint_loader)
+        # Track the model until it is returned: localized MoE banks are driver
+        # mappings that outlive it, so any failure before then must release them.
+        self._model_in_load = None
+        try:
+            with timing_metric(
+                    ModelLoaderMetricNames.TOTAL_MODEL_LOADING_SECONDS.value,
+                    self._metrics):
+                model, moe_load_balancer = self._timed_load(
+                    checkpoint_dir, checkpoint_loader)
 
-        release_seconds = _release_checkpoint_page_cache(
-            self._checkpoint_dirs_read)
-        if release_seconds is not None:
-            self._metrics[
-                _CHECKPOINT_PAGE_CACHE_RELEASE_SECONDS] = release_seconds
+            release_seconds = _release_checkpoint_page_cache(
+                self._checkpoint_dirs_read)
+            if release_seconds is not None:
+                self._metrics[
+                    _CHECKPOINT_PAGE_CACHE_RELEASE_SECONDS] = release_seconds
 
-        metrics = ", ".join(f"{name}={value:.4f}"
-                            for name, value in self._metrics.items())
-        logger.info(
-            f"Model loading metrics for rank {self.mapping.rank}: {metrics}")
+            metrics = ", ".join(f"{name}={value:.4f}"
+                                for name, value in self._metrics.items())
+            logger.info(
+                f"Model loading metrics for rank {self.mapping.rank}: {metrics}"
+            )
+            # Attribute the parameters the model ended up with, whichever load
+            # path produced them. Only a weak reference; read when reporting.
+            monitor_claims.claim_module_memory(model, monitor_names.WEIGHTS)
+        except BaseException:
+            if self._model_in_load is not None:
+                # The load error stays the one callers see.
+                try:
+                    release_localized_moe_weights(self._model_in_load)
+                except Exception as release_error:  # noqa: BLE001 - logged
+                    logger.error(
+                        "Releasing localized MoE weights after a failed "
+                        f"load also failed: {release_error!r}")
+            raise
+        finally:
+            self._model_in_load = None
         return model, moe_load_balancer
 
     def _timed_load(
@@ -1410,6 +1522,17 @@ class ModelLoader:
             checkpoint_dir, checkpoint_loader)
         load_format = self.llm_args.load_format
         gms_loading.check_gms_locality_domain_compat(load_format, config)
+        if os.environ.get("MEGAMOE_UGPU_LAYOUT", "none") != "none":
+            if load_format == LoadFormat.GMS:
+                raise ConfigInputError(
+                    "LoadFormat.GMS is incompatible with MEGAMOE_UGPU_LAYOUT. GMS "
+                    "moves parameters into its own mappings after loading, which "
+                    "would undo the die-local MegaMoE weight placement.")
+            if self.model_weights_memory_tag is not None:
+                raise ConfigInputError(
+                    "MEGAMOE_UGPU_LAYOUT is incompatible with sleep_config. The "
+                    "localized MegaMoE expert weights are mapped outside the model "
+                    "weights memory tag, so sleep would not release them.")
         self._startup_metadata = _checkpoint_startup_metadata(
             checkpoint_loader, load_format)
 
@@ -1426,6 +1549,8 @@ class ModelLoader:
             # model's config gets its own name.
             model, model_config, is_meta_init = memory_init.create_model_with_meta_tensors(
                 config)
+        # load() unmaps the model's localized MoE banks if loading fails after this.
+        self._model_in_load = model
 
         validate_lm_head_output_dtype(model, self.llm_args.lm_head_output_dtype)
 
@@ -1479,18 +1604,19 @@ class ModelLoader:
                                          checkpoint_dir)
         if load_format == LoadFormat.AUTO:
             # read the checkpoint with the checkpoint loader, built-in or custom
-            self.weight_mapper, weights_preloaded = load_model_from_auto_load_format(
-                checkpoint_loader,
-                checkpoint_dir,
-                model_config=model_config,
-                model=model,
-                mapping=self.mapping,
-                llm_args=self.llm_args,
-                spec_config=self.spec_config,
-                source_identity=source_identity,
-                qualification=post_transform_qualification,
-                metrics=self._metrics,
-                startup_metadata=self._startup_metadata)
+            with _weight_load_threads(self._weight_load_num_threads):
+                self.weight_mapper, weights_preloaded = load_model_from_auto_load_format(
+                    checkpoint_loader,
+                    checkpoint_dir,
+                    model_config=model_config,
+                    model=model,
+                    mapping=self.mapping,
+                    llm_args=self.llm_args,
+                    spec_config=self.spec_config,
+                    source_identity=source_identity,
+                    qualification=post_transform_qualification,
+                    metrics=self._metrics,
+                    startup_metadata=self._startup_metadata)
             if not weights_preloaded:
                 self._checkpoint_dirs_read.append(weights_checkpoint_dir)
             if loads_draft_weights:
@@ -1548,19 +1674,16 @@ class ModelLoader:
         with timing_metric(
                 ModelLoaderMetricNames.POST_LOAD_PROCESSING_SECONDS.value,
                 self._metrics):
-            # GMS RW and RO have already run the post_load_* hooks
-            # themselves. RW handles them inside `mem_pool_scope` so the
-            # committed pool reflects the post-post_load layout; RO runs
+            # GMS RW and RO have already run the post-load hooks and the MX
+            # publish themselves. RW handles them inside `mem_pool_scope` so
+            # the committed pool reflects the post-post_load layout; RO runs
             # `setup_aliases()` before `materialize_module` to wire aliases
             # prior to zero-copy mapping, then refreshes derived state after
             # real GMS tensors are bound.
             if load_format != LoadFormat.GMS:
-                checkpoint_loader.post_load_apply(
-                    model, weights_preloaded=weights_preloaded)
                 mx_loading.run_post_load_walks_and_publish(
                     checkpoint_loader,
                     model,
-                    checkpoint_dir=checkpoint_dir,
                     weights_preloaded=weights_preloaded,
                     qualification=post_transform_qualification,
                     source_identity=source_identity)
@@ -1653,11 +1776,12 @@ class ModelLoader:
         _check_compile_wrapper_before_reload(model)
         if not allow_partial_loading:
             model_hooks.reset_weights_transformed(model)
-        model_hooks.call_load_weights(
-            model.load_weights,
-            weights,
-            self.weight_mapper,
-            allow_partial_loading=allow_partial_loading)
+        with _weight_load_threads(self._weight_load_num_threads):
+            model_hooks.call_load_weights(
+                model.load_weights,
+                weights,
+                self.weight_mapper,
+                allow_partial_loading=allow_partial_loading)
         if torch.cuda.is_available():  # CPU guard
             torch.cuda.current_stream().synchronize()
 
@@ -1749,6 +1873,7 @@ class ModelLoader:
             replicate_embedding=self.llm_args.replicate_embedding,
             cuda_graph_batch_sizes=captured_cuda_graph_batch_sizes(
                 self.llm_args, self.max_num_tokens, self.spec_config),
+            max_batch_size=self.llm_args.max_batch_size,
             mm_encoder_only=self.llm_args.mm_encoder_only,
             disable_mm_encoder=self.llm_args.disable_mm_encoder,
             attn_backend=self.llm_args.attn_backend,
@@ -1799,6 +1924,8 @@ class ModelLoader:
         config = replace(config,
                          modeling_v2_target=modeling_v2_resolve_on_all_ranks(
                              config, self.llm_args))
+
+        self.llm_args._validate_dflash_target(config)
 
         if uses_mtp_head_checkpoint(self.spec_config):
             # `load_config_and_apply_defaults` already ran this, but against a

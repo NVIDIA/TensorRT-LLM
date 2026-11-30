@@ -24,6 +24,8 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, Protocol
 if TYPE_CHECKING:
     import torch
 
+    from tensorrt_llm.mapping import Mapping
+
 
 class SpecStepFold(Protocol):
     """Speculative step-input staging folded into the previous step's forward.
@@ -150,6 +152,16 @@ class MsaRuntimePolicy:
     reuse_pool_views: bool = False
 
 
+@dataclass(frozen=True)
+class DFlashRuntimePolicy:
+    """DFlash capabilities declared by the target."""
+
+    # Whether the standalone MLA drafter stores context in KV pages for this mapping and disaggregation mode.
+    uses_paged_context: Optional[Callable[[Mapping, bool], bool]] = None
+    # The target worker can do rejection sampling over the flattened Helix TP group.
+    supports_helix_rejection_sampling: bool = False
+
+
 class KvBalancedAdmissionPlanner(Protocol):
     """Chooses the requests attention-DP KV-balanced admission admits, and their ranks.
 
@@ -256,6 +268,8 @@ class RuntimeHooks:
     # After autotuning, keep the fastest profiled tactic per shape on every
     # tensor-parallel rank, so the ranks capture the same kernels.
     merge_tuned_tactics_across_ranks: bool = False
+    # Opt into one-model MTP staging with graph padding and admissions.
+    steady_decode_prepare: bool = False
     # Streaming: also emit a response on decoding iterations 2..N, so the first
     # counted text reaches the client one step after the first token instead of
     # one stream interval later (a reasoning parser holds a leading reasoning
@@ -284,6 +298,13 @@ class RuntimeHooks:
     stage_decode_inputs: bool = False
     # Capture the decode CUDA graphs (at most 256 tokens per step) on a high-priority stream.
     prioritize_decode_graphs: bool = False
+    # Under attention DP, the graph-shape exchange also agrees on replaying one captured
+    # generation-only graph, whose shape fixes every rank's input counts; a speculative step
+    # then skips the all-gather of those counts.
+    skip_adp_count_gather: bool = False
+    # A generation-only one-model speculative step verifies its hidden states as they are: the
+    # decoder inputs gather every row there, in order.
+    skip_verify_row_gather: bool = False
     # Speculative step-input staging folded into the forward (see SpecStepFold).
     spec_step_fold: Optional[SpecStepFold] = None
     # Copy the one-model speculative sampler's per-slot store to the host on the sampler's D2H side
@@ -318,6 +339,11 @@ class RuntimeHooks:
     # separate draft model's KV cache manager is resolved from the draft model and does not use it.
     # None keeps the resolved class.
     kv_cache_manager_cls: Optional[type] = None
+    # A subclass of the attention backend class the engine resolves for the model (``attn_backend`` and the model's
+    # sparse attention parameters); the engine uses this subclass instead, and with it the subclass's metadata class
+    # (resolve_attention_backend rejects a class that is not a subclass). None keeps the resolved class.
+    attention_backend_cls: Optional[type] = None
+    dflash_policy: DFlashRuntimePolicy = DFlashRuntimePolicy()
 
     @property
     def skips_unchanged_metadata_uploads(self) -> bool:
