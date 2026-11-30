@@ -8,9 +8,17 @@ import torch.nn.functional as F
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
+    CustomAttentionMask,
+    PredefinedAttentionMask,
 )
 from tensorrt_llm._torch.attention.backends.utils import create_attention
+from tensorrt_llm._torch.metadata import KVCacheParams
+from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.bindings import DataType
+from tensorrt_llm.bindings.executor import KvCacheConfig
+from tensorrt_llm.bindings.internal.batch_manager import CacheType
+from tensorrt_llm.mapping import Mapping
 
 
 def _run_variable_window_attention(
@@ -174,3 +182,285 @@ def test_variable_window_attention_matches_dense_reference():
     expected = F.scaled_dot_product_attention(q, k, v, attn_mask=dense_mask[None, None])
     expected = expected.squeeze(0).transpose(0, 1).reshape(num_tokens, num_heads * head_dim)
     torch.testing.assert_close(actual, expected, atol=0.05, rtol=0.02)
+
+
+def test_trtllm_variable_window_paged_context_and_mixed_matches_dense_reference():
+    num_heads = 4
+    num_kv_heads = 2
+    head_dim = 128
+    tokens_per_block = 32
+    ctx_tokens = 7
+    decode_prefix_tokens = 4
+    dtype = torch.bfloat16
+    device = torch.device("cuda:0")
+
+    kv_cache_manager = KVCacheManager(
+        KvCacheConfig(max_tokens=8 * tokens_per_block, enable_block_reuse=False),
+        CacheType.SELF,
+        num_layers=1,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        tokens_per_block=tokens_per_block,
+        max_seq_len=8 * tokens_per_block,
+        max_batch_size=3,
+        mapping=Mapping(),
+        dtype=DataType.BF16,
+    )
+    try:
+        attention = create_attention(
+            "TRTLLM",
+            layer_idx=0,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            dtype=dtype,
+        )
+        kv_cache_manager.add_dummy_requests(
+            [1, 2, 3],
+            [decode_prefix_tokens + 1, ctx_tokens, ctx_tokens],
+        )
+
+        with torch.random.fork_rng(devices=[device]):
+            torch.default_generator.manual_seed(11)
+            torch.cuda.manual_seed(11)
+            qkv_prefill = (
+                torch.randn(
+                    decode_prefix_tokens,
+                    (num_heads + 2 * num_kv_heads) * head_dim,
+                    dtype=dtype,
+                    device=device,
+                )
+                * 0.2
+            )
+            qkv_ctx = (
+                torch.randn(
+                    ctx_tokens,
+                    (num_heads + 2 * num_kv_heads) * head_dim,
+                    dtype=dtype,
+                    device=device,
+                )
+                * 0.2
+            )
+            qkv_decode = (
+                torch.randn(
+                    1,
+                    (num_heads + 2 * num_kv_heads) * head_dim,
+                    dtype=dtype,
+                    device=device,
+                )
+                * 0.2
+            )
+
+        # Prefill request 1 (causal) so it can decode in the mixed batch.
+        meta_prefill = attention.Metadata(
+            seq_lens=torch.tensor([decode_prefix_tokens], dtype=torch.int32),
+            num_contexts=1,
+            kv_cache_params=KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[0]),
+            kv_cache_manager=kv_cache_manager,
+            request_ids=[1],
+            prompt_lens=[decode_prefix_tokens],
+            max_num_requests=3,
+            max_num_tokens=64,
+        )
+        meta_prefill.prepare()
+        attention.forward(qkv_prefill, None, None, meta_prefill)
+
+        starts = torch.tensor([0, 0, 0, 0, 2, 4, 4], dtype=torch.int32, device=device)
+        ends = torch.tensor([0, 3, 3, 3, 4, 6, 6], dtype=torch.int32, device=device)
+
+        # 1. Context-only variable-window forward with paged KV cache.
+        meta_ctx = attention.Metadata(
+            seq_lens=torch.tensor([ctx_tokens], dtype=torch.int32),
+            num_contexts=1,
+            kv_cache_params=KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[0]),
+            kv_cache_manager=kv_cache_manager,
+            request_ids=[2],
+            prompt_lens=[ctx_tokens],
+            max_num_requests=3,
+            max_num_tokens=64,
+        )
+        meta_ctx.prepare()
+        assert attention.supports_variable_window(meta_ctx)
+        actual_ctx = attention.forward(
+            qkv_ctx.clone(),
+            None,
+            None,
+            meta_ctx,
+            forward_args=AttentionForwardArgs(
+                attention_input_type=AttentionInputType.context_only,
+                variable_window_token_starts=starts,
+                variable_window_token_ends=ends,
+            ),
+        )
+
+        # 2. Mixed batch: variable-window context (req 3) + causal decode (req 1).
+        meta_mixed = attention.Metadata(
+            seq_lens=torch.tensor([ctx_tokens, 1], dtype=torch.int32),
+            num_contexts=1,
+            kv_cache_params=KVCacheParams(
+                use_cache=True, num_cached_tokens_per_seq=[0, decode_prefix_tokens]
+            ),
+            kv_cache_manager=kv_cache_manager,
+            request_ids=[3, 1],
+            prompt_lens=[ctx_tokens, decode_prefix_tokens],
+            max_num_requests=3,
+            max_num_tokens=64,
+        )
+        meta_mixed.prepare()
+        assert attention.supports_variable_window(meta_mixed)
+        mixed_qkv = torch.cat([qkv_ctx, qkv_decode], dim=0)
+        actual_mixed = attention.forward(
+            mixed_qkv.clone(),
+            None,
+            None,
+            meta_mixed,
+            forward_args=AttentionForwardArgs(
+                attention_input_type=AttentionInputType.mixed,
+                variable_window_token_starts=starts,
+                variable_window_token_ends=ends,
+            ),
+        )
+
+        # 3. Generation-only metadata must report supports_variable_window() == False
+        #    and reject variable-window bounds even under default attention_input_type=mixed.
+        meta_gen = attention.Metadata(
+            seq_lens=torch.tensor([1], dtype=torch.int32),
+            num_contexts=0,
+            kv_cache_params=KVCacheParams(
+                use_cache=True, num_cached_tokens_per_seq=[decode_prefix_tokens]
+            ),
+            kv_cache_manager=kv_cache_manager,
+            request_ids=[1],
+            prompt_lens=[decode_prefix_tokens],
+            max_num_requests=3,
+            max_num_tokens=64,
+        )
+        meta_gen.prepare()
+        assert not attention.supports_variable_window(meta_gen)
+        with pytest.raises(
+            ValueError,
+            match="variable-window bounds are supported only for context attention",
+        ):
+            attention.forward(
+                qkv_decode.clone(),
+                None,
+                None,
+                meta_gen,
+                forward_args=AttentionForwardArgs(
+                    attention_input_type=AttentionInputType.mixed,
+                    variable_window_token_starts=starts[:1],
+                    variable_window_token_ends=ends[:1],
+                ),
+            )
+        with pytest.raises(
+            ValueError,
+            match="custom attention masks are supported only for context attention",
+        ):
+            attention.forward(
+                qkv_decode.clone(),
+                None,
+                None,
+                meta_gen,
+                forward_args=AttentionForwardArgs(
+                    attention_input_type=AttentionInputType.mixed,
+                    attention_mask=CustomAttentionMask.CUSTOM,
+                    attention_mask_data=torch.ones((1, 1), dtype=torch.bool, device="cuda"),
+                ),
+            )
+        with pytest.raises(
+            ValueError,
+            match="custom attention masks are supported only for context attention",
+        ):
+            attention.forward(
+                qkv_decode.clone(),
+                None,
+                None,
+                meta_gen,
+                forward_args=AttentionForwardArgs(
+                    attention_input_type=AttentionInputType.mixed,
+                    attention_mask=PredefinedAttentionMask.CAUSAL,
+                    attention_mask_data=torch.zeros((1, 1), dtype=torch.bool, device="cuda"),
+                ),
+            )
+        with pytest.raises(
+            ValueError,
+            match="CustomAttentionMask.CUSTOM requires attention_mask_data",
+        ):
+            attention.forward(
+                qkv_ctx.clone(),
+                None,
+                None,
+                meta_ctx,
+                forward_args=AttentionForwardArgs(
+                    attention_input_type=AttentionInputType.context_only,
+                    attention_mask=CustomAttentionMask.CUSTOM,
+                ),
+            )
+        with pytest.raises(
+            ValueError,
+            match="CustomAttentionMask.CUSTOM requires attention_mask_data",
+        ):
+            attention.forward(
+                qkv_ctx.clone(),
+                None,
+                None,
+                meta_ctx,
+                forward_args=AttentionForwardArgs(
+                    attention_input_type=AttentionInputType.context_only,
+                    attention_mask=CustomAttentionMask.CUSTOM,
+                    variable_window_token_starts=starts,
+                    variable_window_token_ends=ends,
+                ),
+            )
+        with pytest.raises(
+            ValueError,
+            match="attention_mask_data requires CustomAttentionMask.CUSTOM",
+        ):
+            attention.forward(
+                qkv_ctx.clone(),
+                None,
+                None,
+                meta_ctx,
+                forward_args=AttentionForwardArgs(
+                    attention_input_type=AttentionInputType.context_only,
+                    attention_mask=PredefinedAttentionMask.CAUSAL,
+                    attention_mask_data=torch.ones(
+                        (ctx_tokens, ctx_tokens), dtype=torch.bool, device="cuda"
+                    ),
+                ),
+            )
+
+        # Dense SDPA reference for context and decode rows.
+        q_dim = num_heads * head_dim
+        kv_dim = num_kv_heads * head_dim
+        group = num_heads // num_kv_heads
+
+        def _sdpa_ref(qkv_q, qkv_kv, mask):
+            q = qkv_q[:, :q_dim].reshape(-1, num_heads, head_dim).transpose(0, 1).unsqueeze(0)
+            k = (
+                qkv_kv[:, q_dim : q_dim + kv_dim]
+                .reshape(-1, num_kv_heads, head_dim)
+                .repeat_interleave(group, dim=1)
+                .transpose(0, 1)
+                .unsqueeze(0)
+            )
+            v = (
+                qkv_kv[:, q_dim + kv_dim :]
+                .reshape(-1, num_kv_heads, head_dim)
+                .repeat_interleave(group, dim=1)
+                .transpose(0, 1)
+                .unsqueeze(0)
+            )
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+            return out.squeeze(0).transpose(0, 1).reshape(-1, q_dim)
+
+        kv_pos = torch.arange(ctx_tokens, device=device)
+        dense_ctx_mask = (kv_pos >= starts[:, None]) & (kv_pos <= ends[:, None])
+        expected_ctx = _sdpa_ref(qkv_ctx, qkv_ctx, dense_ctx_mask[None, None])
+        expected_gen = _sdpa_ref(qkv_decode, torch.cat([qkv_prefill, qkv_decode], dim=0), None)
+
+        torch.testing.assert_close(actual_ctx, expected_ctx, atol=0.05, rtol=0.02)
+        torch.testing.assert_close(actual_mixed[:ctx_tokens], expected_ctx, atol=0.05, rtol=0.02)
+        torch.testing.assert_close(actual_mixed[ctx_tokens:], expected_gen, atol=0.05, rtol=0.02)
+    finally:
+        kv_cache_manager.shutdown()

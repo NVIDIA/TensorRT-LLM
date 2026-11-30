@@ -135,7 +135,9 @@ class _FmhaCacheKey(NamedTuple):
     # Whether every generation row carries generation_seq_len_q tokens: a row without drafts can
     # sit next to 1 + K rows, and libraries that slice the tokens into equal rows decline that.
     generation_rows_uniform: bool
+    attention_input_type: AttentionInputType
     attention_mask_type: AttentionMaskType
+    has_attention_mask_data: bool
     has_variable_window: bool
     use_spec_decoding: bool
     has_block_sparse_inputs: bool
@@ -430,16 +432,15 @@ class FmhaManager:
         output_sf_dtype = (
             forward_args.output_sf.dtype if forward_args.output_sf is not None else None
         )
-        # Explicit mask data has the same FMHA support constraints as a
-        # custom mask enum, even when the accompanying enum remains causal.
+        # Keep the mask enum and presence of explicit mask data separate so a
+        # cached CUSTOM+data entry can never be reused for CUSTOM without data
+        # or CAUSAL with explicit mask data.
         attention_mask_type = (
             AttentionMaskType.custom_mask
-            if (
-                forward_args.attention_mask == CustomAttentionMask.CUSTOM
-                or forward_args.attention_mask_data is not None
-            )
+            if forward_args.attention_mask == CustomAttentionMask.CUSTOM
             else AttentionMaskType(forward_args.mask_type)
         )
+        has_attention_mask_data = forward_args.attention_mask_data is not None
 
         context_batch_size = _normalize_fmha_cache_grid_value(
             metadata.num_contexts, _FMHA_CACHE_BATCH_SIZE_GRID
@@ -466,7 +467,9 @@ class FmhaManager:
             generation_batch_size=generation_batch_size,
             generation_seq_len_q=generation_seq_len_q,
             generation_rows_uniform=rows_uniform,
+            attention_input_type=attention_input_type,
             attention_mask_type=attention_mask_type,
+            has_attention_mask_data=has_attention_mask_data,
             has_variable_window=forward_args.variable_window_token_starts is not None,
             use_spec_decoding=metadata.use_spec_decoding,
             has_block_sparse_inputs=sparse.block_sparse_inputs is not None,

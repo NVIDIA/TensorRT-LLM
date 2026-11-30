@@ -157,6 +157,13 @@ def test_gate_requires_metadata_opt_in():
         ({"is_cross": True}, {}),
         ({"enable_helix": True}, {}),
         ({}, {"attention_mask_data": torch.zeros(1)}),
+        (
+            {},
+            {
+                "variable_window_token_starts": torch.zeros(1, dtype=torch.int32),
+                "variable_window_token_ends": torch.zeros(1, dtype=torch.int32),
+            },
+        ),
         ({}, {"cross_kv": torch.zeros(1)}),
         (
             {},
@@ -180,6 +187,62 @@ def test_gate_rejects_sparse_indices():
     forward_args.sparse_runtime_params.sparse_attn_indices = torch.zeros(1, dtype=torch.int)
     with pytest.raises(NotImplementedError, match="sparse"):
         trtllm_backend._locality_domain_attention_enabled(_ATTN, _gate_metadata(), forward_args)
+
+
+def test_trtllm_supports_variable_window_declines_locality_domains():
+    import os
+    from unittest.mock import patch
+
+    kv_mgr = SimpleNamespace(
+        num_locality_domains=2,
+        enable_swa_scratch_reuse=False,
+        head_dim=64,
+        tokens_per_block=32,
+    )
+    orig_zeros, orig_ones = torch.zeros, torch.ones
+
+    def _cpu_zeros(*args, **kwargs):
+        if kwargs.get("device") == "cuda":
+            kwargs["device"] = "cpu"
+        return orig_zeros(*args, **kwargs)
+
+    def _cpu_ones(*args, **kwargs):
+        if kwargs.get("device") == "cuda":
+            kwargs["device"] = "cpu"
+        return orig_ones(*args, **kwargs)
+
+    with (
+        patch.dict(os.environ, {"TLLM_FMHA_LIBS": "triton_custom_mask,fallback"}),
+        patch("tensorrt_llm._torch.attention.backends.trtllm.get_sm_version", return_value=90),
+        patch.object(trtllm_backend.TrtllmAttentionMetadata, "_post_init_with_buffers"),
+        patch.object(torch.Tensor, "cuda", lambda self, *args, **kwargs: self),
+        patch("torch.zeros", side_effect=_cpu_zeros),
+        patch("torch.ones", side_effect=_cpu_ones),
+    ):
+        attn = trtllm_backend.TrtllmAttention(
+            layer_idx=0,
+            num_heads=2,
+            head_dim=64,
+            num_kv_heads=1,
+            dtype=torch.bfloat16,
+        )
+        meta = trtllm_backend.TrtllmAttentionMetadata(
+            seq_lens=torch.tensor([4], dtype=torch.int32),
+            num_contexts=1,
+            max_num_requests=4,
+            max_num_tokens=64,
+            kv_cache_manager=kv_mgr,
+        )
+        meta.kv_cache_block_offsets = torch.zeros((1, 1, 2, 1), dtype=torch.int32)
+        meta.kv_layout = "HND"
+
+    assert meta.num_contexts == 1
+    assert meta.num_generations == 0
+    assert meta.num_ctx_tokens == 4
+    meta.locality_domain_enabled = True
+    assert not attn.supports_variable_window(meta)
+    meta.locality_domain_enabled = False
+    assert attn.supports_variable_window(meta)
 
 
 @pytest.mark.parametrize(

@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, ClassVar, Optional, cast
 
 import torch
@@ -495,13 +495,24 @@ class PhasedFmha(Fmha):
             if attn.is_mla_enable:
                 self.run_mla_generation(params)
             else:
-                # The custom mask covers only the context portion of a mixed batch.
-                if (
-                    not metadata.is_cross
-                    and params.fwd.attention_mask == CustomAttentionMask.CUSTOM
-                ):
-                    params.fwd.attention_mask = PredefinedAttentionMask.CAUSAL
-                    params.fwd.attention_mask_data = None
+                # The custom mask and variable-window bounds cover only the context
+                # portion of a mixed batch.
+                if has_context and not metadata.is_cross:
+                    updates = {}
+                    if (
+                        params.fwd.attention_mask == CustomAttentionMask.CUSTOM
+                        or params.fwd.attention_mask_data is not None
+                    ):
+                        updates["attention_mask"] = PredefinedAttentionMask.CAUSAL
+                        updates["attention_mask_data"] = None
+                    if (
+                        params.fwd.variable_window_token_starts is not None
+                        or params.fwd.variable_window_token_ends is not None
+                    ):
+                        updates["variable_window_token_starts"] = None
+                        updates["variable_window_token_ends"] = None
+                    if updates:
+                        params.fwd = replace(params.fwd, **updates)
                 self.run_generation(params)
 
     def run_context(self, params: FmhaParams) -> None:

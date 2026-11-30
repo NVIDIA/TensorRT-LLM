@@ -21,7 +21,11 @@ from typing import TYPE_CHECKING, ClassVar, Hashable, Optional, final
 
 import torch
 
-from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
+from tensorrt_llm._torch.attention.backends.interface import (
+    AttentionForwardArgs,
+    AttentionInputType,
+    CustomAttentionMask,
+)
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.logger import logger
 
@@ -65,6 +69,7 @@ class Fmha(ABC):
     # library (``AttentionForwardArgs.kv_append.fold``): the query input is then the raw QKV projection.
     supports_deferred_prologue: ClassVar[bool] = False
     supports_variable_window: ClassVar[bool] = False
+    supports_custom_mask_data: ClassVar[bool] = False
     # Field of the iteration-stats record that carries ``step_stats`` (None: the library keeps no
     # per-step counters).
     step_stats_field: ClassVar[Optional[str]] = None
@@ -200,13 +205,43 @@ class Fmha(ABC):
         if getattr(forward_args, "vc_attention", False) and not self.supports_vc_attention:
             logger.debug(f"{type(self).__name__} does not support VC-Attention.")
             return False
+        has_custom_enum = forward_args.attention_mask == CustomAttentionMask.CUSTOM
+        has_mask_data = getattr(forward_args, "attention_mask_data", None) is not None
         has_variable_window = (
             forward_args.variable_window_token_starts is not None
             or forward_args.variable_window_token_ends is not None
         )
-        if has_variable_window and not self.supports_variable_window:
-            logger.debug(f"{type(self).__name__} does not support variable-window attention.")
-            return False
+        if has_custom_enum or has_mask_data or has_variable_window:
+            has_context_rows = (
+                getattr(metadata, "num_contexts", 0) > 0
+                and getattr(forward_args, "attention_input_type", AttentionInputType.mixed)
+                != AttentionInputType.generation_only
+            )
+            if has_custom_enum and not has_context_rows:
+                logger.debug(
+                    f"{type(self).__name__} does not support decode-only custom attention masks."
+                )
+                return False
+            if (
+                has_mask_data
+                and not self.supports_custom_mask_data
+                and (not has_context_rows or phase != FmhaPhase.GENERATION)
+            ):
+                logger.debug(
+                    f"{type(self).__name__} does not support explicit attention_mask_data."
+                )
+                return False
+            if has_variable_window:
+                if not has_context_rows:
+                    logger.debug(
+                        f"{type(self).__name__} does not support decode-only variable-window attention."
+                    )
+                    return False
+                if phase != FmhaPhase.GENERATION and not self.supports_variable_window:
+                    logger.debug(
+                        f"{type(self).__name__} does not support variable-window attention."
+                    )
+                    return False
         return self._is_supported(q, k, v, metadata, forward_args, phase=phase)
 
     def _is_supported(

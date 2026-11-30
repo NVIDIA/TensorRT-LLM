@@ -322,13 +322,17 @@ The core contract is:
 `AttentionForwardArgs`, rejects unknown fields, and must not be mixed with
 an explicit `forward_args`.
 
-FlashInfer overrides `supports_variable_window(metadata)` as a request-time
-probe for its Triton prefill fallback. The inclusive per-query KV bounds use
-`AttentionForwardArgs.variable_window_token_starts/ends`; they replace prefill
-causal/window masking, while generation retains its normal sliding window.
-Gemma3 uses this path for sufficiently long image contexts and shares its bound
-construction with Gemma4. Eligibility is checked again by the backend, including
-mutable KV quantization settings.
+`FlashInferAttention` and `TrtllmAttention` both override
+`supports_variable_window(metadata)` as a request-time probe. The inclusive
+per-query KV bounds use `AttentionForwardArgs.variable_window_token_starts/ends`;
+they replace prefill causal/window masking, while generation retains its normal
+sliding window. FlashInfer routes these bounds through its Triton prefill
+fallback; `TrtllmAttention` routes them through `FallbackFmha`'s native
+variable-window kernel on SM100/SM103 when available, and through
+`TritonCustomMaskFmha` (which calls `triton_prefill_with_custom_mask`)
+elsewhere. Gemma3 uses this path for sufficiently long image contexts and shares
+its bound construction with Gemma4. Eligibility is checked again by the backend,
+including mutable KV quantization settings.
 
 Text-only warmup does not exercise variable-window Triton prefill. If its JIT
 cache entry is absent, the first eligible image request compiles the variant
@@ -558,8 +562,12 @@ initialized during warmup.
 
 `FallbackFmha._is_supported()` accepts separate Q/K/V only for MLA, cross
 attention, or SageAttention; self-attention requires KV-cache updates. It rejects
-raw FP8 E4M3 query input and custom masks. Keep this admission contract aligned
-with the native `AttentionOp` input requirements.
+raw FP8 E4M3 query input, custom-mask context/whole-batch requests, and
+variable-window context/whole-batch requests unless SM100/SM103 reports a
+supported native variable-window kernel, while admitting the generation phase of
+non-MLA, non-cross-attention mixed batches (`num_contexts > 0`, which
+`PhasedFmha.forward` rewrites to causal with bounds cleared). Keep this
+admission contract aligned with the native `AttentionOp` input requirements.
 
 ##### 3.2.2.1 Selection order (`TLLM_FMHA_LIBS`)
 
@@ -703,8 +711,12 @@ initialized during warmup.
 
 `FallbackFmha._is_supported()` accepts separate Q/K/V only for MLA, cross
 attention, or SageAttention; self-attention requires KV-cache updates. It rejects
-raw FP8 E4M3 query input and custom masks. Keep this admission contract aligned
-with the native `AttentionOp` input requirements.
+raw FP8 E4M3 query input, custom-mask context/whole-batch requests, and
+variable-window context/whole-batch requests unless SM100/SM103 reports a
+supported native variable-window kernel, while admitting the generation phase of
+non-MLA, non-cross-attention mixed batches (`num_contexts > 0`, which
+`PhasedFmha.forward` rewrites to causal with bounds cleared). Keep this
+admission contract aligned with the native `AttentionOp` input requirements.
 
 ##### 3.2.2.6 Package layout
 

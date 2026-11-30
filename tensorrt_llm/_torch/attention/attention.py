@@ -895,6 +895,7 @@ class Attention(nn.Module):
             q_scaling=self.q_scaling,
             attention_chunk_size=self.attention_chunk_size,
             sparse_params=sparse_params,
+            dtype=dtype,
             gqa_decode=gqa_decode,
             cache_context_plan=cache_context_plan,
             context_fmha_head_dim_per_stage_kv=

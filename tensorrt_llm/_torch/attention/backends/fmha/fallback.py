@@ -259,16 +259,61 @@ class FallbackFmha(PhasedFmha):
         phase: Optional[FmhaPhase] = None,
     ) -> bool:
         del k, v
+        has_context_rows = (
+            metadata.num_contexts > 0
+            and getattr(forward_args, "attention_input_type", AttentionInputType.mixed)
+            != AttentionInputType.generation_only
+        )
+        has_variable_window = (
+            forward_args.variable_window_token_starts is not None
+            or forward_args.variable_window_token_ends is not None
+        )
+        if has_variable_window:
+            if not has_context_rows:
+                return False
+            if phase == FmhaPhase.GENERATION:
+                if metadata.is_cross or self.attn.is_mla_enable:
+                    return False
+            else:
+                if get_sm_version() not in (100, 103):
+                    return False
+                output_dtype = (
+                    forward_args.output.dtype
+                    if forward_args.output is not None
+                    else (q.dtype if q is not None else None)
+                )
+                if (
+                    q is not None
+                    and output_dtype is not None
+                    and hasattr(self.attn, "_is_variable_window_kernel_available")
+                    and not self.attn._is_variable_window_kernel_available(
+                        dtype=q.dtype,
+                        output_dtype=output_dtype,
+                        metadata=metadata,
+                    )
+                ):
+                    return False
+        has_custom_mask = (
+            forward_args.attention_mask == CustomAttentionMask.CUSTOM
+            or getattr(forward_args, "attention_mask_data", None) is not None
+        )
+        if has_custom_mask and not (
+            phase == FmhaPhase.GENERATION
+            and has_context_rows
+            and not metadata.is_cross
+            and not self.attn.is_mla_enable
+        ):
+            return False
         # A context phase served by the thop op with use_paged_context_fmha
         # enabled would silently corrupt the cached prefix wherever the fused
         # context kernel is absent. Raise rather than return False: no
         # library follows this one, and the error names the cause and the
         # remedy instead of the generic no-library message. Generation-only
-        # batches never run the context path, so they pass; whether a batch
-        # has a context phase is part of the FMHA cache key
-        # (``context_batch_size``), so the admitted result cannot be reused
-        # for a context batch.
-        if metadata.num_contexts > 0:
+        # batches and generation phases of mixed batches never run the context
+        # path, so they pass; whether a batch has a context phase is part of
+        # the FMHA cache key (``context_batch_size``), so the admitted result
+        # cannot be reused for a context batch.
+        if metadata.num_contexts > 0 and phase != FmhaPhase.GENERATION:
             # Extra page sizes are supported by TRTLLM-Gen, not the thop
             # paged-context kernel. Refuse before the kernel can read KV.
             extra_page_sizes = getattr(
@@ -276,7 +321,6 @@ class FallbackFmha(PhasedFmha):
             )
             if (
                 extra_page_sizes
-                and phase != FmhaPhase.GENERATION
                 and metadata.use_paged_context_fmha
                 and metadata.tokens_per_block in extra_page_sizes
             ):
@@ -304,8 +348,6 @@ class FallbackFmha(PhasedFmha):
         ):
             return False
         if q is not None and q.dtype == torch.float8_e4m3fn:
-            return False
-        if forward_args.attention_mask == CustomAttentionMask.CUSTOM:
             return False
         if not (
             self.attn.is_mla_enable

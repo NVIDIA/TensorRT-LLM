@@ -3,7 +3,7 @@
 
 import copy
 import dataclasses
-from typing import Any, List, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Literal, Optional, Tuple
 
 import torch
 from transformers import (AutoProcessor, AutoTokenizer, Gemma3Config,
@@ -19,6 +19,7 @@ from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        MultimodalPlaceholderPlacement, TextPrompt,
                        register_input_processor)
 from ...logger import logger
+from ...quantization import QuantAlgo
 from ...sampling_params import SamplingParams
 from ..attention.backends import AttentionMetadata
 from ..model_config import ModelConfig
@@ -30,6 +31,9 @@ from .modeling_multimodal_utils import (_MULTIMODAL_ENV_NAME, _is_mm_disagg,
                                         fuse_input_embeds)
 from .modeling_siglip import SiglipVisionModel
 from .modeling_utils import ModelConfig, filter_weights, register_auto_model
+
+if TYPE_CHECKING:
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
 
 class Gemma3InputProcessor(BaseMultimodalInputProcessor,
@@ -187,6 +191,32 @@ class Gemma3VLM(PreTrainedModel):
     lora_owner = DecoderLoraOwner(module_path="language_model")
 
     @classmethod
+    def get_model_defaults(cls, llm_args: "TorchLlmArgs") -> dict:
+        """Reject SWA scratch reuse when KV cache manager V2 is active."""
+        kv_cache_config = llm_args.kv_cache_config
+        if not kv_cache_config.enable_swa_scratch_reuse:
+            return {}
+        use_v2 = kv_cache_config.use_kv_cache_manager_v2
+        if use_v2 is False or llm_args.sleep_config is not None:
+            return {}
+        if use_v2 == "auto":
+            transceiver_config = llm_args.cache_transceiver_config
+            if (transceiver_config is not None
+                    and transceiver_config.backend is not None):
+                effective_backend, _ = (
+                    transceiver_config._resolve_default_backend())
+                resolved_runtime = (cls.get_preferred_transceiver_runtime()
+                                    if transceiver_config.transceiver_runtime
+                                    == "auto" else
+                                    transceiver_config.transceiver_runtime)
+                if effective_backend != "NIXL" or resolved_runtime != "PYTHON":
+                    return {}
+        raise ValueError(
+            "Gemma3ForConditionalGeneration image prompts do not support "
+            "kv_cache_config.enable_swa_scratch_reuse=True with KV cache "
+            "manager V2; set kv_cache_config.enable_swa_scratch_reuse=False.")
+
+    @classmethod
     def get_preferred_kv_cache_manager_version(cls,
                                                pretrained_config: Any = None
                                                ) -> Literal["V2"]:
@@ -209,10 +239,21 @@ class Gemma3VLM(PreTrainedModel):
                 f"the {_MULTIMODAL_ENV_NAME} environment variable, or set it to '0'."
             )
 
-        if model_config.attn_backend.upper() not in ("TRTLLM", "FLASHINFER"):
+        attn_backend = model_config.attn_backend.upper()
+        if attn_backend not in ("TRTLLM", "FLASHINFER"):
             raise ValueError("Gemma3ForConditionalGeneration only supports "
                              "attn_backend='TRTLLM' or 'FLASHINFER', "
                              f"got {model_config.attn_backend!r}.")
+
+        kv_cache_quant_algo = getattr(model_config.quant_config,
+                                      "kv_cache_quant_algo", None)
+        if (attn_backend == "TRTLLM" and kv_cache_quant_algo is not None
+                and kv_cache_quant_algo
+                not in (QuantAlgo.FP8, QuantAlgo.FP8.value)):
+            raise ValueError(
+                "Gemma3ForConditionalGeneration image prompts need an FP8 or "
+                "unquantized KV cache with attn_backend='TRTLLM'; got "
+                f"kv_cache_quant_algo={kv_cache_quant_algo!r}.")
 
         config = model_config.pretrained_config
         super().__init__(config)

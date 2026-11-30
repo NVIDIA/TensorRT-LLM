@@ -654,6 +654,7 @@ def test_fmha_cache_tracks_attention_mask_data() -> None:
             support_predicate=lambda forward_args: forward_args.attention_mask_data is None,
         )
         fallback = FakeFmha(attn, "fallback", events)
+        fallback.supports_custom_mask_data = True
         manager.fmha_libs = [implicit_mask_only, fallback]
         metadata = _make_metadata(num_contexts=0, num_generations=1)
         q = torch.empty((1, 4))

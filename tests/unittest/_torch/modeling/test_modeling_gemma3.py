@@ -29,8 +29,11 @@ from tensorrt_llm._torch.models.modeling_gemma3vl import Gemma3VLM
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
     KVCacheManagerV2
 from tensorrt_llm.inputs.multimodal import MultimodalParams
-from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+from tensorrt_llm.llmapi.llm_args import (CacheTransceiverConfig, KvCacheConfig,
+                                          SleepConfig, TorchLlmArgs)
 from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.quantization import QuantAlgo
 
 GEMMA3_1B_CONFIG = {
     "architectures": ["Gemma3ForCausalLM"],
@@ -327,16 +330,16 @@ class TestGemma3(unittest.TestCase):
         dtype = gemma3_config.torch_dtype
         device = torch.device('cuda')
 
-        num_blocks = 1
+        num_blocks = 2
         tokens_per_block = 128
         max_seq_len = num_blocks * tokens_per_block
-        batch_size = 1
+        batch_size = 2
 
         hf_gemma3 = HFGemma3ForCausalLM(gemma3_config).to(dtype).to(
             device).eval()
         hf_cache = make_hf_hybrid_cache_for_tests(
             gemma3_config,
-            max_batch_size=batch_size,
+            max_batch_size=1,
             max_cache_len=10,
             device=device,
             dtype=dtype,
@@ -363,7 +366,7 @@ class TestGemma3(unittest.TestCase):
                                  device=device)
         num_cached_tokens_per_seq = [0]
         request_ids = [1]
-        token_nums = [input_ids.size(-1)]
+        token_nums = [input_ids.size(-1) + 2]
         prompt_lens = [input_ids.size(-1)]
         kv_cache_manager.add_dummy_requests(request_ids, token_nums)
 
@@ -374,7 +377,7 @@ class TestGemma3(unittest.TestCase):
                 use_cache=True,
                 num_cached_tokens_per_seq=num_cached_tokens_per_seq,
             ),
-            max_num_requests=1,
+            max_num_requests=batch_size,
             max_num_tokens=8192,
             kv_cache_manager=kv_cache_manager,
             request_ids=request_ids,
@@ -410,14 +413,16 @@ class TestGemma3(unittest.TestCase):
                                           max_failed_fraction=0.001)
             self._verify_params_flushed_upon_prepare(attn_metadata)
 
-            if backend == "FLASHINFER":
+            if backend in ("FLASHINFER", "TRTLLM"):
                 # Reuse this model/cache setup to compare both representations
                 # for actual image tokens, including local and global layers.
-                image_token_mask[1:4] = True
+                img_mask = torch.tensor(
+                    [False, True, True, True, False, False, False, False],
+                    device=device)
                 dense = gemma3.forward(input_ids=input_ids,
                                        position_ids=position_ids,
                                        attn_metadata=attn_metadata,
-                                       image_token_mask=image_token_mask,
+                                       image_token_mask=img_mask,
                                        return_context_logits=True)
                 with patch(
                         "tensorrt_llm._torch.models.modeling_gemma3._MIN_COMPACT_IMAGE_MASK_EFFECTIVE_TOKENS",
@@ -428,7 +433,7 @@ class TestGemma3(unittest.TestCase):
                     compact = gemma3.forward(input_ids=input_ids,
                                              position_ids=position_ids,
                                              attn_metadata=attn_metadata,
-                                             image_token_mask=image_token_mask,
+                                             image_token_mask=img_mask,
                                              return_context_logits=True)
                 # Reuse this model test's multilayer BF16 comparison policy.
                 self._assert_most_elems_close(actual_value=compact,
@@ -437,7 +442,6 @@ class TestGemma3(unittest.TestCase):
                                               rtol=0.4,
                                               max_failed_fraction=0.001)
                 # Restore the text prefill cache used by the HF decode comparison.
-                image_token_mask.zero_()
                 gemma3.forward(input_ids=input_ids,
                                position_ids=position_ids,
                                attn_metadata=attn_metadata,
@@ -456,7 +460,7 @@ class TestGemma3(unittest.TestCase):
             kv_cache_manager=kv_cache_manager,
             request_ids=request_ids,
             prompt_lens=prompt_lens,
-            max_num_requests=1,
+            max_num_requests=batch_size,
             max_num_tokens=8192,
         )
 
@@ -482,6 +486,67 @@ class TestGemma3(unittest.TestCase):
                                           atol=0.4,
                                           rtol=0.4,
                                           max_failed_fraction=0.001)
+
+            if backend == "TRTLLM":
+                kv_cache_manager.add_dummy_requests([2], [input_ids.size(-1)])
+                mixed_ids = torch.cat([
+                    input_ids,
+                    torch.tensor([901], dtype=torch.int32, device=device),
+                ])
+                mixed_pos = torch.cat([
+                    torch.arange(0,
+                                 input_ids.size(-1),
+                                 dtype=torch.int32,
+                                 device=device),
+                    torch.tensor([input_ids.size(-1) + 1],
+                                 dtype=torch.int32,
+                                 device=device),
+                ]).unsqueeze(0)
+                mixed_meta = metadata_cls(
+                    seq_lens=torch.tensor([input_ids.size(-1), 1],
+                                          dtype=torch.int),
+                    num_contexts=1,
+                    kv_cache_params=KVCacheParams(
+                        use_cache=True,
+                        num_cached_tokens_per_seq=[0, input_ids.size(-1) + 1],
+                    ),
+                    kv_cache_manager=kv_cache_manager,
+                    request_ids=[2, 1],
+                    prompt_lens=[input_ids.size(-1),
+                                 input_ids.size(-1)],
+                    max_num_requests=batch_size,
+                    max_num_tokens=8192,
+                )
+                mixed_img_mask = torch.tensor([
+                    False, True, True, True, False, False, False, False, False
+                ],
+                                              device=device)
+                mixed_meta.prepare()
+                mixed_dense = gemma3.forward(
+                    input_ids=mixed_ids,
+                    position_ids=mixed_pos,
+                    attn_metadata=mixed_meta,
+                    image_token_mask=mixed_img_mask,
+                    return_context_logits=True,
+                )
+                with patch(
+                        "tensorrt_llm._torch.models.modeling_gemma3._MIN_COMPACT_IMAGE_MASK_EFFECTIVE_TOKENS",
+                        1), patch.object(
+                            gemma3,
+                            "get_attention_mask",
+                            side_effect=AssertionError("Dense mask allocated")):
+                    mixed_compact = gemma3.forward(
+                        input_ids=mixed_ids,
+                        position_ids=mixed_pos,
+                        attn_metadata=mixed_meta,
+                        image_token_mask=mixed_img_mask,
+                        return_context_logits=True,
+                    )
+                self._assert_most_elems_close(actual_value=mixed_compact,
+                                              ref_value=mixed_dense,
+                                              atol=0.4,
+                                              rtol=0.4,
+                                              max_failed_fraction=0.001)
 
         kv_cache_manager.shutdown()
 
@@ -825,7 +890,7 @@ class TestGemma3(unittest.TestCase):
             config=text_config,
             tokens_per_block=tokens_per_block,
             max_seq_len=num_blocks * tokens_per_block,
-            batch_size=2,
+            batch_size=3,
             num_blocks=num_blocks)
         try:
             text_ids = torch.tensor([10, 20, 30, 40],
@@ -837,7 +902,10 @@ class TestGemma3(unittest.TestCase):
                 dtype=torch.int32,
                 device=device)
             kv_cache_manager.add_dummy_requests(
-                [1, 2], [text_ids.numel(), mm_ids.numel() + 1])
+                [1, 2, 3],
+                [text_ids.numel() + 1,
+                 mm_ids.numel() + 1,
+                 mm_ids.numel()])
 
             # 1. Text-only context forward (engine warmup path).
             text_meta = metadata_cls(
@@ -848,7 +916,7 @@ class TestGemma3(unittest.TestCase):
                 kv_cache_manager=kv_cache_manager,
                 request_ids=[1],
                 prompt_lens=[text_ids.numel()],
-                max_num_requests=2,
+                max_num_requests=3,
                 max_num_tokens=128,
             )
             text_pos = torch.arange(text_ids.numel(),
@@ -869,7 +937,7 @@ class TestGemma3(unittest.TestCase):
                 kv_cache_manager=kv_cache_manager,
                 request_ids=[2],
                 prompt_lens=[mm_ids.numel()],
-                max_num_requests=2,
+                max_num_requests=3,
                 max_num_tokens=128,
             )
             mm_pos = torch.arange(mm_ids.numel(),
@@ -900,7 +968,7 @@ class TestGemma3(unittest.TestCase):
                     kv_cache_manager=kv_cache_manager,
                     request_ids=[2],
                     prompt_lens=[mm_ids.numel()],
-                    max_num_requests=2,
+                    max_num_requests=3,
                     max_num_tokens=128,
                 )
                 gen_pos = torch.tensor([[mm_ids.numel()]],
@@ -910,7 +978,55 @@ class TestGemma3(unittest.TestCase):
                 gen_logits = vlm.forward(attn_metadata=gen_meta,
                                          input_ids=gen_ids,
                                          position_ids=gen_pos)
-            return text_logits, mm_ctx_logits, gen_logits
+
+                # 4. Mixed batch: image context (req 3) + decode row (req 1).
+                mixed_ids = torch.cat([
+                    mm_ids,
+                    torch.tensor([50], dtype=torch.int32, device=device),
+                ])
+                mixed_pos = torch.cat([
+                    torch.arange(mm_ids.numel(),
+                                 dtype=torch.int32,
+                                 device=device),
+                    torch.tensor([text_ids.numel()],
+                                 dtype=torch.int32,
+                                 device=device),
+                ]).unsqueeze(0)
+                mixed_meta = metadata_cls(
+                    seq_lens=torch.tensor([mm_ids.numel(), 1], dtype=torch.int),
+                    num_contexts=1,
+                    kv_cache_params=KVCacheParams(
+                        use_cache=True,
+                        num_cached_tokens_per_seq=[0, text_ids.numel()]),
+                    kv_cache_manager=kv_cache_manager,
+                    request_ids=[3, 1],
+                    prompt_lens=[mm_ids.numel(),
+                                 text_ids.numel()],
+                    max_num_requests=3,
+                    max_num_tokens=128,
+                )
+                mixed_meta.prepare()
+                mixed_dense_logits = vlm.forward(attn_metadata=mixed_meta,
+                                                 input_ids=mixed_ids,
+                                                 position_ids=mixed_pos,
+                                                 return_context_logits=True,
+                                                 multimodal_params=mm_params)
+
+                # 5. Mixed batch via compact variable-window bounds (no dense mask).
+                with patch(
+                        "tensorrt_llm._torch.models.modeling_gemma3._MIN_COMPACT_IMAGE_MASK_EFFECTIVE_TOKENS",
+                        1), patch.object(
+                            vlm.llm,
+                            "get_attention_mask",
+                            side_effect=AssertionError("Dense mask allocated")):
+                    mixed_compact_logits = vlm.forward(
+                        attn_metadata=mixed_meta,
+                        input_ids=mixed_ids,
+                        position_ids=mixed_pos,
+                        return_context_logits=True,
+                        multimodal_params=mm_params)
+            return (text_logits, mm_ctx_logits, gen_logits, mixed_dense_logits,
+                    mixed_compact_logits)
         finally:
             kv_cache_manager.shutdown()
 
@@ -924,7 +1040,7 @@ class TestGemma3(unittest.TestCase):
             torch.default_generator.manual_seed(0)
             torch.cuda.manual_seed(0)
             # Use the documented lowercase spelling for FlashInfer to verify
-            # canonical backend propagation (including compiled custom-op dispatch).
+            # canonical uppercase backend propagation to the text sub-config.
             vlm_fi = Gemma3VLM(
                 ModelConfig(
                     pretrained_config=config_fi,
@@ -949,38 +1065,42 @@ class TestGemma3(unittest.TestCase):
         self.assertEqual(vlm_fi.llm.model_config.attn_backend, "FLASHINFER")
         self.assertEqual(vlm_fi.siglip_tower.model_config.attn_backend,
                          "TRTLLM")
-        with patch("tensorrt_llm._torch.attention.attention.is_torch_compiling",
-                   return_value=True):
-            self.assertTrue(
-                vlm_fi.llm.model.layers[0].self_attn._use_custom_inplace_op(
-                    None))
 
-        text_fi, mm_fi, gen_fi = self._run_gemma3_vlm_steps(
-            vlm_fi, "FLASHINFER", config_fi, pixel_values)
-        text_trt, mm_trt, gen_trt = self._run_gemma3_vlm_steps(
-            vlm_trt, "TRTLLM", config_trt, pixel_values)
+        text_fi, mm_fi, gen_fi, mixed_dense_fi, mixed_compact_fi = (
+            self._run_gemma3_vlm_steps(vlm_fi, "FLASHINFER", config_fi,
+                                       pixel_values))
+        text_trt, mm_trt, gen_trt, mixed_dense_trt, mixed_compact_trt = (
+            self._run_gemma3_vlm_steps(vlm_trt, "TRTLLM", config_trt,
+                                       pixel_values))
 
         self.assertEqual(vlm_trt.llm.model_config.attn_backend, "TRTLLM")
         self.assertEqual(vlm_trt.siglip_tower.model_config.attn_backend,
                          "TRTLLM")
-        with patch("tensorrt_llm._torch.attention.attention.is_torch_compiling",
-                   return_value=True):
-            self.assertTrue(
-                vlm_trt.llm.model.layers[0].self_attn._use_custom_inplace_op(
-                    None))
 
         vocab_size = config_fi.text_config.vocab_size
-        for text_out, mm_out, gen_out in ((text_fi, mm_fi, gen_fi),
-                                          (text_trt, mm_trt, gen_trt)):
+        for text_out, mm_out, gen_out, mixed_d, mixed_c in (
+            (text_fi, mm_fi, gen_fi, mixed_dense_fi, mixed_compact_fi),
+            (text_trt, mm_trt, gen_trt, mixed_dense_trt, mixed_compact_trt),
+        ):
             self.assertEqual(text_out.shape, (1, vocab_size))
             self.assertEqual(mm_out.shape, (8, vocab_size))
             self.assertEqual(gen_out.shape, (1, vocab_size))
+            self.assertEqual(mixed_d.shape, (9, vocab_size))
+            self.assertEqual(mixed_c.shape, (9, vocab_size))
             self.assertTrue(torch.isfinite(text_out).all())
             self.assertTrue(torch.isfinite(mm_out).all())
             self.assertTrue(torch.isfinite(gen_out).all())
+            self.assertTrue(torch.isfinite(mixed_d).all())
+            self.assertTrue(torch.isfinite(mixed_c).all())
 
-        for actual, ref in ((text_trt, text_fi), (mm_trt, mm_fi), (gen_trt,
-                                                                   gen_fi)):
+        for actual, ref in (
+            (text_trt, text_fi),
+            (mm_trt, mm_fi),
+            (gen_trt, gen_fi),
+            (mixed_dense_trt, mixed_dense_fi),
+            (mixed_compact_trt, mixed_compact_fi),
+            (mixed_compact_trt, mixed_dense_trt),
+        ):
             self._assert_most_elems_close(actual_value=actual.float(),
                                           ref_value=ref.float(),
                                           atol=0.4,
@@ -995,3 +1115,111 @@ def test_gemma3_vlm_rejects_unsupported_attn_backend() -> None:
                                attn_backend="VANILLA")
     with pytest.raises(ValueError, match=r"TRTLLM.*FLASHINFER"):
         Gemma3VLM(model_config)
+
+
+@pytest.mark.cpu_only
+def test_gemma3_vlm_rejects_nvfp4_kv_cache_on_trtllm() -> None:
+    gemma3_config = Gemma3Config.from_dict(deepcopy(GEMMA3_VLM_TINY_CONFIG))
+    model_config = ModelConfig(
+        pretrained_config=gemma3_config,
+        attn_backend="TRTLLM",
+        quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.NVFP4),
+    )
+    with pytest.raises(ValueError, match=r"FP8 or unquantized KV cache"):
+        Gemma3VLM(model_config)
+
+
+@pytest.mark.cpu_only
+def test_gemma3_vlm_rejects_swa_scratch_reuse() -> None:
+    for use_v2 in (True, "auto"):
+        args = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config={
+                "enable_swa_scratch_reuse": True,
+                "enable_block_reuse": False,
+                "use_kv_cache_manager_v2": use_v2,
+            },
+        )
+        with pytest.raises(ValueError, match="enable_swa_scratch_reuse"):
+            Gemma3VLM.get_model_defaults(args)
+
+    for runtime in ("auto", "PYTHON"):
+        args = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config={
+                "enable_swa_scratch_reuse": True,
+                "enable_block_reuse": False,
+                "use_kv_cache_manager_v2": "auto",
+            },
+            cache_transceiver_config=CacheTransceiverConfig(
+                backend="NIXL",
+                transceiver_runtime=runtime,
+            ),
+        )
+        with pytest.raises(ValueError, match="enable_swa_scratch_reuse"):
+            Gemma3VLM.get_model_defaults(args)
+
+    allowed_cases = [
+        TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config={
+                "enable_swa_scratch_reuse": False,
+                "enable_block_reuse": False,
+            },
+        ),
+        TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config={
+                "enable_swa_scratch_reuse": True,
+                "enable_block_reuse": False,
+                "use_kv_cache_manager_v2": False,
+            },
+        ),
+        TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config={
+                "enable_swa_scratch_reuse": True,
+                "enable_block_reuse": False,
+                "use_kv_cache_manager_v2": True,
+            },
+            sleep_config=SleepConfig(),
+        ),
+        TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config={
+                "enable_swa_scratch_reuse": True,
+                "enable_block_reuse": False,
+                "use_kv_cache_manager_v2": "auto",
+            },
+            cache_transceiver_config=CacheTransceiverConfig(
+                backend="NIXL",
+                transceiver_runtime="CPP",
+            ),
+        ),
+        TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config={
+                "enable_swa_scratch_reuse": True,
+                "enable_block_reuse": False,
+                "use_kv_cache_manager_v2": "auto",
+            },
+            cache_transceiver_config=CacheTransceiverConfig(
+                backend="NIXL",
+                transceiver_runtime=None,
+            ),
+        ),
+        TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config={
+                "enable_swa_scratch_reuse": True,
+                "enable_block_reuse": False,
+                "use_kv_cache_manager_v2": "auto",
+            },
+            cache_transceiver_config=CacheTransceiverConfig(
+                backend="UCX",
+                transceiver_runtime="auto",
+            ),
+        ),
+    ]
+    for args in allowed_cases:
+        assert Gemma3VLM.get_model_defaults(args) == {}

@@ -41,6 +41,7 @@ from itertools import accumulate
 
 from tensorrt_llm._utils import (get_sm_version, is_sm_100f, is_sm_120f,
                                  maybe_pin_memory, prefer_pinned)
+from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal import thop
 from tensorrt_llm.functional import (AttentionMaskType, PositionEmbeddingType,
                                      RotaryScalingType)
@@ -58,7 +59,8 @@ from ...pyexecutor.device_copy import CopySite
 from ...pyexecutor.h2d_cache import copy_h2d_pool_shared
 from ...pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from ...utils import (compute_swizzled_sf_shape, get_global_attrs,
-                      get_model_extra_attrs, helix_local_len_tensor)
+                      get_model_extra_attrs, helix_local_len_tensor,
+                      is_torch_compiling)
 from ..kernels.sage_quant import SageQuantized, sage_quantize
 from .fmha.fp4_mla import Fp4MlaFmha
 from .fmha.manager import FmhaManager
@@ -69,10 +71,10 @@ from .fp4_mla import (can_fuse_fp4_mla_q_quant, fp4_mla_cache_layout,
 from .fp4_mla.state import Fp4MlaState
 from .interface import (AttentionBackend, AttentionForwardArgs,
                         AttentionInputType, AttentionMask, AttentionMetadata,
-                        AttentionRuntimeFeatures, GraphVariant, KVCacheParams,
-                        MLAParams, PositionalEmbeddingParams,
-                        PredefinedAttentionMask, RopeParams,
-                        merge_attention_forward_args)
+                        AttentionRuntimeFeatures, CustomAttentionMask,
+                        GraphVariant, KVCacheParams, MLAParams,
+                        PositionalEmbeddingParams, PredefinedAttentionMask,
+                        RopeParams, merge_attention_forward_args)
 from .mixed_precision_rows import store_mixed_precision_low_rows
 from .sparse.hooks import has_sparse_mla_hooks, prepare_sparse_runtime_params
 from .sparse.params import BlockSparseForwardInputs, SparseParams
@@ -2876,6 +2878,9 @@ def _check_locality_domain_side_inputs(metadata, forward_args) -> None:
         unsupported.append("helix parallelism")
     if forward_args.attention_mask_data is not None:
         unsupported.append("custom attention mask data")
+    if (forward_args.variable_window_token_starts is not None
+            or forward_args.variable_window_token_ends is not None):
+        unsupported.append("variable-window bounds")
     sparse = forward_args.sparse_runtime_params
     if sparse is not None and sparse.sparse_attn_indices is not None:
         unsupported.append("sparse attention indices")
@@ -3291,6 +3296,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         skip_create_weights_in_init: bool = False,
         attention_chunk_size: Optional[int] = None,
         sparse_params: Optional[SparseParams] = None,
+        dtype: Optional[torch.dtype] = None,
         kv_cache_dtype: str = "auto",
         skip_correction_threshold: float = 0.0,
         gqa_decode: Optional["GqaDecodeSetup"] = None,
@@ -3331,6 +3337,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         """
         super().__init__(layer_idx, num_heads, head_dim, num_kv_heads,
                          quant_config, **kwargs)
+        self.dtype = dtype
         self.sparse_params = sparse_params
         self.kv_cache_dtype = kv_cache_dtype
         self.use_fp8_ds_mla = kv_cache_dtype == "fp8_ds_mla"
@@ -3905,6 +3912,82 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             metadata.use_paged_context_fmha,
         )
 
+    def supports_variable_window(self, metadata: AttentionMetadata) -> bool:
+        """Whether this backend can execute per-context-query inclusive KV bounds."""
+        if (not isinstance(metadata, TrtllmAttentionMetadata)
+                or metadata.num_contexts <= 0 or metadata.is_cross
+                or metadata.is_cuda_graph or is_torch_compiling()
+                or metadata.helix_position_offsets is not None
+                or (metadata.locality_domain_enabled and getattr(
+                    metadata.kv_cache_manager, "num_locality_domains", 1) > 1)
+                or self.is_mla_enable or self.sparse_params is not None
+                or self._fmha_manager is None):
+            return False
+
+        from .fmha.fallback import FallbackFmha
+        from .fmha.phased import PhasedFmha
+        from .fmha.triton_custom_mask import TritonCustomMaskFmha
+
+        fmha_libs = self._fmha_manager.fmha_libs
+        has_fallback = any(isinstance(lib, FallbackFmha) for lib in fmha_libs)
+        has_triton = any(
+            isinstance(lib, TritonCustomMaskFmha) for lib in fmha_libs)
+
+        if (has_fallback and torch.cuda.is_available()
+                and get_sm_version() in (100, 103)):
+            input_dtype = self.dtype
+            if input_dtype is None and metadata.kv_cache_manager is not None:
+                kv_dtype = getattr(metadata.kv_cache_manager, "dtype", None)
+                if kv_dtype == DataType.BF16:
+                    input_dtype = torch.bfloat16
+                elif kv_dtype == DataType.HALF:
+                    input_dtype = torch.float16
+            if input_dtype in (torch.float16, torch.bfloat16):
+                use_nvfp4_output = self.use_nvfp4_output(
+                    metadata, PredefinedAttentionMask.CAUSAL)
+                quant_out_dtype = self.get_quantize_output_dtype(
+                    use_nvfp4_output)
+                candidate_out_dtypes = ((input_dtype, )
+                                        if quant_out_dtype is None else
+                                        (input_dtype, quant_out_dtype))
+                if all(
+                        self._is_variable_window_kernel_available(
+                            dtype=input_dtype,
+                            output_dtype=out_dtype,
+                            metadata=metadata,
+                        ) for out_dtype in candidate_out_dtypes):
+                    return True
+
+        if not has_triton:
+            return False
+        if (metadata.num_generations > 0 and not any(
+                isinstance(lib, PhasedFmha)
+                and not isinstance(lib, TritonCustomMaskFmha)
+                for lib in fmha_libs)):
+            return False
+        if (self.dtype is not None
+                and self.dtype not in TritonCustomMaskFmha.SUPPORTED_DTYPES):
+            return False
+        if (metadata.kv_cache_manager is None
+                or metadata.kv_cache_block_offsets is None
+                or metadata.kv_layout != "HND"):
+            return False
+        if getattr(metadata.kv_cache_manager, "enable_swa_scratch_reuse",
+                   False):
+            return False
+        if self.head_dim < 16:
+            return False
+        if (self.head_dim > 256 and PositionEmbeddingType(
+                self.position_embedding_type).is_rope()):
+            return False
+        quant_mode = QuantMode(self.quant_mode)
+        if quant_mode.has_kv_cache_quant(
+        ) and not quant_mode.has_fp8_kv_cache():
+            return False
+        if self.use_nvfp4_output(metadata, PredefinedAttentionMask.CAUSAL):
+            return False
+        return True
+
     def create_output(self, q, *, is_quantize_output: bool,
                       metadata: TrtllmAttentionMetadata,
                       attention_mask: AttentionMask, is_gen_only: bool,
@@ -3987,11 +4070,28 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             raise ValueError(
                 "variable_window_token_starts and variable_window_token_ends "
                 "must be provided together")
-        if (has_variable_window_starts and forward_args.attention_input_type
-                == AttentionInputType.generation_only):
+        if has_variable_window_starts and (forward_args.attention_input_type
+                                           == AttentionInputType.generation_only
+                                           or metadata.num_contexts <= 0):
             raise ValueError(
                 "variable-window bounds are supported only for context attention"
             )
+        has_custom_enum = (
+            forward_args.attention_mask == CustomAttentionMask.CUSTOM)
+        has_mask_data = forward_args.attention_mask_data is not None
+        if (has_custom_enum
+                or has_mask_data) and (forward_args.attention_input_type
+                                       == AttentionInputType.generation_only
+                                       or metadata.num_contexts <= 0):
+            raise ValueError(
+                "custom attention masks are supported only for context attention"
+            )
+        if has_custom_enum and not has_mask_data:
+            raise ValueError(
+                "CustomAttentionMask.CUSTOM requires attention_mask_data")
+        if has_mask_data and not has_custom_enum:
+            raise ValueError(
+                "attention_mask_data requires CustomAttentionMask.CUSTOM")
         if self.cache_context_plan and not has_variable_window_starts and self._run_context_plan(
                 q, k, v, metadata, forward_args):
             return forward_args.output
@@ -4321,6 +4421,10 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                             "The per-tensor FP8 attention recipe needs the PrimTS "
                             "FMHA library (TLLM_FMHA_LIBS=+prims_ts), which is not "
                             "enabled or does not support this request.")
+                    if part_args.variable_window_token_starts is not None:
+                        raise RuntimeError(
+                            "Variable-window attention requires a supported "
+                            "context FMHA kernel configuration.")
                     raise RuntimeError(
                         "No TRT-LLM attention FMHA library supports this request."
                     )

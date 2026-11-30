@@ -20,9 +20,11 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from tensorrt_llm import _utils
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     CustomAttentionMask,
+    PredefinedAttentionMask,
 )
 from tensorrt_llm.bindings.internal import thop
 from tensorrt_llm.functional import AttentionMaskType, PositionEmbeddingType
@@ -46,9 +48,11 @@ if TYPE_CHECKING:
 
 
 class TritonCustomMaskFmha(PhasedFmha):
-    """Run custom-mask context attention with Triton."""
+    """Run custom-mask or variable-window context attention with Triton."""
 
     SUPPORTED_DTYPES = {torch.float16, torch.bfloat16}
+    supports_variable_window = True
+    supports_custom_mask_data = True
 
     def __init__(self, attn: "TrtllmAttention"):
         super().__init__(attn)
@@ -107,10 +111,30 @@ class TritonCustomMaskFmha(PhasedFmha):
     ) -> tuple[bool, str]:
         if phase != FmhaPhase.CONTEXT:
             return False, "Only context attention is supported."
-        if forward_args.attention_mask != CustomAttentionMask.CUSTOM:
-            return False, "Request does not use a custom attention mask."
-        if forward_args.attention_mask_data is None:
-            return False, "Custom attention requires attention_mask_data."
+        has_variable_window = (
+            forward_args.variable_window_token_starts is not None
+            or forward_args.variable_window_token_ends is not None
+        )
+        if has_variable_window:
+            if (
+                forward_args.variable_window_token_starts is None
+                or forward_args.variable_window_token_ends is None
+            ):
+                return False, "Variable-window attention requires both starts and ends."
+            if forward_args.attention_mask_data is not None:
+                return (
+                    False,
+                    "Variable-window attention cannot be combined with a dense custom mask.",
+                )
+            if forward_args.attention_mask != PredefinedAttentionMask.CAUSAL:
+                return False, "Variable-window TRT-LLM attention requires a causal base mask."
+            if getattr(self.attn, "head_dim", 0) < 16:
+                return False, "Triton variable-window attention requires head_dim >= 16."
+        else:
+            if forward_args.attention_mask != CustomAttentionMask.CUSTOM:
+                return False, "Request does not use a custom attention mask."
+            if forward_args.attention_mask_data is None:
+                return False, "Custom attention requires attention_mask_data."
         if metadata.num_contexts <= 0:
             return False, "Custom attention requires at least one context request."
         if metadata.is_cross:
@@ -145,6 +169,27 @@ class TritonCustomMaskFmha(PhasedFmha):
                 False,
                 "Custom-mask head dimensions above 256 require RoPE to be applied before the backend.",
             )
+        if (
+            has_variable_window
+            and torch.cuda.is_available()
+            and _utils.get_sm_version() in (100, 103)
+        ):
+            manager = getattr(self.attn, "_fmha_manager", None)
+            from .fallback import FallbackFmha
+
+            has_fallback = manager is None or any(
+                isinstance(lib, FallbackFmha) for lib in manager.fmha_libs
+            )
+            if (
+                has_fallback
+                and hasattr(self.attn, "_is_variable_window_kernel_available")
+                and self.attn._is_variable_window_kernel_available(
+                    dtype=q.dtype,
+                    output_dtype=output.dtype,
+                    metadata=metadata,
+                )
+            ):
+                return False, "Native variable-window FMHA kernel is available."
 
         return True, ""
 
@@ -317,6 +362,15 @@ class TritonCustomMaskFmha(PhasedFmha):
 
         from ..triton_prefill import triton_prefill_with_custom_mask
 
+        if fwd.attention_mask_data is None and fwd.variable_window_token_starts is None:
+            raise ValueError(
+                "TritonCustomMaskFmha requires attention_mask_data or variable-window bounds."
+            )
+        custom_mask = (
+            fwd.attention_mask_data.flatten().contiguous()
+            if fwd.attention_mask_data is not None
+            else None
+        )
         triton_prefill_with_custom_mask(
             q=q_processed,
             k=k_processed,
@@ -328,11 +382,14 @@ class TritonCustomMaskFmha(PhasedFmha):
             page_table_indptr=page_table_indptr,
             page_table_indices=page_table_indices,
             page_size=params.tokens_per_block,
-            custom_mask=fwd.attention_mask_data.flatten().contiguous(),
+            custom_mask=custom_mask,
             sm_scale=bmm1_scale,
             window_left=window_left,
             kv_scale_quant_orig=(
                 fwd.kv_scale_quant_orig if QuantMode(attn.quant_mode).has_fp8_kv_cache() else None
             ),
             out_scale=fwd.out_scale if params.output.dtype == torch.float8_e4m3fn else None,
+            variable_window_token_starts=fwd.variable_window_token_starts,
+            variable_window_token_ends=fwd.variable_window_token_ends,
+            max_len_extend=params.input_seq_length,
         )
