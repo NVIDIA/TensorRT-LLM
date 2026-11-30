@@ -89,6 +89,8 @@ def parse_test_entry(line: str):
         return None
     if line.startswith("- "):
         line = line[2:].strip()
+        if len(line) >= 2 and line[0] in ("'", '"') and line[-1] == line[0]:
+            line = line[1:-1].strip()
     if line.startswith("case:"):
         original_line = line
         line = line[len("case:"):].strip()
@@ -132,7 +134,12 @@ def _is_direct_unittest_wrapper_entry(line: str) -> bool:
     if stripped.startswith("- "):
         stripped = stripped[2:].strip()
     if stripped.startswith("case:"):
-        stripped = stripped[len("case:"):].strip().strip("'\"")
+        stripped = stripped[len("case:"):].strip()
+    if stripped and stripped[0] in ("'", '"'):
+        quote = stripped[0]
+        end_quote = stripped.find(quote, 1)
+        if end_quote != -1:
+            stripped = stripped[1:end_quote].strip()
     if not stripped:
         return False
     file_part = stripped.split()[0].split("::", 1)[0]
@@ -141,8 +148,8 @@ def _is_direct_unittest_wrapper_entry(line: str) -> bool:
     return os.path.normpath(file_part) == _UNITTEST_WRAPPER_FILE
 
 
-def _collect_bare_unittest_wrapper_errors(test_lists_dir: str) -> list[str]:
-    """Flag bare test_unittests.py entries that parse_test_entry ignores (no '::')."""
+def _collect_unparsed_unittest_wrapper_errors(test_lists_dir: str) -> list[str]:
+    """Flag wrapper entries that parse_test_entry ignores (e.g., bare or quoted scalars)."""
     refs = []
     for root, dirs, files in os.walk(test_lists_dir):
         dirs.sort()
@@ -726,7 +733,7 @@ def validate_test_lists(
 
     ast_cache = {}
     errors = _validate_unittest_wrapper_source(test_base_dir)
-    errors.extend(_collect_bare_unittest_wrapper_errors(test_lists_dir))
+    errors.extend(_collect_unparsed_unittest_wrapper_errors(test_lists_dir))
     # Active entries whose parametrize ID cannot be checked statically (runtime-
     # computed argvalues/ids). Collected for reporting/sweeping, not fatal by
     # default. Each item: (rel_path, class_name, func_name, param_id, reason,

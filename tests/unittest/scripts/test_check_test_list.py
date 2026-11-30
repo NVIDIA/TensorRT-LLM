@@ -864,6 +864,10 @@ def test_write_unverifiable_report_empty(mod, tmp_path):
         ("test_unittests.py::test_unittests_v2[unittest/foo/test_a.py]", True),
         ("full:GB200/test_unittests.py::test_custom", True),
         ("- test_unittests.py::test_custom", True),
+        ('- "test_unittests.py"', True),
+        ("- 'test_unittests.py'", True),
+        ('- "test_unittests.py::test_custom"', True),
+        ('- "test_unittests.py" # trailing comment', True),
         ("- case: 'test_unittests.py::test_custom'", True),
         ("test_unittests.py", True),
         ("full:GB200/test_unittests.py", True),
@@ -952,6 +956,26 @@ def test_validate_rejects_bare_unittest_wrapper_entries(mod, tmp_path):
     errors, _, _, _ = mod.validate_test_lists(lists_dir, base)
     assert not any("DIRECT UNITTEST WRAPPER ENTRY: test_unittests.py\n" in e for e in errors)
     assert any("DIRECT UNITTEST WRAPPER ENTRY: test_unittests.py::test_custom" in e for e in errors)
+
+    # Quoted YAML scalars (bare or with ::) are also rejected by --validate.
+    l0_yml.write_text(
+        "version: 0.0.1\n"
+        "l0_sample:\n"
+        "- condition: {}\n"
+        "  tests:\n"
+        '  - "test_unittests.py"\n'
+        "  - 'test_unittests.py::test_custom'\n",
+        encoding="utf-8",
+    )
+    waives.write_text("", encoding="utf-8")
+    errors, _, _, _ = mod.validate_test_lists(lists_dir, base)
+    bare_quoted = [e for e in errors if "DIRECT UNITTEST WRAPPER ENTRY: test_unittests.py\n" in e]
+    assert len(bare_quoted) == 1
+    assert f"{l0_yml}:5" in bare_quoted[0]
+    assert any(
+        "DIRECT UNITTEST WRAPPER ENTRY: test_unittests.py::test_custom" in e and f"{l0_yml}:6" in e
+        for e in errors
+    )
 
     # Ordinary unittest/... entries remain valid.
     l0_yml.write_text(

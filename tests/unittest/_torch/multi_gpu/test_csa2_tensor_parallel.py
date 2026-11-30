@@ -12,140 +12,276 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Two-rank CSA2 and DeepSeek-V4.1 tensor-parallel unit tests.
+"""Multi-rank CSA2 and DeepSeek-V4.1 tensor-parallel unit tests.
 
-Run directly under pytest to spawn two local MPI workers, or under
-``mpirun -n 2 pytest ...`` (or ``mpirun -n 4`` for the multi-rank indexer
-candidate test) to reuse the external MPI communicator.
+Run directly under pytest to spawn an owned two-rank ``mpirun`` worker group
+with bounded timeouts and process-group cleanup, or under ``mpirun -n 2``
+(or ``mpirun -n 4`` for the multi-rank indexer candidate test) to reuse the
+external MPI communicator.
 """
 
-import pickle
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
 import sys
+import tempfile
+import time
 import traceback
 from collections.abc import Callable, Iterator
-from concurrent.futures import FIRST_EXCEPTION, wait
+from pathlib import Path
 from unittest.mock import patch
 
-import cloudpickle
 import pytest
 import torch
-from mpi4py import MPI
-from mpi4py.futures import MPIPoolExecutor
 from utils.util import skip_pre_blackwell
 
 from tensorrt_llm._utils import mpi_comm, mpi_rank, mpi_world_size
 
-cloudpickle.register_pickle_by_value(sys.modules[__name__])
-MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCOL)
-
-# MPIPoolExecutor retains a manager/worker thread after its first use.
-pytestmark = pytest.mark.threadleak(enabled=False)
-
 _NATIVE_CSA2_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
+_STARTUP_TIMEOUT_SECONDS = 120.0
 _WORKER_TIMEOUT_SECONDS = 300.0
-_PEER_DRAIN_GRACE_SECONDS = 5.0
+_SHUTDOWN_TIMEOUT_SECONDS = 30.0
+_LOG_TAIL_CHARS = 4000
+_SLURM_STEP_VARS = frozenset(
+    {
+        "SLURM_PROCID",
+        "SLURM_NTASKS",
+        "SLURM_LOCALID",
+        "SLURM_NODEID",
+        "SLURM_STEP_ID",
+        "SLURM_TASK_PID",
+        "SLURM_STEP_NUM_TASKS",
+    }
+)
 
 
-class _ManagedMpiPool:
-    """Module-scoped MPIPoolExecutor wrapper that avoids hanging teardown on a wedged peer."""
+def _worker_env() -> dict[str, str]:
+    """Build a clean environment for a local nested mpirun worker group."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in _SLURM_STEP_VARS
+        and not key.startswith(("OMPI_COMM_", "PMIX_", "PMI_"))
+        and key != "TLLM_DISABLE_MPI"
+    }
+    test_file = Path(__file__).resolve()
+    unittest_root = str(test_file.parents[2])
+    tests_root = str(test_file.parents[3])
+    existing = [entry for entry in env.get("PYTHONPATH", "").split(os.pathsep) if entry]
+    for path in (unittest_root, tests_root):
+        if path not in existing:
+            existing.append(path)
+    env["PYTHONPATH"] = os.pathsep.join(existing)
+    return env
 
-    def __init__(self, executor: MPIPoolExecutor, num_workers: int) -> None:
-        self.executor = executor
+
+class _MpiWorkerGroup:
+    """Owned mpirun worker group that reuses one launch and kills the group on failure or timeout."""
+
+    def __init__(self, num_workers: int, launcher_cmd: Callable[[int], list[str]]) -> None:
         self.num_workers = num_workers
-        self.broken = False
-        self._shutdown = False
+        self._launcher_cmd = launcher_cmd
+        self._process: subprocess.Popen[bytes] | None = None
+        self._conn: socket.socket | None = None
+        self._reader = None
+        self._log_file = None
+
+    def _read_log_tail(self) -> str:
+        if self._log_file is None:
+            return ""
+        self._log_file.flush()
+        self._log_file.seek(0)
+        text = self._log_file.read().decode("utf-8", errors="replace")
+        return text[-_LOG_TAIL_CHARS:]
+
+    def _terminate(self) -> None:
+        if self._reader is not None:
+            self._reader.close()
+            self._reader = None
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+        if self._process is not None:
+            if self._process.poll() is None:
+                try:
+                    os.killpg(self._process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            self._process.wait()
+            self._process = None
+        if self._log_file is not None:
+            self._log_file.close()
+            self._log_file = None
+
+    def _ensure_started(self) -> None:
+        if self._process is not None and self._process.poll() is None and self._conn is not None:
+            return
+        self._terminate()
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen(1)
+            port = server.getsockname()[1]
+            self._log_file = tempfile.TemporaryFile()
+            self._process = subprocess.Popen(
+                self._launcher_cmd(port),
+                env=_worker_env(),
+                stdout=self._log_file,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            deadline = time.monotonic() + _STARTUP_TIMEOUT_SECONDS
+            server.settimeout(0.5)
+            while True:
+                try:
+                    conn, _ = server.accept()
+                    break
+                except socket.timeout:
+                    if self._process.poll() is not None:
+                        code = self._process.returncode
+                        log_tail = self._read_log_tail()
+                        self._terminate()
+                        raise RuntimeError(
+                            f"MPI worker group exited {code} before connecting\n{log_tail}"
+                        ) from None
+                    if time.monotonic() >= deadline:
+                        log_tail = self._read_log_tail()
+                        self._terminate()
+                        raise TimeoutError(
+                            f"MPI worker group did not connect within "
+                            f"{_STARTUP_TIMEOUT_SECONDS:.0f}s\n{log_tail}"
+                        ) from None
+        self._conn = conn
+        self._reader = conn.makefile("r", encoding="utf-8")
+
+    def run(self, case_name: str, *args: object) -> None:
+        self._ensure_started()
+        assert self._conn is not None and self._reader is not None and self._process is not None
+        payload = json.dumps({"case": case_name, "args": list(args)}) + "\n"
+        try:
+            self._conn.settimeout(_WORKER_TIMEOUT_SECONDS)
+            self._conn.sendall(payload.encode("utf-8"))
+            response_line = self._reader.readline()
+        except (TimeoutError, socket.timeout):
+            log_tail = self._read_log_tail()
+            self._terminate()
+            raise TimeoutError(
+                f"MPI workers did not complete {case_name} within "
+                f"{_WORKER_TIMEOUT_SECONDS:.0f}s\n{log_tail}"
+            ) from None
+        except OSError as exc:
+            log_tail = self._read_log_tail()
+            self._terminate()
+            raise RuntimeError(
+                f"MPI worker communication failed during {case_name}: {exc}\n{log_tail}"
+            ) from None
+
+        if not response_line:
+            try:
+                self._process.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+            log_tail = self._read_log_tail()
+            self._terminate()
+            raise AssertionError(
+                f"MPI worker group exited unexpectedly during {case_name}\n{log_tail}"
+            )
+        response = json.loads(response_line)
+        if not response.get("ok"):
+            error = response.get("error") or self._read_log_tail()
+            self._terminate()
+            raise AssertionError(error)
 
     def shutdown(self) -> None:
-        if not self._shutdown:
-            self._shutdown = True
-            self.executor.shutdown(wait=not self.broken, cancel_futures=self.broken)
-
-
-def _init_worker(paths: list[str]) -> None:
-    sys.path[:] = paths
-    # Resolve __extra_import_path__ imports, such as test_modeling_deepseekv41's, as pytest does.
-    import test_common.magic_import  # noqa: F401
+        if self._process is None:
+            self._terminate()
+            return
+        try:
+            if self._conn is not None and self._process.poll() is None:
+                self._conn.settimeout(_SHUTDOWN_TIMEOUT_SECONDS)
+                self._conn.sendall(b"null\n")
+            if self._reader is not None:
+                self._reader.close()
+                self._reader = None
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+            self._process.wait(timeout=_SHUTDOWN_TIMEOUT_SECONDS)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        finally:
+            self._terminate()
 
 
 @pytest.fixture(scope="module")
-def csa2_tp_executor() -> Iterator[_ManagedMpiPool | None]:
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required")
+def csa2_tp_executor() -> Iterator[_MpiWorkerGroup | None]:
     if mpi_world_size() > 1:
         world_size = mpi_world_size()
         if world_size not in (2, 4):
             pytest.skip(f"Requires two or four MPI ranks, got {world_size}")
-        if torch.cuda.device_count() < world_size:
-            pytest.skip(
-                f"Requires at least {world_size} CUDA GPUs, got {torch.cuda.device_count()}"
-            )
+        reason = None
+        if not torch.cuda.is_available():
+            reason = "CUDA required"
+        elif torch.cuda.device_count() < world_size:
+            reason = f"Requires at least {world_size} CUDA GPUs, got {torch.cuda.device_count()}"
+        _skip_if_any_rank(None, reason)
         torch.cuda.set_device(mpi_rank())
         yield None
         return
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
     if torch.cuda.device_count() < 2:
         pytest.skip(f"Requires at least 2 CUDA GPUs, got {torch.cuda.device_count()}")
-    executor = MPIPoolExecutor(max_workers=2, initializer=_init_worker, initargs=(list(sys.path),))
-    pool = _ManagedMpiPool(executor, num_workers=2)
+    mpirun = shutil.which("mpirun")
+    if mpirun is None:
+        pytest.skip("mpirun required")
+    script = str(Path(__file__).resolve())
+    group = _MpiWorkerGroup(
+        num_workers=2,
+        launcher_cmd=lambda port: [
+            mpirun,
+            "--allow-run-as-root",
+            "--oversubscribe",
+            "-n",
+            "2",
+            sys.executable,
+            script,
+            "--worker",
+            str(port),
+        ],
+    )
     try:
-        actual_num_workers = getattr(executor, "num_workers", 2)
-        if actual_num_workers != 2:
-            raise RuntimeError(
-                "MPIPoolExecutor worker count must match requested pool size: "
-                f"requested=2, reported={actual_num_workers}"
-            )
-        yield pool
+        yield group
     finally:
-        pool.shutdown()
+        group.shutdown()
 
 
-def _run_worker(fn: Callable[..., None], *args: object) -> None:
+def _run_case_local(case_name: str, *args: object) -> None:
     torch.cuda.set_device(mpi_rank())
-    # Synchronize before running so non-collective checks still execute once on each rank.
     mpi_comm().Barrier()
     try:
-        fn(*args)
+        _CASES[case_name](*args)
     except Exception:
         traceback.print_exc()
         raise
 
 
 def _run_on_ranks(
-    pool: _ManagedMpiPool | None,
-    fn: Callable[..., None],
+    group: _MpiWorkerGroup | None,
+    case_name: str,
     *args: object,
 ) -> None:
-    if pool is None:
-        _run_worker(fn, *args)
+    if group is None:
+        _run_case_local(case_name, *args)
         return
-    if pool.broken:
-        pytest.fail("MPI worker pool is unusable after an earlier worker hang or timeout")
-    futures = [pool.executor.submit(_run_worker, fn, *args) for _ in range(pool.num_workers)]
-    done, pending = wait(futures, timeout=_WORKER_TIMEOUT_SECONDS, return_when=FIRST_EXCEPTION)
-    if pending and done:
-        # Wait briefly for a peer finishing independently, but do not block forever on a wedged collective.
-        extra_done, pending = wait(pending, timeout=_PEER_DRAIN_GRACE_SECONDS)
-        done |= extra_done
-    if pending:
-        pool.broken = True
-        pool.shutdown()
-    first_error: BaseException | None = None
-    for future in futures:
-        if future not in done:
-            continue
-        try:
-            future.result()
-        except BaseException as exc:
-            if first_error is None:
-                first_error = exc
-    if first_error is not None:
-        raise first_error
-    if pending:
-        raise TimeoutError(f"MPI workers did not complete within {_WORKER_TIMEOUT_SECONDS:.0f}s")
+    group.run(case_name, *args)
 
 
-def _skip_if_any_rank(pool: _ManagedMpiPool | None, reason: str | None) -> None:
+def _skip_if_any_rank(group: _MpiWorkerGroup | None, reason: str | None) -> None:
     """Agree on skip-or-run across all ranks before entering any collective."""
-    if pool is None:
+    if group is None:
         reasons = [item for item in mpi_comm().allgather(reason) if item is not None]
         if reasons:
             pytest.skip(reasons[0])
@@ -154,23 +290,23 @@ def _skip_if_any_rank(pool: _ManagedMpiPool | None, reason: str | None) -> None:
 
 
 def _all_assigned_devices_match(
-    pool: _ManagedMpiPool | None,
+    group: _MpiWorkerGroup | None,
     predicate: Callable[[tuple[int, int]], bool],
 ) -> bool:
-    if pool is None:
+    if group is None:
         return predicate(torch.cuda.get_device_capability(mpi_rank()))
-    return all(predicate(torch.cuda.get_device_capability(dev)) for dev in range(pool.num_workers))
+    return all(predicate(torch.cuda.get_device_capability(dev)) for dev in range(group.num_workers))
 
 
-def _require_two_ranks(pool: _ManagedMpiPool | None) -> None:
-    if pool is None and mpi_world_size() != 2:
+def _require_two_ranks(group: _MpiWorkerGroup | None) -> None:
+    if group is None and mpi_world_size() != 2:
         pytest.skip(f"Requires exactly two MPI ranks, got {mpi_world_size()}")
 
 
-def _require_native_csa2_sm(pool: _ManagedMpiPool | None) -> None:
-    supported = _all_assigned_devices_match(pool, lambda cap: cap in _NATIVE_CSA2_CAPABILITIES)
+def _require_native_csa2_sm(group: _MpiWorkerGroup | None) -> None:
+    supported = _all_assigned_devices_match(group, lambda cap: cap in _NATIVE_CSA2_CAPABILITIES)
     _skip_if_any_rank(
-        pool,
+        group,
         None if supported else "Native MXFP8 projections require SM100/SM103/SM107",
     )
 
@@ -456,28 +592,32 @@ def _run_attention_adapter_preserves_model_allreduce_strategy(strategy: str) -> 
     assert not attention.o_b_proj.use_fused_gemm_allreduce
 
 
+_CASES: dict[str, Callable[..., None]] = {
+    "module_projection_parity": _run_two_rank_module_projection_parity,
+    "tp_output_projection_strategy": _run_tp_output_projection_uses_requested_allreduce_strategy,
+    "candidate_publication_and_reindex": _run_multi_rank_candidate_publication_and_reindex,
+    "attention_adapter_strategy": _run_attention_adapter_preserves_model_allreduce_strategy,
+}
+
+
 @skip_pre_blackwell
 @pytest.mark.parametrize("quantization", ["bf16", "mxfp8"])
 def test_two_rank_module_projection_parity(
-    csa2_tp_executor: _ManagedMpiPool | None, quantization: str
+    csa2_tp_executor: _MpiWorkerGroup | None, quantization: str
 ) -> None:
     _require_two_ranks(csa2_tp_executor)
     _require_native_csa2_sm(csa2_tp_executor)
-    _run_on_ranks(csa2_tp_executor, _run_two_rank_module_projection_parity, quantization)
+    _run_on_ranks(csa2_tp_executor, "module_projection_parity", quantization)
 
 
 @skip_pre_blackwell
 @pytest.mark.parametrize("strategy", [None, "NCCL"], ids=["default-auto", "explicit-nccl"])
 def test_tp_output_projection_uses_requested_allreduce_strategy(
-    csa2_tp_executor: _ManagedMpiPool | None, strategy: str | None
+    csa2_tp_executor: _MpiWorkerGroup | None, strategy: str | None
 ) -> None:
     _require_two_ranks(csa2_tp_executor)
     _require_native_csa2_sm(csa2_tp_executor)
-    _run_on_ranks(
-        csa2_tp_executor,
-        _run_tp_output_projection_uses_requested_allreduce_strategy,
-        strategy,
-    )
+    _run_on_ranks(csa2_tp_executor, "tp_output_projection_strategy", strategy)
 
 
 @skip_pre_blackwell
@@ -486,7 +626,7 @@ def test_tp_output_projection_uses_requested_allreduce_strategy(
 @pytest.mark.parametrize("chunk_size", [16, 2])
 @pytest.mark.parametrize("mixed", [False, True])
 def test_multi_rank_candidate_publication_and_reindex(
-    csa2_tp_executor: _ManagedMpiPool | None,
+    csa2_tp_executor: _MpiWorkerGroup | None,
     count: int,
     chunk_size: int,
     mixed: bool,
@@ -501,7 +641,7 @@ def test_multi_rank_candidate_publication_and_reindex(
     assert _HAS_SPARSE_MQA_LOGITS, "DeepGEMM sparse MQA logits required on SM100 family"
     _run_on_ranks(
         csa2_tp_executor,
-        _run_multi_rank_candidate_publication_and_reindex,
+        "candidate_publication_and_reindex",
         count,
         chunk_size,
         mixed,
@@ -511,11 +651,61 @@ def test_multi_rank_candidate_publication_and_reindex(
 @skip_pre_blackwell
 @pytest.mark.parametrize("strategy", ["AUTO", "NCCL"])
 def test_attention_adapter_preserves_model_allreduce_strategy(
-    csa2_tp_executor: _ManagedMpiPool | None, strategy: str
+    csa2_tp_executor: _MpiWorkerGroup | None, strategy: str
 ) -> None:
     _require_two_ranks(csa2_tp_executor)
-    _run_on_ranks(
-        csa2_tp_executor,
-        _run_attention_adapter_preserves_model_allreduce_strategy,
-        strategy,
-    )
+    _run_on_ranks(csa2_tp_executor, "attention_adapter_strategy", strategy)
+
+
+def _worker_main(port: int) -> None:
+    # Resolve __extra_import_path__ imports, such as test_modeling_deepseekv41's, as pytest does.
+    import test_common.magic_import  # noqa: F401
+
+    comm = mpi_comm()
+    rank = mpi_rank()
+    torch.cuda.set_device(rank)
+
+    conn = None
+    reader = None
+    if rank == 0:
+        conn = socket.create_connection(("127.0.0.1", port), timeout=_STARTUP_TIMEOUT_SECONDS)
+        conn.settimeout(None)
+        reader = conn.makefile("r", encoding="utf-8")
+
+    try:
+        while True:
+            request = None
+            if rank == 0:
+                assert reader is not None
+                line = reader.readline()
+                request = json.loads(line) if line else None
+            request = comm.bcast(request, root=0)
+            if request is None:
+                break
+            try:
+                _CASES[request["case"]](*request["args"])
+                comm.Barrier()
+            except BaseException:
+                error = f"MPI rank {rank} failed in {request['case']}:\n{traceback.format_exc()}"
+                print(error, file=sys.stderr, flush=True)
+                if rank == 0 and conn is not None:
+                    try:
+                        conn.sendall((json.dumps({"ok": False, "error": error}) + "\n").encode())
+                    except OSError:
+                        pass
+                # Abort the worker communicator so a peer blocked in a collective exits promptly.
+                comm.Abort(1)
+                return
+            if rank == 0 and conn is not None:
+                conn.sendall(b'{"ok": true}\n')
+    finally:
+        if reader is not None:
+            reader.close()
+        if conn is not None:
+            conn.close()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3 or sys.argv[1] != "--worker":
+        raise SystemExit("usage: test_csa2_tensor_parallel.py --worker <port>")
+    _worker_main(int(sys.argv[2]))
