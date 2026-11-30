@@ -1712,11 +1712,10 @@ class DeepseekV41Model(DeepseekV4Model):
         self.disagg_context_only = disagg_context_decoder_skipping_enabled(
             bounded_replay_on_generation
         )
+        spec = getattr(model_config, "spec_config", None)
         if (
             self.disagg_context_only
-            and getattr(
-                getattr(model_config.spec_config, "spec_dec_mode", None), "is_dspark", lambda: False
-            )()
+            and getattr(getattr(spec, "spec_dec_mode", None), "is_dspark", lambda: False)()
         ):
             raise ValueError("Remote-tail context workers must disable DSpark")
         if self.disagg_context_only and not self.disagg_remote_tail_replay:
@@ -1744,7 +1743,6 @@ class DeepseekV41Model(DeepseekV4Model):
         # With breakable prefill CUDA graphs, attention DP replays the decoder pass from its
         # own graphs. Everything that could decline a forward is fixed here, so every rank
         # takes the same path.
-        spec = model_config.spec_config
         capture_layers = () if spec is None else None
         if (
             spec is not None
