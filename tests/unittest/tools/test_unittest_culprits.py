@@ -393,12 +393,12 @@ def test_mpi_profiler_requires_a_passing_report_from_each_rank(
                 tag = "skipped" if result == "skip" else result
                 outcome = f"<{tag}/>" if tag in {"skipped", "failure", "error"} else ""
                 body = f'<testcase classname="{module}" name="{name}">{outcome}</testcase>'
-            (tmp_path / f"results-mpi-profiler-rank{rank}.xml").write_text(
+            (tmp_path / f"mpi-profiler-rank{rank}.xml").write_text(
                 f"<testsuites><testsuite>{body}</testsuite></testsuites>", encoding="utf-8"
             )
 
     # A retry must not accept a report left by an earlier successful invocation.
-    (tmp_path / "results-mpi-profiler-rank1.xml").write_text(
+    (tmp_path / "mpi-profiler-rank1.xml").write_text(
         '<testsuites><testsuite><testcase name="old_pass"/></testsuite></testsuites>',
         encoding="utf-8",
     )
@@ -407,6 +407,7 @@ def test_mpi_profiler_requires_a_passing_report_from_each_rank(
     monkeypatch.setitem(sys.modules, "defs.common", common_module)
     if rank_result is None:
         _TEST_UNITTESTS.test_mpi_profiler(str(_REPO_ROOT), object(), str(tmp_path))
+        assert not list(tmp_path.glob("results*.xml")), "Jenkins would publish the rank reports"
     else:
         expected = FileNotFoundError if rank_result == "missing" else AssertionError
         with pytest.raises(expected):

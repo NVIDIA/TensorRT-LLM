@@ -518,8 +518,7 @@ def test_mpi_profiler(llm_root: str, llm_venv: "PythonVenvRunnerImpl",
     output_dir = os.path.abspath(output_dir)
     os.makedirs(output_dir, exist_ok=True)
     for rank in range(2):
-        report_path = os.path.join(output_dir,
-                                   f"results-mpi-profiler-rank{rank}.xml")
+        report_path = os.path.join(output_dir, f"mpi-profiler-rank{rank}.xml")
         if os.path.exists(report_path):
             os.remove(report_path)
     test_root = os.path.join(llm_root, "tests", "unittest")
@@ -530,7 +529,7 @@ def test_mpi_profiler(llm_root: str, llm_venv: "PythonVenvRunnerImpl",
         "import sys, pytest; from mpi4py import MPI; "
         "rank = MPI.COMM_WORLD.Get_rank(); output = sys.argv[1]; "
         "raise SystemExit(pytest.main(sys.argv[2:] + ['-v', '--tb=short', "
-        "f'--junitxml={output}/results-mpi-profiler-rank{rank}.xml']))")
+        "f'--junitxml={output}/mpi-profiler-rank{rank}.xml']))")
     venv_mpi_check_call(
         llm_venv,
         ["mpirun", "--allow-run-as-root", "-n", "2"],
@@ -546,7 +545,7 @@ def test_mpi_profiler(llm_root: str, llm_venv: "PythonVenvRunnerImpl",
     )
     for rank in range(2):
         report = ET.parse(
-            os.path.join(output_dir, f"results-mpi-profiler-rank{rank}.xml"))
+            os.path.join(output_dir, f"mpi-profiler-rank{rank}.xml"))
         cases = report.findall(".//testcase")
         assert len(
             cases) == 1, f"MPI rank {rank} did not run exactly one smoke case"
