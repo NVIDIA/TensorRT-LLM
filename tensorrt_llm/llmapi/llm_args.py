@@ -102,6 +102,7 @@ if TYPE_CHECKING:
 
     from tensorrt_llm._torch.attention.backends.sparse.qsa import (
         QSASparseMetadataParams, QSASparseParams)
+    from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.moe.fused_moe.moe_resolution import MoEImplRequest
     from tensorrt_llm._torch.virtual_memory import \
         RestoreMode as _VirtualMemoryRestoreMode
@@ -897,6 +898,18 @@ class MultimodalConfig(StrictBaseModel):
         telemetry=False,
     )
 
+    encoder_data_parallel_size: PositiveInt | None = Field(
+        default=None,
+        description=
+        ("Number of multimodal encoder replicas within the LLM tensor-parallel "
+         "group. None preserves the model's existing encoder parallelism. An "
+         "explicit value divides the group into this many replicas, each using "
+         "tensor parallelism over tensor_parallel_size / encoder_data_parallel_size "
+         "ranks, independently of LLM attention DP. Requires pipeline- and "
+         "context-parallel sizes of 1."),
+        status="prototype",
+    )
+
     encoder_cuda_graph: dict[str, MultimodalEncoderCudaGraphConfig] | None = Field(
         default=None,
         description=
@@ -1021,6 +1034,11 @@ class GuidedDecodingConfig(StrictBaseModel):
     tokenizer_str: Optional[str] = Field(
         default=None,
         description="The tokenizer string for guided decoding config.")
+    vocab_type: Optional[Literal["raw", "byte_fallback", "byte_level"]] = Field(
+        default=None,
+        description=
+        "How encoded_vocab spells tokens (xgrammar VocabType) when no "
+        "tokenizer_str is given to detect it from. Defaults to raw.")
     stop_token_ids: Optional[List[int]] = Field(
         default=None,
         description="The stop token ids for guided decoding config.")
@@ -4379,6 +4397,26 @@ def dspark_context_attention_window(model_dir: str,
     if is_mla_dspark_drafter(config):
         return None
     return dflash_context_attention_window(config)
+
+
+def _draft_checkpoint_config(speculative_model) -> Optional[dict]:
+    """The drafter checkpoint's ``config.json`` in TRT-LLM's form.
+
+    None when it is not a readable local file.
+    """
+    if speculative_model is None:
+        return None
+    draft_config_path = os.path.join(str(speculative_model), "config.json")
+    if not os.path.exists(draft_config_path):
+        return None
+    with open(draft_config_path) as f:
+        return translate_speculators_dspark_config(json.load(f))
+
+
+def _is_mla_dflash_drafter(draft_config: Optional[dict]) -> bool:
+    """Whether a drafter ``config.json`` declares an MLA DFlash drafter."""
+    return draft_config is not None and (draft_config.get("dflash_config")
+                                         or {}).get("attention_mode") == "mla"
 
 
 def is_lilicorr_checkpoint(architectures: Optional[List[str]],
@@ -9578,6 +9616,35 @@ class TorchLlmArgs(BaseLlmArgs):
         return self
 
     @model_validator(mode="after")
+    def _validate_encoder_data_parallel(self) -> 'TorchLlmArgs':
+        mm_config = self.multimodal_config
+        size = mm_config.encoder_data_parallel_size
+        if size is None:
+            return self
+        if self.pipeline_parallel_size != 1 or self.context_parallel_size != 1:
+            raise ValueError(
+                "Explicit multimodal encoder parallelism requires "
+                "pipeline_parallel_size == 1 and context_parallel_size == 1.")
+        if self.tensor_parallel_size % size:
+            raise ValueError(
+                "multimodal_config.encoder_data_parallel_size must divide "
+                f"tensor_parallel_size ({self.tensor_parallel_size}), got {size}."
+            )
+        if self.orchestrator_type == "ray" and 1 < size < self.tensor_parallel_size:
+            raise ValueError(
+                "With orchestrator_type='ray', encoder_data_parallel_size must "
+                f"be 1 or tensor_parallel_size ({self.tensor_parallel_size}), got {size}."
+            )
+        shared_tp = self.enable_attention_dp and size < self.tensor_parallel_size
+        if self.mm_encoder_only and (shared_tp or
+                                     (size > 1
+                                      and not self.enable_attention_dp)):
+            raise ValueError(
+                "Multimodal encoder parallelism across ranks does not support "
+                "mm_encoder_only yet.")
+        return self
+
+    @model_validator(mode="after")
     def validate_encode_only_torch_compile_config(self) -> 'TorchLlmArgs':
         if (self.encode_only and self.torch_compile_config is not None
                 and self.torch_compile_config.enable_piecewise_cuda_graph):
@@ -9794,9 +9861,55 @@ class TorchLlmArgs(BaseLlmArgs):
                 return False
         return True
 
-    def _validate_dflash_ctx_budget(self,
-                                    memory_budget_bytes: Optional[int] = None
-                                    ) -> None:
+    def _dflash_helix_sampling_layout(self) -> bool:
+        return (self.context_parallel_size > 1 and self.cp_config is not None
+                and self.cp_config.cp_type == CpType.HELIX
+                and self.tensor_parallel_size == 1
+                and not self.enable_attention_dp)
+
+    def _validate_dflash_target(self, config: "ModelConfig") -> None:
+        """Check sampling and the drafter's context budget after the target is resolved."""
+        spec = config.spec_config
+        if not isinstance(spec, DFlashDecodingConfig):
+            return
+
+        from tensorrt_llm._torch.pyexecutor.runtime_hooks import \
+            runtime_hooks_of
+
+        mla = _is_mla_dflash_drafter(
+            _draft_checkpoint_config(spec.speculative_model))
+        standalone_mla = mla and not spec._use_shared_kv_cache
+        dflash_policy = runtime_hooks_of(
+            config.modeling_v2_target).dflash_policy
+
+        if (self.context_parallel_size > 1 and spec.use_rejection_sampling and
+                not (standalone_mla and self._dflash_helix_sampling_layout()
+                     and dflash_policy.supports_helix_rejection_sampling)):
+            if "use_rejection_sampling" in spec.model_fields_set:
+                raise ValueError(
+                    "use_rejection_sampling=True is not supported for this configuration: "
+                    "context parallelism is active and the target does not support sampled DFlash."
+                )
+            spec.use_rejection_sampling = False
+
+        if mla:
+            from tensorrt_llm._torch.pyexecutor._util import is_disagg_enabled
+
+            uses_pages = dflash_policy.uses_paged_context
+            paged = (standalone_mla
+                     and self.kv_cache_config.use_kv_cache_manager_v2 is True
+                     and uses_pages is not None and uses_pages(
+                         config.mapping,
+                         is_disagg_enabled(self.cache_transceiver_config)))
+            self._validate_dflash_ctx_budget(uses_paged_context=paged,
+                                             spec_config=spec)
+
+    def _validate_dflash_ctx_budget(
+            self,
+            memory_budget_bytes: Optional[int] = None,
+            *,
+            uses_paged_context: Optional[bool] = None,
+            spec_config: Optional[DFlashDecodingConfig] = None) -> None:
         """Fail at config time on DFlash setups that would die late.
 
         Delegates to ``validate_dflash_ctx_buffer_budget``: the token-budget
@@ -9826,7 +9939,7 @@ class TorchLlmArgs(BaseLlmArgs):
             derive_dflash_ctx_memory_budget_bytes,
             estimate_checkpoint_weight_bytes, validate_dflash_ctx_buffer_budget)
 
-        spec_cfg = self.speculative_config
+        spec_cfg = spec_config if spec_config is not None else self.speculative_config
 
         # Token budget: max_batch_size * (1 + max_draft_len) must fit
         # max_num_tokens or the config corrupts memory at engine init. Under
@@ -9854,19 +9967,14 @@ class TorchLlmArgs(BaseLlmArgs):
                 # max_batch_size so the validator below raises with the
                 # actionable token-budget message.
 
-        draft_config = None
-        if spec_cfg.speculative_model is not None:
-            draft_config_path = os.path.join(str(spec_cfg.speculative_model),
-                                             "config.json")
-            if os.path.exists(draft_config_path):
-                with open(draft_config_path) as f:
-                    draft_config = translate_speculators_dspark_config(
-                        json.load(f))
+        draft_config = _draft_checkpoint_config(spec_cfg.speculative_model)
 
         arena_before_pool = self._kv_cache_estimation_runs()
-        if spec_cfg.skip_ctx_buffer_budget_check:
-            # Opt out of the pooled-context buffer-fit check (the estimate is
-            # conservative); the token-budget check above still applies.
+        # The target decides where MLA context lives. Until routing, only check
+        # the token budget for an MLA drafter. A pooled target checks both here.
+        if (spec_cfg.skip_ctx_buffer_budget_check or uses_paged_context
+                or (uses_paged_context is None
+                    and _is_mla_dflash_drafter(draft_config))):
             memory_budget_bytes = None
         elif memory_budget_bytes is None:
             kv_fraction = self.kv_cache_config.free_gpu_memory_fraction
@@ -9983,7 +10091,16 @@ class TorchLlmArgs(BaseLlmArgs):
                 # group-synchronized so the LM-head-TP group's collectives stay
                 # uniform -- see SpecMetadata.group_all_greedy_sample). Only
                 # context parallelism remains gated.
-                rs_parallel_active = self.context_parallel_size > 1
+                # For DFlash on Helix, the resolved target decides whether its
+                # worker can sample over the full vocabulary. A hub checkpoint
+                # may still be unresolved here.
+                defer_helix = False
+                if spec_mode.is_dflash() and self._dflash_helix_sampling_layout(
+                ):
+                    draft = _draft_checkpoint_config(
+                        self.speculative_config.speculative_model)
+                    defer_helix = draft is None or _is_mla_dflash_drafter(draft)
+                rs_parallel_active = self.context_parallel_size > 1 and not defer_helix
                 rs_guided_active = self.guided_decoding_backend is not None
                 rs_sa_active = getattr(self.speculative_config, "sa_config",
                                        None) is not None

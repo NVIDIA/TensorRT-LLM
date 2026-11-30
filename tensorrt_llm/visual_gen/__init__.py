@@ -47,6 +47,7 @@ if TYPE_CHECKING:
         CpuOffloadConfig,
         CudaGraphConfig,
         DeCoQuantAttentionConfig,
+        LinearQuantConfig,
         ParallelConfig,
         QuantAttentionConfig,
         RuntimeLoRAConfig,
@@ -82,6 +83,7 @@ _LAZY_ATTRS = {
     "DeCoQuantAttentionConfig": "tensorrt_llm.visual_gen.args",
     "ParallelConfig": "tensorrt_llm.visual_gen.args",
     "QuantAttentionConfig": "tensorrt_llm.visual_gen.args",
+    "LinearQuantConfig": "tensorrt_llm.visual_gen.args",
     "RuntimeLoRAConfig": "tensorrt_llm.visual_gen.args",
     "SageQuantAttentionConfig": "tensorrt_llm.visual_gen.args",
     "SeaCacheConfig": "tensorrt_llm.visual_gen.args",
@@ -175,4 +177,5 @@ __all__ = [
     "SeaCacheConfig",
     # Re-exported for convenience
     "QuantConfig",
+    "LinearQuantConfig",
 ]

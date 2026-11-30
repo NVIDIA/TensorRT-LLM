@@ -765,6 +765,24 @@ class TestKimiK2ToolParser(BaseToolParserTestClass):
 
         assert len(result.calls) == 0
 
+    @pytest.mark.parametrize("chunk_size", [1, 7, 1000])
+    def test_undefined_tool_is_not_streamed(
+            self, sample_tools: list[ChatCompletionToolsParam],
+            tool_parser_test_cases: ToolParserTestCases,
+            chunk_size: int) -> None:
+        """Streaming filters undefined tools as detect_and_parse does."""
+        text = tool_parser_test_cases.undefined_tool
+        parser = KimiK2ToolParser()
+
+        calls = []
+        for start in range(0, len(text), chunk_size):
+            calls += parser.parse_streaming_increment(
+                text[start:start + chunk_size], sample_tools).calls
+        calls += parser.finish(sample_tools).calls
+
+        assert calls == []
+        assert parser.prev_tool_call_arr == []
+
     def test_kimi_k2_format_compliance(self, sample_tools, parser):
         """Test that KimiK2ToolParser follows the documented format structure."""
 
@@ -863,11 +881,31 @@ _KIMI_K2_OUTPUTS = {
     ("<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0"
      "<|tool_call_argument_begin|>{}<|tool_call_end|>"
      "<|tool_calls_section_end|>"),
+    # Both parses skip a call to a function the request does not declare.
+    "undeclared_call_between_calls":
+    ("<|tool_calls_section_begin|>" + _KIMI_K2_WEATHER_CALL +
+     "<|tool_call_begin|>functions.undefined_func:1<|tool_call_argument_begin|>"
+     '{"arg": "any value"}<|tool_call_end|>' + _KIMI_K2_SEARCH_CALL +
+     "<|tool_calls_section_end|>"),
     # Neither parse reads a call whose id lacks the ":<index>" suffix.
     "id_without_index_then_a_call":
     ("<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather"
      "<|tool_call_argument_begin|>{}<|tool_call_end|>" + _KIMI_K2_SEARCH_CALL +
      "<|tool_calls_section_end|>"),
+    "undeclared_missing_end_then_declared":
+    ('<|tool_calls_section_begin|><|tool_call_begin|>functions.undefined_func:0'
+     '<|tool_call_argument_begin|>{"arg": "incomplete call"}\n' +
+     _KIMI_K2_SEARCH_CALL + '<|tool_calls_section_end|>'),
+    "undeclared_quoted_end_and_call_then_declared":
+    ('<|tool_calls_section_begin|><|tool_call_begin|>functions.undefined_func:0'
+     '<|tool_call_argument_begin|>' +
+     json.dumps({"arg": "literal <|tool_call_end|>" + _KIMI_K2_SEARCH_CALL}) +
+     '<|tool_call_end|>\n' + _KIMI_K2_WEATHER_CALL +
+     '<|tool_calls_section_end|>'),
+    "declared_then_truncated_undeclared":
+    ('<|tool_calls_section_begin|>' + _KIMI_K2_WEATHER_CALL +
+     '\n<|tool_call_begin|>functions.undefined_func:1'
+     '<|tool_call_argument_begin|>{"arg": "truncated'),
 }
 
 
@@ -7075,6 +7113,74 @@ class TestForcedToolChoicePostprocessing:
         assert not any(d.get("content") for d in deltas), (
             "forced call leaked content: "
             f"{[d.get('content') for d in deltas if d.get('content')]}")
+
+    # Reasoning parsers, with the template kwargs that select it, that read
+    # output without a closing tag as reasoning, because their templates
+    # leave the prompt inside an open reasoning block.
+    REASONING_AT_START_PARSERS = [
+        pytest.param("deepseek-r1", None, id="deepseek-r1"),
+        pytest.param("qwen3_5", None, id="qwen3_5"),
+        pytest.param("nemotron-v3", None, id="nemotron-v3"),
+        pytest.param("kimi_k25", None, id="kimi_k25"),
+        pytest.param("deepseek_v4", {"thinking": True}, id="deepseek_v4"),
+    ]
+
+    @pytest.mark.parametrize("reasoning_parser,chat_template_kwargs",
+                             REASONING_AT_START_PARSERS)
+    def test_forced_choice_reasoning_at_start_keeps_arguments(
+            self, sample_tools, reasoning_parser, chat_template_kwargs):
+        """The constrained arguments value is never read as reasoning.
+
+        The prompt ends inside the forced tool call, so the generated text is
+        the arguments value even when the template also left a reasoning
+        block open before it.
+        """
+        from tensorrt_llm.serve.postprocess_handlers import \
+            chat_response_post_processor
+
+        args = self._make_args(sample_tools,
+                               tool_parser="qwen3",
+                               forced_tool_name="get_weather")
+        args.reasoning_parser = reasoning_parser
+        args.chat_template_kwargs = chat_template_kwargs
+        rsp = self._fake_response('{"location": "NYC"}')
+
+        choice = chat_response_post_processor(rsp, args).choices[0]
+
+        assert choice.finish_reason == "tool_calls"
+        assert len(choice.message.tool_calls) == 1
+        function = choice.message.tool_calls[0].function
+        assert function.name == "get_weather"
+        assert json.loads(function.arguments) == {"location": "NYC"}
+        assert not choice.message.reasoning_content
+
+    @pytest.mark.parametrize("reasoning_parser,chat_template_kwargs",
+                             REASONING_AT_START_PARSERS)
+    def test_forced_choice_streaming_reasoning_at_start_keeps_arguments(
+            self, sample_tools, reasoning_parser, chat_template_kwargs):
+        """Streamed constrained arguments are never read as reasoning."""
+        args = self._make_args(sample_tools,
+                               tool_parser="qwen3",
+                               forced_tool_name="get_weather",
+                               stream=True)
+        args.reasoning_parser = reasoning_parser
+        args.chat_template_kwargs = chat_template_kwargs
+        payloads = self._stream_deltas(args, ['{"location"', ': "NYC"}'])
+
+        deltas = [p["choices"][0]["delta"] for p in payloads if p["choices"]]
+        tool_deltas = [d for d in deltas if d.get("tool_calls")]
+        arguments = "".join(
+            d["tool_calls"][0]["function"].get("arguments") or ""
+            for d in tool_deltas)
+        assert json.loads(arguments) == {"location": "NYC"}
+        assert tool_deltas[0]["tool_calls"][0]["function"][
+            "name"] == "get_weather"
+        assert not any(d.get("reasoning_content") for d in deltas)
+        finish_reasons = [
+            p["choices"][0].get("finish_reason") for p in payloads
+            if p["choices"]
+        ]
+        assert finish_reasons[-1] == "tool_calls"
 
     def test_forced_choice_k3_streaming_extracts(self, sample_tools):
         """Extract the forced call from a streamed K3 response.
