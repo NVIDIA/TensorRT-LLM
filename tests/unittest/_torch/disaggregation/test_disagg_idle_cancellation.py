@@ -20,7 +20,7 @@ from coordinator_harness import CoordinatorHarness
 from fake_dist import FakeDistGroup
 
 from tensorrt_llm._torch.disaggregation.base import TokenRange
-from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus
+from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus, WaitResult
 from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import BindKvCacheTransceiver
 from tensorrt_llm._torch.disaggregation.native.extent import Cancelled, Chunk, Failed
 from tensorrt_llm._torch.disaggregation.native.handle import TaskHandle
@@ -49,6 +49,8 @@ from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmResponse, SamplingConfig
 from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
+from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
+from tensorrt_llm._torch.pyexecutor.response_utils import prepare_response
 from tensorrt_llm._torch.pyexecutor.sampler import (
     SampleStateTensorsHostTorch,
     SampleStateTorch,
@@ -77,6 +79,7 @@ def _request(
     request_id: int,
     *,
     context: bool = False,
+    streaming: bool = False,
     num_return_sequences: int = 1,
     lora_task_id: int | None = None,
 ) -> LlmRequest:
@@ -85,6 +88,7 @@ def _request(
     Args:
         request_id: Executor and transfer identity.
         context: Whether to create the context-side request.
+        streaming: Whether to return intermediate responses.
         num_return_sequences: Number of sequences, including any native children.
         lora_task_id: Adapter identity, if the request holds PEFT resources.
 
@@ -96,7 +100,7 @@ def _request(
         max_new_tokens=8,
         input_tokens=list(range(8)),
         sampling_config=SamplingConfig(1, num_return_sequences=num_return_sequences),
-        is_streaming=False,
+        is_streaming=streaming,
         draft_tokens=None,
         lora_task_id=lora_task_id,
         llm_request_type=(
@@ -131,6 +135,7 @@ def executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
     monkeypatch.delenv("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP", raising=False)
     monkeypatch.setattr(coordinator_mod, "is_disagg_inflight_cancel_enabled", lambda: False)
     engine = object.__new__(PyExecutor)
+    engine.enable_iter_perf_stats = False
     engine.active_requests = []
     engine.canceled_req_ids = []
     engine.waiting_queue = FCFSWaitingQueue()
@@ -155,9 +160,7 @@ def executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
     engine.executor_request_queue = ExecutorRequestQueue(
         dist=engine.dist, max_batch_size=8, enable_iter_perf_stats=False, batch_wait_timeout_ms=0.0
     )
-    engine.response_cv = threading.Condition()
-    engine.responses = {}
-    engine.result_wait_queues = {}
+    engine._response_channel = ResponseChannel()
     engine._disagg_pp_termination_handler = None
     engine._prefetched_request_ids = set()
     engine.resource_manager = Mock(spec=["free_resources"])
@@ -227,12 +230,12 @@ def _assert_released_once(executor: PyExecutor, request: LlmRequest) -> None:
     assert request.is_finished_due_to_cancellation
     assert request not in executor.active_requests
     executor._flush_pending_transfer_responses()
-    (response,) = executor.responses[request.py_request_id]
+    (response,) = executor._response_channel.responses[request.py_request_id]
     assert response.error_msg is None
     executor.sampler.release_request.assert_called_once_with(request)
     executor.resource_manager.free_resources.assert_called_once_with(request)
     executor._flush_pending_transfer_responses()
-    assert len(executor.responses[request.py_request_id]) == 1
+    assert len(executor._response_channel.responses[request.py_request_id]) == 1
     executor.sampler.release_request.assert_called_once_with(request)
     executor.resource_manager.free_resources.assert_called_once_with(request)
 
@@ -467,7 +470,7 @@ def test_preserved_failure_is_flushed_before_idle_fetch(
     for target in ("torch.cuda.set_device", "cudart.cudaSetDevice", "CUASSERT"):
         monkeypatch.setattr(f"tensorrt_llm._torch.pyexecutor.py_executor.{target}", Mock())
 
-    def stop_before_blocking(timeout: timedelta | None, *, wait_for_batch: bool = True) -> None:
+    def stop_before_blocking(timeout: timedelta | None, *, wait_for_batch: bool) -> None:
         """Check publication and cleanup before the real fetch would wait forever."""
         events.append("fetch")
         assert timeout is None
@@ -484,11 +487,11 @@ def test_preserved_failure_is_flushed_before_idle_fetch(
             assert executor._pending_transfer_responses == []
             assert executor._pending_response_terminations == []
         if not should_flush:
-            assert executor.responses == {}
+            assert executor._response_channel.responses == {}
             executor.dist.tp_gather.assert_not_called()
             executor.dist.allgather.assert_not_called()
         else:
-            (response,) = executor.responses[1]
+            (response,) = executor._response_channel.responses[1]
             assert response.error_msg == "Disagg KV cache transfer error"
             response_gather.assert_called_once()
         if failure_rank == 0 and should_flush:
@@ -546,6 +549,50 @@ def test_existing_compute_request_keeps_post_batch_cancellation(
     executor.resource_manager.free_resources.assert_not_called()
 
 
+def test_between_batch_cancellation_preserves_current_response_counters(
+    executor: PyExecutor,
+) -> None:
+    request = _request(1, streaming=True, lora_task_id=0)
+    request.state = LlmRequestState.GENERATION_IN_PROGRESS
+    request.add_new_tokens([9])
+    request.py_decoding_iter = 1
+    request.py_draft_tokens = [11, 12]
+    request.py_per_pos_drafted[0] = 4
+    request.py_per_pos_accepted[0] = 2
+    request.py_total_draft_tokens = 4
+    request.py_total_accepted_draft_tokens = 2
+    earlier = prepare_response(request, publish_metadata=True)
+    assert earlier is not None
+    assert earlier.result.spec_dec_totals == (2, 4)
+
+    request.add_new_tokens([10])
+    request.py_decoding_iter = 2
+    request.py_draft_tokens = [13]
+    request.py_per_pos_drafted[0] = 5
+    request.py_per_pos_accepted[0] = 3
+    request.py_total_draft_tokens = 5
+    request.py_total_accepted_draft_tokens = 3
+    assert request.decoding_iter == 1
+    executor.active_requests = [request]
+    _abort(executor, request)
+
+    assert executor._cancel_waiting_disagg_requests([]) == []
+
+    ((request_id, response),) = executor._pending_transfer_responses
+    assert request_id == request.py_request_id
+    assert response.result.is_final
+    assert response.result.get_result().decoding_iter == 2
+    assert request.draft_tokens == [13]
+    assert response.result.per_pos_drafted[0] == 5
+    assert response.result.per_pos_accepted[0] == 3
+    assert response.result.spec_dec_totals == (3, 5)
+    assert earlier.result.get_result().decoding_iter == 1
+    assert earlier.result.per_pos_drafted[0] == 4
+    assert earlier.result.per_pos_accepted[0] == 2
+    assert earlier.result.spec_dec_totals == (2, 4)
+    _assert_released_once(executor, request)
+
+
 @pytest.mark.parametrize("context, bridge_enabled", [(False, True), (True, True), (True, False)])
 def test_model_request_cancels_between_batches_without_another_forward(
     executor: PyExecutor, context: bool, bridge_enabled: bool
@@ -598,7 +645,7 @@ def test_scheduler_excludes_cancelled_model_work_without_releasing_its_roots(
     healthy = _request(2)
     healthy.state = LlmRequestState.GENERATION_IN_PROGRESS
     executor.active_requests = [request, healthy]
-    executor.kv_cache_manager = SimpleNamespace()
+    executor.kv_cache_manager = SimpleNamespace(prepare_expect_snapshot_points=Mock())
     executor.inflight_req_ids = set()
     executor.scheduler = Mock()
     executor.scheduler.schedule_request.side_effect = _ReachedScheduler
@@ -676,12 +723,12 @@ def test_cancelled_overlap_request_retires_at_the_existing_post_sampler_boundary
     assert request.is_finished_due_to_cancellation is not completed
     assert executor.active_requests == []
     assert executor.canceled_req_ids == []
-    assert len(executor.responses[1]) == 1
+    assert len(executor._response_channel.responses[1]) == 1
     executor.resource_manager.free_resources.assert_called_once_with(request)
     executor.sampler.release_request.assert_called_once_with(request)
     executor._cancel_waiting_disagg_requests([])
     executor._flush_pending_transfer_responses()
-    assert len(executor.responses[1]) == 1
+    assert len(executor._response_channel.responses[1]) == 1
     executor.resource_manager.free_resources.assert_called_once_with(request)
 
 
@@ -716,7 +763,12 @@ def _prepare_generation_harvest(executor: PyExecutor, requests: list[LlmRequest]
     executor._is_kv_manager_v2 = True
     executor.enable_joint_kv_cache_reuse = False
     executor.kv_cache_manager = Mock(
-        spec=["update_resources", "is_preemption_pending", "has_pending_preemption"]
+        spec=[
+            "update_resources",
+            "is_preemption_pending",
+            "has_pending_preemption",
+            "prepare_expect_snapshot_points",
+        ]
     )
     executor.kv_cache_manager.is_preemption_pending.return_value = False
     executor.kv_cache_manager.has_pending_preemption.return_value = False
@@ -868,7 +920,7 @@ def test_model_cancellation_keeps_unqualified_scheduler_paths_unchanged(
     request = _request(1)
     request.state = LlmRequestState.GENERATION_IN_PROGRESS
     executor.active_requests = [request]
-    executor.kv_cache_manager = SimpleNamespace()
+    executor.kv_cache_manager = SimpleNamespace(prepare_expect_snapshot_points=Mock())
     executor.inflight_req_ids = set()
     executor.scheduler = Mock()
     executor.scheduler.schedule_request.side_effect = _ReachedScheduler
@@ -1119,7 +1171,7 @@ def test_parked_executor_failure_precedes_generation_cancellation(
     executor._handle_errors(message, requests=[request], charge_budget=False)
     assert executor._held_transfer_failures() == {id(request): (request, message)}
     assert not request.is_finished
-    assert executor.responses == {}
+    assert executor._response_channel.responses == {}
     executor.resource_manager.free_resources.assert_not_called()
 
     def settle() -> None:
@@ -1141,13 +1193,13 @@ def test_parked_executor_failure_precedes_generation_cancellation(
     assert executor.active_requests == [request]
     assert set(executor.canceled_req_ids) == {1}
     assert not request.is_finished_due_to_cancellation
-    assert executor.responses == {}
+    assert executor._response_channel.responses == {}
     assert executor.disagg._retiring_gen_receives == {}
     executor.resource_manager.free_resources.assert_not_called()
     if not settled_before_cancel:
         executor._sweep_transfer_held_failures()
         assert executor._held_transfer_failures() == {id(request): (request, message)}
-        assert executor.responses == {}
+        assert executor._response_channel.responses == {}
         aux.free_slot.assert_not_called()
         executor.resource_manager.free_resources.assert_not_called()
         settle()
@@ -1158,7 +1210,7 @@ def test_parked_executor_failure_precedes_generation_cancellation(
 
     assert executor.active_requests == []
     assert executor._held_transfer_failures() == {}
-    (response,) = executor.responses[1]
+    (response,) = executor._response_channel.responses[1]
     assert response.error_msg == message
     assert not request.is_finished_due_to_cancellation
     executor.resource_manager.free_resources.assert_called_once_with(request)
@@ -1167,7 +1219,7 @@ def test_parked_executor_failure_precedes_generation_cancellation(
     executor.disagg.reap_gen_receives(0)
     executor._sweep_transfer_held_failures()
     executor._flush_pending_transfer_responses()
-    assert len(executor.responses[1]) == 1
+    assert len(executor._response_channel.responses[1]) == 1
     executor.resource_manager.free_resources.assert_called_once_with(request)
     aux.free_slot.assert_called_once_with(0)
 
@@ -1203,7 +1255,7 @@ def test_parked_native_failure_waits_for_physical_cancel_completion(
     assert executor.canceled_req_ids == [1]
     assert executor.active_requests == [request]
     assert executor._held_transfer_failures() == {id(request): (request, message)}
-    assert executor.responses == {}
+    assert executor._response_channel.responses == {}
     executor.resource_manager.free_resources.assert_not_called()
 
 
@@ -1260,7 +1312,7 @@ def test_parked_failure_closes_unpublished_receive_admission(
     assert transceiver.has_inflight_transfer(request)
     assert executor.active_requests == [request]
     assert not request.is_finished_due_to_cancellation
-    assert executor.responses == {}
+    assert executor._response_channel.responses == {}
     executor.resource_manager.free_resources.assert_not_called()
 
     clock[0] = 0.75
@@ -1271,7 +1323,7 @@ def test_parked_failure_closes_unpublished_receive_admission(
     assert len(watchdog._owners) == 1
     assert watchdog.fatal is None
     assert executor._held_transfer_failures() == {id(request): (request, message)}
-    assert executor.responses == {}
+    assert executor._response_channel.responses == {}
     transceiver.request_and_receive_async.assert_not_called()
     executor.resource_manager.free_resources.assert_not_called()
 
@@ -1290,7 +1342,7 @@ def test_parked_failure_closes_unpublished_receive_admission(
         assert executor.active_requests == [request]
         assert executor._held_transfer_failures() == {id(request): (request, message)}
         assert transceiver._recv_reqs == {1: request}
-        assert executor.responses == {}
+        assert executor._response_channel.responses == {}
         executor.resource_manager.free_resources.assert_not_called()
     else:
         containment.assert_not_called()
@@ -1298,7 +1350,7 @@ def test_parked_failure_closes_unpublished_receive_admission(
         assert executor._held_transfer_failures() == {}
         assert transceiver._recv_reqs == {}
         assert not transceiver._cancelled_receive_fences
-        (response,) = executor.responses[1]
+        (response,) = executor._response_channel.responses[1]
         assert response.error_msg == message
         executor.resource_manager.free_resources.assert_called_once_with(request)
         watchdog.require_retired()
@@ -1307,7 +1359,7 @@ def test_parked_failure_closes_unpublished_receive_admission(
         executor.disagg.poll_gen_transfers()
         executor._sweep_transfer_held_failures()
         executor._flush_pending_transfer_responses()
-        assert len(executor.responses[1]) == 1
+        assert len(executor._response_channel.responses[1]) == 1
         executor.resource_manager.free_resources.assert_called_once_with(request)
     assert not request.is_finished_due_to_cancellation
     assert executor.disagg._retiring_gen_receives == {}
@@ -1362,14 +1414,14 @@ def test_receive_outcome_does_not_depend_on_cancellation_cleanup_order(
     if failure_first:
         assert executor.active_requests == [request]
         assert not request.is_finished
-        assert executor.responses == {}
+        assert executor._response_channel.responses == {}
     else:
         if boundary == "post_batch":
             executor._handle_responses()
         executor._flush_pending_transfer_responses()
         assert executor.active_requests == []
         assert request.is_finished_due_to_cancellation
-        (response,) = executor.responses[request.py_request_id]
+        (response,) = executor._response_channel.responses[request.py_request_id]
         assert response.error_msg is None
         assert executor.disagg._retiring_gen_receives == {1: request}
     aux.free_slot.assert_not_called()
@@ -1394,7 +1446,7 @@ def test_receive_outcome_does_not_depend_on_cancellation_cleanup_order(
     executor._flush_pending_transfer_responses()
 
     assert executor.active_requests == []
-    (response,) = executor.responses[request.py_request_id]
+    (response,) = executor._response_channel.responses[request.py_request_id]
     assert (response.error_msg is not None) is failure_first
     assert request.is_finished_due_to_cancellation is not failure_first
     executor.resource_manager.free_resources.assert_called_once_with(request)
@@ -1403,9 +1455,71 @@ def test_receive_outcome_does_not_depend_on_cancellation_cleanup_order(
     cancel()
     executor.disagg.reap_gen_receives(0)
     executor._flush_pending_transfer_responses()
-    assert len(executor.responses[request.py_request_id]) == 1
+    assert len(executor._response_channel.responses[request.py_request_id]) == 1
     executor.resource_manager.free_resources.assert_called_once_with(request)
     aux.free_slot.assert_called_once_with(0)
+    watchdog.require_retired()
+    watchdog.stop()
+
+
+@pytest.mark.parametrize("abort_first", [False, True], ids=["poll-first", "abort-first"])
+def test_committed_receive_timeout_survives_either_cancellation_order(
+    executor: PyExecutor, abort_first: bool
+) -> None:
+    """A receive whose deadline has committed counts one timeout however a later abort lands.
+
+    Args:
+        executor: Real cancellation and retirement path with controlled resources.
+        abort_first: Whether the client abort is handled before the next receive poll.
+    """
+    request = _request(1)
+    executor.active_requests = [request]
+    executor._fatal_error = None
+    executor.perf_manager = Mock()
+    executor.iter_counter = 0
+    executor.stream_interval = 1
+    executor.force_terminate_ctx_for_partial_reuse = False
+    executor.disagg._transfer_outcomes = [0, 0, 0]
+    clock = [0.0]
+    watchdog = RetirementWatchdog(Mock(), clock=lambda: clock[0])
+    session, aux = _published_receive(executor, request, watchdog=watchdog)
+    executor.disagg._started_gen_receives[request.py_request_id] = request
+    transceiver = executor.kv_cache_transceiver
+
+    # The 1 s receive deadline commits a timeout; the writer settles within the grace.
+    clock[0] = 1.5
+    watchdog.progress()
+    session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
+    session.process_aux_agent_result(0, AgentResult.SUCCESS)
+    assert session.timed_out
+    assert session.resources_drained()
+
+    if abort_first:
+        _abort(executor, request)
+        executor._cancel_waiting_disagg_requests([])
+        assert request.py_kv_transfer_committed_cause == "timeout"
+        assert not request.py_kv_transfer_timed_out
+        assert transceiver._recv_sessions == transceiver._recv_reqs == {}
+        assert request.state == LlmRequestState.DISAGG_TRANS_ERROR
+    executor.disagg.reap_gen_receives(0)
+    if not abort_first:
+        _abort(executor, request)
+        executor._cancel_waiting_disagg_requests([])
+    executor._flush_pending_transfer_responses()
+
+    assert executor.disagg.transfer_outcomes == (0, 0, 1)
+    assert executor.active_requests == []
+    (response,) = executor._response_channel.responses[request.py_request_id]
+    assert response.error_msg is not None
+    assert not request.is_finished_due_to_cancellation
+    assert transceiver._recv_sessions == transceiver._recv_reqs == {}
+    executor.resource_manager.free_resources.assert_called_once_with(request)
+    aux.free_slot.assert_called_once_with(0)
+    executor.disagg.reap_gen_receives(0)
+    executor._flush_pending_transfer_responses()
+    assert executor.disagg.transfer_outcomes == (0, 0, 1)
+    assert len(executor._response_channel.responses[request.py_request_id]) == 1
+    executor.resource_manager.free_resources.assert_called_once_with(request)
     watchdog.require_retired()
     watchdog.stop()
 
@@ -1442,7 +1556,7 @@ def test_worker_cancel_retains_published_kv_and_aux_until_both_settle(
         assert request.py_kv_transfer_start_time == 12.0
         assert session.status is SessionStatus.CANCELLED
         assert isinstance(handle.poll(), Cancelled)
-        (response,) = executor.responses[request.py_request_id]
+        (response,) = executor._response_channel.responses[request.py_request_id]
         assert response.error_msg is None
         assert request.is_finished_due_to_cancellation
         executor.sampler.release_request.assert_not_called()
@@ -1478,11 +1592,11 @@ def test_settled_receive_waits_for_terminal_response_before_request_release(
 
     executor.disagg.poll_gen_transfers()
 
-    assert executor.responses == {}
+    assert executor._response_channel.responses == {}
     assert executor.disagg._retiring_gen_receives == {1: request}
     executor.resource_manager.free_resources.assert_not_called()
     executor._flush_pending_transfer_responses()
-    (response,) = executor.responses[1]
+    (response,) = executor._response_channel.responses[1]
     assert response.error_msg is None
     executor.resource_manager.free_resources.assert_not_called()
     executor.disagg.poll_gen_transfers()
@@ -1613,21 +1727,21 @@ def test_peer_notification_error_does_not_delay_logical_cancellation(executor: P
     assert request.is_finished_due_to_cancellation
     assert executor.active_requests == []
     assert executor.disagg._retiring_gen_receives == {1: request}
-    (response,) = executor.responses[1]
+    (response,) = executor._response_channel.responses[1]
     assert response.error_msg is None
     notify.assert_called_once_with(1, {"ctx"})
     executor.resource_manager.free_resources.assert_not_called()
     aux.free_slot.assert_not_called()
 
     executor.disagg.poll_gen_transfers()
-    assert len(executor.responses[1]) == 1
+    assert len(executor._response_channel.responses[1]) == 1
     executor.resource_manager.free_resources.assert_not_called()
     notify.reset_mock()
     notify.side_effect = lambda _rid, endpoints: set(endpoints)
     executor.disagg.poll_gen_transfers()
     executor.disagg.poll_gen_transfers()
     assert [call.args for call in notify.call_args_list if call.args[1]] == [(1, {"ctx"})]
-    assert len(executor.responses[1]) == 1
+    assert len(executor._response_channel.responses[1]) == 1
     executor.resource_manager.free_resources.assert_not_called()
     session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
     session.process_aux_agent_result(0, AgentResult.SUCCESS)
@@ -1671,7 +1785,7 @@ def test_cancelled_unpublished_receive_retains_local_fence_with_fixed_grace(
     assert transceiver.has_inflight_transfer(request)
     assert not transceiver.check_gen_transfer_complete()
     assert transceiver._recv_reqs == {1: request}
-    (response,) = executor.responses[1]
+    (response,) = executor._response_channel.responses[1]
     assert response.error_msg is None
     executor.resource_manager.free_resources.assert_not_called()
 
@@ -1681,7 +1795,7 @@ def test_cancelled_unpublished_receive_retains_local_fence_with_fixed_grace(
     executor.disagg.poll_gen_transfers()
     assert len(watchdog._owners) == 1
     assert watchdog.fatal is None
-    assert len(executor.responses[1]) == 1
+    assert len(executor._response_channel.responses[1]) == 1
     transceiver.request_and_receive_async.assert_not_called()
     executor.resource_manager.free_resources.assert_not_called()
 
@@ -1738,7 +1852,7 @@ def test_cancelled_receive_shutdown_preserves_roots_until_fence_settles(
     executor._flush_pending_transfer_responses()
 
     assert request.is_finished_due_to_cancellation
-    (response,) = executor.responses[1]
+    (response,) = executor._response_channel.responses[1]
     assert response.error_msg is None
     expected = "CUDA completion query failed" if query_raises else "still owns destination memory"
     with pytest.raises(RuntimeError, match=expected):
@@ -1905,6 +2019,7 @@ def test_adp_receive_retirement_snapshot_keeps_empty_peer_live(
     engines = []
     for rank in ranks:
         engine = object.__new__(PyExecutor)
+        engine.enable_iter_perf_stats = False
         engine._disagg_coordinator = rank.coordinator
         engine.dist = rank.dist
         engine.enable_attention_dp = True
@@ -2012,6 +2127,7 @@ def test_legacy_tp_cancel_reaches_multimodal_model_generation_work(
     requests = []
     for rank in range(2):
         engine = object.__new__(PyExecutor)
+        engine.enable_iter_perf_stats = False
         engine.__dict__.update(executor.__dict__)
         engine.dist = group.rank(rank)
         engine.is_encoder_decoder = encoder_decoder
@@ -2095,6 +2211,7 @@ def test_legacy_tp_cancel_waits_for_peer_retirement_and_retries_while_idle(
     requests = []
     for rank in range(tp_size):
         engine = object.__new__(PyExecutor)
+        engine.enable_iter_perf_stats = False
         engine.__dict__.update(executor.__dict__)
         engine.dist = group.rank(rank)
         request = _request(1)
@@ -2165,6 +2282,143 @@ def test_legacy_tp_cancel_waits_for_peer_retirement_and_retries_while_idle(
     )
 
 
+@pytest.mark.parametrize("poll_counted", [False, True], ids=["abort-first", "poll-first"])
+@pytest.mark.parametrize(
+    ("peer_cause", "expected"),
+    [
+        ("timeout", (0, 0, 1)),
+        ("executor-timeout", (0, 0, 1)),
+        ("failure", (0, 1, 0)),
+        (None, (0, 0, 0)),
+    ],
+    ids=["peer-timeout", "peer-executor-timeout", "peer-failure", "cancel-only"],
+)
+def test_replicated_cancel_counts_the_group_outcome_once_on_every_rank(
+    executor: PyExecutor,
+    poll_counted: bool,
+    peer_cause: str | None,
+    expected: tuple[int, int, int],
+) -> None:
+    """The cancellation vote carries a peer shard's observed cause to every rank.
+
+    Rank 0's shard completes; only rank 1's shard times out or fails before the
+    client abort. Every rank counts the agreed cause once, as a receive poll does.
+
+    Args:
+        executor: Template executor whose state each rank copies.
+        poll_counted: Whether a receive poll already counted the agreed outcome.
+        peer_cause: Rank 1's committed cause, a timeout only its executor
+            observed, or None for a cancellation alone.
+        expected: Per-rank (success, error, timeout) counts.
+    """
+    group = FakeDistGroup(world_size=2, tp_size=2)
+    engines = []
+    requests = []
+
+    def retire(req: LlmRequest, rank: int) -> bool:
+        """Retire the drained session, copying its committed cause as cancel_request does."""
+        if rank == 1 and peer_cause == "timeout":
+            req.py_kv_transfer_committed_cause = "timeout"
+        elif rank == 1 and peer_cause == "failure":
+            req.py_kv_transfer_committed_cause = "error"
+        return True
+
+    for rank in range(2):
+        engine = object.__new__(PyExecutor)
+        engine.enable_iter_perf_stats = False
+        engine.__dict__.update(executor.__dict__)
+        engine.dist = group.rank(rank)
+        request = _request(1)
+        request.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+        engine.active_requests = [request]
+        engine.canceled_req_ids = [1]
+        engine.waiting_queue = FCFSWaitingQueue()
+        engine.previous_batch = None
+        engine._pending_transfer_responses = []
+        engine._pending_response_terminations = []
+        transceiver = object.__new__(KvCacheTransceiverV2)
+        transceiver.__dict__.update(executor.kv_cache_transceiver.__dict__)
+        transceiver._fp4_mla_bridge_enabled = False
+        transceiver._dist = engine.dist
+        engine.kv_cache_transceiver = transceiver
+        engine._disagg_coordinator = DisaggTransferCoordinator(
+            transceiver=transceiver,
+            transfer_manager=engine.async_transfer_manager,
+            kv_cache_manager=None,
+            dist=engine.dist,
+            effects=PyExecutorEffects(engine),
+            registry=PyExecutorRequestRegistry(engine),
+            enable_attention_dp=False,
+            enable_transfer_metrics=True,
+        )
+        engine.disagg.request_cancellation = Mock(side_effect=lambda req, r=rank: retire(req, r))
+        engine._try_cancel_request = Mock(side_effect=lambda req, r=rank: retire(req, r))
+        if peer_cause == "executor-timeout":
+            # A 1 s deadline: rank 0's executor sees 700 ms, rank 1's sees 1100 ms
+            # and counts the timeout locally; the writer then completes.
+            request.py_kv_transfer_start_time = 0.0
+            engine.disagg._flag_transfer_timeout(
+                request, "generation", 1000, current_time=1.1 if rank == 1 else 0.7
+            )
+            assert request.py_kv_transfer_timed_out is (rank == 1)
+            if poll_counted:
+                # Both writers finish before the abort: the next receive poll
+                # retires a completed session on each rank.
+                transceiver._ever_had_recv_session = True
+                transceiver._gen_need_sync = True
+                transceiver._gen_allgather = engine.dist.tp_allgather
+                transceiver._need_aux_transfer = Mock(return_value=False)
+                transceiver._assert_disagg_history_declared = Mock()
+                transceiver._recv_sessions = {
+                    1: SimpleNamespace(
+                        _enforce_physical_ownership=False,
+                        is_completed=Mock(return_value=True),
+                        has_failed=Mock(return_value=False),
+                        wait_complete=Mock(return_value=WaitResult.COMPLETED),
+                        status=SessionStatus.TRANSFERRED,
+                        timed_out=False,
+                        transfer_end_time=None,
+                        kv_cache_size_bytes=0,
+                        kv_write_verified=Mock(return_value=True),
+                        close=Mock(return_value=True),
+                    )
+                }
+                transceiver._recv_reqs = {1: request}
+                engine.disagg._started_gen_receives[1] = request
+                engine.canceled_req_ids = []
+        elif poll_counted and peer_cause is not None:
+            # The receive poll's rank-synchronized outcome already counted the cause.
+            outcome = "timeout" if peer_cause == "timeout" else "error"
+            engine.disagg._record_transfer_outcome(request, outcome, backend_failure=True)
+        engines.append(engine)
+        requests.append(request)
+
+    if poll_counted and peer_cause == "executor-timeout":
+        for _ in range(2):
+            group.run(lambda rank: engines[rank].disagg.reap_gen_receives(0))
+            for rank, engine in enumerate(engines):
+                # The poll vote spreads rank 1's observed deadline to rank 0.
+                assert engine.disagg.transfer_outcomes == expected
+                assert engine.kv_cache_transceiver._recv_sessions == {}
+                assert requests[rank].py_kv_transfer_timed_out
+                assert requests[rank].state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
+        for engine in engines:
+            engine.canceled_req_ids = [1]
+
+    for _ in range(2):
+        group.run(lambda rank: engines[rank]._cancel_waiting_disagg_requests([]))
+        for rank, engine in enumerate(engines):
+            request = requests[rank]
+            assert engine.disagg.transfer_outcomes == expected
+            assert request.is_finished_due_to_cancellation
+            assert not request.py_kv_transfer_timed_out
+            assert engine.active_requests == []
+            assert engine.canceled_req_ids == []
+            # One cancellation response and one release per rank, none added by the repeat.
+            assert [rid for rid, _ in engine._pending_transfer_responses] == [1]
+            assert engine._pending_response_terminations == [request]
+
+
 @pytest.mark.parametrize("peer_owns_receive", [False, True])
 @pytest.mark.parametrize("cancel_rank", [0, 1])
 def test_legacy_tp_cancel_with_request_missing_on_peer(
@@ -2177,6 +2431,7 @@ def test_legacy_tp_cancel_with_request_missing_on_peer(
     request.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
     for rank in range(2):
         engine = object.__new__(PyExecutor)
+        engine.enable_iter_perf_stats = False
         engine.__dict__.update(executor.__dict__)
         engine.dist = group.rank(rank)
         engine.active_requests = [request] if rank == 0 else []
@@ -2223,6 +2478,7 @@ def test_legacy_tp_cancel_propagates_to_peer_with_active_request(executor: PyExe
     requests = []
     for rank in range(2):
         engine = object.__new__(PyExecutor)
+        engine.enable_iter_perf_stats = False
         engine.__dict__.update(executor.__dict__)
         engine.dist = group.rank(rank)
         request = _request(1)
@@ -2280,6 +2536,7 @@ def test_legacy_tp_cp_cancel_vote_covers_cp_ranks_with_missing_replica(
     ready[1] = False  # peer whose receive is not drained
     for rank in range(ranks):
         engine = object.__new__(PyExecutor)
+        engine.enable_iter_perf_stats = False
         engine.__dict__.update(executor.__dict__)
         engine.dist = group.rank(rank)
         transceiver = object.__new__(KvCacheTransceiverV2)
@@ -2370,6 +2627,7 @@ def test_legacy_tp_cancel_with_capacity_connector_completes_consensus(
     ready[-1] = False
     for rank in range(tp_size):
         engine = object.__new__(PyExecutor)
+        engine.enable_iter_perf_stats = False
         engine.__dict__.update(executor.__dict__)
         engine.dist = group.rank(rank)
         transceiver = object.__new__(KvCacheTransceiverV2)
@@ -2457,6 +2715,7 @@ def test_pending_cancel_idle_hold_needs_the_consensus_vote(
 
     executor.canceled_req_ids = [9]
     executor.control_requests = []
+    executor.enable_iter_perf_stats = False
     executor._disable_mpi = False
     executor.request_accumulated = []
     executor.hang_detector = MagicMock()
@@ -2489,3 +2748,46 @@ def test_pending_cancel_idle_hold_needs_the_consensus_vote(
     else:
         broadcast.assert_called_once_with([], prefer_cpu=False)
         assert fetch_probe.last_timeout == timedelta(0)
+
+
+def test_scheduler_holds_failed_receive_until_retirement_then_cleans_once(executor):
+    request, healthy = _request(1), _request(2)
+    healthy.state = LlmRequestState.GENERATION_IN_PROGRESS
+    executor.active_requests = [request, healthy]
+    executor._fatal_error = None
+    session, aux = _published_receive(executor, request)
+    aux.get_slot_data.return_value = ([42], [], (8, 0))
+    executor.kv_cache_transceiver._kv_cache_manager = SimpleNamespace(
+        get_history_length=lambda req: req.prompt_len
+    )
+    executor._handle_errors("held transfer failed", requests=[request], charge_budget=False)
+    executor.kv_cache_manager = SimpleNamespace(prepare_expect_snapshot_points=Mock())
+    executor.inflight_req_ids = set()
+    executor.enable_batch_waiting = False
+    executor._get_ctx_mla_kv_len_cap = lambda: None
+    executor.scheduler = Mock()
+    executor.scheduler.schedule_request.side_effect = lambda requests, _: SchedulerOutput(
+        [], [], list(requests), [], [], len(requests)
+    )
+    executor.scheduler.take_lost_kv_requests.return_value = []
+
+    batch, _, _ = executor._schedule()
+    assert batch.generation_requests == [healthy]
+    executor.scheduler.schedule_request.assert_called_once_with([healthy], set())
+    executor._sweep_transfer_held_failures()
+    executor.resource_manager.free_resources.assert_not_called()
+    assert executor._response_channel.responses == {}
+    session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
+    session.process_aux_agent_result(0, AgentResult.SUCCESS)
+    executor.disagg.reap_gen_receives(0)
+    executor._sweep_transfer_held_failures()
+    executor._sweep_transfer_held_failures()
+    executor._flush_pending_transfer_responses()
+    assert executor.active_requests == [healthy]
+    assert len(executor._response_channel.responses[request.py_request_id]) == 1
+    assert (
+        executor._response_channel.responses[request.py_request_id][0].error_msg
+        == "held transfer failed"
+    )
+    executor.resource_manager.free_resources.assert_called_once_with(request)
+    executor.sampler.release_request.assert_called_once_with(request)
