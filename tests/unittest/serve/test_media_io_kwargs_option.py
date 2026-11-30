@@ -37,7 +37,9 @@ def _invoke(
     launcher = Mock(side_effect=_Launched)
     monkeypatch.setattr(serve, _LAUNCHERS[command].__name__, launcher)
     monkeypatch.setattr(serve, "get_is_diffusion_only_model", lambda model: False)
-    monkeypatch.setattr(serve, "_apply_effective_telemetry_config", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        serve, "_apply_effective_telemetry_config", lambda llm_args, **kwargs: llm_args
+    )
     monkeypatch.setattr(
         "tensorrt_llm.usage.usage_lib._capture_startup_context", lambda **kwargs: None
     )
