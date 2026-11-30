@@ -330,6 +330,42 @@ def test_loader_validates_registered_model_class(monkeypatch: pytest.MonkeyPatch
         )
 
 
+def test_loader_defers_backend_validation_for_routed_architecture() -> None:
+    from transformers import PretrainedConfig
+
+    from tensorrt_llm._torch.pyexecutor.model_loader import ModelLoader
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
+    config = ModelConfig(
+        pretrained_config=PretrainedConfig(architectures=["Qwen4ExpForConditionalGeneration"])
+    )
+    checkpoint = SimpleNamespace(load_config=lambda *args, **kwargs: config)
+    llm_args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        modeling_v2="require",
+        multimodal_config=MultimodalConfig(encoder_attention_backend={"audio": "VANILLA"}),
+    )
+    _, loaded = ModelLoader.load_config_with_defaults(llm_args.model, llm_args, checkpoint)
+    assert loaded is config
+
+
+def test_disabled_composite_rejects_unknown_encoder_name() -> None:
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default.modeling import (
+        ModelingV2Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGeneration,
+    )
+    from tensorrt_llm._torch.models.modeling_auto import AutoModelForCausalLM
+
+    config = ModelConfig(
+        disable_mm_encoder=True,
+        modeling_v2_target=ModelingV2Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGeneration,
+        multimodal_config=MultimodalConfig(encoder_attention_backend={"vision": "VANILLA"}),
+    )
+    AutoModelForCausalLM._validate_encoder_attention_backend(config)
+    config.multimodal_config.encoder_attention_backend["visoin"] = "VANILLA"
+    with pytest.raises(ValueError, match="Unknown encoder 'visoin'.*vision"):
+        AutoModelForCausalLM._validate_encoder_attention_backend(config)
+
+
 @pytest.mark.parametrize("graph_key", ["vision", "image"])
 def test_vanilla_encoder_rejects_encoder_cuda_graph(graph_key: str) -> None:
     with pytest.raises(ValidationError, match=r"VANILLA for \['vision'\].*encoder_cuda_graph"):

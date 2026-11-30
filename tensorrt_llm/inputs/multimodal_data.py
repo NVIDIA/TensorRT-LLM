@@ -18,6 +18,15 @@ from tensorrt_llm._utils import prefer_pinned
 MediaModality = Literal["image", "video", "audio"]
 MEDIA_MODALITIES: tuple[MediaModality, ...] = get_args(MediaModality)
 
+
+def has_multimodal_input(
+    mm_data: dict | None,
+    keys: tuple[str, ...] = (*MEDIA_MODALITIES, "multimodal_embedding"),
+) -> bool:
+    """Whether processed input carries raw media or precomputed embeddings."""
+    return bool(mm_data) and any(mm_data.get(key) is not None for key in keys)
+
+
 # Video metadata fields that participate in the cache-key hash. These describe
 # how frames were sampled and therefore change the model-visible content.
 _VIDEO_HASH_METADATA_FIELDS = (

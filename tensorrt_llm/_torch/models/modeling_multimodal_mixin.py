@@ -1062,7 +1062,10 @@ class MultimodalModelMixin:
     def encode_multimodal_inputs(
         self, multimodal_params: Sequence[MultimodalParams]
     ) -> torch.Tensor:
-        """Encode compatible inputs together and restore request and prompt order."""
+        """Return one tensor of media embeddings for ``multimodal_params`` in request order.
+
+        Embeddings follow prompt order within each request and exclude special-token positions.
+        """
         groups = self.mm_encoder_groups
         if not groups:
             raise NotImplementedError("Raw multimodal inputs require a local encoder group")

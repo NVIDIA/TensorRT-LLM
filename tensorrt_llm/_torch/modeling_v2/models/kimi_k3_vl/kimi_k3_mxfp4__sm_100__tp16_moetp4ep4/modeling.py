@@ -106,12 +106,12 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.attention.k3_mla_attn
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.comm.k3_allreduce import K3AllReduce
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.ssm.k3_kda_buffers import K3KdaBuffers
-from tensorrt_llm._torch.models.modeling_multimodal_utils import has_multimodal_input
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KimiK3HybridCacheManager
 from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.utils import AuxStreamType
+from tensorrt_llm.inputs.multimodal_data import has_multimodal_input
 from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -1280,9 +1280,7 @@ class ModelingV2KimiK3Mxfp4Sm100Tp16Moetp4ep4(
         if any(
             p is not None and has_multimodal_input(p.multimodal_data) for p in multimodal_params
         ):
-            raise ValueError(
-                "this Kimi K3 target is text only: it loads no vision tower, and a request carried image input"
-            )
+            raise ValueError("this Kimi K3 target is text only and cannot process multimodal input")
         if not self._step_checked:
             self._check_step_contract(attn_metadata)
         if self.spec_worker is not None:

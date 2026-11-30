@@ -5,9 +5,10 @@
 from __future__ import annotations
 
 import inspect
+from collections.abc import Callable, Mapping
 from functools import wraps
 from itertools import combinations
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import torch
 from torch import nn
@@ -27,6 +28,7 @@ from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.models.modeling_multimodal_mixin import PreparedLlmInputs
+    from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
 
 __all__ = ["MultimodalEncoderSpec", "MultimodalModelForCausalLM"]
 
@@ -38,14 +40,14 @@ _LANGUAGE_MODEL_CLASS_ATTRIBUTES = {
 }
 
 
-def _check_custom_forward(forward):
+def _check_custom_forward(forward: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
     signature = inspect.signature(forward)
     defaults = signature.bind_partial()
     defaults.apply_defaults()
     default_num_contexts = defaults.arguments.get("num_context_requests")
 
     @wraps(forward)
-    def checked(self, *args, **kwargs):
+    def checked(self: MultimodalModelForCausalLM, *args: Any, **kwargs: Any) -> torch.Tensor:
         bound = signature.bind(self, *args, **kwargs).arguments if args else {}
         params = kwargs.get("multimodal_params", bound.get("multimodal_params"))
         metadata = kwargs.get(
@@ -77,7 +79,7 @@ def _check_custom_forward(forward):
 
 
 class _EncoderSpecs(dict[str, MultimodalEncoderSpec]):
-    def __init__(self, specs):
+    def __init__(self, specs: Mapping[str, MultimodalEncoderSpec]) -> None:
         super().__init__(specs)
         prefixes = []
         modalities = set()
@@ -118,7 +120,9 @@ class _EncoderSpecs(dict[str, MultimodalEncoderSpec]):
 
     # nn.Module stores registered children in _modules. Let the instance see its
     # registered ModuleDict under the same name as the class's declarations.
-    def __get__(self, instance, owner):
+    def __get__(
+        self, instance: MultimodalModelForCausalLM | None, owner: type[MultimodalModelForCausalLM]
+    ) -> _EncoderSpecs | nn.ModuleDict:
         return self if instance is None else instance._modules["mm_encoders"]
 
 
@@ -194,10 +198,18 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
             cls.step_targets = step_targets(llm_class)
 
     @classmethod
-    def get_preferred_kv_cache_manager_version(cls, pretrained_config=None):
+    def get_preferred_kv_cache_manager_version(
+        cls, pretrained_config: PretrainedConfig | None = None
+    ) -> Literal["V1", "V2"] | None:
         return cls.llm_class.get_preferred_kv_cache_manager_version(pretrained_config)
 
-    def __init__(self, model_config: ModelConfig):
+    def __init__(self, model_config: ModelConfig) -> None:
+        """Build the decoder and local encoders.
+
+        Args:
+            model_config: Engine-owned configuration. After tower construction it holds the
+                decoder's text config and any per-layer KV cache specs set by the decoder.
+        """
         super().__init__()
         composite = model_config.pretrained_config
         if not isinstance(composite, PretrainedConfig):
@@ -254,7 +266,7 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
     # What the engine reads off the routed model is the language model's.
 
     @property
-    def multimodal_token_ids(self):
+    def multimodal_token_ids(self) -> torch.Tensor | None:
         return getattr(self.llm, "multimodal_token_ids", None)
 
     @property
@@ -262,15 +274,15 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
         return self.llm.lm_head
 
     @property
-    def draft_config(self):
+    def draft_config(self) -> ModelConfig | None:
         return self.llm.draft_config
 
     @property
-    def draft_model(self):
+    def draft_model(self) -> object | None:
         return self.llm.draft_model
 
     @property
-    def spec_worker(self):
+    def spec_worker(self) -> SpecWorkerBase | None:
         return self.llm.spec_worker
 
     def apply_llm_torch_compile(self, *, backend, fullgraph: bool) -> None:

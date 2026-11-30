@@ -29,10 +29,8 @@ block-FP8 (``FP8_BLOCK_SCALES``) checkpoint on sm_100 or sm_103 with tensor para
 
 The checkpoint declares the vision-language wrapper, and the language model's
 shape lives in its ``text_config``, so that is what this tree reads. The
-targets are text only: they load no vision tower, and each refuses a request
-that carries image or video input at admission
-(``validate_multimodal_request_data``). ``route`` therefore takes a deployment
-whether or not it disables the multimodal encoder.
+targets serve text only. The executor rejects requests carrying multimodal
+input at admission, so ``route`` accepts either value of ``disable_mm_encoder``.
 """
 
 from __future__ import annotations

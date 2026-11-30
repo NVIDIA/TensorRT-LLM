@@ -18,7 +18,7 @@ from concurrent import futures
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import ConsumableWeightsDict
-from tensorrt_llm._torch.models.modeling_multimodal_utils import has_multimodal_input
+from tensorrt_llm.inputs.multimodal_data import has_multimodal_input
 from tensorrt_llm.logger import logger
 
 __all__ = [

@@ -187,7 +187,10 @@ def _validate_multimodal_input(
         or getattr(model, "vision_tower", None) is not None
     )
     if has_media and not has_encoder:
-        raise ValueError(f"{type(model).__name__} has no local multimodal encoder for raw media")
+        media = [modality for modality in MEDIA_MODALITIES if mm_data.get(modality) is not None]
+        raise ValueError(
+            f"{type(model).__name__} has no local multimodal encoder for {', '.join(media)}"
+        )
     if has_embeds and not (
         mm_utils._is_mm_disagg()
         and (
@@ -304,7 +307,9 @@ def _set_mm_encoder_capacity(model: nn.Module, max_num_tokens: int, batch_size: 
             attrs.update(encoder_max_num_tokens=max_num_tokens, encoder_batch_size=batch_size)
 
 
-def _mm_max_tokens_per_item(model, input_processor, **budget) -> dict[str, int]:
+def _mm_max_tokens_per_item(
+    model: nn.Module, input_processor: BaseMultimodalDummyInputsBuilder, **budget: int | None
+) -> dict[str, int]:
     """Combine each local tower's legal item sizes, defaulting to processor geometry."""
     specs = getattr(type(model), "mm_encoders", None)
     if not specs:
@@ -323,7 +328,12 @@ def _mm_max_tokens_per_item(model, input_processor, **budget) -> dict[str, int]:
     return sizes
 
 
-def _mm_dummy_data(model, input_processor, modality, **kwargs):
+def _mm_dummy_data(
+    model: nn.Module,
+    input_processor: BaseMultimodalDummyInputsBuilder,
+    modality: str,
+    **kwargs: Any,
+) -> dict[str, Any]:
     """Build the dummy with the same tower that supplied the item's geometry."""
     for name, spec in getattr(type(model), "mm_encoders", {}).items():
         if modality in spec.modalities:
