@@ -14,12 +14,18 @@
 # limitations under the License.
 
 import sys
-from contextlib import contextmanager
+import weakref
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
+import torch
+from transformers import PretrainedConfig
 
+from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
 from tensorrt_llm._torch.pyexecutor import py_executor_creator
+from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.py_executor_creator import (
     _MLA_CHUNKED_PREFILL_SUPPORTED_SM_VERSIONS,
@@ -28,10 +34,13 @@ from tensorrt_llm._torch.pyexecutor.py_executor_creator import (
     _validate_fp4_mla_chunk_unit,
 )
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
+from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.llmapi.llm_args import (
     CacheTransceiverConfig,
     ContextChunkingPolicy,
     ExecutorMemoryType,
+    MultimodalConfig,
+    TorchLlmArgs,
 )
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
@@ -142,6 +151,9 @@ class _DummyKvCacheCreator:
     def try_prepare_estimation(self):
         """Skip estimation phase (no-op)."""
         return False
+
+    def release_encoder_profile_output(self):
+        """No multimodal profiling output is retained."""
 
     def build_managers(self, resources, estimating_kv_cache):
         """Build KV cache manager with reuse configuration.
@@ -527,6 +539,120 @@ def test_total_py_executor_creation_metric_finishes_on_success_and_error(monkeyp
         "model_engine_creation_seconds": 1.0,
         "total_py_executor_creation_seconds": 1.5,
     }
+
+
+@pytest.mark.parametrize("failure_stage", ["manager", "executor"])
+def test_executor_startup_releases_encoder_profile_after_failure(monkeypatch, failure_stage):
+    class InputProcessor:
+        def get_mm_max_tokens_per_item(self, max_num_encoder_tokens=None):
+            return {"image": 4}
+
+        def get_dummy_mm_data(self, *, max_num_encoder_tokens, mm_counts, dtype):
+            return {"image": {"item_count": mm_counts["image"]}}
+
+    class Model(MultimodalModelMixin, torch.nn.Module):
+        dtype = torch.float32
+        mm_encoder = object()
+
+        def __init__(self):
+            super().__init__()
+            self.model_config = ModelConfig(
+                pretrained_config=PretrainedConfig(
+                    vocab_size=128,
+                    hidden_size=128,
+                    num_hidden_layers=2,
+                    num_attention_heads=2,
+                    num_key_value_heads=2,
+                    max_position_embeddings=128,
+                ),
+                attn_backend="TRTLLM",
+                multimodal_config=MultimodalConfig(encoder_cache_max_bytes=0),
+            )
+
+        def encode_multimodal_inputs(self, multimodal_params):
+            return torch.zeros((2, 128), dtype=self.dtype)
+
+    model = Model()
+    llm_args = TorchLlmArgs(
+        model="dummy",
+        checkpoint_format="HF",
+        max_batch_size=2,
+        max_num_tokens=4,
+        max_seq_len=128,
+        enable_chunked_prefill=False,
+        disable_overlap_scheduler=True,
+    )
+
+    def create_model_engine(**kwargs):
+        return SimpleNamespace(
+            model=model,
+            input_processor=InputProcessor(),
+            encoder_batch_size=2,
+            encoder_max_num_tokens=8,
+            batch_size=2,
+            max_seq_len=128,
+            max_num_tokens=4,
+            max_num_seq_slots=2,
+            max_cuda_graph_batch_size=2,
+            attn_runtime_features=kwargs["attn_runtime_features"],
+            mm_encoder_cache=None,
+            metrics={},
+            set_warmup_purpose=lambda purpose: None,
+            spec_config=None,
+        )
+
+    output_refs = []
+    construction_error = RuntimeError(f"{failure_stage} construction failed")
+
+    def build_managers(creator, resources, estimating_kv_cache):
+        assert estimating_kv_cache
+        assert isinstance(creator._encoder_profile_output, torch.Tensor)
+        output_refs.append(weakref.ref(creator._encoder_profile_output))
+        if failure_stage == "manager":
+            raise construction_error
+
+    def create_executor(**kwargs):
+        assert output_refs[0]() is not None
+        raise construction_error
+
+    monkeypatch.setattr(
+        py_executor_creator,
+        "_load_config_and_create_checkpoint_loader",
+        lambda args, checkpoint_dir: (args, None, True),
+    )
+    monkeypatch.setattr(py_executor_creator, "_get_mapping", lambda mapping: mapping)
+    monkeypatch.setattr(py_executor_creator.Distributed, "get", lambda mapping: SimpleNamespace())
+    monkeypatch.setattr(py_executor_creator, "ModelEngine", create_model_engine)
+    monkeypatch.setattr(py_executor_creator, "get_calibrator", lambda: _DummyCalibrator())
+    monkeypatch.setattr(py_executor_creator, "instantiate_sampler", lambda *args, **kwargs: None)
+    monkeypatch.setattr(KvCacheCreator, "build_managers", build_managers)
+    monkeypatch.setattr(py_executor_creator, "create_py_executor_instance", create_executor)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda: SimpleNamespace(cuda_stream=123))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (4 << 30, 4 << 30))
+    monkeypatch.setattr(
+        torch.cuda,
+        "memory_stats",
+        lambda: {"allocated_bytes.all.current": 0, "allocated_bytes.all.peak": 0},
+    )
+    monkeypatch.setattr(MultimodalParams, "to_device", lambda self, *args, **kwargs: self)
+    monkeypatch.setattr("tensorrt_llm._torch.pyexecutor._util.get_sm_version", lambda: 90)
+    monkeypatch.setattr("tensorrt_llm._torch.pyexecutor._util.prefer_pinned", lambda: False)
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor._util.discard_nccl_window_tensor_outputs",
+        lambda inputs: nullcontext(),
+    )
+
+    with pytest.raises(RuntimeError) as raised:
+        py_executor_creator.create_py_executor(llm_args)
+
+    assert raised.value is construction_error
+    assert raised.value.__traceback__ is not None
+    assert len(output_refs) == 1
+    assert output_refs[0]() is None
 
 
 @pytest.mark.parametrize("failing_step", [None, "synchronize", "release"])

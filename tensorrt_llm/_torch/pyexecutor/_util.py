@@ -2139,6 +2139,10 @@ class KvCacheCreator:
             self._tokens_per_block * self._tokens_per_block)
         return min(max_num_tokens_for_estimation, max_num_tokens_in_memory)
 
+    def release_encoder_profile_output(self) -> None:
+        """Drop the retained encoder output when profiling or startup ends."""
+        self._encoder_profile_output = None
+
     def try_prepare_estimation(self) -> bool:
         """Prepare for possible KV cache capacity estimation.
 
@@ -2314,7 +2318,7 @@ class KvCacheCreator:
 
         if py_executor is not None and not self._skip_est:
             encoder_profile_output = self._encoder_profile_output
-            self._encoder_profile_output = None
+            self.release_encoder_profile_output()
             if encoder_profile_output is not None:
                 profiled_output_bytes = (encoder_profile_output.numel() *
                                          encoder_profile_output.element_size())
