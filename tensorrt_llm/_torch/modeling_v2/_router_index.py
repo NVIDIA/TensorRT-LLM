@@ -473,7 +473,7 @@ def _check_encoder_features(config: "ModelConfig", target: type) -> None:
         raise NoTarget(f"{target.__name__} does not support processor-described raw vision pixels")
     if mm_config.encoder_side_stream_max_ahead > 0 and any(
         getattr(spec.cls, "multimodal_data_device_paths", None) is None
-        for spec in target.mm_encoders.values()
+        for spec in target.mm_encoder_specs.values()
     ):
         raise NoTarget(
             "multimodal_config.encoder_side_stream_max_ahead="

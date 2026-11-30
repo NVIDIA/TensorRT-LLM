@@ -170,9 +170,7 @@ def _validate_multimodal_input(
 ) -> None:
     """Check media and embedding payloads for the Modeling V2 model serving the request."""
     model = getattr(model, "_orig_mod", model)
-    if not any(
-        cls.__module__.startswith("tensorrt_llm._torch.modeling_v2.") for cls in type(model).__mro__
-    ):
+    if getattr(getattr(model, "model_config", None), "modeling_v2_target", None) is None:
         return
 
     has_media = mm_utils.has_multimodal_input(mm_data, MEDIA_MODALITIES)
@@ -180,12 +178,7 @@ def _validate_multimodal_input(
     if not (has_media or has_embeds):
         return
 
-    # V2 composites expose their first local encoder as mm_encoder. Targets
-    # with a standalone vision tower expose it as vision_tower.
-    has_encoder = (
-        getattr(model, "mm_encoder", None) is not None
-        or getattr(model, "vision_tower", None) is not None
-    )
+    has_encoder = getattr(model, "mm_encoder", None) is not None
     if has_media and not has_encoder:
         media = [modality for modality in MEDIA_MODALITIES if mm_data.get(modality) is not None]
         raise ValueError(
@@ -233,7 +226,7 @@ def mm_item_scheduling_enabled(llm_args: TorchLlmArgs, model: nn.Module) -> bool
         not llm_args.disable_mm_encoder
         and isinstance(model, MultimodalModelMixin)
         and model.supports_mm_encoder_item_scheduling
-        and model._has_local_encoder
+        and getattr(model, "mm_encoder", model) is not None
         and policy != MultimodalEncoderSchedulingPolicy.DISABLED
     )
     if (
@@ -311,7 +304,7 @@ def _mm_max_tokens_per_item(
     model: nn.Module, input_processor: BaseMultimodalDummyInputsBuilder, **budget: int | None
 ) -> dict[str, int]:
     """Combine each local tower's legal item sizes, defaulting to processor geometry."""
-    specs = getattr(type(model), "mm_encoders", None)
+    specs = getattr(model, "mm_encoder_specs", None)
     if not specs:
         return input_processor.get_mm_max_tokens_per_item(**budget)
 
@@ -335,7 +328,7 @@ def _mm_dummy_data(
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Build the dummy with the same tower that supplied the item's geometry."""
-    for name, spec in getattr(type(model), "mm_encoders", {}).items():
+    for name, spec in getattr(model, "mm_encoder_specs", {}).items():
         if modality in spec.modalities:
             tower = model.mm_encoders[name]
             if hasattr(tower, "get_dummy_mm_data"):

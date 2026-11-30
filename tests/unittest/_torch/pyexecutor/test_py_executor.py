@@ -1523,6 +1523,7 @@ def test_text_only_model_fails_only_the_media_request(
     model = cls.__new__(cls)
     torch.nn.Module.__init__(model)
     model.spec_config = None
+    model.model_config = types.SimpleNamespace(modeling_v2_target=cls)
     media, text = [_make_admission_request(i) for i in range(2)]
     media.py_multimodal_data = payload
     text.py_multimodal_data = {"mrope_config": {"mrope_position_deltas": torch.zeros(1, 1)}}

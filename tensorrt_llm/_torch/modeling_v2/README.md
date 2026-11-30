@@ -229,7 +229,7 @@ example that uses no Modeling V1 model code.
 A language ModelCore implements the existing `DecoderModel` and
 `DecoderModelForCausalLM` interfaces directly. A vision-language ModelCore
 subclasses `MultimodalModelForCausalLM` and holds a language ModelCore as
-`llm` (see [Multimodal targets](#multimodal-targets)). Either can override
+`llm` (see [Multimodal targets](#multimodal-targets)). The model lifecycle has
 these steps:
 
 * **Constructor:** builds the model structure and parameters.
@@ -257,12 +257,12 @@ are a small example.
 
 A vision-language target declares its decoder and its towers on
 `MultimodalModelForCausalLM`. The base constructs the decoder as `llm` and
-stores the towers in an `nn.ModuleDict` keyed by their declared names.
+stores the local towers in `self.mm_encoders`, an `nn.ModuleDict` keyed by their declared names.
 
 ```python
 class ModelingV2MyTargetForConditionalGeneration(MultimodalModelForCausalLM):
     llm_class = ModelingV2MyTarget
-    mm_encoders = {
+    mm_encoder_specs = {
         "vision": MultimodalEncoderSpec(
             cls=MyTower, weight_prefix="model.visual.", modalities=("image", "video")
         ),
@@ -294,9 +294,8 @@ Both Qwen targets use this path for PLE. Their processor supplies M-RoPE
 positions, item partitions and merged lengths. Their towers use fixed attention.
 
 A target can customize decoder arguments with `get_language_model_extra_forward_kwargs`.
-A custom forward processing media must call `prepare_multimodal_inputs` or
-`prepare_multimodal_embeds`. Subclass registration checks the grouped encoder
-and shared preparation methods. A custom forward is checked on an actual media step.
+Composites inherit the shared forward, grouped encoder and input preparation methods.
+Subclass registration checks all three.
 
 Modeling V2 checks admission before batching. The base accepts in-vocabulary
 prompt IDs. A target using out-of-vocabulary media sentinels needs admission
@@ -315,7 +314,8 @@ MiniMax-M3.1 DEP uses its registered model's vision tower.
 | MiniMax-M3 | — | — | NVFP4 TP4/TP8 on sm103 and TP2/TP4/TP8 on sm107 |
 | MiniMax-M3.1-Flash (sm107) | — | DEP | TP2, TP4, TP8, TP2 context and DEP2 context |
 
-The Qwen vision towers support side-stream prefetch and decline encoder CUDA graphs.
+The Qwen vision towers encode inline by default, support side-stream prefetch and decline
+encoder CUDA graphs. The composites reject encoder/prefill disaggregated mode at startup.
 
 Name a new composite `ModelingV2<Target>ForConditionalGeneration`. Its decoder
 keeps the name `ModelingV2<Target>`.
