@@ -4,7 +4,7 @@
 
 from copy import copy, deepcopy
 from dataclasses import dataclass, field
-from typing import (TYPE_CHECKING, Any, Dict, Iterable, List, Optional,
+from typing import (TYPE_CHECKING, Any, Dict, Iterable, List, Literal, Optional,
                     Sequence, Union, cast)
 
 import numpy as np
@@ -388,6 +388,7 @@ class PyResult:
             extra_token_for_overlap_scheduler=False,
             use_chunked_generation_logits=False
         ) if return_context_logits else None
+        self._context_logits_copy_event: torch.cuda.Event | None = None
         self._generation_logits = LogitsStorage(
             seq_length=max_new_tokens,
             use_device_memory=use_device_memory,
@@ -426,6 +427,7 @@ class PyResult:
         the entire stream even after the request is released. Reads and
         serialized state still include only the captured prefixes.
         """
+        self._wait_for_context_logits_copy()
         result = copy(self)
         if self.context_prompt_logprob_rows is not None:
             result.context_prompt_logprob_rows = self.context_prompt_logprob_rows.copy(
@@ -498,6 +500,7 @@ class PyResult:
         self.diff = PyResult.Diff()
 
     def get_diff(self) -> Diff:
+        self._wait_for_context_logits_copy()
         if self._context_logits is not None and self._context_logits._storage is not None:
             self.diff.context_logits_on_cpu = self.context_logits_on_cpu
         for i, context_logits in enumerate(self.diff.context_logits_list):
@@ -606,14 +609,36 @@ class PyResult:
     def append_context_logits(self,
                               context_logits: torch.Tensor,
                               *,
-                              reusable: bool = False):
+                              reusable: bool = False,
+                              retain_owned: bool = False) -> None:
+        """Store context logits and record the current chunk for rank updates.
+
+        Args:
+            context_logits: Logits with shape [tokens, vocab] or
+                [tokens, beam_width, vocab].
+            reusable: The source can be overwritten immediately after this
+                call, so a host copy must complete before returning.
+            retain_owned: Keep the stored destination view in the rank diff.
+                A pending host copy completes before context_logits is read or
+                snapshot, get_diff, or drop_context_logits returns.
+        """
         if self._context_logits:
             self._context_logits.append(context_logits, reusable=reusable)
-            if reusable:
-                # Retain the owned destination view, never the next chunk's scratch.
-                begin, end = self._context_logits._logits_indices[-1]
-                context_logits = self._context_logits._storage[begin:end, 0]
+            if reusable or retain_owned:
+                stored = self._context_logits.get(all_logits=False,
+                                                  exclude_last=False)
+                assert stored is not None
+                if not reusable and context_logits.is_cuda and not stored.is_cuda:
+                    # Later chunks on the same stream finish after earlier copies.
+                    self._context_logits_copy_event = torch.cuda.Event()
+                    self._context_logits_copy_event.record()
+                context_logits = stored[:, 0]
             self.diff.context_logits_list.append(context_logits)
+
+    def _wait_for_context_logits_copy(self) -> None:
+        if self._context_logits_copy_event is not None:
+            self._context_logits_copy_event.synchronize()
+            self._context_logits_copy_event = None
 
     def append_generation_logits(self, generation_logits: torch.Tensor):
         if self._generation_logits:
@@ -684,6 +709,7 @@ class PyResult:
 
     def drop_context_logits(self) -> None:
         """Drop the stored context logits; no response will deliver them."""
+        self._wait_for_context_logits_copy()
         self._context_logits = None
         self.diff.context_logits_list = []
 
@@ -730,6 +756,7 @@ class PyResult:
         if self._context_logits is None or (storage := self._context_logits.get(
                 all_logits=True, exclude_last=False)) is None:
             return None
+        self._wait_for_context_logits_copy()
         return storage[:, 0]  # remove beam_width axis for context
 
     @property
@@ -1061,6 +1088,11 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.is_cuda_graph_dummy = False
         self.py_kv_transfer_start_time = None
         self.py_kv_transfer_timed_out = False
+        # A transfer outcome ("timeout" or "error") that a session committed
+        # or the ranks' outcome vote agreed. It drives outcome accounting only,
+        # never transfer cleanup.
+        self.py_kv_transfer_committed_cause: Optional[Literal["timeout",
+                                                              "error"]] = None
         # Set once a received generation request's first token is found not
         # to end it, so the executor does not recheck it while it waits.
         self.py_first_token_checked = False
@@ -1662,6 +1694,19 @@ def get_mm_max_resident_embeddings(
                default=0)
 
 
+def needs_multimodal_item_encoding(mm_data: Optional[dict]) -> bool:
+    """Whether a request's multimodal data has raw inputs for the encoder.
+
+    Data that carries the full embedding needs no encoder work.
+    """
+    has_raw_payload = isinstance(mm_data, dict) and any(
+        isinstance(mm_data.get(modality), dict)
+        for modality in ("image", "video", "audio"))
+    has_full_embedding = (isinstance(mm_data, dict)
+                          and mm_data.get("multimodal_embedding") is not None)
+    return has_raw_payload and not has_full_embedding
+
+
 def initialize_multimodal_encoder_request(
         request: LlmRequest,
         max_num_tokens: int,
@@ -1679,12 +1724,7 @@ def initialize_multimodal_encoder_request(
     (see `get_mm_max_resident_embeddings`).
     """
     mm_data = request.py_multimodal_data
-    has_raw_payload = isinstance(mm_data, dict) and any(
-        isinstance(mm_data.get(modality), dict)
-        for modality in ("image", "video", "audio"))
-    has_full_embedding = (isinstance(mm_data, dict)
-                          and mm_data.get("multimodal_embedding") is not None)
-    needs_item_encoding = has_raw_payload and not has_full_embedding
+    needs_item_encoding = needs_multimodal_item_encoding(mm_data)
     token_lengths = (get_multimodal_encoder_token_lengths(request)
                      if needs_item_encoding else None)
     if needs_item_encoding and token_lengths is None:

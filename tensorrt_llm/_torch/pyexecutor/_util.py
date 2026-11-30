@@ -14,11 +14,13 @@
 
 import copy
 import dataclasses
+import functools
 import os
 from contextlib import ExitStack
 from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Union
 
 import torch
+from torch.utils._pytree import tree_flatten
 
 import tensorrt_llm
 import tensorrt_llm.bindings.executor as trtllm
@@ -56,10 +58,12 @@ from ..hostfunc import set_low_latency_dispatch
 from ..memory.monitor import names as monitor_names
 from ..memory.monitor import providers as monitor_providers
 from ..memory.monitor import startup as monitor_startup
-from ..memory.monitor.providers.kv_cache import \
-    KvCacheProvider as MonitorKvCacheProvider
+from ..memory.monitor.providers.kv_cache import (KvCacheProviderV1,
+                                                 KvCacheProviderV2)
 from ..model_config import ModelConfig, _get_kv_cache_layer_specs
-from ..models.modeling_multimodal_mixin import MultimodalModelMixin
+from ..models.modeling_multimodal_mixin import (MultimodalModelMixin,
+                                                _active_encoder_layout,
+                                                _run_encoder_on_replica)
 from ..modules.dwdp.dense.manager import DenseDwdpManager
 from ..nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from ..speculative import (draft_prompt_lookahead, get_draft_block_width,
@@ -208,8 +212,9 @@ def _register_kv_cache_monitor_providers(
         if manager is None or any(manager is other for other in seen):
             continue
         seen.append(manager)
-        monitor_providers.register_provider(
-            MonitorKvCacheProvider(manager, role))
+        provider_cls = KvCacheProviderV2 if isinstance(
+            manager, KVCacheManagerV2) else KvCacheProviderV1
+        monitor_providers.register_provider(provider_cls(manager, role))
 
 
 def _non_hybrid_kv_cache_manager_cls(model_config: ModelConfig,
@@ -317,7 +322,8 @@ def get_kv_cache_manager_cls(
         model_config: ModelConfig,
         kv_cache_config: KvCacheConfig,
         is_disagg: bool = False,
-        cache_transceiver_config: Optional[CacheTransceiverConfig] = None):
+        cache_transceiver_config: Optional[CacheTransceiverConfig] = None,
+        model_declares_manager: bool = False):
     """Resolve the concrete KV cache manager class for ``model_config``.
 
     For hybrid mamba models the choice between
@@ -397,11 +403,18 @@ def get_kv_cache_manager_cls(
             return _non_hybrid_kv_cache_manager_cls(model_config,
                                                     kv_cache_config)
 
-        if sparse_attn_algorithm == "qsa" and not use_v2:
+        # DSA takes the hybrid V2 manager below only when the model declares
+        # the subclass that keeps the DSA indexer K cache
+        # (RuntimeHooks.kv_cache_manager_cls).
+        hybrid_sparse_algorithms = (
+            "qsa", "dsa") if model_declares_manager else ("qsa", )
+        if sparse_attn_algorithm in hybrid_sparse_algorithms and not use_v2:
             raise ValueError(
-                "QSA with hybrid Mamba / linear-attention models requires "
-                "use_kv_cache_manager_v2=True.")
-        if uses_sparse_kv_cache_manager and sparse_attn_algorithm != "qsa":
+                f"{sparse_attn_algorithm.upper()} with hybrid Mamba / "
+                "linear-attention models requires use_kv_cache_manager_v2=True."
+            )
+        if (uses_sparse_kv_cache_manager
+                and sparse_attn_algorithm not in hybrid_sparse_algorithms):
             raise ValueError(
                 f"Sparse attention algorithm {sparse_attn_algorithm!r} is not "
                 "supported with hybrid Mamba / linear-attention models.")
@@ -1389,7 +1402,9 @@ class KvCacheCreator:
             model_config,
             kv_cache_config,
             is_disagg=self._is_disagg,
-            cache_transceiver_config=self._cache_transceiver_config)
+            cache_transceiver_config=self._cache_transceiver_config,
+            model_declares_manager=runtime_hooks_of(
+                self._model_engine.model).kv_cache_manager_cls is not None)
         cls = self._validate_or_fallback_kv_cache_manager_v2(
             cls, model_config, kv_cache_config)
         if is_hybrid_linear(model_config.pretrained_config):
@@ -1548,6 +1563,14 @@ class KvCacheCreator:
                 and _uses_gdn_mtp_replay(self._model_engine.model)):
             # Cost the GDN replay region of the state the manager will select.
             extra_kwargs = dict(extra_kwargs, gdn_mtp_replay=True)
+        from ..modules.kimi_kda.cache_manager import uses_kda_mtp_replay
+        if (not is_draft and self._speculative_config is not None
+                and isinstance(manager_cls, type)
+                and issubclass(manager_cls, MambaHybridCacheManagerV2)
+                and self._model_engine is not None
+                and uses_kda_mtp_replay(self._model_engine.model)):
+            # Cost the KDA replay region of the state the manager will select.
+            extra_kwargs = dict(extra_kwargs, kda_mtp_replay=True)
         cost = CacheCost.from_raw(
             manager_cls.get_cache_size_per_token(
                 model_config,
@@ -1866,17 +1889,22 @@ class KvCacheCreator:
 
     def _create_dummy_encoder_inputs(self) -> List[MultimodalParams]:
         """Build one processed MM encoder batch at its scheduling limits."""
-        if not isinstance(self._model_engine.model, MultimodalModelMixin):
+        model = self._model_engine.model
+        mm_config = getattr(self._llm_args, "multimodal_config", None)
+        explicit = mm_config is not None and mm_config.encoder_data_parallel_size is not None
+        if explicit:
+            model = getattr(model, "_orig_mod", model)
+        if not isinstance(model, MultimodalModelMixin):
             return []
         if isinstance(
                 self._profiling_stage_data,
                 dict) and not self._profiling_stage_data.get("enable_mm_reqs"):
             return []
-        if self._llm_args.disable_mm_encoder:
-            return []
-        # MM E/P disaggregation may remove an otherwise exposed encoder.
-        if (hasattr(self._model_engine.model, "mm_encoder")
-                and self._model_engine.model.mm_encoder is None):
+        if explicit:
+            if _active_encoder_layout(model) is None:
+                return []
+        elif self._llm_args.disable_mm_encoder or (hasattr(
+                model, "mm_encoder") and model.mm_encoder is None):
             return []
 
         input_processor = self._model_engine.input_processor
@@ -1913,7 +1941,7 @@ class KvCacheCreator:
             mm_data = input_processor.get_dummy_mm_data(
                 max_num_encoder_tokens=encoder_max_num_tokens,
                 mm_counts={modality: num_items},
-                dtype=self._model_engine.model.dtype,
+                dtype=model.dtype,
             )
         except NotImplementedError:
             logger.info("Multimodal memory profiling skipped: "
@@ -1934,6 +1962,8 @@ class KvCacheCreator:
             return None
 
         encoder_inputs = self._dummy_encoder_inputs
+        model = self._model_engine.model
+        model = getattr(model, "_orig_mod", model)
         try:
             with torch.inference_mode():
                 for encoder_input in encoder_inputs:
@@ -1941,17 +1971,25 @@ class KvCacheCreator:
                         "multimodal_data",
                         "cuda",
                         pin_memory=prefer_pinned(),
-                        target_keywords=getattr(
-                            self._model_engine.model,
-                            "multimodal_data_device_paths",
-                            None,
-                        ),
+                        target_keywords=getattr(model,
+                                                "multimodal_data_device_paths",
+                                                None),
                     )
                 # The clone is retained only for memory accounting; no tensor
                 # data is consumed after this profiling forward returns.
                 with discard_nccl_window_tensor_outputs(encoder_inputs):
-                    output = self._model_engine.model.encode_multimodal_inputs(
-                        encoder_inputs)
+                    # A shared encoder TP pass holds the gathered inputs of a
+                    # group, up to one step, beside this rank's own inputs.
+                    # Hold a second copy during the forward to count it.
+                    gathered_inputs = [
+                        leaf.clone() for leaf in tree_flatten(
+                            [p.multimodal_data for p in encoder_inputs])[0]
+                        if isinstance(leaf, torch.Tensor) and leaf.is_cuda
+                    ] if getattr(self._model_engine,
+                                 "mm_encoder_collective_required",
+                                 False) else ()
+                    output = _run_encoder_on_replica(model, encoder_inputs)
+                    del gathered_inputs
                     # The runtime store owns detached copies rather than views
                     # of an encoder batch. Reproduce that allocation boundary.
                     return output.detach().clone()
@@ -2027,6 +2065,8 @@ class KvCacheCreator:
         if spec_cfg is not None:
             num_extra_tokens_per_seq += spec_cfg.tokens_per_gen_step - 1
             num_extra_tokens_per_seq += get_num_extra_kv_tokens(spec_cfg)
+            num_extra_tokens_per_seq += self._unified_draft_cache_kwargs.get(
+                "draft_scratch_tokens", 0)
 
         if self._dummy_reqs is None:
             self._dummy_reqs = self._create_dummy_context_requests(
@@ -2091,6 +2131,9 @@ class KvCacheCreator:
                     # A hybrid manager's appended draft layers.
                     num_pool_groups += _get_num_storage_pool_groups(
                         unified_layer_specs, self._tokens_per_block)
+                if self._unified_draft_cache_kwargs:
+                    # The unified draft layers form a pool group of their own.
+                    num_pool_groups += 1
         num_cache_blocks *= num_pool_groups
 
         # Dummy context requests use the configured maximum beam width. Scale
@@ -2730,6 +2773,7 @@ class KvCacheCreator:
             layer_specs=unified_layer_specs,
             shared_draft_block_width=shared_draft_block_width,
             remote_donor=remote_donor,
+            **self._unified_draft_cache_kwargs,
         )
 
         if not self._skip_est:
@@ -3314,6 +3358,27 @@ class KvCacheCreator:
                 sliding_window_size=window,
                 reuse_policy=ReusePolicy.REQUIRED,
             ) for layer_id, window in zip(draft_local_ids, draft_windows))
+
+    @functools.cached_property
+    def _unified_draft_cache_kwargs(self) -> dict:
+        """``draft_*`` constructor arguments of a unified draft cache; empty without one.
+
+        A manager class that stores a standalone drafter's context KV as extra
+        layers of the target manager declares them for this deployment with the
+        classmethod ``unified_draft_cache_kwargs``, which also rejects the
+        drafter settings it cannot serve.
+        """
+        declare = getattr(getattr(self, "_kv_cache_manager_cls", None),
+                          "unified_draft_cache_kwargs", None)
+        if declare is None:
+            return {}
+        return dict(
+            declare(model_engine=self._model_engine,
+                    draft_config=self._draft_config,
+                    spec_config=self._speculative_config,
+                    mapping=self._mapping,
+                    kv_cache_config=self._kv_cache_config,
+                    is_disagg=self._is_disagg))
 
     def _joint_reuse_supported(self) -> bool:
         """Span half of the pairing decision; ``build_managers`` ANDs it with
@@ -4769,8 +4834,14 @@ def _create_kv_cache_manager(
         layer_specs: Optional[Sequence[KVCacheLayerSpec]] = None,
         shared_draft_block_width: Optional[int] = None,
         remote_donor: Optional["RemoteMemDonor"] = None,
-        gen_preemption_headroom: int = 0) -> KVCacheManager:
+        gen_preemption_headroom: int = 0,
+        **draft_cache_kwargs) -> KVCacheManager:
     """
+    Args:
+        draft_cache_kwargs: ``draft_*`` keyword arguments a manager class
+            declares for a unified standalone draft cache
+            (``unified_draft_cache_kwargs``); empty otherwise.
+
     Returns:
         A KVCacheManager instance for the given model engine or model config
     """
@@ -4933,6 +5004,7 @@ def _create_kv_cache_manager(
         manager_extra_kwargs[
             "shared_draft_block_width"] = shared_draft_block_width
         manager_extra_kwargs["remote_donor"] = remote_donor
+        manager_extra_kwargs.update(draft_cache_kwargs)
         # Vocab size also enables multimodal event decoding and its per-block
         # digest scan. Leave it unset for text-only engines. Without an engine
         # (e.g. separate one-model draft caches), preserve config resolution:
@@ -5005,6 +5077,12 @@ def _create_kv_cache_manager(
                 and issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2)
                 and getattr(backbone, "kda_draft_records", False)):
             kda_extra_kwargs["kda_draft_records"] = True
+        from ..modules.kimi_kda.cache_manager import uses_kda_mtp_replay
+        if (spec_config is not None
+                and issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2)
+                and model_engine is not None
+                and uses_kda_mtp_replay(model_engine.model)):
+            kda_extra_kwargs["kda_mtp_replay"] = True
         if (not is_glm5_next and issubclass(kv_cache_manager_cls,
                                             MambaHybridCacheManagerV2)):
             # The V2 manager reads the MLA geometry and the per-layer KV
@@ -5016,6 +5094,12 @@ def _create_kv_cache_manager(
                 glm_kpool_index_state_dim
             kda_extra_kwargs["index_state_dim"] = glm_kpool_index_state_dim(
                 _model_config)
+        # Constructor arguments a manager class adds for its model (a
+        # modeling_v2 family's own hybrid manager).
+        extra_init_kwargs = getattr(kv_cache_manager_cls, "extra_init_kwargs",
+                                    None)
+        if extra_init_kwargs is not None:
+            kda_extra_kwargs.update(extra_init_kwargs(_model_config))
         kv_cache_manager = kv_cache_manager_cls(
             # mamba (KDA) cache parameters
             mamba_params.state_size,
@@ -6164,6 +6248,8 @@ def instantiate_sampler(
                 logger.info(
                     "[M3 host] spec sampler store copies on the D2H side stream"
                 )
+            if engine.steady_mtp_reads_output_rows:
+                sampler.stores_on_side_stream = True
         return sampler
 
     return TorchSampler(sampler_args)
