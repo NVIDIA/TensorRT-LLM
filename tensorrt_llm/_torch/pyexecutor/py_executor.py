@@ -1578,6 +1578,11 @@ class PyExecutor:
                 self.model_engine.warmup(self.resource_manager)
                 if self.draft_model_engine is not None:
                     self.draft_model_engine.warmup(self.resource_manager)
+                if self.dist.is_last_pp_rank:
+                    # Only the last pipeline stage samples.
+                    with _StartupTimer("sampler_kernel_prewarm"):
+                        self.sampler.prewarm_kernels(
+                            vocab_size=self._num_embeddings)
                 self._initialize_remote_tail_adp()
 
             # Ensure the default stream waits for execution_stream to complete

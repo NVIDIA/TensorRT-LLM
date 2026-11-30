@@ -40,7 +40,12 @@ from tensorrt_llm.executor.logprobs import Logprob, SimpleTokenLogprobs, TokenLo
 from tensorrt_llm.sampling_params import MAX_TOP_LOGPROBS, check_logprobs_limit
 
 from ..llm_request import LlmRequest
-from .ops.triton import selected_raw_logprobs, store_selected_logprobs
+from .ops.triton import (
+    prewarm_selected_raw_logprobs,
+    prewarm_store_selected_logprobs,
+    selected_raw_logprobs,
+    store_selected_logprobs,
+)
 from .ops.vanilla import Fusions
 from .sampler_common import _BatchedSamplingResult
 from .sampler_features import _UnpackedStepIndexer
@@ -298,6 +303,21 @@ class LogProbsHandler:
                 simple_format=request.py_logprobs_simple_format,
             )
             request.py_result.append_log_probs(token_log_probs)
+
+    def prewarm_kernels(self, vocab_size: int) -> None:
+        """Compile the raw-logprob kernels for every top-logprob count a request can ask for.
+
+        Raw logprobs, the default mode, are selected from logits ``vocab_size``
+        wide. Beam search admits only the sampled token's logprob (see
+        ``TorchSampler.validate_request``); otherwise up to ``MAX_TOP_LOGPROBS``.
+        """
+        sampler = self._sampler
+        device = sampler.store.new_tokens.device
+        max_top_k = 0 if sampler.max_beam_width > 1 else min(MAX_TOP_LOGPROBS, vocab_size)
+        prewarm_selected_raw_logprobs(
+            vocab_size, max_top_k, sampler.max_num_sequences * sampler.max_tokens, device
+        )
+        prewarm_store_selected_logprobs(max_top_k, device)
 
     def _return_log_probs(self, requests: list[LlmRequest]) -> bool:
         return any(req.py_return_log_probs for req in requests)

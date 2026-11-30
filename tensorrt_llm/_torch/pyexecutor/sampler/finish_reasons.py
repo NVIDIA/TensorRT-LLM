@@ -34,6 +34,7 @@ from .ops.triton import (
     MAX_FUSED_ELEMENTS_PER_REQUEST,
     compact_stop_words,
     fused_write_finish_reasons,
+    reorder_compact_stop_word_history,
 )
 from .sampler_common import int_tensor
 
@@ -314,6 +315,51 @@ class FinishReasonsHandler:
             .to("cuda", non_blocking=True)
         )
         store.stop_words_metadata_cuda.index_copy_(0, seq_slots_cuda_long, metadata)
+
+    def prewarm_kernels(self) -> None:
+        """Compile the finish-reason and stop-word kernels a sampling step can launch.
+
+        Their compile keys depend only on the buffer shapes, speculation and
+        beam width, so one call per kernel and mode covers every batch. The
+        calls run on scratch tensors whose stop-word metadata holds no rules,
+        so they write nothing a later step reads.
+        """
+        device = self.store.finish_reasons_cuda.device
+        slots = torch.zeros(1, dtype=torch.int64, device=device)
+        # Beam search records first finish reasons, which the fused kernel does not write.
+        if self._fused_tile_fits and self._max_beam_width == 1:
+            fused_write_finish_reasons(
+                finish_reasons=torch.empty_like(self.store.finish_reasons_cuda),
+                # The sampler's new_tokens buffer: int32, with a scratch row past the slots.
+                new_tokens=torch.zeros(
+                    (self._max_tokens, self._max_num_sequences + 1, self._max_beam_width),
+                    dtype=torch.int32,
+                    device=device,
+                ),
+                seq_slots=slots,
+                seq_lens=torch.zeros(1, dtype=torch.int32, device=device),
+                max_lengths=torch.zeros_like(self.store.max_lengths_cuda),
+                end_ids=torch.zeros_like(self.store.end_ids_cuda),
+                max_tokens=self._max_tokens,
+                beam_width=self._max_beam_width,
+                not_finished_value=FinishReason.NOT_FINISHED.value,
+                length_value=FinishReason.LENGTH.value,
+                end_id_value=FinishReason.END_ID.value,
+            )
+        metadata = torch.zeros_like(self.store.stop_words_metadata_cuda[:1])
+        tokens = torch.zeros(
+            (self._max_tokens, 1, self._max_beam_width), dtype=torch.int32, device=device
+        )
+        accepted: torch.Tensor | int = (
+            torch.ones(1, dtype=torch.int32, device=device) if self._use_speculative_decoding else 1
+        )
+        for single_token_only in (True, False):
+            compact_stop_words(
+                metadata, slots, tokens, accepted, single_token_only=single_token_only
+            )
+        if self._max_beam_width > 1:
+            predecessors = torch.zeros((1, self._max_beam_width), dtype=torch.int32, device=device)
+            reorder_compact_stop_word_history(metadata, slots, predecessors)
 
     def record_stop_word_stream(self) -> None:
         """Register streams that consume the indirectly referenced allocations."""
