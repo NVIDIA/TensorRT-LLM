@@ -889,10 +889,14 @@ class SparseOffloadCacheMixin:
         the bound on the tokens between capacity and history. No growth is recorded,
         so a skipped step reverts nothing.
 
-        Where history follows what a step keeps, the cache's own history is behind
-        between steps, so capacity leads it whether or not this step is reserved and
-        every step reserves its tokens the ordinary way. A request that was suspended
-        with a step the host had not taken up is brought up to date first.
+        Where history follows what a step keeps, a step the scheduler reserves stays
+        in flight until ``update_resources`` takes up what it kept, and the cache's
+        own history is behind until then, so a step reserves its tokens the ordinary
+        way. With no step in flight the history is settled, and a cache whose
+        capacity already covers a step's input tokens and extra KV positions has
+        reserved this step: the attention-DP padding dummy again, which reserved
+        twice would pass the bound without the overlap scheduler. A request that was
+        suspended with a step the host had not taken up is brought up to date first.
         """
         if self._enable_kv_cache_offload:
             if self._sparse_batch is not None:
@@ -901,6 +905,13 @@ class SparseOffloadCacheMixin:
             if self._sparse_history_follows_acceptance:
                 if cache is not None and not self._resume_and_restore(req.py_request_id, cache):
                     return False
+                if (
+                    cache is not None
+                    and not self._inflight_draft_lens.get(req.py_request_id)
+                    and cache.capacity - cache.history_length
+                    >= self._generation_kv_capacity_headroom
+                ):
+                    return True
             elif cache is not None and cache.is_active and cache.capacity > cache.history_length:
                 return True
         return super().try_allocate_generation(req)

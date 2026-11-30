@@ -57,7 +57,11 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import (
     sparse_arena_shapes,
     sparse_history_bytes_per_block,
 )
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
+from tensorrt_llm._torch.pyexecutor.llm_request import (
+    ATTENTION_DP_DUMMY_REQUEST_ID,
+    LlmRequest,
+    LlmRequestState,
+)
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._utils import binding_to_torch_dtype
 from tensorrt_llm.bindings import DataType, SamplingConfig
@@ -1645,6 +1649,9 @@ def speculative_offload_case(sparse_scheduling_case):
     manager = case.manager
     manager._sparse_history_follows_acceptance = True
     manager._sparse_settlement = sparse_offload._SparseSettlement()
+    # What a step reserves above history with MTP: its 1 + D input tokens and the
+    # drafter's D - 1 extra KV positions.
+    manager._generation_kv_capacity_headroom = 2 * DRAFT_SLOTS
     caches = {20: case.cache, 10: manager.kv_cache_map[10]}
     caches[20].history_length = caches[20].capacity = 100
     caches[10].capacity = caches[10].history_length
@@ -1901,13 +1908,39 @@ def test_sparse_step_reserves_its_tokens_while_capacity_leads_a_history_that_is_
     """Capacity above history is a step the host has not read, not this step's reservation."""
     case = speculative_offload_case
     manager, request, cache = case.manager, case.requests[20], case.caches[20]
-    cache.capacity = cache.history_length + 1 + DRAFT_SLOTS
+    # The unread step is in flight. With the drafter's extra KV positions its capacity
+    # covers a whole step above history, as the overlap scheduler finds it.
+    case.schedule(20)
+    cache.capacity = cache.history_length + manager._generation_kv_capacity_headroom
     with (
         patch.object(KVCacheManagerV2, "_resume_and_restore", return_value=True),
         patch.object(KVCacheManagerV2, "try_allocate_generation", return_value=True) as grow,
     ):
         assert manager.try_allocate_generation(request)
     grow.assert_called_once_with(request)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(("short_of_a_step", "grows"), [(0, False), (1, True)])
+def test_sparse_step_reserved_before_scheduling_is_not_reserved_again(
+    speculative_offload_case: SimpleNamespace, short_of_a_step: int, grows: bool
+) -> None:
+    """With no step in flight, capacity covering a whole step above history is this step's.
+
+    An attention-DP padding dummy is created holding its step that way. A cache one token
+    short of a step reserves it as usual.
+    """
+    case = speculative_offload_case
+    manager, request, cache = case.manager, case.requests[20], case.caches[20]
+    cache.capacity = (
+        cache.history_length + manager._generation_kv_capacity_headroom - short_of_a_step
+    )
+    with (
+        patch.object(KVCacheManagerV2, "_resume_and_restore", return_value=True),
+        patch.object(KVCacheManagerV2, "try_allocate_generation", return_value=True) as grow,
+    ):
+        assert manager.try_allocate_generation(request)
+    assert grow.called == grows
 
 
 @pytest.mark.cpu_only
@@ -2232,23 +2265,17 @@ def test_sparse_offload_initializes_for_mtp_verify_tokens() -> None:
         manager.shutdown()
 
 
-@pytest.mark.parametrize("disable_overlap_scheduler", [True, False])
-def test_mtp_offload_disagg_request_stays_within_the_in_flight_bound(
-    disable_overlap_scheduler: bool,
-) -> None:
-    # MTP3 on a disaggregated decode worker. A step reserves its 1 + D input tokens on
-    # top of the D - 1 extra KV positions, so capacity leads history by 2D during a step,
-    # and by 3D + 1 when the overlap scheduler reserves the next step first. Admission
-    # reserves no draft slots of its own, so the first step starts from the same gap as
-    # every later one.
-    draft_len = 3
+def _mtp_offload_manager(
+    draft_len: int, *, disable_overlap_scheduler: bool
+) -> DeepseekV4CacheManager:
+    """A one-request DeepSeek-V4 offload manager for MTP with ``draft_len`` drafts."""
     sparse_config = DeepSeekV4SparseAttentionConfig(
         enable_kv_cache_offload=True,
         compress_ratios=[4, 128, 0],
         index_topk=8,
         kv_cache_offload_config={"host_history_size": 64 << 20},
     )
-    manager = DeepseekV4CacheManager(
+    return DeepseekV4CacheManager(
         kv_cache_config=KvCacheConfig(enable_block_reuse=False, max_tokens=1024, host_cache_size=0),
         kv_cache_type=CacheTypeCpp.SELFKONLY,
         num_layers=2,
@@ -2264,6 +2291,19 @@ def test_mtp_offload_disagg_request_stays_within_the_in_flight_bound(
         spec_config=MTPDecodingConfig(max_draft_len=draft_len),
         disable_overlap_scheduler=disable_overlap_scheduler,
     )
+
+
+@pytest.mark.parametrize("disable_overlap_scheduler", [True, False])
+def test_mtp_offload_disagg_request_stays_within_the_in_flight_bound(
+    disable_overlap_scheduler: bool,
+) -> None:
+    # MTP3 on a disaggregated decode worker. A step reserves its 1 + D input tokens on
+    # top of the D - 1 extra KV positions, so capacity leads history by 2D during a step,
+    # and by 3D + 1 when the overlap scheduler reserves the next step first. Admission
+    # reserves no draft slots of its own, so the first step starts from the same gap as
+    # every later one.
+    draft_len = 3
+    manager = _mtp_offload_manager(draft_len, disable_overlap_scheduler=disable_overlap_scheduler)
     step_span = 2 * draft_len
     bound = step_span if disable_overlap_scheduler else step_span + 1 + draft_len
     prompt_len = 200
@@ -2297,6 +2337,43 @@ def test_mtp_offload_disagg_request_stays_within_the_in_flight_bound(
     finally:
         if admitted:
             manager.free_resources(request)
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("disable_overlap_scheduler", [True, False])
+def test_mtp_offload_attention_dp_dummy_keeps_its_reserved_step(
+    disable_overlap_scheduler: bool,
+) -> None:
+    # An idle attention-DP rank pads with a generation dummy that is created holding its
+    # step: history D, and capacity for the 1 + D input tokens and the D - 1 extra KV
+    # positions above it. The scheduler then allocates the dummy's step as it does any
+    # request's. Reserving the step again would leave capacity 3D + 1 past history, which
+    # is past the 2D bound without the overlap scheduler.
+    draft_len = 3
+    manager = _mtp_offload_manager(draft_len, disable_overlap_scheduler=disable_overlap_scheduler)
+    dummy = None
+    try:
+        dummies = manager.add_dummy_requests(
+            [ATTENTION_DP_DUMMY_REQUEST_ID], is_gen=True, max_num_draft_tokens=draft_len
+        )
+        assert dummies
+        (dummy,) = dummies
+        dummy.is_attention_dp_dummy = True
+        cache = manager.kv_cache_map[dummy.py_request_id]
+        reserved = cache.capacity
+        assert reserved - cache.history_length == 2 * draft_len
+
+        assert manager.try_allocate_generation(dummy)
+        assert cache.capacity == reserved
+        # A forward vetoed on every rank reverts the schedule and keeps the dummy for
+        # the next iteration, which schedules it again.
+        manager.revert_allocate_generation(dummy)
+        assert cache.capacity == reserved
+        assert manager.try_allocate_generation(dummy)
+        assert cache.capacity == reserved
+    finally:
+        if dummy is not None:
+            manager.free_resources(dummy)
         manager.shutdown()
 
 
