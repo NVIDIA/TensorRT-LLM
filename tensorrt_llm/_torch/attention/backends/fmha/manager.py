@@ -621,8 +621,43 @@ class FmhaManager:
                 continue
 
             combined_fmha = CombinedFmha(attn)
-            combined_fmha.set_fmha_impls(context_fmha, generation_fmha)
+            combined_fmha.set_fmha_impls(
+                context_fmha,
+                generation_fmha,
+                generation_fallback=self._generation_fallback(
+                    generation_fmha, q, k, v, metadata, forward_args
+                ),
+            )
             return combined_fmha
+        return None
+
+    def _generation_fallback(
+        self,
+        generation_fmha: PhasedFmha,
+        q: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
+        metadata: TrtllmAttentionMetadata,
+        forward_args: AttentionForwardArgs,
+    ) -> PhasedFmha | None:
+        """The library for the mixed-batch generation rows ``generation_fmha`` declines each step.
+
+        A library that pairs with a whole-batch context library takes a mixed batch's generation
+        rows only when ``serves_mixed_generation_rows`` accepts them; paired with a context-phase
+        library instead, the first other library serving the generation phase takes the rest.
+        """
+        if not (
+            generation_fmha.pairs_with_whole_batch_context
+            and forward_args.attention_input_type == AttentionInputType.mixed
+        ):
+            return None
+        for fmha in self.fmha_libs:
+            if (
+                fmha is not generation_fmha
+                and isinstance(fmha, PhasedFmha)
+                and fmha.is_supported(q, k, v, metadata, forward_args, phase=FmhaPhase.GENERATION)
+            ):
+                return fmha
         return None
 
     @staticmethod

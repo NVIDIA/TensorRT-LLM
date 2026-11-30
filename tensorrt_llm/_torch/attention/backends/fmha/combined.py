@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, cast
 
 import torch
 
@@ -69,13 +69,16 @@ class CombinedFmha(PhasedFmha):
 
     With ``whole_batch_context``, the context implementation supports the whole mixed batch
     and serves it alone unless the generation library takes this step's generation rows: they
-    must be uniform and ``PhasedFmha.serves_mixed_generation_rows`` must accept them.
+    must be uniform and ``PhasedFmha.serves_mixed_generation_rows`` must accept them. With a
+    ``generation_fallback``, the generation rows the generation library does not take go to it.
     """
 
     def __init__(self, attn: "TrtllmAttention"):
         super().__init__(attn)
         self._context_impl: Optional[PhasedFmha] = None
         self._generation_impl: Optional[PhasedFmha] = None
+        self._generation_fallback: Optional[PhasedFmha] = None
+        self._active_generation_impl: Optional[PhasedFmha] = None
         self._whole_batch_context = False
 
     def set_fmha_impls(
@@ -84,18 +87,21 @@ class CombinedFmha(PhasedFmha):
         generation_impl: PhasedFmha,
         *,
         whole_batch_context: bool = False,
+        generation_fallback: Optional[PhasedFmha] = None,
     ) -> None:
         self._context_impl = context_impl
         self._generation_impl = generation_impl
+        self._generation_fallback = generation_fallback
+        self._active_generation_impl = generation_impl
         self._whole_batch_context = whole_batch_context
-        self.supports_workspace_reclamation = (
-            context_impl.supports_workspace_reclamation
-            and generation_impl.supports_workspace_reclamation
+        impls = [context_impl, generation_impl]
+        if generation_fallback is not None:
+            impls.append(generation_fallback)
+        self.supports_workspace_reclamation = all(
+            impl.supports_workspace_reclamation for impl in impls
         )
-        self.REQUIRES_PAGED_KV = context_impl.REQUIRES_PAGED_KV or generation_impl.REQUIRES_PAGED_KV
-        self.NEEDS_BLOCK_EXTENT = (
-            context_impl.NEEDS_BLOCK_EXTENT or generation_impl.NEEDS_BLOCK_EXTENT
-        )
+        self.REQUIRES_PAGED_KV = any(impl.REQUIRES_PAGED_KV for impl in impls)
+        self.NEEDS_BLOCK_EXTENT = any(impl.NEEDS_BLOCK_EXTENT for impl in impls)
 
     def _get_context_impl(self) -> PhasedFmha:
         if self._context_impl is None:
@@ -115,15 +121,23 @@ class CombinedFmha(PhasedFmha):
         metadata: "TrtllmAttentionMetadata",
         forward_args: AttentionForwardArgs,
     ) -> None:
-        if self._whole_batch_context and not (
+        takes_mixed_rows = (
             forward_args.attention_input_type == AttentionInputType.mixed
             and metadata.num_contexts > 0
             and metadata.num_generations > 0
             and generation_rows_uniform(q, metadata)
             and self._get_generation_impl().serves_mixed_generation_rows(metadata)
-        ):
+        )
+        if self._whole_batch_context and not takes_mixed_rows:
             self._get_context_impl().forward(q, k, v, metadata, forward_args)
             return
+        self._active_generation_impl = self._get_generation_impl()
+        if (
+            self._generation_fallback is not None
+            and forward_args.attention_input_type == AttentionInputType.mixed
+            and not takes_mixed_rows
+        ):
+            self._active_generation_impl = self._generation_fallback
         super().forward(q, k, v, metadata, forward_args)
 
     def prepare_workspace(
@@ -153,9 +167,18 @@ class CombinedFmha(PhasedFmha):
             forward_args,
             workspace,
         )
+        if self._generation_fallback is not None:
+            self._generation_fallback.prepare_workspace(
+                q,
+                k,
+                v,
+                metadata,
+                forward_args,
+                workspace,
+            )
 
     def run_context(self, params: FmhaParams) -> None:
         self._get_context_impl().run_context(params)
 
     def run_generation(self, params: FmhaParams) -> None:
-        self._get_generation_impl().run_generation(params)
+        cast(PhasedFmha, self._active_generation_impl).run_generation(params)
