@@ -25,6 +25,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 from cosmos3_fixtures import bare_resolver, rollout_config
+from cosmos3_fixtures import sim_settings as fixture_sim_settings
 from diffusers import FlowMatchEulerDiscreteScheduler
 
 from tensorrt_llm._torch.visual_gen.models.cosmos3 import pipeline_sim
@@ -105,19 +106,10 @@ CHECKPOINT_BLOCK = {
 }
 
 
-def sim_settings(
-    sim_block,
-    resolution: Optional[str] = "480",
-    *,
-    inference_size: Optional[int] = None,
-    sink_frames: Optional[int] = None,
-) -> Cosmos3RolloutSettings:
-    """The rollout settings a checkpoint with this rollout block resolves to; its
-    training config declares the ``resolution`` tier unless that is ``None``.
-    ``inference_size`` and ``sink_frames`` are the serving config's window."""
-    model_config = None if resolution is None else {"resolution": resolution}
-    config = rollout_config(sim_block, model_config=model_config)
-    return config.require_rollout().with_window(inference_size, sink_frames)
+def sim_settings(sim_block, **settings) -> Cosmos3RolloutSettings:
+    """The fixture's rollout settings; the training config declares the 480 tier unless
+    the caller names another (``None``: no tier)."""
+    return fixture_sim_settings(sim_block, **{"resolution": "480", **settings})
 
 
 def test_checkpoint_resolves_to_the_sim_pipeline(tmp_path):

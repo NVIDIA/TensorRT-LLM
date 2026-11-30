@@ -848,14 +848,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         maps whole physical chunks of at most 32 MiB, so the mapped size may exceed the
         budget by less than one chunk; a budget that is a fraction below 1 of the free
         memory leaves far more than that."""
-        g = self._kv_geometry()
-        bytes_per_token = (
-            g["num_layers"]
-            * 2
-            * g["num_kv_heads"]
-            * g["head_dim"]
-            * torch.tensor([], dtype=g["dtype"]).element_size()
-        )
+        bytes_per_token = BlockCausalKVCacheManager.bytes_per_token(**self._kv_geometry())
         return budget_bytes // (KV_TOKENS_PER_PAGE * bytes_per_token) * KV_TOKENS_PER_PAGE
 
     def pool_tokens_for_history(self, history_frames: int, tokens_per_frame: int) -> int:
@@ -911,8 +904,13 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         )
 
     def _tokens_per_frame(self, height: int, width: int) -> int:
+        """Tokens of one latent frame of ``height`` x ``width`` pixels."""
         s = self.vae_scale_factor_spatial
-        Hp, Wp, _, _ = self.transformer._pad_to_patch_size(max(height // s, 1), max(width // s, 1))
+        return self._latent_tokens_per_frame(max(height // s, 1), max(width // s, 1))
+
+    def _latent_tokens_per_frame(self, latent_height: int, latent_width: int) -> int:
+        """Tokens of one latent frame: its action rows, then its patches."""
+        Hp, Wp, _, _ = self.transformer._pad_to_patch_size(latent_height, latent_width)
         return self.sim.action_tokens_per_frame + Hp * Wp
 
     def _shutdown_kv_cache(self) -> None:
@@ -1020,9 +1018,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             raise ValueError("Cosmos3 Sim does not generate audio.")
         sim, tf = self.sim, self.transformer
         _, C, _, H, W = prepared.video_latents.shape
-        Hp, Wp, _, _ = tf._pad_to_patch_size(H, W)
-        A = sim.action_tokens_per_frame
-        tokens_per_frame = A + Hp * Wp
+        tokens_per_frame = self._latent_tokens_per_frame(H, W)
         text_len = cond_ids.shape[1]
         if text_len > sim.text_cache_max_len:
             raise ValueError(
