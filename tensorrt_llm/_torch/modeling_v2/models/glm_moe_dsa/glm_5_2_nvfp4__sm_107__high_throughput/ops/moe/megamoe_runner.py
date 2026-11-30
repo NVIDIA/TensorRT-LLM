@@ -18,7 +18,7 @@ from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
 )
 from tensorrt_llm.logger import logger
 
-from ...kernels.moe.constants import GEN_TOKEN_BUCKETS
+from ...kernels.moe.constants import DEFERRED_TOPK_REDUCE_BUCKETS, GEN_TOKEN_BUCKETS
 
 # This model's gen-phase kernel (kernels/moe) runs the grouped and phase_interleave schedules,
 # not the decode scheduler of the shared gen-phase table, so it keeps its own tactics.
@@ -276,19 +276,34 @@ class RubinDeferredMegaMoERunner(RubinMegaMoERunner):
 
 
 def query_rubin_kernel_properties(**kwargs) -> MegaMoeKernelProperties:
+    """``query_megamoe_kernel_properties`` for the GLM runner: a generation-phase bucket runs this
+    runner's fixed-tactic kernels (its tmp buffer is the larger of its reduced and deferred-reduce
+    kernels'), the others the shared op's."""
     if kwargs["max_tokens_per_rank"] not in GEN_TOKEN_BUCKETS:
         return shared.query_megamoe_kernel_properties(**kwargs)
     kwargs = dict(kwargs)
     tactic = kwargs.pop("tactic", None)
-    runner = RubinMegaMoERunner(local_rank=0, output_dtype=torch.bfloat16, **kwargs)
-    if tactic is None:
-        tactic = runner._default_tactic(runner.max_tokens_per_rank)
-    kernel, _ = runner._resolve_kernel_descriptor(tactic, allow_fallback=True)
+    # The generation-phase kernels take fixed tactics and the default weight layout.
+    kwargs.pop("tactic_autotune", None)
+    kwargs.pop("ugpu_weight_layout", None)
+    runner_classes = [RubinMegaMoERunner]
+    if kwargs["max_tokens_per_rank"] in DEFERRED_TOPK_REDUCE_BUCKETS and not kwargs.get(
+        "in_kernel_fc2_reduce", False
+    ):
+        runner_classes.append(RubinDeferredMegaMoERunner)
+    kernels = []
+    for runner_class in runner_classes:
+        runner = runner_class(local_rank=0, output_dtype=torch.bfloat16, **kwargs)
+        runner_tactic = (
+            runner._default_tactic(runner.max_tokens_per_rank) if tactic is None else tactic
+        )
+        kernels.append(runner._resolve_kernel_descriptor(runner_tactic, allow_fallback=True)[0])
     # The generation-phase kernels read their inputs in place and do not mask invalid routes.
     return MegaMoeKernelProperties(
-        shared_workspace_bytes=int(kernel.get_workspace_sizes()[1]),
+        shared_workspace_bytes=int(kernels[0].get_workspace_sizes()[1]),
         supports_direct_inputs=True,
         masks_invalid_routes=False,
+        tmp_buffer_bytes=int(max(shared._megamoe_tmp_buffer_span(kernel)[1] for kernel in kernels)),
     )
 
 

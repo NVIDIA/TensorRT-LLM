@@ -8,6 +8,7 @@ import torch
 from tensorrt_llm._torch.autotuner import AutoTuner
 from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as shared
 from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
+    MegaMoeKernelProperties,
     megamoe_activation_sf_bytes_per_row,
 )
 from tensorrt_llm._torch.moe.expert_statistic import ExpertStatistic
@@ -17,14 +18,11 @@ from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoERunContext
 from tensorrt_llm._torch.moe.fused_moe.mega_moe.mega_moe_cute_dsl import (
     _MEGAMOE_PRIME_LADDER,
     MegaMoECuteDsl,
-    MegaMoeCuteDslUnavailable,
     _as_fp8_sf,
     _as_nvfp4,
 )
 from tensorrt_llm._torch.moe.fused_moe.moe_scheduler import FusedCommMoEScheduler
 from tensorrt_llm._torch.route_capture import get_active_route_capture
-from tensorrt_llm._torch.utils import ActivationType
-from tensorrt_llm.logger import logger
 from tensorrt_llm.tools.layer_wise_benchmarks import get_calibrator
 from tensorrt_llm.tools.layer_wise_benchmarks.calibrator import Mode
 
@@ -68,97 +66,9 @@ class RubinMegaMoE(MegaMoECuteDsl):
         # output before its FP4 quantization. Deferred planes are already weighted.
         self.apply_topk_in_fc1 = True
 
-    def _alloc_symm_provider(self):
-        """Build-time symmetric provider allocation. See ``create_weights``.
-
-        One provider per adaptive bucket. Each ``get_megamoe_symm_provider``
-        call is a COLLECTIVE rendezvous, so the loop must iterate identical
-        buckets in identical order on every EP rank (guaranteed: the ladder is
-        a pure function of rank-identical inputs); the module-scope cache
-        makes only the first layer pay. Raises MegaMoeCuteDslUnavailable when
-        no ProcessGroup is available (hard error for multi-rank).
-        """
-        from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
-            get_megamoe_symm_provider,
-        )
-
-        if self._ep_pg is None:
-            raise MegaMoeCuteDslUnavailable(
-                "MegaMoECuteDsl multi-rank requires a torch.distributed EP "
-                "ProcessGroup. Use Ray / DeviceMesh (mapping.moe_ep_group_pg) "
-                "or initialize torch.distributed before model build."
-            )
-        top_k = self.routing_method.experts_per_token
-        full_T = self._maxt_buckets[-1]
-        self._profiling_scratch_provider_ref = None
-        self._launch_buffers.clear()
-        for max_T in self._maxt_buckets:
-            properties = query_rubin_kernel_properties(
-                world_size=self.ep_size,
-                num_topk=top_k,
-                num_experts_per_rank=self.compute_slot_count,
-                hidden_size=self.hidden_size,
-                intermediate_size_per_partition=int(self.intermediate_size_per_partition),
-                expand_intermediate_size_per_partition=int(
-                    self.expand_intermediate_size_per_partition
-                ),
-                max_tokens_per_rank=max_T,
-                apply_topk_in_fc1=bool(self.apply_topk_in_fc1),
-                gate_up_clamp=self.act_clamp,
-                swiglu_alpha=(
-                    self.act_alpha if self.activation_type is ActivationType.SwigluBias else None
-                ),
-                swiglu_beta=(
-                    self.act_beta if self.activation_type is ActivationType.SwigluBias else None
-                ),
-                situ_beta=(self.act_alpha if self.activation_type is ActivationType.SiTu else None),
-                situ_linear_beta=(
-                    self.act_beta if self.activation_type is ActivationType.SiTu else None
-                ),
-                in_kernel_fc2_reduce=self._use_in_kernel_fc2_reduce(max_T),
-                combine_format=self.combine_format,
-            )
-            shared_workspace_bytes = properties.shared_workspace_bytes
-            if properties.supports_direct_inputs:
-                self._genphase_direct_input_buckets.add(max_T)
-            if properties.masks_invalid_routes:
-                self._padding_drop_buckets.add(max_T)
-            provider = get_megamoe_symm_provider(
-                process_group=self._ep_pg,
-                world_size=self.ep_size,
-                rank=self.ep_rank,
-                hidden_size=self.hidden_size,
-                max_tokens_per_rank=max_T,
-                num_topk=top_k,
-                output_dtype=self.dtype or torch.bfloat16,
-                combine_format=self.combine_format,
-                shared_workspace_bytes=shared_workspace_bytes,
-            )
-            self._symm_providers[max_T] = provider
-            # AutoTuner profiling scratch: record only the request kwargs
-            # (largest bucket only: one scratch serves every bucket); the
-            # multi-GiB allocation itself is deferred to the op's
-            # profiling pre-hook via the factory in ``_launch_megamoe_kernel``,
-            # so a process that never tunes never pays it.
-            if max_T == full_T and self.tactic_autotune:
-                self._profiling_scratch_kwargs = dict(
-                    process_group=self._ep_pg,
-                    world_size=self.ep_size,
-                    rank=self.ep_rank,
-                    hidden_size=self.hidden_size,
-                    max_tokens_per_rank=max_T,
-                    num_topk=top_k,
-                    output_dtype=self.dtype or torch.bfloat16,
-                    combine_format=self.combine_format,
-                    shared_workspace_bytes=shared_workspace_bytes,
-                )
-        if len(self._maxt_buckets) > 1 and self.ep_rank == 0:
-            logger.info(
-                "[MegaMoECuteDsl] adaptive max_tokens_per_rank buckets=%s "
-                "(one symmetric provider + kernel per bucket; per-launch bucket "
-                "= smallest >= max(all_rank_num_tokens))",
-                self._maxt_buckets,
-            )
+    def _query_bucket_kernel_properties(self, max_T: int) -> MegaMoeKernelProperties:
+        # The generation-phase buckets run this runner's own kernels.
+        return query_rubin_kernel_properties(**self._bucket_kernel_kwargs(max_T))
 
     def prepare_direct_stage(
         self,

@@ -89,3 +89,73 @@ def test_target_class_declares_its_constants_and_no_model_defaults():
     # routes a Modeling V2 target, so a target's get_model_defaults would never run: the recipe
     # carries the engine settings.
     assert not hasattr(cls, "get_model_defaults")
+
+
+@pytest.mark.parametrize("sm_version,cap", [(107, 4096), (107, 32768), (100, 32768)])
+def test_bucket_ladder_is_the_generic_megamoe_ladder(monkeypatch, sm_version, cap):
+    """The runner keeps no copy of the MegaMoE bucket rungs: it builds the generic ladder."""
+    import importlib
+
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    module = importlib.import_module(f"{_FAMILY}.{_TARGET}.modeling")
+    monkeypatch.setattr(module, "get_sm_version", lambda: sm_version)
+    assert module.resolve_buckets(cap) == op.megamoe_ladder(sm_version, cap)
+
+
+def test_bucket_allocation_follows_the_generic_ladder_plan(monkeypatch):
+    """The runner allocates its buckets through the generic ladder plan: a rung whose launches take
+    more tmp buffer than the cap's leaves the ladder, and the largest kept bucket's tmp size is noted
+    for the device's shared tmp buffer."""
+    import importlib
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import torch
+
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    if not op.IS_MEGAMOE_OP_AVAILABLE:
+        pytest.skip("Requires the MegaMoE CuTe DSL op")
+    module = importlib.import_module(f"{_FAMILY}.{_TARGET}.modeling")
+    tmp_by_bucket = {1024: 0, 4096: 5 << 20, 16384: 21 << 20, 32768: 12 << 20}
+
+    def properties(**kwargs):
+        bucket = kwargs["max_tokens_per_rank"]
+        return op.MegaMoeKernelProperties(
+            128 + bucket, bucket <= 1024, False, tmp_by_bucket[bucket]
+        )
+
+    query = Mock(side_effect=properties)
+    provider = Mock()
+    noted = []
+    monkeypatch.setattr(op, "query_megamoe_kernel_properties", query)
+    monkeypatch.setattr(op, "get_megamoe_symm_provider", provider)
+    monkeypatch.setattr(op, "note_megamoe_tmp_arena_bytes", lambda *args: noted.append(args))
+    runner = SimpleNamespace(
+        backend=SimpleNamespace(expert_size_per_partition=56),
+        ep_size=16,
+        ep_rank=0,
+        top_k=16,
+        hidden_size=3584,
+        intermediate_size=3072,
+        situ_beta=4.0,
+        situ_linear_beta=25.0,
+        dtype=torch.bfloat16,
+        _ep_pg=object(),
+        _buckets=sorted(tmp_by_bucket),
+        _direct_input_buckets=set(),
+        _symm_providers={},
+    )
+    module.K3MegaMoE._alloc_symm_providers(runner)
+    kept = [1024, 4096, 32768]
+    assert runner._buckets == kept and sorted(runner._symm_providers) == kept
+    assert [call.kwargs["max_tokens_per_rank"] for call in query.call_args_list] == sorted(
+        tmp_by_bucket
+    )
+    assert [call.kwargs["max_tokens_per_rank"] for call in provider.call_args_list] == kept
+    assert [call.kwargs["shared_workspace_bytes"] for call in provider.call_args_list] == [
+        128 + bucket for bucket in kept
+    ]
+    assert runner._direct_input_buckets == {1024}
+    assert noted == [(12 << 20, "cuda")]

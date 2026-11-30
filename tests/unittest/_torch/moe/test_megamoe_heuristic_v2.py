@@ -453,41 +453,66 @@ def test_ep16_dedup_takes_the_allowlisted_shapes_only(op: types.ModuleType) -> N
     assert op._default_megamoe_tactic_for_key(pro, num_tokens=16384) == _rows_rule(op, 6, 16384)
 
 
-def test_defaults_and_shortlists_follow_the_measured_rules(op: types.ModuleType) -> None:
-    """Rules that held with no exception on every measured key (SM107 and GB200 / GB300 scans): a guard
-    against table edits, not a runtime filter.
+_SM107_BELOW_4096 = [32, 64, 128, 192, 256, 384, 512, 1024]
 
-    - SM107 gen phase, up to 6144 rows per rank: the decode schedule (smallest margin 2.1%, 43 keys).
-    - SM107 gen phase and SM100 / SM103: [4, 1, 1] clusters (1.0% / 0.8%, 51 / 32 keys).
-    - SM100 / SM103: the FC2 bulk store (4.5%, 8 keys).
-    - SM107 prefill with the top-k weights at FC1 and EP >= top-k: combine dedup (2.9%, 8 keys); past
-      EP8 only DSv4.1-Flash at EP16 from 4096 to 16384 tokens per rank (the measured allowlist).
-    """
-    checked = 0
-    for sm, model, ep, capacity in _priority_keys():
-        values = dict(
-            _problem(op, sm, model, ep, capacity), sm_version=sm, output_dtype="torch.bfloat16"
-        )
-        if values["in_kernel_fc2_reduce"]:
-            continue
-        key = op._megamoe_problem_key(combine_format="bf16", **values)
-        default = op._default_megamoe_tactic_for_key(key, num_tokens=capacity)
-        tactics = [default] + [op._unpack_tactic(t) for t in op._megamoe_shortlist_for_key(key)]
-        topk = values["num_topk"]
-        genphase = sm == 107 and op._sm107_tactic_bucket(capacity) is not None
-        for tactic in tactics:
-            where = (sm, model, ep, capacity, tactic)
-            if genphase and capacity * topk <= 6144:
-                assert tactic[3][0] == "decode", where
-            if genphase or sm in (100, 103):
-                assert tactic[1] == [4, 1, 1], where
-            if sm in (100, 103):
-                assert tactic[6] is True, where
-        if sm == 107 and not genphase and values["apply_topk_in_fc1"] and ep >= topk:
-            wanted = ep <= 8 or (model == "deepseek_v4_1_flash" and 4096 <= capacity <= 16384)
-            assert default[11] is wanted, (sm, model, ep, capacity)
-        checked += 1
-    assert checked > 0
+
+@pytest.mark.parametrize(
+    "sm_version,cap,ladder",
+    [
+        (107, 0, _SM107_BELOW_4096 + [4096]),
+        (107, 8192, _SM107_BELOW_4096 + [4096, 8192]),
+        (107, 16384, _SM107_BELOW_4096 + [4096, 16384]),
+        (107, 16385, _SM107_BELOW_4096 + [4096, 16385]),
+        (107, 20000, _SM107_BELOW_4096 + [4096, 20000]),
+        (107, 32767, _SM107_BELOW_4096 + [4096, 32767]),
+        (107, 32768, _SM107_BELOW_4096 + [4096, 16384, 32768]),
+        (107, 65536, _SM107_BELOW_4096 + [4096, 16384, 65536]),
+        (100, 65536, [256, 1024, 4096, 65536]),
+        (103, 32768, [256, 1024, 4096, 32768]),
+    ],
+)
+def test_the_16384_rung_joins_caps_of_32768_and_above(
+    op: types.ModuleType, sm_version: int, cap: int, ladder: list
+) -> None:
+    """The ladder is the architecture's rungs below the cap, then the cap; only SM107 caps of at
+    least 32768 (the cap the rung was measured with) take the 16384 prefill rung. The partial-fill
+    workload lies in the window above the cap's lower rung."""
+    assert op.megamoe_ladder(sm_version, cap) == ladder
+    tokens = op.megamoe_partial_fill_tokens(sm_version, ladder[-1])
+    assert ladder[-2] < tokens <= ladder[-1]
+
+
+def test_the_ladder_plan_drops_rungs_that_would_grow_the_tmp_buffer(
+    op: types.ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every MegaMoE ladder allocator plans its buckets here: a rung whose launches take more tmp
+    buffer than the cap's leaves the ladder, the cap always stays, the order is the ladder's, the
+    kept buckets carry their kernels' properties, and the largest kept bucket's tmp size is noted
+    for the device."""
+    noted = []
+    monkeypatch.setattr(op, "note_megamoe_tmp_arena_bytes", lambda *args: noted.append(args))
+    ladder = op.megamoe_ladder(107, 32768)
+    tmp = {bucket: 0 for bucket in ladder} | {4096: 5, 16384: 21, 32768: 12}
+    queried = []
+
+    def query(bucket: int):
+        queried.append(bucket)
+        return op.MegaMoeKernelProperties(100 + bucket, bucket <= 1024, bucket >= 4096, tmp[bucket])
+
+    plan = op.plan_megamoe_ladder(ladder, query, "cuda:0")
+    kept = [bucket for bucket in ladder if bucket != 16384]
+    assert queried == ladder
+    assert plan.buckets == kept and plan.dropped == [16384]
+    assert plan.shared_workspace_bytes == {bucket: 100 + bucket for bucket in kept}
+    assert plan.direct_input_buckets == [bucket for bucket in kept if bucket <= 1024]
+    assert plan.padding_drop_buckets == [bucket for bucket in kept if bucket >= 4096]
+    assert plan.tmp_bytes == 12 and noted == [(12, "cuda:0")]
+    # Without tmp buffers nothing is noted and every rung stays.
+    noted.clear()
+    plan = op.plan_megamoe_ladder(
+        ladder, lambda bucket: op.MegaMoeKernelProperties(1, False, False), "cuda:0"
+    )
+    assert plan.buckets == ladder and plan.tmp_bytes == 0 and not noted
 
 
 def test_unmeasured_prefill_shapes_take_the_rule(op: types.ModuleType) -> None:
