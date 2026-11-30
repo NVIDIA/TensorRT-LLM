@@ -1057,6 +1057,7 @@ def test_messages_stream_ended_by_an_engine_error_ends_with_an_error_event(
 class _FailedGeneration:
     """An admitted generation whose result raises ``error``."""
 
+    request_id = 1
     prompt_token_ids = [1, 2, 3]
 
     def __init__(self, error):
