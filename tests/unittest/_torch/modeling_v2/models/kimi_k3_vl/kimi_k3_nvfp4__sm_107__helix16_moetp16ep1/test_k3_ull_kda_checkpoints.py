@@ -377,7 +377,8 @@ def test_stacked_seed_is_the_layer_loop_bitwise(state_dtype, ssm_dtype, num_laye
     _, ssm, conv, views = loop
     for i in range(num_layers):
         ck.seed_kda_checkpoints(views[i].ckpt, views[i].vconv, ssm[i], conv[i], slots)
-    _seed_stacked(*batched[1:], slots)
+    _, batched_ssm, batched_conv, batched_views = batched
+    _seed_stacked(batched_ssm, batched_conv, batched_views, slots)
 
     assert torch.equal(loop_slots, batched_slots)
     assert torch.equal(loop_slots, before) == (not seeded)

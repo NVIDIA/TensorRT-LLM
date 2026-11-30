@@ -38,7 +38,9 @@ INPUT_NAMES = ("layer_residual", "block_residual", "res_weight", "rms_weight")
 OUTPUT_NAMES = ("output", "rsigma", "probs", "logits")
 
 
-def _make_inputs(num_tokens: int, num_candidates: int, seed: int = 0) -> tuple[torch.Tensor, ...]:
+def _make_inputs(
+    num_tokens: int, num_candidates: int, seed: int = 0
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Inputs at the scales of main's op tests, seeded by the cell."""
     torch.manual_seed(seed)
     layer_residual = (
@@ -114,9 +116,10 @@ def test_guard_refuses_mixed_devices(index) -> None:
     inputs = list(_make_inputs(1, 2))
     other_device = (inputs[0].device.index + 1) % torch.cuda.device_count()
     inputs[index] = inputs[index].to(f"cuda:{other_device}")
+    layer_residual, block_residual, res_weight, rms_weight = inputs
     with pytest.raises(AssertionError, match="device"):
         with validating(attn_res_fwd):
-            attn_res_fwd(*inputs, RMS_EPS)
+            attn_res_fwd(layer_residual, block_residual, res_weight, rms_weight, RMS_EPS)
 
 
 def test_cuda_graph_replay_matches_eager() -> None:
