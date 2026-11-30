@@ -479,7 +479,7 @@ instead of being downloaded concurrently into the shared directory.
 - `EngineUnavailableError`: the request was not admitted, but the engine has not failed. The executor command queue is full (retry later), or the LLM is shutting down in an orderly way (retry on another instance).
 - `EngineDeadError`: the engine has failed terminally, for example because a worker exited or the executor command connection was lost. This instance does not serve further requests.
 
-With the default executor, up to 1024 generation requests can wait for delivery to rank 0. When that limit is reached, the submitting thread first tries to write the waiting requests itself. If rank 0 still cannot accept them, the outcome depends on the caller:
+With the default executor, the proxy queues at most 1024 generation requests that the command socket cannot take yet. This limit is in addition to the socket's own buffer of 1024 messages (16 batches with `TRTLLM_PROXY_BATCH_REQUESTS=1`). Rank 0 reads its socket without a limit, so requests that rank 0 has received but not yet processed are not counted. When the queue is full, the submitting thread first tries to write the waiting requests itself. If rank 0 still cannot accept them, the outcome depends on the caller:
 
 - `generate_async()` called on a thread that runs an event loop, such as an `async` server handler, raises `EngineUnavailableError` at once instead of blocking the loop.
 - `LLM.generate()` waits for capacity, also in a Jupyter notebook. `generate_async()` called on a thread without a running event loop also waits.
