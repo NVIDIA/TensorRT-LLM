@@ -850,3 +850,94 @@ def test_write_unverifiable_report_empty(mod, tmp_path):
     mod.write_unverifiable_report([], str(out))
     assert out.exists()
     assert "0 unverifiable" in out.read_text(encoding="utf-8")
+
+
+# --------------------------------------------------------------------------
+# test_unittests.py guardrail
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "line, expected",
+    [
+        ("test_unittests.py::test_csa2_tensor_parallel", True),
+        ("test_unittests.py::test_unittests_v2[unittest/foo/test_a.py]", True),
+        ("full:GB200/test_unittests.py::test_custom", True),
+        ("- test_unittests.py::test_custom", True),
+        ("- case: 'test_unittests.py::test_custom'", True),
+        ("test_unittests.py", True),
+        ("full:GB200/test_unittests.py", True),
+        ("./test_unittests.py::test_custom", True),
+        ("sub/test_unittests.py::test_custom", False),
+        ("unittest/_torch/multi_gpu/test_csa2_tensor_parallel.py", False),
+        ("# note about test_unittests.py", False),
+        ("accuracy/test_other.py::test_unittests", False),
+    ],
+)
+def test_is_direct_unittest_wrapper_entry(mod, line, expected):
+    assert mod._is_direct_unittest_wrapper_entry(line) is expected
+
+
+def test_validate_rejects_direct_unittest_wrapper_entries_and_extra_tests(mod, tmp_path):
+    lists_dir, base = _make_layout(
+        tmp_path,
+        "def test_ok(): pass\n",
+        ["test_sample.py::test_ok", "test_unittests.py::test_custom"],
+    )
+    wrapper = Path(base) / "test_unittests.py"
+    wrapper.write_text(
+        "def _helper(): pass\n"
+        "def test_unittests_v2(case): pass\n"
+        "def test_custom(): pass\n"
+        "class TestExtra:\n"
+        "    def test_m(self): pass\n",
+        encoding="utf-8",
+    )
+    (Path(lists_dir) / "waives.txt").write_text(
+        "full:GB200/test_unittests.py::test_waived SKIP (reason)\n",
+        encoding="utf-8",
+    )
+
+    errors, _, _, _ = mod.validate_test_lists(lists_dir, base)
+    assert any("UNEXPECTED TEST IN test_unittests.py: test_custom, TestExtra" in e for e in errors)
+    assert any("DIRECT UNITTEST WRAPPER ENTRY: test_unittests.py::test_custom" in e for e in errors)
+    assert any("DIRECT UNITTEST WRAPPER ENTRY: test_unittests.py::test_waived" in e for e in errors)
+
+    wrapper.write_text(
+        "def _helper(): pass\ndef test_unittests_v2(case): pass\n",
+        encoding="utf-8",
+    )
+    (Path(lists_dir) / "l0_sample.txt").write_text("test_sample.py::test_ok\n", encoding="utf-8")
+    (Path(lists_dir) / "waives.txt").write_text("", encoding="utf-8")
+
+    errors, _, _, _ = mod.validate_test_lists(lists_dir, base)
+    assert errors == []
+
+
+def test_list_test_db_names_rejects_direct_unittest_wrapper(mod, tmp_path):
+    (tmp_path / "l0_a.yml").write_text(
+        "version: 0.0.1\nl0_a:\n- condition: {}\n  tests:\n  - test_unittests.py::test_custom\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        ValueError, match="must register unit tests via 'unittest/\\.\\.\\.' entries"
+    ):
+        mod.list_test_db_names(str(tmp_path))
+
+
+def test_verify_qa_and_waives_reject_direct_unittest_wrapper(mod, tmp_path, monkeypatch):
+    qa_dir = tmp_path / "tests" / "integration" / "test_lists" / "qa"
+    qa_dir.mkdir(parents=True)
+    (qa_dir / "custom.txt").write_text("test_unittests.py::test_custom\n", encoding="utf-8")
+    monkeypatch.setattr(mod.subprocess, "run", lambda *a, **k: None)
+    monkeypatch.setattr(mod, "_run_collection_pytest", lambda *a, **k: None)
+
+    with pytest.raises(ValueError, match="register unit tests via 'unittest/\\.\\.\\.' entries"):
+        mod.verify_qa_test_lists(str(tmp_path))
+
+    (qa_dir.parent / "waives.txt").write_text(
+        "full:GB200/test_unittests.py::test_custom SKIP (reason)\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="waive unit tests via 'unittest/\\.\\.\\.' entries"):
+        mod.verify_waive_list(str(tmp_path), mod.argparse.Namespace(l0=False, qa=False))
