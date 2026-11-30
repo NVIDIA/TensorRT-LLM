@@ -216,7 +216,11 @@ class _LocalFmha(Fmha):
             [
                 *NATIVE_LIBS,
                 PRIMS_TS,
-                *(name for name in registry.DEFAULT_FMHA_LIBS if name not in (*NATIVE_LIBS, PRIMS_TS)),
+                *(
+                    name
+                    for name in registry.DEFAULT_FMHA_LIBS
+                    if name not in (*NATIVE_LIBS, PRIMS_TS)
+                ),
             ],
         ),
         # Removing and re-adding a class places it at its new position in the prefix.

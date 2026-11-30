@@ -180,7 +180,9 @@ def _step_planning_classes(entries: tuple[tuple[str, str], ...]) -> tuple[FmhaCl
 
 @functools.lru_cache(maxsize=8)
 def _step_stats_classes(entries: tuple[tuple[str, str], ...]) -> tuple[FmhaCls, ...]:
-    return tuple(cls for cls in _global_fmha_lib_classes(entries) if cls.step_stats_field is not None)
+    return tuple(
+        cls for cls in _global_fmha_lib_classes(entries) if cls.step_stats_field is not None
+    )
 
 
 def step_planning_fmha_lib_classes() -> tuple[FmhaCls, ...]:
