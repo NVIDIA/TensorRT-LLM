@@ -201,11 +201,12 @@ accuracy. Private checkpoint identifiers, evaluation traces, and reference captu
 are not part of this source distribution.
 
 Portable generated-input tests cover the component implementations and their
-composition. CPU coverage includes parsing, routing, registration, recipes and sampler row selection.
+composition. CPU coverage includes parsing, routing, registration, recipes, sampler row selection and handoff validation.
 GPU tests cover attention metadata and disaggregated handoff:
 
 ```bash
 python -m pytest -m cpu_only \
+  tests/unittest/_torch/disaggregation/test_beam_handoff.py \
   tests/unittest/llmapi/test_beam_reasoning_parser.py \
   tests/unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_serving.py \
   tests/unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_serving_cli.py
