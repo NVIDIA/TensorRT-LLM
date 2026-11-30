@@ -78,6 +78,10 @@ from .quantization import (
     store_rows,
 )
 
+# Channels of CSA2's one latent KV head. An SWA row stores them as 528-byte UE8M0-scaled
+# records (``"swa"``) or 512-byte E4M3 rows (``"swa_fp8"``); see ``row_bytes``.
+_HEAD_DIM = 512
+
 
 def _same_conversion_inputs(current, previous) -> bool:
     """Whether two ``(rows, caches, page-storage versions, scratch, SWA destination)``
@@ -251,7 +255,7 @@ def _cache_size_layer_components(
     for layer in layers:
         decoder = bool(owners) and layer >= max(owners)
         if swa_layer_limit is None or layer < swa_layer_limit:
-            sizes.append(row_bytes(512, swa_cache_format))
+            sizes.append(row_bytes(_HEAD_DIM, swa_cache_format))
             windows.append(
                 _swa_cache_window(
                     layout.window_size,
@@ -358,7 +362,7 @@ class CSA2CacheManager(KVCacheManagerV2):
         bounded_replay_on_generation: bool = False,
         encoder_replay: bool | None = None,
         num_kv_heads: int = 1,
-        head_dim: int = 512,
+        head_dim: int = _HEAD_DIM,
         **kwargs,
     ):
         _validate_context_swa_layer_limit(context_swa_layer_limit, num_layers)
@@ -402,7 +406,7 @@ class CSA2CacheManager(KVCacheManagerV2):
             raise ValueError("CSA2 layout must describe every active attention layer")
         if tokens_per_block not in (128, 256):
             raise ValueError("CSA2 cache requires tokens_per_block 128 or 256")
-        if kv_cache_type != CacheType.SELFKONLY or num_kv_heads != 1 or head_dim != 512:
+        if kv_cache_type != CacheType.SELFKONLY or num_kv_heads != 1 or head_dim != _HEAD_DIM:
             raise ValueError("CSA2 cache requires SELFKONLY with one 512-dimensional KV head")
         if mapping.pp_size != 1 or mapping.cp_size != 1:
             raise ValueError("CSA2 shared cache owners currently require PP=CP=1")
