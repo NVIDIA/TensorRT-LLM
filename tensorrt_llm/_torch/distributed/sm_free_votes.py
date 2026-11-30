@@ -94,9 +94,10 @@ _SELF_TEST_ROUNDS = 3
 
 def _pinned(numel: int, dtype: torch.dtype) -> torch.Tensor:
     # Persistent, written in place by later calls (possibly outside inference
-    # mode): never inference tensors.
+    # mode): never inference tensors. The repository's pinning policy decides;
+    # where it pins nothing, local_problem has refused the transport already.
     with torch.inference_mode(False):
-        return torch.zeros(numel, dtype=dtype, pin_memory=True)
+        return torch.zeros(numel, dtype=dtype, pin_memory=prefer_pinned())
 
 
 class _CudaFabric:
@@ -558,8 +559,10 @@ class SmSaturator:
             self.flag = torch.ones(1, dtype=torch.int32, device=device)
             self.resident = torch.zeros(self.grid, dtype=torch.int32, device=device)
             # Copy-engine transfers either way; pinned only makes them async.
-            self.one_host = torch.ones(1, dtype=torch.int32, pin_memory=True)
-            self.resident_host = torch.zeros(self.grid, dtype=torch.int32, pin_memory=True)
+            self.one_host = torch.ones(1, dtype=torch.int32, pin_memory=prefer_pinned())
+            self.resident_host = torch.zeros(
+                self.grid, dtype=torch.int32, pin_memory=prefer_pinned()
+            )
         self.spin_stream = torch.cuda.Stream(device)
         # The release must never queue behind work that needs an SM: a
         # high-priority stream comes from a separate pool, so it cannot be the
@@ -692,7 +695,13 @@ def _self_test_pass(
             except Exception as e:  # noqa: BLE001 -- the stream cannot be waited for
                 problem = f"{problem + '; ' if problem else ''}cannot mark the vote stream: {e!r}"
             if done is not None and saturator is not None:
-                finished = _reached(done, SELF_TEST_TIMEOUT_S)
+                try:
+                    finished = _reached(done, SELF_TEST_TIMEOUT_S)
+                except Exception as e:  # noqa: BLE001 -- completion cannot be established
+                    problem = (
+                        f"{problem + '; ' if problem else ''}cannot query the vote stream: {e!r}"
+                    )
+                    done = None
                 elapsed_ms = (time.monotonic() - t0) * 1e3
         elif problem is None:
             problem = "another rank could not start the self-test"
@@ -707,17 +716,30 @@ def _self_test_pass(
         return SELF_TEST_WEDGED, problem
     if not started:
         return SELF_TEST_FAILED, problem
-    if done is None or not _reached(done, SELF_TEST_DRAIN_TIMEOUT_S):
-        return SELF_TEST_WEDGED, (
-            f"{problem + '; ' if problem else ''}the vote stream did not drain within "
-            f"{SELF_TEST_DRAIN_TIMEOUT_S:.0f} s"
-        )
+    # Every exit below returns a verdict: a rank that raised here would leave its peers in the
+    # verdict gather. Completion that cannot be established is wedged; anything after it is not.
+    drained, waited = False, False
+    if done is not None:
+        try:
+            drained = _reached(done, SELF_TEST_DRAIN_TIMEOUT_S)
+            waited = True
+        except Exception as e:  # noqa: BLE001 -- completion cannot be established
+            problem = f"{problem + '; ' if problem else ''}cannot query the vote stream: {e!r}"
+    if not drained:
+        if waited:
+            reason = f"the vote stream did not drain within {SELF_TEST_DRAIN_TIMEOUT_S:.0f} s"
+        else:
+            reason = "the vote stream's completion could not be established"
+        return SELF_TEST_WEDGED, f"{problem + '; ' if problem else ''}{reason}"
     if problem is not None:
         return SELF_TEST_FAILED, problem
-    for staging in stagings:
-        wrong = staging.self_test_problem()
-        if wrong is not None:
-            return SELF_TEST_FAILED, f"wrong bytes read back: {wrong}"
+    try:
+        for staging in stagings:
+            wrong = staging.self_test_problem()
+            if wrong is not None:
+                return SELF_TEST_FAILED, f"wrong bytes read back: {wrong}"
+    except Exception as e:  # noqa: BLE001 -- e.g. allocating the expected bytes; the stream drained
+        return SELF_TEST_FAILED, f"cannot check the bytes read back: {e!r}"
     if saturator is None:
         return SELF_TEST_OK, "finished"
     held = f"{resident}/{saturator.grid} spinning programs resident"
@@ -760,7 +782,8 @@ def run_self_test(
         if stuck:
             raise RuntimeError(
                 f"TorchDist: the SM-free vote self-test left the vote stream of rank(s) {stuck} "
-                f"unable to drain ({outcomes[stuck[0]][1]}); no rank can fall back to the CPU "
+                f"unable to drain or to confirm its drain ({outcomes[stuck[0]][1]}); no rank can "
+                f"fall back to the CPU "
                 f"votes, so initialization stops on every rank (this rank: {detail})"
             )
         failed = [r for r, (o, _) in enumerate(outcomes) if o != SELF_TEST_OK]

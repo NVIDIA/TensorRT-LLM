@@ -238,10 +238,10 @@ def _run(
     """
     words = -(-8 * world // 128) * 128
     shared = _SharedFabric(world, words + 2 * world * chunk, multicast)
-    fabrics = [_RankFabric(shared, r, async_ops) for r in range(world)]
-    if setup is not None:
-        setup(fabrics)
-    results, errors, stagings = [None] * world, [], [None] * world
+    # ``threads`` holds only threads whose start() returned: joining one that never started
+    # raises, which would skip the worker cleanup below.
+    fabrics, threads, results, errors, stagings = [], [], [None] * world, [], [None] * world
+    stuck, stop_errors, finished = [], [], False
     local = threading.local()
     if monkeypatch is not None:
         monkeypatch.setattr(comm.torch.distributed, "get_rank", lambda *a, **k: local.rank)
@@ -260,17 +260,24 @@ def _run(
             errors.append((rank, e))
             shared.abort()  # peers waiting on this rank fail instead of timing out
 
-    threads = [threading.Thread(target=thread_body, args=(r,), daemon=True) for r in range(world)]
-    for thread in threads:
-        thread.start()
-    deadline = time.monotonic() + deadline_s
-    stuck, stop_errors = [], []
+    # One cleanup scope from the first worker on: a failure in a fabric's construction, in
+    # ``setup`` or in starting the rank threads still aborts and stops every worker started.
     try:
+        for r in range(world):
+            fabrics.append(_RankFabric(shared, r, async_ops))
+        if setup is not None:
+            setup(fabrics)
+        for r in range(world):
+            thread = threading.Thread(target=thread_body, args=(r,), daemon=True)
+            thread.start()
+            threads.append(thread)
+        deadline = time.monotonic() + deadline_s
         for thread in threads:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
         stuck = [r for r, thread in enumerate(threads) if thread.is_alive()]
+        finished = len(threads) == world
     finally:
-        if stuck or errors or not final_sync:
+        if not finished or stuck or errors or not final_sync:
             shared.abort()
         for thread in threads:
             thread.join(timeout=10)
@@ -485,18 +492,30 @@ def test_self_test_runs_every_kind_of_round():
     ]
 
 
+class _FailingQuery:
+    """An event whose query raises, as torch.cuda.Event.query does on an asynchronous CUDA error."""
+
+    def query(self):
+        raise RuntimeError("CUDA error: an illegal memory access was encountered (injected)")
+
+
 class _FakeStream:
-    """``sm_free_votes.StreamOps`` over a fake rank fabric."""
+    """``sm_free_votes.StreamOps`` over a fake rank fabric; ``fail_query_mark`` (an attribute of
+    the fabric) makes the event of that mark (1-based) fail every query."""
 
     def __init__(self, fabric: _RankFabric):
         self._fabric = fabric
+        self._marks = 0
 
     def issuing(self):
         return contextlib.nullcontext()
 
     def mark(self):
+        self._marks += 1
         event = threading.Event()
         self._fabric._submit(event.set)
+        if getattr(self._fabric, "fail_query_mark", None) == self._marks:
+            return _FailingQuery()
         return _ThreadEvent(event, self._fabric.shared)
 
 
@@ -537,12 +556,18 @@ class _Gather:
         return gather
 
 
-def _self_test(world, chunk, setup=None, final_sync=True, fabric_errors_ok=False, check=None):
-    """Run ``run_self_test`` on every rank; returns each rank's verdict or the exception it raised."""
+def _self_test(
+    world, chunk, setup=None, final_sync=True, fabric_errors_ok=False, check=None, prepare=None
+):
+    """Run ``run_self_test`` on every rank; returns each rank's verdict or the exception it raised.
+
+    ``prepare(rank, staging)`` runs on each rank before the self-test, ``check`` after it."""
     gather = _Gather(world)
     saturators = [_FakeSaturator() for _ in range(world)]
 
     def body(rank, st):
+        if prepare is not None:
+            prepare(rank, st)
         try:
             verdict = sfv.run_self_test(
                 [st], _FakeStream(st._fabric), gather.for_rank(rank), saturators[rank]
@@ -617,6 +642,48 @@ def test_a_stream_that_cannot_drain_stops_every_rank(monkeypatch):
     for verdict in results:
         assert isinstance(verdict, RuntimeError)
         assert "vote stream of rank(s) [1] unable to drain" in str(verdict)
+        assert "the vote stream did not drain within 1 s" in str(verdict)
+
+
+@pytest.mark.parametrize("mark", [1, 2], ids=["drain_poll", "saturated_poll"])
+def test_an_event_query_error_stops_every_rank(mark):
+    """Rank 1's completion event raises on query (an asynchronous CUDA error): in the first pass at
+    the drain poll, or in the saturated pass at the poll under saturation. It cannot establish
+    completion, so it reports wedged instead of raising out of the pass, the saturator is still
+    released, and every rank gets the coordinated error."""
+
+    def setup(fabrics):
+        fabrics[1].fail_query_mark = mark
+
+    for verdict in _self_test(2, 64, setup=setup):
+        assert isinstance(verdict, RuntimeError)
+        assert "vote stream of rank(s) [1] unable to drain" in str(verdict)
+        assert "cannot query the vote stream: RuntimeError('CUDA error" in str(verdict)
+        # No wait timed out: the rank could not establish completion at all.
+        assert "completion could not be established" in str(verdict)
+        assert "did not drain within" not in str(verdict)
+
+
+def test_a_failing_byte_check_after_the_drain_still_lets_every_rank_fall_back():
+    """Both streams drained, then rank 1 cannot check what it read back (an allocation failure):
+    it reports failed instead of raising out of the pass, so the verdict gather completes and both
+    ranks fall back."""
+
+    def prepare(rank, st):
+        if rank == 1:
+
+            def no_memory():
+                raise MemoryError("injected: cannot allocate the expected bytes")
+
+            st.self_test_problem = no_memory
+
+    results = _self_test(2, 64, prepare=prepare)
+    assert results[1] == (
+        False,
+        "cannot check the bytes read back: MemoryError('injected: cannot allocate the expected "
+        "bytes')",
+    )
+    assert results[0] == (False, f"rank 1: {results[1][1]}")
 
 
 def test_without_pinned_memory_the_transport_is_refused(monkeypatch):
@@ -627,10 +694,22 @@ def test_without_pinned_memory_the_transport_is_refused(monkeypatch):
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="pinning needs a CUDA driver")
-def test_the_cuda_fabric_pins_its_host_buffers():
-    buf = sfv._CudaFabric.host_buffer(16, torch.int64)
-    assert buf.is_pinned() and not buf.is_inference()
+def test_the_cuda_fabric_pins_its_host_buffers(monkeypatch):
+    """Where the pinning policy pins (the only configuration the transport accepts, see
+    test_without_pinned_memory_the_transport_is_refused), every host buffer of the CUDA fabric is
+    requested pinned, outside inference mode. Checked without a CUDA driver, so it runs in the
+    CPU stage: the allocation request is what this module controls."""
+    monkeypatch.setattr(sfv, "prefer_pinned", lambda: True)
+    calls = []
+
+    def zeros(*args, **kwargs):
+        calls.append((kwargs.get("pin_memory"), torch.is_inference_mode_enabled()))
+        return torch.empty(0)
+
+    monkeypatch.setattr(sfv.torch, "zeros", zeros)
+    with torch.inference_mode():
+        sfv._CudaFabric.host_buffer(16, torch.int64)
+    assert calls == [(True, False)]
 
 
 @pytest.mark.parametrize(
