@@ -27,6 +27,7 @@ architecturally required to fit on one GPU for these tests.
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
@@ -451,10 +452,12 @@ class TestEncoderEncode(LlmapiAccuracyTestHarness):
         Every captured attention output is NaN before each replay, as stale
         graph-pool memory can be, so a replay must write each row it reads.
         """
-        captured_outputs = []
+        captured_outputs: list[torch.Tensor] = []
         create_output = TrtllmAttention.create_output
 
-        def recording_create_output(attention, q, **kwargs):
+        def recording_create_output(
+            attention: TrtllmAttention, q: torch.Tensor, **kwargs: Any
+        ) -> list[torch.Tensor]:
             outputs = create_output(attention, q, **kwargs)
             if torch.cuda.is_current_stream_capturing():
                 captured_outputs.extend(outputs)
@@ -462,7 +465,12 @@ class TestEncoderEncode(LlmapiAccuracyTestHarness):
 
         replay = EncoderCUDAGraphRunner.replay
 
-        def poisoned_replay(runner, key, inputs):
+        def poisoned_replay(
+            runner: EncoderCUDAGraphRunner,
+            key: tuple[int, int, int],
+            inputs: dict[str, Any],
+        ) -> Any:
+            assert captured_outputs, "expected attention outputs allocated during capture"
             for output in captured_outputs:
                 output.fill_(float("nan"))
             return replay(runner, key, inputs)

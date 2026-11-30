@@ -295,6 +295,9 @@ class TrtllmAttentionMetadata(AttentionMetadata):
     # when actual per-batch sequence lengths vary. Only set by
     # EncoderCUDAGraphRunner; None elsewhere.
     max_context_q_len_override: Optional[int] = None
+    # Set by EncoderCUDAGraphRunner for padded token-mode graphs, whose replays
+    # leave rows no sequence covers.
+    zero_fill_attention_output: bool = False
 
     # Flags to enable spec-dec mode (multi-query mode) in TRTLLM XQA Kernels
     # spec decoding mode can be enabled for non-TRTLLM-gen kernels (pre-Blackwell XQA kernels)
@@ -3917,11 +3920,11 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         if out_dtype is None:
             out_dtype = q.dtype
         v_head_size = self.out_head_size(is_gen_only)
-        # An encoder graph replay runs over rows past its last sequence that
-        # no kernel writes; they must stay finite for the masked K/V loads of
-        # the next layer.
-        new_output = (q.new_zeros if metadata.max_context_q_len_override
-                      is not None else q.new_empty)
+        # Padded token-mode encoder graph replays leave rows no sequence covers
+        # (past the last sequence or between fixed slots); they must stay finite
+        # for the masked K/V loads of the next layer.
+        new_output = (q.new_zeros
+                      if metadata.zero_fill_attention_output else q.new_empty)
         if use_nvfp4_output:
             num_nvfp4_elements_per_container = 2
             scaling_vector_size = 16
