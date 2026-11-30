@@ -19,6 +19,7 @@
 
 #include "tensorrt_llm/runtime/virtualMemory.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cuda.h>
@@ -33,8 +34,9 @@ namespace tensorrt_llm::runtime
 //! \brief Device storage for an EPLB slot tensor whose unbacked (spare) slots hold no device memory of their own.
 //!
 //! The range stays fully mapped at a fixed address, because CUDA graphs capture it. It is mapped in chunks of the
-//! allocation granularity. Chunks wholly inside unbacked slots map one shared scratch chunk, so a stray access reads
-//! or writes scratch instead of faulting. Backing a slot maps memory of its own at the same address.
+//! allocation granularity. Chunks wholly inside unbacked slots map shared scratch tiles, so a stray access reads or
+//! writes scratch instead of faulting. Backing a set of slots coalesces each contiguous run of newly backed chunks
+//! into one allocation and mapping at the same virtual address.
 class UnbackedSlotMemory
 {
 public:
@@ -75,16 +77,26 @@ public:
 private:
     struct Scratch;
 
-    //! A run of chunks whose bytes all belong to the unbacked slots [firstSlot, lastSlot], mapped as one unit. It maps
-    //! the scratch while none of its slots is backed, and memory of its own once any of them is.
-    struct Piece
+    // Shared scratch tile sizes in multiples of mGranularity, largest first, so large unbacked runs map in few
+    // cuMemMap calls while small runs still allocate only a single granularity chunk.
+    static constexpr std::array<size_t, 3> kScratchTileChunks = {16, 4, 1};
+
+    //! Per-chunk slot coverage within an allocation.
+    struct ChunkInfo
     {
-        CUdeviceptr address;
-        size_t size;
         int firstSlot;
-        // The slot count if the piece ends in the padding after the last slot, which rounds the range up to the
-        // granularity.
+        // The slot count if the chunk ends in the padding after the last slot.
         int lastSlot;
+        // True iff every byte of the chunk belongs to an unbacked slot or tail padding.
+        bool unbackable;
+    };
+
+    //! A maximal dynamically coalesced run of unbackable chunks mapped in one state (either one backed allocation or
+    //! shared scratch tiles). Runs within an allocation are sorted by firstChunk and disjoint.
+    struct Run
+    {
+        size_t firstChunk;
+        size_t chunkCount;
         bool backed;
         CUDAVirtualMemoryChunk chunk;
     };
@@ -93,11 +105,13 @@ private:
     {
         // Declared first so that it is freed after the chunks are unmapped.
         std::shared_ptr<void> reservation;
+        CUdeviceptr base;
         // Per slot, 1 if the slot was allocated unbacked.
         std::vector<uint8_t> unbacked;
         // Per slot, 1 if setBacked currently backs the unbacked slot.
         std::vector<uint8_t> backed;
-        std::vector<Piece> pieces;
+        std::vector<ChunkInfo> chunkInfo;
+        std::vector<Run> runs;
         // The chunks holding bytes of a slot allocated backed. They keep memory of their own for the allocation's
         // lifetime.
         std::vector<CUDAVirtualMemoryChunk> alwaysBacked;
@@ -108,11 +122,7 @@ private:
     {
         std::vector<uint8_t> unbacked;
         size_t chunks;
-        // Per chunk: the unbacked slot holding all its bytes; -1 if any byte belongs to a slot allocated backed (the
-        // chunk is always backed); or -2 - chunk if it spans several unbacked slots. A run of chunks with one value is
-        // a piece. A chunk spanning several slots gets a value of its own, so adjacent spanning chunks never merge and
-        // backing a slot backs only the chunks that hold its bytes.
-        std::vector<int64_t> slotOf;
+        std::vector<ChunkInfo> chunkInfo;
     };
 
     UnbackedSlotMemory() = default;
@@ -124,21 +134,20 @@ private:
     size_t lastSlotOfChunk(size_t chunk, size_t slotBytes, size_t slots) const;
 
     Allocation& findAllocation(void* ptr, std::vector<int> const& slots);
-    //! Return whether backed marks any slot of piece, which is the state the piece must be mapped in.
-    static bool anyBacked(Piece const& piece, std::vector<uint8_t> const& backed);
+    //! Return whether any unbacked slot overlapping chunk is marked in backed.
+    static bool chunkNeedsBacked(Allocation const& allocation, size_t chunk, std::vector<uint8_t> const& backed);
 
-    //! Map [address, address + size) to memory of its own if backed, else to the scratch.
+    //! Map [address, address + size) to memory of its own if backed, else to tiled shared scratch.
     CUDAVirtualMemoryChunk mapChunk(CUdeviceptr address, size_t size, bool backed, bool hostAccessible) const;
-    //! Map a piece to its other state, or restore its state and throw.
-    void remap(Piece& piece, bool hostAccessible) const;
+    std::shared_ptr<Scratch const> getScratchTile(size_t tierIndex) const;
     static void releaseChunks(Allocation& allocation) noexcept;
 
     std::mutex mMutex;
     std::map<CUdeviceptr, Allocation> mAllocations;
     int mDevice = -1;
     size_t mGranularity = 0;
-    // The chunks that map the scratch keep it alive.
-    mutable std::weak_ptr<Scratch const> mScratch;
+    // The chunks that map each scratch tile tier keep it alive.
+    mutable std::array<std::weak_ptr<Scratch const>, kScratchTileChunks.size()> mScratch;
 };
 
 } // namespace tensorrt_llm::runtime

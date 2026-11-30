@@ -1198,12 +1198,15 @@ SetAccess driverSetAccess()
 
 //! The number of upcoming cuMemSetAccess calls to fail.
 int sAccessGrantsToFail = 0;
+//! Count of cuMemSetAccess calls since last reset.
+int sAccessGrantCount = 0;
 
 } // namespace
 
 // Defined in the test binary, which compiles unbackedSlotMemory.cpp, so a test can fail one access grant.
 extern "C" CUresult CUDAAPI cuMemSetAccess(CUdeviceptr ptr, size_t size, CUmemAccessDesc const* desc, size_t count)
 {
+    ++sAccessGrantCount;
     if (sAccessGrantsToFail > 0)
     {
         --sAccessGrantsToFail;
@@ -1298,6 +1301,68 @@ TEST(UnbackedSlotMemoryTest, FailedAccessGrantKeepsSlotUnbackedAndRetrySucceeds)
     TLLM_CUDA_CHECK(cudaMemset(slots + granularity, 0xCD, granularity));
     EXPECT_EQ(readByte(slots, granularity), 0xCD);
     EXPECT_EQ(eplbDeviceBytes() - before, 2 * granularity);
+    memory.free(ptr);
+    EXPECT_EQ(eplbDeviceBytes(), before);
+}
+
+TEST(UnbackedSlotMemoryTest, CoalescesNonGranularityAlignedSlotsIntoOneMapping)
+{
+    TLLM_CUDA_CHECK(cudaSetDevice(0));
+    auto& memory = UnbackedSlotMemory::getInstance();
+    size_t const granularity = slotMemoryGranularity();
+    // 3.5 * granularity per slot matches non-2MiB-aligned weights (e.g. 7 MiB w2_weight).
+    size_t const slotBytes = 3 * granularity + granularity / 2;
+    std::vector<int> const spareSlots = {2, 3, 4, 5, 6, 7};
+    int64_t const before = eplbDeviceBytes();
+    void* ptr = memory.allocate(slotBytes, 8, spareSlots);
+    auto* slots = static_cast<uint8_t*>(ptr);
+    size_t const expectedBacked = memory.bytesToBack(ptr, spareSlots);
+    EXPECT_EQ(expectedBacked, 21 * granularity);
+
+    sAccessGrantCount = 0;
+    EXPECT_EQ(memory.setBacked(ptr, spareSlots, true), expectedBacked);
+    EXPECT_EQ(sAccessGrantCount, 1);
+    for (int s : spareSlots)
+    {
+        TLLM_CUDA_CHECK(cudaMemset(slots + s * slotBytes, static_cast<int>(0x10 + s), slotBytes));
+    }
+    for (int s : spareSlots)
+    {
+        EXPECT_EQ(readByte(slots, s * slotBytes), static_cast<uint8_t>(0x10 + s));
+    }
+
+    // Rejoin unbacks all spare slots in one coalesced scratch mapping, and a second failover stays coalesced.
+    sAccessGrantCount = 0;
+    EXPECT_EQ(memory.setBacked(ptr, spareSlots, false), expectedBacked);
+    EXPECT_EQ(sAccessGrantCount, 1);
+    sAccessGrantCount = 0;
+    EXPECT_EQ(memory.setBacked(ptr, spareSlots, true), expectedBacked);
+    EXPECT_EQ(sAccessGrantCount, 1);
+
+    memory.free(ptr);
+    EXPECT_EQ(eplbDeviceBytes(), before);
+}
+
+TEST(UnbackedSlotMemoryTest, PartialUnbackPreservesLiveSlotBytes)
+{
+    TLLM_CUDA_CHECK(cudaSetDevice(0));
+    auto& memory = UnbackedSlotMemory::getInstance();
+    size_t const granularity = slotMemoryGranularity();
+    int64_t const before = eplbDeviceBytes();
+    void* ptr = memory.allocate(granularity, 5, {1, 2, 3, 4});
+    auto* slots = static_cast<uint8_t*>(ptr);
+    EXPECT_EQ(memory.setBacked(ptr, {1, 2, 3, 4}, true), 4 * granularity);
+    for (int s = 1; s <= 4; ++s)
+    {
+        TLLM_CUDA_CHECK(cudaMemset(slots + s * granularity, static_cast<int>(0x11 * s), granularity));
+    }
+    // Unback slots 1 and 3 out of the single coalesced backed run; slots 2 and 4 must keep their bytes.
+    EXPECT_EQ(memory.setBacked(ptr, {1, 3}, false), 2 * granularity);
+    EXPECT_EQ(eplbDeviceBytes() - before, static_cast<int64_t>(3 * granularity));
+    EXPECT_EQ(readByte(slots, 2 * granularity), 0x22);
+    EXPECT_EQ(readByte(slots, 4 * granularity), 0x44);
+    EXPECT_EQ(memory.setBacked(ptr, {2, 4}, false), 2 * granularity);
+    EXPECT_EQ(eplbDeviceBytes() - before, static_cast<int64_t>(granularity));
     memory.free(ptr);
     EXPECT_EQ(eplbDeviceBytes(), before);
 }
