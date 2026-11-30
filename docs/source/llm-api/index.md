@@ -250,24 +250,15 @@ configured environment variable takes precedence.
 | `TRTLLM_GEN_JIT_CACHE_DIR` | `$HOME/.cache/trtllm-gen` | `trtllm_gen` |
 | `CUDA_CACHE_PATH` | `$HOME/.nv/ComputeCache` | `cuda` |
 
-The TRTLLM-Gen FMHA JIT cache is enabled by default so subsequent processes can
-reuse NVRTC-compiled kernels. The cache key includes the TRTLLM-Gen library build
-signature, the CUDA and CUTLASS version headers, and the NVRTC version. Set
-`TRTLLM_TG_JIT_CACHE_ENABLE=0` before launch to disable the disk cache.
-
-The cache stores executable GPU code. Its location (`TRTLLM_GEN_JIT_CACHE_DIR`)
-is configured independently of `TLLM_JIT_SHARE_DIR`. For both the default and
-configured locations, restrict write access to trusted accounts.
-Protect the cache path and its parent directories, including any symlink targets,
-so untrusted accounts cannot replace or redirect the cache. Cache files are created
-with owner-only permissions. Reuse across accounts requires granting read access
-to published entries and ensuring that every writer is trusted by every reader.
-
-Cache entries are retained until removed manually. To clear the cache, stop the
-processes using it and delete `v1/` under the effective FMHA cache directory, for
-example `$HOME/.cache/trtllm-gen/v1`. To clear one library and toolchain
-combination, delete only its signature subdirectory under `v1/`. Missing entries
-are rebuilt as needed.
+The TRTLLM-Gen FMHA JIT cache reuses NVRTC-compiled kernels across processes by
+default. Set `TRTLLM_TG_JIT_CACHE_ENABLE=0` before launch to disable it. The key
+includes the Gen build signature, CUDA and CUTLASS version headers, and the NVRTC
+version. In-place edits of headers can leave the key unchanged and cause stale
+cache hits. Entries contain executable GPU code, so only trusted accounts may
+modify them or redirect the cache path through its parent directories or
+symlinks. Cross-account reuse requires granting read access. Cache cleanup is
+manual. Stop processes using the cache, then delete the effective cache
+directory or delete a single signature subdirectory.
 
 **Important note**: while some of the caches controlled by `TRTLLM_CACHE_DIR`
 are enabled and persisted by default (e.g., `FLASHINFER_WORKSPACE_BASE`),
