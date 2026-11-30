@@ -2216,6 +2216,9 @@ class _TorchLLM(BaseLLM):
             input_processor_kwargs['video_pruning_rate'] = video_pruning_rate
         if self.args.multimodal_config.vision_gpu_normalize:
             input_processor_kwargs['vision_gpu_normalize'] = True
+        # The frontend and worker must select the same input processor.
+        if getattr(self.args, 'disable_mm_encoder', False):
+            input_processor_kwargs['disable_mm_encoder'] = True
         self.input_processor = create_input_processor(
             self._hf_model_dir,
             self.tokenizer,
@@ -2223,8 +2226,6 @@ class _TorchLLM(BaseLLM):
             trust_remote_code=self.args.trust_remote_code,
             enable_tokenization_cache=self.args.enable_tokenization_cache,
             prompt_token_cache_config=self.args.prompt_token_cache_config,
-            # The frontend and worker must select the same input processor.
-            disable_mm_encoder=self.args.disable_mm_encoder,
             **input_processor_kwargs)
         self._tokenizer = self.input_processor.tokenizer
 

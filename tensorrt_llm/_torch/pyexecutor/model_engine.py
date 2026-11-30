@@ -260,13 +260,14 @@ class ModelEngine:
             input_processor_kwargs["video_pruning_rate"] = video_pruning_rate
         if llm_args.multimodal_config.vision_gpu_normalize:
             input_processor_kwargs["vision_gpu_normalize"] = True
+        # Size the input buffers for the same modalities as the worker.
+        if getattr(llm_args, "disable_mm_encoder", False):
+            input_processor_kwargs["disable_mm_encoder"] = True
         self.input_processor = create_input_processor(
             model_path,
             tokenizer=None,
             checkpoint_format=llm_args.checkpoint_format,
             trust_remote_code=llm_args.trust_remote_code,
-            # Size the input buffers for the same modalities as the worker.
-            disable_mm_encoder=llm_args.disable_mm_encoder,
             **input_processor_kwargs,
         )
         return configured_encoder_max_num_tokens
