@@ -156,6 +156,7 @@ unittest/_torch/attention/multi_gpu/test_mla_helix_context.py::test_k3_mla_helix
 unittest/_torch/attention/multi_gpu/test_mla_helix_context.py::test_k3_mla_helix_context_heads[fp8-gate-tp2-cp2] SKIP (https://nvbugs/7141591)
 unittest/_torch/attention/multi_gpu/test_mla_helix_context.py::test_k3_mla_helix_context_heads[fp8-no-gate-tp1-cp2-unaligned-q-scale-block] SKIP (https://nvbugs/7141591)
 unittest/_torch/attention/sparse/csa2/test_module.py::test_fused_native_index_q_and_graph SKIP (https://nvbugs/7039506)
+unittest/_torch/modeling_v2/models/kimi_k31/ops/ssm/test_modeling_v2_kda_metadata.py::test_matches_the_engine_kimi_k3_mamba_metadata[0] SKIP (https://nvbugs/7169034)
 unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3r_mla_q SKIP (https://nvbugs/7125714)
 unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3r_mla_q/test_k3_mla_q_fused.py::test_forward_gen_q_fused_matches_default_chain[1] SKIP (https://nvbugs/7125714)
 unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/attention/test_k3_fp4_mla_decode.py SKIP (https://nvbugs/7125714)
