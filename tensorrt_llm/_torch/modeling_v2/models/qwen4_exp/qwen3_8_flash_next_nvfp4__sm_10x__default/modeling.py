@@ -7248,7 +7248,7 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGeneration(
 
     llm_class = ModelingV2Qwen38FlashNextNvfp4Sm10xDefault
     # Replicated on every rank, at the activation dtype.
-    mm_encoders = {
+    mm_encoder_specs = {
         "vision": MultimodalEncoderSpec(_vision.VisionTower, "model.visual.", ("image", "video"))
     }
     llm_requires_input_ids = True

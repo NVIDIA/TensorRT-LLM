@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -77,59 +77,31 @@ def _splice_embeddings(step: _PrefillStep, h: torch.Tensor) -> None:
     h[step.num_tokens :].zero_()
 
 
-def _project_items(
-    op: Callable[..., torch.Tensor],
-    inputs: torch.Tensor,
-    lengths: list[int],
-    *weights: torch.Tensor,
-) -> torch.Tensor:
-    """Keep each cuBLASLt projection at its independent item's matrix dimensions."""
-    if len(lengths) == 1:
-        return op(inputs, *weights)
-    return torch.cat([op(item, *weights) for item in inputs.split(lengths)])
-
-
-def _item_attention_args(
+def _frame_attention_args(
     grid: list[tuple[int, int, int]], device: torch.device
-) -> list[tuple[slice, dict[str, torch.Tensor | int]]]:
-    """Prepare encoder-only lengths once; each item keeps its own attention launch shape."""
+) -> dict[str, torch.Tensor | int]:
+    """Each frame is one bidirectional context sequence in the packed attention call."""
     frame_lengths = [h * w for t, h, w in grid for _ in range(t)]
     host_lengths = torch.tensor(
         frame_lengths, dtype=torch.int32, device="cpu", pin_memory=prefer_pinned()
     )
     device_lengths = host_lengths.to(device, non_blocking=True)
-    host_types = torch.zeros_like(host_lengths)
-    totals = torch.tensor([[t * h * w, 0] for t, h, w in grid], dtype=torch.int32, device="cpu")
-    items = []
-    first_frame = first_patch = 0
-    for index, (frames, height, width) in enumerate(grid):
-        patches_per_frame = height * width
-        patches = frames * patches_per_frame
-        span = slice(first_frame, first_frame + frames)
-        seq_lens = device_lengths[span]
-        host_lens = host_lengths[span]
-        items.append(
-            (
-                slice(first_patch, first_patch + patches),
-                dict(
-                    sequence_length=seq_lens,
-                    context_lengths=seq_lens,
-                    host_past_key_value_lengths=host_lens,
-                    host_context_lengths=host_lens,
-                    host_request_types=host_types[span],
-                    host_total_kv_lens=totals[index],
-                    max_num_requests=frames,
-                    max_context_length=patches_per_frame,
-                    max_seq_len=patches_per_frame,
-                    attention_window_size=patches_per_frame,
-                    num_contexts=frames,
-                    num_ctx_tokens=patches,
-                ),
-            )
-        )
-        first_frame += frames
-        first_patch += patches
-    return items
+    max_length = max(frame_lengths)
+    num_patches = sum(frame_lengths)
+    return dict(
+        sequence_length=device_lengths,
+        context_lengths=device_lengths,
+        host_past_key_value_lengths=host_lengths,
+        host_context_lengths=host_lengths,
+        host_request_types=torch.zeros_like(host_lengths),
+        host_total_kv_lens=torch.tensor([num_patches, 0], dtype=torch.int32, device="cpu"),
+        max_num_requests=len(frame_lengths),
+        max_context_length=max_length,
+        max_seq_len=max_length,
+        attention_window_size=max_length,
+        num_contexts=len(frame_lengths),
+        num_ctx_tokens=num_patches,
+    )
 
 
 class _VisionInputs(MultimodalEncoderMixin):
@@ -138,7 +110,6 @@ class _VisionInputs(MultimodalEncoderMixin):
     pixel_width: int
     dtype: torch.dtype
     supports_encoder_cache = True
-    supports_mm_encoder_item_scheduling = True
     supports_vision_gpu_normalize = True
     supported_encoder_attention_backends = frozenset()
 

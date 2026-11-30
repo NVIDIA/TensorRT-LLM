@@ -353,6 +353,10 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
 
     runtime_hooks = dep_runtime_hooks()
 
+    @property
+    def mm_encoder(self) -> torch.nn.Module | None:
+        return self.vision_tower
+
     def __init__(self, model_config: "ModelConfig[PretrainedConfig]"):
         assert torch.cuda.get_device_capability() == _SM, (
             f"this target is built for sm_{_SM[0]}{_SM[1]}, the device is sm_"

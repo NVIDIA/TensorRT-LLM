@@ -35,9 +35,8 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__
 
 from .._vision import (
     VISION_CALL_MAX_PATCHES,
+    _frame_attention_args,
     _frame_calls,
-    _item_attention_args,
-    _project_items,
     _validate_request,
     _VisionInputs,
 )
@@ -359,9 +358,8 @@ class VisionTower(nn.Module, _VisionInputs):
         assert pixel_values.is_cuda, "pixel_values must reach the tower on the device"
 
         # ---- the frame segmentation, host-side ------------------------------
-        item_patches = [t * h * w for t, h, w in grid]
         num_patches = pixel_values.shape[0]
-        attention_items = _item_attention_args(grid, dev)
+        attention_args = _frame_attention_args(grid, dev)
         stream = torch.cuda.current_stream(dev)
         if stream not in self._workspaces:
             self._workspaces[stream] = torch.empty(0, dtype=torch.int8, device=dev)
@@ -376,45 +374,30 @@ class VisionTower(nn.Module, _VisionInputs):
             for t, h, w in grid
         ]
         h = torch.add(
-            _project_items(patch_embed_conv3d, pixel_values, item_patches, V.patch_w, V.patch_b),
+            patch_embed_conv3d(pixel_values, V.patch_w, V.patch_b),
             pos[0] if len(pos) == 1 else torch.cat(pos, 0),
         )
         attn_out = torch.empty([num_patches, self.hidden], dtype=dt, device=dev)
 
         for B in V.blocks:
-            qkv = _project_items(
-                cublas_mm,
-                layer_norm(h, B.n1_w, B.n1_b, VISION_NORM_EPS),
-                item_patches,
-                B.qkv,
-                B.qkv_b,
-            )
+            qkv = cublas_mm(layer_norm(h, B.n1_w, B.n1_b, VISION_NORM_EPS), B.qkv, B.qkv_b)
             # The q|k prefix of each packed row, rotated in place; v is never addressed.
             qkv_heads = torch.reshape(qkv, [num_patches, 3 * self.heads, self.head_dim])
             vision_rope_2d_packed_qk(qkv_heads[:, : 2 * self.heads], cos, sin)
-            for span, args in attention_items:
-                thop_attention(
-                    q=qkv[span],
-                    output=attn_out[span],
-                    workspace=workspace,
-                    num_heads=self.heads,
-                    num_kv_heads=self.heads,
-                    head_size=self.head_dim,
-                    **args,
-                    **_VISION_CALL_CONSTANTS,
-                )
-            h = torch.add(h, _project_items(cublas_mm, attn_out, item_patches, B.proj, B.proj_b))
-            mlp = _project_items(
-                cublas_mm,
-                layer_norm(h, B.n2_w, B.n2_b, VISION_NORM_EPS),
-                item_patches,
-                B.fc1,
-                B.fc1_b,
+            thop_attention(
+                q=qkv,
+                output=attn_out,
+                workspace=workspace,
+                num_heads=self.heads,
+                num_kv_heads=self.heads,
+                head_size=self.head_dim,
+                **attention_args,
+                **_VISION_CALL_CONSTANTS,
             )
+            h = torch.add(h, cublas_mm(attn_out, B.proj, B.proj_b))
+            mlp = cublas_mm(layer_norm(h, B.n2_w, B.n2_b, VISION_NORM_EPS), B.fc1, B.fc1_b)
             # Non-gated MLP with the tanh GELU (not the merger's erf).
-            h = torch.add(
-                h, _project_items(cublas_mm, gelu_tanh(mlp), item_patches, B.fc2, B.fc2_b)
-            )
+            h = torch.add(h, cublas_mm(gelu_tanh(mlp), B.fc2, B.fc2_b))
 
         # ---- the patch merger -----------------------------------------------
         # The norm runs over `hidden` before the 4-to-1 shuffle; the reshape is legal only
@@ -423,6 +406,5 @@ class VisionTower(nn.Module, _VisionInputs):
             layer_norm(h, V.m_n_w, V.m_n_b, VISION_NORM_EPS), [-1, self.merge_dim]
         )
         # The erf GELU (`nn.GELU()`); within one bf16 ulp of tanh, hence a separate entry.
-        item_outputs = [n // self.merge**2 for n in item_patches]
-        mlp = _project_items(cublas_mm, merged, item_outputs, V.m_fc1, V.m_fc1_b)
-        return _project_items(cublas_mm, gelu_erf(mlp), item_outputs, V.m_fc2, V.m_fc2_b)
+        mlp = cublas_mm(merged, V.m_fc1, V.m_fc1_b)
+        return cublas_mm(gelu_erf(mlp), V.m_fc2, V.m_fc2_b)
