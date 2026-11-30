@@ -1137,19 +1137,11 @@ class KimiK3DSparkWorker(DSparkWorker):
         vocab_slice = slice(mapping.tp_rank * shard, (mapping.tp_rank + 1) * shard)
         return self._k3_markov_chain(draft_model, gen_logits, first_prev_tokens, vocab_slice)
 
-    def _keep_draft_logits_sharded(self, draft_model, spec_metadata, num_gens: int) -> bool:
-        """Keep the draft logits vocab-sharded: ``trtllm::k3_markov`` reduces across the ranks itself.
-
-        The chain's global argmaxes are the greedy draft tokens, so the lm_head's all-gather of the
-        full logits and the draft sampler's gather are both skipped. Needs a Kimi K3 target running its
-        decode kernels (``k3_decode``), plain TP, greedy drafting (rejection sampling reads
-        full-vocabulary probabilities), an unquantized bias-free column-parallel bf16 lm_head whose
-        shards tile the Markov vocabulary, bf16 Markov weights of the kernel's rank, MNNVL (the model's
-        all-reduces own an MNNVL workspace for this mapping), and a block, shard and batch of
-        ``num_gens`` requests the kernel can split.
-        """
+    def _k3_markov_shard(self, draft_model) -> Optional[int]:
+        """The draft head's vocabulary shard width when ``_keep_draft_logits_sharded`` can hold, from what no step
+        changes (the target, mapping, draft head and Markov weights; see there), else None."""
         if not self.k3_decode:
-            return False
+            return None
         from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl import mnnvl_workspace
 
         # The kernel's support predicates and workspace: metadata reads; the kernel runs through the op.
@@ -1163,7 +1155,6 @@ class KimiK3DSparkWorker(DSparkWorker):
             or mapping is None
             or mapping.tp_size <= 1
             or mapping.enable_attention_dp
-            or spec_metadata.wants_advanced_draft_sampling
             or _tp_mode_name(lm_head) != "COLUMN"
             or not getattr(lm_head, "gather_output", False)
             or getattr(lm_head, "bias", None) is not None
@@ -1173,16 +1164,56 @@ class KimiK3DSparkWorker(DSparkWorker):
             or lm_head.weight.shape[0] * mapping.tp_size != draft_model.markov_w2.shape[0]
             or not mnnvl_workspace.has_shared_lamport_workspace(mapping)
         ):
-            return False
-        shard = lm_head.weight.shape[0]
-        block = spec_metadata.runtime_draft_len
+            return None
         rank = k3_markov_op.markov_rank()
         if (
-            not 0 < block <= k3_markov_op.WORKSPACE_MAX_BLOCK
-            or draft_model.markov_w1.dim() != 2
+            draft_model.markov_w1.dim() != 2
             or draft_model.markov_w1.shape[1] != rank
             or tuple(draft_model.markov_w2.shape[1:]) != (rank,)
         ):
+            return None
+        return lm_head.weight.shape[0]
+
+    def precompile_k3_markov(self, draft_model, max_batch_size: int) -> int:
+        """Compile ``trtllm::k3_markov`` for every batch of 1..``max_batch_size`` generation requests whose draft
+        logits it would take at the speculative config's draft length (``_keep_draft_logits_sharded``), without
+        launching it: decode steps run the CUDA-graph batch sizes, while a mixed step drafts for any number of
+        generation requests. The block logits it takes are bf16 (``_draft_block_logits``). Returns the number of
+        kernels compiled."""
+        shard = self._k3_markov_shard(draft_model)
+        if shard is None:
+            return 0
+        # The kernel's support predicates and compile cache: the kernel runs through the op.
+        from .kernels.k3_markov import op as k3_markov_op
+
+        block = self.spec_config.max_draft_len
+        if not 0 < block <= k3_markov_op.WORKSPACE_MAX_BLOCK:
+            return 0
+        device = draft_model.lm_head.weight.device
+        return sum(
+            k3_markov_op.precompile(batch, block, shard, True, self.mapping.tp_size, device)
+            for batch in range(1, max_batch_size + 1)
+        )
+
+    def _keep_draft_logits_sharded(self, draft_model, spec_metadata, num_gens: int) -> bool:
+        """Keep the draft logits vocab-sharded: ``trtllm::k3_markov`` reduces across the ranks itself.
+
+        The chain's global argmaxes are the greedy draft tokens, so the lm_head's all-gather of the
+        full logits and the draft sampler's gather are both skipped. Needs a Kimi K3 target running its
+        decode kernels (``k3_decode``), plain TP, greedy drafting (rejection sampling reads
+        full-vocabulary probabilities), an unquantized bias-free column-parallel bf16 lm_head whose
+        shards tile the Markov vocabulary, bf16 Markov weights of the kernel's rank, MNNVL (the model's
+        all-reduces own an MNNVL workspace for this mapping), and a block, shard and batch of
+        ``num_gens`` requests the kernel can split.
+        """
+        shard = self._k3_markov_shard(draft_model)
+        if shard is None or spec_metadata.wants_advanced_draft_sampling:
+            return False
+        # The kernel's support predicates: metadata reads; the kernel runs through the op.
+        from .kernels.k3_markov import op as k3_markov_op
+
+        block = spec_metadata.runtime_draft_len
+        if not 0 < block <= k3_markov_op.WORKSPACE_MAX_BLOCK:
             return False
         if k3_markov_op.pick_grid(shard, block, num_gens) == 0:
             logger.warning_once(

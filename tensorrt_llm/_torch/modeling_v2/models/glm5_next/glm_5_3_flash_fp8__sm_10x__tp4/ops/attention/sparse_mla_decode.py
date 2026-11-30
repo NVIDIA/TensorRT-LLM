@@ -219,3 +219,56 @@ class SparseMlaDecode(OpWrapper):
 
 
 sparse_mla_decode = SparseMlaDecode()
+
+#: Row counts at which ``prewarm`` runs the kernel selection, up to the call's maximum: every count to 24, then
+#: sparser (the batch grid of TensorRT-LLM's own TRTLLM-GEN FMHA warmup, ``fmhaKernels.h``).
+_PREWARM_ROWS = (
+    *range(1, 25),
+    *(26, 28, 30, 32, 36, 40, 48, 56, 64, 80, 96, 128, 256, 384, 512, 768, 1024, 1280, 1536, 2048),
+)
+
+#: The ``prewarm`` calls that ran in this process (their head count, row bound, width and device).
+_PREWARMED: set = set()
+
+
+def prewarm(
+    heads: int,
+    max_rows: int,
+    width: int,
+    bmm1_scale: float | torch.Tensor,
+    bmm2_scale: float | torch.Tensor,
+    device: torch.device,
+) -> int:
+    """Run ``sparse_mla_decode`` with ``heads`` heads at the row counts of ``_PREWARM_ROWS`` up to ``max_rows`` (and
+    at ``max_rows``) over ``width``-wide packed rows, on scratch buffers in which every row selects one zero latent
+    row. FlashInfer's TRTLLM-GEN launcher selects its kernel on the host from these extents and fetches the kernel's
+    cubin (from its artifact repository, the first time any process on the cubin cache selects it) and loads it
+    then: run in warmup, every kernel a step within these bounds selects is fetched and loaded before the first
+    request. ``bmm1_scale`` / ``bmm2_scale``: the kinds (float or tensor) the caller passes. Eager only. Returns the
+    number of launches (0 for a call that already ran in this process)."""
+    key = (heads, max_rows, width, device)
+    if key in _PREWARMED:
+        return 0
+    row_counts = sorted({min(rows, max_rows) for rows in (*_PREWARM_ROWS, max_rows)})
+    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+    kv_rows = torch.zeros(PAGE_ROWS, 1, KV_LORA_RANK, dtype=torch.float8_e4m3fn, device=device)
+    query = torch.zeros(max_rows, heads, KV_LORA_RANK, dtype=torch.float8_e4m3fn, device=device)
+    packed = torch.zeros(max_rows, width, dtype=torch.int32, device=device)
+    lengths = torch.full((max_rows,), width, dtype=torch.int32, device=device)
+    workspace = torch.zeros(WORKSPACE_BYTES, dtype=torch.uint8, device=device)
+    counter = torch.zeros(
+        counter_bytes(max_rows, heads, sm_count), dtype=torch.uint8, device=device
+    )
+    for rows in row_counts:
+        sparse_mla_decode(
+            query[:rows],
+            kv_rows,
+            packed[:rows],
+            lengths[:rows],
+            workspace,
+            counter,
+            bmm1_scale,
+            bmm2_scale,
+        )
+    _PREWARMED.add(key)
+    return len(row_counts)

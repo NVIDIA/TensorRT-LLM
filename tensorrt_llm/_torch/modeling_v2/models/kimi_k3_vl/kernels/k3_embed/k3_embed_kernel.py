@@ -35,7 +35,8 @@
 #   - x * x, then the fragment's TensorSSA sum;
 #   - a butterfly over offsets 1 .. 16, the 4 warp sums through shared memory, a butterfly again;
 #   - sum / H, rsqrt(mean + eps) (fast-math), x * rstd * (w + 0).
-# One CTA per token; no CTA reads another's writes.
+# One CTA per token; no CTA reads another's writes. The token count is a runtime value (the grid and the rows' leading
+# extent), so one compile serves every token count.
 # =============================================================================
 """CTM decode embedding: the rows of a replicated embedding table for a step's token ids, one launch (optionally
 with the first layer's input RMSNorm)."""
@@ -204,7 +205,7 @@ def k3_embed_norm(
     out: cute.Tensor,
     vocab: cutlass.Int64,
     eps: cutlass.Float32,
-    n_tokens: cutlass.Constexpr[int],
+    n_tokens: cutlass.Int32,  # the grid only: a CTA's work does not depend on it
     hidden: cutlass.Constexpr[int],
     use_pdl: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,

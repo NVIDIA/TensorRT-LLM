@@ -22,9 +22,9 @@ followed by the TP-gathered greedy sampler computes.
 
 The ranks exchange one (value, index) entry per CTA and position through this module's own MNNVL multicast buffers
 (``markov_workspace``), allocated collectively on the first call of a TP group, which must happen outside CUDA-graph
-capture (the kernel also compiles there). Every CTA spins on the other ranks' entries, so all of the grid's CTAs (at
-most the SM count) must be resident at once: no concurrent kernel may hold SMs while it waits on this grid, and no SM
-cap (MPS or green contexts) may sit below the grid.
+capture (the kernel also compiles there, per batch size, unless ``precompile`` built it). Every CTA spins on the other
+ranks' entries, so all of the grid's CTAs (at most the SM count) must be resident at once: no concurrent kernel may
+hold SMs while it waits on this grid, and no SM cap (MPS or green contexts) may sit below the grid.
 """
 
 from __future__ import annotations
@@ -100,6 +100,13 @@ def supports(base: torch.Tensor, markov_w1: torch.Tensor, markov_w2_shard: torch
     )
 
 
+def workspace_geometry(world: int, push_copies: int = 1) -> Tuple[int, int]:
+    """``(slots, buf_words)`` of ``markov_workspace`` for a TP group of ``world`` ranks."""
+    kern = _kernel_module()
+    slots = world * push_copies
+    return slots, kern.buffer_words(WORKSPACE_MAX_BLOCK, kern.MAX_BATCH, slots, WORKSPACE_MAX_GRID)
+
+
 def markov_workspace(mapping, push_copies: int = 1) -> dict:
     """This TP group's Lamport buffers (3 rotating buffers, every word 0x80000000 when armed) behind one multicast
     mapping, and its flag words. Collective on first use: every rank of the group must make the first call at the
@@ -115,8 +122,7 @@ def markov_workspace(mapping, push_copies: int = 1) -> dict:
 
     kern = _kernel_module()
     world = mapping.tp_size
-    slots = world * push_copies
-    buf_words = kern.buffer_words(WORKSPACE_MAX_BLOCK, kern.MAX_BATCH, slots, WORKSPACE_MAX_GRID)
+    slots, buf_words = workspace_geometry(world, push_copies)
     comm = mcast.group_comm(mapping)
     use_fabric_handle = mcast.use_fabric_handle(mapping)
     error: Optional[Exception] = None
@@ -146,6 +152,110 @@ def _arg(t: torch.Tensor, align: int = 16):
     from cutlass.cute.runtime import from_dlpack
 
     return from_dlpack(t.detach(), assumed_align=align).mark_layout_dynamic(leading_dim=0)
+
+
+def _operands(
+    base: torch.Tensor,
+    first_prev: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    corrected: torch.Tensor,
+    tokens: torch.Tensor,
+    next_new: torch.Tensor,
+    accepted: torch.Tensor,
+    num_accepted: torch.Tensor,
+    accepted_rows: torch.Tensor,
+    kv_lens: torch.Tensor,
+    rewind: torch.Tensor,
+    ws_uc: torch.Tensor,
+    ws_mc: torch.Tensor,
+    ws_flags: torch.Tensor,
+) -> tuple:
+    """The kernel's tensor arguments from flat 1-D views (every extent a runtime value). The kernel reads
+    first_prev, accepted, num_accepted, accepted_rows, kv_lens and rewind one element at a time: declared at their
+    element alignment, they may be views at any offset (e.g. the generation requests' rows after the context
+    requests')."""
+    return (
+        _arg(base),
+        _arg(first_prev, align=8),
+        _arg(w1),
+        _arg(w2),
+        _arg(corrected),
+        _arg(tokens),
+        _arg(next_new),
+        _arg(accepted, align=4),
+        _arg(num_accepted, align=4),
+        _arg(accepted_rows, align=4),
+        _arg(kv_lens, align=4),
+        _arg(rewind, align=4),
+        _arg(ws_uc),
+        _arg(ws_mc),
+        _arg(ws_flags),
+    )
+
+
+def _compiled_kernel(args: tuple, scalars: tuple, consts: tuple, use_pdl: bool, stream):
+    """The kernel compiled for ``consts`` and ``use_pdl``: compiled on the first call, outside CUDA-graph capture."""
+    key = consts + (use_pdl,)
+    fn = _compiled.get(key)
+    if fn is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "trtllm::k3_markov must run once per shape outside CUDA-graph capture first"
+            )
+        import cutlass.cute as cute
+
+        with _lock:
+            fn = _compiled.get(key)
+            if fn is None:
+                fn = _compiled[key] = cute.compile(
+                    _kernel_module().k3_markov, *args, *scalars, *consts, use_pdl, stream
+                )
+    return fn
+
+
+def precompile(
+    batch: int, block: int, shard: int, base_bf16: bool, world: int, device: torch.device
+) -> bool:
+    """Compile ``k3_markov`` for a ``[batch, block, shard]`` base (bf16 or fp32) on the ``markov_workspace`` of a TP
+    group of ``world`` ranks, without launching it (no collective): the kernel is compiled per batch size, and a
+    step of one the warmup did not run would otherwise compile it. The operands are scratch tensors of the kernel's
+    argument types. Outside CUDA-graph capture. Returns whether it compiled (False: compiled before, or a shape the
+    kernel does not run)."""
+    import cuda.bindings.driver as cuda_driver
+
+    kern = _kernel_module()
+    grid = pick_grid(shard, block, batch, device)
+    slots, buf_words = workspace_geometry(world)
+    if (
+        grid == 0
+        or block > WORKSPACE_MAX_BLOCK
+        or kern.buffer_words(block, batch, slots, grid) > buf_words
+    ):
+        return False
+    consts = (
+        grid,
+        kern.rows_per_cta(shard, grid),
+        shard,
+        block,
+        batch,
+        slots,
+        1,
+        buf_words,
+        base_bf16,
+    )
+    use_pdl = os.environ.get("TRTLLM_ENABLE_PDL", "1") == "1"
+    if consts + (use_pdl,) in _compiled:
+        return False
+    i32 = torch.zeros(16, dtype=torch.int32, device=device)
+    base = torch.zeros(16, dtype=torch.int16 if base_bf16 else torch.float32, device=device)
+    i64 = torch.zeros(16, dtype=torch.int64, device=device)
+    f32 = torch.zeros(16, dtype=torch.float32, device=device)
+    args = _operands(base, i64, i32, i32, f32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32)
+    scalars = (0, 0, 0, block + 1, 0, 0)
+    stream = cuda_driver.CUstream(torch.cuda.current_stream(device).cuda_stream)
+    _compiled_kernel(args, scalars, consts, use_pdl, stream)
+    return True
 
 
 @torch.library.custom_op(
@@ -179,7 +289,6 @@ def k3_markov(
     ``kv_lens[rewind_first + b] = max(kv_lens[rewind_first + b] - rewind[b], 0)`` for b < ``rewind.numel()`` (<= B;
     empty: no rewind)."""
     import cuda.bindings.driver as cuda_driver
-    import cutlass.cute as cute
 
     kern = _kernel_module()
     if not supports(base, markov_w1, markov_w2_shard):
@@ -230,45 +339,29 @@ def k3_markov(
     base_view = base.contiguous().view(-1)
     if base_bf16:
         base_view = base_view.view(torch.int16)
-    # The kernel reads first_prev, accepted, num_accepted, accepted_rows, kv_lens and rewind one element at a time:
-    # declared at their element alignment, they may be views at any offset (e.g. the generation requests' rows after
-    # the context requests').
-    args = (
-        _arg(base_view),
-        _arg(first_prev.contiguous().view(-1), align=8),
-        _arg(markov_w1.contiguous().view(-1).view(torch.int32)),
-        _arg(markov_w2_shard.contiguous().view(-1).view(torch.int32)),
-        _arg(corrected.view(-1)),
-        _arg(tokens.view(-1)),
-        _arg(next_new.view(-1)),
-        _arg(accepted.contiguous().view(-1), align=4),
-        _arg(num_accepted.contiguous().view(-1), align=4),
-        _arg(accepted_rows.contiguous().view(-1), align=4),
-        _arg(kv_lens.view(-1), align=4),
-        _arg(rewind.contiguous().view(-1) if rewind_count > 0 else kv_lens.view(-1), align=4),
-        _arg(ws_uc.view(-1)),
-        _arg(ws_mc.view(-1)),
-        _arg(ws_flags.view(-1)),
+    args = _operands(
+        base_view,
+        first_prev.contiguous().view(-1),
+        markov_w1.contiguous().view(-1).view(torch.int32),
+        markov_w2_shard.contiguous().view(-1).view(torch.int32),
+        corrected.view(-1),
+        tokens.view(-1),
+        next_new.view(-1),
+        accepted.contiguous().view(-1),
+        num_accepted.contiguous().view(-1),
+        accepted_rows.contiguous().view(-1),
+        kv_lens.view(-1),
+        rewind.contiguous().view(-1) if rewind_count > 0 else kv_lens.view(-1),
+        ws_uc.view(-1),
+        ws_mc.view(-1),
+        ws_flags.view(-1),
     )
     scalars = (int(markov_w1.shape[0]), int(shard_offset), int(rank), int(accepted.shape[1]), int(rewind_first),
                int(rewind_count))  # fmt: skip
     use_pdl = os.environ.get("TRTLLM_ENABLE_PDL", "1") == "1"
     stream = cuda_driver.CUstream(torch.cuda.current_stream(device).cuda_stream)
     consts = (grid, rows, shard, block, batch, slots, push_copies, buf_words, base_bf16)
-    key = consts + (use_pdl,)
-    fn = _compiled.get(key)
-    if fn is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "trtllm::k3_markov must run once per shape outside CUDA-graph capture first"
-            )
-        with _lock:
-            fn = _compiled.get(key)
-            if fn is None:
-                fn = _compiled[key] = cute.compile(
-                    kern.k3_markov, *args, *scalars, *consts, use_pdl, stream
-                )
-    fn(*args, *scalars, stream)
+    _compiled_kernel(args, scalars, consts, use_pdl, stream)(*args, *scalars, stream)
     return corrected, tokens, next_new
 
 

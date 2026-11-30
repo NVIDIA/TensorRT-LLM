@@ -36,6 +36,9 @@ from torch import nn
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
 from tensorrt_llm._torch.cute_dsl_utils import sm_reserve
 from tensorrt_llm._torch.modeling_v2.catalog.graph.eager_on_graph import eager_on_graph
+from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kernels.k3_rms_norm_gated import (
+    op as _rms_norm_gated_op,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.comm.k3_allreduce import K3AllReduce
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.norm.k3_rms_norm_gated_token_major import (  # noqa: E501
     k3_rms_norm_gated_token_major,
@@ -844,6 +847,23 @@ class K3DecodeKDA(nn.Module):
             None,
             "sigmoid",
         )
+
+    def prewarm_output_gate(self, max_tokens: int) -> int:
+        """Run the gated output norm once per kernel variant a prefill of 1..``max_tokens`` tokens launches
+        (``token_major_variant_token_counts``), eagerly, on scratch rows laid out as ``_prefill`` hands them: ``o``
+        and the ``g`` columns of a ``[q | k | v | g]`` projection. Returns the number of variants it ran."""
+        d = self.proj_size
+        device = self.o_norm.weight.device
+        counts = _rms_norm_gated_op.token_major_variant_token_counts(
+            self.num_heads, self.head_dim, max_tokens, device.index
+        )
+        for tokens in counts:
+            o = torch.zeros(
+                tokens, self.num_heads, self.head_dim, dtype=torch.bfloat16, device=device
+            )
+            qkvg = torch.zeros(1, tokens, 4 * d, dtype=torch.bfloat16, device=device)
+            self._output_gate(o, qkvg[..., 3 * d : 4 * d])
+        return len(counts)
 
     def _store_core(self, core: torch.Tensor, output: Optional[torch.Tensor]) -> torch.Tensor:
         """``core`` as ``[N, H, 128]``, copied into ``output`` (a breakable CUDA graph's buffer) when given."""
