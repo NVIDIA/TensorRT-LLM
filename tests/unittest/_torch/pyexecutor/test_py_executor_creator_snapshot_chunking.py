@@ -54,8 +54,10 @@ RECURRENT = Mock(
         (NO_RECORDS, None, None),
         (Mock(records_branch_snapshots=True), (FCFS, 256), (FCFS, 256)),
         (None, None, None),
-        # Recurrent-state snapshots need forced boundaries as well.
-        (RECURRENT, (FCFS, 256), (FORCE, 256)),
+        # Recurrent-state snapshots need forced boundaries as well, on cache blocks,
+        # whatever unit was configured.
+        (RECURRENT, (FCFS, 256), (FORCE, 32)),
+        (RECURRENT, (FORCE, 256), (FORCE, 32)),
         (RECURRENT, None, (FORCE, 32)),
     ],
 )
@@ -75,11 +77,16 @@ def test_snapshot_ctx_chunk_config(
         # The default policy and an explicit FORCE_CHUNK are not reported.
         ((FCFS, 256), None, False),
         ((FORCE, 32), FORCE, False),
+        # Nor is a configuration forced before the manager was built.
+        ((FORCE, 32), FCFS, False),
     ],
 )
 @pytest.mark.parametrize(
-    ("manager", "reason"),
-    [(RECORDS, "enable_branch_snapshot"), (RECURRENT, "block reuse of recurrent state")],
+    ("manager", "reason", "key"),
+    [
+        (RECORDS, "enable_branch_snapshot", "branch_snapshot_"),
+        (RECURRENT, "block reuse of recurrent state", "recurrent_snapshot_"),
+    ],
     ids=["branch_points", "recurrent_state"],
 )
 def test_snapshot_ctx_chunk_config_reports_overrides(
@@ -88,12 +95,15 @@ def test_snapshot_ctx_chunk_config_reports_overrides(
     warned: bool,
     manager: object,
     reason: str,
+    key: str,
 ) -> None:
     with patch("tensorrt_llm._torch.pyexecutor.py_executor_creator.logger") as logger:
         _snapshot_ctx_chunk_config(ctx_chunk_config, manager, 32, configured_policy)
     assert logger.warning_once.called == warned
     if warned:
+        # Each reason logs under a key of its own, so one does not hide the other.
         assert reason in logger.warning_once.call_args.args[0]
+        assert logger.warning_once.call_args.kwargs["key"].startswith(key)
 
 
 def test_only_attention_layers_need_no_chunking_at_snapshot_points() -> None:

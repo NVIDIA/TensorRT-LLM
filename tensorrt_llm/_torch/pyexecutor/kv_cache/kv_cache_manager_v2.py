@@ -7409,9 +7409,10 @@ class KVCacheManagerV2(BaseResourceManager):
 
     @property
     def chunks_at_snapshot_points(self) -> bool:
-        """Whether contexts must be chunked at their snapshot points
-        (`LlmRequest.expect_snapshot_points`): the manager keeps recurrent state that block
-        reuse saves only where a chunk ends. False for a manager of attention layers alone."""
+        """Whether contexts need FORCE_CHUNK so that block reuse can save the recurrent state at
+        their snapshot points (`LlmRequest.expect_snapshot_points`): at a chunk end, or inside
+        the forward on managers with in-forward snapshots. False for a manager of attention
+        layers alone."""
         return False
 
     def _record_branch_snapshot_point(

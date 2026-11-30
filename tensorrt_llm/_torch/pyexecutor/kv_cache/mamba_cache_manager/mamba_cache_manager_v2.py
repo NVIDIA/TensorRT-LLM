@@ -1826,7 +1826,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     @property
     @override
     def chunks_at_snapshot_points(self) -> bool:
-        """With block reuse, a recurrent state is saved only where a chunk ends."""
+        """With block reuse, outside a draft pool, the recurrent state is saved at the snapshot
+        points, which FORCE_CHUNK places at chunk ends."""
         return self.enable_block_reuse and not self.is_draft and any(self._mamba_layer_mask)
 
     @override
