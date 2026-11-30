@@ -70,8 +70,6 @@ option(ENABLE_NCCL_PROFILING
        "Emit PyTorch profiler regions around NcclCommunicatorOp send/recv calls"
        OFF)
 add_compile_definitions(TRTLLM_ENABLE_NANOBIND_PROFILING=0)
-add_compile_definitions(
-  TRTLLM_ENABLE_NCCL_PROFILING=$<BOOL:${ENABLE_NCCL_PROFILING}>)
 if(ENABLE_NCCL_PROFILING AND (NOT BUILD_PYT OR NOT ENABLE_MULTI_DEVICE))
   message(
     FATAL_ERROR
