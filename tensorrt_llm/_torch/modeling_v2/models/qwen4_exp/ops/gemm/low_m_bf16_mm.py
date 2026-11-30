@@ -127,13 +127,36 @@ _WIDE: dict[tuple[int, int], tuple[tuple[int, tuple], ...]] = {
 _WIDE_DEFAULT_FIRST = frozenset({(1280, 2560), (1296, 2560)})
 
 
+#: Rows `wide` 3 / 4 (= 1 / 2 plus this table) move off cuBLAS past `WIDE_MAX_ROWS`: a tep4 rank's
+#: decode projections at 17..32 rows (five to eight requests of four verify rows), on split-K at
+#: one 32-row token tile, no split, nine stages (the kernel's in-flight weight target). GB300, one
+#: GPU, a CUDA graph over 12 / 36 / 48 distinct weights, PDL on, us a call at 20 / 24 / 28 / 32 rows
+#: against cuBLAS: attention input 5.33-5.37 vs 6.18-6.95, GDN in_proj 4.85-4.88 vs 5.80-6.77,
+#: o / GDN out 3.16-3.21 vs 3.90-3.93 (each within 0.4 us of its 16-row split-K time). Shapes it
+#: does not list (the shared expert, the PLE projections) keep cuBLAS past 16 rows. Same precision
+#: as every branch.
+WIDE32_MAX_ROWS = 32
+_WIDE32: dict[tuple[int, int], tuple[tuple[int, tuple], ...]] = {
+    (4120, 2560): ((32, _s(64, 32, 1, 9)),),  # GDN in_proj at a tp4/tep4 rank
+    (4352, 2560): ((32, _s(64, 32, 1, 9)),),  # attention input at a tp4/tep4 rank
+    (2560, 1536): ((32, _s(64, 32, 1, 9)),),  # attention o / GDN out at a tp4/tep4 rank
+}
+
+
 @functools.lru_cache(maxsize=None)
 def plan(m: int, n: int, k: int, wide: int = 0) -> _Plan:
     """The kernel and tactic `LowMBf16Mm` launches for an [M, K] x [K, N] product. `wide` 1 adds
     `_WIDE`'s rows past the table; 2 also runs any other shape of up to `WIDE_MAX_ROWS` rows on
     split-K's own default tactic where that tactic takes it (the shared expert, the PLE
     projections), cuBLAS where it does not, and `_WIDE_DEFAULT_FIRST`'s shapes on that tactic
-    ahead of the table."""
+    ahead of the table. `wide` 3 / 4 are 1 / 2 plus `_WIDE32`'s rows past `WIDE_MAX_ROWS`."""
+    if wide >= 3:
+        if WIDE_MAX_ROWS < m <= WIDE32_MAX_ROWS:
+            for bound, choice in _WIDE32.get((n, k), ()):
+                if m <= bound:
+                    _fi_splitk.validate_tactic(_fi_splitk.SplitKTactic(*choice[1:]), m, n, k)
+                    return _Plan("splitk", tuple(choice[1:]))
+        wide -= 2
     if wide == 2 and (n, k) in _WIDE_DEFAULT_FIRST and m <= WIDE_MAX_ROWS:
         try:
             t = _fi_splitk.default_tactic(m, n, k)

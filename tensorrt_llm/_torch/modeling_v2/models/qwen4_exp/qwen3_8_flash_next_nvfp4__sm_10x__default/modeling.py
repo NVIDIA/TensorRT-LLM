@@ -1851,6 +1851,30 @@ def _tep_index_prefetch(core) -> bool:
     return False
 
 
+#: Off by default (opt-in: other GEMM kernels at rows that ran on cuBLAS, a same-precision
+#: reorder). At a tep4 rank under `TEP_PROJ_ENV`, a generation-only step's bf16 projections at
+#: 17..32 rows (five to eight requests of four verify rows) take FlashInfer's split-K low-M kernel
+#: with PDL (`low_m_bf16_mm`'s `_WIDE32` rows, `wide` 3) where they ran on cuBLAS: the attention
+#: and GDN input projections and the attention o / GDN out projections. The shared expert and the
+#: PLE projections keep cuBLAS past 16 rows (a split-K form of the shared expert's gate|up was
+#: not faster in the step). Read once, when the target is built; set where it cannot apply it warns
+#: and does nothing.
+TEP_PROJ_ROWS32_ENV = "TRTLLM_QWEN4_EXP_TEP_PROJ_ROWS32"
+
+
+def _tep_proj_rows32(core) -> bool:
+    """`TEP_PROJ_ROWS32_ENV` at this core: True at a tep4 rank under `TEP_PROJ_ENV`; set elsewhere,
+    one warning."""
+    if not _switch(TEP_PROJ_ROWS32_ENV):
+        return False
+    if getattr(core, "tep_proj", False):
+        return True
+    logger.warning(
+        f"{TEP_PROJ_ROWS32_ENV} is set but ignored: it needs {TEP_PROJ_ENV} at a tep4 rank"
+    )
+    return False
+
+
 def _tep_proj(core) -> bool:
     """`TEP_PROJ_ENV` at this core: whether a tep4 rank with its fast forms takes the wide rows.
     Set where it cannot apply, one warning."""
@@ -2363,6 +2387,7 @@ def _decode_forms(core) -> str:
             "gqa e4m3": getattr(core, "tep_gqa_e4m3", False),
             "gqa rows32": getattr(core, "tep_gqa_rows32", False),
             "moe rows32": getattr(core, "tep_moe_rows32", False),
+            "proj rows32": getattr(core, "tep_proj_rows32", False),
             "attn inplace": getattr(core, "tep_attn_inplace", False),
             "index key fp8": getattr(core, "index_key_fp8", False),
             "qsa steady": getattr(core, "host_step_forms", {}).get("qsa_steady", False),
@@ -2980,10 +3005,16 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         self.tep_gqa_rows32 = _tep_gqa_rows32(self)
         # A tep4 rank's in-place attention prologue (`TEP_ATTN_INPLACE_ENV`), built below.
         self.tep_attn_inplace = False
+        # ... and past 16 rows (`TEP_PROJ_ROWS32_ENV`).
+        self.tep_proj_rows32 = _tep_proj_rows32(self)
         self.decode_mm = (
             _one_rank_projection
             if one_rank
-            else (_tep_wide_projection if self.tep_proj else _decode_projection)
+            else (
+                (_tep_wide32_projection if self.tep_proj_rows32 else _tep_wide_projection)
+                if self.tep_proj
+                else _decode_projection
+            )
         )
         # At one rank a trtllm-gen decode MoE leaves its finalize to the next site
         # (`DecodeTarget._moe`).
@@ -2996,7 +3027,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         self.hc_decode_pairs = one_rank or self.tep_fast
         # A tep4 rank's rows pairs past 16 rows in the two-group form (`TEP_HC_ROWS32_ENV`).
         self.tep_hc_rows32 = _tep_hc_rows32(self)
-        in_wide = 1 if self.tep_proj else 0
+        in_wide = (3 if self.tep_proj_rows32 else 1) if self.tep_proj else 0
         self.decode_in_mm = (
             _one_rank_projection
             if one_rank
@@ -4616,6 +4647,11 @@ def _decode_projection(mat_a: torch.Tensor, mat_b: torch.Tensor, wide: int = 0) 
 def _tep_wide_projection(mat_a: torch.Tensor, mat_b: torch.Tensor) -> torch.Tensor:
     """`_decode_projection` with `low_m_bf16_mm`'s tep4 rows past its table (`TEP_PROJ_ENV`)."""
     return _decode_projection(mat_a, mat_b, 1)
+
+
+def _tep_wide32_projection(mat_a: torch.Tensor, mat_b: torch.Tensor) -> torch.Tensor:
+    """`_tep_wide_projection` plus `low_m_bf16_mm`'s split-K rows past 16 (`TEP_PROJ_ROWS32_ENV`)."""
+    return _decode_projection(mat_a, mat_b, 3)
 
 
 def _tep_wide_mm(mat_a: torch.Tensor, mat_b: torch.Tensor) -> torch.Tensor:
