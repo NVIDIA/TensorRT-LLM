@@ -626,10 +626,15 @@ directory resumes) and `summary.json` (score, failures, timing and GPU memory).
 The QA/LR functional list selects the first 100 GSM8K questions on one four-GB300 node,
 with a 45-minute timeout and a minimum score of 95/100. A completed reply with empty
 final content or no parseable number counts as an incorrect answer. A missing reply,
-execution error, timeout, or truncated reply fails the run regardless of score. Two independent
-runs of the aggregated recipe on separate nodes scored 97/100 and 98/100 in approximately 25 and
-30 minutes, including model startup. This is a separate public
-evaluation protocol; its score is not interchangeable with the full evaluation baseline.
+execution error, timeout, or truncated reply fails the run regardless of score.
+
+Two historical runs of TensorRT LLM `1.4.0rc2+6512e5d7fc` used the eager
+`beam-nvfp4-dflash2-fp8kv-aggregated.yaml` recipe. Each ran one native TP4 server
+on a different four-GB300 node. The first scored **97/100** in 24 min 53 s and the
+second **98/100** in 30 min 13 s, including model startup. Both scores are for
+aggregated serving. Native disaggregated serving was evaluated separately on the
+full GSM8K test split under a different protocol.
+
 Neither this job nor full GSM8K runs in L0. Full GSM8K is excluded from all CI lists.
 
 See the [nightly staging layout and environment overrides](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/llm-api/gsm8k_eval/README.md#optimized-aggregated-recipe-test).
