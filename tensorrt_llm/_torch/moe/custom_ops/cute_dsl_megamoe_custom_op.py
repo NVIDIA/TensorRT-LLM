@@ -188,8 +188,13 @@ _AUTOTUNE_PL_SEED = 0xA107
 
 
 def _autotune_pl_alpha(helper_expert_count: int = 0) -> float:
-    """Use the balanced-rank power-law workload only for load-balanced tuning."""
-    return 0.8 if helper_expert_count > 0 else 0.0
+    """Use the balanced-rank power-law workload only for load-balanced tuning.
+
+    The exponent sets how uneven a rank's slots are: after balancing, a rank still holds a
+    few large slots (a hot expert's share), and 1.5 puts about 40% of a rank's rows in its
+    heaviest slot, as skewed layers do; 0.8 puts about 15% there.
+    """
+    return 1.5 if helper_expert_count > 0 else 0.0
 
 
 def synthesize_profiling_topk(
@@ -1700,6 +1705,8 @@ def _expand_megamoe_ready_tactics(
             ([2, 1, 1], None, ("grouped", 512), "reuse_dispatch_warps", 4, (2, 4)),
             ([2, 1, 1], None, ("grouped", 512), "standalone_warps", 1, (2, 4)),
             ([4, 1, 1], [2, 1, 1], ("phase_interleave", None), "reuse_dispatch_warps", 4, (2, 4)),
+            # Fastest on real replica-plan loads under the FP4 combine, with token_tile.
+            ([4, 1, 1], [2, 1, 1], ("phase_interleave", None), "standalone_warps", 1, (4, 1)),
         ):
             candidates.append(
                 (
@@ -1792,20 +1799,26 @@ def enumerate_megamoe_candidate_tactics(
         # Shared staged-local-TMA and mixed-CGA/phase-interleave paths
         # stay reachable without multiplying the geometry scan.
         if num_tokens >= 2048:
-            local_tma = (
-                [256, 256, 256],
-                [2, 1, 1],
-                None,
-                ("grouped", 512),
-                "grid_stride",
-                "reuse_dispatch_warps",
-                True,
-                2,
-                4,
-                tuple(epi_flag_batch),
-            )
-            validate_megamoe_tactic(local_tma, sm_version=sm_version)
-            candidates.append(local_tma)
+            # With standalone token-back warps (one dispatch flag per batch) the local store
+            # is the fastest helper-free tactic under the FP4 combine.
+            for token_back_mode, flag_batch in (
+                ("reuse_dispatch_warps", 4),
+                ("standalone_warps", 1),
+            ):
+                local_tma = (
+                    [256, 256, 256],
+                    [2, 1, 1],
+                    None,
+                    ("grouped", 512),
+                    "grid_stride",
+                    token_back_mode,
+                    True,
+                    2,
+                    flag_batch,
+                    tuple(epi_flag_batch),
+                )
+                validate_megamoe_tactic(local_tma, sm_version=sm_version)
+                candidates.append(local_tma)
         if num_tokens >= 8192:
             mixed = (
                 [256, 256, 256],

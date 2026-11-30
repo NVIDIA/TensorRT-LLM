@@ -2383,7 +2383,7 @@ def test_on_autotune_uses_distinct_tactics(sm, tokens):
     off_key = helpers["_megamoe_tuning_op_name"](0)
     on_key = helpers["_megamoe_tuning_op_name"](4)
     assert off_key == "trtllm::cute_dsl_megamoe_nvfp4_blackwell"
-    assert "profile_v3:load_balance=1:alpha=0.8" in on_key
+    assert "profile_v3:load_balance=1:alpha=1.5" in on_key
     runner = _extract_class(
         _TORCH_ROOT / "moe/custom_ops/cute_dsl_megamoe_custom_op.py",
         "Sm100MegaMoENvfp4Runner",
