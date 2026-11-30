@@ -73,7 +73,7 @@ import math
 import os
 import weakref
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.distributed as dist
@@ -87,6 +87,7 @@ from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
     _SM107_GENPHASE_MAX_TOKENS_PER_RANK,
     _megamoe_ugpu_die_smid_mask,
     megamoe_activation_sf_bytes_per_row,
+    megamoe_ladder,
 )
 from tensorrt_llm._utils import get_sm_version, is_sm_100f
 from tensorrt_llm.logger import logger
@@ -133,7 +134,10 @@ from .ugpu_weights import (
 )
 
 if IS_CUTLASS_DSL_AVAILABLE:
-    from ....moe.kernels.blackwell.dsv4_route_quant import dsv4_route_nvfp4_quant
+    from ....moe.kernels.blackwell.dsv4_route_quant import (
+        dsv4_route_nvfp4_quant,
+        warm_dsv4_route_nvfp4_quant,
+    )
     from ....moe.kernels.blackwell.megamoe_stage_inputs import stage_megamoe_inputs
 
 __all__ = [
@@ -707,9 +711,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         self.combine_format = combine_format
 
         # AutoTuner tactic-sweep opt-in via MEGAMOE_TACTIC_AUTOTUNE=1
-        # (bench-only knob; default OFF so serving warmup never pays the
-        # MERGE lockstep sweep). Must be set identically on ALL ranks (it
-        # gates collective tuning behavior).
+        # (default OFF so warmup never pays the lockstep sweep). Must be set
+        # identically on ALL ranks (it gates collective tuning behavior).
         self.tactic_autotune = os.environ.get("MEGAMOE_TACTIC_AUTOTUNE", "0") == "1"
 
         # The FP8 shared expert runs inside the fused kernel once fuse_shared_expert succeeds.
@@ -802,10 +805,12 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         # WEAK ref to the AutoTuner profiling scratch provider: the custom
         # op's process-global cache is the SOLE strong owner, so
         # ``release_megamoe_profiling_scratch()`` reclaims it and this ref
-        # goes dead (no per-module teardown). Materialized lazily by the
-        # deferred factory in ``_launch_megamoe_kernel``.
+        # goes dead (no per-module teardown). Allocated by ``_alloc_symm_provider``.
         self._profiling_scratch_provider_ref = None
-        self._profiling_scratch_kwargs = None
+        # Profiling scratch request kwargs (opt-in only): one scratch serves every bucket.
+        self._profiling_scratch_kwargs: Optional[dict] = None
+        # Whether _prime_route_quant ran (the prewarm hook, or the ladder prime without it).
+        self._route_quant_primed = False
         # Cute views of this module's weights, reused across launches.
         self._cute_weight_cache: Dict[tuple, Any] = {}
         self._weights_loaded = False
@@ -853,24 +858,10 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
     # ------------------------------------------------------------------
     @staticmethod
     def _resolve_maxt_buckets(max_num_tokens: int) -> List[int]:
-        """Resolve the adaptive ``max_tokens_per_rank`` bucket ladder.
-
-        Every EP rank derives the same architecture-specific ladder (divergence
-        breaks the cross-rank NVLink barrier). Rubin adds generation-phase
-        rungs through 1024; Blackwell keeps the existing 256/1024/4096 ladder.
-        Kept small -- each rung multiplies the compile/capture/memory surface.
-        """
-        full = int(max_num_tokens)
-        if full <= 0:
-            full = 4096
-        rungs = (
-            (32, 64, 128, 192, 256, 384, 512, 1024, 4096)
-            if get_sm_version() == 107
-            else (256, 1024, 4096)
-        )
-        cand = {b for b in rungs if b < full}
-        cand.add(full)
-        return sorted(cand)
+        """The adaptive ``max_tokens_per_rank`` bucket ladder (``megamoe_ladder``). Every EP rank
+        derives the same one (divergence breaks the cross-rank NVLink barrier); at build,
+        ``_alloc_symm_provider`` may drop a rung (``plan_megamoe_ladder``)."""
+        return megamoe_ladder(get_sm_version(), max_num_tokens)
 
     def _select_launch_max_tokens(self, chunk_max_tokens: Optional[int]) -> int:
         """Pick the smallest ladder bucket that fits ``chunk_max_tokens``.
@@ -879,14 +870,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         the chunk (rank-identical) or ``None`` (-> full bucket); input and
         ladder rank-identical => bucket rank-identical, so all ranks launch
         the same compiled kernel against same-sized symmetric buffers.
-
-        Tuning mode with the ``tactic_autotune`` opt-in ALWAYS takes the top
-        bucket (profiling scratch and tuned-cache keys are sized/keyed for
-        it); both gates are rank-identical so the bucket stays lockstep.
         """
         buckets = self._maxt_buckets
-        if self.tactic_autotune and AutoTuner.get().is_tuning_mode:
-            return buckets[-1]
         if chunk_max_tokens is None or chunk_max_tokens <= 0:
             return buckets[-1]
         for b in buckets:
@@ -901,6 +886,11 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             f"min(moe_max_num_tokens, max_num_tokens)). Raise moe_max_num_tokens or "
             f"reduce the per-rank chunk."
         )
+
+    def _autotune_profiling(self) -> bool:
+        """Whether launches now run under the opt-in's tuning mode: they then stage every input,
+        skipping the fused route+quant and direct-input paths."""
+        return self.tactic_autotune and AutoTuner.get().is_tuning_mode
 
     def set_adaptive_launch_tokens(self, chunk_max_tokens: Optional[int]) -> None:
         """Scheduler hook: record the lockstep per-chunk cross-rank max token
@@ -1254,6 +1244,46 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
 
         return _sm107_use_in_kernel_fc2_reduce(max_tokens_per_rank, self.apply_topk_in_fc1)
 
+    def _bucket_kernel_kwargs(self, max_T: int) -> dict:
+        """The kernel inputs of a launch at bucket ``max_T``, as
+        ``query_megamoe_kernel_properties`` takes them."""
+        return dict(
+            world_size=self.ep_size,
+            num_topk=self.routing_method.experts_per_token,
+            num_experts_per_rank=self.compute_slot_count,
+            hidden_size=self.hidden_size,
+            intermediate_size_per_partition=int(self.intermediate_size_per_partition),
+            expand_intermediate_size_per_partition=int(self.expand_intermediate_size_per_partition),
+            max_tokens_per_rank=max_T,
+            apply_topk_in_fc1=bool(self.apply_topk_in_fc1),
+            gate_up_clamp=self.act_clamp,
+            swiglu_alpha=(
+                self.act_alpha if self.activation_type is ActivationType.SwigluBias else None
+            ),
+            swiglu_beta=(
+                self.act_beta if self.activation_type is ActivationType.SwigluBias else None
+            ),
+            situ_beta=(self.act_alpha if self.activation_type is ActivationType.SiTu else None),
+            situ_linear_beta=(
+                self.act_beta if self.activation_type is ActivationType.SiTu else None
+            ),
+            in_kernel_fc2_reduce=self._use_in_kernel_fc2_reduce(max_T),
+            combine_format=self.combine_format,
+            ugpu_weight_layout=self._ugpu_weight_layout,
+            tactic_autotune=self.tactic_autotune,
+        )
+
+    def _query_bucket_kernel_properties(self, max_T: int) -> Tuple[int, bool, int]:
+        """Shared workspace bytes, direct-input support and tmp bytes of the kernels a launch at
+        bucket ``max_T`` may run; a runner that launches kernels of its own overrides it."""
+        from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
+            query_megamoe_kernel_properties,
+        )
+
+        return query_megamoe_kernel_properties(
+            **self._bucket_kernel_kwargs(max_T), with_tmp_bytes=True
+        )
+
     def _alloc_symm_provider(self):
         """Build-time symmetric provider allocation. See ``create_weights``.
 
@@ -1265,8 +1295,9 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         no ProcessGroup is available (hard error for multi-rank).
         """
         from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
+            get_megamoe_profiling_scratch,
             get_megamoe_symm_provider,
-            query_megamoe_kernel_properties,
+            plan_megamoe_ladder,
         )
 
         if self._ep_pg is None:
@@ -1276,41 +1307,14 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 "or initialize torch.distributed before model build."
             )
         top_k = self.routing_method.experts_per_token
-        full_T = self._maxt_buckets[-1]
         self._profiling_scratch_provider_ref = None
+        self._profiling_scratch_kwargs = None
         self._launch_buffers.clear()
+        # The ladder keeps the buckets the plan keeps; their launches share one tmp buffer per device.
+        plan = plan_megamoe_ladder(self._maxt_buckets, self._query_bucket_kernel_properties, "cuda")
+        self._maxt_buckets = plan.buckets
+        self._genphase_direct_input_buckets.update(plan.direct_input_buckets)
         for max_T in self._maxt_buckets:
-            (
-                shared_workspace_bytes,
-                supports_direct_inputs,
-            ) = query_megamoe_kernel_properties(
-                world_size=self.ep_size,
-                num_topk=top_k,
-                num_experts_per_rank=self.compute_slot_count,
-                hidden_size=self.hidden_size,
-                intermediate_size_per_partition=int(self.intermediate_size_per_partition),
-                expand_intermediate_size_per_partition=int(
-                    self.expand_intermediate_size_per_partition
-                ),
-                max_tokens_per_rank=max_T,
-                apply_topk_in_fc1=bool(self.apply_topk_in_fc1),
-                gate_up_clamp=self.act_clamp,
-                swiglu_alpha=(
-                    self.act_alpha if self.activation_type is ActivationType.SwigluBias else None
-                ),
-                swiglu_beta=(
-                    self.act_beta if self.activation_type is ActivationType.SwigluBias else None
-                ),
-                situ_beta=(self.act_alpha if self.activation_type is ActivationType.SiTu else None),
-                situ_linear_beta=(
-                    self.act_beta if self.activation_type is ActivationType.SiTu else None
-                ),
-                in_kernel_fc2_reduce=self._use_in_kernel_fc2_reduce(max_T),
-                combine_format=self.combine_format,
-                ugpu_weight_layout=self._ugpu_weight_layout,
-            )
-            if supports_direct_inputs:
-                self._genphase_direct_input_buckets.add(max_T)
             provider = get_megamoe_symm_provider(
                 process_group=self._ep_pg,
                 world_size=self.ep_size,
@@ -1320,33 +1324,40 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 num_topk=top_k,
                 output_dtype=self.dtype or torch.bfloat16,
                 combine_format=self.combine_format,
-                shared_workspace_bytes=shared_workspace_bytes,
+                shared_workspace_bytes=plan.shared_workspace_bytes[max_T],
                 ugpu_weight_layout=self._ugpu_weight_layout,
             )
             self._symm_providers[max_T] = provider
-            # AutoTuner profiling scratch: record only the request kwargs
-            # (full bucket only, matching tuning mode's forced top bucket);
-            # the multi-GiB allocation itself is deferred to the op's
-            # profiling pre-hook via the factory in ``_launch_megamoe_kernel``,
-            # so a process that never tunes never pays it.
-            if max_T == full_T and self.tactic_autotune:
-                self._profiling_scratch_kwargs = dict(
-                    process_group=self._ep_pg,
-                    world_size=self.ep_size,
-                    rank=self.ep_rank,
-                    hidden_size=self.hidden_size,
-                    max_tokens_per_rank=max_T,
-                    num_topk=top_k,
-                    output_dtype=self.dtype or torch.bfloat16,
-                    combine_format=self.combine_format,
-                    shared_workspace_bytes=shared_workspace_bytes,
-                )
-        if len(self._maxt_buckets) > 1 and self.ep_rank == 0:
+        # AutoTuner profiling scratch (opt-in only): one symmetric scratch for every bucket, with
+        # the largest bucket's rows (the profiling pre-hook takes each bucket's rows from it) and
+        # the largest shared workspace. It is allocated here because its rendezvous is a build-time
+        # collective; the engine frees it after its autotune warmup.
+        if self.tactic_autotune:
+            self._profiling_scratch_kwargs = dict(
+                process_group=self._ep_pg,
+                world_size=self.ep_size,
+                rank=self.ep_rank,
+                hidden_size=self.hidden_size,
+                max_tokens_per_rank=self._maxt_buckets[-1],
+                num_topk=top_k,
+                output_dtype=self.dtype or torch.bfloat16,
+                combine_format=self.combine_format,
+                shared_workspace_bytes=max(plan.shared_workspace_bytes.values()),
+            )
+            scratch = get_megamoe_profiling_scratch(**self._profiling_scratch_kwargs)
+            self._profiling_scratch_provider_ref = None if scratch is None else weakref.ref(scratch)
+        if len(self._maxt_buckets) + len(plan.dropped) > 1 and self.ep_rank == 0:
             logger.info(
                 "[MegaMoECuteDsl] adaptive max_tokens_per_rank buckets=%s "
                 "(one symmetric provider + kernel per bucket; per-launch bucket "
-                "= smallest >= max(all_rank_num_tokens))",
+                "= smallest >= max(all_rank_num_tokens); shared tmp buffer %.2f GiB%s)",
                 self._maxt_buckets,
+                plan.tmp_bytes / 2**30,
+                (
+                    f"; left out {plan.dropped}, whose launches would grow it"
+                    if plan.dropped
+                    else ""
+                ),
             )
 
     def load_weights(self, weights: List[Dict], allow_partial_loading: bool = False) -> None:
@@ -1520,7 +1531,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
     def _route_quant_bucket(self, num_tokens: int, top_k: int, device, output_dtype):
         """The chosen launch bucket's (ids, weights, activation, scales) when the fused launch can
         write them directly, else None."""
-        if self._active_launch_max_tokens is None or self.tactic_autotune or num_tokens == 0:
+        if self._active_launch_max_tokens is None or self._autotune_profiling() or num_tokens == 0:
             return None
         launch_max_T = self._select_launch_max_tokens(self._active_launch_max_tokens)
         if num_tokens > launch_max_T or launch_max_T in self._genphase_direct_input_buckets:
@@ -1818,6 +1829,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 in_kernel_fc2_reduce=self._use_in_kernel_fc2_reduce(max_T),
                 combine_format=self.combine_format,
                 ugpu_weight_layout=self._ugpu_weight_layout,
+                tactic_autotune=self.tactic_autotune,
             )
             if supports_direct_inputs:
                 self._genphase_direct_input_buckets.add(max_T)
@@ -1990,6 +2002,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         launch_max_T: int,
         replica_plan=None,
         staged_inputs: bool = False,
+        restage: Optional[Callable[[], Tuple[torch.Tensor, ...]]] = None,
     ) -> torch.Tensor:
         """Launch the fused MegaMoE CuteDSL kernel and return its reduced output.
 
@@ -2000,7 +2013,9 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         :func:`_as_fp8_sf` helpers (the kernel rejects raw uint8 byte
         tensors). ``staged_inputs`` states that activation, activation_sf,
         topk_idx and topk_weights are this bucket's launch buffers, whose cute
-        views the op may then reuse.
+        views the op may then reuse. ``restage`` (opt-in launches with direct
+        inputs) stages them into those buffers and returns them, for a tactic
+        whose kernel cannot take direct inputs.
         """
         # Hand the symmetric profiling scratch (or a deferred factory) to the
         # op for tuning-mode profiling launches; cleared in the ``finally`` so
@@ -2010,24 +2025,23 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             run_cute_dsl_megamoe_nvfp4_blackwell,
             set_active_megamoe_cute_buffer_cache,
             set_active_megamoe_cute_weight_cache,
+            set_active_megamoe_direct_input_restage,
             set_active_megamoe_profiling_scratch,
             set_active_megamoe_profiling_scratch_factory,
+            set_active_megamoe_tuning_group,
         )
 
+        scratch_kwargs = self._profiling_scratch_kwargs
         scratch_provider = (
             self._profiling_scratch_provider_ref()
             if self._profiling_scratch_provider_ref is not None
             else None
         )
         scratch_factory = None
-        if (
-            scratch_provider is None
-            and self._profiling_scratch_kwargs is not None
-            and world_size > 1
-        ):
+        if scratch_provider is None and scratch_kwargs is not None and world_size > 1:
             if AutoTuner.get().is_tuning_mode:
-                # Tuning but no live provider (lazy-only, or an earlier
-                # engine's release freed it): hand a DEFERRED factory -- a
+                # Tuning after an engine's autotune warmup released the scratch
+                # (a later warmup of this process): hand a DEFERRED factory -- a
                 # cache-hitting tuning forward (e.g. the spec-decode draft)
                 # must never allocate the multi-GiB scratch. It runs in the
                 # op's profiling pre-hook (where the collective rendezvous is
@@ -2036,8 +2050,10 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                     get_megamoe_profiling_scratch,
                 )
 
-                def _deferred_scratch_factory(_self=self, _get=get_megamoe_profiling_scratch):
-                    provider = _get(**_self._profiling_scratch_kwargs)
+                def _deferred_scratch_factory(
+                    _self=self, _get=get_megamoe_profiling_scratch, _kwargs=scratch_kwargs
+                ):
+                    provider = _get(**_kwargs)
                     _self._profiling_scratch_provider_ref = weakref.ref(provider)
                     return provider.get_regions()
 
@@ -2077,6 +2093,9 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             else None
         )
         set_active_megamoe_profiling_scratch_factory(scratch_factory)
+        # An opt-in launch tunes across the EP group its kernel spans.
+        set_active_megamoe_tuning_group(self._ep_pg if self.tactic_autotune else None)
+        set_active_megamoe_direct_input_restage(restage)
         # READY generation comes only from the caller-owned replica plan.
         # Helper-free launches (OFF and internal bucket priming) keep the
         # M-shaped allocation but compile out the READY gate with S=0.
@@ -2161,6 +2180,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             # global alive (its closure strongly references this module).
             set_active_megamoe_profiling_scratch(None)
             set_active_megamoe_profiling_scratch_factory(None)
+            set_active_megamoe_tuning_group(None)
+            set_active_megamoe_direct_input_restage(None)
             set_active_megamoe_cute_weight_cache(None)
             set_active_megamoe_cute_buffer_cache(None)
         if num_tokens == 0:
@@ -2182,12 +2203,18 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         """Warm-up: launch every other adaptive bucket once with zero live tokens.
 
         Each bucket owns a compiled kernel, a local workspace and a one-time
-        barrier fence; serving never autotunes this op, so without this the
-        first chunk landing in a new bucket pays ``cute.compile`` inside a
-        serving iteration on every EP rank at once. Zero live tokens is the
-        existing scheduler-invariant path (``topk_idx == -1`` everywhere); the
-        ladder, the tuning-mode gate and the done-set are rank-identical.
+        barrier fence; serving never tunes, so without this the first chunk
+        landing in a new bucket pays ``cute.compile`` inside a serving
+        iteration on every EP rank at once. With the ``tactic_autotune``
+        opt-in each of these launches is also where its bucket is tuned, in
+        ladder order on every rank. Zero live tokens is the existing
+        scheduler-invariant path (``topk_idx == -1`` everywhere); the ladder,
+        the tuning-mode gate and the done-set are rank-identical. The fused
+        route+quant kernels are compiled here too unless ``prewarm_decode_kernels`` already did
+        (a harness that launches the layer directly never calls the hook).
         """
+        if not self._route_quant_primed:
+            self._prime_route_quant()
         key = (
             tuple(self._maxt_buckets),
             self.ep_size,
@@ -2226,6 +2253,75 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 "[MegaMoECuteDsl] adaptive bucket priming complete: count=%s",
                 len(primed),
             )
+
+    def prewarm_decode_kernels(self, max_num_tokens: int, verify_batches: bool) -> int:
+        """The decoder warmup's prewarm hook: compile the fused route+quant kernels this layer's
+        launches take (``_prime_route_quant``) before the first forward, whose router has at most
+        ``max_num_tokens`` rows."""
+        del verify_batches
+        return self._prime_route_quant(max_router_rows=max_num_tokens)
+
+    def _prime_route_quant(self, max_router_rows: Optional[int] = None) -> int:
+        """Warm-up: compile every fused route+quant kernel a launch of this layer can take, and
+        return how many it compiled.
+
+        The scheduler fuses this layer's routing only under ``fused_route_quant_admits`` and without
+        a per-layer dynamic replica plan. Which kernel a launch then takes depends on its bucket
+        (under attention DP at EP > 1, generation-phase buckets with direct inputs route unstaged and
+        the others stage into the bucket; otherwise no launch knows the cross-rank bucket and all
+        route unstaged, as do the opt-in's tuning launches), on the warmup placement's counters
+        (every launch of a layer it counts passes them, with a row mask under ``min_pos``), and on
+        this rank's token count and router (CTA scoring up to 1280 tokens, logit partials from
+        mid-size routers of up to ``max_router_rows`` rows when given). The warmup forwards reach
+        only some of them: a rank with few tokens in a prefill bucket would otherwise compile one
+        inside a serving step while its peers wait. Compiling is per process and cached, so later
+        layers cost nothing.
+        """
+        from ..moe_scheduler import fused_route_quant_admits
+
+        self._route_quant_primed = True
+        balancer = self.layer_load_balancer
+        if not (
+            self._route_quant_fuses()
+            and fused_route_quant_admits(self, self)
+            and not (balancer and balancer.produces_replica_plan)
+        ):
+            return 0
+        placement = getattr(self, "_warmup_placement", None)
+        index = getattr(self, "_warmup_placement_index", None)
+        counters = (
+            None if placement is None or index is None else placement.route_counters(index, 0)
+        )
+        settings = dict(
+            num_experts=int(self.num_experts),
+            top_k=self.routing_method.top_k,
+            routed_scaling_factor=self.routing_method.routed_scaling_factor,
+            hidden_size=self.hidden_size,
+            weights_dtype=torch.float32,
+            mxfp8=self._shared_expert is not None,
+            logit_partials=self.takes_router_logit_partials(),
+            count=counters is not None,
+            count_mask=counters is not None and counters.mask is not None,
+            max_router_rows=max_router_rows,
+        )
+        # A single rank drops its token-count metadata, so no launch learns its bucket.
+        stages = self.use_dp and self.ep_size > 1
+        staged = [
+            b for b in self._maxt_buckets if stages and b not in self._genphase_direct_input_buckets
+        ]
+        unstaged = [b for b in self._maxt_buckets if b not in staged or self.tactic_autotune]
+        compiled = 0
+        if unstaged:
+            compiled += warm_dsv4_route_nvfp4_quant(max_tokens=max(unstaged), **settings)
+        if staged:
+            compiled += warm_dsv4_route_nvfp4_quant(
+                max_tokens=max(staged),
+                staged_index_dtype=self._topk_idx_dtype,
+                remap=self._slot_of_expert is not None,
+                replicas=self._replicated,
+                **settings,
+            )
+        return compiled
 
     def _prime_ladder_buckets(
         self,
@@ -2335,12 +2431,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         if num_tokens == 0 and self.ep_size == 1:
             return torch.empty((0, hidden), dtype=output_dtype, device=device)
 
-        if (
-            self.ep_size > 1
-            and not self.tactic_autotune
-            and _MEGAMOE_PRIME_LADDER
-            and AutoTuner.get().is_tuning_mode
-        ):
+        if self.ep_size > 1 and _MEGAMOE_PRIME_LADDER and AutoTuner.get().is_tuning_mode:
             self._prime_ladder(
                 live_T=launch_max_T,
                 weight_view=weight_view,
@@ -2372,7 +2463,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         use_direct_inputs = (
             not inputs_staged
             and self.ep_size > 1
-            and not self.tactic_autotune
+            and not self._autotune_profiling()
+            and (not self.tactic_autotune or replica_plan is None)
             and num_tokens == launch_max_T
             and launch_max_T in self._genphase_direct_input_buckets
             and x.shape == bufs.activation.shape
@@ -2417,6 +2509,28 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 act_buffer=bufs.activation,
                 sf_buffer=bufs.activation_sf,
             )
+        restage = None
+        if use_direct_inputs and self.tactic_autotune:
+            # A tuned tactic can run a kernel that reads peers' inputs from symmetric memory; the
+            # op then stages the direct inputs into this bucket's buffers first.
+            def restage():
+                stage_megamoe_inputs(
+                    topk_idx,
+                    topk_weights,
+                    bufs.topk_idx_local,
+                    bufs.topk_weights,
+                    x=x,
+                    x_sf=x_sf,
+                    act_buffer=bufs.activation,
+                    sf_buffer=bufs.activation_sf,
+                )
+                return (
+                    _as_nvfp4(bufs.activation),
+                    _as_fp8_sf(bufs.activation_sf),
+                    bufs.topk_idx_local,
+                    bufs.topk_weights[:, :top_k],
+                )
+
         return self._launch_megamoe_kernel(
             activation=x if use_direct_inputs else bufs.activation,
             activation_sf=x_sf if use_direct_inputs else bufs.activation_sf,
@@ -2438,6 +2552,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             replica_plan=replica_plan,
             # Direct routing inputs imply direct activation inputs.
             staged_inputs=not use_direct_inputs,
+            restage=restage,
         )
 
 

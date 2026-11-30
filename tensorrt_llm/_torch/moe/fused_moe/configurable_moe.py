@@ -85,6 +85,9 @@ _BACKEND_SYNC_ATTRS = (
     "expert_size_per_partition",
     # A dynamic-EP layer's static partition, else None (``_maybe_dynamic_expert_parallel_layout``).
     "dynamic_ep",
+    # The warmup placement that counts this layer's routes, and the layer's index in it (or None).
+    "_warmup_placement",
+    "_warmup_placement_index",
 )
 
 # 4: a dynamic-EP rank holds twice its static routed weights, at most a quarter of the bank.

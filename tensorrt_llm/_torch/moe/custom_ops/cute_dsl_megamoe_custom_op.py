@@ -17,11 +17,11 @@ standard TRT-LLM CuteDSL op pattern used by
 * ``trtllm::cute_dsl_megamoe_nvfp4_blackwell`` is the historically named
   architecture-dispatching torch
   custom op that the ``MegaMoECuteDsl`` backend calls from
-  ``run_moe``. ``tactic_autotune=True`` (bench-only, enabled via the
+  ``run_moe``. ``tactic_autotune=True`` (opt-in, enabled via the
   ``MEGAMOE_TACTIC_AUTOTUNE=1`` env var read by the backend) runs
-  ``AutoTuner.choose_one`` per call; the default bypasses the AutoTuner
-  and uses a shape-tuned tactic when available, otherwise the deterministic
-  token-bucket heuristic tactic.
+  ``AutoTuner.choose_one`` per call over the key's default and its region
+  shortlist (BF16 combine); the default bypasses the AutoTuner and uses the
+  heuristic-v2 tactic of the runner key (``_heuristic_megamoe_tactic``).
 
 The backend never instantiates :class:`Sm100MegaMoENvfp4Runner`
 directly; this mirrors how ``CuteDslFusedMoE`` only consumes
@@ -38,7 +38,7 @@ import dataclasses
 import functools
 import math
 import weakref
-from typing import Any, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 import torch
 
@@ -52,10 +52,6 @@ from tensorrt_llm._torch.autotuner import (
     TuningConfig,
 )
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
-from tensorrt_llm._torch.utils import (
-    get_last_power_of_2_num_tokens_buckets,
-    last_positive_power_of_2,
-)
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 from tensorrt_llm.math_utils import ceil_div, pad_up
@@ -75,8 +71,12 @@ __all__ = [
     "default_megamoe_tactic",
     "enumerate_megamoe_candidate_tactics",
     "megamoe_activation_sf_bytes_per_row",
+    "megamoe_ladder",
+    "megamoe_ladder_buckets",
+    "megamoe_partial_fill_tokens",
     "validate_megamoe_tactic",
     "synthesize_profiling_topk",
+    "synthesize_profiling_workload_topk",
 ]
 
 # Set to ``True`` if every symbol the op registration needs imports
@@ -107,6 +107,19 @@ def _megamoe_prune_fenced_keys(dead_keys) -> None:
     _MEGAMOE_FENCED_KEYS.difference_update(dead_keys)
     for _key in dead_keys:
         _MEGAMOE_FENCED_KEY_WS_REFS.pop(_key, None)
+
+
+def _megamoe_fence_key(
+    kernel: Any, local_workspace: torch.Tensor, shared_workspace: torch.Tensor, world_size: int
+) -> Tuple[int, int, int, str]:
+    """The key a (local, shared) workspace pairing of ``kernel`` is fenced under: raw pointers, so
+    "already fenced" also requires the storages to be alive (``_megamoe_fence_key_live``)."""
+    return (
+        int(local_workspace.data_ptr()),
+        int(shared_workspace.data_ptr()),
+        int(world_size),
+        _megamoe_barrier_reset_slices(kernel)[4],
+    )
 
 
 def _megamoe_fence_key_live(fkey: Tuple[int, int, int, str]) -> bool:
@@ -140,7 +153,7 @@ _MEGAMOE_GRAPH_CAPTURE_SEEN: bool = False
 
 
 # ---------------------------------------------------------------------------
-# Tactic representation (v5: 11-tuple perf knobs)
+# Tactic representation (v7: 13-tuple perf knobs)
 # ---------------------------------------------------------------------------
 #
 # A tactic is a tuple of JSON-friendly primitives (lists / ints / bools /
@@ -160,8 +173,10 @@ _MEGAMOE_GRAPH_CAPTURE_SEEN: bool = False
 #    flag_batch,          # int >= 1 (standalone_warps requires == 1)
 #    epi_flag_batch,      # (int, int) fc1/fc2 done-counter publish batch
 #    token_back_ready_granularity,  # "expert" | "token_tile"
-#    combine_dedup)       # bool: one reduced FC2 row per destination rank
+#    combine_dedup,       # bool: one reduced FC2 row per destination rank
 #                         # (SM107 generic kernel only; never a gen-phase bucket)
+#    epilogue_warpgroups) # 1 | 2: epilogue warpgroups sharing each accumulator tile
+#                         # (2: SM107 generic kernel, epi_warps bulk FC2, no dedup)
 #
 # Derived / out-of-tuple:
 #   use_2cta_instrs      = (mma_tiler_mnk[0] == 256), derived in _build_kernel.
@@ -170,7 +185,8 @@ _MEGAMOE_GRAPH_CAPTURE_SEEN: bool = False
 # Tuple wrapping makes the tactic hashable, which AutoTuner needs for the
 # tactics cache.
 
-_TACTIC_LEN = 12
+_TACTIC_LEN = 13
+_TACTIC_LEN_V6 = 12
 _TACTIC_LEN_V5 = 11
 _TACTIC_LEN_V4 = 10
 _LEGACY_TACTIC_LEN = 8
@@ -251,6 +267,152 @@ def synthesize_profiling_topk(
     return destination * experts + relabel[destination, local]
 
 
+# Capacity buckets of a MegaMoE launch ladder below its top, which is the per-rank token cap
+# (``megamoe_ladder``). SM107 caps of at least 32768 (the cap it was measured with) also get a 16384
+# prefill rung, so that launches of 4097-16384 tokens per rank run a kernel sized for them instead of
+# the cap's. ``plan_megamoe_ladder`` drops a rung whose launches would grow the shared tmp buffer.
+_MEGAMOE_SM107_LADDER_BUCKETS = (32, 64, 128, 192, 256, 384, 512, 1024, 4096, 16384)
+_MEGAMOE_LADDER_BUCKETS = (256, 1024, 4096)
+_MEGAMOE_SM107_PREFILL_RUNG = 16384
+_MEGAMOE_SM107_PREFILL_RUNG_MIN_CAP = 32768
+
+
+def megamoe_ladder_buckets(sm_version: int) -> Tuple[int, ...]:
+    """The fixed capacity buckets of the launch ladder; every bucket below the top is one of them."""
+    return _MEGAMOE_SM107_LADDER_BUCKETS if sm_version == 107 else _MEGAMOE_LADDER_BUCKETS
+
+
+def megamoe_ladder(sm_version: int, max_tokens_per_rank: int) -> List[int]:
+    """The launch ladder of a per-rank token cap (4096 if not positive): the architecture's fixed
+    buckets below the cap, then the cap; the SM107 16384 prefill rung only below caps of at least
+    32768. A pure function of rank-identical inputs, so every EP rank has the same ladder."""
+    cap = int(max_tokens_per_rank)
+    if cap <= 0:
+        cap = 4096
+    rungs = [
+        bucket
+        for bucket in megamoe_ladder_buckets(sm_version)
+        if bucket < cap
+        and (bucket != _MEGAMOE_SM107_PREFILL_RUNG or cap >= _MEGAMOE_SM107_PREFILL_RUNG_MIN_CAP)
+    ]
+    return rungs + [cap]
+
+
+def megamoe_partial_fill_tokens(sm_version: int, capacity: int) -> int:
+    """Per-rank tokens of the partial-fill profiling workload: the middle of the live window
+    (previous bucket, ``capacity``] of launches at this capacity."""
+    lowest = max(megamoe_ladder(sm_version, capacity)[:-1], default=0) + 1
+    return max(lowest, (lowest + int(capacity)) // 2)
+
+
+# The workloads each candidate tactic of a helper-free runner is timed on: every rank full, every
+# rank at the partial fill, and every rank full with this share of each rank's routes sent to
+# destination rank 0 on top of an even split.
+MEGAMOE_PROFILING_WORKLOADS = ("bal_full", "bal_partial", "recv_hotspot")
+_MEGAMOE_RECEIVER_HOTSPOT_SHARE = 0.75
+
+
+def _largest_remainder_split(total: int, weights: Sequence[float]) -> List[int]:
+    """Split ``total`` units over ``weights`` by largest remainder, ties to the lower index."""
+    n = len(weights)
+    if n == 0:
+        return []
+    total = int(total)
+    if total <= 0:
+        return [0] * n
+    weight_sum = sum(weights)
+    if weight_sum <= 0.0:
+        out = [total // n] * n
+        for i in range(total - (total // n) * n):
+            out[i] += 1
+        return out
+    raw = [total * (w / weight_sum) for w in weights]
+    floors = [int(x) for x in raw]
+    remainders = sorted(
+        ((raw[i] - floors[i], -i) for i in range(n)), key=lambda p: p[0], reverse=True
+    )
+    for k in range(total - sum(floors)):
+        floors[-remainders[k % n][1]] += 1
+    return floors
+
+
+def synthesize_profiling_workload_topk(
+    *,
+    num_tokens: int,
+    rows: int,
+    num_topk: int,
+    num_experts_per_rank: int,
+    world_size: int,
+    source_rank: int,
+    hotspot_share: float,
+    device: torch.device,
+) -> torch.Tensor:
+    """Routes of one source rank under a planned all-to-all: ``rows`` x top-k physical expert
+    ids, -1 past ``num_tokens``.
+
+    Every rank sends ``num_tokens`` x top-k routes. A rank's routes go to the destination ranks
+    evenly (``hotspot_share`` 0) or in proportion to ``(1 - h) / EP`` each plus ``h`` more to
+    rank 0, and every destination spreads what it receives evenly over its experts. Counts are
+    split by largest remainder (ties to the lower index), and each source takes its share of a
+    destination's experts after the lower source ranks, so all sources' routes add up to the
+    plan exactly. The plan depends only on the arguments other than ``source_rank``, so it is
+    the same on every rank. Routes are laid out column-major (slot j of token t is route
+    j * num_tokens + t), which keeps a token's experts distinct unless one source sends an
+    expert more than ``num_tokens`` routes; such an infeasible plan gives a repeated slot the
+    next expert of its destination rank the token does not use.
+    """
+    tokens, topk = int(num_tokens), int(num_topk)
+    experts, ranks = int(num_experts_per_rank), int(world_size)
+    if (
+        not 0 <= tokens <= int(rows)
+        or experts <= 0
+        or ranks <= 0
+        or not 0 < topk <= experts * ranks
+    ):
+        raise ValueError("Invalid MegaMoE profiling route dimensions")
+    if not 0 <= source_rank < ranks or not 0.0 <= hotspot_share <= 1.0:
+        raise ValueError("Invalid MegaMoE profiling source rank or hotspot share")
+    routes = torch.full((int(rows), topk), -1, dtype=torch.long)
+    if tokens == 0:
+        return routes.to(device)
+    if hotspot_share == 0.0:
+        weights = [1.0] * ranks
+    else:
+        weights = [(1.0 - hotspot_share) / ranks] * ranks
+        weights[0] += hotspot_share
+    # Every source sends the same row, so a destination receives EP times its cell.
+    row = _largest_remainder_split(tokens * topk, weights)
+    shares: Dict[Tuple[int, Tuple[int, ...]], List[int]] = {}
+    counts = []
+    for cell in row:
+        histogram = tuple(_largest_remainder_split(cell * ranks, [1.0] * experts))
+        share = shares.get((cell, histogram))
+        if share is None:
+            remaining = [float(v) for v in histogram]
+            for _ in range(source_rank):
+                taken = _largest_remainder_split(cell, remaining)
+                remaining = [r - t for r, t in zip(remaining, taken)]
+            share = shares[(cell, histogram)] = _largest_remainder_split(cell, remaining)
+        counts.extend(share)
+    flat = torch.repeat_interleave(torch.arange(ranks * experts), torch.tensor(counts))
+    live = flat.view(topk, tokens).t().contiguous()
+    ordered = live.sort(dim=1).values
+    if bool((ordered[:, 1:] == ordered[:, :-1]).any()):
+        for t in range(tokens):
+            used = set()
+            for j in range(topk):
+                expert = int(live[t, j])
+                if expert in used:
+                    first = expert - expert % experts
+                    same_rank = [first + (expert - first + i) % experts for i in range(1, experts)]
+                    any_rank = [(expert + i) % (ranks * experts) for i in range(1, ranks * experts)]
+                    expert = next(e for e in same_rank + any_rank if e not in used)
+                    live[t, j] = expert
+                used.add(expert)
+    routes[:tokens] = live
+    return routes.to(device)
+
+
 def _token_back_ready_granularity_choices(*, load_balance: bool = False) -> tuple[str, ...]:
     """Compare both readiness modes only for load-balanced tuning."""
     return _TOKEN_BACK_READY_GRANULARITIES if load_balance else ("expert",)
@@ -266,16 +428,19 @@ def _megamoe_tuning_op_name(helper_expert_count: int) -> str:
     load_balance = helper_expert_count > 0
     alpha = _autotune_pl_alpha(helper_expert_count)
     granularities = _token_back_ready_granularity_choices(load_balance=load_balance)
+    # profile_v4: tactics scored on each profiling workload timed with its own inputs, the ranks lined
+    # up before each timed loop. Entries under another tag are never replayed.
     if not load_balance and alpha == 0 and granularities == ("expert",):
-        return base
+        # Helper-free runners score tactics on several workloads, relative to the default.
+        return f"{base}:profile_v4:workloads={','.join(MEGAMOE_PROFILING_WORKLOADS)}"
     return (
-        f"{base}:profile_v2:load_balance={int(load_balance)}:alpha={alpha!r}"
+        f"{base}:profile_v4:load_balance={int(load_balance)}:alpha={alpha!r}"
         f":ready={','.join(granularities)}"
     )
 
 
 def _unpack_tactic(tactic: Tuple) -> Tuple:
-    """Return the canonical 12 fields, accepting the v5 11-, v4 10- and v3 8-tuples.
+    """Return the canonical 13 fields, accepting the v6 12-, v5 11-, v4 10- and v3 8-tuples.
 
     Legacy tactics map ``static`` to grid-stride work IDs and preserve their
     grouped scheduling hint. Their single-stage bulk store is represented
@@ -283,11 +448,13 @@ def _unpack_tactic(tactic: Tuple) -> Tuple:
     Pre-v5 tactics take ``token_back_ready_granularity="expert"`` -- the only
     value this op compiled before the field entered the tuple, so a cache
     written by an older build keeps its exact meaning. Pre-v6 tactics take
-    ``combine_dedup=False`` for the same reason.
+    ``combine_dedup=False`` and pre-v7 tactics ``epilogue_warpgroups=1`` for
+    the same reason.
     Validation remains centralized in :func:`validate_megamoe_tactic`.
     """
     token_back_ready_granularity = _DEFAULT_TOKEN_BACK_READY_GRANULARITY
     combine_dedup = False
+    epilogue_warpgroups = 1
     if len(tactic) == _LEGACY_TACTIC_LEN:
         (
             mma_tiler,
@@ -338,8 +505,10 @@ def _unpack_tactic(tactic: Tuple) -> Tuple:
             epi_flag_batch,
             token_back_ready_granularity,
         ) = tactic[:_TACTIC_LEN_V5]
-        if len(tactic) == _TACTIC_LEN:
+        if len(tactic) >= _TACTIC_LEN_V6:
             combine_dedup = tactic[_TACTIC_LEN_V5]
+        if len(tactic) == _TACTIC_LEN:
+            epilogue_warpgroups = tactic[_TACTIC_LEN_V6]
 
     return (
         mma_tiler,
@@ -354,6 +523,15 @@ def _unpack_tactic(tactic: Tuple) -> Tuple:
         epi_flag_batch,
         token_back_ready_granularity,
         combine_dedup,
+        epilogue_warpgroups,
+    )
+
+
+def _comparable_megamoe_tactic(tactic: Tuple) -> Tuple:
+    """The canonical fields of ``tactic`` with lists as tuples, so that tactics
+    written either way (tables, enumeration, a loaded cache) compare equal."""
+    return tuple(
+        tuple(field) if isinstance(field, list) else field for field in _unpack_tactic(tactic)
     )
 
 
@@ -403,8 +581,8 @@ _DEFAULT_TACTIC_PREFILL_ATOMIC: Tuple = (
 
 
 def default_megamoe_tactic(num_tokens: int) -> Tuple:
-    """Deterministic token-bucket fallback when no shape-tuned default
-    exists; never profiled by the autotuner."""
+    """Deterministic token-bucket fallback for keys without a heuristic-v2
+    tactic; never profiled by the autotuner."""
     if num_tokens <= 1024:
         # Deterministic fallback for the smallest token bucket.
         return (
@@ -420,6 +598,7 @@ def default_megamoe_tactic(num_tokens: int) -> Tuple:
             (1, 1),
             _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
             False,
+            1,
         )
     if num_tokens <= 8192:
         return (
@@ -435,6 +614,7 @@ def default_megamoe_tactic(num_tokens: int) -> Tuple:
             (1, 1),
             _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
             False,
+            1,
         )
     # Use the atomic work distributor for the upper token bucket.
     return (
@@ -450,213 +630,171 @@ def default_megamoe_tactic(num_tokens: int) -> Tuple:
         (2, 4),
         _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
         False,
+        1,
     )
 
 
-# Static defaults for the explicitly keyed SM107 configurations. Routing is not
-# rank-identical, so each bucket uses one deterministic tactic. The complete
-# runner key prevents applying an entry to a different shape or codegen mode.
-def _sm107_dsv4_pro_problem_key(
-    world_size: int, num_experts_per_rank: int, max_tokens_per_rank: int
-) -> Tuple:
-    return (
-        107,
-        world_size,
-        6,
-        num_experts_per_rank,
-        7168,
-        3072,
-        6144,
-        max_tokens_per_rank,
-        str(torch.bfloat16),
-        True,
-        10.0,
-        None,
-        None,
-        False,
-        "bf16",
-        None,
-        None,
-        0,
-    )
-
-
-_SM107_DSV4_PRO_DEFAULT_TACTICS: dict[Tuple, Tuple] = {
-    _sm107_dsv4_pro_problem_key(world_size, num_experts_per_rank, max_tokens_per_rank): (
-        list(mma_tiler),
+# Default tactics for the BF16 combine, keyed on rank-invariant features of the runner key (heuristic
+# v2). Each region's entry is the tactic with the best worst-case regret, against the best tactic,
+# over the region's measured runner keys on SM107, SM100 and SM103. Rows per rank is
+# max_tokens_per_rank x top-k, so a key's tactic never depends on live tokens or routing, and every EP
+# rank selects the same one.
+# SM107 prefill (generic kernel). Top-k applied before the FC1 quantization: combine dedup with the
+# standalone token-back warps.
+_SM107_PREFILL_COMBINE_DEDUP_TACTIC: Tuple = (
+    [256, 256, 256],
+    [4, 1, 1],
+    [2, 1, 1],
+    ("phase_interleave", None),
+    "atomic_counter",
+    "standalone_warps",
+    True,
+    1,
+    1,
+    (1, 1),
+    _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
+    True,
+    1,
+)
+# Dedup holds world_size combine rows per token instead of top-k, so the shared workspace grows with the
+# world size. Up to this world size every top-k-at-FC1 prefill key may take it; past it only the
+# allowlisted shapes of _SM107_COMBINE_DEDUP_WIDE_EP_SHAPES do.
+_MEGAMOE_COMBINE_DEDUP_MAX_WORLD_SIZE = 8
+_SM107_PREFILL_TACTIC: Tuple = (
+    [256, 256, 256],
+    [4, 1, 1],
+    [2, 1, 1],
+    ("phase_interleave", 3),
+    "atomic_counter",
+    "epi_warps",
+    True,
+    2,
+    1,
+    (1, 1),
+    _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
+    False,
+    1,
+)
+# Above this many rows per rank the epilogue drains with two warpgroups.
+_SM107_PREFILL_TWO_WARPGROUP_MIN_ROWS_PER_RANK = 49152
+_SM107_PREFILL_TWO_WARPGROUP_TACTIC: Tuple = (
+    [256, 256, 256],
+    [4, 1, 1],
+    [2, 1, 1],
+    ("phase_interleave", 4),
+    "atomic_counter",
+    "epi_warps",
+    True,
+    2,
+    1,
+    (1, 4),
+    _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
+    False,
+    2,
+)
+# SM100 and SM103: one tactic at every bucket.
+_BLACKWELL_TACTIC: Tuple = (
+    [256, 256, 256],
+    [4, 1, 1],
+    [2, 1, 1],
+    ("phase_interleave", None),
+    "atomic_counter",
+    "epi_warps",
+    True,
+    1,
+    1,
+    (1, 1),
+    _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
+    False,
+    1,
+)
+# The grouped schedule SM103 DeepSeek-V4.1-Flash keeps at small rungs (``_SM103_SHAPE_TACTICS``).
+_SM103_GROUPED_SMALL_RUNG_TACTIC: Tuple = (
+    [256, 128, 256],
+    [4, 1, 1],
+    [2, 1, 1],
+    ("grouped", 512),
+    "atomic_counter",
+    "epi_warps",
+    True,
+    2,
+    1,
+    (1, 4),
+)
+# Autotune shortlists per region, offered with the key's default: at most one more compile per member
+# and within 2% of the best measured tactic on every measured key of the region.
+_SM107_PREFILL_SHORTLIST: Tuple[Tuple, ...] = (
+    (
+        [256, 256, 256],
         [4, 1, 1],
-        [2, 1, 1],
-        ("phase_interleave", phase_hint),
+        None,
+        ("phase_interleave", None),
         "atomic_counter",
         "epi_warps",
         True,
-        2,
-        flag_batch,
+        1,
+        1,
         (1, 4),
-    )
-    for (world_size, num_experts_per_rank), bucket_tactics in {
-        (4, 96): {
-            256: ((256, 128, 256), 4, 1),
-            1024: ((256, 128, 256), 3, 1),
-            2048: ((256, 256, 256), 3, 1),
-            4096: ((256, 256, 256), 4, 1),
-            8192: ((256, 256, 256), 3, 1),
-            16384: ((256, 256, 256), 3, 1),
-            32768: ((256, 256, 256), 3, 1),
-        },
-        (8, 48): {
-            256: ((256, 128, 256), 4, 1),
-            1024: ((256, 128, 256), 3, 1),
-            4096: ((256, 256, 256), 3, 1),
-            16384: ((256, 128, 256), 4, 1),
-        },
-    }.items()
-    for max_tokens_per_rank, (
-        mma_tiler,
-        phase_hint,
-        flag_batch,
-    ) in bucket_tactics.items()
-}
-
-# DSv4-Pro (world_size, num_experts_per_rank) -> inclusive max_tokens_per_rank range whose
-# default turns combine_dedup on. Only buckets measured faster are listed: dedup trims the
-# combine traffic by the duplicate-destination rate, which falls as the world size grows.
-# EP16 stays off: its best bucket gained ~4.5% but the dedup combine region holds 16 rows
-# per token instead of top-k's 6, about 1.2 GB more shared workspace per rank.
-_SM107_DSV4_PRO_COMBINE_DEDUP_TOKENS: dict[Tuple[int, int], Tuple[int, int]] = {
-    (4, 96): (8192, 32768),
-    (8, 48): (4096, 16384),
-}
-
-
-def _sm107_default_combine_dedup(problem_key: Tuple) -> bool:
-    tokens = _SM107_DSV4_PRO_COMBINE_DEDUP_TOKENS.get((problem_key[1], problem_key[3]))
-    return (
-        tokens is not None
-        and tokens[0] <= problem_key[7] <= tokens[1]
-        and _sm107_tactic_bucket(problem_key[7]) is None
-        and problem_key
-        == _sm107_dsv4_pro_problem_key(problem_key[1], problem_key[3], problem_key[7])
-    )
-
-
-def _with_combine_dedup(tactic: Tuple) -> Tuple:
-    """Return ``tactic`` with combine dedup and the token-back settings it needs.
-
-    Dedup pushes the reduced rows from the dispatch warps, which need the N256
-    tile and a bulk FC2 store; the remaining fields keep the shape default.
-    """
-    tactic = list(_unpack_tactic(tactic))
-    tactic[0] = [tactic[0][0], 256, tactic[0][2]]
-    tactic[5] = "reuse_dispatch_warps"
-    tactic[6] = True
-    if tactic[7] is None:
-        tactic[7] = 1
-    tactic[8] = 1
-    tactic[11] = True
-    return tuple(tactic)
-
-
-# Static defaults for the SM107 DeepSeek-V4.1-Flash DEP4/8/16 shapes.
-# Full runner keys keep selection rank-identical and limit it to the listed
-# launch capacities and activation modes, independently of routing or live rows.
-# A None phase hint selects the minimum safe FC1 prologue.
-_SM107_DSV41_FLASH_DEFAULT_TACTICS: dict[Tuple, Tuple] = {
-    (
-        107,
-        world_size,
-        6,
-        384 // world_size,
-        5120,
-        2304,
-        4608,
-        max_tokens_per_rank,
-        str(torch.bfloat16),
-        True,
-        gate_up_clamp,
-        None,
-        None,
+        _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
         False,
-        "bf16",
-        swiglu_alpha,
-        swiglu_beta,
-        0,
-    ): (
-        list(mma_tiler),
-        [cluster_m, 1, 1],
-        [fallback_cluster_m, 1, 1] if fallback_cluster_m is not None else None,
-        schedule_policy,
-        "atomic_counter" if schedule_policy[0] == "phase_interleave" else "grid_stride",
+        1,
+    ),
+    (
+        [256, 256, 256],
+        [2, 1, 1],
+        None,
+        ("grouped", 512),
+        "grid_stride",
+        "standalone_warps",
+        False,
+        None,
+        1,
+        (2, 4),
+        _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
+        False,
+        1,
+    ),
+)
+# Up to this many rows per rank the gen-phase shortlist offers decode tactics only
+# (_SM107_GENPHASE_DECODE_SHORTLIST): no phase or grouped tactic wins a measured key there.
+_SM107_GENPHASE_DECODE_ONLY_MAX_ROWS_PER_RANK = 6144
+_SM107_GENPHASE_SHORTLIST: Tuple[Tuple, ...] = (
+    (
+        [256, 128, 256],
+        [4, 1, 1],
+        None,
+        ("decode", 14),
+        "atomic_counter",
         "epi_warps",
         True,
         1,
-        flag_batch,
-        epi_flag_batch,
-    )
-    for world_size, bucket_tactics in {
-        4: {
-            2048: ((256, 256, 256), 4, None, ("phase_interleave", None), 1, (1, 4)),
-            4096: ((256, 256, 256), 4, None, ("phase_interleave", 3), 1, (1, 4)),
-            8192: ((256, 256, 256), 4, 2, ("phase_interleave", 3), 1, (1, 4)),
-            16384: ((256, 256, 256), 4, None, ("phase_interleave", 3), 1, (1, 1)),
-            32768: ((256, 256, 256), 4, None, ("phase_interleave", 3), 1, (1, 1)),
-        },
-        8: {
-            2048: ((256, 256, 256), 4, None, ("phase_interleave", 3), 1, (1, 4)),
-            4096: ((256, 256, 256), 4, None, ("phase_interleave", 3), 1, (1, 2)),
-            8192: ((256, 256, 256), 4, 2, ("phase_interleave", 3), 1, (1, 4)),
-            16384: ((256, 256, 256), 4, None, ("phase_interleave", 3), 1, (1, 4)),
-            32768: ((256, 128, 512), 4, None, ("phase_interleave", None), 4, (1, 4)),
-        },
-        16: {
-            2048: ((256, 128, 512), 4, None, ("phase_interleave", 3), 1, (1, 1)),
-            4096: ((256, 128, 512), 4, None, ("phase_interleave", 4), 1, (1, 4)),
-            8192: ((256, 256, 256), 4, 2, ("phase_interleave", 3), 1, (1, 2)),
-            16384: ((256, 128, 512), 4, None, ("phase_interleave", 3), 4, (1, 1)),
-            32768: ((256, 256, 256), 2, None, ("grouped", 512), 1, (1, 1)),
-        },
-    }.items()
-    for max_tokens_per_rank, (
-        mma_tiler,
-        cluster_m,
-        fallback_cluster_m,
-        schedule_policy,
-        flag_batch,
-        epi_flag_batch,
-    ) in bucket_tactics.items()
-    for gate_up_clamp, swiglu_alpha, swiglu_beta in (
-        (None, None, None),
-        (10.0, None, None),
-        (10.0, 1.0, 0.0),
-    )
-}
-
-
-# Static defaults for the SM103 DeepSeek-V4.1-Flash shapes at DEP2/4/8/16, also with one extra slot
-# per rank (warmup placement with hot-expert copies): above
-# _SM103_DSV41_FLASH_GROUPED_MAX_ROWS_PER_EXPERT, the phase-interleaved cluster-4 schedule with one FC2
-# TMA stage; the key omits max_tokens_per_rank (index 7 of the runner key) and covers every bucket.
-_SM103_DSV41_FLASH_DEFAULT_TACTICS: dict[Tuple, Tuple] = {
-    (
-        103,
-        world_size,
-        6,
-        384 // world_size + extra_slots,
-        5120,
-        2304,
-        4608,
-        str(torch.bfloat16),
-        True,
-        10.0,
-        None,
-        None,
+        1,
+        (2, 4),
+        _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
         False,
-        "bf16",
-        None,
-        None,
-        0,
-    ): (
-        [256, 128, 256],
+        1,
+    ),
+    (
+        [256, 256, 256],
+        [4, 1, 1],
+        [2, 1, 1],
+        ("phase_interleave", 4),
+        "atomic_counter",
+        "epi_warps",
+        True,
+        1,
+        1,
+        (2, 4),
+        _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
+        False,
+        1,
+    ),
+)
+# get_valid_tactics drops a member the op refuses for the key: the two dedup members until SM100 / SM103
+# have combine dedup, and a phase hint of 3 where the shape needs at least 4 (e.g. 896 experts, top-16).
+_BLACKWELL_SHORTLIST: Tuple[Tuple, ...] = (
+    (
+        [256, 256, 256],
         [4, 1, 1],
         [2, 1, 1],
         ("phase_interleave", 3),
@@ -665,30 +803,72 @@ _SM103_DSV41_FLASH_DEFAULT_TACTICS: dict[Tuple, Tuple] = {
         True,
         1,
         1,
-        (1, 4),
-    )
-    for world_size in (2, 4, 8, 16)
-    for extra_slots in (0, 1)
-}
-# Mean routed rows per local expert at the rung (max_tokens_per_rank x top-k / experts per rank) up to
-# which the grouped schedule of _SM103_DSV41_FLASH_SMALL_RUNG_TACTICS beats phase interleave.
-_SM103_DSV41_FLASH_GROUPED_MAX_ROWS_PER_EXPERT = 32
-
-_SM103_DSV41_FLASH_SMALL_RUNG_TACTICS: dict[Tuple, Tuple] = {
-    key: (
+        (2, 4),
+        _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
+        False,
+        1,
+    ),
+    (
         [256, 128, 256],
         [4, 1, 1],
         [2, 1, 1],
-        ("grouped", 512),
+        ("phase_interleave", 4),
         "atomic_counter",
         "epi_warps",
         True,
         2,
         1,
         (1, 4),
-    )
-    for key in _SM103_DSV41_FLASH_DEFAULT_TACTICS
-}
+        _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
+        False,
+        1,
+    ),
+    (
+        [256, 256, 128],
+        [4, 1, 1],
+        [2, 1, 1],
+        ("phase_interleave", 3),
+        "atomic_counter",
+        "epi_warps",
+        True,
+        1,
+        1,
+        (1, 1),
+        _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
+        False,
+        1,
+    ),
+    (
+        [256, 256, 256],
+        [4, 1, 1],
+        [2, 1, 1],
+        ("phase_interleave", 3),
+        "atomic_counter",
+        "standalone_warps",
+        True,
+        1,
+        2,
+        (1, 1),
+        _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
+        True,
+        1,
+    ),
+    (
+        [256, 256, 256],
+        [4, 1, 1],
+        [2, 1, 1],
+        ("phase_interleave", 3),
+        "atomic_counter",
+        "standalone_warps",
+        True,
+        1,
+        1,
+        (2, 4),
+        _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
+        True,
+        1,
+    ),
+)
 
 # The evict-first L2 hint on the expert-weight TMA loads pays while each weight tile is streamed
 # about once: through a mean of 96 received rows per expert (DEP32 at 192 tokens per rank), within
@@ -701,7 +881,7 @@ _WEIGHT_EVICT_FIRST_MAX_ROWS_PER_RANK = 3072  # 3K received rows
 def _megamoe_weight_evict_first(
     sm_version: int, max_tokens_per_rank: int, num_topk: int, num_experts_per_rank: int
 ) -> bool:
-    """Whether the expert-weight TMA loads of this rung take the evict-first L2 hint."""
+    """Whether the expert-weight TMA loads of this bucket take the evict-first L2 hint."""
     received_rows = max_tokens_per_rank * num_topk
     return (
         sm_version == 103
@@ -712,7 +892,7 @@ def _megamoe_weight_evict_first(
 
 # ---------------------------------------------------------------------------
 # Curated tuning space with staged-store and mixed-CGA candidates, filtered through
-# ``validate_megamoe_tactic``. MUST be identical on every EP rank: the MERGE
+# ``validate_megamoe_tactic``. MUST be identical on every EP rank: the COLLECTIVE
 # tuning sweep runs the candidate list in lockstep across ranks, so there is
 # deliberately NO runtime knob selecting a different space.
 # ---------------------------------------------------------------------------
@@ -793,94 +973,24 @@ _MEGAMOE_NVFP4_COMBINE_BULK_TACTIC: Tuple = (
 
 # Generation-phase kernel tactics per max_tokens_per_rank bucket. The kernel runs the decode
 # scheduler only: ("decode", L) claims FC1 tiles up to L token blocks ahead of FC2 (None: every FC1
-# tile of a stream before its FC2 tiles; 65535 keeps that order on one shared counter). Each entry
-# is the decode tactic with the best worst case over DSv4-Pro and Kimi K3 at EP4 on VR200, under
-# balanced and power-law routing.
+# tile of a stream before its FC2 tiles; 65535 keeps that order on one shared counter). The keys are
+# the SM107 gen-phase ladder; the entries are the heuristic-v2 gen rule (see _SM107_PREFILL_TACTIC):
+# the N128 tile with an FC1 lead of 22 blocks up to 512 tokens per rank, the N256 tile with a lead of
+# 14 and two FC2 stages at 1024. A row of _SM107_GENPHASE_SHAPE_TACTICS replaces them for its key.
+_SM107_GENPHASE_SMALL_TACTIC: Tuple = (
+    [256, 128, 256],
+    [4, 1, 1],
+    None,
+    ("decode", 22),
+    "atomic_counter",
+    "epi_warps",
+    True,
+    1,
+    1,
+    (1, 1),
+)
 _SM107_GENPHASE_TACTICS: dict[int, Tuple] = {
-    32: (
-        [256, 128, 256],
-        [4, 1, 1],
-        None,
-        ("decode", None),
-        "atomic_counter",
-        "epi_warps",
-        True,
-        1,
-        1,
-        (2, 4),
-    ),
-    64: (
-        [256, 128, 256],
-        [4, 1, 1],
-        None,
-        ("decode", 22),
-        "atomic_counter",
-        "epi_warps",
-        True,
-        1,
-        1,
-        (2, 2),
-    ),
-    128: (
-        [256, 128, 256],
-        [4, 1, 1],
-        None,
-        ("decode", 27),
-        "atomic_counter",
-        "epi_warps",
-        True,
-        1,
-        1,
-        (1, 1),
-    ),
-    192: (
-        [256, 128, 256],
-        [4, 1, 1],
-        None,
-        ("decode", 65535),
-        "atomic_counter",
-        "epi_warps",
-        True,
-        1,
-        1,
-        (4, 4),
-    ),
-    256: (
-        [256, 128, 256],
-        [4, 1, 1],
-        None,
-        ("decode", 65535),
-        "atomic_counter",
-        "epi_warps",
-        True,
-        1,
-        1,
-        (4, 4),
-    ),
-    384: (
-        [256, 128, 256],
-        [4, 1, 1],
-        None,
-        ("decode", 91),
-        "atomic_counter",
-        "epi_warps",
-        True,
-        1,
-        1,
-        (2, 4),
-    ),
-    512: (
-        [256, 128, 256],
-        [4, 1, 1],
-        None,
-        ("decode", 91),
-        "atomic_counter",
-        "epi_warps",
-        True,
-        1,
-        1,
-        (2, 4),
-    ),
+    **{bucket: _SM107_GENPHASE_SMALL_TACTIC for bucket in (32, 64, 128, 192, 256, 384, 512)},
     1024: (
         [256, 256, 256],
         [4, 1, 1],
@@ -915,7 +1025,9 @@ def _sm107_tactic_bucket(max_tokens_per_rank: int) -> Optional[int]:
 # tactic measured fastest for its key and bucket on VR200: GLM 5.2 (top-8, hidden 6144,
 # intermediate 2048, top-k weights at FC1) at EP4 and EP16, and DeepSeek-V4.1-Flash and Kimi K3.1
 # at EP16.
-def _sm107_glm52_problem_key(world_size: int, num_experts_per_rank: int, bucket: int) -> Tuple:
+def _sm107_glm52_problem_key(
+    world_size: int, num_experts_per_rank: int, bucket: Optional[int]
+) -> Tuple:
     return (
         107,
         world_size,
@@ -1010,6 +1122,117 @@ _SM107_GENPHASE_SHAPE_TACTICS: dict[Tuple, Tuple] = {
     _sm107_kimi_k3_problem_key(16, 384): _SM107_N256_LEAD14,
     _sm107_kimi_k3_problem_key(16, 512): _SM107_N256_LEAD14,
 }
+# The gen-phase shortlist up to _SM107_GENPHASE_DECODE_ONLY_MAX_ROWS_PER_RANK rows per rank: its decode
+# member and the N256 lead-14 tile (the 1024 bucket's tactic), which wins on receive-hotspot routing,
+# where the N128 default loses.
+_SM107_GENPHASE_DECODE_SHORTLIST: Tuple[Tuple, ...] = tuple(
+    t for t in _SM107_GENPHASE_SHORTLIST if t[3][0] == "decode"
+) + (_SM107_N256_LEAD14,)
+
+
+def _megamoe_shape_key(problem_key: Tuple) -> Tuple:
+    """``problem_key`` with max_tokens_per_rank set to None, the key of the shape tables."""
+    return problem_key[:7] + (None,) + problem_key[8:]
+
+
+def _tokens_per_rank_in(spans: Tuple[Tuple[int, int], ...], tokens_per_rank: int) -> bool:
+    """Whether ``tokens_per_rank`` lies in one of the inclusive ``(low, high)`` spans."""
+    return any(low <= tokens_per_rank <= high for low, high in spans)
+
+
+# Prefill exceptions of single shapes: shape key (the runner key with max_tokens_per_rank set to None)
+# -> (tactic, the inclusive tokens-per-rank spans it was measured at). Outside its spans the shape takes
+# the rule.
+_SM107_PREFILL_SHAPE_TACTICS: dict[Tuple, Tuple[Tuple, Tuple[Tuple[int, int], ...]]] = {
+    # GLM 5.2 at EP16 (16 experts per rank, top-k weights at FC1): the grouped schedule with
+    # standalone token-back warps, from 4096 tokens per rank.
+    _sm107_glm52_problem_key(16, 16, None): (
+        (
+            [256, 256, 256],
+            [2, 1, 1],
+            None,
+            ("grouped", 512),
+            "grid_stride",
+            "standalone_warps",
+            False,
+            None,
+            1,
+            (2, 4),
+            _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
+            False,
+            1,
+        ),
+        ((4096, 32768),),
+    ),
+}
+# Shapes past _MEGAMOE_COMBINE_DEDUP_MAX_WORLD_SIZE allowed combine dedup -> the inclusive
+# tokens-per-rank spans where it measured faster than the rule: DSv4.1-Flash at EP16 (with and without
+# explicit SwiGLU alpha / beta) from 4096 to 16384. Not at 32768 (slower on balanced full batches) and
+# not DSv4-Pro at EP16 (slower on every workload but the receiver hotspot).
+_SM107_COMBINE_DEDUP_WIDE_EP_SHAPES: dict[Tuple, Tuple[Tuple[int, int], ...]] = {
+    _megamoe_shape_key(_sm107_dsv41_flash_problem_key(16, 0, swiglu)): ((4096, 16384),)
+    for swiglu in (None, (1.0, 0.0))
+}
+
+
+# SM103 DeepSeek-V4.1-Flash at EP 2, 4, 8 and 16, with one copy per expert or one extra slot
+# per rank (the warmup placement's hot expert): the grouped schedule while the mean routed rows
+# per local expert (max_tokens_per_rank x top-k / experts per rank) stay at most 32. Same key
+# layout as above.
+_SM103_SHAPE_TACTICS: dict[Tuple, Tuple[Tuple, Tuple[Tuple[int, int], ...]]] = {
+    (
+        103,
+        world_size,
+        6,
+        experts,
+        5120,
+        2304,
+        4608,
+        None,
+        str(torch.bfloat16),
+        True,
+        10.0,
+        None,
+        None,
+        False,
+        "bf16",
+        None,
+        None,
+        0,
+    ): (_SM103_GROUPED_SMALL_RUNG_TACTIC, ((1, 32 * experts // 6),))
+    for world_size in (2, 4, 8, 16)
+    for experts in (384 // world_size, 384 // world_size + 1)
+}
+
+
+def _megamoe_shape_row_tactic(problem_key: Tuple) -> Optional[Tuple]:
+    """Exception row of ``problem_key``'s shape at its tokens per rank (SM107 prefill or SM103), or
+    None."""
+    tables = {107: _SM107_PREFILL_SHAPE_TACTICS, 103: _SM103_SHAPE_TACTICS}
+    row = tables.get(problem_key[0], {}).get(_megamoe_shape_key(problem_key))
+    if row is None or not _tokens_per_rank_in(row[1], problem_key[7]):
+        return None
+    return row[0]
+
+
+def _sm107_combine_dedup_allowed(problem_key: Tuple) -> bool:
+    """Whether an SM107 prefill key may run combine dedup: its default, its shortlist and the workspace
+    sizing all follow this one predicate. Top-k weights at FC1, BF16 combine, no in-kernel FC2 reduce,
+    no helper experts, up to EP8 or an allowlisted wider shape inside its spans, and no shape row."""
+    if (
+        problem_key[0] != 107
+        or not problem_key[9]
+        or problem_key[13]
+        or problem_key[14] != "bf16"
+        or problem_key[17] != 0
+        or _sm107_tactic_bucket(problem_key[7]) is not None
+        or _megamoe_shape_row_tactic(problem_key) is not None
+    ):
+        return False
+    if problem_key[1] <= _MEGAMOE_COMBINE_DEDUP_MAX_WORLD_SIZE:
+        return True
+    spans = _SM107_COMBINE_DEDUP_WIDE_EP_SHAPES.get(_megamoe_shape_key(problem_key))
+    return spans is not None and _tokens_per_rank_in(spans, problem_key[7])
 
 
 def _sm107_genphase_shape_tactic(problem_key: Tuple) -> Optional[Tuple]:
@@ -1073,20 +1296,46 @@ def _megamoe_problem_key(
     )
 
 
-def _shape_tuned_megamoe_tactic(problem_key: Tuple) -> Optional[Tuple]:
-    """Static default tactic of a measured runner key, or None."""
-    tactic = _SM107_DSV4_PRO_DEFAULT_TACTICS.get(problem_key)
-    if tactic is None:
-        tactic = _SM107_DSV41_FLASH_DEFAULT_TACTICS.get(problem_key)
-    if tactic is None:
-        rows_per_expert = problem_key[7] * problem_key[2] / problem_key[3]
-        table = (
-            _SM103_DSV41_FLASH_SMALL_RUNG_TACTICS
-            if rows_per_expert <= _SM103_DSV41_FLASH_GROUPED_MAX_ROWS_PER_EXPERT
-            else _SM103_DSV41_FLASH_DEFAULT_TACTICS
-        )
-        tactic = table.get(problem_key[:7] + problem_key[8:])
-    return tactic
+def _heuristic_megamoe_tactic(problem_key: Tuple) -> Optional[Tuple]:
+    """Heuristic-v2 default tactic of a BF16-combine runner key outside the SM107 gen-phase ladder.
+
+    Selects on the runner key alone: SM, world size, top-k, top-k before the FC1 quantization, helper
+    experts and rows per rank (max_tokens_per_rank x top-k). None for SMs without a rule.
+    """
+    # Precedence: a shape row inside its spans, then the region rule.
+    tactic = _megamoe_shape_row_tactic(problem_key)
+    if tactic is not None:
+        return tactic
+    sm_version, num_topk = problem_key[0], problem_key[2]
+    if sm_version in (100, 103):
+        return _BLACKWELL_TACTIC
+    if sm_version != 107:
+        return None
+    if _sm107_combine_dedup_allowed(problem_key):
+        return _SM107_PREFILL_COMBINE_DEDUP_TACTIC
+    if problem_key[7] * num_topk > _SM107_PREFILL_TWO_WARPGROUP_MIN_ROWS_PER_RANK:
+        return _SM107_PREFILL_TWO_WARPGROUP_TACTIC
+    return _SM107_PREFILL_TACTIC
+
+
+def _megamoe_shortlist_for_key(problem_key: Tuple) -> Tuple[Tuple, ...]:
+    """Heuristic-v2 autotune shortlist of a BF16-combine runner key, excluding its default."""
+    sm_version = problem_key[0]
+    if sm_version in (100, 103):
+        return _BLACKWELL_SHORTLIST
+    if sm_version != 107:
+        return ()
+    if _sm107_tactic_bucket(problem_key[7]) is not None:
+        if problem_key[7] * problem_key[2] <= _SM107_GENPHASE_DECODE_ONLY_MAX_ROWS_PER_RANK:
+            return _SM107_GENPHASE_DECODE_SHORTLIST
+        return _SM107_GENPHASE_SHORTLIST
+    if problem_key[1] > _MEGAMOE_COMBINE_DEDUP_MAX_WORLD_SIZE and _sm107_combine_dedup_allowed(
+        problem_key
+    ):
+        # Past EP8 offer dedup to the tuner only where the default may take it, so an autotuned key
+        # never sizes the larger dedup workspace that its default does not.
+        return _SM107_PREFILL_SHORTLIST + (_SM107_PREFILL_COMBINE_DEDUP_TACTIC,)
+    return _SM107_PREFILL_SHORTLIST
 
 
 def _default_megamoe_tactic_for_problem(
@@ -1097,7 +1346,7 @@ def _default_megamoe_tactic_for_problem(
     apply_topk_in_fc1: bool,
     in_kernel_fc2_reduce: bool,
     combine_format: str,
-    shape_tuned_tactic: Optional[Tuple] = None,
+    keyed_tactic: Optional[Tuple] = None,
     genphase_shape_tactic: Optional[Tuple] = None,
 ) -> Tuple:
     if combine_format != "bf16":
@@ -1121,28 +1370,23 @@ def _default_megamoe_tactic_for_problem(
         return _unpack_tactic(_SM107_GENPHASE_TACTICS[bucket])
     if in_kernel_fc2_reduce:
         return _unpack_tactic(_MEGAMOE_NONBULK_STANDALONE_TACTIC)
-    if shape_tuned_tactic is not None:
-        return _unpack_tactic(shape_tuned_tactic)
+    if keyed_tactic is not None:
+        return _unpack_tactic(keyed_tactic)
     return default_megamoe_tactic(num_tokens)
 
 
-def _default_megamoe_tactic_for_key(
-    problem_key: Tuple, *, num_tokens: int, combine_dedup: bool = True
-) -> Tuple:
-    """Default tactic for ``problem_key``; ``combine_dedup=False`` returns it without the dedup rule."""
-    tactic = _default_megamoe_tactic_for_problem(
+def _default_megamoe_tactic_for_key(problem_key: Tuple, *, num_tokens: int) -> Tuple:
+    """Default tactic for ``problem_key``."""
+    return _default_megamoe_tactic_for_problem(
         sm_version=problem_key[0],
         max_tokens_per_rank=problem_key[7],
         num_tokens=num_tokens,
         apply_topk_in_fc1=problem_key[9],
         in_kernel_fc2_reduce=problem_key[13],
         combine_format=problem_key[14],
-        shape_tuned_tactic=_shape_tuned_megamoe_tactic(problem_key),
+        keyed_tactic=_heuristic_megamoe_tactic(problem_key),
         genphase_shape_tactic=_sm107_genphase_shape_tactic(problem_key),
     )
-    if combine_dedup and _sm107_default_combine_dedup(problem_key):
-        return _with_combine_dedup(tactic)
-    return tactic
 
 
 def _megamoe_default_tactic_candidates(tactic: Tuple) -> Tuple[Tuple, ...]:
@@ -1158,10 +1402,21 @@ def _megamoe_default_tactic_candidates(tactic: Tuple) -> Tuple[Tuple, ...]:
         auto_hint_tactic = list(tactic)
         auto_hint_tactic[3] = ("phase_interleave", None)
         candidates.append(tuple(auto_hint_tactic))
+    if tactic[12] != 1:
+        # Keep the shape's bulk FC2 path before the non-bulk fallback.
+        candidates.append((*tactic[:12], 1))
+    if tactic[11]:
+        # A dedup default the kernel refuses keeps its tile and schedule without dedup.
+        candidates.append((*tactic[:11], False, tactic[12]))
     nonbulk_tactic = _unpack_tactic(_MEGAMOE_NONBULK_STANDALONE_TACTIC)
     if nonbulk_tactic not in candidates:
         candidates.append(nonbulk_tactic)
     return tuple(candidates)
+
+
+# What a kernel build raises for a tactic it refuses for the key; default resolution and the offered
+# tactic list both skip exactly these.
+_MEGAMOE_REFUSED_TACTIC_ERRORS = (ValueError, NotImplementedError)
 
 
 def _resolve_megamoe_kernel_tactic(
@@ -1173,7 +1428,7 @@ def _resolve_megamoe_kernel_tactic(
     for candidate in candidates:
         try:
             kernel = build(candidate)
-        except ValueError as exc:
+        except _MEGAMOE_REFUSED_TACTIC_ERRORS as exc:
             if first_error is None:
                 first_error = exc
             logger.debug(f"[MegaMoE] rejected tactic {candidate!r}: {type(exc).__name__}: {exc}")
@@ -1189,6 +1444,78 @@ def _resolve_megamoe_kernel_tactic(
     if first_error is None:
         raise RuntimeError("MegaMoE default tactic resolution had no candidates")
     raise first_error
+
+
+# (runner key, uGPU weight layout, tuning) -> the query's offered tactics; deterministic per key.
+_MEGAMOE_OFFERED_TACTICS_CACHE: dict = {}
+
+
+def _megamoe_tuned_members(problem_key: Tuple) -> Tuple[Tuple, ...]:
+    """The tuning candidates of a BF16-combine runner key besides its default, before the op builds
+    them: the region shortlist, or under the in-kernel FC2 reduce the curated non-bulk enumeration.
+    A load-balanced SM107 key also offers each with token_tile READY granularity, and the curated
+    token_tile bases. The quantized combines tune the curated enumeration instead
+    (``get_valid_tactics``), whose shared workspace does not depend on the tactic."""
+    sm_version, load_balance = problem_key[0], problem_key[17] > 0
+    if problem_key[14] != "bf16":
+        return ()
+    if problem_key[13]:
+        # The curated enumeration already offers both READY granularities to a load-balanced key.
+        curated = enumerate_megamoe_candidate_tactics(
+            problem_key[7], sm_version=sm_version, load_balance=load_balance
+        )
+        return tuple(_unpack_tactic(t) for t in curated if not _unpack_tactic(t)[6])
+    members = [_unpack_tactic(t) for t in _megamoe_shortlist_for_key(problem_key)]
+    if load_balance and sm_version == 107:
+        bases = members + _expand_megamoe_ready_tactics([], sm_version, load_balance=True)
+        for base in bases:
+            fields = _unpack_tactic(base)
+            tactic = (*fields[:_TACTIC_LEN_V4], "token_tile", *fields[_TACTIC_LEN_V4 + 1 :])
+            try:
+                validate_megamoe_tactic(tactic, sm_version=sm_version)
+            except ValueError:
+                continue
+            if tactic not in members:
+                members.append(tactic)
+    return tuple(members)
+
+
+def _megamoe_offered_tactics(
+    problem_key: Tuple, *, build: Any, allow_fallback: bool = True, shortlist: bool = True
+) -> Tuple[Tuple, ...]:
+    """The tactics a runner key offers, in order: its default as resolved (a refused default falls
+    back like the launch does), then each tuning candidate (``_megamoe_tuned_members``) this op
+    builds for the key. ``get_valid_tactics`` tunes exactly this list for the BF16 combine, and
+    ``query_megamoe_kernel_properties`` sizes the shared workspace over it (over its default only,
+    ``shortlist=False``, when the runner does not tune)."""
+    default = _default_megamoe_tactic_for_key(problem_key, num_tokens=problem_key[7])
+    _, resolved = _resolve_megamoe_kernel_tactic(
+        default, allow_fallback=allow_fallback, build=build
+    )
+    offered = [_unpack_tactic(resolved)]
+    if shortlist:
+        for tactic in _megamoe_tuned_members(problem_key):
+            if tactic in offered:
+                continue
+            try:
+                build(tactic)
+            except _MEGAMOE_REFUSED_TACTIC_ERRORS as exc:
+                logger.debug(f"[MegaMoE] dropping tuning candidate {tactic!r}: {exc}")
+                continue
+            offered.append(tactic)
+    choices = _token_back_ready_granularity_choices(load_balance=problem_key[17] > 0)
+    return tuple(t for t in offered if t[10] in choices)
+
+
+def _megamoe_launch_variant_keys(problem_key: Tuple, *, tuning: bool = False) -> Tuple[Tuple, ...]:
+    """Runner keys one workspace serves: the helper-free key and, where helper experts may change
+    the tactics, the key of a load-balanced launch. Without tuning that is where combine dedup
+    needs a helper-free launch; a tuned load-balanced launch tunes its own list (token_tile READY
+    candidates on SM107, the rule's default where a shape row is helper-free only), so a tuned key
+    always serves both."""
+    if problem_key[17] == 0 and (tuning or _sm107_combine_dedup_allowed(problem_key)):
+        return (problem_key, problem_key[:17] + (1,))
+    return (problem_key,)
 
 
 # group_hint saturates ~512; omission (-> ~74) is worst.
@@ -1411,6 +1738,20 @@ def _construct_megamoe_kernel(
         if sm_version != 107 or genphase:
             raise ValueError("combine_dedup applies to the SM107 generic MegaMoE kernel only.")
         impl_values["combine_dedup"] = True
+    if common.get("epilogue_warpgroups", 1) == 2:
+        # Same as combine_dedup: the gen-phase and Blackwell kernels would drop the option.
+        if (
+            sm_version != 107
+            or genphase
+            or (
+                ugpu_weight_layout != "none"
+                and _megamoe_ugpu_is_genphase(common["max_tokens_per_rank"])
+            )
+        ):
+            raise ValueError(
+                "epilogue_warpgroups=2 applies to the SM107 generic MegaMoE kernel only."
+            )
+        impl_values["epilogue_warpgroups"] = 2
     ugpu_kernel_cls = None
     if ugpu_weight_layout != "none":
         if _megamoe_ugpu_is_genphase(common["max_tokens_per_rank"]):
@@ -1465,7 +1806,7 @@ def _construct_megamoe_kernel(
     schedule_policy = tuple(common["schedule_policy"])
     if genphase and schedule_policy[0] == "decode":
         # The generic kernel has no decode scheduler, so a refusal here is the tactic's: the
-        # resolver catches ValueError only and moves to its next candidate.
+        # resolver catches it (_MEGAMOE_REFUSED_TACTIC_ERRORS) and moves to its next candidate.
         try:
             return construct_genphase()
         except (ValueError, TypeError, NotImplementedError) as exc:
@@ -1521,13 +1862,14 @@ def validate_megamoe_tactic(tactic: Tuple, sm_version: int = 100) -> None:
     """
     if (not isinstance(tactic, tuple)) or len(tactic) not in {
         _TACTIC_LEN,
+        _TACTIC_LEN_V6,
         _TACTIC_LEN_V5,
         _TACTIC_LEN_V4,
         _LEGACY_TACTIC_LEN,
     }:
         raise ValueError(
-            f"MegaMoE tactic must be a {_TACTIC_LEN}-tuple (or legacy {_TACTIC_LEN_V5}- / "
-            f"{_TACTIC_LEN_V4}- / {_LEGACY_TACTIC_LEN}-tuple), got "
+            f"MegaMoE tactic must be a {_TACTIC_LEN}-tuple (or legacy {_TACTIC_LEN_V6}- / "
+            f"{_TACTIC_LEN_V5}- / {_TACTIC_LEN_V4}- / {_LEGACY_TACTIC_LEN}-tuple), got "
             f"{type(tactic).__name__} len={len(tactic) if isinstance(tactic, tuple) else 'NA'}={tactic!r}"
         )
     is_legacy_tactic = len(tactic) == _LEGACY_TACTIC_LEN
@@ -1544,6 +1886,7 @@ def validate_megamoe_tactic(tactic: Tuple, sm_version: int = 100) -> None:
         epi_flag_batch,
         token_back_ready_granularity,
         combine_dedup,
+        epilogue_warpgroups,
     ) = _unpack_tactic(tactic)
 
     if (not isinstance(mma_tiler, (list, tuple))) or len(mma_tiler) != 3:
@@ -1773,6 +2116,24 @@ def validate_megamoe_tactic(tactic: Tuple, sm_version: int = 100) -> None:
         if unmet:
             raise ValueError("combine_dedup=True is unmet by: " + "; ".join(unmet))
 
+    # type() rather than isinstance(): bool is an int subclass and must not pass as 1.
+    if type(epilogue_warpgroups) is not int or epilogue_warpgroups not in (1, 2):
+        raise ValueError(f"epilogue_warpgroups must be 1 or 2, got {epilogue_warpgroups!r}.")
+    if epilogue_warpgroups == 2:
+        # Tactic-local half of the kernel's guard; the gen-phase buckets, whose kernel
+        # has one epilogue warpgroup, are refused at construction.
+        unmet = []
+        if sm_version != 107:
+            unmet.append(f"SM{sm_version} (need the SM107 generic kernel)")
+        if token_back_mode != "epi_warps":  # nosec B105 -- token-back mode name, not a credential
+            unmet.append(f"token_back_mode={token_back_mode!r} (need 'epi_warps')")
+        if not use_bulk_fc2_store:
+            unmet.append("use_bulk_fc2_store=False (need True, the BF16 FC2 bulk push)")
+        if combine_dedup:
+            unmet.append("combine_dedup=True (need False)")
+        if unmet:
+            raise ValueError("epilogue_warpgroups=2 is unmet by: " + "; ".join(unmet))
+
 
 def _expand_megamoe_ready_tactics(
     candidates: list[Tuple], sm_version: int, *, load_balance: bool
@@ -1808,7 +2169,7 @@ def _expand_megamoe_ready_tactics(
     expanded = []
     for base in candidates:
         for granularity in choices:
-            tactic = (*_unpack_tactic(base)[:_TACTIC_LEN_V4], granularity, False)
+            tactic = (*_unpack_tactic(base)[:_TACTIC_LEN_V4], granularity, False, 1)
             try:
                 validate_megamoe_tactic(tactic, sm_version=sm_version)
             except ValueError:
@@ -2073,10 +2434,122 @@ if IS_MEGAMOE_OP_AVAILABLE:
     # MegaMoeSymmMemProvider carves it out of the rendezvous'd buffer).
     _MEGAMOE_LOCAL_WORKSPACE_CACHE: dict = {}
     # Cache keys allocated during the autotune sweep. Each candidate has a
-    # DISTINCT key (workspace SIZE varies with the tactic) and a multi-GiB
-    # workspace; persisting all would OOM, so each candidate's workspace is
-    # freed when the next one allocates (only the winner is reused).
+    # DISTINCT key (workspace SIZE varies with the tactic) and its own workspace
+    # (a tmp tail too when it outgrows the shared tmp buffer); persisting all
+    # would OOM, so each candidate's workspace is freed when the next one
+    # allocates (only the winner is reused).
     _MEGAMOE_TUNING_WORKSPACE_KEYS: set = set()
+    # One buffer per device for the generic kernels' per-launch data, their
+    # caller-owned tmp buffer (``get_tmp_buffer_bytes``). No launch reads what
+    # an earlier one left there, and a rank runs its MegaMoE launches one at a
+    # time (a co-resident persistent grid; chunks and layers in stream order),
+    # so every bucket, tactic and layer shares it instead of each local
+    # workspace carrying its own. The first launch that needs it allocates the
+    # largest size a backend noted for the device; it grows to any larger
+    # request, but never once a CUDA graph may hold its address; a launch that
+    # needs more after that keeps a tmp tail of its own. A tuning candidate uses
+    # it when it fits and never grows it (the candidate's workspace is freed
+    # with it).
+    _MEGAMOE_TMP_ARENA: dict = {}
+    # Per device, the largest tmp buffer a backend's launches take. Backends note it when they are
+    # built, which the model loader does inside MetaInitMode, where an allocation would be a meta
+    # tensor (address 0) that nothing materializes later.
+    _MEGAMOE_TMP_ARENA_BYTES: dict = {}
+
+    def _megamoe_device_key(device: Union[str, torch.device]) -> str:
+        device = torch.device(device)
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        return str(device)
+
+    def note_megamoe_tmp_arena_bytes(nbytes: int, device: Union[str, torch.device]) -> None:
+        """Make the first allocation of ``device``'s shared tmp buffer at least ``nbytes``."""
+        key = _megamoe_device_key(device)
+        _MEGAMOE_TMP_ARENA_BYTES[key] = max(_MEGAMOE_TMP_ARENA_BYTES.get(key, 0), int(nbytes))
+
+    class MegaMoeLadderPlan(NamedTuple):
+        """The buckets a ladder keeps (ascending, the cap last), what each one's symmetric
+        provider takes, and the buckets left out (``plan_megamoe_ladder``)."""
+
+        buckets: List[int]
+        shared_workspace_bytes: Dict[int, int]
+        direct_input_buckets: List[int]
+        tmp_bytes: int
+        dropped: List[int]
+
+    def plan_megamoe_ladder(
+        ladder: Sequence[int],
+        query: Callable[[int], Tuple[int, bool, int]],
+        device: Union[str, torch.device],
+    ) -> MegaMoeLadderPlan:
+        """Plan the buckets of ``ladder`` (``megamoe_ladder``) from each one's kernel properties:
+        ``query(bucket)`` returns the shared workspace bytes, direct-input support and tmp bytes of
+        the kernels its launches may run (``query_megamoe_kernel_properties(...,
+        with_tmp_bytes=True)``). A bucket below the cap whose launches take more tmp buffer than the
+        cap's leaves the ladder, so a rung never grows the shared tmp buffer, and the largest kept
+        bucket's tmp size is noted for ``device`` (``note_megamoe_tmp_arena_bytes``; "cuda" is the current
+        device): the first launch that needs the shared tmp buffer allocates it at that size, so the
+        KV-cache estimation run counts it.
+        The inputs are rank-identical, so every EP rank keeps the same buckets in the same order."""
+        properties = {int(bucket): query(int(bucket)) for bucket in ladder}
+        cap_tmp_bytes = properties[int(ladder[-1])][2]
+        buckets = [
+            bucket for bucket, (_, _, tmp_bytes) in properties.items() if tmp_bytes <= cap_tmp_bytes
+        ]
+        tmp_bytes = int(max(properties[bucket][2] for bucket in buckets))
+        if tmp_bytes:
+            note_megamoe_tmp_arena_bytes(tmp_bytes, device)
+        return MegaMoeLadderPlan(
+            buckets=buckets,
+            shared_workspace_bytes={bucket: int(properties[bucket][0]) for bucket in buckets},
+            direct_input_buckets=[bucket for bucket in buckets if properties[bucket][1]],
+            tmp_bytes=tmp_bytes,
+            dropped=[bucket for bucket in properties if bucket not in buckets],
+        )
+
+    def _cached_megamoe_tmp_arena(key: str) -> Optional[torch.Tensor]:
+        """The shared tmp buffer cached under device ``key``. One on another device, such as a
+        meta tensor made under MetaInitMode (address 0), does not count."""
+        arena = _MEGAMOE_TMP_ARENA.get(key)
+        return arena if arena is not None and str(arena.device) == key else None
+
+    def reserve_megamoe_tmp_arena(
+        nbytes: int, device: Union[str, torch.device]
+    ) -> Optional[torch.Tensor]:
+        """The shared tmp buffer of ``device``, grown to at least ``nbytes`` (allocated at least at
+        the size noted for the device); None when it is smaller and can no longer grow (a CUDA-graph
+        capture has seen a MegaMoE launch)."""
+        key = _megamoe_device_key(device)
+        arena = _cached_megamoe_tmp_arena(key)
+        if arena is not None and arena.numel() >= nbytes:
+            return arena
+        if _MEGAMOE_GRAPH_CAPTURE_SEEN or torch.cuda.is_current_stream_capturing():
+            return None
+        if arena is not None and arena.is_cuda:
+            # Earlier launches, on any stream, may still use the smaller buffer: wait for them
+            # before dropping it.
+            torch.cuda.synchronize(arena.device)
+        nbytes = max(int(nbytes), _MEGAMOE_TMP_ARENA_BYTES.get(key, 0))
+        arena = torch.empty(nbytes, dtype=torch.uint8, device=device)
+        if arena.is_cuda and arena.data_ptr() % 128 != 0:
+            raise RuntimeError("MegaMoE-CuteDSL: the shared tmp buffer must be 128-byte aligned.")
+        _MEGAMOE_TMP_ARENA[key] = arena
+        return arena
+
+    def _megamoe_tmp_view(local_workspace: torch.Tensor, kernel: Any) -> Optional[torch.Tensor]:
+        """The tmp buffer of a launch of ``kernel``: the tail of its local workspace if it has one,
+        else the shared buffer; None for a kernel without one."""
+        tmp_offset, tmp_bytes = _megamoe_tmp_buffer_span(kernel)
+        if not tmp_bytes:
+            return None
+        if local_workspace.numel() >= tmp_offset + tmp_bytes:
+            return local_workspace[tmp_offset:]
+        arena = reserve_megamoe_tmp_arena(tmp_bytes, local_workspace.device)
+        if arena is None:
+            raise RuntimeError(
+                "MegaMoE-CuteDSL: the shared tmp buffer shrank below a local workspace's need."
+            )
+        return arena
 
     # Cache runners by constructor inputs, except while the AutoTuner profiles
     # an autotune opt-in. Reset profiling scratch on reuse and overwrite READY
@@ -2191,16 +2664,27 @@ if IS_MEGAMOE_OP_AVAILABLE:
             _evict_latched_tuning_workspaces()
         local_bytes, _ = kernel.get_workspace_sizes()
         # The kernel's caller-owned tmp buffer (per-launch data, never zeroed)
-        # is the 128-byte-aligned tail of the same allocation, so it shares the
-        # local workspace's lifetime, cache eviction and captured address.
+        # comes from the shared tmp buffer (``reserve_megamoe_tmp_arena``). One
+        # the shared buffer cannot hold (a tuning candidate, which must not grow
+        # it, or a launch after a capture) is the 128-byte-aligned tail of this
+        # allocation instead, so it shares the local workspace's lifetime, cache
+        # eviction and captured address.
         tmp_offset, tmp_bytes = _megamoe_tmp_buffer_span(kernel)
+        latched = latch_in_tuning_mode and AutoTuner.get().is_tuning_mode
+        if not tmp_bytes:
+            own_tmp = False
+        elif latched:
+            arena = _cached_megamoe_tmp_arena(_megamoe_device_key(device))
+            own_tmp = arena is None or arena.numel() < tmp_bytes
+        else:
+            own_tmp = reserve_megamoe_tmp_arena(tmp_bytes, device) is None
         # Only the atomic counters need zeroing (a stray negative byte hangs
         # spin_wait at 100% SM); the multi-GiB bulk is overwritten every launch
         # (full ``torch.zeros`` = huge wasted memset). Zero the leading counter
         # prefix plus the persisted ``nvlink_barrier_counter``, deliberately
         # OUTSIDE that prefix so the device tail-reset never touches it.
         local_workspace = torch.empty(
-            tmp_offset + tmp_bytes if tmp_bytes else local_bytes, dtype=torch.uint8, device=device
+            tmp_offset + tmp_bytes if own_tmp else local_bytes, dtype=torch.uint8, device=device
         )
         if local_workspace.data_ptr() % 128 != 0:
             raise RuntimeError("MegaMoE-CuteDSL: the local workspace must be 128-byte aligned.")
@@ -2213,7 +2697,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
         # ``latch_in_tuning_mode=False`` (tactic_autotune opted OUT): launches
         # inside a global autotune() are real fallback-tactic runs, not sweep
         # candidates, so their workspaces must persist.
-        if latch_in_tuning_mode and AutoTuner.get().is_tuning_mode:
+        if latched:
             _MEGAMOE_TUNING_WORKSPACE_KEYS.add(cache_key)
         return local_workspace
 
@@ -2520,6 +3004,13 @@ if IS_MEGAMOE_OP_AVAILABLE:
     # when REAL profiling launches, so a tuning-mode cache HIT never pays the
     # multi-GiB allocation.
     _ACTIVE_MEGAMOE_PROFILING_SCRATCH_FACTORY = None
+    # The EP process group of the current launch, set by the backend around an
+    # opt-in launch: its tuning collectives run over the group the kernel spans.
+    _active_megamoe_tuning_group = None
+    # Set by the backend around an opt-in launch given direct (non-symmetric)
+    # inputs: a zero-arg callable that stages them into the launch buffers and
+    # returns (activation, activation_sf, topk_idx, topk_weights).
+    _active_megamoe_direct_input_restage = None
 
     def get_megamoe_profiling_scratch(
         *,
@@ -2602,6 +3093,36 @@ if IS_MEGAMOE_OP_AVAILABLE:
         global _ACTIVE_MEGAMOE_PROFILING_SCRATCH_FACTORY
         _ACTIVE_MEGAMOE_PROFILING_SCRATCH_FACTORY = factory
 
+    def set_active_megamoe_direct_input_restage(
+        restage: Optional[Callable[[], Tuple[torch.Tensor, ...]]],
+    ) -> None:
+        """Set (``None`` clears) the staging callback of an opt-in launch with direct inputs."""
+        global _active_megamoe_direct_input_restage
+        _active_megamoe_direct_input_restage = restage
+
+    def set_active_megamoe_tuning_group(group: Optional[torch.distributed.ProcessGroup]) -> None:
+        """Set (``None`` clears) the EP process group of the current launch."""
+        global _active_megamoe_tuning_group
+        _active_megamoe_tuning_group = group
+
+    def _megamoe_tuning_group(world_size: int) -> torch.distributed.ProcessGroup:
+        """The EP process group a multi-rank opt-in launch tunes across.
+
+        The kernel is one collective over the EP ranks, so its tuning
+        collectives must span exactly those ranks, not the autotuner's TP group.
+        """
+        import torch.distributed as dist
+
+        group = _active_megamoe_tuning_group
+        group_size = None if group is None else dist.get_world_size(group)
+        if group_size != int(world_size):
+            raise RuntimeError(
+                "MegaMoE-CuteDSL autotune must tune across the EP process group of "
+                f"the launch (EP={world_size}); the active tuning group has "
+                f"{group_size} ranks (set it with set_active_megamoe_tuning_group)."
+            )
+        return group
+
     def release_megamoe_profiling_scratch() -> None:
         """Free all profiling-scratch symmetric buffers (call after warmup);
         profiling re-allocates lazily if it runs again."""
@@ -2651,8 +3172,15 @@ if IS_MEGAMOE_OP_AVAILABLE:
         in_kernel_fc2_reduce: bool = False,
         combine_format: str = "bf16",
         ugpu_weight_layout: str = "none",
-    ) -> Tuple[int, bool]:
-        """Probe workspace size and direct-input support of the default kernel."""
+        tactic_autotune: bool = False,
+        with_tmp_bytes: bool = False,
+    ) -> Union[Tuple[int, bool], Tuple[int, bool, int]]:
+        """Probe workspace size and direct-input support of the default kernel.
+
+        With ``tactic_autotune`` the shared workspace also fits every tuning candidate of the key that
+        this op accepts (``_megamoe_offered_tactics``). ``with_tmp_bytes`` also returns
+        the largest tmp buffer those kernels take (``reserve_megamoe_tmp_arena``).
+        """
 
         sm_version = get_sm_version()
         if ugpu_weight_layout != "none" and _megamoe_ugpu_is_genphase(max_tokens_per_rank):
@@ -2703,6 +3231,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 epi_flag_batch,
                 token_back_ready_granularity,
                 combine_dedup,
+                epilogue_warpgroups,
             ) = _unpack_tactic(candidate)
             mma_tiler = tuple(mma_tiler)
             (
@@ -2753,6 +3282,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 token_back_mode=str(token_back_mode),
                 token_back_ready_granularity=str(token_back_ready_granularity),
                 combine_dedup=bool(combine_dedup),
+                epilogue_warpgroups=int(epilogue_warpgroups),
                 non_ubulk_fc2_store=(not bool(use_bulk_fc2_store)),
                 flag_batch=int(flag_batch),
                 epi_flag_batch=tuple(epi_flag_batch),
@@ -2774,27 +3304,56 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 ugpu_weight_layout=ugpu_weight_layout,
             )
 
-        probe, resolved = _resolve_megamoe_kernel_tactic(
-            tactic,
-            allow_fallback=use_default_tactic and ugpu_weight_layout == "none",
-            build=build,
-        )
+        # One construction per tactic and query, a refusal included.
+        built = {}
+
+        def build_once(candidate: Tuple):
+            name = repr(_unpack_tactic(candidate))
+            if name not in built:
+                try:
+                    built[name] = build(candidate)
+                except _MEGAMOE_REFUSED_TACTIC_ERRORS as exc:
+                    built[name] = exc
+            if isinstance(built[name], Exception):
+                raise built[name]
+            return built[name]
+
+        offered_lists = []
+        if problem_key is None:
+            probe, _ = _resolve_megamoe_kernel_tactic(
+                tactic, allow_fallback=False, build=build_once
+            )
+        else:
+            # The workspace serves every tactic a launch of this key may run: the offered list's
+            # default, or the whole list when tuning, of each launch variant (helper experts are
+            # only known per launch). The key's own list, the first, starts with its default as
+            # resolved, so a refused default is resolved once and the probe is what launches.
+            for key in _megamoe_launch_variant_keys(problem_key, tuning=bool(tactic_autotune)):
+                cache_key = (key, ugpu_weight_layout, bool(tactic_autotune))
+                offered = _MEGAMOE_OFFERED_TACTICS_CACHE.get(cache_key)
+                if offered is None:
+                    offered = _MEGAMOE_OFFERED_TACTICS_CACHE[cache_key] = _megamoe_offered_tactics(
+                        key,
+                        build=build_once,
+                        allow_fallback=ugpu_weight_layout == "none",
+                        shortlist=bool(tactic_autotune),
+                    )
+                offered_lists.append(offered)
+            probe = build_once(offered_lists[0][0])
         # The probe MUST build the SAME kernel that runs (same combine_format):
         # otherwise the provider carves an undersized shared region and the
         # combine staging writes OOB (single-rank IMA; EP>1 looks like a hang).
         _, shared_bytes = probe.get_workspace_sizes()
-        if problem_key is not None and _unpack_tactic(resolved)[11]:
-            # A dedup default's combine region holds world_size rows per token, the
-            # non-dedup one top-k rows; autotuned tactics never dedup, so fit both.
-            plain, _ = _resolve_megamoe_kernel_tactic(
-                _default_megamoe_tactic_for_key(
-                    problem_key, num_tokens=max_tokens_per_rank, combine_dedup=False
-                ),
-                allow_fallback=True,
-                build=build,
-            )
-            shared_bytes = max(shared_bytes, plain.get_workspace_sizes()[1])
-        return int(shared_bytes), isinstance(probe, RubinInferenceGenphaseMegaMoE)
+        tmp_bytes = _megamoe_tmp_buffer_span(probe)[1]
+        for offered in offered_lists:
+            for candidate in offered:
+                kernel = build_once(candidate)
+                shared_bytes = max(shared_bytes, kernel.get_workspace_sizes()[1])
+                tmp_bytes = max(tmp_bytes, _megamoe_tmp_buffer_span(kernel)[1])
+        direct_inputs = isinstance(probe, RubinInferenceGenphaseMegaMoE)
+        if with_tmp_bytes:
+            return int(shared_bytes), direct_inputs, int(tmp_bytes)
+        return int(shared_bytes), direct_inputs
 
     def _megamoe_autotune_num_tokens(shapes: List[torch.Size]) -> int:
         """Shape-derivation rule: the activation token count (input[0] dim0)
@@ -2804,6 +3363,25 @@ if IS_MEGAMOE_OP_AVAILABLE:
         and the AutoTuner lru_caches on it; a per-call closure would defeat
         memoization and leak cache entries."""
         return shapes[0][0]
+
+    class _MegaMoeWorkloadInputs(list):
+        """A profiling workload's inputs and its per-rank live tokens, which also set a fused shared
+        expert's rows: a launch otherwise takes them from its ``shared_num_tokens`` argument."""
+
+        def __init__(self, inputs: List[torch.Tensor], live_tokens: int) -> None:
+            super().__init__(inputs)
+            self.live_tokens = live_tokens
+
+    class _MegaMoeLaunch(NamedTuple):
+        """A launch prepared by ``Sm100MegaMoENvfp4Runner._prepare_launch``, not yet fenced or run."""
+
+        kernel: Any
+        local_workspace: torch.Tensor
+        shared_workspace: torch.Tensor
+        runtime_kwargs: dict
+        compiled: Any
+        combine_output: torch.Tensor
+        capturing: bool
 
     class Sm100MegaMoENvfp4Runner(TunableRunner):
         """TunableRunner for the MegaMoE CuteDSL NVFP4 kernels.
@@ -2818,8 +3396,9 @@ if IS_MEGAMOE_OP_AVAILABLE:
         descriptor per (static shape + tactic + fallback policy) so
         ``forward`` does not rebuild the token-comm / scheduler / epilogue /
         workspace plan on every call.
-        ``get_valid_tactics`` enumerates the upstream-tested geometries
-        and validates each against the kernel-side constraints.
+        ``get_valid_tactics`` offers the key's default and, for the BF16
+        combine, its region shortlist (the curated enumeration for the other
+        combines), each validated against the kernel-side constraints.
         """
 
         # Keep metadata with its successful compiled kernel; failed traces are not cached.
@@ -2897,6 +3476,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
             # Deferred scratch factory; the pre-hook materializes it on the
             # first REAL profiling launch (tuning-mode cache HITs never allocate).
             self._profiling_scratch_factory = None
+            # (workload, rows, device) -> (live tokens, routes) of the profiling workloads.
+            self._profiling_routes: Dict[Tuple, Tuple[int, torch.Tensor]] = {}
             self.in_kernel_fc2_reduce = bool(in_kernel_fc2_reduce)
             # combine wire format: bf16 / 32e4m3xe8m0 (fp8) / 16e2m1xbf16 (fp4);
             # quantized changes the shared_workspace size, so part of unique_id.
@@ -2929,8 +3510,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
 
         def unique_id(self):
             # local_rank is intentionally excluded: every EP rank must run the
-            # SAME tactic and MERGE merges timings by cache key across ranks,
-            # so the key MUST be rank-identical. world_size stays so
+            # SAME tactic and COLLECTIVE tuning compares timings by cache key
+            # across ranks, so the key MUST be rank-identical. world_size stays so
             # single-rank and multi-rank never share entries. The key depends
             # only on constructor inputs, so each runner builds it once.
             key = self.__dict__.get("_unique_id")
@@ -2988,48 +3569,39 @@ if IS_MEGAMOE_OP_AVAILABLE:
         ) -> List[Tuple]:
             del profile, kwargs
             num_tokens = int(inputs[0].shape[0])
+            problem_key = self._tactic_lookup_key()
+            if self.combine_format == "bf16":
+                # The key's offered list (resolved default, then the tuning candidates this op
+                # builds for the key), resolved once per runner configuration;
+                # query_megamoe_kernel_properties(tactic_autotune=True) sizes the provider over it.
+                cache_key = ("offered", self.unique_id(), problem_key)
+                offered = self.__class__._kernel_descriptor_cache.get(cache_key)
+                if offered is None:
+                    offered = _megamoe_offered_tactics(
+                        problem_key,
+                        build=self._build_kernel_once,
+                        allow_fallback=self.ugpu_weight_layout == "none",
+                    )
+                    self.__class__._kernel_descriptor_cache[cache_key] = offered
+                return list(offered)
+            default_tactic = _default_megamoe_tactic_for_key(problem_key, num_tokens=num_tokens)
+            # The quantized combines tune the curated enumeration: their shared workspace does not
+            # depend on the tactic, so the provider sized for the default fits every candidate.
             candidates = enumerate_megamoe_candidate_tactics(
                 num_tokens,
                 sm_version=self.sm_version,
                 load_balance=self.helper_expert_count > 0,
             )
-            # Form-B remains non-bulk. FP4 only rejects peer UBLK; local TMA
-            # supports its packed payload. Fields 5/6 are token-back mode and
-            # use_bulk_fc2_store respectively.
-            if self.in_kernel_fc2_reduce:
-                candidates = [t for t in candidates if not _unpack_tactic(t)[6]]
-            elif self.combine_format.startswith("16e2m1"):
+            # FP4 only rejects peer UBLK; local TMA supports its packed payload. Fields 5/6 are
+            # token-back mode and use_bulk_fc2_store respectively.
+            if self.combine_format.startswith("16e2m1"):
                 candidates = [
                     t
                     for t in candidates
                     if not (_unpack_tactic(t)[6] and _unpack_tactic(t)[5] == "epi_warps")
                 ]
-            default_tactic = _default_megamoe_tactic_for_problem(
-                sm_version=self.sm_version,
-                max_tokens_per_rank=self.max_tokens_per_rank,
-                num_tokens=num_tokens,
-                apply_topk_in_fc1=self.apply_topk_in_fc1,
-                in_kernel_fc2_reduce=self.in_kernel_fc2_reduce,
-                combine_format=self.combine_format,
-            )
             if default_tactic not in candidates:
                 candidates.append(default_tactic)
-            for default_tactic in (
-                _shape_tuned_megamoe_tactic(self._tactic_lookup_key()),
-                _sm107_genphase_shape_tactic(self._tactic_lookup_key()),
-            ):
-                if default_tactic is not None:
-                    default_tactic = _unpack_tactic(default_tactic)
-                    if default_tactic not in candidates:
-                        candidates.append(default_tactic)
-            # The provider fits a dedup default and its non-dedup base (see
-            # query_megamoe_kernel_properties); no other dedup tactic is sized for.
-            if _sm107_default_combine_dedup(self.unique_id()):
-                default_tactic = _default_megamoe_tactic_for_key(
-                    self.unique_id(), num_tokens=num_tokens
-                )
-                if default_tactic not in candidates:
-                    candidates.append(default_tactic)
             choices = _token_back_ready_granularity_choices(
                 load_balance=self.helper_expert_count > 0
             )
@@ -3047,7 +3619,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             # Runs ONLY on a real profiling MISS (a tuning-mode cache HIT
             # early-returns in choose_one), so materializing the DEFERRED
             # scratch here keeps cache-hitting forwards allocation-free. The
-            # factory's collective rendezvous is safe: MERGE lockstep tuning
+            # factory's collective rendezvous is safe: COLLECTIVE lockstep tuning
             # gets every EP rank to this pre-hook before any coupled launch.
             if self._profiling_scratch is None and self._profiling_scratch_factory is not None:
                 self._profiling_scratch = self._profiling_scratch_factory()
@@ -3138,11 +3710,10 @@ if IS_MEGAMOE_OP_AVAILABLE:
             if config is not None:
                 return config
             config = self._tuning_config = TuningConfig(
-                dynamic_tensor_specs=(
-                    DynamicTensorSpec(
-                        0, 0, get_last_power_of_2_num_tokens_buckets, last_positive_power_of_2
-                    ),
-                ),
+                # One profile per capacity bucket: every launch of this runner
+                # stages ``max_tokens_per_rank`` activation rows, so that is the
+                # only shape a lookup maps to.
+                dynamic_tensor_specs=(DynamicTensorSpec(0, 0, (self.max_tokens_per_rank,)),),
                 constraint_specs=(
                     ConstraintSpec(1, 0, _megamoe_autotune_num_tokens),  # activation_sf
                     ConstraintSpec(2, 0, _megamoe_autotune_num_tokens),  # topk_idx
@@ -3157,9 +3728,6 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 # peer mapping (clone ptr + scratch peer_offsets) resolves
                 # outside any symmetric region -> cross-rank IMA while tuning.
                 use_cold_l2_cache=False,
-                # Pin the bucket ladder to the per-rank token ceiling instead
-                # of whatever (KV-clamped, possibly non-pow2) num_tokens the
-                # warmup forward fed. Mirrors trtllm-gen's tune_max_num_tokens.
                 tune_max_num_tokens=self.max_tokens_per_rank,
                 # CUDA Graph capture cannot reproduce MegaMoE's runtime
                 # peer-pointer table / dispatch-counter view and would
@@ -3169,12 +3737,130 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 use_cuda_graph=False,
                 # Ranks couple inside the fused kernel, so every EP rank must
                 # profile the SAME tactic in lockstep with identical launch
-                # counts; MERGE does that and all-gathers timings so all ranks
-                # converge on one global-best tactic. PARALLEL would split
-                # tactics across ranks -> contaminated timing + barrier desync.
-                distributed_tuning_strategy=DistributedTuningStrategy.MERGE,
+                # counts, and a launch takes as long as its slowest rank:
+                # COLLECTIVE keeps, on every rank, the tactic whose slowest
+                # rank is fastest. Its process group (the EP group) is set per
+                # tuning call, see ``_megamoe_tuning_group``.
+                distributed_tuning_strategy=DistributedTuningStrategy.COLLECTIVE,
+                profiling_workloads=self._profiling_workloads(),
+                # One untimed launch after each barrier lines the EP ranks up before the timed
+                # loop, so decode-sized kernels are not timed with the ranks' barrier skew.
+                collective_warmup_launches=1,
+                # A launch's host side (tactic resolution, workspace, argument marshalling) takes
+                # longer than a decode-sized kernel: queue the whole timed loop before it runs.
+                cover_host_launches=True,
             )
             return config
+
+        def _profiling_workloads(self) -> Tuple[Any, ...]:
+            """The workloads candidate tactics are timed on: ``MEGAMOE_PROFILING_WORKLOADS``
+            for a helper-free runner; a helper-bearing one keeps its load-balanced routes."""
+            if self.helper_expert_count > 0:
+                return ()
+            return tuple(
+                functools.partial(self._profiling_workload_inputs, workload)
+                for workload in MEGAMOE_PROFILING_WORKLOADS
+            )
+
+        def _profiling_workload_inputs(
+            self, workload: str, inputs: List[torch.Tensor]
+        ) -> List[torch.Tensor]:
+            """``inputs`` (after ``_autotuner_inputs_pre_hook``) with the routes, top-k weights
+            and output rows of ``workload``; the padded tail routes to no expert, as in serving. The
+            workload's live tokens also set a fused shared expert's rows (``_MegaMoeWorkloadInputs``):
+            a primed bucket's profiling launch otherwise has none."""
+            if workload not in MEGAMOE_PROFILING_WORKLOADS:
+                raise ValueError(f"Unknown MegaMoE profiling workload {workload!r}")
+            inputs = list(inputs)
+            rows = int(inputs[0].shape[0])
+            topk_idx = inputs[2]
+            key = (workload, rows, str(topk_idx.device))
+            cached = self._profiling_routes.get(key)
+            if cached is None:
+                tokens = rows
+                if workload == "bal_partial":
+                    tokens = min(
+                        rows, megamoe_partial_fill_tokens(self.sm_version, self.max_tokens_per_rank)
+                    )
+                routes = synthesize_profiling_workload_topk(
+                    num_tokens=tokens,
+                    rows=rows,
+                    num_topk=int(topk_idx.shape[1]),
+                    num_experts_per_rank=self.num_experts_per_rank,
+                    world_size=self.world_size,
+                    source_rank=self.local_rank,
+                    hotspot_share=(
+                        _MEGAMOE_RECEIVER_HOTSPOT_SHARE if workload == "recv_hotspot" else 0.0
+                    ),
+                    device=topk_idx.device,
+                ).to(topk_idx.dtype)
+                cached = self._profiling_routes[key] = (tokens, routes)
+            tokens, routes = cached
+            topk_idx.copy_(routes)
+            inputs[3][:tokens].fill_(1.0)
+            inputs[3][tokens:].zero_()
+            if tokens < rows:
+                # As the backend trims a launch's output to its live rows.
+                out_rows = (
+                    tokens
+                    if self.shared_intermediate_size is None
+                    else pad_up(tokens, math.gcd(rows, 128))
+                )
+                inputs[11] = inputs[11][:out_rows]
+            return _MegaMoeWorkloadInputs(inputs, tokens)
+
+        def fallback_tactic(
+            self, inputs: List[torch.Tensor], profile: OptimizationProfile, **kwargs
+        ) -> Any:
+            """The candidate ``tactic=-1`` runs: this runner's default tactic as the launch resolves
+            it (a default the op refuses runs its first accepted fallback), or -1."""
+            if self.ugpu_weight_layout != "none" and _megamoe_ugpu_is_genphase(
+                self.max_tokens_per_rank
+            ):
+                default = _megamoe_ugpu_tactic()
+            else:
+                try:
+                    _, default = self._resolve_kernel_descriptor(
+                        self._default_tactic(int(inputs[0].shape[0])),
+                        allow_fallback=self.ugpu_weight_layout == "none",
+                    )
+                except (ValueError, NotImplementedError):
+                    # Nothing builds: tactic=-1 fails like every candidate.
+                    return -1
+            default = _comparable_megamoe_tactic(default)
+            return next(
+                (
+                    tactic
+                    for tactic in self.get_valid_tactics(inputs, profile, **kwargs)
+                    if _comparable_megamoe_tactic(tactic) == default
+                ),
+                -1,
+            )
+
+        def prepare_tactic(self, inputs: List[torch.Tensor], tactic: Any, **kwargs) -> None:
+            """Build everything a launch of ``tactic`` on ``inputs`` needs (``_prepare_launch``)
+            without fencing or running it: a refusal, an allocation or a compile that fails raises
+            here, before any rank enters the tactic's collective launch."""
+            self._prepare_launch(
+                inputs,
+                tactic,
+                kwargs.get("peer_offsets"),
+                kwargs.get("shared_workspace"),
+                getattr(inputs, "live_tokens", kwargs.get("shared_num_tokens", 0)),
+            )
+
+        def reads_inputs_locally(self, tactic: Any) -> bool:
+            """Whether the kernel ``tactic`` runs reads its activation and routing inputs only
+            locally (the generation-phase kernel), so they may be non-symmetric tensors."""
+            use_default_tactic = tactic == -1 or tactic is None
+            if use_default_tactic:
+                tactic = self._default_tactic(self.max_tokens_per_rank)
+            elif isinstance(tactic, list):
+                tactic = tuple(tactic)
+            kernel, _ = self._resolve_kernel_descriptor(
+                tactic, allow_fallback=use_default_tactic and self.ugpu_weight_layout == "none"
+            )
+            return isinstance(kernel, RubinInferenceGenphaseMegaMoE)
 
         def _build_kernel_once(self, tactic: Tuple):
             validate_megamoe_tactic(tactic, sm_version=self.sm_version)
@@ -3194,6 +3880,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 epi_flag_batch,
                 token_back_ready_granularity,
                 combine_dedup,
+                epilogue_warpgroups,
             ) = _unpack_tactic(tactic)
             (
                 launch_cluster_count,
@@ -3243,6 +3930,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 token_back_mode=str(token_back_mode),
                 token_back_ready_granularity=str(token_back_ready_granularity),
                 combine_dedup=bool(combine_dedup),
+                epilogue_warpgroups=int(epilogue_warpgroups),
                 non_ubulk_fc2_store=(not bool(use_bulk_fc2_store)),
                 flag_batch=int(flag_batch),
                 epi_flag_batch=tuple(epi_flag_batch),
@@ -3286,6 +3974,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 epi_flag_batch,
                 token_back_ready_granularity,
                 combine_dedup,
+                epilogue_warpgroups,
             ) = _unpack_tactic(tactic)
             launch_config = _launch_cluster_configuration(
                 cluster_shape,
@@ -3306,6 +3995,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 tuple(epi_flag_batch),
                 str(token_back_ready_granularity),
                 bool(combine_dedup),
+                int(epilogue_warpgroups),
                 launch_config,
                 self.weight_evict_first,
                 # The SM-to-die mask is per device, so it stays out of the rank-identical
@@ -3344,6 +4034,29 @@ if IS_MEGAMOE_OP_AVAILABLE:
             **kwargs,
         ) -> None:
             del kwargs
+            launch = self._prepare_launch(
+                inputs,
+                tactic,
+                peer_offsets,
+                shared_workspace,
+                getattr(inputs, "live_tokens", shared_num_tokens),
+            )
+            self._fence_workspace_pairing(launch)
+            launch.compiled(**launch.runtime_kwargs)
+            return launch.combine_output
+
+        def _prepare_launch(
+            self,
+            inputs: List[torch.Tensor],
+            tactic: Any,
+            peer_offsets: Optional[List[int]],
+            shared_workspace: Optional[torch.Tensor],
+            shared_num_tokens: int,
+        ) -> _MegaMoeLaunch:
+            """Everything a launch of ``tactic`` on ``inputs`` needs, without fencing or running it:
+            the kernel, its workspaces and arguments, and its compiled entry. A rank-local failure (a
+            refused tactic, an allocation, a compile) raises here, which ``prepare_tactic`` lets
+            COLLECTIVE tuning agree on before any rank enters the launch."""
             use_default_tactic = tactic == -1 or tactic is None
             if self.ugpu_weight_layout != "none" and _megamoe_ugpu_is_genphase(
                 self.max_tokens_per_rank
@@ -3426,114 +4139,18 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 shared_workspace = torch.empty(
                     shared_bytes, dtype=torch.uint8, device=activation.device
                 )
-            # Workspaces embed atomic counters / signals that must start at 0.
-            #
-            # Single-rank (degenerate, no peer access): a full per-launch zero
-            # of both workspaces is safe and cheap.
-            #
-            # Multi-rank EP: ``shared_workspace`` is peer-mapped and is already
-            # zeroed once under lockstep at provider rendezvous
-            # (``MegaMoeSymmMemProvider``: ``_buf.zero_()`` before
-            # ``symm_mem.rendezvous``). Re-zeroing it here per launch RACES a
-            # peer rank's in-kernel dispatch barrier write into this rank's
-            # ``nvlink_barrier_signal``: a fast peer ``red_add(+1)``s our slot,
-            # then our late ``zero_()`` wipes it, so the barrier never reaches
-            # ``world_size`` and the whole grid deadlocks. Peer-written count
-            # regions are reset device-side, the signal self-primes
-            # (phase-flip) -- no per-launch host zero needed.
-            #
-            # Phase coherence: the sense-reversing dispatch barrier pairs a
-            # PERSISTED local nvlink_barrier_counter with a PERSISTED shared
-            # nvlink_barrier_signal; on a TACTIC CHANGE (autotune boundary,
-            # profiling->real) the pair can be phase-DECOUPLED -> the next
-            # barrier spins forever. So reset both to phase 0 under a
-            # cross-rank fence ONCE per tactic. The fence (host sync +
-            # collective barrier) is ILLEGAL under capture (eager warmup
-            # fences first) and valid only for pure DEP (guard below).
             _capturing = torch.cuda.is_current_stream_capturing()
-            _bc_off, _bc_n, _sig_off, _sig_n, _barrier_protocol = _megamoe_barrier_reset_slices(
-                kernel
-            )
-            # Fence ONCE per (local_ws, shared_ws, world, protocol) key, tracked
-            # module-globally. Keys are raw pointers, so "already fenced" also
-            # requires the STORAGES to be alive (ABA; _megamoe_fence_key_live).
-            _fkey = (
-                int(local_workspace.data_ptr()),
-                int(shared_workspace.data_ptr()),
-                int(self.world_size),
-                _barrier_protocol,
-            )
-            _fkey_live = _megamoe_fence_key_live(_fkey)
-            if _capturing:
-                if not _fkey_live:
-                    # Eager pre-passes fence every pairing a captured forward
-                    # uses; reaching capture unfenced means two runners share a
-                    # workspace side. Fail loud (replay would hang silently).
-                    raise RuntimeError(
-                        "MegaMoE-CuteDSL: CUDA-graph capture reached an "
-                        "unfenced (local, shared) workspace pairing; the "
-                        "barrier-reset fence cannot run during capture."
-                    )
-                # A later EAGER fence must never zero this captured shared side.
-                _MEGAMOE_CAPTURED_SHARED_PTRS.add(_fkey[1])
-                global _MEGAMOE_GRAPH_CAPTURE_SEEN
-                _MEGAMOE_GRAPH_CAPTURE_SEEN = True
-            if (not _fkey_live) and not _capturing:
-                import torch.distributed as _dist
-
-                _have_dist = _dist.is_available() and _dist.is_initialized()
-                # The fence barriers the default (WORLD) group -- correct ONLY
-                # for pure DEP. Under TP x EP / PP the WORLD barrier spans ranks
-                # that never reach this fence -> deadlock; fail loud instead.
-                # (Threading the EP subgroup is the general fix.)
-                if _have_dist and _dist.get_world_size() != int(self.world_size):
-                    # Not an assert: the guard must survive ``python -O``.
-                    raise RuntimeError(
-                        "MegaMoE-CuteDSL barrier-reset fence uses the WORLD process "
-                        "group, valid only for pure DEP (world == EP). Detected WORLD="
-                        f"{_dist.get_world_size()} != EP={self.world_size} (TP x EP / "
-                        "PP) -- fence must run on the EP subgroup."
-                    )
-                # Never re-zero a shared side baked into a captured graph
-                # (captured pairings cannot re-fence -> silent hang).
-                if _fkey[1] in _MEGAMOE_CAPTURED_SHARED_PTRS:
-                    raise RuntimeError(
-                        "MegaMoE-CuteDSL: eager barrier-reset fence would "
-                        "zero a shared workspace already used by a captured "
-                        "CUDA graph; the captured pairings cannot re-fence."
-                    )
-                torch.cuda.current_stream().synchronize()
-                if _have_dist:
-                    _dist.barrier()
-                # Reset BOTH sides to phase 0. The local counter can be
-                # ALREADY-ADVANCED here (at the profiling->real transition the
-                # winning tactic's cached local ran under the scratch's shared
-                # ptr; the real launch's new fkey re-fences it). Zero only the
-                # tiny counter slice; the multi-GiB bulk stays uninitialized.
-                local_workspace[_bc_off : _bc_off + _bc_n].zero_()
-                shared_workspace[_sig_off : _sig_off + _sig_n].zero_()
-                # The zeros are stream-async and dist.barrier() is NOT
-                # device-ordered after them: a released peer's in-kernel signal
-                # WRITE could be CLOBBERED by our still-pending zero (barrier
-                # spins forever). Sync so the zeros LAND before peers launch.
-                torch.cuda.current_stream().synchronize()
-                if _have_dist:
-                    _dist.barrier()
-                # Both sides were just re-zeroed, so every OTHER fenced pairing
-                # sharing either side is now phase-stale (the autotune
-                # real->scratch->real ABA); drop them so they re-fence.
-                # Invariant: fkey in set => neither side touched under any
-                # other pairing since its fence.
-                _megamoe_prune_fenced_keys(
-                    {k for k in _MEGAMOE_FENCED_KEYS if k[0] == _fkey[0] or k[1] == _fkey[1]}
+            if _capturing and not _megamoe_fence_key_live(
+                _megamoe_fence_key(kernel, local_workspace, shared_workspace, self.world_size)
+            ):
+                # Eager pre-passes fence every pairing a captured forward
+                # uses; reaching capture unfenced means two runners share a
+                # workspace side. Fail loud (replay would hang silently).
+                raise RuntimeError(
+                    "MegaMoE-CuteDSL: CUDA-graph capture reached an "
+                    "unfenced (local, shared) workspace pairing; the "
+                    "barrier-reset fence cannot run during capture."
                 )
-                _MEGAMOE_FENCED_KEYS.add(_fkey)
-                # Record the fenced ALLOCATIONS for recycled-VA (ABA) detection.
-                _MEGAMOE_FENCED_KEY_WS_REFS[_fkey] = (
-                    weakref.ref(local_workspace.untyped_storage()),
-                    weakref.ref(shared_workspace.untyped_storage()),
-                )
-            # else: SAME tactic -- the kernel's device-side tail self-reset suffices.
 
             # cute.compile (JIT) launch. The
             # uint8 workspaces MUST be cute.Pointer, NOT cute.Tensor: the
@@ -3609,9 +4226,9 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 )
             # The gen-phase entry has no tmp_buffer operand; the others require it.
             if hasattr(kernel, "get_tmp_buffer_bytes"):
-                tmp_offset, tmp_bytes = _megamoe_tmp_buffer_span(kernel)
+                tmp_buffer = _megamoe_tmp_view(local_workspace, kernel)
                 runtime_kwargs["tmp_buffer"] = (
-                    _to_cute_ptr_cached(local_workspace[tmp_offset:]) if tmp_bytes else None
+                    None if tmp_buffer is None else _to_cute_ptr_cached(tmp_buffer)
                 )
             runtime_kwargs.update(
                 topk_indices=cute_topk_idx,
@@ -3667,8 +4284,114 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 and getattr(kernel, "use_pdl", False)
             ):
                 compiled = self._eager_compiled(cache_key, kernel, runtime_kwargs)
-            compiled(**runtime_kwargs)
-            return combine_output
+            return _MegaMoeLaunch(
+                kernel=kernel,
+                local_workspace=local_workspace,
+                shared_workspace=shared_workspace,
+                runtime_kwargs=runtime_kwargs,
+                compiled=compiled,
+                combine_output=combine_output,
+                capturing=_capturing,
+            )
+
+        def _fence_workspace_pairing(self, launch: _MegaMoeLaunch) -> None:
+            """Reset the barrier phase of a (local, shared) workspace pairing no launch has fenced
+            yet, under a cross-rank fence; record a pairing that a CUDA-graph capture uses."""
+            kernel = launch.kernel
+            local_workspace, shared_workspace = launch.local_workspace, launch.shared_workspace
+            # Workspaces embed atomic counters / signals that must start at 0.
+            #
+            # Single-rank (degenerate, no peer access): a full per-launch zero
+            # of both workspaces is safe and cheap.
+            #
+            # Multi-rank EP: ``shared_workspace`` is peer-mapped and is already
+            # zeroed once under lockstep at provider rendezvous
+            # (``MegaMoeSymmMemProvider``: ``_buf.zero_()`` before
+            # ``symm_mem.rendezvous``). Re-zeroing it here per launch RACES a
+            # peer rank's in-kernel dispatch barrier write into this rank's
+            # ``nvlink_barrier_signal``: a fast peer ``red_add(+1)``s our slot,
+            # then our late ``zero_()`` wipes it, so the barrier never reaches
+            # ``world_size`` and the whole grid deadlocks. Peer-written count
+            # regions are reset device-side, the signal self-primes
+            # (phase-flip) -- no per-launch host zero needed.
+            #
+            # Phase coherence: the sense-reversing dispatch barrier pairs a
+            # PERSISTED local nvlink_barrier_counter with a PERSISTED shared
+            # nvlink_barrier_signal; on a TACTIC CHANGE (autotune boundary,
+            # profiling->real) the pair can be phase-DECOUPLED -> the next
+            # barrier spins forever. So reset both to phase 0 under a
+            # cross-rank fence ONCE per tactic. The fence (host sync +
+            # collective barrier) is ILLEGAL under capture (eager warmup
+            # fences first) and valid only for pure DEP (guard below).
+            _capturing = launch.capturing
+            _bc_off, _bc_n, _sig_off, _sig_n, _ = _megamoe_barrier_reset_slices(kernel)
+            # Fence ONCE per (local_ws, shared_ws, world, protocol) key, tracked
+            # module-globally. Keys are raw pointers, so "already fenced" also
+            # requires the STORAGES to be alive (ABA; _megamoe_fence_key_live).
+            _fkey = _megamoe_fence_key(kernel, local_workspace, shared_workspace, self.world_size)
+            _fkey_live = _megamoe_fence_key_live(_fkey)
+            if _capturing:
+                # _prepare_launch refused a pairing no eager launch fenced.
+                # A later EAGER fence must never zero this captured shared side.
+                _MEGAMOE_CAPTURED_SHARED_PTRS.add(_fkey[1])
+                global _MEGAMOE_GRAPH_CAPTURE_SEEN
+                _MEGAMOE_GRAPH_CAPTURE_SEEN = True
+            if (not _fkey_live) and not _capturing:
+                import torch.distributed as _dist
+
+                _have_dist = _dist.is_available() and _dist.is_initialized()
+                # The fence barriers the default (WORLD) group -- correct ONLY
+                # for pure DEP. Under TP x EP / PP the WORLD barrier spans ranks
+                # that never reach this fence -> deadlock; fail loud instead.
+                # (Threading the EP subgroup is the general fix.)
+                if _have_dist and _dist.get_world_size() != int(self.world_size):
+                    # Not an assert: the guard must survive ``python -O``.
+                    raise RuntimeError(
+                        "MegaMoE-CuteDSL barrier-reset fence uses the WORLD process "
+                        "group, valid only for pure DEP (world == EP). Detected WORLD="
+                        f"{_dist.get_world_size()} != EP={self.world_size} (TP x EP / "
+                        "PP) -- fence must run on the EP subgroup."
+                    )
+                # Never re-zero a shared side baked into a captured graph
+                # (captured pairings cannot re-fence -> silent hang).
+                if _fkey[1] in _MEGAMOE_CAPTURED_SHARED_PTRS:
+                    raise RuntimeError(
+                        "MegaMoE-CuteDSL: eager barrier-reset fence would "
+                        "zero a shared workspace already used by a captured "
+                        "CUDA graph; the captured pairings cannot re-fence."
+                    )
+                torch.cuda.current_stream().synchronize()
+                if _have_dist:
+                    _dist.barrier()
+                # Reset BOTH sides to phase 0. The local counter can be
+                # ALREADY-ADVANCED here (at the profiling->real transition the
+                # winning tactic's cached local ran under the scratch's shared
+                # ptr; the real launch's new fkey re-fences it). Zero only the
+                # tiny counter slice; the multi-GiB bulk stays uninitialized.
+                local_workspace[_bc_off : _bc_off + _bc_n].zero_()
+                shared_workspace[_sig_off : _sig_off + _sig_n].zero_()
+                # The zeros are stream-async and dist.barrier() is NOT
+                # device-ordered after them: a released peer's in-kernel signal
+                # WRITE could be CLOBBERED by our still-pending zero (barrier
+                # spins forever). Sync so the zeros LAND before peers launch.
+                torch.cuda.current_stream().synchronize()
+                if _have_dist:
+                    _dist.barrier()
+                # Both sides were just re-zeroed, so every OTHER fenced pairing
+                # sharing either side is now phase-stale (the autotune
+                # real->scratch->real ABA); drop them so they re-fence.
+                # Invariant: fkey in set => neither side touched under any
+                # other pairing since its fence.
+                _megamoe_prune_fenced_keys(
+                    {k for k in _MEGAMOE_FENCED_KEYS if k[0] == _fkey[0] or k[1] == _fkey[1]}
+                )
+                _MEGAMOE_FENCED_KEYS.add(_fkey)
+                # Record the fenced ALLOCATIONS for recycled-VA (ABA) detection.
+                _MEGAMOE_FENCED_KEY_WS_REFS[_fkey] = (
+                    weakref.ref(local_workspace.untyped_storage()),
+                    weakref.ref(shared_workspace.untyped_storage()),
+                )
+            # else: SAME tactic -- the kernel's device-side tail self-reset suffices.
 
         def _eager_compiled(self, cache_key: Tuple, kernel: Any, runtime_kwargs: dict) -> Any:
             """The kernel compiled without PDL, for launches outside graph capture."""
@@ -3834,7 +4557,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
 
         Inputs are pre-staged by the caller (the ``MegaMoECuteDsl``
         backend in ``mega_moe_cute_dsl.py``). ``tactic_autotune=True``
-        (``MEGAMOE_TACTIC_AUTOTUNE=1`` bench opt-in) picks the tactic via
+        (``MEGAMOE_TACTIC_AUTOTUNE=1`` opt-in) picks the tactic via
         AutoTuner per call; the default selects an architecture- and
         problem-specific tactic without profiling.
 
@@ -3936,10 +4659,10 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 raise ValueError("The fused shared expert needs all six shared tensors.")
             inputs.extend(shared_inputs)
         if not tactic_autotune:
-            # Opt-OUT (default; serving never opts in): skip the AutoTuner.
+            # Opt-OUT (default): skip the AutoTuner.
             # ``choose_one`` is NOT a safe no-op -- in tuning mode a cache miss
-            # materializes the multi-GiB scratch and MERGE-sweeps every
-            # candidates. tactic=-1 guarantees deterministic default selection
+            # materializes the multi-GiB scratch and sweeps every candidate
+            # in lockstep. tactic=-1 guarantees deterministic default selection
             # with no tuning collectives, even inside a global autotune().
             try:
                 runner(
@@ -3955,7 +4678,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 runner._helper_ready_flags = None
             return
         tuner = AutoTuner.get()
-        # Opt-IN: in tuning mode the MERGE lockstep sweep runs (made safe by
+        # Opt-IN: in tuning mode the COLLECTIVE lockstep sweep runs (made safe by
         # the tactic-change fence in forward); outside it choose_one is a pure
         # cache lookup (tuned tactic, or -1 -> deterministic default selection).
         # Profiling must use SYMMETRIC cross-rank buffers (the transient
@@ -3989,11 +4712,22 @@ if IS_MEGAMOE_OP_AVAILABLE:
             runner._profiling_scratch_factory = prof_factory
             prof_peer_offsets = peer_offsets
             prof_shared_workspace = shared_workspace
+        tuning_config = runner.get_tuning_config()
+        if world_size > 1:
+            # Tuning runs over the EP group; serving replays only the entries
+            # every EP rank agreed on while tuning (or the default on all).
+            group = _megamoe_tuning_group(world_size)
+            ep_config = runner.__dict__.get("_ep_tuning_config")
+            if ep_config is None or ep_config.process_group is not group:
+                ep_config = runner._ep_tuning_config = dataclasses.replace(
+                    tuning_config, process_group=group
+                )
+            tuning_config = ep_config
         try:
             _, best_tactic = tuner.choose_one(
                 _megamoe_tuning_op_name(runner.helper_expert_count),
                 [runner],
-                runner.get_tuning_config(),
+                tuning_config,
                 inputs,
                 peer_offsets=prof_peer_offsets,
                 shared_workspace=prof_shared_workspace,
@@ -4002,6 +4736,11 @@ if IS_MEGAMOE_OP_AVAILABLE:
         finally:
             runner._profiling_scratch = None
             runner._profiling_scratch_factory = None
+        restage = _active_megamoe_direct_input_restage
+        if restage is not None and not runner.reads_inputs_locally(best_tactic):
+            # The backend took the caller's inputs directly, which only a kernel reading
+            # them locally may consume; this tactic's kernel reads peers' inputs.
+            inputs[:4] = restage()
         # Real run always uses the caller's staging buffer + peer_offsets.
         try:
             runner(
