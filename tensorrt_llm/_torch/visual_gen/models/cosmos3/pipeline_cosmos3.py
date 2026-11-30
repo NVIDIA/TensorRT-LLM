@@ -379,6 +379,9 @@ class _PreparedLatents:
     action_state_rows: int = 0
     raw_action_dim: Optional[int] = None
     action_row_domain_ids: Optional[tuple[int, ...]] = None
+    action_hidden: Optional[torch.Tensor] = None
+    """Action tokens a pipeline projected while preparing the request, for its denoise
+    step to read."""
     decoded_video: Optional[torch.Tensor] = None
     """Pixel frames the denoise step already decoded, ``[B, T, H, W, C]`` uint8; output
     assembly takes them in place of decoding the latents."""

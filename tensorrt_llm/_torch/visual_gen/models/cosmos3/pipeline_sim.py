@@ -512,6 +512,13 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             if row_ids is not None:
                 for d in set(row_ids):
                     self.sim.resolve_embodiment(None, d, raw_action_dim)
+        # Ids the checkpoint does not list pass through; each must still name one of the
+        # model's embodiment projections, checked before any input is decoded.
+        num_domains = getattr(self.transformer, "num_embodiment_domains", None)
+        ids = set(row_ids) if row_ids is not None else {domain_id}
+        bad = sorted(d for d in ids if d is not None and not 0 <= int(d) < (num_domains or 0))
+        if num_domains is not None and bad:
+            raise ValueError(f"Cosmos3 Sim domain_id must be in [0, {num_domains}), got {bad}.")
         resolved = super()._resolve_request(
             action_mode=action_mode,
             domain_name=domain_name,
@@ -608,15 +615,27 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 f"used: set action_mode={ACTION_MODE_FORWARD_DYNAMICS!r} and give the first "
                 "frame."
             )
-        prepared = super()._prepare_request_latents(request, **kwargs)
-        prepared.action_row_domain_ids = request.action_row_domain_ids
-        if prepared.action_domain_id is None:
-            # No action stream: the null action rows take the request's embodiment.
-            prepared.action_domain_id = resolve_domain_id(
-                domain_id=request.domain_id,
-                domain_name=request.domain_name,
-                require_explicit=True,
+        # The generic preparation and the action rows allocate on this rank alone and can
+        # fail on it alone (out of memory); the ranks agree on the outcome before the
+        # rollout's first collective.
+        prepared = None
+        setup_error: Optional[Exception] = None
+        try:
+            prepared = super()._prepare_request_latents(request, **kwargs)
+            prepared.action_row_domain_ids = request.action_row_domain_ids
+            if prepared.action_domain_id is None:
+                # No action stream: the null action rows take the request's embodiment.
+                prepared.action_domain_id = resolve_domain_id(
+                    domain_id=request.domain_id,
+                    domain_name=request.domain_name,
+                    require_explicit=True,
+                )
+            prepared.action_hidden = self._sim_action_hidden(
+                prepared, prepared.video_latents.shape[2], self.sim.action_tokens_per_frame
             )
+        except Exception as error:
+            setup_error = error
+        synchronize_media_prepare_status(setup_error)
         return prepared
 
     def check_envelope(self, height: int, width: int, num_frames: int) -> None:
@@ -1026,6 +1045,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         try:
             kv_cache = self._kv_cache_manager()
             history_frames = self._history_frames_for(tokens_per_frame)
+            self._check_history_fits(prepared.video_latents.shape[2], history_frames)
             steps = self._step_schedule(request)
             kv_cache.open(
                 self._rollout_spec(history_frames, tokens_per_frame),
@@ -1155,15 +1175,9 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             )
         A = sim.action_tokens_per_frame
         self.transformer.reset_cache()
-        # A rank whose action rows fail (out of memory) must not leave the others in the
-        # next collective: the ranks agree on the outcome first.
-        action_hidden = None
-        setup_error: Optional[Exception] = None
-        try:
-            action_hidden = self._sim_action_hidden(prepared, num_latent_frames, A)
-        except Exception as error:
-            setup_error = error
-        synchronize_media_prepare_status(setup_error)
+        action_hidden = prepared.action_hidden
+        if action_hidden is None:
+            raise RuntimeError("Cosmos3 Sim request reached the rollout without action tokens.")
         timer.mark_denoise_start()
         ro = self._rollout_begin(
             request, prepared, cond_ids=cond_ids, seed=generator.initial_seed()
@@ -1171,7 +1185,6 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         decoder = None
         decode_error: Optional[Exception] = None
         try:
-            self._check_history_fits(num_latent_frames, ro.history_frames)
             try:
                 decoder = self._start_chunk_decode(latents)
             except Exception as error:

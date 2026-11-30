@@ -2360,9 +2360,10 @@ class WinoVae(WanVAE):
 
         Raises:
             RuntimeError: If no clip is open.
-            ValueError: If the clip's first step does not hold exactly one latent frame, a
-                later step holds none or differs from the first in ``B``, ``z_dim``, ``H``,
-                ``W`` or device, or the model is spatially sharded.
+            ValueError: If ``z`` is not ``[B, z_dim, T, H, W]`` with ``B``, ``H``, ``W`` at
+                least 1 on the model's device, the clip's first step does not hold exactly
+                one latent frame, a later step holds none or differs from the first in
+                ``B``, ``H`` or ``W``, or the model is spatially sharded.
             TypeError: If ``z`` or the weights are not bf16 on CUDA.
         """
         feat_cache = self._stream_feat_map
@@ -2371,6 +2372,16 @@ class WinoVae(WanVAE):
         self._check_dtype(z)
         if self.shard is not None:
             raise ValueError("a spatially sharded WinoVae decodes whole clips only")
+        if z.dim() != 5 or z.shape[1] != self.z_dim or min(z.shape[0], z.shape[3], z.shape[4]) < 1:
+            raise ValueError(
+                f"decode_stream_step takes latents [B, {self.z_dim}, T, H, W] with B, H and W "
+                f"at least 1, got {tuple(z.shape)}"
+            )
+        weights_device = next(self.parameters()).device
+        if z.device != weights_device:
+            raise ValueError(
+                f"decode_stream_step: latents on {z.device}, the model on {weights_device}"
+            )
         layout = (z.shape[:2], z.shape[3:], z.device)
         first_chunk = self._stream_layout is None
         if first_chunk and z.shape[2] != 1:

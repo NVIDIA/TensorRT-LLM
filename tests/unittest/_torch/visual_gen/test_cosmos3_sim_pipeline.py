@@ -260,6 +260,11 @@ def test_serving_window_replaces_the_checkpoint_window():
         sim_settings(full_history, sink_frames=8)
     with pytest.raises(ValueError, match="leave no recent frame"):
         sim_settings(full_history, inference_size=9, sink_frames=8)
+    # The serving config's values are whole numbers too.
+    with pytest.raises(ValueError, match="kv_cache_inference_size .* whole number"):
+        sim_settings(CHECKPOINT_BLOCK, inference_size=64.9, sink_frames=8)
+    with pytest.raises(ValueError, match="attention_sink_size .* whole number"):
+        sim_settings(CHECKPOINT_BLOCK, inference_size=64, sink_frames=True)
 
 
 def test_training_config_window_beats_the_block():
@@ -1044,6 +1049,12 @@ def test_request_resolves_the_embodiment_of_each_action_row(monkeypatch):
             resolve(*name_and_id)
     with pytest.raises(ValueError, match="got 2 domain ids for 4 action rows"):
         resolve(names[:2], None)
+    # Every row's id must name one of the model's projections, checked before any input
+    # is decoded; the generic preparation checks only the first.
+    pipe.transformer.num_embodiment_domains = 20
+    with pytest.raises(ValueError, match=r"domain_id must be in \[0, 20\), got \[999\]"):
+        resolve(None, [15, 15, 999, 15])
+    del pipe.transformer.num_embodiment_domains
     # Rows of one request share the action width.
     pipe.sim = sim_settings(dict(CHECKPOINT_BLOCK, conditioning=CONDITIONING_SCHEMA_3))
     with pytest.raises(ValueError, match="contradicts the checkpoint"):
@@ -1077,15 +1088,22 @@ def test_request_without_actions_takes_an_embodiment(monkeypatch):
     for per_row in ({"domain_name": ["agibotworld", "abc_yam"]}, {"domain_id": [15, 16]}):
         with pytest.raises(ValueError, match="per action row only with an action trajectory"):
             resolve(**per_row)
+    # An id the checkpoint does not list passes when the model has a projection for it.
+    pipe.transformer.num_embodiment_domains = 20
+    assert resolve(domain_id=7) == (None, 7, None)
+    with pytest.raises(ValueError, match=r"domain_id must be in \[0, 20\), got \[25\]"):
+        resolve(domain_id=25)
 
-    prepared = SimpleNamespace(action_domain_id=None)
+    prepared = SimpleNamespace(action_domain_id=None, video_latents=torch.empty(1, 16, 3, 4, 4))
     monkeypatch.setattr(
         Cosmos3OmniMoTPipeline, "_prepare_request_latents", lambda self, request, **kw: prepared
     )
+    # The action rows are projected with the embodiment this test checks.
+    pipe._sim_action_hidden = lambda prepared, frames, rows: (prepared.action_domain_id, frames)
     request = SimpleNamespace(
         do_action=False, action_row_domain_ids=None, domain_name="abc_yam", domain_id=16
     )
-    assert pipe._prepare_request_latents(request).action_domain_id == 16
+    assert pipe._prepare_request_latents(request).action_hidden == (16, 3)
     assert pipe._prepare_request_latents(request, action=None).action_domain_id == 16
     # Action rows without forward dynamics would not be used: refused, not dropped.
     with pytest.raises(ValueError, match="action rows without an action mode"):
@@ -1127,6 +1145,30 @@ def test_requests_the_rollout_does_not_run_are_refused(monkeypatch):
     resolve()
     resolve("forward_dynamics", image=object())
     assert resolved_modes == [None, "forward_dynamics"]
+
+
+def test_full_history_that_does_not_fit_is_refused_before_the_cache_opens():
+    """Served without warmup, the pool size is first known when the rollout starts: a
+    full-history request it cannot hold is refused there, before the cache opens and the
+    prompt tower runs."""
+    pipe = _envelope_pipe(window_frames=None, pool_history=8)
+    cache = Mock()
+    pipe._kv_cache = cache
+    pipe.transformer.write_prompt_kv = Mock()
+    pipe.offloader = SimpleNamespace(context_if_requested=None)
+    pipe._steps = FixedStochasticSchedule((), (), ())
+    prepared = SimpleNamespace(
+        video_latents=torch.empty(1, 16, 20, 30, 52), velocity_mask=None, condition_latents=None
+    )
+    with pytest.raises(ValueError, match="runs full history"):
+        pipe._rollout_begin(
+            SimpleNamespace(enable_audio=False, schedule=SimpleNamespace(grid="fixed")),
+            prepared,
+            cond_ids=SimpleNamespace(shape=(1, 16)),
+            seed=0,
+        )
+    cache.open.assert_not_called()
+    pipe.transformer.write_prompt_kv.assert_not_called()
 
 
 def test_rollout_refuses_audio_and_a_prompt_longer_than_the_text_cache():
