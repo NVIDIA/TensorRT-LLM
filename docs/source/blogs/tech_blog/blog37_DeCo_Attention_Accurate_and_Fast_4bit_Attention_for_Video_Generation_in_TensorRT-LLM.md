@@ -20,15 +20,16 @@ By NVIDIA TensorRT-LLM team
 - [Error Analysis of 4-Bit Attention](#error-analysis-of-4-bit-attention)
   - [Rounding Error of NVFP4](#rounding-error-of-nvfp4)
   - [Softmax Amplification](#softmax-amplification)
-- [Overview](#overview)
-- [Algorithm Design](#algorithm-design)
-  - [Principal Residual Compensation](#principal-residual-compensation)
-  - [Hadamard Rotation and V Smoothing](#hadamard-rotation-and-v-smoothing)
-  - [Preparation Optimization](#preparation-optimization)
-- [Kernel Design](#kernel-design)
-  - [I-ExpCast](#i-expcast)
-  - [Row Sum in the PV MMA](#row-sum-in-the-pv-mma)
-  - [Lazy Rescale](#lazy-rescale)
+- [DeCo-Attention Method](#deco-attention-method)
+  - [Overview](#overview)
+  - [Algorithm Design](#algorithm-design)
+    - [Principal Residual Compensation](#principal-residual-compensation)
+    - [Hadamard Rotation and V Smoothing](#hadamard-rotation-and-v-smoothing)
+    - [Preparation Optimization](#preparation-optimization)
+  - [Kernel Design](#kernel-design)
+    - [I-ExpCast](#i-expcast)
+    - [Row Sum in the PV MMA](#row-sum-in-the-pv-mma)
+    - [Lazy Rescale](#lazy-rescale)
 - [Results](#results)
   - [Speedup](#speedup)
   - [Accuracy](#accuracy)
@@ -155,7 +156,9 @@ The approximation breaks as a centered error approaches 1.0, where exp(*e*<sub>j
 
 The PV product is not followed by an exponential. The rounding errors of P and V therefore add up in the output without amplification, which is why attention tolerates a low-precision PV much better.
 
-## Overview
+## DeCo-Attention Method
+
+### Overview
 
 The background and the analysis leave two problems for 4-bit attention. The rounding error of the QK product is large and the softmax amplifies it, and the softmax itself becomes the bottleneck once both products are fast. DeCo-Attention is a co-design of an algorithm and a kernel. Each half solves one of the two problems. The algorithm is principal residual compensation, which makes the 4-bit QK product accurate. The compensation decomposes the rounding error of Q and K and adds the main part of that error back inside the same 4-bit matrix product, without a second product, retraining, or calibration data. The kernel, written in CuTe DSL, removes the softmax bottleneck with three optimizations, which turns the speed of the 4-bit product into faster attention. Figure 7 shows the two halves of the design.
 
@@ -170,11 +173,11 @@ The background and the analysis leave two problems for 4-bit attention. The roun
 
 With both halves, DeCo-Attention is the fastest attention kernel of our comparison on GB300, VR200, and RTX PRO 6000, while its accuracy and its generation quality reach those of methods that keep QK in FP8. The next two sections describe the algorithm and the kernel in turn.
 
-## Algorithm Design
+### Algorithm Design
 
 Earlier low-precision attention, such as [SageAttention](https://arxiv.org/abs/2410.02367) and [VC-Attention](https://arxiv.org/abs/2609.15810), reduces the quantization error by smoothing Q and K or by finer scales. A floating-point element keeps the same relative rounding error at any scale, however. The rounding error of Q and K therefore stays in the scores. An accurate 4-bit QK cannot come from better scales alone, and the rounding error itself has to be treated. DeCo-Attention treats this error numerically, by splitting the error of the 4-bit score into terms and adding the main part back inside the QK product.
 
-### Principal Residual Compensation
+#### Principal Residual Compensation
 
 Rounding a tensor *x* gives a low-precision tensor *x̂* and leaves a residual δ*x* = *x* − *x̂*, which is known exactly after the rounding. For a query *q* and a key *k*, the exact score therefore has four terms.
 
@@ -206,14 +209,14 @@ More directions remove more error, but every direction adds two channels to the 
 
 The two first-order terms are also not equally important, because the softmax passes on only the differences of the score errors between the keys of a query. In the K-side term, the residuals of different keys are multiplied by the whole query and do not cancel. In the Q-side term, the same residual δ*q* meets every key, and only the differences between keys remain. Figure 9(c) confirms the ordering of the two terms, since the K-side term alone removes most of the error and the Q-side term adds the rest.
 
-### Hadamard Rotation and V Smoothing
+#### Hadamard Rotation and V Smoothing
 
 Two further techniques complete the algorithm, with the full details in the paper.
 
 - Before rounding, DeCo-Attention rotates Q and K by a normalized Hadamard matrix with random row signs, which leaves the scores unchanged. The rotation makes the values of a block similar in size, which lowers the rounding error. The rotation also spreads the residuals evenly over all directions, which makes the error along a direction proportional to the eigenvalue of the direction, independent of the input.
 - For the PV product, DeCo-Attention applies V smoothing, introduced by VC-Attention. The mean of the V values over each block of keys is subtracted from V before rounding and added back by one high-precision MMA, which keeps the attention output unbiased.
 
-### Preparation Optimization
+#### Preparation Optimization
 
 The rotation, the rounding, the principal directions, the projections, and the smoothing of V together form the preparation, which runs before the attention kernel for every head of every call. The principal directions depend on the data, so DeCo-Attention estimates them at run time, and two optimizations keep this estimate cheap.
 
@@ -228,13 +231,13 @@ Each Gram matrix is divided by its trace so that Q and K weigh equally, and the 
 
 In the implementation, the whole preparation is fused into a short chain of kernels, linear in the sequence length where attention is quadratic. On Wan2.2 the chain takes 1.55 ms on GB300 and 1.05 ms on VR200 and adds only 2.7% to 3.6% to the attention time.
 
-## Kernel Design
+### Kernel Design
 
 An accurate 4-bit QK is half of the work. With both matrix products in low precision, the kernel no longer waits on the tensor cores but on the softmax between the products, and mostly on the exponential. The exponential runs on the special-function unit (SFU) through MUFU instructions, at far fewer scores per cycle than the tensor cores. Earlier kernels lower this cost at a price. [FlashAttention-4](https://arxiv.org/abs/2603.05451) emulates part of the exponentials on the fused multiply-add (FMA) units, which takes many more instructions. ExpCast, from VC-Attention, and [Direct-P](https://arxiv.org/abs/2609.04105) build the code of each probability from a linear function of the score, which is fast, but neither rounds to the nearest code nor covers the subnormal codes.
 
 We implement the kernels of DeCo-Attention in CuTe DSL for GB300, VR200, and RTX PRO 6000. The format of the PV product depends on the GPU, FP8 on GB300 and VR200 where a 4-bit PV would gain little speed, and NVFP4 on RTX PRO 6000. The kernels shorten the softmax with I-ExpCast, the row sum in the PV MMA, and the lazy rescale.
 
-### I-ExpCast
+#### I-ExpCast
 
 I-ExpCast, our improved ExpCast, does not use the MUFU instructions and rounds its result to the nearest code. One multiply-add builds the bit pattern of an approximation of each probability from the score, which a hardware conversion then rounds to the nearest FP8 or FP4 code. The whole step takes three instructions per pair of scores and nearly matches the exact exponential.
 
@@ -262,7 +265,7 @@ Inside the kernel, the way of forming P shows directly in the time (Figure 11). 
 
 <p align="center"><sub><em>Figure 11. Kernel time of one Wan2.2 call on GB300 for each way of forming the probabilities.</em></sub></p>
 
-### Row Sum in the PV MMA
+#### Row Sum in the PV MMA
 
 The softmax needs the sum of each row of probabilities, and computing the sum next to the exponentials adds work where the kernel is already limited. Since the tensor cores have spare capacity, a column of ones appended to V lets the PV MMA return the row sum of P with the output, which moves the work to the tensor cores.
 
@@ -274,7 +277,7 @@ Figure 12 compares this row sum with a sum on the ALU. An ALU sum of the same E4
 
 <p align="center"><sub><em>Figure 12. Attention time of a Wan2.2 call and relative L2 error (%) of the kernel with FP8 PV on GB300 without V smoothing, with the row sum of P in the PV MMA and on the ALU.</em></sub></p>
 
-### Lazy Rescale
+#### Lazy Rescale
 
 The online softmax rescales the accumulated output whenever a new tile raises the running row maximum. The lazy rescale moves the base only when the new maximum exceeds the base by more than *T* in the log2 domain of the scores, a factor of 2<sup>*T*</sup> in the exponential scale, which skips most rescales. A larger *T* skips more of them but costs accuracy, and how much depends on the format of P.
 
