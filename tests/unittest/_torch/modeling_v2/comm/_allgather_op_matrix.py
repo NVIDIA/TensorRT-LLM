@@ -28,8 +28,8 @@ keeps it uncollectable however pytest is pointed at this tree.
 The collected entry point is
 `tests/unittest/_torch/modeling_v2/comm/test_modeling_v2_allgather_op_matrix.py`:
 it starts this job and turns its exit code into an assertion. Both halves are
-started by file path: the launcher must not import `tensorrt_llm` (that calls
-CUDA nor torch.distributed state of its own), and the
+started by file path: the launcher must not import `tensorrt_llm` (it carries
+no CUDA context or process group of its own), and the
 ranks reach the catalog by absolute import, so neither needs a package.
 """
 
@@ -1016,8 +1016,8 @@ def _run_one_rank(device: Optional[int] = None) -> int:
 def _spawn_ranks() -> None:
     """Start one worker process per claimed device; no external launcher.
 
-    The ranks rendezvous through torch.distributed's env:// method, so the only
-    thing this needs is a free port. Each child gets its own session; on the
+    The ranks rendezvous through torch.distributed's env:// method, on a store
+    this launcher hosts. Each child gets its own session; on the
     first nonzero exit or on the deadline, every session is killed, which is
     what keeps one wedged collective from outliving the run.
     """

@@ -34,8 +34,8 @@ keeps it uncollectable however pytest is pointed at this tree.
 The collected entry point is
 `tests/unittest/_torch/modeling_v2/comm/test_modeling_v2_reducescatter_op_matrix.py`:
 it starts this job and turns its exit code into an assertion. Both halves are
-started by file path: the launcher must not import `tensorrt_llm` (that calls
-CUDA nor torch.distributed state of its own), and the
+started by file path: the launcher must not import `tensorrt_llm` (it carries
+no CUDA context or process group of its own), and the
 ranks reach the catalog by absolute import, so neither needs a package.
 """
 
@@ -1409,17 +1409,11 @@ def _run_one_rank(device: Optional[int] = None) -> int:
 
 
 def _spawn_children(
-    world_size: int, flag: str, extra_env: Optional[Dict[str, str]] = None
-) -> Tuple[List[Any], Any]:
-    """Start one worker per rank, each in its own session, rendezvousing over a
-    fresh port -- so a wedged job's sessions can all be killed. Returns the
-    workers and the store they rendezvous on; the caller keeps the store until
-    the workers are reaped."""
-    # The launcher hosts the rendezvous store, so the port stays bound until
-    # the ranks are reaped. TORCHELASTIC_USE_AGENT_STORE makes every rank,
-    # rank 0 included, join it as a client (the switch torchrun sets).
-    store = dist.TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False)
-    port = store.port
+    world_size: int, flag: str, port: int, extra_env: Optional[Dict[str, str]] = None
+) -> List[Any]:
+    """Start one worker per rank, each in its own session, rendezvousing on the
+    store the caller hosts on `port` -- so a wedged job's sessions can all be
+    killed."""
     env = dict(
         os.environ,
         MASTER_ADDR="127.0.0.1",
@@ -1438,7 +1432,7 @@ def _spawn_children(
     # torch.distributed's own env://, not pmix.
     env = {k: v for k, v in env.items() if not k.startswith(("PMIX_", "PMI_", "OMPI_", "SLURM_"))}
     print(f"[launcher] spawning {world_size} ranks ({flag}), rendezvous on :{port}", flush=True)
-    children = [
+    return [
         subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve()), flag],
             env=dict(env, RANK=str(r)),
@@ -1446,7 +1440,6 @@ def _spawn_children(
         )
         for r in range(world_size)
     ]
-    return children, store
 
 
 def _kill_children(children: List[Any]) -> None:
@@ -1470,7 +1463,11 @@ def _spawn_ranks() -> None:
     assert world_size >= 2, (
         f"CUDA_VISIBLE_DEVICES names {world_size} device(s); a collective test needs at least 2"
     )
-    children, _store = _spawn_children(world_size, _WORKER_FLAG)
+    # The launcher hosts the rendezvous store, so the port stays bound until
+    # the ranks are reaped. TORCHELASTIC_USE_AGENT_STORE makes every rank,
+    # rank 0 included, join it as a client (the switch torchrun sets).
+    store = dist.TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False)
+    children = _spawn_children(world_size, _WORKER_FLAG, store.port)
     deadline = time.monotonic() + DEADLINE_S
     live = set(range(world_size))
     failure = None
