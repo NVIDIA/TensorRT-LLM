@@ -48,6 +48,7 @@ l0_cpu:
   - disaggregated/test_aiperf_gate.py::test_was_cancelled_metadata_fallback
   - disaggregated/test_aiperf_gate.py::test_non_request_records_excluded_from_denominator
   - disaggregated/test_server_start_timeout.py::test_resolve_server_start_timeout
+  - disaggregated/test_server_start_timeout.py::test_start_etcd_rejects_foreign_health_endpoint
   # Kimi K3 disagg parity harness self-test (comparison logic only, no GPUs).
   - test_kimi_k3_specdec.py::test_kimi_k3_disagg_parity_selftest
   # Disagg cancellation stress harness: marathon config validation and attach-mode
@@ -116,6 +117,11 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency/test_modeling_v2_mtp_draft_moe.py
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency/spec/test_modeling_v2_small_batch_mtp.py
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/test_routing.py
+  # The GLM TEP4 TGV GEMM and grouped-GEMM synchronization source checks: AST reads
+  # of the kernel sources against the DSL's primitives, no device.
+  - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4/gemm/test_modeling_v2_cute_dsl_tgv_gemm_sync.py
+  - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4/ops/moe/test_modeling_v2_cute_dsl_moe_prefill_gg1_sync.py
+  - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tp8/test_draft_front_flashinfer_version.py
   # The GLM TP8 routed-MoE kernel's synchronization source checks: AST reads of the
   # kernel source against the DSL's primitives, no device.
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tp8/moe/test_modeling_v2_cute_dsl_routed_moe_xc_sync.py
@@ -140,6 +146,9 @@ l0_cpu:
   - unittest/_torch/pyexecutor
   - unittest/_torch/executor/test_handle_responses_fast_path.py
   - unittest/_torch/sampler/test_stop_criteria.py
+  # Kimi K3.1 family: pytest_ignore_collect keeps only the files marked cpu_only (routing, config, the DFlash
+  # context budget, the DSA metadata and the general target's multimodal and MLP construction tests).
+  - unittest/_torch/modeling_v2/models/kimi_k31
   - unittest/test_startup.py
   - unittest/test_unified_cache.py
   - unittest/_torch/disaggregation
@@ -247,7 +256,6 @@ l0_cpu:
   # Every test in it is cpu_only, so l0_b200's unittest/_torch/kv_cache_compression entry
   # (-m "not cpu_only") runs none of them.
   - unittest/_torch/kv_cache_compression/test_quantization_for_cold_page.py
-  - unittest/_torch/ray_orchestrator/single_gpu/test_cache_transceiver_comm.py
   - unittest/_torch/speculative/hw_agnostic
   - unittest/_torch/speculative/test_device_window_sampling_layout.py
   # l0_h100 selects with -m "not cpu_only", so this entry is what runs it.
@@ -284,7 +292,6 @@ l0_cpu:
   - unittest/_torch/visual_gen/sparse_attention/sol/test_sol_predictor_kernels.py
   - unittest/_torch/visual_gen/test_attention_flashinfer.py::test_flashinfer_backend_is_registered
   - unittest/_torch/visual_gen/test_attention_integration.py
-  - unittest/_torch/visual_gen/test_attention_importable.py
   - unittest/_torch/visual_gen/test_cache_dit.py
   - unittest/_torch/visual_gen/test_cosmos3_parameter_resolver.py
   - unittest/_torch/visual_gen/test_dynamic_batching.py
@@ -304,6 +311,20 @@ l0_cpu:
   - unittest/_torch/visual_gen/test_minimax_h3_vsa.py
   - unittest/_torch/visual_gen/test_minimax_h3_tiled_vae.py
   - unittest/_torch/visual_gen/test_minimax_h3_scheduler_packing.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/test_minimax_h3_pipeline.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/fasth3/test_fasth3_pipeline.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_routing.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_dependencies.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_minimax_h3_vsa.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_skip_softmax_threshold.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_prims_selection.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/kernels/test_minimax_h3_fused_adaln.py
+  - unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_cute_fmha.py
+  - unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_flash_attention_4.py
+  - unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_flashinfer_prefill.py
+  - unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_trtllm_context_attention.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_tiled_vae.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_minimax_h3_scheduler_packing.py
   - unittest/_torch/visual_gen/test_model_loader.py
   - unittest/_torch/visual_gen/test_ltx2_transformer.py
   - unittest/_torch/visual_gen/test_cosmos3_step_precision.py
@@ -313,7 +334,9 @@ l0_cpu:
   - unittest/_torch/visual_gen/test_qwen_image_infer.py
   - unittest/_torch/visual_gen/test_qwen_image_batching.py
   - unittest/_torch/visual_gen/test_qwen_image_pipeline.py::test_forward_routes_each_cfg_request_layout
+  - unittest/_torch/visual_gen/test_native_cmake.py
   - unittest/_torch/visual_gen/test_runtime_lora.py
+  - unittest/_torch/visual_gen/test_native_loader.py
   - unittest/_torch/visual_gen/test_seacache.py
   - unittest/_torch/visual_gen/test_sleep.py
   - unittest/_torch/visual_gen/test_symm_mem_pool.py
