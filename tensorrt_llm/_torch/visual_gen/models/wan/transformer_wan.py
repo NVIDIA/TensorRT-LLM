@@ -1383,6 +1383,11 @@ class WanTransformer3DModel(BaseDiffusionModel):
             )
         return (x * (1 + scale) + shift).to(out_dtype)
 
+    @property
+    def fp8_block_fusions_planned(self) -> bool:
+        """Whether plan_fp8_fusions() enabled the static-FP8 fusions on any block."""
+        return any(isinstance(block, WanBlock) and block._fp8_block for block in self.blocks)
+
     def _ffn_residual_handoff(self, temb: torch.Tensor, batch_size: int) -> List[bool]:
         """Per block, whether it leaves its FFN residual to the next block for this temb and batch.
 

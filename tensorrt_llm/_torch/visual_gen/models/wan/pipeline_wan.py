@@ -48,6 +48,7 @@ from tensorrt_llm.logger import logger
 
 from .transformer_wan import WanTransformer3DModel
 from .vae_loader import load_wan_vae
+from .wan_vae import enable_fused_norm_silu
 
 # Supported Wan models:
 # - Wan2.1-T2V-14B: Single-stage text-to-video (14B parameters)
@@ -121,8 +122,9 @@ _WAN_TWO_TRANSFORMER_OFFLOAD_STAGES = (
         "nvidia/Wan2.2-T2V-A14B-Diffusers-NVFP4",
     ],
     # Static per-tensor FP8 checkpoints always fuse each block's GEMM bias/GELU/FP8 outputs and
-    # residual + norm + FP8 quantization, hand each FFN residual to the next block, and modulate
-    # the output head in one kernel; these are near-lossless.
+    # residual + norm + FP8 quantization, hand each FFN residual to the next block, modulate the
+    # output head in one kernel, and run each VAE RMSNorm + SiLU as one kernel; these are
+    # near-lossless.
     # enable_fp8_lossy_attention: on those fused blocks, also defer the FP8 self-attention output
     # rescale and run the cross-attention with a static-scale FP8 Q and FP8 output; both change
     # the numerics (opt-in).
@@ -416,6 +418,15 @@ class WanPipeline(BasePipeline):
         if self.transformer_2 is not None:
             if hasattr(self.transformer_2, "post_load_weights"):
                 self.transformer_2.post_load_weights()
+
+        # When a transformer runs the opted-in static-FP8 fusions, the VAE runs each RMSNorm +
+        # SiLU as one fused kernel too.
+        transformers = (self.transformer, self.transformer_2)
+        if getattr(self, "vae", None) is not None and any(
+            getattr(t, "fp8_block_fusions_planned", False) for t in transformers if t is not None
+        ):
+            flagged = enable_fused_norm_silu(self.vae)
+            logger.info(f"Wan VAE: fused RMSNorm + SiLU on {flagged} RMSNorm modules.")
 
         # Wan 2.2 TeaCache validation after both transformers' post_load_weights
         # (FP8 scales, etc.). Cache acceleration itself is enabled by the loader
