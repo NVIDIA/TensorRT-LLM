@@ -31,7 +31,7 @@ GPU's front end. No step is a same-GPU copy: some GB200 nodes run those on SMs
 even when asked to prefer copy engines
 (``cudaMemcpyFlagPreferOverlapWithCompute``), which is why NCCL's own zero-CTA
 all-gather -- it copies its local chunk that way -- still needs SMs there.
-``verify_sm_free`` proves the transport while a kernel holds every SM before
+``run_self_test`` proves the transport while a kernel holds every SM before
 TorchDist switches to it.
 
 Round protocol (sequence number ``s``; every rank runs the same rounds in the
@@ -40,13 +40,25 @@ same order):
 1. the round's writers put their bytes into parity ``s % 2`` of every rank's
    buffer (one multicast copy, or one copy per peer);
 2. every rank puts ``s`` into its sequence word on every rank;
-3. every rank's stream waits until every peer's sequence word reaches ``s``;
+3. every rank's stream waits until every peer's sequence word reaches ``s``,
+   then flushes the remote writes that reached the device before
+   (``CU_STREAM_WAIT_VALUE_FLUSH``): the device may reorder remote writes
+   internally, so without the flush a reader could see a peer's sequence word
+   and still read that peer's previous payload. A device that cannot flush
+   refuses the transport (``local_problem``);
 4. the readers copy the parity back to the host.
 
 A writer's round-``s`` put is ordered after its stream's round-``s - 1`` waits,
 so every reader had put ``s - 1`` -- and, in its own stream order before that,
 finished reading round ``s - 2``, the previous user of the same parity: no put
 overwrites bytes a peer has not read.
+
+The host side never waits on a round of the call it is issuing unless it reads
+that round: the host buffers are pinned (a pageable copy can synchronize the
+host with the stream, and so with peers that have not entered the call), and
+each call's sequence words get slots of their own (``_begin_call``), so no slot
+is reused inside a call. A broadcast root therefore returns without waiting for
+any peer.
 """
 
 import time
@@ -54,22 +66,37 @@ from typing import Callable, List, Optional, Sequence, Tuple
 
 import torch
 
-from tensorrt_llm._utils import maybe_pin_memory
+from tensorrt_llm._utils import prefer_pinned
 
 # Per-rank bytes one all-gather round carries (a broadcast round carries
 # ``size * SM_FREE_CHUNK_BYTES``); larger payloads take more rounds. A group of
 # size W maps 2 * W of these plus its sequence words.
 SM_FREE_CHUNK_BYTES = 1 << 18
 
-# Sequence values a call can stage without a host synchronization in between.
-_SEQ_RING = 256
-
 # A round that needs no SM finishes in about a millisecond; the bound only has
 # to separate that from "waits for an SM", plus first-call setup.
 SELF_TEST_TIMEOUT_S = 5.0
 # After the saturating kernel is released every round must finish; past this
-# bound the transport is unusable and initialization fails loudly.
+# bound the rank's vote stream is wedged.
 SELF_TEST_DRAIN_TIMEOUT_S = 60.0
+
+# What a self-test pass ended with on one rank (see ``run_self_test``).
+SELF_TEST_OK = "ok"
+# The pass failed and this rank's vote stream drained: it can fall back.
+SELF_TEST_FAILED = "failed"
+# The vote stream did not drain: rounds queued there wait for sequence words
+# that never come, so no rank can leave the transport safely.
+SELF_TEST_WEDGED = "wedged"
+
+# Rounds of one self-test pass per vote group: words, payload, broadcast.
+_SELF_TEST_ROUNDS = 3
+
+
+def _pinned(numel: int, dtype: torch.dtype) -> torch.Tensor:
+    # Persistent, written in place by later calls (possibly outside inference
+    # mode): never inference tensors.
+    with torch.inference_mode(False):
+        return torch.zeros(numel, dtype=dtype, pin_memory=True)
 
 
 class _CudaFabric:
@@ -78,9 +105,11 @@ class _CudaFabric:
     ``put`` / ``put_word`` copy pinned host bytes to an offset of every rank's
     buffer (through the multicast mapping when the group has one),
     ``wait_words`` makes the current stream wait until every peer's sequence
-    word reaches a value, and ``read`` copies a range of this rank's buffer to
-    pinned host memory. All are enqueued on the current stream; ``sync`` waits
-    for it and ``fence`` records an event on it.
+    word reaches a value (and flushes the remote writes before it), and
+    ``read`` copies a range of this rank's buffer to pinned host memory. All
+    are enqueued on the current stream; ``sync`` waits for it and ``fence``
+    records an event on it. ``host_buffer`` allocates the pinned host memory
+    the copies use.
 
     Built in two steps: ``__init__`` allocates on this rank only, ``connect``
     maps the peers' buffers (collective over the group), so a caller can agree
@@ -97,7 +126,12 @@ class _CudaFabric:
         self._cudart = cudart
         self._h2d = cudart.cudaMemcpyKind.cudaMemcpyHostToDevice
         self._d2h = cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost
-        self._geq = driver.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_GEQ
+        flags = driver.CUstreamWaitValue_flags
+        # GEQ, then a flush of the remote writes that reached the device
+        # before the wait was satisfied: the payload put ahead of the word.
+        self._wait_flags = int(flags.CU_STREAM_WAIT_VALUE_GEQ) | int(
+            flags.CU_STREAM_WAIT_VALUE_FLUSH
+        )
         self.device = device
         self.size = pg.size()
         self.rank = pg.rank()
@@ -126,21 +160,38 @@ class _CudaFabric:
     @staticmethod
     def local_problem(device: torch.device) -> Optional[str]:
         """Why this rank cannot run the fabric (checked before any collective step)."""
+        if not prefer_pinned():
+            # Confidential compute: nothing is pinned, and a pageable copy can
+            # hold the host until the stream -- and so the peers -- reach it.
+            return "no pinned host memory (confidential compute)"
         try:
             import torch.distributed._symmetric_memory  # noqa: F401
             from cuda.bindings import driver
         except ImportError as e:
             return f"cannot import {e.name}"
+        success = driver.CUresult.CUDA_SUCCESS
         error, cu_device = driver.cuDeviceGet(device.index)
-        supported = 0
-        if error == driver.CUresult.CUDA_SUCCESS:
-            error, supported = driver.cuDeviceGetAttribute(
-                driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS,
-                cu_device,
-            )
-        if error != driver.CUresult.CUDA_SUCCESS or not supported:
-            return "no 64-bit CUDA stream memory operations"
+        if error != success:
+            return f"cuDeviceGet failed: {error!r}"
+        attribute = driver.CUdevice_attribute
+        for attr, missing in (
+            (
+                attribute.CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS,
+                "no 64-bit CUDA stream memory operations",
+            ),
+            (
+                attribute.CU_DEVICE_ATTRIBUTE_CAN_FLUSH_REMOTE_WRITES,
+                "the device cannot flush remote writes (CU_STREAM_WAIT_VALUE_FLUSH)",
+            ),
+        ):
+            error, supported = driver.cuDeviceGetAttribute(attr, cu_device)
+            if error != success or not supported:
+                return missing
         return None
+
+    @staticmethod
+    def host_buffer(numel: int, dtype: torch.dtype) -> torch.Tensor:
+        return _pinned(numel, dtype)
 
     @property
     def multicast(self) -> bool:
@@ -168,7 +219,9 @@ class _CudaFabric:
         stream = self._stream()
         base = self._ptrs[self.rank] + offset
         for peer in self._peers:
-            (error,) = self._driver.cuStreamWaitValue64(stream, base + 8 * peer, value, self._geq)
+            (error,) = self._driver.cuStreamWaitValue64(
+                stream, base + 8 * peer, value, self._wait_flags
+            )
             if error != self._driver.CUresult.CUDA_SUCCESS:
                 raise RuntimeError(f"cuStreamWaitValue64 failed: {error!r}")
 
@@ -182,6 +235,18 @@ class _CudaFabric:
         event = torch.cuda.Event()
         event.record()
         return event
+
+
+def _test_word(seq: int, rank: int) -> int:
+    """The self-test word ``rank`` sends in round ``seq``: never 0, distinct per pair."""
+    return (seq << 20) | (rank + 1)
+
+
+def _test_bytes(nbytes: int, seq: int, rank: int, kind: int) -> torch.Tensor:
+    """The self-test bytes ``rank`` sends in round ``seq``: distinct per round, writer
+    and kind of round, so a stale or misplaced round cannot read back as this one."""
+    index = torch.arange(nbytes, dtype=torch.int64)
+    return ((index * 131 + seq * 7919 + rank * 104729 + kind * 31) % 251).to(torch.uint8)
 
 
 class SmFreeVoteStaging:
@@ -203,13 +268,16 @@ class SmFreeVoteStaging:
         self._words = -(-8 * self.size // 128) * 128
         nbytes = self._words + 2 * self.size * chunk_bytes
         self._fabric = fabric if fabric is not None else _CudaFabric(pg, device, nbytes)
-        with torch.inference_mode(False):
-            self._src = maybe_pin_memory(torch.zeros(self.size * chunk_bytes, dtype=torch.uint8))
-            self._seq_ring = maybe_pin_memory(torch.zeros(_SEQ_RING, dtype=torch.int64))
-            self._out = maybe_pin_memory(torch.zeros(self.size * chunk_bytes, dtype=torch.uint8))
+        host = self._fabric.host_buffer
+        self._src = host(self.size * chunk_bytes, torch.uint8)
+        self._out = host(self.size * chunk_bytes, torch.uint8)
+        # The sequence value of each round of the current call (_begin_call).
+        self._seq_slots = host(8, torch.int64)
+        self._slot = 0
         self._root_staging = None
         self._seq = 0
         self._pending = None  # fence over copies out of the host buffers
+        self._test = None  # self-test buffers, between self_test_begin and self_test_end
 
     @staticmethod
     def local_problem(device: torch.device) -> Optional[str]:
@@ -230,19 +298,37 @@ class SmFreeVoteStaging:
             self._pending.synchronize()
             self._pending = None
 
+    def _begin_call(self, rounds: int) -> None:
+        """Start a call of ``rounds`` rounds; its sequence words get slots of their own.
+
+        Once ``_host_buffers_free`` returns, every earlier call's copies out of
+        the host buffers have finished (a call either synchronized or left the
+        fence it passes), so the slots can be rewritten or regrown here and the
+        call never waits on one of its own rounds to reuse a slot.
+        """
+        self._host_buffers_free()
+        self._slot = 0
+        self._ensure_slots(rounds)
+
+    def _ensure_slots(self, rounds: int) -> None:
+        # Only while no copy out of the slots is pending (see _begin_call).
+        if rounds > self._seq_slots.numel():
+            grown = max(rounds, 2 * self._seq_slots.numel())
+            self._seq_slots = self._fabric.host_buffer(grown, torch.int64)
+
     def _round(self, nbytes: int, put_offset: Optional[int], src: int) -> int:
         """Enqueue one round; returns the offset of its parity."""
+        slot = self._slot
+        if slot >= self._seq_slots.numel():
+            raise RuntimeError("SmFreeVoteStaging: a call issued more rounds than it reserved")
+        self._slot += 1
         self._seq += 1
         seq = self._seq
-        if seq % _SEQ_RING == 0:
-            # The ring is about to wrap inside one call: drain it first.
-            self._fabric.sync()
         parity = self._words + (seq & 1) * self.size * self.chunk
         if put_offset is not None and nbytes:
             self._fabric.put(parity + put_offset, src, nbytes)
-        slot = seq % _SEQ_RING
-        self._seq_ring[slot] = seq
-        self._fabric.put_word(8 * self.rank, self._seq_ring.data_ptr() + 8 * slot, 8)
+        self._seq_slots[slot] = seq
+        self._fabric.put_word(8 * self.rank, self._seq_slots.data_ptr() + 8 * slot, 8)
         self._fabric.wait_words(0, seq)
         return parity
 
@@ -251,7 +337,7 @@ class SmFreeVoteStaging:
 
         ``dtype`` is int64 or float64: the wire is the same 8 bytes.
         """
-        self._host_buffers_free()
+        self._begin_call(1)
         self._src[:8].view(dtype)[0] = value
         parity = self._round(8, 8 * self.rank, self._src.data_ptr())
         self._fabric.read(self._out.data_ptr(), parity, 8 * self.size)
@@ -278,6 +364,7 @@ class SmFreeVoteStaging:
         """
         world, chunk = self.size, self.chunk
         out = torch.empty((world, max_size), dtype=torch.uint8) if read_back else None
+        self._begin_call(-(-max_size // chunk))
         for offset in range(0, max_size, chunk):
             n = min(chunk, max_size - offset)
             mine = max(0, min(n, local_size - offset))
@@ -296,68 +383,159 @@ class SmFreeVoteStaging:
                 out[self.rank, offset : offset + mine] = local[offset : offset + mine]
         return None if out is None else out.view(-1)
 
-    def broadcast_bytes(self, data: Optional[bytes], root: int) -> Optional[bytes]:
-        """Broadcast ``data`` from group rank ``root``; returns it on the others.
+    def broadcast_bytes(
+        self, data: Optional[bytes], root: int, header: Sequence[int] = ()
+    ) -> Optional[Tuple[List[int], bytes]]:
+        """Broadcast ``data`` and the int64 ``header`` from group rank ``root``.
 
-        The root passes its bytes and gets None back. It stages them in pinned
-        memory and enqueues every round without waiting for them (the rounds'
-        waits run on its stream), so it never holds its host on the call it is
-        issuing; the next call's first host write passes a fence over those
-        copies, so the root runs at most one call ahead of the slowest peer.
+        ``header`` holds the root's values; the other ranks pass any sequence
+        of the same length (the length is part of the call, like the size
+        word's width on the NCCL path). The first round carries the byte count
+        and the header, so a call without bytes is a single round. The root
+        passes its bytes and gets None back; the others pass None and get
+        ``(root's header, bytes)``.
+
+        The root stages its bytes in pinned memory and enqueues every round
+        without waiting for them (the rounds' waits run on its stream), so it
+        never holds its host on the call it is issuing; the next call's first
+        host write passes a fence over those copies, so the root runs at most
+        one call ahead of the slowest peer.
         """
-        is_root = self.rank == root
-        self._host_buffers_free()
-        staging = None
-        nbytes = len(data) if is_root else 0  # non-roots learn it in the first round
-        if is_root:
-            self._src[:8].view(torch.int64)[0] = nbytes
+        width = 8 * (1 + len(header))
+        per_round = self.size * self.chunk
+        if width > per_round:
+            raise ValueError(f"a {len(header)}-word header does not fit one round")
+        if self.rank == root:
+            nbytes = len(data)
+            self._begin_call(1 + -(-nbytes // per_round))
+            head = self._src[:width].view(torch.int64)
+            head[0] = nbytes
+            if header:
+                head[1:] = torch.as_tensor([int(v) for v in header], dtype=torch.int64)
             staging = self._root_staging
             if nbytes and (staging is None or staging.numel() < nbytes):
-                with torch.inference_mode(False):
-                    staging = maybe_pin_memory(torch.empty(nbytes, dtype=torch.uint8))
+                staging = self._fabric.host_buffer(nbytes, torch.uint8)
                 self._root_staging = staging
             if nbytes:
                 staging[:nbytes].numpy()[:] = memoryview(data)
-        size_parity = self._round(8, 8 * root if is_root else None, self._src.data_ptr())
-        if not is_root:
-            self._fabric.read(self._out.data_ptr(), size_parity + 8 * root, 8)
-            self._fabric.sync()
-            nbytes = int(self._out[:8].view(torch.int64)[0])
-        per_round = self.size * self.chunk
-        received = None if is_root else bytearray(nbytes)
-        for offset in range(0, nbytes, per_round):
-            n = min(per_round, nbytes - offset)
-            src = staging.data_ptr() + offset if is_root else 0
-            parity = self._round(n, 0 if is_root else None, src)
-            if not is_root:
-                self._fabric.read(self._out.data_ptr(), parity, n)
-                self._fabric.sync()
-                received[offset : offset + n] = self._out[:n].numpy().tobytes()
-        if is_root:
+            self._round(width, 0, self._src.data_ptr())
+            for offset in range(0, nbytes, per_round):
+                n = min(per_round, nbytes - offset)
+                self._round(n, 0, staging.data_ptr() + offset)
             self._pending = self._fabric.fence()
             return None
-        return bytes(received)
+        self._begin_call(1)
+        parity = self._round(width, None, 0)
+        self._fabric.read(self._out.data_ptr(), parity, width)
+        self._fabric.sync()
+        head = self._out[:width].view(torch.int64).tolist()
+        nbytes = head[0]
+        # The first round's copies are done (synchronized above): the slots can grow.
+        self._ensure_slots(1 + -(-nbytes // per_round))
+        received = bytearray(nbytes)
+        for offset in range(0, nbytes, per_round):
+            n = min(per_round, nbytes - offset)
+            parity = self._round(n, None, 0)
+            self._fabric.read(self._out.data_ptr(), parity, n)
+            self._fabric.sync()
+            received[offset : offset + n] = self._out[:n].numpy().tobytes()
+        return head[1:], bytes(received)
+
+    # ---- self-test (driven by run_self_test) ----
+
+    def self_test_begin(self) -> None:
+        """Start a self-test pass: reserve its rounds and allocate its buffers.
+
+        The previous pass must have drained. Rank-local: a failure here is
+        agreed on before any round is issued.
+        """
+        world, chunk = self.size, self.chunk
+        self._begin_call(_SELF_TEST_ROUNDS)
+        if self._test is None:
+            host = self._fabric.host_buffer
+            self._test = {
+                "words_src": host(1, torch.int64),
+                "words_out": host(world, torch.int64),
+                "payload_src": host(chunk, torch.uint8),
+                "payload_out": host(world * chunk, torch.uint8),
+                "bcast": host(world * chunk, torch.uint8),  # root: source, others: read-back
+                "release": host(1, torch.int64),
+            }
+        self._test["seq"] = {}
+        self._test["end"] = self._seq + _SELF_TEST_ROUNDS
 
     def self_test_rounds(self) -> List[Callable[[], None]]:
-        """Every kind of round this transport issues, without host synchronization."""
-        world, chunk = self.size, self.chunk
-        src = self._src.data_ptr()
+        """Every kind of round this transport issues, without host synchronization.
+
+        Issued between ``self_test_begin`` and ``self_test_problem``. Every rank
+        sends values distinct per round and writer, and every round reads back
+        into a buffer of its own, checked once the stream has drained.
+        """
+        world, chunk, rank = self.size, self.chunk, self.rank
+        test = self._test
 
         def words():
-            parity = self._round(8, 8 * self.rank, src)
-            self._fabric.read(self._out.data_ptr(), parity, 8 * world)
+            seq = self._seq + 1
+            test["words_src"][0] = _test_word(seq, rank)
+            parity = self._round(8, 8 * rank, test["words_src"].data_ptr())
+            self._fabric.read(test["words_out"].data_ptr(), parity, 8 * world)
+            test["seq"]["words"] = seq
 
         def payload():
-            parity = self._round(chunk, self.rank * chunk, src)
-            self._fabric.read(self._out.data_ptr(), parity, world * chunk)
+            seq = self._seq + 1
+            test["payload_src"].copy_(_test_bytes(chunk, seq, rank, 1))
+            parity = self._round(chunk, rank * chunk, test["payload_src"].data_ptr())
+            self._fabric.read(test["payload_out"].data_ptr(), parity, world * chunk)
+            test["seq"]["payload"] = seq
 
         def broadcast():
-            # The root's bytes come from the host buffer it owns: world * chunk.
-            parity = self._round(world * chunk, 0 if self.rank == 0 else None, src)
-            if self.rank:
-                self._fabric.read(self._out.data_ptr(), parity, world * chunk)
+            # Root 0 sends a full round (world * chunk bytes) to every rank.
+            seq = self._seq + 1
+            if rank == 0:
+                test["bcast"].copy_(_test_bytes(world * chunk, seq, 0, 2))
+                self._round(world * chunk, 0, test["bcast"].data_ptr())
+            else:
+                parity = self._round(world * chunk, None, 0)
+                self._fabric.read(test["bcast"].data_ptr(), parity, world * chunk)
+            test["seq"]["broadcast"] = seq
 
         return [words, payload, broadcast]
+
+    def self_test_release_peers(self) -> None:
+        """After this rank failed to issue a pass: put the pass's last sequence
+        value into its word on every rank, so the peers' waits (GEQ) finish and
+        the world can agree on a fallback. The bytes of the rounds this rank did
+        not put stay stale, which the peers' ``self_test_problem`` reports.
+        Raises if the put cannot be enqueued."""
+        self._test["release"][0] = self._test["end"]
+        self._fabric.put_word(8 * self.rank, self._test["release"].data_ptr(), 8)
+
+    def self_test_problem(self) -> Optional[str]:
+        """What the last pass read back wrong on this rank, or None (after it drained)."""
+        test, world, chunk = self._test, self.size, self.chunk
+        seqs = test["seq"]
+        if len(seqs) != _SELF_TEST_ROUNDS:
+            return "not every round was issued"
+        for peer in range(world):
+            if peer == self.rank:
+                continue  # unicast puts skip this rank
+            got, sent = int(test["words_out"][peer]), _test_word(seqs["words"], peer)
+            if got != sent:
+                return (
+                    f"round {seqs['words']}: rank {peer}'s word reads {got:#x}, it sent {sent:#x}"
+                )
+            got_bytes = test["payload_out"][peer * chunk : (peer + 1) * chunk]
+            if not torch.equal(got_bytes, _test_bytes(chunk, seqs["payload"], peer, 1)):
+                return f"round {seqs['payload']}: rank {peer}'s payload reads back wrong"
+        if self.rank != 0 and not torch.equal(
+            test["bcast"], _test_bytes(world * chunk, seqs["broadcast"], 0, 2)
+        ):
+            return f"round {seqs['broadcast']}: rank 0's broadcast reads back wrong"
+        return None
+
+    def self_test_end(self) -> None:
+        """Free the self-test buffers (only once no copy can still touch them)."""
+        self._test = None
 
 
 class SmSaturator:
@@ -380,8 +558,8 @@ class SmSaturator:
             self.flag = torch.ones(1, dtype=torch.int32, device=device)
             self.resident = torch.zeros(self.grid, dtype=torch.int32, device=device)
             # Copy-engine transfers either way; pinned only makes them async.
-            self.one_host = maybe_pin_memory(torch.ones(1, dtype=torch.int32))
-            self.resident_host = maybe_pin_memory(torch.zeros(self.grid, dtype=torch.int32))
+            self.one_host = torch.ones(1, dtype=torch.int32, pin_memory=True)
+            self.resident_host = torch.zeros(self.grid, dtype=torch.int32, pin_memory=True)
         self.spin_stream = torch.cuda.Stream(device)
         # The release must never queue behind work that needs an SM: a
         # high-priority stream comes from a separate pool, so it cannot be the
@@ -437,75 +615,164 @@ def _spin_kernel():
     return spin
 
 
-def drain(
-    stream: torch.cuda.Stream, what: str, timeout_s: float = SELF_TEST_DRAIN_TIMEOUT_S
-) -> None:
-    """Wait for ``stream`` with a bound: a vote round that never completes would
-    otherwise leave the caller (and every later device-wide sync) blocked."""
-    with torch.cuda.stream(stream):
-        done = torch.cuda.Event()
-        done.record()
+class StreamOps:
+    """The vote stream as the self-test drives it (a fake stands in for it in
+    the CPU tests): issue rounds on it, and mark a point to wait for."""
+
+    def __init__(self, stream: torch.cuda.Stream):
+        self._stream = stream
+
+    def issuing(self):
+        return torch.cuda.stream(self._stream)
+
+    def mark(self):
+        """An event recorded after everything enqueued so far (``query()``)."""
+        with torch.cuda.stream(self._stream):
+            event = torch.cuda.Event()
+            event.record()
+        return event
+
+
+def _reached(event, timeout_s: float) -> bool:
     deadline = time.monotonic() + timeout_s
-    while not done.query():
+    while not event.query():
         if time.monotonic() > deadline:
-            raise RuntimeError(f"TorchDist: {what} did not finish within {timeout_s:.0f} s")
-        time.sleep(0.001)
+            return False
+        time.sleep(0.0005)
+    return True
 
 
-def verify_sm_free(
-    rounds: Sequence[Callable[[], None]],
-    stream: torch.cuda.Stream,
-    saturator: SmSaturator,
-    world_barrier: Callable[[], None],
-) -> Tuple[bool, str]:
-    """Run ``rounds`` on ``stream`` while ``saturator`` holds every SM.
+def _self_test_pass(
+    stagings: Sequence[SmFreeVoteStaging],
+    stream: StreamOps,
+    gather: Callable[[object], List[object]],
+    saturator: Optional[SmSaturator],
+) -> Tuple[str, str]:
+    """One pass on this rank: ``(outcome, what this rank saw)``.
 
-    Returns whether they finished while the SMs were held, and what this rank
-    saw. Collective: every rank of the world calls it with the same rounds.
-    ``world_barrier`` must not use the GPU (it runs while the SMs are held).
-    Raises if the rounds do not finish even after the SMs are released: the
-    vote transport would be unusable.
+    Collective over the world (``gather``). Rank-local failures before the
+    first round are agreed on, so a rank that cannot run the pass issues
+    nothing and no peer waits on it; a rank that fails while issuing puts the
+    pass's last sequence words, so its peers' waits still finish. Only a
+    stream that does not drain even then is reported as wedged.
     """
-    device = saturator.device
-    # torch hands streams out of a 32-entry round-robin pool: a spinning grid
-    # on the vote stream itself would hold the rounds back.
-    while saturator.spin_stream.cuda_stream == stream.cuda_stream:
-        saturator.spin_stream = torch.cuda.Stream(device)
+    problem, started, released = None, False, True
+    resident, finished, elapsed_ms, done = 0, True, 0.0, None
     try:
-        resident = saturator.saturate()
-        world_barrier()  # every rank holds its SMs before any round is issued
-        t0 = time.monotonic()
-        with torch.cuda.stream(stream):
-            for issue in rounds:
-                issue()
-            done = torch.cuda.Event()
-            done.record()
-        finished = False
-        deadline = t0 + SELF_TEST_TIMEOUT_S
-        while time.monotonic() < deadline:
-            if done.query():
-                finished = True
-                break
-            time.sleep(0.0005)
-        elapsed_ms = (time.monotonic() - t0) * 1e3
+        for staging in stagings:
+            staging.self_test_begin()
+    except Exception as e:  # noqa: BLE001 -- e.g. a pinned allocation; reported
+        problem = f"cannot set up the self-test: {e!r}"
+    try:
+        if problem is None and saturator is not None:
+            try:
+                resident = saturator.saturate()
+            except Exception as e:  # noqa: BLE001 -- a kernel launch failure
+                problem = f"cannot launch the saturating kernel: {e!r}"
+        # Agree before any round is issued (saturated: once every rank holds
+        # its SMs, or failed to).
+        started = all(gather(problem is None))
+        if started:
+            t0 = time.monotonic()
+            try:
+                with stream.issuing():
+                    for staging in stagings:
+                        for issue in staging.self_test_rounds():
+                            issue()
+            except Exception as e:  # noqa: BLE001 -- CUDA errors surface as RuntimeError
+                problem = f"issuing a round failed: {e!r}"
+                try:
+                    with stream.issuing():
+                        for staging in stagings:
+                            staging.self_test_release_peers()
+                except Exception as release_error:  # noqa: BLE001
+                    problem += f"; releasing the peers failed: {release_error!r}"
+            try:
+                done = stream.mark()
+            except Exception as e:  # noqa: BLE001 -- the stream cannot be waited for
+                problem = f"{problem + '; ' if problem else ''}cannot mark the vote stream: {e!r}"
+            if done is not None and saturator is not None:
+                finished = _reached(done, SELF_TEST_TIMEOUT_S)
+                elapsed_ms = (time.monotonic() - t0) * 1e3
+        elif problem is None:
+            problem = "another rank could not start the self-test"
     finally:
-        # On every exit: a grid left spinning wedges the GPU for good.
-        saturator.release()
-    deadline = time.monotonic() + SELF_TEST_DRAIN_TIMEOUT_S
-    while not done.query():
-        if time.monotonic() > deadline:
-            raise RuntimeError(
-                "TorchDist: the SM-free vote self-test did not finish within "
-                f"{SELF_TEST_DRAIN_TIMEOUT_S:.0f} s after the SMs were released"
-            )
-        time.sleep(0.001)
-    torch.cuda.synchronize(device)
+        if saturator is not None:
+            try:
+                saturator.release()  # on every exit: a spinning grid wedges the GPU
+            except Exception as e:  # noqa: BLE001 -- reported as wedged below
+                released = False
+                problem = f"{problem + '; ' if problem else ''}cannot release the saturating kernel: {e!r}"
+    if not released:
+        return SELF_TEST_WEDGED, problem
+    if not started:
+        return SELF_TEST_FAILED, problem
+    if done is None or not _reached(done, SELF_TEST_DRAIN_TIMEOUT_S):
+        return SELF_TEST_WEDGED, (
+            f"{problem + '; ' if problem else ''}the vote stream did not drain within "
+            f"{SELF_TEST_DRAIN_TIMEOUT_S:.0f} s"
+        )
+    if problem is not None:
+        return SELF_TEST_FAILED, problem
+    for staging in stagings:
+        wrong = staging.self_test_problem()
+        if wrong is not None:
+            return SELF_TEST_FAILED, f"wrong bytes read back: {wrong}"
+    if saturator is None:
+        return SELF_TEST_OK, "finished"
     held = f"{resident}/{saturator.grid} spinning programs resident"
     if resident != saturator.grid:
-        return False, f"could not hold every SM ({held})"
+        return SELF_TEST_FAILED, f"could not hold every SM ({held})"
     if not finished:
-        return False, f"not finished within {SELF_TEST_TIMEOUT_S:.0f} s while {held}"
-    return True, f"finished in {elapsed_ms:.1f} ms while {held}"
+        return SELF_TEST_FAILED, f"not finished within {SELF_TEST_TIMEOUT_S:.0f} s while {held}"
+    return SELF_TEST_OK, f"finished in {elapsed_ms:.1f} ms while {held}"
+
+
+def run_self_test(
+    stagings: Sequence[SmFreeVoteStaging],
+    stream: StreamOps,
+    gather: Callable[[object], List[object]],
+    saturator: SmSaturator,
+) -> Tuple[bool, str]:
+    """Prove the transport on every vote group before votes move onto it.
+
+    Two passes of every kind of round: one with the SMs free (lazy setup is not
+    under test), then one while ``saturator`` holds every SM. A pass succeeds
+    on a rank when its rounds finish (while the SMs are held) and read back
+    exactly what every peer sent.
+
+    Collective over the world: every rank calls it with its groups in the same
+    order, and ``gather(value)`` returns every rank's value without using the
+    GPU (it runs while the SMs are held). After each pass the ranks agree on
+    the outcome, so every rank returns the same verdict: ``(True, detail)``
+    when the transport is proven, ``(False, why)`` when the world can keep its
+    votes off it. Raises RuntimeError on every rank when any rank's vote stream
+    did not drain: its queued waits never finish, so no rank can fall back.
+    The self-test buffers are freed only when every stream drained.
+    """
+    detail = ""
+    for saturated in (False, True):
+        outcome, detail = _self_test_pass(
+            stagings, stream, gather, saturator if saturated else None
+        )
+        outcomes: List[Tuple[str, str]] = gather((outcome, detail))
+        stuck = [r for r, (o, _) in enumerate(outcomes) if o == SELF_TEST_WEDGED]
+        if stuck:
+            raise RuntimeError(
+                f"TorchDist: the SM-free vote self-test left the vote stream of rank(s) {stuck} "
+                f"unable to drain ({outcomes[stuck[0]][1]}); no rank can fall back to the CPU "
+                f"votes, so initialization stops on every rank (this rank: {detail})"
+            )
+        failed = [r for r, (o, _) in enumerate(outcomes) if o != SELF_TEST_OK]
+        if failed:
+            for staging in stagings:
+                staging.self_test_end()
+            if outcome != SELF_TEST_OK:
+                return False, detail
+            return False, f"rank {failed[0]}: {outcomes[failed[0]][1]}"
+    for staging in stagings:
+        staging.self_test_end()
+    return True, detail
 
 
 def host_reduce(values: List[float], op_name: str) -> float:

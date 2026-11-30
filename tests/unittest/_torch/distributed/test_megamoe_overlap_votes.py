@@ -21,9 +21,19 @@ pytestmark = pytest.mark.cpu_only
 ENV = creator.CUDA_OBJECT_COLLECTIVES_ENV_VAR
 
 
-def _args(backend: str = "MEGAMOE_CUTEDSL", disable_overlap_scheduler: bool = False):
+def _args(
+    backend: str = "MEGAMOE_CUTEDSL",
+    disable_overlap_scheduler: bool = False,
+    tactic=None,
+    draft_backend=None,
+    draft_tactic=None,
+):
+    spec = None
+    if draft_backend is not None or draft_tactic is not None:
+        spec = SimpleNamespace(moe_backend=draft_backend, moe_tactic=draft_tactic)
     return SimpleNamespace(
-        moe_config=SimpleNamespace(backend=backend),
+        moe_config=SimpleNamespace(backend=backend, tactic=tactic),
+        speculative_config=spec,
         disable_overlap_scheduler=disable_overlap_scheduler,
     )
 
@@ -73,6 +83,38 @@ def test_megamoe_with_overlap_under_ray_votes_on_copy_engines(ray, backend):
     creator._keep_votes_off_sms_for_megamoe_overlap(_args(backend), dist)
     assert dist.calls == ["use_sm_free"]
     assert dist.cuda_object_collectives_enabled
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        # A tactic leaves backend at AUTO; mega_moe resolves to a MegaMoE family on NVFP4 and
+        # MXFP4 checkpoints, and a technique segment shared with MegaMoE may too.
+        _args("AUTO", tactic="mega_moe"),
+        _args("AUTO", tactic="cutedsl"),
+        # Drafts and embedded MTP layers select their own MoE.
+        _args("AUTO", draft_tactic="mega_moe"),
+        _args("AUTO", draft_backend="MEGAMOE_DEEPGEMM"),
+    ],
+    ids=["tactic", "tactic_segment", "draft_tactic", "draft_backend"],
+)
+def test_a_megamoe_tactic_or_draft_votes_on_copy_engines(ray, args):
+    dist = _Dist()
+    creator._keep_votes_off_sms_for_megamoe_overlap(args, dist)
+    assert dist.calls == ["use_sm_free"]
+
+
+def test_a_tactic_that_matches_no_megamoe_implementation_keeps_its_votes(ray):
+    dist = _Dist()
+    creator._keep_votes_off_sms_for_megamoe_overlap(_args("AUTO", tactic="grouped_gemm"), dist)
+    assert dist.calls == []
+
+
+def test_the_refusal_names_the_setting_that_selects_megamoe(ray):
+    ray.setenv(ENV, "1")
+    dist = _Dist(sm_free=False)
+    with pytest.raises(ValueError, match=r"moe_config.tactic='mega_moe' with the overlap"):
+        creator._keep_votes_off_sms_for_megamoe_overlap(_args("AUTO", tactic="mega_moe"), dist)
 
 
 @pytest.mark.parametrize("requested", [None, "1"])

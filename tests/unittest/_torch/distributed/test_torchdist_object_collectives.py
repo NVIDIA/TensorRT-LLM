@@ -404,3 +404,41 @@ def test_pinned_staging_grows_and_is_reused(td, world):
     assert td._cuda_obj_staging[pg]["size_in"] is size_in
     assert td._cuda_obj_staging[pg]["size_out"] is size_out
     assert size_out.numel() == pg.size()
+
+
+def test_staging_allocated_in_inference_mode_is_written_outside_it(td, world):
+    """The first object collective can come from a forward, inside inference mode, and the
+    staging it allocates outlives the call: the size exchange, a pinned CPU-tensor buffer grown
+    for a new width, and a header-wide broadcast size word. Later calls write them in place
+    outside inference mode, which an inference tensor refuses."""
+    rank, world_size, _ = world
+    tp_pg, world_pg = td._cuda_obj_pg("tp"), td._cuda_obj_pg("world")
+    torch.cuda.synchronize()  # no copy of an earlier call still reads the dropped buffers
+    with td._cuda_obj_guard():
+        for pg in (tp_pg, world_pg):
+            td._cuda_obj_staging.pop(pg, None)  # allocate afresh below
+    width = 37  # grows the int32 pinned buffer from nothing
+    header = [11, -1] if rank == 0 else [0, -1]
+
+    def calls():
+        assert td.tp_allgather({"vote": rank}) == [{"vote": r} for r in range(world_size)]
+        rows = td.tp_allgather(torch.arange(width, dtype=torch.int32) + rank)
+        assert [row.tolist() for row in rows] == [
+            (torch.arange(width, dtype=torch.int32) + r).tolist() for r in range(world_size)
+        ]
+        assert td.broadcast_or_none_with_header(None, header, root=0) == ([11, -1], None)
+
+    with torch.inference_mode():
+        calls()
+    tp_staging, world_staging = td._cuda_obj_staging[tp_pg], td._cuda_obj_staging[world_pg]
+    buffers = [
+        tp_staging["size_in"],
+        tp_staging["size_out"],
+        tp_staging["pinned_size"],
+        tp_staging["pinned"][torch.int32],
+        *world_staging[("bcast_header", 3)],
+    ]
+    assert not [t for t in buffers if t.is_inference()]
+    calls()  # the same buffers, written in place outside inference mode
+    assert tp_staging["pinned"][torch.int32] is buffers[3]
+    assert list(world_staging[("bcast_header", 3)]) == buffers[4:]

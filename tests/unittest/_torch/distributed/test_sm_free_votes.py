@@ -8,7 +8,8 @@ or peer by peer, and sequence-word waits block on a condition. In the asynchrono
 rank's operations run in order on a worker thread of their own, a little late, and read their
 source bytes only when they run -- like copies on a CUDA stream -- so a missing ``sync`` or fence
 before the host rewrites a buffer shows up as a corrupted vote. That checks how payloads are cut
-into rounds, where every rank's bytes land, what each rank reads back, and the TorchDist object
+into rounds, where every rank's bytes land, what each rank reads back, the self-test's verdicts
+(stale bytes, a rank failing mid-pass, a stream that cannot drain), and the TorchDist object
 collectives built on top.
 """
 
@@ -38,6 +39,10 @@ class _Event:
         pass
 
 
+class _Aborted(RuntimeError):
+    pass
+
+
 class _SharedFabric:
     """Every rank's symmetric buffer in host memory, shared by the rank threads."""
 
@@ -47,14 +52,29 @@ class _SharedFabric:
         self.bufs = [torch.zeros(nbytes, dtype=torch.uint8) for _ in range(world)]
         self.cond = threading.Condition()
         self.log = [[] for _ in range(world)]
+        self.aborted = False
+
+    def abort(self) -> None:
+        """Fail every pending and later wait, so stuck workers and rank threads finish."""
+        with self.cond:
+            self.aborted = True
+            self.cond.notify_all()
 
 
 class _ThreadEvent:
-    def __init__(self, event: threading.Event):
+    def __init__(self, event: threading.Event, shared: _SharedFabric):
         self._event = event
+        self._shared = shared
 
     def synchronize(self):
-        assert self._event.wait(timeout=60), "fence never reached"
+        deadline = time.monotonic() + 60
+        while not self._event.wait(timeout=0.05):
+            if self._shared.aborted:
+                raise _Aborted("fabric aborted")
+            assert time.monotonic() < deadline, "fence never reached"
+
+    def query(self) -> bool:
+        return self._event.is_set()
 
 
 class _RankFabric:
@@ -63,6 +83,11 @@ class _RankFabric:
     Synchronous: every operation runs when it is issued. Asynchronous: operations queue for a
     worker thread (the rank's "stream"), which runs them in order after a random delay and reads
     each put's source bytes only then.
+
+    Fault injection: ``fail_put_words`` makes the next that many ``put_word`` calls raise (as a
+    failed cudaMemcpyAsync does, before anything is enqueued); ``drop_puts_after`` turns every
+    payload put after that many into a no-op while the sequence words still go out, so the
+    readers' waits finish on stale bytes.
     """
 
     def __init__(self, shared: _SharedFabric, rank: int, async_ops: bool = False):
@@ -70,6 +95,9 @@ class _RankFabric:
         self.rank = rank
         self.multicast = shared.multicast
         self.errors = []
+        self.fail_put_words = 0
+        self.drop_puts_after = None
+        self._puts = 0
         self._queue = None
         self._thread = None
         if async_ops:
@@ -77,6 +105,10 @@ class _RankFabric:
             self._rng = random.Random(rank)
             self._thread = threading.Thread(target=self._worker, daemon=True)
             self._thread.start()
+
+    @staticmethod
+    def host_buffer(numel: int, dtype: torch.dtype) -> torch.Tensor:
+        return torch.zeros(numel, dtype=dtype)
 
     def _worker(self):
         while True:
@@ -125,13 +157,20 @@ class _RankFabric:
 
     def put(self, offset: int, src: int, nbytes: int) -> None:
         self.shared.log[self.rank].append(("put", nbytes))
+        self._puts += 1
+        if self.drop_puts_after is not None and self._puts > self.drop_puts_after:
+            return
         self._put(offset, src, nbytes)
 
     def put_word(self, offset: int, src: int, nbytes: int) -> None:
         assert nbytes == 8
+        if self.fail_put_words:
+            self.fail_put_words -= 1
+            raise RuntimeError("cudaMemcpyAsync(8 bytes) failed: injected")
         self._put(offset, src, nbytes)
 
     def wait_words(self, offset: int, value: int) -> None:
+        self.shared.log[self.rank].append(("wait", value))
         words = self.shared.bufs[self.rank][offset : offset + 8 * self.shared.world].view(
             torch.int64
         )
@@ -140,8 +179,11 @@ class _RankFabric:
         def op():
             with self.shared.cond:
                 ok = self.shared.cond.wait_for(
-                    lambda: all(int(words[p]) >= value for p in peers), timeout=30
+                    lambda: self.shared.aborted or all(int(words[p]) >= value for p in peers),
+                    timeout=30,
                 )
+                if self.shared.aborted:
+                    raise _Aborted(f"rank {self.rank} aborted waiting for sequence {value}")
             assert ok, f"rank {self.rank} timed out waiting for sequence {value}"
 
         self._submit(op)
@@ -161,7 +203,7 @@ class _RankFabric:
             return _Event()
         event = threading.Event()
         self._submit(event.set)
-        return _ThreadEvent(event)
+        return _ThreadEvent(event, self.shared)
 
 
 class _Group:
@@ -175,12 +217,31 @@ class _Group:
         return self._rank
 
 
-def _run(world, chunk, body, multicast=True, monkeypatch=None, async_ops=False):
-    """Run ``body(rank, staging)`` on one thread per rank; returns the results and op log."""
+def _run(
+    world,
+    chunk,
+    body,
+    multicast=True,
+    monkeypatch=None,
+    async_ops=False,
+    final_sync=True,
+    fabric_errors_ok=False,
+    setup=None,
+    deadline_s=120.0,
+):
+    """Run ``body(rank, staging)`` on one thread per rank; returns the results and op log.
+
+    Every rank thread must finish by one shared deadline. On any failure (or when the test
+    leaves waits pending on purpose, ``final_sync=False``) the fabric is aborted so every
+    pending wait fails, and every worker is stopped either way; the staging objects stay alive
+    until then, as queued puts still read their buffers.
+    """
     words = -(-8 * world // 128) * 128
     shared = _SharedFabric(world, words + 2 * world * chunk, multicast)
     fabrics = [_RankFabric(shared, r, async_ops) for r in range(world)]
-    results, errors = [None] * world, []
+    if setup is not None:
+        setup(fabrics)
+    results, errors, stagings = [None] * world, [], [None] * world
     local = threading.local()
     if monkeypatch is not None:
         monkeypatch.setattr(comm.torch.distributed, "get_rank", lambda *a, **k: local.rank)
@@ -189,30 +250,50 @@ def _run(world, chunk, body, multicast=True, monkeypatch=None, async_ops=False):
     def thread_body(rank):
         local.rank = rank
         try:
-            staging = sfv.SmFreeVoteStaging(
+            stagings[rank] = sfv.SmFreeVoteStaging(
                 _Group(world, rank), None, chunk_bytes=chunk, fabric=fabrics[rank]
             )
-            results[rank] = body(rank, staging)
-            fabrics[rank].sync()  # a root's last rounds may still be queued
+            results[rank] = body(rank, stagings[rank])
+            if final_sync:
+                fabrics[rank].sync()  # a root's last rounds may still be queued
         except BaseException as e:  # noqa: BLE001 -- surface any rank's failure
-            errors.append(e)
-            with shared.cond:
-                shared.cond.notify_all()
+            errors.append((rank, e))
+            shared.abort()  # peers waiting on this rank fail instead of timing out
 
-    threads = [threading.Thread(target=thread_body, args=(r,)) for r in range(world)]
+    threads = [threading.Thread(target=thread_body, args=(r,), daemon=True) for r in range(world)]
     for thread in threads:
         thread.start()
-    for thread in threads:
-        thread.join(timeout=120)
-    for fabric in fabrics:
-        fabric.stop()
+    deadline = time.monotonic() + deadline_s
+    stuck, stop_errors = [], []
+    try:
+        for thread in threads:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        stuck = [r for r, thread in enumerate(threads) if thread.is_alive()]
+    finally:
+        if stuck or errors or not final_sync:
+            shared.abort()
+        for thread in threads:
+            thread.join(timeout=10)
+        for fabric in fabrics:
+            try:
+                fabric.stop()
+            except BaseException as e:  # noqa: BLE001 -- stop every worker regardless
+                stop_errors.append(e)
+        stagings.clear()  # the staging objects lived until every worker stopped
+    assert not stuck, f"rank thread(s) {stuck} did not finish within {deadline_s:.0f} s"
     assert not errors, errors
-    assert not [e for fabric in fabrics for e in fabric.errors]
+    assert not stop_errors, stop_errors
+    if not fabric_errors_ok:
+        assert not [e for fabric in fabrics for e in fabric.errors]
     return results, shared.log
 
 
 def _payload(rank: int, nbytes: int) -> torch.Tensor:
     return ((torch.arange(nbytes, dtype=torch.int64) * 31 + rank * 7) % 251).to(torch.uint8)
+
+
+def _waits(log, rank):
+    return [value for op, value in log[rank] if op == "wait"]
 
 
 @pytest.mark.parametrize("multicast", [True, False], ids=["multicast", "unicast"])
@@ -281,11 +362,41 @@ def test_broadcast_reaches_every_rank(multicast, world, root, nbytes, async_ops)
 
     results, log = _run(world, chunk, body, multicast=multicast, async_ops=async_ops)
     for rank, got in enumerate(results):
-        assert got is None if rank == root else got == data
+        assert got is None if rank == root else got == ([], data)
     per_round = world * chunk
     root_puts = [nbytes for op, nbytes in log[root] if op == "put"]
     assert root_puts == [8] + [min(per_round, nbytes - o) for o in range(0, nbytes, per_round)]
     assert all(op != "put" for r, rank_log in enumerate(log) if r != root for op, _ in rank_log)
+
+
+@pytest.mark.parametrize("multicast", [True, False], ids=["multicast", "unicast"])
+def test_the_header_rides_in_the_first_round(multicast):
+    """A broadcast without payload is one round, with a header or without; with a payload the
+    header adds no round."""
+    world, chunk, root = 3, 16, 1
+    header = [7, -1]
+    data = bytes(range(100))  # rounds of 48 bytes: 3 payload rounds
+
+    def body(rank, st):
+        mine = rank == root
+        got = []
+        for payload, words in ((b"", header), (b"", ()), (data, header)):
+            before = len(_waits(st._fabric.shared.log, rank))
+            out = st.broadcast_bytes(
+                payload if mine else None, root, words if mine else [0] * len(words)
+            )
+            got.append((out, len(_waits(st._fabric.shared.log, rank)) - before))
+        return got
+
+    results, log = _run(world, chunk, body, multicast=multicast)
+    for rank, got in enumerate(results):
+        rounds = [n for _, n in got]
+        assert rounds == [1, 1, 4]
+        if rank == root:
+            assert [out for out, _ in got] == [None, None, None]
+        else:
+            assert [out for out, _ in got] == [(header, b""), ([], b""), (header, data)]
+    assert [n for op, n in log[root] if op == "put"][:2] == [8 * 3, 8]
 
 
 @pytest.mark.parametrize("async_ops", [False, True], ids=["sync", "async"])
@@ -314,8 +425,8 @@ def test_a_mixed_stream_of_votes_stays_consistent(multicast, async_ops):
                 seen.append([flat[r, : (n + r) % width].tolist() for r in range(world)])
             else:
                 data = _payload(root + i, n).numpy().tobytes()
-                got = st.broadcast_bytes(data if rank == root else None, root)
-                seen.append(rank == root or got == data)
+                got = st.broadcast_bytes(data if rank == root else None, root, [i] * (i % 3))
+                seen.append(rank == root or got == ([i] * (i % 3), data))
         return seen
 
     results, _ = _run(world, chunk, body, multicast=multicast, async_ops=async_ops)
@@ -329,14 +440,42 @@ def test_a_mixed_stream_of_votes_stays_consistent(multicast, async_ops):
                 assert seen[i] is True
 
 
+@pytest.mark.parametrize("multicast", [True, False], ids=["multicast", "unicast"])
+def test_the_broadcast_root_returns_before_its_peers_enter_the_call(multicast):
+    """The root never waits on the call it issues, also across sequence number 256 -- where a
+    ring of 256 sequence slots made the root drain its own size round before the payload."""
+    world, chunk, root = 2, 16, 0
+    data = bytes(range(100))  # one size round + 4 payload rounds of 32 bytes
+    root_returned = threading.Event()
+
+    def body(rank, st):
+        for i in range(254):  # the broadcast's size round is round 255
+            st.allgather_words(i, torch.int64)
+        if rank == root:
+            st.broadcast_bytes(data, root)
+            root_returned.set()
+            return None
+        # The peer enters only once the root has returned.
+        assert root_returned.wait(timeout=15), "the root waited for a peer outside the call"
+        return st.broadcast_bytes(None, root)
+
+    results, log = _run(world, chunk, body, multicast=multicast, async_ops=True)
+    assert results == [None, ([], data)]
+    assert _waits(log, root)[-5:] == [255, 256, 257, 258, 259]
+
+
 def test_self_test_runs_every_kind_of_round():
     world, chunk = 2, 64
 
     def body(rank, st):
+        st.self_test_begin()
         for issue in st.self_test_rounds():
             issue()
+        st._fabric.sync()
+        return st.self_test_problem()
 
-    _, log = _run(world, chunk, body)
+    results, log = _run(world, chunk, body)
+    assert results == [None, None]
     assert [nbytes for op, nbytes in log[0] if op == "put"] == [8, chunk, world * chunk]
     assert [nbytes for op, nbytes in log[1] if op == "put"] == [8, chunk]
     assert [nbytes for op, nbytes in log[1] if op == "read"] == [
@@ -344,6 +483,154 @@ def test_self_test_runs_every_kind_of_round():
         world * chunk,
         world * chunk,
     ]
+
+
+class _FakeStream:
+    """``sm_free_votes.StreamOps`` over a fake rank fabric."""
+
+    def __init__(self, fabric: _RankFabric):
+        self._fabric = fabric
+
+    def issuing(self):
+        return contextlib.nullcontext()
+
+    def mark(self):
+        event = threading.Event()
+        self._fabric._submit(event.set)
+        return _ThreadEvent(event, self._fabric.shared)
+
+
+class _FakeSaturator:
+    grid = 8
+
+    def __init__(self):
+        self.held = False
+
+    def saturate(self) -> int:
+        self.held = True
+        return self.grid
+
+    def release(self) -> None:
+        self.held = False
+
+
+class _Gather:
+    """An all-gather between the rank threads (the gloo all_gather_object)."""
+
+    def __init__(self, world: int):
+        self._world = world
+        self._cond = threading.Condition()
+        self._calls = [0] * world
+        self._slots = {}
+
+    def for_rank(self, rank: int):
+        def gather(value):
+            with self._cond:
+                index = self._calls[rank]
+                self._calls[rank] += 1
+                slot = self._slots.setdefault(index, [None] * self._world)
+                slot[rank] = (value,)
+                self._cond.notify_all()
+                assert self._cond.wait_for(lambda: None not in slot, timeout=60), "gather timeout"
+            return [entry[0] for entry in slot]
+
+        return gather
+
+
+def _self_test(world, chunk, setup=None, final_sync=True, fabric_errors_ok=False, check=None):
+    """Run ``run_self_test`` on every rank; returns each rank's verdict or the exception it raised."""
+    gather = _Gather(world)
+    saturators = [_FakeSaturator() for _ in range(world)]
+
+    def body(rank, st):
+        try:
+            verdict = sfv.run_self_test(
+                [st], _FakeStream(st._fabric), gather.for_rank(rank), saturators[rank]
+            )
+        except RuntimeError as e:
+            verdict = e
+        assert not saturators[rank].held, "the saturating kernel was not released"
+        if check is not None:
+            check(rank, st)
+        return verdict
+
+    results, _ = _run(
+        world,
+        chunk,
+        body,
+        async_ops=True,
+        setup=setup,
+        final_sync=final_sync,
+        fabric_errors_ok=fabric_errors_ok,
+    )
+    return results
+
+
+def test_self_test_passes_on_a_healthy_fabric():
+    def freed(rank, st):
+        assert st._test is None  # the self-test buffers are released
+
+    for ok, detail in _self_test(2, 64, check=freed):
+        assert ok and detail.startswith("finished in")
+        assert detail.endswith("ms while 8/8 spinning programs resident")
+
+
+@pytest.mark.parametrize("stale_from", [0, 2], ids=["never_written", "previous_pass"])
+def test_self_test_rejects_stale_bytes_behind_completed_waits(stale_from):
+    """Sequence words arrive and every wait finishes, but rank 1's payloads never land: from the
+    start, or only in the saturated pass, where the first pass's bytes are still in place."""
+
+    def setup(fabrics):
+        fabrics[1].drop_puts_after = stale_from
+
+    results = _self_test(2, 64, setup=setup)
+    assert results[0] == (False, results[0][1])
+    assert results[0][1].startswith("wrong bytes read back: round")
+    assert "rank 1's" in results[0][1]
+    assert results[1] == (False, f"rank 0: {results[0][1]}")
+
+
+def test_a_failure_before_the_sequence_word_still_lets_every_rank_fall_back(monkeypatch):
+    """Rank 0's payload put goes out, then its sequence-word put fails: it puts the pass's last
+    word instead, so rank 1's waits finish, every stream drains, and both ranks fall back."""
+    monkeypatch.setattr(sfv, "SELF_TEST_DRAIN_TIMEOUT_S", 10.0)
+
+    def setup(fabrics):
+        fabrics[0].fail_put_words = 1
+
+    results = _self_test(2, 64, setup=setup)
+    assert results[0][0] is False and results[0][1].startswith("issuing a round failed")
+    # Rank 1's waits finished on rank 0's last word; the payload rank 0 never put reads stale.
+    assert results[1][0] is False
+    assert results[1][1].startswith("wrong bytes read back: round 2: rank 0's payload")
+
+
+def test_a_stream_that_cannot_drain_stops_every_rank(monkeypatch):
+    """Rank 0 cannot put any sequence word, so rank 1's queued wait never finishes: no rank can
+    fall back, and every rank raises instead of one rank leaving the others in a collective."""
+    monkeypatch.setattr(sfv, "SELF_TEST_DRAIN_TIMEOUT_S", 1.0)
+
+    def setup(fabrics):
+        fabrics[0].fail_put_words = 10**6
+
+    results = _self_test(2, 64, setup=setup, final_sync=False, fabric_errors_ok=True)
+    for verdict in results:
+        assert isinstance(verdict, RuntimeError)
+        assert "vote stream of rank(s) [1] unable to drain" in str(verdict)
+
+
+def test_without_pinned_memory_the_transport_is_refused(monkeypatch):
+    """A pageable copy can hold the root's host until its peers enter the call."""
+    monkeypatch.setattr(sfv, "prefer_pinned", lambda: False)
+    assert sfv.SmFreeVoteStaging.local_problem(torch.device("cuda", 0)) == (
+        "no pinned host memory (confidential compute)"
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="pinning needs a CUDA driver")
+def test_the_cuda_fabric_pins_its_host_buffers():
+    buf = sfv._CudaFabric.host_buffer(16, torch.int64)
+    assert buf.is_pinned() and not buf.is_inference()
 
 
 @pytest.mark.parametrize(
@@ -373,6 +660,10 @@ def _torchdist(staging: sfv.SmFreeVoteStaging, pg) -> comm.TorchDist:
     return td
 
 
+def _complex(rank: int) -> torch.Tensor:
+    return torch.tensor([1 + 2j, -3 + 0.5j], dtype=torch.complex64) * (rank + 1)
+
+
 @pytest.mark.parametrize("async_ops", [False, True], ids=["sync", "async"])
 def test_torchdist_gathers_and_reductions_on_the_sm_free_transport(monkeypatch, async_ops):
     world, chunk = 3, 16  # pickles above 16 bytes take several rounds
@@ -380,6 +671,9 @@ def test_torchdist_gathers_and_reductions_on_the_sm_free_transport(monkeypatch, 
 
     def body(rank, st):
         td = _torchdist(st, pg)
+        # Conjugate (rank 0) and negative (the imaginary view of a conjugate) bits: the byte
+        # view needs the logical values.
+        z = _complex(rank)
         return [
             td._cuda_allgather_object(("a", rank), pg),
             td._cuda_allgather_object([], pg),
@@ -389,9 +683,15 @@ def test_torchdist_gathers_and_reductions_on_the_sm_free_transport(monkeypatch, 
             [t.tolist() for t in td._cuda_allgather_cpu_tensor(torch.tensor([rank % 2 == 0]), pg)],
             td._cuda_allreduce_scalar(rank + 1, comm.ReduceOp.MAX, pg),
             td._cuda_allreduce_scalar(0.5, comm.ReduceOp.SUM, pg),
+            [
+                t.tolist()
+                for t in td._cuda_allgather_cpu_tensor(torch.conj(z) if rank == 0 else z, pg)
+            ],
+            [t.tolist() for t in td._cuda_allgather_cpu_tensor(torch.conj(z).imag, pg)],
         ]
 
     results, _ = _run(world, chunk, body, monkeypatch=monkeypatch, async_ops=async_ops)
+    conj = [_complex(r).conj().resolve_conj() for r in range(world)]
     for rank, got in enumerate(results):
         assert got[0] == [("a", r) for r in range(world)]
         assert got[1] == [[] for _ in range(world)]
@@ -401,6 +701,8 @@ def test_torchdist_gathers_and_reductions_on_the_sm_free_transport(monkeypatch, 
         assert got[5] == [[r % 2 == 0] for r in range(world)]
         assert got[6] == world and isinstance(got[6], int)
         assert got[7] == 1.5 and isinstance(got[7], float)
+        assert got[8] == [conj[0].tolist()] + [_complex(r).tolist() for r in range(1, world)]
+        assert got[9] == [conj[r].imag.tolist() for r in range(world)]
 
 
 def test_torchdist_refuses_a_foreign_reduce_op_on_the_sm_free_transport(monkeypatch):
@@ -420,6 +722,12 @@ def test_torchdist_broadcasts_on_the_sm_free_transport(monkeypatch, async_ops):
 
     def body(rank, st):
         td = _torchdist(st, pg)
+        log = st._fabric.shared.log
+
+        def rounds(call):
+            before = len(_waits(log, rank))
+            return call(), len(_waits(log, rank)) - before
+
         got = [
             td._cuda_broadcast_object(obj if rank == i % world else None, pg, i % world)
             for i, obj in enumerate(payloads)
@@ -430,13 +738,18 @@ def test_torchdist_broadcasts_on_the_sm_free_transport(monkeypatch, async_ops):
         )
         # broadcast_or_none_with_header: the root's header comes back with the
         # object (or with None), and the other ranks' placeholders are ignored.
+        # The header rides in the size round: nothing to send is one round.
         header = [7, -1] if rank == 1 else [0, 0]
         got.append(
-            td._cuda_broadcast_object(
-                bytes(60) if rank == 1 else None, pg, 1, allow_none=True, header=header
+            rounds(
+                lambda: td._cuda_broadcast_object(
+                    bytes(60) if rank == 1 else None, pg, 1, allow_none=True, header=header
+                )
             )
         )
-        got.append(td._cuda_broadcast_object(None, pg, 1, allow_none=True, header=header))
+        got.append(
+            rounds(lambda: td._cuda_broadcast_object(None, pg, 1, allow_none=True, header=header))
+        )
         return got
 
     results, _ = _run(world, chunk, body, monkeypatch=monkeypatch, async_ops=async_ops)
@@ -444,5 +757,5 @@ def test_torchdist_broadcasts_on_the_sm_free_transport(monkeypatch, async_ops):
         assert got[:3] == payloads
         assert got[3] is None
         assert got[4] == {"k": 1}
-        assert got[5] == ([7, -1], bytes(60))
-        assert got[6] == ([7, -1], None)
+        assert got[5] == (([7, -1], bytes(60)), 3)  # size round + two payload rounds
+        assert got[6] == (([7, -1], None), 1)
