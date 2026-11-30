@@ -117,10 +117,11 @@ def build_action_condition_mask(
     device: torch.device,
     dtype: torch.dtype,
 ) -> torch.Tensor:
-    mask = torch.zeros(1, action_length, 1, device=device, dtype=dtype)
     indexes = action_condition_indexes(mode, action_length)
+    if len(indexes) == action_length:
+        return torch.ones(1, action_length, 1, device=device, dtype=dtype)
+    mask = torch.zeros(1, action_length, 1, device=device, dtype=dtype)
     if indexes:
-        # One write for all rows: a trajectory has hundreds.
         mask[:, indexes, :] = 1.0
     return mask
 
