@@ -415,8 +415,9 @@ def isCbtsStage(String stageName) {
     if (stageName.contains("TensorRT") || stageName.contains("CPP")) {
         return false
     }
-    // The context channel is limited to a single node.
-    if (stageName.contains("_Nodes")) {
+    // Only these functional MGMN shards have shared-workspace rank synchronization.
+    def functionalMultiNode = stageName ==~ /GB200-8_GPUs-2_Nodes-PyTorch-(?:[1-2]|Post-Merge-[1-3])/
+    if (stageName.contains("_Nodes") && !functionalMultiNode) {
         return false
     }
     return !CBTS_EXCLUDE_STAGES.contains(stageName)
@@ -1830,7 +1831,12 @@ def getPytestBaseCommandLine(
         // process is. sitecustomize.py consumes the role, so the pool workers and servers this
         // pytest spawns start unlabelled and are treated as product processes.
         extraInternalEnv += " CBTS_STAGE=${stageName}"
-        extraInternalEnv += " CBTS_PROCESS_ROLE=outer_pytest"
+        if (stageName.contains("_Nodes")) {
+            extraInternalEnv += " CBTS_MPI_WORLD_SIZE=8 CBTS_MPI_NODE_COUNT=2"
+            extraInternalEnv += " CBTS_MARKER_FILE=${outputPath}/cbts_current_test.txt"
+        } else {
+            extraInternalEnv += " CBTS_PROCESS_ROLE=outer_pytest"
+        }
     }
 
     // Container port allocation environment variables for avoiding port conflicts
@@ -1853,7 +1859,7 @@ def getPytestBaseCommandLine(
         extraInternalEnv,
         portEnvVars,
         pytestUtil,
-        "pytest",
+        cbtsMode && stageName.contains("_Nodes") ? "env CBTS_PROCESS_ROLE=outer_pytest pytest" : "pytest",
         "-vv",
         testFilter[(DETAILED_LOG)] ? "-s" : "",
         "--timeout-method=thread",

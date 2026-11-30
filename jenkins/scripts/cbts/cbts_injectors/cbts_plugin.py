@@ -102,7 +102,24 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: Optional[pytest.Item]):
                 ]
             )
 
-    yield
+    started = _synchronize_multi_node(nodeid, "start")
+    try:
+        yield
+    finally:
+        saved = _synchronize_multi_node(nodeid, "flush")
+        if started is False or saved is False:
+            with contextlib.suppress(Exception):
+                taints = [(None, nodeid, TAINT_INCOMPLETE, "multi_node_rank_sync_failed")]
+                if started is False:
+                    # A rank may still be on the preceding context. Its later
+                    # touches cannot be attributed to either case with confidence.
+                    taints.extend(
+                        [
+                            (None, "", TAINT_ATTRIBUTION, "multi_node_rank_sync_failed"),
+                            (None, "", TAINT_INCOMPLETE, "multi_node_rank_sync_failed"),
+                        ]
+                    )
+                hooks.active.record_channel_taints(taints)
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -203,3 +220,12 @@ def _record_taints(taints: Iterable[tuple[Optional[str], str, str, str]]) -> Non
     # Folded into this process's leaf database, which its final save writes after
     # this hook returns.
     hooks.active.record_channel_taints(taints)
+
+
+def _synchronize_multi_node(nodeid: str, phase: str) -> Optional[bool]:
+    """Keep coverage synchronization failures out of pytest's result path."""
+    try:
+        return hooks.active.synchronize_multi_node(nodeid, phase)
+    except Exception as exc:
+        safe_print(f"[cbts] multi-node {phase} failed: {exc!r}")
+        return False

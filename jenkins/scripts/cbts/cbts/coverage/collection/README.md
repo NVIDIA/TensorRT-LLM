@@ -55,7 +55,8 @@ top-level directories when the configured include patterns name literal top-leve
 
 - not a perf stage, a Ray stage (`-Ray-` in the name), or a TensorRT / CPP stage
 - single-GPU and single-node multi-GPU stages, including pre-merge-labeled stages run there
-- multi-node stages remain excluded
+- the five GB200 functional multi-node shards additionally collect through shared-workspace
+  rank synchronization; other multi-node stages remain excluded
 - not listed in `CBTS_EXCLUDE_STAGES`
 
 Non-CBTS stages get an empty `.coveragerc` and run uninstrumented.
@@ -319,3 +320,22 @@ cd tests/integration/defs
 pytest -p cbts_plugin -vs "accuracy/test_llm_api_pytorch.py::TestLlama3_1_8B::test_nvfp4"
 cd "${JOB_WORKSPACE}" && PYTHONPATH="${CBTS_DIR}" python3 -m cbts.command coverage collection pystart-report --glob '.cbtscov.smoke*.sqlite'
 ```
+
+
+## Functional multi-node collection
+
+`GB200-8_GPUs-2_Nodes-PyTorch-{1,2}` and
+`GB200-8_GPUs-2_Nodes-PyTorch-Post-Merge-{1,2,3}` use `multi_node.py` to synchronize
+persistent MGMN ranks over the shared Slurm workspace. The official-post-merge
+collection gate and existing single-node context channel are unchanged. The
+coverage selector continues to preserve multi-node stages/cases at baseline;
+this is collection support only.
+
+Each test waits for all eight service ranks to switch context before setup, then
+requests an atomic SQLite snapshot from every rank after teardown. Final flush
+proofs travel inside the existing `process_diagnostic` records, so hierarchical
+merges preserve them without a schema change. The final HTML report links
+`multi_node_ranks.json`, which checks ranks 0–7, two hosts, matching flush tokens,
+coordinator evidence and existing outcome/taint metadata. Old periodic snapshots
+cannot stand in for a missing final flush. Missing acknowledgments taint coverage
+without changing pytest's result. See `COLLECTION.md` for CI acceptance checks.

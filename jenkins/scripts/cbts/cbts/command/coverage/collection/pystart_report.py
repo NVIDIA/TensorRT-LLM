@@ -30,6 +30,7 @@ from html import escape
 import click
 
 from cbts.coverage.collection.compact_db import SCHEMA_VERSION, canonicalize_path, merge_databases
+from cbts.coverage.collection.multi_node import rank_completeness
 from cbts.coverage.collection.pystart import read_source_config
 
 
@@ -162,6 +163,8 @@ def write_html_tree(
     h.append(
         f"<p>{n_tests} tests · {len(files)} product files touched · {n_data_files} data files merged.</p>"
     )
+    if os.path.exists(os.path.join(out_dir, "multi_node_ranks.json")):
+        h.append("<p><a href='multi_node_ranks.json'>Multi-node rank completeness</a></p>")
     if rate_line:
         h.append(f"<p><b>{escape(rate_line)}</b></p>")
     for d in sorted(by_dir):
@@ -269,6 +272,17 @@ def main(glob_pattern, out_sqlite, out_dir, out_json, source_root):
         f"CBTS completeness: {n_meta} (test, stage) rows, "
         f"{n_unsafe} not safe to skip (non-passed or tainted)"
     )
+
+    rank_audit = rank_completeness(con)
+    if rank_audit:
+        complete = sum(item["complete"] for item in rank_audit)
+        print(f"CBTS multi-node ranks: {complete}/{len(rank_audit)} complete (test, stage) rows")
+        for item in rank_audit:
+            print(f"CBTS ranks: {json.dumps(item, sort_keys=True)}")
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+            with open(os.path.join(out_dir, "multi_node_ranks.json"), "w") as report:
+                json.dump(rank_audit, report, indent=2)
 
     meta = {
         "schema_version": SCHEMA_VERSION,
