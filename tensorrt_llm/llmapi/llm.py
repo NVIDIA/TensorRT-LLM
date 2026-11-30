@@ -86,10 +86,10 @@ _RUNTIME_MEMORY_TYPES = tuple(
 def _release_unsubmitted_exports(
         multimodal_params: Optional[MultimodalParams],
         handoff: Optional[DisaggregatedParams]) -> None:
-    """Release the exports of a request that fails before the executor gets it.
+    """Release exports when frontend setup fails before ``_executor.generate_async``.
 
-    Pass the preprocessed `multimodal_params` once preprocessing has returned,
-    otherwise the raw `handoff`; it then holds the only reference to each handle.
+    Release through one owner: ``multimodal_params`` once ``_preprocess`` has
+    returned (covering exports it adopted), otherwise the raw ``handoff``.
     """
     from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
     if multimodal_params is not None:
@@ -894,9 +894,14 @@ class BaseLLM:
 
         Returns:
             tensorrt_llm.llmapi.llm.RequestOutput: The output data of the completion request to the LLM.
+
+        Note:
+            If this call raises during frontend setup before submitting to the executor,
+            the multimodal exports carried by ``disaggregated_params`` (or
+            ``inputs.multimodal_params``) are released; do not resubmit or release them.
         """
-        preprocessed = isinstance(inputs, PreprocessedInputs)
-        multimodal_params = inputs.multimodal_params if preprocessed else None
+        exports_in_params = isinstance(inputs, PreprocessedInputs)
+        multimodal_params = inputs.multimodal_params if exports_in_params else None
         try:
             if self._encode_only:
                 raise RuntimeError(
@@ -918,10 +923,9 @@ class BaseLLM:
                 sampling_params.max_tokens = 1
                 self._configure_bart_decoder_prefix(sampling_params)
 
-            if isinstance(inputs, PreprocessedInputs):
+            if exports_in_params:
                 prompt_token_ids = inputs.prompt_token_ids
                 prompt = None
-                multimodal_params = inputs.multimodal_params
                 preprocessed_encoder_input_token_ids = inputs.encoder_input_token_ids
                 if preprocessed_encoder_input_token_ids is not None:
                     preprocessed_encoder_input_token_ids = self._normalize_token_ids(
@@ -939,7 +943,7 @@ class BaseLLM:
                      sampling_params,
                      disaggregated_params,
                  )
-                preprocessed = True
+                exports_in_params = True
 
             if (not self.args.mm_encoder_only
                     and disaggregated_params is not None and
@@ -970,7 +974,7 @@ class BaseLLM:
         except BaseException:
             _release_unsubmitted_exports(
                 multimodal_params,
-                None if preprocessed else disaggregated_params)
+                None if exports_in_params else disaggregated_params)
             raise
         result = self._executor.generate_async(
             prompt_token_ids,
@@ -1251,6 +1255,10 @@ class BaseLLM:
         Returns:
             tensorrt_llm.llmapi.llm.PreprocessedInputs: A preprocessed-inputs object that can be
                 passed directly to :meth:`generate_async` as `inputs`.
+
+        Note:
+            If this call raises, the multimodal exports carried by
+            ``disaggregated_params`` are released; do not resubmit or release them.
         """
         try:
             sampling_params = self._prepare_sampling_params(sampling_params)
