@@ -4728,10 +4728,14 @@ class ModelingV2KimiK31ProNvfp4Sm107Tep8(
         """The processed media the executor moves to the GPU (the images under ``image``)."""
         return list(_VISION_DEVICE_PATHS)
 
+    @property
+    def mm_encoder(self) -> _VisionW | None:
+        return self.model._vision
+
     def validate_request(self, request: Any) -> None:
         """Refuse, before it is scheduled, media this server would have to encode and cannot
         (``vision_admit``): that request fails alone, where the forward would fail the batch."""
-        vision_admit(self.model._vision, request)
+        vision_admit(self.mm_encoder, request)
 
     def forward(
         self,

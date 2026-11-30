@@ -318,7 +318,7 @@ def _splice(tower, params, num_mm_tokens, padding=0):
     model = Model.__new__(Model)
     nn.Module.__init__(model)
     model.mm_encoder_groups = (
-        EncoderGroup(Model.mm_encoders["vision"].modalities, tower, tower.build_batched_input),
+        EncoderGroup(Model.mm_encoder_specs["vision"].modalities, tower, tower.build_batched_input),
     )
     step = SimpleNamespace(
         mm_embeds=model.encode_multimodal_inputs([params]),

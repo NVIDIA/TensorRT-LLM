@@ -1926,8 +1926,8 @@ class KvCacheCreator:
         if explicit:
             if _active_encoder_layout(model) is None:
                 return None
-        elif self._llm_args.disable_mm_encoder or (hasattr(
-                model, "mm_encoder") and model.mm_encoder is None):
+        elif self._llm_args.disable_mm_encoder or getattr(
+                model, "mm_encoder", model) is None:
             return None
 
         input_processor = self._model_engine.input_processor
@@ -1937,7 +1937,7 @@ class KvCacheCreator:
 
         try:
             max_tokens_per_item = _mm_max_tokens_per_item(
-                self._model_engine.model,
+                model,
                 input_processor,
                 max_num_encoder_tokens=encoder_max_num_tokens)
             token_cap, item_cap, counts = _mm_encoder_profile_capacity(

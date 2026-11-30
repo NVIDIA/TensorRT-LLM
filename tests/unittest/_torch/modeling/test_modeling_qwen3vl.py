@@ -3920,6 +3920,9 @@ def test_encoder_dp_model_forward_encodes_only_replica_items(encoder_dp_model_cl
             ),
         }
     )
+    encoder = MagicMock(side_effect=AssertionError("Forward bypassed the encoder entry"))
+    encoder.forward.side_effect = encoder.side_effect
+    monkeypatch.setattr(encoder_dp_model_cls, "mm_encoder", encoder, raising=False)
     for rank in range(2):
         model = object.__new__(encoder_dp_model_cls)
         torch.nn.Module.__init__(model)
@@ -3935,10 +3938,6 @@ def test_encoder_dp_model_forward_encodes_only_replica_items(encoder_dp_model_cl
             ),
         )
         model.deepstack_num_level = 0
-        model.mm_encoder = MagicMock(
-            side_effect=AssertionError("Forward bypassed the encoder entry")
-        )
-        model.mm_encoder.forward.side_effect = AssertionError("Forward bypassed the encoder entry")
 
         def encode(params):
             return torch.cat([p.multimodal_data["image"]["pixel_values"] for p in params])

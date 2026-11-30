@@ -56,7 +56,6 @@ from tensorrt_llm.inputs.multimodal import (
     select_multimodal_fields,
     validate_multimodal_output_lengths,
 )
-from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 from tensorrt_llm.logger import logger
 
 from ..hostfunc import hostfuncs_pending
@@ -69,7 +68,6 @@ from .modeling_multimodal_utils import (
     find_input_mm_embeds,
     fuse_input_embeds,
     get_multimodal_embeddings,
-    has_multimodal_input,
 )
 from .multimodal_encoder_data_parallel import (
     EncoderDpError,
@@ -79,11 +77,6 @@ from .multimodal_encoder_data_parallel import (
     execute_encoder_dp_items,
     iter_encoder_rank_inputs,
     release_error_frames,
-)
-
-# A custom V2 forward sets this for the duration of a media step.
-_pending_multimodal_preparation: ContextVar[Optional["MultimodalModelMixin"]] = ContextVar(
-    "_pending_multimodal_preparation", default=None
 )
 
 
@@ -114,15 +107,6 @@ def _assemble_multimodal_encoder_embeddings(
     # The copy is intentional even for one item: cache hits alias cache-owned
     # storage, while this result must be independently owned by the request.
     return torch.cat([output.detach() for output in ordered], dim=0)
-
-
-@dataclass(frozen=True)
-class MultimodalEncoderSpec:
-    """A logical tower, its checkpoint key prefixes, and the modalities it encodes."""
-
-    cls: type[torch.nn.Module]
-    weight_prefix: str | tuple[str, ...]
-    modalities: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -979,12 +963,6 @@ class MultimodalModelMixin:
     supported_encoder_attention_backends: ClassVar[dict[str, frozenset[str]]] = {}
     """Public backends by logical encoder; an empty set marks fixed attention."""
 
-    _inputs_embeds_conflict: ClassVar[tuple[type[Exception], str] | None] = (
-        ValueError,
-        "MultimodalModelMixin.forward received both caller-supplied inputs_embeds "
-        "and multimodal-derived inputs_embeds. These paths are mutually exclusive; "
-        "pass at most one.",
-    )
     model_config: ModelConfig
     _encoder_dp_configured: bool = False
     _multimodal_encoder_cache: Optional[TensorLRUCache] = None
@@ -1030,31 +1008,6 @@ class MultimodalModelMixin:
     exact per-item output lengths.
     """
 
-    @property
-    def multimodal_data_device_paths(self) -> list[str] | None:
-        """Use tower declarations even on workers without local encoders."""
-        specs = getattr(type(self), "mm_encoders", None)
-        if not specs:
-            return None
-        towers = (
-            self.mm_encoders
-            if self.mm_encoders
-            else {name: spec.cls for name, spec in specs.items()}
-        )
-        declarations = {
-            name: getattr(tower, "multimodal_data_device_paths", None)
-            for name, tower in towers.items()
-        }
-        if all(paths is None for paths in declarations.values()):
-            return None
-        return list(
-            dict.fromkeys(
-                path
-                for name, paths in declarations.items()
-                for path in (paths if paths is not None else specs[name].modalities)
-            )
-        )
-
     def encode_multimodal_inputs(
         self, multimodal_params: Sequence[MultimodalParams]
     ) -> torch.Tensor:
@@ -1066,22 +1019,6 @@ class MultimodalModelMixin:
         if not groups:
             raise NotImplementedError("Raw multimodal inputs require a local encoder group")
         return encode_multimodal_by_groups(groups, multimodal_params, self)
-
-    def validate_request(self, request: "LlmRequest") -> None:
-        """Validate the prompt against the local towers declared by the model."""
-        encoders = getattr(self, "mm_encoders", None)
-        if not encoders:
-            return
-        if request.py_multimodal_data:
-            media = {m for m in MEDIA_MODALITIES if request.py_multimodal_data.get(m) is not None}
-            for name in encoders:
-                media.difference_update(type(self).mm_encoders[name].modalities)
-            if media:
-                raise ValueError(f"No local multimodal encoder supports {sorted(media)}")
-        for tower in encoders.values():
-            validate = getattr(tower, "validate_request", None)
-            if validate is not None:
-                validate(request)
 
     def validate_multimodal_request_data(self, mm_data: dict) -> None:
         """Admission-time validation of one request's multimodal payload.
@@ -1490,15 +1427,6 @@ class MultimodalModelMixin:
         """Dtype of a multimodal embedding stored in the encoder cache."""
         return self.model_config.torch_dtype
 
-    @property
-    def _has_local_encoder(self) -> bool:
-        """Whether this worker can produce multimodal embeddings locally."""
-        encoders = getattr(self, "mm_encoders", None)
-        if encoders is not None:
-            return bool(encoders)
-        # Wrappers can also own a single tower or implement encoding directly.
-        return getattr(self, "mm_encoder", self) is not None
-
     @cached_property
     def _encoder_parallel_layout(self) -> EncoderParallelLayout:
         """Use the tower's layout, or the LLM mapping on a worker without one."""
@@ -1669,7 +1597,7 @@ class MultimodalModelMixin:
 
         Reuse requires an opted-in model, a local encoder and a positive capacity.
         """
-        if not self.supports_encoder_cache or not self._has_local_encoder:
+        if not self.supports_encoder_cache or getattr(self, "mm_encoder", self) is None:
             return False
         multimodal_config = self.model_config.multimodal_config
         return multimodal_config is not None and multimodal_config.encoder_cache_max_bytes > 0
@@ -1687,9 +1615,6 @@ class MultimodalModelMixin:
         only `has_content()` params. Models overriding this hook must
         preserve that invariant.
         """
-        # Models with declared towers encode only media or attached embeddings. Other
-        # wrappers can consume model-specific metadata in their own encoder paths.
-        declared_towers = hasattr(type(self), "mm_encoders")
         return [
             param
             for param in list(multimodal_params)[:num_context_requests]
@@ -1698,7 +1623,6 @@ class MultimodalModelMixin:
                 param.multimodal_runtime is None
                 or param.multimodal_runtime.num_mm_tokens_in_chunk != 0
             )
-            and (not declared_towers or has_multimodal_input(param.multimodal_data))
         ]
 
     @property
@@ -1841,9 +1765,12 @@ class MultimodalModelMixin:
         else:
             mm_inputs = self.prepare_multimodal_inputs(**prepare_kwargs)
             if inputs_embeds is not None:
-                if mm_inputs.inputs_embeds is not None and self._inputs_embeds_conflict is not None:
-                    error, message = self._inputs_embeds_conflict
-                    raise error(message)
+                if mm_inputs.inputs_embeds is not None:
+                    raise ValueError(
+                        "MultimodalModelMixin.forward received both caller-supplied inputs_embeds "
+                        "and multimodal-derived inputs_embeds. These paths are mutually exclusive; "
+                        "pass at most one."
+                    )
                 mm_inputs = PreparedLlmInputs(
                     input_ids=None,
                     inputs_embeds=inputs_embeds,
@@ -2117,8 +2044,6 @@ class MultimodalModelMixin:
             multimodal_params=context_params,
             **forward_kwargs,
         )
-        if _pending_multimodal_preparation.get() is self:
-            _pending_multimodal_preparation.set(None)
         return input_ids, active_embeddings, extra_embeds
 
     def prepare_multimodal_inputs(

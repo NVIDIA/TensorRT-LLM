@@ -1023,8 +1023,8 @@ class Mistral3VLM(MultimodalModelMixin, PreTrainedModel):
     supports_mm_encoder_data_parallel = True
 
     @property
-    def _has_local_encoder(self) -> bool:
-        return self._vision_tower is not None
+    def mm_encoder(self) -> nn.Module | None:
+        return self._vision_tower
 
     def __init__(
         self,

@@ -5,8 +5,8 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Callable, Mapping
-from functools import wraps
+from collections.abc import Sequence
+from dataclasses import dataclass
 from itertools import combinations
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
@@ -16,18 +16,17 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import ConsumableWeightsDict
 from tensorrt_llm._torch.models.checkpoints.model_hooks import call_load_weights
-from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
-    EncoderGroup,
-    MultimodalEncoderSpec,
-    MultimodalModelMixin,
-    _pending_multimodal_preparation,
-)
+from tensorrt_llm._torch.models.modeling_multimodal_mixin import EncoderGroup, MultimodalModelMixin
+from tensorrt_llm._torch.models.modeling_multimodal_utils import _is_mm_disagg
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
+from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES, has_multimodal_input
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.models.modeling_multimodal_mixin import PreparedLlmInputs
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
     from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
+    from tensorrt_llm.inputs.multimodal import MultimodalParams
 
 __all__ = ["MultimodalEncoderSpec", "MultimodalModelForCausalLM"]
 
@@ -40,50 +39,34 @@ _LANGUAGE_MODEL_CLASS_ATTRIBUTES = {
 }
 
 
-def _check_custom_forward(forward: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
-    signature = inspect.signature(forward)
-    defaults = signature.bind_partial()
-    defaults.apply_defaults()
-    default_num_contexts = defaults.arguments.get("num_context_requests")
+@dataclass(frozen=True)
+class MultimodalEncoderSpec:
+    """A logical tower, its checkpoint key prefixes, and the modalities it encodes."""
 
-    @wraps(forward)
-    def checked(self: MultimodalModelForCausalLM, *args: Any, **kwargs: Any) -> torch.Tensor:
-        bound = signature.bind(self, *args, **kwargs).arguments if args else {}
-        params = kwargs.get("multimodal_params", bound.get("multimodal_params"))
-        metadata = kwargs.get(
-            "attn_metadata", bound.get("attn_metadata", args[0] if args else None)
-        )
-        if not params or _pending_multimodal_preparation.get() is self:
-            return forward(self, *args, **kwargs)
-        num_contexts = getattr(metadata, "num_contexts", None)
-        if num_contexts is None:
-            num_contexts = kwargs.get(
-                "num_context_requests", bound.get("num_context_requests", default_num_contexts)
-            )
-        if not self.select_multimodal_params(
-            params, len(params) if num_contexts is None else num_contexts
-        ):
-            return forward(self, *args, **kwargs)
-        token = _pending_multimodal_preparation.set(self)
-        try:
-            result = forward(self, *args, **kwargs)
-            if _pending_multimodal_preparation.get() is self:
-                raise RuntimeError(
-                    "A custom multimodal forward must call prepare_multimodal_inputs or prepare_multimodal_embeds"
-                )
-            return result
-        finally:
-            _pending_multimodal_preparation.reset(token)
-
-    return checked
+    cls: type[nn.Module]
+    weight_prefix: str | tuple[str, ...]
+    modalities: tuple[str, ...]
 
 
-class _EncoderSpecs(dict[str, MultimodalEncoderSpec]):
-    def __init__(self, specs: Mapping[str, MultimodalEncoderSpec]) -> None:
-        super().__init__(specs)
+class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
+    """Compose ``llm_class`` with the towers declared in ``mm_encoder_specs``.
+
+    Each tower packs compatible requests with ``build_batched_input``. Its forward
+    returns [num_mm_tokens, hidden] in the same modality-major order. By default
+    the mixin fuses these embeddings into the language model input. Set
+    ``llm_requires_input_ids`` to pass the original token IDs, ``mm_embeds`` and
+    the engine's ``mm_token_indices`` to the language model.
+    """
+
+    llm_class: ClassVar[type[DecoderModelForCausalLM]]
+    mm_encoder_specs: ClassVar[dict[str, MultimodalEncoderSpec]] = {}
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        specs = cls.mm_encoder_specs
         prefixes = []
         modalities = set()
-        for name, spec in self.items():
+        for name, spec in specs.items():
             if (
                 not spec.modalities
                 or modalities.intersection(spec.modalities)
@@ -118,36 +101,6 @@ class _EncoderSpecs(dict[str, MultimodalEncoderSpec]):
         ):
             raise ValueError("Multimodal encoder weight prefixes must not overlap")
 
-    # nn.Module stores registered children in _modules. Let the instance see its
-    # registered ModuleDict under the same name as the class's declarations.
-    def __get__(
-        self, instance: MultimodalModelForCausalLM | None, owner: type[MultimodalModelForCausalLM]
-    ) -> _EncoderSpecs | nn.ModuleDict:
-        return self if instance is None else instance._modules["mm_encoders"]
-
-
-class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
-    """Compose ``llm_class`` with the towers declared in ``mm_encoders``.
-
-    Each tower packs compatible requests with ``build_batched_input``. Its forward
-    returns [num_mm_tokens, hidden] in the same modality-major order. By default
-    the mixin fuses these embeddings into the language model input. Set
-    ``llm_requires_input_ids`` to pass the original token IDs, ``mm_embeds`` and
-    the engine's ``mm_token_indices`` to the language model.
-    """
-
-    _inputs_embeds_conflict = (
-        (AssertionError, "the engine passed inputs_embeds for a media step") if __debug__ else None
-    )
-    llm_class: ClassVar[type[DecoderModelForCausalLM]]
-    mm_encoders: ClassVar[dict[str, MultimodalEncoderSpec]] = {}
-
-    def __init_subclass__(cls, **kwargs: Any) -> None:
-        super().__init_subclass__(**kwargs)
-        if not isinstance(cls.mm_encoders, _EncoderSpecs):
-            cls.mm_encoders = _EncoderSpecs(cls.mm_encoders)
-        specs = cls.mm_encoders
-
         if not cls.llm_requires_input_ids and (
             not callable(cls._fuse_multimodal_embeddings)
             or getattr(cls._fuse_multimodal_embeddings, "__isabstractmethod__", False)
@@ -160,18 +113,15 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
             or cls.prepare_multimodal_embeds is not MultimodalModelMixin.prepare_multimodal_embeds
         ):
             raise TypeError("V2 models must use shared multimodal input preparation")
-        if cls.forward is not MultimodalModelMixin.forward and not any(
-            issubclass(base, MultimodalModelForCausalLM) and base.forward is cls.forward
-            for base in cls.__bases__
-        ):
-            cls.forward = _check_custom_forward(cls.forward)
+        if cls.forward is not MultimodalModelMixin.forward:
+            raise TypeError("V2 models must use the shared multimodal forward")
 
         for flag in (
             "supports_encoder_cache",
             "supports_mm_encoder_item_scheduling",
             "supports_vision_gpu_normalize",
         ):
-            if "mm_encoders" not in cls.__dict__ and flag not in cls.__dict__:
+            if "mm_encoder_specs" not in cls.__dict__ and flag not in cls.__dict__:
                 continue
             required = [
                 spec.cls
@@ -208,6 +158,11 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
                 decoder's text config and any per-layer KV cache specs set by the decoder.
         """
         super().__init__()
+        if _is_mm_disagg():
+            raise ValueError(
+                f"{type(self).__name__} does not support encoder/prefill disaggregation "
+                "(TLLM_MULTIMODAL_DISAGGREGATED=1)"
+            )
         composite = model_config.pretrained_config
         if not isinstance(composite, PretrainedConfig):
             raise ValueError("model_config.pretrained_config must be a PretrainedConfig")
@@ -220,7 +175,7 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
         self.mm_encoders = nn.ModuleDict()
         groups = []
         if not model_config.disable_mm_encoder:
-            for name, spec in type(self).mm_encoders.items():
+            for name, spec in self.mm_encoder_specs.items():
                 kwargs = {}
                 if self.supported_encoder_attention_backends[name]:
                     kwargs["model_config"] = (
@@ -286,7 +241,32 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
         """Compile only the language model's core; the tower stays eager."""
         self.llm.model = torch.compile(self.llm.model, backend=backend, fullgraph=fullgraph)
 
-    def validate_request(self, request) -> None:
+    @property
+    def multimodal_data_device_paths(self) -> list[str] | None:
+        """Use tower declarations even on workers without local encoders."""
+        specs = self.mm_encoder_specs
+        towers = self.mm_encoders or {name: spec.cls for name, spec in specs.items()}
+        declarations = {
+            name: getattr(tower, "multimodal_data_device_paths", None)
+            for name, tower in towers.items()
+        }
+        if all(paths is None for paths in declarations.values()):
+            return None
+        return list(
+            dict.fromkeys(
+                path
+                for name, paths in declarations.items()
+                for path in (paths if paths is not None else specs[name].modalities)
+            )
+        )
+
+    def select_multimodal_params(
+        self, multimodal_params: Sequence[MultimodalParams], num_context_requests: int
+    ) -> Sequence[MultimodalParams]:
+        context_params = super().select_multimodal_params(multimodal_params, num_context_requests)
+        return [param for param in context_params if has_multimodal_input(param.multimodal_data)]
+
+    def validate_request(self, request: LlmRequest) -> None:
         """Check the decoder vocabulary before the towers validate the prompt."""
         num_embeddings = self.llm.lm_head.num_embeddings
         token_bound = request.py_prompt_token_bound
@@ -295,7 +275,18 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
                 raise ValueError("Token ID out of range")
         elif not request.check_token_id_range(num_embeddings):
             raise ValueError("Token ID out of range")
-        super().validate_request(request)
+        if self.mm_encoder is None:
+            return
+        if request.py_multimodal_data:
+            media = {m for m in MEDIA_MODALITIES if request.py_multimodal_data.get(m) is not None}
+            for name in self.mm_encoders:
+                media.difference_update(self.mm_encoder_specs[name].modalities)
+            if media:
+                raise ValueError(f"No local multimodal encoder supports {sorted(media)}")
+        for tower in self.mm_encoders.values():
+            validate = getattr(tower, "validate_request", None)
+            if validate is not None:
+                validate(request)
 
     def get_language_model_forward_kwargs(
         self, *, raw_input_ids: torch.Tensor | None, mm_inputs: PreparedLlmInputs, **kwargs: Any
@@ -312,7 +303,7 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
     def load_weights(self, weights, weight_mapper=None) -> None:
         """Route checkpoint keys by tower prefix, skipping values for disabled towers in this mapping."""
         encoder_keys = set()
-        for name, spec in type(self).mm_encoders.items():
+        for name, spec in self.mm_encoder_specs.items():
             keys = [key for key in weights.keys() if key.startswith(spec.weight_prefix)]
             if name in self.mm_encoders:
                 self.mm_encoders[name].load_weights({key: weights[key] for key in keys})
