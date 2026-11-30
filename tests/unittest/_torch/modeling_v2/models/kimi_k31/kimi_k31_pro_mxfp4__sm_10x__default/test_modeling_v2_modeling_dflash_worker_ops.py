@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """The DFlash2 worker's target-token selection and acceptance through the family spec operations.
 
-The target's DFlashWorker overrides SpecWorkerBase's selection / acceptance methods only to call the
-engine kernels through operations. Each override must return what the base method returns, bit for
-bit, on the inputs the target hands it: a greedy batch and a sampled (single-rank) vocab-sharded
-batch.
+The selection and base-acceptance helper overrides call the engine kernels through operations and
+must match the base methods bit for bit on greedy and sampled (single-rank) vocab-sharded batches.
+The sampled block verifier uses a different acceptance rule. Its tests check that request logits
+edits reject a banned proposal and only emitted tokens enter the bad-word history, in both
+generation-only and mixed context/generation batches.
 """
 
 from types import SimpleNamespace
@@ -16,6 +17,7 @@ import torch
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_10x__default.modeling import (
     K31DFlashWorker,
 )
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec import dflash2_block_verify
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dflash2_sampling import (
     dflash2_proposal_store,
 )
@@ -80,7 +82,11 @@ def _logits(rows: int, seed: int, dtype=torch.float32) -> torch.Tensor:
     return (torch.randn(rows, VOCAB, generator=gen, device="cuda") * 3.0).to(dtype)
 
 
-def test_sampled_block_verification_applies_edits_and_commits_emitted_tokens() -> None:
+@pytest.mark.parametrize("num_contexts", [0, 1], ids=["generation-only", "mixed-batch"])
+def test_sampled_block_verification_applies_edits_and_commits_emitted_tokens(
+    num_contexts: int, monkeypatch
+) -> None:
+    monkeypatch.setenv("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", "0")
     config = DFlashDecodingConfig(
         max_draft_len=1,
         attention_backend="VANILLA",
@@ -96,12 +102,14 @@ def test_sampled_block_verification_applies_edits_and_commits_emitted_tokens() -
     draft_model.has_candidate_selector = True
     draft_model.candidate_selector = SimpleNamespace(top_k=32)
     worker.set_draft_model(draft_model)
+    batch_size = num_contexts + 1
+    rows = num_contexts + 2
     proposed_token, emitted_token, prompt_token = 3, 7, 11
-    logits = torch.full((2, 64), float("-inf"), device="cuda")
+    logits = torch.full((rows, 64), float("-inf"), device="cuda")
     logits[:, proposed_token] = 0.0
     logits[:, emitted_token] = -100.0
     metadata = SpecMetadata(
-        max_num_requests=1,
+        max_num_requests=batch_size,
         max_draft_len=1,
         max_total_draft_tokens=1,
         runtime_draft_len=1,
@@ -111,15 +119,17 @@ def test_sampled_block_verification_applies_edits_and_commits_emitted_tokens() -
         vocab_size=logits.shape[1],
         is_all_greedy_sample=False,
         advanced_sampling_mode=AdvancedSamplingMode.FULL,
-        temperatures=torch.ones(2, device="cuda"),
-        top_ks=torch.zeros(2, dtype=torch.int32, device="cuda"),
-        top_ps=torch.ones(2, device="cuda"),
-        min_ps=torch.zeros(2, device="cuda"),
-        request_temperatures=torch.ones(1, device="cuda"),
-        request_seeds=torch.tensor([1234], dtype=torch.int64, device="cuda"),
-        request_offsets=torch.zeros(1, dtype=torch.int64, device="cuda"),
-        batch_slot_ids=torch.zeros(1, dtype=torch.int64, device="cuda"),
-        num_seq_slots=1,
+        temperatures=torch.ones(rows, device="cuda"),
+        top_ks=torch.zeros(rows, dtype=torch.int32, device="cuda"),
+        top_ps=torch.ones(rows, device="cuda"),
+        min_ps=torch.zeros(rows, device="cuda"),
+        seeds=torch.full((rows,), 1234, dtype=torch.int64, device="cuda"),
+        offsets=torch.zeros(rows, dtype=torch.int64, device="cuda"),
+        request_temperatures=torch.ones(batch_size, device="cuda"),
+        request_seeds=torch.full((batch_size,), 1234, dtype=torch.int64, device="cuda"),
+        request_offsets=torch.zeros(batch_size, dtype=torch.int64, device="cuda"),
+        batch_slot_ids=torch.arange(batch_size, dtype=torch.int64, device="cuda"),
+        num_seq_slots=batch_size,
     )
     metadata.prepare_logit_edit_buffers()
     edit_state = metadata.logit_edit_state
@@ -127,30 +137,48 @@ def test_sampled_block_verification_applies_edits_and_commits_emitted_tokens() -
     edit_state.observe(
         [
             SimpleNamespace(
-                py_seq_slot=0,
+                py_seq_slot=slot_id,
                 py_bad_words=[[prompt_token, proposed_token]],
                 get_tokens=lambda beam_idx: [prompt_token],
             )
+            for slot_id in range(batch_size)
         ]
     )
-    initial_tail = edit_state.tail[0].tolist()
+    initial_tails = edit_state.tail[:batch_size].tolist()
     proposal_probs = torch.zeros((1, 1, 32), device="cuda")
     proposal_probs[0, 0, proposed_token] = 1.0
     store = dflash2_proposal_store(worker, metadata)
     store.store(
-        metadata.batch_slot_ids,
+        metadata.batch_slot_ids[num_contexts:],
         torch.arange(32, device="cuda").reshape(1, 1, 32),
         proposal_probs,
         metadata.draft_tokens,
     )
+    block_verify = dflash2_block_verify.dflash2_block_verify_seeded_cute
+    block_verify_ran = False
 
-    tokens, counts = worker.sample_and_accept_draft_tokens(
-        logits, SimpleNamespace(num_seqs=1, num_contexts=0), metadata
+    def record_block_verify(
+        *args: torch.Tensor, **kwargs: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        nonlocal block_verify_ran
+        result = block_verify(*args, **kwargs)
+        block_verify_ran = True
+        return result
+
+    monkeypatch.setattr(
+        dflash2_block_verify, "dflash2_block_verify_seeded_cute", record_block_verify
     )
 
-    assert counts.tolist() == [1]
-    assert tokens[0, 0].item() == emitted_token
-    assert edit_state.tail[0].tolist() == initial_tail[1:] + [emitted_token]
+    tokens, counts = worker.sample_and_accept_draft_tokens(
+        logits, SimpleNamespace(num_seqs=batch_size, num_contexts=num_contexts), metadata
+    )
+
+    assert counts.tolist() == [1] * batch_size
+    assert tokens[:, 0].tolist() == [emitted_token] * batch_size
+    assert edit_state.tail[:batch_size].tolist() == [
+        tail[1:] + [emitted_token] for tail in initial_tails
+    ]
+    assert block_verify_ran, "sampled block-verification kernel did not run"
 
 
 @pytest.mark.parametrize(
