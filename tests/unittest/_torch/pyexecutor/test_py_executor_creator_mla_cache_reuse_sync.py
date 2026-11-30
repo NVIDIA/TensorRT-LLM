@@ -429,8 +429,7 @@ def _run_create_py_executor(
     )
     assert created_executors == [py_executor]
     adjust_torch_mem_fraction.assert_called_once_with(
-        None,
-        use_reclaimable_memory=kv_cache_creator_cls._is_kv_cache_manager_v2
+        None, use_reclaimable_memory=kv_cache_creator_cls._is_kv_cache_manager_v2
     )
     kv_cache_manager = py_executor.resource_manager.get_resource_manager(
         ResourceManagerType.KV_CACHE_MANAGER

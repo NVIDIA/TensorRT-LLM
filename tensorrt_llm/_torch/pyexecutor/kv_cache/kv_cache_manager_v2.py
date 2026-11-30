@@ -821,7 +821,7 @@ def _get_available_memory_for_auto_host_tier(
     """
     if shares_device_memory:
         cuda_free, cuda_total = torch.cuda.mem_get_info()
-        return get_integrated_gpu_free_memory(cuda_free, cuda_total)
+        return min(mem_available, get_integrated_gpu_free_memory(cuda_free, cuda_total))
     return mem_available
 
 

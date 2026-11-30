@@ -3456,7 +3456,7 @@ def _make_v2_estimation_creator(
     ):
         creator = KvCacheCreator(
             model_engine=model_engine,
-            mapping=Mock(cp_config={}),
+            mapping=Mapping(),
             net_max_seq_len=3000,
             kv_connector_manager=None,
             max_num_tokens=8192,
@@ -3520,15 +3520,6 @@ def test_v2_final_budget_excludes_reclaimable_memory_from_peak(integrated: bool)
     kv_manager = Mock()
     kv_manager.get_kv_cache_stats.return_value = SimpleNamespace(allocated_bytes=10 * _GiB)
     py_executor.resource_manager.resource_managers.get.side_effect = [kv_manager, None]
-    captured = {}
-
-    def _capture(
-        peak_memory: int, total_gpu_memory: int, fraction: float, allocated_bytes: int
-    ) -> int:
-        """Capture the final budgeting inputs without allocating a cache."""
-        captured.update(peak=peak_memory, total=total_gpu_memory, allocated=allocated_bytes)
-        return 1 * _GiB
-
     torch_bytes = {"allocated_bytes.all.current": 60 * _GiB, "allocated_bytes.all.peak": 61 * _GiB}
     with (
         patch.object(creator, "_get_token_num_for_estimation", return_value=16384),
@@ -3541,7 +3532,6 @@ def test_v2_final_budget_excludes_reclaimable_memory_from_peak(integrated: bool)
         patch("torch.cuda.empty_cache"),
         patch("torch.cuda.reset_peak_memory_stats"),
         patch.object(creator, "_encode_dummy_inputs", return_value=None),
-        patch.object(creator, "_cal_max_memory", side_effect=_capture),
         patch.object(creator, "_get_kv_size_per_token", return_value=CacheCost(slope=1)),
         patch(f"{_UTIL}.get_attention_workspace_bytes_per_token", return_value=0),
         patch(f"{_UTIL}.get_attention_workspace_fixed_bytes", return_value=0),
@@ -3550,10 +3540,10 @@ def test_v2_final_budget_excludes_reclaimable_memory_from_peak(integrated: bool)
         creator.configure_kv_cache_capacity(py_executor)
 
     used_outside_torch = (120 - (60 if integrated else 4)) * _GiB - 60 * _GiB
-    assert captured["total"] == 120 * _GiB
-    assert captured["allocated"] == 10 * _GiB
-    assert captured["peak"] == 61 * _GiB + max(used_outside_torch, 0)
-    assert kv_cache_config.max_gpu_total_bytes == 1 * _GiB
+    expected_peak = 61 * _GiB + max(used_outside_torch, 0)
+    assert kv_cache_config.max_gpu_total_bytes == int(
+        0.9 * (120 * _GiB - expected_peak + 10 * _GiB)
+    )
 
 
 @pytest.mark.parametrize(
@@ -3604,12 +3594,12 @@ def test_torch_mem_fraction_leaves_headroom_for_lazy_allocations(
         (True, 90, 10, 81, 1, float("inf"), 0),
         (True, None, None, 27, 1, float("inf"), 1.5),
         (True, 90, None, 81, 1, 5 * _GiB, 4),
-        (False, 90, None, 81, 1, float("inf"), 15),
+        (False, 90, None, 81, 1, float("inf"), 45),
         (True, 90, None, 40, 2, float("inf"), 2.5),
         (True, 90, None, 45, 2, float("inf"), 0),
         (True, 90, None, 20, 4, float("inf"), 1.25),
         (True, 90, None, 40, 2, 1.25 * _GiB, 1),
-        (False, 90, None, 40, 2, float("inf"), 7.5),
+        (False, 90, None, 40, 2, float("inf"), 22.5),
     ],
 )
 def test_auto_host_tier_uses_shared_memory_budget(
@@ -3634,7 +3624,7 @@ def test_auto_host_tier_uses_shared_memory_budget(
         ),
         patch(f"{_MANAGER}.logger.warning") as warn,
     ):
-        available_bytes = _get_available_memory_for_auto_host_tier(integrated, 30 * _GiB)
+        available_bytes = _get_available_memory_for_auto_host_tier(integrated, 90 * _GiB)
         host_quota = _compute_auto_host_tier_quota(
             quota * _GiB, local_ranks, available_bytes, memlock, shares_device_memory=integrated
         )

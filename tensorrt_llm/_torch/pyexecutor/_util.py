@@ -6384,7 +6384,8 @@ _DEFAULT_TORCH_MEM_SAFETY_MARGIN = 1024**3
 
 
 def _adjust_torch_mem_fraction(
-        safety_margin: Optional[int] = None, *, use_reclaimable_memory: bool = False) -> Optional[float]:
+    safety_margin: Optional[int] = None, *, use_reclaimable_memory: bool = False
+) -> Optional[float]:
     """Cap PyTorch at the memory free at setup plus its reserve, minus a safety margin.
 
     ``safety_margin`` is the model's declared margin in bytes
