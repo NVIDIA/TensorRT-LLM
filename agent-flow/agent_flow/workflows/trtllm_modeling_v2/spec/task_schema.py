@@ -97,7 +97,6 @@ MTP_NAMESPACE_FEATURES: tuple[str, ...] = ("mtp", "dspark")
 # stated deployment (`deployment: {config, context, generation}`) or a pytest test.
 DISAGG_FEATURE = "disagg"
 DISAGG_SIDES: tuple[str, ...] = ("context", "generation")
-DISAGG_FILES: tuple[str, ...] = ("config", *DISAGG_SIDES)
 
 # Workload and field documentation lives in task.example.yaml. These key sets
 # close the accepted blocks; cross-field constraints are validated below.
@@ -622,7 +621,6 @@ def _nonempty_strings(value: Any) -> bool:
     return isinstance(value, list) and all(_text(v) for v in value)
 
 
-_FLAG = (lambda v: isinstance(v, bool), "must be true or false")
 _TEXT = (_text, "must be a non-empty string")
 _POS_INT = (_positive_int, "must be an integer >= 1")
 _NONEMPTY_STRINGS = (_nonempty_strings, "must be a list of non-empty strings")
@@ -1341,8 +1339,8 @@ __all__ = [
     "gpus_per_node",
     "resolve_per_unit",
     "bounds_server_length",
+    "DEPLOYMENT_FILES",
     "DISAGG_FEATURE",
-    "DISAGG_FILES",
     "DISAGG_SIDES",
     "ACCEPTANCE_UNIT_KEYS",
     "ACCEPTANCE_WORKLOAD_KEYS",

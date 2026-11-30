@@ -11,6 +11,7 @@ The flow reads the same rows to know before the run whether one exists
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -19,6 +20,35 @@ import yaml
 from ..spec.derive import SPEC_DEC_ALGO
 from ..spec.task_schema import features_through, resolve_per_unit
 from ..spec.variants import base_unit, is_variant
+from ..spec.verification import DEFAULT_BENCHMARK
+
+#: Row keys ``accuracy_core`` matches a references entry on; non-discriminator metadata
+#: (``accuracy``, ``threshold``, ``alpha``, ``sigma``, ``num_samples``, ...) is ignored.
+DISCRIMINATOR_KEYS: tuple[str, ...] = (
+    "dtype",
+    "quant_algo",
+    "kv_cache_quant_algo",
+    "spec_dec_algo",
+    "extra_acc_spec",
+)
+#: Default discriminator values matching ``accuracy_core.get_hypothesis_testing_params``.
+_DEFAULT_DISCRIMINATORS: dict[str, Any] = {"dtype": "auto"}
+#: Default in-tree directory holding one reference YAML per accuracy_core benchmark.
+REFERENCES_DIR = "tests/integration/defs/accuracy/references"
+
+
+@dataclass(frozen=True)
+class ReferenceRow:
+    """One resolved row of an ``accuracy_core`` references YAML."""
+
+    path: Path
+    model_key: str
+    discriminators: dict[str, Any] | None
+    entry: dict[str, Any]
+
+    @property
+    def score(self) -> float:
+        return float(self.entry["accuracy"])
 
 
 def resolve_discriminators(
@@ -78,18 +108,23 @@ def reference_discriminators(task_data: Mapping[str, Any], feature: str) -> dict
     return wanted or None
 
 
-def load_reference_score(
+def _row_discriminators(entry: Mapping[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    return {k: entry.get(k, _DEFAULT_DISCRIMINATORS.get(k)) for k in keys}
+
+
+def load_reference_entry(
     reference_yaml: str | Path,
     model_key: str,
     *,
     discriminators: Mapping[str, Any] | None = None,
-) -> float:
-    """Read the anchor for one model from TensorRT-LLM's accuracy references.
+) -> dict[str, Any]:
+    """Read the matched references row for one model from TensorRT-LLM's accuracy references.
 
-    An entry matches when its discriminators (``quant_algo``,
-    ``kv_cache_quant_algo``, ``spec_dec_algo``) are exactly the ones asked
-    for, no more, no less. Raises ``KeyError`` when no entry, or more than
-    one, matches: the anchor is never invented.
+    Matches by discriminator keys alone (``dtype``, ``quant_algo``, ``kv_cache_quant_algo``,
+    ``spec_dec_algo``, ``extra_acc_spec``, plus any extra keys named in ``discriminators``),
+    aligned with ``accuracy_core.get_hypothesis_testing_params``: row metadata such as
+    ``threshold`` or ``num_samples`` does not prevent a match. Raises ``KeyError`` when no
+    entry, or more than one, matches.
     """
     path = Path(reference_yaml)
     if not path.is_file():
@@ -103,18 +138,18 @@ def load_reference_score(
         )
 
     wanted = {k: v for k, v in (discriminators or {}).items() if v is not None}
+    keys = tuple(dict.fromkeys((*DISCRIMINATOR_KEYS, *wanted)))
+    expected = _row_discriminators(wanted, keys)
     entries = data[model_key] or []
-    matches = []
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        present = {k: v for k, v in entry.items() if k != "accuracy"}
-        if present == wanted:
-            matches.append(entry)
+    matches = [
+        dict(entry)
+        for entry in entries
+        if isinstance(entry, dict) and _row_discriminators(entry, keys) == expected
+    ]
 
     if not matches:
         available = [
-            {k: v for k, v in e.items() if k != "accuracy"} for e in entries if isinstance(e, dict)
+            {k: v for k, v in e.items() if k in keys} for e in entries if isinstance(e, dict)
         ]
         raise KeyError(
             f"{path}:{model_key} has no entry matching {wanted or '{}'}. Available "
@@ -125,11 +160,81 @@ def load_reference_score(
             f"{path}:{model_key} has {len(matches)} entries matching {wanted or '{}'}; "
             f"the anchor must be unambiguous"
         )
-    return float(matches[0]["accuracy"])
+    return matches[0]
 
 
-#: Default in-tree directory holding one reference YAML per accuracy_core benchmark.
-REFERENCES_DIR = "tests/integration/defs/accuracy/references"
+def load_reference_score(
+    reference_yaml: str | Path,
+    model_key: str,
+    *,
+    discriminators: Mapping[str, Any] | None = None,
+) -> float:
+    """Read the anchor score for one model from TensorRT-LLM's accuracy references."""
+    return float(
+        load_reference_entry(reference_yaml, model_key, discriminators=discriminators)["accuracy"]
+    )
+
+
+def _reference_path(
+    task_data: Mapping[str, Any],
+    unit: str | None,
+    benchmark: str,
+    *,
+    use_declared_path: bool = True,
+) -> Path:
+    accuracy = dict(task_data.get("accuracy") or {})
+    declared = resolve_per_unit(accuracy, "reference_yaml", unit) if use_declared_path else None
+    if declared:
+        declared_str = str(declared)
+        declared_path = Path(declared_str)
+        # An explicit accuracy.reference_yaml pointing at one standard references/<other>.yaml
+        # belongs to that dataset; another benchmark uses its own references/<benchmark>.yaml.
+        norm = declared_str.replace("\\", "/")
+        is_standard = norm.endswith(f"{REFERENCES_DIR}/{declared_path.name}")
+        if not is_standard or declared_path.stem == benchmark:
+            reference_yaml = declared_path
+        else:
+            reference_yaml = Path(f"{REFERENCES_DIR}/{benchmark}.yaml")
+    else:
+        reference_yaml = Path(f"{REFERENCES_DIR}/{benchmark}.yaml")
+    if not reference_yaml.is_absolute():
+        reference_yaml = Path(str(task_data["trtllm_repo_path"])) / reference_yaml
+    return reference_yaml
+
+
+def lookup_reference_row(
+    task_data: Mapping[str, Any],
+    unit: str | None = None,
+    benchmark: str = DEFAULT_BENCHMARK,
+    *,
+    model_key: str | None = None,
+    discriminators: Mapping[str, Any] | None = None,
+    use_declared_path: bool = True,
+) -> ReferenceRow:
+    """Resolve the references row ``accuracy_core`` matches for ``unit`` and ``benchmark``.
+
+    One lookup shared by preflight, runtime checks, disagg scoring, and e2e generation:
+    resolves ``model_key`` per unit, computes discriminators (including the engine's
+    ``spec_dec_algo`` when ``unit`` is given and ``discriminators`` is not passed),
+    and matches the row by discriminator keys alone.
+    """
+    resolved_key = model_key if model_key is not None else resolve_model_key(task_data, unit)
+    if discriminators is None:
+        resolved_disc = (
+            reference_discriminators(task_data, unit)
+            if unit
+            else resolve_discriminators(dict(task_data.get("accuracy") or {}), None)
+        )
+    else:
+        resolved_disc = dict(discriminators) or None
+    path = _reference_path(task_data, unit, benchmark, use_declared_path=use_declared_path)
+    entry = load_reference_entry(path, resolved_key, discriminators=resolved_disc)
+    return ReferenceRow(
+        path=path,
+        model_key=resolved_key,
+        discriminators=dict(resolved_disc) if resolved_disc else None,
+        entry=entry,
+    )
 
 
 def resolve_reference(
@@ -138,22 +243,18 @@ def resolve_reference(
     model_key: str,
     discriminators: Mapping[str, Any] | None = None,
     unit: str | None = None,
-    benchmark: str = "gsm8k",
+    benchmark: str = DEFAULT_BENCHMARK,
 ) -> float:
-    """Look up this run's anchor, resolving the reference path against the repo.
-
-    ``discriminators`` overrides ``accuracy.discriminators`` for ``unit``.
-    When ``accuracy.reference_yaml`` is omitted, uses
-    ``tests/integration/defs/accuracy/references/<benchmark>.yaml``.
-    """
-    accuracy = dict(task_data.get("accuracy") or {})
-    declared = resolve_per_unit(accuracy, "reference_yaml", unit)
-    reference_yaml = Path(str(declared) if declared else f"{REFERENCES_DIR}/{benchmark}.yaml")
-    if not reference_yaml.is_absolute():
-        reference_yaml = Path(str(task_data["trtllm_repo_path"])) / reference_yaml
+    """Look up this run's anchor score, resolving the reference path against the repo."""
     if discriminators is None:
-        discriminators = resolve_discriminators(accuracy, unit)
-    return load_reference_score(reference_yaml, model_key, discriminators=discriminators)
+        discriminators = resolve_discriminators(dict(task_data.get("accuracy") or {}), unit)
+    return lookup_reference_row(
+        task_data,
+        unit,
+        benchmark,
+        model_key=model_key,
+        discriminators=discriminators or {},
+    ).score
 
 
 def resolve_model_key(task_data: Mapping[str, Any], unit: str | None = None) -> str:
@@ -174,7 +275,13 @@ def resolve_model_key(task_data: Mapping[str, Any], unit: str | None = None) -> 
 
 
 __all__ = [
+    "DEFAULT_BENCHMARK",
+    "DISCRIMINATOR_KEYS",
+    "REFERENCES_DIR",
+    "ReferenceRow",
+    "load_reference_entry",
     "load_reference_score",
+    "lookup_reference_row",
     "reference_discriminators",
     "resolve_discriminators",
     "resolve_model_key",

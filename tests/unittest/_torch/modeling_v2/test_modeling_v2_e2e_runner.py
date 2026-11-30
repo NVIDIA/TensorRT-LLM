@@ -227,7 +227,7 @@ def _check_with_args(d):
         (_missing_devices, r"missing required key\(s\) \['devices'\]"),
         (_beam_search, "without beam search"),
         (_both_workloads, "exactly one of `prompts` and `dataset`"),
-        (_benchmark_without_model_name, "needs the file's `model_name`"),
+        (_benchmark_without_model_name, "needs `model_name` on the case or file"),
         (_check_outside_tests, r"expected `tests/<path>.py::<function>`"),
         (_check_named_like_a_dataset, r"name\(s\) \['gsm8k'\] repeat a dataset's"),
         (_check_with_args, r"unknown key\(s\) \['args'\]"),
@@ -940,3 +940,36 @@ def test_every_dataset_runs_and_the_case_fails_naming_each_failure(tmp_path, mon
     assert "- failing (generate): the engine generated nothing for p0" in message
     assert "- raising (generate): raised RuntimeError: engine fell over" in message
     assert "first" not in message and "last" not in message
+
+
+def test_case_model_name_overrides_file_model_name():
+    base_case = {
+        "id": "core-e2e-tp1",
+        "devices": 1,
+        "llm": {"modeling_v2": "require"},
+        "datasets": [{"name": "gsm8k", "kind": "benchmark", "task": "GSM8K"}],
+    }
+    override_case = {
+        **base_case,
+        "id": "mtp-e2e-tp1",
+        "model_name": "org/mtp-model",
+    }
+    parsed = e2e.parse_cases(
+        {
+            "version": 1,
+            "model_name": "org/base-model",
+            "model_dir": "${LLM_MODELS_ROOT}/m",
+            "cases": [base_case, override_case],
+        }
+    )
+    assert [c["model_name"] for c in parsed] == ["org/base-model", "org/mtp-model"]
+
+    # Without file-level model_name, a case carrying its own model_name is accepted.
+    only_case = e2e.parse_cases(
+        {
+            "version": 1,
+            "model_dir": "${LLM_MODELS_ROOT}/m",
+            "cases": [override_case],
+        }
+    )
+    assert only_case[0]["model_name"] == "org/mtp-model"

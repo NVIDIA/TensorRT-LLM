@@ -50,6 +50,7 @@ from ..agents.turns import InProcessTurnExecutor, TurnRequest, TurnTimeout
 from ..checks import boot as boot_checks
 from ..checks import check_runtime, e2e
 from ..checks import verdict as check_result
+from ..checks.eval_score import ACCURACY_CORE
 from ..infra.compute.commands import CommandExecutor
 from ..infra.compute.environment import RunEnvironment
 from ..infra.files import write_text_atomic
@@ -101,8 +102,6 @@ UNGATED_SUFFIXES: tuple[str, ...] = (".md",)
 NATIVE_LIBRARY_DIRS: tuple[str, ...] = ("tensorrt_llm", "tensorrt_llm/libs")
 #: The spec's blocks whose values may name a file a gate reads.
 GATE_INPUT_BLOCKS: tuple[str, ...] = ("accuracy", "runtime", "variants", "environment")
-#: The tree's accuracy harness, which a test of datasets judges benchmarks by.
-ACCURACY_CORE = "tests/integration/defs/accuracy/accuracy_core.py"
 
 
 def _same_tree(a: Path, b: Path) -> bool:
@@ -1081,7 +1080,12 @@ def gate_inputs(task_data: Mapping[str, Any], repo: str | Path) -> frozenset[str
     generated e2e tests (``checks/e2e.py``).
     """
     root = Path(repo)
-    keep = {boot_checks.DEFAULT_BOOT_IMAGE, e2e.RUNNER_MODULE, ACCURACY_CORE}
+    keep = {
+        boot_checks.DEFAULT_BOOT_IMAGE,
+        e2e.RUNNER_MODULE,
+        e2e.SHARED_EXTRA_CHECKS,
+        ACCURACY_CORE,
+    }
     keep |= {f"{e2e.REFERENCES_DIR}/{name}.yaml" for name in verification_mod.BENCHMARKS}
     for block in GATE_INPUT_BLOCKS:
         for word in _path_words(task_data.get(block)):
@@ -1100,7 +1104,7 @@ def gate_inputs(task_data: Mapping[str, Any], repo: str | Path) -> frozenset[str
                 path = _in_checkout(str(word), root)
                 if path is not None:
                     keep.add(path)
-    for name in (e2e.TEST_FILENAME, e2e.CASES_FILENAME):
+    for name in (e2e.TEST_FILENAME, e2e.CASES_FILENAME, e2e.TARGET_EXTRA_CHECKS):
         keep |= {
             p.relative_to(root).as_posix() for p in root.glob(f"{e2e.ACCURACY_ROOT}/*/*/{name}")
         }

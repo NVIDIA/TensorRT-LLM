@@ -36,8 +36,9 @@ from ..operators.coverage import (
     collected_test_names,
     entry_tests_dir,
 )
+from .accuracy import REFERENCES_DIR
 
-ACCURACY_REFERENCES_DIR = "tests/integration/defs/accuracy/references"
+ACCURACY_REFERENCES_DIR = REFERENCES_DIR
 ACCURACY_TESTS_DIR = "tests/integration/defs/accuracy"
 TEST_DB_DIR = "tests/integration/test_lists/test-db"
 
@@ -670,6 +671,54 @@ def accuracy_test_path(repo_root: Path | str, family: str, target: str) -> str:
     return f"modeling_v2/{family}/{Path(target).name}/test_e2e.py"
 
 
+#: Maximum cases in ``e2e_cases.yaml`` for which a bare whole-file test-db entry is accepted.
+#: Beyond this, ``tests:test-db`` requires per-case selectors (``::Test...::test_e2e[<case-id>]``)
+#: so pre-merge CI stays lean.
+E2E_WHOLE_FILE_MAX_CASES = 2
+
+
+def _e2e_case_count(test_path: Path) -> int:
+    """Number of cases in the sibling ``e2e_cases.yaml`` for a generated ``test_e2e.py``; 0 else."""
+    if test_path.name != "test_e2e.py":
+        return 0
+    cases_path = test_path.parent / "e2e_cases.yaml"
+    if not cases_path.is_file():
+        return 0
+    try:
+        data = yaml.safe_load(cases_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return 0
+    if isinstance(data, dict) and isinstance(data.get("cases"), list):
+        return len(data["cases"])
+    return 0
+
+
+def _test_db_matches(yml: Path, wanted: str) -> list[tuple[str, str]]:
+    """Matching ``(stage, selector)`` pairs in ``yml`` that select ``wanted``."""
+    text = yml.read_text(encoding="utf-8")
+    raw_pairs: list[tuple[str, str]] = []
+    try:
+        parsed = yaml.safe_load(text)
+    except yaml.YAMLError:
+        parsed = None
+    if isinstance(parsed, list) and all(isinstance(block, dict) for block in parsed):
+        for block in parsed:
+            terms = (block.get("condition") or {}).get("terms") or {}
+            stage = str(terms.get("stage") or "") if isinstance(terms, dict) else ""
+            for item in block.get("tests") or ():
+                if isinstance(item, str) and item.strip():
+                    raw_pairs.append((stage, item.strip().split()[0]))
+    else:
+        for entry in re.findall(r"^\s*-\s+(\S+)", text, re.MULTILINE):
+            raw_pairs.append(("", entry))
+    matches: list[tuple[str, str]] = []
+    for stage, entry in raw_pairs:
+        path = entry.split("::")[0].rstrip("/")
+        if wanted == path or wanted.startswith(f"{path}/"):
+            matches.append((stage, entry))
+    return matches
+
+
 def check_test_registration(repo_root: Path, accuracy_test: str) -> list[Check]:
     """The target's e2e test is in the tree and on a list CI actually reads."""
     test_path = repo_root / ACCURACY_TESTS_DIR / accuracy_test
@@ -684,23 +733,47 @@ def check_test_registration(repo_root: Path, accuracy_test: str) -> list[Check]:
     # Test-db entries name tests relative to the defs root, by file or by a directory above it.
     wanted = f"{Path(ACCURACY_TESTS_DIR).name}/{accuracy_test}"
     listed: list[str] = []
+    bare_lists: list[str] = []
+    by_stage: dict[str, list[str]] = {}
     if db.is_dir():
         for yml in sorted(db.glob("*.yml")):
-            entries = re.findall(r"^\s*-\s+(\S+)", yml.read_text(encoding="utf-8"), re.MULTILINE)
-            paths = {entry.split("::")[0].rstrip("/") for entry in entries}
-            if any(wanted == path or wanted.startswith(f"{path}/") for path in paths):
-                listed.append(yml.name)
-    checks.append(
-        Check(
-            name="tests:test-db",
-            passed=bool(listed),
-            detail=(
-                f"{accuracy_test} is listed in {', '.join(listed)}"
-                if listed
-                else f"{accuracy_test} appears in no {TEST_DB_DIR}/*.yml; CI would never run it"
-            ),
+            matches = _test_db_matches(yml, wanted)
+            if not matches:
+                continue
+            listed.append(yml.name)
+            if any("::" not in entry for _, entry in matches):
+                bare_lists.append(yml.name)
+            for stage, entry in matches:
+                if stage:
+                    selector = entry.partition("::")[2] or entry
+                    by_stage.setdefault(stage, []).append(f"{yml.name}:{selector}")
+    num_cases = _e2e_case_count(test_path)
+    if bare_lists and num_cases > E2E_WHOLE_FILE_MAX_CASES:
+        checks.append(
+            Check(
+                name="tests:test-db",
+                passed=False,
+                detail=(
+                    f"{accuracy_test} has {num_cases} cases in e2e_cases.yaml but is registered "
+                    f"as a whole file in {', '.join(bare_lists)}; register individual case IDs "
+                    "(`::Test...::test_e2e[<case-id>]`) tiered across pre_merge (1-2 core cases) "
+                    "and post_merge"
+                ),
+            )
         )
+        return checks
+    detail = (
+        f"{accuracy_test} is listed in {', '.join(listed)}"
+        if listed
+        else f"{accuracy_test} appears in no {TEST_DB_DIR}/*.yml; CI would never run it"
     )
+    if listed and by_stage:
+        summary = "; ".join(
+            f"{stage}: {len(items)} ({', '.join(items)})"
+            for stage, items in sorted(by_stage.items())
+        )
+        detail = f"{detail} [{summary}]"
+    checks.append(Check(name="tests:test-db", passed=bool(listed), detail=detail))
     return checks
 
 

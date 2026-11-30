@@ -270,11 +270,27 @@ fix that lands later reaches it through integration.
 Once full support holds (every required check, the delivery files on disk, no
 local variant waiting), the orchestrator records that commit and the run is
 delivered at once. So plan the delivery files as a task of their own once the
-first unit's assembly is done: the entry on a test list for the target's e2e
-test (the flow writes and commits the test itself, `test_e2e.py` and
-`e2e_cases.yaml` in the target's accuracy directory, from the spec; no task
-edits them) and, when the accuracy anchor is written, the accuracy reference
-entry.
+first unit's assembly is done: the test list entries for the target's e2e
+test (the flow writes and commits `test_e2e.py` and `e2e_cases.yaml` in the
+target's accuracy directory from the spec; no task edits them during the run)
+and, when the accuracy anchor is written, the accuracy reference entry.
+Register individual case IDs
+(`accuracy/modeling_v2/<family>/<target>/test_e2e.py::TestModelingV2<Cls>::test_e2e[<case-id>]`),
+never the bare `test_e2e.py` file when `e2e_cases.yaml` has more than two cases
+(`tests:test-db` rejects whole-file entries). Tier them across CI lists as the
+existing `modeling_v2` targets in `tests/integration/test_lists/test-db/` do:
+- **Pre-merge (1-2 flagship cases, ~20-35 min total):** one representative
+  1-GPU case when supported (e.g. `l0_b300.yml` / `l0_b200.yml`) and/or one
+  primary multi-GPU case covering the target's flagship feature (e.g.
+  `mtp-e2e-tep4` or `core-e2e-tep4` in `l0_gb300.yml` / `l0_dgx_b200.yml`);
+  never put `stage: delivery` heavy benchmarks or bare `boot` cases in pre-merge.
+- **Post-merge:** remaining CI-supported layouts, features, variants, and
+  8-GPU multi-node cases (e.g. `l0_gb300_multi_gpus.yml`,
+  `l0_gb300_multi_nodes_node2_gpu8.yml`, or `post_merge` blocks in `l0_b300.yml`
+  / `l0_dgx_b200.yml`); avoid redundant variant x layout cross-products.
+- **QA / file-only:** >8-GPU cases, hardware CI lacks (e.g. `sm_107`), or very
+  heavy benchmarks (`gpqa_diamond`, `longbench_v2`) go in
+  `tests/integration/test_lists/qa/` or remain in `test_e2e.py` for on-demand runs.
 
 When a check fails, read its evidence and the previous task's receipt before
 adding work. Keep ordinary build, import and launch repairs in the existing

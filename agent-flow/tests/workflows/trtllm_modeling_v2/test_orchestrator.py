@@ -510,44 +510,6 @@ def test_an_owed_check_that_passed_on_this_tree_is_owed_no_more(tmp_path):
     assert ran == [] and not orchestrator._owed
 
 
-_SCREENED = c.Contract(
-    checks=(
-        c.Check("core", "e2e", "tp1", c.STAGE_LANDING, scores=True, screened_by="mtp:e2e@tp1"),
-        c.Check("mtp", "e2e", "tp1", c.STAGE_LANDING, scores=True),
-    ),
-    confirm="mtp:e2e@tp1",
-)
-
-
-def _screened_plan():
-    return _plan_once(
-        _task("core", "assemble", ["core:e2e@tp1"]),
-        _task("mtp", "feature", ["mtp:e2e@tp1", "core:e2e@tp1"], deps=["core"]),
-        _task("tidy", "kernel", deps=["mtp"], touches=["catalog/k.py"]),
-    )
-
-
-def test_a_speculators_e2e_stands_in_for_its_bases_at_a_landing_that_names_both(tmp_path):
-    services = _moving_target(_screened_plan())
-    status = c.ContractStatus.load(tmp_path)
-    orchestrator = GraphOrchestrator(services, _SCREENED, status, tmp_path, poll_s=0)
-    assert orchestrator.run() == "delivered"
-    # mtp's landing ran mtp's e2e alone; the core's, owed from it, ran once on what the
-    # work left (m3, after tidy): its decode path without drafts is not one mtp's e2e reaches.
-    assert services.ran == [("core:e2e@tp1", "m1"), ("mtp:e2e@tp1", "m2"), ("core:e2e@tp1", "m3")]
-    assert not orchestrator._owed
-
-
-def test_a_screened_e2e_whose_pass_still_holds_does_not_run_again(tmp_path):
-    services = _moving_target(_screened_plan())
-    services.holds = lambda verdict: True  # what it reads is unchanged since it passed
-    status = c.ContractStatus.load(tmp_path)
-    orchestrator = GraphOrchestrator(services, _SCREENED, status, tmp_path, poll_s=0)
-    assert orchestrator.run() == "delivered"
-    assert services.ran == [("core:e2e@tp1", "m1"), ("mtp:e2e@tp1", "m2")]
-    assert not orchestrator._owed
-
-
 _ANSWERED = c.Contract(
     checks=(
         c.Check("mtp", "e2e", "tp1", c.STAGE_LANDING, scores=True),

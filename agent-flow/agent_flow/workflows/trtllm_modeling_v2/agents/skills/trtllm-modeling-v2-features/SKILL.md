@@ -78,9 +78,9 @@ Climb only as far as the claim needs. Each rung says what it cannot see.
    its references row) and, on a speculator, the acceptance, on one engine. The
    test sends the unit's options and does not read back what the engine
    resolved: whether a setting took effect is in the engine's own log.
-4. **Disagg, serve.** `gate disagg --unit disagg` serves the deployment
-   `accuracy.disagg` states and scores it through its proxy, or runs the
-   target's disaggregated-serving test as CI does when it states a `test`;
+4. **Disagg, serve.** `gate e2e --unit disagg` (or `gate <test> --unit disagg`) serves the
+   `deployment` that `verification.disagg.<test>` states and scores it through its proxy, or runs
+   the target's disaggregated-serving test as CI does when it states `pytest`;
    `gate serve` serves it through `trtllm-serve`. *Blind spots* are per
    feature in the reference; they are why each feature carries a proof of its
    own.
@@ -92,7 +92,7 @@ Climb only as far as the claim needs. Each rung says what it cannot see.
 | KV-cache dtype | a variant setting `llm_api_options.kv_cache_config.dtype` | the loader's KV-quantization log line, which no check reads | variant e2e |
 | CUDA graphs | `runtime.cuda_graph` (default on) | the options sent; no check reads the captures | e2e |
 | overlap scheduler | `runtime.overlap_scheduler` (default on, core) | the argument only | nothing of its own |
-| disaggregation | feature `disagg` + `accuracy.disagg` (`config`/`context`/`generation`, or `test`) | a benchmark scored through `trtllm-serve disaggregated` | the flow's own serving of the stated deployment, or the tree's disaggregated-serving test |
+| disaggregation | feature `disagg` + `verification.disagg.<test>` (`deployment: {config, context, generation}`, or `pytest`) | a benchmark scored through `trtllm-serve disaggregated` | the flow's own serving of the stated deployment, or the tree's disaggregated-serving test |
 | multimodal | feature `multimodal` | an image prompt answered | e2e boot image, image benchmark |
 | speculative | features `mtp`, `eagle3`, `dflash`, `dspark` | accepted tokens per iteration | e2e acceptance |
 | EPLB | a variant setting `llm_api_options.moe_config.load_balancer` at a `dep` member (`layer_updates_per_iter` > 0 for online), `modeling_v2: require` | the engine builds the target (a mode its step targets do not declare with `@MoeLoadBalancer.supported` refuses it) | variant e2e |
@@ -115,16 +115,16 @@ Climb only as far as the claim needs. Each rung says what it cannot see.
   and chunked prefill are off there. Prove every other feature once, as one
   variant on core at the member the request validates fully (`spec/INTAKE.md`),
   never two at once.
-- **Write a disaggregated test only when `accuracy.disagg` states a `test`.**
-  With `config`, `context` and `generation` there the flow serves the deployment itself:
-  a failing `gate disagg` is then about the target or its options, never about
-  a launcher to write. When it does state a test, write it the way the tree's
+- **Write a disaggregated test only when `verification.disagg.<test>` states `pytest`.**
+  With `deployment: {config, context, generation}` there the flow serves the deployment itself:
+  a failing disagg gate is then about the target or its options, never about
+  a launcher to write. When it does state `pytest`, write it the way the tree's
   own are written, in
   `tests/integration/defs/accuracy/test_disaggregated_serving.py`: a
   `LlmapiAccuracyTestHarness` class with context and generation server configs,
   `launch_disaggregated_llm`, the benchmark task of `accuracy_core.py` (GSM8K
   and its dataset under `$LLM_MODELS_ROOT/datasets/`), the CI list's timeout.
-  Its layout is `accuracy.disagg` (derived from the checkpoint's size): on
+  Its layout is in `verification.disagg.<test>` (derived from the checkpoint's size): on
   `devices` of one node, a context and a generation engine of half each, as
   `TestDeepSeekV4Flash` puts TP2/EP2 and TP2/EP2+ADP on four GPUs; with `nodes`,
   one engine per node, its role from `MV2FLOW_JOB_NODE_RANK`. Never hand-roll a

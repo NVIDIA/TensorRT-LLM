@@ -34,8 +34,8 @@ import yaml
 from ..operators import tree_anchors
 from .schema_keys import reject_unknown_keys
 from .task_schema import (
+    DEPLOYMENT_FILES,
     DISAGG_FEATURE,
-    DISAGG_FILES,
     FEATURE_FAMILIES,
     PARALLEL_PATTERN,
     PROFILE_CERTIFIED,
@@ -44,9 +44,10 @@ from .task_schema import (
     PROFILES,
     SPECULATORS,
 )
+from .verification import DEFAULT_BENCHMARK
 
 SITE_DISAGG_KEYS: tuple[str, ...] = (
-    *DISAGG_FILES,
+    *DEPLOYMENT_FILES,
     "pytest",
     "test",
     "devices",
@@ -78,7 +79,6 @@ DEFAULT_BOOT: dict[str, Any] = {
     "prompts": ["The capital of France is", "In one sentence, photosynthesis is"],
     "max_tokens": 32,
 }
-DEFAULT_BENCHMARK = "gsm8k"
 
 #: Goal word -> its runtime switch: ``-<word>`` turns a core one off; naming a non-core
 #: one (:data:`NON_CORE_SWITCHES`) adds its configuration variant.
@@ -784,9 +784,9 @@ def _disagg(
     raw = dict(defaults.get("disagg") or {})
     if raw:
         note("verification.disagg.e2e", dict(raw), "site")
-    if raw.get(DISAGG_FILES[0]):
+    if raw.get(DEPLOYMENT_FILES[0]):
         entry: dict[str, Any] = {
-            "deployment": {key: raw[key] for key in DISAGG_FILES if key in raw}
+            "deployment": {key: raw[key] for key in DEPLOYMENT_FILES if key in raw}
         }
         for key in ("env", "timeout", "datasets", "evaluator_kwargs", "stage"):
             if key in raw:

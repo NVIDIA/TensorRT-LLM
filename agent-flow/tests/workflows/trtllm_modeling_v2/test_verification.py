@@ -8,8 +8,10 @@ Schema, contract, preflight, the generated e2e test and how each kind of test ru
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -530,6 +532,162 @@ def test_a_case_is_the_features_configuration_at_the_member_and_its_datasets(tmp
     assert document["model_dir"] == "${LLM_MODELS_ROOT}/Qwen3-8B" and document["version"] == 1
 
 
+def _tree_runner():
+    """The tree's reader of ``e2e_cases.yaml``, from the checkout this test runs in."""
+    path = Path(__file__).resolve().parents[4] / e2e.RUNNER_MODULE
+    if not path.is_file():
+        pytest.skip("not inside a TensorRT-LLM checkout")
+    spec = importlib.util.spec_from_file_location("mv2_tree_e2e_runner", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # its dataclasses look their module up by name
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    "acceptance",
+    [
+        None,  # no floor, the default: the drafter is held to 1.0 alone
+        {"mtp": {"min_absolute": 1.8}},  # a floor that does not say where it was measured
+        {"mtp": {"min_absolute": 1.8, "floor_source": "ref drafter"}},
+    ],
+)
+def test_the_trees_runner_reads_the_cases_the_flow_writes(tmp_path, acceptance):
+    spec = _spec(tmp_path, features=["mtp"])
+    if acceptance is not None:
+        spec["accuracy"]["acceptance"] = acceptance
+    data = _load(tmp_path, spec)
+    cases = [
+        e2e.build_case(_environment(), data, _test(data, feature, "e2e"), "dep4", features)
+        for feature, features in (("core", []), ("mtp", ["mtp"]))
+    ]
+    text = e2e.render_cases(e2e.build_cases(data, "Qwen/Qwen3-8B", cases))
+    parsed = _tree_runner().parse_cases(yaml.safe_load(text))
+    assert [case["id"] for case in parsed] == ["core-e2e-dep4", "mtp-e2e-dep4"]
+
+
+def test_e2e_cases_carry_per_unit_model_key_and_tree_runner_reads_each(tmp_path):
+    from agent_flow.workflows.trtllm_modeling_v2.run.startup import e2e_tests
+
+    spec = _spec(tmp_path, features=["mtp"])
+    spec["accuracy"]["model_key"] = {"core": "org/base-model", "mtp": "org/mtp-model"}
+    data = _load(tmp_path, spec)
+    contract = contract_mod.compile_contract(data, world_size=4)
+    workflow = SimpleNamespace(
+        task_data=data,
+        _contract=contract,
+        _preflight=SimpleNamespace(family="qwen", target_rel="qwen3_8b__sm_103__default"),
+        _gate_env=lambda: _environment(),
+        workspace=tmp_path / "ws",
+    )
+    document = e2e_tests.cases(workflow)
+    assert document["model_name"] == "org/base-model"
+    by_id = {c["id"]: c for c in document["cases"]}
+    assert "model_name" not in by_id["core-e2e-tep4"]
+    assert by_id["mtp-e2e-tep4"]["model_name"] == "org/mtp-model"
+    parsed = {
+        c["id"]: c for c in _tree_runner().parse_cases(yaml.safe_load(e2e.render_cases(document)))
+    }
+    assert parsed["core-e2e-tep4"]["model_name"] == "org/base-model"
+    assert parsed["mtp-e2e-tep4"]["model_name"] == "org/mtp-model"
+
+
+def test_lookup_reference_row_matches_discriminators_only_and_honors_explicit_threshold(tmp_path):
+    from agent_flow.workflows.trtllm_modeling_v2.checks import accuracy as accuracy_mod
+    from agent_flow.workflows.trtllm_modeling_v2.checks import eval_score
+
+    refs = tmp_path / "tests" / "integration" / "defs" / "accuracy" / "references"
+    refs.mkdir(parents=True)
+    (refs / "gsm8k.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "deepseek-ai/DeepSeek-V4.1-Flash": [
+                    {
+                        "quant_algo": "FP8_BLOCK_SCALES",
+                        "kv_cache_quant_algo": "FP8",
+                        "spec_dec_algo": "DSpark",
+                        "accuracy": 93.3283,
+                        "threshold": 91.0,
+                        "num_samples": 1319,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    spec = {
+        "trtllm_repo_path": str(tmp_path),
+        "checkpoint_path": str(tmp_path / "ckpt"),
+        "features": ["dspark"],
+        "accuracy": {
+            "model_key": "deepseek-ai/DeepSeek-V4.1-Flash",
+            "discriminators": {
+                "dspark": {
+                    "quant_algo": "FP8_BLOCK_SCALES",
+                    "kv_cache_quant_algo": "FP8",
+                }
+            },
+        },
+    }
+    row = accuracy_mod.lookup_reference_row(spec, "dspark", "gsm8k")
+    assert row.score == pytest.approx(93.3283)
+    assert row.entry["threshold"] == 91.0
+    threshold = eval_score.hypothesis_threshold(tmp_path, "GSM8K", row.score, row=row.entry)
+    assert threshold is not None
+    assert threshold.explicit is True
+    assert threshold.value == pytest.approx(91.0)
+    assert threshold.holds(91.0) and not threshold.holds(90.9)
+
+
+def test_bare_disagg_pytest_is_not_whole_model_and_does_not_wrap_in_launcher(tmp_path):
+    from agent_flow.workflows.trtllm_modeling_v2.checks import user_tests
+
+    spec = _spec(
+        tmp_path,
+        {"disagg": {"e2e": {"pytest": "tests/integration/defs/accuracy/test_disagg.py::test_x"}}},
+        features=["disagg"],
+    )
+    data = _load(tmp_path, spec)
+    tests = {(t.feature, t.name): t for t in contract_mod.run_tests(data, world_size=4)}
+    disagg_test = tests[("disagg", "e2e")]
+    assert disagg_test.runner == verification_mod.RUN_PYTEST
+    assert not disagg_test.whole_model
+    assert disagg_test.devices == 4
+    assert disagg_test.gang_nodes == 1
+
+    commands: list[str] = []
+
+    def fake_runner(cmd, _cwd, _timeout):
+        commands.append(cmd)
+        # Write a passing JUnit XML at the path requested by --junitxml=...
+        for tok in cmd.split():
+            if tok.startswith("--junitxml="):
+                xml_path = Path(tok.split("=", 1)[1].strip("'\""))
+                xml_path.parent.mkdir(parents=True, exist_ok=True)
+                xml_path.write_text(
+                    '<testsuite tests="1" failures="0" errors="0" skipped="0">'
+                    '<testcase classname="t" name="test_x"/></testsuite>',
+                    encoding="utf-8",
+                )
+        return SimpleNamespace(
+            returncode=0, stdout="", stderr="", timed_out=False, infrastructure=""
+        )
+
+    res = user_tests.run_user_test(
+        _environment(),
+        task_data=data,
+        test=disagg_test,
+        workdir=tmp_path / "work",
+        runner=fake_runner,
+        member="tp4",
+        features=["disagg"],
+    )
+    assert res.passed
+    assert len(commands) == 1
+    assert "trtllm-llmapi-launch" not in commands[0]
+    assert "TLLM_WORKER_USE_SINGLE_PROCESS=1" in commands[0]
+
+
 def test_a_tests_own_settings_lay_over_its_features_and_change_what_it_reads(tmp_path):
     sparse = {
         "purpose": "past the TopK budget the indexer runs and LongBench v2 holds",
@@ -607,28 +765,6 @@ def test_a_test_another_measures_on_the_same_engine_is_answered_by_it(tmp_path):
     assert "answered_by" not in written["mtp:e2e@tep4"]
 
 
-def test_a_speculators_e2e_screens_its_bases_at_the_same_member(tmp_path):
-    data = _load(tmp_path, _spec(tmp_path, features=["mtp"]))
-    contract = contract_mod.compile_contract(data, world_size=4)
-    checks = {c.key: c for c in contract.checks}
-    for member in ("tep4", "dep4"):
-        assert checks[f"core:e2e@{member}"].screened_by == f"mtp:e2e@{member}"
-        assert checks[f"mtp:e2e@{member}"].screened_by == ""
-    assert any(n.startswith("core:e2e: at a landing that names it") for n in contract.notes)
-    # Not where the two measure differently.
-    tests = {"core": {"e2e": {"config": {"max_seq_len": 9000}}}}
-    changed = _contract(_load(tmp_path, _spec(tmp_path, tests, features=["mtp"])))
-    assert changed["core:e2e@tep4"].screened_by == ""
-    # Not for a speculator whose acceptance is relaxed: its answers are not the target's.
-    options = tmp_path / "mtp.yaml"
-    options.write_text(yaml.safe_dump(
-        {"speculative_config": {"use_relaxed_acceptance_for_thinking": True}}))  # fmt: skip
-    spec = _spec(tmp_path, features=["mtp"])
-    spec["accuracy"]["llm_api_options"] = {"mtp": str(options)}
-    relaxed = _contract(_load(tmp_path, spec))
-    assert relaxed["core:e2e@tep4"].screened_by == ""
-
-
 def test_a_relative_variant_is_judged_against_its_unit_only_where_both_measure_the_same(
     tmp_path,
 ):
@@ -679,14 +815,133 @@ def test_the_generated_files_are_written_once_and_committed_as_the_run(tmp_path)
     # Written again from the same spec, nothing changes and nothing is committed.
     assert e2e.write_generated(repo, FAMILY, TARGET, document) == []
     assert e2e.commit_generated(repo, [], TARGET, identity) == ""
-    # A task's own commit may not change them.
+    # A task's own commit may not change the generated e2e test files.
     guarded = CommitPolicy(generated_paths=(test_path, cases_path))
     assert "generated by the run" in guarded.path_problem(cases_path)
     assert guarded.path_problem(f"{e2e.target_dir(FAMILY, TARGET)}/test_accuracy.py") == ""
-    # Nor the extra checks that judge the run, the target's own or the shared ones.
-    judged = CommitPolicy(protected_paths=e2e.extra_check_files(FAMILY, TARGET))
-    for path in e2e.extra_check_files(FAMILY, TARGET):
-        assert "does not change what it is judged by" in judged.path_problem(path)
+    # Extra check files are audited rather than hard-blocked, and live in gate_inputs.
+    from agent_flow.workflows.trtllm_modeling_v2.run.validation.completion import (
+        extra_checks_audit_check,
+    )
+    from agent_flow.workflows.trtllm_modeling_v2.run.workflow import gate_inputs
+
+    target_extra, shared_extra = e2e.extra_check_files(FAMILY, TARGET)
+    assert guarded.path_problem(shared_extra) == ""
+    assert guarded.path_problem(target_extra) == ""
+    (repo / target_extra).write_text("def check(result):\n    return 'ok'\n", encoding="utf-8")
+    inputs = gate_inputs({}, repo)
+    assert shared_extra in inputs and target_extra in inputs
+    # Modifying an extra check file on the branch surfaces a warning in the delivery report.
+    base_sha = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+    subprocess.run(["git", "-C", str(repo), "add", target_extra], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-q", "-s", "-m", "edit extra check"],
+        check=True,
+        env=identity,
+    )
+    audit = extra_checks_audit_check(repo, FAMILY, TARGET, CommitPolicy(base_ref=base_sha))
+    assert audit is not None and audit.passed
+    assert "WARNING" in audit.detail and target_extra in audit.detail
+
+
+def test_preflight_checks_sparse_topk_exceeded_precondition(tmp_path):
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_text(json.dumps({"architectures": ["Qwen2ForCausalLM"]}))
+    spec = _spec(
+        tmp_path,
+        {"core": {"sparse": {"purpose": "p", "datasets": ["gsm8k"], "extra_checks": [SPARSE]}}},
+    )
+    spec["checkpoint_path"] = str(ckpt)
+    data = _load(tmp_path, spec)
+    repo = Path(data["trtllm_repo_path"])
+    runner = repo / e2e.RUNNER_MODULE
+    runner.parent.mkdir(parents=True, exist_ok=True)
+    runner.write_text("# runner stub\n", encoding="utf-8")
+    (repo / e2e.SHARED_EXTRA_CHECKS).write_text(
+        "def sparse_topk_exceeded(result):\n    return 'ok'\n", encoding="utf-8"
+    )
+    with pytest.raises(preflight.SpecInconsistencyError, match="no TopK budget"):
+        preflight.check_tests(data, 4, family=FAMILY, target_rel=TARGET)
+
+    # Providing index_topk in checkpoint config.json satisfies preflight.
+    (ckpt / "config.json").write_text(
+        json.dumps({"architectures": ["Qwen2ForCausalLM"], "index_topk": 2048})
+    )
+    preflight.check_tests(data, 4, family=FAMILY, target_rel=TARGET)
+
+
+def test_gate_cli_disagg_receives_staged_dataset(tmp_path, monkeypatch):
+    from agent_flow.workflows.trtllm_modeling_v2.checks import disagg as disagg_mod
+    from agent_flow.workflows.trtllm_modeling_v2.checks import gate_cli
+    from agent_flow.workflows.trtllm_modeling_v2.checks import verdict as check_result
+    from agent_flow.workflows.trtllm_modeling_v2.run.startup import datasets as datasets_mod
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    stated = tmp_path / "stated"
+    stated.mkdir()
+    for name, body in (
+        (
+            "config.yaml",
+            {"context_servers": {"num_instances": 1}, "generation_servers": {"num_instances": 1}},
+        ),
+        ("context.yaml", {"tensor_parallel_size": 1}),
+        ("generation.yaml", {"tensor_parallel_size": 1}),
+    ):
+        (stated / name).write_text(yaml.safe_dump(body), encoding="utf-8")
+    spec = _spec(
+        tmp_path,
+        {
+            "disagg": {
+                "e2e": {
+                    "deployment": {
+                        "config": str(stated / "config.yaml"),
+                        "context": str(stated / "context.yaml"),
+                        "generation": str(stated / "generation.yaml"),
+                    }
+                }
+            }
+        },
+        features=["disagg"],
+    )
+    data = _load(tmp_path, spec)
+    task_file = ws / "task.yaml"
+    task_file.write_text(yaml.safe_dump(spec), encoding="utf-8")
+    monkeypatch.setattr(datasets_mod, "status", lambda _ws: {"gsm8k": {"status": "ready"}})
+    monkeypatch.setattr(datasets_mod, "wait", lambda _ws, _name: "/staged/gsm8k")
+
+    seen: list[dict] = []
+
+    def fake_run_disagg_gate(*args, **kwargs):
+        seen.append(dict(kwargs["task_data"]))
+        return check_result.GateResult(name="e2e", member="tep4", passed=True, detail="ok")
+
+    monkeypatch.setattr(disagg_mod, "run_disagg_gate", fake_run_disagg_gate)
+    disagg_test = next(
+        t for t in contract_mod.run_tests(data, 4) if t.feature == "disagg" and t.name == "e2e"
+    )
+    args = SimpleNamespace(
+        task=task_file,
+        workdir=tmp_path / "gates",
+        timeout=None,
+        reference=[],
+        datasets=None,
+    )
+    run = gate_cli.Run(
+        args=args,
+        declared=data,
+        environment=_environment(),
+        runner=lambda *_a, **_k: None,
+        family=FAMILY,
+        target_rel=TARGET,
+        world=4,
+    )
+    result = run.check(disagg_test, data, "tep4", ["disagg"])
+    assert result.passed
+    assert seen and seen[0]["accuracy"]["dataset_path"] == "/staged/gsm8k"
 
 
 def _workflow(tmp_path, data):
@@ -698,6 +953,26 @@ def _workflow(tmp_path, data):
     workflow._contract = contract_mod.compile_contract(data, world_size=4)
     workflow._preflight = SimpleNamespace(family=FAMILY, target_rel=TARGET)
     return workflow
+
+
+def test_a_checkpoint_outside_the_models_root_is_said_when_the_test_is_written(tmp_path):
+    from rich.console import Console
+
+    from agent_flow.workflows.trtllm_modeling_v2.run.startup import e2e_tests
+
+    def written(spec) -> str:
+        workflow = _workflow(tmp_path, _load(tmp_path, spec))
+        workflow._gate_env = lambda: _environment(world_size=4)
+        workflow.dry_run = True
+        console = Console(record=True, width=300)
+        assert e2e_tests.write(workflow, console) == []
+        return console.export_text()
+
+    assert "CI cannot resolve" not in written(_spec(tmp_path))
+    outside = _spec(tmp_path)
+    del outside["environment"]["env"]["LLM_MODELS_ROOT"]
+    said = written(outside)
+    assert "`model_dir` in" in said and "which CI cannot resolve" in said
 
 
 def test_a_check_runs_its_case_and_a_placeholder_row_becomes_its_first_score(tmp_path):
@@ -1160,7 +1435,8 @@ def test_landing_budget_summarizes_stages_and_warns_on_heavy_or_over_budget(tmp_
     assert "+ 1 unestimated" in budget.summary_line()
     assert "2 delivery" in budget.summary_line()
 
-    # Adding gpqa_diamond at landing on both members triggers heavy + over-budget warnings.
+    # Adding gpqa_diamond at landing on both members triggers the heavy-benchmark warning
+    # without emitting a noisy total-time budget warning.
     heavy_tests = {
         "core": {
             "reasoning": {
@@ -1177,9 +1453,9 @@ def test_landing_budget_summarizes_stages_and_warns_on_heavy_or_over_budget(tmp_
     assert any(
         "heavy benchmark(s) at landing" in w and "gpqa_diamond" in w for w in heavy_budget.warnings
     )
-    assert any("past the 60 min landing budget" in w for w in heavy_budget.warnings)
+    assert not any("landing budget" in w for w in heavy_budget.warnings)
 
-    # Moving it to delivery clears both warnings and drops it from the landing estimate.
+    # Moving it to delivery clears the warning and drops it from the landing estimate.
     heavy_tests["core"]["reasoning"]["stage"] = "delivery"
     moved_data = _load(tmp_path, _spec(tmp_path, heavy_tests))
     moved_contract = contract_mod.compile_contract(moved_data, world_size=4)
@@ -1213,7 +1489,7 @@ def test_landing_budget_warns_on_thinking_mode_and_skips_answered_checks(tmp_pat
     # Two e2e checks × (0.5 + 6.0 * 5) = 61.0 min; dup_gsm8k is answered_by and not double-counted.
     assert budget.estimated_minutes == 61.0
     assert any("enable_thinking: true" in w for w in budget.warnings)
-    assert any("past the 60 min landing budget" in w for w in budget.warnings)
+    assert not any("landing budget" in w for w in budget.warnings)
 
 
 def test_bootstrap_prints_and_journals_landing_budget(tmp_path):

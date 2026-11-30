@@ -21,6 +21,7 @@ from agent_flow.workflows.trtllm_modeling_v2.checks import (
     check_runtime,
     disagg,
     e2e,
+    eval_score,
     pytest_node,
     serve,
     user_tests,
@@ -48,7 +49,7 @@ def _deployment(directory, ctx=(2, 2), gen=(4, 1), **said):
     proxy = {"max_retries": 2, **{side: {"num_instances": count} for side, count in fleets}}
     own = {"tensor_parallel_size": gen[0], "moe_expert_parallel_size": gen[0]}
     directory.mkdir(parents=True, exist_ok=True)
-    paths = {key: directory / f"{key}.yaml" for key in task_schema.DISAGG_FILES}
+    paths = {key: directory / f"{key}.yaml" for key in task_schema.DEPLOYMENT_FILES}
     for path, content in zip(paths.values(), (proxy, {"tensor_parallel_size": ctx[0]}, own)):
         path.write_text(yaml.safe_dump(content))
     return {**{key: str(path) for key, path in paths.items()}, **said}
@@ -61,6 +62,13 @@ def site(tmp_path, monkeypatch):
     (tmp_path / "tree").mkdir()
     (tmp_path / "org" / "model").mkdir(parents=True)
     (tmp_path / "reference.yaml").write_text(yaml.safe_dump({"org/model": [{"accuracy": 41.77}]}))
+    # The test constants the served score is held by, as the tree's accuracy_core states them.
+    core = tmp_path / "tree" / eval_score.ACCURACY_CORE
+    core.parent.mkdir(parents=True)
+    core.write_text(
+        "class GSM8K:\n    ALPHA = 0.05\n    SIGMA = 50\n    NUM_SAMPLES = 1319\n\n\n"
+        "class MMLU:\n    ALPHA = 0.05\n    SIGMA = 50\n    NUM_SAMPLES = 4096\n"
+    )
     spool = str(tmp_path / "spool")
     gates = {"name": "gates", "spool": spool, "nodes": 2, "setup": ["export FROM_SESSION=entry"]}
     return {
@@ -91,6 +99,26 @@ def site(tmp_path, monkeypatch):
             }
         },
     }
+
+
+def test_a_served_score_is_held_to_the_threshold_the_trees_e2e_test_uses(site):
+    # In a tree whose accuracy_core states GSM8K's test: alpha 0.05, sigma 50, 1319 samples.
+    threshold = eval_score.hypothesis_threshold(site["trtllm_repo_path"], "GSM8K", 89.84)
+    assert round(threshold.value, 2) == 86.64 and threshold.samples == 1319
+    assert eval_score.judge_score("lm-eval gsm8k average accuracy: 87.50\n", threshold)["passed"]
+    assert not eval_score.judge_score("lm-eval gsm8k average accuracy: 86.00\n", threshold)[
+        "passed"
+    ]
+    # A benchmark whose constants the tree does not state has no threshold, and does not pass.
+    assert eval_score.hypothesis_threshold(site["trtllm_repo_path"], "Unknown", 50.0) is None
+    missing = eval_score.judge_score("lm-eval x average accuracy: 99.0\n", None, benchmark="x")
+    assert (
+        not missing["passed"] and "states no hypothesis test constants for x" in missing["detail"]
+    )
+    # The real tree's GSM8K, where this checkout has it, gives the number CI holds the row to.
+    real = Path(__file__).resolve().parents[4]
+    if (real / eval_score.ACCURACY_CORE).is_file():
+        assert round(eval_score.hypothesis_threshold(real, "GSM8K", 89.84).value, 2) == 86.64
 
 
 def _scheduler(spool, host, *, lead=False, allocation=ALLOCATION) -> sched.Scheduler:
@@ -202,7 +230,7 @@ def test_the_specs_of_the_real_cases_load_and_size_their_checks_jobs(
     spec["verification"] = {
         "disagg": {
             "e2e": {
-                "deployment": {key: f"stated/{key}.yaml" for key in task_schema.DISAGG_FILES},
+                "deployment": {key: f"stated/{key}.yaml" for key in task_schema.DEPLOYMENT_FILES},
             }
         }
     }
@@ -485,7 +513,7 @@ def test_a_deployment_on_one_node_is_served_and_scored_with_no_lead_and_no_step(
         "verification": {"disagg": {"e2e": {"deployment": stated, "timeout": 120}}},
     }
     test = _disagg_test(task)
-    assert disagg.DisaggSpec.from_test(test, task).device_count("tep4") == 3
+    assert disagg.DisaggSpec.from_test(test, task).device_count() == 3
     environment = replace(resolve_environment(task, world_size=4), kind="local")
 
     def gate(said, code=0, task=task, test=test):
@@ -550,7 +578,7 @@ def test_a_deployment_on_one_node_is_served_and_scored_with_no_lead_and_no_step(
 
 def test_a_deployment_across_nodes_is_one_step_a_server_run_once_by_the_lead(site, tmp_path):
     test = _disagg_test(site)
-    assert disagg.DisaggSpec.from_test(test, site).device_count("tep4") is None
+    assert disagg.DisaggSpec.from_test(test, site).device_count() is None
     result = disagg.run_disagg_gate(
         replace(resolve_environment(site, world_size=4), nodes=1),
         task_data=site,
@@ -669,7 +697,7 @@ def test_preflight_refuses_what_no_gates_session_holds(site):
 
 def test_e2e_and_whole_model_pytest_launch_the_engine_world_by_topology(site, tmp_path):
     tree = Path(site["trtllm_repo_path"])
-    (tree / "tests" / "integration" / "defs").mkdir(parents=True)
+    (tree / "tests" / "integration" / "defs").mkdir(parents=True, exist_ok=True)
     (tree / "tests" / "integration" / "defs" / "pytest.ini").write_text("[pytest]\n")
     task = {**site, "features": [], "members": ["tp1", "tep4", "tep8"]}
     base_env = replace(resolve_environment(task, world_size=4), python="/venv/bin/python")
@@ -868,7 +896,7 @@ def test_relative_workdir_still_produces_absolute_report_and_results_paths(
     site, tmp_path, monkeypatch
 ):
     tree = Path(site["trtllm_repo_path"])
-    (tree / "tests" / "integration" / "defs").mkdir(parents=True)
+    (tree / "tests" / "integration" / "defs").mkdir(parents=True, exist_ok=True)
     (tree / "tests" / "integration" / "defs" / "pytest.ini").write_text("[pytest]\n")
     monkeypatch.chdir(tmp_path)
     task = {**site, "features": [], "members": ["tp1"]}

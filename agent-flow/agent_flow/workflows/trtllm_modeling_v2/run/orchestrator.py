@@ -644,10 +644,7 @@ class GraphOrchestrator:
 
         The delivery-stage checks it claims wait for their stage. They are
         owed from here on: an earlier pass of one does not answer for the tree
-        this task left. So is a base's ``e2e`` claimed with the speculator's
-        ``e2e`` that screens it (:attr:`Check.screened_by`): the speculator's
-        runs alone, and the base's runs once the work is done, unless its pass
-        still holds on what the work left.
+        this task left.
         """
         try:
             with turn_priority(self._priority_of(task)):
@@ -657,21 +654,10 @@ class GraphOrchestrator:
         if decision.partition("\n")[0] not in FINISHED:
             return decision, []
         delivery = self._delivery_keys()
-        screened = self._screened(task.satisfies)
-        self._claim(k for k in task.satisfies if k in delivery or k in screened)
-        if screened:
-            self.s.log(
-                f"[check] {task.id}: "
-                + "; ".join(
-                    f"{k} screened by {self._check_by_key(k).screened_by}" for k in screened
-                )
-                + ", owed once the work is done"
-            )
+        self._claim(k for k in task.satisfies if k in delivery)
         self._agentless.add(task.id)
         try:
-            return decision, self._run_checks(
-                k for k in task.satisfies if k not in delivery and k not in screened
-            )
+            return decision, self._run_checks(k for k in task.satisfies if k not in delivery)
         except ChecksRaised as exc:
             # The work stands and has landed; only these checks' outcome is unknown.
             # They are owed still (:meth:`_run_check`).
@@ -679,15 +665,6 @@ class GraphOrchestrator:
             return decision, exc.failed
         finally:
             self._agentless.discard(task.id)
-
-    def _screened(self, keys: Sequence[str]) -> set[str]:
-        """The keys of ``keys`` whose screening check is among them too (:attr:`Check.screened_by`)."""
-        named = set(keys)
-        return {
-            key
-            for key in named
-            if (check := self._check_by_key(key)) is not None and check.screened_by in named
-        }
 
     def _priority_of(self, task: graph_mod.Task) -> Priority:
         """The priority ``task``'s turns take agent slots at (``slots.Priority``).

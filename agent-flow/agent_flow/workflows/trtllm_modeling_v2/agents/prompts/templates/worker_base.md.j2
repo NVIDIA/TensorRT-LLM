@@ -34,8 +34,8 @@ work and write.
   the planner. Without an answer, the planner's run. A check nobody names
   keeps its verdict, and one that has never passed still runs before
   delivery. A check at the `delivery` stage you name runs once the work is
-  done, not on your landing; so does a base's `e2e` you name with its
-  speculator's `e2e` at the same member, which runs for both on your landing.
+  done, not on your landing. When your changes touch a speculator alone, name
+  the speculator's `e2e` rather than both it and the base's `e2e`.
   Each check is a test of the run at one member (`<feature>:<test>@<member>`):
   the flow's own (`e2e`, `boot`, `serve`, ...) and the spec's
   (`verification`); the contract's notes say what each proves. Run one

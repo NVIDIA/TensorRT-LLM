@@ -18,11 +18,11 @@ from rich.markup import escape as escape_markup
 
 from agent_flow.console import print_message, print_rule
 
-from ...checks import test_results
+from ...checks import e2e, test_results
 from ...checks.accuracy import resolve_model_key
 from ...checks.delivery import Check as DeliveryCheck
 from ...checks.delivery import DeliveryReport, accuracy_test_path, verify_delivery
-from ...infra.git import CommitPolicy
+from ...infra.git import DEFAULT_BASE_REFS, CommitPolicy, git_output, resolve_base
 from ...operators.coverage import model_ops_tests_dir
 from ...spec.task_schema import (
     PROFILE_BRINGUP,
@@ -169,6 +169,7 @@ def delivery_report(workflow, *, run_tests: bool = False) -> DeliveryReport:
     Cheap, and safe to repeat, unless ``run_tests`` has the delivered tests
     run first (:func:`tests_check`).
     """
+    commit_policy = CommitPolicy.from_task(workflow.task_data, workspace=workflow.workspace)
     report = verify_delivery(
         repo_root=workflow.task_data["trtllm_repo_path"],
         target_rel=workflow._preflight.target_rel,
@@ -184,7 +185,7 @@ def delivery_report(workflow, *, run_tests: bool = False) -> DeliveryReport:
             workflow._preflight.family,
             Path(workflow._preflight.target_rel).name,
         ),
-        commit_policy=CommitPolicy.from_task(workflow.task_data, workspace=workflow.workspace),
+        commit_policy=commit_policy,
     )
     waiver = ci_waiver(workflow.task_data)
     if waiver:
@@ -201,11 +202,50 @@ def delivery_report(workflow, *, run_tests: bool = False) -> DeliveryReport:
     )
     if modules is not None:
         report = DeliveryReport(checks=(*report.checks, modules))
+    extra_audit = extra_checks_audit_check(
+        workflow.task_data["trtllm_repo_path"],
+        workflow._preflight.family,
+        workflow._preflight.target_rel,
+        commit_policy,
+    )
+    if extra_audit is not None:
+        report = DeliveryReport(checks=(*report.checks, extra_audit))
     tested = tests_check(workflow, report, run=run_tests)
     if run_tests:
         report = delivery_report(workflow)
         report = DeliveryReport(checks=tuple(c for c in report.checks if c.name != "tests"))
     return DeliveryReport(checks=(*report.checks, *((tested,) if tested else ())))
+
+
+def extra_checks_audit_check(
+    repo_root: str | Path,
+    family: str,
+    target_rel: str,
+    commit_policy: CommitPolicy | None = None,
+) -> DeliveryCheck | None:
+    """Report when this run's branch modified any extra-check judging file (audit only, never blocks)."""
+    root = Path(repo_root)
+    if not (root / ".git").exists() or not family or not target_rel:
+        return None
+    candidates = (
+        (commit_policy.base_ref, *DEFAULT_BASE_REFS) if commit_policy else DEFAULT_BASE_REFS
+    )
+    base = resolve_base(root, candidates)
+    if not base:
+        return None
+    extra_files = e2e.extra_check_files(family, target_rel)
+    diff = git_output(root, "diff", "--name-only", f"{base}..HEAD", "--", *extra_files)
+    if not diff:
+        return None
+    modified = sorted({line.strip() for line in diff.splitlines() if line.strip()})
+    if not modified:
+        return None
+    return DeliveryCheck(
+        "audit:extra-checks",
+        True,
+        f"WARNING: this run modified judging file(s): {', '.join(modified)} — "
+        "review diff before merging",
+    )
 
 
 def target_test_modules_check(repo_root: str | Path, target_rel: str) -> DeliveryCheck | None:

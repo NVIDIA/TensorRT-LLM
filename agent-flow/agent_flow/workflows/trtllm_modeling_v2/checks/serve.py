@@ -9,7 +9,7 @@ LLM-API options the e2e test builds its engine from, at the member's topology, w
 of the unit's boot workload as chats. It passes when the server became
 healthy and every answer is HTTP 200 with non-empty text. The job is
 ``serve_driver.py``, run under the
-tree's interpreter. Owed only when ``accuracy.serve.enabled`` says so.
+tree's interpreter. Owed only when ``verification.<feature>.serve`` or ``profile`` says so.
 """
 
 from __future__ import annotations
@@ -69,7 +69,7 @@ TEARDOWN_S = 600
 
 @dataclass(frozen=True)
 class ServeSpec:
-    """``accuracy.serve``: whether the contract owes the serve gate, and what it sends."""
+    """``verification.<feature>.serve``: whether the contract owes the serve gate, and what it sends."""
 
     enabled: bool = False
     prompt: str = DEFAULT_PROMPT

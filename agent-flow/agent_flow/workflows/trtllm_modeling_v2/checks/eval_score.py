@@ -1,84 +1,128 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A ``trtllm-eval`` score held to its statistical floor: how a stated disaggregated deployment is judged.
+"""A ``trtllm-eval`` score held to its threshold: how a stated disaggregated deployment is judged.
 
 The served disagg gate (``checks/disagg.py``) runs ``trtllm-eval`` through the deployment's
-proxy. It runs it under the unit's protocol, ``accuracy.evaluator_kwargs`` as ``trtllm-eval``
+proxy. It runs it under the test's protocol, its ``evaluator_kwargs`` as ``trtllm-eval``
 flags (:func:`eval_arguments`), reads the score the evaluator prints (:func:`parse_eval_score`)
-and holds it to ``reference - k * SE``, with the binomial SE of the sample count
-(:func:`statistical_floor`).
+and holds it to the threshold the tree's ``accuracy_core`` holds the same references row to
+(:func:`hypothesis_threshold`), so a score passes here exactly when it passes the e2e test.
 """
 
 from __future__ import annotations
 
+import ast
 import json
 import math
 import re
 from dataclasses import dataclass
+from pathlib import Path
+from statistics import NormalDist
 from typing import Any, Mapping
 
-#: ``k`` in ``reference - k * SE``.
-DEFAULT_FLOOR_K = 2.0
-
-#: Questions in the split ``trtllm-eval`` scores for each benchmark it ships, for the
-#: standard error when the eval's own output does not state the count.
-KNOWN_BENCHMARK_SAMPLES: dict[str, int] = {
-    "gsm8k": 1319,
-    "mmlu": 14042,
-    "mmmu": 900,
-    "gpqa_diamond": 198,
-    "gpqa_main": 448,
-    "gpqa_extended": 546,
-}
+#: The tree's accuracy tasks: each states its hypothesis test's constants as class attributes.
+ACCURACY_CORE = "tests/integration/defs/accuracy/accuracy_core.py"
+_TEST_CONSTANTS = ("ALPHA", "SIGMA", "NUM_SAMPLES", "HIGHER_IS_BETTER")
 
 # ``lm-eval <task> <filter> accuracy: 90.67`` and ``lm-eval <task> average accuracy: 90.67``,
 # the two shapes ``tensorrt_llm/evaluate/lm_eval.py`` prints at the end of a run.
 _LM_EVAL_SCORE = re.compile(r"lm-eval\s+\S+\s+.*?accuracy:\s*([0-9]+(?:\.[0-9]+)?)")
 # ``MMLU weighted average accuracy: 74.98 (14042)``: MMLU does not go through lm-eval.
 _MMLU_SCORE = re.compile(r"MMLU weighted average accuracy:\s*([0-9]+(?:\.[0-9]+)?)")
-_MMLU_SAMPLES = re.compile(r"MMLU weighted average accuracy:\s*[0-9.]+\s*\((\d+)\)")
-_PARTIAL_TOTAL = re.compile(r"Partial scores after\s+(\d+)/(\d+)\s+responses")
 #: A line that may carry a benchmark's score: a metric's name, then a number.
 _SCORE_LIKE = re.compile(r"(?i)\b(accuracy|score|rouge\w*|exact_match|f1|pass@\d+|bleu)\b[^\n]*?\d")
 #: How many of those lines a verdict quotes, the last ones printed.
 SCORE_LINES = 8
 
 
-def binomial_se(score: float, samples: int) -> float:
-    """The standard error, in points, of a percentage measured on ``samples`` items.
-
-    ``score`` is on the 0-100 scale. The proportion is clamped half a sample away from 0
-    and 1, so a score of exactly 100 still has a nonzero error.
-    """
-    if samples < 1:
-        raise ValueError(f"a standard error needs at least one sample, got {samples}")
-    p = min(max(score / 100.0, 0.5 / samples), 1.0 - 0.5 / samples)
-    return 100.0 * math.sqrt(p * (1.0 - p) / samples)
-
-
 @dataclass(frozen=True)
-class Floor:
-    """``reference - k * SE``, with the SE taken at the reference score."""
+class Threshold:
+    """What ``accuracy_core``'s hypothesis test holds a reference score to."""
 
     value: float
     reference: float
-    se: float
+    alpha: float
+    sigma: float
     samples: int
-    k: float
+    higher_is_better: bool = True
+    explicit: bool = False
 
     def describe(self) -> str:
-        """``reference 92.08 - 2.00 x SE 0.75 (n=1319) = 90.59``."""
+        """``accuracy_core hypothesis test: reference 89.84, alpha 0.05, sigma 50, n=1319``."""
+        if self.explicit:
+            return (
+                f"accuracy_core explicit threshold: {self.value:.4f} "
+                f"(reference {self.reference:.4f})"
+            )
         return (
-            f"reference {self.reference:.4f} - {self.k:.2f} x SE {self.se:.2f} "
-            f"(n={self.samples}) = {self.value:.4f}"
+            f"accuracy_core hypothesis test: reference {self.reference:.4f}, alpha {self.alpha:g}, "
+            f"sigma {self.sigma:g}, n={self.samples}"
         )
 
+    def holds(self, measured: float) -> bool:
+        return measured >= self.value if self.higher_is_better else measured <= self.value
 
-def statistical_floor(reference: float, samples: int, k: float = DEFAULT_FLOOR_K) -> Floor:
-    """The floor ``reference`` gets on ``samples`` items."""
-    se = binomial_se(reference, samples)
-    return Floor(value=reference - k * se, reference=reference, se=se, samples=samples, k=k)
+
+def task_constants(repo: str | Path, task: str) -> dict[str, Any]:
+    """The test constants class ``task`` of the tree's ``accuracy_core`` states; ``{}`` if unread.
+
+    Read from the source, nothing imported: the orchestrator's interpreter has no engine.
+    """
+    try:
+        tree = ast.parse((Path(repo) / ACCURACY_CORE).read_text(encoding="utf-8"))
+    except (OSError, SyntaxError):
+        return {}
+    found: dict[str, Any] = {}
+    for node in tree.body:
+        if not (isinstance(node, ast.ClassDef) and node.name == task):
+            continue
+        for item in node.body:
+            if isinstance(item, ast.Assign) and len(item.targets) == 1:
+                name = getattr(item.targets[0], "id", "")
+                if name in _TEST_CONSTANTS:
+                    try:
+                        found[name] = ast.literal_eval(item.value)
+                    except ValueError:
+                        continue
+    return found
+
+
+def hypothesis_threshold(
+    repo: str | Path,
+    task: str,
+    reference: float,
+    *,
+    row: Mapping[str, Any] | None = None,
+) -> Threshold | None:
+    """The threshold ``accuracy_core`` gives ``reference`` for its task ``task``; ``None`` if unknown.
+
+    Honors per-row overrides from ``row`` (``threshold``, ``alpha``, ``sigma``, ``num_samples``,
+    ``higher_is_better``), matching ``accuracy_core.get_hypothesis_testing_params``.
+    """
+    constants = task_constants(repo, task)
+    overrides = row or {}
+    higher = bool(overrides.get("higher_is_better", constants.get("HIGHER_IS_BETTER", True)))
+    if overrides.get("threshold") is not None:
+        try:
+            explicit_value = float(overrides["threshold"])
+            alpha = float(overrides.get("alpha", constants.get("ALPHA", 0.05)))
+            sigma = float(overrides.get("sigma", constants.get("SIGMA", 0.0)))
+            samples = int(overrides.get("num_samples", constants.get("NUM_SAMPLES", 1)))
+        except (TypeError, ValueError):
+            return None
+        return Threshold(explicit_value, reference, alpha, sigma, samples, higher, explicit=True)
+    try:
+        alpha = float(overrides.get("alpha", constants["ALPHA"]))
+        sigma = float(overrides.get("sigma", constants["SIGMA"]))
+        samples = int(overrides.get("num_samples", constants["NUM_SAMPLES"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not 0.0 < alpha < 1.0 or samples < 1:
+        return None
+    shift = NormalDist().inv_cdf(alpha) * math.sqrt(2.0 * sigma**2 / samples)
+    value = reference + shift if higher else reference - shift
+    return Threshold(value, reference, alpha, sigma, samples, higher)
 
 
 def eval_arguments(evaluator_kwargs: Mapping[str, Any] | None) -> list[str]:
@@ -116,32 +160,6 @@ def parse_eval_score(output: str) -> float | None:
     return None
 
 
-def eval_samples(
-    output: str, benchmark: str, evaluator_kwargs: Mapping[str, Any] | None = None
-) -> tuple[int | None, str]:
-    """How many samples the score was measured on, and from where; ``(None, reason)`` if unknown.
-
-    Most specific first: the count the eval printed, then ``num_samples`` in the
-    protocol, then the size of the benchmark's split.
-    """
-    mmlu = _MMLU_SAMPLES.findall(output)
-    if mmlu:
-        return int(mmlu[-1]), "the eval's own output"
-    partial = _PARTIAL_TOTAL.findall(output)
-    if partial:
-        return int(partial[-1][1]), "the eval's own output"
-    declared = (evaluator_kwargs or {}).get("num_samples")
-    if declared is not None:
-        try:
-            return int(declared), "num_samples in accuracy.evaluator_kwargs"
-        except (TypeError, ValueError):
-            pass
-    known = KNOWN_BENCHMARK_SAMPLES.get(benchmark)
-    if known is not None:
-        return known, f"the {benchmark} split size"
-    return None, f"no sample count for {benchmark}: the eval printed none and the split is unknown"
-
-
 def score_lines(output: str, limit: int = SCORE_LINES) -> list[str]:
     """The last ``limit`` distinct lines of ``output`` that look like a score, oldest first."""
     seen: list[str] = []
@@ -154,30 +172,17 @@ def score_lines(output: str, limit: int = SCORE_LINES) -> list[str]:
     return seen[::-1]
 
 
-def floor_fields(floor: Floor | None) -> dict[str, Any]:
-    """A verdict's fields of ``floor``."""
-    if floor is None:
-        return {}
-    return {
-        "floor": floor.value,
-        "se": floor.se,
-        "samples": floor.samples,
-        "floor_rule": floor.describe(),
-    }
-
-
 def judge_score(
-    benchmark: str,
-    reference: float,
     output: str,
+    threshold: Threshold | None,
     *,
-    evaluator_kwargs: Mapping[str, Any] | None = None,
+    benchmark: str = "",
     said: str = "measured",
 ) -> dict[str, Any]:
-    """A verdict's fields for a ``trtllm-eval`` run's ``output``: its score against the floor.
+    """A verdict's fields for a ``trtllm-eval`` run's ``output``: its score against ``threshold``.
 
-    The detail opens with ``said``. A run that printed no score, or whose sample count is
-    unknown, does not pass.
+    The detail opens with ``said``. A run that printed no score, or a benchmark whose test
+    constants the tree's ``accuracy_core`` does not state, does not pass.
     """
     measured = parse_eval_score(output)
     if measured is None:
@@ -192,35 +197,33 @@ def judge_score(
             detail="trtllm-eval printed no score in a form this gate reads (lm-eval's "
             f"`accuracy:` line or MMLU's weighted average){printed}",
         )
-    samples, source = eval_samples(output, benchmark, evaluator_kwargs)
-    if samples is None:
+    if threshold is None:
         return dict(
             passed=False,
-            detail=f"{said} {measured:.4f}, but the statistical floor needs the sample count "
-            f"and there is {source}. A floor that cannot be computed is not a pass",
+            detail=f"{said} {measured:.4f}, but {ACCURACY_CORE} states no hypothesis test "
+            f"constants for {benchmark or 'this benchmark'}. A threshold that cannot be "
+            "computed is not a pass",
             measured=measured,
         )
-    floor = statistical_floor(reference, samples)
-    passed = measured >= floor.value
+    passed = threshold.holds(measured)
     return dict(
         passed=passed,
-        detail=f"{said} {measured:.4f} {'>=' if passed else '<'} {floor.value:.4f} "
-        f"({floor.describe()}; count from {source})",
+        detail=f"{said} {measured:.4f} {'passes' if passed else 'misses'} the threshold "
+        f"{threshold.value:.4f} ({threshold.describe()})",
         measured=measured,
-        **floor_fields(floor),
+        floor=threshold.value,
+        samples=threshold.samples,
+        floor_rule=threshold.describe(),
     )
 
 
 __all__ = [
-    "DEFAULT_FLOOR_K",
-    "KNOWN_BENCHMARK_SAMPLES",
-    "Floor",
-    "binomial_se",
+    "ACCURACY_CORE",
+    "Threshold",
     "eval_arguments",
-    "eval_samples",
-    "floor_fields",
+    "hypothesis_threshold",
     "judge_score",
     "parse_eval_score",
     "score_lines",
-    "statistical_floor",
+    "task_constants",
 ]

@@ -418,9 +418,10 @@ def check_accuracy_anchors(
         except ValueError as exc:
             raise PreflightError(f"accuracy anchor for unit `{unit}`: {exc}") from exc
         try:
-            score = accuracy_checks.resolve_reference(
-                task_data, model_key=model_key, discriminators=wanted, unit=unit
+            row = accuracy_checks.lookup_reference_row(
+                task_data, unit, benchmark, model_key=model_key, discriminators=wanted
             )
+            score = row.score
         except FileNotFoundError as exc:
             notes.append(
                 f"accuracy anchor [{unit}]: {exc}; the row is unchecked here, and if "
@@ -538,7 +539,7 @@ def check_tests(
     or the shared ``_extra_checks.py`` and not both (``checks/e2e.resolve_extra_checks``),
     once ``family`` and ``target_rel`` say where the target is. A test of datasets needs the
     tree's runner (``checks/e2e.RUNNER_MODULE``), and each benchmark beyond its
-    feature's own (``accuracy.benchmark``, checked by :func:`check_accuracy_anchors`)
+    feature's own (the ``e2e`` test's primary dataset, checked by :func:`check_accuracy_anchors`)
     a references row for the model.
     """
     notes: list[str] = []
@@ -573,6 +574,10 @@ def check_tests(
             )
             missing += [f"{where}: extra check {said}" for said in problems]
             notes += [f"test {where}: extra check {node}" for node in found.values()]
+            if "sparse_topk_exceeded" in test.extra_checks and "sparse_topk_exceeded" in found:
+                problem = _check_sparse_topk_precondition(task_data, test)
+                if problem:
+                    missing.append(f"{where}: extra check 'sparse_topk_exceeded': {problem}")
         own = contract_mod.DEFAULT_BENCHMARK
         e2e_entry = (
             verification_mod.entries(task_data).get((test.feature, verification_mod.E2E)) or {}
@@ -585,15 +590,10 @@ def check_tests(
         for dataset in test.benchmarks:
             if dataset == own:
                 continue
-            path = Path(repo) / e2e_checks.REFERENCES_DIR / f"{dataset}.yaml"
             try:
-                score = accuracy_checks.load_reference_score(
-                    path,
-                    accuracy_checks.resolve_model_key(task_data, test.feature),
-                    discriminators=accuracy_checks.reference_discriminators(
-                        task_data, test.feature
-                    ),
-                )
+                score = accuracy_checks.lookup_reference_row(
+                    task_data, test.feature, dataset, use_declared_path=False
+                ).score
             except (KeyError, OSError, TypeError, ValueError) as exc:
                 detail = str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
                 missing.append(f"{where}: {dataset} has no references row ({detail})")
@@ -607,6 +607,55 @@ def check_tests(
             "is committed, before the run starts."
         )
     return notes
+
+
+def _check_sparse_topk_precondition(
+    task_data: Mapping[str, Any], test: verification_mod.Test
+) -> str:
+    """Static check that ``sparse_topk_exceeded`` can read an ``index_topk`` budget; ``""`` if OK.
+
+    Mirrors ``_extra_checks._sparse_topk``: checks ``test.config``, ``accuracy.llm_api_options``,
+    and the checkpoint's ``config.json`` (only when ``config.json`` exists on disk).
+    """
+
+    def _has_topk(options: Any) -> bool:
+        if not isinstance(options, Mapping):
+            return False
+        sparse = options.get("sparse_attention_config")
+        return isinstance(sparse, Mapping) and sparse.get("index_topk") is not None
+
+    if _has_topk(test.config):
+        return ""
+    accuracy = task_data.get("accuracy") or {}
+    llm_opts = resolve_per_unit(accuracy, "llm_api_options", test.feature)
+    if isinstance(llm_opts, Mapping) and _has_topk(llm_opts):
+        return ""
+    if isinstance(llm_opts, str):
+        try:
+            loaded = yaml.safe_load(Path(llm_opts).read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            loaded = None
+        if _has_topk(loaded):
+            return ""
+    ckpt = task_data.get("checkpoint_path")
+    if not ckpt:
+        return ""
+    config_file = Path(str(ckpt)) / "config.json"
+    if not config_file.is_file():
+        return ""
+    try:
+        config = json.loads(config_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(config, Mapping):
+        return ""
+    for block in (config, config.get("text_config") or {}):
+        if isinstance(block, Mapping) and block.get("index_topk") is not None:
+            return ""
+    return (
+        "no TopK budget found before launch (no sparse_attention_config.index_topk in test/llm "
+        f"options and no index_topk in {config_file})"
+    )
 
 
 def check_disagg_placement(task_data: Mapping[str, Any], world_size: int = 0) -> list[str]:
