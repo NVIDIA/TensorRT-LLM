@@ -583,23 +583,24 @@ class OpenAIHttpClient(OpenAIClient):
         # Redelivery addresses a lost control reply, never model submission.
         # Both attempts retain one signed identity and the original worker.
         deadline = asyncio.get_running_loop().time() + 10.0
-        for attempt in range(2):
-            try:
-                result = await asyncio.wait_for(
-                    self._context_cancellation_control(server, "reserve", payload),
-                    timeout=min(5.0, max(0.0, deadline - asyncio.get_running_loop().time())),
-                )
-                break
-            except (
-                aiohttp.ClientConnectionError,
-                aiohttp.ClientPayloadError,
-                asyncio.TimeoutError,
-            ):
-                if attempt == 1:
-                    raise
-            except aiohttp.ClientResponseError as error:
-                if error.status != 503 or attempt == 1:
-                    raise
+
+        async def reserve_once() -> dict:
+            return await asyncio.wait_for(
+                self._context_cancellation_control(server, "reserve", payload),
+                timeout=min(5.0, max(0.0, deadline - asyncio.get_running_loop().time())),
+            )
+
+        try:
+            result = await reserve_once()
+        except (
+            aiohttp.ClientConnectionError,
+            aiohttp.ClientPayloadError,
+            asyncio.TimeoutError,
+            aiohttp.ClientResponseError,
+        ) as error:
+            if isinstance(error, aiohttp.ClientResponseError) and error.status != 503:
+                raise
+            result = await reserve_once()
         token = result.get("token")
         if not isinstance(token, str) or not token:
             raise ValueError("Context worker returned no cancellation reservation")
@@ -674,6 +675,8 @@ class OpenAIHttpClient(OpenAIClient):
         data: bytes,
         headers: dict[str, str],
         timeout: aiohttp.ClientTimeout,
+        *,
+        allow_redirects: bool,
     ) -> _ResponseStartBound:
         """POST to a worker, failing if its response has not started within timeout_secs.
 
@@ -682,7 +685,9 @@ class OpenAIHttpClient(OpenAIClient):
         on a worker that stops reading a large request.
         """
         return _ResponseStartBound(
-            self._session.post(url, data=data, headers=headers, timeout=timeout),
+            self._session.post(
+                url, data=data, headers=headers, timeout=timeout, allow_redirects=allow_redirects
+            ),
             self._response_start_timeout_secs,
         )
 
