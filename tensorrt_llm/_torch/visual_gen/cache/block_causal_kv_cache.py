@@ -268,6 +268,16 @@ class BlockCausalKVCacheManager(KVCacheManagerV2, RolloutKVCacheInterface):
         return (resident + private) * tokens_per_page
 
     @staticmethod
+    def window_tokens_for(pool_tokens: int, spec: RolloutSpec, *, tokens_per_page: int) -> int:
+        """The largest window, in tokens, a pool of ``pool_tokens`` can open ``spec`` with:
+        the inverse of ``pool_tokens_for`` in ``spec.window_tokens``, whose own value is
+        ignored. 0 when the pool cannot hold the rest of the spec."""
+        _, private = BlockCausalKVCacheManager._spec_pages(tokens_per_page, spec)
+        resident_pages = pool_tokens // tokens_per_page - private - 1
+        fixed = spec.max_pin_tokens + spec.max_staged_tokens
+        return max(0, resident_pages * tokens_per_page - fixed)
+
+    @staticmethod
     def bytes_per_token(
         *, num_layers: int, num_kv_heads: int, head_dim: int, dtype: torch.dtype
     ) -> int:

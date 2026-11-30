@@ -16,7 +16,7 @@
 config, the sizing of the K/V pool and the requests the rollout takes."""
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
@@ -28,6 +28,7 @@ from cosmos3_fixtures import bare_resolver, rollout_config
 from cosmos3_fixtures import sim_settings as fixture_sim_settings
 from diffusers import FlowMatchEulerDiscreteScheduler
 
+from tensorrt_llm._torch.visual_gen.cache import BlockCausalKVCacheManager, RolloutSpec
 from tensorrt_llm._torch.visual_gen.models.cosmos3 import pipeline_sim
 from tensorrt_llm._torch.visual_gen.models.cosmos3.parameter_resolver import (
     Cosmos3Embodiment,
@@ -127,7 +128,6 @@ def test_checkpoint_resolves_to_the_sim_pipeline(tmp_path):
 def test_settings_read_the_checkpoint_block():
     s = sim_settings(CHECKPOINT_BLOCK)
     assert (s.chunk_frames, s.history_frames, s.sink_frames) == (4, 95, 0)
-    assert s.chunk_partition == (1, 4)
     assert s.text_cache_max_len == 512 and s.action_tokens_per_frame == 4
     # 961 pixel frames: 241 latent frames, one then sixty fours.
     ranges = s.chunk_ranges(241)
@@ -135,6 +135,44 @@ def test_settings_read_the_checkpoint_block():
     assert len(ranges) == 61
     # A shorter rollout ends with a partial chunk.
     assert s.chunk_ranges(7) == [(0, 1), (1, 5), (5, 7)]
+
+
+@pytest.mark.parametrize("chunk_frames", [1, 2, 4])
+def test_chunks_are_frame_zero_then_whole_groups(chunk_frames):
+    """Frame 0 is a chunk of its own, then ``chunk_frames`` at a time; the last chunk
+    is cut to what is left, and its first frame is known without listing the chunks."""
+    s = sim_settings(dict(CHECKPOINT_BLOCK, chunk_size=chunk_frames))
+    assert s.chunk_ranges(1) == [(0, 1)]
+    assert s.chunk_ranges(1 + 2 * chunk_frames)[-1] == (1 + chunk_frames, 1 + 2 * chunk_frames)
+    if chunk_frames > 1:
+        assert s.chunk_ranges(2 + chunk_frames)[-1] == (1 + chunk_frames, 2 + chunk_frames)
+    for n in range(1, 30):
+        ranges = s.chunk_ranges(n)
+        assert ranges[0] == (0, 1) and ranges[-1][1] == n
+        assert all(a[1] == b[0] for a, b in zip(ranges, ranges[1:]))
+        assert all(f1 - f0 == chunk_frames for f0, f1 in ranges[1:-1])
+        assert s.last_chunk_start(n) == ranges[-1][0]
+
+
+def test_window_tokens_invert_the_pool_size():
+    """``window_tokens_for`` gives the largest window ``pool_tokens_for`` fits in a pool;
+    a pool too small for the rest of the spec leaves none."""
+    tpp = KV_TOKENS_PER_PAGE
+    spec = RolloutSpec(
+        window_tokens=1,
+        max_staged_tokens=4 * 394,
+        causal_blocks={394: 4, 788: 1},
+        max_pin_tokens=520,
+    )
+    # The spec's own window is ignored; the smallest pool is one with a one-token window.
+    least = BlockCausalKVCacheManager.pool_tokens_for(spec, tokens_per_page=tpp)
+    for pool in range(least, least + 40 * tpp, tpp):
+        window = BlockCausalKVCacheManager.window_tokens_for(pool, spec, tokens_per_page=tpp)
+        fits = replace(spec, window_tokens=window)
+        assert BlockCausalKVCacheManager.pool_tokens_for(fits, tokens_per_page=tpp) <= pool
+        wider = replace(spec, window_tokens=window + 1)
+        assert BlockCausalKVCacheManager.pool_tokens_for(wider, tokens_per_page=tpp) > pool
+    assert BlockCausalKVCacheManager.window_tokens_for(least - tpp, spec, tokens_per_page=tpp) == 0
 
 
 def test_settings_require_the_checkpoint_keys():
@@ -1126,7 +1164,7 @@ def test_rollout_refuses_audio_and_a_prompt_longer_than_the_text_cache():
     cache.open.assert_not_called()
 
     rollout = begin(512)
-    assert rollout.text_len == 512 and rollout.given_frames == ()
+    assert rollout.text_len == 512 and rollout.first_frame is None
     assert cache.open.call_args.kwargs == {"pin_tokens": 512}
     # the prompt's length, and the positions the tower runs over: the whole text cache
     assert pipe.transformer.write_prompt_kv.call_args.args[2:] == (512, 512)
@@ -1135,7 +1173,8 @@ def test_rollout_refuses_audio_and_a_prompt_longer_than_the_text_cache():
     # A first-frame request: the mask and the condition are stand-ins no tensor
     # operation accepts, so reading either would fail.
     prepared.velocity_mask = prepared.condition_latents = object()
-    assert begin(16, action_mode="forward_dynamics", num_frames=21).given_frames == (0,)
+    first_frame = begin(16, action_mode="forward_dynamics", num_frames=21).first_frame
+    assert first_frame is prepared.condition_latents
     assert pipe.transformer.write_prompt_kv.call_args.args[2:] == (16, 512)
 
 
