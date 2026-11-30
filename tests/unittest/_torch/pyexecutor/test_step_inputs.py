@@ -13,7 +13,9 @@ from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadat
 from tensorrt_llm._torch.pyexecutor import h2d_cache, step_inputs
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner, KeyType
 from tensorrt_llm._torch.pyexecutor.h2d_cache import H2DSkipCache, copy_h2d_if_changed
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.step_inputs import StepInputPack
+from tensorrt_llm._torch.speculative.interface import SpecMetadata, SpeculativeDecodingMode
 
 
 def _scatter_op_registered() -> bool:
@@ -553,6 +555,50 @@ def test_helix_metadata_uploads_join_a_pack_issued_after_prepare() -> None:
     assert metadata.helix_position_offsets[:2].tolist() == [9, 15]
     assert metadata.helix_is_inactive_rank[:2].tolist() == [False, True]
     assert metadata.helix_global_kv_lens[:2].tolist() == [10, 16]
+
+
+def test_spec_batch_slot_ids_join_a_pack_issued_after_prepare() -> None:
+    metadata = SpecMetadata(
+        max_num_requests=8,
+        max_draft_len=1,
+        max_total_draft_tokens=1,
+        spec_dec_mode=SpeculativeDecodingMode.MTP,
+        use_rejection_sampling=True,
+    )
+    metadata.runtime_draft_len = 1
+    metadata.prepare_rejection_sampling_buffers()
+    assert metadata.batch_slot_ids is not None
+    metadata.batch_slot_ids.fill_(-1)
+
+    slots = [5, 1, 7]
+    requests = [
+        SimpleNamespace(
+            sampling_config=SimpleNamespace(
+                temperature=None, top_k=None, top_p=None, min_p=None, seed=None
+            ),
+            state=LlmRequestState.GENERATION_IN_PROGRESS,
+            py_seq_slot=slot,
+            py_request_id=100 + idx,
+            py_spec_sampling_params=None,
+            py_logits_post_processors=None,
+        )
+        for idx, slot in enumerate(slots)
+    ]
+
+    step_pack = _PackIssuedAfterPrepare(_device())
+    with step_inputs.active(step_pack):
+        step_inputs.begin()
+        metadata.populate_sampling_params_for_one_model(requests)
+        assert [dst_ptr for dst_ptr, _, _ in step_pack.h2d] == [
+            metadata.batch_slot_ids.data_ptr(),
+        ]
+        torch.cuda.synchronize()
+        assert metadata.batch_slot_ids.tolist() == [-1] * 8
+        step_inputs.flush()
+    torch.cuda.synchronize()
+
+    assert metadata.batch_slot_ids[:3].tolist() == slots
+    assert metadata.batch_slot_ids[3:].tolist() == [-1] * 5
 
 
 def test_skip_cache_copies_join_the_active_pack(pack):
