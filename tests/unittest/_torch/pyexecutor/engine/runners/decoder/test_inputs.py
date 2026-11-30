@@ -31,7 +31,6 @@ from tensorrt_llm._torch.attention.backends.interface import (
 )
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.attention.backends.vanilla import VanillaAttention
-from tensorrt_llm._torch.host_staging import HostUploader
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
 from tensorrt_llm._torch.models.modeling_multimodal_utils import get_multimodal_embeddings
 from tensorrt_llm._torch.pyexecutor import step_inputs
@@ -935,8 +934,6 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         stage_launch = self.enterContext(
             patch.object(_stage_kernel, "run", wraps=_stage_kernel.run)
         )
-        # The staging runs for models that opt in (RuntimeHooks.stage_decode_inputs).
-        preparer._host_uploader = HostUploader()
 
         def prepare(
             *,
