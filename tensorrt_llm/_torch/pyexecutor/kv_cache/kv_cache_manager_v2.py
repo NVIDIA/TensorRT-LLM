@@ -6694,25 +6694,58 @@ class KVCacheManagerV2(BaseResourceManager):
         """Keep one ``max_seq_len`` request schedulable under pool rebalancing.
 
         Construction clamps ``max_seq_len`` to what the initial split holds, but the
-        only floor rebalancing respects comes from the warmup constraint (one fresh
-        ``max_num_tokens`` chunk). The tuner could then shrink a pool group below one
-        request, and the V2 scheduler deadlocks once a request needs more than the
-        group holds (seen with Gemma-3-12B at TP1 under a KV cap). The floor
-        here is one request at its last prefill chunk: ``max_seq_len`` blocks in
-        full-attention groups, window + one chunk in sliding-window groups. The
-        manager caps it at the current slot counts, so nothing moves now.
+        hot-level floors rebalancing respects (the construction constraints such as
+        the warmup chunk and model constraints, structural window floors, fixed
+        groups) need not cover one such request. The tuner could then shrink a pool
+        group below it, and the V2 scheduler deadlocks once a request needs more than
+        the group holds. The floor added here is one request at its last prefill
+        chunk, at the configured beam width: ``max_seq_len`` blocks in full-attention
+        groups, window + one chunk + one block in sliding-window groups. The manager
+        caps each floor at the group's current slot count, so nothing moves now, and
+        a capped floor covers less than the request.
+
+        Not covered: pages the CUDA-graph padding dummies hold, which the
+        ``1 / max_util_for_resume`` scaling of the floors absorbs only while
+        ``max_util_for_resume`` stays below about 0.99.
         """
         # The same extra tokens the max_seq_len clamp counts (get_num_available_tokens).
         capacity = self.max_seq_len + self._kv_alloc_extra_tokens
         chunk = self.max_num_tokens if self.max_num_tokens is not None else capacity
-        history = max(0, capacity - chunk)
-        floors = self.impl.raise_hot_min_slots(
-            BatchDesc([KVCacheDesc(capacity=capacity, history_length=history)])
+        # The last chunk starts at max_seq_len - chunk; the extra tokens extend the
+        # capacity, not the chunk start. One block of margin covers a chunk that
+        # starts inside a block (after a partial prefix reuse), which needs one more
+        # window block.
+        history = max(0, self.max_seq_len - chunk - self.tokens_per_block)
+        floors = list(
+            self.impl.raise_hot_min_slots(
+                BatchDesc(
+                    [
+                        KVCacheDesc(
+                            capacity=capacity,
+                            history_length=history,
+                            beam_width=self.max_beam_width,
+                        )
+                    ]
+                )
+            )
         )
+        if self.is_draft or self.is_estimating_kv_cache:
+            return
+        slots = {d.pool_group_index: d.num_slots for d in self.impl.pool_group_descs}
+        capped = [pg for pg, floor in enumerate(floors) if floor >= slots.get(pg, floor + 1)]
         logger.info(
-            f"KV pool rebalancing: per-pool-group slot floors {list(floors)} keep one "
-            f"{self.max_seq_len}-token request schedulable (prefill chunk {chunk})"
+            f"KV pool rebalancing: per-pool-group slot floors {floors} for one "
+            f"{self.max_seq_len}-token request (prefill chunk {chunk}, beam width "
+            f"{self.max_beam_width})"
         )
+        if capped:
+            logger.warning(
+                f"KV pool rebalancing: the slot floors of pool groups {capped} are capped at "
+                "their current size, which may be less than one "
+                f"{self.max_seq_len}-token request needs at max_util_for_resume; "
+                "rebalancing does not shrink them, but a request of that length may wait "
+                "for other requests to finish"
+            )
 
     def get_num_available_tokens(
         self, *, token_num_upper_bound: int, batch_size: int = 1, max_num_draft_tokens: int = 0

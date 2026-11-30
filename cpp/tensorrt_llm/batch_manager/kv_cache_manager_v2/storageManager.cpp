@@ -418,7 +418,6 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     // utilization. Other levels need only the structural one-slot floor.
     mHotMinSlots
         = computePoolGroupMinSlotsFromConstraints(constraints, tokensPerBlock, mSwaScratchReuse, maxUtilForResume);
-    mMaxUtilForResume = maxUtilForResume;
 
     // A fixed-capacity group's floor is its fixed size, so every quota check reserves it. Like the
     // elastic floors, it raises a GPU quota that is too small to hold all floors.
@@ -3743,10 +3742,11 @@ HostMemBackingOptions StorageManager::tierBackingOptions(
 // minQuotaForLevel
 // ---------------------------------------------------------------------------
 
-TypedVec<PoolGroupIndex, SlotCount> StorageManager::raiseHotMinSlots(BatchDesc const& batch, int tokensPerBlock)
+TypedVec<PoolGroupIndex, SlotCount> StorageManager::raiseHotMinSlots(
+    BatchDesc const& batch, int tokensPerBlock, float maxUtilForResume)
 {
     auto const needed
-        = computePoolGroupMinSlotsFromConstraints({batch}, tokensPerBlock, mSwaScratchReuse, mMaxUtilForResume);
+        = computePoolGroupMinSlotsFromConstraints({batch}, tokensPerBlock, mSwaScratchReuse, maxUtilForResume);
     for (PoolGroupIndex pgIdx{0}; pgIdx < mHotMinSlots.size() && pgIdx < needed.size(); ++pgIdx)
     {
         SlotCount const capped = std::min(needed[pgIdx], numSlots(pgIdx, kHotLevel));
@@ -3807,8 +3807,8 @@ TypedVec<PoolGroupIndex, float> StorageManager::constrainPoolGroupRatio(
     auto slotCountList = slotCountsForLevel(kHotLevel, gpuStorage.roundedNumBytes(gpuStorage.cacheTier()), ratio);
     // All-bytes, each medium in its own grain -- the same measure ratioList() reports, so
     // the target this derives and the layout a rebalance then achieves are comparable. They
-    // have to be: _needAdjustment treats this as a prediction of the allocator's own output
-    // and re-fires until the two agree.
+    // have to be: _needAdjustment treats this as a prediction of the allocator's own output.
+    // A target the allocator cannot reach is attempted once per recompute (KvCacheManager::needAdjustment).
     return normalizeToRatio(gpuStorage.allMediaBytes(slotCountList));
 }
 

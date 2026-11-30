@@ -40,14 +40,20 @@ FULL_NEED = MAX_SEQ_LEN // TPB  # 256 blocks
 SWA_NEED = (WINDOW + CHUNK) // TPB  # 96 blocks (aligned chunk boundary)
 
 
-def _floor_request(max_seq_len: int = MAX_SEQ_LEN) -> kvm.BatchDesc:
+def _floor_request(max_seq_len: int = MAX_SEQ_LEN, beam_width: int = 1) -> kvm.BatchDesc:
     return kvm.BatchDesc(
-        [kvm.KVCacheDesc(capacity=max_seq_len, history_length=max(0, max_seq_len - CHUNK))]
+        [
+            kvm.KVCacheDesc(
+                capacity=max_seq_len,
+                history_length=max(0, max_seq_len - CHUNK),
+                beam_width=beam_width,
+            )
+        ]
     )
 
 
 class _Manager:
-    def __init__(self):
+    def __init__(self, pool_rebalance: kvm.PoolRebalanceConfig | None = None) -> None:
         torch.zeros(1, device="cuda")  # the manager needs a current CUDA context
         layers = [
             kvm.AttentionLayerConfig(
@@ -64,7 +70,7 @@ class _Manager:
             max_util_for_resume=MAX_UTIL,
             # The executor's warmup constraint: one fresh context chunk.
             constraints=[kvm.BatchDesc([kvm.KVCacheDesc(capacity=CHUNK, history_length=0)])],
-            pool_rebalance=kvm.PoolRebalanceConfig(),
+            pool_rebalance=pool_rebalance or kvm.PoolRebalanceConfig(),
         )
         self.mgr = kvm.KVCacheManager(config)
         pg_of_lc = list(self.mgr.get_life_cycle_pool_group_indices())
@@ -72,10 +78,20 @@ class _Manager:
         self.swa_pg = pg_of_lc[self.mgr.get_layer_group_id(SWA_LAYER)]
         assert self.full_pg != self.swa_pg
 
+    def hold(self, num_tokens: int) -> object:
+        """A suspended cache holding `num_tokens` tokens of pages in every pool group."""
+        stream = torch.cuda.current_stream().cuda_stream
+        cache = self.mgr.create_kv_cache()
+        assert cache.resume(stream)
+        assert cache.resize(num_tokens)
+        cache.suspend()
+        torch.cuda.synchronize()
+        return cache
+
     def slots(self) -> dict[int, int]:
         return {d.pool_group_index: d.num_slots for d in self.mgr.pool_group_descs}
 
-    def set_starving_target(self, pg: int):
+    def set_starving_target(self, pg: int) -> None:
         """Set a target that gives `pg` almost nothing, with the sample gate and cooldown passed."""
         target = [0.999] * len(self.slots())
         target[pg] = 0.001
@@ -84,7 +100,7 @@ class _Manager:
         intro.set_last_adjustment_time(self.mgr, 0.0)
         intro.set_target_ratio_list_gpu(self.mgr, [t / total for t in target])
 
-    def starve(self, pg: int):
+    def starve(self, pg: int) -> None:
         """Force a rebalance to a target that gives `pg` almost nothing."""
         self.set_starving_target(pg)
         self.mgr.adjust()
@@ -92,7 +108,7 @@ class _Manager:
 
 
 class RebalanceMinFloorTest(unittest.TestCase):
-    def test_floor_values(self):
+    def test_floor_values(self) -> None:
         m = _Manager()
         before = m.slots()
         floors = m.mgr.raise_hot_min_slots(_floor_request())
@@ -102,7 +118,7 @@ class RebalanceMinFloorTest(unittest.TestCase):
         self.assertLessEqual(floors[m.swa_pg], math.ceil((SWA_NEED + 1) / MAX_UTIL))
         self.assertEqual(m.slots(), before, "raising the floors must not move anything")
 
-    def test_capped_at_current_and_never_lowered(self):
+    def test_capped_at_current_and_never_lowered(self) -> None:
         m = _Manager()
         before = m.slots()
         floors = m.mgr.raise_hot_min_slots(_floor_request(1 << 20))  # far beyond the pool
@@ -110,7 +126,7 @@ class RebalanceMinFloorTest(unittest.TestCase):
         lower = m.mgr.raise_hot_min_slots(_floor_request(4 * CHUNK))
         self.assertEqual(lower, floors, "floors must never drop")
 
-    def test_vmm_rebalance_respects_floor(self):
+    def test_vmm_rebalance_respects_floor(self) -> None:
         for pg_name in ("full_pg", "swa_pg"):
             with self.subTest(starved=pg_name):
                 # Control: without the raise, the starving target goes below one request.
@@ -128,7 +144,7 @@ class RebalanceMinFloorTest(unittest.TestCase):
                 self.assertGreaterEqual(m.slots()[pg], floors[pg])
                 self.assertGreaterEqual(m.slots()[pg], need)
 
-    def test_unreachable_target_is_attempted_once_per_recompute(self):
+    def test_unreachable_target_is_attempted_once_per_recompute(self) -> None:
         """One adjust() per target, even when the pools cannot reach it.
 
         The raised floor stops the starving target here, so the split stays outside the tolerance
@@ -153,6 +169,63 @@ class RebalanceMinFloorTest(unittest.TestCase):
         self.assertEqual(m.slots(), reached, "the floor still stops the target")
         intro.set_last_adjustment_time(m.mgr, 0.0)
         self.assertFalse(m.mgr.need_adjustment)
+
+    def test_beam_width_raises_the_floor(self) -> None:
+        """Every beam needs its own copy of the blocks past the shared prefix."""
+        one = _Manager().mgr.raise_hot_min_slots(_floor_request(beam_width=1))
+        two = _Manager().mgr.raise_hot_min_slots(_floor_request(beam_width=2))
+        self.assertTrue(all(b >= a for a, b in zip(one, two)))
+        self.assertNotEqual(list(one), list(two))
+
+    def test_adjust_that_throws_is_not_retried(self) -> None:
+        """An adjust() that raises still uses up this target's one attempt.
+
+        A shrink that has to evict pages a suspended cache holds, with no lower level to evict
+        them to, raises OutOfPagesError. The executor only logs it, so need_adjustment must stay
+        false until the target is recomputed, or every check repeats the full rebalance pause.
+        """
+        m = _Manager()
+        cache = m.hold(MAX_SEQ_LEN)
+        try:
+            m.set_starving_target(m.full_pg)
+            self.assertTrue(m.mgr.need_adjustment)
+            with self.assertRaises(kvm.OutOfPagesError):
+                m.mgr.adjust()
+            torch.cuda.synchronize()
+            intro.set_last_adjustment_time(m.mgr, 0.0)
+            self.assertFalse(m.mgr.need_adjustment, "a failed attempt must not be retried")
+            m.set_starving_target(m.full_pg)  # a recompute allows one more attempt
+            self.assertTrue(m.mgr.need_adjustment)
+        finally:
+            cache.close()
+
+    def test_target_recompute_rearms_need_adjustment(self) -> None:
+        """A target recompute re-arms need_adjustment after an unreachable target.
+
+        tryUpdateTargetRatios bumps the target generation, which allows the next adjust().
+        """
+        m = _Manager(
+            kvm.PoolRebalanceConfig(
+                min_sampled_kv_caches=1,
+                cooldown_secs=0.0,
+                target_ratio_update_interval=1,
+                moving_average_decay=0.5,
+                ratio_tolerance=0.05,
+            )
+        )
+        m.mgr.raise_hot_min_slots(_floor_request())
+        m.starve(m.full_pg)  # the floor stops it: the split stays off the target
+        self.assertFalse(m.mgr.need_adjustment)
+        # One sampled cache closes; with an update interval of one, the target is recomputed
+        # from it: a max_seq_len request past its window, which needs far more full-attention
+        # blocks than the starved split has.
+        stream = torch.cuda.current_stream().cuda_stream
+        cache = m.mgr.create_kv_cache()
+        self.assertTrue(cache.resume(stream))
+        self.assertTrue(cache.resize(MAX_SEQ_LEN, MAX_SEQ_LEN - CHUNK))
+        torch.cuda.synchronize()
+        cache.close()
+        self.assertTrue(m.mgr.need_adjustment, "a recomputed target must re-arm adjust()")
 
 
 if __name__ == "__main__":

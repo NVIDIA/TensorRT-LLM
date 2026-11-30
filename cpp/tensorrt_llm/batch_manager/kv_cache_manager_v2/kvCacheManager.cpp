@@ -1712,8 +1712,9 @@ bool KvCacheManager::needAdjustment() const
 
 TypedVec<PoolGroupIndex, SlotCount> KvCacheManager::raiseHotMinSlots(BatchDesc const& batch)
 {
+    KVCM2_API_GUARD();
     auto const apiLock = lockExclusive();
-    return mStorage->raiseHotMinSlots(batch, tokensPerBlock());
+    return mStorage->raiseHotMinSlots(batch, tokensPerBlock(), mConfig.maxUtilForResume);
 }
 
 void KvCacheManager::adjust()
@@ -1725,14 +1726,22 @@ void KvCacheManager::adjust()
             "level adjustment requires every KvCache to be SUSPENDED: _adjustLevel may "
             "defragment, which relocates pages and invalidates indices an ACTIVE cache holds");
 
+    // An attempt counts whether or not it completes. A shrink throws OutOfPagesError when the pages
+    // it would evict have nowhere to go, which is most likely under the very pressure that set this
+    // target; the executor only logs that, so without recording it here every later check would pass
+    // the gate and the cooldown again and repeat the full suspend/adjust/resume pause.
+    auto recordAttempt = FuncGuard(
+        [this]() noexcept
+        {
+            mLastAdjustmentTime = nowSeconds();
+            mAdjustedTargetRatioGeneration = mTargetRatioGeneration;
+        });
     CacheLevel numLevels = mStorage->numCacheLevels();
     for (CacheLevel level{0}; level < numLevels; ++level)
     {
         if (_needAdjustment(level))
             _adjustLevel(level, getQuota(level));
     }
-    mLastAdjustmentTime = nowSeconds();
-    mAdjustedTargetRatioGeneration = mTargetRatioGeneration;
 }
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
