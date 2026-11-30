@@ -22,12 +22,15 @@ Diff range, in priority order:
   1. ``PRE_COMMIT_FROM_REF`` / ``PRE_COMMIT_TO_REF`` (exported by
      ``pre-commit run --from-ref A --to-ref B``). Uses ``git diff A...B``,
      i.e. the diff against the merge-base, like pre-commit's own file list.
-  2. ``--base-ref REF`` or env ``DIFF_BASE_REF``: ``git diff <merge-base REF HEAD>``
-     (working tree vs merge-base, so staged changes count too).
-     CI sets ``DIFF_BASE_REF`` to the PR base commit (see release_check.py
-     ``--diff-base``); locally use ``--base-ref origin/main`` to check a whole
-     branch before pushing.
-  3. Default (local commit): ``git diff HEAD``. pre-commit stashes unstaged
+  2. ``DIFF_BASE_REF`` and ``DIFF_HEAD_REF``: ``git diff BASE HEAD`` between
+     those two commits. CI sets BASE to the PR fork point (the parent of the
+     PR's first commit) and HEAD to the PR head, so the checked-out merge
+     commit is not part of the diff.
+  3. ``--base-ref REF`` or env ``DIFF_BASE_REF`` alone: ``git diff <merge-base
+     REF HEAD>`` (working tree vs merge-base, so staged changes count too).
+     Locally use ``--base-ref origin/main`` to check a whole branch before
+     pushing.
+  4. Default (local commit): ``git diff HEAD``. pre-commit stashes unstaged
      changes, so this is exactly the staged change.
 
 Usage:
@@ -82,6 +85,10 @@ def diff_spec() -> list[str]:
     if from_ref and to_ref:
         return [f"{from_ref}...{to_ref}"]
     base_ref = os.environ.get("DIFF_BASE_REF") or ARGS.base_ref
+    head_ref = os.environ.get("DIFF_HEAD_REF")
+    if base_ref and head_ref:
+        # Two commits, so the result does not depend on the checked-out tree.
+        return [base_ref, head_ref]
     if base_ref:
         # Working tree vs merge-base: identical to REF...HEAD on a clean CI
         # checkout, but locally it also covers staged/uncommitted changes.
@@ -147,13 +154,14 @@ def main() -> int:
 
     # Validate refs up front. A missing base (e.g. origin/main not fetched in a
     # shallow CI clone) must be an error, not a silent pass.
-    for rev in spec[0].replace("...", " ").split():
-        if git("rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}").returncode != 0:
-            print(
-                f"error: ref '{rev}' not found; fetch it first (e.g. git fetch origin {rev})",
-                file=sys.stderr,
-            )
-            return 2
+    for token in spec:
+        for rev in token.replace("...", " ").split():
+            if git("rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}").returncode != 0:
+                print(
+                    f"error: ref '{rev}' not found; fetch it first (e.g. git fetch origin {rev})",
+                    file=sys.stderr,
+                )
+                return 2
 
     print(f"[check_added_lines] base commit: {base_commit(spec)}", file=sys.stderr)
 
