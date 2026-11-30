@@ -260,6 +260,25 @@ class KdaLayer:
         core = cores[0] if len(cores) == 1 else torch.cat(cores)
         return low_m_bf16_gemm(core, self.w.o_proj)
 
+    def prewarm_output_norm(self) -> int:
+        """Compile the gated output norm of ``_prefill`` in both of its launch forms: a prefill
+        whose rows take fewer programs than the device has SMs launches it with PDL, a longer
+        one without, and the warmup forwards prefill only long prompts. Zero rows of the
+        prefill's layouts and a temporary output: no state changes. Returns the launches made."""
+        w = self.w
+        # The core and the output gate have the projections' dtype.
+        dtype, device = w.qkv.dtype, w.qkv.device
+        num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+        for tokens in (1, num_sms):
+            rms_norm_gated_token_major(
+                torch.zeros((tokens * self.heads, self.head_dim), dtype=dtype, device=device),
+                torch.zeros((tokens, self.heads, self.head_dim), dtype=dtype, device=device),
+                w.o_norm,
+                self.norm_eps,
+                gate_activation="sigmoid",
+            )
+        return 2
+
     # -- projections ----------------------------------------------------------------------
 
     def _heads(self, columns: torch.Tensor) -> torch.Tensor:

@@ -350,6 +350,7 @@ def argmax_exchange_finish(
         "vocab_offset",
         "vocab_full",
         "greedy_threshold",
+        "split",
     ]
 )
 def _argmax_exchange_kernel(
@@ -369,7 +370,7 @@ def _argmax_exchange_kernel(
     vocab_offset,
     vocab_full,
     greedy_threshold,
-    SPLIT: tl.constexpr,
+    split,
     BLOCK_V: tl.constexpr,
     NRANKS: tl.constexpr,
     WORDS: tl.constexpr,
@@ -382,7 +383,7 @@ def _argmax_exchange_kernel(
 ):
     """Global greedy argmax (or Gumbel-max sample) of vocabulary-sharded logits in one launch.
 
-    ``m * SPLIT`` programs: program ``p`` takes row ``p // SPLIT``, chunk ``p % SPLIT`` of the
+    ``m * split`` programs: program ``p`` takes row ``p // split``, chunk ``p % split`` of the
     ``v_shard`` columns, packs its first maximum into a key and ``atomic_max``es it into
     ``scratch_ptr[row]`` (int64 [BLOCK_M], INT64_MIN between launches). The last program to take a
     ticket (``ticket_ptr``, 0 between launches) swaps the keys out (resetting the scratch), resets
@@ -396,14 +397,17 @@ def _argmax_exchange_kernel(
 
     ``FAST_GUMBEL`` (TPKeyExchange fast_gumbel; DO_MAX off): the Gumbel rows draw one Philox call per four entries
     instead -- the noise of global entry ``4 * n + j`` of ``row`` is word ``(0, 2, 1, 3)[j]`` of ``philox(seed,
-    row * vocab_full / 4 + n)``, so the winner does not depend on the sharding, SPLIT or BLOCK_V. Lanes keep running
-    maxima; one reduction per program; SPLIT chunks are whole BLOCK_V tiles."""
+    row * vocab_full / 4 + n)``, so the winner does not depend on the sharding, split or BLOCK_V. Lanes keep running
+    maxima; one reduction per program; split chunks are whole BLOCK_V tiles.
+
+    ``split`` (programs per row) is a runtime value: it follows the row count, which follows the
+    step's mix of requests, and one compiled kernel serves every row count."""
     pv = tl.load(peers_ptr + tl.arange(0, NRANKS))  # host-written table: ahead of the wait
     if WAIT:
         gdc_wait_with_memory_clobber()
     pid = tl.program_id(0)
-    row = pid // SPLIT
-    part = pid % SPLIT
+    row = pid // split
+    part = pid % split
     if FAST_GUMBEL:
         key = fast_gumbel_key(
             logits_ptr,
@@ -416,12 +420,12 @@ def _argmax_exchange_kernel(
             vocab_offset,
             vocab_full,
             greedy_threshold,
-            SPLIT,
+            split,
             BLOCK_V,
             0,
         )
     else:
-        chunk = tl.cdiv(v_shard, SPLIT)
+        chunk = tl.cdiv(v_shard, split)
         start = part * chunk
         end = tl.minimum(start + chunk, v_shard)
         best_v = -float("inf")
@@ -460,7 +464,7 @@ def _argmax_exchange_kernel(
         state_ptr,
         pv,
         rank,
-        SPLIT,
+        split,
         NRANKS,
         WORDS,
         BLOCK_M,
@@ -910,7 +914,7 @@ class TPKeyExchange:
                 vocab_offset,
                 v_shard * self.nranks,
                 float(greedy_threshold),
-                SPLIT=fsplit,
+                fsplit,
                 BLOCK_V=_FAST_GUMBEL_BLOCK_V,
                 NRANKS=self.nranks,
                 WORDS=self._words,
@@ -963,7 +967,7 @@ class TPKeyExchange:
             vocab_offset,
             v_shard * self.nranks,
             float(greedy_threshold),
-            SPLIT=split,
+            split,
             BLOCK_V=block_v,
             NRANKS=self.nranks,
             WORDS=self._words,

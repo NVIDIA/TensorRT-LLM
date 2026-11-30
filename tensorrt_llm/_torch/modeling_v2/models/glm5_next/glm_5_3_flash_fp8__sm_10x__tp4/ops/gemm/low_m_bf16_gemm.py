@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, Optional, Tuple
+from typing import Dict, Iterable, Optional, Tuple
 
 import torch
 
@@ -70,6 +70,8 @@ _CHOICES: Dict[Tuple[int, int], Tuple[Tuple[int, str, tuple], ...]] = {
         (32, "splitk", (64, 32, 1, 9)),
     ),
 }
+#: The largest M any row of the table covers; more rows always take cuBLAS.
+_MAX_TABLE_M = max(bound for rows in _CHOICES.values() for bound, _, _ in rows)
 
 
 def low_m_choice(m: int, n: int, k: int) -> Optional[Tuple[str, tuple]]:
@@ -118,10 +120,12 @@ class LowMBf16Gemm(OpWrapper):
     )
 
     note = """
-    The first call of a (kernel, tactic, M) compiles the CuTe DSL kernel, which takes seconds;
-    the engine's warmup makes those calls before CUDA-graph capture. The output is allocated per
-    call, which inside a capture is the graph pool's stable address. PDL follows
-    ``TRTLLM_ENABLE_PDL``.
+    The first call of a (kernel, tactic) compiles the CuTe DSL kernel (the direct kernel per
+    (N, K) as well; the row count is a runtime extent of both), which takes a fraction of a
+    second. Eager prefill steps reach row counts no warmup forward runs, so
+    `prewarm_low_m_bf16_gemm` compiles every choice of the table for the target's weights before
+    serving. The output is allocated per call, which inside a capture is the graph pool's stable
+    address. PDL follows ``TRTLLM_ENABLE_PDL``.
     """
 
     def __call__(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -162,3 +166,33 @@ class LowMBf16Gemm(OpWrapper):
 
 
 low_m_bf16_gemm = LowMBf16Gemm()
+
+
+def prewarm_low_m_bf16_gemm(weights: Iterable[torch.Tensor]) -> int:
+    """Compile every kernel ``low_m_bf16_gemm`` can take for the shapes of ``weights``.
+
+    A kernel compiles on its first call per (kernel, tactic) and, for the direct kernel, per
+    ``(N, K)``, and then serves every row count that selects it. So one call per distinct choice
+    of the table, at the fewest rows that select it, compiles all of them for a shape; one weight
+    per ``[N, K]`` is enough. The rows are zeros and the outputs temporaries. Run it outside
+    CUDA-graph capture. Returns the number of calls made.
+    """
+    calls = 0
+    shapes = set()
+    for weight in weights:
+        n, k = weight.shape
+        if (n, k) in shapes:
+            continue
+        shapes.add((n, k))
+        first_rows: Dict[Tuple[str, tuple], int] = {}
+        for m in range(1, _MAX_TABLE_M + 1):
+            choice = low_m_choice(m, n, k)
+            if choice is not None:
+                first_rows.setdefault(choice, m)
+        if not first_rows:
+            continue
+        x = torch.zeros((max(first_rows.values()), k), dtype=weight.dtype, device=weight.device)
+        for m in sorted(first_rows.values()):
+            low_m_bf16_gemm(x[:m], weight)
+            calls += 1
+    return calls
