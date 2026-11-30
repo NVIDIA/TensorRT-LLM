@@ -16,6 +16,25 @@ import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtl
 
 from .._op import Arch, Cell, OpWrapper
 
+#: (row width, dtype, device) of the strided inputs whose dense-row kernel ``_build_dense_rows`` built.
+_DENSE_ROWS_BUILT: set = set()
+
+
+def _build_dense_rows(x: torch.Tensor, weight: torch.Tensor, eps: float) -> None:
+    """Build flashinfer's dense-row kernel for the row width of a strided ``x``, on a scratch row.
+
+    flashinfer compiles two kernels per row width: one for dense rows (the row stride compiled in) and
+    one for strided rows (a runtime row stride). A caller that normalizes column slices of a wider
+    tensor passes strided rows, except for a single row, which torch reports as contiguous: its first
+    one-row call would compile the dense kernel inside that step. Its first strided call, outside
+    CUDA-graph capture, builds that kernel instead.
+    """
+    key = (x.shape[-1], x.dtype, x.device)
+    if key in _DENSE_ROWS_BUILT or torch.cuda.is_current_stream_capturing():
+        return
+    torch.ops.trtllm.flashinfer_rmsnorm(x.new_zeros(1, x.shape[-1]), weight, eps)
+    _DENSE_ROWS_BUILT.add(key)
+
 
 class FlashinferRmsnorm(OpWrapper):
     """`x / sqrt(mean(x^2, -1) + eps) * weight`, one op call, new tensor out.
@@ -46,6 +65,11 @@ class FlashinferRmsnorm(OpWrapper):
     PDL is controlled by `TRTLLM_ENABLE_PDL` (default on) inside the trtllm
     custom op; it changes scheduling, not results, and is not a cell axis.
 
+    The CuTe DSL kernel compiles on first use per row width and row layout
+    (dense or strided). A strided 2-D `x` also builds the dense kernel of its
+    width on its first eager call (one scratch row), since a one-row slice of
+    the same caller is dense.
+
     fp16 and fp32 inputs are accepted by the op and were measured to work,
     but no shipped target uses them, so they are not cells. TRT-LLM's own
     `RMSNorm` module routes here for fp16/bf16 only.
@@ -59,6 +83,8 @@ class FlashinferRmsnorm(OpWrapper):
     """
 
     def __call__(self, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+        if not torch.compiler.is_compiling() and x.dim() == 2 and not x.is_contiguous():
+            _build_dense_rows(x, weight, eps)
         return torch.ops.trtllm.flashinfer_rmsnorm(x, weight, eps)
 
     def reference(self, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
