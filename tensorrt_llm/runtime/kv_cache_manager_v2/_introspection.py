@@ -65,6 +65,25 @@ def poison_for_testing(reason: str) -> None:
     _cpp().poison_for_testing(reason)
 
 
+def async_disk_io_enabled() -> bool:
+    """Whether the process-wide disk I/O pool is running, so disk transfers are asynchronous."""
+    return bool(_cpp().async_disk_io_enabled())
+
+
+def inject_disk_write_failures_for_testing(count: int) -> None:
+    """Make the next ``count`` disk write pieces fail without writing."""
+    _cpp().inject_disk_write_failures_for_testing(count)
+
+
+def delay_background_disk_writes_for_testing(seconds: float) -> None:
+    """The async disk I/O pool starts a background (write-through) write piece only once it has been queued for
+    ``seconds`` (0: no delay).
+
+    A piece promoted to a required write is not delayed.
+    """
+    _cpp().delay_background_disk_writes_for_testing(seconds)
+
+
 def create_test_padding_cold_page_codec(cold_page_bytes_by_layer: dict[int, int]) -> Any:
     """Create the private native padding codec used by cold-tier end-to-end tests."""
     return _cpp().create_test_padding_cold_page_codec(cold_page_bytes_by_layer)
@@ -246,6 +265,24 @@ def storage_utilization(manager: Any, cache_level: int = 0) -> list[float]:
     return list(_cpp().storage_utilization(manager, cache_level))
 
 
+def remote_unquiesced_transfers(manager: Any) -> int:
+    """Release the staging of remote transfers that quiesced after their deadline; return how many still have not."""
+    return int(_cpp().remote_unquiesced_transfers(manager))
+
+
+def level_pool_groups(manager: Any, cache_level: int) -> list[tuple[int, int, list[int]]]:
+    """Return (slot count, bytes per slot, layer-group IDs) for each pool group of a cache level."""
+    return [
+        (int(slots), int(slot_bytes), list(life_cycles))
+        for slots, slot_bytes, life_cycles in _cpp().level_pool_groups(manager, cache_level)
+    ]
+
+
+def disk_copy_counters(manager: Any) -> dict[str, int]:
+    """Return the retained disk copy and write-through counters of the storage manager."""
+    return dict(_cpp().disk_copy_counters(manager))
+
+
 def sparse_cache_resident_ordinals(kv_cache: Any, lc_id: int) -> list[int]:
     """Resident unit ordinal per sparse cache entry, laid out [buffer][entry].
 
@@ -253,6 +290,20 @@ def sparse_cache_resident_ordinals(kv_cache: Any, lc_id: int) -> list[int]:
     BAD_PAGE_INDEX. Empty when the life cycle reserves no cache.
     """
     return list(_cpp().sparse_cache_resident_ordinals(kv_cache, lc_id))
+
+
+def sparse_cache_valid_chunks(kv_cache: Any, lc_id: int) -> list[int]:
+    """Chunk validity bitmask per sparse cache entry, in sparse_cache_resident_ordinals order.
+
+    Bit c is set when the entry's cell holds chunk c (for a head-major page, KV head c) of
+    its resident unit. Empty when the life cycle reserves no cache.
+    """
+    return list(_cpp().sparse_cache_valid_chunks(kv_cache, lc_id))
+
+
+def locality_domain_free_slots(manager: Any) -> list[int]:
+    """Return the free GPU slot count per locality domain, summed over pool groups."""
+    return list(_cpp().locality_domain_free_slots(manager))
 
 
 def sparse_cache_base_cell(kv_cache: Any, lc_id: int, pool: int = 0) -> int | None:
@@ -343,11 +394,24 @@ def batch_watermarks(batch: Any) -> tuple[list[int], list[int]]:
     return list(history), list(capacity)
 
 
+def batch_sparse_clock(batch: Any) -> tuple[int, int]:
+    """A Batch's sparse eviction clock as (host counter, staged copy).
+
+    The staged copy sits in the pinned block publish() uploads, so both are host reads: this
+    neither synchronises nor waits on a publish in flight.
+    """
+    return tuple(_cpp().batch_sparse_clock(batch))
+
+
 class SparseResolveResult(NamedTuple):
     """State and outputs of one sparse resolve launch."""
 
     resident_ordinal: list[int]
-    lru_order: list[int]
+    #: Steps since each entry's last use, and whether that use found the entry already
+    #: resident. Eviction takes the oldest first and, within one age, what was fetched
+    #: before what was hit. ``-1`` and ``0`` where the entry is free.
+    entry_age: list[int]
+    entry_hit: list[int]
     out_slot: list[int]
     #: The compacted work list, one run per layer, of which the first ``miss_total[layer]``
     #: are valid. Entry order is whatever the CTAs raced to, so compare as a set.
@@ -380,6 +444,7 @@ def sparse_unit_copy(
     buffer_layer: list[int],
     write_back: bool = False,
     grid_ctas: int = 1,
+    miss_mask: list[int] | None = None,
 ) -> list[int]:
     """Move units between a caller-supplied cold pool and cache entries.
 
@@ -394,7 +459,10 @@ def sparse_unit_copy(
     layer share a list; its length is the number of buffers copied.
 
     ``grid_ctas`` is how many CTAs walk the compacted list. Only throughput depends on it,
-    so a result must not. Synchronises.
+    so a result must not.
+
+    ``miss_mask`` is parallel to ``miss_ordinal``: the chunks of each listed unit to move, one
+    bit per chunk. Omitted, every chunk moves. Synchronises.
     """
     return list(
         _cpp().sparse_unit_copy(
@@ -418,6 +486,7 @@ def sparse_unit_copy(
             buffer_layer,
             write_back,
             grid_ctas,
+            list(miss_mask or []),
         )
     )
 
@@ -460,7 +529,7 @@ def sparse_flush_list(
 
 def sparse_resolve(
     resident_ordinal: list[int],
-    lru_order: list[int],
+    entry_age: list[int],
     num_layers: int,
     entries_per_layer: int,
     selected: list[int],
@@ -477,6 +546,9 @@ def sparse_resolve(
     the view each row owns, while the selection and every output are [layer][row][width]
     so that each launch sees a contiguous slice of its own.
 
+    ``entry_age`` is the age in steps each entry starts at, or an empty list to leave every
+    entry at zero -- which leaves the eviction order among them arbitrary.
+
     A negative selection entry is padding. ``inactive_rows`` get a default view, standing
     in for a row holding no reservation. Ordinals in ``[history_units, capacity_units)`` are in
     flight: they are made resident before the selection takes any victim, are never
@@ -492,7 +564,8 @@ def sparse_resolve(
 
     (
         resident,
-        lru,
+        ages,
+        hits,
         out,
         miss_row,
         miss_ord,
@@ -502,7 +575,7 @@ def sparse_resolve(
         in_flight,
     ) = _cpp().sparse_resolve(
         resident_ordinal,
-        lru_order,
+        entry_age,
         num_layers,
         entries_per_layer,
         selected,
@@ -514,7 +587,8 @@ def sparse_resolve(
     )
     return SparseResolveResult(
         list(resident),
-        list(lru),
+        list(ages),
+        list(hits),
         list(out),
         list(miss_row),
         list(miss_ord),
@@ -522,6 +596,89 @@ def sparse_resolve(
         list(miss_total),
         list(miss_count),
         list(in_flight),
+    )
+
+
+class SparseChunkResolveResult(NamedTuple):
+    """What ``sparse_resolve_chunks`` leaves behind, laid out as ``sparse_resolve``'s results."""
+
+    resident_ordinal: list[int]
+    valid_chunks: list[int]
+    out_slot: list[int]
+    miss_row: list[int]
+    miss_ordinal: list[int]
+    miss_slot: list[int]
+    miss_mask: list[int]
+    miss_total: list[int]
+    copied_slices: int
+
+
+def sparse_resolve_chunks(
+    resident_ordinal: list[int],
+    entry_age: list[int],
+    num_layers: int,
+    entries_per_layer: int,
+    selected: list[int],
+    selection_width: int,
+    history_units: int | list[int],
+    capacity_units: int | list[int] = 0,
+    max_in_flight_units: int = 0,
+    inactive_rows: list[int] | None = None,
+    *,
+    unit_chunks: int = 1,
+    resident_valid: list[int] | None = None,
+    unit_mask: list[int] | None = None,
+) -> SparseChunkResolveResult:
+    """``sparse_resolve`` with per-chunk residency.
+
+    ``unit_chunks`` is the chunks per unit (KV heads for a head-major page).
+    ``resident_valid`` gives each starting entry's chunk bitmask, laid out like
+    ``resident_ordinal``; empty means every chunk. ``unit_mask`` gives the chunks each selected
+    unit is read through, laid out like ``selected``; empty means every chunk. A resident unit
+    lacking a named chunk is listed for that chunk alone; a missing unit is listed for the named
+    chunks. ``miss_mask`` carries each listed entry's chunks, parallel to ``miss_ordinal``.
+    Synchronises.
+    """
+    history = [history_units] if isinstance(history_units, int) else list(history_units)
+    if isinstance(capacity_units, int):
+        capacity = [max(capacity_units, h) for h in history]
+    else:
+        capacity = list(capacity_units)
+    (
+        resident,
+        valid,
+        out,
+        miss_row,
+        miss_ord,
+        miss_slot,
+        miss_mask,
+        miss_total,
+        copied,
+    ) = _cpp().sparse_resolve_chunks(
+        resident_ordinal,
+        entry_age,
+        num_layers,
+        entries_per_layer,
+        selected,
+        selection_width,
+        history,
+        capacity,
+        max_in_flight_units,
+        list(inactive_rows or []),
+        unit_chunks,
+        list(resident_valid or []),
+        list(unit_mask or []),
+    )
+    return SparseChunkResolveResult(
+        list(resident),
+        list(valid),
+        list(out),
+        list(miss_row),
+        list(miss_ord),
+        list(miss_slot),
+        list(miss_mask),
+        list(miss_total),
+        int(copied),
     )
 
 
