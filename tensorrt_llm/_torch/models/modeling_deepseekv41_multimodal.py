@@ -41,6 +41,9 @@ class DeepseekV41ForConditionalGeneration(MultimodalModelMixin, PreTrainedModel)
     Attention, Engram, and DSpark remain in the text model.
     """
 
+    # The vision encoder calls SDPA directly.
+    supported_encoder_attention_backends = {"vision": frozenset()}
+
     def __init__(self, model_config: ModelConfig) -> None:
         config = model_config.pretrained_config
         super().__init__(config)
@@ -70,8 +73,8 @@ class DeepseekV41ForConditionalGeneration(MultimodalModelMixin, PreTrainedModel)
                 )
 
     @property
-    def language_model(self):
-        return self.llm
+    def samples_from_vocab_shards(self) -> bool:
+        return self.llm.samples_from_vocab_shards
 
     @property
     def model(self):
@@ -88,10 +91,6 @@ class DeepseekV41ForConditionalGeneration(MultimodalModelMixin, PreTrainedModel)
     @property
     def draft_model(self):
         return self.llm.draft_model
-
-    @property
-    def text_embedding_layer(self):
-        return self.llm.model.embed_tokens
 
     @property
     def embedding_dim(self) -> int:

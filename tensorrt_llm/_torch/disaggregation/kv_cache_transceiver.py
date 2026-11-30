@@ -3,7 +3,10 @@
 
 from abc import ABC, abstractmethod
 from os import getenv
-from typing import Any, Dict, List, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional
+
+if TYPE_CHECKING:
+    import torch
 
 import tensorrt_llm
 from tensorrt_llm import logger
@@ -230,19 +233,37 @@ def create_kv_cache_transceiver(
                                   mamba_cache_manager)
 
 
-class CtxTransferStatus(NamedTuple):
-    """Typed result of ``KvCacheTransceiver.check_context_transfer_status``.
-
-    Unpacks positionally as ``(completed_request_ids, error_request_ids)``
-    for backward compatibility; prefer named field access in new code.
-    """
-    # Requests whose KV send settled successfully during this call.
+class _CtxTransferStatusFields(NamedTuple):
     completed_request_ids: List[int]
-    # Requests whose KV send failed during this call.
     error_request_ids: List[int]
 
 
-class GenTransferStatus(NamedTuple):
+class CtxTransferStatus(_CtxTransferStatusFields):
+    """Settled context transfers with the legacy two-item tuple layout.
+
+    Physically settled cancellations carry separate metadata. Owned sends
+    can also appear in the error IDs for existing cleanup callers.
+    """
+
+    cancelled_request_ids: tuple[int, ...] = ()
+    backend_failed_request_ids: tuple[int, ...] = ()
+
+    def __new__(
+        cls,
+        completed_request_ids: List[int],
+        error_request_ids: List[int],
+        cancelled_request_ids: tuple[int, ...] = (),
+        backend_failed_request_ids: tuple[int, ...] = (),
+    ) -> "CtxTransferStatus":
+        status = super().__new__(cls, completed_request_ids, error_request_ids)
+        if cancelled_request_ids:
+            status.cancelled_request_ids = cancelled_request_ids
+        if backend_failed_request_ids:
+            status.backend_failed_request_ids = backend_failed_request_ids
+        return status
+
+
+class _GenTransferStatusFields(NamedTuple):
     """Typed result of ``KvCacheTransceiver.check_gen_transfer_status``.
 
     Unpacks positionally as ``(completed_request_ids, error_request_ids,
@@ -262,6 +283,25 @@ class GenTransferStatus(NamedTuple):
     # closed; the caller decides the final request state, distinguishing
     # user cancellation from remote-initiated cancellation.
     cancelled_requests: List[LlmRequest]
+
+
+class GenTransferStatus(_GenTransferStatusFields):
+    """Settled generation transfers with independent backend failure evidence."""
+
+    backend_failed_request_ids: tuple[int, ...] = ()
+
+    def __new__(
+        cls,
+        completed_request_ids: List[int],
+        error_request_ids: List[int],
+        cancelled_requests: List[LlmRequest],
+        backend_failed_request_ids: tuple[int, ...] = (),
+    ) -> "GenTransferStatus":
+        status = super().__new__(cls, completed_request_ids, error_request_ids,
+                                 cancelled_requests)
+        if backend_failed_request_ids:
+            status.backend_failed_request_ids = backend_failed_request_ids
+        return status
 
 
 class KvCacheTransceiver(ABC):
@@ -312,6 +352,11 @@ class KvCacheTransceiver(ABC):
         """Return whether this runtime consumes the C++ CacheTransBuffer budget."""
         return True
 
+    @property
+    def reads_unique_tokens(self) -> bool:
+        """Return whether this runtime reads a request's unique tokens (its block-reuse key)."""
+        return True
+
     @abstractmethod
     def respond_and_send_async(self, req: LlmRequest) -> None:
         """Start sending ``req``'s KV cache to the requesting instance.
@@ -332,6 +377,10 @@ class KvCacheTransceiver(ABC):
         ``DISAGG_TRANS_ERROR`` on failure.
         """
         raise NotImplementedError
+
+    def reap_sync_receives(self) -> bool:
+        """Retire deferred synchronous receives locally and report any progress."""
+        return False
 
     @abstractmethod
     def request_and_receive_async(self, req: LlmRequest) -> None:
@@ -429,9 +478,50 @@ class KvCacheTransceiver(ABC):
         """
         raise NotImplementedError
 
+    def cancel_gen_logically(
+            self,
+            req: LlmRequest,
+            ready: Optional["torch.cuda.Event"] = None) -> bool:
+        """Accept logical GEN cancellation without authorizing memory release.
+
+        Args:
+            req: Model-idle generation request to cancel.
+            ready: Unpublished destination's outstanding admission fence, if any.
+
+        Returns:
+            Whether cancellation was accepted under a qualified retirement policy.
+            The caller must still use cancel_request to establish safe retirement.
+            Under that policy, the transceiver retains a passed ready fence until
+            cancel_request returns True, even if an earlier failure makes this
+            method return False. Unsupported implementations return False without
+            taking ownership of ready.
+        """
+        return False
+
     def supports_inflight_request_cancellation(self) -> bool:
         """Return True when in-flight transfers can be cancelled safely."""
         return False
+
+    def context_transfer_is_waiting_for_peer(self, req: LlmRequest) -> bool:
+        """Whether a context send is still waiting for its peer to ask for the data.
+
+        ``respond_and_send_async`` only posts the send; nothing is written until
+        the generation peer requests it, which can be long after the context
+        finished when the peer's request queues behind a full generation batch.
+        Runtimes that can observe that boundary report it here so the transfer
+        timeout measures the transfer rather than the peer's queueing delay.
+        The default keeps the timeout unchanged for runtimes that cannot.
+        """
+        return False
+
+    def context_transfer_peer_ready_time(self,
+                                         req: LlmRequest) -> Optional[float]:
+        """``time.monotonic()`` at which every peer rank had asked for this send.
+
+        The transfer timeout is measured from this moment when it is later than
+        the send itself. None when unknown, which keeps the timeout unchanged.
+        """
+        return None
 
     def supports_idle_request_cancellation(self,
                                            req: Optional[LlmRequest] = None
@@ -484,8 +574,21 @@ class KvCacheTransceiver(ABC):
         """Return a human-readable dump of transceiver state for debugging hangs."""
         return ""
 
+    def prepare_shutdown(self) -> None:
+        """Stop transfers before cache release; keep registrations when supported.
+
+        Backends without separate drain and deregistration phases shut down
+        completely here. Raise if transfers may still access the cache; the caller
+        retains the cache and may retry.
+        """
+        self.shutdown()
+
     def shutdown(self) -> None:
-        """Shut down the transceiver and release registered resources."""
+        """Idempotently stop the transceiver and release registered resources.
+
+        May follow prepare_shutdown() after cache release, so completed
+        preparation must prevent further cache-memory access during shutdown.
+        """
 
 
 class BindKvCacheTransceiver(KvCacheTransceiver):

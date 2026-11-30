@@ -160,31 +160,37 @@ set +e
 
 pytest_exit_code=0
 
-eval $pytestCommand
+if [ "${useRunTests:-false}" = "true" ]; then
+    # Single-node stages: run_tests.py renders the shard and runs regular,
+    # isolated and rerun pytest sessions, then merges the results.
+    runTestsArgs=(
+        python3 "$llmSrcNode/jenkins/scripts/run_tests.py"
+        --test-db-list "$testListPathNode"
+        --splits "${testSplits:-1}"
+        --group "${testGroup:-1}"
+        --pytest-base-cmd "$pytestCommand"
+        --stage-name "$stageName"
+        --output-dir "$jobWorkspace"
+        --working-dir "$llmSrcNode/tests/integration/defs"
+        --fail-signatures "${failSignaturesList:-}"
+    )
+    if [ -n "${testDurationsPath:-}" ]; then
+        runTestsArgs+=(--durations-path "$testDurationsPath")
+    fi
+    for target in ${pytestTargets:-}; do
+        runTestsArgs+=(--pytest-target "$target")
+    done
+    "${runTestsArgs[@]}"
+else
+    # Multi-node and perf-sanity launches: pytestCommand carries the test list,
+    # shard and trtllm-llmapi-launch, so every rank runs it as a single session.
+    eval $pytestCommand
+fi
 pytest_exit_code=$?
 echo "Rank${SLURM_PROCID} Pytest finished execution with exit code $pytest_exit_code"
 if [ "${SLURM_PROCID:-0}" -eq 0 ]; then
     python3 "$llmSrcNode/tests/test_common/s3_output.py" \
         --drain-spool "$jobWorkspace" || true
-fi
-
-# DEBUG: Diagnose intermittent "unrecognized arguments" failure (Exit Code 4)
-# Remove this after the issue is resolved
-if [ $pytest_exit_code -eq 4 ]; then
-    echo "DEBUG: Pytest failed with usage error (exit code 4)"
-    echo "DEBUG: Directory state at $(pwd):"
-    ls -l
-    echo "DEBUG: Directory state at $llmSrcNode/tests/integration/defs:"
-    ls -l $llmSrcNode/tests/integration/defs
-
-    echo "DEBUG: conftest.py content:"
-    md5sum $llmSrcNode/tests/integration/defs/conftest.py
-
-    echo "DEBUG: pytest.ini content:"
-    md5sum $llmSrcNode/tests/integration/defs/pytest.ini
-
-    echo "DEBUG: Check importability of conftest.py"
-    python3 -c "import sys; sys.path.insert(0, '.'); import conftest; print('DEBUG: conftest imported successfully')"
 fi
 
 echo "Rank${SLURM_PROCID} Final Slurm run finished execution with exit code $pytest_exit_code"

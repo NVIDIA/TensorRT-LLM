@@ -20,7 +20,13 @@ import pytest
 import torch
 from utils.util import check_accuracy
 
-from tensorrt_llm._torch.autotuner import AutoTuner, OptimizationProfile, TunableRunner
+from tensorrt_llm._torch.autotuner import (
+    AutoTuner,
+    OptimizationProfile,
+    TunableRunner,
+    TuningConfig,
+    autotune,
+)
 from tensorrt_llm._torch.custom_ops import cute_dsl_custom_ops
 from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import (
     SITU_BETA_DISABLED,
@@ -30,6 +36,7 @@ from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import (
 )
 from tensorrt_llm._torch.cute_dsl_utils import (
     IS_CUTLASS_DSL_AVAILABLE,
+    IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE,
     IS_CUTLASS_DSL_RUBIN_AVAILABLE,
 )
 from tensorrt_llm._torch.locality_domain.autotune import LocalityDomainConcurrentTunableRunner
@@ -41,12 +48,14 @@ from tensorrt_llm._torch.locality_domain_utils import (
     start_for_all_locality_domain,
 )
 from tensorrt_llm._torch.moe.fused_moe.cutedsl import (
+    TrtllmCutedslFusedFc12Mxfp8Impl,
     TrtllmCutedslGroupedGemmBf16Impl,
     TrtllmCutedslGroupedGemmNvfp4Impl,
 )
 from tensorrt_llm._torch.moe.fused_moe.cutedsl.runners import _runner_tactics_match_tile_size
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_cute_dsl import CuteDslFusedMoE
 from tensorrt_llm._torch.moe.fused_moe.quantization import (
+    MXFP8CutlassFusedMoEMethod,
     interleave_gate_and_linear,
     interleave_linear_and_gate,
 )
@@ -60,6 +69,29 @@ from tensorrt_llm._torch.utils import (
 )
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.models.modeling_utils import QuantAlgo
+
+
+def _nvfp4_quantize_fp32_ref(
+    x: torch.Tensor, inverse_global_scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize without the BF16 rounding absent from the fused FP32 epilogue."""
+    m, n = x.shape
+    blocks = x.reshape(m, n // 16, 16)
+    scales = (blocks.abs().amax(dim=-1) / 6 * inverse_global_scale).to(torch.float8_e4m3fn)
+    inverse_scales = (inverse_global_scale / scales.float()).clamp(
+        max=torch.finfo(torch.float32).max
+    )
+    normalized = (blocks * inverse_scales.unsqueeze(-1)).reshape(m, n)
+    magnitudes = normalized.abs().contiguous()
+    # E2M1 magnitudes are 0, 0.5, 1, 1.5, 2, 3, 4, 6. At midpoint ties,
+    # choose the even code, matching round-to-nearest-even conversion.
+    midpoints = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], device=x.device)
+    codes = torch.bucketize(magnitudes, midpoints)
+    for index in (1, 3, 5):
+        codes += (magnitudes == midpoints[index]).to(codes.dtype)
+    codes = codes.to(torch.uint8) | (torch.signbit(normalized).to(torch.uint8) << 3)
+    packed = codes[:, 0::2] | (codes[:, 1::2] << 4)
+    return packed, swizzle_sf(scales.view(torch.uint8), m, n)
 
 
 def swiglu_ref(x: torch.Tensor, swiglu_limit: float = float("inf")) -> torch.Tensor:
@@ -589,6 +621,114 @@ def test_count_native_cutedsl_matches_legacy_sort_bitwise(tile_size: int):
     assert torch.equal(direct_output, count_native_output)
 
 
+@pytest.mark.skipif(
+    get_sm_version() not in (100, 103),
+    reason="This test is only supported on SM 100 and SM 103 GPUs",
+)
+@pytest.mark.skipif(not IS_CUTLASS_DSL_AVAILABLE, reason="cutlass-dsl is not available")
+def test_grouped_gemm_runners_build_from_shapes_the_kernels_they_run(monkeypatch):
+    """The gather (FC1) and finalize (FC2) runners compile from meta tensors of their inputs, as a
+    worker process builds them (``TunableRunner.builds_from_shapes``), the kernels their calls
+    run: the calls compile nothing, and their outputs are bitwise those of kernels compiled from
+    the inputs themselves."""
+    from tensorrt_llm._torch.autotuner import _TensorSpec
+    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import (
+        Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner,
+        Sm100BlockScaledContiguousGroupedGemmFinalizeFusionRunner,
+    )
+
+    torch.manual_seed(0)
+    tile_size, sf_vec_size, top_k, num_experts = 128, 16, 1, 8
+    num_tokens, hidden_size, interm_size = 256, 4096, 256
+    token_final_scales, token_selected_experts = torch.randn(
+        num_tokens, num_experts, device="cuda"
+    ).topk(top_k, dim=-1)
+    token_final_scales = token_final_scales.softmax(dim=-1)
+    tile_idx_to_group_idx, tile_idx_to_mn_limit, _, permuted_idx_to_expanded_idx, _, num_tiles = (
+        torch.ops.trtllm.moe_sort(
+            token_selected_experts=token_selected_experts.to(torch.int32),
+            token_final_scales=token_final_scales,
+            num_experts=num_experts,
+            top_k=top_k,
+            local_expert_offset=0,
+            local_num_experts=num_experts,
+            tile_tokens_dim=tile_size,
+        )
+    )
+    routing = [tile_idx_to_group_idx, tile_idx_to_mn_limit, permuted_idx_to_expanded_idx, num_tiles]
+    rows = permuted_idx_to_expanded_idx.numel()
+    row_indices = torch.arange(rows, device="cuda")
+    valid_rows = row_indices < tile_idx_to_mn_limit[row_indices // tile_size]
+
+    # Small values (0, +-0.5, +-1 in e2m1) and unit scales keep every output finite.
+    codes = torch.tensor([0, 1, 2, 9, 10], dtype=torch.uint8, device="cuda")
+
+    def fp4(*shape):
+        nibbles = codes[torch.randint(0, len(codes), (*shape, 2), device="cuda")]
+        return (nibbles[..., 0] | nibbles[..., 1] << 4).view(torch.float4_e2m1fn_x2)
+
+    def sf(*shape):
+        return torch.full(shape, 0x38, dtype=torch.uint8, device="cuda")  # 1.0 in e4m3
+
+    alpha = torch.full((num_experts,), 1 / 64, device="cuda")
+    fc1_inputs = [
+        fp4(num_tokens, hidden_size // 2),
+        fp4(num_experts, 2 * interm_size, hidden_size // 2),
+        sf(num_tokens, hidden_size // sf_vec_size),
+        sf(num_experts, 2 * interm_size, hidden_size // sf_vec_size),
+        alpha,
+        *routing,
+        torch.ones(1, device="cuda"),
+    ]
+    fc2_weight = fp4(num_experts, hidden_size, interm_size // 2)
+    fc2_weight_sf = sf(num_experts, hidden_size, interm_size // sf_vec_size)
+    runner_args = dict(
+        num_experts=num_experts,
+        top_k=top_k,
+        num_local_experts=num_experts,
+        local_expert_offset=0,
+        tile_size=tile_size,
+        scaling_vector_size=sf_vec_size,
+    )
+    fc1 = Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner(**runner_args)
+    fc2 = Sm100BlockScaledContiguousGroupedGemmFinalizeFusionRunner(
+        output_dtype=torch.bfloat16, **runner_args
+    )
+
+    def fc2_inputs(c, c_sf, output):
+        return [c, fc2_weight, c_sf, fc2_weight_sf, alpha, output, *routing, token_final_scales]
+
+    def run():
+        c, c_sf = fc1.forward(fc1_inputs, tactic=None)
+        output = torch.zeros(num_tokens, hidden_size, dtype=torch.bfloat16, device="cuda")
+        fc2.forward(fc2_inputs(c, c_sf, output), tactic=None)
+        torch.cuda.synchronize()
+        return c.view(torch.uint8)[valid_rows], output
+
+    def kernels():
+        return [len(type(runner).kernel_cache) for runner in (fc1, fc2)]
+
+    def meta(tensor):
+        return _TensorSpec.make_meta(_TensorSpec.of(tensor, keep_values=False))
+
+    for runner in (fc1, fc2):
+        monkeypatch.setattr(type(runner), "kernel_cache", {})
+    fc1.build([meta(t) for t in fc1_inputs])
+    c = torch.empty(rows, interm_size // 2, dtype=torch.uint8, device="meta")
+    c_sf = torch.empty(rows * interm_size // sf_vec_size, dtype=torch.uint8, device="meta")
+    output = torch.empty(num_tokens, hidden_size, dtype=torch.bfloat16, device="meta")
+    fc2_meta = fc2_inputs(c.view(torch.float4_e2m1fn_x2), c_sf, output)
+    fc2.build([meta(t) for t in fc2_meta])
+    assert kernels() == [1, 1]
+    built_from_shapes = run()
+    assert kernels() == [1, 1]
+
+    for runner in (fc1, fc2):
+        monkeypatch.setattr(type(runner), "kernel_cache", {})
+    compiled_here = run()
+    assert all(torch.equal(a, b) for a, b in zip(built_from_shapes, compiled_here))
+
+
 @pytest.mark.parametrize("tile_size", [128, 256])
 @pytest.mark.parametrize("top_k", [1, 2, 8])
 @pytest.mark.parametrize("num_tokens", [128, 515, 1024])
@@ -1045,6 +1185,81 @@ def test_nvfp4_grouped_gemm_finalize_blackwell(
     )
     match_ratio = torch.isclose(c, c_ref, rtol=1.6e-2, atol=1e-5).sum().item() / c.numel()
     assert match_ratio > 0.99
+
+
+@pytest.mark.skipif(
+    get_sm_version() not in (100, 103),
+    reason="This test is only supported on SM 100 and SM 103 GPUs",
+)
+@pytest.mark.skipif(not IS_CUTLASS_DSL_AVAILABLE, reason="cutlass-dsl is not available")
+@pytest.mark.parametrize("top_k", [1, 2])
+@pytest.mark.parametrize("num_tokens", [7, 48 * 7, 4 * 52 * 7])
+def test_nvfp4_grouped_gemm_finalize_weights_evict_first_bitwise(num_tokens: int, top_k: int):
+    """The L2 evict_first policy on the FC2 weight loads leaves every output bit unchanged (top-k <= 2: the
+    finalize's scatter-add is order-independent)."""
+    sf_vec_size, tile_size = 16, 128
+    hidden_size, interm_size = 4096, 1024
+    num_experts, num_local_experts = 512, 128
+
+    torch.manual_seed(0)
+    routing_logits = torch.randn(num_tokens, num_experts, device="cuda")
+    # Token 0 picks local expert 0 first, so the output is never all zero (no local pick at all).
+    routing_logits[0, 0] = routing_logits.max() + 1
+    token_final_scales, token_selected_experts = routing_logits.topk(top_k, dim=-1)
+    token_selected_experts = token_selected_experts.to(torch.int32)
+    token_final_scales = token_final_scales.softmax(dim=-1).to(torch.float32)
+    (
+        tile_idx_to_group_idx,
+        tile_idx_to_mn_limit,
+        _,
+        permuted_idx_to_expanded_idx,
+        _,
+        num_non_exiting_tiles,
+    ) = torch.ops.trtllm.moe_sort(
+        token_selected_experts=token_selected_experts,
+        token_final_scales=token_final_scales,
+        num_experts=num_experts,
+        top_k=top_k,
+        local_expert_offset=0,
+        local_num_experts=num_local_experts,
+        tile_tokens_dim=tile_size,
+    )
+    a = torch.randn(permuted_idx_to_expanded_idx.size(0), interm_size, device="cuda").bfloat16()
+    b = torch.randn(num_local_experts, hidden_size, interm_size, device="cuda").bfloat16()
+    a_global_sf = a.abs().max().float() / (448 * 6)
+    b_global_sf = b.abs().amax(dim=(1, 2)).float() / (448 * 6)
+    a, a_sf = torch.ops.trtllm.fp4_quantize(a, 1 / a_global_sf, sf_vec_size, False)
+    b, b_sf = torch.ops.trtllm.fp4_quantize(b, 1 / b_global_sf, sf_vec_size, False)
+    b_sf = b_sf.view(num_local_experts, hidden_size, interm_size // sf_vec_size)
+
+    def run(weights_evict_first):
+        out = torch.zeros(num_tokens, hidden_size, dtype=torch.bfloat16, device="cuda")
+        torch.ops.trtllm.cute_dsl_nvfp4_grouped_gemm_finalize_inplace_blackwell(
+            a.view(torch.float4_e2m1fn_x2),
+            b.view(torch.float4_e2m1fn_x2),
+            a_sf,
+            b_sf,
+            a_global_sf * b_global_sf,
+            out,
+            tile_idx_to_group_idx,
+            tile_idx_to_mn_limit,
+            permuted_idx_to_expanded_idx,
+            num_non_exiting_tiles,
+            token_final_scales,
+            num_experts=num_experts,
+            top_k=top_k,
+            num_local_experts=num_local_experts,
+            local_expert_offset=0,
+            tile_size=tile_size,
+            output_dtype=torch.bfloat16,
+            scaling_vector_size=sf_vec_size,
+            weights_evict_first=weights_evict_first,
+        )
+        return out
+
+    expected = run(False)
+    assert expected.abs().sum().item() > 0
+    assert torch.equal(run(True).view(torch.int16), expected.view(torch.int16))
 
 
 @pytest.mark.skipif(
@@ -1557,12 +1772,15 @@ def test_nvfp4_gather_grouped_gemm_act_fusion_rubin(
         tile_idx_to_group_idx,
         num_non_exiting_tiles,
         tile_size=tile_size,
-        output_dtype=torch.bfloat16,
+        output_dtype=torch.float32 if activation_type == ActivationType.Relu2 else torch.bfloat16,
         scaling_vector_size=sf_vec_size,
     )
     c_ref = apply_activation_ref(c_ref, activation_type, swiglu_limit)
     global_sf = c_ref[:num_valid_permuted_tokens].abs().max().float() / (448 * 6)
-    c_ref, c_sf_ref = torch.ops.trtllm.fp4_quantize(c_ref, 1 / global_sf, sf_vec_size, False)
+    if activation_type == ActivationType.Relu2:
+        c_ref, c_sf_ref = _nvfp4_quantize_fp32_ref(c_ref, 1 / global_sf)
+    else:
+        c_ref, c_sf_ref = torch.ops.trtllm.fp4_quantize(c_ref, 1 / global_sf, sf_vec_size, False)
 
     # Call Rubin gather kernel
     c, c_sf = torch.ops.trtllm.cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_rubin(
@@ -2084,12 +2302,13 @@ def test_nvfp4_gather_grouped_gemm_swiglu_rubin_small_tokens(
     )
     num_valid_permuted_tokens = n_tiles * tile_size
     for i in range(min(num_valid_permuted_tokens, max_num_permuted_tokens)):
+        # Routing metadata defines valid rows; expanded index zero is valid.
+        if i >= tile_idx_to_mn_limit[i // tile_size].item():
+            continue
         expanded_idx = permuted_idx_to_expanded_idx[i].item()
-        if expanded_idx > 0 or i == 0:
-            token_id = expanded_idx // top_k
-            if token_id < num_tokens:
-                a_gathered[i] = a[token_id]
-                a_sf_gathered[i] = a_sf_unswizzled[token_id]
+        token_id = expanded_idx // top_k
+        a_gathered[i] = a[token_id]
+        a_sf_gathered[i] = a_sf_unswizzled[token_id]
 
     a_sf_gathered_swizzled = swizzle_sf(
         a_sf_gathered.view(max_num_permuted_tokens, hidden_size // sf_vec_size),
@@ -2792,7 +3011,7 @@ def test_locality_domain_outer_preparation_disables_memset_overlap(
         ("cutedsl.runners", "CuteDslFusedMoEBF16Runner", 4, 3),
         # The subclass production instantiates for CUTEDSL_FC12. It overrides
         # _tile_sizes, so a green result on the parent is not evidence about it.
-        ("cutedsl.fused_fc12", "CuteDslFc12FusedMoENvfp4Runner", 5, 4),
+        ("cutedsl.fused_fc12.nvfp4", "CuteDslFc12FusedMoENvfp4Runner", 5, 4),
     ],
 )
 def test_workload_identity_alone_does_not_prime_inner_tactics(
@@ -2954,7 +3173,7 @@ def test_fc12_warmup_preparation_does_not_call_the_fused_impl(monkeypatch):
     """
     import inspect
 
-    from tensorrt_llm._torch.moe.fused_moe.cutedsl import fused_fc12 as fc12
+    from tensorrt_llm._torch.moe.fused_moe.cutedsl.fused_fc12 import nvfp4 as fc12
 
     captured = {}
 
@@ -2989,6 +3208,7 @@ def test_fc12_warmup_preparation_does_not_call_the_fused_impl(monkeypatch):
         activation_type=ActivationType.SiTu,
         act_alpha=4.0,
         act_beta=25.0,
+        routing_method=None,
     )
     for name in ("_situ_betas", "_epilogue_identity"):
         setattr(backend, name, getattr(fc12.TrtllmCutedslFusedFc12Nvfp4Impl, name).__get__(backend))
@@ -3061,6 +3281,82 @@ def _cute_dsl_eligibility(activation: str = "Swiglu", **deployment_kwargs):
         **deployment_kwargs,
     )
     return TrtllmCutedslGroupedGemmNvfp4Impl.can_implement(problem, deployment)
+
+
+@pytest.mark.parametrize(
+    ("intermediate_size_per_partition", "hidden_size", "enabled"),
+    [
+        pytest.param(768, 2048, True, id="halves-are-128-multiples"),
+        # Qwen3-235B-A22B / GLM-4.5 at moe_tp_size=8: 2 * 192 = 384 splits into 192.
+        pytest.param(192, 4096, False, id="fc1-half-not-128-multiple"),
+        # GPT-OSS-120B hidden size: FC2 halves of 1440.
+        pytest.param(2880, 2880, False, id="fc2-half-not-128-multiple"),
+    ],
+)
+def test_locality_domain_plan_vetoes_shards_the_kernels_cannot_tile(
+    intermediate_size_per_partition, hidden_size, enabled
+):
+    """The default split halves FC1 N and FC2 N; a half that is not a 128-row
+    multiple falls back to the full-GPU kernels instead of failing at warmup."""
+    from tensorrt_llm._torch.locality_domain.policy import PartitionPlan
+    from tensorrt_llm._torch.moe.fused_moe.cutedsl.locality_domain import CuteDslLocalityDomainMixin
+
+    host = SimpleNamespace(
+        intermediate_size_per_partition=intermediate_size_per_partition,
+        hidden_size=hidden_size,
+    )
+    plan = PartitionPlan(enabled=True, num_partitions=2)
+    adjusted = CuteDslLocalityDomainMixin._adjust_locality_domain_plan(host, plan)
+    assert adjusted.enabled is enabled
+    if enabled:
+        assert adjusted is plan
+    else:
+        assert "multiple of 128" in adjusted.reason_if_disabled
+    disabled = PartitionPlan(enabled=False, reason_if_disabled="policy off")
+    assert CuteDslLocalityDomainMixin._adjust_locality_domain_plan(host, disabled) is disabled
+
+
+@pytest.mark.parametrize(
+    ("fc1_n", "fc2_n"),
+    [
+        pytest.param(384, 4096, id="fc1-half-odd-multiple-of-64"),
+        pytest.param(1536, 2880, id="fc2-half-not-128-multiple"),
+    ],
+)
+def test_locality_domain_split_rejects_shards_the_kernels_cannot_tile(fc1_n, fc2_n):
+    """The split checks the stored widths itself, so a weight padded past what
+    the plan veto saw fails at load instead of at warmup."""
+    from tensorrt_llm._torch.locality_domain.policy import PartitionPlan
+    from tensorrt_llm._torch.moe.fused_moe.cutedsl.locality_domain import CuteDslLocalityDomainMixin
+
+    host = SimpleNamespace(
+        _locality_domain_plan=PartitionPlan(enabled=True, num_partitions=2),
+        w3_w1_weight=torch.empty(1, fc1_n, 8),
+        w2_weight=torch.empty(1, fc2_n, 8),
+    )
+    with pytest.raises(ValueError, match="multiple of 128"):
+        CuteDslLocalityDomainMixin._split_weights_for_locality_domain(host)
+
+
+def test_locality_domain_mixin_precedes_moe_impl_base():
+    """The mixin's lifecycle overrides chain to super(), so with the bases
+    swapped MoEImplBase's defaults would silently win; every host must list
+    the mixin first."""
+    import tensorrt_llm._torch.moe.fused_moe  # noqa: F401  (registers every leaf)
+    from tensorrt_llm._torch.moe.fused_moe.cutedsl.locality_domain import CuteDslLocalityDomainMixin
+    from tensorrt_llm._torch.moe.fused_moe.impl_base import MoEImplBase
+
+    hosts = []
+    pending = list(CuteDslLocalityDomainMixin.__subclasses__())
+    while pending:
+        cls = pending.pop()
+        hosts.append(cls)
+        pending.extend(cls.__subclasses__())
+    assert hosts
+    for cls in hosts:
+        mro = cls.__mro__
+        if MoEImplBase in mro:
+            assert mro.index(CuteDslLocalityDomainMixin) < mro.index(MoEImplBase), cls
 
 
 def test_cute_dsl_locality_domain_rejects_eplb():
@@ -3171,6 +3467,9 @@ def test_cute_dsl_nvfp4_quantize_empty_input_rubin():
 
     assert x.shape == (0, hidden_size // 2)
     assert x_sf.shape == (0, hidden_size // scaling_vector_size)
+    # The empty input must not leave a pending CUDA error for the next launch.
+    torch.ones(1, device="cuda").add_(1)
+    torch.cuda.synchronize()
 
 
 def test_sm107_nvfp4_tile512_fallback_uses_two_cta_cluster():
@@ -3248,6 +3547,65 @@ def test_sm107_nvfp4_finalize_accepts_two_cta_n_tiling():
     runner_cls = cute_dsl_custom_ops.Sm107BlockScaledContiguousGroupedGemmFinalizeFusionRunner
 
     assert runner_cls._is_n_tiling_compatible(n=256, mma_n=128, cluster_n=2)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.skipif(
+    not IS_CUTLASS_DSL_RUBIN_AVAILABLE,
+    reason="This test requires the public Rubin CuTe DSL package",
+)
+def test_sm107_nvfp4_gather_act_fusion_cache_key_ignores_inplace_output_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cute_dsl_custom_ops, "get_sm_version", lambda: 107)
+    runner = cute_dsl_custom_ops.Sm107BlockScaledContiguousGatherGroupedGemmActFusionRunner(
+        num_experts=1, top_k=1, num_local_experts=1, local_expert_offset=0, tile_size=128
+    )
+    tuning_config = runner.get_tuning_config()
+    shard_n, packed_k, tile_size = 512, 128, 128
+
+    def input_shapes(m: int) -> tuple[torch.Size, ...]:
+        num_tiles, num_tokens, scale_k = m // tile_size, m // 2, packed_k * 2 // 16
+        return (
+            torch.Size((num_tokens, packed_k)),
+            torch.Size((1, shard_n, packed_k)),
+            torch.Size((num_tokens, scale_k)),
+            torch.Size((1, shard_n, scale_k)),
+            torch.Size((1,)),
+            torch.Size((num_tiles,)),
+            torch.Size((num_tiles,)),
+            torch.Size((m,)),
+            torch.Size((1,)),
+            torch.Size((1,)),
+            # Inplace output and output scale factors, sized from the actual m.
+            torch.Size((m, shard_n // 2)),
+            torch.Size((m * shard_n // 16,)),
+        )
+
+    def cache_key(m: int) -> tuple[tuple[int, ...], ...]:
+        return AutoTuner._find_nearest_profile(
+            input_shapes(m),
+            tuning_config.dynamic_tensor_specs,
+            tuning_config.constraint_specs,
+            tuning_config.tune_max_num_tokens,
+            True,
+        )
+
+    # Two permuted-token counts in one tuning bucket must share a cache entry.
+    bucket_map = tuning_config.dynamic_tensor_specs[0].map_to_tuning_buckets
+    assert bucket_map(1024) == bucket_map(1152)
+    assert cache_key(1024) == cache_key(1152)
+
+    # Profiling sizes the output and scale-factor buffers as the kernel asserts them.
+    # A shape-only tuner: constructing AutoTuner queries the CUDA device.
+    tuner = object.__new__(AutoTuner)
+    tuner.skip_dynamic_tuning_buckets = False
+    tuner._debug_logger = lambda *_: None
+    inputs = [torch.empty(shape, dtype=torch.uint8, device="meta") for shape in input_shapes(1152)]
+    for profile in tuner._optimization_profiles(tuning_config, inputs):
+        shapes = profile.get_opt_shapes()
+        assert shapes[10] == (shapes[7][0], shard_n // 2)
+        assert shapes[11] == (shapes[7][0] * shard_n // 16,)
 
 
 def _get_registered_rubin_moe_op(name: str):
@@ -4124,8 +4482,8 @@ def test_rubin_moe_locality_domain_composite_owns_concurrent_tuning(
         assert execution_order == ["tune", "launch"]
         assert not memset_calls
     if quantized:
-        assert leaf_calls[0][1]["weight_scale"] is weight_scale_0
-        assert leaf_calls[1][1]["weight_scale"] is weight_scale_1
+        assert leaf_calls[0][1]["weight_scale"] is call_kwargs["weight_scale_0"]
+        assert leaf_calls[1][1]["weight_scale"] is call_kwargs["weight_scale_1"]
         assert all(kwargs["input_scale"] is call_kwargs["input_scale"] for _, kwargs in leaf_calls)
         assert all(kwargs["alpha"] is alpha for _, kwargs in leaf_calls)
         assert all(kwargs["scaling_vector_size"] == 16 for _, kwargs in leaf_calls)
@@ -5219,3 +5577,991 @@ def test_bf16_grouped_gemm_finalize_rubin(
         f"tile_size={tile_size}: {len(failed)}/{len(tactics)} tactics failed:\n  "
         + "\n  ".join(failed)
     )
+
+
+# ============================================================================
+# Rubin MXFP8 fused FC12 MoE (gather + FC1 + SwiGLU + requant + FC2 + finalize)
+# ============================================================================
+
+
+def _mxfp8_dequant(w_e4m3: torch.Tensor, sf_ue8m0: torch.Tensor) -> torch.Tensor:
+    """[O, K] e4m3 + [O, K/32] UE8M0 -> [O, K] float32."""
+    from tensorrt_llm._torch.modules.mxfp8_utils import dequant_mxfp8_weight
+
+    return dequant_mxfp8_weight(w_e4m3, sf_ue8m0, block_size=32)
+
+
+def _mxfp8_quant_weights(w: torch.Tensor):
+    """[L, N, K] bf16 -> ([L, N, K] e4m3, [L, N, K/32] UE8M0) with 1x32 blocks."""
+    from tensorrt_llm._torch.modules.mxfp8_utils import quant_bf16_to_mxfp8
+
+    num_groups, n, k = w.shape
+    w_q, w_sf = quant_bf16_to_mxfp8(w.reshape(num_groups * n, k), 32)
+    return w_q.view(num_groups, n, k), w_sf.view(num_groups, n, k // 32)
+
+
+def _mxfp8_fused_fc12_reference(
+    a_deq: torch.Tensor,
+    w31_q: torch.Tensor,
+    w31_sf: torch.Tensor,
+    w2_q: torch.Tensor,
+    w2_sf: torch.Tensor,
+    token_final_scales: torch.Tensor,
+    tile_idx_to_group_idx: torch.Tensor,
+    tile_idx_to_mn_limit: torch.Tensor,
+    permuted_idx_to_expanded_idx: torch.Tensor,
+    num_non_exiting_tiles: torch.Tensor,
+    tile_size: int,
+    top_k: int,
+    swiglu_limit: float,
+) -> torch.Tensor:
+    """Float32 oracle following the kernel's data flow, expert by expert.
+
+    The FC1 intermediate is requantized to MXFP8 (1x32 UE8M0 blocks) before FC2
+    exactly like the fused kernel does; the reference uses the power-of-two
+    scale picked by ``quant_bf16_to_mxfp8`` (ceil), so blocks whose scale the
+    kernel rounds differently contribute a small per-element mismatch.
+    """
+    from tensorrt_llm._torch.modules.mxfp8_utils import quant_bf16_to_mxfp8
+
+    num_tokens, hidden = a_deq.shape
+    out = torch.zeros(num_tokens, hidden, dtype=torch.float32, device=a_deq.device)
+
+    num_valid_tiles = num_non_exiting_tiles.item()
+    groups = tile_idx_to_group_idx[:num_valid_tiles].cpu().tolist()
+    limits = tile_idx_to_mn_limit[:num_valid_tiles].cpu().tolist()
+    permuted = permuted_idx_to_expanded_idx.cpu()
+    rows_per_expert = {}
+    for tile_idx, (group, limit) in enumerate(zip(groups, limits)):
+        start = tile_idx * tile_size
+        if limit > start:
+            rows_per_expert.setdefault(group, []).append(permuted[start:limit])
+
+    for expert, chunks in rows_per_expert.items():
+        expanded = torch.cat(chunks).to(torch.long)
+        tokens = expanded // top_k
+        slots = expanded % top_k
+        w31 = _mxfp8_dequant(w31_q[expert], w31_sf[expert])  # [2I, H]
+        w2 = _mxfp8_dequant(w2_q[expert], w2_sf[expert])  # [H, I]
+        h = a_deq[tokens.to(a_deq.device)] @ w31.t()  # [n, 2I]
+        act = swiglu_ref(h, swiglu_limit)  # up * silu(gate)
+        act_q, act_sf = quant_bf16_to_mxfp8(act, 32)
+        act_deq = _mxfp8_dequant(act_q, act_sf)
+        y = act_deq @ w2.t()  # [n, H]
+        scale = token_final_scales[tokens.to(a_deq.device), slots.to(a_deq.device)]
+        out.index_add_(0, tokens.to(a_deq.device), y * scale[:, None])
+    return out
+
+
+@pytest.mark.skipif(
+    get_sm_version() != 107 or not IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE,
+    reason="MXFP8 fused FC12 MoE requires Rubin (SM107) with a CuTe DSL build that supports the fused FC12 kernel",
+)
+def test_moe_module_mxfp8_chunked_forward_with_aux_stream():
+    """A layer whose ``moe_max_num_tokens`` is below the batch gets an aux
+    stream for chunk overlap. The persistent MXFP8 fused FC12 grid needs all
+    its CTAs resident, so the scheduler must run the chunks one after another
+    on the main stream; the chunked forward then finishes and matches an
+    unchunked one."""
+    from _torch.moe.quantize_utils import get_test_quant_params
+    from transformers.configuration_utils import PretrainedConfig
+
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.moe.fused_moe import RenormalizeMoeRoutingMethod
+    from tensorrt_llm._torch.moe.fused_moe.create_moe import create_moe
+    from tensorrt_llm._utils import mpi_rank
+    from tensorrt_llm.mapping import Mapping
+    from tensorrt_llm.models.modeling_utils import QuantAlgo
+
+    num_tokens, chunk_tokens, top_k = 1024, 256, 8
+    hidden_size, intermediate_size, num_experts = 2048, 1536, 64
+    dtype = torch.bfloat16
+
+    mapping = Mapping()
+    mapping.rank = mpi_rank()
+
+    with torch.device(f"cuda:{mapping.rank}"):
+        torch.manual_seed(0)
+        torch.cuda.manual_seed(0)
+
+        routing_method = RenormalizeMoeRoutingMethod(top_k=top_k)
+        input_tensor = torch.randn((num_tokens, hidden_size), dtype=dtype, device="cuda")
+        router_logits = torch.randn((num_tokens, num_experts), dtype=dtype, device="cuda")
+
+        quantize_util_cls, quant_config, quant_kwargs = get_test_quant_params(
+            QuantAlgo.MXFP8, input_tensor, "CUTEDSL"
+        )
+        quantize_util = quantize_util_cls(
+            num_experts=num_experts,
+            dtype=dtype,
+            intermediate_size=intermediate_size,
+            hidden_size=hidden_size,
+            quant_config=quant_config,
+        )
+        weights = quantize_util.create_weights(**quant_kwargs)
+
+        pretrained_config = PretrainedConfig()
+        pretrained_config.num_experts = num_experts
+        pretrained_config.hidden_size = hidden_size
+        pretrained_config.intermediate_size = intermediate_size
+        pretrained_config.torch_dtype = dtype
+
+        def create_module(moe_max_num_tokens: int):
+            model_config = ModelConfig(
+                pretrained_config=pretrained_config,
+                quant_config=quant_config,
+                mapping=mapping,
+                moe_backend="CUTEDSL",
+                max_num_tokens=num_tokens,
+                moe_max_num_tokens=moe_max_num_tokens,
+            )
+            moe = create_moe(
+                routing_method=routing_method,
+                num_experts=num_experts,
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+                dtype=dtype,
+                reduce_results=True,
+                model_config=model_config,
+                allow_backend_degradation=False,
+            )
+            assert type(moe.backend).__name__ == "TrtllmCutedslFusedFc12Mxfp8Impl"
+            moe.create_weights()
+            moe.load_weights([weights])
+            moe.post_load_weights()
+            moe.cuda()
+            return moe
+
+        full_moe = create_module(num_tokens)
+        chunked_moe = create_module(chunk_tokens)
+        assert full_moe.aux_stream is None
+        assert chunked_moe.aux_stream is not None
+
+        with torch.inference_mode():
+            full_output = full_moe.forward(input_tensor, router_logits)
+            chunked_output = chunked_moe.forward(input_tensor, router_logits)
+            torch.cuda.synchronize()
+
+        # Each token's routing and MXFP8 input quantization do not depend on
+        # the other tokens. The finalize scatter-adds the top-k contributions
+        # in no fixed order, so two unchunked runs already differ by about
+        # 0.25% RMS (0.45% on the worst row) at outputs of order 1e5; compare
+        # relative errors, not elements.
+        diff = (chunked_output.float() - full_output.float()).norm(dim=1)
+        row_rel = diff / full_output.float().norm(dim=1).clamp_min(1e-6)
+        rms_rel = (diff.norm() / full_output.float().norm()).item()
+        cos = torch.nn.functional.cosine_similarity(
+            chunked_output.float().flatten(), full_output.float().flatten(), dim=0
+        ).item()
+        assert rms_rel < 1e-2, f"chunked vs unchunked RMS error {rms_rel:.4%}"
+        assert row_rel.max().item() < 2e-2, (
+            f"worst row error {row_rel.max().item():.4%} at row {row_rel.argmax().item()}"
+        )
+        assert cos > 0.9999, f"cosine {cos}"
+
+
+@pytest.mark.skipif(
+    get_sm_version() != 107 or not IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE,
+    reason="MXFP8 fused FC12 MoE requires Rubin (SM107) with a CuTe DSL build that supports the fused FC12 kernel",
+)
+@pytest.mark.parametrize("swiglu_limit", [float("inf"), 0.5], ids=["nolimit", "limit0.5"])
+@pytest.mark.parametrize("tile_size", [128, 256])
+@pytest.mark.parametrize(
+    "num_tokens,top_k,ep_size,hidden_size,interm_size,num_experts",
+    [
+        (128, 2, 1, 1024, 512, 16),
+        (515, 8, 8, 1024, 512, 64),
+        # Qwen3.5-397B expert geometry: hidden 4096, inner 1024, 512 experts,
+        # top-k 10; EP4 large batch and EP16 decode-shaped.
+        (1024, 10, 4, 4096, 1024, 512),
+        (32, 10, 16, 4096, 1024, 512),
+    ],
+)
+def test_mxfp8_fused_fc12_moe_rubin(
+    num_tokens: int,
+    top_k: int,
+    ep_size: int,
+    hidden_size: int,
+    interm_size: int,
+    num_experts: int,
+    tile_size: int,
+    swiglu_limit: float,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end check of the fused MXFP8 FC1+FC2 MoE op against a float oracle.
+
+    Exercises the full adapter contract: linear per-token activation scales,
+    swizzled + gate/up-interleaved FC1 weights and scales, swizzled FC2 scales,
+    unit alphas / norm const, moe_sort metadata, and the scatter-add finalize
+    into a pre-zeroed output. The small shapes additionally run every tactic
+    the runner enumerates for the routing tile. A finite ``swiglu_limit``
+    (smallest shape only) clamps a large share of the FC1 gate and up values,
+    which are O(1) here.
+    """
+    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import Sm107Mxfp8FusedFc12MoeRunner
+
+    if swiglu_limit != float("inf") and num_experts != 16:
+        pytest.skip("The clamp runs on the smallest shape only")
+    torch.manual_seed(0)
+    sf_vec_size = 32
+    num_local_experts = num_experts // ep_size
+
+    routing_logits = torch.randn(num_tokens, num_experts, device="cuda")
+    token_final_scales, token_selected_experts = routing_logits.topk(top_k, dim=-1)
+    token_selected_experts = token_selected_experts.to(torch.int32)
+    token_final_scales = token_final_scales.softmax(dim=-1).to(torch.float32)
+    # Ensure at least one route lands on a local expert.
+    token_selected_experts[0, 0] = 0
+
+    (
+        tile_idx_to_group_idx,
+        tile_idx_to_mn_limit,
+        expanded_idx_to_permuted_idx,
+        permuted_idx_to_expanded_idx,
+        total_num_padded_tokens,
+        num_non_exiting_tiles,
+    ) = torch.ops.trtllm.moe_sort(
+        token_selected_experts=token_selected_experts,
+        token_final_scales=token_final_scales,
+        num_experts=num_experts,
+        top_k=top_k,
+        local_expert_offset=0,
+        local_num_experts=num_local_experts,
+        tile_tokens_dim=tile_size,
+    )
+
+    # Activations: dynamic MXFP8 with LINEAR per-token scales (what the backend
+    # produces in quantize_input for this path).
+    a = torch.randn(num_tokens, hidden_size, dtype=torch.bfloat16, device="cuda")
+    a_q, a_sf = torch.ops.trtllm.mxfp8_quantize(a, False, alignment=128)
+    a_sf = a_sf.view(num_tokens, hidden_size // sf_vec_size)
+    a_deq = _mxfp8_dequant(a_q, a_sf)
+
+    # Weights: [up(w3); gate(w1)] stacked along N for FC1, plain for FC2. Scale
+    # to keep the MoE output O(1) so absolute tolerances are meaningful.
+    w31 = torch.randn(
+        num_local_experts, 2 * interm_size, hidden_size, dtype=torch.bfloat16, device="cuda"
+    ) / (hidden_size**0.5)
+    w2 = torch.randn(
+        num_local_experts, hidden_size, interm_size, dtype=torch.bfloat16, device="cuda"
+    ) / (interm_size**0.5)
+    w31_q, w31_sf = _mxfp8_quant_weights(w31)
+    w2_q, w2_sf = _mxfp8_quant_weights(w2)
+
+    # Kernel-side layouts: gate/up interleave (granularity 64) of the FC1
+    # weight and scales, then the 128x4 block-scale swizzle for both GEMMs.
+    w31_kernel = interleave_linear_and_gate(w31_q.view(torch.uint8), group_size=64, dim=1).view(
+        torch.float8_e4m3fn
+    )
+    w31_sf_interleaved = interleave_linear_and_gate(w31_sf, group_size=64, dim=1)
+    w31_sf_kernel = swizzle_sf(w31_sf_interleaved, 2 * interm_size, hidden_size, sf_vec_size).view(
+        num_local_experts, 2 * interm_size, hidden_size // sf_vec_size
+    )
+    w2_sf_kernel = swizzle_sf(w2_sf, hidden_size, interm_size, sf_vec_size).view(
+        num_local_experts, hidden_size, interm_size // sf_vec_size
+    )
+    unit_alpha = torch.ones(num_local_experts, dtype=torch.float32, device="cuda")
+    unit_norm_const = torch.ones(1, dtype=torch.float32, device="cuda")
+
+    out_ref = _mxfp8_fused_fc12_reference(
+        a_deq,
+        w31_q,
+        w31_sf,
+        w2_q,
+        w2_sf,
+        token_final_scales,
+        tile_idx_to_group_idx,
+        tile_idx_to_mn_limit,
+        permuted_idx_to_expanded_idx,
+        num_non_exiting_tiles,
+        tile_size,
+        top_k,
+        swiglu_limit,
+    )
+
+    def check(out: torch.Tensor, label: str) -> None:
+        out_f32 = out.float()
+        match = torch.isclose(out_f32, out_ref, rtol=1e-1, atol=1e-1).sum().item() / out_ref.numel()
+        cos = torch.nn.functional.cosine_similarity(
+            out_f32.flatten(), out_ref.flatten(), dim=0
+        ).item()
+        assert match >= 0.95 and cos >= 0.99, (
+            f"{label}: match={match:.4f} cosine={cos:.5f} (tile_size={tile_size}, "
+            f"tokens={num_tokens}, top_k={top_k}, ep={ep_size})"
+        )
+
+    common_kwargs = dict(
+        input=a_q,
+        fc1_weight=w31_kernel,
+        input_scale=a_sf,
+        fc1_weight_scale=w31_sf_kernel,
+        fc1_alpha=unit_alpha,
+        tile_idx_to_group_idx=tile_idx_to_group_idx,
+        tile_idx_to_mn_limit=tile_idx_to_mn_limit,
+        permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
+        num_non_exiting_tiles=num_non_exiting_tiles,
+        fc1_norm_const=unit_norm_const,
+        fc2_weight=w2_q,
+        fc2_weight_scale=w2_sf_kernel,
+        fc2_alpha=unit_alpha,
+        token_final_scales=token_final_scales,
+        num_experts=num_experts,
+        top_k=top_k,
+        num_local_experts=num_local_experts,
+        local_expert_offset=0,
+        tile_size=tile_size,
+        # A negative limit disables the clamp.
+        swiglu_limit=swiglu_limit if swiglu_limit != float("inf") else -1.0,
+    )
+
+    # 1. Public op with the default tactic; the output must be pre-zeroed.
+    output = torch.zeros(num_tokens, hidden_size, dtype=torch.bfloat16, device="cuda")
+    with torch.inference_mode():
+        torch.ops.trtllm.cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin(output=output, **common_kwargs)
+    torch.cuda.synchronize()
+    check(output, "default tactic")
+
+    # 1b. zero_output=True: the op clears the output inside its workspace
+    #     reset launch, so a garbage-filled buffer must give the same result.
+    output_dirty = torch.full(
+        (num_tokens, hidden_size), float("nan"), dtype=torch.bfloat16, device="cuda"
+    )
+    with torch.inference_mode():
+        torch.ops.trtllm.cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin(
+            output=output_dirty, zero_output=True, **common_kwargs
+        )
+    torch.cuda.synchronize()
+    assert not torch.isnan(output_dirty).any(), "zero_output left rows uncleared"
+    check(output_dirty, "default tactic, zero_output=True")
+    # The finalize's atomic scatter-add order differs between runs, so allow
+    # bf16 rounding noise between the two launches.
+    torch.testing.assert_close(output_dirty.float(), output.float(), rtol=2e-2, atol=2e-2)
+
+    # Raw BF16 input quantizes in the workspace reset. A poisoned scale
+    # placeholder must stay unread and unmodified by the custom op.
+    raw_kwargs = dict(common_kwargs, input=a, input_scale=torch.full_like(a_sf, 255))
+    raw_output = torch.empty_like(output)
+    with torch.inference_mode():
+        torch.ops.trtllm.cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin(
+            output=raw_output, zero_output=True, **raw_kwargs
+        )
+    torch.cuda.synchronize()
+    check(raw_output, "raw BF16 input, quantize/reset fusion")
+    assert (raw_kwargs["input_scale"] == 255).all()
+    torch.testing.assert_close(raw_output.float(), output.float(), rtol=2e-2, atol=2e-2)
+
+    # Raw input without zero_output, as after a dispatch with ep > top_k: the
+    # caller clears the output, and the reset only quantizes the input.
+    raw_output_prezeroed = torch.zeros_like(output)
+    with torch.inference_mode():
+        torch.ops.trtllm.cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin(
+            output=raw_output_prezeroed, zero_output=False, **raw_kwargs
+        )
+    torch.cuda.synchronize()
+    check(raw_output_prezeroed, "raw BF16 input, zero_output=False")
+    assert (raw_kwargs["input_scale"] == 255).all()
+    torch.testing.assert_close(raw_output_prezeroed.float(), output.float(), rtol=2e-2, atol=2e-2)
+
+    if num_experts == 16 and swiglu_limit == float("inf"):
+        op = torch.ops.trtllm.cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin
+        # 1c. Each FC1 A gather variant. The bucket rule picks the sparse
+        #     gather for every shape here, so force each variant once and check
+        #     that it is the one compiled.
+        for sparse_gather in (False, True):
+            chosen = []
+
+            def use_sparse_gather(self, num_rows: int, padded_routes: int, v=sparse_gather) -> bool:
+                chosen.append(v)
+                return v
+
+            forced_output = torch.zeros_like(output)
+            with monkeypatch.context() as m, torch.inference_mode():
+                m.setattr(Sm107Mxfp8FusedFc12MoeRunner, "_use_sparse_gather", use_sparse_gather)
+                # Start from an empty cache, so the keys afterwards are the
+                # kernels this call compiled and ran.
+                m.setattr(Sm107Mxfp8FusedFc12MoeRunner, "kernel_cache", {})
+                op(output=forced_output, **common_kwargs)
+                compiled = list(Sm107Mxfp8FusedFc12MoeRunner.kernel_cache)
+            torch.cuda.synchronize()
+            label = f"forced sparse_gather={sparse_gather}"
+            assert chosen == [sparse_gather], label
+            # The compile key's ninth element is the gather variant.
+            assert len(compiled) == 1 and compiled[0][8] is sparse_gather, (label, compiled)
+            check(forced_output, label)
+            torch.testing.assert_close(forced_output.float(), output.float(), rtol=2e-2, atol=2e-2)
+
+        # 1d. The whole op (workspace reset + fused GEMM) twice in one CUDA
+        #     graph, on one output, replayed back to back with no host sync.
+        #     The second reset clears the output while the first GEMM may
+        #     still scatter-add into it unless its PDL wait orders them.
+        graph_output = torch.full_like(output, float("nan"))
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.stream(stream), torch.inference_mode():
+            op(output=graph_output, zero_output=True, **raw_kwargs)
+            with torch.cuda.graph(graph, stream=stream):
+                for _ in range(2):
+                    op(output=graph_output, zero_output=True, **raw_kwargs)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph_output.fill_(float("nan"))
+        for _ in range(8):
+            graph.replay()
+        torch.cuda.synchronize()
+        assert not torch.isnan(graph_output).any(), "graph replay left rows uncleared"
+        check(graph_output, "graph replay, raw BF16 input")
+        torch.testing.assert_close(graph_output.float(), output.float(), rtol=2e-2, atol=2e-2)
+        assert (raw_kwargs["input_scale"] == 255).all()
+
+        # 1e. One tuner key for both input dtypes: tuning with E4M3 input
+        #     (a warmup whose input is too large for the fused quantization)
+        #     also tunes the decode-sized lookups with raw BF16 input.
+        tuner = AutoTuner.get()
+        with torch.inference_mode(), autotune():
+            op(output=torch.zeros_like(output), zero_output=True, **common_kwargs)
+        decode_sort = torch.ops.trtllm.moe_sort(
+            token_selected_experts=token_selected_experts[:1],
+            token_final_scales=token_final_scales[:1],
+            num_experts=num_experts,
+            top_k=top_k,
+            local_expert_offset=0,
+            local_num_experts=num_local_experts,
+            tile_tokens_dim=tile_size,
+        )
+        decode_inputs = [
+            a[:1],
+            w31_kernel,
+            a_sf[:1],
+            w31_sf_kernel,
+            unit_alpha,
+            decode_sort[0],
+            decode_sort[1],
+            decode_sort[3],
+            decode_sort[5],
+            unit_norm_const,
+            w2_q,
+            w2_sf_kernel,
+            unit_alpha,
+            output[:1],
+            token_final_scales[:1],
+        ]
+        decode_runner = Sm107Mxfp8FusedFc12MoeRunner(
+            num_experts, top_k, num_local_experts, 0, tile_size, zero_output=True
+        )
+        hit, *_ = tuner.profiling_cache.search_cache(
+            "trtllm::cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin",
+            [decode_runner],
+            tuple(t.shape for t in decode_inputs),
+            decode_runner.get_tuning_config(),
+        )
+        assert hit, "a raw BF16 decode lookup missed the tuning done with E4M3 input"
+
+    # 2. Every tactic the runner enumerates (small shapes only: each distinct
+    #    geometry is a DSL compile).
+    if num_experts > 64 or swiglu_limit != float("inf"):
+        return
+    runner = Sm107Mxfp8FusedFc12MoeRunner(
+        num_experts, top_k, num_local_experts, 0, tile_size, swiglu_limit=swiglu_limit
+    )
+    inputs = [
+        a_q,
+        w31_kernel,
+        a_sf,
+        w31_sf_kernel,
+        unit_alpha,
+        tile_idx_to_group_idx,
+        tile_idx_to_mn_limit,
+        permuted_idx_to_expanded_idx,
+        num_non_exiting_tiles,
+        unit_norm_const,
+        w2_q,
+        w2_sf_kernel,
+        unit_alpha,
+        output,
+        token_final_scales,
+    ]
+    tactics = runner.get_valid_tactics(inputs, OptimizationProfile())
+    assert len(tactics) > 0, f"No valid tactics for tile_size={tile_size}"
+    assert all(t[0][0] == tile_size for t in tactics), "mma_tiler_m must equal the routing tile"
+    assert {t[4] for t in tactics} == {False, True}, "both weight cache policies are tuned"
+    failed = []
+    for tactic in tactics:
+        mma_tiler, mma_inst, cluster, scheduler, stream_weights = tactic
+        label = (
+            f"mma_tiler={mma_tiler} inst={mma_inst} cluster={cluster} sched={scheduler} "
+            f"stream_weights={stream_weights}"
+        )
+        output.zero_()
+        with torch.inference_mode():
+            runner.forward(inputs, tactic=tactic)
+        torch.cuda.synchronize()
+        try:
+            check(output, label)
+        except AssertionError as e:  # collect every failing geometry
+            failed.append(str(e))
+    assert not failed, (
+        f"tile_size={tile_size}: {len(failed)}/{len(tactics)} tactics failed:\n  "
+        + "\n  ".join(failed)
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.skipif(
+    not IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE,
+    reason="Needs a CuTe DSL build that supports the Rubin MXFP8 fused FC12 kernel",
+)
+def test_mxfp8_fused_fc12_tactic_roundtrips_through_autotuner_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tactics must survive the AutoTuner's JSON/repr round trip.
+
+    Host-only: the runner checks the SM version only at construction.
+    """
+    import ast
+    import json
+
+    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import Sm107Mxfp8FusedFc12MoeRunner
+
+    monkeypatch.setattr(cute_dsl_custom_ops, "get_sm_version", lambda: 107)
+    runner = Sm107Mxfp8FusedFc12MoeRunner(64, 8, 8, 0, 128)
+    tactic = runner._default_tactic()
+    assert tactic == ((128, 128, 128), (128, 128, 64), (1, 1), "l2_atomic", False)
+    assert ast.literal_eval(repr(tactic)) == tactic
+    assert runner._normalize_tactic(json.loads(json.dumps(tactic))) == tactic
+    runner_2cta = Sm107Mxfp8FusedFc12MoeRunner(64, 8, 8, 0, 256)
+    assert runner_2cta._default_tactic() == (
+        (256, 128, 128),
+        (256, 128, 64),
+        (2, 1),
+        "l2_atomic",
+        False,
+    )
+    streamed = ((128, 256, 256), (128, 256, 64), (1, 1), "static", True)
+    assert runner._normalize_tactic(json.loads(json.dumps(streamed))) == streamed
+    # A tactic of another length is rejected, not padded.
+    for wrong in (streamed[:4], streamed + (False,)):
+        with pytest.raises(ValueError, match="needs 5 elements"):
+            runner._normalize_tactic(ast.literal_eval(repr(wrong)))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.skipif(
+    not IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE,
+    reason="Needs a CuTe DSL build that supports the Rubin MXFP8 fused FC12 kernel",
+)
+def test_mxfp8_fused_fc12_sparse_gather_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The gather variant follows the tuning bucket, scaled by the rank's expert share.
+
+    Qwen3.5-397B geometry: 512 experts, top-k 10, tile 128. ``padded_routes``
+    is the ``permuted_idx_to_expanded_idx`` length moe_sort allocates for
+    ``num_rows`` tokens, so the per-expert threshold (about 6.5K tokens) is the
+    same at every EP size. Host-only: the runner checks the SM version only at
+    construction.
+    """
+    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import Sm107Mxfp8FusedFc12MoeRunner
+
+    monkeypatch.setattr(cute_dsl_custom_ops, "get_sm_version", lambda: 107)
+
+    def sparse(num_local_experts: int, num_rows: int) -> bool:
+        runner = Sm107Mxfp8FusedFc12MoeRunner(512, 10, num_local_experts, 0, 128)
+        helper = GroupedGemmInputsHelper(512, 10, num_local_experts, 0, 128)
+        return runner._use_sparse_gather(
+            num_rows=num_rows, padded_routes=helper.get_max_num_permuted_tokens(num_rows)
+        )
+
+    # Decode: a handful of routes per local expert -> sparse.
+    assert sparse(32, 32)  # EP16
+    assert sparse(512, 1)  # EP1, fewer routes than local experts
+    # EP16, 2048 tokens: ~1280 local routes against 32 x 127 padding rows.
+    assert sparse(32, 2048)
+    # Below and above the threshold, at EP1 and EP4 alike.
+    assert sparse(512, 4096) and not sparse(512, 8192)
+    assert sparse(128, 4096) and not sparse(128, 8192)
+    # EP4 / EP8 prefill: routes dominate the padding -> static.
+    assert not sparse(128, 16384)
+    assert not sparse(64, 8192)
+    # The estimate never drops below one route per arriving row (alltoall).
+    assert sparse(1, 4)
+    assert not sparse(1, 100)
+
+    # The op decides the variant at the tuning bucket's shape, so every row
+    # count of a bucket runs the kernel tuning and priming compiled for it.
+    # At EP4 the threshold lies between 4096 and 8192 tokens: 7000 tokens
+    # share the 4096-token bucket and its sparse gather.
+    for num_local_experts in (512, 128, 32):
+        runner = Sm107Mxfp8FusedFc12MoeRunner(512, 10, num_local_experts, 0, 128)
+        helper = GroupedGemmInputsHelper(512, 10, num_local_experts, 0, 128)
+        for num_rows in range(1, 20000, 97):
+            padded_routes = helper.get_max_num_permuted_tokens(num_rows)
+            bucket = helper.map_to_tuning_buckets(padded_routes)
+            assert runner._sparse_gather_for_bucket(
+                padded_routes
+            ) is runner._sparse_gather_for_bucket(bucket), (num_local_experts, num_rows)
+    runner = Sm107Mxfp8FusedFc12MoeRunner(512, 10, 128, 0, 128)
+    helper = GroupedGemmInputsHelper(512, 10, 128, 0, 128)
+    assert not sparse(128, 7000)
+    assert runner._sparse_gather_for_bucket(helper.get_max_num_permuted_tokens(7000))
+
+
+@pytest.mark.cpu_only
+def test_mxfp8_moe_tuning_buckets_cover_decode_shapes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The MXFP8 MoE tuning buckets must not depend on the warmup forward's token count.
+
+    The engine's autotuner warmup runs one forward at whatever token count the
+    KV cache allows. With ``tune_max_num_tokens`` the module anchors its
+    power-of-two token buckets to the saturation token count, so decode shapes
+    (a few tokens per DP rank) are profiled regardless of that warmup shape.
+    Profile generation only reads tensor shapes, so this runs on CPU tensors,
+    with a tuner of its own: the profiling cache reads the device name and
+    capability at construction, which a GPU-less node cannot answer.
+    """
+    from tensorrt_llm._torch.moe.fused_moe.cutedsl.runners import CuteDslFusedMoEMxfp8Runner
+
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda *args, **kwargs: "cpu")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args, **kwargs: (0, 0))
+    tuner = AutoTuner()
+
+    num_experts, top_k, hidden = 128, 10, 4096
+    warmup_tokens = 3  # an odd shape: last_positive_power_of_2(3) == 2
+
+    def profiled_token_counts(tune_max_num_tokens: int) -> set:
+        runner = CuteDslFusedMoEMxfp8Runner(
+            forward_impl=None,
+            num_experts=num_experts,
+            top_k=top_k,
+            num_local_experts=num_experts,
+            local_expert_offset=0,
+            tune_max_num_tokens=tune_max_num_tokens,
+        )
+        inputs = [
+            torch.empty(warmup_tokens, hidden, dtype=torch.float8_e4m3fn),
+            torch.empty(warmup_tokens, top_k, dtype=torch.int32),
+            torch.empty(warmup_tokens, top_k, dtype=torch.float32),
+            torch.empty(warmup_tokens, hidden // 32, dtype=torch.uint8),
+            torch.empty(warmup_tokens, hidden, dtype=torch.bfloat16),
+        ]
+        profiles = tuner._optimization_profiles(runner.get_tuning_config(), inputs)
+        return {p.get_opt_shapes()[0][0] for p in profiles}
+
+    anchored = profiled_token_counts(tune_max_num_tokens=8192)
+    assert {1, 2, 4, 8, 32, 128, 1024, 8192} <= anchored, anchored
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("hidden", [2048, 4096, 7168])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_mxfp8_local_input_quantization_deferred(
+    monkeypatch: pytest.MonkeyPatch, hidden: int, dtype: torch.dtype
+) -> None:
+    """Quantization is deferred whenever ``post_quant_comm`` is False.
+
+    That covers no communication and a pre-quant dispatch of unquantized
+    activations; a result that is dispatched after quantization needs bytes.
+
+    The cutoff is an element count, so the largest deferred row count follows
+    from the hidden size rather than being tied to one model.
+    """
+    impl = TrtllmCutedslFusedFc12Mxfp8Impl
+    backend = SimpleNamespace(
+        hidden_size=hidden,
+        quant_method=SimpleNamespace(
+            BLOCK_SIZE=32, weight_alignment=MXFP8CutlassFusedMoEMethod.weight_alignment
+        ),
+        FUSED_INPUT_QUANT_MAX_ELEMENTS=impl.FUSED_INPUT_QUANT_MAX_ELEMENTS,
+    )
+    backend._fuses_input_quant = impl._fuses_input_quant.__get__(backend)
+    max_rows = impl.FUSED_INPUT_QUANT_MAX_ELEMENTS // hidden
+    scale_cols = hidden // 32
+    calls = []
+
+    def native_quantize(
+        tensor: torch.Tensor, swizzled: bool, alignment: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        calls.append((tensor, swizzled, alignment))
+        return (
+            torch.empty_like(tensor, dtype=torch.float8_e4m3fn),
+            torch.empty((tensor.size(0), scale_cols), dtype=torch.uint8),
+        )
+
+    monkeypatch.setattr(torch.ops.trtllm, "mxfp8_quantize", native_quantize)
+    for rows in (0, 1, max_rows):
+        x = torch.empty((rows, hidden), dtype=dtype)
+        raw, sf = impl.quantize_input(backend, x, post_quant_comm=False)
+        assert raw is x and sf is None
+    assert not calls
+    x = torch.empty((max_rows, hidden), dtype=dtype)
+    quantized, sf = impl.quantize_input(backend, x, post_quant_comm=True)
+    assert quantized.dtype == torch.float8_e4m3fn and len(calls) == 1
+    assert calls[0][0] is x and calls[0][1:] == (
+        False,
+        MXFP8CutlassFusedMoEMethod.weight_alignment,
+    )
+    assert sf.shape == (max_rows, scale_cols)
+    larger = torch.empty((max_rows + 1, hidden), dtype=dtype)
+    quantized, _ = impl.quantize_input(backend, larger, post_quant_comm=False)
+    assert quantized.dtype == torch.float8_e4m3fn and len(calls) == 2
+    # Non-contiguous rows cannot be vector-loaded by the reset kernel.
+    strided = torch.empty((2, hidden * 2), dtype=dtype)[:, :hidden]
+    quantized, _ = impl.quantize_input(backend, strided, post_quant_comm=False)
+    assert quantized.dtype == torch.float8_e4m3fn and len(calls) == 3
+
+
+def _mxfp8_leaf_stub(monkeypatch: pytest.MonkeyPatch) -> tuple:
+    """A host-only MXFP8 fused FC12 leaf for ``run_moe_mxfp8``.
+
+    ``run_moe_mxfp8_impl`` records its inputs instead of launching, and the
+    AutoTuner's ``choose_one`` records ``(key, tuning_config, inputs)`` and
+    returns the fallback tactic.
+    """
+    impl = TrtllmCutedslFusedFc12Mxfp8Impl
+    leaf = SimpleNamespace(
+        hidden_size=512,
+        num_slots=8,
+        expert_size_per_partition=8,
+        slot_start=0,
+        tune_max_num_tokens=64,
+        quant_method=SimpleNamespace(BLOCK_SIZE=32),
+        FUSED_INPUT_QUANT_MAX_ELEMENTS=impl.FUSED_INPUT_QUANT_MAX_ELEMENTS,
+        _TUNER_KEY=impl._TUNER_KEY,
+    )
+    leaf._fuses_input_quant = impl._fuses_input_quant.__get__(leaf)
+    impl_calls, tuned = [], []
+
+    def run_moe_mxfp8_impl(*inputs: torch.Tensor, **kwargs) -> torch.Tensor:
+        impl_calls.append(inputs)
+        return inputs[4]
+
+    def choose_one(key: str, runners: list, config: TuningConfig, inputs: list) -> tuple:
+        tuned.append((key, config, inputs))
+        return runners[0], -1
+
+    leaf.run_moe_mxfp8_impl = run_moe_mxfp8_impl
+    # A tuner of its own: the profiling cache reads the device name and
+    # capability at construction, which a GPU-less node cannot answer.
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda *args, **kwargs: "cpu")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args, **kwargs: (0, 0))
+    tuner = AutoTuner()
+    monkeypatch.setattr(tuner, "choose_one", choose_one)
+    monkeypatch.setattr(AutoTuner, "get", classmethod(lambda cls: tuner))
+    return leaf, impl_calls, tuned
+
+
+@pytest.mark.cpu_only
+def test_mxfp8_deferred_input_runs_with_shape_only_scales(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``run_moe_mxfp8`` builds the op's scale placeholder when ``x_sf`` is None.
+
+    A deferred ``quantize_input`` returns ``(x, None)``; the tuner and the op
+    still see a ``[num_tokens, hidden // 32]`` uint8 scale input. Missing
+    scales with E4M3 input, or scales with raw input, are rejected.
+    """
+    impl = TrtllmCutedslFusedFc12Mxfp8Impl
+    leaf, impl_calls, tuned = _mxfp8_leaf_stub(monkeypatch)
+    num_tokens, hidden, top_k = 3, leaf.hidden_size, 2
+    routing = dict(
+        token_selected_experts=torch.zeros((num_tokens, top_k), dtype=torch.int32),
+        token_final_scales=torch.ones((num_tokens, top_k)),
+    )
+    x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16)
+    impl.run_moe_mxfp8(leaf, x=x, x_sf=None, **routing)
+    x_sf = tuned[0][2][3]
+    assert impl_calls[0][3] is x_sf and impl_calls[0][0] is x
+    assert x_sf.shape == (num_tokens, hidden // 32) and x_sf.dtype == torch.uint8
+
+    x_q = torch.empty((num_tokens, hidden), dtype=torch.float8_e4m3fn)
+    with pytest.raises(AssertionError, match="without block scales"):
+        impl.run_moe_mxfp8(leaf, x=x_q, x_sf=None, **routing)
+    with pytest.raises(AssertionError, match="come with E4M3 input"):
+        impl.run_moe_mxfp8(leaf, x=x, x_sf=x_sf, **routing)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("over_limit", [False, True])
+@pytest.mark.parametrize(
+    "enable_alltoall,moe_ep_size,top_k,dense",
+    [
+        (False, 8, 2, True),
+        (True, 1, 2, True),
+        (True, 2, 2, True),
+        (True, 3, 2, False),
+        (True, 8, 2, False),
+    ],
+    ids=[
+        "no_alltoall",
+        "alltoall_ep_lt_topk",
+        "alltoall_ep_eq_topk",
+        "alltoall_ep_topk_plus_1",
+        "alltoall_ep_gt_topk",
+    ],
+)
+def test_mxfp8_output_past_int32_falls_back_to_memset(
+    monkeypatch: pytest.MonkeyPatch,
+    over_limit: bool,
+    enable_alltoall: bool,
+    moe_ep_size: int,
+    top_k: int,
+    dense: bool,
+) -> None:
+    """The op clears the output inside its workspace reset only in the dense
+    case (no alltoall, or ep <= top_k), and only while the output fits the
+    reset kernel's Int32 extent; otherwise the leaf runs the row memset."""
+    impl = TrtllmCutedslFusedFc12Mxfp8Impl
+    leaf = impl.__new__(impl)
+    torch.nn.Module.__init__(leaf)
+    leaf.expert_size_per_partition = 4
+    leaf.slot_start = 0
+    leaf.num_slots = 4
+    leaf.mapping = SimpleNamespace(moe_ep_size=moe_ep_size)
+    leaf.act_clamp = float("inf")
+    leaf.w3_w1_weight = torch.empty(0)
+    leaf.w2_weight = torch.empty(0)
+    leaf.quant_scales = SimpleNamespace(
+        fc31_weight_block_scale=torch.empty(0, dtype=torch.int32),
+        fc2_weight_block_scale=torch.empty(0, dtype=torch.int32),
+    )
+    memsets = []
+    leaf._memset_moe_output = lambda *args: memsets.append(args)
+    op_calls = []
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "moe_sort",
+        lambda **kwargs: tuple(torch.empty(1, dtype=torch.int32) for _ in range(6)),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin",
+        lambda **kwargs: op_calls.append(kwargs),
+        raising=False,
+    )
+    num_tokens, hidden = 8, 64
+    moe_output = torch.empty((num_tokens, hidden), dtype=torch.bfloat16)
+    limit = moe_output.numel() - 1 if over_limit else moe_output.numel()
+    monkeypatch.setattr(impl, "_ZERO_OUTPUT_MAX_ELEMENTS", limit)
+
+    impl.run_moe_mxfp8_impl(
+        leaf,
+        x=torch.empty((num_tokens, hidden), dtype=torch.float8_e4m3fn),
+        token_selected_experts=torch.zeros((num_tokens, top_k), dtype=torch.int32),
+        token_final_scales=torch.ones((num_tokens, top_k)),
+        x_sf=torch.empty((num_tokens, hidden // 32), dtype=torch.uint8),
+        moe_output=moe_output,
+        enable_alltoall=enable_alltoall,
+    )
+
+    zero_in_op = dense and not over_limit
+    assert len(op_calls) == 1
+    assert op_calls[0]["zero_output"] is zero_in_op
+    assert len(memsets) == (0 if zero_in_op else 1)
+
+
+def _mxfp8_fused_fc12_op_tensors(tokens: int = 4, hidden: int = 512, top_k: int = 2) -> dict:
+    """The tensors the MXFP8 fused FC12 ops take, on the CPU, valid by default.
+
+    The intermediate size 1408 makes the FC2 scale rows 44 bytes wide, which
+    the swizzled scale layout allows."""
+    experts, intermediate, rows = 2, 1408, 128
+    return {
+        "input": torch.zeros(tokens, hidden, dtype=torch.uint8),
+        "input_scale": torch.zeros(tokens, hidden // 32, dtype=torch.uint8),
+        "fc1_weight": torch.zeros(experts, 2 * intermediate, hidden, dtype=torch.uint8),
+        "fc1_weight_scale": torch.zeros(experts, 2 * intermediate, hidden // 32, dtype=torch.uint8),
+        "fc2_weight": torch.zeros(experts, hidden, intermediate, dtype=torch.uint8),
+        "fc2_weight_scale": torch.zeros(experts, hidden, intermediate // 32, dtype=torch.uint8),
+        "output": torch.zeros(tokens, hidden, dtype=torch.bfloat16),
+        "fc1_alpha": torch.ones(experts),
+        "fc2_alpha": torch.ones(experts),
+        "fc1_norm_const": torch.ones(1),
+        "tile_idx_to_group_idx": torch.zeros(1, dtype=torch.int32),
+        "tile_idx_to_mn_limit": torch.zeros(1, dtype=torch.int32),
+        "permuted_idx_to_expanded_idx": torch.zeros(rows, dtype=torch.int32),
+        "num_non_exiting_tiles": torch.zeros(1, dtype=torch.int32),
+        "token_final_scales": torch.zeros(tokens, top_k),
+    }
+
+
+def _validate_mxfp8_fused_fc12_op_tensors(tensors: dict, top_k: int = 2) -> None:
+    aligned_names = (
+        "input",
+        "input_scale",
+        "fc1_weight",
+        "fc1_weight_scale",
+        "fc2_weight",
+        "fc2_weight_scale",
+        "output",
+    )
+    cute_dsl_custom_ops._validate_mxfp8_fused_fc12_op_inputs(
+        {name: tensors[name] for name in aligned_names},
+        {name: t for name, t in tensors.items() if name not in aligned_names},
+        tensors["input"],
+        tensors["fc1_weight"],
+        tensors["output"],
+        tensors["token_final_scales"],
+        top_k,
+        512,
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "case, message",
+    [
+        ("strided_routing_scales", "token_final_scales must be contiguous"),
+        ("misaligned_input", "input data pointer must be 16-byte aligned"),
+        ("strided_output", "output must be contiguous"),
+        ("hidden_not_multiple", "hidden size 256 must be a multiple of 512"),
+        ("fp32_output", "output must be bfloat16"),
+        ("routing_scales_shape", "token_final_scales must be float32"),
+    ],
+)
+def test_mxfp8_fused_fc12_op_rejects_inputs_the_kernel_misreads(case: str, message: str) -> None:
+    """The MXFP8 fused FC12 ops build dense layouts from raw pointers, so a
+    strided view, a misaligned slice or a shape mismatch must raise
+    ``ValueError`` (not an ``assert`` that ``python -O`` drops) before any
+    launch. A valid set passes."""
+    _validate_mxfp8_fused_fc12_op_tensors(_mxfp8_fused_fc12_op_tensors())
+    tensors = _mxfp8_fused_fc12_op_tensors()
+    if case == "strided_routing_scales":
+        tensors["token_final_scales"] = torch.zeros(2, 4).t()
+    elif case == "misaligned_input":
+        tensors["input"] = torch.zeros(4 * 512 + 1, dtype=torch.uint8)[1:].view(4, 512)
+    elif case == "strided_output":
+        tensors["output"] = torch.zeros(4, 1024, dtype=torch.bfloat16)[:, :512]
+    elif case == "hidden_not_multiple":
+        tensors = _mxfp8_fused_fc12_op_tensors(hidden=256)
+    elif case == "fp32_output":
+        tensors["output"] = torch.zeros(4, 512)
+    elif case == "routing_scales_shape":
+        tensors["token_final_scales"] = torch.zeros(4, 3)
+    with pytest.raises(ValueError, match=message):
+        _validate_mxfp8_fused_fc12_op_tensors(tensors)
+
+
+@pytest.mark.cpu_only
+def test_mxfp8_leaf_tunes_raw_and_quantized_input_under_one_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Raw and E4M3 input reach the AutoTuner under one key and one tuning config.
+
+    A warmup whose input is past ``FUSED_INPUT_QUANT_MAX_ELEMENTS`` is
+    quantized natively and tunes with E4M3 input; the decode forwards that
+    follow pass raw BF16. Both must look up the same entries, with the
+    buckets anchored to the module's ``tune_max_num_tokens``.
+    """
+    leaf, _, tuned = _mxfp8_leaf_stub(monkeypatch)
+    impl = TrtllmCutedslFusedFc12Mxfp8Impl
+    hidden, top_k = leaf.hidden_size, 2
+    for num_tokens, dtype in ((3, torch.bfloat16), (5, torch.float8_e4m3fn), (1, torch.float16)):
+        routing = dict(
+            token_selected_experts=torch.zeros((num_tokens, top_k), dtype=torch.int32),
+            token_final_scales=torch.ones((num_tokens, top_k)),
+        )
+        x = torch.empty((num_tokens, hidden), dtype=dtype)
+        x_sf = (
+            torch.empty((num_tokens, hidden // 32), dtype=torch.uint8)
+            if dtype == torch.float8_e4m3fn
+            else None
+        )
+        impl.run_moe_mxfp8(leaf, x=x, x_sf=x_sf, **routing)
+    assert [key for key, _, _ in tuned] == [impl._TUNER_KEY] * 3
+    assert {config.tune_max_num_tokens for _, config, _ in tuned} == {leaf.tune_max_num_tokens}
+    assert len({id(config) for _, config, _ in tuned}) == 1

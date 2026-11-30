@@ -39,6 +39,7 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.visual_gen.args import AttentionConfig, ParallelConfig
+from tensorrt_llm.visual_gen.sparse_attention import VideoSparseAttentionConfig
 
 try:
     from tensorrt_llm._torch.visual_gen.attention.backends.flash_attn4 import _flash_attn_fwd
@@ -265,6 +266,38 @@ def test_transformer_accepts_dynamic_nvfp4_configuration() -> None:
     assert model.model_config.dynamic_weight_quant
 
 
+@pytest.mark.parametrize("algo", [QuantAlgo.FP8, QuantAlgo.FP8_BLOCK_SCALES, QuantAlgo.NVFP4])
+def test_vsa_gate_loads_checkpoint_weights_under_dynamic_quantization(algo: QuantAlgo) -> None:
+    config = _make_model_config(
+        quant_config=QuantConfig(quant_algo=algo),
+        dynamic_weight_quant=True,
+        force_dynamic_quantization=True,
+    )
+    config.skip_create_weights_in_init = True
+    config.attention = AttentionConfig(
+        backend="TRTLLM", sparse_attention_config=VideoSparseAttentionConfig()
+    )
+    config.attention_metadata_state = create_attention_metadata_state()
+    name = "transformer_blocks.0.attn"
+    attention = h3.MiniMaxH3Attention(
+        hidden_size=128,
+        num_attention_heads=1,
+        attention_head_dim=128,
+        qk_norm_eps=1e-5,
+        model_config=config,
+        layer_idx=0,
+        module_name=name,
+    )
+    gate = attention.to_gate_compress
+    assert gate is not None
+    gate.create_weights()
+    weight = torch.linspace(-0.25, 0.25, 128 * 128, dtype=torch.bfloat16).reshape(128, 128)
+    h3.DynamicLinearWeightLoader(config).load_linear_weights(
+        gate, f"{name}.to_gate_compress", [{"weight": weight}]
+    )
+    torch.testing.assert_close(gate.weight, weight, rtol=0, atol=0)
+
+
 def test_post_load_quantizes_nvfp4_projections_like_fp8() -> None:
     """NVFP4 gets the same FP32-projection treatment as FP8: they are quantized."""
     model = h3.MiniMaxH3Transformer3DModel(_make_dynamic_nvfp4_model_config())
@@ -484,6 +517,66 @@ def test_attention_dispatches_fused_qk_norm_rope_per_instance(monkeypatch):
     torch.testing.assert_close(
         outputs[True].audio_sample, outputs[False].audio_sample, rtol=2e-2, atol=2e-3
     )
+
+
+def test_deco_recipe_builds_deco_layers(require_deco_kernels, deco_recipe) -> None:
+    """Every attention layer of a model under a DeCo-Attention recipe is a DeCo layer."""
+    from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl import DeCoAttention
+
+    require_deco_kernels()
+    config = _make_model_config(
+        num_layers=1, num_refiner_layers=1, attention_head_dim=128, rope_freq_dim=16
+    )
+    config.attention = AttentionConfig(backend="CUTEDSL", quant_attention_config=deco_recipe())
+    model = h3.MiniMaxH3Transformer3DModel(config)
+
+    layers = [m.attn for m in model.modules() if isinstance(m, h3.MiniMaxH3Attention)]
+    assert layers and all(type(layer) is DeCoAttention for layer in layers)
+
+
+@requires_cuda
+def test_blocks_share_the_token_tags_and_the_padding_mask(monkeypatch) -> None:
+    """The blocks of a forward hand their backend one tags tensor and one padding mask."""
+    from tensorrt_llm._torch.visual_gen.attention.backends.vanilla import VanillaAttention
+
+    model = h3.MiniMaxH3Transformer3DModel(_make_model_config(num_layers=2)).to("cuda").eval()
+    _initialize_weights(model)
+    inputs = _model_inputs("cuda")
+    calls: list[dict] = []
+    backend_forward = VanillaAttention.forward
+
+    def record(self, q, k=None, v=None, **kwargs):
+        if kwargs.get("token_tags") is not None:  # the token refiner passes none
+            calls.append(kwargs)
+        return backend_forward(self, q, k, v, **kwargs)
+
+    monkeypatch.setattr(VanillaAttention, "forward", record)
+
+    def forward(token_tags=None):
+        """Run the model and return the tags and the mask that its blocks passed."""
+        calls.clear()
+        if token_tags is not None:
+            inputs["token_tags"] = token_tags
+        with torch.inference_mode():
+            model(**inputs)
+        passed_tags, passed_mask = calls[0]["token_tags"], calls[0]["key_padding_mask"]
+        assert len(calls) == len(model.transformer_blocks)
+        assert all(
+            c["token_tags"] is passed_tags and c["key_padding_mask"] is passed_mask for c in calls
+        )
+        assert all(c.get("valid_seq_len") is None for c in calls)
+        assert torch.equal(passed_tags, inputs["token_tags"])
+        return passed_tags, passed_mask
+
+    tags, mask = forward()
+    assert mask is None
+
+    # Padding between the tokens, then other padding refilled into the caller's tags tensor.
+    tags, mask = forward(torch.tensor([1, -1, 2, 0], device="cuda"))
+    assert torch.equal(mask, (tags >= 0)[None])
+    inputs["token_tags"].copy_(torch.tensor([1, 2, -1, -1], device="cuda"))
+    tags, mask = forward()
+    assert torch.equal(mask, (tags >= 0)[None])
 
 
 @requires_cuda
@@ -789,8 +882,10 @@ def test_forward_builds_timestep_modality_adaln_indices() -> None:
             rotary_emb: tuple[torch.Tensor, torch.Tensor],
             key_padding_mask: torch.Tensor | None,
             timestep: torch.Tensor,
+            valid_seq_len: int | None = None,
+            token_tags: torch.Tensor | None = None,
         ) -> torch.Tensor:
-            del temb, rotary_emb, key_padding_mask
+            del temb, rotary_emb, key_padding_mask, token_tags
             self.adaln_indices = adaln_indices.clone()
             self.attention_timestep = timestep.clone()
             return hidden_states
@@ -934,20 +1029,42 @@ def test_transformer_block_is_fullgraph_compile_safe(
 
 
 @pytest.mark.parametrize(
-    ("backend", "supported"),
-    [("VANILLA", True), ("FA4", True), ("TRTLLM", False), ("CUTEDSL", False)],
+    ("backend", "mask", "length", "trailing"),
+    [
+        ("VANILLA", True, False, False),
+        ("FA4", True, False, True),
+        ("TRTLLM", False, True, True),
+        ("FLASHINFER", True, False, False),
+        ("CUTEDSL", False, False, False),
+        ("CUDNN", False, False, False),
+        ("DECO", True, False, True),
+    ],
 )
-def test_key_padding_mask_support_tracks_attention_backend(backend: str, supported: bool) -> None:
+def test_padding_support_tracks_the_capabilities_of_the_attention_backend(
+    backend: str, mask: bool, length: bool, trailing: bool, require_deco_kernels, deco_recipe
+) -> None:
+    """The model reads from the backend class what it takes for padding: a key padding mask,
+    the length of the valid prefix, both or neither, and whether the padding must follow the
+    tokens. DECO is CUTEDSL under a DeCo-Attention recipe."""
     config = _make_model_config()
-    config.attention = AttentionConfig(backend=backend)
+    if backend == "DECO":
+        require_deco_kernels()
+        config.attention = AttentionConfig(backend="CUTEDSL", quant_attention_config=deco_recipe())
+    else:
+        config.attention = AttentionConfig(backend=backend)
     model = h3.MiniMaxH3Transformer3DModel(config)
 
-    assert model._supports_key_padding_mask is supported
+    assert model._supports_key_padding_mask is mask
+    assert model._supports_valid_seq_len is length
+    assert model._supports_padding is (mask or length)
+    assert model._requires_trailing_padding is trailing
+    assert model.token_refiner._supports_key_padding_mask is mask
+    assert model.token_refiner._supports_padding is (mask or length)
 
 
 @requires_cuda
 def test_forward_rejects_padded_rows_on_backend_that_ignores_the_mask() -> None:
-    """TRTLLM/CUTEDSL swallow key_padding_mask via **kwargs, so fail loudly instead."""
+    """Reject padding when the selected backend cannot express it."""
     model = h3.MiniMaxH3Transformer3DModel(_make_model_config()).to("cuda")
     _initialize_weights(model)
     inputs = _model_inputs("cuda")
@@ -957,8 +1074,8 @@ def test_forward_rejects_padded_rows_on_backend_that_ignores_the_mask() -> None:
     # The VANILLA model honours the mask, so it runs.
     model(**inputs)
 
-    model._supports_key_padding_mask = False
-    model._attn_backend = "TRTLLM"
+    model._supports_padding = False
+    model._attn_backend = "CUTEDSL"
     with pytest.raises(NotImplementedError, match="key_padding_mask"):
         model(**inputs)
 
@@ -1246,9 +1363,9 @@ def test_tiny_transformer_matches_pinned_diffusers_golden(
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_pinned_diffusers_golden_matches_live_hf_reference() -> None:
     parity_config = _TINY_CONFIG | {"num_layers": 1, "num_refiner_layers": 1}
-    reference = HFMiniMaxH3Transformer3DModel(**parity_config).to(
-        device="cuda", dtype=torch.bfloat16
-    )
+    reference = HFMiniMaxH3Transformer3DModel(**parity_config)
+    # pyrefly: ignore [missing-argument]
+    reference = reference.to(device="cuda", dtype=torch.bfloat16)
     for module_name in (
         "proj_in",
         "audio_proj_in",
@@ -1304,7 +1421,9 @@ def test_ref2va_bf16_matches_diffusers_rounding() -> None:
     _initialize_diffusers_golden_weights(target)
     reference = MiniMaxH3Transformer3DModel(
         **(_TINY_CONFIG | {"num_layers": 1, "num_refiner_layers": 1})
-    ).to(device="cuda", dtype=torch.bfloat16)
+    )
+    # pyrefly: ignore [missing-argument]
+    reference = reference.to(device="cuda", dtype=torch.bfloat16)
     for name in ("proj_in", "audio_proj_in", "time_embedder", "rope", "proj_out", "audio_proj_out"):
         getattr(reference, name).to(torch.float32)
     _copy_golden_parameters_to_hf(reference, target)
@@ -1414,9 +1533,13 @@ def test_bf16_blocks_run_the_fused_swiglu_epilogue(monkeypatch: pytest.MonkeyPat
 
 @pytest.mark.parametrize("world_size", [2, 4, 8])
 @pytest.mark.parametrize("sequence_length", [1, 7, 8, 9, 16])
+@pytest.mark.parametrize("backend", ["VANILLA", "TRTLLM", "FLASHINFER"])
+@pytest.mark.parametrize("inference_mode", [False, True])
 def test_ulysses_refiner_masks_padding_and_restores_sequence(
     world_size: int,
     sequence_length: int,
+    backend: str,
+    inference_mode: bool,
 ) -> None:
     hidden = torch.arange(2 * sequence_length * 4, dtype=torch.float32).reshape(
         2, sequence_length, 4
@@ -1442,28 +1565,40 @@ def test_ulysses_refiner_masks_padding_and_restores_sequence(
                 return (expected_padded + 1)[:, :unpad_to]
 
         class MaskedBlock(nn.Module):
-            def forward(self, tensor, key_padding_mask):
-                if padded_length == sequence_length:
+            def forward(self, tensor, key_padding_mask, valid_seq_len):
+                assert valid_seq_len == (
+                    sequence_length if padded_length != sequence_length else None
+                )
+                if backend == "TRTLLM" or padded_length == sequence_length:
                     assert key_padding_mask is None
                 else:
                     torch.testing.assert_close(key_padding_mask, expected_mask)
+                    assert not key_padding_mask.is_inference()
+                    assert key_padding_mask._version >= 0
                 return tensor + 1
 
         refiner = h3.MiniMaxH3TokenRefiner.__new__(h3.MiniMaxH3TokenRefiner)
         nn.Module.__init__(refiner)
-        refiner._supports_key_padding_mask = True
+        refiner._attn_backend = backend
+        refiner._supports_padding = True
+        refiner._supports_key_padding_mask = backend != "TRTLLM"
         refiner.sharder = RankSharder()
         refiner.refiner_blocks = nn.ModuleList([MaskedBlock()])
         refiner.final_norm = nn.Identity()
-        torch.testing.assert_close(refiner(hidden), hidden + 1)
+        with torch.inference_mode(inference_mode):
+            torch.testing.assert_close(refiner(hidden), hidden + 1)
 
 
 @requires_cuda
 @pytest.mark.parametrize("world_size", [2, 4, 8])
 @pytest.mark.parametrize("existing_padding", [False, True])
+@pytest.mark.parametrize("backend", ["VANILLA", "TRTLLM", "FLASHINFER"])
+@pytest.mark.parametrize("inference_mode", [False, True])
 def test_ulysses_forward_aligns_metadata_and_unpads_outputs(
     world_size: int,
     existing_padding: bool,
+    backend: str,
+    inference_mode: bool,
 ) -> None:
     """Exercise each rank's H3 forward; emulate only the collective transport."""
     model = h3.MiniMaxH3Transformer3DModel(_make_model_config()).to("cuda")
@@ -1487,6 +1622,7 @@ def test_ulysses_forward_aligns_metadata_and_unpads_outputs(
     )
     full_timesteps = F.pad(inputs["timestep_indices"], (0, pad))
     full_mask = F.pad(inputs["token_tags"] >= 0, (0, pad), value=False).unsqueeze(0)
+    full_tags = F.pad(inputs["token_tags"], (0, pad), value=-1)
     cos, sin = model.rope(inputs["position_ids"])
     full_rope = (F.pad(cos, (0, 0, 0, pad), value=1), F.pad(sin, (0, 0, 0, pad), value=0))
 
@@ -1517,13 +1653,30 @@ def test_ulysses_forward_aligns_metadata_and_unpads_outputs(
 
         class CaptureBlock(nn.Module):
             def forward(
-                self, hidden_states, temb, adaln_indices, rotary_emb, key_padding_mask, timestep
+                self,
+                hidden_states,
+                temb,
+                adaln_indices,
+                rotary_emb,
+                key_padding_mask,
+                timestep,
+                valid_seq_len=None,
+                token_tags=None,
             ):
                 torch.testing.assert_close(adaln_indices, full_indices.chunk(world_size)[rank])
                 for actual, expected_rope in zip(rotary_emb, full_rope):
                     torch.testing.assert_close(actual, expected_rope.chunk(world_size)[rank])
-                if pad or existing_padding:
+                # The tags of the whole padded sequence, on every rank and for every backend.
+                torch.testing.assert_close(token_tags, full_tags)
+                if backend == "TRTLLM":
+                    assert valid_seq_len == (
+                        int(full_mask.sum().item()) if pad or existing_padding else None
+                    )
+                    assert key_padding_mask is None
+                elif pad or existing_padding:
                     torch.testing.assert_close(key_padding_mask, full_mask)
+                    assert not key_padding_mask.is_inference()
+                    assert key_padding_mask._version >= 0
                 else:
                     assert key_padding_mask is None
                 return hidden_states
@@ -1531,31 +1684,69 @@ def test_ulysses_forward_aligns_metadata_and_unpads_outputs(
         def check_norm_indices(module, args):
             torch.testing.assert_close(args[2], full_timesteps.chunk(world_size)[rank])
 
+        model._attn_backend = backend
+        model._supports_key_padding_mask = backend != "TRTLLM"
+        model._supports_valid_seq_len = backend == "TRTLLM"
+        model._requires_trailing_padding = backend == "TRTLLM"
         model.sharder = RankSharder()
         model.transformer_blocks = nn.ModuleList([CaptureBlock()])
         handle = model.norm_out.register_forward_pre_hook(check_norm_indices)
-        actual = model(**inputs)
+        with torch.inference_mode(inference_mode):
+            actual = model(**inputs)
         handle.remove()
         torch.testing.assert_close(actual.sample, expected.sample, rtol=0, atol=0)
         torch.testing.assert_close(actual.audio_sample, expected.audio_sample, rtol=0, atol=0)
+
+        if inference_mode and pad:
+            # The padded tags and the mask are built on every forward: a refill of the caller's
+            # tags in place reaches the blocks.
+            seen = []
+
+            class RecordBlock(nn.Module):
+                def forward(self, hidden_states, *args, valid_seq_len=None, token_tags=None):
+                    seen.append((args[3], valid_seq_len, token_tags))
+                    return hidden_states
+
+            model.transformer_blocks = nn.ModuleList([RecordBlock()])
+            with torch.inference_mode():
+                tags = inputs["token_tags"].clone()
+                refilled = dict(inputs, token_tags=tags)
+                model(**refilled)
+                tags[-2 if existing_padding else -1] = -1  # the last valid row becomes padding
+                model(**refilled)
+            passed_mask, passed_length, passed_tags = seen[-1]
+            torch.testing.assert_close(passed_tags, F.pad(tags, (0, pad), value=-1))
+            if backend == "TRTLLM":
+                assert passed_mask is None
+                assert (seen[0][1], passed_length) == (4, 3)
+            else:
+                assert passed_length is None
+                torch.testing.assert_close(
+                    passed_mask, F.pad(tags >= 0, (0, pad), value=False).unsqueeze(0)
+                )
 
 
 def test_refiner_rejects_padding_without_mask_support() -> None:
     refiner = h3.MiniMaxH3TokenRefiner.__new__(h3.MiniMaxH3TokenRefiner)
     nn.Module.__init__(refiner)
-    refiner._supports_key_padding_mask = False
+    refiner._attn_backend = "CUTEDSL"
+    refiner._supports_padding = False
     refiner.sharder = SimpleNamespace(size=2)
     with pytest.raises(NotImplementedError, match="key_padding_mask"):
         refiner(torch.zeros(1, 3, 4))
 
 
 @requires_cuda
-def test_fa4_rejects_interior_padding() -> None:
+@pytest.mark.parametrize("backend", ["FA4", "TRTLLM"])
+def test_prefix_backend_rejects_interior_padding(backend: str) -> None:
     if not _sm_at_least(10):
         pytest.skip("FA4 requires SM100 or newer")
-    assert FA4_AVAILABLE
+    if backend == "FA4":
+        assert FA4_AVAILABLE
     config = _make_model_config(num_layers=1, num_refiner_layers=1, attention_head_dim=128)
-    config.attention = AttentionConfig(backend="FA4")
+    config.attention = AttentionConfig(backend=backend)
+    if backend == "TRTLLM":
+        config.attention_metadata_state = create_attention_metadata_state()
     model = h3.MiniMaxH3Transformer3DModel(config).to("cuda").eval()
     _initialize_weights(model)
     inputs = _model_inputs("cuda")
@@ -1639,14 +1830,16 @@ def test_async_ulysses_projections_match_the_sync_path(monkeypatch: pytest.Monke
     )
     mask = torch.tensor([[True, True, False]])
 
-    async_out = asynchronous(hidden_states, rotary_emb, key_padding_mask=mask)
-    sync_out = synchronous(hidden_states, rotary_emb, key_padding_mask=mask)
+    async_out = asynchronous(hidden_states, rotary_emb, key_padding_mask=mask, valid_seq_len=2)
+    sync_out = synchronous(hidden_states, rotary_emb, key_padding_mask=mask, valid_seq_len=2)
 
     for name in ("q", "k", "v"):
         torch.testing.assert_close(
             recorder.captured[name].flatten(2), sync_inputs[name], rtol=0, atol=0
         )
     assert recorder.captured["kwargs"]["key_padding_mask"] is mask
+    assert recorder.captured["kwargs"]["valid_seq_len"] == 2
+    assert sync_inputs["kwargs"]["valid_seq_len"] == 2
     torch.testing.assert_close(async_out, sync_out, rtol=0, atol=0)
 
 
