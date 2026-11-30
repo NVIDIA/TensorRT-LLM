@@ -606,6 +606,7 @@ def test_logits_processor_sees_beam_hypotheses(
     final = []
     for beam in output.outputs:
         assert beam.token_ids is not None
+        assert len(beam.token_ids) == max_tokens
         assert consistent(list(beam.token_ids))
         final.append(list(beam.token_ids)[:max_tokens - 1 - lag])
     # The last step's histories are the returned beams minus the token that
@@ -1060,6 +1061,10 @@ class TestParameterValidation:
             assert len(beam.token_ids) == validation_params["max_tokens"]
             assert beam.logprobs is not None
             assert len(beam.logprobs) == len(beam.token_ids)
+            for token, logprobs in zip(beam.token_ids,
+                                       beam.logprobs,
+                                       strict=True):
+                assert set(logprobs) == {token}
 
 
 @pytest.mark.parametrize("execution_mode", [(True, False)],
@@ -1672,6 +1677,7 @@ def test_beam_search_cba_length_penalty_orders_pool(penalty_as_tensor):
         logits[0, end_id] = 10.0
         logits[0, 1] = 0.0
         logits[1, 2] = 10.0
+        expected_eos_score = -2.0 + torch.log_softmax(logits[0], dim=-1)[end_id]
         penalty = torch.tensor([length_penalty
                                 ]) if penalty_as_tensor else length_penalty
         before = _snapshot_cba_rows(
@@ -1688,6 +1694,13 @@ def test_beam_search_cba_length_penalty_orders_pool(penalty_as_tensor):
                                        length_penalty=penalty,
                                        return_probs=False)
         _assert_untouched_rows_intact(m, before, batch=1, max_batch=2)
+        seeded_path = m.cba.cba_tokens[0, :, 0] == 77
+        eos_path = m.cba.cba_lengths[0] == gen + 1
+        assert seeded_path.sum().item() == eos_path.sum().item() == 1
+        torch.testing.assert_close(m.cba.cba_cum_log_probs[0, seeded_path],
+                                   torch.tensor([-1.0]))
+        torch.testing.assert_close(m.cba.cba_cum_log_probs[0, eos_path],
+                                   expected_eos_score.unsqueeze(0))
         return m.cba
 
     off, on = run(0.0), run(1.0)
@@ -1817,6 +1830,11 @@ def test_beam_search_cba_harvest_latch_clears_after_refill():
     entries_after_first = int((m.cba.cba_normed_scores[0]
                                > _CBA_NEG_INF).sum().item())
     assert entries_after_first == 1, "the stop-word beam should be pooled once"
+    harvested_entry = {
+        name: getattr(m.cba, name)[0, 0].clone()
+        for name in ("cba_tokens", "cba_lengths", "cba_cum_log_probs",
+                     "cba_normed_scores")
+    }
 
     # Step 3: run again. Neither slot finished this step -- they hold the
     # continuations that refilled them, and the finish handler latched nothing
@@ -1836,6 +1854,11 @@ def test_beam_search_cba_harvest_latch_clears_after_refill():
         length_penalty=1.0,
         return_probs=False,
     )
+    for name, expected in harvested_entry.items():
+        torch.testing.assert_close(getattr(m.cba, name)[0, 0],
+                                   expected,
+                                   rtol=0,
+                                   atol=0)
     # Step 4: the refilled continuation must not be pooled or masked again.
     entries_after_second = int((m.cba.cba_normed_scores[0]
                                 > _CBA_NEG_INF).sum().item())
@@ -2066,25 +2089,31 @@ def test_beam_candidate_topk_equivalence(length_penalty, diversity_rate,
         if value == 0.0:
             return None
         if params_as_tensors:
-            return torch.full((batch_size, ), value)
+            return value * torch.linspace(0.5, 1.5, batch_size)
         return value
 
+    length_penalties = as_param(length_penalty)
+    diversity_rates = as_param(diversity_rate)
     sorted_logprobs, predecessor_beams, tokens = beam_candidate_topk(
         logprobs,
         beam_width_out=beam_width_out,
-        length_penalty=as_param(length_penalty),
+        length_penalty=length_penalties,
         cand_gen_lengths=cand_gen_lengths if length_penalty else None,
-        diversity_rate=as_param(diversity_rate),
+        diversity_rate=diversity_rates,
     )
 
     # Naive reference: adjust the full candidate matrix, flat topk.
-    adjusted = logprobs
-    if diversity_rate:
-        adjusted = adjusted + diversity_rate * torch.arange(
-            beam_width_in, dtype=logprobs.dtype).view(1, -1, 1)
-    if length_penalty:
-        factor = cand_gen_lengths.float().pow(length_penalty)
-        adjusted = adjusted / factor.unsqueeze(-1)
+    adjusted = logprobs.clone()
+    for row in range(batch_size):
+        if diversity_rate:
+            rate = diversity_rates[row] if params_as_tensors else diversity_rates
+            adjusted[row] += rate * torch.arange(
+                beam_width_in, dtype=logprobs.dtype).view(-1, 1)
+        if length_penalty:
+            penalty = length_penalties[
+                row] if params_as_tensors else length_penalties
+            factor = cand_gen_lengths[row].float().pow(penalty)
+            adjusted[row] /= factor.unsqueeze(-1)
     _, ref_indices = torch.topk(adjusted.view(batch_size, -1),
                                 k=beam_width_out,
                                 sorted=True,
