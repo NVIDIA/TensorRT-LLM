@@ -22,6 +22,9 @@ cannot serve a case (dtype/layout/feature) are skipped via the capability matrix
 (``unsupported_reason``), which also gates sm-dependent dtypes.
 """
 
+import warnings
+from concurrent.futures import ThreadPoolExecutor
+
 import backend_case
 import pytest
 import torch
@@ -40,6 +43,7 @@ from backend_case import (
 from model_attn_config import MODEL_CONFIGS, ModelAttnConfig
 from utils.util import getSMVersion
 
+from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
 from tensorrt_llm._utils import get_sm_version, is_sm_120f
 
 # Precision variants as (dtype, kv_dtype): bf16/fp16 are compute-only; fp8 is an
@@ -278,6 +282,128 @@ def _model_cases():
 
 
 MODEL_CASES = _model_cases()
+
+
+def _flashinfer_jit_specs() -> list:
+    """The FlashInfer JIT modules that the tests in this file load on SM100 and SM103.
+
+    The FlashInfer backend plans paged prefill with FA2. Its decode wrapper runs
+    the same prefill module on tensor cores for an FP8 KV cache or for at least
+    four query heads per KV head; any other decode loads a split-K decode
+    module. MLA generation loads the MLA decode module, KV-cache appends load
+    the page module, the sparse cases' indexer loads the RoPE module, and the
+    TRTLLM backend loads the trtllm-gen FMHA module.
+    """
+    from flashinfer import jit
+    from flashinfer.aot import gen_fa2
+    from flashinfer.jit.page import gen_page_module
+    from flashinfer.jit.rope import gen_rope_module
+
+    bf16, fp16, fp8 = torch.bfloat16, torch.float16, torch.float8_e4m3fn
+    # Paged prefill as (Q dtype, KV dtype, head dim, sliding window).
+    prefill = [
+        (bf16, kv_dtype, head_dim, sliding)
+        for kv_dtype in (bf16, fp8)
+        for head_dim in (64, 128, 256)
+        for sliding in (False, True)
+    ]
+    prefill += [(fp16, fp16, 128, False), (fp16, fp16, 256, False)]
+    # Split-K decode as (dtype, head dim, sliding window).
+    decode = [
+        (bf16, 64, False),
+        (bf16, 128, False),
+        (bf16, 256, False),
+        (bf16, 128, True),
+        (bf16, 256, True),
+        (fp16, 128, False),
+    ]
+
+    specs = []
+    for dtype, kv_dtype, head_dim, sliding in prefill:
+        # FlashInfer's AOT generator yields the FA2 prefill module that plan() loads.
+        specs += gen_fa2(
+            dtype,
+            kv_dtype,
+            head_dim,
+            head_dim,
+            use_sliding_window=sliding,
+            use_logits_soft_cap=False,
+            prefill_only=True,
+        )
+    for dtype, head_dim, sliding in decode:
+        specs.append(
+            jit.gen_batch_decode_module(
+                dtype_q=dtype,
+                dtype_kv=dtype,
+                dtype_o=dtype,
+                dtype_idx=torch.int32,
+                head_dim_qk=head_dim,
+                head_dim_vo=head_dim,
+                pos_encoding_mode=0,
+                use_sliding_window=sliding,
+                use_logits_soft_cap=False,
+            )
+        )
+    specs += [
+        jit.gen_batch_mla_module(
+            "fa2",
+            bf16,
+            bf16,
+            bf16,
+            torch.int32,
+            head_dim_ckv=512,
+            head_dim_kpe=64,
+            use_profiler=False,
+        ),
+        gen_page_module(),
+        gen_rope_module(),
+        jit.gen_trtllm_gen_fmha_module(),
+    ]
+    return specs
+
+
+@pytest.fixture(scope="module", autouse=True)
+def flashinfer_modules_prewarmed():
+    """Compile the FlashInfer JIT modules these tests load, concurrently.
+
+    FlashInfer compiles a missing module when it is first loaded, one module at
+    a time, and a cold module spends 20-50 s in nvcc. Building them all at
+    once here overlaps those compiles. Each module builds through its own
+    build_and_load, as a load
+    would, so that the module's ninja log records the build and the tests'
+    loads find it up to date. Each build is a ninja subprocess, so threads are
+    enough. Modules that the JIT cache or flashinfer-jit-cache already holds
+    are not rebuilt.
+
+    On teardown, warns about any JIT module the tests loaded that this fixture
+    did not build, so that _flashinfer_jit_specs keeps up with the tests.
+    """
+    if not IS_FLASHINFER_AVAILABLE or get_sm_version() not in (100, 103):
+        yield
+        return
+    from flashinfer import jit
+
+    registered_before = set(jit.jit_spec_registry.get_all_specs())
+    specs = _flashinfer_jit_specs()
+    with ThreadPoolExecutor(max_workers=len(specs)) as pool:
+        for future in [pool.submit(spec.build_and_load) for spec in specs]:
+            future.result()
+    yield
+    known = registered_before | {spec.name for spec in specs}
+    missed = sorted(
+        name
+        for name, spec in jit.jit_spec_registry.get_all_specs().items()
+        if name not in known
+        and isinstance(spec, jit.JitSpecNvcc)
+        and not spec.is_aot
+        and spec.is_compiled
+    )
+    if missed:
+        warnings.warn(
+            f"FlashInfer JIT modules {missed} were not prewarmed; add them to "
+            "_flashinfer_jit_specs so that a cold run compiles them concurrently.",
+            stacklevel=1,
+        )
 
 
 @pytest.mark.parametrize("name", list(MODEL_CASES), ids=lambda n: n)
