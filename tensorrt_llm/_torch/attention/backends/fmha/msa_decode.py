@@ -180,7 +180,10 @@ class MsaDecodeFmha(PhasedFmha):
         # This kernel also pulls in Triton, a second reason to keep it out of
         # module scope.
         from ..sparse.minimax_m3.kernels.msa_utils import msa_paged_kv
-        from ..sparse.minimax_m3.kernels.triton_sparse_decode import minimax_m3_sparse_attn_decode
+        from ..sparse.minimax_m3.kernels.triton_sparse_decode import (
+            minimax_m3_sparse_attn_decode,
+            prewarm_sparse_attn_decode,
+        )
 
         attn = params.attn
         head_dim = attn.head_dim
@@ -212,24 +215,49 @@ class MsaDecodeFmha(PhasedFmha):
             )
         # q may still be FP8 from a fused producer; the kernel widens it
         # in-register, so it is passed through as it arrives.
+        q = params.query_input.view(num_tokens, attn.num_heads, head_dim)
+        # The kernel reads the top-k table head-major and the indexer builds it
+        # that way for every step, so this is a view. It reads every stride, so
+        # a mixed step's strided suffix works too.
+        topk_idx = kv_block_indexes[params.token_offset : params.token_offset + num_tokens].permute(
+            1, 0, 2
+        )
+        sm_scale = (head_dim**-0.5) / float(attn.q_scaling)
+        output = params.output.view(num_tokens, attn.num_heads, head_dim)
         minimax_m3_sparse_attn_decode(
-            params.query_input.view(num_tokens, attn.num_heads, head_dim),
+            q,
             k_paged,
             v_paged,
-            # The kernel reads the top-k table head-major and the indexer
-            # builds it that way for every step, so this is a view. It reads
-            # every stride, so a mixed step's strided suffix works too.
-            kv_block_indexes[params.token_offset : params.token_offset + num_tokens].permute(
-                1, 0, 2
-            ),
+            topk_idx,
             block_table,
             seq_lens,
-            sm_scale=(head_dim**-0.5) / float(attn.q_scaling),
-            output=params.output.view(num_tokens, attn.num_heads, head_dim),
+            sm_scale=sm_scale,
+            output=output,
             decode_query_len=params.input_seq_length,
             max_num_requests=int(params.meta.max_num_requests),
             **nvfp4_args,
         )
+        meta = params.meta
+        if meta.trtllm_gen_jit_warmup:
+            # The engine's attention JIT warmup step. The kernels compiled
+            # follow the step's generation-row count (it sets the launch
+            # policy), so build those of every row count the engine can
+            # schedule now, on this call's layouts, before a served step needs
+            # one.
+            max_rows = int(meta.max_num_sequences or meta.max_num_requests)
+            prewarm_sparse_attn_decode(
+                q,
+                k_paged,
+                v_paged,
+                topk_idx,
+                block_table,
+                seq_lens,
+                sm_scale=sm_scale,
+                output=output,
+                decode_query_len=params.input_seq_length,
+                max_num_requests=min(max_rows, int(meta.max_num_tokens) // params.input_seq_length),
+                **nvfp4_args,
+            )
 
     def _run_dense(
         self,
