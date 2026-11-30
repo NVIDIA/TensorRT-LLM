@@ -33,7 +33,10 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.parameter_resolver import (
     Cosmos3RolloutSettings,
     ParameterResolver,
 )
-from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3 import Cosmos3OmniMoTPipeline
+from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3 import (
+    Cosmos3OmniMoTPipeline,
+    _PreparedLatents,
+)
 from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_sim import (
     KV_TOKENS_PER_PAGE,
     PIPELINE_CONFIG_DEFAULTS,
@@ -48,6 +51,7 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.sampling import (
     FixedStochasticSchedule,
     SamplingSchedule,
 )
+from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PIPELINE_REGISTRY, AutoPipeline
 from tensorrt_llm.visual_gen.args import VisualGenArgs
@@ -848,6 +852,32 @@ def test_domain_parameters_take_one_value_or_one_per_row():
             validate(domain_name=domain_name)
 
 
+def test_output_takes_the_video_the_rollout_decoded():
+    """A video decoded during the rollout travels on the request's prepared record, and
+    output assembly returns it as is instead of decoding the latents again."""
+    pipe = Cosmos3OmniMoTPipeline.__new__(Cosmos3OmniMoTPipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.decode_latents = Mock(side_effect=AssertionError("the latents were decoded again"))
+    pipe.safety_checker = None
+    video = torch.zeros(1, 5, 4, 4, 3, dtype=torch.uint8)
+    timer = CudaPhaseTimer()
+    timer.mark_pre_start()
+    timer.mark_denoise_start()
+    out = pipe._decode_request_output(
+        SimpleNamespace(is_t2i=False, frame_rate=24.0, do_action=False),
+        _PreparedLatents(decoded_video=video),
+        latents=torch.empty(0),
+        audio_latents=None,
+        action_latents=None,
+        do_audio=False,
+        use_guardrails=False,
+        pipeline_start=0.0,
+        timer=timer,
+    )
+    assert out.video is video
+    pipe.decode_latents.assert_not_called()
+
+
 def test_chunk_noise_seeds_wrap_at_64_bits(monkeypatch):
     """A chunk's noise is seeded with the request's seed plus the chunk's first frame,
     in unsigned 64-bit arithmetic: a seed at the top of the range wraps instead of
@@ -886,6 +916,12 @@ def test_advertised_inputs_are_the_ones_the_rollout_takes():
     # sets no mode is the prompt-only rollout.
     assert specs["action_mode"].requires_tensor_output is True
     assert specs["action_mode"].default is None
+    # The action inputs describe the Sim request, not the family's policy modes.
+    for key in ("action", "raw_action_dim", "action_chunk_size"):
+        description = specs[key].description
+        assert description != family[key].description
+        assert "policy" not in description and "inverse" not in description, key
+    assert "normalized" in specs["action"].description
 
     def validate(**fields):
         validate_visual_gen_params(
@@ -1008,13 +1044,24 @@ def test_request_without_actions_takes_an_embodiment(monkeypatch):
     assert resolve() == ("agibotworld", 15, None)
     assert resolve(domain_name="abc_yam") == ("abc_yam", 16, None)
     assert resolve(domain_id=2) == ("camera_pose", 2, None)
+    # An embodiment per action row needs action rows: without them it would silently
+    # become the first row's embodiment.
+    for per_row in ({"domain_name": ["agibotworld", "abc_yam"]}, {"domain_id": [15, 16]}):
+        with pytest.raises(ValueError, match="per action row only with an action trajectory"):
+            resolve(**per_row)
 
     prepared = SimpleNamespace(action_domain_id=None)
     monkeypatch.setattr(
         Cosmos3OmniMoTPipeline, "_prepare_request_latents", lambda self, request, **kw: prepared
     )
-    request = SimpleNamespace(action_row_domain_ids=None, domain_name="abc_yam", domain_id=16)
+    request = SimpleNamespace(
+        do_action=False, action_row_domain_ids=None, domain_name="abc_yam", domain_id=16
+    )
     assert pipe._prepare_request_latents(request).action_domain_id == 16
+    assert pipe._prepare_request_latents(request, action=None).action_domain_id == 16
+    # Action rows without forward dynamics would not be used: refused, not dropped.
+    with pytest.raises(ValueError, match="action rows without an action mode"):
+        pipe._prepare_request_latents(request, action=[[0.0] * 59] * 4)
     # A request with an action stream keeps the id the generic preparation resolved.
     prepared.action_domain_id = 2
     assert pipe._prepare_request_latents(request).action_domain_id == 2

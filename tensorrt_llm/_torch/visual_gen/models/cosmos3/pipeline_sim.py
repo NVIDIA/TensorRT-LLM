@@ -295,7 +295,6 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         # Finished chunks are decoded as they complete; on a second GPU, when the
         # serving config names one, with its own VAE instance and stream.
         self._decode_stream: Optional[torch.cuda.Stream] = None
-        self._decoded_video: Optional[torch.Tensor] = None
         # The checkpoint's denoising schedule on the device and the request schedule
         # it was built for.
         self._steps: Optional[FixedStochasticSchedule] = None
@@ -333,6 +332,36 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                     "a first frame. Unset: generate from the prompt alone. A forward-dynamics "
                     "result carries the trajectory with the video, which a video container "
                     "cannot hold, so it is served as a tensor payload."
+                ),
+            }
+        )
+        specs["action"] = specs["action"].model_copy(
+            update={
+                "description": (
+                    "Action trajectory [T, D] for forward_dynamics: T rows of D values, "
+                    "already in the checkpoint's normalized action space, D the width the "
+                    "checkpoint's embodiment table declares for the request's embodiment. "
+                    "Each latent frame after the first takes the checkpoint's "
+                    "action_tokens_per_frame rows; rows after the last whole group are "
+                    "not used."
+                ),
+            }
+        )
+        specs["raw_action_dim"] = specs["raw_action_dim"].model_copy(
+            update={
+                "description": (
+                    "Values per action row. Filled in from the checkpoint's embodiment "
+                    "table when omitted; a value that disagrees with the table is refused."
+                ),
+            }
+        )
+        specs["action_chunk_size"] = specs["action_chunk_size"].model_copy(
+            update={
+                "description": (
+                    "Action rows the request uses: a longer trajectory is cut to it, a "
+                    "shorter one is padded by repeating its last row. Omitted: the "
+                    "embodiment preset's size, not the trajectory's length, so set it to "
+                    "the rows sent."
                 ),
             }
         )
@@ -470,6 +499,12 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 "Cosmos3 Sim takes the embodiment of each action row as domain_name or "
                 "as domain_id, not both."
             )
+        if mode is None and per_row:
+            raise ValueError(
+                "Cosmos3 Sim takes an embodiment per action row only with an action "
+                f"trajectory: set action_mode={ACTION_MODE_FORWARD_DYNAMICS!r} and give the "
+                "first frame, or name one embodiment."
+            )
         domain_id, row_ids = split_row_domain_ids(domain_id)
         if isinstance(domain_name, (list, tuple)):
             row_ids = self.sim.row_domain_ids(domain_name)
@@ -574,6 +609,12 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         return latents, velocity_mask, condition
 
     def _prepare_request_latents(self, request, **kwargs):
+        if not request.do_action and kwargs.get("action") is not None:
+            raise ValueError(
+                "Cosmos3 Sim got action rows without an action mode, so they would not be "
+                f"used: set action_mode={ACTION_MODE_FORWARD_DYNAMICS!r} and give the first "
+                "frame."
+            )
         prepared = super()._prepare_request_latents(request, **kwargs)
         prepared.action_row_domain_ids = request.action_row_domain_ids
         if prepared.action_domain_id is None:
@@ -1185,7 +1226,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             if decode_error is not None:
                 raise decode_error
             if decoder is not None:
-                self._decoded_video = decoder.finish()
+                prepared.decoded_video = decoder.finish()
             self._warmed_frame_sizes.add(frame_size)
         finally:
             try:
@@ -1213,7 +1254,6 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         """Decode finished chunks during the rollout when this rank decodes alone and
         the VAE is the native streaming decoder; otherwise the usual decode after the
         rollout applies."""
-        self._decoded_video = None
         if not self._streams_decode():
             return None
         if self._decode_device is not None and self._decode_stream is None:
@@ -1235,13 +1275,6 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             and hasattr(self.vae, "decode_stream_step")
             and not self.offloader.stages()
         )
-
-    def _decode_latents(self, latents):
-        video = self._decoded_video
-        if video is None:
-            return super()._decode_latents(latents)
-        self._decoded_video = None
-        return video
 
     def _scale_latents_for_decode(self, latents):
         """Latents as ``self.vae.decode`` takes them: unchanged when the VAE applies the

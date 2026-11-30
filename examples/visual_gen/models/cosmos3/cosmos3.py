@@ -77,26 +77,49 @@ def _load_transfer_controls(extra_params: dict[str, Any]) -> None:
 def _action_extra_params(path: str) -> dict[str, Any]:
     """Read an ``--action_json`` file into ``extra_params`` entries.
 
-    The file holds the trajectory (or state) itself, or an object
-    ``{"action": [T, D], "domain_names": [T]}`` that also names the embodiment
-    of each action row; other keys of the object are ignored. The names are
-    passed on as a ``domain_name`` list, which the pipeline resolves against
-    the checkpoint's embodiment table.
+    The file holds one of:
+
+    - the trajectory (or state) itself;
+    - an object ``{"action": [T, D], "domain_names": [T]}`` that also names the
+      embodiment of each action row;
+    - the action file this script writes (``--action_output_path``): the rows
+      under ``data``, the embodiment under ``domain_name`` / ``domain_id``.
+
+    Per-row names go out as a ``domain_name`` list, which the pipeline resolves
+    against the checkpoint's embodiment table; a ``domain_name`` and a ``domain_id``
+    the file gives are both kept, for the pipeline to check against each other. Other
+    keys of the object are ignored.
     """
     with open(path, encoding="utf-8") as f:
         payload = json.load(f)
     if not isinstance(payload, dict):
         return {"action": payload}
-    if "action" not in payload:
+    rows_key = next((key for key in ("action", "data") if key in payload), None)
+    if rows_key is None:
         raise ValueError(
-            f"--action_json {path!r} holds an object without an 'action' key "
+            f"--action_json {path!r} holds an object without an 'action' or 'data' key "
             f"(keys: {sorted(payload)})."
         )
-    extra_params = {"action": payload["action"]}
-    names = payload.get("domain_names")
+    extra_params = {"action": payload[rows_key]}
+    names = payload.get("domain_names") or payload.get("domain_name")
     if names:
         extra_params["domain_name"] = names
+    if payload.get("domain_id") is not None:
+        extra_params["domain_id"] = payload["domain_id"]
     return extra_params
+
+
+def _apply_action_json(extra_params: dict[str, Any], path: str) -> None:
+    """Put an ``--action_json`` file's entries into ``extra_params``.
+
+    An embodiment the file names replaces the command line's ``domain_name`` and
+    ``domain_id`` together, so the request never mixes the two sources.
+    """
+    from_file = _action_extra_params(path)
+    if "domain_name" in from_file or "domain_id" in from_file:
+        extra_params.pop("domain_name", None)
+        extra_params.pop("domain_id", None)
+    extra_params.update(from_file)
 
 
 def _json_object(text: str) -> dict[str, Any]:
@@ -445,7 +468,8 @@ def main():
             "JSON file with an action trajectory [T, D] for forward_dynamics, "
             "or current model-space state [D]/[1, D] for a state-conditioned policy. "
             'For Cosmos3-Nano-Sim-Bimanual it may be an object {"action": [T, D], '
-            '"domain_names": [T]}; the name per action row replaces --domain_name'
+            '"domain_names": [T]}; the name per action row replaces --domain_name. '
+            "An action file this script wrote is read back too"
         ),
     )
     parser.add_argument(
@@ -580,7 +604,7 @@ def main():
     if args.view_point is not None:
         params.extra_params["view_point"] = args.view_point
     if args.action_json is not None:
-        params.extra_params.update(_action_extra_params(args.action_json))
+        _apply_action_json(params.extra_params, args.action_json)
     if args.video_path is not None:
         params.video_reference = [MediaRef(content=args.video_path, format="path")]
     if args.extra_params:
