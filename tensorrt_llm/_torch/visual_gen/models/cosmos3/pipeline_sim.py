@@ -240,6 +240,49 @@ class _ChunkDecoder:
         return video
 
 
+class _ChunkOutput:
+    """Where a rollout's chunks go as they finish: to the chunk decoder, into the
+    request's latents for a decode after the rollout, or nowhere on a rank that decodes
+    nothing. A failed decode is held until ``finish`` when other ranks run the rollout
+    (see ``Cosmos3SimPipeline._decode_failure``); the chunks after it are not decoded."""
+
+    def __init__(self, pipe: "Cosmos3SimPipeline", latents: torch.Tensor) -> None:
+        self.latents = latents
+        self.failure = pipe._decode_failure
+        self.decoder: Optional[_ChunkDecoder] = None
+        self.error: Optional[Exception] = None
+        try:
+            self.decoder = pipe._start_chunk_decode(latents)
+        except Exception as error:
+            self.error = self.failure(error)
+        # Only a decode after the rollout reads the request's latents.
+        self.keep_latents = (
+            self.decoder is None
+            and self.error is None
+            and (pipe.rank == 0 or pipe._parallel_vae_enabled)
+        )
+
+    def put(self, f0: int, f1: int, chunk: torch.Tensor) -> None:
+        if self.keep_latents:
+            self.latents[:, :, f0:f1] = chunk
+        elif self.decoder is not None and self.error is None:
+            try:
+                self.decoder.submit(chunk)
+            except Exception as error:
+                self.error = self.failure(error)
+
+    def finish(self) -> Optional[torch.Tensor]:
+        """The decoded video, ``None`` when nothing was decoded during the rollout;
+        raises a held decode failure."""
+        if self.error is not None:
+            raise self.error
+        return None if self.decoder is None else self.decoder.finish()
+
+    def close(self) -> None:
+        if self.decoder is not None:
+            self.decoder.close()
+
+
 @dataclass
 class _SimRollout:
     """One open rollout: the request, the opened K/V cache and what every chunk needs."""
@@ -482,39 +525,9 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 "Cosmos3 Sim takes a first frame together with an action trajectory: set "
                 f"action_mode={ACTION_MODE_FORWARD_DYNAMICS!r}."
             )
-        per_row = isinstance(domain_name, (list, tuple)) or isinstance(domain_id, (list, tuple))
-        if per_row and domain_name is not None and domain_id is not None:
-            raise ValueError(
-                "Cosmos3 Sim takes the embodiment of each action row as domain_name or "
-                "as domain_id, not both."
-            )
-        if mode is None and per_row:
-            raise ValueError(
-                "Cosmos3 Sim takes an embodiment per action row only with an action "
-                f"trajectory: set action_mode={ACTION_MODE_FORWARD_DYNAMICS!r} and give the "
-                "first frame, or name one embodiment."
-            )
-        domain_id, row_ids = split_row_domain_ids(domain_id)
-        if isinstance(domain_name, (list, tuple)):
-            row_ids = self.sim.row_domain_ids(domain_name)
-            domain_name, domain_id = domain_name[0], row_ids[0]
-        # Every request has an embodiment: without an action stream its null action
-        # rows are still projected with that embodiment's weights.
-        domain_name, domain_id, action_dim = self.sim.resolve_embodiment(
-            domain_name, domain_id, raw_action_dim
+        domain_name, domain_id, raw_action_dim, row_ids = self._resolve_embodiment(
+            mode, domain_name, domain_id, raw_action_dim
         )
-        if mode is not None:
-            raw_action_dim = action_dim
-            if row_ids is not None:
-                for d in set(row_ids):
-                    self.sim.resolve_embodiment(None, d, raw_action_dim)
-        # Ids the checkpoint does not list pass through; each must still name one of the
-        # model's embodiment projections, checked before any input is decoded.
-        num_domains = getattr(self.transformer, "num_embodiment_domains", None)
-        ids = set(row_ids) if row_ids is not None else {domain_id}
-        bad = sorted(d for d in ids if d is not None and not 0 <= int(d) < (num_domains or 0))
-        if num_domains is not None and bad:
-            raise ValueError(f"Cosmos3 Sim domain_id must be in [0, {num_domains}), got {bad}.")
         resolved = super()._resolve_request(
             action_mode=action_mode,
             domain_name=domain_name,
@@ -542,6 +555,53 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         height, width = (resolved.height, resolved.width) if None in content else content
         self.check_envelope(height, width, resolved.num_frames)
         return resolved
+
+    def _resolve_embodiment(
+        self,
+        mode: Optional[str],
+        domain_name: str | list[str] | None,
+        domain_id: int | list[int] | None,
+        raw_action_dim: Optional[int],
+    ) -> tuple[Optional[str], Optional[int], Optional[int], Optional[tuple[int, ...]]]:
+        """A request's embodiment from the checkpoint's table: ``(domain_name,
+        domain_id, raw_action_dim, row_ids)``. One name or id names the request's
+        embodiment; a list in either names each action row's (``row_ids``), and the
+        first row's is the request's. A request without an action stream still has one:
+        its null action rows are projected with that embodiment's weights."""
+        per_row = isinstance(domain_name, (list, tuple)) or isinstance(domain_id, (list, tuple))
+        if per_row and domain_name is not None and domain_id is not None:
+            raise ValueError(
+                "Cosmos3 Sim takes the embodiment of each action row as domain_name or "
+                "as domain_id, not both."
+            )
+        if mode is None and per_row:
+            raise ValueError(
+                "Cosmos3 Sim takes an embodiment per action row only with an action "
+                f"trajectory: set action_mode={ACTION_MODE_FORWARD_DYNAMICS!r} and give the "
+                "first frame, or name one embodiment."
+            )
+        domain_id, row_ids = split_row_domain_ids(domain_id)
+        if isinstance(domain_name, (list, tuple)):
+            row_ids = self.sim.row_domain_ids(domain_name)
+            domain_name, domain_id = domain_name[0], row_ids[0]
+        domain_name, domain_id, action_dim = self.sim.resolve_embodiment(
+            domain_name, domain_id, raw_action_dim
+        )
+        ids = {domain_id} if row_ids is None else set(row_ids)
+        if mode is not None:
+            raw_action_dim = action_dim
+            if row_ids is not None:
+                # Rows of one request share the action width.
+                for d in ids:
+                    self.sim.resolve_embodiment(None, d, raw_action_dim)
+        # Ids the checkpoint does not list pass through; each must still name one of the
+        # model's embodiment projections, checked before any input is decoded.
+        num_domains = getattr(self.transformer, "num_embodiment_domains", None)
+        if num_domains is not None:
+            bad = sorted(d for d in ids if d is not None and not 0 <= int(d) < num_domains)
+            if bad:
+                raise ValueError(f"Cosmos3 Sim domain_id must be in [0, {num_domains}), got {bad}.")
+        return domain_name, domain_id, raw_action_dim, row_ids
 
     @nvtx_range("_tokenize_request_prompts", color="blue")
     def _tokenize_request_prompts(
@@ -756,32 +816,8 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         super()._run_warmup_pass(shapes, steps)
 
     def _size_pool(self, shapes, steps) -> None:
-        fraction, device = self._kv_fraction, self.device
-        try:
-            builds = self._measuring_pool_builds
-            super()._run_warmup_pass(shapes, steps)
-            if self._measuring_pool_builds - builds > 1:
-                # A later shape outgrew the pool and dropped the graphs captured before
-                # it: capture them again, so the measured pass replays every shape.
-                super()._run_warmup_pass(shapes, steps)
-            torch.cuda.synchronize(device)
-            torch.cuda.empty_cache()
-            torch.cuda.reset_peak_memory_stats(device)
-            super()._run_warmup_pass(shapes, steps)
-            if self.world_size > 1:
-                dist.barrier()  # every rank's warm requests are done, decode included
-            torch.cuda.synchronize(device)
-            stats = torch.cuda.memory_stats(device)
-            free, total = torch.cuda.mem_get_info(device)
-            measuring_pool = self._kv_cache.pool_bytes if self._kv_cache is not None else 0
-            if self.world_size > 1:
-                dist.barrier()  # every rank has read its GPU before any rank frees memory
-        except BaseException:
-            self._pool_tokens = None
-            raise
-        finally:
-            self._shutdown_kv_cache()
-            torch.cuda.empty_cache()
+        fraction = self._kv_fraction
+        stats, free, total, measuring_pool = self._measure_warmup_peak(shapes, steps)
         # What torch took from the driver at its peak, plus what is on the device and is
         # neither torch's nor the measuring pool: every byte counted once.
         torch_peak = stats["reserved_bytes.all.peak"]
@@ -812,6 +848,38 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 f"{stats['allocated_bytes.all.peak'] / gib:.2f}, other "
                 f"{outside_torch / gib:.2f}), fraction {fraction}."
             )
+
+    def _measure_warmup_peak(self, shapes, steps) -> tuple[dict, int, int, int]:
+        """Run the warmup requests until every shape replays, then once more measured:
+        ``(torch memory stats, free bytes, total bytes, measuring pool bytes)`` of this
+        GPU. The measuring pool is released afterwards."""
+        device = self.device
+        try:
+            builds = self._measuring_pool_builds
+            super()._run_warmup_pass(shapes, steps)
+            if self._measuring_pool_builds - builds > 1:
+                # A later shape outgrew the pool and dropped the graphs captured before
+                # it: capture them again, so the measured pass replays every shape.
+                super()._run_warmup_pass(shapes, steps)
+            torch.cuda.synchronize(device)
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats(device)
+            super()._run_warmup_pass(shapes, steps)
+            if self.world_size > 1:
+                dist.barrier()  # every rank's warm requests are done, decode included
+            torch.cuda.synchronize(device)
+            stats = torch.cuda.memory_stats(device)
+            free, total = torch.cuda.mem_get_info(device)
+            measuring_pool = self._kv_cache.pool_bytes if self._kv_cache is not None else 0
+            if self.world_size > 1:
+                dist.barrier()  # every rank has read its GPU before any rank frees memory
+        except BaseException:
+            self._pool_tokens = None
+            raise
+        finally:
+            self._shutdown_kv_cache()
+            torch.cuda.empty_cache()
+        return stats, free, total, measuring_pool
 
     def _settle_pool_tokens(self, pool_tokens: int) -> None:
         """Every rank serves from the smallest pool any rank measured, so all ranks
@@ -1157,18 +1225,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         num_latent_frames = latents.shape[2]
         s = self.vae_scale_factor_spatial
         frame_size = (request.height, request.width, latents.shape[3] * s, latents.shape[4] * s)
-        if (
-            not self._is_warmup
-            and self._warmed_frame_sizes
-            and frame_size not in self._warmed_frame_sizes
-            and self.rank == 0
-        ):
-            logger.warning(
-                f"Cosmos3 Sim: {frame_size[3]}x{frame_size[2]} frames on a "
-                f"{frame_size[1]}x{frame_size[0]} canvas were not warmed up. This request "
-                "runs their first-use work (graph capture, kernel compilation); list the "
-                "first-frame size under compilation_config.resolutions."
-            )
+        self._report_unwarmed(frame_size)
         A = sim.action_tokens_per_frame
         self.transformer.reset_cache()
         action_hidden = prepared.action_hidden
@@ -1178,43 +1235,40 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         ro = self._rollout_begin(
             request, prepared, cond_ids=cond_ids, seed=generator.initial_seed()
         )
-        decoder = None
-        decode_error: Optional[Exception] = None
+        output = None
         try:
-            try:
-                decoder = self._start_chunk_decode(latents)
-            except Exception as error:
-                decode_error = self._decode_failure(error)
-            # Only a decode after the rollout reads the request's latents.
-            decodes_afterwards = (
-                decoder is None
-                and decode_error is None
-                and (self.rank == 0 or self._parallel_vae_enabled)
-            )
+            output = _ChunkOutput(self, latents)
             for f0, f1 in sim.chunk_ranges(num_latent_frames):
                 x = self._rollout_chunk(
                     ro, f0, f1, action_hidden[:, f0 * A : f1 * A], commit=f1 < num_latent_frames
                 )
-                if decoder is not None:
-                    if decode_error is None:
-                        try:
-                            decoder.submit(x)
-                        except Exception as error:
-                            decode_error = self._decode_failure(error)
-                elif decodes_afterwards:
-                    latents[:, :, f0:f1] = x
-            if decode_error is not None:
-                raise decode_error
-            if decoder is not None:
-                prepared.decoded_video = decoder.finish()
+                output.put(f0, f1, x)
+            prepared.decoded_video = output.finish()
             self._warmed_frame_sizes.add(frame_size)
         finally:
             try:
-                if decoder is not None:
-                    decoder.close()
+                if output is not None:
+                    output.close()
             finally:
                 ro.kv_cache.close()
         return latents, None, prepared.action_latents, False
+
+    def _report_unwarmed(self, frame_size: tuple[int, int, int, int]) -> None:
+        """Warn once per request, after warmup, about a frame size warmup did not run:
+        ``(canvas height, canvas width, frame height, frame width)`` in pixels."""
+        if (
+            self._is_warmup
+            or not self._warmed_frame_sizes
+            or frame_size in self._warmed_frame_sizes
+            or self.rank != 0
+        ):
+            return
+        logger.warning(
+            f"Cosmos3 Sim: {frame_size[3]}x{frame_size[2]} frames on a "
+            f"{frame_size[1]}x{frame_size[0]} canvas were not warmed up. This request "
+            "runs their first-use work (graph capture, kernel compilation); list the "
+            "first-frame size under compilation_config.resolutions."
+        )
 
     # ------------------------------------------------------------------ chunk VAE decode
 

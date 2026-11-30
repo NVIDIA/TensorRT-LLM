@@ -623,21 +623,11 @@ def chunk_noise(model, seed, f0, f1):
     return generator, randn_tensor(shape, generator=generator, device=DEVICE, dtype=DTYPE)
 
 
-def run_request(
-    pipe,
-    num_latent_frames,
-    seed,
-    conditioned_first_frame=False,
-    text_len=TEXT_LEN,
-    generic_preparation=None,
-):
-    """One request through the Sim request preparation and the chunk loop of ``pipe``;
-    the K/V pool stays resident for the next one. The generic preparation (decoding and
-    encoding the inputs) is replaced by the latents built here, handed over by
-    ``generic_preparation(prepared)`` when given. Returns the denoised latents, the latents the request arrived with
-    and a record of the request: the noise its chunks started from, laid out as the
-    clip, the K/V cache's state after the rollout and the video the pipeline decodes
-    when it has a VAE."""
+def request_case(pipe, num_latent_frames, seed, conditioned_first_frame=False):
+    """A request as the Sim preparation receives it, without decoding inputs: the
+    resolved request, the generic preparation's result (the latents, the action rows and,
+    with ``conditioned_first_frame``, the given frame) and the seeded generator. Also
+    returns the latents the request arrives with."""
     model = pipe.transformer
     generator, latents, actions = request_inputs(model, num_latent_frames, seed)
     prepared = _PreparedLatents(
@@ -674,7 +664,28 @@ def run_request(
         domain_id=REQUEST_DOMAIN,
         domain_name=None,
     )
-    built = prepared
+    return request, prepared, generator, latents
+
+
+def run_request(
+    pipe,
+    num_latent_frames,
+    seed,
+    conditioned_first_frame=False,
+    text_len=TEXT_LEN,
+    generic_preparation=None,
+):
+    """One request through the Sim request preparation and the chunk loop of ``pipe``;
+    the K/V pool stays resident for the next one. The generic preparation is replaced
+    by ``request_case``'s result, handed over by ``generic_preparation(prepared)`` when
+    given. Returns the chunks the rollout produced, joined, the latents the request
+    arrived with and a record of the request: the noise its chunks started from, laid
+    out as the clip, the K/V cache's state after the rollout and the video the pipeline
+    decodes when it has a VAE."""
+    model = pipe.transformer
+    request, built, generator, latents = request_case(
+        pipe, num_latent_frames, seed, conditioned_first_frame
+    )
     handover = generic_preparation or (lambda prepared: prepared)
     with patch.object(
         Cosmos3OmniMoTPipeline,
@@ -684,42 +695,38 @@ def run_request(
         prepared = pipe._prepare_request_latents(request)
     # The Sim pipeline tokenizes without padding.
     text_ids, text_mask = (t[:, :text_len] for t in prompt(text_len))
-    # The chunks as the rollout produces them: the request's latents, whether or not the
-    # pipeline keeps them.
+    # The chunks as the rollout produces them, whether or not the pipeline keeps them.
     chunks = []
-    rollout_chunk = pipe._rollout_chunk
 
-    def recording_chunk(*args, **kwargs):
+    def recording_chunk(*args, rollout_chunk=pipe._rollout_chunk, **kwargs):
         chunks.append(rollout_chunk(*args, **kwargs))
         return chunks[-1]
 
-    pipe._rollout_chunk = recording_chunk
-    try:
-        with torch.inference_mode():
-            returned, audio, actions_out, do_audio = pipe._denoise_request(
-                request,
-                prepared,
-                cond_ids=text_ids,
-                cond_mask=text_mask,
-                uncond_ids=text_ids,
-                uncond_mask=text_mask,
-                generator=generator,
-                timer=CudaPhaseTimer(),
-            )
-            streamed = prepared.decoded_video is not None
-            if streamed:
-                video = prepared.decoded_video
-            else:
-                video = None if pipe.vae is None else pipe._decode_latents(returned)
-            out = torch.cat(chunks, dim=2)
-    finally:
-        pipe._rollout_chunk = rollout_chunk
+    with patch.object(pipe, "_rollout_chunk", recording_chunk), torch.inference_mode():
+        returned, audio, actions_out, do_audio = pipe._denoise_request(
+            request,
+            prepared,
+            cond_ids=text_ids,
+            cond_mask=text_mask,
+            uncond_ids=text_ids,
+            uncond_mask=text_mask,
+            generator=generator,
+            timer=CudaPhaseTimer(),
+        )
+        streamed = prepared.decoded_video is not None
+        if streamed:
+            video = prepared.decoded_video
+        else:
+            video = None if pipe.vae is None else pipe._decode_latents(returned)
+        out = torch.cat(chunks, dim=2)
     torch.cuda.synchronize()
     assert audio is None and do_audio is False and actions_out is prepared.action_latents
-    # A decode after the rollout reads the returned latents; chunks decoded as they
+    # A decode after the rollout reads the returned latents. Chunks decoded as they
     # finish are not copied there as well, and a rank that decodes nothing keeps none.
-    keeps_latents = not streamed and pipe.rank == 0
-    assert torch.equal(returned, out) if keeps_latents else torch.isnan(returned).all()
+    if not streamed and pipe.rank == 0:
+        assert torch.equal(returned, out)
+    else:
+        assert torch.isnan(returned).all()
     cache = pipe._kv_cache
     assert cache.pool_tokens == pipe._pool_tokens
     chunks = pipe.sim.chunk_ranges(num_latent_frames)

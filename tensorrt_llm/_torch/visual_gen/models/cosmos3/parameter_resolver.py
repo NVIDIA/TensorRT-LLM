@@ -486,23 +486,24 @@ def _rollout_keys(path: str, *files: str) -> tuple[str, ...]:
     )
 
 
-def _resolve_rollout(
-    files: CheckpointFiles, resolved: dict[str, Resolved], fixed_sigmas: Any
-) -> Optional[Cosmos3RolloutSettings]:
-    """The settings of a checkpoint whose ``transformer/config.json`` carries the
-    rollout block, each recorded in ``resolved`` under ``rollout.*``; ``None`` for
-    any other checkpoint."""
-    if files.value(f"{TRANSFORMER_FILE}:{SIM_CONFIG_KEY}") is None:
-        return None
+class _RolloutFields:
+    """Reads the rollout settings of one checkpoint: each value from the first of its
+    keys that the checkpoint declares, recorded in ``resolved`` under its name with the
+    file it came from."""
+
+    def __init__(self, files: CheckpointFiles, resolved: dict[str, Resolved]) -> None:
+        self.files = files
+        self.resolved = resolved
 
     def read(
+        self,
         name: str,
         *keys: str,
         conflict: Conflict = Conflict.WARN,
         nullable: bool = False,
         required: bool = True,
     ) -> Any:
-        r = files.read(name, *keys, conflict=conflict, nullable=nullable)
+        r = self.files.read(name, *keys, conflict=conflict, nullable=nullable)
         if r is None:
             if required:
                 raise ValueError(
@@ -510,137 +511,106 @@ def _resolve_rollout(
                     f"{', '.join(keys)}."
                 )
             return None
-        resolved[name] = r
+        self.resolved[name] = r
         return r.value
 
-    if not fixed_sigmas:
-        raise ValueError(
-            "Cosmos3 config: a Sim checkpoint needs its fixed denoising schedule, "
-            "fixed_step_sampler_config.t_list; none is declared, or it is empty."
-        )
-    conditioning = (TRANSFORMER_FILE, CHECKPOINT_FILE)
-    text_cache = read(
-        "rollout.text_cache_max_len", *_rollout_keys("text_cache_max_len", *_ROLLOUT_FILES)
-    )
-    action_rows = read(
-        "rollout.action_tokens_per_frame",
-        *_rollout_keys("conditioning.action_tokens_per_frame", *conditioning),
-        conflict=Conflict.ERROR,
-    )
-    declared = read(
-        "rollout.embodiments", *_rollout_keys("conditioning.embodiments", *conditioning)
-    )
-    default_embodiment = read(
-        "rollout.default_embodiment",
-        *_rollout_keys("conditioning.default_embodiment", *conditioning),
-    )
-    resolution = read(
-        "rollout.resolution", f"{CONFIG_FILE}:model.config.resolution", required=False
-    )
-    input_action_dim = read(
-        "rollout.input_action_dim",
-        *_rollout_keys("conditioning.input_contract.action_dim", *conditioning),
-        required=False,
-    )
-    chunk_frames = read(
+    def where(self, name: str) -> str:
+        return self.resolved[name].where
+
+    def whole(self, name: str, value: Any, *, minimum: int) -> int:
+        return _whole_number(value, name, self.where(name), minimum=minimum)
+
+
+def _rollout_chunking(fields: _RolloutFields) -> int:
+    """Frames per chunk after frame 0. A declared partition must be the reference
+    rollout's ``[1, C]``; an absent one is recorded as that."""
+    chunk_frames = fields.read(
         "rollout.chunk_frames",
         *_rollout_keys("chunk_size", *_ROLLOUT_FILES),
         f"{CONFIG_FILE}:model.config.teacher_forcing_frames_per_chunk",
         conflict=Conflict.ERROR,
     )
-    partition = read(
+    chunk_frames = fields.whole("rollout.chunk_frames", chunk_frames, minimum=1)
+    partition = fields.read(
         "rollout.chunk_partition",
         *_rollout_keys("chunk_partition", CHECKPOINT_FILE, TRANSFORMER_FILE),
         required=False,
     )
-    causal = read(
-        "rollout.video_temporal_causal",
-        f"{CONFIG_FILE}:model.config.video_temporal_causal",
-        *_rollout_keys("video_temporal_causal", *_ROLLOUT_FILES),
-        conflict=Conflict.ERROR,
-    )
-    sinks = read(
+    # The reference rollout cuts chunks [1, C, C, ...] and reads no partition from
+    # the checkpoint; a declared one must agree with that.
+    reference = (1, chunk_frames)
+    if partition is None:
+        fields.resolved["rollout.chunk_partition"] = Resolved(
+            reference, DEFAULT, "reference rollout"
+        )
+    elif (
+        not isinstance(partition, (list, tuple))
+        or tuple(fields.whole("rollout.chunk_partition", n, minimum=1) for n in partition)
+        != reference
+    ):
+        raise ValueError(
+            f"Cosmos3 config: rollout.chunk_partition {partition!r} from "
+            f"{fields.where('rollout.chunk_partition')} differs from the reference "
+            f"rollout's [1, {chunk_frames}, ...]."
+        )
+    return chunk_frames
+
+
+def _rollout_window(fields: _RolloutFields) -> tuple[Optional[int], int]:
+    """``(inference_size, sink_frames)``: the frames a frame attends to, counting the
+    sinks and itself (``None``: full history), and the leading frames that stay visible."""
+    sinks = fields.read(
         "rollout.sink_frames",
         f"{CONFIG_FILE}:model.config.attention_sink_size",
         *_rollout_keys("sink_frames", *_ROLLOUT_FILES),
     )
-    # The training config's size and the block's window are the same quantity: the
-    # frames a frame attends to, counting the sinks and the frame itself. A null in
-    # either one is full history.
-    size = read(
+    # The training config's size and the block's window are the same quantity. A null
+    # in either one is full history.
+    size = fields.read(
         "rollout.inference_size",
         f"{CONFIG_FILE}:model.config.kv_cache_inference_size",
         nullable=True,
         required=False,
     )
-    if "rollout.inference_size" not in resolved:
-        window = read(
+    if "rollout.inference_size" not in fields.resolved:
+        size = fields.read(
             "rollout.window_frames",
             *_rollout_keys("window_frames", *_ROLLOUT_FILES),
             nullable=True,
             required=False,
         )
-        if "rollout.window_frames" not in resolved:
+        if "rollout.window_frames" not in fields.resolved:
             raise ValueError(
                 "Cosmos3 config: cannot resolve rollout.inference_size; the checkpoint "
                 "declares neither kv_cache_inference_size nor window_frames."
             )
-        size = window
-        resolved["rollout.inference_size"] = Resolved(
-            size, CHECKPOINT, resolved["rollout.window_frames"].where
+        fields.resolved["rollout.inference_size"] = Resolved(
+            size, CHECKPOINT, fields.where("rollout.window_frames")
         )
-
-    def where(name: str) -> str:
-        return resolved[name].where
-
-    if causal is not True:
-        raise ValueError(
-            "Cosmos3 config: a Sim checkpoint must declare video_temporal_causal true; "
-            f"this one declares {causal!r} ({where('rollout.video_temporal_causal')})."
-        )
-    chunk_frames, text_cache, action_rows = (
-        _whole_number(value, name, where(name), minimum=1)
-        for name, value in (
-            ("rollout.chunk_frames", chunk_frames),
-            ("rollout.text_cache_max_len", text_cache),
-            ("rollout.action_tokens_per_frame", action_rows),
-        )
-    )
-    sinks = _whole_number(sinks, "rollout.sink_frames", where("rollout.sink_frames"), minimum=0)
+    sinks = fields.whole("rollout.sink_frames", sinks, minimum=0)
     if size is not None:
-        size = _whole_number(
-            size, "rollout.inference_size", where("rollout.inference_size"), minimum=1
-        )
-    # A request carries one action row per pixel frame after the first, and the rotary
-    # positions place a frame's rows on the pixel frames that lead into it.
-    compression = resolved["vae.temporal_compression"]
-    if int(action_rows) != int(compression.value):
-        raise ValueError(
-            f"Cosmos3 config: rollout.action_tokens_per_frame is {action_rows} "
-            f"({resolved['rollout.action_tokens_per_frame'].where}) but the VAE packs "
-            f"{compression.value} pixel frames into a latent frame ({compression.source}); "
-            "the two must be equal."
-        )
-    # The reference rollout cuts chunks [1, C, C, ...] and reads no partition from
-    # the checkpoint; a declared one must agree with that.
-    reference = (1, chunk_frames)
-    if partition is None:
-        resolved["rollout.chunk_partition"] = Resolved(reference, DEFAULT, "reference rollout")
-    elif (
-        not isinstance(partition, (list, tuple))
-        or tuple(
-            _whole_number(n, "rollout.chunk_partition", where("rollout.chunk_partition"), minimum=1)
-            for n in partition
-        )
-        != reference
-    ):
-        raise ValueError(
-            f"Cosmos3 config: rollout.chunk_partition {partition!r} from "
-            f"{resolved['rollout.chunk_partition'].where} differs from the reference "
-            f"rollout's [1, {chunk_frames}, ...]."
-        )
+        size = fields.whole("rollout.inference_size", size, minimum=1)
     _check_window(size, sinks)
+    return size, sinks
 
+
+def _rollout_embodiments(fields: _RolloutFields) -> tuple[dict[str, Cosmos3Embodiment], str]:
+    """The declared embodiments by lower-case name, and the default one, which must be
+    among them and have a domain id: a request that names no embodiment is projected
+    with its weights."""
+    conditioning = (TRANSFORMER_FILE, CHECKPOINT_FILE)
+    declared = fields.read(
+        "rollout.embodiments", *_rollout_keys("conditioning.embodiments", *conditioning)
+    )
+    default = fields.read(
+        "rollout.default_embodiment",
+        *_rollout_keys("conditioning.default_embodiment", *conditioning),
+    )
+    input_action_dim = fields.read(
+        "rollout.input_action_dim",
+        *_rollout_keys("conditioning.input_contract.action_dim", *conditioning),
+        required=False,
+    )
     embodiments = {}
     for name, spec in declared.items():
         # Each embodiment names its own width, or shares the input contract's.
@@ -648,7 +618,7 @@ def _resolve_rollout(
         if width is None:
             width = spec.get("raw_action_dim", input_action_dim)
         domain_id = spec.get("domain_id")
-        source = f"{name!r} in {where('rollout.embodiments')}"
+        source = f"{name!r} in {fields.where('rollout.embodiments')}"
         embodiments[str(name).lower()] = Cosmos3Embodiment(
             domain_id=None
             if domain_id is None
@@ -657,21 +627,80 @@ def _resolve_rollout(
             if width is None
             else _whole_number(width, "embodiment action width", source, minimum=1),
         )
-    # A request that names no embodiment is projected with the default's weights, so
-    # the default must be an embodiment with a domain id.
-    default_embodiment = str(default_embodiment).lower()
-    if default_embodiment not in embodiments:
+    default = str(default).lower()
+    where = fields.where("rollout.default_embodiment")
+    if default not in embodiments:
         raise ValueError(
-            f"Cosmos3 config: rollout.default_embodiment {default_embodiment!r} "
-            f"({resolved['rollout.default_embodiment'].where}) is not one of the "
-            f"checkpoint's embodiments: {', '.join(sorted(embodiments))}."
+            f"Cosmos3 config: rollout.default_embodiment {default!r} ({where}) is not one "
+            f"of the checkpoint's embodiments: {', '.join(sorted(embodiments))}."
         )
-    if embodiments[default_embodiment].domain_id is None:
+    if embodiments[default].domain_id is None:
         raise ValueError(
-            f"Cosmos3 config: rollout.default_embodiment {default_embodiment!r} "
-            f"({resolved['rollout.default_embodiment'].where}) has no domain_id in the "
-            "checkpoint's embodiments."
+            f"Cosmos3 config: rollout.default_embodiment {default!r} ({where}) has no "
+            "domain_id in the checkpoint's embodiments."
         )
+    return embodiments, default
+
+
+def _resolve_rollout(
+    files: CheckpointFiles, resolved: dict[str, Resolved], fixed_sigmas: Any
+) -> Optional[Cosmos3RolloutSettings]:
+    """The settings of a checkpoint whose ``transformer/config.json`` carries the
+    rollout block, each recorded in ``resolved`` under ``rollout.*``; ``None`` for
+    any other checkpoint."""
+    if files.value(f"{TRANSFORMER_FILE}:{SIM_CONFIG_KEY}") is None:
+        return None
+    if not fixed_sigmas:
+        raise ValueError(
+            "Cosmos3 config: a Sim checkpoint needs its fixed denoising schedule, "
+            "fixed_step_sampler_config.t_list; none is declared, or it is empty."
+        )
+    fields = _RolloutFields(files, resolved)
+    causal = fields.read(
+        "rollout.video_temporal_causal",
+        f"{CONFIG_FILE}:model.config.video_temporal_causal",
+        *_rollout_keys("video_temporal_causal", *_ROLLOUT_FILES),
+        conflict=Conflict.ERROR,
+    )
+    if causal is not True:
+        raise ValueError(
+            "Cosmos3 config: a Sim checkpoint must declare video_temporal_causal true; "
+            f"this one declares {causal!r} ({fields.where('rollout.video_temporal_causal')})."
+        )
+    text_cache = fields.whole(
+        "rollout.text_cache_max_len",
+        fields.read(
+            "rollout.text_cache_max_len", *_rollout_keys("text_cache_max_len", *_ROLLOUT_FILES)
+        ),
+        minimum=1,
+    )
+    action_rows = fields.whole(
+        "rollout.action_tokens_per_frame",
+        fields.read(
+            "rollout.action_tokens_per_frame",
+            *_rollout_keys(
+                "conditioning.action_tokens_per_frame", TRANSFORMER_FILE, CHECKPOINT_FILE
+            ),
+            conflict=Conflict.ERROR,
+        ),
+        minimum=1,
+    )
+    # A request carries one action row per pixel frame after the first, and the rotary
+    # positions place a frame's rows on the pixel frames that lead into it.
+    compression = resolved["vae.temporal_compression"]
+    if action_rows != int(compression.value):
+        raise ValueError(
+            f"Cosmos3 config: rollout.action_tokens_per_frame is {action_rows} "
+            f"({fields.where('rollout.action_tokens_per_frame')}) but the VAE packs "
+            f"{compression.value} pixel frames into a latent frame ({compression.source}); "
+            "the two must be equal."
+        )
+    chunk_frames = _rollout_chunking(fields)
+    size, sinks = _rollout_window(fields)
+    embodiments, default_embodiment = _rollout_embodiments(fields)
+    resolution = fields.read(
+        "rollout.resolution", f"{CONFIG_FILE}:model.config.resolution", required=False
+    )
     return Cosmos3RolloutSettings(
         chunk_frames=chunk_frames,
         inference_size=size,
