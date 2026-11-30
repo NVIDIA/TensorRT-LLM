@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import argparse
+import os
 import re
 import shlex
 import subprocess as sp
@@ -178,7 +179,19 @@ def main():
         help=
         "Path to a file containing the list of changed files (one per line)",
     )
+    parser.add_argument(
+        "--diff-base",
+        default=None,
+        help="Base commit/ref for diff-based hooks (e.g. check-added-lines). "
+        "Exported to hooks as DIFF_BASE_REF; hooks then check only lines "
+        "added since the merge-base with this ref.",
+    )
     args = parser.parse_args()
+
+    if args.diff_base:
+        # Inherited by the pre-commit subprocess and the hooks it spawns.
+        os.environ["DIFF_BASE_REF"] = args.diff_base
+        print(f"=== Diff-based hooks will compare against {args.diff_base} ===")
 
     # Build pre-commit command as a list to avoid ARG_MAX limits with many files.
     base_cmd = ["pre-commit", "run", "--show-diff-on-failure", "--verbose"]

@@ -325,6 +325,10 @@ def GITHUB_PR_API_URL = "github_pr_api_url"
 def BASE_COMMIT = "base_commit"
 @Field
 def CACHED_CHANGED_FILE_LIST = "cached_changed_file_list"
+// Resolved SHA of the PR base (parent of the PR changes). Passed to
+// release_check.py so diff-based hooks compare against it instead of HEAD.
+@Field
+def DIFF_BASE_COMMIT = "diff_base_commit"
 @Field
 def ACTION_INFO = "action_info"
 @Field
@@ -404,6 +408,7 @@ def globalVars = [
     (GITHUB_PR_API_URL): gitlabParamsFromBot.get('github_pr_api_url', null),
     (BASE_COMMIT): gitlabParamsFromBot.get('base_commit', null),
     (CACHED_CHANGED_FILE_LIST): null,
+    (DIFF_BASE_COMMIT): null,
     (ACTION_INFO): gitlabParamsFromBot.get('action_info', null),
     (IMAGE_KEY_TO_TAG): [:],
     (TARGET_BRANCH): gitlabParamsFromBot.get('target_branch', 'main'),
@@ -940,6 +945,22 @@ def launchReleaseCheck(pipeline, globalVars)
                 // Script runs after "cd ${LLM_ROOT}", so use relative path
                 precommitArgs = "--files-from changed_files.txt"
                 echo "Pre-commit will check ${changedFileList.unique().size()} changed file(s)"
+                // headCommit is env.gitlabCommit, already checked out as HEAD.
+                // Only the base has to be passed. release_check.py exports it
+                // as DIFF_BASE_REF for diff-based hooks.
+                try {
+                    def baseCommit = resolveDiffBaseCommit(pipeline, globalVars)
+                    if (baseCommit ==~ /[0-9a-fA-F]{7,40}/) {
+                        precommitArgs += " --diff-base ${baseCommit}"
+                        echo "Diff-based hooks will compare against ${baseCommit}"
+                    } else {
+                        echo "Resolved diff base '${baseCommit}' is not a commit SHA; diff-based hooks will compare against HEAD"
+                    }
+                } catch (InterruptedException e) {
+                    throw e
+                } catch (Exception e) {
+                    echo "Could not resolve PR diff base; diff-based hooks will compare against HEAD. Error: ${e.toString()}"
+                }
             } else if (changedFileList && changedFileList.size() >= 2500) {
                 echo "Changed file list hit the 2500-file safety margin, falling back to all files"
             } else {
@@ -1134,9 +1155,13 @@ def getGithubMRChangedFile(pipeline, githubPrApiUrl, function, filePath="") {
     return result
 }
 
-def getGitMirrorMRChangedFile(pipeline, globalVars, function, filePath="", filePaths=[]) {
-    def headCommit = env.gitlabCommit?.toString()
-    // The merge queue names the base commit; for a PR, the wrapper pushed the base to the mirror.
+// Fetch the PR base and return its SHA. Cached on globalVars so release_check
+// and the mirror diff share one resolution. The ref is base_commit when the
+// trigger names it, otherwise the wrapper's prjob/<build>/base branch.
+def resolveDiffBaseCommit(pipeline, globalVars) {
+    if (globalVars[DIFF_BASE_COMMIT]) {
+        return globalVars[DIFF_BASE_COMMIT]
+    }
     def baseRef = globalVars[BASE_COMMIT]
     if (!baseRef) {
         def wrapperBuildNumber = globalVars[ACTION_INFO]?.get("parents")?.getAt(0)?.get("build_number")?.toString()
@@ -1148,6 +1173,13 @@ def getGitMirrorMRChangedFile(pipeline, globalVars, function, filePath="", fileP
         }
     }
     def baseCommit = pipeline.sh(script: "git -C ${LLM_ROOT} rev-parse FETCH_HEAD", returnStdout: true).trim()
+    globalVars[DIFF_BASE_COMMIT] = baseCommit
+    return baseCommit
+}
+
+def getGitMirrorMRChangedFile(pipeline, globalVars, function, filePath="", filePaths=[]) {
+    def headCommit = env.gitlabCommit?.toString()
+    def baseCommit = resolveDiffBaseCommit(pipeline, globalVars)
     pipeline.echo("Using internal Git mirror diff: ${baseCommit}...${headCommit}")
 
     def nameStatus = pipeline.sh(

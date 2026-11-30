@@ -1654,3 +1654,9 @@ repos:
         # Pass changed paths; the wrapper accepts product and test Python inputs.
         pass_filenames: true
         files: (\.pyi?$|^pyproject\.toml$|^scripts/run_pyrefly\.sh$|^\.pre-commit-config\.yaml$)
+    -   id: check-added-lines
+        name: Diff-based check of added lines (prototype)
+        entry: python scripts/check_added_lines.py
+        language: python
+        types: [python]
+        files: \.py$
