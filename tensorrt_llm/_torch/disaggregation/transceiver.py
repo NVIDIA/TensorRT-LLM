@@ -1001,7 +1001,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             self._context_first_ownership_logged = True
         return True
 
-    def _accept_context_state(self, session, req: LlmRequest) -> bool:
+    def _accept_context_state(self, session: RxSessionBase, req: LlmRequest) -> bool:
         """Read a completed session's handoff record into ``req`` and validate it.
 
         Runs once the session (KV pages and auxiliary slot) has completed and before the

@@ -2,10 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """FP32 factor validation shared by Beam checkpoint loading and attention."""
 
+from collections.abc import Iterable
+
 import torch
 
 
-def fp8_kv_scale_pairs(scales, what: str, device=None) -> tuple:
+def fp8_kv_scale_pairs(
+    scales: Iterable[float], what: str, device: torch.device | str | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     """The FP32 tensors ``(s, 1/s)`` of the per-layer FP8 KV-cache scales ``scales``.
 
     They are the factors the op reads (``code * s``) and writes (``x * (1/s)``) with. Raises

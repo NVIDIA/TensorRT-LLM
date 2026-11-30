@@ -580,7 +580,12 @@ class DecoderRunner(ScheduledModelRunner):
             register_hooks(cuda_graph_runner)
         return cuda_graph_runner
 
-    def _spec_cache_graph_eligible(self, batch, attention, promoted_context_ids) -> bool:
+    def _spec_cache_graph_eligible(
+        self,
+        batch: ScheduledRequests,
+        attention: AttentionMetadata,
+        promoted_context_ids: frozenset[int],
+    ) -> bool:
         gate = getattr(self._get_spec_worker(), "draft_cache_graph_eligible", None)
         if gate is None:
             return True

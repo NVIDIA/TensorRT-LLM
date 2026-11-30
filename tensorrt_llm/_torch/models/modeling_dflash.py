@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 import math
+from collections.abc import Iterable
 from dataclasses import replace
 from typing import Dict, NamedTuple, Optional
 
@@ -16,6 +17,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ...functional import AllReduceFusionOp, AllReduceParams, RotaryScalingType
+from ..attention.backends import AttentionMetadata
 from ..attention.rotary_embedding import RotaryEmbedding
 from ..modules.logits_processor import LogitsProcessor
 
@@ -373,7 +375,7 @@ class DFlashSoftcapLogitsProcessor(LogitsProcessor):
     values, and nothing caps again after selection.
     """
 
-    def __init__(self, cap: float):
+    def __init__(self, cap: float) -> None:
         super().__init__()
         if isinstance(cap, bool) or not isinstance(cap, (int, float)) or not cap > 0:
             raise ValueError(f"the draft logit softcap must be a positive number, got {cap!r}")
@@ -383,7 +385,7 @@ class DFlashSoftcapLogitsProcessor(LogitsProcessor):
         self,
         hidden_states: torch.Tensor,
         lm_head: nn.Module,
-        attn_metadata,
+        attn_metadata: AttentionMetadata | None,
         return_context_logits: bool = False,
     ) -> torch.Tensor:
         logits = super().forward(hidden_states, lm_head, attn_metadata, return_context_logits)
@@ -1046,7 +1048,7 @@ class DFlashForCausalLM(nn.Module):
                 )
         return None
 
-    def set_kv_cache_scales(self, scales) -> None:
+    def set_kv_cache_scales(self, scales: Iterable[float]) -> None:
         """Store the context cache in FP8 with one FP32 scale per draft layer, K and V alike.
 
         ``scales[l]`` is draft layer ``l``'s scale ``s``: a key or value ``x`` is stored as the

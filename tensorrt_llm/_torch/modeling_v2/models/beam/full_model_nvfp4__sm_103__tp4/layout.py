@@ -44,6 +44,7 @@ import dataclasses
 import json
 import os
 from collections import OrderedDict
+from collections.abc import Sequence
 from typing import Any, Mapping, Optional
 
 from tensorrt_llm.quantization.modelopt_config import read_modelopt_quant_config
@@ -344,7 +345,9 @@ def check_checkpoint(checkpoint_dir: Any) -> dict:
     return config
 
 
-def check_drafter_config(drafter: Any, target_config: Mapping, target_layer_ids) -> None:
+def check_drafter_config(
+    drafter: Any, target_config: Mapping, target_layer_ids: Sequence[int] | None
+) -> None:
     """Raise ValueError unless ``drafter`` is a DFlash 2 drafter this target can serve.
 
     ``drafter`` is the drafter checkpoint's config.json (a mapping, or an object with those

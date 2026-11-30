@@ -38,7 +38,7 @@ import hashlib
 import json
 import math
 import os
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from tensorrt_llm._torch.models.checkpoints.base_config_loader import BaseConfigLoader
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import BaseWeightLoader
@@ -54,6 +54,12 @@ from tensorrt_llm._torch.models.modeling_utils import (
 )
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.modeling import (
+        ModelingV2BeamFullModelNvfp4Sm103Tp4,
+    )
+
 
 BEAM_NVFP4_CHECKPOINT_FORMAT = "beam_nvfp4"
 register_checkpoint_weight_loader(BEAM_NVFP4_CHECKPOINT_FORMAT)(HfWeightLoader)
@@ -187,7 +193,7 @@ class BeamNvfp4CheckpointLoader(HfCheckpointLoader):
         # Carry configured loaders and resolved scales, but each rank must preload its target.
         return {**self.__dict__, "_preloaded": False, "_target_dir": None}
 
-    def load_weights(self, checkpoint_dir: str, mapping: Mapping, **kwargs) -> dict[str, Any]:
+    def load_weights(self, checkpoint_dir: str, mapping: Mapping, **kwargs: Any) -> dict[str, Any]:
         model = kwargs.get("model")
         if model is None:
             return self._load_draft_weights(checkpoint_dir, mapping, **kwargs)
@@ -206,7 +212,9 @@ class BeamNvfp4CheckpointLoader(HfCheckpointLoader):
         self._preloaded = True
         return {}
 
-    def _check_kv_cache_scales(self, model, mapping: Mapping) -> None:
+    def _check_kv_cache_scales(
+        self, model: ModelingV2BeamFullModelNvfp4Sm103Tp4, mapping: Mapping
+    ) -> None:
         """Every rank holds the same table, and it matches the engine's KV-cache selection.
 
         Collective (the target load is): the all-rank gather comes first, so every rank reaches
@@ -242,7 +250,7 @@ class BeamNvfp4CheckpointLoader(HfCheckpointLoader):
                 "DFlash drafter's FP8 KV cache"
             )
 
-    def _load_draft_weights(self, checkpoint_dir: str, mapping: Mapping, **kwargs) -> dict:
+    def _load_draft_weights(self, checkpoint_dir: str, mapping: Mapping, **kwargs: Any) -> dict:
         """The drafter checkpoint's tensors, read by the HF loader for the drafter's own load."""
         if not self._preloaded:
             raise RuntimeError(

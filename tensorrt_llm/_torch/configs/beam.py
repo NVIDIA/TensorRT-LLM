@@ -107,8 +107,8 @@ class BeamConfig(PretrainedConfig):
         layer_types: Optional[list[str]] = None,
         mlp_layer_types: Optional[list[str]] = None,
         tie_word_embeddings: bool = False,
-        **kwargs,
-    ):
+        **kwargs: Any,
+    ) -> None:
         dtype = kwargs.pop("dtype", None)
         torch_dtype = kwargs.pop("torch_dtype", None)
         dtype = dtype if dtype is not None else torch_dtype

@@ -17,9 +17,10 @@ import hashlib
 import os
 import weakref
 from collections import deque
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple
 
 import torch
 from torch import nn
@@ -62,8 +63,10 @@ _DISAGG_DRAFT_IDENTITY = hashlib.sha256(b"TensorRT-LLM generic unified DFlash co
 ]
 
 if TYPE_CHECKING:
-    from ...llmapi.llm_args import DFlashDecodingConfig
+    from ...llmapi.llm_args import DecodingBaseConfig, DFlashDecodingConfig
     from ..pyexecutor.llm_request import LlmRequest
+    from ..pyexecutor.resource_manager import KVCacheManager
+    from ..pyexecutor.scheduler import ScheduledRequests
 
 
 def dflash_context_dtype(draft_model: nn.Module) -> torch.dtype:
@@ -562,7 +565,7 @@ def dflash_position_ceiling(max_ctx: int, block_size: int, max_draft_len: int) -
     return int(max_ctx) + max(int(block_size), int(max_draft_len) + 1)
 
 
-def dflash_block_kv_lookahead(spec_config) -> int:
+def dflash_block_kv_lookahead(spec_config: "DecodingBaseConfig | None") -> int:
     """Draft-pool positions a DFlash-family drafter writes past a step's draft-token reserve.
 
     For a generation step a draft KV cache manager grows the request to ``history +
@@ -585,7 +588,11 @@ def dflash_block_kv_lookahead(spec_config) -> int:
     return max(spec_config.max_draft_len + 1 - get_num_extra_kv_tokens(spec_config), 0)
 
 
-def check_draft_pool_reserve(spec_config, block_width: int, draft_kv_cache_manager) -> None:
+def check_draft_pool_reserve(
+    spec_config: "DecodingBaseConfig",
+    block_width: int,
+    draft_kv_cache_manager: "KVCacheManager | KVCacheManagerV2",
+) -> None:
     """Require room for accepted proposals, the bonus token and the next draft block.
 
     V2 exposes total capacity headroom over history; V1 exposes only the draft-token
@@ -1364,8 +1371,15 @@ class DFlashWorker(SpecWorkerBase):
             )
 
     def _managed_ctx_pool(
-        self, draft_kv_cache_manager, L, nkv, hd, dtype, kv_factor=2, required=False
-    ):
+        self,
+        draft_kv_cache_manager: "KVCacheManager | KVCacheManagerV2 | None",
+        L: int,
+        nkv: int,
+        hd: int,
+        dtype: torch.dtype,
+        kv_factor: int = 2,
+        required: bool = False,
+    ) -> list[torch.Tensor] | None:
         """Per-layer views of the draft KV cache manager's pool, or None.
 
         ``required`` (an FP8 context cache, which has no private arena) raises instead of
@@ -2252,7 +2266,9 @@ class DFlashWorker(SpecWorkerBase):
         self._untrusted_disagg_contexts.discard(request_id)
         self.import_disagg_context(request_id, draft["draft_ctx_len"], draft["next_position"])
 
-    def import_disagg_context(self, request_id: int, draft_ctx_len: int, next_position: int):
+    def import_disagg_context(
+        self, request_id: int, draft_ctx_len: int, next_position: int
+    ) -> None:
         """Queue a received draft-context cursor for ``request_id``.
 
         Its slot is bound at the request's first generation step (``prepare``), after the
@@ -2993,7 +3009,9 @@ class DFlashWorker(SpecWorkerBase):
             "next_new_tokens": next_new_tokens,
         }
 
-    def draft_cache_graph_position_limit(self, manager, draft_model) -> Optional[int]:
+    def draft_cache_graph_position_limit(
+        self, manager: "KVCacheManager | KVCacheManagerV2 | None", draft_model: nn.Module | None
+    ) -> Optional[int]:
         """Return the first request length at which a managed graph is unsafe."""
         if not self.spec_config.spec_dec_mode.is_dflash() or manager is None:
             return None
@@ -3013,7 +3031,13 @@ class DFlashWorker(SpecWorkerBase):
             width = self._draft_block_width(draft_model)
         return cap - 2 * self._draft_tokens_per_req - width
 
-    def draft_cache_graph_eligible(self, batch, manager, draft_model, promoted_context_ids) -> bool:
+    def draft_cache_graph_eligible(
+        self,
+        batch: "ScheduledRequests",
+        manager: "KVCacheManager | KVCacheManagerV2 | None",
+        draft_model: nn.Module | None,
+        promoted_context_ids: frozenset[int],
+    ) -> bool:
         """A managed graph cannot be used for rows that may change cache ownership."""
         position_limit = self.draft_cache_graph_position_limit(manager, draft_model)
         untrusted_contexts = getattr(self, "_untrusted_disagg_contexts", ())
@@ -3041,7 +3065,7 @@ class DFlashWorker(SpecWorkerBase):
         return True
 
     @contextmanager
-    def _use_private_tail(self):
+    def _use_private_tail(self) -> Iterator[None]:
         """Serve a bounded draft tail from pages owned only by this worker."""
         if self._private_tail_pool is None:
             block = self._compute_block_size
@@ -3086,7 +3110,9 @@ class DFlashWorker(SpecWorkerBase):
             ) = previous
             self._private_tail_active = False
 
-    def _prepare_draft_batches(self, **kwargs):
+    def _prepare_draft_batches(
+        self, **kwargs: Any
+    ) -> tuple[list[tuple[torch.Tensor | None, dict[str, Any]]], dict[str, Any]]:
         """Partition managed and private draft cache rows without reordering verification."""
         metadata = kwargs["spec_metadata"]
         if not self._private_tail_requests:
@@ -3128,7 +3154,12 @@ class DFlashWorker(SpecWorkerBase):
             inputs[key] = merged
         return batches, inputs
 
-    def _run_draft_batches(self, draft_model, batches, num_gens):
+    def _run_draft_batches(
+        self,
+        draft_model: nn.Module,
+        batches: list[tuple[torch.Tensor | None, dict[str, Any]]],
+        num_gens: int,
+    ) -> torch.Tensor:
         result = None
         for indices, inputs in batches:
             hidden = draft_model.dflash_forward(
