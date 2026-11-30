@@ -250,13 +250,24 @@ configured environment variable takes precedence.
 | `TRTLLM_GEN_JIT_CACHE_DIR` | `$HOME/.cache/trtllm-gen` | `trtllm_gen` |
 | `CUDA_CACHE_PATH` | `$HOME/.nv/ComputeCache` | `cuda` |
 
-The TRTLLM-Gen FMHA JIT cache (`TRTLLM_GEN_JIT_CACHE_DIR`) stores executable GPU
-code. Its location is configured independently of `TLLM_JIT_SHARE_DIR`. For both
-the default and configured locations, restrict write access to trusted accounts.
+The TRTLLM-Gen FMHA JIT cache is enabled by default so subsequent processes can
+reuse NVRTC-compiled kernels. The cache key includes the TRTLLM-Gen library build
+signature, the CUDA and CUTLASS version headers, and the NVRTC version. Set
+`TRTLLM_TG_JIT_CACHE_ENABLE=0` before launch to disable the disk cache.
+
+The cache stores executable GPU code. Its location (`TRTLLM_GEN_JIT_CACHE_DIR`)
+is configured independently of `TLLM_JIT_SHARE_DIR`. For both the default and
+configured locations, restrict write access to trusted accounts.
 Protect the cache path and its parent directories, including any symlink targets,
 so untrusted accounts cannot replace or redirect the cache. Cache files are created
 with owner-only permissions. Reuse across accounts requires granting read access
 to published entries and ensuring that every writer is trusted by every reader.
+
+Cache entries are retained until removed manually. To clear the cache, stop the
+processes using it and delete `v1/` under the effective FMHA cache directory, for
+example `$HOME/.cache/trtllm-gen/v1`. To clear one library and toolchain
+combination, delete only its signature subdirectory under `v1/`. Missing entries
+are rebuilt as needed.
 
 **Important note**: while some of the caches controlled by `TRTLLM_CACHE_DIR`
 are enabled and persisted by default (e.g., `FLASHINFER_WORKSPACE_BASE`),

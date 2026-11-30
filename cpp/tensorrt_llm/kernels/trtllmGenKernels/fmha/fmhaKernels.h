@@ -1795,7 +1795,8 @@ private:
     std::once_flag mStageKvLoaded;
 
     FmhaInterface mFmhaInterface{std::filesystem::path(getExecPath()).parent_path().string(), /*exportsCubin=*/false,
-        /*numRotations=*/1, /*verbose=*/false, /*enableDiskCache=*/true};
+        /*numRotations=*/1, /*verbose=*/false,
+        /*enableDiskCache=*/tensorrt_llm::common::getIntEnv("TRTLLM_TG_JIT_CACHE_ENABLE").value_or(1) != 0};
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
