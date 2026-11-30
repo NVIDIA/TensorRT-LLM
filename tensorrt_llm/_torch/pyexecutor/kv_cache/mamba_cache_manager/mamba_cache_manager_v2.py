@@ -18,6 +18,7 @@ from __future__ import annotations
 import math
 import sys
 from dataclasses import replace
+from functools import cached_property
 from typing import (
     TYPE_CHECKING,
     Dict,
@@ -64,12 +65,14 @@ from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+    AttentionLayerConfig,
     BatchDesc,
     BufferConfig,
     DataRole,
     KVCacheDesc,
     LayerId,
     PageIndexMode,
+    ReusePolicy,
     SsmLayerConfig,
     TokenIdExt,
     _KVCache,
@@ -2001,13 +2004,38 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         A target paired with a draft KV pool claims only the depth both pools
         hold, so its lookup does not reach its own match. Neither does the
         lookup that mixed-precision reuse repeats below a missing high-precision
-        window.
+        window, nor one that a required sliding window stops at a snapshot point.
         """
         return (
             self.local_num_mamba_layers > 0
             and not self.enable_joint_kv_cache_reuse
             and self.mixed_precision_reuse == "strict"
+            and not self._has_required_sliding_window
         )
+
+    @cached_property
+    def _has_required_sliding_window(self) -> bool:
+        """Whether an attention buffer must hold a short window at the match end.
+
+        Window pages are committed only at snapshot points, so such a window
+        stops the attention match at the last one as well (the FP4-MLA
+        high-precision ring, the strict mixed-precision window, short SWA).
+        """
+        config = getattr(self, "kv_cache_manager_py_config", None)
+        if config is None:
+            return False
+        for layer in config.layers:
+            if (
+                not isinstance(layer, AttentionLayerConfig)
+                or layer.sliding_window_size is None
+                or layer.sliding_window_size >= self.max_seq_len
+            ):
+                continue
+            for buffer in layer.buffers:
+                policy = layer.reuse_policy if buffer.reuse_policy is None else buffer.reuse_policy
+                if policy == ReusePolicy.REQUIRED:
+                    return True
+        return False
 
     def _record_prefix_loss(self, req: LlmRequest, kv_cache: _KVCache) -> None:
         """Keep the attention-matched prefix and the parts lost to a missing
@@ -2119,9 +2147,10 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         skip reasons are reported alongside the totals.
         """
         skipped = self._branch_snapshots_skipped_total
+        counted = self._counts_prefix_loss
         return (
-            f"snapshot_pruned_tokens={self._snapshot_pruned_tokens_total} "
-            f"page_pruned_tokens={self._page_pruned_tokens_total} "
+            f"snapshot_pruned_tokens={self._snapshot_pruned_tokens_total if counted else 'n/a'} "
+            f"page_pruned_tokens={self._page_pruned_tokens_total if counted else 'n/a'} "
             f"branch_snapshots_taken={self._branch_snapshots_taken_total} "
             f"branch_snapshots_skipped={sum(skipped.values())} "
             f"branch_snapshots_skipped_by_reason="

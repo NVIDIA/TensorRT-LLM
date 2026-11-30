@@ -1359,6 +1359,19 @@ class TestLogIterationStatsKvCacheIteration:
 
     def test_prefix_snapshot_loss_counters(self) -> None:
         collector = _make_kv_iter_collector()
+        labels = {**collector.labels, "dp_rank": "0"}
+        counters = (
+            collector.kv_cache_prefix_matched_tokens_total,
+            collector.kv_cache_prefix_snapshot_lost_tokens_total,
+        )
+        # A manager that does not measure the loss gets no series.
+        collector.log_iteration_stats({})
+        assert not any(_has_series(counter, labels) for counter in counters)
+        # One that does gets both before its first loss, so the ratio reads 0.
+        collector.log_iteration_stats(
+            {"iterPrefixMatchedTokens": 0, "iterPrefixSnapshotLostTokens": 0}
+        )
+        assert all(_has_series(counter, labels) for counter in counters)
         collector.log_iteration_stats(
             {"iterPrefixMatchedTokens": 20_000, "iterPrefixSnapshotLostTokens": 16_000}
         )
