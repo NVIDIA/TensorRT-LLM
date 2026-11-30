@@ -32,22 +32,22 @@ foreach(wrapper IN ITEMS tensorrt_llm_ucx_wrapper tensorrt_llm_nixl_wrapper
   endif()
 endforeach()
 
-add_tllm_gtest(
-  kvCacheManagerV2HostMemNumaTest
-  OWNER
-  batch-manager
-  SOURCES
-  kvCacheManagerV2HostMemNumaTest.cpp
-  LINK_LIBRARIES
-  $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm_kv_cache_test_support>
-  FULL_STACK
-  LABELS
-  "unit;full-stack;batch-manager;gpu")
-target_include_directories(
-  kvCacheManagerV2HostMemNumaTest
-  PRIVATE ${PROJECT_SOURCE_DIR}/tensorrt_llm/batch_manager)
-# Queries libnuma and get_mempolicy directly to see where pages landed.
-target_link_libraries(kvCacheManagerV2HostMemNumaTest PRIVATE numa)
+if(NOT WIN32)
+  add_tllm_gtest(
+    kvCacheManagerV2HostMemNumaTest
+    OWNER
+    batch-manager
+    SOURCES
+    kvCacheManagerV2HostMemNumaTest.cpp
+    LINK_LIBRARIES
+    tllm::kv_cache_host_memory
+    tllm::runtime_topology
+    CUDA::cudart
+    NUMA::NUMA
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm_kv_cache_test_support>
+    LABELS
+    "unit;batch-manager;gpu")
+endif()
 
 add_tllm_gtest(
   mpiUtilsTest
