@@ -368,6 +368,122 @@ def test_runtime_configuration_applies_only_to_its_window(
     ]
 
 
+@pytest.mark.parametrize("runtime_steps", [1, 3], ids=["runtime-only-stop", "shared-stop"])
+def test_missed_warmup_start_preserves_environment_trace_and_allows_next_request(
+    cpu_runtime: Mock, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, runtime_steps: int
+) -> None:
+    """A missed runtime start at 2 must leave the environment window at 1–5 intact."""
+    monkeypatch.setenv("TLLM_PROFILE_START_STOP", "1-5")
+    monkeypatch.setenv("TLLM_TORCH_PROFILE_TRACE", str(tmp_path / "environment.json"))
+    executor = _Executor(rank=0)
+    manager = executor.controller
+    config = {}
+    executor.executor_request_queue = SimpleNamespace(enqueue_profile_start_request=config.update)
+    with _profile_step(executor) as step:
+        manager.start_profile(output_dir=str(tmp_path), start_step=1, num_steps=runtime_steps)
+        manager.apply_start_config(config)
+        _advance(executor, step, 0, 1)
+        executor.is_warmup = True
+        _advance(executor, step, 2, 2)
+        executor.is_warmup = False
+        _advance(executor, step, 3, 5)
+
+        manager.start_profile(output_dir=str(tmp_path), num_steps=1, activities=["CPU"])
+        manager.apply_start_config(config)
+        _advance(executor, step, 6, 7)
+
+    env_path = tmp_path / "environment-rank-0.json"
+    runtime_path = tmp_path / f"trtllm-trace-{config['profile_id']}-rank-0.json"
+    assert set(tmp_path.glob("*.json")) == {env_path, runtime_path}
+    assert {name for name in _event_names(env_path) if name.startswith("iteration-")} == {
+        "iteration-1",
+        "iteration-2",
+        "iteration-3",
+        "iteration-4",
+    }
+    assert "iteration-6" in _event_names(runtime_path)
+
+
+@pytest.mark.parametrize(
+    ("runtime_start", "runtime_stop"),
+    [(2, 3), (2, 6), (5, 7)],
+    ids=["same-stop", "separate-stop", "future-start"],
+)
+def test_explicit_stop_closes_environment_trace_after_warmup(
+    cpu_runtime: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    runtime_start: int,
+    runtime_stop: int,
+) -> None:
+    """An explicit stop closes the active trace and preserves a future runtime request."""
+    monkeypatch.setenv("TLLM_PROFILE_START_STOP", "1-8")
+    monkeypatch.setenv("TLLM_TORCH_PROFILE_TRACE", str(tmp_path / "environment.json"))
+    executor = _Executor()
+    manager = executor.controller
+    with _profile_step(executor) as step:
+        manager.apply_start_config(
+            {
+                "start_iter": runtime_start,
+                "stop_iter": runtime_stop,
+                "profile_id": "runtime",
+                "output_dir": str(tmp_path),
+                "activities": ["CPU"],
+            }
+        )
+        _advance(executor, step, 0, 1)
+        executor.is_warmup = True
+        _advance(executor, step, 2, 2)
+        assert not manager.apply_stop_config()
+        executor.is_warmup = False
+        _advance(executor, step, 3, 3)
+        assert not manager.enabled
+        if runtime_start == 2 and runtime_stop > 3:
+            assert runtime_stop not in manager.profile_stop_iters
+        _advance(executor, step, 4, 8)
+
+    names = _event_names(tmp_path / "environment-rank-7.json")
+    assert {name for name in names if name.startswith("iteration-")} == {
+        "iteration-1",
+        "iteration-2",
+    }
+    runtime_trace = tmp_path / "trtllm-trace-runtime-rank-7.json"
+    if runtime_start > 2:
+        names = _event_names(runtime_trace)
+        assert {name for name in names if name.startswith("iteration-")} == {
+            "iteration-5",
+            "iteration-6",
+        }
+    else:
+        assert not runtime_trace.exists()
+
+
+def test_warmup_keeps_queued_and_revisited_runtime_start(cpu_runtime: Mock, tmp_path: Path) -> None:
+    """A queued request and a scheduled start stay eligible until the counter passes the start."""
+    executor = _Executor(rank=0)
+    manager = executor.controller
+    config = {}
+    executor.executor_request_queue = SimpleNamespace(enqueue_profile_start_request=config.update)
+    with _profile_step(executor) as step:
+        executor.is_warmup = True
+        manager.start_profile(
+            output_dir=str(tmp_path), start_step=1, num_steps=1, activities=["CPU"]
+        )
+        _advance(executor, step, 0, 0)
+        with pytest.raises(RuntimeError, match="already in progress"):
+            manager.start_profile()
+        manager.apply_start_config(config)
+        _advance(executor, step, 1, 2)
+        assert not manager.enabled
+        executor.is_warmup = False
+        _advance(executor, step, 2, 3)
+
+    trace = tmp_path / f"trtllm-trace-{config['profile_id']}-rank-0.json"
+    assert {name for name in _event_names(trace) if name.startswith("iteration-")} == {
+        "iteration-2"
+    }
+
+
 def test_early_exit_filename_uses_actual_end_iteration(
     cpu_runtime: Mock, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

@@ -237,6 +237,7 @@ class ProfileController:
             )
             self.profile_start_iters = set(self._env_start_iters)
             self.profile_stop_iters = set(self._env_stop_iters)
+            self._warmup_start_iter: int | None = None
             self._runtime_profile_pending_start_iter: int | None = None
             self._runtime_profile_pending_stop_iter: int | None = None
             self._last_runtime_request: str | int | None = None
@@ -585,15 +586,27 @@ class ProfileController:
             self._runtime_profile_cuda_only = cuda_only
             self.profile_start_iters.add(start_iter)
             self._runtime_profile_pending_start_iter = start_iter
-            self._runtime_profile_pending_stop_iter = stop_iter
-            if stop_iter is not None:
+            # Only a stop added by this request can be removed if it never starts.
+            self._runtime_profile_pending_stop_iter = None
+            if stop_iter is not None and stop_iter not in self.profile_stop_iters:
                 self.profile_stop_iters.add(stop_iter)
+                self._runtime_profile_pending_stop_iter = stop_iter
 
         logger.info(
             f"_apply_profile_start_config[rank={self.rank}]: "
             f"start_iter={start_iter}, stop_iter={stop_iter}, "
             f"activities={activities}, trace_path={trace_path}"
         )
+
+    def _discard_pending_window_locked(self, pending_start: int) -> None:
+        """Drop a runtime window while preserving boundaries shared with the environment."""
+        pending_stop = self._runtime_profile_pending_stop_iter
+        if pending_start not in self._env_start_iters:
+            self.profile_start_iters.discard(pending_start)
+        if pending_stop is not None and pending_stop not in self._env_stop_iters:
+            self.profile_stop_iters.discard(pending_stop)
+        self._runtime_profile_pending_start_iter = None
+        self._runtime_profile_pending_stop_iter = None
 
     def apply_stop_config(self) -> bool:
         """Apply a broadcasted profile-stop to this rank.
@@ -628,16 +641,14 @@ class ProfileController:
             pending_start = self._runtime_profile_pending_start_iter
             cancelled_pending_start = not currently_enabled and pending_start is not None
             if cancelled_pending_start:
-                pending_stop = self._runtime_profile_pending_stop_iter
-                if pending_start not in self._env_start_iters:
-                    self.profile_start_iters.discard(pending_start)
-                if pending_stop is not None and pending_stop not in self._env_stop_iters:
-                    self.profile_stop_iters.discard(pending_stop)
-                self._runtime_profile_pending_start_iter = None
-                self._runtime_profile_pending_stop_iter = None
+                self._discard_pending_window_locked(pending_start)
             else:
                 self.profile_stop_iters.add(stop_iter)
-                self._runtime_profile_pending_stop_iter = stop_iter
+                if pending_start is None:
+                    self._runtime_profile_pending_stop_iter = stop_iter
+                elif self._runtime_profile_pending_stop_iter == stop_iter:
+                    # An explicit stop of the active window now owns this boundary.
+                    self._runtime_profile_pending_stop_iter = None
 
         if cancelled_pending_start:
             logger.info(
@@ -716,6 +727,14 @@ class ProfileController:
         """Close the open window if the current iteration is its stop iteration."""
         self._calibrator.post_step(self._step)
         iteration = self._current_iteration()
+        # A warmup iteration can be revisited. Once it has passed, its runtime
+        # stop must not close another window, even if that stop is due now.
+        missed_start = self._warmup_start_iter
+        if missed_start is not None and missed_start < iteration:
+            with self._profile_state_lock:
+                if self._runtime_profile_pending_start_iter == missed_start:
+                    self._discard_pending_window_locked(missed_start)
+            self._warmup_start_iter = None
         if iteration in self.profile_stop_iters and not self._is_warmup():
             if not self._window_open:
                 # Happens when stop_profile() was called before
@@ -751,11 +770,18 @@ class ProfileController:
                         self._runtime_profile_pending_stop_iter = None
             self._active_enable_torch_trace = False
 
+    def _should_open_window(self, iteration: int) -> bool:
+        """Remember scheduled starts skipped during warmup until the counter advances."""
+        if self._is_warmup():
+            self._warmup_start_iter = iteration
+            return False
+        return True
+
     def begin_iteration(self) -> None:
         """Open a window if the current iteration is a start iteration, then start the step."""
         self._step += 1
         iteration = self._current_iteration()
-        if iteration in self.profile_start_iters and not self._is_warmup():
+        if iteration in self.profile_start_iters and self._should_open_window(iteration):
             assert not self._window_open, "Inconsistent CUDA profiling state"
             self._active_profile_start_iter = iteration
             with self._profile_state_lock:
