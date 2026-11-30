@@ -443,7 +443,9 @@ def test_transport_streams_do_not_sync_with_default_stream(monkeypatch):
 
 
 @pytest.mark.skipif(not _HAVE_TRANSPORT, reason="bounce.transport import needs CUDA bindings")
-def test_batched_copy_buffers_not_shared_with_pending_default_stream_work(monkeypatch):
+def test_batched_copy_buffers_not_shared_with_pending_default_stream_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The batched copy's address buffer must not alias work pending on the default stream.
 
     The copy runs on a non-blocking stream, which does not wait for that work.
@@ -460,7 +462,9 @@ def test_batched_copy_buffers_not_shared_with_pending_default_stream_work(monkey
     alloc_streams = []
     get_meta_buffers = gs._get_meta_buffers
 
-    def recording_get_meta_buffers(stream_handle, need, dev):
+    def recording_get_meta_buffers(
+        stream_handle: int, need: int, dev: "torch.device"
+    ) -> tuple["torch.Tensor", "torch.Tensor"]:
         alloc_streams.append((torch.cuda.current_stream().cuda_stream, stream_handle))
         return get_meta_buffers(stream_handle, need, dev)
 
@@ -489,12 +493,15 @@ def test_batched_copy_buffers_not_shared_with_pending_default_stream_work(monkey
         # the allocator hands its block to the next default-stream allocation of its size.
         torch.cuda._sleep(int(5e8))
         snapshot = victim.clone()
+        read_done = torch.cuda.Event()
+        read_done.record()
         del victim
         probe = torch.empty(meta_elems, dtype=torch.int64, device="cuda")
         reused = probe.data_ptr() == victim_ptr
         del probe
 
         gs.gather_contiguous(dst.data_ptr(), src_ptrs, sizes, offsets, stream=stream)
+        read_queued = not read_done.query()
         btr.CUASSERT(cudart.cudaStreamSynchronize(stream))
         torch.cuda.synchronize()
 
@@ -503,13 +510,17 @@ def test_batched_copy_buffers_not_shared_with_pending_default_stream_work(monkey
             "the address buffers were allocated with another stream current, not the copy stream"
         )
         assert torch.equal(dst, src[:, :frag].reshape(-1))
-        if reused:
+        # The overlap happens only if the allocator handed back the freed block and the read was
+        # still queued when the gather ran.
+        if reused and read_queued:
             assert bool((snapshot == 7).all()), "the copy's address buffer overwrote a pending read"
     finally:
         torch.cuda.synchronize()
-        # Free the cached buffers while their streams exist: freeing a pinned buffer records an
-        # event on every stream that used it.
+        # Free the cached buffers and release their memory while their streams exist: freeing a
+        # pinned buffer records an event on every stream that used it, and releasing an
+        # expandable segment synchronizes its stream.
         gs._meta_buffers.clear()
+        torch.cuda.empty_cache()
         btr.CUASSERT(cudart.cudaStreamDestroy(stream))
         btr.CUASSERT(cudart.cudaStreamDestroy(warm_stream))
 
