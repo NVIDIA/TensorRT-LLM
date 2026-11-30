@@ -7,6 +7,7 @@ between ranks on each step's outcome."""
 from __future__ import annotations
 
 import os
+import pickle  # nosec B403
 import sys
 import time
 import traceback
@@ -121,8 +122,9 @@ class SessionWorker:
         error = self._finalize_advance(outcome, error, what)
         if error is None:
             return pipeline_state, outcome
-        if pipeline_state is not None:
-            self._close_pipeline(pipeline_state, what)
+        # Every rank closes, with or without a state, so every rank takes part
+        # in the close's agreement.
+        self._close_pipeline(pipeline_state, what)
         raise error
 
     def _advance_pipeline(
@@ -153,13 +155,23 @@ class SessionWorker:
         raise error
 
     def _close_pipeline(self, pipeline_state: Any, what: str) -> None:
-        """The pipeline's close on this rank; a failure is logged, nothing else."""
-        try:
-            with torch.inference_mode():
-                pipeline = self.executor.pipeline
-                pipeline.run_session_call(pipeline.close_session, pipeline_state)
-        except Exception as e:
-            logger.error(f"Worker {self.executor.device_id}: {what}: close failed: {e}")
+        """The pipeline's close on every rank, then the completion barrier, so
+        rank 0 confirms a close only once every rank has finished it. A rank
+        with no state (its open failed) skips the call but not the barrier. A
+        failed close is logged; the model instance goes on serving."""
+        error = None
+        if pipeline_state is not None:
+            try:
+                with torch.inference_mode():
+                    pipeline = self.executor.pipeline
+                    pipeline.run_session_call(pipeline.close_session, pipeline_state)
+            except Exception as e:
+                logger.error(f"Worker {self.executor.device_id}: {what}: close failed: {e}")
+                logger.error(traceback.format_exc())
+                error = e
+        agreed = self._finalize_advance(None, error, f"{what} close")
+        if agreed is not None and agreed is not error:
+            logger.error(f"Worker {self.executor.device_id}: {agreed}")
 
     def _finalize_advance(
         self, outcome: Optional[AdvanceResult], error: Optional[Exception], what: str
@@ -168,6 +180,10 @@ class SessionWorker:
         step succeeded. ``error`` is what this rank's pipeline call raised, if it
         raised. Returns ``None`` when every rank succeeded; otherwise this rank's
         own failure, or ``RuntimeError`` when only another rank failed.
+
+        A call that raised may have queued device work before it did, on any
+        stream: this rank waits for all of its device's work before the caller
+        releases the slot or the state that work may still be writing.
 
         A rank that failed waits for its peers no longer than
         ``RANK_AGREEMENT_TIMEOUT``: peers that failed the same way are already
@@ -180,6 +196,13 @@ class SessionWorker:
                 logger.error(f"Worker {self.executor.device_id}: {what}: device work failed: {e}")
                 logger.error(traceback.format_exc())
                 error = e
+        if error is not None and torch.cuda.is_initialized():
+            try:
+                torch.cuda.synchronize()
+            except Exception as e:
+                logger.error(
+                    f"Worker {self.executor.device_id}: {what}: waiting for the device failed: {e}"
+                )
         if self.executor.world_size == 1:
             return error
         status = torch.tensor([0 if error is None else 1], dtype=torch.int32)
@@ -263,6 +286,13 @@ class SessionWorker:
             if not pipeline.supports_sessions:
                 raise SessionsUnsupported(f"{type(pipeline).__name__} does not support sessions")
             caps = pipeline.session_capabilities(req)
+            public_caps = caps.public()
+            try:
+                # The open reply carries them; one that cannot be serialized
+                # would never arrive, and the client would wait for it.
+                pickle.dumps(public_caps)
+            except Exception as e:
+                raise TypeError(f"session capabilities cannot be sent to the client: {e}") from e
             session = SessionState(session_id, caps)
             device = (
                 torch.device(f"cuda:{self.executor.device_id}")
@@ -311,7 +341,7 @@ class SessionWorker:
         self.executor.response_queue.put(
             SessionOpened(
                 session_id,
-                capabilities=caps.public(),
+                capabilities=public_caps,
                 slots=pool.export_handles(),
                 return_events=pool.export_return_events(),
             )
@@ -366,16 +396,6 @@ class SessionWorker:
                 # Only the client can make progress now; wait for it.
                 deadline = None if idle_timeout is None else active_at + idle_timeout
                 commands = self.executor._wait_for_commands(deadline)
-                if not commands:
-                    logger.warning(
-                        f"Worker {self.executor.device_id}: session {session.session_id} idle for "
-                        f"{idle_timeout:.0f}s; closing it"
-                    )
-                    if not session.ended:
-                        self.executor.response_queue.put(
-                            session.terminal_result(error=self._idle_timeout_error())
-                        )
-                    return SessionExit.IDLE_TIMEOUT
             if any(self._from_session(message, session) for message in commands):
                 active_at = time.monotonic()
             ending = self._handle_session_commands(commands, session, pool, pipeline_state)
@@ -384,6 +404,18 @@ class SessionWorker:
             if session.can_advance(pool.free_count):
                 self._advance_session(session, pool, pipeline_state)
                 active_at = time.monotonic()
+            elif idle_timeout is not None and time.monotonic() >= active_at + idle_timeout:
+                # Checked on every pass, so refused traffic that never lets the
+                # wait above run does not hold the session open either.
+                logger.warning(
+                    f"Worker {self.executor.device_id}: session {session.session_id} idle for "
+                    f"{idle_timeout:.0f}s; closing it"
+                )
+                if not session.ended:
+                    self.executor.response_queue.put(
+                        session.terminal_result(error=self._idle_timeout_error())
+                    )
+                return SessionExit.IDLE_TIMEOUT
 
     def _idle_timeout_error(self) -> str:
         return f"session idle timeout ({self._session_idle_timeout():.0f}s) expired"
@@ -497,6 +529,9 @@ class SessionWorker:
                 return None
             reply = SessionAdmitted(session.session_id)
             try:
+                if session.ended:
+                    # Whatever the value, the answer is the terminal, not its check.
+                    raise SessionEnded(f"session {session.session_id}: a terminal result exists")
                 value = message.value()
                 # The pipeline's schema check first; ``admit`` mutates nothing
                 # until its own checks have passed.

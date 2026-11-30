@@ -19,7 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from test_session_executor import CountingPipeline, Harness
+from test_session_executor import CountingPipeline, Harness, _wait_until
 
 from tensorrt_llm._torch.visual_gen.pipeline import (
     AdvanceResult,
@@ -101,6 +101,40 @@ def _read_copy_on_another_stream(result, other):
     with torch.cuda.stream(other):
         torch.cuda._sleep(PENDING_TICKS)
         return result.copy().video == result.advance_index
+
+
+class RaisesWithWorkQueued(CountingPipeline):
+    """Its advance queues device work on a stream of its own, then raises."""
+
+    def __init__(self):
+        super().__init__(queued=False, initial=False, length=RESULTS)
+        self.side = torch.cuda.Stream()
+        self.pending_at_close = None
+
+    def session_capabilities(self, req):
+        return _device_caps()
+
+    def advance(self, state, inputs, slot):
+        with torch.cuda.stream(self.side):
+            torch.cuda._sleep(PENDING_TICKS)
+        raise RuntimeError("raised with work still queued")
+
+    def close_session(self, state):
+        self.pending_at_close = not self.side.query()
+        super().close_session(state)
+
+
+def test_advance_that_raises_with_work_queued_is_waited_for_before_teardown():
+    """The slot and the session state may still be written by what the failed
+    advance queued: the pipeline's close runs only after that work is done."""
+    pipe = RaisesWithWorkQueued()
+    _warm_up(pipe.side)
+    with Harness(pipe, SimpleNamespace(delivery_slots=1, idle_timeout=None)) as h:
+        with h.open() as session, session.results() as results:
+            terminal = next(results)
+            assert terminal.done and "work still queued" in terminal.error
+        _wait_until(lambda: pipe.closed == 1, what="the close")
+    assert pipe.pending_at_close is False
 
 
 @pytest.mark.parametrize("read", [_read_view, _read_copy, _read_copy_on_another_stream])

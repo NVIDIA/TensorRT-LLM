@@ -455,7 +455,12 @@ def test_queue_full_and_invalid_input_errors(harness):
             # queue of depth 2 fills up.
             s.submit("controls", 1)
             s.submit("controls", 2)
-            time.sleep(0.2)  # let the worker consume what it can with 2 slots
+            # Both slots hold an unread result, so nothing more is dispatched.
+            channel = h.client._sessions[s.request_id]
+            _wait_until(
+                lambda: sum(m.type is ResultType.MEDIA for m in channel._results) == 2,
+                what="both slots filled",
+            )
             s.submit("controls", 3)
             s.submit("controls", 4)
             with pytest.raises(SessionQueueFull):
@@ -1111,8 +1116,9 @@ def test_liveness_check_sees_a_dead_in_process_worker_thread():
 # and advance each enter an all-reduce; a failing rank raises either before it (a
 # pipeline-call failure, phases ``open`` / ``advance``) or after it, from the
 # completion event in ``_finalize_advance`` (an asynchronous device error, phases
-# ``open_event`` / ``advance_event``); ``open_all`` / ``advance_all`` fail the call
-# on every rank alike.
+# ``open_event`` / ``advance_event``); ``open_all`` / ``advance_all`` /
+# ``close_all`` fail the call on every rank alike. Phase ``close`` fails the close
+# hook, which enters an all-reduce as well.
 #
 # Required: a failed rank reports at the status all-reduce and waits there for its
 # peers no longer than the agreement timeout. Peers that arrive (they failed too,
@@ -1187,6 +1193,10 @@ class CollectivePipeline(CountingPipeline):
         if self.after_advance is not None:
             self.after_advance()
         return outcome
+
+    def close_session(self, state):
+        self._collective("close")
+        super().close_session(state)
 
 
 class _EventLog(list):
@@ -1279,12 +1289,16 @@ def _run_rank(
     ex = _make_executor(pipe, rank=rank, world_size=2, in_client_process=in_client_process)
     _instrument(ex, events, published)
     holder["executor"] = ex
-    if fail_phase in ("prepare", "open_all", "advance_all"):
-        # A session every rank fails alike (rejected in preparation, or its open
-        # or first advance raising), then a session that runs one advance and is
-        # closed by its client.
-        if rank == 0 and fail_phase == "advance_all":
+    if fail_phase in ("prepare", "open_all", "advance_all", "close_all"):
+        # A session every rank fails alike (rejected in preparation, or its open,
+        # first advance or close raising), then a session that runs one advance
+        # and is closed by its client.
+        if rank == 0 and fail_phase in ("advance_all", "close_all"):
             ex.requests_ipc.put_nowait(SessionSubmit.pack(1, "controls", 1))
+        if rank == 0 and fail_phase == "close_all":
+            pipe.after_advance = lambda: ex.controls_ipc.put_nowait(
+                SessionControl(1, ControlType.CLOSE)
+            )
         ex.session_worker.serve(
             DiffusionRequest(request_id=1, prompt=["rejected"], params=SimpleNamespace())
         )
@@ -1300,6 +1314,10 @@ def _run_rank(
     req = _session_request()
     if rank == 0:
         ex.requests_ipc.put_nowait(SessionSubmit.pack(1, "controls", 1))
+        if fail_phase == "close":
+            pipe.after_advance = lambda: ex.controls_ipc.put_nowait(
+                SessionControl(1, ControlType.CLOSE)
+            )
     ex.session_worker.serve(req)
 
 
@@ -1486,7 +1504,7 @@ def _published(ex):
     return out
 
 
-@pytest.mark.parametrize("fail_phase", ["open", "advance"])
+@pytest.mark.parametrize("fail_phase", ["open", "advance", "close"])
 @pytest.mark.parametrize("fail_rank", [0, 1])
 def test_rank_that_fails_alone_ends_instead_of_hanging_in_a_collective(
     start_rank, fail_rank, fail_phase
@@ -1514,15 +1532,17 @@ def test_rank_that_fails_alone_ends_instead_of_hanging_in_a_collective(
     assert AGREEMENT_TIMEOUT_S * 0.9 < waited < COLLECTIVE_TIMEOUT_S * 0.75, waited
 
     # The other rank was inside the pipeline's collective, got the timeout there,
-    # found nobody at the status all-reduce and ended too: no CLOSE either.
+    # found nobody at the status all-reduce and ended too: no CLOSE either (a
+    # failed close hook runs behind the CLOSE broadcast).
     assert _after(surviving.events(), f"enter:{fail_phase}") == ["status"]
-    assert "tag:close" not in _names(surviving.events())
+    if fail_phase != "close":
+        assert "tag:close" not in _names(surviving.events())
 
     # Nothing coordinated was published by rank 0: no SessionClosed, no terminal.
     published = ranks[0].published()
     assert "SessionClosed" not in published
     assert f"SessionResultMessage:{ResultType.TERMINAL.value}" not in published
-    if fail_phase == "advance":
+    if fail_phase != "open":
         assert "SessionOpened" in published
 
 
@@ -1554,12 +1574,12 @@ def test_device_error_on_one_rank_ends_the_session_on_both(start_rank, fail_rank
         assert "tag:close" in _names(ranks[0].events())
 
 
-@pytest.mark.parametrize("fail_phase", ["open_all", "advance_all"])
+@pytest.mark.parametrize("fail_phase", ["open_all", "advance_all", "close_all"])
 def test_call_that_fails_on_every_rank_ends_that_session_only(start_rank, fail_phase):
     """Rank 0 as a thread in this process, rank 1 as a dedicated process. The
-    first session's open (or first advance) raises on both; the open is refused
-    (or the session ends with the error) and the same two ranks then serve a
-    session."""
+    first session's open, first advance or close raises on both; the open is
+    refused, the session ends with the error, or the close is confirmed, and the
+    same two ranks then serve a session."""
     port = _free_port()
     child = start_rank(1, port, -1, fail_phase, COLLECTIVE_TIMEOUT_S)
     child.ready()
@@ -1598,6 +1618,8 @@ def test_call_that_fails_on_every_rank_ends_that_session_only(start_rank, fail_p
         assert f"{phase} refused by every rank" in first.error
     else:
         assert first.error is None
+    if phase == "close":
+        assert any(isinstance(m, SessionClosed) and m.session_id == 1 for m in published)
         terminal = next(
             m
             for m in published
@@ -1870,8 +1892,8 @@ def test_refused_traffic_does_not_restart_the_idle_clock(harness):
     with harness(
         CountingPipeline(initial=False), SimpleNamespace(delivery_slots=2, idle_timeout=idle)
     ) as h:
+        opened = time.monotonic()  # no later than the worker's clock starts
         s = h.open()
-        opened = time.monotonic()
         channel = h.client._sessions[s.request_id]
         request_id = 100
         while not _closed(channel):
@@ -1882,6 +1904,28 @@ def test_refused_traffic_does_not_restart_the_idle_clock(harness):
                 SessionControl(s.request_id + 1, ControlType.KEEP_ALIVE)
             )
             time.sleep(idle / 10)
+        assert time.monotonic() - opened >= idle * 0.9
+        terminal = next(s.results())
+        assert terminal.done and "idle timeout" in terminal.error
+
+
+def test_refused_traffic_pending_on_every_pass_does_not_hold_the_session_open(harness):
+    """Another session's keep-alive is waiting every time the worker looks, so it
+    never gets to wait for commands; the deadline still ends the session."""
+    idle = 0.3
+    with harness(
+        CountingPipeline(initial=False), SimpleNamespace(delivery_slots=2, idle_timeout=idle)
+    ) as h:
+        waiting = h.executor._waiting_commands
+
+        def always_one_refused():
+            return waiting() + [SessionControl(99, ControlType.KEEP_ALIVE)]
+
+        h.executor._waiting_commands = always_one_refused
+        opened = time.monotonic()
+        s = h.open()
+        channel = h.client._sessions[s.request_id]
+        _wait_until(lambda: _closed(channel), timeout=idle * 10, what="the idle close")
         assert time.monotonic() - opened >= idle * 0.9
         terminal = next(s.results())
         assert terminal.done and "idle timeout" in terminal.error
@@ -2236,6 +2280,55 @@ def test_advance_takes_the_terminal_when_the_earlier_input_died_without_media(ha
                 s.advance(3)
 
 
+def test_input_that_reaches_an_ended_session_is_refused_as_ended_not_checked(harness):
+    """The terminal is still on its way to the client when a value the pipeline's
+    check would refuse arrives: the answer is that the session has ended."""
+
+    class Checking(CountingPipeline):
+        def validate_input(self, state, name, value):
+            if value == 99:
+                raise ValueError("99 is refused")
+
+    pipe = Checking(initial=False, fail_at=1)
+    with harness(pipe) as h:
+        with h.open() as s:
+            h.hold(SessionResultMessage)  # advance 0's media and advance 1's error terminal
+            s.submit("controls", 1)
+            s.submit("controls", 2)
+            _wait_until(
+                lambda: sum(isinstance(m, SessionResultMessage) for m in h._held_replies) == 2,
+                what="the media and the terminal",
+            )
+            with pytest.raises(SessionEnded):
+                s.submit("controls", 99)
+            h.release()
+            with s.results() as results:
+                assert next(results).advance_index == 0
+                terminal = next(results)
+                assert terminal.done and "kernel exploded" in terminal.error
+
+
+def test_capabilities_the_client_cannot_receive_refuse_the_open(harness):
+    """A live default that cannot be serialized would lose the open reply on the
+    way to the client: the open is refused instead, before the pipeline opens."""
+
+    class Unsendable(CountingPipeline):
+        def session_capabilities(self, req):
+            caps = super().session_capabilities(req)
+            if req.prompt == ["unsendable"]:
+                live = SessionInputSpec(name="camera", policy="live", default=lambda: 0)
+                caps = caps.model_copy(update={"inputs": (caps.inputs[0], live)})
+            return caps
+
+    pipe = Unsendable(initial=False)
+    with harness(pipe) as h:
+        with pytest.raises(RuntimeError, match="cannot be sent to the client"):
+            h.open("unsendable")
+        assert pipe.opened == 0
+        with h.open() as s:  # the model instance was not kept
+            assert s.advance(1).advance_index == 0
+
+
 def test_advance_takes_a_retained_timeout_terminal_after_the_worker_closed(harness):
     pipe = CountingPipeline(initial=False)
     with harness(pipe, SimpleNamespace(delivery_slots=2, idle_timeout=0.15)) as h:
@@ -2503,7 +2596,7 @@ def test_second_open_async_is_refused_at_once(harness):
             await channel.wait_open_async()
             s = VisualGenSession(h.client, channel)
             with pytest.raises(MemoryError):
-                h.client.open_session(_request(2))
+                await h.client.open_session_async(_request(2))
             assert (await s.advance_async(1)).advance_index == 0
             await s.close_async()
 
@@ -2749,9 +2842,9 @@ def test_cancelled_open_relinquishes_the_session_when_the_open_succeeds_later(ha
             assert list(h.client._sessions) == [1]  # still reserved: the worker holds it
             h.release()  # the late success: no InvalidStateError, closed at once
             await loop.run_in_executor(
-                None, lambda: _wait_until(lambda: not h.client._sessions, what="release")
+                None, lambda: _wait_until(lambda: _closed(channel), what="the close confirmation")
             )
-            assert _closed(channel) and channel.lease_lost is not None
+            assert not h.client._sessions and channel.lease_lost is not None
             await loop.run_in_executor(None, lambda: _wait_until(lambda: pipe.closed == 1))
             assert pipe.opened == 1
             s = VisualGenSession(h.client, await h.client.open_session_async(_request(2)))

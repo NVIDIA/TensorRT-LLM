@@ -186,8 +186,8 @@ class SessionStreamSpec(StrictBaseModel):
 class SessionCapabilities(StrictBaseModel):
     """What a pipeline declares for one session request.
 
-    ``length`` is the number of advances of a finite session, ``None`` when the
-    session is open-ended. ``lockstep`` marks an interactive session: exactly one
+    ``length`` is the number of advances of a finite session (0: it ends at open),
+    ``None`` when the session is open-ended. ``lockstep`` marks an interactive session: exactly one
     queued input and one media result per advance, which enables ``advance(value)``
     on the client.
     """
@@ -197,7 +197,7 @@ class SessionCapabilities(StrictBaseModel):
     inputs: Tuple[SessionInputSpec, ...] = ()
     streams: Tuple[SessionStreamSpec, ...]
     initial_result: bool = False
-    length: Optional[int] = None
+    length: Optional[int] = Field(default=None, ge=0)
     lockstep: bool = False
 
     @model_validator(mode="after")
@@ -724,13 +724,16 @@ class BasePipeline(nn.Module):
         anything the input's ``validator`` accepted."""
         del state, name, value
 
-    def advance(self, state: object, inputs: Dict[str, Any], slot: "DeliverySlot") -> AdvanceResult:
+    def advance(
+        self, state: object, inputs: Dict[str, Any], slot: Optional["DeliverySlot"]
+    ) -> AdvanceResult:
         """One unit of work. ``inputs`` holds one value per queued input and the
         current value of every live input. Write each produced stream into
         ``slot[name].view(shape, dtype)`` and return those views in ``written``.
         Return a CUDA event recorded behind this rank's state updates and its
         last write (``None`` when all of it has completed on return) and ``done``;
-        a rank given no slot still returns the event for its state work. Queue the
+        ``slot`` is ``None`` on every rank but 0, which still returns the event for
+        its state work. Queue the
         slot writes on the CUDA stream that is current when this is called: that
         stream is the one made to wait for the client's reads of the slot's
         previous result. Advances never overlap; a non-final advance must write
@@ -745,7 +748,9 @@ class BasePipeline(nn.Module):
     def close_session(self, state: object) -> None:
         """Release session state after work and transfers finish. Prompt-derived
         data may stay cached inside the pipeline so reopening with the same prompt
-        skips the encode."""
+        skips the encode. A failure is logged and the model instance goes on
+        serving; the rule for raising with several ranks is the one ``advance``
+        states."""
         raise NotImplementedError(f"{type(self).__name__} does not support sessions")
 
     def _init_transformer(self) -> None:

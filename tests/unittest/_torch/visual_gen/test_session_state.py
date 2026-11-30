@@ -100,13 +100,38 @@ def test_capabilities_reject_bad_declarations():
 def test_public_form_is_picklable_and_callable_free():
     import pickle
 
-    public = lockstep_caps().public()
+    # A lambda cannot be pickled, so a validator that leaked into the public form
+    # would also fail the dump below.
+    caps = SessionCapabilities(
+        inputs=(SessionInputSpec(name="controls", validator=lambda v: None, queue_depth=2),),
+        streams=(_video_stream(),),
+        lockstep=True,
+    )
+    public = caps.public()
     pickle.dumps(public)
+    assert set(public["inputs"][0]) == {"name", "policy", "default", "queue_depth"}
+
+    def values(node):
+        if isinstance(node, dict):
+            for v in node.values():
+                yield from values(v)
+        elif isinstance(node, (list, tuple)):
+            for v in node:
+                yield from values(v)
+        else:
+            yield node
+
+    assert not any(callable(v) for v in values(public))
     assert public["inputs"][0]["policy"] == "queued"
     assert public["streams"][0]["dtype"] == "torch.uint8"
     assert public["lockstep"] is True
     assert public["streams"][0]["placement"] == "host"
-    assert "validate" not in public["inputs"][0]
+
+
+def test_negative_length_is_refused():
+    with pytest.raises(ValueError):
+        SessionCapabilities(streams=(_video_stream(),), length=-1)
+    assert SessionCapabilities(streams=(_video_stream(),), length=0).length == 0
 
 
 # --------------------------------------------------------------------------- admission
@@ -138,7 +163,6 @@ def test_live_admission_returns_next_dispatch_and_newest_wins():
 
 def test_advance_condition():
     state = SessionState(1, steered_caps())
-    assert not state.can_advance(free_slots=1)  # not initialized
     assert not state.can_advance(free_slots=1)  # queue empty
     state.admit("controls", "a")
     assert not state.can_advance(free_slots=0)  # no slot
@@ -148,6 +172,13 @@ def test_advance_condition():
     assert state.can_advance(free_slots=1)
     state.terminal_result()
     assert not state.can_advance(free_slots=1)  # ended
+
+
+def test_finite_session_stops_at_its_length_with_a_slot_free():
+    state = SessionState(1, SessionCapabilities(streams=(_video_stream(),), length=1))
+    assert state.can_advance(free_slots=1)
+    state.dispatch()
+    assert not state.can_advance(free_slots=1)  # length reached; a slot is still free
 
 
 def test_finite_session_exhausts_and_refuses_extra_values():
