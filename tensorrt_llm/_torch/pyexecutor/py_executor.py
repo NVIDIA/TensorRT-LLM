@@ -9626,6 +9626,9 @@ class PyExecutor:
                     f"(prompt_len={request.orig_prompt_len}, "
                     f"max_new_tokens={request.max_new_tokens}, "
                     f"beam_width={request.py_beam_width}).")
+        if self._is_kv_manager_v2:
+            # GUARANTEED_NO_EVICT also excludes capacity that padding caches hold.
+            self.kv_cache_manager.validate_completion_capacity(request)
 
     def _validate_embedding_bias(self, request: LlmRequest) -> None:
         embedding_bias = request.py_embedding_bias

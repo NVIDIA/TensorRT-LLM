@@ -30,7 +30,7 @@ from tensorrt_llm.bench.dataclasses.general import DatasetMetadata
 from tensorrt_llm.bench.dataclasses.statistics import (BenchmarkStatistics,
                                                        PercentileStats,
                                                        RequestRecord)
-from tensorrt_llm.llmapi import KvCacheConfig
+from tensorrt_llm.llmapi import KvCacheConfig, SchedulerConfig
 from tensorrt_llm.logger import Logger
 from tensorrt_llm.models.modeling_utils import SpeculativeDecodingMode
 
@@ -481,15 +481,25 @@ class ReportUtility:
 
         # World and runtime info
         stats_dict["world_info"] = {
-            "tp_size": self.rt_cfg.mapping["tp_size"],
-            "pp_size": self.rt_cfg.mapping["pp_size"],
-            "ep_size": self.rt_cfg.mapping["moe_ep_size"],
-            "world_size": self.rt_cfg.mapping["world_size"],
-            "max_batch_size": self.rt_cfg.settings_config.max_batch_size,
-            "max_num_tokens": self.rt_cfg.settings_config.max_num_tokens,
-            "scheduling_policy": self.rt_cfg.settings_config.scheduler_policy,
-            "kv_cache_percentage": kv_cache_mem_percent,
-            "issue_rate": self.convert_rate_to_s(self.statistics.issue_rate_ns)
+            "tp_size":
+            self.rt_cfg.mapping["tp_size"],
+            "pp_size":
+            self.rt_cfg.mapping["pp_size"],
+            "ep_size":
+            self.rt_cfg.mapping["moe_ep_size"],
+            "world_size":
+            self.rt_cfg.mapping["world_size"],
+            "max_batch_size":
+            self.rt_cfg.settings_config.max_batch_size,
+            "max_num_tokens":
+            self.rt_cfg.settings_config.max_num_tokens,
+            "scheduling_policy":
+            (self.rt_cfg.settings_config.scheduler_policy
+             or SchedulerConfig().capacity_scheduler_policy),
+            "kv_cache_percentage":
+            kv_cache_mem_percent,
+            "issue_rate":
+            self.convert_rate_to_s(self.statistics.issue_rate_ns)
         }
 
         # Request details

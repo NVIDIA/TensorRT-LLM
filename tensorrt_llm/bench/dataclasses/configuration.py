@@ -123,8 +123,9 @@ class DecodingConfig(BaseModel):
 
 class ExecutorSettingsConfig(BaseModel):
     chunking: bool = True
-    scheduler_policy: CapacitySchedulerPolicy = Field(
-        default=CapacitySchedulerPolicy.MAX_UTILIZATION)
+    # None keeps the LLM API's default; only an explicit policy reaches the
+    # scheduler config, which the KV cache manager V2 scheduler requires.
+    scheduler_policy: Optional[CapacitySchedulerPolicy] = None
     max_batch_size: int
     max_num_tokens: int
     kv_cache_percent: PositiveFloat = Field(default=.90, le=1.0)
@@ -147,14 +148,10 @@ class ExecutorSettingsConfig(BaseModel):
         )
 
     def get_scheduler_config(self) -> SchedulerConfig:
+        kwargs = {"dynamic_batch_config": self.get_dynamic_config()}
+        if self.scheduler_policy is not None:
+            kwargs["capacity_scheduler_policy"] = self.scheduler_policy
         if self.chunking:
-            return SchedulerConfig(
-                capacity_scheduler_policy=self.scheduler_policy,
-                context_chunking_policy=ContextChunkingPolicy.
-                FIRST_COME_FIRST_SERVED,
-                dynamic_batch_config=self.get_dynamic_config(),
-            )
-        else:
-            return SchedulerConfig(
-                capacity_scheduler_policy=self.scheduler_policy,
-                dynamic_batch_config=self.get_dynamic_config())
+            kwargs["context_chunking_policy"] = (
+                ContextChunkingPolicy.FIRST_COME_FIRST_SERVED)
+        return SchedulerConfig(**kwargs)
