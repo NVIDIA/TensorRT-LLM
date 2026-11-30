@@ -52,9 +52,10 @@ if TYPE_CHECKING:
 
 # architectures[0] -> the ``route`` that decides where it lands, filled by ``@routes``.
 _ROUTES: Dict[str, Callable[..., type]] = {}
+_V2_ONLY_ARCHITECTURES: Set[str] = set()
 
 
-def routes(*architectures: str):
+def routes(*architectures: str, has_builtin: bool = True):
     """Declare that the decorated ``route`` decides where these ``architectures[0]`` values land."""
 
     def register(route):
@@ -63,9 +64,45 @@ def routes(*architectures: str):
                 f"{arch} routed by both {_ROUTES[arch].__module__} and {route.__module__}"
             )
             _ROUTES[arch] = route
+            if not has_builtin:
+                _V2_ONLY_ARCHITECTURES.add(arch)
         return route
 
     return register
+
+
+# (architecture, text_only) -> input processor selector.
+_INPUT_PROCESSORS: Dict[tuple[str, bool], Callable[..., Optional[type]]] = {}
+
+
+def input_processor_for(*architectures: str, text_only: bool = False):
+    """Declare the input processor of these ``architectures[0]`` values, which no zoo class registers.
+
+    The decorated ``fn(config) -> Optional[type]`` returns the input processor class for the
+    checkpoint's config, or None for the default tokenizer path. The driver process builds the
+    input processor without building the model. A family can also register a text-only selector
+    for requests that disable the multimodal encoder.
+    """
+
+    def register(fn):
+        for arch in architectures:
+            _INPUT_PROCESSORS[arch, text_only] = fn
+        return fn
+
+    return register
+
+
+def modeling_v2_input_processor(config, *, disable_mm_encoder: bool = False) -> Optional[type]:
+    """The input processor class the family of ``config.architectures[0]`` declares, or None."""
+    architectures = getattr(config, "architectures", None) or []
+    if not architectures:
+        return None
+    registered_routes()  # imports every family's routing module
+    arch = architectures[0]
+    fn = _INPUT_PROCESSORS.get((arch, disable_mm_encoder))
+    if fn is None and disable_mm_encoder:
+        fn = _INPUT_PROCESSORS.get((arch, False))
+    return fn(config) if fn is not None else None
 
 
 def registered_routes() -> Dict[str, Callable[..., type]]:
@@ -73,53 +110,6 @@ def registered_routes() -> Dict[str, Callable[..., type]]:
     from . import models  # noqa: F401
 
     return _ROUTES
-
-
-def _declares(registry: Dict[str, Callable], what: str, architectures: Tuple[str, ...]):
-    """Fill ``registry`` with the decorated function for each of ``architectures``."""
-
-    def register(declared):
-        for arch in architectures:
-            assert arch not in registry, (
-                f"{arch} {what} declared by both "
-                f"{registry[arch].__module__} and {declared.__module__}"
-            )
-            registry[arch] = declared
-        return declared
-
-    return register
-
-
-# architectures[0] -> the function that picks its input processor, filled by ``@input_processors``.
-_INPUT_PROCESSORS: Dict[str, Callable[..., tuple]] = {}
-
-
-def input_processors(*architectures: str):
-    """Declare that the decorated function picks the input processor for these ``architectures[0]`` values.
-
-    A family whose checkpoint has no built-in model declares one in its
-    ``routing.py``. It takes the checkpoint config and ``disable_mm_encoder``,
-    and returns the config the input processor is built with and the input
-    processor class, or ``None`` for the default input processor.
-    """
-    return _declares(_INPUT_PROCESSORS, "input processor", architectures)
-
-
-def modeling_v2_input_processor(pretrained_config, *, disable_mm_encoder: bool) -> tuple:
-    """The config and input processor class a family declares for a checkpoint without a built-in model.
-
-    Returns ``(pretrained_config, None)`` when no family declares one for
-    ``architectures[0]``.
-    """
-    architectures = getattr(pretrained_config, "architectures", None)
-    if not architectures:
-        return pretrained_config, None
-    from . import models  # noqa: F401
-
-    select = _INPUT_PROCESSORS.get(architectures[0])
-    if select is None:
-        return pretrained_config, None
-    return select(pretrained_config, disable_mm_encoder=disable_mm_encoder)
 
 
 # architectures[0] -> the function that declares its recurrent state, filled by
@@ -135,7 +125,14 @@ def recurrent_state_specs(*architectures: str):
     ``get_recurrent_state_spec`` of a built-in model class, and returns the
     ``RecurrentStateSpec``.
     """
-    return _declares(_RECURRENT_STATE_SPECS, "recurrent state", architectures)
+
+    def register(fn):
+        for arch in architectures:
+            assert arch not in _RECURRENT_STATE_SPECS, f"{arch} already declares recurrent state"
+            _RECURRENT_STATE_SPECS[arch] = fn
+        return fn
+
+    return register
 
 
 def modeling_v2_recurrent_state_spec(pretrained_config, *, quant_config=None):
@@ -201,9 +198,9 @@ class NoTarget(ValueError):
     the engine arguments set is not the one it is written for.
 
     The message says, in words, which fact ruled the targets out. Under
-    ``auto`` the resolver logs it and falls back to the built-in implementation
-    (for a refusal at construction, ``AutoModelForCausalLM.from_config`` does);
-    under ``require`` it becomes the error the user sees.
+    ``auto`` a routing refusal falls back to the built-in implementation when the
+    architecture has one. A v2-only architecture reports the refusal to the user.
+    Under ``require`` a refusal is always an error.
     """
 
 
@@ -428,15 +425,13 @@ def _check_eplb_mode(target: type, config: "ModelConfig") -> None:
 def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Optional[type]:
     """Decide which modeling_v2 target, if any, this deployment builds.
 
-    Returns the target class, or None for the built-in implementation:
-    when ``llm_args.modeling_v2`` is ``off``, when no ``route`` is registered
-    for the architecture, when that ``route`` raises ``NoTarget``, or when
-    the deployment runs EPLB in a mode the target does not list in
-    ``EPLB_MODES``. In ``require`` every one of those but ``off`` raises
-    ``ValueError`` instead. It also returns None for a
-    ``@disable_v2_by_default`` target when ``modeling_v2`` was left at its
-    default.
-
+    Returns the target class, or None when ``llm_args.modeling_v2`` is ``off``.
+    In ``auto``, a missing route or a route refusal falls back to the built-in
+    implementation. This includes a requested EPLB mode outside the target's
+    ``EPLB_MODES``. For an architecture without a built-in fallback, ``auto``
+    raises ``NoTarget``. In ``require``, these refusals raise ``ValueError``.
+    A ``@disable_v2_by_default`` target also falls back when ``modeling_v2``
+    was left at its default.
     """
     mode = ModelingV2Mode.of(llm_args)
     if mode is ModelingV2Mode.OFF:
@@ -459,6 +454,10 @@ def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Opti
     except NoTarget as why:
         if mode is ModelingV2Mode.REQUIRE:
             raise ValueError(f"modeling_v2='require', but no target fits {arch!r}: {why}") from None
+        if arch in _V2_ONLY_ARCHITECTURES:
+            raise NoTarget(
+                f"{arch!r} has no built-in fallback, and no modeling_v2 target matches this deployment: {why}"
+            ) from None
         logger.info(
             f"modeling_v2: no target fits {arch!r} ({why}); using the built-in implementation"
         )

@@ -182,8 +182,9 @@ def check_architecture_registered(
     if llm_args.modeling_v2 != "off":
         from tensorrt_llm._torch.modeling_v2._router_index import registered_routes
 
-        # Workers resolve the first architecture against their device and configuration.
-        if architectures[0] in registered_routes():
+        # An architecture served only by modeling_v2 registers no zoo class: its route builds the
+        # model or reports the deployment none of its targets fits.
+        if any(arch in registered_routes() for arch in architectures):
             return
     raise UnsupportedError(
         f"Unknown model architecture: {architectures[0]}. TensorRT-LLM has no "

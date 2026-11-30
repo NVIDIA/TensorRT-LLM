@@ -14,6 +14,7 @@ import torch
 from PIL import Image
 from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig, PreTrainedTokenizerBase
 
+from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 from tensorrt_llm._torch.model_config import hf_remote_code_lock
 from tensorrt_llm.inputs.content_format import ContentFormat
 from tensorrt_llm.inputs.data import TextPrompt, TokensPrompt
@@ -120,6 +121,8 @@ class ShortcutInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         video_pruning_rate: float | None = None,
         **kwargs: Any,
     ) -> None:
+        if isinstance(config, NemotronShortcutTextConfig):
+            config = config.get_media_config()
         super().__init__(model_path, config, tokenizer, trust_remote_code, **kwargs)
         self.video_pruning_rate = video_pruning_rate or 0.0
         self._supports_video = getattr(config, "video_temporal_patch_size", None) == 1

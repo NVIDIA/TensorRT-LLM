@@ -1407,11 +1407,12 @@ def create_input_processor(
                 .get(model_cls)
         except (RuntimeError, ConfigInputError,
                 UnsupportedError):  # unregistered model
-            # A family implemented only in Modeling V2 has no class in the built-in registry.
-            model_cls = None
-            from tensorrt_llm._torch.modeling_v2 import \
+            # An architecture served only by modeling_v2 has no zoo class to
+            # key the registry by; its family declares the processor.
+            from tensorrt_llm._torch.modeling_v2._router_index import \
                 modeling_v2_input_processor
-            config, input_processor_cls = modeling_v2_input_processor(
+            model_cls = None
+            input_processor_cls = modeling_v2_input_processor(
                 config, disable_mm_encoder=disable_mm_encoder)
             if input_processor_cls is None:
                 logger.info("Unregistered model, using DefaultInputProcessor")
