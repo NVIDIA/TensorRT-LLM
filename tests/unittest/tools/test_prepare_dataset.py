@@ -248,3 +248,35 @@ class TestPrepareDatasetLora:
             self._validate_lora_request(item["lora_request"],
                                         temp_lora_dir,
                                         task_id_range=rand_task_id)
+
+
+@pytest.mark.parametrize("rand_task_id", [None, (1, 5)])
+def test_synthetic_dataset_token_generation_order(monkeypatch, rand_task_id):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from click.testing import CliRunner
+
+    import tensorrt_llm.bench.dataset.prepare_synthetic_data as synthetic
+
+    tokenizer = Mock(vocab_size=32)
+    tokenizer.encode.return_value = [0]
+    args = SimpleNamespace(tokenizer=tokenizer, random_seed=17, task_id=-1,
+                           rand_task_id=rand_task_id, lora_dir="/adapters", output=None)
+    rows = []
+
+    def consume(dataset, output):
+        for row in dataset:
+            rows.append(json.loads(row))
+            if rand_task_id is None and len(rows) == 1:
+                assert tokenizer.encode.call_count == 1
+
+    monkeypatch.setattr(synthetic, "write_dataset_to_file", consume)
+    result = CliRunner().invoke(
+        synthetic.token_norm_dist,
+        ["--num-requests", "3", "--input-mean", "4", "--input-stdev", "0",
+         "--output-mean", "8", "--output-stdev", "0"], obj=args)
+    assert result.exit_code == 0, result.exception
+    assert len(rows) == 3
+    if rand_task_id is not None:
+        assert [row["lora_request"]["lora_int_id"] for row in rows] == [5, 3, 4]

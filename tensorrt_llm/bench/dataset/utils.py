@@ -88,7 +88,6 @@ def gen_random_tokens(ip_lens, tokenizer, random_seed):
 
         return sample
 
-    input_ids = []
     random.seed(random_seed)
     for ip_len in ip_lens:
         start_ids = get_sample_from_population(range(0, tokenizer.vocab_size), ip_len)
@@ -97,9 +96,7 @@ def gen_random_tokens(ip_lens, tokenizer, random_seed):
         while set(eos_id).issubset(start_ids):
             tmp_id = (eos_id[0] + 1) % tokenizer.vocab_size
             start_ids = [tmp_id if element == eos_id[0] else element for element in start_ids]
-        input_ids.append(start_ids)
-
-    return input_ids
+        yield start_ids
 
 
 def write_dataset_to_file(dataset_generator, output_file):
