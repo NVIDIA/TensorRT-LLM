@@ -88,7 +88,8 @@ def test_stacked_seed_is_the_layer_loop_bitwise_cuda(
     _, ssm, conv, views = loop
     for i in range(num_layers):
         _ckpt_tests.ck.seed_kda_checkpoints(views[i].ckpt, views[i].vconv, ssm[i], conv[i], slots)
-    _ckpt_tests._seed_stacked(*batched[1:], slots)
+    _, batched_ssm, batched_conv, batched_views = batched
+    _ckpt_tests._seed_stacked(batched_ssm, batched_conv, batched_views, slots)
 
     assert torch.equal(loop_slots, batched_slots)
     assert torch.equal(loop_slots, before) == (not seeded)
