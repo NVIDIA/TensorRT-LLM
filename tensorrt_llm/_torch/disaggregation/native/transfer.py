@@ -410,30 +410,6 @@ class MessageType:
     SESSION_QUIESCED = b"SESSION_QUIESCED"
 
 
-#: Test-only fault injection: a directory whose ``<unique_rid>`` files hold KV submissions.
-TEST_SENDER_LATCH_DIR_ENV = "TRTLLM_DISAGG_TEST_SENDER_LATCH_DIR"
-
-
-def _hold_test_sender_latch(unique_rid: int) -> None:
-    """Test-only: hold a request's KV submission while ``<latch dir>/<unique_rid>`` exists.
-
-    Inert unless ``TRTLLM_DISAGG_TEST_SENDER_LATCH_DIR`` names a directory. The hold sits after
-    the destination was published and the write was built, and before the session-status check
-    that precedes the NIXL submission, so a session cancelled or expired while held ends
-    through the normal aborted-session path without writing anything.
-    """
-    latch_dir = os.environ.get(TEST_SENDER_LATCH_DIR_ENV)
-    if not latch_dir:
-        return
-    path = os.path.join(latch_dir, str(unique_rid))
-    if not os.path.exists(path):
-        return
-    logger.warning(f"test sender latch: holding the KV submission of request {unique_rid}")
-    while os.path.exists(path):
-        time.sleep(0.05)
-    logger.warning(f"test sender latch: released the KV submission of request {unique_rid}")
-
-
 class PeerIncompatibleError(ValueError):
     """A context peer failed the KV/recurrent-state layout compatibility check.
 
@@ -1953,8 +1929,6 @@ class Sender(SenderBase):
         assert write_meta.src_ptrs.size == write_meta.dst_ptrs.size == write_meta.sizes.size, (
             f"WriteMeta ptr/size mismatch for unique_rid={write_meta.unique_rid}"
         )
-        _hold_test_sender_latch(write_meta.unique_rid)
-
         owned = self._owns_task(write_meta.task)
         requires_drain = getattr(write_meta, "requires_destination_drain", False)
         # A bounce destination is settled with NOT_SUBMITTED when no write reaches it.
