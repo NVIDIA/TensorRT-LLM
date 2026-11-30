@@ -213,10 +213,10 @@ kv_cache_config:
   * `enable_balance`: If `true`, ranks briefly hold new context requests so that they run their context (prefill) phases together, instead of one rank's mixed context-and-generation iteration stalling the others.
     **Default**: `false`
 
-  * `batching_wait_iters`: The number of iterations a rank waits to batch context requests before scheduling them.
+  * `batching_wait_iters`: When every rank has both context requests and generation work, the number of iterations the ranks wait to accumulate more context requests before scheduling them together.
     **Default**: `10`
 
-  * `timeout_iters`: The number of iterations after which a waiting rank schedules context requests anyway.
+  * `timeout_iters`: When some rank has no context request or no free batch slot, the other ranks hold back their context requests until every rank is ready; after this many iterations they schedule them anyway. It does not limit the `batching_wait_iters` wait.
     **Default**: `50`
 
   **Recommendation**: For throughput deployments that combine attention DP with MTP speculative decoding, as the throughput configuration above does, try `enable_balance: true`. With MTP, ranks that land on a mixed context-and-generation iteration slow down every other rank. In one GB200 throughput test (DeepSeek-R1 FP4, 8 GPUs, ISL/OSL 128/2048, MTP with 3 draft tokens) balancing raised output throughput by about 45% at the same concurrency. Balancing can increase time to first token at low concurrency, so measure it before enabling it for latency-sensitive deployments.
