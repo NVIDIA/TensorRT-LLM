@@ -67,6 +67,11 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
         prefixes = []
         modalities = set()
         for name, spec in specs.items():
+            unknown_modalities = set(spec.modalities).difference(MEDIA_MODALITIES)
+            if unknown_modalities:
+                raise ValueError(
+                    f"Encoder {name!r} declares unknown modalities {sorted(unknown_modalities)}"
+                )
             if (
                 not spec.modalities
                 or modalities.intersection(spec.modalities)
