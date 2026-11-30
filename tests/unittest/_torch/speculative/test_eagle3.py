@@ -1157,11 +1157,11 @@ def _run_tiny_eagle3(context: SpawnProcessContext, tmp_path: Path,
                                      temperature=1.0,
                                      top_p=1.0,
                                      end_id=-1)
+    adapter_dir = tmp_path / "adapter"
     if not use_dynamic_tree:
         llm_common_config["lora_config"] = LoraConfig(max_lora_rank=8,
                                                       max_loras=1,
                                                       max_cpu_loras=1)
-        adapter_dir = tmp_path / "adapter"
         _write_tiny_eagle3_lora(adapter_dir)
 
     with pytest.MonkeyPatch.context() as patch:
@@ -1196,12 +1196,32 @@ def _run_tiny_eagle3(context: SpawnProcessContext, tmp_path: Path,
             else:
                 assert not replayed, "Sampled chain requests must exercise eager decoding"
                 replayed.clear()
+                greedy = SamplingParams(max_tokens=8, temperature=0, end_id=-1)
                 with model_engine._runner._graphs.no_cuda_graph():
                     eager_adapted = llm_spec.generate(
                         prompts,
                         sampling_params,
                         lora_request=[LoRARequest("tiny", 1, str(adapter_dir))
                                       ] * len(prompts))
+                    eager_baseline = llm_spec.generate(prompts, greedy)
+                    eager_greedy_adapted = llm_spec.generate(
+                        prompts,
+                        greedy,
+                        lora_request=[LoRARequest("tiny", 1, str(adapter_dir))
+                                      ] * len(prompts))
+                for outputs in (eager_baseline, eager_greedy_adapted):
+                    assert len(outputs) == len(prompts)
+                    for result in outputs:
+                        assert len(result.outputs) == 1
+                        token_ids = result.outputs[0].token_ids
+                        assert token_ids is not None
+                        assert len(token_ids) == greedy.max_tokens
+                assert [
+                    result.outputs[0].token_ids for result in eager_baseline
+                ] != [
+                    result.outputs[0].token_ids
+                    for result in eager_greedy_adapted
+                ], "The adapter must affect eager generation"
                 assert not replayed
                 assert len(eager_adapted) == len(prompts)
                 for result in eager_adapted:
@@ -1223,7 +1243,6 @@ def _run_tiny_eagle3(context: SpawnProcessContext, tmp_path: Path,
                     assert all(0 <= token < vocab_size for token in token_ids)
                 replayed.clear()
                 lora_prompts = prompts + [[1, 9, 11, 13]]
-                greedy = SamplingParams(max_tokens=8, temperature=0, end_id=-1)
                 baseline = llm_spec.generate(lora_prompts, greedy)
                 assert any(key.batch_size == 4 for key in replayed)
                 replayed.clear()
