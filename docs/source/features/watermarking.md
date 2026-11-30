@@ -111,7 +111,7 @@ specific combinations:
   prompt. A request `seed` does not change a watermarked draw: it only affects the tokens that ordinary
   sampling picks for repeated contexts, which is the only source of divergence between candidates.
   With `algorithm="gumbel_dual_key"` and `0 < alpha < 1` (the default), candidates and repeated requests
-  diverge once one of them draws a token under the second key and that key's token differs, typically within a few tens of tokens at `alpha=0.1`. A request
+  diverge once they draw a token under different keys at the same position and the two keys give different tokens, typically within a few tens of tokens at `alpha=0.1`. A request
   `seed` selects, and reproduces, that choice, and the candidates of one seeded request (`n > 1`)
   each get their own stream. Two requests that use the same seed share one stream, so they do not
   diverge: give them different seeds, or none. Without a seed, a request's stream follows its
