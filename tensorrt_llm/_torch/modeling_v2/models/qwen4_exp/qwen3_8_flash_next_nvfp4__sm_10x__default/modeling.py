@@ -2583,7 +2583,7 @@ class _GdnStep:
     requests it carried. Both trunk targets clear it before they decide; the wrapped promotion,
     the last launch of the step's state update, clears `lean` again."""
 
-    __slots__ = ("lean", "gens", "inconv", "rnorm")
+    __slots__ = ("lean", "gens", "inconv", "rnorm", "ikc")
 
     def __init__(self) -> None:
         self.clear()
@@ -2596,6 +2596,9 @@ class _GdnStep:
         self.inconv = False
         # `DP_GDN_REPLAY_NORM_BF16_ENV`: the step's replays write the gated norm's output.
         self.rnorm = False
+        # `DP_GDN_COMMIT_IN_REPLAY_ENV`: the step's replays commit the wrapping rows' checkpoints
+        # and the state update runs no all-layer commit.
+        self.ikc = False
 
 
 def _gdn_lean_now(core) -> bool:
@@ -2815,6 +2818,7 @@ def _gdn_lean_bind(core, cm, max_requests: int) -> None:
     # `DP_GDN_INPROJ_CONV_BF16_ENV` and `DP_GDN_REPLAY_NORM_BF16_ENV`, on top.
     _gdn_inconv_bind(core, cm, state)
     _gdn_rnorm_bind(core, cm, max_requests)
+    _gdn_ikc_bind(core, cm, state)
     logger.info(
         f"DP GDN conv lean bound ({DP_GDN_CONV_LEAN_ENV}): rank {core.dp_rank} of {core.dp_size}, "
         f"{type(cm).__name__}, verify steps of {_dp_lowrows_floor(_GDN_LEAN_ROWS[0])}.."
@@ -2862,6 +2866,99 @@ def _gdn_lean_wrap(core, state) -> None:
     setattr(state, _GDN_LEAN_WRAPPED, core)
 
 
+#: Off by default. Riding on `DP_GDN_CONV_LEAN_ENV` (a lean verify step over a bf16 pool, the CuTe
+#: replay): `1` (16..48) or `<lo>:<hi>` requests a rank (lo >= 16, the partitioned counts): the
+#: replay of every GDN layer commits the checkpoint of each row whose history wraps
+#: (`in_kernel_commit=True`, work items kept) and the state update skips the all-layer commit
+#: launch, so the checkpoint is read once a step instead of twice. The replay runs on
+#: `DP_GDN_COMMIT_IN_REPLAY_MAP_ENV`'s launch mapping. Values: the step outputs, the history and
+#: the bookkeeping are bitwise the stock pair's; the checkpoint is the kernel's own commit
+#: arithmetic (the one every step below 16 requests already uses): another fp32 fold order of the
+#: same bf16 checkpoint, a rounding-level difference. Read once, at each cache-manager bind.
+DP_GDN_COMMIT_IN_REPLAY_ENV = "TRTLLM_QWEN4_EXP_DP_GDN_COMMIT_IN_REPLAY"
+#: `<tpc>,<warps>,<minb>,<pf>,<early_acc>` of the committing replay; default 8,4,4,0,1.
+DP_GDN_COMMIT_IN_REPLAY_MAP_ENV = "TRTLLM_QWEN4_EXP_DP_GDN_COMMIT_IN_REPLAY_MAP"
+_GDN_IKC_DEFAULT = (16, 48)  # capacity: fixed: dispatch thresholds
+_GDN_IKC_WRAPPED = "_qwen4_exp_gdn_ikc_core"
+
+
+def _gdn_ikc_parse() -> tuple | None:
+    raw = os.environ.get(DP_GDN_COMMIT_IN_REPLAY_ENV, "").strip().lower()
+    if not raw or raw in _SWITCH_OFF:
+        return None
+    if raw in _SWITCH_ON:
+        lo, hi = _GDN_IKC_DEFAULT
+    else:
+        a, _, b = raw.partition(":")
+        lo, hi = int(a), int(b or a)
+    if not 16 <= lo <= hi <= 256:
+        raise ValueError(
+            f"{DP_GDN_COMMIT_IN_REPLAY_ENV}={raw!r}: expected 1 or <lo>:<hi>, 16 <= lo"
+        )
+    spec = os.environ.get(DP_GDN_COMMIT_IN_REPLAY_MAP_ENV, "").strip() or "8,4,4,0,1"
+    tpc, warps, minb, pf, early = (int(v) for v in spec.split(","))
+    cfg = dict(tpc=tpc, warps=warps, pf=pf, minb=minb, early_acc=bool(early))
+    return lo, hi, cfg
+
+
+def _gdn_ikc_bind(core, cm, state) -> None:
+    """`DP_GDN_COMMIT_IN_REPLAY_ENV` against a manager the lean conv engaged for (called at the end
+    of `_gdn_lean_bind`): compile the committing replay (plain and norm mode) and wrap the state's
+    `commit_all_layers` once (the stock method unless the step in flight committed in its
+    replays). Sets `core._gdn_ikc = (lo, hi, mapping)` or None."""
+    core._gdn_ikc = None
+    try:
+        want = _gdn_ikc_parse()
+    except ValueError as e:
+        logger.warning(str(e))
+        return
+    if want is None:
+        return
+    from .ops.ssm import gdn_cached_replay_cute__verify as _cr
+
+    lo, hi, cfg = want
+    p = core._gdn_xsave_all.shape[2]
+    hi = min(hi, core._gdn_xsave_all.shape[1])
+    if not hasattr(state, "commit_all_layers") or hi < lo:
+        logger.warning(f"{DP_GDN_COMMIT_IN_REPLAY_ENV} set but not engaged at rank {core.dp_rank}")
+        return
+    try:
+        for norm in (False, True):
+            if norm and not _cr.norm_tpc_ok(lo, p, True, cfg):
+                continue
+            kw = _cr._kernel_kw(
+                lo, p, core.num_k_heads, core.num_v_heads, commit=True, pdl=_GDN_REPLAY_PDL,
+                l2norm=True, gating=True, g_f32=False, b_f32=False, work_items=True, config=cfg,
+                work_item_width=core._gdn_wi_width, separate_replay_slots=_has_replay_slots(cm),
+                norm=norm,
+            )  # fmt: skip
+            _cr._compile(tuple(sorted(kw.items())), _cr._Replay(**kw))
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"{DP_GDN_COMMIT_IN_REPLAY_ENV}: the committing replay raised {e}; off")
+        return
+    if getattr(state, _GDN_IKC_WRAPPED, None) is None:
+        stock = state.commit_all_layers
+
+        def commit_all_layers(attention_metadata, num_decodes):
+            step = core._gdn_step
+            ikc, step.ikc = step.ikc, False
+            if not ikc or core._gdn_lean_state_ref is not state:
+                return stock(attention_metadata, num_decodes)
+            if num_decodes != step.gens:
+                raise RuntimeError(
+                    f"{DP_GDN_COMMIT_IN_REPLAY_ENV}: the step committed {step.gens} requests in "
+                    f"its replays and the state update has {num_decodes}"
+                )
+
+        state.commit_all_layers = commit_all_layers
+        setattr(state, _GDN_IKC_WRAPPED, core)
+    core._gdn_ikc = (lo, hi, cfg)
+    logger.info(
+        f"DP GDN commit in replay ({DP_GDN_COMMIT_IN_REPLAY_ENV}): rank {core.dp_rank}, "
+        f"{lo}..{hi} requests, mapping {cfg} (bind {core._binds})"
+    )
+
+
 def _gdn_lean_step(core, num_gens: int, rows: int, p: int) -> None:
     """`DP_GDN_CONV_LEAN_ENV`: decide, once for a generation-only verify step of `num_gens`
     requests x `p` rows, whether all its GDN layers run lean. Host ints of the step, fixed by a
@@ -2878,6 +2975,12 @@ def _gdn_lean_step(core, num_gens: int, rows: int, p: int) -> None:
             step.rnorm = True
             _gdn_lean_seen(
                 core, "replay norm bf16", num_gens, "requests (the gated norm in the replay)"
+            )
+        ikc = getattr(core, "_gdn_ikc", None)
+        if ikc is not None and ikc[0] <= num_gens <= ikc[1]:
+            step.ikc = True
+            _gdn_lean_seen(
+                core, "commit in replay", num_gens, "requests (no all-layer commit launch)"
             )
         if rows in getattr(core, "_gdn_inconv", {}):
             step.inconv = True
@@ -6772,6 +6875,7 @@ def _gdn_verify(
         return torch.reshape(out, [1, n * p, core.num_v_heads, core.head_v_dim])
     old_x, old_B, old_dt, old_dA = replay.old[i]
     extra = {}
+    ikc = cute and _gdn_lean_now(core) and core._gdn_step.ikc
     if cute and z is not None and _gdn_rnorm_now(core):
         # `DP_GDN_REPLAY_NORM_BF16_ENV`: the same launch in the norm mode; it writes the gated
         # norm's bf16 output.
@@ -6789,6 +6893,12 @@ def _gdn_verify(
     else:
         replay_op = fused_recurrent_gated_delta_rule_cached_replay_update
         a, b = a.contiguous(), b.contiguous()
+    if ikc:
+        # `DP_GDN_COMMIT_IN_REPLAY_ENV`: the wrapping rows commit here; no all-layer commit.
+        assert work_items is not None, f"layer {i}: commit in replay without work items"
+        all_layer = False
+        extra["in_kernel_commit"] = True
+        extra["config"] = dict(core._gdn_ikc[2])
     out = replay_op(
         q=torch.reshape(qv, [n, p, core.num_k_heads, core.head_k_dim]),
         k=torch.reshape(kv, [n, p, core.num_k_heads, core.head_k_dim]),
