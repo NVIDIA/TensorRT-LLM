@@ -221,6 +221,19 @@ def LINUX_AARCH64_CONFIG = "linux_aarch64"
 @Field
 def INFRA_DRY_RUN_TEST_CONTEXT = "infra_dry_run"
 
+// Keep in sync with the EXIT_* codes in jenkins/scripts/run_tests.py.
+@Field
+def RUN_TESTS_EXIT_TESTS_FAILED = 1
+@Field
+def RUN_TESTS_EXIT_TESTS_NOT_RERUN = 4
+
+// Exit code of a failed `sh` step, or null when the step failed for another reason.
+@NonCPS
+def shStepExitCode(Throwable error) {
+    def match = (error?.message ?: "") =~ /script returned exit code (\d+)/
+    return match.find() ? (match.group(1) as int) : null
+}
+
 @Field
 def BUILD_CONFIGS = [
   // Vanilla TARNAME is used for packaging in runLLMPackage
@@ -245,6 +258,7 @@ SLURM_MEMORY_LIMIT = "12Gi"
 TESTER_CORES = "12"
 TESTER_MEMORY = "96Gi"
 
+// Whole-core budget shared by pod CPU limits and CPU-only pytest thread limits.
 TESTER_CPU_ONLY_CORES = "2"
 TESTER_CPU_ONLY_MEMORY = "12Gi"
 
@@ -277,12 +291,17 @@ SLURM_INFRA_RETRY_MAX = 1
 // stdout/stderr in the SLURM job log. Keep the concrete terms and their retry
 // policy owned by FailureClassifier.
 SLURM_JOB_LOG_EVIDENCE_QUERY_IDS = [
+    "slurm-ucx-worker-address",
     "cuda-device-unavailable",
     "cuda-buffer-mapping",
     "nvidia-driver-unavailable",
     "gpu-lost",
     "gpu-ecc-uncorrectable",
     "nvlink-fabric-failure",
+    "ffmpeg-apt-install-failed",
+    "shared-fs-transport-shutdown",
+    "flashinfer-cubin-download-network",
+    "flashinfer-cubin-load-unverified",
 ]
 
 PYTEST_TIMEOUT_EVIDENCE_QUERIES = [
@@ -729,116 +748,6 @@ def uploadResults(def pipeline, SlurmCluster cluster, String clusterName, String
     }
 }
 
-def runIsolatedTests(pipeline, preprocessedLists, testCmdLine, llmSrc, stageName, postTag="", Map retryContext=null) {
-    // Run the isolated tests one by one to avoid any potential conflicts
-    def isolateTestList = preprocessedLists.isolate
-    def isolateTestLines = readFile(file: isolateTestList).readLines()
-    def rerunFailed = false
-    def rerunInfraFailure = null
-    def unrerunInfraFailure = null
-    def hasUnrerunFailure = false
-
-    for (int i = 0; i < isolateTestLines.size(); i++) {
-        def isolateTestName = isolateTestLines[i].trim()
-        // Create a temporary file for this single isolated test
-        def singleTestFile = "${isolateTestList}_isolated_${i}.txt"
-        sh "echo '${isolateTestName}' > ${singleTestFile}"
-        sh "cat ${singleTestFile}"
-
-        def isolateTestCmdLine = testCmdLine.findAll { cmd ->
-            !cmd.contains("--test-list=") &&
-            !cmd.contains("--test-prefix=") &&
-            !cmd.contains("--csv=") &&
-            !cmd.contains("--periodic-junit-xmlpath")
-        }
-        isolateTestCmdLine += ["--test-list=${singleTestFile}"]
-        isolateTestCmdLine += ["--test-prefix=${stageName}"]
-        isolateTestCmdLine += ["--csv=${WORKSPACE}/${stageName}/report_isolated_${i}.csv"]
-        isolateTestCmdLine += ["--periodic-junit-xmlpath=${WORKSPACE}/${stageName}/results_isolated_${i}.xml"]
-
-        try {
-            sh(label: "Run pytest (isolated_${i})", script: """
-                cd ${llmSrc}/tests/integration/defs && \
-                ${isolateTestCmdLine.join(" ")}
-            """)
-        } catch (InterruptedException e) {
-            throw e
-        } catch (Exception e) {
-            collectOriginatingStepTimeoutEvidence(pipeline, e, stageName)
-            def rerunResult = rerunFailedTests(
-                pipeline, stageName, llmSrc, isolateTestCmdLine, "results_isolated_${i}.xml", "isolated_${i}", postTag, retryContext)
-            if (rerunResult.failed) {
-                catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
-                    error "Isolated test ${i} (${isolateTestName}) failed after rerun attempt"
-                }
-                // Mark that at least one isolated test failed, but continue processing other tests
-                rerunFailed = true
-                rerunInfraFailure = rerunResult.infraFailure ?: rerunInfraFailure
-            } else {
-                // Strip trailing " TIMEOUT (N)" / "TIMEOUT(N)" / " ISOLATION" turtle
-                // directives the same way generate_duration.py's _TURTLE_DIRECTIVE_RE does.
-                def bareTestName = isolateTestName.replaceAll(/(?:\s+(?:TIMEOUT\s*\(\d+\)|ISOLATION))+\s*$/, '').trim()
-                def unfinishedTestFile = "${WORKSPACE}/${stageName}/unfinished_test.txt"
-                // conftest.py prefixes nodeids with --test-prefix=${stageName}; match in
-                // Groovy, not a shell grep, so a quote in a parametrized id can't break it.
-                // A unittest entry is recorded as its wrapper,
-                // "${stageName}/test_unittests.py::test_unittests_v2[unittest/...]".
-                def unfinishedNames = [
-                    "${stageName}/${bareTestName}".toString(),
-                    "${stageName}/test_unittests.py::test_unittests_v2[${bareTestName}]".toString(),
-                ]
-                def isTestUnfinished = fileExists(unfinishedTestFile) &&
-                    readFile(unfinishedTestFile).readLines().collect { it.trim() }.any { it in unfinishedNames }
-                if (isTestUnfinished) {
-                    // Record this crash as a JUnit <testcase> like the regular-test
-                    // path does. hasUnrerunFailure stays untouched here: it drives
-                    // the duration/no-signature message below, which doesn't apply.
-                    generateTimeoutTestResultXml(pipeline, stageName)
-                    catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
-                        error "Isolated test ${i} (${isolateTestName}) terminated unexpectedly, please check the test report."
-                    }
-                } else if (fileHasContent("${WORKSPACE}/${stageName}/rerun/isolated_${i}/rerun_0.txt")) {
-                    String scope = retryContext?.scope ?: InfraFailure.K8S
-                    def classified = classifyFailure(pipeline, e, scope, retryContext)
-                    if (classified instanceof InfraFailure) {
-                        unrerunInfraFailure = classified
-                    }
-                    // Same gap as the regular-test path: this finished but failed, and
-                    // the stage's rerun policy did not rerun it, so
-                    // results_isolated_${i}.xml still carries the original
-                    // <failure> with nothing here to flag it.
-                    catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
-                        error "Isolated test ${i} (${isolateTestName}) failed and was not eligible for rerun under this stage's rerun policy (the rerun list log says why)"
-                    }
-                    hasUnrerunFailure = true
-                }
-            }
-        } finally {
-            // Clean up the temporary test file
-            sh "rm -f ${singleTestFile}"
-        }
-    }
-
-    // After processing all isolated tests, set stage failure if any test failed
-    if (rerunFailed) {
-        catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
-            error "One or more isolated tests failed after rerun attempts"
-        }
-    }
-    if (hasUnrerunFailure) {
-        catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
-            error "One or more isolated tests failed and were not eligible for rerun, please check the test report."
-        }
-    }
-
-    return [
-        rerunFailed: rerunFailed,
-        rerunInfraFailure: rerunInfraFailure,
-        unrerunInfraFailure: unrerunInfraFailure,
-        hasUnrerunFailure: hasUnrerunFailure,
-    ]
-}
-
 def getInfraDryRunPytestTargets(testListPath) {
     if (!isInfraDryRun()) {
         return []
@@ -857,208 +766,6 @@ def getInfraDryRunPytestTargets(testListPath) {
     return targets
 }
 
-def processShardTestList(llmSrc, testDBList, splitId, splits, stageName, collectionLogDir, durationsPath="") {
-    // Preprocess testDBList to extract ISOLATION markers
-    echo "Preprocessing testDBList to extract ISOLATION markers..."
-
-    def originalTestLines = readFile(file: testDBList).readLines()
-
-    def cleanedTestLines = []
-    def isolationTestLines = []
-
-    originalTestLines.each { originalLine ->
-        def trimmedLine = originalLine.trim()
-        if (trimmedLine && trimmedLine.contains('ISOLATION')) {
-            // Remove ISOLATION marker and nearby comma from the line
-            def cleanedLine = trimmedLine
-
-            // Handle different comma patterns around ISOLATION
-            if (trimmedLine.contains('ISOLATION,')) {
-                // Case: "ISOLATION,OTHER_MARKER" -> remove "ISOLATION,"
-                cleanedLine = cleanedLine.replace('ISOLATION,', '').trim()
-            } else if (trimmedLine.contains(',ISOLATION')) {
-                // Case: "OTHER_MARKER,ISOLATION" -> remove ",ISOLATION"
-                cleanedLine = cleanedLine.replace(',ISOLATION', '').trim()
-            } else {
-                // Case: standalone "ISOLATION" -> remove " ISOLATION"
-                cleanedLine = cleanedLine.replace(' ISOLATION', '').trim()
-            }
-
-            // Add the cleaned line to isolationTestLines if original line had ISOLATION
-            isolationTestLines.add(cleanedLine)
-            cleanedTestLines.add(cleanedLine)
-
-        } else if (trimmedLine) {
-            // Line doesn't contain ISOLATION, add as-is
-            cleanedTestLines.add(originalLine.trim())
-        }
-    }
-
-    // Create cleaned testDBList file (without ISOLATION markers)
-    def cleanedTestDBList = testDBList.replaceAll('\\.txt$', '_cleaned.txt')
-    if (cleanedTestLines.size() > 0) {
-        def cleanedContent = cleanedTestLines.join('\n')
-        sh "echo '${cleanedContent.replace("'", "'\\''")}' > ${cleanedTestDBList}"
-        echo "Created cleaned testDBList: ${cleanedTestDBList} with ${cleanedTestLines.size()} lines (ISOLATION markers removed)"
-    } else {
-        sh "touch ${cleanedTestDBList}"
-        echo "No tests found, created empty cleaned testDBList: ${cleanedTestDBList}"
-    }
-
-    sh "cat ${cleanedTestDBList}"
-    echo "Original testDBList contains ${isolationTestLines.size()} tests that had ISOLATION markers"
-
-    def shardTestList = []
-
-    def testListCmd = [
-        "LLM_ROOT=${llmSrc}",
-        "LLM_BACKEND_ROOT=${llmSrc}/triton_backend",
-        "python3 '${llmSrc}/jenkins/scripts/collect_pytest.py'",
-        "--log-dir='${collectionLogDir}'",
-        "--timeout-seconds=1800",
-        "--retries=2",
-        "--",
-        "--collect-only",
-        "--splitting-algorithm least_duration",
-        "--test-list=${cleanedTestDBList}",
-        "--quiet",
-        "--splits ${splits}",
-        "--group ${splitId}",
-    ]
-    if (durationsPath) {
-        testListCmd += ["--durations-path=${durationsPath}"]
-    }
-    if (stageName.contains("-CPP-") && !isInfraDryRun()) {
-        testListCmd += ["${llmSrc}/tests/integration/defs/cpp"]
-    }
-    testListCmd += getInfraDryRunPytestTargets(cleanedTestDBList)
-
-    try {
-        // First execute the pytest command and check if it succeeds
-        sh(script: "cd ${llmSrc}/tests/integration/defs && ${testListCmd.join(' ')}")
-        def pytestOutput = readFile(file: "${collectionLogDir}/output.txt").trim()
-
-        // Debug: Show the raw pytest output
-        echo "<<<START_PYTEST_OUTPUT>>>"
-        echo "${pytestOutput}"
-        echo "<<<END_PYTEST_OUTPUT>>>"
-
-        // Filter the output to get only test lines with '::' that occur after "Running X items in this shard"
-        def lines = pytestOutput.split('\n')
-        def foundRunningLine = false
-        def lineIndex = 0
-        shardTestList = lines.findAll { line ->
-            lineIndex++
-
-            if (line.matches(/.*Running \d+ items in this shard.*/) || line.matches(/.*\[pytest-split\] Running group.*/)) {
-                foundRunningLine = true
-                return false  // Don't include the "Running" line itself
-            }
-            // Stop collecting when we hit the warnings/errors summary separator
-            if (foundRunningLine && line.contains('======================')) {
-                foundRunningLine = false  // Stop collecting
-                return false
-            }
-
-            def hasDoubleColon = line.contains('::')
-            def shouldInclude = foundRunningLine && hasDoubleColon
-            return shouldInclude
-        }
-        echo "Filtering complete. shardTestList size: ${shardTestList.size()}"
-    } catch (InterruptedException e) {
-        throw e
-    } catch (Exception e) {
-        echo "Error: Failed to execute pytest command for test collection: ${e.getMessage()}"
-        error "Test collection failed for shard ${splitId}/${splits}. Cannot proceed without valid test list."
-    }
-
-    if (shardTestList) {
-        // Split the shard test list into regular and isolate tests
-        def shardRegularTests = []
-        def shardIsolateTests = []
-
-        // Collection omits list markers; preserve options such as --ignore in the key.
-        def entryName = { line ->
-            line.replaceFirst(/\s+(?:XFAIL|SKIP|UNSTABLE|TIMEOUT)\b.*$/, '').trim()
-        }
-
-        // Process each test from shardTestList
-        shardTestList.each { test ->
-            def trimmedTest = test.trim()
-            if (trimmedTest) {
-                // Process test_unittests.py::test_unittests_v2[xxxx] pattern
-                if (trimmedTest.startsWith('test_unittests.py::test_unittests_v2[') && trimmedTest.endsWith(']')) {
-                    // Extract content between [ and ]
-                    def startIndex = trimmedTest.indexOf('[') + 1
-                    def endIndex = trimmedTest.lastIndexOf(']')
-                    trimmedTest = trimmedTest.substring(startIndex, endIndex)
-                }
-
-                // Check if this test is in the isolation list
-                def isolationTestLine = isolationTestLines.find { entryName(it) == trimmedTest }
-                if (isolationTestLine) {
-                    // This test needs isolation
-                    shardIsolateTests.add(isolationTestLine)
-                } else {
-                    // This test is a regular test - find the actual line from cleanedTestLines
-                    def cleanedTestLine = cleanedTestLines.find { entryName(it) == trimmedTest }
-                    if (cleanedTestLine == null) {
-                        error "Collected test has no matching list entry: ${trimmedTest}"
-                    }
-                    shardRegularTests.add(cleanedTestLine)
-                }
-            }
-        }
-
-        // Define file paths for regular and isolate tests
-        def regularTestList = testDBList.replaceAll('\\.txt$', '_regular.txt')
-        def isolateTestList = testDBList.replaceAll('\\.txt$', '_isolate.txt')
-
-        // Create shard-specific test files
-        if (shardRegularTests.size() > 0) {
-            def shardRegularContent = shardRegularTests.join('\n')
-            sh "echo '${shardRegularContent.replace("'", "'\\''")}' > ${regularTestList}"
-            echo "Created ${regularTestList} with ${shardRegularTests.size()} regular tests for this shard"
-        } else {
-            sh "touch ${regularTestList}"
-            echo "No regular tests in this shard, created empty file: ${regularTestList}"
-        }
-        sh "cat ${regularTestList}"
-
-        if (shardIsolateTests.size() > 0) {
-            def shardIsolateContent = shardIsolateTests.join('\n')
-            sh "echo '${shardIsolateContent.replace("'", "'\\''")}' > ${isolateTestList}"
-            echo "Created ${isolateTestList} with ${shardIsolateTests.size()} isolate tests for this shard"
-        } else {
-            sh "touch ${isolateTestList}"
-            echo "No isolate tests in this shard, created empty file: ${isolateTestList}"
-        }
-        sh "cat ${isolateTestList}"
-
-        // Return preprocessed lists object for compatibility
-        return [
-            regular: regularTestList,
-            isolate: isolateTestList,
-            regularCount: shardRegularTests.size(),
-            isolateCount: shardIsolateTests.size()
-        ]
-    } else {
-        echo "No tests found in current shard or failed to list tests"
-        // Create empty files and preprocessed lists object
-        def regularTestList = testDBList.replaceAll('\\.txt$', '_regular.txt')
-        def isolateTestList = testDBList.replaceAll('\\.txt$', '_isolate.txt')
-        sh "touch ${regularTestList}"
-        sh "touch ${isolateTestList}"
-
-        return [
-            regular: regularTestList,
-            isolate: isolateTestList,
-            regularCount: 0,
-            isolateCount: 0
-        ]
-    }
-}
-
 // SLURM job IDs are digit-only. Not String.isNumber(): that is a
 // BigDecimal-style parse, so values like "1.5" pass and later feed
 // invalid IDs into scancel/sacct/scontrol.
@@ -1066,13 +773,25 @@ def isValidSlurmJobId(def slurmJobID) {
     return slurmJobID && slurmJobID.toString() ==~ /\d+/
 }
 
-// Cache key formula is mirrored in fat_build_sbatch_body.sh (the only writer) and
-// prepare_container.sh; a divergent key misses the cache silently forever.
-// Hashed on the Jenkins controller so no $()/\${} has to survive SSH quoting.
+// Named after what the fat sqsh bakes in: the commit, the base image, the package
+// (which also tells x86 from SBSA) and the builder script.
+// Every pipeline that tests the same commit therefore reuses one file.
+// Computed only here; the builder and prepare_container.sh receive it as FAT_SQSH_PATH.
 def computeFatSqshPath(String fatSqshDir, String llmTarArtifactPath, String fatBuildScriptLocalPath) {
-    def scriptHash = sh(returnStdout: true, script: "sha256sum ${fatBuildScriptLocalPath} | cut -d' ' -f1 | head -c 8").trim()
-    def hash = sh(returnStdout: true, script: "printf '%s' '${llmTarArtifactPath}|${LLM_DOCKER_IMAGE}|${scriptHash}' | sha256sum | cut -d' ' -f1 | head -c 16").trim()
-    return [scriptHash: scriptHash, hash: hash, path: "${fatSqshDir}/fat-${hash}.sqsh"]
+    def shortHash = { String text -> sh(returnStdout: true, script: "printf '%s' '${text}' | sha256sum | cut -c1-8").trim() }
+    // The commit the package was built from: L0_MergeRequest passes gitlabCommit with the artifactPath
+    // it built, and artifactCommit overrides it when testing another commit's artifacts (as linuxPkgName).
+    def commit = env.artifactCommit ?: env.gitlabCommit
+    // Without a commit, fall back to the artifact path, which is unique per pipeline.
+    def commitTag = commit ? commit.take(8) : shortHash(llmTarArtifactPath)
+    def imageTag = LLM_DOCKER_IMAGE.contains("@sha256:") ? LLM_DOCKER_IMAGE.split("@sha256:")[1].take(8) : shortHash(LLM_DOCKER_IMAGE)
+    // Pre-merge tests the canonical package and post-merge tests bolted-<package>; both
+    // are the commit's build for that arch, so the BOLT prefix is not part of the name.
+    def packageTag = llmTarArtifactPath.tokenize('/')[-1]
+        .replaceAll(/^bolted-/, '').replaceAll(/\.tar\.gz$/, '').replaceAll(/[^A-Za-z0-9._-]/, '_')
+    def scriptHash = sh(returnStdout: true, script: "sha256sum ${fatBuildScriptLocalPath} | cut -c1-8").trim()
+    def name = "fat-commit-${commitTag}-image-${imageTag}-${packageTag}-script-${scriptHash}"
+    return [name: name, path: "${fatSqshDir}/${name}.sqsh"]
 }
 
 // Shared by the SLURM agent and sbatch flows.
@@ -1083,9 +802,8 @@ def generateFatBuildSbatchScript(Map args) {
 #SBATCH ${args.fatBuilderArgs}
 export FAT_CONTAINER_DIR="${args.containerDir}"
 export FAT_CONTAINER="${args.container}"
-export FAT_SQSH_DIR="${args.fatSqshDir}"
+export FAT_SQSH_PATH="${args.fatSqshPath}"
 export FAT_LLM_TAR_ARTIFACT_PATH="${args.llmTarArtifactPath}"
-export FAT_LLM_DOCKER_IMAGE="${args.llmDockerImage}"
 export FAT_BUILD_SCRIPT_PATH="${args.fatBuildScriptPathNode}"
 export FAT_TAR_NAME="${args.tarName}"
 export FAT_FETCH_HELPER_PATH="${args.fetchHelperPathNode}"
@@ -1099,10 +817,7 @@ bash "${args.fatBuildBodyPathNode}"
 def generateFatPrepareScript(Map args) {
     return """\
 #!/bin/bash
-export FAT_SQSH_DIR="${args.fatSqshDir}"
-export FAT_LLM_TAR_ARTIFACT_PATH="${args.llmTarArtifactPath}"
-export FAT_LLM_DOCKER_IMAGE="${args.llmDockerImage}"
-export FAT_BUILD_SCRIPT_PATH="${args.fatBuildScriptPathNode}"
+export FAT_SQSH_PATH="${args.fatSqshPath}"
 export FAT_BUILD_SBATCH_PATH="${args.fatBuildSbatchPathNode}"
 export FAT_BUILD_LOG_TEMPLATE="${args.fatBuildLogPath}"
 export FAT_ARTIFACTORY_NETRC="${args.artifactoryNetrcPathNode}"
@@ -1165,13 +880,14 @@ def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName
             // instead of deleting per job; reused images keep a refreshed mtime.
             "find ${cluster.scratchPath}/users/svc_tensorrt/containers -maxdepth 1 -name 'container-*.sqsh' -mtime +10 -delete 2>/dev/null || true",
             "find ${cluster.scratchPath}/users/svc_tensorrt/containers -maxdepth 1 \\( -name 'container-*.tmp' -o -name 'container-*.lock' \\) -mtime +1 -delete 2>/dev/null || true",
-            // Fat sqsh files are shared across jobs (keyed by package, image and builder script),
-            // so age-prune rather than delete per job; reused ones keep a refreshed mtime.
-            "find ${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh -maxdepth 1 -name 'fat-*.sqsh' -mtime +7 -delete 2>/dev/null || true",
+            // Fat sqsh files are shared across jobs (keyed by commit, image, package and builder
+            // script), so age-prune rather than delete per job; reused ones keep a refreshed mtime.
+            "find ${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh -maxdepth 1 -name 'fat-*.sqsh' -mtime +2 -delete 2>/dev/null || true",
             "find ${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh -maxdepth 1 -name 'fat-*.sqsh.*.tmp' -mtime +1 -delete 2>/dev/null || true",
             // Keep the job workspace (job-output.log etc.) for debugging; the
-            // PruneSlurmOutputs job removes it after the retention period. Drop the
-            // S3 spool and anything holding credentials right away: the launch
+            // PruneSlurmOutputs job in trt-llm-automation-tools (prune-slurm-outputs/)
+            // removes it after the retention period and reads these paths, so keep both
+            // in sync. Drop the S3 spool and anything holding credentials right away: the launch
             // script embeds HF/GitHub tokens and OpenSearch credentials, and the
             // netrc files hold the Artifactory credentials.
             "rm -rf ${s3SpoolRoot} ${jobWorkspace}/s3_secret_key ${jobWorkspace}/enroot-config ${jobWorkspace}/${jobUID}-slurm_launch.sh ${jobWorkspace}/artifactory-netrc ${jobWorkspace}/fat-artifactory-netrc || true",
@@ -1228,7 +944,7 @@ def cleanUpNodeResources(def pipeline, SlurmCluster cluster, String clusterName,
             // instead of deleting per job; reused images keep a refreshed mtime.
             "find ${cluster.scratchPath}/users/svc_tensorrt/containers -maxdepth 1 -name 'container-*.sqsh' -mtime +10 -delete 2>/dev/null || true",
             "find ${cluster.scratchPath}/users/svc_tensorrt/containers -maxdepth 1 \\( -name 'container-*.tmp' -o -name 'container-*.lock' \\) -mtime +1 -delete 2>/dev/null || true",
-            "find ${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh -maxdepth 1 -name 'fat-*.sqsh' -mtime +7 -delete 2>/dev/null || true",
+            "find ${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh -maxdepth 1 -name 'fat-*.sqsh' -mtime +2 -delete 2>/dev/null || true",
             "find ${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh -maxdepth 1 -name 'fat-*.sqsh.*.tmp' -mtime +1 -delete 2>/dev/null || true",
         ].join(" ; ")
         Utils.exec(
@@ -1391,8 +1107,8 @@ def sweepOrphanedSlurmResources(pipeline) {
 // primary state token -- e.g. "TIMEOUT", "COMPLETED", "FAILED", "NODE_FAIL",
 // "OUT_OF_MEMORY", "CANCELLED" -- or null when it can't be determined.
 //
-// Best-effort: any SSH/sacct error returns null so callers fall back to the
-// duration heuristic rather than failing the stage.
+// Best-effort: SSH/sacct errors return null so callers fall back to the
+// duration heuristic. Pipeline interruptions must still propagate.
 def querySlurmJobState(def pipeline, SlurmCluster cluster, String clusterName, String slurmJobID) {
     if (!isValidSlurmJobId(slurmJobID)) {
         return null
@@ -1413,6 +1129,8 @@ def querySlurmJobState(def pipeline, SlurmCluster cluster, String clusterName, S
                 state = out.readLines()[0]?.trim()?.tokenize(' ')?.getAt(0)?.toUpperCase(java.util.Locale.ROOT)
             }
         }
+    } catch (InterruptedException e) {
+        throw e
     } catch (Exception e) {
         pipeline.echo("[INFRA-RETRY] Could not query SLURM job ${slurmJobID} state via sacct: ${e.message}")
     }
@@ -1471,6 +1189,8 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
             def scriptPrepareBodyPathNode = "${agentJobWorkspace}/${nodeName}-prepare_container_body.sh"
             def scriptFetchHelperPathNode = "${agentJobWorkspace}/${nodeName}-fetch_build_artifact.sh"
             def fatArtifactoryNetrcPathNode = "${agentJobWorkspace}/fat-artifactory-netrc"
+            // Named once the package is unpacked, since the name hashes its builder script.
+            def fatSqshPath = null
 
             stage("Initialize Test") {
                 println("Selected Cluster: ${cluster.name}")
@@ -1481,6 +1201,7 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                         fetchBuildArtifact(pipeline, llmTarArtifactPath, "${llmPath}/${tarName}")
                     }
                     sh "cd ${llmPath} && tar -zxf ${tarName}"
+                    fatSqshPath = computeFatSqshPath("${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh", llmTarArtifactPath, scriptFatBuildLocalPath).path
 
                     Utils.exec(pipeline, script: "echo 'Script to build fat sqsh inline:' && cat ${scriptFatBuildLocalPath}")
                     Utils.copyFileToRemoteHost(pipeline, remote, scriptFatBuildLocalPath, scriptFatBuildPathNode, true)
@@ -1492,7 +1213,6 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                         container = LLM_DOCKER_IMAGE
                             .replace("${ARTIFACTORY_DOCKER_HOST}/", "${ARTIFACTORY_DOCKER_HOST}#")
                     }
-                    def fatSqshDir = "${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh"
                     def containerDir = "${cluster.scratchPath}/users/svc_tensorrt/containers"
                     def fatBuildLogPath = SlurmConfig.getOutputFilePath("${cluster.homeDir}/slurm-logs", "${nodeName}-fat_build")
 
@@ -1506,9 +1226,8 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                         fatBuilderArgs: cluster.fatBuilderArgs,
                         containerDir: containerDir,
                         container: container,
-                        fatSqshDir: fatSqshDir,
+                        fatSqshPath: fatSqshPath,
                         llmTarArtifactPath: llmTarArtifactPath,
-                        llmDockerImage: LLM_DOCKER_IMAGE,
                         fatBuildScriptPathNode: scriptFatBuildPathNode,
                         tarName: tarName,
                         fetchHelperPathNode: scriptFetchHelperPathNode,
@@ -1520,10 +1239,7 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                     Utils.copyFileToRemoteHost(pipeline, remote, scriptFatBuildSbatchPathLocal, scriptFatBuildSbatchPathNode, true)
 
                     def scriptPrepareContent = generateFatPrepareScript(
-                        fatSqshDir: fatSqshDir,
-                        llmTarArtifactPath: llmTarArtifactPath,
-                        llmDockerImage: LLM_DOCKER_IMAGE,
-                        fatBuildScriptPathNode: scriptFatBuildPathNode,
+                        fatSqshPath: fatSqshPath,
                         fatBuildSbatchPathNode: scriptFatBuildSbatchPathNode,
                         fatBuildLogPath: fatBuildLogPath,
                         artifactoryNetrcPathNode: fatArtifactoryNetrcPathNode,
@@ -1613,11 +1329,7 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                 // Run the agent inside the pre-built fat sqsh (TRT-LLM + pip deps baked in).
                 // ENROOT only: a .sqsh path is not a valid image for a Docker runtime.
                 if (cluster.fatBuilderArgs != null && cluster.containerRuntime.toString() == "ENROOT") {
-                    def fatSqshDir = "${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh"
-                    def fatSqsh = computeFatSqshPath(fatSqshDir, llmTarArtifactPath, scriptFatBuildLocalPath)
-                    def fatHash = fatSqsh.hash
-                    def fatSqshPath = fatSqsh.path
-                    echo "Fat sqsh check: hash=${fatHash} path=${fatSqshPath}"
+                    echo "Fat sqsh check: ${fatSqshPath}"
                     // Simple SSH check: just test the pre-computed literal path.
                     def fatCheckResult = Utils.exec(
                         pipeline,
@@ -1907,38 +1619,19 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
             throw new Exception("Unsupported container runtime: ${cluster.containerRuntime}")
         }
         long executeStartMs = System.currentTimeMillis()
-        // Reclassify a raw test-execution failure against the SLURM job's terminal
-        // state: a walltime kill is a UserFailure (not retryable), while a job still
-        // alive when the monitor lost contact is transient infra (retry on a fresh
-        // node). Kept as a closure so executeLLMTestOnSlurm can apply it INSIDE the
-        // task runner -- that way cacheErrorAndUploadResult suppresses this attempt's
-        // junit for the SAME typed failure the retry loop acts on. Deciding it only
-        // here (after junit already ran) is what left retried-and-passed agent stages
-        // UNSTABLE from an intermediate attempt's results.
-        // Classify each SLURM test-execution failure exactly once. The closure sets
-        // this when it runs (inside the task runner), so the outer catch reclassifies
-        // only failures that never reached it (image pull, node/agent bring-up) --
-        // avoiding a second querySlurmJobState round trip that could reach a different
-        // verdict as elapsed time and the job's state move on.
+        // Classify before junit suppression so reporting and retry use the same
+        // verdict. The allocation normally stays RUNNING until cleanup, so only
+        // timeout state or failure evidence can determine the failure category.
+        // The outer catch handles failures that never reached the task runner.
         boolean slurmFailureClassified = false
         def classifySlurmFailure = { Throwable err ->
             slurmFailureClassified = true
-            // A completed-pytest deterministic failure (tests ran, were re-run via
-            // --reruns, and still failed) is a real test failure, not lost-contact
-            // infra. On the agent path the SLURM allocation outlives pytest, so the
-            // job is still RUNNING here even though pytest already finished -- do NOT
-            // let the job state below relabel it as slurm-job-still-running and retry
-            // it (which masks the failure whenever the retry happens to pass). Key
-            // off the propagated rerun-failure error: it is raised only when reruns
-            // genuinely failed and takes precedence over the timeout path. Do not key
-            // off failed_results.xml -- generateRerunReport writes it from the first
-            // run whenever any rerun occurred, even when the rerun passed or the job
-            // timed out, so it would wrongly suppress a legitimate infra retry. Defer
-            // so the base classifier treats it as a UserFailure (no retry); a monitor-
-            // lost-contact cut raises "terminated unexpectedly" instead and retries.
-            if ((err?.toString() ?: "").contains("still failed after rerun attempts")) {
-                echo "[INFRA-RETRY] ${stageName}: pytest reported deterministic test failure(s); not an infra retry."
+            def classified = FailureClassifier.classify(err, InfraFailure.SLURM)
+            if (classified instanceof PipelineInterruption) {
                 return err
+            }
+            if (err instanceof TrtllmCiException) {
+                return classified
             }
             // Measure elapsed from when the job was first observed RUNNING; fall back
             // to executeStartMs if the RUNNING stamp was never set.
@@ -1965,17 +1658,9 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                     err)
             }
 
-            if (isNonTerminalSlurmState(slurmState)) {
-                return new InfraFailure(
-                    "SLURM job ${slurmJobID} for ${stageName} is still in non-terminal state ${slurmState} " +
-                    "(${elapsedMin}min of ${walltimeMin}min walltime); the monitor lost contact while the job was " +
-                    "alive (transient infra), so this is not a test failure. Original failure: ${err.message}",
-                    err, InfraFailure.TRANSIENT, InfraFailure.SLURM, "<typed:slurm-job-still-running>")
-            }
-
-            echo "[INFRA-RETRY] ${stageName}: SLURM job ${slurmJobID} terminal state=${slurmState ?: 'unknown'}, " +
-                 "ran ${elapsedMin}min of ${walltimeMin}min walltime; deferring to failure classifier."
-            return err
+            echo "[INFRA-RETRY] ${stageName}: SLURM job ${slurmJobID} state=${slurmState ?: 'unknown'}, " +
+                 "ran ${elapsedMin}min of ${walltimeMin}min walltime; classifying failure evidence."
+            return classifyFailure(pipeline, err, InfraFailure.SLURM, retryContext)
         }
         try {
             withEnv(["TRTLLM_CI_RUNTIME_IMAGE=${LLM_DOCKER_IMAGE}"]) {
@@ -2046,12 +1731,9 @@ def executeLLMTestOnSlurm(pipeline, platform, testList, config=VANILLA_CONFIG, s
             } catch (InterruptedException e) {
                 throw e
             } catch (Exception e) {
-                // Label the failure against the SLURM job's terminal state before
-                // cacheErrorAndUploadResult decides junit suppression, so a monitor-
-                // detected infra failure (e.g. slurm-job-still-running) suppresses this
-                // attempt's results and a passing retry stays green. Pipeline aborts
-                // (FlowInterruptedException) must not be relabeled.
-                if (classifySlurmFailure == null || e.getClass().name.contains("FlowInterruptedException")) {
+                // Classify before result handling; the classifier preserves
+                // interruptions, including those wrapped in another exception.
+                if (classifySlurmFailure == null) {
                     throw e
                 }
                 throw classifySlurmFailure(e)
@@ -2116,6 +1798,10 @@ def getPytestBaseCommandLine(
 
     // TRT uses half of the host logic cores for engine building which is bad for multi-GPU machines.
     extraInternalEnv = "__LUNOWUD=\"-thread_pool_size=${TESTER_CORES}\""
+    if (stageName.startsWith("CPU-")) {
+        extraInternalEnv += " OMP_NUM_THREADS=${TESTER_CPU_ONLY_CORES}"
+        extraInternalEnv += " MKL_NUM_THREADS=${TESTER_CPU_ONLY_CORES}"
+    }
     // CPP test execution is timing out easily, so we always override its internal timeout to the same value as pytest
     extraInternalEnv += " CPP_TEST_TIMEOUT_OVERRIDDEN=${pytestTestTimeout}"
     // Enable NCCL debug information for multi-GPU tests
@@ -2179,6 +1865,9 @@ def getPytestBaseCommandLine(
         "--output-dir=${outputPath}/",
         "--csv=${outputPath}/report.csv",
         "-o junit_logging=${jUnitLogging}",
+        // The outer pytest never runs xdist workers. With xdist loaded, pytest-rerunfailures opens a
+        // localhost status-DB listener whose per-connection threads fail the thread-leak check.
+        "-p no:xdist",
         // Coverage capture: eligible CBTS stages instrument via cbts_plugin / sitecustomize.
         cbtsMode ? "-p cbts_plugin" : "",
         "--periodic-junit",
@@ -2604,6 +2293,13 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             def artifactoryNetrcPathNode = "${jobWorkspace}/artifactory-netrc"
             def coverageConfigFile = "${jobWorkspace}/.coveragerc"
 
+            // Single-node stages run through run_tests.py (isolation, rerun, merge).
+            // Multi-node and PerfSanity stages eval pytestCommand as one pytest session:
+            // trtllm-llmapi-launch must wrap a single pytest process on every rank,
+            // perf/submit.py derives its per-role commands from pytestCommand, and
+            // perf results must not be rerun.
+            def useRunTests = nodeCount <= 1 && !stageName.contains("PerfSanity")
+
             stage("Initialize Test") {
                 println("Selected Cluster: ${cluster.name}")
                 // Create Job Workspace folder in Frontend Node
@@ -2619,6 +2315,11 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 }
                 sh "cd ${llmPath} && tar -zxf ${BUILD_CONFIGS[config][TARNAME]}"
                 def llmTarfile = llmTarfileLocation.tokenize(" ")[0]
+                // One name for the builder, Prepare Container and the srun prologue.
+                def fatSqshPath = null
+                if (cluster.fatBuilderArgs != null || cluster.containerRuntime.toString() == "ENROOT") {
+                    fatSqshPath = computeFatSqshPath("${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh", llmTarArtifactPath, scriptFatBuildLocalPath).path
+                }
 
                 Utils.exec(pipeline, script: "echo \"Script for Slurm profiler environment: \" && cat ${scriptProfilerEnvLocalPath}")
                 Utils.copyFileToRemoteHost(
@@ -2661,7 +2362,6 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                         scriptFatBuildPathNode,
                         true
                     )
-                    def fatSqshDir = "${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh"
                     def containerDir = "${cluster.scratchPath}/users/svc_tensorrt/containers"
                     def fatBuildLogPath = SlurmConfig.getOutputFilePath("${cluster.homeDir}/slurm-logs", "${jobUID}-fat_build")
 
@@ -2673,9 +2373,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                         fatBuilderArgs: cluster.fatBuilderArgs,
                         containerDir: containerDir,
                         container: container,
-                        fatSqshDir: fatSqshDir,
+                        fatSqshPath: fatSqshPath,
                         llmTarArtifactPath: llmTarArtifactPath,
-                        llmDockerImage: LLM_DOCKER_IMAGE,
                         fatBuildScriptPathNode: scriptFatBuildPathNode,
                         tarName: tarName,
                         fetchHelperPathNode: scriptFetchHelperPathNode,
@@ -2735,6 +2434,13 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     pipeline,
                     script: Utils.sshUserCmd(remote, "\"mv -f ${testListPathNode}.tmp ${testListPathNode}\"")
                 )
+
+                if (fileExists("${testListPathLocal}.cbts")) {
+                    Utils.copyFileToRemoteHost(pipeline, remote,
+                        "${testListPathLocal}.cbts", "${testListPathNode}.cbts.tmp")
+                    Utils.exec(pipeline, script: Utils.sshUserCmd(remote,
+                        "\"mv -f ${testListPathNode}.cbts.tmp ${testListPathNode}.cbts\""))
+                }
 
                 if (infraDryRun) {
                     sh "mkdir -p ${llmPath} && : > ${waivesListPathLocal}"
@@ -2848,26 +2554,32 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     coverageConfigFile
                 )
 
-                // Generate Pytest command
                 String pytestUtil = ""
                 if (nodeCount > 1) {
                     pytestUtil = "$llmSrcNode/tensorrt_llm/llmapi/trtllm-llmapi-launch"
                 }
                 def uploadPath = "${env.JOB_NAME}/${env.BUILD_NUMBER}"
 
-                def clusterDurationsArgsNode = []
+                def clusterDurationsPathNode = ""
                 if (useClusterDurations) {
                     def clusterKey = partition.clusterName.replaceAll('[^a-zA-Z0-9]', '_')
-                    def clusterDurationsPathNode = "${llmSrcNode}/tests/integration/defs/.test_durations_${clusterKey}"
-                    clusterDurationsArgsNode = ["--durations-path=${clusterDurationsPathNode}"]
+                    clusterDurationsPathNode = "${llmSrcNode}/tests/integration/defs/.test_durations_${clusterKey}"
                 }
-                def extraArgs = [
-                    "--test-list=$testListPathNode",
-                    "--splitting-algorithm least_duration",
-                    "--splits $splits",
-                    "--group $splitId",
-                    *clusterDurationsArgsNode,
-                ]
+                def extraArgs = []
+                if (!useRunTests) {
+                    extraArgs += [
+                        "--test-list=$testListPathNode",
+                        "--splitting-algorithm least_duration",
+                        "--splits $splits",
+                        "--group $splitId",
+                    ]
+                    if (clusterDurationsPathNode) {
+                        extraArgs += ["--durations-path=${clusterDurationsPathNode}"]
+                    }
+                    if (fileExists("${testListPathLocal}.cbts")) {
+                        extraArgs += ["--cbts-test-list=${testListPathNode}.cbts"]
+                    }
+                }
                 if (ENABLE_UPLOAD_TEST_RESULTS && !testFilter[(DETAILED_LOG)]) {
                     extraArgs += [
                         "--capture=fd",
@@ -2884,8 +2596,14 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     pytestUtil,
                     extraArgs,
                 )
-                pytestCommandParts += getInfraDryRunPytestTargets(testListPathLocal)
+                def infraDryRunTargets = getInfraDryRunPytestTargets(testListPathLocal)
+                // run_tests.py takes the targets separately so its --collect-only step is narrowed too.
+                def pytestTargets = useRunTests ? infraDryRunTargets.join(" ") : ""
+                if (!useRunTests) {
+                    pytestCommandParts += infraDryRunTargets
+                }
                 def pytestCommand = pytestCommandParts.join(" ")
+                def failSignaturesList = trtllm_utils.getFailSignaturesList().join(",")
 
                 // Generate Job Launch Script
                 def mounts = getMountListForSlurmTest(cluster, true).join(",")
@@ -2907,17 +2625,12 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     // base sqsh (fallback). Base sqsh is shared across jobs by image digest.
                     containerImageArg = "\${enrootImagePath}"
                     def containerDir = "${cluster.scratchPath}/users/svc_tensorrt/containers"
-                    def fatSqshDir = "${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh"
-                    def fatSqsh = computeFatSqshPath(fatSqshDir, llmTarArtifactPath, scriptFatBuildLocalPath)
-                    def fatBuildScriptHash = fatSqsh.scriptHash
-                    def fatHash = fatSqsh.hash
-                    def fatSqshPath = fatSqsh.path
 
                     srunPrologue = """
                     export ENROOT_CACHE_PATH='/home/svc_tensorrt/.cache/enroot'
 
                     # Fat sqsh: pre-built on CPU node; if present, skip all pip installs.
-                    # Path pre-computed on Jenkins controller (hash=${fatBuildScriptHash}, fatHash=${fatHash}).
+                    # Path pre-computed on Jenkins controller.
                     if [ -f "${fatSqshPath}" ]; then
                         echo "Reusing fat sqsh: ${fatSqshPath} (SKIP_INSTALL=1)"
                         export enrootImagePath="${fatSqshPath}"
@@ -3097,6 +2810,13 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     export resourcePathNode=$resourcePathNode
                     export pytestCommand="$pytestCommand"
                     export coverageConfigFile="$coverageConfigFile"
+                    export useRunTests=$useRunTests
+                    export testListPathNode="$testListPathNode"
+                    export testSplits="$splits"
+                    export testGroup="$splitId"
+                    export failSignaturesList="$failSignaturesList"
+                    export pytestTargets="$pytestTargets"
+                    export testDurationsPath="$clusterDurationsPathNode"
                     # Keep xtrace off around the token exports so they are not echoed into the Slurm job log.
                     set +x
                     export HF_TOKEN=$HF_TOKEN
@@ -3191,6 +2911,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     waivesListPathNode,
                     coverageConfigFile
                 ]
+                if (fileExists("${testListPathLocal}.cbts")) {
+                    filesToKeepWhenRetry += ["${testListPathNode}.cbts"]
+                }
                 if (ENABLE_UPLOAD_TEST_RESULTS) {
                     filesToKeepWhenRetry += [
                         s3SecretKeyPathNode
@@ -3207,15 +2930,11 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 // (if needed) and polls until it completes. Run Pytest starts only after
                 // this stage returns, so the fat sqsh is already on disk when the GPU job
                 // starts and the srunPrologue can reuse it (SKIP_INSTALL=1).
-                def fatSqshDir = "${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh"
                 def scriptPrepareContent = "#!/bin/bash\nset -euo pipefail\necho 'No fat sqsh builder configured; skipping Prepare Container.'\n"
                 if (cluster.fatBuilderArgs != null) {
                     def fatBuildLogPath = SlurmConfig.getOutputFilePath("${cluster.homeDir}/slurm-logs", "${jobUID}-fat_build")
                     scriptPrepareContent = generateFatPrepareScript(
-                        fatSqshDir: fatSqshDir,
-                        llmTarArtifactPath: llmTarArtifactPath,
-                        llmDockerImage: LLM_DOCKER_IMAGE,
-                        fatBuildScriptPathNode: scriptFatBuildPathNode,
+                        fatSqshPath: fatSqshPath,
                         fatBuildSbatchPathNode: scriptFatBuildSbatchPathNode,
                         fatBuildLogPath: fatBuildLogPath,
                         artifactoryNetrcPathNode: fatArtifactoryNetrcPathNode,
@@ -3388,11 +3107,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                         [[id: "slurm-sbatch-final-failure", anyOf: [sbatchFailureMarker]]]
                     )
                     if (diagnosticEvidence.collectionStatus == "MATCHED") {
-                        def finalFailure = new Exception(
-                            "SLURM job submission failed for ${stageName}: ${diagnosticEvidence.matchedMessage}",
-                            submitEx
-                        )
-                        throw FailureClassifier.classify(finalFailure, InfraFailure.SLURM)
+                        throw FailureClassifier.classify(submitEx, InfraFailure.SLURM, diagnosticEvidence)
                     }
                     throw submitEx
                 }
@@ -3575,6 +3290,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 def sshStatCmd = Utils.sshUserCmd(remote, "\"srun --overlap ${srunAccountArg}--quiet --jobid='${slurmJobId}' --ntasks=1 stat -c %Y '${remoteWorkspaceTrk}/results.xml' || echo 0\"")
                 def scpXmlCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/results*.xml", "${stageName}/")
                 def scpUnfinishedCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/unfinished_test.txt", "${stageName}/")
+                // run_tests.py's merged rerun report; results*.xml above does not match it.
+                def scpRerunReportCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/rerun_results.xml", "${stageName}/")
+                def scpCollectionCmd = useRunTests ? scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/collection", "${stageName}/") : ":"
                 def sshRefreshCacheCmd = Utils.sshUserCmd(remote, "\"ls '${remoteWorkspaceTrk}/' > /dev/null 2>&1; ls -la '${remoteWorkspaceTrk}/results.xml' > /dev/null 2>&1 || true\"")
                 def sshListPerfCmd = Utils.sshUserCmd(remote, "\"find '${remoteWorkspaceTrk}' -maxdepth 1 -type d \\( -name 'aggr*' -o -name 'disagg*' \\) -print 2>/dev/null || true\"")
                 def scpPerfTemplate = scpFromRemoteCmd(remote, "PERF_FOLDER_PLACEHOLDER", "${stageName}/")
@@ -3639,6 +3357,10 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                                 watcher_ended=1
                             fi
                             mkdir -p '${WORKSPACE}/${stageName}'
+                            # Discard isolation XMLs already merged by run_tests.py; fetch any unmerged ones below.
+                            rm -f '${WORKSPACE}/${stageName}'/results_isolated_*.xml
+                            ${scpCollectionCmd} || echo "[PROGRESS-UPLOAD] ${stageName}: no collection logs to fetch"
+                            ${scpRerunReportCmd} || echo "[PROGRESS-UPLOAD] ${stageName}: no rerun report to fetch"
                             ${sshRefreshCacheCmd}
                             for _attempt in 1 2 3; do
                                 ${scpXmlCmd} && break
@@ -3799,89 +3521,79 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
     }
 }
 
-// CBTS Layer 2.5: rename narrowed stages (reuse-safety) and resize their splits to k.
+// Explicit stage selection retains the original pytest-split assignment.
+def preserveCbtsShardScope() {
+    return testFilter[(TEST_STAGE_LIST)] != null || testFilter[(EXTRA_STAGE_LIST)] != null
+}
+
+// Keep config tuples shared with the stage closures so splits can be resized
+// after command-stage selection, without moving work outside the selected scope.
+@Field
+def cbtsStageConfigs = [:]
+
+// Rename narrowed stages for reuse safety; defer split sizing until scope is known.
 def cbtsResizeSplits(configs) {
     def cbts = testFilter[(CBTS_RESULT)]
     if (cbts == null || !cbts.cbts_test_db_artifact_path) {
         return configs
     }
-    def kByStage = cbts.affected_stage_split_counts
-    if (!kByStage) {
-        return configs
-    }
-    def resized = [:]
-    configs.each { key, values ->
-        def k = kByStage[key]
-        if (k == null) {
-            resized[key] = values
-            return
+    def kByStage = cbts.affected_stage_split_counts ?: [:]
+    return configs.collectEntries { key, values ->
+        if (!kByStage.containsKey(key)) {
+            return [(key): values]
         }
-        int kk = Math.max(1, k as int)
-        if ((values[2] as int) > kk) {
-            echo "CBTS [${cbts.scope}]: ${key} narrowed -> ${kk} shard(s); dropping group ${values[2]}"
-            return
-        }
-        def v = values.collect()
-        v[3] = kk
-        resized[key + CBTS_STAGE_SUFFIX] = v
+        def stageName = key + CBTS_STAGE_SUFFIX
+        def config = values.collect()
+        cbtsStageConfigs[stageName] = config
+        return [(stageName): config]
     }
-    return resized
 }
 
-// CBTS Layer 2: replace the normal stage set with the selector's affected
-// stages while retaining the baseline sanity and multi-GPU gates.
-def filterCbtsStageJobs(parallelJobs, parallelJobsFiltered, multiGpuJobs, testFilter) {
+// Groovy's native sort must not call a CPS-transformed key closure.
+@NonCPS
+def sortCbtsStageNames(List names, Map configs) {
+    return names.sort { configs[it][2] as int }
+}
+
+// CBTS can only narrow the stages selected by the command. A null decision
+// leaves that same scope intact, including on selector failure.
+def filterCbtsStageJobs(parallelJobsFiltered, testFilter) {
     def cbts = testFilter[(CBTS_RESULT)]
     if (cbts == null) {
         return parallelJobsFiltered
     }
 
-    // cbtsResizeSplits renames only narrowed stages (those in
-    // affected_stage_split_counts) to `-cbts`; affected-but-not-narrowed
-    // stages keep their original name, so match each per its actual key.
     def stageSuffix = cbts.cbts_test_db_artifact_path ? CBTS_STAGE_SUFFIX : ""
     def narrowed = (cbts.affected_stage_split_counts ?: [:]).keySet()
     def affectedSet = (cbts.affected_stages ?: []).collect {
         (stageSuffix && narrowed.contains(it)) ? (it + stageSuffix) : it
     } as Set
-    def needsSanity = cbts.sanity_required
-    def needsPerfSanity = cbts.perfsanity_required
-    def filtered = parallelJobs.findAll { key, _ ->
-        if (key.contains("-OnDemand-")) {
-            return false
-        }
-        if (key =~ /Post-Merge/) return affectedSet.contains(key)
-        return affectedSet.contains(key) ||
-               (needsSanity && key =~ /PackageSanityCheck/) ||
-               (needsPerfSanity && key =~ /PerfSanity/)
-    }
-    // Preserve baseline auto-triggered stages when coverage replaces the selected stage set.
-    if (cbts.scope == "coverage") {
-        def autoTriggerTags = testFilter[(AUTO_TRIGGER_TAG_LIST)] ?: []
-        filtered += parallelJobsFiltered.findAll { key, _ ->
-            autoTriggerTags.any { key.contains(it) }
-        }
-    }
-    if (affectedSet.isEmpty()) {
-        if (filtered.isEmpty()) {
-            echo "CBTS [${cbts.scope}]: trigger-mode mismatch + nothing force-kept → no-op"
-        } else {
-            echo "CBTS [${cbts.scope}]: trigger-mode mismatch — running " +
-                 "${filtered.size()} force-kept stage(s) only"
-        }
-    } else if (filtered) {
-        echo "CBTS [${cbts.scope}]: limiting to ${filtered.size()} stages " +
-             "(sanity_required=${needsSanity}, perfsanity_required=${needsPerfSanity})"
-    } else {
-        echo "CBTS [${cbts.scope}]: empty stage set after filtering"
+    def autoTriggerTags = cbts.scope == "coverage" ? (testFilter[(AUTO_TRIGGER_TAG_LIST)] ?: []) : []
+    def filtered = parallelJobsFiltered.findAll { key, _ ->
+        return autoTriggerTags.any { key.contains(it) } || affectedSet.contains(key) ||
+               (cbts.sanity_required && key =~ /PackageSanityCheck/) ||
+               (cbts.enable_multi_gpu && key =~ /\d+_GPUs/)
     }
 
-    // The coverage tier omits multi-GPU; re-add it under the baseline gate.
-    if (cbts.enable_multi_gpu && testFilter[(MULTI_GPU_FILE_CHANGED)]) {
-        filtered += multiGpuJobs
-        echo "CBTS [${cbts.scope}]: multi-GPU file changed → running " +
-             "${multiGpuJobs.size()} multi-GPU stage(s) at baseline"
+    // Full-scope runs can rebalance. Explicit stage selections keep their
+    // original group IDs and split counts, then intersect after pytest-split.
+    def narrowedJobs = filtered.findAll { key, _ ->
+        !preserveCbtsShardScope() && cbtsStageConfigs.containsKey(key)
     }
+    narrowedJobs.keySet().groupBy { it.replaceFirst(/-\d+-cbts$/, "") }.each { _, names ->
+        def ordered = sortCbtsStageNames(names, cbtsStageConfigs)
+        def original = ordered.first() - CBTS_STAGE_SUFFIX
+        int splits = Math.min(ordered.size(), Math.max(1, cbts.affected_stage_split_counts[original] as int))
+        ordered.eachWithIndex { name, index ->
+            if (index >= splits) {
+                filtered.remove(name)
+            } else {
+                cbtsStageConfigs[name][2] = index + 1
+                cbtsStageConfigs[name][3] = splits
+            }
+        }
+    }
+    echo "CBTS [${cbts.scope}]: limiting command-selected scope to ${filtered.size()} stages"
     return filtered
 }
 
@@ -4055,7 +3767,10 @@ def stageMatchesPattern(String key, String pattern) {
 
 // Check if a stage key matches any pattern in the list.
 def stageMatchesAnyPattern(String key, List patterns) {
-    return patterns.any { pattern -> stageMatchesPattern(key, pattern) }
+    def originalKey = key.endsWith(CBTS_STAGE_SUFFIX) ? key - CBTS_STAGE_SUFFIX : key
+    return patterns.any { pattern ->
+        stageMatchesPattern(key, pattern) || stageMatchesPattern(originalKey, pattern)
+    }
 }
 
 // Return the OpenSearch regexp for sibling shards and their CBTS variants.
@@ -4387,6 +4102,31 @@ def classifyFailure(def pipeline, Throwable error, String scope, Map retryContex
             retryContext.failureEvidence = evidence
             retryContext.failureEvidenceError = error
             retryContext.failureEvidenceScope = scope
+        }
+    }
+    return FailureClassifier.classify(error, scope, evidence)
+}
+
+// Classify a run_tests.py test failure from failure_evidence.log, which holds the output
+// of the pytest sessions behind the verdict: the reruns that still failed, or the runs
+// not eligible for rerun. The run_tests.py step log cannot be used: it also carries the
+// sessions that passed and the failure-signature list itself, which names infra errors.
+def classifyRunTestsFailure(def pipeline, Throwable error, String stageName, String scope)
+{
+    String evidenceLog = "${WORKSPACE}/${stageName}/failure_evidence.log"
+    Map evidence = [source: "RUN_TESTS_FAILURE_LOG", collectionStatus: "NO_MATCH"]
+    if (fileExists(evidenceLog)) {
+        def match = FailureEvidenceCollector.matchQueries(
+            readFile(evidenceLog), FailureClassifier.failureEvidenceQueries(scope))
+        if (match.matchedQueryId != null) {
+            evidence = [
+                source: "RUN_TESTS_FAILURE_LOG",
+                collectionStatus: "MATCHED",
+                matchedQueryId: match.matchedQueryId,
+                matchedTerms: match.matchedTerms,
+                matchedMessage: match.matchedMessage,
+            ]
+            echo "[FAILURE-EVIDENCE] ${scope}: failure_evidence.log matched ${match.matchedQueryId} [${match.matchedTerms.join(', ')}]"
         }
     }
     return FailureClassifier.classify(error, scope, evidence)
@@ -5446,6 +5186,30 @@ def getMakoArgsFromStageName(stageName, parseSysinfo=false) {
     return makoArgs
 }
 
+// Inspect the packaged parser without importing its GPU/runtime dependencies.
+def packagedPytestSupportsCbts(String llmSrc) {
+    return sh(returnStatus: true, script: """
+        python3 - '${llmSrc}/tests/integration/defs/conftest.py' <<'CBTS_SUPPORT_PY'
+import ast
+from pathlib import Path
+import sys
+try:
+    tree = ast.parse(Path(sys.argv[1]).read_text())
+except (OSError, SyntaxError):
+    sys.exit(1)
+options = {
+    arg.value
+    for node in ast.walk(tree)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+    and node.func.attr == 'addoption'
+    for arg in node.args
+    if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+}
+sys.exit(0 if {'--cbts-test-list', '--cbts-shard-result'} <= options else 1)
+CBTS_SUPPORT_PY
+    """) == 0
+}
+
 def renderTestDB(pipeline, testContext, llmSrc, stageName, preDefinedMakoOpts=null, String clusterName=null, Map prefetched=null) {
     def makoOpts = preDefinedMakoOpts
 
@@ -5548,6 +5312,13 @@ def renderTestDB(pipeline, testContext, llmSrc, stageName, preDefinedMakoOpts=nu
             echo "CBTS [${cbts.scope}]: ${overrideYaml} missing/empty -- falling back to source test-db"
         }
     }
+    def sourceTestDBPath = "${llmSrc}/tests/integration/test_lists/test-db"
+    if (preserveCbtsShardScope() && testDBPath != sourceTestDBPath &&
+            !packagedPytestSupportsCbts(llmSrc)) {
+        echo "CBTS: packaged pytest lacks shard-intersection options; " +
+             "using the original test list and shard assignment for ${stageName}"
+        testDBPath = sourceTestDBPath
+    }
     def testList = "${llmSrc}/${testContext}.txt"
     def testDBQueryCmd = [
         "trt-test-db",
@@ -5562,7 +5333,27 @@ def renderTestDB(pipeline, testContext, llmSrc, stageName, preDefinedMakoOpts=nu
         "'${makoOpts}'"
     ].join(" ")
 
+    sh "rm -f ${testList}.cbts"
     sh(label: "Render test list from test-db", script: testDBQueryCmd)
+    if (preserveCbtsShardScope() && testDBPath != "${llmSrc}/tests/integration/test_lists/test-db") {
+        // The source tree can belong to the test container's UID. Jenkins
+        // writeFile runs as the agent UID, so create the companion in the same
+        // container as trt-test-db instead of changing workspace permissions.
+        sh(label: "Write CBTS companion in the test container", script: """
+            python3 - '${testList}' '${testList}.cbts' <<'CBTS_PY'
+from pathlib import Path
+import sys
+lines = Path(sys.argv[1]).read_text().splitlines()
+cleaned = [line.replace('ISOLATION,', '').replace(',ISOLATION', '').replace(' ISOLATION', '').strip() for line in lines]
+Path(sys.argv[2]).write_text('\\n'.join(cleaned))
+CBTS_PY
+        """)
+        def sourceQuery = testDBQueryCmd.replace(
+            "-d ${testDBPath}", "-d ${llmSrc}/tests/integration/test_lists/test-db")
+        sh(label: "Render original test list for shard assignment", script: sourceQuery)
+        echo "CBTS: ${stageName} preserves its original shard; filtering cases after pytest-split"
+    }
+
     // Count non-empty lines, not newlines: trt-test-db writes the test names
     // with no trailing newline, so `wc -l` undercounts by one -- it reports 0
     // for a single-test render, which would trip the empty-list guard below
@@ -5572,7 +5363,8 @@ def renderTestDB(pipeline, testContext, llmSrc, stageName, preDefinedMakoOpts=nu
     // missing file, unreadable, etc.) still aborts the step instead of being
     // silently masked.
     def testCount = sh(returnStdout: true, script: "grep -c . -- ${testList} || test \$? -eq 1").trim()
-    def testDBLabel = (cbts != null && cbts.test_db_dir_override) ? "CBTS-narrowed [${cbts.scope}]" : "source"
+    def testDBLabel = fileExists("${testList}.cbts") ? "source (CBTS after sharding)" :
+        (testDBPath != sourceTestDBPath ? "CBTS-narrowed [${cbts.scope}]" : "source")
     echo "renderTestDB: stage=${stageName} context=${testContext} test-db=${testDBLabel} dir=${testDBPath} -> ${testCount} tests"
     sh(script: "cat ${testList}")
     if (testCount == "0") {
@@ -5653,292 +5445,6 @@ def getSSHConnectionPorts(portConfigFile, stageName)
     return [userPort, monitorPort]
 }
 
-// generate_rerun_tests_list opens rerun_0/1/2.txt eagerly but removes any that
-// end up empty, so this also guards against a future change to that cleanup.
-def fileHasContent(path) {
-    return fileExists(path) && readFile(path).trim()
-}
-
-// Return whether the rerun failed and any typed infra failure classified from
-// the rerun's originating shell step. The typed failure lets the outer retry
-// layer preserve bounded evidence after result/report generation finishes.
-def rerunFailedTests(pipeline, stageName, llmSrc, testCmdLine, resultFileName="results.xml", testType="regular", postTag="", Map retryContext=null) {
-    if (!fileExists("${WORKSPACE}/${stageName}/${resultFileName}")) {
-        // No results were ever flushed (e.g. the process was killed before any
-        // test finished reporting). test_rerun.py treats a missing xml as "no
-        // tests ran" and falls back to unfinished_test.txt / the original test
-        // list to classify each test, so keep going instead of assuming a
-        // rerun already failed.
-        echo "There is no ${resultFileName} file; falling back to unfinished/not-run classification for ${testType}"
-    }
-
-    // Create rerun directory structure to avoid conflicts
-    def rerunDir = "${WORKSPACE}/${stageName}/rerun/${testType}"
-    sh "mkdir -p ${rerunDir}"
-
-    // Generate rerun test lists. The stage's rule in jenkins/config/rerun_policy.yml
-    // decides which tests are rerun and how often; tests it does not rerun go to
-    // rerun_0.txt, and the log above says why for each.
-    def failSignaturesList = trtllm_utils.getFailSignaturesList().join(",")
-    def testListCmd = testCmdLine.find { it.contains("--test-list=") }
-    def testListArg = testListCmd ? "--test-list=${testListCmd.split('=', 2)[1]}" : ""
-    def unfinishedTestFile = "${WORKSPACE}/${stageName}/unfinished_test.txt"
-    def unfinishedTestArg = fileExists(unfinishedTestFile) ? "--unfinished-test-file=${unfinishedTestFile}" : ""
-    // ${llmSrc} comes from the build artifact, so with reuse_build its test_rerun.py can
-    // be older than this pipeline and not accept --stage-name. Pass it only when the
-    // script does; an older script then applies its own built-in rerun rules.
-    def stageNameSupported = sh(
-        script: "python3 ${llmSrc}/jenkins/scripts/test_rerun.py generate_rerun_tests_list --help 2>/dev/null | grep -q -- '--stage-name'",
-        returnStatus: true
-    ) == 0
-    if (!stageNameSupported) {
-        echo "test_rerun.py in ${llmSrc} does not support --stage-name; generating rerun lists without the stage's rerun policy"
-    }
-    def stageNameArg = stageNameSupported ? "--stage-name='${stageName}'" : ""
-    sh(label: "Generate rerun test lists (${testType})", script: """
-        python3 ${llmSrc}/jenkins/scripts/test_rerun.py \
-        generate_rerun_tests_list \
-        --output-dir=${rerunDir}/ \
-        --input-file=${WORKSPACE}/${stageName}/${resultFileName} \
-        --fail-signatures='${failSignaturesList}' \
-        ${stageNameArg} \
-        ${testListArg} \
-        ${unfinishedTestArg}
-    """)
-
-    for (times in [1, 2]) {
-        def currentRerunTestList = "${rerunDir}/rerun_${times}.txt"
-        if (fileExists(currentRerunTestList)) {
-            def count = sh(
-                script: "grep -v '^[[:space:]]*\$' ${currentRerunTestList} | wc -l",
-                returnStdout: true
-            ).trim().toInteger()
-            echo "Found ${count} ${testType} tests to rerun ${times} time(s)"
-        }
-    }
-
-    // Rerun tests
-    def isRerunFailed = false
-    def rerunInfraFailure = null
-    for (times in [1, 2]) {
-        def currentRerunTestList = "${rerunDir}/rerun_${times}.txt"
-        if (!fileExists(currentRerunTestList)) {
-            echo "No failed ${testType} tests need to be rerun ${times} time(s)"
-            continue
-        }
-        sh "cat ${currentRerunTestList}"
-        def xmlFile = "${rerunDir}/rerun_results_${times}.xml"
-        // change the testCmdLine for rerun
-        def noNeedLine = ["--splitting-algorithm", "--splits", "--group", "--cov"]
-        def needToChangeLine = ["--test-list", "--csv", "--periodic-junit-xmlpath"]
-        def newTestCmdLine = testCmdLine.findAll { cmd ->
-            !noNeedLine.any { line -> cmd.contains(line) } && !needToChangeLine.any { line -> cmd.contains(line) }
-        }
-        newTestCmdLine += [
-            "--test-list=${currentRerunTestList}",
-            "--csv=${rerunDir}/rerun_report_${times}.csv",
-            "--periodic-junit-xmlpath=${xmlFile}",
-            "--reruns ${times - 1}"
-        ]
-        // A completed signal-mode timeout can be eligible for rerun. Remove its
-        // marker before the new invocation so a later OOM/agent loss with the
-        // same nodeid is classified as terminated_unexpectedly, not timeout.
-        // Records for genuinely unfinished tests remain; test_rerun.py places
-        // those tests in rerun_0.txt and does not execute them again.
-        retainUnfinishedTimeoutEvidence(stageName, llmSrc)
-        try {
-            // The rerun runs in the foreground of one step and the checkpoint watcher in its
-            // background. The rerun's checkpoints replace the run's, under the same name.
-            def watcher = prepareCheckpointWatcher(pipeline, stageName, postTag)
-            try {
-                withEnv(watcher.env + [
-                    "TIMEOUT_XML_SCRIPT=${llmSrc}/jenkins/scripts/generate_timeout_xml.py",
-                    "TIMEOUT_INPUT_FINAL=1",
-                    "PROGRESS_DONE_FILE=${WORKSPACE}/.rerun${times}-done-${stageName}",
-                    "LABEL_PREFIX=rerun${times} checkpoint",
-                    "FINAL_LABEL=rerun${times} final snapshot",
-                    "XML_PATH=${xmlFile}",
-                ]) {
-                    sh(label: "Rerun pytest (${testType}, rerun ${times})", script: """
-                        set +e
-                        rm -f "\$PROGRESS_DONE_FILE"
-                        bash '${llmSrc}/jenkins/scripts/progress_upload_watcher.sh' &
-                        WATCHER_PID=\$!
-                        ${checkpointNetrcWait(watcher.netrcDir)}
-                        cd ${llmSrc}/tests/integration/defs && \\
-                        ${newTestCmdLine.join(" ")}
-                        rc=\$?
-                        # As in the first run: a signal stands in for a done file that cannot
-                        # be created.
-                        touch "\$PROGRESS_DONE_FILE" || kill -s USR1 \$WATCHER_PID 2>/dev/null
-                        wait \$WATCHER_PID
-                        exit \$rc
-                    """)
-                }
-            } finally {
-                removeCheckpointNetrc(pipeline, watcher.netrcDir)
-            }
-        } catch(InterruptedException e) {
-            throw e
-        } catch (Exception e) {
-            collectOriginatingStepTimeoutEvidence(pipeline, e, stageName)
-            if (!fileExists(xmlFile)) {
-                echo "The ${testType} tests crashed when rerun attempt."
-                throw e
-            }
-            String scope = retryContext?.scope ?: InfraFailure.K8S
-            def classified = classifyFailure(pipeline, e, scope, retryContext)
-            if (classified instanceof InfraFailure) {
-                rerunInfraFailure = classified
-            }
-            echo "The ${testType} tests still failed after rerun attempt."
-            isRerunFailed = true
-        }
-    }
-
-    echo "isRerunFailed for ${testType}: ${isRerunFailed}"
-    return [failed: isRerunFailed, infraFailure: rerunInfraFailure]
-}
-
-def generateRerunReport(stageName, llmSrc, String postTag) {
-    echo "Generating comprehensive rerun report for stage: ${stageName}"
-
-    def rerunBaseDir = "${WORKSPACE}/${stageName}/rerun"
-    def regularRerunDir = "${rerunBaseDir}/regular"
-
-    // Check if regular rerun directory has rerun_results_*.xml files
-    def hasRegularReruns = sh(script: "[ -d '${regularRerunDir}' ] && find '${regularRerunDir}' -name 'rerun_results_*.xml' | head -1 | grep -q . && echo 'true' || echo 'false'", returnStdout: true).trim() == 'true'
-
-    // Check if any isolated rerun directories have rerun_results_*.xml files
-    def hasIsolatedReruns = sh(script: "find ${rerunBaseDir} -type d -name 'isolated_*' -exec find {} -name 'rerun_results_*.xml' \\; 2>/dev/null | head -1 | grep -q . && echo 'true' || echo 'false'", returnStdout: true).trim() == 'true'
-
-    // Find isolated tests that have actual rerun results and build mapping
-    def isolatedTestsWithReruns = []
-    if (hasIsolatedReruns) {
-        def isolatedDirsOutput = sh(script: "find ${rerunBaseDir} -type d -name 'isolated_*' 2>/dev/null || true", returnStdout: true).trim()
-        if (isolatedDirsOutput) {
-            def isolatedDirs = isolatedDirsOutput.split('\n').findAll { it.trim() }
-            isolatedDirs.each { isolatedDir ->
-                // Extract the isolated number from directory name (e.g., isolated_0 -> 0)
-                def isolatedNum = isolatedDir.split('/').last().replace('isolated_', '')
-
-                // Check if this isolated directory has any rerun results
-                def hasRerunResults = sh(script: "find '${isolatedDir}' -name 'rerun_results_*.xml' | head -1 | grep -q . && echo 'true' || echo 'false'", returnStdout: true).trim() == 'true'
-
-                if (hasRerunResults) {
-                    isolatedTestsWithReruns.add([
-                        dir: isolatedDir,
-                        num: isolatedNum,
-                        originalResult: "${WORKSPACE}/${stageName}/results_isolated_${isolatedNum}.xml"
-                    ])
-                }
-            }
-        }
-    }
-
-    // Collect rerun result files and corresponding original result files
-    def rerunResultFiles = []
-
-    echo "Found regular reruns: ${hasRegularReruns}"
-    echo "Found isolated tests with reruns: ${isolatedTestsWithReruns.collect { "isolated_${it.num}" }}"
-
-    if (!hasRegularReruns && !hasIsolatedReruns) {
-        echo "No rerun results found, skipping rerun report generation"
-        return
-    }
-
-    // Specify the stage name correctly for all result xml files.
-    sh "cd ${WORKSPACE}/${stageName} && find . -name '*.xml' -exec sed -i 's/testsuite name=\"pytest\"/testsuite name=\"${stageName}\"/g' {} + || true"
-
-    // Collect all original and rerun result files
-    def allInputFiles = []
-
-    // ---- Regular test results ----
-    // Add original results
-    if (fileExists("${WORKSPACE}/${stageName}/results.xml")) {
-        allInputFiles.add("${WORKSPACE}/${stageName}/results.xml")
-        // Add to rerunResultFiles only if it has reruns
-        if (hasRegularReruns) {
-            rerunResultFiles.add("${WORKSPACE}/${stageName}/results.xml")
-        }
-    }
-    // Add regular rerun results
-    if (hasRegularReruns) {
-        for (times in [1, 2]) {
-            def rerunFile = "${regularRerunDir}/rerun_results_${times}.xml"
-            if (fileExists(rerunFile)) {
-                allInputFiles.add(rerunFile)
-                rerunResultFiles.add(rerunFile)
-            }
-        }
-    }
-
-    // ---- Isolated test results ----
-    // Add ALL isolated test results to allInputFiles
-    def isolatedResults = sh(script: "find ${WORKSPACE}/${stageName} -name 'results_isolated_*.xml' 2>/dev/null || true", returnStdout: true).trim()
-    if (isolatedResults) {
-        isolatedResults.split('\n').each { file ->
-            if (file.trim()) {
-                allInputFiles.add(file.trim())
-            }
-        }
-    }
-    // Add isolated rerun results
-    isolatedTestsWithReruns.each { isolatedTest ->
-        if (fileExists(isolatedTest.originalResult)) {
-            rerunResultFiles.add(isolatedTest.originalResult)
-            echo "Added isolated result with reruns to rerunResultFiles: ${isolatedTest.originalResult}"
-        }
-        for (times in [1, 2]) {
-            def rerunFile = "${isolatedTest.dir}/rerun_results_${times}.xml"
-            if (fileExists(rerunFile)) {
-                allInputFiles.add(rerunFile)
-                rerunResultFiles.add(rerunFile)
-            }
-        }
-    }
-
-    if (allInputFiles.isEmpty()) {
-        echo "No valid input files found for rerun report generation"
-        return
-    }
-
-    echo "Generating rerun report with input files: ${rerunResultFiles.join(',')}"
-
-    // Generate comprehensive rerun report
-    sh """
-        python3 ${llmSrc}/jenkins/scripts/test_rerun.py \
-        generate_rerun_report \
-        --output-file=${WORKSPACE}/${stageName}/rerun_results.xml \
-        --input-files=${rerunResultFiles.join(",")}
-    """
-
-    // Update original results xml file with all rerun results for junit
-    sh """
-        python3 ${llmSrc}/jenkins/scripts/test_rerun.py \
-        merge_junit_xmls \
-        --output-file=${WORKSPACE}/${stageName}/results.xml \
-        --input-files=${allInputFiles.join(",")} \
-        --deduplicate
-    """
-
-    // Upload rerun report to the attempt's primary location alone
-    if (fileExists("${WORKSPACE}/${stageName}/rerun_results.html")) {
-        def primary = attemptPrimary(stageName, postTag)
-        trtllm_utils.uploadArtifacts(
-            "${WORKSPACE}/${stageName}/rerun_results.html",
-            "${testResultsDirTarget(primary, 'rerun_reports')}${stageName}_rerun_results.html",
-            primary
-        )
-        echo "Test rerun report: ${trtllm_utils.llmArtifactsBrowseUrl(primary, "${UPLOAD_PATH}/rerun_reports/${stageName}_rerun_results.html")}"
-    }
-
-    // Remove isolation results since they are merged into results.xml
-    sh "rm -rf ${WORKSPACE}/${stageName}/results_isolated_*.xml || true"
-
-    echo "Rerun report generation completed for stage: ${stageName}"
-}
-
 def mergeWaivesTxt(pipeline, llmSrc, stageName, Map prefetched=null) {
     try {
         fetchOrUsePrefetched(pipeline, prefetched, "${ARTIFACT_PATH}/waive_list/waives.txt", "waives.txt")
@@ -6000,14 +5506,20 @@ def reusePassedTestResults(pipeline, llmSrc, stageName, waivesTxt, String postTa
         //    are merged only at testcase granularity.
         def passedTestListFile = "${workDir}/passed_test_list.txt"
         def stageNamePattern = getTestReuseStagePattern(stageName)
-        sh """
+        def queryStatus = sh(returnStatus: true, script: """
             python3 ${llmSrc}/jenkins/scripts/open_search_query.py \
             --commit-id ${env.gitlabCommit} \
             --stage-name-pattern '${stageNamePattern}' \
             --output-file ${passedTestListFile}
-        """
-        if (fileExists(passedTestListFile)) {
+        """)
+        // Exit code 3 indicates validated partial output from an incomplete query.
+        if (queryStatus in [0, 3] && fileExists(passedTestListFile)) {
+            if (queryStatus == 3) {
+                echo "OpenSearch passed-test lookup incomplete; reusing only results from successful pages"
+            }
             reusedTests += readFile(file: passedTestListFile).readLines().collect { it.trim() }.findAll { it }
+        } else if (queryStatus != 0) {
+            echo "OpenSearch passed-test lookup failed; ignoring DB reuse results and continuing with prior-attempt recovery"
         }
 
         // 2. Prior-attempt recovery -- tests that PASSED in an earlier attempt
@@ -6554,12 +6066,8 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
 
     stage ("[${stageName}] Run Pytest")
     {
-        def noRegularTests = false
-        def noIsolateTests = false
-        def rerunFailed = false
-        def rerunInfraFailure = null
-        def unrerunInfraFailure = null
-        def hasUnrerunFailure = false
+        def runTestsExitCode = 0
+        def runTestsError = null
         def infraDryRun = isInfraDryRun()
         if (infraDryRun) {
             testList = INFRA_DRY_RUN_TEST_CONTEXT
@@ -6571,15 +6079,13 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         // partition.clusterName (e.g. "oci-hsg", "dlcluster").  This lets each cluster
         // build its own timing baseline so sharding is not skewed by timings collected
         // on different hardware.  Falls back to the shared .test_durations when unset.
-        def clusterDurationsArgs = []
-        def clusterDurationsPath = ""
         String clusterNameForDurations = null
+        def clusterDurationsPath = ""
         if (useClusterDurations) {
             def partition = SlurmConfig.resolvePlatform(platform)
             def clusterKey = partition.clusterName.replaceAll('[^a-zA-Z0-9]', '_')
             clusterNameForDurations = clusterKey
             clusterDurationsPath = "${llmSrc}/tests/integration/defs/.test_durations_${clusterKey}"
-            clusterDurationsArgs = ["--durations-path=${clusterDurationsPath}"]
         }
 
         def testDBList = renderTestDB(pipeline, testList, llmSrc, stageName, null, clusterNameForDurations, prefetchedReads)
@@ -6599,12 +6105,6 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
             }
         }
 
-        // Clear prior results after extracting reused passes, before collecting new logs.
-        sh "rm -rf '${stageName}/'"
-
-        // Process shard test list and create separate files for regular and isolate tests
-        def collectionLogDir = "${WORKSPACE}/${stageName}/collection${postTag}"
-        def preprocessedLists = processShardTestList(llmSrc, testDBList, splitId, splits, stageName, collectionLogDir, clusterDurationsPath)
         def cppTestTarArtifactPath = cppTestArtifactPath(config, stageName)
         if (cppTestTarArtifactPath) {
             def cppTestArchive = "${llmPath}/cpp-tests.tar.gz"
@@ -6641,10 +6141,7 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         def containerPortNum = GlobalState.PORT_SECTION_SIZE
         def uploadPath = UPLOAD_PATH.replaceFirst("sw-tensorrt-generic/llm-artifacts/LLM/", "")
 
-        // Some clusters do not allow dmesg -C so we add || true
-        // Temporarily disable to reduce the log size
-        // sh 'if [ "$(id -u)" -eq 0 ]; then dmesg -C || true; fi'
-        def extraArgs = [*clusterDurationsArgs]
+        def extraArgs = []
         if (ENABLE_UPLOAD_TEST_RESULTS && !testFilter[(DETAILED_LOG)]) {
             extraArgs += [
                 "--capture=fd",
@@ -6659,16 +6156,15 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
             "${WORKSPACE}/${stageName}",
             coverageConfigFile,
             "",  // pytestUtil
-            extraArgs,  // extraArgs
+            extraArgs,  // S3 upload args; test-list/durations handled by run_tests.py
             containerPortStart,
             containerPortNum
         )
 
-        // Only add --test-list if there are regular tests to run
-        if (preprocessedLists.regularCount > 0) {
-            pytestCommand += ["--test-list=${preprocessedLists.regular}"]
-            pytestCommand += getInfraDryRunPytestTargets(preprocessedLists.regular)
-        }
+        // Single-quote for the shell; the command itself carries single-quoted args.
+        def pytestBaseCmdArg = "'" + pytestCommand.join(" ").replace("'", "'\\''") + "'"
+        // Passed separately so run_tests.py also narrows its --collect-only step.
+        def pytestTargetArgs = getInfraDryRunPytestTargets(testDBList).collect { "--pytest-target ${it}" }.join(" ")
 
         def containerPIP_LLM_LIB_PATH = sh(script: "pip3 show tensorrt_llm | grep \"Location\" | awk -F\":\" '{ gsub(/ /, \"\", \$2); print \$2\"/tensorrt_llm/libs\"}'", returnStdout: true).replaceAll("\\s","")
         def containerLD_LIBRARY_PATH = sh(script: "echo \${LD_LIBRARY_PATH}", returnStdout: true).replaceAll("\\s","")
@@ -6688,124 +6184,72 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
                 string(credentialsId: 'llm_evaltool_repo_url', variable: 'EVALTOOL_REPO_URL')
             ]) {
                 sh "env | sort"
+
+                // Signatures can contain single quotes (e.g. 'cicc' died), so escape them.
+                def failSignaturesArg = "'" + trtllm_utils.getFailSignaturesList().join(",").replace("'", "'\\''") + "'"
+
+                // One watcher covers collection, regular, isolated and rerun sessions.
+                // Only the final snapshot requires the merged results.xml.
+                def watcher = prepareCheckpointWatcher(pipeline, stageName, postTag)
                 try {
-                    try {
-                        if (preprocessedLists.regularCount > 0) {
-                            // pytest runs in the foreground of one step and the checkpoint
-                            // watcher in its background, so that Blue Ocean draws the stage
-                            // as one box.
-                            def watcher = prepareCheckpointWatcher(pipeline, stageName, postTag)
-                            try {
-                                withEnv(watcher.env + [
-                                    "TIMEOUT_XML_SCRIPT=${llmSrc}/jenkins/scripts/generate_timeout_xml.py",
-                                    "PROGRESS_DONE_FILE=${WORKSPACE}/.pytest-done-${stageName}",
-                                    "LABEL_PREFIX=checkpoint",
-                                    "FINAL_LABEL=run1 final snapshot",
-                                    "XML_PATH=${WORKSPACE}/${stageName}/results.xml",
-                                    "FINAL_REQUIRES=${WORKSPACE}/${stageName}/results.xml",
-                                ]) {
-                                    sh(label: "Run pytest (regular)", script: """
-                                        set +e
-                                        rm -f "\$PROGRESS_DONE_FILE"
-                                        bash '${llmSrc}/jenkins/scripts/progress_upload_watcher.sh' &
-                                        WATCHER_PID=\$!
-                                        ${checkpointNetrcWait(watcher.netrcDir)}
-                                        cd '${llmSrc}/tests/integration/defs'
-                                        ${pytestCommand.join(" ")}
-                                        rc=\$?
-                                        # The watcher exits only once it learns that the tests
-                                        # have ended. If the done file cannot be created, a
-                                        # signal tells it instead.
-                                        touch "\$PROGRESS_DONE_FILE" || kill -s USR1 \$WATCHER_PID 2>/dev/null
-                                        wait \$WATCHER_PID
-                                        exit \$rc
-                                    """)
-                                }
-                            } finally {
-                                removeCheckpointNetrc(pipeline, watcher.netrcDir)
-                            }
-                        } else {
-                            echo "No regular tests to run for stage ${stageName}"
-                            noRegularTests = true
-                            sh "mkdir -p ${stageName}"
-                            // Create an empty results.xml file for consistency
-                            sh """
-                                echo '<?xml version="1.0" encoding="UTF-8"?>' > ${stageName}/results.xml
-                                echo '<testsuites>' >> ${stageName}/results.xml
-                                echo '<testsuite name="${stageName}" errors="0" failures="0" skipped="0" tests="0" time="0.0">' >> ${stageName}/results.xml
-                                echo '</testsuite>' >> ${stageName}/results.xml
-                                echo '</testsuites>' >> ${stageName}/results.xml
-                            """
-                        }
-                    } catch (InterruptedException e) {
-                        throw e
-                    } catch (Exception e) {
-                        collectOriginatingStepTimeoutEvidence(pipeline, e, stageName)
-                        def rerunResult = rerunFailedTests(
-                            pipeline, stageName, llmSrc, pytestCommand, "results.xml", "regular", postTag, retryContext)
-                        // Unconditional: a test can crash again during the rerun itself
-                        // (isRerunFailed=true), and unfinished_test.txt is the only
-                        // record of that crash. junit()'s "results*.xml" glob picks up
-                        // results-timeout.xml directly, so this is what surfaces it.
-                        def hadUnfinishedTests = generateTimeoutTestResultXml(pipeline, stageName)
-                        if (rerunResult.failed) {
-                            catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
-                                error "Regular tests failed after rerun attempt"
-                            }
-                            rerunFailed = true
-                            rerunInfraFailure = rerunResult.infraFailure ?: rerunInfraFailure
-                        } else if (hadUnfinishedTests) {
-                            // Rerun passed but the first run had a timeout: mark this
-                            // stage FAILURE so "[${stageName}] Run Pytest" turns red,
-                            // not just the enclosing parent stage.
-                            catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
-                                error "Some tests terminated unexpectedly, please check the test report."
-                            }
-                        } else if (fileHasContent("${WORKSPACE}/${stageName}/rerun/regular/rerun_0.txt")) {
-                            String scope = retryContext?.scope ?: InfraFailure.K8S
-                            def classified = classifyFailure(pipeline, e, scope, retryContext)
-                            if (classified instanceof InfraFailure) {
-                                unrerunInfraFailure = classified
-                            }
-                            // Failures that finished (not a timeout) but that the stage's
-                            // rerun policy did not rerun (for example duration over its
-                            // limit with no known failure signature, or too many
-                            // failures): results.xml still carries their original
-                            // <failure>, but neither branch above fires for them, so
-                            // without this the stage silently reports green.
-                            catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
-                                error "Some tests failed and were not eligible for rerun under this stage's rerun policy (the rerun list log says why), please check the test report."
-                            }
-                            hasUnrerunFailure = true
-                        }
-                    }
-
-                    // Run the isolated tests if exists
-                    if (preprocessedLists.isolateCount > 0) {
-                        stage ("[${stageName}] Run Pytest (Isolated)") {
-                            echo "There are ${preprocessedLists.isolateCount} isolated tests to run"
-                            def isolatedResult = runIsolatedTests(
-                                pipeline, preprocessedLists, pytestCommand, llmSrc, stageName, postTag, retryContext)
-                            rerunFailed = isolatedResult.rerunFailed || rerunFailed
-                            rerunInfraFailure = isolatedResult.rerunInfraFailure ?: rerunInfraFailure
-                            unrerunInfraFailure = isolatedResult.unrerunInfraFailure ?: unrerunInfraFailure
-                            hasUnrerunFailure = isolatedResult.hasUnrerunFailure || hasUnrerunFailure
-                        }
-                    } else {
-                        echo "No isolated tests to run for stage ${stageName}"
-                        noIsolateTests = true
-                    }
-
-                    if (noRegularTests && noIsolateTests) {
-                        error "No tests were executed for stage ${stageName}, please check the test list and test-db rendering result."
-                    }
-                } finally {
-                    if (ENABLE_UPLOAD_TEST_RESULTS && !testFilter[(DETAILED_LOG)]) {
+                    withEnv(watcher.env + [
+                        "TIMEOUT_XML_SCRIPT=${llmSrc}/jenkins/scripts/generate_timeout_xml.py",
+                        "PROGRESS_DONE_FILE=${WORKSPACE}/.pytest-done-${stageName}",
+                        "LABEL_PREFIX=checkpoint",
+                        "FINAL_LABEL=final snapshot",
+                        "FINAL_REQUIRES=${WORKSPACE}/${stageName}/results.xml",
+                    ]) {
                         sh """
-                            python3 ${llmSrc}/tests/test_common/s3_output.py \
-                                --drain-spool "${WORKSPACE}/${stageName}" || true
+                            set +e
+                            rm -rf '${stageName}/'
+                            rm -f "\$PROGRESS_DONE_FILE"
+                            bash '${llmSrc}/jenkins/scripts/progress_upload_watcher.sh' &
+                            WATCHER_PID=\$!
+                            ${checkpointNetrcWait(watcher.netrcDir)}
+                            cd '${llmSrc}/tests/integration/defs'
+                            python3 ${llmSrc}/jenkins/scripts/run_tests.py \\
+                                --test-db-list ${testDBList} \\
+                                --splits ${splits} \\
+                                --group ${splitId} \\
+                                --pytest-base-cmd ${pytestBaseCmdArg} \\
+                                ${pytestTargetArgs} \\
+                                --stage-name ${stageName} \\
+                                --output-dir ${WORKSPACE}/${stageName} \\
+                                --working-dir ${llmSrc}/tests/integration/defs \\
+                                --fail-signatures ${failSignaturesArg} \\
+                                ${clusterDurationsPath ? "--durations-path=${clusterDurationsPath}" : ''}
+                            rc=\$?
+                            touch "\$PROGRESS_DONE_FILE" || kill -s USR1 \$WATCHER_PID 2>/dev/null
+                            wait \$WATCHER_PID
+                            exit \$rc
                         """
                     }
+                } catch (InterruptedException e) {
+                    throw e
+                } catch (Exception e) {
+                    runTestsExitCode = shStepExitCode(e)
+                    if (runTestsExitCode == null) {
+                        throw e
+                    }
+                    runTestsError = e
+                    // Timeout records of every pytest session run_tests.py ran, for the
+                    // timeout XML generated below.
+                    collectOriginatingStepTimeoutEvidence(pipeline, e, stageName)
+                } finally {
+                    removeCheckpointNetrc(pipeline, watcher.netrcDir)
+                }
+                if (runTestsExitCode != 0) {
+                    // Turn "[${stageName}] Run Pytest" red now; the terminal error is
+                    // raised below, after the rerun report is uploaded.
+                    catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
+                        error "run_tests.py exited with code ${runTestsExitCode}, please check the test report."
+                    }
+                }
+                if (ENABLE_UPLOAD_TEST_RESULTS && !testFilter[(DETAILED_LOG)]) {
+                    sh """
+                        python3 ${llmSrc}/tests/test_common/s3_output.py \
+                            --drain-spool "${WORKSPACE}/${stageName}" || true
+                    """
                 }
             }
 
@@ -6820,18 +6264,35 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
             }
         }
 
-        // Generate comprehensive rerun report if any reruns occurred
-        stage ("Generate Report") {
-            timeout(time: 15, unit: 'MINUTES'){
-                generateRerunReport(stageName, llmSrc, postTag)
-            }
+        // Upload the rerun report run_tests.py generated, to the attempt's primary location alone
+        if (fileExists("${WORKSPACE}/${stageName}/rerun_results.html")) {
+            def primary = attemptPrimary(stageName, postTag)
+            trtllm_utils.uploadArtifacts(
+                "${WORKSPACE}/${stageName}/rerun_results.html",
+                "${testResultsDirTarget(primary, 'rerun_reports')}${stageName}_rerun_results.html",
+                primary
+            )
+            echo "Test rerun report: ${trtllm_utils.llmArtifactsBrowseUrl(primary, "${UPLOAD_PATH}/rerun_reports/${stageName}_rerun_results.html")}"
         }
 
         // Unguarded error() on purpose -- catchError here would swallow the
         // throw that cacheErrorAndUploadResult relies on to fail the build.
-        if (rerunFailed) {
-            if (rerunInfraFailure != null) {
-                throw rerunInfraFailure
+        // Keep rerun failures distinct from unexpected terminations and check
+        // them before the timeout path.
+        // A test failure whose deciding pytest output carries an infra signature is
+        // rethrown as that InfraFailure, so the outer retry layer can retry it on a fresh node.
+        def runTestsInfraFailure = null
+        if (runTestsError != null &&
+                runTestsExitCode in [RUN_TESTS_EXIT_TESTS_FAILED, RUN_TESTS_EXIT_TESTS_NOT_RERUN]) {
+            def classified = classifyRunTestsFailure(
+                pipeline, runTestsError, stageName, retryContext?.scope ?: InfraFailure.K8S)
+            if (classified instanceof InfraFailure) {
+                runTestsInfraFailure = classified
+            }
+        }
+        if (runTestsExitCode == RUN_TESTS_EXIT_TESTS_FAILED) {
+            if (runTestsInfraFailure != null) {
+                throw runTestsInfraFailure
             }
             error "Some tests still failed after rerun attempts, please check the test report."
         }
@@ -6840,11 +6301,16 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
             error "Some tests terminated unexpectedly, please check the test report."
         }
 
-        if (hasUnrerunFailure) {
-            if (unrerunInfraFailure != null) {
-                throw unrerunInfraFailure
+        if (runTestsExitCode == RUN_TESTS_EXIT_TESTS_NOT_RERUN) {
+            if (runTestsInfraFailure != null) {
+                throw runTestsInfraFailure
             }
             error "Some tests failed and were not eligible for rerun under this stage's rerun policy (the rerun list log says why), please check the test report."
+        }
+
+        // Render/collection and internal errors stay retryable.
+        if (runTestsExitCode != 0) {
+            error "run_tests.py failed before the tests completed (exit code ${runTestsExitCode}), please check the stage log."
         }
     }
 
@@ -7703,280 +7169,21 @@ def infraDeferPredicate(def pipeline, Map stageScopes) {
     }
 }
 
-def launchTestJobs(pipeline, testFilter, globalVars)
-{
-    def versionOverride = globalVars[TRTLLM_VERSION_OVERRIDE] ?: ""
-    BOLT_PINNED_REF = globalVars[BOLT_PROFILE_REF]?.toString() ?: ""
-    BOLT_TEST_BOLTED_TARBALL = globalVars[BOLT_PUBLISH_VARIANT] ?: false
-    TRTLLM_RELEASE_REPO = globalVars["TRTLLM_RELEASE_REPO"]
-    // IMPORTANT: Stage Configuration Syntax Requirement
-    //
-    // The test_to_stage_mapping.py script expects stage definitions in the following format:
-    // "Stage-Name": ["platform", "yaml_file", splitId, split_count, gpu_count]
-    //
-    // Where:
-    // - Stage-Name: Must be quoted string, used to identify the Jenkins stage
-    // - platform: Hardware platform identifier (e.g., "a10", "h100-cr")
-    // - yaml_file: Test database YAML filename without .yml extension (e.g., "l0_a10")
-    // - splitId: Current split number (1-based)
-    // - split_count: Total number of splits
-    // - gpu_count: Number of GPUs required (optional, defaults to 1)
-    //
-    // This format is parsed by scripts/test_to_stage_mapping.py to provide bidirectional
-    // mapping between test names and Jenkins stage names. Any changes to this syntax
-    // may break the mapping functionality.
-
-    x86TestConfigs = [
-        "CPU-Generic-x86-1": ["cpu", "l0_cpu", 1, 4],
-        "CPU-Generic-x86-2": ["cpu", "l0_cpu", 2, 4],
-        "CPU-Generic-x86-3": ["cpu", "l0_cpu", 3, 4],
-        "CPU-Generic-x86-4": ["cpu", "l0_cpu", 4, 4],
-        "DGX_H100-4_GPUs-CPP-1": ["dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
-        "A10-PyTorch-1": ["a10", "l0_a10", 1, 3],
-        "A10-PyTorch-2": ["a10", "l0_a10", 2, 3],
-        "A10-PyTorch-3": ["a10", "l0_a10", 3, 3],
-        "A30-PyTorch-1": ["a30", "l0_a30", 1, 2],
-        "A30-PyTorch-2": ["a30", "l0_a30", 2, 2],
-        "A30-CPP-1": ["a30", "l0_a30", 1, 1],
-        "A100X-PyTorch-1": ["a100x", "l0_a100", 1, 1],
-        "L40S-PyTorch-1": ["l40s", "l0_l40s", 1, 2],
-        "L40S-PyTorch-2": ["l40s", "l0_l40s", 2, 2],
-        // platform, test DB, split, splits, GPU count, ModelExpress sidecars
-        // In this Kubernetes map only, an optional 6th element `true` attaches the Redis +
-        // ModelExpress server sidecars and the CI ModelExpress env to the pod
-        // (`createKubernetesPodConfig(..., values[5])`). The Slurm maps read slot 6 as the
-        // node count and slot 7 as `runWithSbatch` instead.
-        "DGX_H100-2_GPUs-PyTorch-ModelExpress-1": ["dgx-h100-x4", "l0_model_express", 1, 1, 2, true],
-        "DGX_H100-4_GPUs-PyTorch-ModelExpress-OnDemand-1": ["dgx-h100-x4", "l0_model_express", 1, 1, 4, true],
-        // Post-merge only: the `stage: post_merge` rows of l0_model_express, i.e. the TP=1 smoke
-        // rows of the non-representative families and the accuracy canaries.
-        "DGX_H100-2_GPUs-PyTorch-ModelExpress-Post-Merge-1": ["dgx-h100-x4", "l0_model_express", 1, 1, 2, true],
-        "RTX5090-CPP-1": ["rtx-5090", "l0_gb202", 1, 1],
-        "RTX5080-PyTorch-1": ["rtx-5080", "l0_gb203", 1, 2],
-        "RTX5080-PyTorch-2": ["rtx-5080", "l0_gb203", 2, 2],
-        // Currently post-merge test stages only run tests with "stage: post_merge" mako
-        // in the test-db. This behavior may change in the future.
-        "A10-PyTorch-Post-Merge-1": ["a10", "l0_a10", 1, 4],
-        "A10-PyTorch-Post-Merge-2": ["a10", "l0_a10", 2, 4],
-        "A10-PyTorch-Post-Merge-3": ["a10", "l0_a10", 3, 4],
-        "A10-PyTorch-Post-Merge-4": ["a10", "l0_a10", 4, 4],
-        "A10-FMHA-Post-Merge-1": ["a10", "l0_a10", 1, 1],
-        "A30-CPP-Post-Merge-1": ["a30", "l0_a30", 1, 2],
-        "A30-CPP-Post-Merge-2": ["a30", "l0_a30", 2, 2],
-        // "A30-Triton-Post-Merge-1": ["a30", "l0_a30", 1, 2],
-        // "A30-Triton-Post-Merge-2": ["a30", "l0_a30", 2, 2],
-        "A100X-PyTorch-Post-Merge-1": ["a100x", "l0_a100", 1, 1],
-        "L40S-PyTorch-Post-Merge-1": ["l40s", "l0_l40s", 1, 1],
-        "L40S-FMHA-Post-Merge-1": ["l40s", "l0_l40s", 1, 1],
-        "DGX_H200-8_GPUs-PyTorch-Post-Merge-1": ["dgx-h200-x8", "l0_dgx_h200", 1, 1, 8],
-        "DGX_H200-4_GPUs-PyTorch-Post-Merge-1": ["dgx-h200-x4", "l0_dgx_h200", 1, 1, 4],
-        // Disable RTXPro6000 stages due to nodes will be offline temporarily.
-        // [TODO] Split tests between RTXPro6000 and RTXPro6000D and move reasonable mount of tests to pre-merge.
-        // "RTXPro6000-PyTorch-Post-Merge-1": ["rtx-pro-6000", "l0_rtx_pro_6000", 1, 1],
-        // "RTXPro6000-4_GPUs-PyTorch-Post-Merge-1": ["rtx-pro-6000-x4", "l0_rtx_pro_6000", 1, 2, 4],
-        // "RTXPro6000-4_GPUs-PyTorch-Post-Merge-2": ["rtx-pro-6000-x4", "l0_rtx_pro_6000", 2, 2, 4],
-        "RTXPro6000D-PyTorch-1": ["rtx-pro-6000d", "l0_rtx_pro_6000", 1, 1],
-        "RTXPro6000D-PyTorch-Post-Merge-1": ["rtx-pro-6000d", "l0_rtx_pro_6000", 1, 1],
-        // Disable RTXPro6000D-4_GPUs-PyTorch-Post-Merge-1 and RTXPro6000D-4_GPUs-PyTorch-Post-Merge-2 due to some nodes are offline temporarily.
-        // "RTXPro6000D-4_GPUs-PyTorch-Post-Merge-1": ["rtx-pro-6000d-x4", "l0_rtx_pro_6000", 1, 2, 4],
-        // "RTXPro6000D-4_GPUs-PyTorch-Post-Merge-2": ["rtx-pro-6000d-x4", "l0_rtx_pro_6000", 2, 2, 4],
-    ]
-
-    x86TestConfigs = cbtsResizeSplits(x86TestConfigs)
-    parallelJobs = x86TestConfigs.collectEntries{key, values -> [key, [createKubernetesPodConfig(LLM_DOCKER_IMAGE, values[0], "amd64", values[4] ?: 1, values.size() > 5 ? values[5] : false), { attemptTag, isFinalAttempt, retryContext = null ->
-        def config = VANILLA_CONFIG
-        if (key.contains("single-device")) {
-            config = SINGLE_DEVICE_CONFIG
-        }
-        if (key.contains("llvm")) {
-            config = LLVM_CONFIG
-        }
-        runLLMTestlistOnPlatform(pipeline, values[0], values[1], config, key, values[2], values[3], false, attemptTag, isFinalAttempt, retryContext)
-    }]]}
-    fullSet = parallelJobs.keySet()
-
-    x86SlurmTestConfigs = [
-        "DGX_H100-CPP-1": ["auto:dgx-h100-x1", "l0_h100", 1, 1],
-        "DGX_H100-PyTorch-Ray-1": ["auto:dgx-h100-x1", "l0_h100", 1, 1],
-        "DGX_H100-PyTorch-1": ["auto:dgx-h100-x1", "l0_h100", 1, 6],
-        "DGX_H100-PyTorch-2": ["auto:dgx-h100-x1", "l0_h100", 2, 6],
-        "DGX_H100-PyTorch-3": ["auto:dgx-h100-x1", "l0_h100", 3, 6],
-        "DGX_H100-PyTorch-4": ["auto:dgx-h100-x1", "l0_h100", 4, 6],
-        "DGX_H100-PyTorch-5": ["auto:dgx-h100-x1", "l0_h100", 5, 6],
-        "DGX_H100-PyTorch-6": ["auto:dgx-h100-x1", "l0_h100", 6, 6],
-        "DGX_H100-PyTorch-Post-Merge-1": ["auto:dgx-h100-x1", "l0_h100", 1, 2],
-        "DGX_H100-PyTorch-Post-Merge-2": ["auto:dgx-h100-x1", "l0_h100", 2, 2],
-        "DGX_H100-FMHA-Post-Merge-1": ["auto:dgx-h100-x1", "l0_h100", 1, 1],
-        "DGX_A100-FMHA-Post-Merge-1": ["auto:dgx-a100-x1", "l0_a100", 1, 1],
-        "DGX_H100-2_GPUs-PyTorch-Others-1": ["auto:dgx-h100-x2", "l0_dgx_h100", 1, 2, 2],
-        "DGX_H100-2_GPUs-PyTorch-Others-2": ["auto:dgx-h100-x2", "l0_dgx_h100", 2, 2, 2],
-        "DGX_H100-2_GPUs-PyTorch-GptOss-1": ["auto:dgx-h100-x2", "l0_dgx_h100", 1, 1, 2],
-        "DGX_H100-2_GPUs-PyTorch-Ray-1": ["auto:dgx-h100-x2", "l0_dgx_h100", 1, 1, 2],
-        "DGX_H100-4_GPUs-PyTorch-DeepSeek-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
-        "DGX_H100-4_GPUs-PyTorch-GptOss-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
-        "DGX_H100-4_GPUs-PyTorch-Others-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 2, 4],
-        "DGX_H100-4_GPUs-PyTorch-Others-2": ["auto:dgx-h100-x4", "l0_dgx_h100", 2, 2, 4],
-        "DGX_H100-4_GPUs-PyTorch-Ray-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
-        "DGX_H100-4_GPUs-PyTorch-Post-Merge-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
-        "DGX_B200-CPP-1": ["auto:dgx-b200-flex", "l0_b200", 1, 1, 1, 1, true],
-        "DGX_B200-PyTorch-1": ["auto:dgx-b200-flex", "l0_b200", 1, 9, 1, 1, true],
-        "DGX_B200-PyTorch-2": ["auto:dgx-b200-flex", "l0_b200", 2, 9, 1, 1, true],
-        "DGX_B200-PyTorch-3": ["auto:dgx-b200-flex", "l0_b200", 3, 9, 1, 1, true],
-        "DGX_B200-PyTorch-4": ["auto:dgx-b200-flex", "l0_b200", 4, 9, 1, 1, true],
-        "DGX_B200-PyTorch-5": ["auto:dgx-b200-flex", "l0_b200", 5, 9, 1, 1, true],
-        "DGX_B200-PyTorch-6": ["auto:dgx-b200-flex", "l0_b200", 6, 9, 1, 1, true],
-        "DGX_B200-PyTorch-7": ["auto:dgx-b200-flex", "l0_b200", 7, 9, 1, 1, true],
-        "DGX_B200-PyTorch-8": ["auto:dgx-b200-flex", "l0_b200", 8, 9, 1, 1, true],
-        "DGX_B200-PyTorch-9": ["auto:dgx-b200-flex", "l0_b200", 9, 9, 1, 1, true],
-        "DGX_B200-PyTorch-Post-Merge-1": ["auto:dgx-b200-flex", "l0_b200", 1, 2, 1, 1, true],
-        "DGX_B200-PyTorch-Post-Merge-2": ["auto:dgx-b200-flex", "l0_b200", 2, 2, 1, 1, true],
-        "DGX_B200-2_GPUs-PyTorch-1": ["auto:dgx-b200-flex", "l0_dgx_b200", 1, 1, 2, 1, true],
-        "DGX_B200-4_GPUs-PyTorch-1": ["auto:dgx-b200-flex", "l0_dgx_b200", 1, 4, 4, 1, true],
-        "DGX_B200-4_GPUs-PyTorch-2": ["auto:dgx-b200-flex", "l0_dgx_b200", 2, 4, 4, 1, true],
-        "DGX_B200-4_GPUs-PyTorch-3": ["auto:dgx-b200-flex", "l0_dgx_b200", 3, 4, 4, 1, true],
-        "DGX_B200-4_GPUs-PyTorch-4": ["auto:dgx-b200-flex", "l0_dgx_b200", 4, 4, 4, 1, true],
-        "DGX_B200-4_GPUs-PyTorch-Ray-1": ["auto:dgx-b200-flex", "l0_dgx_b200", 1, 1, 4, 1, true],
-        "DGX_B200-4_GPUs-PyTorch-Post-Merge-1": ["auto:dgx-b200-flex", "l0_dgx_b200", 1, 4, 4, 1, true],
-        "DGX_B200-4_GPUs-PyTorch-Post-Merge-2": ["auto:dgx-b200-flex", "l0_dgx_b200", 2, 4, 4, 1, true],
-        "DGX_B200-4_GPUs-PyTorch-Post-Merge-3": ["auto:dgx-b200-flex", "l0_dgx_b200", 3, 4, 4, 1, true],
-        "DGX_B200-4_GPUs-PyTorch-Post-Merge-4": ["auto:dgx-b200-flex", "l0_dgx_b200", 4, 4, 4, 1, true],
-        "DGX_B200-8_GPUs-PyTorch-1": ["auto:dgx-b200-flex", "l0_dgx_b200", 1, 4, 8, 1, true],
-        "DGX_B200-8_GPUs-PyTorch-2": ["auto:dgx-b200-flex", "l0_dgx_b200", 2, 4, 8, 1, true],
-        "DGX_B200-8_GPUs-PyTorch-3": ["auto:dgx-b200-flex", "l0_dgx_b200", 3, 4, 8, 1, true],
-        "DGX_B200-8_GPUs-PyTorch-4": ["auto:dgx-b200-flex", "l0_dgx_b200", 4, 4, 8, 1, true],
-        // M3 CTX TP2/EP2 -> GEN TP4/EP1 C++ NIXL bounce accuracy (6 GPUs).
-        "DGX_B200-6_GPUs-PyTorch-M3-Post-Merge-1": ["auto:dgx-b200-flex", "l0_dgx_b200_m3_6gpu", 1, 1, 6, 1, true],
-        "DGX_B300-PyTorch-1": ["auto:dgx-b300-flex", "l0_b300", 1, 4, 1, 1, true],
-        "DGX_B300-PyTorch-2": ["auto:dgx-b300-flex", "l0_b300", 2, 4, 1, 1, true],
-        "DGX_B300-PyTorch-3": ["auto:dgx-b300-flex", "l0_b300", 3, 4, 1, 1, true],
-        "DGX_B300-PyTorch-4": ["auto:dgx-b300-flex", "l0_b300", 4, 4, 1, 1, true],
-        "DGX_B300-PyTorch-Post-Merge-1": ["auto:dgx-b300-flex", "l0_b300", 1, 1, 1, 1, true],
-        "DGX_B300-4_GPUs-PyTorch-1": ["auto:dgx-b300-flex", "l0_dgx_b300", 1, 1, 4, 1, true],
-        // Keep this functional stage on AWS-PDX for EFA coverage.
-        "DGX_B300-2_GPUs-2_Nodes-PyTorch-Disagg-PerfSanity-FUNCTIONAL-ONLY-1": ["b300-flex-aws-pdx", "l0_dgx_b300_efa_multi_nodes", 1, 1, 2, 2, true],
-        "DGX_B300-4_GPUs-PyTorch-Post-Merge-1": ["auto:dgx-b300-flex", "l0_dgx_b300", 1, 2, 4, 1, true],
-        "DGX_B300-4_GPUs-PyTorch-Post-Merge-2": ["auto:dgx-b300-flex", "l0_dgx_b300", 2, 2, 4, 1, true],
-        // VisualGen PerfSanity post-merge test.
-        // See the "-k_of_N" scheduling rules above the GB300 PerfSanity stage definitions.
-        "DGX_B200-8_GPUs-PyTorch-VisualGen-PerfSanity-Post-Merge-4_of_4": ["auto:dgx-b200-flex", "l0_b200_visual_gen_perf_sanity", 1, 1, 8, 1, true],
-        // Single-GPU Gemma4 PerfSanity post-merge baseline
-        "DGX_B200-PyTorch-PerfSanity-Post-Merge-1_of_4": ["auto:dgx-b200-flex", "l0_b200_perf_sanity", 1, 1, 1, 1, true],
-        // PerfSanity post-merge tests
-        "DGX_B200-8_GPUs-PyTorch-PerfSanity-Post-Merge-2_of_4": ["auto:dgx-b200-flex", "l0_b200_multi_gpus_perf_sanity", 1, 1, 8, 1, true],
-        "GR100-PyTorch-Post-Merge-1": ["auto:gr100-x1", "l0_gr100", 1, 1],
-        // Single-GPU Rubin PerfSanity post-merge test: a Rubin copy of the B200 Qwen3.8-Flash-Next case, on the same builds
-        "GR100-PyTorch-PerfSanity-Post-Merge-1_of_4": ["auto:gr100-x1", "l0_gr100_perf_sanity", 1, 1],
-    ]
-    x86SlurmTestConfigs = cbtsResizeSplits(x86SlurmTestConfigs)
-    fullSet += x86SlurmTestConfigs.keySet()
-
-    parallelSlurmJobs = x86SlurmTestConfigs.collectEntries{key, values -> [key, [createKubernetesPodConfig(X86_64_DOCKER_IMAGE, "slurm", "amd64"), { attemptTag, isFinalAttempt, retryContext = null ->
-        // attemptTag comes from runKubernetesPodWithInfraRetry for the outer
-        // dispatcher pod (when retry is enabled — see opts below) and is
-        // threaded into runLLMTestlistOnSlurm so a future re-enable of outer
-        // pod retry composes a unique postTag instead of colliding with the
-        // dead pod's recorded upload. With singleAttempt:true (default for
-        // SLURM stages) the outer retry is off and attemptTag is always "".
-        def config = VANILLA_CONFIG
-        if (key.contains("single-device")) {
-            config = SINGLE_DEVICE_CONFIG
-        }
-        if (key.contains("llvm")) {
-            config = LLVM_CONFIG
-        }
-        runLLMTestlistOnSlurm(pipeline, values[0], values[1], config, key, values[2], values[3], values[4] ?: 1, values[5] ?: 1, values[6] ?: false, false, attemptTag, false, retryContext?.infraRetryMax)
-    }, [singleAttempt: true, slurmDispatcher: true]]]}
-    // SLURM dispatcher pods run their own inner retry loop
-    // (runLLMTestlistOnSlurm with SLURM_INFRA_RETRY_MAX). Disabling the outer
-    // K8s pod retry (singleAttempt:true) here caps total attempts at
-    // SLURM_INFRA_RETRY_MAX+1 instead of (SLURM_INFRA_RETRY_MAX+1) *
-    // (K8S_INFRA_RETRY_MAX+1). Each SLURM attempt that hits the partition
-    // walltime burns ~4h, so nesting the two layers cost up to ~36h per stage
-    // on consistently-timing-out tests before this cap.
-
-    parallelJobs += parallelSlurmJobs
-
-    // SBSA machines from the Blossom machine pool
-    SBSATestConfigs = [
-        "CPU-Generic-arm-1": ["cpu", "l0_cpu", 1, 4],
-        "CPU-Generic-arm-2": ["cpu", "l0_cpu", 2, 4],
-        "CPU-Generic-arm-3": ["cpu", "l0_cpu", 3, 4],
-        "CPU-Generic-arm-4": ["cpu", "l0_cpu", 4, 4],
-        "GH200-PyTorch-Post-Merge-1": ["gh200", "l0_gh200", 1, 1],
-        // DGX Spark is also named as GB10 Grace Blackwell Superchip.
-        "GB10-PyTorch-1": ["gb10x", "l0_gb10", 1, 1],
-    ]
-    SBSATestConfigs = cbtsResizeSplits(SBSATestConfigs)
-    fullSet += SBSATestConfigs.keySet()
-
-    SBSASlurmTestConfigs = [
-        // [platform, testList, splitId, splits, gpuCount, nodeCount?, runWithSbatch?, useClusterDurations?]
-        // useClusterDurations=true: record actual test times so each cluster builds its own
-        // .test_durations_<clusterName> baseline for load-balanced sharding.
-        "GB200-4_GPUs-PyTorch-1": ["auto:gb200-x4", "l0_gb200_multi_gpus", 1, 5, 4, 1, false, true],
-        "GB200-4_GPUs-PyTorch-2": ["auto:gb200-x4", "l0_gb200_multi_gpus", 2, 5, 4, 1, false, true],
-        "GB200-4_GPUs-PyTorch-3": ["auto:gb200-x4", "l0_gb200_multi_gpus", 3, 5, 4, 1, false, true],
-        "GB200-4_GPUs-PyTorch-4": ["auto:gb200-x4", "l0_gb200_multi_gpus", 4, 5, 4, 1, false, true],
-        "GB200-4_GPUs-PyTorch-5": ["auto:gb200-x4", "l0_gb200_multi_gpus", 5, 5, 4, 1, false, true],
-        "GB200-4_GPUs-PyTorch-Post-Merge-1": ["auto:gb200-x4", "l0_gb200_multi_gpus", 1, 2, 4, 1, false, true],
-        "GB200-4_GPUs-PyTorch-Post-Merge-2": ["auto:gb200-x4", "l0_gb200_multi_gpus", 2, 2, 4, 1, false, true],
-        "GB10-PyTorch-Post-Merge-1": ["gb10x-single", "l0_gb10", 1, 1],
-        "GB300-4_GPUs-PyTorch-1": ["auto:gb300-x4", "l0_gb300", 1, 3, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-2": ["auto:gb300-x4", "l0_gb300", 2, 3, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-3": ["auto:gb300-x4", "l0_gb300", 3, 3, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-Post-Merge-1": ["auto:gb300-x4", "l0_gb300_multi_gpus", 1, 5, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-Post-Merge-2": ["auto:gb300-x4", "l0_gb300_multi_gpus", 2, 5, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-Post-Merge-3": ["auto:gb300-x4", "l0_gb300_multi_gpus", 3, 5, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-Post-Merge-4": ["auto:gb300-x4", "l0_gb300_multi_gpus", 4, 5, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-Post-Merge-5": ["auto:gb300-x4", "l0_gb300_multi_gpus", 5, 5, 4, 1, true, false],
-    ]
-    // PerfSanity post-merge stages end in -k_of_N and run on the official post-merge builds whose
-    // BUILD_NUMBER % N == k % N: key models (DeepSeek-V4.1-Flash, Kimi-K3, MiniMax-M3, GLM-5.3-Flash,
-    // Mistral Large 4) every 2 builds, the other cases every 4. buildStageConfigs gives split k slot k, so
-    // a list whose split count is not a multiple of N runs more splits on some builds. A stage with a
-    // single split names its slot, chosen to offset this and keep each GPU pool's load per build about even.
-    SBSASlurmTestConfigs += buildStageConfigs(
-        "GB300-4_GPUs-PyTorch-PerfSanity-KeyModels-Post-Merge-{split}_of_2",
-        "auto:gb300-x4",
-        "l0_gb300_multi_gpus_perf_sanity_key_models",
-        2,
-        4,
-        1, true
-    )
-    SBSASlurmTestConfigs += buildStageConfigs(
-        "GB300-4_GPUs-PyTorch-PerfSanity-Post-Merge-{split}_of_4",
-        "auto:gb300-x4",
-        "l0_gb300_multi_gpus_perf_sanity",
-        4,
-        4,
-        1, true
-    )
-    // Cold-start warmup time of the key-model cases (test_warmup): each case every 4 builds,
-    // one split per build.
-    SBSASlurmTestConfigs += buildStageConfigs(
-        "GB300-4_GPUs-PyTorch-PerfSanity-Warmup-Post-Merge-{split}_of_4",
-        "auto:gb300-x4",
-        "l0_gb300_multi_gpus_perf_sanity_warmup",
-        4,
-        4,
-        1, true
-    )
-    SBSASlurmTestConfigs = cbtsResizeSplits(SBSASlurmTestConfigs)
-    fullSet += SBSASlurmTestConfigs.keySet()
-
-    multiNodesSBSAConfigs = [
+def buildMultiNodeSBSAConfigs() {
+    def multiNodesSBSAConfigs = [
         // Each GB200 testcase below uses 8 GPUs and 2 nodes.
         "GB200-8_GPUs-2_Nodes-PyTorch-1": ["auto:gb200-flex", "l0_gb200_multi_nodes", 1, 2, 8, 2],
         "GB200-8_GPUs-2_Nodes-PyTorch-2": ["auto:gb200-flex", "l0_gb200_multi_nodes", 2, 2, 8, 2],
         "GB200-8_GPUs-2_Nodes-PyTorch-Post-Merge-1": ["auto:gb200-flex", "l0_gb200_multi_nodes", 1, 3, 8, 2],
         "GB200-8_GPUs-2_Nodes-PyTorch-Post-Merge-2": ["auto:gb200-flex", "l0_gb200_multi_nodes", 2, 3, 8, 2],
         "GB200-8_GPUs-2_Nodes-PyTorch-Post-Merge-3": ["auto:gb200-flex", "l0_gb200_multi_nodes", 3, 3, 8, 2],
-        // GB300 accuracy post-merge aggregated (4 GPUs per node). One test list per topology,
-        // spelled out here rather than via buildStageConfigs: test_to_stage_mapping.py resolves
-        // stage <-> test by list name with a line-based parser, so a shared list or a helper's
-        // output breaks the mapping. For SingleNvlinkDomain see singleNvlinkDomainMode.
-        "GB300-8_GPUs-2_Nodes-PyTorch-SingleNvlinkDomain-Post-Merge-1": ["auto:gb300-flex", "l0_gb300_multi_nodes_node2_gpu8", 1, 1, 8, 2],
-        "GB300-16_GPUs-4_Nodes-PyTorch-SingleNvlinkDomain-Post-Merge-1": ["auto:gb300-flex", "l0_gb300_multi_nodes_node4_gpu16", 1, 1, 16, 4],
+        // GB300 aggregated accuracy post-merge (4 GPUs per node).
+        "GB300-8_GPUs-2_Nodes-PyTorch-SingleNvlinkDomain-Post-Merge-1": ["auto:gb300-flex", "l0_gb300_multi_nodes_node2_gpu8", 1, 3, 8, 2],
+        "GB300-8_GPUs-2_Nodes-PyTorch-SingleNvlinkDomain-Post-Merge-2": ["auto:gb300-flex", "l0_gb300_multi_nodes_node2_gpu8", 2, 3, 8, 2],
+        "GB300-8_GPUs-2_Nodes-PyTorch-SingleNvlinkDomain-Post-Merge-3": ["auto:gb300-flex", "l0_gb300_multi_nodes_node2_gpu8", 3, 3, 8, 2],
+        "GB300-16_GPUs-4_Nodes-PyTorch-SingleNvlinkDomain-Post-Merge-1": ["auto:gb300-flex", "l0_gb300_multi_nodes_node4_gpu16", 1, 3, 16, 4],
+        "GB300-16_GPUs-4_Nodes-PyTorch-SingleNvlinkDomain-Post-Merge-2": ["auto:gb300-flex", "l0_gb300_multi_nodes_node4_gpu16", 2, 3, 16, 4],
+        "GB300-16_GPUs-4_Nodes-PyTorch-SingleNvlinkDomain-Post-Merge-3": ["auto:gb300-flex", "l0_gb300_multi_nodes_node4_gpu16", 3, 3, 16, 4],
     ]
     // PerfSanity post-merge stages: -k_of_N build slots as for the GB300 single-node stages above. A
     // DeepSeek-V4-Pro e2e stage runs on the builds of the gen_only_no_context stage of its config.
@@ -8068,8 +7275,275 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     // Nemotron-Ultra-V3 con9832 (8k64k) and con1197 (50k2k) are ctx_only-only:
     // their full 68-/72-GPU e2e+gen_only disagg topologies are intentionally not
     // created; the ctx_only ids run in the 4-GPU multi_gpus post-merge stage.
-    multiNodesSBSAConfigs = cbtsResizeSplits(multiNodesSBSAConfigs)
+    return multiNodesSBSAConfigs
+}
+
+def launchTestJobs(pipeline, testFilter, globalVars)
+{
+    cbtsStageConfigs.clear()
+    def versionOverride = globalVars[TRTLLM_VERSION_OVERRIDE] ?: ""
+    BOLT_PINNED_REF = globalVars[BOLT_PROFILE_REF]?.toString() ?: ""
+    BOLT_TEST_BOLTED_TARBALL = globalVars[BOLT_PUBLISH_VARIANT] ?: false
+    TRTLLM_RELEASE_REPO = globalVars["TRTLLM_RELEASE_REPO"]
+    // IMPORTANT: Stage Configuration Syntax Requirement
+    //
+    // The test_to_stage_mapping.py script expects stage definitions in the following format:
+    // "Stage-Name": ["platform", "yaml_file", splitId, split_count, gpu_count]
+    //
+    // Where:
+    // - Stage-Name: Must be quoted string, used to identify the Jenkins stage
+    // - platform: Hardware platform identifier (e.g., "a10", "h100-cr")
+    // - yaml_file: Test database YAML filename without .yml extension (e.g., "l0_a10")
+    // - splitId: Current split number (1-based)
+    // - split_count: Total number of splits
+    // - gpu_count: Number of GPUs required (optional, defaults to 1)
+    //
+    // This format is parsed by scripts/test_to_stage_mapping.py to provide bidirectional
+    // mapping between test names and Jenkins stage names. Any changes to this syntax
+    // may break the mapping functionality.
+
+    x86TestConfigs = [
+        "CPU-Generic-x86-1": ["cpu", "l0_cpu", 1, 4],
+        "CPU-Generic-x86-2": ["cpu", "l0_cpu", 2, 4],
+        "CPU-Generic-x86-3": ["cpu", "l0_cpu", 3, 4],
+        "CPU-Generic-x86-4": ["cpu", "l0_cpu", 4, 4],
+        "DGX_H100-4_GPUs-CPP-1": ["dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
+        "A10-PyTorch-1": ["a10", "l0_a10", 1, 3],
+        "A10-PyTorch-2": ["a10", "l0_a10", 2, 3],
+        "A10-PyTorch-3": ["a10", "l0_a10", 3, 3],
+        "A30-PyTorch-1": ["a30", "l0_a30", 1, 2],
+        "A30-PyTorch-2": ["a30", "l0_a30", 2, 2],
+        "A30-CPP-1": ["a30", "l0_a30", 1, 1],
+        "A100X-PyTorch-1": ["a100x", "l0_a100", 1, 1],
+        "L40S-PyTorch-1": ["l40s", "l0_l40s", 1, 2],
+        "L40S-PyTorch-2": ["l40s", "l0_l40s", 2, 2],
+        // platform, test DB, split, splits, GPU count, ModelExpress sidecars
+        // In this Kubernetes map only, an optional 6th element `true` attaches the Redis +
+        // ModelExpress server sidecars and the CI ModelExpress env to the pod
+        // (`createKubernetesPodConfig(..., values[5])`). The Slurm maps read slot 6 as the
+        // node count and slot 7 as `runWithSbatch` instead.
+        "DGX_H100-2_GPUs-PyTorch-ModelExpress-1": ["dgx-h100-x4", "l0_model_express", 1, 1, 2, true],
+        "DGX_H100-4_GPUs-PyTorch-ModelExpress-OnDemand-1": ["dgx-h100-x4", "l0_model_express", 1, 1, 4, true],
+        // Post-merge only: the `stage: post_merge` rows of l0_model_express, i.e. the TP=1 smoke
+        // rows of the non-representative families and the accuracy canaries.
+        "DGX_H100-2_GPUs-PyTorch-ModelExpress-Post-Merge-1": ["dgx-h100-x4", "l0_model_express", 1, 1, 2, true],
+        "RTX5090-CPP-1": ["rtx-5090", "l0_gb202", 1, 1],
+        "RTX5080-PyTorch-1": ["rtx-5080", "l0_gb203", 1, 2],
+        "RTX5080-PyTorch-2": ["rtx-5080", "l0_gb203", 2, 2],
+        // Currently post-merge test stages only run tests with "stage: post_merge" mako
+        // in the test-db. This behavior may change in the future.
+        "A10-PyTorch-Post-Merge-1": ["a10", "l0_a10", 1, 4],
+        "A10-PyTorch-Post-Merge-2": ["a10", "l0_a10", 2, 4],
+        "A10-PyTorch-Post-Merge-3": ["a10", "l0_a10", 3, 4],
+        "A10-PyTorch-Post-Merge-4": ["a10", "l0_a10", 4, 4],
+        "A10-FMHA-Post-Merge-1": ["a10", "l0_a10", 1, 1],
+        "A30-CPP-Post-Merge-1": ["a30", "l0_a30", 1, 2],
+        "A30-CPP-Post-Merge-2": ["a30", "l0_a30", 2, 2],
+        // "A30-Triton-Post-Merge-1": ["a30", "l0_a30", 1, 2],
+        // "A30-Triton-Post-Merge-2": ["a30", "l0_a30", 2, 2],
+        "A100X-PyTorch-Post-Merge-1": ["a100x", "l0_a100", 1, 1],
+        "L40S-PyTorch-Post-Merge-1": ["l40s", "l0_l40s", 1, 1],
+        "L40S-FMHA-Post-Merge-1": ["l40s", "l0_l40s", 1, 1],
+        "DGX_H200-8_GPUs-PyTorch-Post-Merge-1": ["dgx-h200-x8", "l0_dgx_h200", 1, 1, 8],
+        "DGX_H200-4_GPUs-PyTorch-Post-Merge-1": ["dgx-h200-x4", "l0_dgx_h200", 1, 1, 4],
+        // Disable RTXPro6000 stages due to nodes will be offline temporarily.
+        // [TODO] Split tests between RTXPro6000 and RTXPro6000D and move reasonable mount of tests to pre-merge.
+        // "RTXPro6000-PyTorch-Post-Merge-1": ["rtx-pro-6000", "l0_rtx_pro_6000", 1, 1],
+        // "RTXPro6000-4_GPUs-PyTorch-Post-Merge-1": ["rtx-pro-6000-x4", "l0_rtx_pro_6000", 1, 2, 4],
+        // "RTXPro6000-4_GPUs-PyTorch-Post-Merge-2": ["rtx-pro-6000-x4", "l0_rtx_pro_6000", 2, 2, 4],
+        "RTXPro6000D-PyTorch-1": ["rtx-pro-6000d", "l0_rtx_pro_6000", 1, 1],
+        "RTXPro6000D-PyTorch-Post-Merge-1": ["rtx-pro-6000d", "l0_rtx_pro_6000", 1, 1],
+        // Disable RTXPro6000D-4_GPUs-PyTorch-Post-Merge-1 and RTXPro6000D-4_GPUs-PyTorch-Post-Merge-2 due to some nodes are offline temporarily.
+        // "RTXPro6000D-4_GPUs-PyTorch-Post-Merge-1": ["rtx-pro-6000d-x4", "l0_rtx_pro_6000", 1, 2, 4],
+        // "RTXPro6000D-4_GPUs-PyTorch-Post-Merge-2": ["rtx-pro-6000d-x4", "l0_rtx_pro_6000", 2, 2, 4],
+    ]
+
+    fullSet = x86TestConfigs.keySet() as Set
+    x86TestConfigs = cbtsResizeSplits(x86TestConfigs)
+    parallelJobs = x86TestConfigs.collectEntries{key, values -> [key, [createKubernetesPodConfig(LLM_DOCKER_IMAGE, values[0], "amd64", values[4] ?: 1, values.size() > 5 ? values[5] : false), { attemptTag, isFinalAttempt, retryContext = null ->
+        def config = VANILLA_CONFIG
+        if (key.contains("single-device")) {
+            config = SINGLE_DEVICE_CONFIG
+        }
+        if (key.contains("llvm")) {
+            config = LLVM_CONFIG
+        }
+        runLLMTestlistOnPlatform(pipeline, values[0], values[1], config, key, values[2], values[3], false, attemptTag, isFinalAttempt, retryContext)
+    }]]}
+
+    x86SlurmTestConfigs = [
+        "DGX_H100-CPP-1": ["auto:dgx-h100-x1", "l0_h100", 1, 1],
+        "DGX_H100-PyTorch-Ray-1": ["auto:dgx-h100-x1", "l0_h100", 1, 1],
+        "DGX_H100-PyTorch-1": ["auto:dgx-h100-x1", "l0_h100", 1, 6],
+        "DGX_H100-PyTorch-2": ["auto:dgx-h100-x1", "l0_h100", 2, 6],
+        "DGX_H100-PyTorch-3": ["auto:dgx-h100-x1", "l0_h100", 3, 6],
+        "DGX_H100-PyTorch-4": ["auto:dgx-h100-x1", "l0_h100", 4, 6],
+        "DGX_H100-PyTorch-5": ["auto:dgx-h100-x1", "l0_h100", 5, 6],
+        "DGX_H100-PyTorch-6": ["auto:dgx-h100-x1", "l0_h100", 6, 6],
+        "DGX_H100-PyTorch-Post-Merge-1": ["auto:dgx-h100-x1", "l0_h100", 1, 2],
+        "DGX_H100-PyTorch-Post-Merge-2": ["auto:dgx-h100-x1", "l0_h100", 2, 2],
+        "DGX_H100-FMHA-Post-Merge-1": ["auto:dgx-h100-x1", "l0_h100", 1, 1],
+        "DGX_A100-FMHA-Post-Merge-1": ["auto:dgx-a100-x1", "l0_a100", 1, 1],
+        "DGX_H100-2_GPUs-PyTorch-Others-1": ["auto:dgx-h100-x2", "l0_dgx_h100", 1, 2, 2],
+        "DGX_H100-2_GPUs-PyTorch-Others-2": ["auto:dgx-h100-x2", "l0_dgx_h100", 2, 2, 2],
+        "DGX_H100-2_GPUs-PyTorch-GptOss-1": ["auto:dgx-h100-x2", "l0_dgx_h100", 1, 1, 2],
+        "DGX_H100-2_GPUs-PyTorch-Ray-1": ["auto:dgx-h100-x2", "l0_dgx_h100", 1, 1, 2],
+        "DGX_H100-4_GPUs-PyTorch-DeepSeek-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
+        "DGX_H100-4_GPUs-PyTorch-GptOss-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
+        "DGX_H100-4_GPUs-PyTorch-Others-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 2, 4],
+        "DGX_H100-4_GPUs-PyTorch-Others-2": ["auto:dgx-h100-x4", "l0_dgx_h100", 2, 2, 4],
+        "DGX_H100-4_GPUs-PyTorch-Ray-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
+        "DGX_H100-4_GPUs-PyTorch-Post-Merge-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
+        "DGX_B200-CPP-1": ["auto:dgx-b200-flex", "l0_b200", 1, 1, 1, 1, true],
+        "DGX_B200-PyTorch-1": ["auto:dgx-b200-flex", "l0_b200", 1, 9, 1, 1, true],
+        "DGX_B200-PyTorch-2": ["auto:dgx-b200-flex", "l0_b200", 2, 9, 1, 1, true],
+        "DGX_B200-PyTorch-3": ["auto:dgx-b200-flex", "l0_b200", 3, 9, 1, 1, true],
+        "DGX_B200-PyTorch-4": ["auto:dgx-b200-flex", "l0_b200", 4, 9, 1, 1, true],
+        "DGX_B200-PyTorch-5": ["auto:dgx-b200-flex", "l0_b200", 5, 9, 1, 1, true],
+        "DGX_B200-PyTorch-6": ["auto:dgx-b200-flex", "l0_b200", 6, 9, 1, 1, true],
+        "DGX_B200-PyTorch-7": ["auto:dgx-b200-flex", "l0_b200", 7, 9, 1, 1, true],
+        "DGX_B200-PyTorch-8": ["auto:dgx-b200-flex", "l0_b200", 8, 9, 1, 1, true],
+        "DGX_B200-PyTorch-9": ["auto:dgx-b200-flex", "l0_b200", 9, 9, 1, 1, true],
+        "DGX_B200-PyTorch-Post-Merge-1": ["auto:dgx-b200-flex", "l0_b200", 1, 2, 1, 1, true],
+        "DGX_B200-PyTorch-Post-Merge-2": ["auto:dgx-b200-flex", "l0_b200", 2, 2, 1, 1, true],
+        "DGX_B200-2_GPUs-PyTorch-1": ["auto:dgx-b200-flex", "l0_dgx_b200", 1, 1, 2, 1, true],
+        "DGX_B200-4_GPUs-PyTorch-1": ["auto:dgx-b200-flex", "l0_dgx_b200", 1, 4, 4, 1, true],
+        "DGX_B200-4_GPUs-PyTorch-2": ["auto:dgx-b200-flex", "l0_dgx_b200", 2, 4, 4, 1, true],
+        "DGX_B200-4_GPUs-PyTorch-3": ["auto:dgx-b200-flex", "l0_dgx_b200", 3, 4, 4, 1, true],
+        "DGX_B200-4_GPUs-PyTorch-4": ["auto:dgx-b200-flex", "l0_dgx_b200", 4, 4, 4, 1, true],
+        "DGX_B200-4_GPUs-PyTorch-Ray-1": ["auto:dgx-b200-flex", "l0_dgx_b200", 1, 1, 4, 1, true],
+        "DGX_B200-4_GPUs-PyTorch-Post-Merge-1": ["auto:dgx-b200-flex", "l0_dgx_b200", 1, 4, 4, 1, true],
+        "DGX_B200-4_GPUs-PyTorch-Post-Merge-2": ["auto:dgx-b200-flex", "l0_dgx_b200", 2, 4, 4, 1, true],
+        "DGX_B200-4_GPUs-PyTorch-Post-Merge-3": ["auto:dgx-b200-flex", "l0_dgx_b200", 3, 4, 4, 1, true],
+        "DGX_B200-4_GPUs-PyTorch-Post-Merge-4": ["auto:dgx-b200-flex", "l0_dgx_b200", 4, 4, 4, 1, true],
+        "DGX_B200-8_GPUs-PyTorch-1": ["auto:dgx-b200-flex", "l0_dgx_b200", 1, 4, 8, 1, true],
+        "DGX_B200-8_GPUs-PyTorch-2": ["auto:dgx-b200-flex", "l0_dgx_b200", 2, 4, 8, 1, true],
+        "DGX_B200-8_GPUs-PyTorch-3": ["auto:dgx-b200-flex", "l0_dgx_b200", 3, 4, 8, 1, true],
+        "DGX_B200-8_GPUs-PyTorch-4": ["auto:dgx-b200-flex", "l0_dgx_b200", 4, 4, 8, 1, true],
+        // M3 CTX TP2/EP2 -> GEN TP4/EP1 C++ NIXL bounce accuracy (6 GPUs).
+        "DGX_B200-6_GPUs-PyTorch-M3-Post-Merge-1": ["auto:dgx-b200-flex", "l0_dgx_b200_m3_6gpu", 1, 1, 6, 1, true],
+        "DGX_B300-PyTorch-1": ["auto:dgx-b300-flex", "l0_b300", 1, 4, 1, 1, true],
+        "DGX_B300-PyTorch-2": ["auto:dgx-b300-flex", "l0_b300", 2, 4, 1, 1, true],
+        "DGX_B300-PyTorch-3": ["auto:dgx-b300-flex", "l0_b300", 3, 4, 1, 1, true],
+        "DGX_B300-PyTorch-4": ["auto:dgx-b300-flex", "l0_b300", 4, 4, 1, 1, true],
+        "DGX_B300-PyTorch-Post-Merge-1": ["auto:dgx-b300-flex", "l0_b300", 1, 1, 1, 1, true],
+        "DGX_B300-4_GPUs-PyTorch-1": ["auto:dgx-b300-flex", "l0_dgx_b300", 1, 1, 4, 1, true],
+        // Keep this functional stage on AWS-PDX for EFA coverage.
+        "DGX_B300-2_GPUs-2_Nodes-PyTorch-Disagg-PerfSanity-FUNCTIONAL-ONLY-1": ["b300-flex-aws-pdx", "l0_dgx_b300_efa_multi_nodes", 1, 1, 2, 2, true],
+        "DGX_B300-4_GPUs-PyTorch-Post-Merge-1": ["auto:dgx-b300-flex", "l0_dgx_b300", 1, 2, 4, 1, true],
+        "DGX_B300-4_GPUs-PyTorch-Post-Merge-2": ["auto:dgx-b300-flex", "l0_dgx_b300", 2, 2, 4, 1, true],
+        // VisualGen PerfSanity post-merge test.
+        // See the "-k_of_N" scheduling rules above the GB300 PerfSanity stage definitions.
+        "DGX_B200-8_GPUs-PyTorch-VisualGen-PerfSanity-Post-Merge-4_of_4": ["auto:dgx-b200-flex", "l0_b200_visual_gen_perf_sanity", 1, 1, 8, 1, true],
+        // Single-GPU Gemma4 PerfSanity post-merge baseline
+        "DGX_B200-PyTorch-PerfSanity-Post-Merge-1_of_4": ["auto:dgx-b200-flex", "l0_b200_perf_sanity", 1, 1, 1, 1, true],
+        // PerfSanity post-merge tests
+        "DGX_B200-8_GPUs-PyTorch-PerfSanity-Post-Merge-2_of_4": ["auto:dgx-b200-flex", "l0_b200_multi_gpus_perf_sanity", 1, 1, 8, 1, true],
+        "GR100-PyTorch-Post-Merge-1": ["auto:gr100-x1", "l0_gr100", 1, 2],
+        "GR100-PyTorch-Post-Merge-2": ["auto:gr100-x1", "l0_gr100", 2, 2],
+        // Single-GPU Rubin PerfSanity post-merge test: a Rubin copy of the B200 Qwen3.8-Flash-Next case, on the same builds
+        "GR100-PyTorch-PerfSanity-Post-Merge-1_of_4": ["auto:gr100-x1", "l0_gr100_perf_sanity", 1, 1],
+    ]
+    fullSet += x86SlurmTestConfigs.keySet()
+    x86SlurmTestConfigs = cbtsResizeSplits(x86SlurmTestConfigs)
+
+    parallelSlurmJobs = x86SlurmTestConfigs.collectEntries{key, values -> [key, [createKubernetesPodConfig(X86_64_DOCKER_IMAGE, "slurm", "amd64"), { attemptTag, isFinalAttempt, retryContext = null ->
+        // attemptTag comes from runKubernetesPodWithInfraRetry for the outer
+        // dispatcher pod (when retry is enabled — see opts below) and is
+        // threaded into runLLMTestlistOnSlurm so a future re-enable of outer
+        // pod retry composes a unique postTag instead of colliding with the
+        // dead pod's recorded upload. With singleAttempt:true (default for
+        // SLURM stages) the outer retry is off and attemptTag is always "".
+        def config = VANILLA_CONFIG
+        if (key.contains("single-device")) {
+            config = SINGLE_DEVICE_CONFIG
+        }
+        if (key.contains("llvm")) {
+            config = LLVM_CONFIG
+        }
+        runLLMTestlistOnSlurm(pipeline, values[0], values[1], config, key, values[2], values[3], values[4] ?: 1, values[5] ?: 1, values[6] ?: false, false, attemptTag, false, retryContext?.infraRetryMax)
+    }, [singleAttempt: true, slurmDispatcher: true]]]}
+    // SLURM dispatcher pods run their own inner retry loop
+    // (runLLMTestlistOnSlurm with SLURM_INFRA_RETRY_MAX). Disabling the outer
+    // K8s pod retry (singleAttempt:true) here caps total attempts at
+    // SLURM_INFRA_RETRY_MAX+1 instead of (SLURM_INFRA_RETRY_MAX+1) *
+    // (K8S_INFRA_RETRY_MAX+1). Each SLURM attempt that hits the partition
+    // walltime burns ~4h, so nesting the two layers cost up to ~36h per stage
+    // on consistently-timing-out tests before this cap.
+
+    parallelJobs += parallelSlurmJobs
+
+    // SBSA machines from the Blossom machine pool
+    SBSATestConfigs = [
+        "CPU-Generic-arm-1": ["cpu", "l0_cpu", 1, 4],
+        "CPU-Generic-arm-2": ["cpu", "l0_cpu", 2, 4],
+        "CPU-Generic-arm-3": ["cpu", "l0_cpu", 3, 4],
+        "CPU-Generic-arm-4": ["cpu", "l0_cpu", 4, 4],
+        "GH200-PyTorch-Post-Merge-1": ["gh200", "l0_gh200", 1, 1],
+        // DGX Spark is also named as GB10 Grace Blackwell Superchip.
+        "GB10-PyTorch-1": ["gb10x", "l0_gb10", 1, 1],
+    ]
+    fullSet += SBSATestConfigs.keySet()
+    SBSATestConfigs = cbtsResizeSplits(SBSATestConfigs)
+
+    SBSASlurmTestConfigs = [
+        // [platform, testList, splitId, splits, gpuCount, nodeCount?, runWithSbatch?, useClusterDurations?]
+        // useClusterDurations=true: record actual test times so each cluster builds its own
+        // .test_durations_<clusterName> baseline for load-balanced sharding.
+        "GB200-4_GPUs-PyTorch-1": ["auto:gb200-x4", "l0_gb200_multi_gpus", 1, 5, 4, 1, false, true],
+        "GB200-4_GPUs-PyTorch-2": ["auto:gb200-x4", "l0_gb200_multi_gpus", 2, 5, 4, 1, false, true],
+        "GB200-4_GPUs-PyTorch-3": ["auto:gb200-x4", "l0_gb200_multi_gpus", 3, 5, 4, 1, false, true],
+        "GB200-4_GPUs-PyTorch-4": ["auto:gb200-x4", "l0_gb200_multi_gpus", 4, 5, 4, 1, false, true],
+        "GB200-4_GPUs-PyTorch-5": ["auto:gb200-x4", "l0_gb200_multi_gpus", 5, 5, 4, 1, false, true],
+        "GB200-4_GPUs-PyTorch-Post-Merge-1": ["auto:gb200-x4", "l0_gb200_multi_gpus", 1, 2, 4, 1, false, true],
+        "GB200-4_GPUs-PyTorch-Post-Merge-2": ["auto:gb200-x4", "l0_gb200_multi_gpus", 2, 2, 4, 1, false, true],
+        "GB10-PyTorch-Post-Merge-1": ["gb10x-single", "l0_gb10", 1, 1],
+        "GB300-4_GPUs-PyTorch-1": ["auto:gb300-x4", "l0_gb300", 1, 3, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-2": ["auto:gb300-x4", "l0_gb300", 2, 3, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-3": ["auto:gb300-x4", "l0_gb300", 3, 3, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-Post-Merge-1": ["auto:gb300-x4", "l0_gb300_multi_gpus", 1, 5, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-Post-Merge-2": ["auto:gb300-x4", "l0_gb300_multi_gpus", 2, 5, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-Post-Merge-3": ["auto:gb300-x4", "l0_gb300_multi_gpus", 3, 5, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-Post-Merge-4": ["auto:gb300-x4", "l0_gb300_multi_gpus", 4, 5, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-Post-Merge-5": ["auto:gb300-x4", "l0_gb300_multi_gpus", 5, 5, 4, 1, true, false],
+    ]
+    // PerfSanity post-merge stages end in -k_of_N and run on the official post-merge builds whose
+    // BUILD_NUMBER % N == k % N: key models (DeepSeek-V4.1-Flash, Kimi-K3, MiniMax-M3, GLM-5.3-Flash,
+    // Mistral Large 4) every 2 builds, the other cases every 4. buildStageConfigs gives split k slot k, so
+    // a list whose split count is not a multiple of N runs more splits on some builds. A stage with a
+    // single split names its slot, chosen to offset this and keep each GPU pool's load per build about even.
+    SBSASlurmTestConfigs += buildStageConfigs(
+        "GB300-4_GPUs-PyTorch-PerfSanity-KeyModels-Post-Merge-{split}_of_2",
+        "auto:gb300-x4",
+        "l0_gb300_multi_gpus_perf_sanity_key_models",
+        2,
+        4,
+        1, true
+    )
+    SBSASlurmTestConfigs += buildStageConfigs(
+        "GB300-4_GPUs-PyTorch-PerfSanity-Post-Merge-{split}_of_4",
+        "auto:gb300-x4",
+        "l0_gb300_multi_gpus_perf_sanity",
+        4,
+        4,
+        1, true
+    )
+    // Cold-start warmup time of the key-model cases (test_warmup): each case every 4 builds,
+    // one split per build.
+    SBSASlurmTestConfigs += buildStageConfigs(
+        "GB300-4_GPUs-PyTorch-PerfSanity-Warmup-Post-Merge-{split}_of_4",
+        "auto:gb300-x4",
+        "l0_gb300_multi_gpus_perf_sanity_warmup",
+        4,
+        4,
+        1, true
+    )
+    fullSet += SBSASlurmTestConfigs.keySet()
+    SBSASlurmTestConfigs = cbtsResizeSplits(SBSASlurmTestConfigs)
+
+    multiNodesSBSAConfigs = buildMultiNodeSBSAConfigs()
     fullSet += multiNodesSBSAConfigs.keySet()
+    multiNodesSBSAConfigs = cbtsResizeSplits(multiNodesSBSAConfigs)
 
     if (env.targetArch == AARCH64_TRIPLE) {
         parallelJobs = SBSATestConfigs.collectEntries{key, values -> [key, [createKubernetesPodConfig(LLM_DOCKER_IMAGE, values[0], "arm64"), { attemptTag, isFinalAttempt, retryContext = null ->
@@ -8568,7 +8042,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     }
 
     parallelJobsFiltered = filterCbtsStageJobs(
-        parallelJobs, parallelJobsFiltered, multiGpuJobs, testFilter)
+        parallelJobsFiltered, testFilter)
 
     // Explicit selectors override both the post-merge perf-sanity skip and the -k_of_N build cadence.
     def postMergeBuildNumber = globalVars[POST_MERGE_BUILD_NUMBER]
