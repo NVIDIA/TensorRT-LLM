@@ -14,6 +14,13 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_man
     MambaHybridCacheManagerV2,
 )
 from tensorrt_llm.llmapi.llm_args import BlockReuseConfig, KvCacheConfig, MambaStateConfig
+from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+    AttentionLayerConfig,
+    BufferConfig,
+    LayerId,
+    ReusePolicy,
+    SsmLayerConfig,
+)
 
 _MIN_MATCHED = mamba_cache_manager_v2._SNAPSHOT_LOSS_MIN_MATCHED_TOKENS
 
@@ -148,6 +155,47 @@ def test_skips_lookups_that_stop_short_of_the_match(
     assert manager._snapshot_pruned_tokens_total == 0
     assert manager._page_pruned_tokens_total == 0
     assert not manager._counts_prefix_loss
+
+
+def _attention(
+    window: Optional[int],
+    policy: ReusePolicy = ReusePolicy.REQUIRED,
+    buffer_policy: Optional[ReusePolicy] = None,
+) -> AttentionLayerConfig:
+    return AttentionLayerConfig(
+        layer_id=LayerId(1),
+        buffers=[BufferConfig(role="key", size=1024, reuse_policy=buffer_policy)],
+        sliding_window_size=window,
+        reuse_policy=policy,
+    )
+
+
+@pytest.mark.parametrize(
+    ("layer", "counted"),
+    [
+        (_attention(None), True),
+        (_attention(8_192), True),
+        (_attention(512, ReusePolicy.PRIVATE), True),
+        (_attention(512, ReusePolicy.SINK_REQUIRED_ONLY), True),
+        (_attention(512, buffer_policy=ReusePolicy.PRIVATE), True),
+        # A short SWA layer, and the FP4-MLA ring or strict mixed-precision window.
+        (_attention(512), False),
+        (_attention(512, ReusePolicy.PRIVATE, ReusePolicy.REQUIRED), False),
+    ],
+)
+def test_skips_a_required_sliding_window(layer: AttentionLayerConfig, counted: bool) -> None:
+    manager = _manager()
+    manager.max_seq_len = 8_192
+    ssm = SsmLayerConfig(layer_id=LayerId(0), buffers=[BufferConfig(role="ssm", size=1024)])
+    manager.kv_cache_manager_py_config = SimpleNamespace(layers=[ssm, layer])
+    # Window pages are committed only at snapshot points, so the attention match also stops at
+    # the last one and the loss before the divergence shows in neither counter.
+    request = _fake_request()
+    manager._record_branch_snapshot_point(request, _fake_kv_cache(2_048, 2_048, 2_592), 2_592)
+    _commit(manager, request)
+    assert manager._counts_prefix_loss is counted
+    assert manager._prefix_matched_tokens_total == (2_048 if counted else 0)
+    assert manager._page_pruned_tokens_total == (544 if counted else 0)
 
 
 def test_skips_resumed_dummy_disagg_and_estimation_lookups() -> None:

@@ -194,8 +194,8 @@ class KVCacheV2IterationStatsReport:
     # admitted during this iteration, and how many of them were recomputed because no recurrent
     # state snapshot covered them. None for models without recurrent layers, for a target paired
     # with a draft KV pool (one-model MTP/Eagle3 with block reuse), whose lookups stop at the depth
-    # both pools hold, and for mixed-precision KV without strict reuse, whose lookups can stop
-    # below a missing high-precision window.
+    # both pools hold, and for mixed-precision KV or a required sliding-window attention buffer
+    # (FP4-MLA, short SWA), whose lookups can stop short of the attention match.
     prefix_matched_tokens: int | None = None
     prefix_snapshot_lost_tokens: int | None = None
 
