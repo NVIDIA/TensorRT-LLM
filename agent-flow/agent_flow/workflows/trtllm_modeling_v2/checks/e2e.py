@@ -30,6 +30,7 @@ to it, a variant's overlay, the member's parallelism) with
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -78,7 +79,7 @@ MODELS_ROOT_ENV = "LLM_MODELS_ROOT"
 #: How a case names a path under the models root.
 MODELS_ROOT_PREFIX = "${LLM_MODELS_ROOT}"
 #: Where the tree's tests read a benchmark's dataset under the models root.
-DATASET_DIRS: dict[str, str] = {DEFAULT_BENCHMARK: "datasets/openai/gsm8k"}
+DATASET_DIRS: dict[str, str] = {"gsm8k": "datasets/openai/gsm8k"}
 #: The message of the flow's own commit of the generated files.
 COMMIT_SUBJECT = "[None][test] {target}: the e2e test the trtllm_modeling_v2 run generated"
 
@@ -120,6 +121,47 @@ def generated_paths(family: str, target: str) -> tuple[str, str]:
 def extra_check_files(family: str, target: str) -> tuple[str, str]:
     """Where a test's extra checks are looked up, in order: the target's own file, then the shared one."""
     return f"{target_dir(family, target)}/{TARGET_EXTRA_CHECKS}", SHARED_EXTRA_CHECKS
+
+
+def extra_checks_digest(
+    repo: str | Path,
+    family: str,
+    target: str,
+    names: Sequence[str],
+    *,
+    commit: str | None = None,
+) -> str:
+    """Content digest of the extra-check files governing ``names`` at ``commit`` (or on disk).
+
+    Empty when ``names`` is empty. Hashes both the target's ``extra_checks.py`` and the
+    shared ``_extra_checks.py`` so any edit—including moving a check between files or
+    fixing a module-level syntax/import error—changes the digest.
+    """
+    if not names or not family or not target:
+        return ""
+    root = Path(repo)
+    hasher = hashlib.sha1()
+    hasher.update(json.dumps(sorted(str(n) for n in names)).encode("utf-8"))
+    for rel in extra_check_files(family, target):
+        hasher.update(b"\0" + rel.encode("utf-8") + b"\0")
+        content: bytes | None = None
+        if commit and (root / ".git").exists():
+            done = subprocess.run(
+                ["git", "-C", str(root), "show", f"{commit}:{rel}"],
+                capture_output=True,
+                check=False,
+            )
+            if done.returncode == 0:
+                content = done.stdout
+        else:
+            path = root / rel
+            if path.is_file():
+                try:
+                    content = path.read_bytes()
+                except OSError:
+                    content = None
+        hasher.update(b"<missing>" if content is None else content)
+    return hasher.hexdigest()[:16]
 
 
 def resolve_extra_checks(
@@ -220,13 +262,18 @@ def _generate(spec: Mapping[str, Any], config: Mapping[str, Any], feature: str, 
 
 def _benchmark(spec: Mapping[str, Any], name: str, test: Test) -> dict:
     """A benchmark dataset: its ``accuracy_core`` task, under the spec's protocol as ``test`` changes it."""
-    kwargs = dict((spec.get("accuracy") or {}).get("evaluator_kwargs") or {})
+    from .accuracy import resolve_discriminators
+
+    accuracy = spec.get("accuracy") or {}
+    kwargs = dict(accuracy.get("evaluator_kwargs") or {})
     kwargs.update(test.evaluator_kwargs or {})
+    disc = resolve_discriminators(accuracy, test.feature) or {}
+    extra_spec = disc.get("extra_acc_spec")
     dataset = {
         "name": name,
         "kind": "benchmark",
         "task": BENCHMARKS[name],
-        "extra_acc_spec": None,
+        "extra_acc_spec": str(extra_spec) if extra_spec is not None else None,
         "evaluator_kwargs": kwargs,
     }
     return dataset
@@ -522,24 +569,20 @@ def run_e2e(
     lines = read_results(results)
     if not lines:
         return result, lines
-    measured = next(
-        (
-            float(line["score"])
-            for name in test.benchmarks
-            for line in lines
-            if line.get("dataset") == name and isinstance(line.get("score"), (int, float))
-        ),
-        None,
+    primary = test.benchmarks[0] if test.benchmarks else None
+    first = (
+        next(
+            (
+                line
+                for line in lines
+                if line.get("dataset") == primary and isinstance(line.get("score"), (int, float))
+            ),
+            {},
+        )
+        if primary is not None
+        else {}
     )
-    first = next(
-        (
-            line
-            for name in test.benchmarks
-            for line in lines
-            if line.get("dataset") == name and isinstance(line.get("score"), (int, float))
-        ),
-        {},
-    )
+    measured = float(first["score"]) if isinstance(first.get("score"), (int, float)) else None
     reference, threshold = first.get("reference"), first.get("threshold")
     detail = "; ".join(describe(line) for line in lines)
     ran = [d for d in (*test.datasets, *test.extra_checks) if not datasets or d in datasets]

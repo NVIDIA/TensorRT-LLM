@@ -39,6 +39,7 @@ from ...infra.compute.environment import RunEnvironment, resolve_environment, sc
 from ...infra.compute.sessions import GATE_ROLES, sessions_from_task
 from ...infra.git import git_output
 from ...operators.coverage import MODELING_V2_PACKAGE
+from ...spec import variants as variants_mod
 from ...spec import verification as verification_mod
 from ...spec.derive import hybrid_marker
 from ...spec.task_schema import (
@@ -395,13 +396,6 @@ def check_accuracy_anchors(
 
     notes: list[str] = []
     for unit in units if units is not None else assembly_units(task_data):
-        declared = str(resolve_per_unit(accuracy, "reference_yaml", unit) or "").strip()
-        if not declared:
-            notes.append(
-                f"accuracy anchor [{unit}]: no reference_yaml for this unit, so there "
-                f"is no row to check"
-            )
-            continue
         benchmark = contract_mod.DEFAULT_BENCHMARK
         e2e_entry = verification_mod.entries(task_data).get((unit, verification_mod.E2E)) or {}
         if isinstance(e2e_entry.get("datasets"), list):
@@ -409,6 +403,7 @@ def check_accuracy_anchors(
                 (str(d) for d in e2e_entry["datasets"] if d in verification_mod.BENCHMARKS),
                 benchmark,
             )
+        declared = str(resolve_per_unit(accuracy, "reference_yaml", unit) or "").strip()
         model_key = accuracy_checks.resolve_model_key(task_data, unit)
         # Resolved once and passed in, so the message and the lookup cannot
         # disagree about which row was searched for. A speculator's row is the one
@@ -437,7 +432,7 @@ def check_accuracy_anchors(
                 f"ENDS this unit cannot run.\n\n"
                 f"  unit:           {unit}\n"
                 f"  benchmark:      {benchmark or '(unset)'}\n"
-                f"  reference_yaml: {declared}\n"
+                f"  reference_yaml: {declared or f'{accuracy_checks.REFERENCES_DIR}/{benchmark}.yaml'}\n"
                 f"  model_key:      {model_key}\n"
                 f"  discriminators: {dict(wanted) if wanted else '{}'}\n\n"
                 f"  {detail}\n\n"
@@ -458,13 +453,13 @@ def check_accuracy_anchors(
             ) from exc
         if score <= PLACEHOLDER_ANCHOR_MAX:
             raise PreflightError(
-                f"accuracy anchor for unit `{unit}` is {score:g} ({declared}: {model_key}). "
+                f"accuracy anchor for unit `{unit}` is {score:g} ({row.path}: {model_key}). "
                 f"Anchors are recorded in percent, so this reads as a fraction. Record the "
                 f"score in percent from a written source, or a low placeholder in percent "
                 f"(e.g. 10 for GSM8K: it catches an engine that answers nothing) until a "
                 f"measured one replaces it."
             )
-        uncommitted = _uncommitted(task_data, declared)
+        uncommitted = _uncommitted(task_data, str(row.path))
         if uncommitted:
             raise PreflightError(
                 f"accuracy anchor for unit `{unit}`: the checkout holds {uncommitted} "
@@ -474,7 +469,7 @@ def check_accuracy_anchors(
             )
         notes.append(
             f"accuracy anchor [{unit}]: {benchmark or 'eval'} {model_key} "
-            f"{dict(wanted) if wanted else '{}'} = {score:g} ({declared})"
+            f"{dict(wanted) if wanted else '{}'} = {score:g} ({row.path})"
         )
     return notes
 
@@ -501,12 +496,26 @@ def check_variant_anchors(task_data: Mapping[str, Any], world_size: int) -> list
     """
     notes: list[str] = []
     contract = None
+    all_tests: list[verification_mod.Test] | None = None
     for name in variants_of(task_data):
         if "accuracy" not in variant_gates(task_data, name):
             continue
         if anchor_state(task_data, name) == ANCHOR_RELATIVE:
             contract = contract or contract_mod.compile_contract(task_data, world_size)
-            own = [c for c in contract.checks if c.unit == name and c.scores]
+            all_tests = (
+                all_tests
+                if all_tests is not None
+                else contract_mod.run_tests(task_data, world_size)
+            )
+            by_name = {(t.feature, t.name): t for t in all_tests}
+            own = [
+                c
+                for c in contract.checks
+                if c.unit == name
+                and c.scores
+                and (test := by_name.get((c.unit, c.gate))) is not None
+                and contract_mod.relative_benchmark(task_data, test, all_tests)
+            ]
             alone = [c.member for c in own if not c.after]
             if alone:
                 raise PreflightError(
@@ -587,18 +596,31 @@ def check_tests(
                 (str(d) for d in e2e_entry["datasets"] if d in verification_mod.BENCHMARKS),
                 own,
             )
+        eff_spec = (
+            check_config.variant_spec(task_data, test.feature, world_size=world_size)
+            if variants_mod.is_variant(task_data, test.feature)
+            else task_data
+        )
+        rel_bench = contract_mod.relative_benchmark(task_data, test, tests)
         for dataset in test.benchmarks:
-            if dataset == own:
+            if dataset == own or (rel_bench and dataset == rel_bench):
                 continue
             try:
-                score = accuracy_checks.lookup_reference_row(
-                    task_data, test.feature, dataset, use_declared_path=False
-                ).score
+                row = accuracy_checks.lookup_reference_row(
+                    eff_spec, test.feature, dataset, use_declared_path=False
+                )
             except (KeyError, OSError, TypeError, ValueError) as exc:
                 detail = str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
                 missing.append(f"{where}: {dataset} has no references row ({detail})")
                 continue
-            notes.append(f"test {where}: {dataset} references row {score:g}")
+            uncommitted = _uncommitted(eff_spec, str(row.path))
+            if uncommitted:
+                missing.append(
+                    f"{where}: {dataset} references file {uncommitted} is uncommitted; commit it "
+                    "before launch"
+                )
+                continue
+            notes.append(f"test {where}: {dataset} references row {row.score:g}")
     if missing:
         raise SpecInconsistencyError(
             "tests the run declares cannot run on the tree: "
@@ -614,29 +636,48 @@ def _check_sparse_topk_precondition(
 ) -> str:
     """Static check that ``sparse_topk_exceeded`` can read an ``index_topk`` budget; ``""`` if OK.
 
-    Mirrors ``_extra_checks._sparse_topk``: checks ``test.config``, ``accuracy.llm_api_options``,
-    and the checkpoint's ``config.json`` (only when ``config.json`` exists on disk).
+    Mirrors ``_extra_checks._sparse_topk``: checks ``test.config``, merged unit + variant
+    ``llm_api_options``, and the checkpoint's ``config.json`` (only when ``config.json`` exists).
     """
 
-    def _has_topk(options: Any) -> bool:
+    def _read_topk(options: Any) -> tuple[bool, str]:
         if not isinstance(options, Mapping):
-            return False
+            return False, ""
         sparse = options.get("sparse_attention_config")
-        return isinstance(sparse, Mapping) and sparse.get("index_topk") is not None
-
-    if _has_topk(test.config):
-        return ""
-    accuracy = task_data.get("accuracy") or {}
-    llm_opts = resolve_per_unit(accuracy, "llm_api_options", test.feature)
-    if isinstance(llm_opts, Mapping) and _has_topk(llm_opts):
-        return ""
-    if isinstance(llm_opts, str):
+        if not isinstance(sparse, Mapping) or sparse.get("index_topk") is None:
+            return False, ""
+        raw = sparse["index_topk"]
+        if isinstance(raw, bool):
+            return True, f"sparse_attention_config.index_topk must be an integer, got {raw!r}"
         try:
-            loaded = yaml.safe_load(Path(llm_opts).read_text(encoding="utf-8"))
-        except (OSError, yaml.YAMLError):
-            loaded = None
-        if _has_topk(loaded):
-            return ""
+            int(raw)
+        except (TypeError, ValueError):
+            return True, f"sparse_attention_config.index_topk must be an integer, got {raw!r}"
+        return True, ""
+
+    found, err = _read_topk(test.config)
+    if found:
+        return err
+    accuracy = task_data.get("accuracy") or {}
+    unit = (
+        variants_mod.base_unit(task_data, test.feature)
+        if variants_mod.is_variant(task_data, test.feature)
+        else test.feature
+    )
+    llm_opts_path = resolve_llm_api_options(accuracy, unit)
+    merged: dict[str, Any] = {}
+    if llm_opts_path:
+        try:
+            merged = check_config.load_llm_api_options(llm_opts_path)
+        except (OSError, ValueError, yaml.YAMLError):
+            merged = {}
+    if variants_mod.is_variant(task_data, test.feature):
+        variant_entry = variants_mod.variants(task_data).get(test.feature) or {}
+        if isinstance(variant_entry.get("llm_api_options"), Mapping):
+            merged = check_config.merge_options(merged, variant_entry["llm_api_options"])
+    found, err = _read_topk(merged)
+    if found:
+        return err
     ckpt = task_data.get("checkpoint_path")
     if not ckpt:
         return ""
@@ -651,6 +692,13 @@ def _check_sparse_topk_precondition(
         return ""
     for block in (config, config.get("text_config") or {}):
         if isinstance(block, Mapping) and block.get("index_topk") is not None:
+            raw = block["index_topk"]
+            if isinstance(raw, bool):
+                return f"index_topk in {config_file} must be an integer, got {raw!r}"
+            try:
+                int(raw)
+            except (TypeError, ValueError):
+                return f"index_topk in {config_file} must be an integer, got {raw!r}"
             return ""
     return (
         "no TopK budget found before launch (no sparse_attention_config.index_topk in test/llm "

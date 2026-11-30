@@ -10,6 +10,7 @@ delivered (``contract.Milestone``).
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Sequence
@@ -170,12 +171,15 @@ def delivery_report(workflow, *, run_tests: bool = False) -> DeliveryReport:
     run first (:func:`tests_check`).
     """
     commit_policy = CommitPolicy.from_task(workflow.task_data, workspace=workflow.workspace)
+    gate_env = getattr(workflow, "_gate_env", None)
+    world_size = gate_env().world_size if callable(gate_env) else 1
+    accuracy = workflow.task_data.get("accuracy") or {}
     report = verify_delivery(
         repo_root=workflow.task_data["trtllm_repo_path"],
         target_rel=workflow._preflight.target_rel,
         family=workflow._preflight.family,
         reference_yaml=resolve_per_unit(
-            workflow.task_data["accuracy"],
+            accuracy,
             "reference_yaml",
             (assembly_units(workflow.task_data) or [None])[-1],
         ),
@@ -186,6 +190,8 @@ def delivery_report(workflow, *, run_tests: bool = False) -> DeliveryReport:
             Path(workflow._preflight.target_rel).name,
         ),
         commit_policy=commit_policy,
+        task_data=workflow.task_data,
+        world_size=world_size,
     )
     waiver = ci_waiver(workflow.task_data)
     if waiver:
@@ -207,9 +213,10 @@ def delivery_report(workflow, *, run_tests: bool = False) -> DeliveryReport:
         workflow._preflight.family,
         workflow._preflight.target_rel,
         commit_policy,
+        workspace=workflow.workspace,
     )
     if extra_audit is not None:
-        report = DeliveryReport(checks=(*report.checks, extra_audit))
+        report = DeliveryReport(checks=(extra_audit, *report.checks))
     tested = tests_check(workflow, report, run=run_tests)
     if run_tests:
         report = delivery_report(workflow)
@@ -217,35 +224,77 @@ def delivery_report(workflow, *, run_tests: bool = False) -> DeliveryReport:
     return DeliveryReport(checks=(*report.checks, *((tested,) if tested else ())))
 
 
+#: Append-only workspace record of task commits that modified extra-check judging files.
+JUDGE_EDITS_FILENAME = "judge_edits.jsonl"
+
+
+def record_judge_edit(
+    workspace: Path, task_id: str, files: Sequence[str], *, tip: str = ""
+) -> None:
+    """Persist one task's modification of extra-check judging files so later reverts stay audited."""
+    path = Path(workspace) / JUDGE_EDITS_FILENAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entry = {"task_id": task_id, "files": sorted(set(files)), "tip": tip}
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry) + "\n")
+
+
 def extra_checks_audit_check(
     repo_root: str | Path,
     family: str,
     target_rel: str,
     commit_policy: CommitPolicy | None = None,
+    *,
+    workspace: Path | None = None,
 ) -> DeliveryCheck | None:
-    """Report when this run's branch modified any extra-check judging file (audit only, never blocks)."""
+    """Report any commit in this run that modified extra-check judging files, even if later reverted."""
     root = Path(repo_root)
-    if not (root / ".git").exists() or not family or not target_rel:
-        return None
-    candidates = (
-        (commit_policy.base_ref, *DEFAULT_BASE_REFS) if commit_policy else DEFAULT_BASE_REFS
-    )
-    base = resolve_base(root, candidates)
-    if not base:
+    if not family or not target_rel:
         return None
     extra_files = e2e.extra_check_files(family, target_rel)
-    diff = git_output(root, "diff", "--name-only", f"{base}..HEAD", "--", *extra_files)
-    if not diff:
+    touched: set[str] = set()
+    recorded_tasks: list[str] = []
+    if workspace is not None:
+        audit_file = Path(workspace) / JUDGE_EDITS_FILENAME
+        if audit_file.is_file():
+            for line in audit_file.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                files = [str(f) for f in entry.get("files") or () if str(f) in extra_files]
+                if files:
+                    touched.update(files)
+                    tid = str(entry.get("task_id") or "")
+                    if tid and tid not in recorded_tasks:
+                        recorded_tasks.append(tid)
+    net_modified: set[str] = set()
+    if (root / ".git").exists():
+        candidates = (
+            (commit_policy.base_ref, *DEFAULT_BASE_REFS) if commit_policy else DEFAULT_BASE_REFS
+        )
+        base = resolve_base(root, candidates)
+        if base:
+            log_out = git_output(
+                root, "log", "--format=", "--name-only", f"{base}..HEAD", "--", *extra_files
+            )
+            if log_out:
+                touched.update(line.strip() for line in log_out.splitlines() if line.strip())
+            diff_out = git_output(root, "diff", "--name-only", f"{base}..HEAD", "--", *extra_files)
+            if diff_out:
+                net_modified.update(line.strip() for line in diff_out.splitlines() if line.strip())
+    if not touched:
         return None
-    modified = sorted({line.strip() for line in diff.splitlines() if line.strip()})
-    if not modified:
-        return None
-    return DeliveryCheck(
-        "audit:extra-checks",
-        True,
-        f"WARNING: this run modified judging file(s): {', '.join(modified)} — "
-        "review diff before merging",
-    )
+    reverted = sorted(touched - net_modified)
+    parts = [f"WARNING: this run modified judging file(s): {', '.join(sorted(touched))}"]
+    if recorded_tasks:
+        parts.append(f"task(s): {', '.join(recorded_tasks)}")
+    if reverted:
+        parts.append(f"reverted before HEAD: {', '.join(reverted)}")
+    parts.append("review commit history before merging")
+    return DeliveryCheck("audit:extra-checks", True, " — ".join(parts))
 
 
 def target_test_modules_check(repo_root: str | Path, target_rel: str) -> DeliveryCheck | None:

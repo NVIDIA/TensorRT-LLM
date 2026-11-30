@@ -8,7 +8,7 @@ from __future__ import annotations
 import copy
 import threading
 from dataclasses import replace
-from typing import Any, Callable, Sequence
+from typing import Any, Callable
 
 from rich.markup import escape as escape_markup
 
@@ -323,6 +323,11 @@ class CheckRunner:
         test = self._test_of(check)
         spec, features = self._spec_for(unit)
         env = self._member_env(member)
+        spec_env = (spec.get("environment") or {}).get("env")
+        if isinstance(spec_env, dict) and spec_env != (
+            (self.task_data.get("environment") or {}).get("env") or {}
+        ):
+            env = replace(env, env={**env.env, **{str(k): str(v) for k, v in spec_env.items()}})
         workdir = self.workspace / "gates" / unit
         preflight = getattr(self.workflow, "_preflight", None)
         family = getattr(preflight, "family", "")
@@ -341,20 +346,6 @@ class CheckRunner:
             target_rel=target_rel,
             workspace=self.workspace,
         )
-
-    def _with_dataset(
-        self, spec: Any, unit: str | None = None, test: verification_mod.Test | None = None
-    ) -> Any:
-        """``spec`` with the staged dataset a stated disaggregated deployment reads, once ready."""
-        from ...checks import gate_cli
-
-        return gate_cli.with_staged_dataset(self.workspace, spec, test)
-
-    def _models_root_env(self, spec: Any, datasets: Sequence[str]) -> dict[str, str]:
-        """``LLM_MODELS_ROOT`` for a test that reads ``datasets``: a root that holds them."""
-        from ...checks import gate_cli
-
-        return gate_cli.staged_models_root_env(self.workspace, spec, datasets)
 
     def _reference_row(self, unit: str, spec: Any, dataset: str) -> float | None:
         """The score ``dataset``'s references row gives ``unit``, as the flow reads it; ``None`` if none.

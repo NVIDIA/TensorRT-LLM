@@ -56,7 +56,7 @@ LEASE_TTL_S = 24 * 3600.0
 #: How many times a void check is measured again on the same snapshot.
 VOID_RERUNS = 1
 #: The spec's blocks whose words may name a file of the checkout by its absolute path.
-SPEC_BLOCKS: tuple[str, ...] = ("accuracy", "runtime", "variants", "environment")
+SPEC_BLOCKS: tuple[str, ...] = ("accuracy", "runtime", "variants", "environment", "verification")
 
 _LEASES, _LOCKS = ".leases", ".locks"
 _COMMIT = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")

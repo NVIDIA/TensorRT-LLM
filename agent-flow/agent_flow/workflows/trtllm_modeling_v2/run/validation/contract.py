@@ -128,6 +128,8 @@ class Check:
     #: one's datasets, and more, on the same engine with the same settings
     #: (:func:`answering`). Empty for one that always runs itself.
     answered_by: str = field(default="", compare=False)
+    #: Names of extra-check functions judging this check (``verification``'s ``extra_checks``).
+    extra_checks: tuple[str, ...] = field(default=(), compare=False)
 
     @property
     def key(self) -> str:
@@ -152,7 +154,7 @@ class Contract:
         return tuple(c for c in self.checks if c.stage == stage)
 
     def as_dict(self) -> dict[str, Any]:
-        sparse = ("inputs", "after", "scores", "answered_by")
+        sparse = ("inputs", "after", "scores", "answered_by", "extra_checks")
         out: dict[str, Any] = {
             "checks": [
                 {k: v for k, v in asdict(c).items() if k not in sparse or v} for c in self.checks
@@ -716,6 +718,7 @@ def compile_contract(task_data: Mapping[str, Any], world_size: int) -> Contract:
                     runner=test.runner,
                     scores=test.scores,
                     origin=test.origin,
+                    extra_checks=tuple(test.extra_checks),
                 )
             )
         if test.origin != verification_mod.ORIGIN_FLOW:
@@ -761,7 +764,19 @@ def relative_benchmark(
     if unit_e2e is None or not unit_e2e.benchmarks:
         return ""
     first = test.benchmarks[0]
-    same_protocol = dict(test.evaluator_kwargs or {}) == dict(unit_e2e.evaluator_kwargs or {})
+    base_acc = dict(task_data.get("accuracy") or {})
+    base_kw = {
+        **dict(base_acc.get("evaluator_kwargs") or {}),
+        **dict(unit_e2e.evaluator_kwargs or {}),
+    }
+    variant_entry = variants_mod.variants(task_data).get(feature) or {}
+    variant_acc = dict(variant_entry.get("accuracy") or {})
+    variant_kw = {
+        **dict(base_acc.get("evaluator_kwargs") or {}),
+        **dict(variant_acc.get("evaluator_kwargs") or {}),
+        **dict(test.evaluator_kwargs or {}),
+    }
+    same_protocol = variant_kw == base_kw
     return first if first == unit_e2e.benchmarks[0] and same_protocol else ""
 
 
@@ -800,6 +815,7 @@ def answering(
                 or them.settings != test.settings
                 or relative_benchmark(task_data, them, every) != anchored
                 or not set(test.datasets) <= set(them.datasets)
+                or (bool(test.extra_checks) and set(test.datasets) != set(them.datasets))
                 or bool(test.benchmarks)
                 and test.benchmarks[0] != them.benchmarks[0]
                 or (set(test.datasets) == set(them.datasets) and other_index > index)
@@ -871,6 +887,8 @@ class Verdict:
     duration_s: float = 0.0
     #: The score a benchmark measured (``GateResult.measured``), pass or fail.
     measured: float | None = None
+    #: Content digest of the extra-check files that judged this verdict; empty when none.
+    judge_digest: str = ""
 
 
 #: Fields written only when they say something.
@@ -882,6 +900,7 @@ _UNSAID: dict[str, Any] = {
     "reads_marker": "",
     "duration_s": 0.0,
     "measured": None,
+    "judge_digest": "",
 }
 _VERDICT_FIELDS = frozenset(f.name for f in fields(Verdict))
 
@@ -930,6 +949,7 @@ class ContractStatus:
         inputs: str = "",
         *,
         reads: tuple[str, str] = ("", ""),
+        judge_digest: str = "",
     ) -> Verdict:
         """Append one gate result, as returned by any gate, for ``unit``.
 
@@ -937,7 +957,8 @@ class ContractStatus:
         measured on a snapshot names the commit's own (``GateResult.marker``),
         and is recorded under that. ``inputs`` is the check's
         (:attr:`Check.inputs`). ``reads`` is what it read of the tree, as
-        :attr:`Verdict.reads` and :attr:`Verdict.reads_marker`.
+        :attr:`Verdict.reads` and :attr:`Verdict.reads_marker`. ``judge_digest``
+        hashes the extra-check files that judged the verdict.
         """
         void = str(getattr(result, "void", "") or "")
         verdict = Verdict(
@@ -955,6 +976,7 @@ class ContractStatus:
             reads_marker=reads[1],
             duration_s=_seconds(getattr(result, "duration_s", 0.0)),
             measured=_score(getattr(result, "measured", None)),
+            judge_digest=judge_digest,
         )
         self.verdicts.append(verdict)
         line = {k: v for k, v in asdict(verdict).items() if k not in _UNSAID or v != _UNSAID[k]}
@@ -990,20 +1012,34 @@ class Evaluation:
         return "\n".join(lines)
 
 
+def _judge_matches(
+    check: Check,
+    verdict: Verdict,
+    judge_digest: Callable[[Check], str] | None,
+) -> bool:
+    """Whether ``verdict`` was judged by the current extra-check code."""
+    if judge_digest is None or not check.extra_checks:
+        return True
+    current = judge_digest(check)
+    return not current or verdict.judge_digest == current
+
+
 def evaluate(
     contract: Contract,
     verdicts: Iterable[Verdict] | ContractStatus,
     marker: str | None = None,
     holds: Callable[[Verdict], bool] | None = None,
+    judge_digest: Callable[[Check], str] | None = None,
 ) -> Evaluation:
     """Each required check against its latest verdict.
 
-    A check that passed stands, whatever the target has become since. With
-    ``marker``, the target's state now, a verdict that failed or is void counts
-    on the state it measured only (or where ``holds`` says what it read of the
-    tree is unchanged: :attr:`Verdict.reads`): once the target has changed, the
-    check is missing and runs again. A verdict whose :attr:`Verdict.inputs` are
-    not the check's is dropped too (one without inputs counts as the check's).
+    A check that passed stands, whatever the target has become since, unless its
+    extra-check judging files changed (``judge_digest``). With ``marker``, the
+    target's state now, a verdict that failed or is void counts on the state it
+    measured only (or where ``holds`` says what it read of the tree is unchanged:
+    :attr:`Verdict.reads`): once the target has changed, the check is missing and
+    runs again. A verdict whose :attr:`Verdict.inputs` are not the check's is
+    dropped too (one without inputs counts as the check's).
     """
     latest = (
         verdicts.latest()
@@ -1016,7 +1052,8 @@ def evaluate(
     latest = {
         k: v
         for k, v in latest.items()
-        if not v.inputs or k not in checks or not checks[k].inputs or v.inputs == checks[k].inputs
+        if (not v.inputs or k not in checks or not checks[k].inputs or v.inputs == checks[k].inputs)
+        and (k not in checks or _judge_matches(checks[k], v, judge_digest))
     }
     passed, failed, missing = [], [], []
     for check in contract.required():
@@ -1041,13 +1078,14 @@ def passed_here(
     check: Check,
     marker: str,
     holds: Callable[[Verdict], bool] | None = None,
+    judge_digest: Callable[[Check], str] | None = None,
 ) -> bool:
     """Whether ``check`` passed on the target at ``marker``, by its own verdict."""
     verdict = status.latest().get(check.key)
     if verdict is None or not _here(verdict, marker, holds):
         return False
     same_inputs = not verdict.inputs or not check.inputs or verdict.inputs == check.inputs
-    return same_inputs and verdict.passed
+    return same_inputs and _judge_matches(check, verdict, judge_digest) and verdict.passed
 
 
 def confirmed(
@@ -1055,6 +1093,7 @@ def confirmed(
     status: ContractStatus,
     marker: str,
     holds: Callable[[Verdict], bool] | None = None,
+    judge_digest: Callable[[Check], str] | None = None,
 ) -> bool:
     """Whether the target at ``marker`` was measured: a check that can see what a late change breaks passed here.
 
@@ -1071,7 +1110,7 @@ def confirmed(
     named = next((c for c in contract.checks if c.key == contract.confirm), None)
     scored = named is not None and named.scores
     return any(
-        passed_here(contract, status, check, marker, holds)
+        passed_here(contract, status, check, marker, holds, judge_digest)
         for check in contract.required()
         if not scored or check.scores
     )

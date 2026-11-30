@@ -95,9 +95,10 @@ run (`accuracy.dataset_path` or the offline caches); the benchmark runs under `e
 which reach `trtllm-eval` as flags, and is held to `accuracy_core`'s threshold against its
 references row.
 
-`verification.disagg.<test>.pytest` is the other way: the run writes it; the flow deploys nothing of
-its own. Name the node id it will have, say in `notes` which task writes it, and give it what it
-reads in `verification.disagg.<test>.env`. A test that skips (too few devices, a missing model root)
+`verification.disagg.<test>.pytest` is the other way: the flow deploys nothing of its own and runs
+the named in-tree pytest node. The test file, class and function must already exist in the tree
+before launch (preflight checks `spec.verification.defined`). Give it what it reads in
+`verification.disagg.<test>.env`. A test that skips (too few devices, a missing model root)
 fails the check: set `verification.disagg.<test>.devices` (or `nodes` across nodes) to match the
 engines it starts.
 
@@ -115,9 +116,11 @@ built), and say so in `notes`; a benchmark you start by hand runs captured too.
   member that answers the boot prompts (`generate`), scores the benchmark and, on a
   speculator, measures its acceptance, run by the target's generated e2e test
   (`tests/integration/defs/accuracy/modeling_v2/<family>/<target>/test_e2e.py`, from the spec,
-  written and committed by the flow before the first turn; CI runs the same file). Members its
-  benchmark skips get `boot`; the spec's serve gets `serve` (and `serve_one_rank` at delivery),
-  and `disagg` its test. `verification.<feature>.<name>` changes them, flat: an entry named
+  written and committed by the flow before the first turn; CI runs the same file). Configuration
+  variants with `gates: [boot, accuracy]` get `boot` at members their benchmark skips (ordinary
+  features run `e2e` on every member unless narrowed in `verification.<feature>.e2e.members`, which
+  does not synthesize `boot` on omitted members); the spec's serve gets `serve` (and
+  `serve_one_rank` at delivery), and `disagg` its test. `verification.<feature>.<name>` changes them, flat: an entry named
   like one of them replaces what it gives (`datasets`, `members`, `stage`, `timeout`, `env`,
   `serve`, `config`, `evaluator_kwargs`, `extra_checks`) and keeps the rest, `enabled: false`
   turns it off, and `pytest` swaps in a test of the tree. Any other name is a test of the
@@ -187,7 +190,7 @@ built), and say so in `notes`; a benchmark you start by hand runs captured too.
   | `reference_yaml` | optional path to the references YAML (default `tests/integration/defs/accuracy/references/<dataset>.yaml`) |
   | `discriminators` | row tags matched by `accuracy_core` (`dtype`, `quant_algo`, `kv_cache_quant_algo`, `spec_dec_algo`, `extra_acc_spec`) |
   | `dataset_path` | optional local dataset directory passed to offline evaluation |
-  | `llm_api_options` | engine options YAML path or mapping (flat or per unit) |
+  | `llm_api_options` | engine options YAML file path (flat or `{default: ..., <unit>: ...}`; inline dict overlays live under `variants.<v>.llm_api_options` or `verification.<f>.<t>.config`) |
   | `max_seq_len` | engine `max_seq_len` limit for e2e tests |
   | `max_batch_size` | global `max_batch_size` limit for e2e tests (split per attention-DP rank) |
   | `evaluator_kwargs` | default `accuracy_core` / `trtllm-eval` protocol (`apply_chat_template`, `chat_template_kwargs`, ...) |
@@ -210,7 +213,7 @@ built), and say so in `notes`; a benchmark you start by hand runs captured too.
   | `devices` | per-node GPU count for a single-process module / disagg `pytest` test |
   | `nodes` | node count for per-node gang `pytest` mode (one pytest process per node) |
   | `stage` | `landing` (default: runs when claimed or at end of work) or `delivery` (runs after work finishes) |
-  | `timeout` | per-member / per-node timeout in seconds (default 3600; 7200 for `deployment`) |
+  | `timeout` | per-member / per-node timeout in seconds (defaults: `14400` for flow `e2e`/`boot`, `1800` for `serve`, `7200` for `deployment`, `3600` for custom tests) |
   | `env` | extra environment variables for this test |
   | `enabled` | `false` to drop a flow-derived test; `true` to enable `serve` / `serve_one_rank` |
   | `config` | per-test LLM-API options laid over the feature's options (`max_seq_len`, `enable_chunked_prefill`, ...) |
@@ -265,7 +268,7 @@ built), and say so in `notes`; a benchmark you start by hand runs captured too.
   staged, and reads it through a models root that holds it; one that could not be staged runs
   as before without it; `datasets/status.json` says which.
 - **Variant anchors.** A configuration variant that names no row of its own (`discriminators`,
-  `reference_yaml`, `model_key`, `benchmark`) is judged against its unit's own score at the same
+  `reference_yaml`, `model_key`) is judged against its unit's own score at the same
   member, on the same target (`anchor: relative`): a KV dtype against `auto`, the chunked variant
   against the unchunked engine (its first benchmark; `accuracy_core`'s test allows for the
   error of both scores). A variant that

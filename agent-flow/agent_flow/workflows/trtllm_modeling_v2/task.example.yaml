@@ -49,7 +49,7 @@ features: []
 #     runtime: {extra_flags: [--kv_cache_dtype=fp8]}      # over the unit's; flags appended
 #     llm_api_options: {kv_cache_config: {dtype: fp8}}    # merged into the unit's YAML
 #     env: {}                       # added to the check command's environment
-#     # Where they differ: benchmark, reference_yaml, model_key, discriminators,
+#     # Where they differ: reference_yaml, model_key, discriminators,
 #     # evaluator_kwargs, acceptance, anchor. Naming no row of its own, a variant is judged against its
 #     # unit's own score at the same member and target (`anchor: relative`: KV fp8 against auto).
 #     # With a row: `{discriminators: {kv_cache_quant_algo: FP8}}`, layered over the unit's.
@@ -67,8 +67,9 @@ features: []
 
 # The run's tests, by the feature each proves (core, a feature or a variant). The flow derives
 # its own from this file: per feature an `e2e` test (one engine per member: the boot prompts, the
-# benchmark and, on a speculator, its acceptance), `boot` where the benchmark does not run,
-# `serve` and `serve_one_rank` when it serves, `disagg` for the disagg feature (`--dry-run`
+# benchmark and, on a speculator, its acceptance), `boot` for variants with `gates: [boot, accuracy]`
+# at members their benchmark skips (or units at `profile: smoke`),
+# `serve` and `serve_one_rank` when it serves, `e2e` for the disagg feature (`--dry-run`
 # lists them). An entry of one of those names changes it, flat, key by key, and `enabled: false`
 # turns it off; any other name is a test of the spec's own, with a `purpose` and `datasets` or
 # `pytest`. `datasets` run in order on one engine through the target's generated e2e test

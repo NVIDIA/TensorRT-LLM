@@ -221,7 +221,6 @@ def run_served_gate(
         **dict(accuracy.get("evaluator_kwargs") or {}),
         **dict((test.evaluator_kwargs if test else None) or {}),
     }
-    arguments = eval_arguments(protocol)
     gate_name = test.gate if test is not None else GATE_NAME
     common: dict[str, Any] = dict(name=gate_name, member=member)
     try:  # before any load
@@ -230,6 +229,15 @@ def run_served_gate(
         nodes, layout = spec.placement()
     except (KeyError, OSError, TypeError, ValueError) as exc:
         return _verdict(passed=False, detail=f"nothing was loaded: {exc}", **common)
+    effective_row = dict(row.entry)
+    if protocol.get("num_samples") is not None:
+        effective_row["num_samples"] = protocol["num_samples"]
+    threshold = hypothesis_threshold(
+        task_data["trtllm_repo_path"], BENCHMARKS.get(benchmark, ""), reference, row=effective_row
+    )
+    if protocol.get("num_samples") is None and threshold is not None and not threshold.explicit:
+        protocol["num_samples"] = threshold.samples
+    arguments = eval_arguments(protocol)
     common["reference"] = reference
     model = str(task_data["checkpoint_path"])
     directory = gate_workdir(Path(workdir) / f"{gate_name}.{unit or 'unit'}.{member or 'member'}")
@@ -289,10 +297,15 @@ def run_served_gate(
     if result.returncode != 0:
         return _verdict(passed=False, detail=f"{served}; {benchmark} through it: {why}", **ran)
     said = f"{served}; {benchmark} through the proxy measured"
-    threshold = hypothesis_threshold(
-        task_data["trtllm_repo_path"], BENCHMARKS.get(benchmark, ""), reference, row=row.entry
+    raw_score = session.get("score")
+    structured_score = (
+        float(raw_score)
+        if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool)
+        else None
     )
-    judged = judge_score(combined, threshold, benchmark=benchmark, said=said)
+    judged = judge_score(
+        combined, threshold, benchmark=benchmark, said=said, measured_override=structured_score
+    )
     return _verdict(**judged, **ran)
 
 

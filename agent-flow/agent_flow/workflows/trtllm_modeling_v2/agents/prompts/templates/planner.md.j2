@@ -285,11 +285,14 @@ existing `modeling_v2` targets in `tests/integration/test_lists/test-db/` do:
   `mtp-e2e-tep4` or `core-e2e-tep4` in `l0_gb300.yml` / `l0_dgx_b200.yml`);
   never put `stage: delivery` heavy benchmarks or bare `boot` cases in pre-merge.
 - **Post-merge:** remaining CI-supported layouts, features, variants, and
-  8-GPU multi-node cases (e.g. `l0_gb300_multi_gpus.yml`,
-  `l0_gb300_multi_nodes_node2_gpu8.yml`, or `post_merge` blocks in `l0_b300.yml`
-  / `l0_dgx_b200.yml`); avoid redundant variant x layout cross-products.
-- **QA / file-only:** >8-GPU cases, hardware CI lacks (e.g. `sm_107`), or very
-  heavy benchmarks (`gpqa_diamond`, `longbench_v2`) go in
+  multi-node cases matching existing test-db hardware (e.g.
+  `l0_gb300_multi_gpus.yml`, `l0_gb300_multi_nodes_node2_gpu8.yml`,
+  `l0_gb300_multi_nodes_node4_gpu16.yml`, or `post_merge` blocks in
+  `l0_b300.yml` / `l0_dgx_b200.yml`); avoid redundant variant x layout
+  cross-products.
+- **QA / file-only:** cases requiring hardware or topologies no test-db list
+  provides (e.g. `sm_107` or unsupported node counts), or very heavy/redundant
+  benchmarks (`longbench_v2`, bare `boot`) go in
   `tests/integration/test_lists/qa/` or remain in `test_e2e.py` for on-demand runs.
 
 When a check fails, read its evidence and the previous task's receipt before

@@ -115,11 +115,11 @@ Climb only as far as the claim needs. Each rung says what it cannot see.
   and chunked prefill are off there. Prove every other feature once, as one
   variant on core at the member the request validates fully (`spec/INTAKE.md`),
   never two at once.
-- **Write a disaggregated test only when `verification.disagg.<test>` states `pytest`.**
+- **Only maintain a disaggregated pytest when `verification.disagg.<test>` states `pytest`.**
   With `deployment: {config, context, generation}` there the flow serves the deployment itself:
   a failing disagg gate is then about the target or its options, never about
-  a launcher to write. When it does state `pytest`, write it the way the tree's
-  own are written, in
+  a launcher to write. When it does state `pytest`, the node must exist in the tree before launch
+  (preflight checks it), written the way the tree's own are written in
   `tests/integration/defs/accuracy/test_disaggregated_serving.py`: a
   `LlmapiAccuracyTestHarness` class with context and generation server configs,
   `launch_disaggregated_llm`, the benchmark task of `accuracy_core.py` (GSM8K

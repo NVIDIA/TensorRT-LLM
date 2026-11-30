@@ -178,13 +178,19 @@ def judge_score(
     *,
     benchmark: str = "",
     said: str = "measured",
+    measured_override: float | None = None,
 ) -> dict[str, Any]:
     """A verdict's fields for a ``trtllm-eval`` run's ``output``: its score against ``threshold``.
 
-    The detail opens with ``said``. A run that printed no score, or a benchmark whose test
-    constants the tree's ``accuracy_core`` does not state, does not pass.
+    The detail opens with ``said``. Prefers ``measured_override`` (full-precision structured score
+    emitted by ``disagg_driver``) over log-parsed text when available. A run that produced no
+    score, or a benchmark whose test constants ``accuracy_core`` does not state, does not pass.
     """
-    measured = parse_eval_score(output)
+    measured = (
+        float(measured_override)
+        if isinstance(measured_override, (int, float)) and not isinstance(measured_override, bool)
+        else parse_eval_score(output)
+    )
     if measured is None:
         lines = score_lines(output)
         printed = (

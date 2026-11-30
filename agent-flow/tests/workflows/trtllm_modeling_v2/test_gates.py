@@ -327,7 +327,10 @@ def test_e2e_registration_rejects_whole_file_past_two_cases_and_reports_stages(t
     accuracy_test = "modeling_v2/qwen/qwen3__sm_103__default/test_e2e.py"
     test_file = tmp_path / delivery.ACCURACY_TESTS_DIR / accuracy_test
     test_file.parent.mkdir(parents=True)
-    test_file.write_text("# generated e2e test\n", encoding="utf-8")
+    test_file.write_text(
+        "class TestQ:\n    def test_e2e(self, case):\n        pass\n",
+        encoding="utf-8",
+    )
     (test_file.parent / "e2e_cases.yaml").write_text(
         yaml.safe_dump(
             {
@@ -340,45 +343,104 @@ def test_e2e_registration_rejects_whole_file_past_two_cases_and_reports_stages(t
     )
     db = tmp_path / delivery.TEST_DB_DIR
     db.mkdir(parents=True)
-    # Whole-file registration is rejected when e2e_cases.yaml has > 2 cases.
-    (db / "l0_gb300.yml").write_text(
-        yaml.safe_dump(
-            [
-                {
-                    "condition": {"terms": {"stage": "pre_merge"}},
-                    "tests": [f"accuracy/{accuracy_test}"],
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
-    failed = {c.name: c for c in delivery.check_test_registration(tmp_path, accuracy_test)}
-    assert not failed["tests:test-db"].passed
-    assert "4 cases in e2e_cases.yaml" in failed["tests:test-db"].detail
 
-    # Individual case IDs tiered across pre_merge and post_merge pass and report stage breakdown.
-    (db / "l0_gb300.yml").write_text(
-        yaml.safe_dump(
-            [
-                {
-                    "condition": {"terms": {"stage": "pre_merge"}},
-                    "tests": [f"accuracy/{accuracy_test}::TestQ::test_e2e[c0]"],
-                },
-                {
-                    "condition": {"terms": {"stage": "post_merge"}},
-                    "tests": [
-                        f"accuracy/{accuracy_test}::TestQ::test_e2e[c1]",
-                        f"accuracy/{accuracy_test}::TestQ::test_e2e[c2]",
-                    ],
-                },
-            ]
-        ),
-        encoding="utf-8",
+    def _write_db(blocks):
+        # Use the real repository `{version, <context>: [...]}` top-level mapping structure.
+        (db / "l0_gb300.yml").write_text(
+            yaml.safe_dump({"version": "0.0.1", "l0_gb300": blocks}, sort_keys=False),
+            encoding="utf-8",
+        )
+
+    # Whole-file, class-only, and method-only registrations are all rejected when > 2 cases.
+    for unscoped in (
+        f"accuracy/{accuracy_test}",
+        f"accuracy/{accuracy_test}::TestQ",
+        f"accuracy/{accuracy_test}::TestQ::test_e2e",
+    ):
+        _write_db([{"condition": {"terms": {"stage": "pre_merge"}}, "tests": [unscoped]}])
+        failed = {c.name: c for c in delivery.check_test_registration(tmp_path, accuracy_test)}
+        assert not failed["tests:test-db"].passed
+        assert "4 cases in e2e_cases.yaml" in failed["tests:test-db"].detail
+
+    # Nonexistent case ID or wrong class name is rejected.
+    _write_db(
+        [
+            {
+                "condition": {"terms": {"stage": "pre_merge"}},
+                "tests": [f"accuracy/{accuracy_test}::TestQ::test_e2e[typo]"],
+            }
+        ]
+    )
+    typo = {c.name: c for c in delivery.check_test_registration(tmp_path, accuracy_test)}
+    assert not typo["tests:test-db"].passed
+    assert "unknown case id 'typo'" in typo["tests:test-db"].detail
+
+    # Individual valid case IDs tiered across pre_merge and post_merge pass and report stages.
+    _write_db(
+        [
+            {
+                "condition": {"terms": {"stage": "pre_merge"}},
+                "tests": [f"accuracy/{accuracy_test}::TestQ::test_e2e[c0] TIMEOUT (60)"],
+            },
+            {
+                "condition": {"terms": {"stage": "post_merge"}},
+                "tests": [
+                    f"accuracy/{accuracy_test}::TestQ::test_e2e[c1]",
+                    f"accuracy/{accuracy_test}::TestQ::test_e2e[c2]",
+                ],
+            },
+        ]
     )
     passed = {c.name: c for c in delivery.check_test_registration(tmp_path, accuracy_test)}
     assert passed["tests:test-db"].passed
     assert "pre_merge: 1" in passed["tests:test-db"].detail
     assert "post_merge: 2" in passed["tests:test-db"].detail
+
+    # Corrupt e2e_cases.yaml fails explicitly rather than falling back to 0 cases.
+    (test_file.parent / "e2e_cases.yaml").write_text(":::bad_yaml: [", encoding="utf-8")
+    corrupt = {c.name: c for c in delivery.check_test_registration(tmp_path, accuracy_test)}
+    assert not corrupt["tests:test-db"].passed
+    assert "cannot read" in corrupt["tests:test-db"].detail
+
+
+def test_delivery_accuracy_reference_handles_omitted_yaml_and_per_unit_keys(tmp_path):
+    refs = tmp_path / delivery.ACCURACY_REFERENCES_DIR
+    refs.mkdir(parents=True)
+    (refs / "gsm8k.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "org/base": [{"accuracy": 85.0}],
+                "org/mtp": [{"spec_dec_algo": "MTP", "accuracy": 84.5}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Omitted reference_yaml with task_data=None defaults to references/gsm8k.yaml (no TypeError).
+    direct = delivery.check_accuracy_reference(tmp_path, None, "org/base")
+    assert len(direct) == 1 and direct[0].passed
+
+    # With task_data, per-unit model_key and omitted reference_yaml validate every unit row.
+    task_data = {
+        "trtllm_repo_path": str(tmp_path),
+        "checkpoint_path": str(tmp_path / "ckpt"),
+        "arch": "sm_103",
+        "parallel": "tp1",
+        "features": ["mtp"],
+        "accuracy": {"model_key": {"core": "org/base", "mtp": "org/mtp"}},
+    }
+    res = delivery.check_accuracy_reference(
+        tmp_path, None, "org/base", task_data=task_data, world_size=1
+    )
+    assert len(res) == 1 and res[0].passed
+    assert "core:gsm8k" in res[0].detail and "mtp:gsm8k" in res[0].detail
+
+    # Missing MTP row fails delivery accuracy:reference check.
+    (refs / "gsm8k.yaml").write_text(yaml.safe_dump({"org/base": [{"accuracy": 85.0}]}))
+    missing = delivery.check_accuracy_reference(
+        tmp_path, None, "org/base", task_data=task_data, world_size=1
+    )
+    assert len(missing) == 1 and not missing[0].passed
+    assert "mtp:gsm8k" in missing[0].detail
 
 
 @pytest.mark.skipif(

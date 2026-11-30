@@ -271,6 +271,10 @@ def run_gate(args: argparse.Namespace) -> check_result.GateResult:
         if pin is not None:
             tracked = pin.snapshots.tracked(pin.commit)
             task_data, declared = pin.spec(task_data, tracked), pin.spec(declared, tracked)
+            # Rebuild test after remapping git-tracked paths under `verification` into the snapshot.
+            test = _test(declared, unit, args.name, world)
+            if args.timeout:
+                test = replace(test, timeout=args.timeout)
         elif tree is not None:
             task_data = {**task_data, "trtllm_repo_path": str(tree.resolve())}
             declared = {**declared, "trtllm_repo_path": str(tree.resolve())}
@@ -320,15 +324,17 @@ def staged_models_root_env(
     workspace: Path | None,
     spec: Mapping[str, Any],
     datasets: Sequence[str],
+    *,
+    base_root: str = "",
 ) -> dict[str, str]:
     """``LLM_MODELS_ROOT`` for a test that reads ``datasets``: a root that holds staged copies."""
-    if workspace is None:
+    if workspace is None or not datasets:
         return {}
     from ..run.startup import datasets as datasets_mod
 
     staged = datasets_mod.status(workspace)
     outer = (spec.get("environment") or {}).get("env") or {}
-    root = str(outer.get(e2e.MODELS_ROOT_ENV) or "")
+    root = base_root or str(outer.get(e2e.MODELS_ROOT_ENV) or "")
     chosen = root
     for name in datasets:
         if name not in staged or name not in datasets_mod.KNOWN:
@@ -389,18 +395,22 @@ def dispatch_test(
                 )
             refs[dataset] = float(score)
         node = e2e.node_id(family, target_rel, unit, test.name, member)
+        selected = set(datasets) if datasets else None
         reads = [
-            *test.benchmarks,
+            *(b for b in test.benchmarks if selected is None or b in selected),
             *(
                 [verification_mod.DATASET_ACCEPTANCE]
                 if verification_mod.DATASET_ACCEPTANCE in test.datasets
+                and (selected is None or verification_mod.DATASET_ACCEPTANCE in selected)
                 else []
             ),
         ]
+        test_root = str((test.env or {}).get(e2e.MODELS_ROOT_ENV) or "")
         root_env = staged_models_root_env(
             workspace,
             spec,
             [DEFAULT_BENCHMARK if d == verification_mod.DATASET_ACCEPTANCE else d for d in reads],
+            base_root=test_root,
         )
         result, lines = e2e.run_e2e(
             environment,
@@ -498,14 +508,38 @@ class Run:
                 raise TaskSchemaError(
                     f"--datasets {','.join(unknown)}: {test.feature}'s {test.name} runs {runs}"
                 )
+            from ..run.validation import anchors as anchors_mod
             from ..run.validation import contract as contract_mod
+            from . import accuracy as accuracy_checks
 
-            if contract_mod.relative_benchmark(
+            rel_bench = contract_mod.relative_benchmark(
                 self.declared, test, contract_mod.run_tests(self.declared, self.world)
-            ):
+            )
+            if rel_bench:
 
                 def resolve_relative(_dataset: str) -> tuple[Any, str]:
                     return self._base_score(test, member)
+
+            for dataset in test.benchmarks:
+                if dataset in references or (only and dataset not in only):
+                    continue
+                if rel_bench and dataset == rel_bench:
+                    continue
+                plausible = anchors_mod.PLAUSIBLE_ANCHOR.get(dataset)
+                if plausible is None:
+                    continue
+                try:
+                    row_score = accuracy_checks.lookup_reference_row(
+                        task_data, test.feature, dataset, use_declared_path=False
+                    ).score
+                except (KeyError, OSError, TypeError, ValueError):
+                    continue
+                if row_score < plausible:
+                    own = anchors_mod.measured(
+                        self.workspace, test.feature, f"{test.name}[{dataset}]", member
+                    )
+                    if own is not None:
+                        references[dataset] = own.score
 
         return dispatch_test(
             self.environment,
@@ -526,7 +560,22 @@ class Run:
 
     def _base_score(self, test: verification_mod.Test, member: str) -> tuple[Any, str]:
         base = variants_mod.base_unit(self.declared, test.feature)
-        first = self.check(
+        size = parse_parallel_segment(member)[1] or 1
+        base_env = resolve_environment(self.declared, devices=self.environment.devices).at_width(
+            size
+        )
+        if getattr(self.args, "python", None):
+            base_env = replace(base_env, python=self.args.python)
+        base_run = Run(
+            args=self.args,
+            declared=self.declared,
+            environment=base_env,
+            runner=self.runner,
+            family=self.family,
+            target_rel=self.target_rel,
+            world=self.world,
+        )
+        first = base_run.check(
             _test(self.declared, base, verification_mod.E2E, self.world),
             self.declared,
             member,
