@@ -895,6 +895,8 @@ def test_advertised_inputs_are_the_ones_the_rollout_takes():
         "condition_video_latent_indexes": [0, 1],
         "use_state": True,
         "view_point": "ego_view",
+        "sigma_grid": "native",
+        "flow_shift": 3.0,
     }
     assert set(refused) < set(family)
     for key, value in refused.items():
