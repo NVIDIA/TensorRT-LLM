@@ -28,7 +28,7 @@ parallel: tp1
 
 # Feature units, built after core in the order listed: mtp, eagle3, dflash, dspark, multimodal,
 # host_offload, disagg, kv_quant, decoder_replay, encoder_replay. Speculators get the acceptance
-# gate. disagg owes its disaggregated-serving test alone (`accuracy.disagg`, below), once, at the
+# gate. disagg owes its disaggregated-serving test alone (`verification.disagg`, below), once, at the
 # member the request validates fully, on one node: its boot and accuracy would run an aggregated
 # engine. `mtp.*` stages that are a DSpark block drafter (`dspark_*` config keys) are `dspark`,
 # never `mtp`.
@@ -79,10 +79,10 @@ features: []
 # with that member's configuration (`MV2FLOW_LLM_OPTIONS`, `MV2FLOW_MODEL`, `MV2FLOW_FEATURE`,
 # `MV2FLOW_MEMBER`), with `devices` (default 1) once. A test runs at a stage: `landing` (the
 # default, when a landing names it) or `delivery` (once the work is done). Keep `landing` lean
-# (~60 min total pure run time excluding model load on a ~1T-class MoE reference; see
-# spec/INTAKE.md "Stage placement and landing budget") and put heavy benchmarks (`gpqa_diamond`,
-# `longbench_v1`, `longbench_v2`), thinking-mode runs, or `members: all` custom tests on
-# `stage: delivery` (`--dry-run` reports the stage breakdown and warns past budget). Its checks are
+# (see spec/INTAKE.md "Stage placement and landing timings") and put heavy benchmarks
+# (`gpqa_diamond`, `longbench_v1`, `longbench_v2`), thinking-mode runs, or `members: all` custom
+# tests on `stage: delivery` (`--dry-run` reports the stage breakdown and warns on heavy or
+# thinking-mode landing benchmarks). Its checks are
 # `<feature>:<name>@<member>`. `e2e` is each feature's foundation test, not cut down and about
 # no particular path; a path that runs only at some length or switch is a test of its own, with
 # `config` (LLM-API options laid over the feature's at the member), `evaluator_kwargs` (laid
@@ -156,10 +156,12 @@ environment:
   python: /path/to/TensorRT-LLM/.venv-3.12/bin/python
 
   # Exported to every command. Preflight requires TMPDIR and CLAUDE_CODE_TMPDIR outside /tmp, and
-  # TMPDIR at most 61 characters (the LLM API binds a unix socket under it).
+  # TMPDIR at most 61 characters (the LLM API binds a unix socket under it). Putting
+  # checkpoint_path under LLM_MODELS_ROOT makes e2e_cases.yaml portable across CI runners.
   env:
     TMPDIR: /path/to/scratch/tmp
     CLAUDE_CODE_TMPDIR: /path/to/scratch/tmp
+    LLM_MODELS_ROOT: /path/to
 
   # --- session_spool ------------------------------------------------------
   # REQUIRED with session_spool: the gate spool, a directory a running session watches.

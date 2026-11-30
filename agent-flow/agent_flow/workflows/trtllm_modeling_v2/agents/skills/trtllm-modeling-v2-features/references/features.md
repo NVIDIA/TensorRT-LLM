@@ -229,33 +229,32 @@ two nodes in `accuracy/test_disaggregated_multinode.py`) runs it. A target's
 disaggregation work is the state the transceiver moves. To start one by hand
 while debugging, `examples/disaggregated/README.md`.
 
-**Flow proof.** The `disagg` unit owes only its `disagg` check
-(`checks/disagg.py`; `gate disagg --unit disagg --member <m>`), and the run's
-`task.yaml` says which of two it is. Read `accuracy.disagg` before writing
+**Flow proof.** The `disagg` unit owes only its disaggregated test(s) under
+`verification.disagg` (`checks/disagg.py`; `gate <test> --unit disagg --member <m>`), and the run's
+`task.yaml` says which of two forms each uses. Read `verification.disagg` before writing
 anything.
 
-*It states `config`, `context` and `generation`:* the three files the tree's
+*It states `deployment: {config, context, generation}`:* the three files the tree's
 own disaggregated examples use, and the flow serves that deployment itself. You
 write no test, launcher or server. Each side is one `trtllm-serve` per instance
 with `--server_role` and its side's file as `--config`, as it is but for the
 gate's `modeling_v2: require` (`gates/disagg/disagg.<unit>.<member>/options.<ctx|gen>.yaml`
 is what it ran; nothing of the unit's options is in it), behind
 `trtllm-serve disaggregated -c` with the stated `config`. The gate passes when
-every server and the proxy came up and the unit's benchmark through the proxy is at or
-above the unit's floor. Its verdict names the server that did not come up and
-its log, in the same directory. `gate disagg` submits the job, across nodes too.
+every server and the proxy came up and the test's benchmark through the proxy meets
+`accuracy_core`'s threshold. Its verdict names the server that did not come up and
+its log, in the same directory. `gate e2e --unit disagg` submits the job, across nodes too.
 
-*It states `test`:* the proof is a test the run
+*It states `pytest`:* the proof is a test the run
 writes beside the tree's own in `accuracy/test_disaggregated_serving.py`
 (`launch_disaggregated_llm` starts both workers and `trtllm-serve
-disaggregated`), named by `accuracy.disagg.test`. The gate runs it from its
-pytest root as CI does, once, at the member the request validates fully. By
-default that is one pytest on one node, with two engines' devices at the
-member's width, at most a node's (`dep4` on a 4-GPU node: write the test for two
-engines of two; `accuracy.disagg.devices` overrides it, per node). When two
-engines do not fit a node, `accuracy.disagg.nodes: N` runs one pytest on each of
-N nodes of one gates allocation (`MV2FLOW_JOB_NODE_RANK/HOSTS/NODES`), one
-engine's devices per node by default, so the gates session must hold N nodes.
+disaggregated`), named by `verification.disagg.<test>.pytest`. The gate runs it from its
+pytest root as CI does, once, on one node without wrapping in `trtllm-llmapi-launch`. By
+default that is one pytest process on one node (`devices` defaults to the member's width
+capped at one node; `verification.disagg.<test>.devices` overrides it, per node). When two
+engines do not fit a node, `verification.disagg.<test>.nodes: N` runs one pytest on each of
+N nodes of one gates allocation (`MV2FLOW_JOB_NODE_RANK/HOSTS/NODES`), so the gates session
+must hold N nodes.
 The gate passes only when every test the node id selects passed on every node:
 a skip (too few devices, no `LLM_MODELS_ROOT`) fails it.
 
@@ -520,8 +519,8 @@ a number the run declares: without one, a drafter that accepts little passes.
 - **Flow proof.** Each member's benchmark, or its boot where no benchmark runs
   at it; no gate reads back the widths the engine ran.
 - **Blind spots.** The reuse probe covers attention-DP rank 0 only. With
-  `benchmark_members: <member>` the benchmark runs at that member alone; the
-  other members rest on their boots (`task.example.yaml`).
+  `verification.<feature>.e2e.members: [<member>]` the benchmark runs at that member alone
+  (`task.example.yaml`).
 
 ## 9. Expert-parallel load balancing (EPLB)
 

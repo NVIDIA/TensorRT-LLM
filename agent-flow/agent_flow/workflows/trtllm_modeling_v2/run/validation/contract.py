@@ -88,7 +88,7 @@ MILESTONE_FILENAME = "correctness.jsonl"
 MILESTONE_BRINGUP = "bringup"
 MILESTONE_CORRECTNESS = "correctness"
 #: The benchmark of a unit whose spec names none.
-DEFAULT_BENCHMARK = "gsm8k"
+DEFAULT_BENCHMARK = verification_mod.DEFAULT_BENCHMARK
 #: Seconds one of the flow's e2e tests may take at one member, unless ``verification`` says.
 E2E_TIMEOUT_S = 4 * 60 * 60
 
@@ -128,10 +128,6 @@ class Check:
     #: one's datasets, and more, on the same engine with the same settings
     #: (:func:`answering`). Empty for one that always runs itself.
     answered_by: str = field(default="", compare=False)
-    #: The speculator's ``e2e`` at the same member that stands in for this ``e2e``
-    #: at a landing that names both (:func:`screening`); this one then runs once the
-    #: work is done. Empty for one a landing runs whenever it names it.
-    screened_by: str = field(default="", compare=False)
 
     @property
     def key(self) -> str:
@@ -156,7 +152,7 @@ class Contract:
         return tuple(c for c in self.checks if c.stage == stage)
 
     def as_dict(self) -> dict[str, Any]:
-        sparse = ("inputs", "after", "scores", "answered_by", "screened_by")
+        sparse = ("inputs", "after", "scores", "answered_by")
         out: dict[str, Any] = {
             "checks": [
                 {k: v for k, v in asdict(c).items() if k not in sparse or v} for c in self.checks
@@ -292,13 +288,6 @@ def landing_budget(
             + ", ".join(thinking_hits)
             + " (5-20x longer decode) — consider disabling thinking at landing or setting "
             "stage: delivery"
-        )
-    if estimated > verification_mod.LANDING_BUDGET_MINUTES:
-        warnings.append(
-            f"landing checks estimate ~{round(estimated)} min of pure run time on the ~1T-class "
-            f"MoE reference (excluding model load), past the "
-            f"{verification_mod.LANDING_BUDGET_MINUTES} min landing budget — consider moving "
-            "heavier or multi-member checks to stage: delivery"
         )
     return LandingBudget(
         landing_checks=len(landing),
@@ -448,11 +437,6 @@ def _width(member: str) -> int:
         return 0
 
 
-def benchmark_members(task_data: Mapping[str, Any], unit: str, members: Sequence[str]) -> list[str]:
-    """Where ``unit``'s default accuracy benchmark runs: every member."""
-    return list(members)
-
-
 def benchmark_member(task_data: Mapping[str, Any], members: Sequence[str]) -> tuple[str, str]:
     """The one member of ``members`` a single-member benchmark runs at, and why.
 
@@ -526,10 +510,9 @@ def flow_tests(
     Per unit, by its profile (``task_schema.profile_of``):
 
     - ``e2e``: one engine per member that boots, answers the boot prompts and
-      scores the benchmark (``accuracy.benchmark``, at ``accuracy.benchmark_members``),
-      and, on a target that implements a speculator, measures its acceptance;
-      ``boot`` at the members the benchmark skips (with the acceptance there);
-    - ``serve`` when the spec serves (``accuracy.serve``), at one member;
+      scores the benchmark, and, on a target that implements a speculator,
+      measures its acceptance;
+    - ``serve`` when the spec serves (``serve.ServeSpec.from_task``), at one member;
     - ``disagg`` for the ``disagg`` feature alone: its disaggregated-serving
       test, once (``checks/disagg.py``); its engines are aggregated ones the
       units before it prove.
@@ -595,10 +578,9 @@ def flow_tests(
         # draft path that computes the wrong thing passes boot and accuracy and shows
         # only as speed: per-prompt acceptance is the detector.
         drafts = [ACCEPTANCE] if SPECULATORS & implemented else []
-        scored = benchmark_members(task_data, unit, members)
-        add(E2E, unit, _PURPOSE[E2E], RUN_DATASETS, scored, datasets=[GENERATE, benchmark, *drafts])
-        rest = [m for m in members if m not in scored]
-        add(BOOT, unit, _PURPOSE[BOOT], RUN_DATASETS, rest, datasets=[GENERATE, *drafts])
+        add(
+            E2E, unit, _PURPOSE[E2E], RUN_DATASETS, members, datasets=[GENERATE, benchmark, *drafts]
+        )
         explicit_serve = declared.get((unit, SERVE))
         if serving or (explicit_serve and explicit_serve.get("enabled") is True):
             add(
@@ -749,7 +731,6 @@ def compile_contract(task_data: Mapping[str, Any], world_size: int) -> Contract:
             )
     by_name = {(t.feature, t.name): t for t in tests}
     checks = answering(task_data, checks, by_name, notes)
-    checks = screening(task_data, checks, by_name, units, notes)
     return Contract(
         checks=tuple(checks),
         notes=tuple(notes),
@@ -833,65 +814,6 @@ def answering(
             )
             break
     return out
-
-
-def screening(
-    task_data: Mapping[str, Any],
-    checks: Sequence[Check],
-    tests: Mapping[tuple[str, str], verification_mod.Test],
-    units: Sequence[str],
-    notes: list[str],
-) -> list[Check]:
-    """``checks`` with :attr:`Check.screened_by` set: a speculator's ``e2e`` screens its base's.
-
-    A speculator builds on the unit before it with the same weights; at the
-    same member its engine adds only the drafts, which a target that verifies
-    them greedily cannot change the answers of. Its ``e2e`` then scores what
-    the base's does on the base's model, and a landing that names both runs
-    the speculator's alone. The base's own decode path, without drafts, is not
-    reached that way, so the base's ``e2e`` stays owed and runs once the work is
-    done (``run/orchestrator.py``). Not for a speculator whose acceptance is
-    relaxed, which changes the answers, nor where the two tests' datasets or
-    settings differ.
-    """
-    out = list(checks)
-    index = {c.key: i for i, c in enumerate(out)}
-    accuracy = task_data.get("accuracy") or {}
-    for position, unit in enumerate(units[1:], start=1):
-        if unit not in SPECULATORS or _relaxed(accuracy, unit):
-            continue
-        base = units[position - 1]
-        lead, follow = tests.get((unit, E2E)), tests.get((base, E2E))
-        if lead is None or follow is None or lead.settings != follow.settings:
-            continue
-        if not set(follow.datasets) - {ACCEPTANCE} <= set(lead.datasets):
-            continue
-        screened = []
-        for check in list(out):
-            if (check.unit, check.gate) != (unit, E2E) or check.stage != STAGE_LANDING:
-                continue
-            key = f"{base}:{E2E}@{check.member}"
-            if key not in index or out[index[key]].stage != STAGE_LANDING:
-                continue
-            out[index[key]] = replace(out[index[key]], screened_by=check.key)
-            screened.append(check.member)
-        if screened:
-            notes.append(
-                f"{base}:{E2E}: at a landing that names it with {unit}:{E2E} at the same member "
-                f"({', '.join(screened)}), {unit}'s stands in for it (the same weights, the "
-                f"target verifying its drafts); it runs once the work is done, unless what it "
-                "reads is unchanged since it passed"
-            )
-    return out
-
-
-def _relaxed(accuracy: Mapping[str, Any], unit: str) -> bool:
-    """Whether ``unit``'s options accept drafts the target would not have answered with."""
-    options = _options(accuracy, unit)
-    speculative = options.get("speculative_config") if isinstance(options, Mapping) else None
-    return isinstance(speculative, Mapping) and bool(
-        speculative.get("use_relaxed_acceptance_for_thinking")
-    )
 
 
 def _confirm(checks: Sequence[Check], units: Sequence[str], variants: Sequence[str]) -> str:
@@ -1404,7 +1326,6 @@ __all__ = [
     "STAGE_DELIVERY",
     "STAGE_LANDING",
     "Verdict",
-    "benchmark_members",
     "bringup_checks",
     "bringup_holds",
     "bringup_milestone",

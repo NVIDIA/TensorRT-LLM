@@ -154,10 +154,12 @@ RUN_DISAGG = "disagg"
 DATASET_GENERATE = "generate"
 #: A speculator's acceptance length (``accuracy.acceptance``).
 DATASET_ACCEPTANCE = "acceptance"
+#: The benchmark of a unit whose spec names none.
+DEFAULT_BENCHMARK = "gsm8k"
 #: The benchmarks, by their ``accuracy_core`` dataset name (the stem of their
 #: ``references/<name>.yaml``), and their ``accuracy_core`` task.
 BENCHMARKS: dict[str, str] = {
-    "gsm8k": "GSM8K",
+    DEFAULT_BENCHMARK: "GSM8K",
     "mmlu": "MMLU",
     "gpqa_diamond": "GPQADiamond",
     "mmmu": "MMMU",
@@ -179,7 +181,7 @@ DATASET_REF_MINUTES: dict[str, float] = {
     DATASET_ACCEPTANCE: 2.0,
     "json_mode_eval": 2.0,
     "cnn_dailymail": 3.0,
-    "gsm8k": 6.0,
+    DEFAULT_BENCHMARK: 6.0,
     "mmlu": 10.0,
     "mmmu": 12.0,
     "passkey_retrieval_64k": 8.0,
@@ -192,8 +194,6 @@ DATASET_REF_MINUTES: dict[str, float] = {
 HEAVY_DATASETS: frozenset[str] = frozenset({"gpqa_diamond", "longbench_v1", "longbench_v2"})
 #: Benchmarks whose reference timing already assumes a 32k reasoning/CoT output budget.
 LONG_OUTPUT_BENCHMARKS: frozenset[str] = frozenset({"gpqa_diamond", "longbench_v2"})
-#: Advisory reference budget (minutes, excluding model load) across all ``landing`` checks.
-LANDING_BUDGET_MINUTES = 60
 #: Conservative multiplier applied to short-output benchmarks when ``enable_thinking: true``.
 THINKING_MULTIPLIER = 5.0
 
@@ -379,7 +379,12 @@ def entries(data: Mapping[str, Any]) -> dict[tuple[str, str], Mapping[str, Any]]
     return out
 
 
-def changes(entry: Mapping[str, Any], base: Test) -> Test | None:
+def _member_width(member: str) -> int:
+    match = re.search(r"(\d+)$", str(member))
+    return int(match.group(1)) if match else 0
+
+
+def changes(entry: Mapping[str, Any], base: Test, *, per_node: int = 0) -> Test | None:
     """``base``, a test of the flow's, as ``entry`` changes it; ``None`` when it turns it off.
 
     Each key the entry gives replaces the test's. ``pytest`` makes it a pytest
@@ -387,7 +392,7 @@ def changes(entry: Mapping[str, Any], base: Test) -> Test | None:
     """
     if entry.get("enabled") is False:
         return None
-    test = _with_fields(base, entry)
+    test = _with_fields(base, entry, per_node=per_node)
     return test if test == base else replace(test, origin=ORIGIN_CHANGED)
 
 
@@ -413,7 +418,7 @@ def declared(feature: str, name: str, entry: Mapping[str, Any]) -> Test:
     return _with_fields(base, entry)
 
 
-def _with_fields(base: Test, entry: Mapping[str, Any]) -> Test:
+def _with_fields(base: Test, entry: Mapping[str, Any], *, per_node: int = 0) -> Test:
     fields: dict[str, Any] = {}
     if entry.get("purpose"):
         fields["purpose"] = " ".join(str(entry["purpose"]).split())
@@ -426,7 +431,7 @@ def _with_fields(base: Test, entry: Mapping[str, Any]) -> Test:
             gang_nodes=1,
         )
         if not entry.get("datasets") and not base.benchmarks:
-            fields["datasets"] = ("gsm8k",)
+            fields["datasets"] = (DEFAULT_BENCHMARK,)
         if not entry.get("timeout") and base.runner != RUN_DISAGG:
             fields["timeout"] = DEFAULT_DISAGG_TIMEOUT_S
     if entry.get("pytest"):
@@ -436,6 +441,10 @@ def _with_fields(base: Test, entry: Mapping[str, Any]) -> Test:
             datasets=(),
             deployment=None,
         )
+        if base.runner == RUN_DISAGG and entry.get("members") is None:
+            # A disaggregated pytest spawns its own servers; do not inherit the flow's
+            # benchmark member as a whole-model launcher world.
+            fields["members"] = ()
     if entry.get("datasets"):
         fields["datasets"] = _strings(entry["datasets"])
         if fields.get("runner", base.runner) != RUN_DISAGG:
@@ -460,7 +469,12 @@ def _with_fields(base: Test, entry: Mapping[str, Any]) -> Test:
     runner = fields.get("runner", base.runner)
     if runner == RUN_PYTEST and not fields.get("members", base.members):
         if fields.get("gang_nodes", base.gang_nodes) == 1:
-            fields["devices"] = fields.get("devices") or base.devices or 1
+            default_devices = base.devices or 1
+            if base.runner == RUN_DISAGG and not base.devices and base.members:
+                width = _member_width(base.members[0])
+                if width:
+                    default_devices = min(width, per_node) if per_node else width
+            fields["devices"] = fields.get("devices") or default_devices
     if entry.get("prompt") is not None:
         fields["prompt"] = str(entry["prompt"])
     if entry.get("max_tokens") is not None:
@@ -488,13 +502,16 @@ def apply(flow: list[Test], data: Mapping[str, Any]) -> list[Test]:
     every entry that does neither.
     """
     declared_entries = entries(data)
+    env = data.get("environment") or {}
+    raw_per_node = env.get("gpus_per_node") if isinstance(env, Mapping) else None
+    per_node = int(raw_per_node) if isinstance(raw_per_node, int) and raw_per_node > 0 else 0
     out: list[Test] = []
     for test in flow:
         entry = declared_entries.get((test.feature, test.name))
         if entry is None:
             out.append(test)
             continue
-        changed = changes(entry, test)
+        changed = changes(entry, test, per_node=per_node)
         if changed is not None:
             out.append(changed)
     flow_keys = {(t.feature, t.name) for t in flow}
@@ -596,11 +613,12 @@ def validate(
             errors.append(f"'{where}' must map a test's name to its entry")
             continue
         for name, entry in named.items():
-            _validate_entry(f"{where}.{name}", str(name), entry, errors, member_error)
+            _validate_entry(f"{where}.{name}", str(feature), str(name), entry, errors, member_error)
 
 
 def _validate_entry(
     where: str,
+    feature: str,
     name: str,
     entry: Any,
     errors: list[str],
@@ -649,7 +667,12 @@ def _validate_entry(
             nodes,
             entry,
             errors,
-            per_member=flows and entry.get("devices") is None and entry.get("nodes") is None,
+            per_member=(
+                flows
+                and feature != "disagg"
+                and entry.get("devices") is None
+                and entry.get("nodes") is None
+            ),
         )
     if datasets is not None:
         _validate_datasets(where, datasets, entry, errors)
@@ -1008,6 +1031,7 @@ __all__ = [
     "DATASET_ACCEPTANCE",
     "DATASET_GENERATE",
     "DATASET_REF_MINUTES",
+    "DEFAULT_BENCHMARK",
     "DEFAULT_DISAGG_TIMEOUT_S",
     "DEFAULT_TIMEOUT_S",
     "DEPLOYMENT_FILES",
@@ -1017,7 +1041,6 @@ __all__ = [
     "FLOW_TEST_NAMES",
     "HANDOVER_ENV",
     "HEAVY_DATASETS",
-    "LANDING_BUDGET_MINUTES",
     "LLM_OPTIONS_ENV",
     "LONG_OUTPUT_BENCHMARKS",
     "MEMBER_ENV",

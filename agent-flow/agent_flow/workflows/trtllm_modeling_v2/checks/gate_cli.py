@@ -35,9 +35,9 @@ import shlex
 import sys
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
-from ..infra.compute.environment import resolve_environment, scheduler_owns_devices
+from ..infra.compute.environment import RunEnvironment, resolve_environment, scheduler_owns_devices
 from ..infra.compute.executor import FEATURE, select_command_executor, shell_runner_for
 from ..infra.git import resolve_commit
 from ..spec import variants as variants_mod
@@ -52,6 +52,7 @@ from ..spec.task_schema import (
 from . import boot as boot_checks
 from . import check_config, check_runtime, e2e, user_tests
 from . import verdict as check_result
+from .accuracy import DEFAULT_BENCHMARK
 
 
 def _parse(argv: list[str]) -> argparse.Namespace:
@@ -242,7 +243,7 @@ def run_gate(args: argparse.Namespace) -> check_result.GateResult:
     size = parse_parallel_segment(member)[1] or 1
     spec = disagg.DisaggSpec.from_test(test, task_data)
     if spec is not None:
-        gpus = spec.device_count(member) or size
+        gpus = spec.device_count() or size
     elif test.runner == verification_mod.RUN_PYTEST and not test.whole_model:
         gpus = test.devices or size
     else:
@@ -288,6 +289,175 @@ def run_gate(args: argparse.Namespace) -> check_result.GateResult:
         return pin.stamp(result) if pin is not None else result
 
 
+def with_staged_dataset(
+    workspace: Path | None,
+    spec: Mapping[str, Any],
+    test: verification_mod.Test | None = None,
+) -> Mapping[str, Any]:
+    """``spec`` with the staged dataset a stated disaggregated deployment reads, once ready.
+
+    A stated deployment's benchmark gets it as ``accuracy.dataset_path``
+    (``trtllm-eval --dataset_path``). A dataset still being staged is waited
+    for; one that could not be is left out, and the gate runs as it would
+    without it.
+    """
+    if workspace is None:
+        return spec
+    from ..run.startup import datasets as datasets_mod
+
+    accuracy = dict(spec.get("accuracy") or {})
+    benchmark = str(test.benchmarks[0] if test and test.benchmarks else DEFAULT_BENCHMARK)
+    if benchmark not in datasets_mod.status(workspace):
+        return spec
+    path = datasets_mod.wait(workspace, benchmark)
+    if not path or accuracy.get("dataset_path"):
+        return spec
+    accuracy["dataset_path"] = path
+    return {**spec, "accuracy": accuracy}
+
+
+def staged_models_root_env(
+    workspace: Path | None,
+    spec: Mapping[str, Any],
+    datasets: Sequence[str],
+) -> dict[str, str]:
+    """``LLM_MODELS_ROOT`` for a test that reads ``datasets``: a root that holds staged copies."""
+    if workspace is None:
+        return {}
+    from ..run.startup import datasets as datasets_mod
+
+    staged = datasets_mod.status(workspace)
+    outer = (spec.get("environment") or {}).get("env") or {}
+    root = str(outer.get(e2e.MODELS_ROOT_ENV) or "")
+    chosen = root
+    for name in datasets:
+        if name not in staged or name not in datasets_mod.KNOWN:
+            continue
+        path = datasets_mod.wait(workspace, name)
+        if path:
+            chosen = datasets_mod.models_root(workspace, chosen, name, path) or chosen
+    return {e2e.MODELS_ROOT_ENV: chosen} if chosen and chosen != root else {}
+
+
+def dispatch_test(
+    environment: RunEnvironment,
+    *,
+    test: verification_mod.Test,
+    spec: Mapping[str, Any],
+    member: str,
+    features: Sequence[str],
+    workdir: Path,
+    runner: Any,
+    family: str,
+    target_rel: str,
+    workspace: Path | None = None,
+    references: Mapping[str, float] | None = None,
+    datasets: Sequence[str] = (),
+    resolve_relative: Callable[[str], tuple[Any, str]] | None = None,
+    timeout: int | None = None,
+    on_e2e_lines: Callable[[check_result.GateResult, list[dict[str, Any]]], check_result.GateResult]
+    | None = None,
+) -> check_result.GateResult:
+    """Run ``test`` at ``member`` via its runner (datasets, disagg, serve, or pytest).
+
+    Shared by the orchestrator's :class:`CheckRunner` and the standalone
+    ``trtllm-modeling-v2 gate`` CLI so both execute the same test identically,
+    including staged datasets and relative-variant anchor resolution.
+    """
+    from . import disagg, serve
+
+    unit = test.feature
+    if test.runner == verification_mod.RUN_DATASETS:
+        refs = dict(references or {})
+        if (
+            resolve_relative is not None
+            and test.benchmarks
+            and (not datasets or test.benchmarks[0] in datasets)
+            and test.benchmarks[0] not in refs
+        ):
+            dataset = test.benchmarks[0]
+            score, why = resolve_relative(dataset)
+            if isinstance(score, check_result.GateResult):
+                return score if score.name == test.name else replace(score, name=test.name)
+            if score is None:
+                return check_result.GateResult(
+                    name=test.name,
+                    member=member,
+                    passed=False,
+                    detail=f"{why}, so {unit}, whose {dataset} anchor is that score, has "
+                    "nothing to be judged against",
+                )
+            refs[dataset] = float(score)
+        node = e2e.node_id(family, target_rel, unit, test.name, member)
+        reads = [
+            *test.benchmarks,
+            *(
+                [verification_mod.DATASET_ACCEPTANCE]
+                if verification_mod.DATASET_ACCEPTANCE in test.datasets
+                else []
+            ),
+        ]
+        root_env = staged_models_root_env(
+            workspace,
+            spec,
+            [DEFAULT_BENCHMARK if d == verification_mod.DATASET_ACCEPTANCE else d for d in reads],
+        )
+        result, lines = e2e.run_e2e(
+            environment,
+            task_data=spec,
+            test=test,
+            member=member,
+            node=node,
+            workdir=workdir,
+            runner=runner,
+            references=refs,
+            env=root_env,
+            datasets=datasets,
+        )
+        if on_e2e_lines is not None:
+            result = on_e2e_lines(result, lines)
+    elif test.runner == verification_mod.RUN_DISAGG:
+        disagg_spec = disagg.DisaggSpec.from_test(test, spec)
+        if disagg_spec is not None and timeout:
+            disagg_spec = replace(disagg_spec, timeout=timeout)
+        result = disagg.run_disagg_gate(
+            environment,
+            workdir=workdir,
+            spec=disagg_spec,
+            test=test,
+            task_data=with_staged_dataset(workspace, spec, test),
+            runner=runner,
+            unit=unit,
+            member=member,
+        )
+    elif test.runner == verification_mod.RUN_SERVE:
+        serve_spec = serve.ServeSpec.from_test(test)
+        if timeout:
+            serve_spec = replace(serve_spec, timeout=timeout)
+        result = serve.run_serve_gate(
+            environment,
+            task_data=spec,
+            runner=runner,
+            unit=unit,
+            member=member,
+            features=list(features),
+            workdir=workdir,
+            boot=boot_checks.resolve_boot_spec(spec, unit, features),
+            spec=serve_spec,
+        )
+    else:
+        result = user_tests.run_user_test(
+            environment,
+            task_data=spec,
+            test=test,
+            workdir=workdir,
+            runner=runner,
+            member=member,
+            features=list(features),
+        )
+    return result if result.name == test.name else replace(result, name=test.name)
+
+
 class Run:
     """What one standalone check runs with, resolved once."""
 
@@ -299,6 +469,7 @@ class Run:
         self.family = family
         self.target_rel = target_rel
         self.world = world
+        self.workspace = args.task.resolve().parent
 
     def check(
         self,
@@ -308,86 +479,64 @@ class Run:
         features: list[str],
     ) -> check_result.GateResult:
         """Run ``test`` at ``member`` under ``task_data``; its verdict, named by the test."""
-        from . import disagg, serve
-
         workdir = self.args.workdir.resolve() / test.feature
-        unit = test.feature
+        references: dict[str, float] = {}
+        only: list[str] = []
+        resolve_relative: Callable[[str], tuple[Any, str]] | None = None
         if test.runner == verification_mod.RUN_DATASETS:
-            result = self._datasets(test, task_data, member, workdir)
-        elif test.runner == verification_mod.RUN_SERVE:
-            spec = serve.ServeSpec.from_test(test)
-            result = serve.run_serve_gate(
-                self.environment, task_data=task_data, runner=self.runner, unit=unit,
-                member=member, features=features, workdir=workdir,
-                boot=boot_checks.resolve_boot_spec(task_data, unit, features),
-                spec=replace(spec, timeout=self.args.timeout) if self.args.timeout else spec,
-            )  # fmt: skip
-        elif test.runner == verification_mod.RUN_DISAGG:
-            spec = disagg.DisaggSpec.from_test(test, task_data)
-            if spec is not None and self.args.timeout:
-                spec = replace(spec, timeout=self.args.timeout)
-            result = disagg.run_disagg_gate(
-                self.environment, workdir=workdir, spec=spec, test=test, task_data=task_data,
-                runner=self.runner, unit=unit, member=member,
-            )  # fmt: skip
-        else:
-            result = user_tests.run_user_test(
-                self.environment, task_data=task_data, test=test, workdir=workdir,
-                runner=self.runner, member=member, features=features,
-            )  # fmt: skip
-        return result if result.name == test.name else replace(result, name=test.name)
-
-    def _datasets(
-        self,
-        test: verification_mod.Test,
-        task_data: Mapping[str, Any],
-        member: str,
-        workdir: Path,
-    ) -> check_result.GateResult:
-        unit = test.feature
-        repo = Path(str(task_data["trtllm_repo_path"]))
-        path, _ = e2e.generated_paths(self.family, self.target_rel)
-        if not (repo / path).is_file():
-            raise TaskSchemaError(
-                f"{repo} holds no {path}: the run writes the target's e2e test when it starts"
-            )
-        references = _references(self.args.reference)
-        only = [d.strip() for d in (self.args.datasets or "").split(",") if d.strip()]
-        runs = [*test.datasets, *test.extra_checks]
-        unknown = [d for d in only if d not in runs]
-        if unknown:
-            raise TaskSchemaError(
-                f"--datasets {','.join(unknown)}: {unit}'s {test.name} runs {runs}"
-            )
-        if (
-            test.benchmarks
-            and (not only or test.benchmarks[0] in only)
-            and test.benchmarks[0] not in references
-            and variants_mod.is_variant(self.declared, unit)
-            and variants_mod.anchor_state(self.declared, unit) == variants_mod.ANCHOR_RELATIVE
-        ):
-            base = variants_mod.base_unit(self.declared, unit)
-            first = self.check(
-                _test(self.declared, base, verification_mod.E2E, self.world),
-                self.declared,
-                member,
-                features_for(self.declared, base),
-            )
-            if first.infrastructure or first.measured is None:
-                return replace(
-                    first,
-                    name=test.name,
-                    passed=False,
-                    detail=f"{base}'s benchmark at {member} measured no score ({first.detail}), "
-                    f"so {unit}, whose anchor is that score, has nothing to be judged against",
+            repo = Path(str(task_data["trtllm_repo_path"]))
+            path, _ = e2e.generated_paths(self.family, self.target_rel)
+            if not (repo / path).is_file():
+                raise TaskSchemaError(
+                    f"{repo} holds no {path}: the run writes the target's e2e test when it starts"
                 )
-            references[test.benchmarks[0]] = first.measured
-        node = e2e.node_id(self.family, self.target_rel, unit, test.name, member)
-        result, _ = e2e.run_e2e(
-            self.environment, task_data=task_data, test=test, member=member, node=node,
-            workdir=workdir, runner=self.runner, references=references, datasets=only,
-        )  # fmt: skip
-        return result
+            references = _references(self.args.reference)
+            only = [d.strip() for d in (self.args.datasets or "").split(",") if d.strip()]
+            runs = [*test.datasets, *test.extra_checks]
+            unknown = [d for d in only if d not in runs]
+            if unknown:
+                raise TaskSchemaError(
+                    f"--datasets {','.join(unknown)}: {test.feature}'s {test.name} runs {runs}"
+                )
+            from ..run.validation import contract as contract_mod
+
+            if contract_mod.relative_benchmark(
+                self.declared, test, contract_mod.run_tests(self.declared, self.world)
+            ):
+
+                def resolve_relative(_dataset: str) -> tuple[Any, str]:
+                    return self._base_score(test, member)
+
+        return dispatch_test(
+            self.environment,
+            test=test,
+            spec=task_data,
+            member=member,
+            features=features,
+            workdir=workdir,
+            runner=self.runner,
+            family=self.family,
+            target_rel=self.target_rel,
+            workspace=self.workspace,
+            references=references,
+            datasets=only,
+            resolve_relative=resolve_relative,
+            timeout=self.args.timeout,
+        )
+
+    def _base_score(self, test: verification_mod.Test, member: str) -> tuple[Any, str]:
+        base = variants_mod.base_unit(self.declared, test.feature)
+        first = self.check(
+            _test(self.declared, base, verification_mod.E2E, self.world),
+            self.declared,
+            member,
+            features_for(self.declared, base),
+        )
+        if first.infrastructure:
+            return replace(first, name=test.name, passed=False), ""
+        if first.measured is None:
+            return None, f"{base}'s benchmark at {member} measured no score ({first.detail})"
+        return first.measured, f"{base}'s score {first.measured:.2f}"
 
 
 #: The workflow's CLI as the run's agents call it: ``<workspace>/bin/<this>``.

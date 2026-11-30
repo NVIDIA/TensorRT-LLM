@@ -29,11 +29,12 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from ...infra.files import write_text_atomic
+from ...spec.verification import DEFAULT_BENCHMARK
 
 DIRNAME = "datasets"
 STATUS_FILENAME = "status.json"
 #: Benchmark -> the dataset repository and where the tree's tests read it under the models root.
-KNOWN: dict[str, str] = {"gsm8k": "openai/gsm8k"}
+KNOWN: dict[str, str] = {DEFAULT_BENCHMARK: "openai/gsm8k"}
 #: How long a gate waits for a dataset still being staged.
 WAIT_S = 30 * 60.0
 STAGING, READY, FAILED = "staging", "ready", "failed"
@@ -80,7 +81,7 @@ def benchmarks(task_data: Mapping[str, Any]) -> list[str]:
     try:
         tests = contract_mod.run_tests(task_data, 1)
     except Exception:
-        return ["gsm8k"]
+        return [DEFAULT_BENCHMARK]
     found = {
         str(name).lower()
         for test in tests

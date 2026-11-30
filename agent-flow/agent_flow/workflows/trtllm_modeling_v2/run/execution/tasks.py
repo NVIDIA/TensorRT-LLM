@@ -332,7 +332,6 @@ class ExecutionStage:
             policy = replace(
                 policy,
                 generated_paths=e2e.generated_paths(preflight.family, preflight.target_rel),
-                protected_paths=e2e.extra_check_files(preflight.family, preflight.target_rel),
             )
         env = {}
         if policy.identity is not None:
@@ -674,6 +673,16 @@ class ExecutionStage:
             outcome = integration.integrate(task.id)
             self.workflow.journal.event("integration", f"{task.id}: {outcome.detail}")
             if outcome.merged:
+                preflight = getattr(self.workflow, "_preflight", None)
+                if preflight is not None and getattr(preflight, "target_rel", "") and outcome.files:
+                    extra_files = set(e2e.extra_check_files(preflight.family, preflight.target_rel))
+                    edited_judges = sorted(p for p in outcome.files if p in extra_files)
+                    if edited_judges:
+                        self.workflow.journal.event(
+                            "judging file modified",
+                            f"{task.id}: commit(s) modified extra-check file(s): "
+                            f"{', '.join(edited_judges)}",
+                        )
                 integration.close(task.id)
                 # How many commits went in: the receipt lists them.
                 self._merged[task.id] = outcome

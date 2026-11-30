@@ -46,6 +46,7 @@ def cases(workflow) -> dict[str, Any]:
     )
     if problems:
         raise ValueError("extra checks the run names are not in the tree: " + "; ".join(problems))
+    file_model_name = resolve_model_key(task_data, "core")
     specs: dict[str, tuple[Any, list[str]]] = {}
     built: list[dict[str, Any]] = []
     for check in workflow._contract.checks:
@@ -67,10 +68,19 @@ def cases(workflow) -> dict[str, Any]:
         spec, features = specs[feature]
         size = parse_parallel_segment(check.member)[1]
         env = replace(environment, world_size=size) if size else environment
+        case_model_name = resolve_model_key(spec, feature)
         built.append(
-            e2e.build_case(env, spec, tests[(feature, check.gate)], check.member, features, where)
+            e2e.build_case(
+                env,
+                spec,
+                tests[(feature, check.gate)],
+                check.member,
+                features,
+                where,
+                model_name=case_model_name if case_model_name != file_model_name else None,
+            )
         )
-    return e2e.build_cases(task_data, resolve_model_key(task_data), built)
+    return e2e.build_cases(task_data, file_model_name, built)
 
 
 def write(workflow, log) -> list[str]:
@@ -84,6 +94,14 @@ def write(workflow, log) -> list[str]:
     document = cases(workflow)
     repo = Path(str(workflow.task_data["trtllm_repo_path"]))
     paths = e2e.generated_paths(preflight.family, preflight.target_rel)
+    note = ""
+    if not str(document["model_dir"]).startswith(e2e.MODELS_ROOT_PREFIX):
+        # Said, not refused: the run's own checks pass either way; CI's cannot find the model.
+        note = (
+            f"`model_dir` in {paths[1]} is this run's own path, which CI cannot resolve: put "
+            f"the checkpoint under `environment.env.{e2e.MODELS_ROOT_ENV}`"
+        )
+        print_message(f"[bold yellow]⚠ e2e test: {escape_markup(note)}[/bold yellow]", log)
     if workflow.dry_run:
         print_message(
             f"[bold cyan]→ --dry-run: the run would write {len(document['cases'])} e2e case(s) "
@@ -102,6 +120,8 @@ def write(workflow, log) -> list[str]:
     said = f"{len(document['cases'])} case(s) in {paths[1]}; wrote {', '.join(changed)}"
     if commit:
         said += f"; committed as {commit[:10]}"
+    if note:
+        said += f"; {note}"
     workflow.journal.event("e2e test", said)
     print_message(f"[bold green]✔ e2e test[/bold green] {escape_markup(said)}", log)
     return changed

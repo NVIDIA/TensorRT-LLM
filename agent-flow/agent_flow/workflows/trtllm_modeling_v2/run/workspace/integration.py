@@ -116,6 +116,8 @@ class Outcome:
     #: The worktree is not in a state to integrate (uncommitted changes, not on
     #: its branch): its worker can put it right in a short turn.
     repairable: bool = False
+    #: Repo-relative paths changed by the integrated commits.
+    files: tuple[str, ...] = ()
 
 
 class Integration:
@@ -388,6 +390,13 @@ class Integration:
                     base=head,
                     conflicts=tuple(conflicts),
                 )
+            changed_files = tuple(
+                line.strip()
+                for line in git_checked(
+                    tree, "diff", "--name-only", f"{head}..{branch}", check=False
+                ).splitlines()
+                if line.strip()
+            )
             merged = self._git(self.repo, "merge", "--ff-only", "--quiet", branch)
             for _ in range(LOCK_RETRIES):
                 # Another git process held the checkout's index lock for a moment.
@@ -398,7 +407,9 @@ class Integration:
             if merged.returncode != 0:
                 return Outcome(False, f"fast-forward of {branch} failed: {merged.stderr.strip()}")
             self._record(task_id, git_checked(self.repo, "rev-parse", branch))
-            return Outcome(True, f"integrated {branch} ({ahead} commit(s))", int(ahead))
+            return Outcome(
+                True, f"integrated {branch} ({ahead} commit(s))", int(ahead), files=changed_files
+            )
 
     def _audit(self, tree: Path, head: str, branch: str) -> str:
         """What in the task's own commits breaks the run's commit rules, said for its worker; "" if nothing."""

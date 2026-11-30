@@ -8,7 +8,6 @@ from __future__ import annotations
 import copy
 import threading
 from dataclasses import replace
-from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from rich.markup import escape as escape_markup
@@ -16,8 +15,7 @@ from rich.markup import escape as escape_markup
 from agent_flow.console import print_message
 
 from ...checks import accuracy as accuracy_checks
-from ...checks import boot as boot_checks
-from ...checks import check_config, disagg, e2e, serve, user_tests
+from ...checks import check_config, disagg
 from ...checks import verdict as check_result
 from ...infra.compute.environment import RunEnvironment
 from ...infra.compute.executor import (
@@ -35,8 +33,6 @@ from ...infra.git import resolve_commit
 from ...spec import variants as variants_mod
 from ...spec import verification as verification_mod
 from ...spec.task_schema import assembly_units, features_through, parse_parallel_segment
-from ...spec.verification import DATASET_ACCEPTANCE
-from ..startup import datasets as datasets_mod
 from ..workspace import snapshots as snapshots_mod
 from . import anchors as anchors_mod
 from . import contract as contract_mod
@@ -321,82 +317,55 @@ class CheckRunner:
         return lambda runner: _named(call(runner), check.gate)
 
     def _test_call(self, check: contract_mod.Check) -> Callable[[Any], Any]:
+        from ...checks import gate_cli
+
         unit, member = check.unit, check.member
         test = self._test_of(check)
         spec, features = self._spec_for(unit)
         env = self._member_env(member)
         workdir = self.workspace / "gates" / unit
+        preflight = getattr(self.workflow, "_preflight", None)
+        family = getattr(preflight, "family", "")
+        target_rel = getattr(preflight, "target_rel", "")
         if test.runner == verification_mod.RUN_DATASETS:
-            return lambda runner: self._datasets(check, test, env, spec, workdir, runner)
-        if test.runner == verification_mod.RUN_DISAGG:
-            return lambda runner: disagg.run_disagg_gate(
-                env, workdir=workdir, task_data=self._with_dataset(spec, unit, test),
-                runner=runner, unit=unit, member=member, test=test,
-            )  # fmt: skip
-        if test.runner == verification_mod.RUN_SERVE:
-            return lambda runner: serve.run_serve_gate(
-                env, features=features, workdir=workdir,
-                boot=boot_checks.resolve_boot_spec(spec, unit, features),
-                task_data=spec, runner=runner, unit=unit, member=member,
-                spec=serve.ServeSpec.from_test(test),
-            )  # fmt: skip
-        return lambda runner: user_tests.run_user_test(
-            env, task_data=spec, test=test, workdir=workdir, runner=runner,
-            member=member, features=features,
-        )  # fmt: skip
+            return lambda runner: self._datasets(check, test, env, spec, features, workdir, runner)
+        return lambda runner: gate_cli.dispatch_test(
+            env,
+            test=test,
+            spec=spec,
+            member=member,
+            features=features,
+            workdir=workdir,
+            runner=runner,
+            family=family,
+            target_rel=target_rel,
+            workspace=self.workspace,
+        )
 
     def _with_dataset(
         self, spec: Any, unit: str | None = None, test: verification_mod.Test | None = None
     ) -> Any:
-        """``spec`` with the staged dataset a stated disaggregated deployment reads, once ready.
+        """``spec`` with the staged dataset a stated disaggregated deployment reads, once ready."""
+        from ...checks import gate_cli
 
-        A stated deployment's benchmark gets it as ``accuracy.dataset_path``
-        (``trtllm-eval --dataset_path``). A dataset still being staged is waited
-        for; one that could not be is left out, and the gate runs as it would
-        without it.
-        """
-        accuracy = dict(spec.get("accuracy") or {})
-        benchmark = str(test.benchmarks[0] if test and test.benchmarks else "gsm8k")
-        if benchmark not in datasets_mod.status(self.workspace):
-            return spec
-        path = datasets_mod.wait(self.workspace, benchmark)
-        if not path or accuracy.get("dataset_path"):
-            return spec
-        accuracy["dataset_path"] = path
-        return {**spec, "accuracy": accuracy}
+        return gate_cli.with_staged_dataset(self.workspace, spec, test)
 
     def _models_root_env(self, spec: Any, datasets: Sequence[str]) -> dict[str, str]:
-        """``LLM_MODELS_ROOT`` for a test that reads ``datasets``: a root that holds them.
+        """``LLM_MODELS_ROOT`` for a test that reads ``datasets``: a root that holds them."""
+        from ...checks import gate_cli
 
-        Where the spec's models root lacks a staged dataset (``startup/datasets.py``),
-        a root of links to its entries with the staged copy beside them stands in for
-        it. Empty when the spec's root serves as it is.
-        """
-        staged = datasets_mod.status(self.workspace)
-        outer = (spec.get("environment") or {}).get("env") or {}
-        root = str(outer.get(e2e.MODELS_ROOT_ENV) or "")
-        chosen = root
-        for name in datasets:
-            if name not in staged or name not in datasets_mod.KNOWN:
-                continue
-            path = datasets_mod.wait(self.workspace, name)
-            if path:
-                chosen = datasets_mod.models_root(self.workspace, chosen, name, path) or chosen
-        return {e2e.MODELS_ROOT_ENV: chosen} if chosen and chosen != root else {}
+        return gate_cli.staged_models_root_env(self.workspace, spec, datasets)
 
     def _reference_row(self, unit: str, spec: Any, dataset: str) -> float | None:
         """The score ``dataset``'s references row gives ``unit``, as the flow reads it; ``None`` if none.
 
         The row ``accuracy_core`` matches: by the spec's discriminators and the
-        engine's speculative decoding (``checks/accuracy.reference_discriminators``).
+        engine's speculative decoding (``checks/accuracy.lookup_reference_row``).
         """
-        path = Path(str(spec["trtllm_repo_path"])) / e2e.REFERENCES_DIR / f"{dataset}.yaml"
         try:
-            return accuracy_checks.load_reference_score(
-                path,
-                accuracy_checks.resolve_model_key(spec, unit),
-                discriminators=accuracy_checks.reference_discriminators(spec, unit),
-            )
+            return accuracy_checks.lookup_reference_row(
+                spec, unit, dataset, use_declared_path=False
+            ).score
         except (KeyError, OSError, TypeError, ValueError):
             return None
 
@@ -406,6 +375,7 @@ class CheckRunner:
         test: verification_mod.Test,
         env: RunEnvironment,
         spec: Any,
+        features: list[str],
         workdir: Any,
         runner: Any,
     ) -> "check_result.GateResult":
@@ -424,6 +394,8 @@ class CheckRunner:
           check first: :attr:`~..contract.Check.after`); without one the unit's
           check runs here first, on the same snapshot and devices.
         """
+        from ...checks import gate_cli
+
         unit, member = check.unit, check.member
         references: dict[str, float] = {}
         said: list[str] = []
@@ -431,19 +403,6 @@ class CheckRunner:
         relative = contract_mod.relative_benchmark(self.task_data, test, self._run_tests().values())
         for dataset in test.benchmarks:
             if relative and dataset == relative:
-                score, why = self._unit_score(check, runner)
-                if isinstance(score, check_result.GateResult):
-                    return score
-                if score is None:
-                    return check_result.GateResult(
-                        name=check.gate,
-                        member=member,
-                        passed=False,
-                        detail=f"{why}, so {unit}, whose {dataset} anchor is that score, has "
-                        "nothing to be judged against",
-                    )
-                references[dataset] = score
-                said.append(f"{dataset} judged against {why}")
                 continue
             row = self._reference_row(unit, spec, dataset)
             plausible = anchors_mod.PLAUSIBLE_ANCHOR.get(dataset)
@@ -458,50 +417,61 @@ class CheckRunner:
                 f"{dataset} anchored to {unit}'s own first measured score {own.score:.2f} "
                 f"(tree {own.tree}), which replaced the placeholder {row:g}"
             )
+
+        def _resolve_relative(dataset: str) -> tuple[Any, str]:
+            score, why = self._unit_score(check, runner)
+            if isinstance(score, check_result.GateResult) or score is None:
+                return score, why
+            said.append(f"{dataset} judged against {why}")
+            return score, why
+
+        def _record_placeholders(
+            result: check_result.GateResult, lines: list[dict[str, Any]]
+        ) -> check_result.GateResult:
+            for dataset in placeholders:
+                line = next((x for x in lines if x.get("dataset") == dataset), None)
+                score = line.get("score") if line else None
+                if (
+                    line is not None
+                    and line.get("passed")
+                    and isinstance(score, (int, float))
+                    and not result.infrastructure
+                    and anchors_mod.record(
+                        self.workspace,
+                        unit,
+                        f"{check.gate}[{dataset}]",
+                        member,
+                        float(score),
+                        str(result.tree_state or ""),
+                    )
+                ):
+                    self.journal.event(
+                        "anchor",
+                        f"{check.key}: measured {dataset} {score:.2f} on a placeholder row; that "
+                        f"score anchors {unit}'s later {dataset} at {member}",
+                    )
+            if said:
+                result = replace(
+                    result, detail=f"{result.detail}; " + "; ".join(said), explained=True
+                )
+            return result
+
         preflight = self.workflow._preflight
-        node = e2e.node_id(preflight.family, preflight.target_rel, unit, check.gate, member)
-        reads = [
-            *test.benchmarks,
-            *([DATASET_ACCEPTANCE] if DATASET_ACCEPTANCE in test.datasets else []),
-        ]
-        result, lines = e2e.run_e2e(
+        return gate_cli.dispatch_test(
             env,
-            task_data=spec,
             test=test,
+            spec=spec,
             member=member,
-            node=node,
+            features=features,
             workdir=workdir,
             runner=runner,
+            family=preflight.family,
+            target_rel=preflight.target_rel,
+            workspace=self.workspace,
             references=references,
-            env=self._models_root_env(
-                spec, ["gsm8k" if d == DATASET_ACCEPTANCE else d for d in reads]
-            ),
+            resolve_relative=_resolve_relative if relative else None,
+            on_e2e_lines=_record_placeholders,
         )
-        for dataset in placeholders:
-            line = next((x for x in lines if x.get("dataset") == dataset), None)
-            score = line.get("score") if line else None
-            if (
-                line is not None
-                and line.get("passed")
-                and isinstance(score, (int, float))
-                and not result.infrastructure
-                and anchors_mod.record(
-                    self.workspace,
-                    unit,
-                    f"{check.gate}[{dataset}]",
-                    member,
-                    float(score),
-                    str(result.tree_state or ""),
-                )
-            ):
-                self.journal.event(
-                    "anchor",
-                    f"{check.key}: measured {dataset} {score:.2f} on a placeholder row; that "
-                    f"score anchors {unit}'s later {dataset} at {member}",
-                )
-        if said:
-            result = replace(result, detail=f"{result.detail}; " + "; ".join(said), explained=True)
-        return result
 
     def _unit_score(self, check: contract_mod.Check, runner: Any) -> tuple[Any, str]:
         """A relative variant's anchor: its unit's benchmark score at the same member, on this target.
@@ -539,7 +509,7 @@ class CheckRunner:
             return None
         if test.runner == verification_mod.RUN_DISAGG:
             spec = disagg.DisaggSpec.from_test(test, self._spec_for(check.unit)[0])
-            count = spec.device_count(check.member) if spec else None
+            count = spec.device_count() if spec else None
             return str(count) if count else None
         if test.runner == verification_mod.RUN_PYTEST and not test.whole_model:
             return str(test.devices) if test.devices and test.gang_nodes == 1 else None

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
 from ..spec.task_schema import SPECULATORS, TaskSchemaError, load_prompts_file
+from ..spec.verification import DEFAULT_BENCHMARK
 from .harness import workload_io
 
 #: Tokens each acceptance prompt may generate when the task declares none.
@@ -117,7 +118,7 @@ def acceptance_dataset(
     unit: str | None,
     setting: Callable[[str], Any],
     *,
-    benchmark: str = "gsm8k",
+    benchmark: str = DEFAULT_BENCHMARK,
 ) -> tuple[dict[str, Any] | None, str]:
     """The dataset an undeclared acceptance workload is drawn from, and its name.
 
@@ -129,8 +130,8 @@ def acceptance_dataset(
     known: dict[str, Any] = {}
     if isinstance(benchmark, str) and benchmark in workload_io.KNOWN_DATASETS:
         known = dict(workload_io.KNOWN_DATASETS[benchmark])
-    elif "gsm8k" in workload_io.KNOWN_DATASETS:
-        known = dict(workload_io.KNOWN_DATASETS["gsm8k"])
+    elif DEFAULT_BENCHMARK in workload_io.KNOWN_DATASETS:
+        known = dict(workload_io.KNOWN_DATASETS[DEFAULT_BENCHMARK])
     declared = setting("dataset")
     if declared:
         source, where = str(declared), "accuracy.acceptance.dataset"
@@ -152,7 +153,7 @@ def acceptance_dataset(
 
 
 def resolve_acceptance_workload(
-    accuracy: Mapping[str, Any], unit: str | None, *, benchmark: str = "gsm8k"
+    accuracy: Mapping[str, Any], unit: str | None, *, benchmark: str = DEFAULT_BENCHMARK
 ) -> AcceptanceWorkload:
     """The acceptance workload ``unit`` declares, or the accuracy dataset's prompts.
 

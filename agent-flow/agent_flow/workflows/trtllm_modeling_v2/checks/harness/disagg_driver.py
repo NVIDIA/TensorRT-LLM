@@ -31,6 +31,8 @@ from pathlib import Path
 from typing import Any
 
 SESSION_MARKER = "MV2FLOW_SESSION"
+# Runs standalone under the measured tree's interpreter (cannot import flow); mirrors
+# spec/verification.py::DEFAULT_DISAGG_TIMEOUT_S.
 DEFAULT_TIMEOUT_S = 7200
 STOP_GRACE_S = 90
 #: What the proxy must not read of the client's step.

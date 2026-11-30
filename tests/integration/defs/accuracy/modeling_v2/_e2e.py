@@ -470,7 +470,7 @@ def _parse_case(where: str, data: Any, model_name: str | None, model_dir: str) -
         where,
         data,
         ("id", "devices", "llm", "datasets"),
-        ("feature", "test", "member", "sampling", "extra_checks"),
+        ("feature", "test", "member", "model_name", "sampling", "extra_checks"),
     )
     case_id = _text(f"{where}.id", data["id"])
     if not _CASE_ID.fullmatch(case_id):
@@ -502,15 +502,16 @@ def _parse_case(where: str, data: Any, model_name: str | None, model_dir: str) -
         raise CasesError(
             f"{where}.extra_checks: name(s) {repeated} repeat a dataset's or another check's"
         )
-    if model_name is None and any(d["kind"] == "benchmark" for d in datasets):
-        raise CasesError(f"{where}: a benchmark dataset needs the file's `model_name`")
+    case_model_name = _optional_text(f"{where}.model_name", data.get("model_name")) or model_name
+    if case_model_name is None and any(d["kind"] == "benchmark" for d in datasets):
+        raise CasesError(f"{where}: a benchmark dataset needs `model_name` on the case or file")
     return {
         "id": case_id,
         "feature": _optional_text(f"{where}.feature", data.get("feature")),
         "test": _optional_text(f"{where}.test", data.get("test")),
         "member": _optional_text(f"{where}.member", data.get("member")),
         "devices": _integer(f"{where}.devices", data["devices"], minimum=1),
-        "model_name": model_name,
+        "model_name": case_model_name,
         "model_dir": model_dir,
         "llm": llm,
         "sampling": _parse_sampling(f"{where}.sampling", data.get("sampling")),

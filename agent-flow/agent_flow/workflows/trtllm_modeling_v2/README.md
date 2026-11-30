@@ -101,8 +101,8 @@ a container runtime, a shell). The run needs:
   `TMPDIR` when the run declares one, so that is a directory of each node. This is Slurm with
   a named container; the flow starts a world across nodes no other way.
 
-**Disaggregation.** `accuracy.disagg` states a deployment, which the flow serves and scores
-through its proxy, or a `test` the run writes: `task.example.yaml` says how each is written.
+**Disaggregation.** `verification.disagg` states a deployment (`deployment: {config, context, generation}`), which the flow serves and scores
+through its proxy, or a `pytest` test the run writes: `task.example.yaml` says how each is written.
 
 `trtllm-modeling-v2 monitor status` shows each session, and raises `SESSION_ENDING` while one is in
 hand-over with no newer session on its spool. A gate or test job the run has

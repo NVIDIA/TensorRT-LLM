@@ -63,8 +63,8 @@ goal words cannot say.
 | "<feature> smoke" | the feature in `features`, `profile: {<feature>: smoke}`, its members narrowed | |
 | a KV cache dtype list | base `kv_cache_config.dtype: auto`; one variant per other dtype (`llm_api_options.kv_cache_config.dtype`, `gates: [accuracy]`) | |
 | chunked prefill, block reuse | off in core (`runtime.chunked_prefill: false`, `kv_cache_reuse: false`); one `chunked` variant (`gates: [accuracy]`) with a `max_num_tokens` below the benchmark's prompts (e.g. 512 for 8-shot GSM8K) so they are really split, one `reuse` variant with `runtime: {kv_cache_reuse: true}` (the runtime switch decides: `kv_cache_config.enable_block_reuse` alone is overwritten by it), each only when asked (`chunked_prefill`, `prefix_reuse` in `--goal`) | the core configuration is CUDA graphs and the overlap scheduler at TP/TEP/ADP, the KV and SSM caches in the checkpoint's own dtype; every other feature is one variant on core, never combined unless the request names the combination |
-| disagg, the deployment known ("context 2 x DEP4, generation 3 x TEP4") | the three files the tree's own disaggregated examples use: `accuracy.disagg.config` (the proxy's, for `trtllm-serve disaggregated -c`: `context_servers.num_instances`, `generation_servers.num_instances`), `.context` and `.generation` (the LLM-API options a server of that side takes with `--config`: its own layout, limits, transceiver); the servers' environment in `accuracy.disagg.env` (`UCX_TLS` ...) | **the flow serves it**: one `trtllm-serve` per instance behind `trtllm-serve disaggregated`, the disagg unit's benchmark (the tree's own `trtllm-eval` command of it, with the unit's `benchmark_args`) scored through the proxy and held to that unit's anchor. A server gets its side's file as it is (the gate adds `modeling_v2: require`), nothing of the unit's options. The flow reads only the instances and a server's ranks (`tensor_parallel_size` x `pipeline_parallel_size`), one device a rank. It is one job on one node when its ranks fit; else a job across a gates session's nodes, as a wide member's is |
-| disagg, proven by a test of its own | `accuracy.disagg.test`: the node id of the target's disaggregated-serving accuracy test, written beside the tree's own (the tests that serve through `trtllm-serve disaggregated`, configured, set up and launched as they are), with the environment it reads in `accuracy.disagg.env` (`LLM_MODELS_ROOT` ...); it runs once, at the member the request validates fully. Derive sizes it from the checkpoint: **one node** when a context and a generation engine both fit (`accuracy.disagg.devices`, two engines of two on a 4-GPU node), else `accuracy.disagg.nodes` with one engine per node, as the tree's multi-node disaggregated tests place them | boot and accuracy run one aggregated engine and never cross the hop; a multi-node test runs one pytest process per node of one gates allocation (`MV2FLOW_JOB_NODE_RANK/HOSTS/NODES`), so the gates session must hold that many nodes |
+| disagg, the deployment known ("context 2 x DEP4, generation 3 x TEP4") | `verification.disagg.<test>.deployment: {config, context, generation}` (the three files the tree's own disaggregated examples use: `config` for `trtllm-serve disaggregated -c`, `context` and `generation` for each side's `--config`); the servers' environment in `verification.disagg.<test>.env` (`UCX_TLS` ...) | **the flow serves it**: one `trtllm-serve` per instance behind `trtllm-serve disaggregated`, the test's benchmark (the tree's own `trtllm-eval` command of it, with `evaluator_kwargs`) scored through the proxy and held to `accuracy_core`'s hypothesis-test threshold against its references row. A server gets its side's file as it is (the gate adds `modeling_v2: require`), nothing of the unit's options. The flow reads only the instances and a server's ranks (`tensor_parallel_size` x `pipeline_parallel_size`), one device a rank. It is one job on one node when its ranks fit; else a job across a gates session's nodes, as a wide member's is |
+| disagg, proven by a test of its own | `verification.disagg.<test>.pytest`: the node id of the target's disaggregated-serving accuracy test, written beside the tree's own (the tests that serve through `trtllm-serve disaggregated`, configured, set up and launched as they are), with the environment it reads in `verification.disagg.<test>.env` (`LLM_MODELS_ROOT` ...). Derive sizes it from the checkpoint: **one node** when a context and a generation engine both fit (`verification.disagg.<test>.devices`, two engines of two on a 4-GPU node), else `verification.disagg.<test>.nodes` with one engine per node, as the tree's multi-node disaggregated tests place them | boot and accuracy run one aggregated engine and never cross the hop; a multi-node test runs one pytest process per node of one gates allocation (`MV2FLOW_JOB_NODE_RANK/HOSTS/NODES`), so the gates session must hold that many nodes |
 | any other feature (MTP, speculative, offload ...) | name it in `--goal`; `derive.report.md` and `task.example.yaml` say what its unit owes | the same one-variant-per-axis rule applies |
 | workload isl / osl / concurrency | `max_seq_len = isl + osl`; `max_batch_size` >= the concurrency; both are **global totals**: under attention DP each rank serves its share (`max_batch_size / ranks`, rounded up); `max_num_tokens` = isl (or 8192) | |
 
@@ -88,17 +88,18 @@ the checks behind each (`coverage.yaml`):
 `--dry-run` journals the contract's checks per unit and variant, and who declared each (the
 flow, the flow changed by the spec, or the spec); past ~30 deserves a second look.
 
-**Disagg: the deployment or a test.** State the deployment whenever the request says how it is
-served: no agent then writes serving or test code, and the check is the same for every model.
-It needs an anchor row for the disagg unit and its benchmark's data where the gates run
-(`accuracy.dataset_path` or the offline caches); the benchmark runs under
-`accuracy.evaluator_kwargs`, which reach `trtllm-eval` as flags, and is held to its references
-row minus twice its standard error.
+**Disagg: the deployment or a test.** State `verification.disagg.<test>.deployment` whenever the
+request says how it is served: no agent then writes serving or test code, and the check is the same
+for every model. It needs an anchor row for the disagg unit and its benchmark's data where the gates
+run (`accuracy.dataset_path` or the offline caches); the benchmark runs under `evaluator_kwargs`,
+which reach `trtllm-eval` as flags, and is held to `accuracy_core`'s threshold against its
+references row.
 
-A `test` is the other way: the run writes it; the flow deploys nothing of its own. Name the node
-id it will have, say in `notes` which task writes it, and give it what it reads in `accuracy.disagg.env`. A test that skips (too few
-devices, a missing model root) fails the check: set `accuracy.disagg.devices` when it needs more
-than two engines at its member's width.
+`verification.disagg.<test>.pytest` is the other way: the run writes it; the flow deploys nothing of
+its own. Name the node id it will have, say in `notes` which task writes it, and give it what it
+reads in `verification.disagg.<test>.env`. A test that skips (too few devices, a missing model root)
+fails the check: set `verification.disagg.<test>.devices` (or `nodes` across nodes) to match the
+engines it starts.
 
 ## 4. Runtime
 
@@ -141,18 +142,14 @@ built), and say so in `notes`; a benchmark you start by hand runs captured too.
   needs goes in its own file, committed before the run. A changed protocol may need a
   references row of its own.
 - **One measurement runs once.** A test of datasets that another test of the same feature,
-  member and settings measures (and more) takes that test's pass on the same tree. At a
-  landing that names a base's `e2e` with its speculator's `e2e` at the same member, the
-  speculator's runs alone; the base's runs once the work is done, unless what it reads is
-  unchanged since it passed.
-- **Stage placement and landing budget.** Keep `landing` lean: every landing check sits in the
-  agent loop, so aim for **<= ~60 minutes of pure test execution across all `landing` checks**
-  (excluding model load), with each individual `landing` test in the 5-15 minute tier. Put
-  heavy benchmarks, reasoning/thinking runs, and multi-member (`members: all`) custom checks on
-  `stage: delivery`, and combine datasets that share the same feature, member and engine
-  `config` into one test so the model is loaded once. `--dry-run` summarizes the `landing` vs
-  `delivery` check counts, estimates pure `landing` run time from the reference table below,
-  and warns when `landing` looks heavy.
+  member and settings measures (and more) takes that test's pass on the same tree.
+- **Stage placement and landing timings.** Keep `landing` lean: every landing check sits in the
+  agent loop when a task claims it, so keep individual `landing` tests in the 5-15 minute tier. Put
+  heavy benchmarks (`gpqa_diamond`, `longbench_v1`, `longbench_v2`), reasoning/thinking runs, and
+  multi-member (`members: all`) custom checks on `stage: delivery`, and combine datasets that share
+  the same feature, member and engine `config` into one test so the model is loaded once.
+  `--dry-run` summarizes the `landing` vs `delivery` check counts, estimates reference run time from
+  the table below, and warns when heavy benchmarks or thinking-mode runs sit at `stage: landing`.
 
   Reference run times below **exclude model load** (weight load + JIT cache + CUDA graph
   capture takes ~4-6 min on TEP4/DEP4 and ~8-9 min on TP4 for the ~1T-class MoE anchor; ~1-2
@@ -178,6 +175,47 @@ built), and say so in `notes`; a benchmark you start by hand runs captured too.
   - `max_batch_size` is constrained well below 16 (e.g. very long context): run time grows
     roughly inversely with batch size;
   - `members: all` multiplies both run time and model-load overhead by the member count.
+- **Complete test-configuration key reference (`accuracy` and `verification`).** Test settings are
+  split into run-wide defaults under `accuracy` and per-feature, per-test entries under
+  `verification.<feature>.<test>`.
+
+  `accuracy` keys (run-wide defaults; several also accept `{default: ..., <unit>: ...}`):
+
+  | key | meaning |
+  |---|---|
+  | `model_key` | HF model id (`org/model`) keying the references YAML row (flat or per unit) |
+  | `reference_yaml` | optional path to the references YAML (default `tests/integration/defs/accuracy/references/<dataset>.yaml`) |
+  | `discriminators` | row tags matched by `accuracy_core` (`dtype`, `quant_algo`, `kv_cache_quant_algo`, `spec_dec_algo`, `extra_acc_spec`) |
+  | `dataset_path` | optional local dataset directory passed to offline evaluation |
+  | `llm_api_options` | engine options YAML path or mapping (flat or per unit) |
+  | `max_seq_len` | engine `max_seq_len` limit for e2e tests |
+  | `max_batch_size` | global `max_batch_size` limit for e2e tests (split per attention-DP rank) |
+  | `evaluator_kwargs` | default `accuracy_core` / `trtllm-eval` protocol (`apply_chat_template`, `chat_template_kwargs`, ...) |
+  | `boot` | default `generate` prompt workload (`prompts`, `prompts_file`, `max_tokens`) |
+  | `acceptance` | speculator `acceptance` workload and floor (`min_absolute`, `measured_reference`, `floor_source`, ...) |
+  | `anchor` | `recorded` (references row) or `relative` (variant judged against its unit's score) |
+
+  `verification.<feature>.<test>` keys (per-test overrides or custom tests):
+
+  | key | meaning |
+  |---|---|
+  | `purpose` | what this test proves and what passing means (required on custom tests) |
+  | `datasets` | ordered catalog list run on one engine (`generate`, `acceptance`, and `accuracy_core` benchmarks) |
+  | `pytest` | repo-relative pytest node id(s) to run from their pytest root |
+  | `deployment` | disaggregated serving files `{config, context, generation}` served by the flow |
+  | `serve` | `true` to send `generate` prompts through `trtllm-serve` instead of in-process `LLM` |
+  | `prompt` | custom prompt for a `serve` test (overrides `accuracy.boot`) |
+  | `max_tokens` | max generated tokens for a `serve` test |
+  | `members` | member name, list of members, or `all` (runs once per member) |
+  | `devices` | per-node GPU count for a single-process module / disagg `pytest` test |
+  | `nodes` | node count for per-node gang `pytest` mode (one pytest process per node) |
+  | `stage` | `landing` (default: runs when claimed or at end of work) or `delivery` (runs after work finishes) |
+  | `timeout` | per-member / per-node timeout in seconds (default 3600; 7200 for `deployment`) |
+  | `env` | extra environment variables for this test |
+  | `enabled` | `false` to drop a flow-derived test; `true` to enable `serve` / `serve_one_rank` |
+  | `config` | per-test LLM-API options laid over the feature's options (`max_seq_len`, `enable_chunked_prefill`, ...) |
+  | `evaluator_kwargs` | per-test protocol laid over `accuracy.evaluator_kwargs` |
+  | `extra_checks` | post-dataset assertion function names (`f(result)`) in target `extra_checks.py` or shared `_extra_checks.py` |
 - **The catalog.** `generate` (the boot prompts), `acceptance` (a speculator's acceptance length),
   and the `accuracy_core` benchmarks by their references file: `gsm8k`, `mmlu`,
   `gpqa_diamond`, `mmmu`, `cnn_dailymail`, `json_mode_eval`, `longbench_v1`, `longbench_v2`,

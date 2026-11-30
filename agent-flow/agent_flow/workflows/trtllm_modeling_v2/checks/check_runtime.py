@@ -24,9 +24,6 @@ MODELING_V2_ENV = "TRTLLM_MODELING_V2"
 MODE_REQUIRE = "require"
 
 
-MODE_OFF = "off"
-
-
 #: Turns on each target's first-forward step-contract check
 #: (each target's ``_check_step_contract``, which calls its ``step_args``):
 #: a renamed metadata field then fails the gate loudly instead of computing a
@@ -131,7 +128,6 @@ __all__ = [
     "in_tree",
     "BOOT_TIMEOUT_S",
     "MODELING_V2_ENV",
-    "MODE_OFF",
     "MODE_REQUIRE",
     "RANK_HOOK_DIR",
     "RUN_TRITON_CACHE_DIRNAME",

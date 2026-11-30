@@ -22,8 +22,8 @@ from agent_flow.workflows.trtllm_modeling_v2.checks import acceptance as accepta
 from agent_flow.workflows.trtllm_modeling_v2.checks import (
     check_config,
     delivery,
-    disagg,
     gate_cli,
+    pytest_node,
     test_results,
 )
 from agent_flow.workflows.trtllm_modeling_v2.checks import serve as sg
@@ -106,44 +106,6 @@ def test_a_cancelled_gate_has_no_verdict_and_is_not_queued_again_at_once(tmp_pat
     assert runs == [1]
 
 
-def test_normalization_preserves_source_skip_template_order_and_image_requests(tmp_path):
-    data = tmp_path / "data.jsonl"
-    data.write_text(
-        "\n".join(
-            json.dumps(r)
-            for r in [
-                {"q": "skip", "tag": "x"},
-                {},
-                {"q": "first", "tag": "a"},
-                {"q": "second", "tag": "b"},
-            ]
-        )
-    )
-    image = {
-        "id": "image",
-        "prompt": "look",
-        "images": ["/local/image.png"],
-        "render": "raw",
-        "max_tokens": 3,
-    }
-    spec = {
-        "requests": [image],
-        "dataset": {
-            "source": str(data),
-            "text_field": "q",
-            "skip": 1,
-            "num": 2,
-            "template": "{tag}: {text}",
-        },
-    }
-    requests = workload_io.normalize_requests(spec)
-    assert requests[0] == image
-    assert [r["prompt"] for r in requests[1:]] == ["a: first", "b: second"]
-    spec["dataset"]["skip"] = 99
-    with pytest.raises(workload_io.DatasetError, match="no usable prompts"):
-        workload_io.normalize_requests(spec)
-
-
 def test_the_gate_reads_the_driver_and_names_the_member(tmp_path):
     options = tmp_path / "core.llm_api.yaml"
     options.write_text("kv_cache_config: {free_gpu_memory_fraction: 0.6}\n", encoding="utf-8")
@@ -210,14 +172,17 @@ def test_every_node_must_have_a_fresh_successful_report(tmp_path, second, code, 
             paths[1].write_text(second)
         return CommandResult(returncode=code)
 
-    result = disagg.run_disagg_gate(
+    result = pytest_node.run_node(
         RunEnvironment(kind="session_spool", python="python3"),
+        name="disagg",
+        node=NODE,
         task_data={"trtllm_repo_path": str(tmp_path)},
         workdir=work,
+        timeout=60,
         runner=runner,
+        nodes=2,
         unit="disagg",
         member="dep4",
-        spec=disagg.DisaggSpec(test=NODE, devices=4, nodes=2),
     )
     assert result.passed == expected
     if expected:
@@ -229,14 +194,16 @@ def test_nonzero_single_node_exit_cannot_pass_from_a_successful_xml(tmp_path):
         (tmp_path / "disagg.disagg.dep4.run.xml").write_text(PASS)
         return CommandResult(returncode=9)
 
-    result = disagg.run_disagg_gate(
+    result = pytest_node.run_node(
         RunEnvironment(kind="local", python="python3"),
+        name="disagg",
+        node=NODE,
         task_data={"trtllm_repo_path": str(tmp_path)},
         workdir=tmp_path,
+        timeout=60,
         runner=runner,
         unit="disagg",
         member="dep4",
-        spec=disagg.DisaggSpec(test=NODE),
     )
     assert not result.passed and "exited 9" in result.detail
 
@@ -354,6 +321,64 @@ def test_the_ci_accuracy_test_is_the_generated_e2e_test_and_test_db_is_read_by_p
     (db / "l0_x.yml").write_text("  - accuracy/modeling_v2/gpt\n", encoding="utf-8")
     checks = {c.name: c.passed for c in delivery.check_test_registration(tmp_path, accuracy_test)}
     assert checks == {"tests:accuracy-file": True, "tests:test-db": False}
+
+
+def test_e2e_registration_rejects_whole_file_past_two_cases_and_reports_stages(tmp_path):
+    accuracy_test = "modeling_v2/qwen/qwen3__sm_103__default/test_e2e.py"
+    test_file = tmp_path / delivery.ACCURACY_TESTS_DIR / accuracy_test
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text("# generated e2e test\n", encoding="utf-8")
+    (test_file.parent / "e2e_cases.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "version": 1,
+                "model_dir": "${LLM_MODELS_ROOT}/m",
+                "cases": [{"id": f"c{i}"} for i in range(4)],
+            }
+        ),
+        encoding="utf-8",
+    )
+    db = tmp_path / delivery.TEST_DB_DIR
+    db.mkdir(parents=True)
+    # Whole-file registration is rejected when e2e_cases.yaml has > 2 cases.
+    (db / "l0_gb300.yml").write_text(
+        yaml.safe_dump(
+            [
+                {
+                    "condition": {"terms": {"stage": "pre_merge"}},
+                    "tests": [f"accuracy/{accuracy_test}"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    failed = {c.name: c for c in delivery.check_test_registration(tmp_path, accuracy_test)}
+    assert not failed["tests:test-db"].passed
+    assert "4 cases in e2e_cases.yaml" in failed["tests:test-db"].detail
+
+    # Individual case IDs tiered across pre_merge and post_merge pass and report stage breakdown.
+    (db / "l0_gb300.yml").write_text(
+        yaml.safe_dump(
+            [
+                {
+                    "condition": {"terms": {"stage": "pre_merge"}},
+                    "tests": [f"accuracy/{accuracy_test}::TestQ::test_e2e[c0]"],
+                },
+                {
+                    "condition": {"terms": {"stage": "post_merge"}},
+                    "tests": [
+                        f"accuracy/{accuracy_test}::TestQ::test_e2e[c1]",
+                        f"accuracy/{accuracy_test}::TestQ::test_e2e[c2]",
+                    ],
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    passed = {c.name: c for c in delivery.check_test_registration(tmp_path, accuracy_test)}
+    assert passed["tests:test-db"].passed
+    assert "pre_merge: 1" in passed["tests:test-db"].detail
+    assert "post_merge: 2" in passed["tests:test-db"].detail
 
 
 @pytest.mark.skipif(

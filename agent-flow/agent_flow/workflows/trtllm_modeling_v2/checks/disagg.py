@@ -3,17 +3,16 @@
 
 """The disagg gate: a benchmark scored across the hop of disaggregated serving.
 
-``accuracy.disagg`` states one of two forms. **A deployment**: the tree's three files
-(``config`` for ``trtllm-serve disaggregated -c``, the ``context`` and ``generation`` servers'
-``--config``). The flow serves it, reading only each side's ``num_instances`` and a server's
-``tensor_parallel_size`` x ``pipeline_parallel_size`` (:func:`plan_layout`), and holds the
-unit's benchmark, run through the proxy (``harness/disagg_driver.py``) under the unit's
-``accuracy.evaluator_kwargs``, to its statistical floor (``checks/eval_score.py``).
+A test under ``verification.disagg`` states **a deployment** (``deployment``): the tree's
+three files (``config`` for ``trtllm-serve disaggregated -c``, the ``context`` and
+``generation`` servers' ``--config``). The flow serves it, reading only each side's
+``num_instances`` and a server's ``tensor_parallel_size`` x ``pipeline_parallel_size``
+(:func:`plan_layout`), and holds the test's benchmark, run through the proxy
+(``harness/disagg_driver.py``) under its ``evaluator_kwargs``, to the threshold ``accuracy_core``
+holds the same references row to (``checks/eval_score.py``).
 
-**A test** (``test``): a pytest the run writes beside the tree's own, run from the tree's
-pytest root; with ``nodes > 1`` one process per node of one allocation
-(``MV2FLOW_JOB_NODE_RANK/HOSTS/NODES``), and every node's report must pass. A test that
-skipped, or a node id that selects nothing, fails it.
+A ``pytest`` test under ``verification.disagg`` is not this gate's: it runs as any other
+pytest test of the spec (``checks/user_tests.py``).
 """
 
 from __future__ import annotations
@@ -29,26 +28,24 @@ import yaml
 from ..infra.compute import steps
 from ..infra.compute.commands import ended_early
 from ..infra.compute.environment import LLMAPI_LAUNCH, RunEnvironment
-from ..spec.task_schema import (
-    ACCURACY_FIELD,
-    DISAGG_FILES,
-    DISAGG_SIDES,
-    gpus_per_node,
-    parse_parallel_segment,
+from ..spec.task_schema import ACCURACY_FIELD, DISAGG_SIDES, gpus_per_node
+from ..spec.verification import (
+    BENCHMARKS,
+    DEFAULT_DISAGG_TIMEOUT_S,
+    DEPLOYMENT_FILES,
+    RUN_DISAGG,
+    RUN_PYTEST,
+    Test,
 )
-from ..spec.verification import RUN_DISAGG, RUN_PYTEST, Test
-from . import check_config, pytest_node
+from . import check_config
 from .check_runtime import MODE_REQUIRE, ShellRunner, default_shell_runner, gate_workdir, with_mode
-from .eval_score import eval_arguments, judge_score
+from .eval_score import eval_arguments, hypothesis_threshold, judge_score
 from .harness import disagg_driver, workload_io
-from .pytest_node import ARTIFACTS_ENV, PYTEST_ROOT_MARKERS, pytest_root
 from .verdict import GateResult, inspect_tree, lost_session, verdict_factory
 
 GATE_NAME = "disagg"
 #: Seconds the test may take: two engines to start and a benchmark to score.
-DEFAULT_TIMEOUT_S = 7200
-#: What a passing report says the tests did.
-PASSED_AS = "passed through the disaggregated hop"
+DEFAULT_TIMEOUT_S = DEFAULT_DISAGG_TIMEOUT_S
 #: The client of a deployment, run under the measured tree's interpreter.
 DISAGG_DRIVER = Path(__file__).resolve().parent / "harness" / "disagg_driver.py"
 #: A side's role in its servers' names, and as ``trtllm-serve --server_role`` takes it.
@@ -110,29 +107,17 @@ def plan_layout(
 
 @dataclass(frozen=True)
 class DisaggSpec:
-    """``accuracy.disagg``: the deployment the flow serves, or the test that proves the hop."""
+    """A stated deployment (``verification.disagg.<test>.deployment``), which the flow serves."""
 
-    #: Repository-relative node id, e.g. ``tests/.../test_disaggregated_serving.py::TestX::test_y``.
-    test: str = ""
-    #: The stated deployment: its context side, then its generation side. Empty with a test.
+    #: The stated deployment: its context side, then its generation side.
     sides: tuple[Side, ...] = ()
     #: The stated deployment's file for ``trtllm-serve disaggregated -c``.
     config: str = ""
-    #: Devices the test starts its engines on, per node (:meth:`device_count`).
-    devices: int | None = None
     timeout: int = DEFAULT_TIMEOUT_S
-    #: Environment the servers or the test run under.
+    #: Environment the servers run under.
     env: Mapping[str, str] | None = None
     #: The devices one node of the run holds (``task_schema.gpus_per_node``); None unknown.
     node_gpus: int | None = None
-    #: Nodes running one native pytest process each; devices is per node.
-    nodes: int = 1
-    #: Explicit refinements run in separate jobs, each with its own timeout and node reports.
-    tests: tuple[str, ...] = ()
-
-    def __post_init__(self) -> None:
-        if self.nodes < 1:
-            raise ValueError("disagg nodes must be positive")
 
     @classmethod
     def from_deployment(
@@ -144,7 +129,7 @@ class DisaggSpec:
         node_gpus: int | None = None,
     ) -> "DisaggSpec | None":
         """Build a stated-deployment ``DisaggSpec`` from ``{config, context, generation}``."""
-        config, *files = (deployment.get(key) for key in DISAGG_FILES)
+        config, *files = (deployment.get(key) for key in DEPLOYMENT_FILES)
         if not config or not all(files):
             return None
         fleets = check_config.load_llm_api_options(config)
@@ -175,11 +160,6 @@ class DisaggSpec:
             node_gpus=gpus_per_node(task_data),
         )
 
-    @property
-    def served(self) -> bool:
-        """Whether the spec states the deployment, which the flow serves itself."""
-        return bool(self.sides)
-
     def servers(self) -> list[tuple[str, int]]:
         """Each server of the stated deployment, context first: its name and ranks."""
         return [(f"{s.role}{i}", s.ranks) for s in self.sides for i in range(s.instances)]
@@ -189,24 +169,12 @@ class DisaggSpec:
         return plan_layout(self.servers(), self.node_gpus)
 
     def job_nodes(self) -> int:
-        """The nodes the gate's job holds: the deployment's, or the test's."""
-        return self.placement()[0] if self.served else self.nodes
+        """The nodes the gate's job holds: the deployment's."""
+        return self.placement()[0]
 
-    def device_count(self, member: str | None) -> int | None:
-        """The devices the gate's job asks one node for (``None``: whole nodes).
-
-        A deployment on one node: a device a rank. A test: declared, else two engines at
-        ``member``'s width on one node, one engine a node across nodes, at most a node's.
-        """
-        if self.served:
-            return sum(ranks for _, ranks in self.servers()) if self.job_nodes() == 1 else None
-        if self.devices:
-            return self.devices
-        width = parse_parallel_segment(member)[1] if member else None
-        if not width:
-            return None
-        count = width if self.nodes > 1 else 2 * width
-        return min(count, self.node_gpus) if self.node_gpus else count
+    def device_count(self) -> int | None:
+        """The devices the gate's job asks one node for, a device a rank (``None``: whole nodes)."""
+        return sum(ranks for _, ranks in self.servers()) if self.job_nodes() == 1 else None
 
 
 def job_span(task_data: Mapping[str, Any], test: Test, engine_nodes: int) -> tuple[int, bool]:
@@ -223,20 +191,6 @@ def job_span(task_data: Mapping[str, Any], test: Test, engine_nodes: int) -> tup
     if test.runner == RUN_PYTEST and test.gang_nodes > 1:
         return test.gang_nodes, False
     return engine_nodes, engine_nodes > 1
-
-
-def disagg_command(
-    environment: RunEnvironment, repo: str | Path, spec: DisaggSpec, report: Path
-) -> str:
-    """``spec.test`` under the tree's interpreter, from its pytest root, with a JUnit report."""
-    return pytest_node.node_command(
-        environment, repo, spec.test, report, env=spec.env, nodes=spec.nodes
-    )
-
-
-def judge_report(report: Path) -> tuple[bool, str]:
-    """Whether every test the JUnit ``report`` holds passed, and what it says."""
-    return pytest_node.judge_report(report, PASSED_AS)
 
 
 # ------------------------------------------------------------ a stated deployment
@@ -258,11 +212,11 @@ def run_served_gate(
     The job's script starts each server as one world (a step across nodes, an engine's own
     launch on one), then the client (``steps.servers_script``).
     """
-    from .accuracy import reference_discriminators, resolve_model_key, resolve_reference
+    from .accuracy import DEFAULT_BENCHMARK, lookup_reference_row
 
     _verdict = verdict_factory(inspect_tree(task_data))
     accuracy = dict(task_data.get(ACCURACY_FIELD) or {})
-    benchmark = str(test.benchmarks[0] if test and test.benchmarks else "gsm8k")
+    benchmark = str(test.benchmarks[0] if test and test.benchmarks else DEFAULT_BENCHMARK)
     protocol = {
         **dict(accuracy.get("evaluator_kwargs") or {}),
         **dict((test.evaluator_kwargs if test else None) or {}),
@@ -271,14 +225,8 @@ def run_served_gate(
     gate_name = test.gate if test is not None else GATE_NAME
     common: dict[str, Any] = dict(name=gate_name, member=member)
     try:  # before any load
-        discriminators = reference_discriminators(task_data, unit) if unit else None
-        reference = resolve_reference(
-            task_data,
-            model_key=resolve_model_key(task_data, unit),
-            discriminators=discriminators,
-            unit=unit,
-            benchmark=benchmark,
-        )
+        row = lookup_reference_row(task_data, unit, benchmark)
+        reference = row.score
         nodes, layout = spec.placement()
     except (KeyError, OSError, TypeError, ValueError) as exc:
         return _verdict(passed=False, detail=f"nothing was loaded: {exc}", **common)
@@ -341,7 +289,10 @@ def run_served_gate(
     if result.returncode != 0:
         return _verdict(passed=False, detail=f"{served}; {benchmark} through it: {why}", **ran)
     said = f"{served}; {benchmark} through the proxy measured"
-    judged = judge_score(benchmark, reference, combined, evaluator_kwargs=protocol, said=said)
+    threshold = hypothesis_threshold(
+        task_data["trtllm_repo_path"], BENCHMARKS.get(benchmark, ""), reference, row=row.entry
+    )
+    judged = judge_score(combined, threshold, benchmark=benchmark, said=said)
     return _verdict(**judged, **ran)
 
 
@@ -356,7 +307,7 @@ def run_disagg_gate(
     spec: DisaggSpec | None = None,
     test: Test | None = None,
 ) -> GateResult:
-    """Score a benchmark across the hop: the stated deployment, or the tree's own test."""
+    """Score a benchmark across the hop of the stated deployment."""
     _verdict = verdict_factory(inspect_tree(task_data))
     spec = spec or (DisaggSpec.from_test(test, task_data) if test is not None else None)
     environment = replace(environment, nodes=1)  # the gate places its own servers
@@ -369,61 +320,23 @@ def run_disagg_gate(
             detail="no disaggregated deployment stated: declare `deployment: {config, context, "
             "generation}` or a `pytest:` test under `verification.disagg`",
         )
-    if spec.served:
-        return run_served_gate(
-            environment,
-            spec,
-            task_data=task_data,
-            workdir=workdir,
-            runner=runner,
-            unit=unit,
-            member=member,
-            test=test,
-        )
-    if spec.tests:
-        parts = []
-        for index, test in enumerate(spec.tests):
-            part = run_disagg_gate(
-                environment,
-                task_data=task_data,
-                workdir=workdir,
-                runner=runner,
-                unit=f"{unit or 'unit'}.part{index}",
-                member=member,
-                spec=replace(spec, test=test, tests=()),
-            )
-            parts.append(part)
-            if not part.passed:
-                break
-        return pytest_node.combine(parts, len(spec.tests), "native jobs")
-    return pytest_node.run_node(
+    return run_served_gate(
         environment,
-        name=GATE_NAME,
-        node=spec.test,
+        spec,
         task_data=task_data,
         workdir=workdir,
-        timeout=spec.timeout,
         runner=runner,
-        env=spec.env,
-        nodes=spec.nodes,
         unit=unit,
         member=member,
-        passed_as=PASSED_AS,
-        what="native disagg command",
+        test=test,
     )
 
 
 __all__ = [
-    "ARTIFACTS_ENV",
     "DEFAULT_TIMEOUT_S",
-    "PASSED_AS",
-    "PYTEST_ROOT_MARKERS",
     "GATE_NAME",
     "DisaggSpec",
-    "disagg_command",
     "job_span",
-    "judge_report",
     "plan_layout",
-    "pytest_root",
     "run_disagg_gate",
 ]
