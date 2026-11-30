@@ -1076,6 +1076,7 @@ class Gemma4MultimodalModelBase(MultimodalModelMixin, PreTrainedModel):
     supports_encoder_cache = True
     supports_multimodal_breakable_cuda_graph = True
     supports_mm_encoder_data_parallel = True
+    uses_dynamic_encoder_groups = True
     supports_vision_gpu_normalize: ClassVar[bool] = True
     lora_owner = DecoderLoraOwner(module_path="language_model")
 

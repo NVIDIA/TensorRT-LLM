@@ -717,10 +717,11 @@ class MultimodalItemScheduler:
                         encoder_inputs, transfer_local_inputs=self._transfer_encoder_inputs
                     )
                 elif self.collective:
+                    caps = getattr(getattr(self.model, "model_config", None), "extra_attrs", {})
                     outputs = self.model._forward_multimodal_encoder_items(
                         encoder_inputs,
-                        max_tokens=self.encoder_max_num_tokens,
-                        max_items=self.encoder_batch_size,
+                        max_tokens=caps.get("encoder_max_num_tokens", self.encoder_max_num_tokens),
+                        max_items=caps.get("encoder_batch_size", self.encoder_batch_size),
                     )
                 else:
                     outputs = self.model.forward_multimodal_encoder_items(encoder_inputs)

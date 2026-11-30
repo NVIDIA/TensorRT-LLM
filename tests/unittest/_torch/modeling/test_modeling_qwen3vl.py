@@ -3580,6 +3580,17 @@ def test_qwen_encoder_backend_declarations_preserve_fixed_hf_encoder() -> None:
         )
 
 
+def _qwen_per_modality_encoder(image, video):
+    def encode(params):
+        return [
+            embeds
+            for modality, embeds in (("image", image), ("video", video))
+            if any(modality in p.multimodal_data for p in params)
+        ]
+
+    return encode
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("distributes_items", [False, True])
 @pytest.mark.parametrize("model_name", ["Qwen2VLModelBase", "Exaone4_5_ForConditionalGeneration"])
@@ -3611,15 +3622,7 @@ def test_qwen2vl_forward_encodes_mixed_items_in_prompt_order(
     )
     model = object.__new__(getattr(module, model_name))
 
-    # Like the real vision encoder: one tensor per modality, images first.
-    def encode(params):
-        return [
-            embeds
-            for modality, embeds in (("image", image_rows), ("video", video_rows))
-            if any(modality in p.multimodal_data for p in params)
-        ]
-
-    model.mm_encoder = SimpleNamespace(forward=encode)
+    model.mm_encoder = SimpleNamespace(forward=_qwen_per_modality_encoder(image_rows, video_rows))
     model.llm = SimpleNamespace(
         model=SimpleNamespace(embed_tokens=None), forward=MagicMock(return_value=torch.zeros(1))
     )
@@ -3733,8 +3736,15 @@ def test_qwen2vl_inline_encoding_with_incomplete_item_layout(video_record, model
 
     model.mm_encoder = object.__new__(modeling_qwen2vl.Qwen2VisionModelBase)
     torch.nn.Module.__init__(model.mm_encoder)
-    model.mm_encoder.visual = MagicMock(side_effect=lambda pixels, grid_thw: pixels)
-    model.mm_encoder.forward = MagicMock(wraps=model.mm_encoder.forward)
+    with pytest.raises(ValueError, match="per-item output lengths"):
+        model.validate_multimodal_request_data(video)
+
+    # A custom tower without declared groups can still encode these raw inputs.
+    model.mm_encoder = torch.nn.Module()
+    model.mm_encoder.forward = MagicMock(
+        side_effect=_qwen_per_modality_encoder(image_rows, video_rows)
+    )
+    model.validate_multimodal_request_data(video)
     model._encoder_forward_context = MagicMock()
     fusion = MagicMock(return_value=(None, None))
     monkeypatch.setattr(modeling_qwen2vl, "fuse_input_embeds", fusion)
@@ -3930,33 +3940,27 @@ def test_replicated_encoder_rows_match_default(tower, attention_dp, monkeypatch)
     )
     from tensorrt_llm.mapping import Mapping
 
-    # The encoder produces one embedding per four image patches or two per eight audio frames.
+    # The encoder produces one embedding per four vision patches or two per eight audio frames.
     rng = torch.Generator().manual_seed(73)
     if tower == "qwen2_vision":
-        modality, output_length = "image", 1
-        data = {
-            "pixel_values": torch.randn(16, 12, generator=rng),
-            "image_grid_thw": torch.tensor([[1, 2, 2]] * 4),
-        }
-        parts = {
-            "pixel_values": MultimodalItemPartition(item_lengths=(4,) * 4),
-            "image_grid_thw": MultimodalItemPartition(),
-        }
+        output_length = 1
+        # Each replica receives both modalities. The tower returns one prompt-ordered tensor.
+        grids = [{f"{m}_grid_thw": [1, 2, 2]} for m in ("video", "image", "image", "video")]
+        data, *_ = _qwen_vl_item_grid_case(modeling_qwen2vl.Qwen2VisionModelBase, grids)
+        for modality, key in (("image", "pixel_values"), ("video", "pixel_values_videos")):
+            data[modality][key] = torch.randn(8, 12, generator=rng)
     else:
-        modality, output_length = "audio", 2
-        data = {"audio_features": torch.randn(4, 8, 8, generator=rng)}
-        parts = {"audio_features": MultimodalItemPartition()}
-    param = MultimodalParams(
-        multimodal_data={
-            modality: data,
+        output_length = 2
+        data = {
+            "audio": {"audio_features": torch.randn(4, 8, 8, generator=rng)},
             MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
-                [(modality, i) for i in range(4)],
+                [("audio", i) for i in range(4)],
                 [4] * 4,
                 [output_length] * 4,
-                input_partitions={modality: parts},
+                input_partitions={"audio": {"audio_features": MultimodalItemPartition.batched()}},
             ),
         }
-    )
+    param = MultimodalParams(multimodal_data=data)
     tp = 2 if attention_dp else 4
 
     def config(rank, size):
@@ -3974,17 +3978,25 @@ def test_replicated_encoder_rows_match_default(tower, attention_dp, monkeypatch)
         weight.uniform_(-0.2, 0.2, generator=rng)
     expected = baseline._run_multimodal_encoder([param])
     assert expected.shape == (4 * output_length, 16)
+    status_groups = set()
+
+    def communicator(mapping):
+        def gather_status(values, *, prefer_cpu):
+            assert prefer_cpu
+            status_groups.add(tuple(mapping.tp_group))
+            return [values] * mapping.tp_size
+
+        return SimpleNamespace(
+            tp_allgather=lambda obj: [obj] * mapping.tp_size, tp_allgather_int64=gather_status
+        )
+
+    monkeypatch.setattr(dp.Distributed, "get", communicator)
     for rank in range(tp):
+        status_groups.clear()
         model = _replicated_encoder(tower, config(rank, 1 if attention_dp else 2))
         model.load_state_dict(baseline.state_dict())
-        model._exchange_encoder_status = lambda status: [status] * tp
         if attention_dp:
             # Both attention ranks supply a full batch. They share one encoder TP pass for each owner.
-            monkeypatch.setattr(
-                dp.Distributed,
-                "get",
-                lambda _: SimpleNamespace(tp_allgather=lambda obj: [obj, obj]),
-            )
             prepared = model.prepare_multimodal_encoder_inputs([(param, i) for i in range(4)])
             with patch.object(
                 model, "encode_multimodal_inputs", wraps=model.encode_multimodal_inputs
@@ -4001,4 +4013,8 @@ def test_replicated_encoder_rows_match_default(tower, attention_dp, monkeypatch)
 
             model._allgather_encoder_dp_output = gather
             actual = model._run_multimodal_encoder([param])
+        assert status_groups == {
+            tuple(range(tp)),
+            tuple(model._encoder_parallel_layout.mapping.tp_group),
+        }
         torch.testing.assert_close(actual, expected)

@@ -98,6 +98,12 @@ non-item dimensions, dtypes, devices, or shared values require separate calls.
 A tower that needs a different layout can keep its custom builder. The runtime
 restores the embeddings to each request's prompt order.
 
+With encoder data parallelism, each replica batches its assigned items across
+requests. For item-scheduled encoding, the scheduler transfers the selected
+inputs after placement. When attention-DP ranks share an encoder TP pass,
+each owner transfers its inputs before sharing them. Both paths return the
+embeddings in scheduler order to the request owner.
+
 The item scheduler and grouped encoders use the token capacity of the startup
 encoder batch and the configured encoder item limit. For example, if the
 largest dummy image costs 12,100 patches and the budget is 16,384, only one

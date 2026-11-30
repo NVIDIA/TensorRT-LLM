@@ -1990,8 +1990,7 @@ class KvCacheCreator:
                         [p.multimodal_data for p in encoder_inputs])[0]
                     if isinstance(leaf, torch.Tensor) and leaf.is_cuda
                 ] if getattr(self._model_engine,
-                             "mm_encoder_collective_required",
-                             False) else ()
+                             "mm_encoder_collective_required", False) else ()
                 _set_mm_encoder_capacity(model, token_cap, item_cap)
                 output = _run_encoder_on_replica(model, encoder_inputs)
                 del gathered_inputs

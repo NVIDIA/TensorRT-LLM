@@ -353,7 +353,6 @@ def test_encoder_profiling_uses_full_budget_independent_of_llm_limit(
         dtype = torch.float16
         mm_encoder = object()
 
-
         def encode_multimodal_inputs(self, multimodal_params):
             assert active_inputs == multimodal_params
             count = multimodal_params[0].multimodal_data["image"]["item_count"]
@@ -436,9 +435,7 @@ def test_encoder_profiling_counts_gathered_inputs_of_shared_encoder_tp(collectiv
     pixels = torch.zeros(input_bytes // 4, device="cuda")
     creator = object.__new__(KvCacheCreator)
     creator._model_engine = SimpleNamespace(model=model, mm_encoder_collective_required=collective)
-    inputs = [
-        MultimodalParams(multimodal_data={"image": {"pixel_values": pixels}})
-    ]
+    inputs = [MultimodalParams(multimodal_data={"image": {"pixel_values": pixels}})]
     monkeypatch.setattr(MultimodalParams, "to_device", lambda self, *args, **kwargs: self)
     monkeypatch.setattr(creator, "_create_dummy_encoder_inputs", lambda: (inputs, 4, 1))
     # Free earlier tests' CUDA tensors now, so no collection runs inside the measured call.

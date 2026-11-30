@@ -1675,15 +1675,18 @@ class Qwen2VisionModelBase(nn.Module):
             embed = embed.pooler_output
         return embed
 
+    @property
+    def mm_encoder_groups(self) -> Tuple[EncoderGroup, ...]:
+        return _qwen_vision_groups(self._encode_batched)
+
     @nvtx_range("Qwen2VisionModelBase forward()")
     @torch.inference_mode()
     def forward(
             self,
             multimodal_params: List[MultimodalParams]) -> List[torch.Tensor]:
         return [
-            encode_multimodal_by_groups(
-                _qwen_vision_groups(self._encode_batched), multimodal_params,
-                self)
+            encode_multimodal_by_groups(self.mm_encoder_groups,
+                                        multimodal_params, self)
         ]
 
 
@@ -2397,9 +2400,7 @@ class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
 
     @property
     def mm_encoder_groups(self) -> Tuple[EncoderGroup, ...]:
-        if self.mm_encoder is None:
-            return ()
-        return _qwen_vision_groups(self.mm_encoder._encode_batched)
+        return getattr(self.mm_encoder, "mm_encoder_groups", ())
 
     def get_multimodal_item_partitions(
         self,
