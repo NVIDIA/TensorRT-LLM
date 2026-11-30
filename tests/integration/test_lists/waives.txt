@@ -143,7 +143,6 @@ full:VR200/test_e2e.py::test_openai_kv_cache_contamination SKIP (https://nvbugs/
 full:VR200/unittest/_torch/visual_gen/test_trtllm_serve_e2e.py::TestWanImageToVideo::test_ti2v_async_lifecycle SKIP (https://nvbugs/7045027)
 full:VR200/unittest/_torch/visual_gen/test_trtllm_serve_e2e.py::TestWanImageToVideo::test_ti2v_sync SKIP (https://nvbugs/7045027)
 full:sm100/unittest/bindings SKIP (Disable for Blackwell)
-test_doc.py::test_http_url_validity SKIP (https://nvbugs/7066122)
 test_e2e.py::test_ptp_quickstart_bert[VANILLA-BertForSequenceClassification-bert/bert-base-uncased-yelp-polarity] SKIP (bug pending, tracked in PR 17414)
 unittest/_torch/attention --ignore=unittest/_torch/attention/multi_gpu/test_gqa_kv_replica.py SKIP (https://nvbugs/7141591)
 unittest/_torch/attention/sparse/csa2/test_module.py::test_fused_native_index_q_and_graph SKIP (https://nvbugs/7039506)
