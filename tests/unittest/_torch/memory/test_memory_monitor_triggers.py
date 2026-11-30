@@ -606,11 +606,14 @@ def test_an_unwritable_report_directory_warns_once_and_never_raises(monkeypatch,
     assert mod._save("text", "startup", rank=0) is None
     assert mod._save("text", "startup", rank=0) is None
     settings.reset()
+    monkeypatch.setenv(mod.DIR_VAR, str(tmp_path))
+    assert mod._save({"bad": object()}, "periodic", rank=0) is None
+    assert not list(tmp_path.iterdir())
     blocker = tmp_path / "file"
     blocker.write_text("")
     monkeypatch.setenv(mod.DIR_VAR, str(blocker / "sub"))
     assert mod._save("text", "startup", rank=0) is None
-    assert len(warnings) == 2 and all("cannot be written to" in w for w in warnings)
+    assert len(warnings) == 3 and all("cannot be written to" in w for w in warnings)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")

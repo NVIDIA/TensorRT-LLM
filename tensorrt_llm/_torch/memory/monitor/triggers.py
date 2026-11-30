@@ -91,7 +91,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass
-from typing import Iterator
+from typing import Iterator, Literal, overload
 
 import torch
 
@@ -131,6 +131,8 @@ __all__ = [
     "notify_error",
     "release_oom_reporter",
     "report_now",
+    "report_log_message",
+    "unavailable_report",
     "suspend_reporting",
     "uninstall_oom_reporter",
 ]
@@ -301,11 +303,47 @@ def _check_settings(world_size: int | None) -> None:
 
 
 def unavailable_report(rank: int | None, reason: str) -> dict:
+    """Return the unavailable rank and its diagnostic reason as an on-demand record."""
     return {"tag": "on_demand", "rank": rank, "status": "unavailable", "reason": reason}
 
 
 def report_log_message(report: dict | str) -> str:
+    """Format a structured report as one JSON line or preserve a text OOM report."""
     return json.dumps(report, separators=(",", ":")) if isinstance(report, dict) else report
+
+
+@overload
+def report_now(
+    tag: Literal["on_demand", "periodic", "startup_complete"],
+    rank: int | None = None,
+    *,
+    headline: str = "",
+    record_baseline: bool = False,
+    suggestion: str = "",
+    advise: bool = True,
+    startup_steps: bool = False,
+    force: bool = False,
+    device_index: int | None = None,
+    save: bool = True,
+    startup_oom: bool = False,
+) -> dict | None: ...
+
+
+@overload
+def report_now(
+    tag: str,
+    rank: int | None = None,
+    *,
+    headline: str = "",
+    record_baseline: bool = False,
+    suggestion: str = "",
+    advise: bool = True,
+    startup_steps: bool = False,
+    force: bool = False,
+    device_index: int | None = None,
+    save: bool = True,
+    startup_oom: bool = False,
+) -> dict | str | None: ...
 
 
 def report_now(
@@ -399,13 +437,14 @@ def _save(text: str | dict, tag: str, rank: int | None) -> str | None:
     extension = "jsonl" if isinstance(text, dict) else "log"
     path = os.path.join(directory, f"{prefix}{stamp}_{safe_tag}.{extension}")
     try:
+        payload = report_log_message(text) + "\n"
         os.makedirs(directory, mode=0o700, exist_ok=True)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as handle:
-            handle.write(report_log_message(text) + "\n")
+            handle.write(payload)
         if safe_tag == _PERIODIC_TAG:
             _prune_periodic(os.path.join(directory, prefix), path)
-    except (OSError, ValueError) as exc:
+    except (OSError, TypeError, ValueError) as exc:
         # ValueError: a path with a NUL byte.
         logger.warning_once(
             f"memory monitor: {DIR_VAR}={directory!r} cannot be written to "
@@ -716,7 +755,12 @@ class _PeriodicReporter:
         while not self._stop.wait(self._interval):
             report = report_now(tag="periodic", rank=self._rank, device_index=self._device)
             if report is not None:
-                logger.info(report_log_message(report))
+                try:
+                    message = report_log_message(report)
+                except (TypeError, ValueError) as exc:
+                    logger.warning(f"memory monitor: could not serialize periodic report ({exc})")
+                    continue
+                logger.info(message)
 
     def stop(self) -> None:
         self._stop.set()

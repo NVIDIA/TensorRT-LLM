@@ -73,6 +73,7 @@ __all__ = [
     "residual_breakdown",
     "begin_stage",
     "StageSample",
+    "StartupReport",
     "advice_for_stage",
     "baseline",
     "clear",
@@ -355,11 +356,28 @@ def clear() -> None:
     _sizing = False
 
 
-def render_stage_lines() -> list[str]:
+@dataclass(frozen=True)
+class StartupReport:
+    """Startup metadata retained by a single GPU memory capture."""
+
+    plan: MemoryPlan | None
+    steps: tuple[StageSample, ...] | None
+    failed: StageSample | None
+
+    @classmethod
+    def capture(cls, include_steps: bool, include_failed: bool = True) -> StartupReport:
+        return cls(
+            memory_plan(),
+            stages() if include_steps else None,
+            failed_stage() if include_failed else None,
+        )
+
+
+def render_stage_lines(steps: tuple[StageSample, ...], failed: StageSample | None) -> list[str]:
     """Memory taken by each startup step, and the step that failed, if any."""
-    if not _stages and _failed is None:
+    if not steps and failed is None:
         return []
-    per_process = bool(_stages) and all(s.process_taken is not None for s in _stages)
+    per_process = bool(steps) and all(s.process_taken is not None for s in steps)
     if per_process:
         out = ["  Memory taken by each startup step (this process):"]
     else:
@@ -367,19 +385,19 @@ def render_stage_lines() -> list[str]:
             "  Memory taken by each startup step (device-wide; another process "
             "freeing or taking memory distorts these):"
         ]
-    for sample in _stages:
+    for sample in steps:
         taken = sample.process_taken if per_process else sample.device_taken
         # Value first: step names vary too much in length to align after them.
         out.append(f"    {signed_gib(taken, 8)} GiB  {sample.name}")
-    if _failed is not None:
+    if failed is not None:
         taken = (
-            f"; this process took {signed_gib(_failed.process_taken)} GiB in it before failing"
-            if _failed.process_taken is not None
+            f"; this process took {signed_gib(failed.process_taken)} GiB in it before failing"
+            if failed.process_taken is not None
             else ""
         )
         out.append(
-            f"      FAILED      {_failed.name} "
-            f"(free device memory before it: {_failed.free_before / GIB:.2f} GiB{taken})"
+            f"      FAILED      {failed.name} "
+            f"(free device memory before it: {failed.free_before / GIB:.2f} GiB{taken})"
         )
     return out
 
@@ -390,7 +408,7 @@ _PLAN_TOLERANCE = 256 << 20
 
 
 def render_plan_lines(
-    device_used: int, kv_capacity: int | None, reusable: int | None = None
+    plan: MemoryPlan | None, device_used: int, kv_capacity: int | None, reusable: int | None = None
 ) -> list[str]:
     """Compare device usage now against the plan KV cache sizing made.
 
@@ -398,21 +416,21 @@ def render_plan_lines(
     Sizing measured after emptying that cache, and the workload can reuse it,
     so it is not counted against the plan.
     """
-    if _plan is None:
+    if plan is None:
         return []
     out = []
-    planned = _plan.non_kv_peak + (kv_capacity or 0)
+    planned = plan.non_kv_peak + (kv_capacity or 0)
     in_use = device_used - (reusable or 0)
     over = in_use - planned
     kv = f" + KV cache {kv_capacity / GIB:.2f} GiB" if kv_capacity else ""
     cache = f", excluding {reusable / GIB:.2f} GiB of free PyTorch cache" if reusable else ""
     out.append(
-        f"  Startup plan: peak outside the KV cache {_plan.non_kv_peak / GIB:.2f} GiB{kv} "
+        f"  Startup plan: peak outside the KV cache {plan.non_kv_peak / GIB:.2f} GiB{kv} "
         f"= {planned / GIB:.2f} GiB; device now {in_use / GIB:.2f} GiB{cache} ({signed_gib(over)})."
     )
-    if _plan.activation is not None:
+    if plan.activation is not None:
         out.append(
-            f"    of which the profiled forward pass allocated {_plan.activation / GIB:.2f} GiB "
+            f"    of which the profiled forward pass allocated {plan.activation / GIB:.2f} GiB "
             "in PyTorch."
         )
     if over > _PLAN_TOLERANCE:

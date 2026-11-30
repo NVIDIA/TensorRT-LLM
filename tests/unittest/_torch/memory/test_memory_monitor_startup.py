@@ -21,6 +21,7 @@ that could drift from them.
 
 import sys
 import types
+from dataclasses import replace
 
 import pytest
 import torch
@@ -56,7 +57,13 @@ def _frame(free=150 * GIB, kv=16 * GIB):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the executor monitor reads the device")
 def test_executor_memory_monitor_feeds_the_report(monkeypatch):
     from tensorrt_llm._torch.memory.monitor import tagging, triggers
-    from tensorrt_llm._torch.memory.monitor.capture import _advice, capture, structured_report
+    from tensorrt_llm._torch.memory.monitor.capture import (
+        _advice,
+        capture,
+        render_capture,
+        structured_report,
+    )
+    from tensorrt_llm._torch.memory.monitor.pools import PoolUsage
     from tensorrt_llm._torch.memory.monitor.summary import Group
     from tensorrt_llm._torch.pyexecutor.py_executor_creator import _ExecutorMemoryMonitor
     from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
@@ -87,6 +94,7 @@ def test_executor_memory_monitor_feeds_the_report(monkeypatch):
     startup.record_memory_plan(7 * GIB, GIB)
     snapshot = capture(tag="startup_complete", startup_steps=True)
     before = structured_report(snapshot)
+    original_text = render_capture(snapshot)
     assert before["startup_plan"]["non_kv_peak"] == 7 * GIB
     assert before["startup_steps"][0]["stage"] == "sampler"
     assert before["startup_tagging_supported"]
@@ -97,6 +105,25 @@ def test_executor_memory_monitor_feeds_the_report(monkeypatch):
     startup.record_memory_plan(3 * GIB, None)
     startup.record_stage("replacement", GIB, 0)
     assert structured_report(snapshot) == before
+    assert render_capture(snapshot) == original_text
+
+    with monkeypatch.context() as patch:
+        source = sys.modules[capture.__module__]
+        patch.setattr(source, "read_device", lambda _: DeviceReading(80 * GIB, GIB))
+        for released_bytes in (0, GIB):
+            pool = PoolUsage((1, 0), "mempool", "model", released_bytes, 0, released=True)
+            reading = TorchReading(None, 0, (pool,))
+            patch.setattr(source, "read_torch", lambda *_: reading)
+            scene = capture(tag="on_demand", force=True)
+            report = structured_report(scene)
+            assert report["process_used_bytes"] is None and report["accounted_bytes_is_upper_bound"]
+            assert report["residual_is_upper_bound"] and report["startup_steps"] is None
+            assert (report["startup_plan"] is None) == bool(released_bytes)
+            assert ("Startup plan:" in render_capture(scene)) == (released_bytes == 0)
+
+    scene = replace(snapshot, unattributed_sites={"site": GIB})
+    structured_report(scene)["unattributed_sites"].clear()
+    assert scene.unattributed_sites == {"site": GIB}
 
     # A failed step is recorded.
     startup.clear()
@@ -122,9 +149,14 @@ def test_executor_memory_monitor_feeds_the_report(monkeypatch):
                 "Executor creation failed due to insufficient GPU memory."
             ) from torch.OutOfMemoryError("CUDA out of memory")
     text = texts[0]
+    assert isinstance(text, str)
     assert "STARTUP FAILED while creating: KV cache" in text
     assert "Suggestion: reduce the fraction." in text
     assert "FAILED      KV cache (free device memory before it: 3.00 GiB)" in text
+    with pytest.raises(ValueError), tagging.startup_window():
+        startup.record_failed_stage("sampler", GIB)
+        raise ValueError("invalid sampler")
+    assert texts[-1]["tag"] == "startup_failed" and texts[-1]["failed_stage"]["stage"] == "sampler"
 
 
 @pytest.mark.cpu_only
@@ -344,7 +376,7 @@ def test_failed_step_gets_its_advice_only_for_an_out_of_memory_failure(monkeypat
     failed = startup.failed_stage()
     assert (failed.process_taken, failed.residual_taken) == (3 * GIB, GIB)
     assert "this process took +3.00 GiB in it before failing" in "\n".join(
-        startup.render_stage_lines()
+        startup.render_stage_lines(startup.stages(), startup.failed_stage())
     )
 
     calls = []

@@ -23,9 +23,11 @@ from __future__ import annotations
 
 import os
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 
 import torch
+
+from tensorrt_llm.logger import logger
 
 from . import settings, startup
 from .capability import NVML_UNAVAILABLE, Capability, nvml_process_usage, probe_capability
@@ -39,7 +41,14 @@ from .schema import Basis, Category, Entry, Group, Placement, Source
 from .summary import GroupTotals, group_totals
 from .tagging import get_frozen_map, live_attribution
 
-__all__ = ["MonitorCapture", "capture", "read_device", "read_torch", "render_capture"]
+__all__ = [
+    "MonitorCapture",
+    "capture",
+    "read_device",
+    "read_torch",
+    "render_capture",
+    "structured_report",
+]
 
 
 @dataclass(frozen=True)
@@ -55,8 +64,9 @@ class MonitorCapture:
     timestamp_ns: int
     totals: GroupTotals
     startup_tagging_supported: bool
-    startup_plan: startup.MemoryPlan | None = None
-    failed_stage: startup.StageSample | None = None
+    startup_report: startup.StartupReport = field(
+        default_factory=lambda: startup.StartupReport(None, None, None)
+    )
     checks: tuple[CheckResult, ...] = ()
     #: One line saying what happened, shown above the summary (e.g. the
     #: failed allocation on OOM).
@@ -65,11 +75,8 @@ class MonitorCapture:
     baseline: dict[Group, int | None] | None = None
     #: Advice that overrides the summary's own, when the cause is known.
     suggestion: str = ""
-    #: Whether the summary may give tuning advice; off for a failure that
-    #: is not about memory.
-    advise: bool = True
-    #: None when the report did not request startup steps.
-    startup_steps: tuple[startup.StageSample, ...] | None = None
+    #: The executor's tuning suggestions at capture time.
+    advice: dict[Group, str] = field(default_factory=dict)
     #: Untagged PyTorch memory by allocating code; empty unless stack
     #: recording (``TLLM_MEM_MONITOR_STACKS=1``) is on.
     unattributed_sites: dict[str, int] | None = None
@@ -263,6 +270,12 @@ def capture(
         by_tag, sites = live_attribution(tag_map, segments)
         pool_rows: dict[str, list[dict]] = {}
         entries = collect_all(pool_rows=pool_rows) + _tag_entries(by_tag)
+    if (
+        tag in ("startup_complete", "startup_failed")
+        and tag_map.supported
+        and not any(size for label, size in by_tag.items() if label != UNTAGGED)
+    ):
+        logger.warning("memory monitor: startup attributed no bytes")
     checks = _run_checks(by_tag, torch_reading.live, pool_rows)
 
     frame = build_frame(read_device(device_index), torch_reading, entries)
@@ -283,14 +296,12 @@ def capture(
         timestamp_ns=timestamp_ns,
         totals=totals,
         startup_tagging_supported=tag_map.supported,
-        startup_plan=startup.memory_plan(),
-        failed_stage=startup.failed_stage() if tag == "startup_failed" else None,
+        startup_report=startup.StartupReport.capture(startup_steps, tag == "startup_failed"),
         checks=checks,
         headline=headline,
         baseline=baseline,
         suggestion=suggestion,
-        advise=advise,
-        startup_steps=startup.stages() if startup_steps else None,
+        advice=_advice() if advise else {},
         unattributed_sites=sites or None,
     )
 
@@ -300,10 +311,7 @@ def structured_report(snapshot: MonitorCapture) -> dict:
     frame = snapshot.frame
     totals = snapshot.totals
     device = frame.device
-    plan = snapshot.startup_plan
-    released = any(e.released for e in frame.entries) or any(
-        pool.released for pool in frame.torch.pools or ()
-    )
+    context = snapshot.startup_report
     return {
         "timestamp_ns": snapshot.timestamp_ns,
         "tag": snapshot.tag,
@@ -317,6 +325,8 @@ def structured_report(snapshot: MonitorCapture) -> dict:
         "process_missing_reason": device.process_missing_reason
         if device.process_used is None
         else None,
+        "residual_is_negative": frame.residual_is_negative,
+        "residual_is_upper_bound": frame.residual_is_upper_bound,
         "accounted_bytes": totals.process_total,
         "accounted_bytes_is_upper_bound": totals.process_total_is_upper_bound,
         "groups": {group.name.lower(): size for group, size in totals.sizes.items()},
@@ -340,12 +350,16 @@ def structured_report(snapshot: MonitorCapture) -> dict:
         "startup_tagging_supported": snapshot.startup_tagging_supported,
         "checks": [asdict(check) for check in snapshot.checks],
         "capability": asdict(snapshot.capability),
-        "startup_plan": asdict(plan) if plan is not None and not released else None,
-        "startup_steps": [asdict(stage) for stage in snapshot.startup_steps or ()],
-        "failed_stage": asdict(snapshot.failed_stage)
-        if snapshot.failed_stage is not None
+        "startup_plan": asdict(context.plan)
+        if context.plan is not None and not totals.released
         else None,
-        "unattributed_sites": snapshot.unattributed_sites,
+        "startup_steps": [asdict(stage) for stage in context.steps]
+        if context.steps is not None
+        else None,
+        "failed_stage": asdict(context.failed) if context.failed is not None else None,
+        "unattributed_sites": dict(snapshot.unattributed_sites)
+        if snapshot.unattributed_sites is not None
+        else None,
         "headline": snapshot.headline,
         "suggestion": snapshot.suggestion,
     }
@@ -363,9 +377,9 @@ def render_capture(snapshot: MonitorCapture) -> str:
         checks=list(snapshot.checks),
         headline=snapshot.headline,
         baseline=snapshot.baseline,
-        advice=_advice() if snapshot.advise else {},
+        advice=snapshot.advice,
         suggestion=snapshot.suggestion,
-        startup_steps=snapshot.startup_steps is not None,
+        startup_report=snapshot.startup_report,
         totals=snapshot.totals,
         unattributed_sites=snapshot.unattributed_sites,
     )

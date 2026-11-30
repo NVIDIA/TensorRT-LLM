@@ -290,7 +290,7 @@ def test_plan_compares_against_the_kv_pools_only():
 
 
 def test_a_failure_not_about_memory_gets_no_advice():
-    from tensorrt_llm._torch.memory.monitor.capture import MonitorCapture, render_capture
+    from tensorrt_llm._torch.memory.monitor.capture import MonitorCapture, _advice, render_capture
     from tensorrt_llm._torch.memory.monitor.summary import group_totals
 
     pool = Entry(
@@ -322,7 +322,7 @@ def test_a_failure_not_about_memory_gets_no_advice():
                     rank=0,
                     device_index=0,
                     headline="STARTUP FAILED while creating: KV cache.",
-                    advise=advise,
+                    advice=_advice() if advise else {},
                 )
             )
             for advise in (True, False)

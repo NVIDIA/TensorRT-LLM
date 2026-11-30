@@ -30,6 +30,7 @@ from .capability import Capability
 from .checks import CheckResult
 from .frame import Frame, derived_entries
 from .schema import GIB, Category, Entry, Group, Placement
+from .startup import StartupReport
 from .summary import GroupTotals, group_totals, render_summary
 
 __all__ = ["render"]
@@ -75,6 +76,7 @@ def render(
     advice: dict[Group, str] | None = None,
     suggestion: str = "",
     startup_steps: bool = False,
+    startup_report: StartupReport | None = None,
     totals: GroupTotals | None = None,
     unattributed_sites: dict[str, int] | None = None,
 ) -> str:
@@ -107,6 +109,7 @@ def render(
             advice=advice,
             suggestion=suggestion,
             startup_steps=startup_steps,
+            startup_report=startup_report,
             unattributed_sites=unattributed_sites,
         )
     )

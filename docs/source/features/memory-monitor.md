@@ -168,9 +168,13 @@ component entries and checks. To preserve the exact timestamp, use a JSON
 parser that supports 64-bit integers.
 Group identifiers such as `kv_cache` and `weights` are independent of the display
 labels. All numeric memory measurements are in bytes, including pool sizes,
-startup plan and step readings, and signed changes. On a startup failure,
-`failed_stage` contains the recorded step and its readings, with `free_after`
-set to null. When no failed step was recorded, `failed_stage` is null.
+startup plan and step readings, and signed changes.
+A non-OOM `startup_failed` JSON record includes the failed step in `failed_stage`
+when available, with `free_after` set to null. Startup OOM reports use text
+(`.log` on disk). On-demand and periodic records always set `failed_stage` to null.
+`startup_steps` is null when steps were not collected and an empty list when
+collection found no steps. `residual_is_negative` flags an accounting disagreement.
+`residual_is_upper_bound` identifies an upper-bound residual.
 Missing measurements are null or absent; zero is a measured value.
 When NVML cannot measure this process, `process_used_bytes` is null and
 `accounted_bytes_is_upper_bound` identifies the device-wide fallback.

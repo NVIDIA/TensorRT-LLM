@@ -66,6 +66,17 @@ class TestPeriodic:
         monkeypatch.setattr(triggers, "MIN_PERIODIC_INTERVAL_S", 0.01)
         monkeypatch.setattr(triggers, "_attached", True)
         monkeypatch.setenv(triggers.DIR_VAR, str(tmp_path))
+        report_now = triggers.report_now
+        first_tick = True
+
+        def periodic_report(**kwargs):
+            nonlocal first_tick
+            if first_tick:
+                first_tick = False
+                return {"bad": object()}
+            return report_now(**kwargs)
+
+        monkeypatch.setattr(triggers, "report_now", periodic_report)
         assert triggers.install_oom_reporter()
         deadline = time.monotonic() + 30
         while not list(tmp_path.glob("*_periodic.jsonl")) and time.monotonic() < deadline:
@@ -213,6 +224,7 @@ def test_async_llm_gathers_every_workers_reports():
 
 @pytest.mark.cpu_only
 def test_every_rank_has_an_entry(monkeypatch):
+    from tensorrt_llm._torch.memory.monitor.providers import NOT_MONITORED
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
     from tensorrt_llm.executor.base_worker import BaseWorker
 
@@ -237,6 +249,10 @@ def test_every_rank_has_an_entry(monkeypatch):
     # Ray workers each answer for themselves; nothing to add.
     engine._disable_mpi = True
     assert PyExecutor.gather_memory_reports(engine) == []
+    engine._memory_monitor_token = SimpleNamespace(monitored=False)
+    assert BaseWorker.get_memory_report(SimpleNamespace(engine=engine)) == [
+        triggers.unavailable_report(0, NOT_MONITORED)
+    ]
 
 
 @needs_gpu
