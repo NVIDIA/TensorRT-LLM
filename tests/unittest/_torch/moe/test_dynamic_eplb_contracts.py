@@ -641,7 +641,12 @@ def test_model_engine_cleanup_shuts_manager_after_graphs_while_model_is_alive():
             "_release_model_loader",
             "cleanup",
         },
-        {"release_gc": lambda: events.append("release_gc")},
+        {
+            "release_gc": lambda: events.append("release_gc"),
+            "release_localized_moe_weights": lambda _model: events.append(
+                "release_localized_moe_weights"
+            ),
+        },
     )
     engine = engine_cls()
     model = object()
@@ -668,6 +673,7 @@ def test_model_engine_cleanup_shuts_manager_after_graphs_while_model_is_alive():
     assert events == [
         "release_graphs",
         ("manager.shutdown", True),
+        "release_localized_moe_weights",
         "release_gc",
     ]
     assert engine.moe_load_balancer is None
@@ -686,7 +692,12 @@ def test_model_engine_prepare_failure_participates_in_unsafe_preflight():
             "_release_model_loader",
             "cleanup",
         },
-        {"release_gc": lambda: events.append("release_gc")},
+        {
+            "release_gc": lambda: events.append("release_gc"),
+            "release_localized_moe_weights": lambda _model: events.append(
+                "release_localized_moe_weights"
+            ),
+        },
     )
 
     class Manager:
@@ -2147,6 +2158,11 @@ def test_on_autotune_uses_distinct_tactics():
         "token_tile",
     }
     assert any(tactic[2] is not None for tactic in on)
+    for sm_version in (100, 103):
+        blackwell = helpers["enumerate_megamoe_candidate_tactics"](
+            32, sm_version, load_balance=True
+        )
+        assert {helpers["_unpack_tactic"](tactic)[10] for tactic in blackwell} == {"expert"}
 
 
 def test_on_autotune_builds_balanced_powerlaw_input(request):
