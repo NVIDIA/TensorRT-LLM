@@ -250,6 +250,14 @@ configured environment variable takes precedence.
 | `TRTLLM_GEN_JIT_CACHE_DIR` | `$HOME/.cache/trtllm-gen` | `trtllm_gen` |
 | `CUDA_CACHE_PATH` | `$HOME/.nv/ComputeCache` | `cuda` |
 
+The TRTLLM-Gen FMHA JIT cache (`TRTLLM_GEN_JIT_CACHE_DIR`) stores executable GPU
+code. Its location is configured independently of `TLLM_JIT_SHARE_DIR`. For both
+the default and configured locations, restrict write access to trusted accounts.
+Protect the cache path and its parent directories, including any symlink targets,
+so untrusted accounts cannot replace or redirect the cache. Cache files are created
+with owner-only permissions. Reuse across accounts requires granting read access
+to published entries and ensuring that every writer is trusted by every reader.
+
 **Important note**: while some of the caches controlled by `TRTLLM_CACHE_DIR`
 are enabled and persisted by default (e.g., `FLASHINFER_WORKSPACE_BASE`),
 others are disabled or with a path defaulting to `/tmp` (e.g., `CUTE_DSL_CACHE_DIR`
