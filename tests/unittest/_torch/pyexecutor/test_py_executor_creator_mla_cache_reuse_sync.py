@@ -546,15 +546,16 @@ def test_total_py_executor_creation_metric_finishes_on_success_and_error(monkeyp
 
 
 @pytest.mark.parametrize(
-    ("failure_stage", "compiled_encoder"),
+    ("failure_stage", "compiled_encoder", "sleep_enabled"),
     [
-        pytest.param("manager", False, id="manager"),
-        pytest.param("executor", False, id="executor"),
-        pytest.param("manager", True, id="compiled_encoder_parallel"),
+        pytest.param("manager", False, False, id="manager"),
+        pytest.param("executor", False, False, id="executor"),
+        pytest.param("manager", False, True, id="eager_sleep"),
+        pytest.param("manager", True, True, id="compiled_encoder_parallel"),
     ],
 )
 def test_executor_startup_releases_encoder_profile_after_failure(
-    monkeypatch, failure_stage, compiled_encoder
+    monkeypatch, failure_stage, compiled_encoder, sleep_enabled
 ):
     memory_scopes = []
 
@@ -619,7 +620,7 @@ def test_executor_startup_releases_encoder_profile_after_failure(
         enable_chunked_prefill=False,
         disable_overlap_scheduler=True,
         multimodal_config=model.model_config.multimodal_config,
-        sleep_config=SleepConfig(),
+        sleep_config=SleepConfig() if sleep_enabled else None,
     )
 
     def create_model_engine(**kwargs):
@@ -694,7 +695,8 @@ def test_executor_startup_releases_encoder_profile_after_failure(
     assert len(output_refs) == 1
     assert output_refs[0]() is None
     assert isinstance(model.encoder_resident_tensor, torch.Tensor)
-    assert model.encoder_tensor_scope == ExecutorMemoryType.MODEL_EXTRA.value
+    expected_scope = ExecutorMemoryType.MODEL_EXTRA.value if sleep_enabled else None
+    assert model.encoder_tensor_scope == expected_scope
     assert memory_scopes == []
 
 
