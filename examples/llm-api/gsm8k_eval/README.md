@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Pinned GSM8K evaluation over a chat endpoint
 
 `examples/llm-api/eval_gsm8k.py` evaluates the first N questions (1 to 1,319) of the GSM8K test
