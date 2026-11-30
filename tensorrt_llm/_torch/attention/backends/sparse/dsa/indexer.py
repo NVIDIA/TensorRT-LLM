@@ -1850,7 +1850,10 @@ class Indexer(nn.Module):
             metadata.get_indexer_max_seq_len(),
             metadata.num_sms,
         )
-        page = manager.get_indexer_k_cache_buffers(self.layer_idx).shape[1]
+        # The indexer K-cache pages hold tokens_per_block tokens. Read the size from the manager,
+        # not from this layer's buffer: an MTP layer's indexer has none in the target's manager,
+        # and a shared-indexer layer owns none.
+        page = manager.tokens_per_block
         compiled = 0
         for launch_next_n, num_atoms, atom, _ in launches:
             compiled += CuteDSLPagedMQALogitsRunner.precompile(
