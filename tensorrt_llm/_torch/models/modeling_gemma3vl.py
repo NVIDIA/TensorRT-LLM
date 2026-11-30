@@ -209,6 +209,11 @@ class Gemma3VLM(PreTrainedModel):
                 f"the {_MULTIMODAL_ENV_NAME} environment variable, or set it to '0'."
             )
 
+        if model_config.attn_backend.upper() not in ("TRTLLM", "FLASHINFER"):
+            raise ValueError("Gemma3ForConditionalGeneration only supports "
+                             "attn_backend='TRTLLM' or 'FLASHINFER', "
+                             f"got {model_config.attn_backend!r}.")
+
         config = model_config.pretrained_config
         super().__init__(config)
 
@@ -253,12 +258,12 @@ class Gemma3VLM(PreTrainedModel):
         # ModelOpt currently doesn't quantize the vision part. Without setting quant config to None,
         # weight loading fails for vision.
         quant_config = model_config.quant_config if name == "text_config" else None
-        # FlashInfer backend supports custom mask which is needed for bidirectional mask in decoder.
-        preferred_backend = "FLASHINFER" if name == "text_config" else "TRTLLM"
+        attn_backend = (model_config.attn_backend.upper()
+                        if name == "text_config" else "TRTLLM")
         sub_model_config: ModelConfig[Gemma3Config] = dataclasses.replace(
             model_config,
             pretrained_config=pretrained_config,
-            attn_backend=preferred_backend,
+            attn_backend=attn_backend,
             quant_config=quant_config)
         # Make sure some fields that are not explicitly included in the sub config, but present
         # in the top-level config, are replicated.

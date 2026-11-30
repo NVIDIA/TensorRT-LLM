@@ -6,6 +6,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from unittest.mock import patch
 
+import pytest
 import torch
 from _torch.helpers import make_hf_hybrid_cache_for_tests
 from parameterized import parameterized
@@ -24,8 +25,10 @@ from tensorrt_llm._torch.models.checkpoints.hf.gemma3_weight_mapper import \
 from tensorrt_llm._torch.models.modeling_gemma3 import (
     _MIN_COMPACT_IMAGE_MASK_EFFECTIVE_TOKENS, Gemma3ForCausalLM,
     _use_compact_image_mask_for_lengths)
+from tensorrt_llm._torch.models.modeling_gemma3vl import Gemma3VLM
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
     KVCacheManagerV2
+from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 
@@ -99,6 +102,45 @@ GEMMA3_27B_CONFIG = {
         "patch_size": 14,
         "vision_use_head": False
     }
+}
+
+GEMMA3_VLM_TINY_CONFIG = {
+    "architectures": ["Gemma3ForConditionalGeneration"],
+    "boi_token_index": 255,
+    "eoi_token_index": 256,
+    "eos_token_id": [1, 106],
+    "image_token_index": 257,
+    "initializer_range": 0.02,
+    "mm_tokens_per_image": 4,
+    "model_type": "gemma3",
+    "text_config": {
+        "head_dim": 128,
+        "hidden_size": 512,
+        "intermediate_size": 1024,
+        "max_position_embeddings": 1024,
+        "model_type": "gemma3_text",
+        "num_attention_heads": 4,
+        "num_hidden_layers": 2,
+        "num_key_value_heads": 2,
+        "query_pre_attn_scalar": 128,
+        "rms_norm_eps": 1e-06,
+        "rope_local_base_freq": 10000,
+        "rope_theta": 1000000,
+        "sliding_window": 4,
+        "sliding_window_pattern": 2,
+        "vocab_size": 512,
+    },
+    "torch_dtype": "bfloat16",
+    "vision_config": {
+        "hidden_size": 256,
+        "image_size": 56,
+        "intermediate_size": 512,
+        "model_type": "siglip_vision_model",
+        "num_attention_heads": 4,
+        "num_hidden_layers": 1,
+        "patch_size": 14,
+        "vision_use_head": False,
+    },
 }
 
 
@@ -755,3 +797,201 @@ class TestGemma3(unittest.TestCase):
             ],
             device=device).bool()
         torch.testing.assert_close(attention_mask, expected_attention_mask)
+
+    @staticmethod
+    def _init_gemma3_vlm_weights(vlm: Gemma3VLM) -> None:
+        with torch.no_grad():
+            for name, param in vlm.named_parameters():
+                if not param.is_floating_point():
+                    continue
+                if "norm" in name and name.endswith(".weight"):
+                    param.fill_(1.0)
+                elif name.endswith(".bias"):
+                    param.zero_()
+                else:
+                    torch.nn.init.normal_(param, mean=0.0, std=0.02)
+
+    def _run_gemma3_vlm_steps(self, vlm: Gemma3VLM, backend: str,
+                              gemma3_config: Gemma3Config,
+                              pixel_values: torch.Tensor):
+        device = torch.device("cuda")
+        text_config = gemma3_config.text_config
+        dtype = gemma3_config.torch_dtype
+        metadata_cls = get_attention_backend(backend).Metadata
+        tokens_per_block = 128
+        num_blocks = 8
+        kv_cache_manager = self.get_kv_cache_manager(
+            dtype=dtype,
+            config=text_config,
+            tokens_per_block=tokens_per_block,
+            max_seq_len=num_blocks * tokens_per_block,
+            batch_size=2,
+            num_blocks=num_blocks)
+        try:
+            text_ids = torch.tensor([10, 20, 30, 40],
+                                    dtype=torch.int32,
+                                    device=device)
+            img_tok = gemma3_config.image_token_index
+            mm_ids = torch.tensor(
+                [10, 20, img_tok, img_tok, img_tok, img_tok, 30, 40],
+                dtype=torch.int32,
+                device=device)
+            kv_cache_manager.add_dummy_requests(
+                [1, 2], [text_ids.numel(), mm_ids.numel() + 1])
+
+            # 1. Text-only context forward (engine warmup path).
+            text_meta = metadata_cls(
+                seq_lens=torch.tensor([text_ids.numel()], dtype=torch.int),
+                num_contexts=1,
+                kv_cache_params=KVCacheParams(use_cache=True,
+                                              num_cached_tokens_per_seq=[0]),
+                kv_cache_manager=kv_cache_manager,
+                request_ids=[1],
+                prompt_lens=[text_ids.numel()],
+                max_num_requests=2,
+                max_num_tokens=128,
+            )
+            text_pos = torch.arange(text_ids.numel(),
+                                    dtype=torch.int32,
+                                    device=device).unsqueeze(0)
+            with torch.inference_mode():
+                text_meta.prepare()
+                text_logits = vlm.forward(attn_metadata=text_meta,
+                                          input_ids=text_ids,
+                                          position_ids=text_pos)
+
+            # 2. Image+text context forward (custom bidirectional mask path).
+            mm_meta = metadata_cls(
+                seq_lens=torch.tensor([mm_ids.numel()], dtype=torch.int),
+                num_contexts=1,
+                kv_cache_params=KVCacheParams(use_cache=True,
+                                              num_cached_tokens_per_seq=[0]),
+                kv_cache_manager=kv_cache_manager,
+                request_ids=[2],
+                prompt_lens=[mm_ids.numel()],
+                max_num_requests=2,
+                max_num_tokens=128,
+            )
+            mm_pos = torch.arange(mm_ids.numel(),
+                                  dtype=torch.int32,
+                                  device=device).unsqueeze(0)
+            mm_params = [
+                MultimodalParams(
+                    multimodal_data={"image": {
+                        "pixel_values": pixel_values
+                    }})
+            ]
+            with torch.inference_mode():
+                mm_meta.prepare()
+                mm_ctx_logits = vlm.forward(attn_metadata=mm_meta,
+                                            input_ids=mm_ids,
+                                            position_ids=mm_pos,
+                                            return_context_logits=True,
+                                            multimodal_params=mm_params)
+
+                # 3. Generation decode step after image prefill.
+                gen_ids = torch.tensor([50], dtype=torch.int32, device=device)
+                gen_meta = metadata_cls(
+                    seq_lens=torch.tensor([1], dtype=torch.int),
+                    num_contexts=0,
+                    kv_cache_params=KVCacheParams(
+                        use_cache=True,
+                        num_cached_tokens_per_seq=[mm_ids.numel()]),
+                    kv_cache_manager=kv_cache_manager,
+                    request_ids=[2],
+                    prompt_lens=[mm_ids.numel()],
+                    max_num_requests=2,
+                    max_num_tokens=128,
+                )
+                gen_pos = torch.tensor([[mm_ids.numel()]],
+                                       dtype=torch.int32,
+                                       device=device)
+                gen_meta.prepare()
+                gen_logits = vlm.forward(attn_metadata=gen_meta,
+                                         input_ids=gen_ids,
+                                         position_ids=gen_pos)
+            return text_logits, mm_ctx_logits, gen_logits
+        finally:
+            kv_cache_manager.shutdown()
+
+    def test_gemma3_vlm_attention_backend_and_parity(self) -> None:
+        config_fi = Gemma3Config.from_dict(deepcopy(GEMMA3_VLM_TINY_CONFIG))
+        config_trt = Gemma3Config.from_dict(deepcopy(GEMMA3_VLM_TINY_CONFIG))
+        dtype = config_fi.torch_dtype
+        device = torch.device("cuda")
+
+        with torch.random.fork_rng(devices=[device]):
+            torch.default_generator.manual_seed(0)
+            torch.cuda.manual_seed(0)
+            # Use the documented lowercase spelling for FlashInfer to verify
+            # canonical backend propagation (including compiled custom-op dispatch).
+            vlm_fi = Gemma3VLM(
+                ModelConfig(
+                    pretrained_config=config_fi,
+                    attn_backend="flashinfer")).to(dtype).to(device).eval()
+            self._init_gemma3_vlm_weights(vlm_fi)
+            vlm_fi.siglip_tower.setup_attn_metadata(max_num_tokens=32)
+
+            vlm_trt = Gemma3VLM(
+                ModelConfig(pretrained_config=config_trt,
+                            attn_backend="TRTLLM")).to(dtype).to(device).eval()
+            vlm_trt.siglip_tower.setup_attn_metadata(max_num_tokens=32)
+            vlm_trt.load_state_dict(vlm_fi.state_dict())
+
+            vision_cfg = config_fi.vision_config
+            pixel_values = torch.randn(1,
+                                       3,
+                                       vision_cfg.image_size,
+                                       vision_cfg.image_size,
+                                       dtype=dtype,
+                                       device=device)
+
+        self.assertEqual(vlm_fi.llm.model_config.attn_backend, "FLASHINFER")
+        self.assertEqual(vlm_fi.siglip_tower.model_config.attn_backend,
+                         "TRTLLM")
+        with patch("tensorrt_llm._torch.attention.attention.is_torch_compiling",
+                   return_value=True):
+            self.assertTrue(
+                vlm_fi.llm.model.layers[0].self_attn._use_custom_inplace_op(
+                    None))
+
+        text_fi, mm_fi, gen_fi = self._run_gemma3_vlm_steps(
+            vlm_fi, "FLASHINFER", config_fi, pixel_values)
+        text_trt, mm_trt, gen_trt = self._run_gemma3_vlm_steps(
+            vlm_trt, "TRTLLM", config_trt, pixel_values)
+
+        self.assertEqual(vlm_trt.llm.model_config.attn_backend, "TRTLLM")
+        self.assertEqual(vlm_trt.siglip_tower.model_config.attn_backend,
+                         "TRTLLM")
+        with patch("tensorrt_llm._torch.attention.attention.is_torch_compiling",
+                   return_value=True):
+            self.assertTrue(
+                vlm_trt.llm.model.layers[0].self_attn._use_custom_inplace_op(
+                    None))
+
+        vocab_size = config_fi.text_config.vocab_size
+        for text_out, mm_out, gen_out in ((text_fi, mm_fi, gen_fi),
+                                          (text_trt, mm_trt, gen_trt)):
+            self.assertEqual(text_out.shape, (1, vocab_size))
+            self.assertEqual(mm_out.shape, (8, vocab_size))
+            self.assertEqual(gen_out.shape, (1, vocab_size))
+            self.assertTrue(torch.isfinite(text_out).all())
+            self.assertTrue(torch.isfinite(mm_out).all())
+            self.assertTrue(torch.isfinite(gen_out).all())
+
+        for actual, ref in ((text_trt, text_fi), (mm_trt, mm_fi), (gen_trt,
+                                                                   gen_fi)):
+            self._assert_most_elems_close(actual_value=actual.float(),
+                                          ref_value=ref.float(),
+                                          atol=0.4,
+                                          rtol=0.4,
+                                          max_failed_fraction=0.001)
+
+
+@pytest.mark.cpu_only
+def test_gemma3_vlm_rejects_unsupported_attn_backend() -> None:
+    gemma3_config = Gemma3Config.from_dict(deepcopy(GEMMA3_VLM_TINY_CONFIG))
+    model_config = ModelConfig(pretrained_config=gemma3_config,
+                               attn_backend="VANILLA")
+    with pytest.raises(ValueError, match=r"TRTLLM.*FLASHINFER"):
+        Gemma3VLM(model_config)
