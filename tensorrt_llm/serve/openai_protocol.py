@@ -895,12 +895,18 @@ class CompletionRequest(OpenAIBaseModel):
                     "`logprobs` must be 1 or `gather_generation_logits` must be `True` to use `logprobs` > 1"
                 )
 
+        is_disagg_gen_only = (self.disaggregated_params is not None
+                              and self.disaggregated_params.request_type
+                              == "generation_only")
         sampling_params = SamplingParams(
             best_of=self.best_of,
             frequency_penalty=self.frequency_penalty,
             logprobs=sampling_logprobs,
             # As in the OpenAI API, an echoed prompt reports its logprobs too.
-            prompt_logprobs=sampling_logprobs if self.echo else None,
+            # Disaggregated generation-only workers do not run prefill, so they
+            # have no context logits to score the prompt.
+            prompt_logprobs=(sampling_logprobs
+                             if self.echo and not is_disagg_gen_only else None),
             max_tokens=self.max_tokens,
             n=self.n,
             presence_penalty=self.presence_penalty,

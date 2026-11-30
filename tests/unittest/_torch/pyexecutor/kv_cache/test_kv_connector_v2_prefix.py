@@ -731,6 +731,7 @@ class TestExclusions:
             ("is_dummy", True),
             ("is_generation_only_request", True),
             ("is_disagg_generation_init_state", True),
+            ("py_return_context_logits", True),
         ],
     )
     def test_request_kinds_that_are_never_asked(self, attribute, excluded):

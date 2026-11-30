@@ -959,10 +959,12 @@ def create_echo_prompt_logprobs(
                                         tokenizer,
                                         prompt_logprobs[:len(scored_ids)],
                                         initial_offset=len(first_token))
+    top_logprobs = ([None] + scored.top_logprobs if isinstance(
+        prompt_logprobs[0], dict) else [])
     return CompletionLogProbs(text_offset=[0] + scored.text_offset,
                               token_logprobs=[None] + scored.token_logprobs,
                               tokens=[first_token] + scored.tokens,
-                              top_logprobs=[None] + scored.top_logprobs)
+                              top_logprobs=top_logprobs)
 
 
 def _echo_prompt_logprobs(

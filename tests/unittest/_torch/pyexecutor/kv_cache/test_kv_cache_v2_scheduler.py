@@ -5618,6 +5618,39 @@ class TestPrefixAwareSkip:
         assert 1 not in ids(out.paused_requests)
         assert ids(out.context_requests) in ([1], [])
 
+    def test_zero_claim_limit_request_is_not_deferred_but_still_contributes(self):
+        """A request whose reuse claim is capped to 0 (e.g. context logits) cannot
+        benefit from waiting for a duplicate prefix, so it is scheduled alongside
+        an earlier contributor. Once scheduled, it still registers its block so a
+        normal duplicate behind it defers."""
+        mgr = self._keyed_manager({0: b"blockA", 1: b"blockA", 2: b"blockA"})
+        sched = make_scheduler(mgr, max_num_tokens=10000)
+
+        # Case 1: normal req0 contributes blockA; context-logits req1 is not deferred.
+        req0 = make_ctx_request(0, 500)
+        req1 = make_ctx_request(1, 500)
+        req1.py_return_context_logits = True
+        out = sched.schedule_request([req0, req1], set())
+        assert ids(out.context_requests) == [0, 1]
+
+        # Case 2: context-logits req1 runs first and still defers normal req2 behind it.
+        sched2 = make_scheduler(mgr, max_num_tokens=10000)
+        req1b = make_ctx_request(1, 500)
+        req1b.py_return_context_logits = True
+        req2 = make_ctx_request(2, 500)
+        out2 = sched2.schedule_request([req1b, req2], set())
+        assert ids(out2.context_requests) == [1]
+
+        # Case 3: only context-logits requests -> none can be deferred, no probes issued.
+        mgr3 = self._keyed_manager({0: b"blockA", 1: b"blockA"})
+        sched3 = make_scheduler(mgr3, max_num_tokens=10000)
+        cl0, cl1 = make_ctx_request(0, 500), make_ctx_request(1, 500)
+        cl0.py_return_context_logits = True
+        cl1.py_return_context_logits = True
+        out3 = sched3.schedule_request([cl0, cl1], set())
+        assert ids(out3.context_requests) == [0, 1]
+        mgr3.probe_first_new_block_key.assert_not_called()
+
 
 @pytest.mark.parametrize("chunked", [False, True])
 def test_connector_credit_admits_another_request(chunked: bool) -> None:
@@ -5990,6 +6023,17 @@ class TestLongContextDemotionExact:
         # One probe per request: the second iteration reuses the refined estimates.
         sched.schedule_request([long_req], set())
         assert mgr.probe_context_reuse.call_count == 2
+
+    def test_probe_respects_context_reuse_claim_limit(self):
+        """A context-logits request over a cached prefix cannot claim reuse, so
+        exact demotion keeps its uncached estimate at the full prompt length."""
+        sched, mgr = self._make(reused={0: 0, 1: 9_800}, prepared_remaining={1: 10_000})
+        normal_short = self._req(0, 200, 200)
+        cl_over_cached = self._req(1, 10_000, 10_000)
+        cl_over_cached.py_return_context_logits = True
+        out = sched.schedule_request([cl_over_cached, normal_short], set())
+        assert ids(out.context_requests) == [0, 1]
+        assert cl_over_cached.py_uncached_prefill_tokens == 10_000
 
     def test_held_cache_is_judged_by_its_exact_remainder(self):
         """A continuing turn whose prefix was evicted: the router estimates 256,

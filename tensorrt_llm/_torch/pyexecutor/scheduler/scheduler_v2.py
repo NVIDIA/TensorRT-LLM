@@ -1138,7 +1138,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 ):
                     first_new_block = self.kv_cache_manager.probe_first_new_block_key(req)
                     if (
-                        req.is_first_context_chunk
+                        self._is_prefix_skip_candidate(req)
                         and first_new_block is not None
                         and first_new_block in contributed_blocks
                         and self._deferral_paid(first_new_block, context_init_ids)
@@ -1297,6 +1297,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                 req.py_uncached_prefill_probed = True
                 reused = self.kv_cache_manager.probe_context_reuse(req)
                 if reused is not None:
+                    limit = self.kv_cache_manager.context_reuse_claim_limit(req)
+                    if limit is not None:
+                        reused = min(reused, limit)
                     estimate = max(req.prompt_len - reused, 0)
                     req.py_uncached_prefill_tokens = estimate
             return estimate > threshold
@@ -1482,11 +1485,18 @@ class KVCacheV2Scheduler(RequestScheduler):
     def _is_prefix_skip_candidate(self, req: LlmRequest) -> bool:
         """Whether *req* may be deferred in favour of a duplicate prefix.
 
-        Only first-chunk context requests: a request already mid-prefill cannot
-        be skipped, and an encoder request contributes to the cross pool, which
-        the skip deliberately leaves alone.
+        Only first-chunk context requests whose reuse claim is not capped to 0:
+        a request already mid-prefill cannot be skipped, a request that cannot
+        claim any prefix reuse (such as one computing context logits or a full
+        re-prefill tail) cannot benefit from waiting for another request to
+        commit a block, and an encoder request contributes to the cross pool,
+        which the skip deliberately leaves alone.
         """
-        return req.state_value == self._context_init_state_value and req.is_first_context_chunk
+        return (
+            req.state_value == self._context_init_state_value
+            and req.is_first_context_chunk
+            and self.kv_cache_manager.context_reuse_claim_limit(req) != 0
+        )
 
     def _skip_pays_off_under_reuse_policy(self) -> bool:
         """Whether a one-iteration deferral can actually be repaid by a reuse hit.
@@ -1567,13 +1577,15 @@ class KVCacheV2Scheduler(RequestScheduler):
             and req.request_id in inflight_request_ids
         ]
         if not in_flight and num_candidates < 2:
-            # A lone candidate with nothing running can never be deferred: only
-            # requests examined before it can register, and there are none.
-            has_pending_continuation = any(
-                req.state_value == self._context_init_state_value and not req.is_first_context_chunk
+            # A lone candidate with nothing running can still be deferred behind
+            # a pending context request that cannot itself be skipped (a chunk
+            # continuation or a zero-claim-limit request such as context logits).
+            has_non_candidate_contributor = any(
+                req.state_value == self._context_init_state_value
+                and not self._is_prefix_skip_candidate(req)
                 for req in pending_ctx
             )
-            if not has_pending_continuation:
+            if not has_non_candidate_contributor:
                 return None
         contributed = set()
         for req in in_flight:

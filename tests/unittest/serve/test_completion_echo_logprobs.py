@@ -28,12 +28,13 @@ from test_common.serve.app_factory import AggConfig
 from test_common.serve.fakes import ScriptedOutput, ScriptedStep
 
 from tensorrt_llm.executor.result import Logprob
-from tensorrt_llm.serve.openai_protocol import CompletionRequest
+from tensorrt_llm.serve.openai_protocol import CompletionRequest, DisaggregatedParams
 from tensorrt_llm.serve.postprocess_handlers import (
     CompletionPostprocArgs,
     completion_response_post_processor,
     completion_stream_post_processor,
     create_completion_logprobs,
+    create_echo_prompt_logprobs,
 )
 
 pytestmark = pytest.mark.cpu_only
@@ -95,6 +96,27 @@ def _stream_logprobs(args, **output_fields):
 def test_echo_with_logprobs_requests_prompt_logprobs(echo, logprobs, prompt_logprobs):
     request = CompletionRequest(model="m", prompt="The sky is", echo=echo, logprobs=logprobs)
     assert request.to_sampling_params(backend="pytorch").prompt_logprobs == prompt_logprobs
+
+
+@pytest.mark.parametrize(
+    "request_type, expected_prompt_logprobs",
+    [
+        ("context_only", 1),
+        ("generation_only", None),
+        ("context_and_generation", 1),
+    ],
+)
+def test_echo_with_logprobs_skips_prompt_logprobs_on_disagg_generation_only(
+    request_type, expected_prompt_logprobs
+):
+    request = CompletionRequest(
+        model="m",
+        prompt="The sky is",
+        echo=True,
+        logprobs=1,
+        disaggregated_params=DisaggregatedParams(request_type=request_type),
+    )
+    assert request.to_sampling_params(backend="pytorch").prompt_logprobs == expected_prompt_logprobs
 
 
 def test_response_reports_prompt_then_generated_logprobs():
@@ -254,6 +276,41 @@ def test_text_offset_starts_each_token_after_the_previous_one():
     assert logprobs.text_offset == [4, 9]
 
 
+@pytest.mark.parametrize(
+    "prompt_ids, prompt_logprobs, expected_tokens, expected_logprobs, expected_offsets",
+    [
+        ([1], [-0.25], ["<s>"], [None], [0]),
+        (
+            [1, 10, 11, 12],
+            [-2.0, -3.0, -0.5, -0.25],
+            ["<s>", "The", " sky", " is"],
+            [None, -2.0, -3.0, -0.5],
+            [0, 3, 6, 10],
+        ),
+    ],
+)
+def test_echo_prompt_logprobs_with_flat_floats_keeps_top_logprobs_empty(
+    prompt_ids, prompt_logprobs, expected_tokens, expected_logprobs, expected_offsets
+):
+    result = create_echo_prompt_logprobs(prompt_ids, _Tokenizer(), prompt_logprobs)
+    assert result.tokens == expected_tokens
+    assert result.token_logprobs == expected_logprobs
+    assert result.text_offset == expected_offsets
+    assert result.top_logprobs == []
+
+
+def test_echo_prompt_logprobs_single_token_with_dicts_reports_none_top_logprob():
+    result = create_echo_prompt_logprobs([1], _Tokenizer(), [{20: Logprob(logprob=-0.25, rank=1)}])
+    assert result.tokens == ["<s>"]
+    assert result.token_logprobs == [None]
+    assert result.text_offset == [0]
+    assert result.top_logprobs == [None]
+
+
+# threadleak is off for this test: serve_env creates a TestClient portal thread
+# and input-processor worker thread inside the test body and closes them in its
+# fixture teardown, which runs after pytest-threadleak's call-phase check.
+@pytest.mark.threadleak(enabled=False)
 def test_the_completion_route_gives_postprocessing_the_prompt_ids(serve_env):
     # The prompt's ids reach postprocessing only through the handler; without them the echoed
     # logprobs would have no prompt entries.

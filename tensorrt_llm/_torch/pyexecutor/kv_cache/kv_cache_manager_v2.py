@@ -7478,20 +7478,30 @@ class KVCacheManagerV2(BaseResourceManager):
         return None
 
     def context_reuse_claim_limit(self, req: LlmRequest) -> int | None:
-        """Reuse-claim cap that leaves ``req`` its spec recompute tail, or None.
+        """Reuse-claim cap for ``req``, or None when uncapped.
 
-        The claim is capped rather than the cursor rewound afterwards: a capped
-        claim is a shorter match, so the core materializes every page the
-        recompute needs (SWA life cycles onboard only the sink and live-window
-        pages at the matched endpoint). The tail check runs first: partially
-        constructed managers carry only the class-level zero tail.
+        A request that asks for context logits (including prompt logprobs) must
+        score every prompt token in a forward pass, so its lookup claim is
+        capped to 0 while newly computed blocks remain committable for later
+        requests.
 
-        A context-only (disaggregated) request is not capped unless the
-        drafter's layers share this manager: only then are its draft pages
-        transferred with the target's; otherwise the generation worker's
-        drafter starts from an empty context whatever the context server
-        recomputes.
+        Otherwise, the cap leaves ``req`` its spec recompute tail. The claim is
+        capped rather than the cursor rewound afterwards: a capped claim is a
+        shorter match, so the core materializes every page the recompute needs
+        (SWA life cycles onboard only the sink and live-window pages at the
+        matched endpoint). The tail check runs first: partially constructed
+        managers carry only the class-level zero tail.
+
+        A context-only (disaggregated) request is not capped for the spec
+        recompute tail unless the drafter's layers share this manager: only
+        then are its draft pages transferred with the target's; otherwise the
+        generation worker's drafter starts from an empty context whatever the
+        context server recomputes.
         """
+        if getattr(req, "py_return_context_logits", False) is True and (
+            getattr(req, "is_dummy", False) is not True
+        ):
+            return 0
         if not self._spec_recompute_tail:
             return None
         if req.is_context_only_request and not self._shared_draft_block_width:
@@ -8149,6 +8159,10 @@ class KVCacheManagerV2(BaseResourceManager):
         if req.is_generation_only_request:
             # The connector API rejects these outright; a disagg generation
             # server gets its prompt KV from the context worker.
+            return False
+        if getattr(req, "py_return_context_logits", False) is True:
+            # A request asking for context logits must run the full prompt
+            # forward rather than skipping over a connector-served prefix.
             return False
         return not req.is_disagg_generation_init_state
 

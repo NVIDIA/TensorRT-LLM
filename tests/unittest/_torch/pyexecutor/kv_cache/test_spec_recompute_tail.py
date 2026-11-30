@@ -285,3 +285,49 @@ class TestConnectorReservationRecomputeCap:
         connector = _reserve(req, local_end=8, offered_end=32, tail=0)
         connector.trim_prefix_reservation.assert_called_once_with(req, 8, 32)
         assert req.context_current_position == 32
+
+
+class TestContextLogitsReuseClaimLimit:
+    """Requests returning context logits must score every prompt token in a
+    forward pass, so their reuse claim is capped to 0 regardless of spec tail
+    or disaggregated context-only mode."""
+
+    def _mgr(self, *, tail=0, shared_draft_block_width=0, is_draft=False):
+        return SimpleNamespace(
+            _spec_recompute_tail=tail,
+            _shared_draft_block_width=shared_draft_block_width,
+            tokens_per_block=4,
+            is_draft=is_draft,
+        )
+
+    @pytest.mark.parametrize("is_context_only", [False, True])
+    @pytest.mark.parametrize("is_draft", [False, True])
+    def test_context_logits_caps_claim_to_zero(self, is_context_only, is_draft):
+        mgr = self._mgr(tail=0, is_draft=is_draft)
+        req = SimpleNamespace(
+            prompt_len=32,
+            is_dummy=False,
+            is_context_only_request=is_context_only,
+            py_return_context_logits=True,
+        )
+        assert KVCacheManagerV2.context_reuse_claim_limit(mgr, req) == 0
+
+    def test_dummy_request_is_not_capped_for_context_logits(self):
+        mgr = self._mgr(tail=0)
+        req = SimpleNamespace(
+            prompt_len=32,
+            is_dummy=True,
+            is_context_only_request=False,
+            py_return_context_logits=True,
+        )
+        assert KVCacheManagerV2.context_reuse_claim_limit(mgr, req) is None
+
+    def test_non_context_logits_request_keeps_spec_tail_behavior(self):
+        mgr = self._mgr(tail=6)
+        req = SimpleNamespace(
+            prompt_len=13,
+            is_dummy=False,
+            is_context_only_request=False,
+            py_return_context_logits=False,
+        )
+        assert KVCacheManagerV2.context_reuse_claim_limit(mgr, req) == 4
