@@ -95,6 +95,16 @@ def diff_spec() -> list[str]:
     return ["HEAD"]
 
 
+def base_commit(spec: list[str]) -> str:
+    """Return the full SHA of the commit the diff is taken against."""
+    if "..." in spec[0]:
+        # A...B diffs against merge-base(A, B).
+        a, b = spec[0].split("...", 1)
+        return git("merge-base", a, b).stdout.strip()
+    # Single rev (merge-base SHA or HEAD): resolve it to a full SHA.
+    return git("rev-parse", spec[0]).stdout.strip()
+
+
 def added_lines(path: str, spec: list[str]) -> dict[int, str]:
     """Map new-side line number -> text for every line added in *path*."""
     tracked = git("ls-files", "--error-unmatch", "--", path).returncode == 0
@@ -142,6 +152,8 @@ def main() -> int:
             print(f"error: ref '{rev}' not found; fetch it first (e.g. git fetch origin {rev})",
                   file=sys.stderr)
             return 2
+
+    print(f"[check_added_lines] base commit: {base_commit(spec)}", file=sys.stderr)
 
     failures = 0
     for path in ARGS.files:
