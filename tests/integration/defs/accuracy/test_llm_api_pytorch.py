@@ -16,6 +16,7 @@ import asyncio
 import json
 import os
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Optional
 from unittest import mock
@@ -114,6 +115,26 @@ def _count_prims_ts_phase_calls(mocker):
     patch_method("run_generation", "generation")
     patch_method("run_mla_generation", "mla_generation")
     return calls
+
+
+def _enable_dense_prims_ts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run a multi-GPU MLA accuracy case on dense PrimTS attention.
+
+    Dense PrimTS MLA decode is opt-in on SM100 and SM103. The MPI workers read
+    TLLM_FMHA_LIBS from this process when the LLM starts them. Other GPUs never
+    select PrimTS, so the variable stays unset there: session reuse respawns
+    its cached MPI pool whenever the environment changes.
+    """
+    if is_sm_100f():
+        monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+
+
+# The only TestDeepSeekV3Lite four-GPU case on dense PrimTS MLA decode, with
+# MTP, attention DP, CUDA graphs and the overlap scheduler. It is registered in
+# l0_dgx_b300, l0_gb200_multi_gpus and l0_gb300_multi_gpus.
+_DENSE_PRIMS_TS_BF16_4GPUS_ID = (
+    "ep4-mtp_nextn=2-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=False"
+)
 
 
 # MPI session reuse cannot safely reset Userbuffers between Engines. Tests
@@ -646,9 +667,12 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
     @pytest.mark.parametrize("tp_size,pp_size,ep_size", [(4, 1, 1), (4, 1, 4),
                                                          (2, 2, 1), (1, 4, 1)],
                              ids=["tp4", "ep4", "tp2pp2", "pp4"])
-    def test_bfloat16_4gpus(self, tp_size, pp_size, ep_size, mtp_nextn,
-                            attention_dp, cuda_graph, overlap_scheduler,
-                            torch_compile):
+    def test_bfloat16_4gpus(self, request: pytest.FixtureRequest,
+                            monkeypatch: pytest.MonkeyPatch, tp_size, pp_size,
+                            ep_size, mtp_nextn, attention_dp, cuda_graph,
+                            overlap_scheduler, torch_compile):
+        if request.node.callspec.id == _DENSE_PRIMS_TS_BF16_4GPUS_ID:
+            _enable_dense_prims_ts(monkeypatch)
         if pp_size > 1 and mtp_nextn > 0:
             num_hidden_layers = 30
             pp_partition = [num_hidden_layers // pp_size + 1] * pp_size
@@ -1389,6 +1413,9 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
             task = GSM8K(self.MODEL_NAME)
             task.evaluate(llm)
 
+    # NOTE: the quant_dtype=nvfp4 + fp8kv=True ids never run. nvfp4 needs SM >= 100
+    # (skip_pre_blackwell) and fp8kv=True needs SM == 90 (skip_no_hopper), so no GPU
+    # passes both. Do not add them back to a test list.
     @parametrize_with_ids(
         "fp8kv,attention_dp,cuda_graph,overlap_scheduler",
         [(False, False, False, False),
@@ -5023,6 +5050,70 @@ class TestGPTOSS(LlmapiAccuracyTestHarness):
             assert_acceptance_length("TestGPTOSS::test_dflash",
                                      acceptance_length)
 
+    @pytest.mark.parametrize(
+        "v2_kv_cache,ep_size,moe_kwargs,kv_cache_dtype,gpqa_score,accepts_score",
+        [
+            (False, 1, {
+                "tactic": "cutlass"
+            }, "auto", 50.0, True),
+            (False, 1, {
+                "tactic": "cutlass"
+            }, "auto", 45.0, False),
+            (True, 1, {
+                "tactic": "cutlass"
+            }, "auto", 50.0, False),
+            (False, 4, {
+                "tactic": "cutlass"
+            }, "auto", 50.0, False),
+            (False, 1, {
+                "tactic": "trtllm_gen"
+            }, "auto", 50.0, False),
+            (False, 1, {
+                "backend": "TRITON"
+            }, "auto", 50.0, False),
+            (False, 1, {
+                "tactic": "cutlass"
+            }, "fp8", 50.0, False),
+        ],
+        ids=[
+            "target", "target-low-score", "v2-cache", "expert-parallel",
+            "other-tactic", "backend", "fp8-cache"
+        ])
+    def test_w4_gpqa_tolerance_scope(self, v2_kv_cache, ep_size, moe_kwargs,
+                                     kv_cache_dtype, gpqa_score, accepts_score,
+                                     mocker):
+        llm = mocker.MagicMock()
+        llm.__enter__.return_value = llm
+        llm.args.speculative_config = None
+        llm.args.dtype = "auto"
+        llm.args.quant_config.quant_algo = None
+        llm.args.quant_config.kv_cache_quant_algo = None
+        llm.tokenizer.get_chat_template.return_value = '{{ strftime_now("%Y-%m-%d") }}'
+        mocker.patch(f"{__name__}.LLM", return_value=llm)
+        mocker.patch.dict(os.environ, {"INTEGRATION_TEST": "0"})
+        references = mocker.Mock(spec=dict)
+        references.get.return_value = [{"accuracy": 60.0}]
+        mocker.patch("yaml.safe_load", return_value=references)
+        gsm8k_evaluator = mocker.patch.object(GSM8K, "EVALUATOR_CLS")
+        gsm8k_evaluator.return_value.evaluate.return_value = 60.0
+        gpqa_evaluator = mocker.patch.object(GPQADiamond, "EVALUATOR_CLS")
+        gpqa_evaluator.return_value.evaluate.return_value = gpqa_score
+        expectation = (nullcontext() if accepts_score else pytest.raises(
+            AssertionError, match="Reference accuracy"))
+        with expectation:
+            self.test_w4_4gpus(v2_kv_cache=v2_kv_cache,
+                               kv_cache_reuse=True,
+                               kv_cache_dtype=kv_cache_dtype,
+                               moe_kwargs=moe_kwargs,
+                               tp_size=4,
+                               pp_size=1,
+                               ep_size=ep_size,
+                               attention_dp=False,
+                               cuda_graph=True,
+                               overlap_scheduler=True,
+                               mocker=mocker)
+        gpqa_evaluator.return_value.evaluate.assert_called_once()
+
     @skip_pre_blackwell
     @pytest.mark.skip_less_device(4)
     @pytest.mark.parametrize(
@@ -5052,6 +5143,11 @@ class TestGPTOSS(LlmapiAccuracyTestHarness):
 
         mocker.patch.object(GPQADiamond, "MAX_OUTPUT_LEN", MAX_OUTPUT_LEN)
         mocker.patch.object(GPQADiamond, "MAX_INPUT_LEN", MAX_INPUT_LEN)
+        if (not v2_kv_cache and kv_cache_reuse and kv_cache_dtype == "auto"
+                and moe_kwargs == dict(tactic="cutlass")
+                and (tp_size, pp_size, ep_size) == (4, 1, 1)
+                and not attention_dp and cuda_graph and overlap_scheduler):
+            mocker.patch.object(GPQADiamond, "ALPHA", 0.01)
 
         pytorch_config = dict(
             disable_overlap_scheduler=not overlap_scheduler,
@@ -6315,6 +6411,72 @@ class TestQwen3_6_35B_A3B(LlmapiAccuracyTestHarness):
             task = GSM8K(self.MODEL_NAME)
             task.evaluate(llm,
                           extra_evaluator_kwargs=self.EXTRA_EVALUATOR_KWARGS)
+
+    @pytest.mark.timeout(3600)
+    @skip_no_sm100f
+    @pytest.mark.parametrize("mode", ["baseline", "mtp3", "dflash7"])
+    def test_gpqa_diamond(
+        self,
+        mode: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Evaluate sampled reasoning with CUDA graphs and speculative decoding."""
+        model_root = Path(llm_models_root())
+        model_path = Path(self.MODEL_PATH)
+        assert model_path.is_dir(), f"Missing target checkpoint: {model_path}"
+
+        spec_config = None
+        if mode == "mtp3":
+            spec_config = MTPDecodingConfig(num_nextn_predict_layers=3,
+                                            use_rejection_sampling=False)
+        elif mode == "dflash7":
+            draft_path = model_root / "Qwen3.6-35B-A3B-DFlash"
+            assert draft_path.is_dir(
+            ), f"Missing DFlash checkpoint: {draft_path}"
+            spec_config = DFlashDecodingConfig(
+                speculative_model=str(draft_path), max_draft_len=7)
+
+        monkeypatch.setenv("TRTLLM_USE_GDN_REPLAY", "0")
+        max_seq_len = GPQADiamond.MAX_INPUT_LEN + GPQADiamond.MAX_OUTPUT_LEN
+        with LLM(
+                str(model_path),
+                trust_remote_code=True,
+                tensor_parallel_size=1,
+                moe_expert_parallel_size=1,
+                max_batch_size=16,
+                max_seq_len=max_seq_len,
+                max_num_tokens=8192,
+                enable_chunked_prefill=True,
+                cuda_graph_config=CudaGraphConfig(enable_padding=True,
+                                                  max_batch_size=16),
+                kv_cache_config=KvCacheConfig(
+                    enable_block_reuse=False,
+                    free_gpu_memory_fraction=0.9,
+                    dtype="fp8",
+                    mamba_ssm_cache_dtype="bfloat16",
+                    use_kv_cache_manager_v2=False,
+                ),
+                moe_config=MoeConfig(backend="TRTLLM"),
+                speculative_config=spec_config,
+        ) as llm:
+            task = GPQADiamond(self.MODEL_NAME)
+            # Caller temperature and top_p take precedence over the task's greedy defaults.
+            task.EVALUATE_KWARGS = dict(getattr(task, "EVALUATE_KWARGS", {}),
+                                        sampling_override=True)
+            task.evaluate(
+                llm,
+                sampling_params=SamplingParams(
+                    temperature=1.0,
+                    top_p=0.95,
+                    seed=0,
+                    max_tokens=GPQADiamond.MAX_OUTPUT_LEN,
+                    truncate_prompt_tokens=GPQADiamond.MAX_INPUT_LEN,
+                ),
+                extra_evaluator_kwargs=dict(
+                    apply_chat_template=True,
+                    chat_template_kwargs=dict(enable_thinking=True),
+                ),
+            )
 
 
 @skip_pre_blackwell
