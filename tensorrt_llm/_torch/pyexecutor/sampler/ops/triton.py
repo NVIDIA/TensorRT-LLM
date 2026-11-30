@@ -15,6 +15,8 @@ __all__ = [
     "reorder_compact_stop_word_history",
     "selected_raw_logprobs",
     "store_selected_logprobs",
+    "prewarm_selected_raw_logprobs",
+    "prewarm_store_selected_logprobs",
 ]
 
 # One Triton program owns all token/beam elements for one request.
@@ -124,7 +126,15 @@ def fused_write_finish_reasons(
     )
 
 
-@triton.jit
+# The strides follow the batch's request and beam counts; they stay out of the compile key.
+@triton.jit(
+    do_not_specialize=[
+        "token_stride_step",
+        "token_stride_request",
+        "token_stride_beam",
+        "predecessor_stride",
+    ]
+)
 def _compact_stop_history_kernel(
     metadata,
     slots,
@@ -186,7 +196,10 @@ def _compact_stop_history_kernel(
                 tl.store(scratch + position * width + beam, value, valid)
 
 
-@triton.jit
+# The request count and the strides it sets stay out of the compile key.
+@triton.jit(
+    do_not_specialize=["token_stride_step", "token_stride_request", "token_stride_beam", "REQUESTS"]
+)
 def _compact_stop_match_kernel(
     metadata,
     slots,
@@ -353,7 +366,10 @@ def reorder_compact_stop_word_history(
         )
 
 
-@triton.jit
+# The top-k count is a runtime value; besides the vocabulary, only SORT_K (zero below 64 top
+# logprobs, else their next power of two) selects the variant. Sampled tokens may start at any
+# element offset.
+@triton.jit(do_not_specialize=["top_k"], do_not_specialize_on_alignment=["sampled_tokens"])
 def _selected_raw_logprobs_kernel(
     logits,
     rows,
@@ -363,8 +379,9 @@ def _selected_raw_logprobs_kernel(
     top_values,
     top_tokens,
     row_stride,
+    top_k,
     VOCAB: tl.constexpr,
-    TOP_K: tl.constexpr,
+    SORT_K: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -380,35 +397,37 @@ def _selected_raw_logprobs_kernel(
     rank = tl.sum(((columns < VOCAB) & (logprobs > sampled)).to(tl.int32), 0)
     tl.store(sampled_values + row, sampled)
     tl.store(sampled_ranks + row, rank)
-    if TOP_K >= 64:
+    if SORT_K:
         bits = logprobs.to(tl.uint32, bitcast=True)
         ordered = tl.where((bits & 0x80000000) != 0, ~bits, bits ^ 0x80000000)
         keys = (ordered.to(tl.uint64) << 32) | (0xFFFFFFFF - columns.to(tl.uint64))
-        SORT_K: tl.constexpr = triton.next_power_of_2(TOP_K)
         keys = tl.topk(keys, SORT_K)
         ordered = (keys >> 32).to(tl.uint32)
         bits = tl.where((ordered & 0x80000000) != 0, ordered ^ 0x80000000, ~ordered)
         offsets = tl.arange(0, SORT_K)
         tl.store(
-            top_values + row * TOP_K + offsets, bits.to(tl.float32, bitcast=True), offsets < TOP_K
+            top_values + row * top_k + offsets, bits.to(tl.float32, bitcast=True), offsets < top_k
         )
         tl.store(
-            top_tokens + row * TOP_K + offsets, 0xFFFFFFFF - (keys & 0xFFFFFFFF), offsets < TOP_K
+            top_tokens + row * top_k + offsets, 0xFFFFFFFF - (keys & 0xFFFFFFFF), offsets < top_k
         )
     else:
         available = columns < VOCAB
-        for k in range(TOP_K):
+        for k in range(top_k):
             value = tl.max(tl.where(available, logprobs, -float("inf")), 0)
             index = tl.min(
                 tl.where(available & ((logprobs == value) | (value != value)), columns, 2147483647),
                 0,
             )
-            tl.store(top_values + row * TOP_K + k, value)
-            tl.store(top_tokens + row * TOP_K + k, index)
+            tl.store(top_values + row * top_k + k, value)
+            tl.store(top_tokens + row * top_k + k, index)
             available = available & (columns != index)
 
 
-@triton.jit
+# The candidate count is a runtime value. SELECT picks how a tile selects its candidates:
+# 0 repeated maxima (up to 2), 1 repeated maxima of packed keys (3 to 8), 2 a full sort of
+# 1024-wide tiles or a SORT_K top-k of narrower ones (beyond 8).
+@triton.jit(do_not_specialize=["top_k"])
 def _raw_logprobs_partials_kernel(
     logits,
     rows,
@@ -419,7 +438,9 @@ def _raw_logprobs_partials_kernel(
     row_stride,
     VOCAB: tl.constexpr,
     TILES: tl.constexpr,
-    TOP_K: tl.constexpr,
+    top_k,
+    SELECT: tl.constexpr,
+    SORT_K: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -431,12 +452,11 @@ def _raw_logprobs_partials_kernel(
     total = tl.sum(tl.exp(values - maximum), 0)
     tl.store(partial_max + row * TILES + tile, maximum)
     tl.store(partial_sum + row * TILES + tile, total)
-    if TOP_K > 8:
+    if SELECT == 2:
         # Monotonic float bits form the primary key; inverse token IDs break ties.
         bits = values.to(tl.uint32, bitcast=True)
         ordered = tl.where((bits & 0x80000000) != 0, ~bits, bits ^ 0x80000000)
         keys = (ordered.to(tl.uint64) << 32) | (0xFFFFFFFF - columns.to(tl.uint64))
-        SORT_K: tl.constexpr = BLOCK if BLOCK == 1024 else triton.next_power_of_2(TOP_K)
         if BLOCK == 1024:
             keys = tl.sort(keys, descending=True)
         else:
@@ -446,15 +466,15 @@ def _raw_logprobs_partials_kernel(
         sorted_values = bits.to(tl.float32, bitcast=True)
         sorted_ids = 0xFFFFFFFF - (keys & 0xFFFFFFFF)
         offsets = tl.arange(0, SORT_K)
-        destination = (row * TILES + tile) * TOP_K + offsets
-        tl.store(candidates + destination, sorted_values, offsets < TOP_K)
-        tl.store(candidate_ids + destination, sorted_ids, offsets < TOP_K)
-    elif TOP_K >= 3:
+        destination = (row * TILES + tile) * top_k + offsets
+        tl.store(candidates + destination, sorted_values, offsets < top_k)
+        tl.store(candidate_ids + destination, sorted_ids, offsets < top_k)
+    elif SELECT == 1:
         bits = values.to(tl.uint32, bitcast=True)
         ordered = tl.where((bits & 0x80000000) != 0, ~bits, bits ^ 0x80000000)
         keys = (ordered.to(tl.uint64) << 32) | (0xFFFFFFFF - columns.to(tl.uint64))
         keys = tl.where(columns < VOCAB, keys, 0)
-        for k in range(TOP_K):
+        for k in range(top_k):
             key = tl.max(keys, 0)
             ordered_value = (key >> 32).to(tl.uint32)
             value_bits = tl.where(
@@ -462,24 +482,25 @@ def _raw_logprobs_partials_kernel(
             )
             value = value_bits.to(tl.float32, bitcast=True)
             index = (0xFFFFFFFF - (key & 0xFFFFFFFF)).to(tl.int32)
-            offset = (row * TILES + tile) * TOP_K + k
+            offset = (row * TILES + tile) * top_k + k
             tl.store(candidates + offset, value)
             tl.store(candidate_ids + offset, index)
             keys = tl.where(columns == index, 0, keys)
     else:
         available = columns < VOCAB
-        for k in range(TOP_K):
+        for k in range(top_k):
             value = tl.max(tl.where(available, values, -float("inf")), 0)
             index = tl.min(
                 tl.where(available & ((values == value) | (value != value)), columns, 2147483647), 0
             )
-            offset = (row * TILES + tile) * TOP_K + k
+            offset = (row * TILES + tile) * top_k + k
             tl.store(candidates + offset, value)
             tl.store(candidate_ids + offset, index)
             available = available & (columns != index)
 
 
-@triton.jit
+# Tokens may start at any element offset; CANDIDATES alone follows the candidate count.
+@triton.jit(do_not_specialize=["top_k"], do_not_specialize_on_alignment=["tokens"])
 def _raw_logprobs_normalize_kernel(
     logits,
     rows,
@@ -492,7 +513,7 @@ def _raw_logprobs_normalize_kernel(
     candidates,
     row_stride,
     TILES: tl.constexpr,
-    TOP_K: tl.constexpr,
+    top_k,
     BLOCK: tl.constexpr,
     CANDIDATES: tl.constexpr,
 ):
@@ -511,15 +532,15 @@ def _raw_logprobs_normalize_kernel(
     token = tl.load(tokens + row)
     value = tl.load(logits + source * row_stride + token)
     tl.store(sampled + row, (value - maximum) - log_sum)
-    if TOP_K:
+    if top_k > 0:
         offsets = tl.arange(0, CANDIDATES)
         values = tl.load(
-            candidates + row * TILES * TOP_K + offsets, offsets < TILES * TOP_K, other=-float("inf")
+            candidates + row * TILES * top_k + offsets, offsets < TILES * top_k, other=-float("inf")
         )
         tl.store(
-            candidates + row * TILES * TOP_K + offsets,
+            candidates + row * TILES * top_k + offsets,
             (values - maximum) - log_sum,
-            offsets < TILES * TOP_K,
+            offsets < TILES * top_k,
         )
 
 
@@ -547,7 +568,8 @@ def _raw_logprobs_rank_kernel(
     tl.store(ranks + row * TILES + tile, rank)
 
 
-@triton.jit
+# The top-k and valid-candidate counts are runtime values; BLOCK alone follows them.
+@triton.jit(do_not_specialize=["top_k", "valid"])
 def _raw_logprobs_finish_kernel(
     candidates,
     candidate_ids,
@@ -556,8 +578,8 @@ def _raw_logprobs_finish_kernel(
     top_values,
     top_tokens,
     TILES: tl.constexpr,
-    TOP_K: tl.constexpr,
-    VALID: tl.constexpr,
+    top_k,
+    valid,
     TILE_BLOCK: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -567,21 +589,22 @@ def _raw_logprobs_finish_kernel(
     tl.store(ranks + row, rank)
     columns = tl.arange(0, BLOCK)
     values = tl.load(
-        candidates + row * TILES * TOP_K + columns, columns < VALID, other=-float("inf")
+        candidates + row * TILES * top_k + columns, columns < valid, other=-float("inf")
     )
-    available = columns < VALID
-    for k in range(TOP_K):
+    available = columns < valid
+    for k in range(top_k):
         value = tl.max(tl.where(available, values, -float("inf")), 0)
         index = tl.min(
             tl.where(available & ((values == value) | (value != value)), columns, 2147483647), 0
         )
-        token = tl.load(candidate_ids + row * TILES * TOP_K + index)
-        tl.store(top_values + row * TOP_K + k, value)
-        tl.store(top_tokens + row * TOP_K + k, token)
+        token = tl.load(candidate_ids + row * TILES * top_k + index)
+        tl.store(top_values + row * top_k + k, value)
+        tl.store(top_tokens + row * top_k + k, token)
         available = available & (columns != index)
 
 
-@triton.jit
+# The top-k count is a runtime value; BLOCK alone follows it.
+@triton.jit(do_not_specialize=["top_k"])
 def _raw_logprobs_direct_topk_kernel(
     top_values,
     top_tokens,
@@ -592,7 +615,7 @@ def _raw_logprobs_direct_topk_kernel(
     ranks,
     out_values,
     out_tokens,
-    TOP_K: tl.constexpr,
+    top_k,
     TILES: tl.constexpr,
     BLOCK: tl.constexpr,
     TILE_BLOCK: tl.constexpr,
@@ -600,11 +623,11 @@ def _raw_logprobs_direct_topk_kernel(
     row = tl.program_id(0)
     source = tl.load(rows + row).to(tl.int64)
     columns = tl.arange(0, BLOCK)
-    values = tl.load(top_values + source * TOP_K + columns, columns < TOP_K, other=0.0)
-    tokens = tl.load(top_tokens + source * TOP_K + columns, columns < TOP_K, other=0)
+    values = tl.load(top_values + source * top_k + columns, columns < top_k, other=0.0)
+    tokens = tl.load(top_tokens + source * top_k + columns, columns < top_k, other=0)
     values = (values - tl.load(maxima + row)) - tl.load(log_sums + row)
-    tl.store(out_values + row * TOP_K + columns, values, columns < TOP_K)
-    tl.store(out_tokens + row * TOP_K + columns, tokens, columns < TOP_K)
+    tl.store(out_values + row * top_k + columns, values, columns < top_k)
+    tl.store(out_tokens + row * top_k + columns, tokens, columns < top_k)
     tiles = tl.arange(0, TILE_BLOCK)
     rank = tl.sum(tl.load(partial_ranks + row * TILES + tiles, tiles < TILES, other=0), 0)
     tl.store(ranks + row, rank)
@@ -626,6 +649,8 @@ def _selected_raw_logprobs_tiled(
     # Wider tiles limit candidate staging for small row sets.
     block = (1024 if count <= 16 else 512) if candidate_k > 8 else 4096
     tiles = triton.cdiv(vocab, block)
+    select = 2 if candidate_k > 8 else int(candidate_k >= 3)
+    sort_k = (block if block == 1024 else triton.next_power_of_2(candidate_k)) if select == 2 else 1
     options = dict(device=logits.device, dtype=torch.float32)
     partial_max = torch.empty((count, tiles), **options)
     partial_sum = torch.empty_like(partial_max)
@@ -646,6 +671,8 @@ def _selected_raw_logprobs_tiled(
         vocab,
         tiles,
         candidate_k,
+        select,
+        sort_k,
         block,
     )
     _raw_logprobs_normalize_kernel[(count,)](
@@ -762,15 +789,61 @@ def selected_raw_logprobs(
             top_values=top_values,
             top_tokens=top_tokens,
             row_stride=logits.stride(0),
+            top_k=top_k,
             VOCAB=logits.shape[1],
-            TOP_K=top_k,
+            SORT_K=triton.next_power_of_2(top_k) if top_k >= 64 else 0,
             BLOCK=block,
             num_warps=min(32, max(4, block // 4096)),
         )
     return values, ranks, top_values, top_tokens
 
 
-@triton.jit
+def prewarm_selected_raw_logprobs(
+    vocab_size: int, max_top_k: int, max_rows: int, device: torch.device
+) -> None:
+    """Compile every kernel variant :func:`selected_raw_logprobs` can launch for a vocabulary.
+
+    Covers each ``top_k`` from zero to ``max_top_k`` on every path that float32
+    logits of up to ``max_rows`` rows take, including logits that start at any
+    row of a contiguous tensor. The calls read and write scratch tensors only.
+
+    Args:
+        vocab_size: Width of the logits rows.
+        max_top_k: Largest top-k a call can ask for, at most ``vocab_size``.
+        max_rows: Most logits rows a call can receive.
+        device: CUDA device of the logits.
+    """
+    # (logits rows, selected rows) for each path of _selected_raw_logprobs_tiled: beyond 8 top
+    # logprobs, a few selected rows of more than 32 stage candidates per tile, in 1024-wide tiles
+    # for up to 16 selected rows and in 512-wide tiles above.
+    shapes = [(1, 1)]
+    if vocab_size > 4096 and max_top_k > 8:
+        shapes += [(rows, count) for rows, count in ((33, 1), (35, 17)) if rows <= max_rows]
+    # Every row of a contiguous tensor starts 16-byte aligned only if a row is 16-byte wide.
+    offsets = (0, 1) if vocab_size % 4 else (0,)
+    logits = torch.zeros(
+        (shapes[-1][0] + offsets[-1], vocab_size), dtype=torch.float32, device=device
+    )
+    for offset in offsets:
+        for num_rows, count in shapes:
+            rows = torch.arange(count, dtype=torch.int64, device=device)
+            tokens = torch.zeros(count, dtype=torch.int32, device=device)
+            for top_k in range(max_top_k + 1):
+                selected_raw_logprobs(logits[offset : offset + num_rows], rows, tokens, top_k)
+
+
+# Counts and strides stay out of the compile key: BLOCK alone follows the top-k count.
+@triton.jit(
+    do_not_specialize=[
+        "value_stride",
+        "rank_stride",
+        "token_stride",
+        "top_value_stride",
+        "top_token_stride",
+        "processed_rows",
+        "top_k",
+    ]
+)
 def _store_selected_logprobs_kernel(
     processed_values,
     processed_ranks,
@@ -793,7 +866,7 @@ def _store_selected_logprobs_kernel(
     top_value_stride,
     top_token_stride,
     processed_rows,
-    TOP_K: tl.constexpr,
+    top_k,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -802,23 +875,23 @@ def _store_selected_logprobs_kernel(
     if row < processed_rows:
         value = tl.load(processed_values + row)
         rank = tl.load(processed_ranks + row).to(tl.int32)
-        tops = tl.load(processed_top_values + row * TOP_K + columns, columns < TOP_K, other=0.0)
-        ids = tl.load(processed_top_tokens + row * TOP_K + columns, columns < TOP_K, other=0).to(
+        tops = tl.load(processed_top_values + row * top_k + columns, columns < top_k, other=0.0)
+        ids = tl.load(processed_top_tokens + row * top_k + columns, columns < top_k, other=0).to(
             tl.int32
         )
     else:
         raw_row = row - processed_rows
         value = tl.load(raw_values + raw_row)
         rank = tl.load(raw_ranks + raw_row).to(tl.int32)
-        tops = tl.load(raw_top_values + raw_row * TOP_K + columns, columns < TOP_K, other=0.0)
-        ids = tl.load(raw_top_tokens + raw_row * TOP_K + columns, columns < TOP_K, other=0).to(
+        tops = tl.load(raw_top_values + raw_row * top_k + columns, columns < top_k, other=0.0)
+        ids = tl.load(raw_top_tokens + raw_row * top_k + columns, columns < top_k, other=0).to(
             tl.int32
         )
     tl.store(out_values + destination * value_stride, value)
     tl.store(out_ranks + destination * rank_stride, rank)
     tl.store(out_tokens + destination * token_stride, tl.load(sampled_tokens + row))
-    tl.store(out_top_values + destination * top_value_stride + columns, tops, columns < TOP_K)
-    tl.store(out_top_tokens + destination * top_token_stride + columns, ids, columns < TOP_K)
+    tl.store(out_top_values + destination * top_value_stride + columns, tops, columns < top_k)
+    tl.store(out_top_tokens + destination * top_token_stride + columns, ids, columns < top_k)
 
 
 def store_selected_logprobs(
@@ -861,3 +934,31 @@ def store_selected_logprobs(
         top_k,
         triton.next_power_of_2(max(32, top_k)),
     )
+
+
+def prewarm_store_selected_logprobs(max_top_k: int, device: torch.device) -> None:
+    """Compile :func:`store_selected_logprobs` for raw results of up to ``max_top_k`` top logprobs.
+
+    Raw results are those of :func:`selected_raw_logprobs`: float32 values and
+    int32 ranks and token IDs, stored through int64 destinations into float32
+    and int32 outputs. The calls read and write scratch tensors only.
+    """
+    floats = dict(dtype=torch.float32, device=device)
+    ints = dict(dtype=torch.int32, device=device)
+    outputs = (
+        torch.empty(1, **floats),
+        torch.empty(1, **ints),
+        torch.empty(1, **ints),
+        torch.empty((1, max_top_k), **floats),
+        torch.empty((1, max_top_k), **ints),
+    )
+    sampled_tokens = torch.zeros(1, **ints)
+    destinations = torch.zeros(1, dtype=torch.int64, device=device)
+    for top_k in range(max_top_k + 1):
+        raw = (
+            torch.zeros(1, **floats),
+            torch.zeros(1, **ints),
+            torch.zeros((1, top_k), **floats),
+            torch.zeros((1, top_k), **ints),
+        )
+        store_selected_logprobs(raw, raw, 0, sampled_tokens, destinations, *outputs, top_k)
