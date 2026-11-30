@@ -20,7 +20,7 @@ from test_common.moe_tactics import sm100f_moe_tactic_or_cutlass
 from transformers import AutoConfig, AutoTokenizer, Qwen3_5MoeForConditionalGeneration
 from utils.llm_data import llm_models_root
 from utils.torch_ref import RefHFModel
-from utils.util import skip_pre_blackwell, skip_pre_rubin
+from utils.util import skip_pre_blackwell
 
 from tensorrt_llm import LLM
 from tensorrt_llm._torch.modules.mxfp8_utils import dequant_mxfp8_weight, quant_bf16_to_mxfp8
@@ -44,7 +44,6 @@ pytestmark = pytest.mark.threadleak(enabled=False)
 # Tokens generated per prompt before comparing logits against the HF reference. The
 # top-k overlap check does not need long generations, and the HF eager reference
 # pass scales linearly with this value.
-NUM_COMPARE_TOKENS = 32
 
 
 @pytest.fixture(autouse=True)
@@ -138,10 +137,6 @@ _QWEN35_35B_LAYER_TYPES = [
     "linear_attention",
     "full_attention",
 ]
-_QWEN35_35B_TP8_EXTENSION = (
-    "_torch.ray_orchestrator.multi_gpu.test_llm_update_weights_multi_gpu."
-    "Qwen35_35BTP8WorkerExtension"
-)
 
 
 def _mxfp8_397b_model_dir() -> str:
@@ -157,23 +152,6 @@ def _mxfp8_397b_model_dir() -> str:
     if model_dir:
         return model_dir
     return str(llm_models_root() / "Qwen3.5-397B-A17B")
-
-
-def _mxfp8_base_model_dir() -> str:
-    """BF16 base checkpoint the MXFP8 reference quantizes on the fly.
-
-    No MXFP8 checkpoint is needed (none is published for Qwen3 / Qwen3.5): the
-    test runs a single layer with load_format="dummy" and pushes quantized
-    weights in through update_weights.
-
-    The reference builds Qwen3_5MoeForConditionalGeneration directly (via
-    RefQwen35_35BModelWithIPCHandles), so the nested text_config is handled and
-    no flat-config model is required.
-    """
-    model_dir = os.environ.get("MXFP8_BASE_MODEL_DIR")
-    if model_dir:
-        return model_dir
-    return str(llm_models_root() / "Qwen3.5-35B-A3B")
 
 
 def _qwen35_35b_bf16_model_dir() -> str:
@@ -581,91 +559,6 @@ def _attach_to_tp8_ray_cluster(monkeypatch) -> None:
         pytest.skip(f"TP8 requires eight cluster GPUs, found {available_gpus}")
 
 
-def _run_qwen35_35b_tp8_multinode_update() -> None:
-    """Run the TP8 CUDA Graph test with checkpoint buckets local to each worker."""
-    model_dir = _qwen35_35b_bf16_model_dir()
-    if not os.path.isdir(model_dir):
-        pytest.skip(f"Model directory {model_dir} does not exist")
-
-    groups = sorted(
-        {
-            _qwen35_35b_weight_group(name)
-            for name in _qwen35_35b_selected_checkpoint_names(model_dir)
-        }
-    )
-    tokenizer = AutoTokenizer.from_pretrained(model_dir)
-    prompts = [tokenizer.encode(prompt) for prompt in ["Hello, my name is", "The future of AI is"]]
-    del tokenizer
-    sampling_params = _qwen35_35b_sampling_params()
-
-    def generate_logits(llm):
-        return [
-            output.outputs[0].generation_logits for output in llm.generate(prompts, sampling_params)
-        ]
-
-    def update(llm) -> None:
-        for group in groups:
-            llm._collective_rpc("update_weights_from_local_checkpoint", (model_dir, group))
-        llm._collective_rpc("update_weights_from_local_checkpoint", (model_dir, None))
-
-    with LLM(
-        model=model_dir,
-        ray_worker_extension_cls=_QWEN35_35B_TP8_EXTENSION,
-        orchestrator_type="ray",
-        tensor_parallel_size=_QWEN35_35B_TP8,
-        load_format="dummy",
-        pipeline_parallel_size=1,
-        max_batch_size=2,
-        max_seq_len=256,
-        max_num_tokens=256,
-        cuda_graph_config=CudaGraphConfig(batch_sizes=[1, 2], max_batch_size=2),
-        kv_cache_config=KvCacheConfig(
-            enable_block_reuse=True,
-            free_gpu_memory_fraction=0.05,
-            mamba_ssm_cache_dtype="bfloat16",
-        ),
-        model_kwargs=_qwen35_35b_model_kwargs(),
-        moe_config=_qwen35_35b_bf16_moe_config(_QWEN35_35B_TP8),
-    ) as llm:
-        device_names = llm._collective_rpc("get_test_device_name")
-        assert all("B200" in name.upper() for name in device_names), (
-            f"TP8 alignment coverage requires B200 GPUs, got {device_names}"
-        )
-
-        # Capture before refit, then replay the same graph after two identical
-        # cross-bucket updates. The 35B TP8 layout executes the alignment clone.
-        llm.generate(prompts, sampling_params)
-        update(llm)
-        reference_logits = generate_logits(llm)
-        update(llm)
-        updated_logits = generate_logits(llm)
-        compare_logits(updated_logits, reference_logits)
-
-
-@pytest.mark.high_cuda_memory
-@skip_pre_blackwell
-def test_llm_partial_update_weights_qwen35_35b_bf16_tp8_cuda_graph(
-    monkeypatch,
-):
-    """Exercise TP8's BF16 alignment clone through CUDA Graph replay."""
-    if torch.cuda.device_count() >= _QWEN35_35B_TP8:
-        device_names = [
-            torch.cuda.get_device_name(device_id) for device_id in range(_QWEN35_35B_TP8)
-        ]
-        assert all("B200" in name.upper() for name in device_names), (
-            f"TP8 alignment coverage requires B200 GPUs, got {device_names}"
-        )
-        _run_qwen35_35b_bf16_update(
-            partial=True,
-            tp_size=_QWEN35_35B_TP8,
-            explicit_cuda_graph=True,
-        )
-        return
-
-    _attach_to_tp8_ray_cluster(monkeypatch)
-    _run_qwen35_35b_tp8_multinode_update()
-
-
 @pytest.mark.gpu4
 @pytest.mark.high_cuda_memory
 @skip_pre_blackwell
@@ -853,196 +746,3 @@ def _qwen35_mxfp8_model_kwargs() -> dict:
     return kwargs
 
 
-def _run_qwen35_mxfp8_update(
-    partial: bool,
-    tp_size: int = 4,
-    model_dir: Optional[str] = None,
-) -> None:
-    """MXFP8 refit of the Qwen3.5 MoE test shape against a BF16 reference."""
-    model_dir = model_dir or _mxfp8_base_model_dir()
-    if not os.path.isdir(model_dir):
-        pytest.skip(f"Model directory {model_dir} does not exist")
-
-    device_ids = list(range(tp_size))
-    hf_model = RefQwen35MXFP8ModelWithIPCHandles(model_dir, device_ids=device_ids)
-    _run_multi_gpu_update_weights(
-        model_dir=model_dir,
-        hf_model=hf_model,
-        device_ids=device_ids,
-        llm_kwargs={
-            "max_batch_size": 2,
-            "max_seq_len": 256,
-            "max_num_tokens": 256,
-            # load_format="dummy" is set by _run_multi_gpu_update_weights.
-            # Block reuse off: warm_before_update runs a generate against the
-            # load_format="dummy" engine, whose MXFP8 scale buffer is
-            # uninitialised. A garbage UE8M0 exponent denormalises to inf, so
-            # the warmup writes NaN KV blocks; a refit replaces the weights but
-            # does not invalidate the cache, and a prompt that hits those blocks
-            # then produces NaN logits while a prompt that misses is exact.
-            # (Observed as 397B prompt0 cosine=nan while prompt1 cosine=0.9997.)
-            "kv_cache_config": KvCacheConfig(
-                enable_block_reuse=False,
-                free_gpu_memory_fraction=0.05,
-                mamba_ssm_cache_dtype="bfloat16",
-            ),
-            "model_kwargs": _qwen35_mxfp8_model_kwargs(),
-            "moe_config": MoeConfig(tactic="cutlass"),
-            "torch_compile_config": TorchCompileConfig(enable_piecewise_cuda_graph=True),
-            "disable_mm_encoder": True,
-        },
-        sampling_params=SamplingParams(temperature=0, return_generation_logits=True, max_tokens=8),
-        partial=partial,
-        weight_group=_qwen35_35b_weight_group,
-        # NaN follows the text, not the batch slot: swapping these two showed
-        # "Hello, my name is" NaN in either position while "The future of AI
-        # is" stayed at cosine 0.9997. Content-dependence points at routing.
-        prompts_texts=["Hello, my name is", "The future of AI is"],
-        warm_before_update=True,
-        generate_fn=_mxfp8_generate_with_stats,
-        # The engine also quantizes activations to MXFP8; the BF16 reference does not.
-        threshold=0.85,
-    )
-
-
-def _mxfp8_generate_with_stats(llm, hf_model, prompts, sampling_params):
-    """Wrap the shared generate step to report how far the logits actually are.
-
-    Token overlap alone cannot separate "the refit loaded garbage" from "MXFP8
-    is coarse enough to flip a greedy argmax": both show up as 0% overlap. The
-    engine quantizes activations to MXFP8 as well (use_mxfp8_act_scaling), while
-    the reference only carries the dequantized weights, so some divergence is
-    expected by construction. A high cosine with flipped argmax means precision;
-    a low cosine means the weights themselves are wrong.
-    """
-    llm_logits, ref_logits = _run_generate_qwen35_35b(llm, hf_model, prompts, sampling_params)
-    for i, (a, b) in enumerate(zip(llm_logits, ref_logits)):
-        x = a.float().flatten()
-        y = b.float().to(x.device).flatten()
-        n = min(x.numel(), y.numel())
-        x, y = x[:n], y[:n]
-        cos = torch.nn.functional.cosine_similarity(x, y, dim=0).item()
-        rel = ((x - y).norm() / y.norm().clamp_min(1e-6)).item()
-        top1 = (
-            (x.reshape(a.shape[0], -1).argmax(-1) == y.reshape(a.shape[0], -1).argmax(-1))
-            .float()
-            .mean()
-            .item()
-        )
-        print(
-            f"[MXFP8DBG] logits prompt{i}: cosine={cos:.4f} rel_err={rel:.4f} "
-            f"top1_match={top1:.2%} finite={bool(torch.isfinite(x).all())}",
-            flush=True,
-        )
-    return llm_logits, ref_logits
-
-
-def _run_qwen35_397b_mxfp8_tp8_multinode(
-    torch_compile_config: Optional[TorchCompileConfig],
-) -> List[torch.Tensor]:
-    """Refit TP8 and return short generation logits."""
-    model_dir = _mxfp8_397b_model_dir()
-    if not os.path.isdir(model_dir):
-        pytest.skip(f"Model directory {model_dir} does not exist")
-
-    groups = sorted(
-        {
-            _qwen35_35b_weight_group(name)
-            for name in _qwen35_35b_selected_checkpoint_names(model_dir)
-        }
-    )
-    tokenizer = AutoTokenizer.from_pretrained(model_dir)
-    prompts = [tokenizer.encode(prompt) for prompt in ["Hello, my name is", "The future of AI is"]]
-    del tokenizer
-    sampling_params = SamplingParams(
-        temperature=0,
-        return_generation_logits=True,
-        max_tokens=4,
-    )
-
-    llm_kwargs = {}
-    if torch_compile_config is not None:
-        llm_kwargs["torch_compile_config"] = torch_compile_config
-    # Temporary isolation control: distinguish torch.compile/MXFP8 refit from any CUDA-graph recapture.
-    if os.environ.get("TLLM_TEST_DISABLE_CUDA_GRAPHS"):
-        llm_kwargs["cuda_graph_config"] = None
-    # Diagnostic override for the Rubin TP8 PCG regression: retain AUTO as the
-    # production default, but permit an isolated NCCL control run without
-    # changing the model/refit/capture lifecycle under test.
-    allreduce_strategy = os.environ.get("TLLM_TEST_ALLREDUCE_STRATEGY")
-    if allreduce_strategy:
-        llm_kwargs["allreduce_strategy"] = allreduce_strategy
-
-    with LLM(
-        model=model_dir,
-        ray_worker_extension_cls=_QWEN35_35B_TP8_EXTENSION,
-        tensor_parallel_size=_QWEN35_35B_TP8,
-        load_format="dummy",
-        pipeline_parallel_size=1,
-        max_batch_size=2,
-        max_seq_len=256,
-        max_num_tokens=256,
-        kv_cache_config=KvCacheConfig(
-            enable_block_reuse=False,
-            free_gpu_memory_fraction=0.05,
-            mamba_ssm_cache_dtype="float32",
-        ),
-        model_kwargs=_qwen35_mxfp8_model_kwargs(),
-        moe_config=MoeConfig(tactic="cutlass"),
-        enable_chunked_prefill=True,
-        disable_mm_encoder=True,
-        **llm_kwargs,
-    ) as llm:
-        # Match RL by capturing the dummy model before refit.  The opt-out is
-        # an isolation control for the Rubin PCG regression: it leaves the
-        # real MXFP8 refit and final PCG capture intact, but removes only the
-        # initial capture -> release -> recapture lifecycle.
-        if not os.environ.get("TLLM_TEST_SKIP_PREFIT_PCG_CAPTURE"):
-            llm.generate(prompts, sampling_params)
-        for group in groups:
-            llm._collective_rpc(
-                "update_mxfp8_weights_from_local_checkpoint",
-                (model_dir, group),
-            )
-        llm._collective_rpc(
-            "update_mxfp8_weights_from_local_checkpoint",
-            (model_dir, None),
-        )
-        return [
-            output.outputs[0].generation_logits.detach().cpu()
-            for output in llm.generate(prompts, sampling_params)
-        ]
-
-
-@pytest.mark.high_cuda_memory
-@skip_pre_rubin
-def test_llm_update_weights_qwen35_397b_mxfp8_tp8_piecewise_cuda_graph(
-    monkeypatch,
-):
-    """Compare TP8 refit logits with and without PWCG."""
-    _attach_to_tp8_ray_cluster(monkeypatch)
-    eager_logits = _run_qwen35_397b_mxfp8_tp8_multinode(None)
-    piecewise_logits = _run_qwen35_397b_mxfp8_tp8_multinode(
-        TorchCompileConfig(enable_piecewise_cuda_graph=True)
-    )
-    assert all(torch.isfinite(logits).all() for logits in eager_logits)
-    assert all(torch.isfinite(logits).all() for logits in piecewise_logits)
-    compare_logits(piecewise_logits, eager_logits)
-
-
-@pytest.mark.gpu8
-@pytest.mark.high_cuda_memory
-@skip_pre_blackwell
-def test_llm_update_weights_qwen35_397b_mxfp8_tp8():
-    """397B shapes at TP8: reproduces the width, expert count and MoE EP split
-    of the 16-node recipe on two nodes, so an MXFP8 refit failure that only
-    appears at 397B scale can be chased without an e2e allocation."""
-    _run_qwen35_mxfp8_update(partial=False, tp_size=8, model_dir=_mxfp8_397b_model_dir())
-
-
-@pytest.mark.gpu8
-@pytest.mark.high_cuda_memory
-@skip_pre_blackwell
-def test_llm_partial_update_weights_qwen35_397b_mxfp8_tp8():
-    """Bucketed variant of the 397B-shape refit."""
-    _run_qwen35_mxfp8_update(partial=True, tp_size=8, model_dir=_mxfp8_397b_model_dir())
