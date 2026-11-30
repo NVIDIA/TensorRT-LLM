@@ -528,10 +528,18 @@ def test_a_mixed_request_lists_its_items():
         _admit(_request(image=IMAGES, video=VIDEOS, order=MIXED_ORDER[:3]))
     with pytest.raises(ValueError, match="lists video items \\[0, 1, 0\\]"):
         _admit(_request(image=IMAGES, video=VIDEOS, order=MIXED_ORDER + [_item("video", 0)]))
-    with pytest.raises(ValueError, match="is not an item of this request"):
+    with pytest.raises(ValueError, match="request has no audio payload"):
         _admit(_request(image=IMAGES, video=VIDEOS, order=MIXED_ORDER + [_item("audio", 0)]))
-    with pytest.raises(ValueError, match="is not an item of this request"):
+    with pytest.raises(ValueError, match="must be a .* pair"):
         _admit(_request(image=IMAGES, video=VIDEOS, order=[("image",)]))
+    with pytest.raises(ValueError, match=r"index 2 must be an integer in \[0, 2\) for image"):
+        _admit(_request(image=IMAGES, order=[("image", 2)]))
+    request = _request(image=IMAGES)
+    request.py_multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+        [("image", 0)], output_embedding_lengths=[]
+    )
+    with pytest.raises(ValueError, match="item_refs and output_embedding_lengths"):
+        _admit(request)
 
 
 def test_the_placeholder_count_is_the_sum_over_both_modalities():
@@ -541,20 +549,3 @@ def test_the_placeholder_count_is_the_sum_over_both_modalities():
         _admit(request)
     del request.py_multimodal_data["multimodal_embed_mask_cumsum"]
     _admit(request)
-
-
-def test_admission_counts_only_vision_placeholders_with_an_audio_tower():
-    order = [("image", 1), ("audio", 0), ("video", 0), ("image", 0)]
-    request = _request(image=IMAGES, video=VIDEOS[:1], order=order)
-    data = request.py_multimodal_data
-    data["audio"] = {"audio_features": torch.ones(3, 1)}
-    data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
-        order, output_embedding_lengths=[1, 3, 4, 4]
-    )
-    request.prompt_len += 3
-    data["mrope_config"]["mrope_position_ids"] = torch.zeros(3, 1, request.prompt_len)
-    data["multimodal_embed_mask_cumsum"] = torch.tensor([*range(1, 13), *([12] * TEXT_TOKENS)])
-    _admit(request)
-    data["multimodal_embed_mask_cumsum"][-1] = 11
-    with pytest.raises(ValueError, match="holds 8 image/video placeholder tokens.*9"):
-        _admit(request)

@@ -46,7 +46,8 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalParams,
 )
 
-__extra_import_path__ = ["../../.."]
+__extra_import_path__ = ["../../..", ".."]
+from _multimodal import check_declarations, check_grouped_tower, requires_blackwell  # noqa: E402
 from _validating import (  # noqa: E402,F401 — path above; fixture by name
     ULP,
     assert_within_ulp,
@@ -66,6 +67,16 @@ _VISION = dict(
 HIDDEN_OUT = 2560
 
 _needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+
+
+@pytest.mark.cpu_only
+def test_the_class_declares_what_the_shared_base_needs() -> None:
+    check_declarations(Shell, M.ModelingV2Qwen38FlashNextFp8Sm10xDefault, V.VisionTower)
+
+
+@requires_blackwell
+def test_qwen4_exp_grouped_tower_matches_independent_items(monkeypatch: pytest.MonkeyPatch) -> None:
+    check_grouped_tower(V, monkeypatch)
 
 
 def _tower_over_the_weight_table() -> V.VisionTower:
@@ -798,7 +809,7 @@ _REFUSED = [
     ("short_manifest", _req(**dict(_MIXED, order=MIXED_ORDER[:3])),
      r"lists image items \[0\]; the payload carries 2"),
     ("unknown_item", _req(**dict(_MIXED, order=MIXED_ORDER + [("audio", 0)])),
-     "is not an item of this request"),
+     "request has no audio payload"),
     ("placeholder_count", _req(_cumsum, **_MIXED), "holds 13 image/video placeholder tokens.*17"),
 ]  # fmt: skip
 _ADMISSIONS = (
