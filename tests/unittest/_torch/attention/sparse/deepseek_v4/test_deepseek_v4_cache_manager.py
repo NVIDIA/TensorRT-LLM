@@ -580,6 +580,10 @@ def test_sparse_warmup_cleanup_covers_arenas_and_leaves_host_history(
     manager.impl.get_page_index_upper_bound = Mock(
         return_value=host_rows // manager.compressed_block_sizes[2]
     )
+    # Without copy-based rebalancing a pool's window is its whole extent.
+    manager.impl.get_page_index_range = Mock(
+        return_value=(0, host_rows // manager.compressed_block_sizes[2])
+    )
     by_address = {buffer.data_ptr(): buffer for buffer in storage.values()}
     convert = deepseek_v4_cache.convert_to_torch_tensor
 
