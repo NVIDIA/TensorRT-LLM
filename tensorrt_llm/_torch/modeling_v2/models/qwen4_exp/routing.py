@@ -92,6 +92,10 @@ def route(
             f"speculative decoding {spec.spec_dec_mode.name}; the target runs one-model "
             "MTP-Eagle or no speculative decoding"
         )
+    if spec is not None and spec.needs_separate_draft_weights:
+        raise NoTarget(
+            "separate draft checkpoint (MTP weights must come from the target checkpoint)"
+        )
     if fp8:
         from .qwen3_8_flash_next_fp8__sm_10x__default.modeling import (
             ModelingV2Qwen38FlashNextFp8Sm10xDefault,
