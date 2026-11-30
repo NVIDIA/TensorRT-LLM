@@ -15,7 +15,6 @@
 # limitations under the License.
 
 import argparse
-import os
 import re
 import shlex
 import subprocess as sp
@@ -198,12 +197,6 @@ def main():
 
     # Build pre-commit command as a list to avoid ARG_MAX limits with many files.
     base_cmd = ["pre-commit", "run", "--show-diff-on-failure", "--verbose"]
-    if args.diff_base:
-        # pre-commit takes the file list from this range, so --files is not used.
-        precommit_cmd = base_cmd + [
-            "--from-ref", args.diff_base, "--to-ref", args.diff_head
-        ]
-
     if args.files_from:
         with open(args.files_from) as f:
             changed_files = [line.strip() for line in f if line.strip()]
@@ -226,6 +219,14 @@ def main():
         # Default: all files (backward compatible)
         precommit_cmd = base_cmd + ["--all-files"]
         print("=== No arguments specified, running pre-commit on ALL files ===")
+
+    if args.diff_base:
+        # pre-commit takes the file list from this range, so --files is not used.
+        precommit_cmd = precommit_cmd + [
+            "--from-ref", args.diff_base, "--to-ref", args.diff_head
+        ]
+        print("=== Line based pre-commit check will run on the diff "
+              f"{args.diff_base}..{args.diff_head} ===")
 
     # Install relevant packages from requirements-dev.txt
     deps = ["pre-commit", "bandit", "pyrefly", "pytest", "tomli"]
