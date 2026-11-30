@@ -201,6 +201,19 @@ def routes_padding_nowhere(moe) -> bool:
     )
 
 
+def fused_route_quant_admits(layer, backend) -> bool:
+    """Whether ``layer``'s forwards without a routing aux may take ``backend``'s one-launch routing
+    and input quantization: no router weight on the input, no dynamic balancer, and a backend that
+    keeps ``fused_route_quant_enabled``. ``layer`` is the MoE wrapper, or a backend that mirrors
+    its EPLB state. The scheduler's launches and a backend's warm-up of those launches
+    (``MegaMoECuteDsl.prewarm_decode_kernels``) both ask it."""
+    return (
+        not layer.apply_router_weight_on_input
+        and not layer._using_dynamic_load_balancer()
+        and backend.fused_route_quant_enabled
+    )
+
+
 class MoEScheduler(ABC):
     """Forward-execution strategy for ConfigurableMoE.
 
@@ -224,12 +237,7 @@ class MoEScheduler(ABC):
         balancer or a cleared ``fused_route_quant_enabled`` needs the separate launches. A backend
         that ``counts_routes`` also adds the picks to the warmup placement's ``route_counters``."""
         moe = self.moe
-        if (
-            routing_aux is not None
-            or moe.apply_router_weight_on_input
-            or moe._using_dynamic_load_balancer()
-            or not moe.backend.fused_route_quant_enabled
-        ):
+        if routing_aux is not None or not fused_route_quant_admits(moe, moe.backend):
             return None
         if isinstance(x, Fp4QuantizedTensor):
             if route_counters is not None:
@@ -1492,10 +1500,8 @@ class FusedCommMoEScheduler(MoEScheduler):
         moe = self.moe
         return (
             routing_aux is None
-            and not moe.apply_router_weight_on_input
-            and not moe._using_dynamic_load_balancer()
+            and fused_route_quant_admits(moe, moe.backend)
             and not moe._load_balancer_uses_replica_plan()
-            and moe.backend.fused_route_quant_enabled
             and moe.backend.takes_router_logit_partials()
         )
 

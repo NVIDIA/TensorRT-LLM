@@ -141,7 +141,10 @@ if TYPE_CHECKING:
     from ....custom_ops.router_logit_partials import RouterLogitPartials
 
 if IS_CUTLASS_DSL_AVAILABLE:
-    from ....moe.kernels.blackwell.dsv4_route_quant import dsv4_route_nvfp4_quant
+    from ....moe.kernels.blackwell.dsv4_route_quant import (
+        dsv4_route_nvfp4_quant,
+        warm_dsv4_route_nvfp4_quant,
+    )
 
 __all__ = [
     "MegaMoECuteDsl",
@@ -837,6 +840,9 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         # Buckets whose kernel masks routes with an invalid expert in its top-k reduce: their
         # staging drops the rows of the forward's padding requests (moe/live_rows.py).
         self._padding_drop_buckets: set[int] = set()
+        # Whether a single rank has asked its kernels which buckets read direct inputs or drop
+        # padding rows (``_resolve_bucket_properties``); a multi-rank backend learns it at build.
+        self._bucket_properties_resolved = False
         # Lockstep per-chunk cross-rank max for the NEXT run_moe (set via
         # ``set_adaptive_launch_tokens``); ``None`` -> full bucket.
         self._active_launch_max_tokens: Optional[int] = None
@@ -899,6 +905,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         self._profiling_scratch_provider_ref = None
         # Profiling scratch request kwargs (opt-in only): one scratch serves every bucket.
         self._profiling_scratch_kwargs: Optional[dict] = None
+        # Whether _prime_route_quant ran (the prewarm hook, or the ladder prime without it).
+        self._route_quant_primed = False
         # Cute views of this module's weights, reused across launches.
         self._cute_weight_cache: Dict[tuple, Any] = {}
         self._weights_loaded = False
@@ -1482,6 +1490,44 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         )
 
         return _sm107_use_in_kernel_fc2_reduce(max_tokens_per_rank, self.apply_topk_in_fc1)
+
+    def _bucket_kernel_kwargs(self, max_T: int) -> dict:
+        """The kernel inputs of a launch at bucket ``max_T``, as
+        ``query_megamoe_kernel_properties`` takes them."""
+        return dict(
+            world_size=self.ep_size,
+            num_topk=self.routing_method.experts_per_token,
+            num_experts_per_rank=self.compute_slot_count,
+            hidden_size=self.hidden_size,
+            intermediate_size_per_partition=int(self.intermediate_size_per_partition),
+            expand_intermediate_size_per_partition=int(self.expand_intermediate_size_per_partition),
+            max_tokens_per_rank=max_T,
+            apply_topk_in_fc1=bool(self.apply_topk_in_fc1),
+            gate_up_clamp=self.act_clamp,
+            swiglu_alpha=(
+                self.act_alpha if self.activation_type is ActivationType.SwigluBias else None
+            ),
+            swiglu_beta=(
+                self.act_beta if self.activation_type is ActivationType.SwigluBias else None
+            ),
+            situ_beta=(self.act_alpha if self.activation_type is ActivationType.SiTu else None),
+            situ_linear_beta=(
+                self.act_beta if self.activation_type is ActivationType.SiTu else None
+            ),
+            in_kernel_fc2_reduce=self._use_in_kernel_fc2_reduce(max_T),
+            combine_format=self.combine_format,
+            ugpu_weight_layout=self._ugpu_weight_layout,
+            tactic_autotune=self.tactic_autotune,
+        )
+
+    def _query_bucket_kernel_properties(self, max_T: int):
+        """The kernel properties (``query_megamoe_kernel_properties``) of the kernels a launch at
+        bucket ``max_T`` may run; a runner that launches kernels of its own overrides it."""
+        from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
+            query_megamoe_kernel_properties,
+        )
+
+        return query_megamoe_kernel_properties(**self._bucket_kernel_kwargs(max_T))
 
     def _alloc_symm_provider(self):
         """Build-time symmetric provider allocation. See ``create_weights``.
@@ -2629,7 +2675,10 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         Each zero-row launch compiles and fences one bucket. During collective tuning
         the profiling hook supplies synthetic routes. Dynamic EPLB launches use
         the replica plan's physical weights and READY generation.
+        Direct layer launches also prime fused route+quant kernels when the decoder has not prewarmed them.
         """
+        if not self._route_quant_primed:
+            self._prime_route_quant()
         key = (
             tuple(self._maxt_buckets),
             self.ep_size,
@@ -2672,6 +2721,100 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 "[MegaMoECuteDsl] adaptive bucket priming complete: count=%s",
                 len(primed),
             )
+
+    def _resolve_bucket_properties(self) -> None:
+        """Record which buckets read direct inputs and which drop padding rows before a warm-up
+        depends on it. A multi-rank backend records them at build (``_alloc_symm_provider``); a
+        single rank would otherwise learn a bucket's only when it first stages into it."""
+        if self.ep_size > 1 or self._bucket_properties_resolved:
+            return
+        for max_T in self._maxt_buckets:
+            properties = self._query_bucket_kernel_properties(max_T)
+            if properties.supports_direct_inputs:
+                self._genphase_direct_input_buckets.add(max_T)
+            if properties.masks_invalid_routes:
+                self._padding_drop_buckets.add(max_T)
+        self._bucket_properties_resolved = True
+
+    def prewarm_decode_kernels(self, max_num_tokens: int, verify_batches: bool) -> int:
+        """The decoder warmup's prewarm hook: compile the fused route+quant kernels this layer's
+        launches take (``_prime_route_quant``) before the first forward, whose router has at most
+        ``max_num_tokens`` rows."""
+        del verify_batches
+        return self._prime_route_quant(max_router_rows=max_num_tokens)
+
+    def _prime_route_quant(self, max_router_rows: Optional[int] = None) -> int:
+        """Warm-up: compile every fused route+quant kernel a launch of this layer can take, and
+        return how many it compiled.
+
+        The scheduler fuses this layer's routing only under ``fused_route_quant_admits`` and without
+        a per-layer dynamic replica plan. Which kernel a launch then takes depends on its bucket
+        (the hinted one under attention DP at EP > 1, else the full bucket; a generation-phase
+        bucket with direct inputs routes unstaged, as do the opt-in's tuning launches, and the
+        others stage into the bucket, with the live-row word where its kernel drops masked routes;
+        a single rank asks its kernels about its buckets first), on the warmup placement's counters
+        (every launch of a layer it counts passes them, with a row mask under ``min_pos``), and on
+        this rank's token count and router (CTA scoring up to 1280 tokens, logit partials from
+        mid-size routers of up to ``max_router_rows`` rows when given). The warmup forwards reach
+        only some of them: a rank with few tokens in a prefill bucket would otherwise compile one
+        inside a serving step while its peers wait. Compiling is per process and cached, so later
+        layers cost nothing.
+        """
+        from ..moe_scheduler import fused_route_quant_admits
+
+        self._route_quant_primed = True
+        balancer = self.layer_load_balancer
+        if not (
+            self._route_quant_fuses()
+            and fused_route_quant_admits(self, self)
+            and not (balancer and balancer.produces_replica_plan)
+        ):
+            return 0
+        self._resolve_bucket_properties()
+        placement = getattr(self, "_warmup_placement", None)
+        index = getattr(self, "_warmup_placement_index", None)
+        counters = (
+            None if placement is None or index is None else placement.route_counters(index, 0)
+        )
+        settings = dict(
+            num_experts=int(self.num_experts),
+            top_k=self.routing_method.top_k,
+            routed_scaling_factor=self.routing_method.routed_scaling_factor,
+            hidden_size=self.hidden_size,
+            weights_dtype=torch.float32,
+            mxfp8=self._shared_expert is not None,
+            logit_partials=self.takes_router_logit_partials(),
+            count=counters is not None,
+            count_mask=counters is not None and counters.mask is not None,
+            max_router_rows=max_router_rows,
+        )
+        # A launch stages into the bucket the scheduler's hint selects (attention DP at EP > 1), or
+        # without a hint (a single rank drops its token-count metadata; attention TP) into the full
+        # bucket; a generation-phase bucket with direct inputs routes unstaged, as do the opt-in's
+        # tuning launches. A bucket whose kernel drops masked routes also takes the live-row word.
+        hinted = self.use_dp and self.ep_size > 1
+        targets = self._maxt_buckets if hinted else self._maxt_buckets[-1:]
+        staged = [b for b in targets if b not in self._genphase_direct_input_buckets]
+        unstaged = [
+            b
+            for b in self._maxt_buckets
+            if (b in targets and b not in staged) or self.tactic_autotune
+        ]
+        compiled = 0
+        if unstaged:
+            compiled += warm_dsv4_route_nvfp4_quant(max_tokens=max(unstaged), **settings)
+        for drop_rows in (False, True):
+            group = [b for b in staged if (b in self._padding_drop_buckets) == drop_rows]
+            if group:
+                compiled += warm_dsv4_route_nvfp4_quant(
+                    max_tokens=max(group),
+                    staged_index_dtype=self._topk_idx_dtype,
+                    remap=self._slot_of_expert is not None,
+                    replicas=self._replicated,
+                    drop_rows=drop_rows,
+                    **settings,
+                )
+        return compiled
 
     def _prime_ladder_buckets(
         self,

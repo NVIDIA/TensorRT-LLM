@@ -2622,6 +2622,7 @@ def test_fused_comm_chunk_routes_once_after_recording_the_planner_input(mode, ta
     _extract_function(source, "_record_routes", namespace)
     _extract_function(source, "_leading_rows", namespace)
     _extract_function(source, "_num_rows", namespace)
+    _extract_function(source, "fused_route_quant_admits", namespace)
     _extract_class(source, "MoEScheduler", {"_try_fused_route_quant"}, namespace)
     scheduler_cls = _extract_class(
         source, "FusedCommMoEScheduler", {"_forward_chunk"}, namespace, bases=("MoEScheduler",)
