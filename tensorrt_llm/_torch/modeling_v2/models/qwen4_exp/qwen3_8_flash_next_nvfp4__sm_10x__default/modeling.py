@@ -84,9 +84,8 @@ the step up to the nearest bucket and replays it without calling the body. The s
 therefore calls `begin_step` before the body on every step: the asserts, the cache-manager
 bind, the target choice and the prefill target's host bookkeeping all live there. The
 prefill forward is row-wise over the `T` rows it is handed, with four breaks
-(`catalog/graph/eager_on_graph`) that read the step: the vision splice, the PLE block, and
-each layer's attention core and Gated-DeltaNet recurrence. Each writes rows `[:n]` of a fixed
-output and zeroes rows `[n:]`.
+(`catalog/graph/eager_on_graph`) that zero the padded input and run the PLE block, each
+layer's attention core and Gated-DeltaNet recurrence over the live tokens.
 
 **Host offload.** By default the PLE n-gram table lives in host memory the device addresses
 (`weights._host_resident_empty`), one copy per rank; `TRTLLM_MODELING_V2_PLE_HOST_OFFLOAD=0`
@@ -421,10 +420,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_decode_rows_ga
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_prefill_conv_post import (
     gdn_prefill_conv_post,
 )
-from tensorrt_llm._torch.modeling_v2.multimodal import (
-    MultimodalEncoderSpec,
-    MultimodalModelForCausalLM,
-)
+from tensorrt_llm._torch.modeling_v2.multimodal import MultimodalEncoderSpec
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.modules.fla.cached_replay import CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE
 from tensorrt_llm._torch.modules.fla.flashinfer_cached_replay import (
@@ -442,7 +438,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from .. import ple_host_table as _ple_host
-from .._vision import _check_vision_deployment, _splice_embeddings
+from .._vision import QwenMultimodalModel, QwenTokenEmbedding, _check_vision_deployment
 from . import pool as _pool
 from . import vision as _vision
 from . import weights as _weights
@@ -1294,6 +1290,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
 
         # Every weight but the n-gram table; meta-init intercepts torch.empty.
         self.w = _weights.MODEL_WEIGHTS.declare(d)
+        self.embed_tokens = QwenTokenEmbedding(self.w)
 
         # Derived once after load (`post_load_weights`).
         self._moe_scalars: list | None = None
@@ -1920,19 +1917,15 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         attn_metadata: AttentionMetadata,
         input_ids: torch.IntTensor | None,
         position_ids: torch.IntTensor | None,
-        inputs_embeds: torch.FloatTensor | None = None,
         lora_params: dict | None = None,
         spec_metadata=None,
-        mm_embeds: torch.Tensor | None = None,
-        mm_token_indices: torch.Tensor | None = None,
     ) -> None:
         """Check what holds for every step, bind the cache manager, choose the target and
         let the prefill target prepare the step.
 
         The shell calls it before `forward`, on every step: a breakable prefill CUDA graph
         captures `forward` and replays it without calling it, so whatever a step reads from
-        the host is read here. Media steps carry `mm_embeds` and their positions in
-        `mm_token_indices`."""
+        the host is read here."""
         assert self._prefill is not None and self._decode is not None, (
             "load_weights must run before forward"
         )
@@ -1941,10 +1934,6 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         assert lora_params is None, "LoRA is not implemented by this target"
         # The PLE layer hashes token ids, so they are required on every step.
         assert input_ids is not None, "this target's PLE layer hashes token ids"
-        assert inputs_embeds is None, (
-            "this target computes its token embedding itself; an engine-supplied "
-            "inputs_embeds is not implemented"
-        )
         # `spec_metadata` is present exactly when drafting. One-model MTP-Eagle captures no
         # trunk layer, so the trunk owes no capture hook.
         assert (spec_metadata is not None) == self.mtp_enabled, (
@@ -1956,11 +1945,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             self._bind_cache_manager(attn_metadata, position_ids)
         target = self._select_target(attn_metadata)
         if target is self._prefill:
-            target.prepare(
-                attn_metadata, input_ids, position_ids, mm_embeds, mm_token_indices, spec_metadata
-            )
-        else:
-            assert mm_embeds is None, "a generation-only step carries multimodal embeddings"
+            target.prepare(attn_metadata, input_ids, position_ids, spec_metadata)
         self._step_begun = True
 
     def forward(
@@ -1982,7 +1967,11 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         )
         self._step_begun = False
         return self._select_target(attn_metadata).forward(
-            attn_metadata, input_ids=input_ids, position_ids=position_ids, **kwargs
+            attn_metadata,
+            input_ids=input_ids,
+            position_ids=position_ids,
+            inputs_embeds=inputs_embeds,
+            **kwargs,
         )
 
     def split_spec_output(self, output) -> tuple[torch.Tensor, torch.Tensor]:
@@ -3820,8 +3809,6 @@ class _PrefillStep:
     gdn: tuple
     ple: tuple
     qsa: tuple
-    mm_embeds: torch.Tensor | None
-    mm_token_indices: torch.Tensor | None
     # A verify step: the generation rows' side-cache writes are staged for the rollback.
     stage: bool = False
     # Over an NVFP4 pool, `_nvfp4_context_plan`'s row-tile plan or None.
@@ -4284,9 +4271,8 @@ class PrefillTarget:
         hc_out[num_tokens:].zero_()
         normed_out[num_tokens:].zero_()
 
-    def _splice(self, h) -> None:
-        """Write multimodal embeddings at their prompt positions and zero the padding."""
-        _splice_embeddings(self._step, h)
+    def _zero_padding(self, hc: torch.Tensor) -> None:
+        hc[self._step.num_tokens :].zero_()
 
     # -------------------------------------------------------------- forward ---
 
@@ -4295,8 +4281,6 @@ class PrefillTarget:
         attn_metadata: AttentionMetadata,
         input_ids: torch.IntTensor,
         position_ids: torch.IntTensor,
-        mm_embeds: torch.Tensor | None,
-        mm_token_indices: torch.Tensor | None,
         spec_metadata=None,
     ) -> None:
         """Everything this step reads from the host, kept for the forward's breaks as one
@@ -4452,8 +4436,6 @@ class PrefillTarget:
             gdn=gdn_state,
             ple=ple_state,
             qsa=qsa,
-            mm_embeds=mm_embeds,
-            mm_token_indices=mm_token_indices,
             stage=is_verify,
             fp8_pages=fp8_pages,
             nvfp4_context=nvfp4_context,
@@ -4463,8 +4445,9 @@ class PrefillTarget:
     def forward(
         self,
         attn_metadata: AttentionMetadata,
-        input_ids: torch.IntTensor,
+        input_ids: torch.IntTensor | None,
         position_ids: torch.IntTensor,
+        inputs_embeds: torch.FloatTensor | None = None,
         **kwargs,
     ):
         """The step `prepare` built, over the `T` activation rows the engine handed in: the
@@ -4473,13 +4456,14 @@ class PrefillTarget:
         **This is the body a breakable prefill CUDA graph captures**, once per bucket, and
         replays for every step it pads to that bucket without running this Python. So nothing
         here reads the step: every op is row-wise and sized by `T` alone, and what depends on
-        the step's batch runs in one of the four breaks (`_splice`, `_ple_block`,
-        `_attention_core`, `_gdn_core`), each writing rows `[:n]` of a fixed output allocated
-        here and zeroing rows `[n:]`. The tensor-parallel sums run on all `T` rows, which
+        the step's batch runs in one of the four breaks (`_zero_padding`, `_ple_block`,
+        `_attention_core`, `_gdn_core`). They keep the live activations in `[:n]` and zero
+        the padding in `[n:]`. The tensor-parallel sums run on all `T` rows, which
         every rank holds alike; under attention DP the MoE round trip pads them by the step's
         `dp_pad_rows`, zero whenever a graph captures this body."""
         core = self.core
-        num_tokens = input_ids.shape[0]
+        h = core.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
+        num_tokens = h.shape[0]
         assert num_tokens == self._step.physical_tokens, (
             f"the forward got {num_tokens} activation rows and prepare saw "
             f"{self._step.physical_tokens}"
@@ -4487,9 +4471,6 @@ class PrefillTarget:
         pos3 = _copy_positions(position_ids)
         pos = pos3[0]
 
-        # The replicated token embeddings include this step's multimodal embeddings.
-        h = nn.functional.embedding(input_ids, core.w["embed"])
-        eager_on_graph(h, inner=self._splice)
         dt = h.dtype
         dev = h.device
 
@@ -4506,6 +4487,7 @@ class PrefillTarget:
         # The embedding repeated across the hc_count residual streams.
         hc_count = core.hc_count
         hc = torch.cat([h] * hc_count, -1)
+        eager_on_graph(hc, inner=self._zero_padding)
         layers, S = self._layers, self._stack
         pad_rows = self._step.dp_pad_rows
         # A host decision on `T` alone (each captured bucket takes one branch): at one rank, from
@@ -5973,6 +5955,7 @@ class DecodeTarget:
         attn_metadata: AttentionMetadata,
         input_ids: torch.IntTensor | None = None,
         position_ids: torch.IntTensor | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
         **kwargs,
     ):
         core = self.core
@@ -5986,7 +5969,7 @@ class DecodeTarget:
         # captured verify step).
         coords = torch.transpose(torch.reshape(position_ids, [_QSA_POSITION_AXES, -1]), 0, 1)
 
-        h = nn.functional.embedding(input_ids, core.w["embed"])
+        h = core.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
         num_tokens = h.shape[0]
         dt = h.dtype
         dev = h.device
@@ -7105,28 +7088,28 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
         return_context_logits: bool = False,
         spec_metadata=None,
         lora_params: dict | None = None,
-        mm_embeds: torch.Tensor | None = None,
-        mm_token_indices: torch.Tensor | None = None,
+        raw_input_ids: torch.IntTensor | None = None,
         **kwargs,
     ):
-        """One engine step: the core's `begin_step`, then the base forward with every
-        argument it was handed (`resource_manager` stays in `**kwargs`). Media steps receive
-        the multimodal embeddings and their placeholder positions from the composite.
+        """Prepare the step and run the trunk. Media steps receive fused inputs and the
+        original token IDs for PLE and MTP. The draft worker receives the resource manager.
 
         With a spec worker the shell owns the logits gather (one-model modes gather the rows
         the sampler verifies, `spec_metadata.gather_ids`) and hands the worker the trunk's
         ungathered stream rows, which the MTP module reads; `position_ids` goes in the
         engine's layout."""
+        if raw_input_ids is None:
+            raw_input_ids = input_ids
         self.model.begin_step(
             attn_metadata,
-            input_ids,
+            raw_input_ids,
             position_ids,
-            inputs_embeds=inputs_embeds,
             lora_params=lora_params,
             spec_metadata=spec_metadata,
-            mm_embeds=mm_embeds,
-            mm_token_indices=mm_token_indices,
         )
+        if attn_metadata.num_contexts == 0:
+            # Decode runs PLE in the body. Prefill reads IDs from the step prepared above.
+            input_ids = raw_input_ids
         if self.spec_worker is None:
             assert spec_metadata is None, (
                 "spec_metadata arrived without a spec worker; this engine was built without a "
@@ -7155,7 +7138,6 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
                 inputs_embeds=inputs_embeds,
                 lora_params=lora_params,
                 spec_metadata=spec_metadata,
-                **kwargs,
             )
         )
         if isinstance(self.logits_processor, _WideningLogitsProcessor):
@@ -7180,10 +7162,10 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
         # request, so it takes the batch's own.
         if attn_metadata.padded_num_tokens is not None:
             n = attn_metadata.num_tokens
-            input_ids, hc = input_ids[:n], hc[:n]
+            raw_input_ids, hc = raw_input_ids[:n], hc[:n]
             position_ids = position_ids[..., :n]
         return self.spec_worker(
-            input_ids=input_ids,
+            input_ids=raw_input_ids,
             position_ids=position_ids,
             hidden_states=hc,
             logits=logits,
@@ -7240,24 +7222,10 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
             )
 
 
-class ModelingV2Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGeneration(
-    MultimodalModelForCausalLM
-):
-    """The PLE layer hashes token IDs, so the language model keeps `input_ids` and
-    places vision embeddings at `mm_token_indices` during prefill."""
-
+class ModelingV2Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGeneration(QwenMultimodalModel):
     llm_class = ModelingV2Qwen38FlashNextNvfp4Sm10xDefault
     # Replicated on every rank, at the activation dtype.
     mm_encoder_specs = {
         "vision": MultimodalEncoderSpec(_vision.VisionTower, "model.visual.", ("image", "video"))
     }
-    llm_requires_input_ids = True
-
-    # The decoder looks up its packed embedding weight directly and has no embed_tokens layer.
-    @property
-    def embedding_dim(self) -> int:
-        return self.config.hidden_size
-
-    @property
-    def embedding_dtype(self) -> torch.dtype:
-        return self.dtype
+    supports_multimodal_breakable_cuda_graph = True

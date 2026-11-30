@@ -7,29 +7,25 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from functools import partial
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any
 
 import torch
+from torch import nn
 
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+from tensorrt_llm._torch.modeling_v2.multimodal import MultimodalModelForCausalLM
 from tensorrt_llm._torch.models.modeling_multimodal_encoder import MultimodalEncoderMixin
 from tensorrt_llm._torch.models.modeling_multimodal_utils import (
     VisionNormalization,
     _qwen3vl_build_batched_input,
 )
-from tensorrt_llm._torch.modules.multi_stream_utils import _record_stream
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.inputs.multimodal import get_multimodal_item_metadata
 from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.models.modeling_multimodal_mixin import PreparedLlmInputs
     from tensorrt_llm._torch.models.modeling_qwen2vl import Qwen2VLInputProcessorBase
-
-    class _PrefillStep(Protocol):
-        num_tokens: int
-        mm_embeds: torch.Tensor | None
-        mm_token_indices: torch.Tensor | None
-
 
 _MEDIA_KEYS = {
     "image": ("pixel_values", "image_grid_thw"),
@@ -66,16 +62,29 @@ def _frame_calls(
     return calls
 
 
-def _splice_embeddings(step: _PrefillStep, h: torch.Tensor) -> None:
-    """Write the active embeddings and release the prefill step's references to the inputs."""
-    if step.mm_embeds is not None:
-        h.index_copy_(0, step.mm_token_indices, step.mm_embeds)
-        if h.is_cuda:
-            stream = torch.cuda.current_stream(h.device)
-            _record_stream((step.mm_embeds, step.mm_token_indices), stream)
-    step.mm_embeds = None
-    step.mm_token_indices = None
-    h[step.num_tokens :].zero_()
+class QwenTokenEmbedding(nn.Module):
+    """Use the decoder's replicated vocabulary table, including after meta materialization."""
+
+    def __init__(self, weights: nn.ParameterDict) -> None:
+        super().__init__()
+        # Materialization replaces the parameter in its registry. Keep a lookup, not an alias.
+        self._get_weight = partial(weights.__getitem__, "embed")
+        self.num_embeddings, self.embedding_dim = weights["embed"].shape
+
+    @property
+    def weight(self) -> torch.Tensor:
+        return self._get_weight()
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return nn.functional.embedding(input_ids, self.weight)
+
+
+class QwenMultimodalModel(MultimodalModelForCausalLM):
+    def get_language_model_extra_forward_kwargs(
+        self, *, raw_input_ids: torch.Tensor | None, mm_inputs: PreparedLlmInputs, **kwargs: Any
+    ) -> dict[str, Any]:
+        # PLE and the one-model draft worker use the original IDs, including image placeholders.
+        return {"raw_input_ids": raw_input_ids} if mm_inputs.inputs_embeds is not None else {}
 
 
 def _frame_attention_args(

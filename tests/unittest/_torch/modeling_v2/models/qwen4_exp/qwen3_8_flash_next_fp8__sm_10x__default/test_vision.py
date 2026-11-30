@@ -39,7 +39,6 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.vision.triton_pos_embed_interpolate import (  # noqa: E501
     triton_pos_embed_interpolate,
 )
-from tensorrt_llm._torch.models.modeling_multimodal_mixin import EncoderGroup
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalItemMetadata,
@@ -47,7 +46,12 @@ from tensorrt_llm.inputs.multimodal import (
 )
 
 __extra_import_path__ = ["../../..", ".."]
-from _multimodal import check_declarations, check_grouped_tower, requires_blackwell  # noqa: E402
+from _multimodal import (  # noqa: E402
+    check_declarations,
+    check_grouped_tower,
+    decoder_prompt_embeddings,
+    requires_blackwell,
+)
 from _validating import (  # noqa: E402,F401 — path above; fixture by name
     ULP,
     assert_within_ulp,
@@ -71,7 +75,12 @@ _needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a C
 
 @pytest.mark.cpu_only
 def test_the_class_declares_what_the_shared_base_needs() -> None:
-    check_declarations(Shell, M.ModelingV2Qwen38FlashNextFp8Sm10xDefault, V.VisionTower)
+    check_declarations(
+        Shell,
+        M.ModelingV2Qwen38FlashNextFp8Sm10xDefault,
+        M.Qwen4ExpDefaultModelingV2,
+        V.VisionTower,
+    )
 
 
 @requires_blackwell
@@ -179,34 +188,6 @@ VIDEOS = [(2, 2, 4), (2, 4, 4)]
 IMAGES = [(1, 4, 4), (1, 2, 2)]
 MIXED_ORDER = [("video", 0), ("image", 0), ("video", 1), ("image", 1)]
 MIXED_EMBEDS = [200.0] * 4 + [100.0] * 4 + [201.0] * 8 + [101.0]
-
-
-class _StepBegun(Exception):
-    """Raised by the stub core's `begin_step`, so the shell's forward stops there."""
-
-
-def _forward_to_begin_step(tower, kwargs):
-    """The `vision` argument the shell's forward hands `begin_step` for a step with `kwargs`."""
-    seen = {}
-
-    def begin_step(attn_metadata, input_ids, position_ids, **step):
-        seen.update(step)
-        raise _StepBegun
-
-    llm = object.__new__(Shell.llm_class)
-    torch.nn.Module.__init__(llm)
-    llm.model = SimpleNamespace(begin_step=begin_step)
-    shell = Shell.__new__(Shell)
-    torch.nn.Module.__init__(shell)
-    shell.llm = llm
-    shell.mm_encoders = torch.nn.ModuleDict({"vision": tower})
-    shell.mm_encoder_groups = (EncoderGroup(("image", "video"), tower, tower.build_batched_input),)
-    md = SimpleNamespace(num_contexts=1, num_generations=0)
-    with pytest.raises(_StepBegun):
-        shell(md, torch.zeros(1, dtype=torch.int32), **kwargs)
-    if seen["mm_embeds"] is None:
-        return None
-    return seen["mm_embeds"], seen["mm_token_indices"]
 
 
 TEXT_TOKENS = 5
@@ -588,8 +569,7 @@ def _spliced_in_chunks(tower, data, bounds):
             total_embeds_in_request=total,
         )
         params = MultimodalParams(multimodal_data=data, multimodal_runtime=runtime)
-        kwargs = {"multimodal_params": [params], "mm_token_indices": torch.arange(end - start)}
-        chunks.append(_forward_to_begin_step(tower, kwargs)[0])
+        chunks.append(decoder_prompt_embeddings(Shell, tower, params, end - start, HIDDEN_OUT))
     return torch.cat(chunks)
 
 
@@ -866,44 +846,25 @@ _SPLICES = [
 @pytest.mark.parametrize(
     "params,num_rows,want,calls,patches", [s[1:] for s in _SPLICES], ids=[s[0] for s in _SPLICES]
 )
-def test_the_splice_puts_each_items_embeddings_on_its_placeholders(
+def test_decoder_gets_fused_embeddings_and_draft_gets_original_ids(
     params, num_rows, want, calls, patches
 ):
-    """The vision embeddings reach `begin_step` with the placeholder indices, and the splice writes them
-    over the placeholders in prompt order and zeroes the padding after the step."""
     tower = _Tower()
-    indices = torch.arange(1, 1 + num_rows, dtype=torch.int64)
-    kwargs = {
-        "multimodal_params": [_params(**params)],
-        "mm_token_indices": indices,
-        "resource_manager": object(),
-    }
-    vision = _forward_to_begin_step(tower, kwargs)
+    embeds = decoder_prompt_embeddings(Shell, tower, _params(**params), num_rows, HIDDEN)
     assert (tower.calls, tower.patches) == (calls, patches)
-    total = num_rows + 2
-    h = torch.full((total + 3, HIDDEN), -1.0)
-    step = M._PrefillStep(
-        num_tokens=total,
-        physical_tokens=h.shape[0],
-        dp_pad_rows=None,
-        input_ids=torch.arange(total),
-        attn={},
-        gdn=(),
-        ple=(),
-        qsa=(),
-        mm_embeds=vision[0] if vision else None,
-        mm_token_indices=indices,
-    )
-    target = SimpleNamespace(_step=step)
-    M.PrefillTarget._splice(target, h)
-    assert target._step.mm_embeds is None and target._step.mm_token_indices is None
-    assert torch.count_nonzero(h[total:]) == 0, "padding rows must be zeroed"
     if want is None:
-        assert vision is None and torch.all(h[:total] == -1.0)
-        return
-    assert vision[1] is indices
-    assert h[1 : 1 + num_rows, 0].tolist() == want
-    assert torch.all(h[0] == -1.0) and torch.all(h[total - 1] == -1.0)
+        assert embeds is None
+    else:
+        assert embeds[:, 0].tolist() == want
+
+
+@pytest.mark.cpu_only
+def test_sequence_parallel_prefill_zeroes_padding_relative_to_the_local_shard():
+    target = SimpleNamespace(_step=SimpleNamespace(num_tokens=5))
+    for start, expected in [(0, [1, 1, 1, 1]), (4, [1, 0, 0, 0]), (8, [0, 0, 0, 0])]:
+        hidden = torch.ones(4, 2)
+        M.PrefillTarget._zero_padding(target, hidden, start)
+        assert hidden.tolist() == [[value, value] for value in expected]
 
 
 @pytest.mark.cpu_only
@@ -917,7 +878,6 @@ def test_a_chunked_request_runs_each_frame_once(chunk):
     for start in range(0, len(MIXED_EMBEDS), chunk):
         count = min(chunk, len(MIXED_EMBEDS) - start)
         params.multimodal_runtime = _chunk(start, count)
-        kwargs = {"multimodal_params": [params], "mm_token_indices": torch.arange(count)}
-        spliced += _forward_to_begin_step(tower, kwargs)[0][:, 0].tolist()
+        spliced += decoder_prompt_embeddings(Shell, tower, params, count, HIDDEN)[:, 0].tolist()
     assert spliced == MIXED_EMBEDS
     assert tower.patches == 68, (tower.calls, tower.patches)

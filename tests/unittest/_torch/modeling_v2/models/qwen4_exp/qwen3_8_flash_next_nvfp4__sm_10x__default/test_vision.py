@@ -26,12 +26,14 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default import (  # noqa: E501
     vision as V,
 )
-from tensorrt_llm._torch.models.modeling_multimodal_mixin import EncoderGroup
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalItemMetadata,
     MultimodalParams,
 )
+
+__extra_import_path__ = [".."]
+from _multimodal import decoder_prompt_embeddings  # noqa: E402
 
 pytestmark = pytest.mark.cpu_only
 
@@ -311,25 +313,9 @@ def _params(image=None, video=None, order=None, runtime=None, mrope=True):
     return MultimodalParams(multimodal_data=data, multimodal_runtime=runtime)
 
 
-def _splice(tower, params, num_mm_tokens, padding=0):
-    """Place the tower's embeddings at their placeholder positions, leaving room for padding."""
-    total = num_mm_tokens + 2
-    h = torch.full((total + padding, HIDDEN), -1.0)
-    model = Model.__new__(Model)
-    nn.Module.__init__(model)
-    model.mm_encoder_groups = (
-        EncoderGroup(Model.mm_encoder_specs["vision"].modalities, tower, tower.build_batched_input),
-    )
-    step = SimpleNamespace(
-        mm_embeds=model.encode_multimodal_inputs([params]),
-        mm_token_indices=torch.arange(1, 1 + num_mm_tokens, dtype=torch.int64),
-        num_tokens=total,
-    )
-    target = SimpleNamespace(_step=step)
-    M.PrefillTarget._splice(target, h)
-    assert torch.count_nonzero(h[total:]) == 0, "padding must be zeroed"
-    assert torch.all(h[0] == -1.0) and torch.all(h[total - 1] == -1.0)
-    return h[1 : 1 + num_mm_tokens, 0].tolist()
+def _prompt_embeddings(tower, params, num_mm_tokens):
+    embeds = decoder_prompt_embeddings(Model, tower, params, num_mm_tokens, HIDDEN)
+    return embeds[:, 0].tolist()
 
 
 def _item(modality, index):
@@ -343,41 +329,43 @@ MIXED_ORDER = [_item("video", 0), _item("image", 0), _item("video", 1), _item("i
 MIXED_EMBEDS = [200.0] * 4 + [100.0] * 4 + [201.0] * 8 + [101.0]
 
 
-def test_the_splice_fills_the_placeholders_and_zeroes_the_padding():
-    """Placeholders take their image embeddings and both text and media steps zero the padding."""
+def test_decoder_gets_image_embeddings_and_draft_gets_placeholder_ids():
     tower = _Tower()
-    assert _splice(tower, _params(image=IMAGES), 5, padding=3) == [100.0] * 4 + [101.0]
+    assert _prompt_embeddings(tower, _params(image=IMAGES), 5) == [100.0] * 4 + [101.0]
     assert tower.calls == 1
-    target = SimpleNamespace(
-        _step=SimpleNamespace(mm_embeds=None, mm_token_indices=None, num_tokens=2)
-    )
-    h = torch.full((4, HIDDEN), -1.0)
-    M.PrefillTarget._splice(target, h)
-    assert torch.all(h[:2] == -1.0) and torch.count_nonzero(h[2:]) == 0
+
+
+def test_prefill_zeroes_only_the_padding():
+    target = SimpleNamespace(_step=SimpleNamespace(num_tokens=2))
+    hidden = torch.ones(4, HIDDEN)
+    M.PrefillTarget._zero_padding(target, hidden)
+    assert torch.all(hidden[:2] == 1) and torch.count_nonzero(hidden[2:]) == 0
 
 
 def test_video_embeddings_reach_the_placeholders_item_by_item():
     tower = _Tower()
-    assert _splice(tower, _params(video=VIDEOS), 12) == [200.0] * 4 + [201.0] * 8
+    assert _prompt_embeddings(tower, _params(video=VIDEOS), 12) == [200.0] * 4 + [201.0] * 8
     assert tower.calls == 1
 
 
 def test_a_mixed_request_is_reassembled_in_prompt_order():
     tower = _Tower()
     params = _params(image=IMAGES, video=VIDEOS, order=MIXED_ORDER)
-    assert _splice(tower, params, len(MIXED_EMBEDS)) == MIXED_EMBEDS
+    assert _prompt_embeddings(tower, params, len(MIXED_EMBEDS)) == MIXED_EMBEDS
     assert tower.calls == 1
 
 
 def test_a_mixed_request_needs_its_manifest():
     with pytest.raises(ValueError, match="item metadata"):
-        _splice(_Tower(), _params(image=IMAGES, video=VIDEOS), len(MIXED_EMBEDS))
+        _prompt_embeddings(_Tower(), _params(image=IMAGES, video=VIDEOS), len(MIXED_EMBEDS))
 
 
 def test_the_encoder_hook_needs_no_position_ids():
     """The engine's memory profiling hands the encoder a dummy image with no position ids;
     admission checks them for a real request."""
-    assert _splice(_Tower(), _params(image=IMAGES, mrope=False), 5) == [100.0] * 4 + [101.0]
+    assert _prompt_embeddings(_Tower(), _params(image=IMAGES, mrope=False), 5) == [100.0] * 4 + [
+        101.0
+    ]
 
 
 def test_the_grids_stay_on_the_host():
