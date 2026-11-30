@@ -435,6 +435,15 @@ def _compiled_vocab(world: int, shard: int, use_pdl: bool, vpt: int):
     )
 
 
+def precompile_vocab_gather(world: int, shard: int, use_pdl: bool = True) -> int:
+    """Compile the vocab gather of ``world`` ranks' ``shard`` BF16 columns at every vector width a call can take
+    (``vocab_gather_vpt``); returns the number of builds. A compile only: nothing is launched."""
+    widths = sorted({vocab_gather_vpt(rows) for rows in (1, _VPT1_MAX_ROWS + 1)})
+    for vpt in widths:
+        _compiled_vocab(world, shard, use_pdl, vpt)
+    return len(widths)
+
+
 def run_lamport_vocab_gather(
     ws: "_lam.LamportWorkspace", x: torch.Tensor, out: torch.Tensor, use_pdl: bool = True
 ) -> torch.Tensor:
@@ -462,6 +471,7 @@ def run_lamport_vocab_gather(
 __all__ = [
     "LamportAllGatherKernel",
     "LamportVocabGatherKernel",
+    "precompile_vocab_gather",
     "required_bytes",
     "run_lamport_allgather",
     "run_lamport_vocab_gather",

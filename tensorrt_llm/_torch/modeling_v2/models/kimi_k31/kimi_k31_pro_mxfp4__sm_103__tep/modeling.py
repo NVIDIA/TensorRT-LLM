@@ -162,6 +162,18 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.config import (
     dsa_model_defaults,
     text_config_of,
 )
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.comm.lamport_ar import (
+    one_shot_for as _k31_one_shot_for,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.moe.runner_sort import (
+    plan as _k31_runner_sort_plan,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.norm.attn_res import (
+    MAX_CANDIDATES as _K31_ATTN_RES_MAX_CANDIDATES,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.norm.attn_res import (
+    fast_cluster_size as _k31_attn_res_cluster_size,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.activation.sigmoid_gate_mul import (
     k31_sigmoid_gate_mul,
 )
@@ -224,6 +236,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_linear impor
     k31_low_m_linear,
     k31_planned_projection,
     low_m_choice,
+    plan_choice,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_plans import (
     k31_low_m_draft_plan,
@@ -243,12 +256,19 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.moe.moe_prologue import
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.moe.moe_residual_add import (
     k31_moe_residual_add,
 )
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.moe.routed_experts import (
+    MAX_ROWS as _K31_ROUTED_CUTE_MAX_ROWS,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.moe.routed_experts import K31RoutedExperts
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.moe.w4a8_moe_cute import (
+    EARLY_RELEASE_MAX_ROWS as _K31_W4A8_DEFAULT_EARLY_RELEASE_MAX_ROWS,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.moe.w4a8_moe_cute import (
     k31_w4a8_moe_cute,
     max_tiles_for,
     moe_workspace_bytes,
     pick_n_tile,
+    pick_tiling,
     prerouted_sort,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.norm.attn_res_add_rmsnorm import (
@@ -441,12 +461,22 @@ from tensorrt_llm.quantization import QuantAlgo
 from ..input_processor import MEDIA_PLACEHOLDER_TOKEN_ID, moonvit_max_image_grid
 from ..ops.spec.rubin_dflash2_worker import agree_draft_tokens
 from . import weights as target_weights
+from .kernels.comm.bf16_ar_push_gemm import tactic_for as _k31_push_tactic
 from .ops.attention.mla_query_e4m3 import k31_mla_query_e4m3
 from .ops.attention.sparse_mla_prims_ts import full_lengths, k31_sparse_mla_prims_ts
 from .ops.comm.lamport_allgather import RAISED_MAX_BYTES as LAMPORT_ALLGATHER_RAISED_MAX_BYTES
 from .ops.comm.lamport_allgather import lamport_allgather
-from .ops.comm.lamport_vocab_gather import lamport_vocab_gather, lamport_vocab_gather_serves
-from .ops.comm.oproj_allreduce_push import lamport_workspace, oproj_allreduce_push, push_serves
+from .ops.comm.lamport_vocab_gather import (
+    lamport_vocab_gather,
+    lamport_vocab_gather_serves,
+    prewarm_lamport_vocab_gather,
+)
+from .ops.comm.oproj_allreduce_push import (
+    DEFAULT_ONE_SHOT_MAX_BYTES,
+    lamport_workspace,
+    oproj_allreduce_push,
+    push_serves,
+)
 from .ops.comm.rows_alltoall import rows_alltoall
 from .ops.comm.seq_parallel_rows_mnnvl import MAX_RANKS as SP_MNNVL_MAX_RANKS
 from .ops.comm.seq_parallel_rows_mnnvl import (
@@ -477,7 +507,12 @@ from .ops.moe.moe_head_shard import shard_config as _k31_head_shard_config
 from .ops.moe.moe_head_shard import shard_serves as _k31_head_shard_serves
 from .ops.moe.moe_head_shard import shard_views as _k31_head_shard_views
 from .ops.norm.attn_res_mailbox_add_rmsnorm import k31_attn_res_mailbox_add_rmsnorm
-from .ops.norm.oproj_push_attn_res_add_rmsnorm import k31_oproj_push_attn_res_add_rmsnorm
+from .ops.norm.oproj_push_attn_res_add_rmsnorm import (
+    FUSED_FINISH_MAX_ROWS,
+    FUSED_ONE_SHOT_MAX_ROWS,
+    IN_PLACE_FINISH_MAX_ROWS,
+    k31_oproj_push_attn_res_add_rmsnorm,
+)
 from .ops.spec.dflash2_conv_add_rmsnorm import (
     dflash2_conv_add_rmsnorm as k31_dflash2_conv_add_rmsnorm,
 )
@@ -4440,6 +4475,118 @@ def _k31_set_mix_reg_cap() -> None:
     set_reg_cap_min_rows(_K31_MIX_REG_CAP_ROWS)
 
 
+def _k31_context_row_classes(
+    tp: int,
+    local_experts: int,
+    expert_inter: int,
+    push_shapes: Sequence[Tuple[int, int]],
+    plans: Sequence[dict],
+    tails: Sequence[KimiK3LatentMoETail],
+    seq_parallel: bool,
+    max_rows: int,
+) -> List[int]:
+    """The first row count of every row class of this target's context steps of up to ``max_rows`` rows.
+
+    A row class is a run of row counts over which every choice below stays the same: the choices a step makes by its
+    row count among JIT-compiled kernel variants (a tile, cluster or launch shape, a tactic, a transport) and among the
+    paths that launch them. A forward at each class's first row count therefore compiles every variant a context step
+    of up to ``max_rows`` rows can select; the decode graphs' warmup forwards reach only their own row counts.
+
+    Args:
+        tp: Attention TP size.
+        local_experts: Routed experts on this rank.
+        expert_inter: Their intermediate size on this rank (the routed experts' padded shard).
+        push_shapes: ``(N, K)`` of the o_proj weights (the push GEMM's tactics are per weight shape).
+        plans: The low-M GEMM plans the model runs (``ops/gemm/low_m_plans``).
+        tails: The fused MoE tail instances.
+        seq_parallel: Whether steps of ``SEQ_PARALLEL_MIN_TOKENS`` rows run the sequence-parallel residual stream.
+        max_rows: The largest step.
+    """
+    # The MoE front and prologue kernels need the CuTe DSL, which this target always runs with.
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.moe.moe_prologue import (
+        FUSED_C_MAX_ROWS,
+    )
+
+    from .kernels.moe.moe_front import M_CHUNK, mma_n_of
+
+    def front_launches(m: int) -> Optional[tuple]:
+        # MMA token slots and token halves of each launch, at the front's two launch heights.
+        if m > _k31_front.MAX_ROWS:
+            return None
+        return tuple(
+            tuple(
+                (mma_n_of(min(rows, 16)), rows > 16)
+                for rows in [height] * (m // height) + ([m % height] if m % height else [])
+            )
+            for height in (16, M_CHUNK)
+        )
+
+    def sort_build(m: int, tile: int) -> Optional[tuple]:
+        # The runner sort's build (rows per CTA is a launch argument).
+        try:
+            ctas, words, local_cap, _, stage = _k31_runner_sort_plan(m, local_experts, tile)
+        except ValueError:  # the runner sort serves no such call
+            return None
+        return ctas, words, local_cap, stage
+
+    def plan_choices(m: int) -> tuple:
+        # A direct kernel compiles per row count, every other kind per tactic.
+        choices = []
+        for plan in plans:
+            for n, k in plan:
+                choice = plan_choice(plan, m, n, k)
+                choices.append((choice, m) if choice and choice[0] == "direct" else choice)
+        return tuple(choices)
+
+    def choices(m: int) -> tuple:
+        n_tile, pair = pick_tiling(m, expert_inter)
+        return (
+            # Size-1 specializations: torch.compile's of the DSA dense top-k indices (one request, one token), and the
+            # compact build PyTorch's contiguity gives a one-row column slice (q_norm_release, sigmoid_gate_mul).
+            min(m, 2),
+            # The o_proj all-reduce: transport, the finishing mixes' caps, the push GEMM's tactic.
+            _k31_one_shot_for(m, 7168, tp, DEFAULT_ONE_SHOT_MAX_BYTES),
+            m <= FUSED_ONE_SHOT_MAX_ROWS.get(tp, 0),
+            m <= FUSED_FINISH_MAX_ROWS.get(tp, 0),
+            m <= IN_PLACE_FINISH_MAX_ROWS.get(tp, 0),
+            tuple(_k31_push_tactic(m, n, k) for n, k in push_shapes),
+            # The PDL attn_res mixes: CTAs per token, the register-capped build, the persistent mix.
+            _k31_attn_res_cluster_size(m, _K31_ATTN_RES_MAX_CANDIDATES),
+            m >= _K31_MIX_REG_CAP_ROWS,
+            m >= _K31_MIX_PERSISTENT_ROWS,
+            # The MoE: the front, the sharded or one-launch head, the fused tails.
+            front_launches(m),
+            m <= _k31_front.SHARED_MAX_ROWS,
+            m <= _K31_FRONT_FOLD_MAX_ROWS,
+            _k31_head_shard_serves(m, tp) and m <= _k31_head_shard_max_rows(tp),
+            _k31_head_config(m),
+            tuple(tail.can_run(m) for tail in tails),
+            # The routed experts: token tiles, kernel, FC1's early release, the runner sort of each path's tiles,
+            # the MoE prologue's routing weights.
+            pick_n_tile(m),
+            n_tile,
+            pair,
+            m <= _K31_W4A8_DEFAULT_EARLY_RELEASE_MAX_ROWS,
+            m <= _K31_W4A8_EARLY_RELEASE_MAX_ROWS,
+            m <= _K31_ROUTED_CUTE_MAX_ROWS,
+            tuple(sort_build(m, tile) for tile in (_K31_FRONT_FOLD_TILE, pick_n_tile(m), n_tile)),
+            m <= FUSED_C_MAX_ROWS,
+            # The low-M GEMMs, KDA's multi-stream projections, the sequence-parallel residual stream.
+            plan_choices(m),
+            m <= KDA_BFA_MULTISTREAM_MAX_ROWS,
+            seq_parallel and m >= SEQ_PARALLEL_MIN_TOKENS,
+        )
+
+    classes: List[int] = []
+    previous = None
+    for m in range(1, max_rows + 1):
+        current = choices(m)
+        if current != previous:
+            classes.append(m)
+            previous = current
+    return classes
+
+
 class K31TextModel(DecoderModel):
     """The Kimi K3.1 text model: the token embedding, the decoder layers with their attention-residual bank, and the
     final RMSNorm. Under DFlash2 it hands the drafter the hidden states of the layers the drafter reads."""
@@ -4501,6 +4648,45 @@ class K31TextModel(DecoderModel):
             and self._seq_parallel_mapping.tp_size <= SP_MNNVL_MAX_RANKS
         ):
             reserve_sp_workspace(self._seq_parallel_mapping, self._seq_parallel_max_tokens)
+
+    def warmup_context_tokens(self, max_num_tokens: int) -> List[int]:
+        """The context steps the engine's warmup runs on this model, one eager request each
+        (``DecoderWarmup._model_context_warmup_shapes``): the first row count of every row class of its context steps
+        of up to ``max_num_tokens`` rows (``_k31_context_row_classes``)."""
+        moe = next(
+            (
+                layer.block_sparse_moe
+                for layer in self.layers
+                if isinstance(getattr(layer, "block_sparse_moe", None), K31MoE)
+            ),
+            None,
+        )
+        if moe is None:
+            return []
+        mapping = self.model_config.mapping
+        draft_plan = _k31_draft_plan(mapping) if self.model_config.spec_config is not None else None
+        plans = tuple(
+            plan
+            for plan in (_k31_decode_plan(mapping), _k31_shared_expert_plan(mapping), draft_plan)
+            if plan
+        )
+        push_shapes = sorted(
+            {
+                tuple(module.o_proj.weight.shape)
+                for module in self.modules()
+                if isinstance(module, (K31KdaLayer, K31MLA)) and module.o_proj is not None
+            }
+        )
+        return _k31_context_row_classes(
+            mapping.tp_size,
+            moe.routed_experts.expert_size_per_partition,
+            moe.routed_experts.intermediate_size_padded,
+            push_shapes,
+            plans,
+            tuple(tail for tail in (moe._tail, moe._tail_wide) if tail is not None),
+            self._seq_parallel,
+            max_num_tokens,
+        )
 
     def _use_seq_parallel(self, attn_metadata: AttentionMetadata, num_tokens: int) -> bool:
         """Whether this forward runs the sequence-parallel residual stream: an eager step of at least
@@ -5905,6 +6091,21 @@ class K31DFlashWorker(
         # The MLA drafter decodes from its own paged context pool with its own kernels: its forward reads none
         # of the target's attention metadata.
         self._draft_reads_no_attn_metadata = isinstance(draft_model, DraftModel)
+
+    def prewarm_decode_kernels(self, max_num_tokens: int, verify_batches: bool) -> int:
+        """Compile every build of the vocab gather (``lamport_vocab_gather``) of the target's vocab-parallel logits;
+        the drafter's block logits gather the same shards. The engine's decode-kernel prewarm hook
+        (``DecoderWarmup._prewarm_model_decode_kernels``). Sampled steps gather the logits, and a gather of one or two
+        rows (a sampled context step of one or two requests) takes a build that no warmup forward reaches. Returns the
+        number of builds."""
+        target = None if self._target_model_ref is None else self._target_model_ref()
+        lm_head = getattr(target, "lm_head", None)
+        if lm_head is None or self._pair_allreduce is None:
+            return 0
+        weight = lm_head.weight
+        return prewarm_lamport_vocab_gather(
+            weight.shape[0], lm_head.mapping, self._pair_allreduce, weight.device
+        )
 
     def _local_draft_tokens(self, draft_model) -> Optional[VocabParallelDraftTokens]:
         """How greedy draft tokens come from the drafter's own full-vocab LM head
