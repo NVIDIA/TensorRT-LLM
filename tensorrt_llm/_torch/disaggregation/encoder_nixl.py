@@ -254,13 +254,13 @@ class NixlEncoderCache:
             pending = [*handles, *(h for h in mrope if h is not None)]
             tensors = []
             reserved = False
+            total = 0
             try:
                 if not handles or (mrope[0] is None) != (mrope[1] is None):
                     raise ValueError("incomplete encoder output")
                 if len(pending) > _MAX_TENSORS:
                     raise ValueError("too many encoder output tensors")
                 views = []
-                total = 0
                 for handle in list(pending):
                     tensor = SharedTensorContainer.from_dict(handle).get_local_view()
                     pending.pop(0)
@@ -402,6 +402,7 @@ class NixlEncoderCache:
             identity, item, peer, agent_desc = self._claim(reference, destination)
             agent = None
             status = None
+            registration = None
             registered = False
             submitted = False
             stage = "local encoder sender setup"
@@ -437,7 +438,7 @@ class NixlEncoderCache:
                     self._quarantine(agent, item, status)
                     raise
                 try:
-                    if registered:
+                    if registered and registration is not None:
                         agent.deregister_memory(registration)
                     if agent is not None:
                         # Retire all imported peer names, including a partial failed import.
