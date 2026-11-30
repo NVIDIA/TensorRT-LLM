@@ -230,6 +230,105 @@ def bmm1_scale(qk_nope_head_dim: int, qk_rope_head_dim: int, q_scaling: float) -
 
 flashinfer_mla_decode = FlashinferMlaDecode()
 
+#: KV lengths at which ``prewarm`` runs the kernel selection, before the call's own maximum: every 128 tokens to 3072,
+#: every 256 to 6144, every 512 to 12288, then sparser. The selection follows the KV length through the KV tiles a
+#: sequence splits into, which this covers tile by tile to 24 tiles and sparsely beyond (the grid of TensorRT-LLM's
+#: own TRTLLM-Gen FMHA warmup, ``fmhaKernels.h``).
+_PREWARM_KV_LENS = (
+    1,
+    *range(128, 3072 + 1, 128),
+    *range(3328, 6144 + 1, 256),
+    *range(6656, 12288 + 1, 512),
+    *(13312, 14336, 16384, 20480, 24576, 32768, 40960, 49152, 65536, 98304, 131072),
+)
+
+#: The ``prewarm`` calls that ran in this process (their arguments).
+_PREWARMED: set = set()
+
+
+def prewarm(
+    num_heads: int,
+    seq_len_q: int,
+    max_requests: int,
+    max_seq_len: int,
+    qk_nope_head_dim: int,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    page_size: int,
+    device: torch.device,
+) -> int:
+    """Run ``flashinfer_mla_decode`` for 1..``max_requests`` requests of ``seq_len_q`` query tokens at each KV length
+    of ``_PREWARM_KV_LENS`` up to ``max_seq_len`` (and at ``max_seq_len``), on scratch buffers whose page tables all
+    point at one zero page. FlashInfer's TRTLLM-Gen launcher selects its kernel on the host from these extents and
+    fetches the kernel's cubin (from its artifact repository, the first time any process on the cubin cache selects
+    it) and loads it then: run in warmup, every kernel a step within these bounds selects is fetched and loaded
+    before the first request. Eager only; nothing the model owns is read or written. Returns the number of
+    launches (0 for a call that already ran in this process)."""
+    key = (
+        num_heads,
+        seq_len_q,
+        max_requests,
+        max_seq_len,
+        kv_lora_rank,
+        qk_rope_head_dim,
+        page_size,
+        device,
+    )
+    if key in _PREWARMED:
+        return 0
+    lat = kv_lora_rank + qk_rope_head_dim
+    max_seq_len = max(max_seq_len, seq_len_q)
+    kv_lens = sorted(
+        {max(min(n, max_seq_len), seq_len_q) for n in (*_PREWARM_KV_LENS, max_seq_len)}
+    )
+    max_pages = -(-max_seq_len // page_size)
+    kv_cache = torch.zeros(1, 1, page_size, lat, dtype=torch.bfloat16, device=device)
+    block_tables = torch.zeros(max_requests, 2, max_pages, dtype=torch.int32, device=device)
+    need = workspace_bytes(
+        torch.bfloat16,
+        max_requests * seq_len_q,
+        0,
+        max_requests,
+        num_heads,
+        lat,
+        qk_rope_head_dim,
+    )
+    workspace = torch.zeros(-(-need // 4) * 4, dtype=torch.int8, device=device)
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    counter = torch.zeros(
+        counter_bytes(num_heads, max_requests, sms), dtype=torch.uint8, device=device
+    )
+    scale = bmm1_scale(qk_nope_head_dim, qk_rope_head_dim, 1.0)
+    pdl = enable_pdl()
+    launches = 0
+    for requests in range(1, max_requests + 1):
+        query = torch.zeros(
+            requests, seq_len_q, num_heads, lat, dtype=torch.bfloat16, device=device
+        )
+        out = torch.empty(
+            requests, seq_len_q, num_heads, kv_lora_rank, dtype=torch.bfloat16, device=device
+        )
+        for kv_len in kv_lens:
+            seq_lens = torch.full((requests,), kv_len, dtype=torch.int32, device=device)
+            flashinfer_mla_decode(
+                query,
+                kv_cache,
+                workspace,
+                block_tables[:requests],
+                seq_lens,
+                kv_len,
+                out,
+                qk_nope_head_dim,
+                kv_lora_rank,
+                qk_rope_head_dim,
+                scale,
+                pdl,
+                counter,
+            )
+            launches += 1
+    _PREWARMED.add(key)
+    return launches
+
 
 __all__ = [
     "available",
@@ -238,5 +337,6 @@ __all__ = [
     "enable_pdl",
     "flashinfer_mla_decode",
     "paged_cache",
+    "prewarm",
     "workspace_bytes",
 ]

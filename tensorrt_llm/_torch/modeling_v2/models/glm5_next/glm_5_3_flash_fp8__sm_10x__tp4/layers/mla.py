@@ -71,6 +71,7 @@ from ..ops.attention.sparse_mla_decode import (
     counter_bytes,
     sparse_mla_decode,
 )
+from ..ops.attention.sparse_mla_decode import prewarm as prewarm_sparse_mla_decode
 from ..ops.gemm.fp8_blockwise_gemm import fp8_blockwise_gemm
 from ..ops.gemm.low_m_bf16_gemm import low_m_bf16_gemm
 from ..ops.quantization.fp8_quantize_1x128 import fp8_quantize_1x128
@@ -457,6 +458,26 @@ class MlaLayer:
         self.q_scale = dims.index_head_dim**-0.5
         self.w_scale = dims.index_heads**-0.5
         self.bmm1_scale = scratch.kv_scale_value * dims.qk_nope**-0.5
+
+    def prewarm_sparse_attention(self, generation_rows: int, context_rows: int) -> int:
+        """Run the sparse attention kernel as ``generation_partial`` calls it (this rank's heads, up to
+        ``generation_rows`` rows) and as ``context_rows`` does (all heads, up to ``context_rows`` sequence-parallel
+        rows; 0: none), over this layer's selection width on scratch buffers (``sparse_mla_decode.prewarm``), so
+        that every TRTLLM-GEN kernel a step selects is fetched and loaded before the first request. Returns the
+        number of launches."""
+        calls = ((self.heads_local, generation_rows), (self.heads, context_rows))
+        return sum(
+            prewarm_sparse_mla_decode(
+                heads,
+                rows,
+                self.out_width,
+                self.bmm1_scale,
+                self.scratch.kv_scale,
+                self.scratch.device,
+            )
+            for heads, rows in calls
+            if rows > 0
+        )
 
     def generation_partial(self, x: torch.Tensor, step: StepSchedule) -> torch.Tensor:
         """This rank's ``o_proj`` partial (before the TP reduction) of the step's generation rows.

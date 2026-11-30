@@ -617,6 +617,35 @@ class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
         step = StepSchedule.build(attn_metadata)
         return self.select_target(attn_metadata).mtp_forward(step, input_ids, hidden_states)
 
+    def prewarm_decode_kernels(self, max_num_tokens: int, verify_batches: bool) -> int:
+        """Run the sparse MLA attention kernel (FlashInfer's TRTLLM-GEN MLA decode) at the row counts
+        a step within the engine's bounds launches it with: generation rows with this rank's heads
+        (up to ``max_batch_size`` requests of the speculative config's tokens per step) and
+        sequence-parallel context rows with all heads (up to a TP share of ``max_num_tokens``), on
+        scratch buffers (``MlaLayer.prewarm_sparse_attention``). The kernel is selected per row
+        count and head count, and FlashInfer fetches a kernel's cubin the first time it is
+        selected: run here, no served step fetches one.
+
+        The engine's decode-kernel prewarm (``DecoderWarmup._prewarm_model_decode_kernels``) calls
+        it eagerly on every rank before the first warmup forward; nothing here communicates.
+        ``verify_batches``: this worker runs speculative verify batches. Returns the number of
+        launches."""
+        mla = next((layer.attention for layer in self.layers if not layer.is_kda), None)
+        if mla is None:
+            return 0
+        config = self.model_config
+        spec_config = config.spec_config
+        tokens_per_request = spec_config.tokens_per_gen_step if spec_config is not None else 1
+        # Without speculative decoding verify_batches is always False; with it, False means a
+        # context-only cache, which runs no generation row.
+        runs_generation = verify_batches or spec_config is None
+        generation_rows = (
+            (config.max_batch_size or 1) * tokens_per_request if runs_generation else 0
+        )
+        return mla.prewarm_sparse_attention(
+            min(generation_rows, max_num_tokens), -(-max_num_tokens // self.dims.tp_size)
+        )
+
 
 class _VocabParallelHead:
     """The shell's vocabulary-parallel LM head on this target's GEMMs: decode-sized products on

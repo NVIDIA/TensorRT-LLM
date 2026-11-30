@@ -1207,6 +1207,49 @@ class ModelingV2KimiK3Mxfp4Sm100Tp16Moetp4ep4(
         drafter.use_decode_comm(comm)
         return True
 
+    def prewarm_decode_kernels(self, max_num_tokens: int, verify_batches: bool) -> int:
+        """Run once per variant the kernels whose compile key (or FlashInfer cubin) follows a step's shape and that the
+        engine's warmup steps (the CUDA-graph batch sizes, the autotuner's context and generation steps) do not all
+        reach, for the steps the engine's bounds allow, so that no served step compiles or fetches one: the decode
+        embedding and first norm (one compile serves every token count), the KDA prefill's gated output norm, the
+        MLA generic path's q_a / kv_a norms and the FlashInfer TRTLLM-Gen kernels of a mixed step's generation
+        requests, and the DSpark worker's ``k3_markov`` per batch size (compiled, not launched).
+
+        The engine's decode-kernel prewarm (``DecoderWarmup._prewarm_model_decode_kernels``) calls it eagerly on every
+        rank before the first warmup forward. Nothing here communicates; the inputs are the model layout and the
+        engine's bounds (``max_num_tokens``, and the model config's batch and sequence bounds), and every tensor is
+        scratch. ``verify_batches``: this worker runs speculative verify batches. Returns the number of kernel
+        variants run or compiled."""
+        config = self.model_config
+        max_batch_size = config.max_batch_size or 1
+        max_seq_len = config.max_seq_len or max_num_tokens
+        spec_config = self.spec_config
+        model = self.model
+        count = 0
+        if model.decode_gemvs is not None and len(model.layers) > 0:
+            count += model.decode_gemvs.prewarm_embed_norm(
+                model.embed_tokens.weight, model.layers[0].input_layernorm
+            )
+        kda = next((layer.linear_attn for layer in model.layers if layer.is_kda), None)
+        if kda is not None:
+            count += kda.prewarm_output_gate(max_num_tokens)
+        precompile_markov = getattr(self.spec_worker, "precompile_k3_markov", None)
+        if verify_batches and precompile_markov is not None:
+            count += precompile_markov(self.draft_model, max_batch_size)
+        mla = next((layer.self_attn.mixer for layer in model.layers if not layer.is_kda), None)
+        if mla is not None:
+            count += mla.prewarm_norms()
+            # Without speculative decoding verify_batches is always False; with it, False means a context-only
+            # cache, which runs no generation request.
+            if verify_batches or spec_config is None:
+                count += mla.prewarm_flashinfer_decode(
+                    max_batch_size,
+                    spec_config.tokens_per_gen_step if spec_config is not None else 1,
+                    max_seq_len,
+                    _engine_settings.TOKENS_PER_BLOCK,
+                )
+        return count
+
     def _check_step_contract(self, attn_metadata: AttentionMetadata) -> None:
         """First-forward checks. The engine fields this target reads (``REQUIRED_ENGINE_FIELDS``) are checked only
         when TRTLLM_MODELING_V2_VALIDATE asks for it; a missing one otherwise fails where it is read. The engine

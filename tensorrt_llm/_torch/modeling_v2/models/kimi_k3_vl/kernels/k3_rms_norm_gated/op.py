@@ -60,6 +60,25 @@ def _multirow_pdl(grid_size: int, device_index: int) -> bool:
     return allowed and grid_size < num_sms
 
 
+def token_major_variant_token_counts(
+    heads: int, n: int, max_tokens: int, device_index: int
+) -> list[int]:
+    """One token count per multi-row kernel ``k3_rms_norm_gated_token_major`` launches on 1..``max_tokens`` tokens
+    of ``heads`` dense rows of ``n`` without an FP8 output: the launch specializes on whether its grid takes PDL, on
+    whether the rows fill whole tiles and on the tiles per program, and all three follow the row count. Empty where
+    the multi-row kernel does not take rows of ``n``."""
+    if n > _MULTIROW_MAX_N or n & (n - 1):
+        return []
+    first: dict = {}
+    for tokens in range(1, max_tokens + 1):
+        rows = tokens * heads
+        groups = _MULTIROW_GROUPS if rows >= _MULTIROW_GROUPS_MIN_ROWS else 1
+        tile = _MULTIROW_ROWS * groups
+        variant = (_multirow_pdl(triton.cdiv(rows, tile), device_index), rows % tile == 0, groups)
+        first.setdefault(variant, tokens)
+    return sorted(first.values())
+
+
 def _multirow_gated_rmsnorm_eligible(N, ngroups, bias, z, norm_before_gate, is_rms_norm):
     return (
         is_rms_norm

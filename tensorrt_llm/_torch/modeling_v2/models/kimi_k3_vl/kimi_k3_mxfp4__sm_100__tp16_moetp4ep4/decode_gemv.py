@@ -24,8 +24,8 @@ Each returns None where its kernel does not take the call, and the caller then r
 
 A kernel compiles on its first call for a shape, which must not happen under CUDA-graph capture.
 `K3DecodeGemvs.create`, run once the weights are final, runs every site's kernel and the head once, eagerly. The
-embedding kernel compiles per token count, on the eager warm-up step before each capture. Under capture, a call
-whose kernel has not run eagerly is refused.
+embedding kernel compiles once per ids dtype (any token count), in the target's decode-kernel prewarm
+(`K3DecodeGemvs.prewarm_embed_norm`). Under capture, a call whose kernel has not run eagerly is refused.
 
 The head's workspace serves every `k3_head_gemv` call of its weight shape, so those calls must be ordered on one
 stream: the logits are computed on the model's stream (see the `gemm/k3_head_gemv` contract's State section).
@@ -400,14 +400,14 @@ class K3DecodeGemvs:
     ) -> Optional[torch.Tensor]:
         """Layer 0's normed input for the step's tokens, with their embedding rows written into ``bank[0]``, in one
         ``norm/k3_embed_norm`` launch: bit-identical to the embedding followed by ``norm``. None where it does not
-        apply (another norm, a token count or table the kernel does not take, or, under capture, a token count whose
-        kernel has not run eagerly)."""
+        apply (another norm, a token count or table the kernel does not take, or, under capture, an ids dtype whose
+        kernel has not run eagerly; the kernel takes the token count at run time)."""
         if not _plain_rmsnorm(norm):
             return None
         ids = input_ids.reshape(-1)
         if not _embed_op.supports_norm(ids, table, norm.weight, bank[0]):
             return None
-        key = ("embed_norm", ids.numel(), ids.dtype)
+        key = ("embed_norm", ids.dtype)
         capturing = _capturing()
         if capturing and key not in self._ran:
             return None
@@ -415,6 +415,16 @@ class K3DecodeGemvs:
         if not capturing:
             self._ran.add(key)
         return normed
+
+    def prewarm_embed_norm(self, table: torch.Tensor, norm: nn.Module) -> int:
+        """Compile ``norm/k3_embed_norm`` for ``table`` and the engine's int32 token ids, eagerly, on one scratch
+        token (its rows go to a scratch bank). One compile serves every token count. Returns the kernels it
+        compiled: 0 once it has run, or where the kernel does not take ``table`` or ``norm``."""
+        if ("embed_norm", torch.int32) in self._ran:
+            return 0
+        ids = torch.zeros(1, dtype=torch.int32, device=table.device)
+        bank = table.new_empty(1, 1, table.shape[1])
+        return int(self.embed_norm(ids, table, norm, bank) is not None)
 
 
 class _K3Head:

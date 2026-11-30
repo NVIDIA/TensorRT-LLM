@@ -14,7 +14,8 @@
 # limitations under the License.
 """``trtllm::k3_embed`` (a decode step's embedding rows, one 16-byte load per thread) and ``trtllm::k3_embed_norm``
 (the rows into a snapshot-bank slot plus layer 0's input RMSNorm, one launch) at the in-model shape: Kimi K3's
-replicated bf16 embedding table [163840, 7168], M = 1 .. 64 tokens (every M; each compiles its own kernel).
+replicated bf16 embedding table [163840, 7168], M = 1 .. 64 tokens (every M; k3_embed compiles a kernel per M,
+k3_embed_norm one kernel for every M).
 
 The reference is what the model runs without them (KimiLinearModel._embed and layer 0's input_layernorm):
 nn.Embedding's ``F.embedding`` (an index_select) for the rows, and the RMSNorm module, whose bf16 path is
