@@ -176,6 +176,10 @@ l0_gb300:
   # native DSpark (GSM8K + AL), MMMU, and multimodal panel with block reuse on one engine
   # (~12-15m on 4xGB300). dep4/tp4/llguidance run post-merge (l0_gb300_multi_gpus).
   - accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_103__tep/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm103Tep::test_accuracy[tep4-quick]
+  # DeepSeek-V4.1-Flash modeling_v2, pre-merge: dep2 (context role, two of the four GPUs), full GSM8K; the
+  # smallest whole-model gate of the deepseek_v41 targets (about 10-12 min on GB300). The 8-rank gates run
+  # post-merge (l0_gb300_multi_nodes_node2_gpu8).
+  - accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__dep2/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Dep2::test_gsm8k TIMEOUT (60)
 
 # K3 collectives, decode-path exchanges and the dep16 MegaMoE at EP4, four ranks in one
 # NVLink domain.
