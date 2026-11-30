@@ -38,7 +38,7 @@ import hashlib
 import json
 import math
 import os
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, Protocol
 
 from tensorrt_llm._torch.models.checkpoints.base_config_loader import BaseConfigLoader
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import BaseWeightLoader
@@ -56,9 +56,11 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.modeling import (
-        ModelingV2BeamFullModelNvfp4Sm103Tp4,
-    )
+    from tensorrt_llm.quantization.mode import QuantAlgo
+
+    class _KvCacheTarget(Protocol):
+        @property
+        def kv_cache_quant_algo(self) -> Optional[QuantAlgo]: ...
 
 
 BEAM_NVFP4_CHECKPOINT_FORMAT = "beam_nvfp4"
@@ -212,9 +214,7 @@ class BeamNvfp4CheckpointLoader(HfCheckpointLoader):
         self._preloaded = True
         return {}
 
-    def _check_kv_cache_scales(
-        self, model: ModelingV2BeamFullModelNvfp4Sm103Tp4, mapping: Mapping
-    ) -> None:
+    def _check_kv_cache_scales(self, model: _KvCacheTarget, mapping: Mapping) -> None:
         """Every rank holds the same table, and it matches the engine's KV-cache selection.
 
         Collective (the target load is): the all-rank gather comes first, so every rank reaches
