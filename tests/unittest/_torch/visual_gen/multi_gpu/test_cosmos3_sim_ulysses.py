@@ -25,7 +25,7 @@ decoder it puts there, WinoVae, gives on GPU 1 the frames it gives on GPU 0 whil
 GPU 0 stays the process's current device.
 
 A request whose setup fails on one rank alone (out of memory while building its action
-rows, or while building and opening the K/V cache) fails on every rank, and the next
+rows, sizing the K/V pool on first use, or building and opening the K/V cache) fails on every rank, and the next
 request is served: no rank is left waiting in a collective of the other.
 """
 
@@ -140,6 +140,9 @@ def _setup_failure_worker(rank, world_size, port, where):
 
         if where == "action rows":
             pipe._sim_action_hidden = fail_once_on_rank_1(pipe._sim_action_hidden)
+        elif where == "pool sizing":
+            # The free-memory query of the first request's pool sizing.
+            torch.cuda.mem_get_info = fail_once_on_rank_1(torch.cuda.mem_get_info)
         else:
             build = pipe._kv_cache_manager
 
@@ -167,7 +170,7 @@ def _setup_failure_worker(rank, world_size, port, where):
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("where", ["action rows", "cache open"])
+@pytest.mark.parametrize("where", ["action rows", "pool sizing", "cache open"])
 def test_setup_failure_on_one_rank_fails_the_request_on_every_rank(where):
     from ._visual_gen_dist_utils import spawn_with_retry
 

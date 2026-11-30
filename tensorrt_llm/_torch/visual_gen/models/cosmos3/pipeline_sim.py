@@ -766,9 +766,10 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
 
     def _settle_pool_tokens(self, pool_tokens: int) -> None:
         """Every rank serves from the smallest pool any rank measured, so all ranks
-        accept and refuse the same requests."""
+        accept and refuse the same requests. The reduction runs on the CPU group: it
+        allocates nothing on the GPU."""
         if self.world_size > 1:
-            smallest = torch.tensor([pool_tokens], dtype=torch.int64, device=self.device)
+            smallest = torch.tensor([pool_tokens], dtype=torch.int64)
             dist.all_reduce(smallest, op=dist.ReduceOp.MIN)
             pool_tokens = int(smallest.item())
         self._pool_tokens = pool_tokens
@@ -925,10 +926,18 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             return self._kv_cache
         if not self._pool_settled and not self._is_warmup:
             # Warmup was skipped, so nothing measured the peak: size the pool from what
-            # is free right now, as the LLM executor does without estimation.
-            free, _ = torch.cuda.mem_get_info(self.device)
+            # is free right now, as the LLM executor does without estimation. Reading
+            # it can fail on one rank alone; the ranks agree on that before the MIN.
             fraction = self._kv_fraction
-            self._settle_pool_tokens(self._pool_tokens_for_bytes(int(free * fraction)))
+            free = budget = None
+            sizing_error: Optional[Exception] = None
+            try:
+                free, _ = torch.cuda.mem_get_info(self.device)
+                budget = self._pool_tokens_for_bytes(int(free * fraction))
+            except Exception as error:
+                sizing_error = error
+            synchronize_media_prepare_status(sizing_error)
+            self._settle_pool_tokens(budget)
             logger.warning(
                 f"Cosmos3 Sim K/V cache sized without warmup: {self._pool_tokens} pool tokens "
                 f"from {free / (1 << 30):.2f} GiB free at fraction {fraction}."
