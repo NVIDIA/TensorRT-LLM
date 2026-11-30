@@ -54,7 +54,8 @@ from tensorrt_llm.inputs import prompt_inputs
 from tensorrt_llm.inputs.data import TokensPrompt
 from tensorrt_llm.inputs.media_io import (BaseMediaIO,
                                           log_allowed_local_media_path)
-from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
+from tensorrt_llm.inputs.multimodal import (MultimodalServerConfig,
+                                            _validate_media_io_kwargs)
 from tensorrt_llm.inputs.prefix_token_cache import tokenization_routing_key
 from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
 from tensorrt_llm.inputs.utils import ConversationMessage
@@ -81,9 +82,10 @@ from tensorrt_llm.serve._perf_metrics_config import resolve_perf_metrics_config
 from tensorrt_llm.serve._visual_gen_errors import \
     render_visual_gen_validation_error
 from tensorrt_llm.serve.anthropic_adapter import (
-    AnthropicRequestError, AnthropicResponseError, anthropic_error_response,
+    AnthropicRequestError, AnthropicResponseError,
+    anthropic_chat_error_response, anthropic_error_response,
     convert_anthropic_count_tokens_request, convert_anthropic_request,
-    convert_chat_response, reframe_openai_stream)
+    convert_chat_response, reframe_openai_stream, wait_for_stream_start)
 from tensorrt_llm.serve.anthropic_batches import (AnthropicBatchStore,
                                                   BatchStoreFullError,
                                                   results_to_jsonl)
@@ -106,6 +108,7 @@ from tensorrt_llm.serve.disagg_auto_scaling import DisaggClusterWorker
 from tensorrt_llm.serve.encode_batcher import (EncodeBatcher, InputTooLongError,
                                                QueueFullError)
 from tensorrt_llm.serve.metadata_server import create_metadata_server
+from tensorrt_llm.serve.middleware.register import register_middlewares
 from tensorrt_llm.serve.multi_frontend import (FORWARDED_ROUTES,
                                                AttachedFrontendWatchdog,
                                                LauncherForwarder,
@@ -129,7 +132,6 @@ from tensorrt_llm.serve.openai_protocol import (
     to_llm_disaggregated_params)
 from tensorrt_llm.serve.openai_video_routes import _VideoRoutesMixin
 from tensorrt_llm.serve.perf_metrics import (PerfMetricsJsonlWriter,
-                                             PerfMetricsMiddleware,
                                              _input_processing_context,
                                              build_request_metrics_record)
 from tensorrt_llm.serve.postprocess_handlers import (
@@ -142,15 +144,15 @@ from tensorrt_llm.serve.postprocess_handlers import (
 from tensorrt_llm.serve.render import (HarmonyConversionError, RenderResources,
                                        UnsupportedRenderError,
                                        mount_render_endpoints,
-                                       prepare_chat_request, render_chat,
-                                       render_chat_for_length,
+                                       prepare_chat_request,
+                                       prompt_tokens_excluded_from_usage,
+                                       render_chat, render_chat_for_length,
                                        render_conversation_with_media)
 from tensorrt_llm.serve.reranker import (Qwen3RerankInputBuilder,
                                          rerank_probability)
 from tensorrt_llm.serve.responses_utils import (ClosingStreamingResponse,
                                                 ConversationHistoryStore,
-                                                ResponsesStreamingProcessor,
-                                                ServerArrivalTimeMiddleware)
+                                                ResponsesStreamingProcessor)
 from tensorrt_llm.serve.responses_utils import \
     create_response as responses_api_create_response
 from tensorrt_llm.serve.responses_utils import (guard_responses_stream,
@@ -264,9 +266,13 @@ def _warn_unresolvable_thinking_once(reasoning_parser: str) -> None:
 
 
 def _validate_required_tool_grammar_request(
-        request: ChatCompletionRequest, sampling_params: SamplingParams, *,
-        guided_decoding_backend: Optional[str], tool_parser: Optional[str],
-        reasoning_parser: Optional[str]) -> None:
+        request: ChatCompletionRequest,
+        sampling_params: SamplingParams,
+        *,
+        guided_decoding_backend: Optional[str],
+        tool_parser: Optional[str],
+        reasoning_parser: Optional[str],
+        has_dynamic_tools: bool = False) -> None:
     """Validate inputs for mandatory tool-call grammar construction."""
     if guided_decoding_backend != "xgrammar":
         raise ValueError("Required tool grammars need the xgrammar backend.")
@@ -278,13 +284,18 @@ def _validate_required_tool_grammar_request(
             "Required tool grammars need a reasoning parser that resolves its "
             "mode from the rendered prompt. Configure the server with "
             "--reasoning_parser nemotron-v3 (or a compatible parser alias).")
-    if not request.tools:
-        raise ValueError("tool_choice='required' requires request-level tools.")
-    if (request.prompt_token_ids is not None or request.prompt_token_ids_b64
-            or not request.add_generation_prompt
-            or request.disaggregated_params is not None):
-        raise ValueError("Required tool grammars need chat messages with "
-                         "add_generation_prompt=True on a native server.")
+    if not request.tools and not has_dynamic_tools:
+        raise ValueError("tool_choice='required' requires tools.")
+    if not request.add_generation_prompt:
+        raise ValueError(
+            "Required tool grammars need add_generation_prompt=True.")
+    if request.prompt_token_ids is not None or request.prompt_token_ids_b64:
+        handoff = request.disaggregated_params
+        if (handoff is None or handoff.request_type != "generation_only"
+                or handoff.resolved_thinking is None):
+            raise ValueError(
+                "Required tool grammars with prompt token IDs need the context "
+                "worker's resolved thinking mode on a generation-only request.")
     if sampling_params.guided_decoding is not None:
         raise ValueError(
             "tool_choice='required' cannot be combined with response_format "
@@ -302,8 +313,8 @@ def _configure_parser_special_token_decoding(
         # request: reasoning delimiters are special tokens regardless of
         # whether tools are attached.
         sampling_params.skip_special_tokens = False
-        needs_compact_special_tokens = reasoning_parser_name.lower(
-        ) == "kimi_k3"
+        needs_compact_special_tokens = ReasoningParserFactory.compacts_special_tokens(
+            reasoning_parser_name)
 
     if tool_parser_name and has_tools:
         tool_parser_cls = ToolParserFactory.parsers.get(
@@ -704,6 +715,7 @@ class OpenAIServer(_VideoRoutesMixin):
         ip = getattr(self.generator, "input_processor", None)
         if isinstance(ip, BaseMultimodalInputProcessor):
             model_pref = ip.get_preferred_media_io_kwargs() or {}
+            _validate_media_io_kwargs(model_pref)
             if model_pref:
                 cfg = self.multimodal_server_config or MultimodalServerConfig()
                 merged = {m: dict(kw) for m, kw in model_pref.items()}
@@ -800,11 +812,8 @@ class OpenAIServer(_VideoRoutesMixin):
                 os.path.dirname(multi_frontend_serving.launcher_uds))
             if multi_frontend_serving is not None else None)
         self._clock_offset_task: Optional[asyncio.Task] = None
-        # Requests finishing on attached frontends never wake the launcher's
-        # collector, so it also polls.
-        self._iteration_stats_poll_interval: Optional[float] = (
-            1.0 if multi_frontend_serving is not None
-            and multi_frontend_serving.is_launcher else None)
+        # Idle observations and failed transfers can arrive without a successful request.
+        self._iteration_stats_poll_interval = 1.0
         self._iteration_stats_collector_task = None
         self._iteration_stats_wakeup_event = asyncio.Event()
         # Bounded snapshot of iteration stats for the GET /metrics handler.
@@ -987,16 +996,18 @@ class OpenAIServer(_VideoRoutesMixin):
             self.register_routes()
 
         if self._collect_perf_metrics:
-            self.app.add_middleware(
-                PerfMetricsMiddleware,
-                expose_headers=self._expose_perf_metrics,
-                writer=self._perf_metrics_writer,
-                adjusted_clock=self._adjusted_steady_clock,
-                input_processing_observer=(
-                    self.metrics_collector.log_input_processing
-                    if self.metrics_collector else None))
-        self.app.add_middleware(ServerArrivalTimeMiddleware,
-                                adjusted_clock=self._adjusted_steady_clock)
+            register_middlewares(self.app,
+                                 collect_perf_metrics=True,
+                                 expose_perf_metrics=self._expose_perf_metrics,
+                                 perf_metrics_writer=self._perf_metrics_writer,
+                                 adjusted_clock=self._adjusted_steady_clock,
+                                 input_processing_observer=(
+                                     self.metrics_collector.log_input_processing
+                                     if self.metrics_collector else None))
+        else:
+            register_middlewares(self.app,
+                                 collect_perf_metrics=False,
+                                 adjusted_clock=self._adjusted_steady_clock)
 
     def _init_visual_gen(self):
         self.processor = None
@@ -2319,9 +2330,28 @@ class OpenAIServer(_VideoRoutesMixin):
             extension = render_resources.extension
             tool_dicts = prepare_chat_request(request,
                                               render_resources).tool_dicts
+            # Message-level (dynamic) tools are a model extension (Kimi API);
+            # only models whose extension declares them render them, so other
+            # models keep ignoring the key entirely.
+            dynamic_tools = extension.dynamic_tools(request.messages)
+            dynamic_tool_params: List[ChatCompletionToolsParam] = []
+            if dynamic_tools:
+                try:
+                    dynamic_tool_params = [
+                        ChatCompletionToolsParam.model_validate(tool)
+                        for tool in dynamic_tools
+                    ]
+                except ValidationError as e:
+                    raise ValueError(
+                        f"Invalid message-level tool declaration: {e}") from e
+            all_tools = (request.tools or []) + dynamic_tool_params
             required_mode = extension.required_tool_choice_mode()
             required_tool_grammar = (request.tool_choice == "required"
-                                     and required_mode == "grammar")
+                                     and required_mode
+                                     in ("grammar", "prefer_grammar"))
+            template_fallback = (required_mode == "prefer_grammar"
+                                 and not any(tool.function.strict
+                                             for tool in all_tools))
             conversation: List[ConversationMessage] = []
             # Pass the model vocabulary size so ``logit_bias`` can be
             # expanded into an embedding bias tensor in the sampler.
@@ -2335,13 +2365,24 @@ class OpenAIServer(_VideoRoutesMixin):
                 reasoning_parser=self.generator.args.reasoning_parser,
                 backend=self.generator.args.backend)
             if required_tool_grammar:
-                _validate_required_tool_grammar_request(
-                    request,
-                    sampling_params,
-                    guided_decoding_backend=self.generator.args.
-                    guided_decoding_backend,
-                    tool_parser=self.tool_parser,
-                    reasoning_parser=self.generator.args.reasoning_parser)
+                try:
+                    _validate_required_tool_grammar_request(
+                        request,
+                        sampling_params,
+                        guided_decoding_backend=self.generator.args.
+                        guided_decoding_backend,
+                        tool_parser=self.tool_parser,
+                        reasoning_parser=self.generator.args.reasoning_parser,
+                        has_dynamic_tools=bool(dynamic_tools))
+                except ValueError as e:
+                    if not template_fallback:
+                        raise
+                    # The chat template still asks for the call.
+                    logger.warning_once(
+                        "tool_choice='required' is requested through the chat "
+                        f"template, not enforced by a grammar: {e}",
+                        key=f"required_tool_choice_without_grammar: {e}")
+                    required_tool_grammar = False
             # Pre-render, so the mode may be unresolved. Safe because the
             # boundary lookup reads the parser class attributes, not the
             # branch `__init__` picked.
@@ -2434,26 +2475,12 @@ class OpenAIServer(_VideoRoutesMixin):
                 forced_tool_name = request.tool_choice.function.name
 
             reasoning_parser_name = self.generator.args.reasoning_parser
-            # Message-level (dynamic) tools are a model extension (Kimi API);
-            # only models whose extension declares them render them, so other
-            # models keep ignoring the key entirely.
-            dynamic_tools = extension.dynamic_tools(request.messages)
-            dynamic_tool_params: List[ChatCompletionToolsParam] = []
-            if dynamic_tools:
-                try:
-                    dynamic_tool_params = [
-                        ChatCompletionToolsParam.model_validate(tool)
-                        for tool in dynamic_tools
-                    ]
-                except ValidationError as e:
-                    raise ValueError(
-                        f"Invalid message-level tool declaration: {e}") from e
+            sampling_params._omit_chat_eos = extension.omit_chat_eos
             _configure_parser_special_token_decoding(
                 sampling_params,
                 reasoning_parser_name=reasoning_parser_name,
                 tool_parser_name=self.tool_parser,
                 has_tools=bool(request.tools) or bool(dynamic_tools))
-            all_tools = (request.tools or []) + dynamic_tool_params
             if self.tool_parser and all_tools:
                 # When strict=True on any tool, apply constrained decoding
                 # via structural tags (only if response_format doesn't already
@@ -2507,14 +2534,9 @@ class OpenAIServer(_VideoRoutesMixin):
             self._apply_spec_decode_stats_opt_in(postproc_args)
             # Some models' prompt-token accounting excludes trailing rendered
             # tokens (kimi_k3: the generation channel opener); the model still
-            # sees the full prompt.
+            # sees the full prompt. count_tokens leaves out the same tokens.
             postproc_args.num_prompt_tokens_offset = (
-                render_resources.prompt_tokens_excluded_from_usage(
-                    add_generation_prompt=request.add_generation_prompt,
-                    pre_tokenized=request.prompt_token_ids is not None
-                    or request.prompt_token_ids_b64 is not None,
-                    request_chat_template=request.chat_template,
-                ))
+                prompt_tokens_excluded_from_usage(request, render_resources))
             if dynamic_tool_params:
                 # The tool parser must see dynamic tools to recognize their
                 # calls in the model output.
@@ -2576,7 +2598,12 @@ class OpenAIServer(_VideoRoutesMixin):
                 # Render (and append the forced named-tool prefix, see
                 # ``_build_forced_tool_call_decoding``) while the media loads,
                 # or once it has loaded for a renderer that needs it.
-                # Tokenization stays with the engine's input processor.
+                # Tokenization stays with the engine's input processor, except
+                # that a tokenizer-native renderer's own ids are taken: it
+                # keeps control-token strings in message content as text, and
+                # encoding its rendered string would not. Only for text-only
+                # prompts, since the input processor expands media placeholders
+                # in the text.
                 rendered, (
                     mm_data,
                     mm_embeddings) = await render_conversation_with_media(
@@ -2592,6 +2619,9 @@ class OpenAIServer(_VideoRoutesMixin):
                         injected_chat_template_kwargs=request.
                         injected_chat_template_kwargs,
                         forced_prefix=forced_tool_begin_prefix,
+                        prefer_native_ids=not any(
+                            message.get("media") for message in conversation),
+                        add_special_tokens=request.add_special_tokens,
                         truncate_prompt_tokens=request.truncate_prompt_tokens,
                     )
                 if rendered.text is None:
@@ -2653,25 +2683,30 @@ class OpenAIServer(_VideoRoutesMixin):
                         "enable_thinking": thinking,
                     }
             if required_tool_grammar:
-                if thinking is None:
-                    raise ValueError(
-                        "Cannot resolve required-tool reasoning state from the rendered prompt."
-                    )
-                parser = ToolParserFactory.create_tool_parser(self.tool_parser)
-                build_required = functools.partial(
-                    parser.build_required_structural_tag,
-                    request.tools,
-                    thinking=thinking)
-                required_format = await asyncio.get_running_loop(
-                ).run_in_executor(self._input_proc_executor, build_required)
-                if required_format is None:
+                required_format = None
+                if thinking is not None:
+                    parser = ToolParserFactory.create_tool_parser(
+                        self.tool_parser)
+                    build_required = functools.partial(
+                        extension.build_required_structural_tag,
+                        parser,
+                        all_tools,
+                        thinking=thinking)
+                    required_format = await asyncio.get_running_loop(
+                    ).run_in_executor(self._input_proc_executor, build_required)
+                if required_format is not None:
+                    sampling_params.guided_decoding = GuidedDecodingParams(
+                        structural_tag=required_format.model_dump_json(
+                            by_alias=True))
+                    postproc_args.tool_parser_grammar_constrained = True
+                elif not template_fallback:
+                    if thinking is None:
+                        raise ValueError(
+                            "Cannot resolve required-tool reasoning state from the rendered prompt."
+                        )
                     raise ValueError(
                         "The configured tool parser does not support required tools."
                     )
-                sampling_params.guided_decoding = GuidedDecodingParams(
-                    structural_tag=required_format.model_dump_json(
-                        by_alias=True))
-                postproc_args.tool_parser_grammar_constrained = True
             postproc_args.tool_parser = self.tool_parser
             postproc_args.tool_call_id_type = self.tool_call_id_type
             if conversation and conversation[-1].get(
@@ -2801,8 +2836,13 @@ class OpenAIServer(_VideoRoutesMixin):
         executor_client_id = getattr(raw_request.state, "executor_client_id",
                                      None)
         if isinstance(response, StreamingResponse):
-            return StreamingResponse(
-                content=reframe_openai_stream(response.body_iterator,
+            # A prompt the engine rejects as too long is answered with a 400,
+            # not with a stream (see wait_for_stream_start).
+            stream = await wait_for_stream_start(response.body_iterator)
+            if isinstance(stream, JSONResponse):
+                return stream
+            return ClosingStreamingResponse(
+                content=reframe_openai_stream(stream,
                                               model=self.model,
                                               request_id=executor_client_id),
                 media_type="text/event-stream",
@@ -2815,9 +2855,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 message = payload.get("message") or json.dumps(payload)
             except (json.JSONDecodeError, AttributeError):
                 message = "Internal server error"
-            err_type = ("invalid_request_error"
-                        if 400 <= status < 500 else "api_error")
-            return anthropic_error_response(message, err_type, status)
+            return anthropic_chat_error_response(message, status)
 
         try:
             chat_response = ChatCompletionResponse(**json.loads(response.body))
@@ -2869,7 +2907,11 @@ class OpenAIServer(_VideoRoutesMixin):
                     # Media, an own-processor model or an unconvertible Harmony
                     # request: count the text, tools and template without the media.
                     rendered = render_chat_for_length(chat_request, resources)
-                return len(rendered.token_ids)
+                # Reported like the chat route's prompt usage, which leaves out
+                # the rendered tokens the model extension excludes from it.
+                excluded = prompt_tokens_excluded_from_usage(
+                    chat_request, resources)
+                return max(0, len(rendered.token_ids) - excluded)
 
             input_tokens = await asyncio.to_thread(_count)
         except Exception:
@@ -3687,6 +3729,19 @@ class OpenAIServer(_VideoRoutesMixin):
             for initial_response in initial_responses:
                 yield initial_response
 
+            # The promise yields itself as each result, so a promise that is
+            # already finished is its own first and last result and the
+            # stream ends with that result's terminal event.
+            first_response = await anext(promise, promise)
+            raw_request.state.server_first_token_time = (
+                self._adjusted_steady_clock.now())
+            pp_results = first_response.outputs[
+                0]._postprocess_result if self.postproc_worker_enabled else post_processor(
+                    first_response, args)
+            for pp_res in pp_results:
+                yield pp_res
+            # The loop below binds nothing when there is only one result.
+            res = first_response
             async for res in promise:
                 pp_results = res.outputs[
                     0]._postprocess_result if self.postproc_worker_enabled else post_processor(
@@ -3787,6 +3842,8 @@ class OpenAIServer(_VideoRoutesMixin):
                 # tags also need them without spaces in between. Without this,
                 # `<|open|>tools<|sep|>` arrives as `<|open|> tools <|sep|>` and
                 # every K3 tool call reaches the client as message text.
+                sampling_params._omit_chat_eos = RenderResources.from_server(
+                    self).extension.omit_chat_eos
                 _configure_parser_special_token_decoding(
                     sampling_params,
                     reasoning_parser_name=self.generator.args.reasoning_parser,
