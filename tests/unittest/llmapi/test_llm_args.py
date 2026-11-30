@@ -82,7 +82,7 @@ from tensorrt_llm.llmapi.utils import print_traceback_on_error
 from tensorrt_llm.mapping import CpType
 from tensorrt_llm.models.modeling_utils import LayerQuantConfig, QuantConfig
 
-from .test_llm import llama_model_path
+from .model_paths import llama_model_path
 
 
 @pytest.mark.cpu_only
@@ -1403,6 +1403,120 @@ class TestModelDefaults:
         assert "_rank_info_auth_key" not in args.model_dump(
         )["cache_transceiver_config"]
 
+    @pytest.mark.parametrize(
+        "model,sm,backend,mtp,expected_backend,expected_scratch",
+        [
+            ("gemma3", 80, None, False, "TRTLLM", False),
+            ("gemma3", 86, None, False, "TRTLLM", False),
+            ("gemma3", 89, "trtllm", False, "trtllm", False),
+            ("gemma3", 90, None, False, "TRTLLM", True),
+            ("gemma3", 100, None, False, "TRTLLM", True),
+            ("gemma3", 103, None, False, "TRTLLM", True),
+            ("gemma3", 120, None, False, "TRTLLM", False),
+            ("gemma3", 121, None, False, "TRTLLM", False),
+            ("gemma3", 100, "trtllm", False, "trtllm", True),
+            ("gemma3", 100, "FLASHINFER", False, "FLASHINFER", False),
+            ("gemma3", 100, "VANILLA", False, "VANILLA", False),
+            ("gemma4", 100, None, False, "TRTLLM", True),
+            ("gemma4", 90, None, False, "FLASHINFER", False),
+            ("gemma4", 100, "FLASHINFER", False, "FLASHINFER", False),
+            ("gemma4", 90, "TRTLLM", False, "TRTLLM", True),
+            ("gemma4", 86, "TRTLLM", False, "TRTLLM", False),
+            ("gemma4", 120, None, False, "FLASHINFER", False),
+            ("gemma4", 120, "TRTLLM", False, "TRTLLM", False),
+            ("gemma4", 100, "trtllm", False, "trtllm", True),
+            ("gemma4", 100, None, True, "FLASHINFER", False),
+            ("gemma4", 100, "TRTLLM", True, "TRTLLM", False),
+            ("gemma3_vlm", 100, None, False, "TRTLLM", False),
+            ("gemma4_vlm", 100, None, False, "TRTLLM", False),
+            ("gemma4_unified", 100, None, False, "TRTLLM", False),
+        ],
+    )
+    @pytest.mark.parametrize("kv_setting",
+                             ["omitted", "dict", "object", "opt_out"])
+    @pytest.mark.parametrize("enable_block_reuse", [False, True])
+    def test_gemma_scratch_defaults(self, monkeypatch: pytest.MonkeyPatch,
+                                    model: str, sm: int, backend: str | None,
+                                    mtp: bool, expected_backend: str,
+                                    expected_scratch: bool, kv_setting: str,
+                                    enable_block_reuse: bool) -> None:
+        from tensorrt_llm._torch.models.modeling_gemma3vl import Gemma3VLM
+        from tensorrt_llm._torch.models.modeling_gemma4 import Gemma4ForCausalLM
+        from tensorrt_llm._torch.models.modeling_gemma4_unified import \
+            Gemma4UnifiedForConditionalGeneration
+        from tensorrt_llm._torch.models.modeling_gemma4mm import \
+            Gemma4ForConditionalGeneration
+
+        model_cls = {
+            "gemma3": Gemma3ForCausalLM,
+            "gemma3_vlm": Gemma3VLM,
+            "gemma4": Gemma4ForCausalLM,
+            "gemma4_vlm": Gemma4ForConditionalGeneration,
+            "gemma4_unified": Gemma4UnifiedForConditionalGeneration,
+        }[model]
+        monkeypatch.setattr(
+            "tensorrt_llm._torch.attention.backends.trtllm.get_sm_version",
+            lambda: sm)
+        monkeypatch.setattr(
+            "tensorrt_llm._torch.models.modeling_gemma4.is_sm_100f",
+            lambda: 100 <= sm < 110)
+        kwargs = {}
+        if backend is not None:
+            kwargs["attn_backend"] = backend
+        if mtp:
+            kwargs["speculative_config"] = MTPDecodingConfig(max_draft_len=1)
+        if kv_setting != "omitted":
+            kv_config = {"enable_block_reuse": enable_block_reuse}
+            if kv_setting == "opt_out":
+                kv_config["enable_swa_scratch_reuse"] = False
+            kwargs["kv_cache_config"] = (KvCacheConfig(
+                **kv_config) if kv_setting == "object" else kv_config)
+        args = TorchLlmArgs(model="/tmp/dummy_model", **kwargs)
+        if hasattr(model_cls, "get_model_defaults"):
+            with patch("tensorrt_llm.logger.logger.info") as log_info:
+                defaults = model_cls.get_model_defaults(args)
+            log_info.assert_not_called()
+            apply_model_defaults_to_llm_args(args, defaults)
+
+        assert args.attn_backend == expected_backend
+        assert args.kv_cache_config.enable_swa_scratch_reuse == (
+            expected_scratch and kv_setting != "opt_out"
+            and not args.kv_cache_config.enable_block_reuse)
+        if kv_setting != "omitted":
+            assert args.kv_cache_config.enable_block_reuse is enable_block_reuse
+
+    @pytest.mark.parametrize("model", ["gemma3", "gemma4"])
+    @pytest.mark.parametrize("kv_setting", ["dict", "object"])
+    @pytest.mark.parametrize("enable_block_reuse", [False, True])
+    @pytest.mark.parametrize("scratch", [None, False, True])
+    def test_gemma_scratch_reuse_opt_in(self, monkeypatch: pytest.MonkeyPatch,
+                                        model: str, kv_setting: str,
+                                        enable_block_reuse: bool,
+                                        scratch: bool | None) -> None:
+        from tensorrt_llm._torch.models.modeling_gemma4 import Gemma4ForCausalLM
+
+        monkeypatch.setattr(
+            "tensorrt_llm._torch.attention.backends.trtllm.get_sm_version",
+            lambda: 100)
+        monkeypatch.setattr(
+            "tensorrt_llm._torch.models.modeling_gemma4.is_sm_100f",
+            lambda: True)
+        kv_config = {"enable_block_reuse": enable_block_reuse}
+        if scratch is not None:
+            kv_config["enable_swa_scratch_reuse"] = scratch
+        args = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config=KvCacheConfig(
+                **kv_config) if kv_setting == "object" else kv_config)
+        model_cls = Gemma3ForCausalLM if model == "gemma3" else Gemma4ForCausalLM
+        with patch("tensorrt_llm.logger.logger.info") as log_info:
+            defaults = model_cls.get_model_defaults(args)
+        apply_model_defaults_to_llm_args(args, defaults)
+
+        assert args.kv_cache_config.enable_swa_scratch_reuse is (
+            not enable_block_reuse if scratch is None else scratch)
+        log_info.assert_not_called()
+
     def test_compute_applied_llm_defaults_simple_field(self):
         model_defaults = {"enable_chunked_prefill": False}
         llm_args = TorchLlmArgs(model="/tmp/dummy_model")
@@ -2055,6 +2169,10 @@ def test_KvCacheConfig_declaration(offload_field):
         BlockReuseConfig(policy="invalid")
     with pytest.raises(ValidationError):
         BlockReuseConfig(max_num_turns=0)
+    assert BlockReuseConfig(policy="per_conversation",
+                            drop_extended_turns=True).drop_extended_turns
+    with pytest.raises(ValidationError, match="drop_extended_turns"):
+        BlockReuseConfig(drop_extended_turns=True)
 
 
 @pytest.mark.cpu_only
@@ -2934,6 +3052,7 @@ class TestMultimodalConfig:
         assert MultimodalConfig().vision_gpu_normalize is False
         assert MultimodalConfig().encoder_attention_backend is None
         assert MultimodalConfig().encoder_cuda_graph is None
+        assert MultimodalConfig().encoder_data_parallel_size is None
         assert MultimodalConfig().encoder_side_stream_max_ahead == 0
         assert MultimodalConfig().encoder_cache_max_bytes == 128 * 1024**2
         assert MultimodalConfig().encoder_scheduling_policy == "DEFAULT"
@@ -2945,6 +3064,7 @@ class TestMultimodalConfig:
         assert args.multimodal_config.vision_gpu_normalize is False
         assert args.multimodal_config.encoder_attention_backend is None
         assert args.multimodal_config.encoder_cuda_graph is None
+        assert args.multimodal_config.encoder_data_parallel_size is None
         assert args.multimodal_config.encoder_side_stream_max_ahead == 0
         assert args.multimodal_config.encoder_cache_max_bytes == 128 * 1024**2
         assert args.multimodal_config.encoder_scheduling_policy == "DEFAULT"
@@ -3000,6 +3120,70 @@ class TestMultimodalConfig:
         kwargs = factory.call_args.kwargs
         assert kwargs.get("vision_gpu_normalize", False) is enabled
         assert ("vision_gpu_normalize" in kwargs) is enabled
+
+    @pytest.mark.parametrize(
+        "parallel_args,error_match",
+        [
+            ({
+                "tensor_parallel_size": 2,
+                "pipeline_parallel_size": 2
+            }, "requires pipeline_parallel_size"),
+            ({
+                "tensor_parallel_size": 2,
+                "context_parallel_size": 2
+            }, "requires pipeline_parallel_size"),
+            ({
+                "tensor_parallel_size": 3
+            }, "must divide tensor_parallel_size"),
+            ({
+                "tensor_parallel_size": 4,
+                "orchestrator_type": "ray"
+            }, "must be 1 or tensor_parallel_size"),
+        ],
+    )
+    def test_encoder_dp_rejects_invalid_parallelism_at_startup(
+            self, parallel_args, error_match):
+        with pytest.raises(ValueError, match=error_match):
+            TorchLlmArgs(
+                model=llama_model_path,
+                multimodal_config=MultimodalConfig(
+                    encoder_data_parallel_size=2),
+                **parallel_args,
+            )
+
+    @pytest.mark.parametrize("encoder_dp_size", [None, 1, 2, 4])
+    @pytest.mark.parametrize("attention_dp", [False, True])
+    def test_encoder_dp_accepts_valid_parallelism(self, encoder_dp_size,
+                                                  attention_dp):
+        args = TorchLlmArgs(
+            model=llama_model_path,
+            tensor_parallel_size=4,
+            enable_attention_dp=attention_dp,
+            multimodal_config=MultimodalConfig(
+                encoder_data_parallel_size=encoder_dp_size),
+        )
+        assert args.multimodal_config.encoder_data_parallel_size == encoder_dp_size
+
+    def test_encoder_dp_accepts_ray_with_one_replica_per_rank(self):
+        args = TorchLlmArgs(
+            model=llama_model_path,
+            orchestrator_type="ray",
+            tensor_parallel_size=2,
+            multimodal_config=MultimodalConfig(encoder_data_parallel_size=2),
+        )
+        assert args.multimodal_config.encoder_data_parallel_size == 2
+
+    def test_encoder_only_rejects_attention_dp_with_shared_encoder_tp(self):
+        with pytest.raises(ValueError,
+                           match="does not support mm_encoder_only"):
+            TorchLlmArgs(
+                model=llama_model_path,
+                tensor_parallel_size=2,
+                enable_attention_dp=True,
+                mm_encoder_only=True,
+                multimodal_config=MultimodalConfig(
+                    encoder_data_parallel_size=1),
+            )
 
     def test_disable_mm_encoder_disables_encoder_cache(self):
         multimodal_config = MultimodalConfig(encoder_cache_max_bytes="1MiB")
@@ -4771,6 +4955,17 @@ class TestStrictBaseModelArbitraryArgs:
                 mm_encoder_only=True,
             )
 
+    def test_encoder_data_parallel_rejects_mm_encoder_only(self):
+        with pytest.raises(ValueError,
+                           match="does not support mm_encoder_only yet"):
+            TorchLlmArgs(
+                model=llama_model_path,
+                tensor_parallel_size=2,
+                mm_encoder_only=True,
+                multimodal_config=MultimodalConfig(
+                    encoder_data_parallel_size=2),
+            )
+
     def test_multimodal_encoder_rejects_encode_only(self):
         """Test that MultimodalEncoder owns mm_encoder_only mode internally."""
         encoder = object.__new__(MultimodalEncoder)
@@ -4982,7 +5177,7 @@ class TestServeDefaults:
                       str(config_path)],
                 standalone_mode=False,
             )
-            assert mock_launch_server.call_args.args[2][
+            assert mock_launch_server.call_args.kwargs["llm_args"][
                 "generation_config"] == "auto"
 
             mock_launch_server.reset_mock()
@@ -4999,7 +5194,7 @@ class TestServeDefaults:
                 standalone_mode=False,
             )
 
-            assert mock_launch_server.call_args.args[2][
+            assert mock_launch_server.call_args.kwargs["llm_args"][
                 "generation_config"] == "auto"
 
     @pytest.mark.parametrize(
@@ -5034,7 +5229,7 @@ class TestServeDefaults:
                       str(config_path), *extra_args],
                 standalone_mode=False,
             )
-            multimodal_config = mock_launch_server.call_args.args[2][
+            multimodal_config = mock_launch_server.call_args.kwargs["llm_args"][
                 "multimodal_config"]
             if isinstance(multimodal_config, BaseModel):
                 multimodal_config = multimodal_config.model_dump()
@@ -5062,7 +5257,7 @@ class TestServeDefaults:
             serve_main(args=args, standalone_mode=False)
 
         mock_launch_server.assert_called_once()
-        llm_args = mock_launch_server.call_args.args[2]
+        llm_args = mock_launch_server.call_args.kwargs["llm_args"]
         assert field_name in llm_args
         assert llm_args[field_name] is None
 
@@ -5136,7 +5331,8 @@ class TestServeDefaults:
             )
 
         mock_launch_server.assert_called_once()
-        assert mock_launch_server.call_args.args[2]["num_serve_frontends"] == 2
+        assert mock_launch_server.call_args.kwargs["llm_args"][
+            "num_serve_frontends"] == 2
 
     def test_serve_set_does_not_capture_misspelled_options(self) -> None:
         with pytest.raises(click.NoSuchOption):

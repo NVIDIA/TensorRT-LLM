@@ -13,6 +13,7 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends.interface import PositionalEmbeddingParams, RopeParams
 from tensorrt_llm._torch.attention.rotary_embedding import RotaryEmbedding
+from tensorrt_llm._torch.custom_ops.mxfp8_gemm import MXFP8_DEFAULT_BACKENDS
 from tensorrt_llm._torch.distributed import AllReduceStrategy
 from tensorrt_llm._torch.modules.linear import (
     _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE,
@@ -60,6 +61,13 @@ def _lowm_tiles(n: int, rows: int) -> int:
     if rows >= _LOWM_TWO_TILE_MIN_ROWS and n % (8 * _LOWM_QUERY_TILES) == 0:
         return _LOWM_QUERY_TILES
     return 1
+
+
+def _lowm_query_mma_options(weight: torch.Tensor, rows: int) -> tuple[bool, bool] | None:
+    """Use BF16 dequantization for the small SM107 QAKV and Q-B projections."""
+    if get_sm_version() == 107 and 0 < rows <= 8 and weight.shape in ((1792, 5120), (4096, 1280)):
+        return True, False
+    return None
 
 
 # Per (device, stream): the fused context kernel's O-A input buffers, grown to the largest forward.
@@ -191,6 +199,8 @@ class DeepseekV41Attention(nn.Module):
         self._query_done = torch.cuda.Event() if aux_stream is not None else None
         self._touch_done = torch.cuda.Event() if aux_stream is not None else None
         self._touch_sink = None
+        # The caller's all-reduce parameters for O-B's TP reduction, set for one forward.
+        self.o_b_all_reduce_params = None
         self._overlap_query_kv = True
         self._fuse_index_q = sparse_params.fuse_index_q
         if sparse_params.fuse_packed_output_rope and pos_embd_params.is_neox:
@@ -339,6 +349,15 @@ class DeepseekV41Attention(nn.Module):
             tensor_parallel_mode=TensorParallelMode.ROW,
             quant_config=quant_config,
             allreduce_strategy=allreduce_strategy,
+            mxfp8_allowed_backends=(
+                [*MXFP8_DEFAULT_BACKENDS, "cutedsl_sm107"]
+                if projection_quantization == "mxfp8"
+                and get_sm_version() == 107
+                and mapping.tp_size == 1
+                and hidden_size == 5120
+                and num_groups * o_lora_rank == 8192
+                else None
+            ),
         )
         self.rotary_emb = RotaryEmbedding(
             pos_embd_params.rope, head_dim=rope_head_dim, is_neox=pos_embd_params.is_neox
@@ -532,6 +551,7 @@ class DeepseekV41Attention(nn.Module):
                 split_n=self.wq_a.weight.shape[0],
                 scale_swizzled=True,
                 n_tiles=_lowm_tiles(self._fused_qkv_weight.shape[0], hidden_states.shape[0]),
+                mma_options=_lowm_query_mma_options(self._fused_qkv_weight, hidden_states.shape[0]),
             )
             return self._project_decode_query(
                 latent, swa, query_stream, late_stream=late_stream, fp8_query=fp8_query
@@ -828,6 +848,7 @@ class DeepseekV41Attention(nn.Module):
                         (self.q_norm.weight, self.q_norm.variance_epsilon) if norm_in_q_b else None
                     ),
                     n_tiles=_lowm_tiles(self.wq_b.weight.shape[0], latent.shape[0]),
+                    mma_options=_lowm_query_mma_options(self.wq_b.weight, latent.shape[0]),
                 )
             elif fused:
                 q = mxfp8_query_gemm(
@@ -1159,6 +1180,17 @@ class DeepseekV41Attention(nn.Module):
             and (depth // default_k_warps(depth)) % self.qk_head_dim == 0
         )
 
+    def _o_b(self, x: torch.Tensor) -> torch.Tensor:
+        """O-B with its TP reduction under the caller's all-reduce parameters."""
+        return self.o_b_proj(x, all_reduce_params=self.o_b_all_reduce_params)
+
+    def _reduce_o_b(self, projected: torch.Tensor) -> torch.Tensor:
+        """The TP reduction of an O-B output computed outside the module, as ``_o_b`` runs it."""
+        linear = self.o_b_proj
+        if not linear.reduce_output:
+            return projected
+        return linear.all_reduce(projected, all_reduce_params=self.o_b_all_reduce_params)
+
     def _project_output_small_m(self, output, positions):
         """O-A with inverse RoPE fused, then O-B, for a small step; None when not applicable."""
         rows = output.shape[0]
@@ -1212,11 +1244,11 @@ class DeepseekV41Attention(nn.Module):
                 ),
             )
             if not (quantize and self._lowm_projects(linear, rows)):
-                return linear(latent)
+                return self._o_b(latent)
             projected = mxfp8_lowm_linear(
                 latent, linear.weight, linear.weight_scale, scale_swizzled=True
             )
-            return linear.all_reduce(projected) if linear.reduce_output else projected
+            return self._reduce_o_b(projected)
         o_lora = inverse_rope_block128_small_m(
             output.reshape(rows, -1),
             positions,
@@ -1227,15 +1259,13 @@ class DeepseekV41Attention(nn.Module):
             quantize_output=quantize,
         )
         if not quantize:
-            return linear(o_lora)
+            return self._o_b(o_lora)
         projected = mxfp8_linear_quantized(
             linear,
             *o_lora,
             allowed_backends=projection_backends(rows, linear.mxfp8_allowed_backends),
         )
-        if linear.reduce_output:
-            projected = linear.all_reduce(projected)
-        return projected
+        return self._reduce_o_b(projected)
 
     def _project_output_mxfp8(self, output, positions, prequantized=None):
         """O-A as MXFP8 GEMMs with inverse RoPE fused into quantization, then O-B; else None.
@@ -1280,7 +1310,7 @@ class DeepseekV41Attention(nn.Module):
         if o_lora is None:
             return None
         if not quantize:
-            return linear(o_lora)
+            return self._o_b(o_lora)
         from .projection import mxfp8_linear_quantized, projection_backends
 
         return mxfp8_linear_quantized(
@@ -1321,9 +1351,7 @@ class DeepseekV41Attention(nn.Module):
             data, scale, self.o_a_proj, self.o_a_proj_scale.contiguous()
         )
         projected = mxfp8_linear_quantized(linear, *o_lora, cute_min_rows=1024, out=out)
-        if linear.reduce_output:
-            projected = linear.all_reduce(projected)
-        return projected
+        return self._reduce_o_b(projected)
 
     def _project_output(
         self, output, positions, *, inverse_rope_applied: bool = False, prequantized=None, out=None
@@ -1333,19 +1361,21 @@ class DeepseekV41Attention(nn.Module):
             if projected is not None:
                 return projected
             return project_sparse_attn_output(
-                self, [output.flatten(1)], positions, prequantized=prequantized
+                self, [output.flatten(1)], positions, prequantized=prequantized, o_b=self._o_b
             )
         if self._o_a_fp8_block128 and inverse_rope_applied:
             raise ValueError("Grouped 128-block FP8 owns its fused inverse-RoPE/quantization")
         if self.projection_quantization == "bf16":
             if not inverse_rope_applied:
-                return project_sparse_attn_output(self, [output.flatten(1)], positions)
+                return project_sparse_attn_output(
+                    self, [output.flatten(1)], positions, o_b=self._o_b
+                )
             grouped = output.reshape(output.shape[0], self.n_local_groups, -1)
             latent = output.new_empty((output.shape[0], self.n_local_groups, self.o_lora_rank))
             torch.ops.trtllm.bmm_out(
                 grouped.transpose(0, 1), self.o_a_proj.transpose(1, 2), latent.transpose(0, 1)
             )
-            return self.o_b_proj(latent.flatten(1))
+            return self._o_b(latent.flatten(1))
         if self._o_a_fp8_block128:
             projected = self._project_output_small_m(output, positions)
             if projected is None:
@@ -1354,7 +1384,7 @@ class DeepseekV41Attention(nn.Module):
                 return projected
             # Preserve the existing inverse-RoPE/quantization/BMM path when
             # its 128-block contract fits; the packed reducer does not rotate.
-            return project_sparse_attn_output(self, [output.flatten(1)], positions)
+            return project_sparse_attn_output(self, [output.flatten(1)], positions, o_b=self._o_b)
         if self.o_a_proj_scale is None:
             raise RuntimeError("Load CSA2 native grouped projection scales before forward")
         if output.shape[0] == 0:
@@ -1388,7 +1418,7 @@ class DeepseekV41Attention(nn.Module):
                     self.dtype,
                 )
             projections.append(projection)
-        return self.o_b_proj(torch.cat(projections, dim=-1))
+        return self._o_b(torch.cat(projections, dim=-1))
 
     @property
     def supports_row_split(self) -> bool:
@@ -1548,11 +1578,25 @@ class DeepseekV41Attention(nn.Module):
             and self.layer.mode in (CSA2Mode.FULL, CSA2Mode.REINDEX)
         )
         weights_stream = None
+        index_ready = None
         if overlap:
             if self.aux_stream.device != hidden_states.device:
                 raise ValueError("CSA2 auxiliary stream must use the input CUDA device")
             attn_metadata.resolve_swa_slots()
             self._prepare_start.record()
+            indexer = getattr(self.backend, "indexer", None)
+            if (
+                self.layer.mode == CSA2Mode.REINDEX
+                and attn_metadata.num_ctx_tokens == 0
+                and indexer is not None
+                and indexer.prefetches_candidates(attn_metadata, hidden_states.shape[0])
+            ):
+                # The published candidates' index rows go to L2 while this layer projects.
+                with torch.cuda.stream(csa2_side_stream(hidden_states.device, 1)):
+                    self._prepare_start.wait()
+                    indexer.prefetch_candidate_pages(attn_metadata)
+                    self._descriptors_done.record()
+                index_ready = self._descriptors_done
             if (
                 self.layer.mode == CSA2Mode.FULL
                 and global_source is not None
@@ -1562,7 +1606,7 @@ class DeepseekV41Attention(nn.Module):
                 # nor the compressor's rows: in forwards without context tokens, derive them on
                 # two more side streams next to the compression chain.
                 weights_stream = csa2_side_stream(hidden_states.device)
-                indexer = getattr(self.backend, "indexer", None)
+                index_ready = self._weights_done
                 descriptor_stream = None
                 if indexer is not None:
                     descriptor_stream = csa2_side_stream(hidden_states.device, 1)
@@ -1812,7 +1856,7 @@ class DeepseekV41Attention(nn.Module):
             swa_transform=swa_transform,
             main_transform=main_transform,
             index_transform=index_transform,
-            index_ready=self._weights_done if weights_stream is not None else None,
+            index_ready=index_ready,
             output_position_ids=positions if inverse_rope_applied else None,
             output_rotary_cos_sin=self.inverse_rotary_emb.rotary_cos_sin
             if inverse_rope_applied
