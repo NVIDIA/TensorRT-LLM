@@ -189,11 +189,31 @@ def test_composite_refuses_a_modality_without_a_local_tower() -> None:
         _model().validate_request(request)
 
 
-def test_aggregated_composite_rejects_attached_embeddings(monkeypatch):
-    model = _model(disable=True)
-    data = {"multimodal_embedding": torch.ones(2, 1)}
+def test_minimax_dep_without_vision_accepts_a_null_encoder_and_refuses_images():
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__dep.modeling import (
+        ModelingV2MiniMaxM31FlashNvfp4Sm107Dep,
+    )
+
+    cls = ModelingV2MiniMaxM31FlashNvfp4Sm107Dep
+    model = cls.__new__(cls)
+    nn.Module.__init__(model)
+    model.model_config = SimpleNamespace(modeling_v2_target=cls)
+    model.vision_tower = None
+    model.mm_encoder = None
+    assert model.mm_encoder is None
+    with pytest.raises(ValueError, match="no local multimodal encoder for image"):
+        _validate_multimodal_input(model, {"image": {}})
+
+
+@pytest.mark.parametrize("disable", [False, True], ids=["local-tower", "disabled"])
+def test_aggregated_composite_rejects_attached_embeddings(disable, monkeypatch):
     monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "0")
-    with pytest.raises(ValueError, match="disaggregated"):
+    model = _model(disable=disable)
+    data = {"multimodal_embedding": torch.ones(2, 1)}
+    with pytest.raises(
+        ValueError,
+        match=r"^_TinyModel does not accept precomputed multimodal embeddings in this configuration$",
+    ):
         _validate_multimodal_input(model, data)
 
 
@@ -228,6 +248,13 @@ def test_registration_requires_an_encoder_packing_hook():
             mm_encoder_specs = {"vision": MultimodalEncoderSpec(nn.Identity, "vision.", ("image",))}
 
 
+def test_registration_rejects_an_unknown_modality():
+    with pytest.raises(ValueError, match="images"):
+
+        class MisspelledModality(_TinyModel):
+            mm_encoder_specs = {"vision": MultimodalEncoderSpec(_TinyTower, "vision.", ("images",))}
+
+
 def test_registration_rejects_an_inherited_custom_forward():
     class CustomForward:
         def forward(self, *args, **kwargs):
@@ -239,9 +266,10 @@ def test_registration_rejects_an_inherited_custom_forward():
             pass
 
 
-def test_caller_and_multimodal_embeddings_conflict():
-    with pytest.raises(ValueError, match="inputs_embeds"):
-        _forward(_model(), _params(8, 9), inputs_embeds=torch.ones(len(PROMPT), 1))
+@pytest.mark.parametrize("cls", [_TinyModel, _InputIdsModel], ids=["fused", "input_ids"])
+def test_caller_and_multimodal_embeddings_conflict(cls):
+    with pytest.raises(ValueError, match="caller-supplied inputs_embeds"):
+        _forward(_model(cls), _params(8, 9), inputs_embeds=torch.ones(len(PROMPT), 1))
 
 
 @pytest.mark.parametrize("cls", [_TinyModel, _InputIdsModel], ids=["fused", "input_ids"])
