@@ -10813,8 +10813,13 @@ class PyExecutor:
         # handled batch-wide.
         mm_data = getattr(request, 'py_multimodal_data', None)
         if mm_data:
-            _validate_multimodal_input(model, mm_data,
-                                       getattr(engine, "input_processor", None))
+            generation_only = _request_flag(request,
+                                            "is_generation_only_request")
+            _validate_multimodal_input(
+                model,
+                mm_data,
+                getattr(engine, "input_processor", None),
+                is_generation_only_request=generation_only)
             validate_mm = getattr(model, 'validate_multimodal_request_data',
                                   None)
             if validate_mm is not None:

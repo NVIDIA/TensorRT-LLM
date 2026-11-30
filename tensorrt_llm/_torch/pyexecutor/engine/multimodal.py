@@ -167,13 +167,17 @@ def _validate_multimodal_input(
     model: nn.Module,
     mm_data: dict,
     input_processor: InputProcessor | None = None,
+    *,
+    is_generation_only_request: bool = False,
 ) -> None:
     """Check media and embedding payloads for the Modeling V2 model serving the request."""
     model = getattr(model, "_orig_mod", model)
     if getattr(getattr(model, "model_config", None), "modeling_v2_target", None) is None:
         return
 
-    has_media = mm_utils.has_multimodal_input(mm_data, MEDIA_MODALITIES)
+    has_media = not is_generation_only_request and mm_utils.has_multimodal_input(
+        mm_data, MEDIA_MODALITIES
+    )
     has_embeds = mm_data.get("multimodal_embedding") is not None
     if not (has_media or has_embeds):
         return
@@ -196,8 +200,8 @@ def _validate_multimodal_input(
         )
     ):
         raise ValueError(
-            "Precomputed multimodal embeddings require a multimodal model "
-            "in encoder/prefill disaggregated mode"
+            f"{type(model).__name__} does not accept precomputed multimodal embeddings "
+            "in this configuration"
         )
 
 

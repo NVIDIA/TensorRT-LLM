@@ -80,6 +80,11 @@ from .multimodal_encoder_data_parallel import (
     release_error_frames,
 )
 
+_INPUTS_EMBEDS_CONFLICT = (
+    "MultimodalModelMixin.forward cannot use caller-supplied inputs_embeds when the language "
+    "model requires input_ids or multimodal inputs already provide embeddings."
+)
+
 
 def resolve_mm_encoder_embedding_dtype(model: "MultimodalModelMixin") -> torch.dtype:
     """Use the configured dtype on workers without encoder embedding metadata."""
@@ -1767,6 +1772,8 @@ class MultimodalModelMixin:
             **kwargs,
         )
         if self.llm_requires_input_ids:
+            if inputs_embeds is not None:
+                raise ValueError(_INPUTS_EMBEDS_CONFLICT)
             prepared = self.prepare_multimodal_embeds(**prepare_kwargs)
             _, active_embeddings, extra_embeds = prepared or (input_ids, [], ())
             mm_embeds = None
@@ -1785,16 +1792,12 @@ class MultimodalModelMixin:
                     "placeholder indices (mm_token_indices)"
                 )
             kwargs["mm_embeds"] = mm_embeds
-            mm_inputs = PreparedLlmInputs(input_ids, inputs_embeds, extra_embeds)
+            mm_inputs = PreparedLlmInputs(input_ids, None, extra_embeds)
         else:
             mm_inputs = self.prepare_multimodal_inputs(**prepare_kwargs)
             if inputs_embeds is not None:
                 if mm_inputs.inputs_embeds is not None:
-                    raise ValueError(
-                        "MultimodalModelMixin.forward received both caller-supplied inputs_embeds "
-                        "and multimodal-derived inputs_embeds. These paths are mutually exclusive; "
-                        "pass at most one."
-                    )
+                    raise ValueError(_INPUTS_EMBEDS_CONFLICT)
                 mm_inputs = PreparedLlmInputs(
                     input_ids=None,
                     inputs_embeds=inputs_embeds,

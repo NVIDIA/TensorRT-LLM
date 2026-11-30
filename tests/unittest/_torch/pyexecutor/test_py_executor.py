@@ -32,6 +32,7 @@ from test_common.host_cache_manager import make_host_cache_manager
 from test_common.interface_checks import mock_target, verify_instance
 from test_common.llm_request_stubs import make_llm_request_mock, make_llm_request_stub
 from torch.multiprocessing.reductions import StorageWeakRef
+from transformers import PretrainedConfig
 
 from tensorrt_llm._torch import models as torch_models
 from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import GenTransferStatus
@@ -41,6 +42,7 @@ from tensorrt_llm._torch.disaggregation.orchestration.admission import (
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
 from tensorrt_llm._torch.disaggregation.orchestration.interfaces import ExecutorEffects
 from tensorrt_llm._torch.distributed.communicator import ReduceOp
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
 from tensorrt_llm._torch.pyexecutor.engine.runners.encoder_decoder import EncoderDecoderRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.interface import ScheduledModelRunner
@@ -932,6 +934,7 @@ def _make_admission_request(request_id: int) -> types.SimpleNamespace:
         request_id=request_id,
         child_requests=[],
         py_embedding_bias=None,
+        is_generation_only_request=False,
         py_disaggregated_params=None,
         sampling_config=None,
         raise_if_validation_failed=Mock(),
@@ -1501,30 +1504,66 @@ def test_encoder_input_above_max_num_tokens_fails_only_that_request() -> None:
     ids=["fp8-tp4", "nvfp4-tp4", "default", "default-mtp-fused"],
 )
 @pytest.mark.parametrize(
-    "payload, error",
+    "payload, generation_only, error",
     [
-        ({"image": {"pixel_values": torch.zeros(1)}}, "no local multimodal encoder for image"),
+        (
+            {"image": {"pixel_values": torch.zeros(1)}},
+            False,
+            "no local multimodal encoder for image",
+        ),
         (
             {"video": {"pixel_values_videos": torch.zeros(1)}},
+            False,
             "no local multimodal encoder for video",
         ),
-        ({"audio": object()}, "no local multimodal encoder for audio"),
-        ({"image": object(), "video": object()}, "no local multimodal encoder for image, video"),
-        ({"multimodal_embedding": torch.zeros(1, 4)}, "Precomputed multimodal embeddings"),
-        ({"image": None}, None),
+        ({"audio": object()}, False, "no local multimodal encoder for audio"),
+        (
+            {"image": object(), "video": object()},
+            False,
+            "no local multimodal encoder for image, video",
+        ),
+        (
+            {"multimodal_embedding": torch.zeros(1, 4)},
+            False,
+            "does not accept precomputed multimodal embeddings",
+        ),
+        (
+            {"image": object(), "multimodal_embedding": torch.zeros(1, 4)},
+            True,
+            "does not accept precomputed multimodal embeddings",
+        ),
+        ({"image": None}, False, None),
     ],
-    ids=["image", "video", "audio", "image-and-video", "attached-embeddings", "empty-media"],
+    ids=[
+        "image",
+        "video",
+        "audio",
+        "image-and-video",
+        "attached-embeddings",
+        "generation-attached",
+        "empty-media",
+    ],
 )
+@pytest.mark.parametrize("disaggregated", [False, True], ids=["aggregated", "disaggregated"])
 def test_text_only_model_fails_only_the_media_request(
-    target: str, payload: dict, error: str | None, monkeypatch: pytest.MonkeyPatch
+    target: str,
+    payload: dict,
+    generation_only: bool,
+    error: str | None,
+    disaggregated: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cls = resolve_name(f"tensorrt_llm._torch.modeling_v2.models.glm5_next.{target}")
-    monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
+    if disaggregated:
+        monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
+    else:
+        monkeypatch.delenv("TLLM_MULTIMODAL_DISAGGREGATED", raising=False)
     model = cls.__new__(cls)
     torch.nn.Module.__init__(model)
     model.spec_config = None
     model.model_config = types.SimpleNamespace(modeling_v2_target=cls)
     media, text = [_make_admission_request(i) for i in range(2)]
+    media.is_generation_only_request = generation_only
     media.py_multimodal_data = payload
     text.py_multimodal_data = {"mrope_config": {"mrope_position_deltas": torch.zeros(1, 1)}}
     executor = _make_admission_executor(model, [media, text])
@@ -1539,6 +1578,47 @@ def test_text_only_model_fails_only_the_media_request(
     (message,), kwargs = executor._handle_errors.call_args
     assert error in message
     assert kwargs == {"requests": [media], "charge_budget": False}
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "kimi_k31.kimi_k31_pro_nvfp4__sm_107__helix8.modeling:ModelingV2KimiK31ProNvfp4Sm107Helix8",
+        "kimi_k31.kimi_k31_pro_nvfp4__sm_107__dep16.modeling:ModelingV2KimiK31ProNvfp4Sm107Dep16",
+        "qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default.modeling:"
+        "ModelingV2Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGeneration",
+    ],
+    ids=["helix8", "dep16", "qwen-disabled"],
+)
+def test_generation_only_image_request_activated_without_local_tower(target, monkeypatch):
+    cls = resolve_name(f"tensorrt_llm._torch.modeling_v2.models.{target}")
+    if target.startswith("qwen4_exp."):
+        config = ModelConfig(
+            pretrained_config=PretrainedConfig(), disable_mm_encoder=True, modeling_v2_target=cls
+        )
+        decoder = Mock(model_config=config, config=config.pretrained_config)
+        decoder.lm_head.num_embeddings = 8
+        monkeypatch.setattr(cls, "llm_class", Mock(return_value=decoder))
+        model = cls(config)
+    else:
+        model = cls.__new__(cls)
+        torch.nn.Module.__init__(model)
+        model.model_config = types.SimpleNamespace(modeling_v2_target=cls)
+        model.model = types.SimpleNamespace(_vision=None)
+
+    generation, context = [_make_admission_request(i) for i in range(2)]
+    generation.is_generation_only_request = True
+    for request in (generation, context):
+        request.py_prompt_token_bound = 1
+        request.py_multimodal_data = {"image": {"pixel_values": torch.zeros(1)}}
+    executor = _make_admission_executor(model, [generation, context])
+
+    assert PyExecutor._fetch_and_activate_new_requests(executor) == [generation]
+    assert executor.active_requests == [generation]
+    executor._handle_errors.assert_called_once()
+    (message,), kwargs = executor._handle_errors.call_args
+    assert "no local multimodal encoder for image" in message or "runs no vision tower" in message
+    assert kwargs == {"requests": [context], "charge_budget": False}
 
 
 def test_model_validation_runs_after_the_sampler_and_before_the_budget() -> None:

@@ -262,6 +262,7 @@ stores the local towers in `self.mm_encoders`, an `nn.ModuleDict` keyed by their
 ```python
 class ModelingV2MyTargetForConditionalGeneration(MultimodalModelForCausalLM):
     llm_class = ModelingV2MyTarget
+    llm_requires_input_ids = True  # The decoder places the media embeddings.
     mm_encoder_specs = {
         "vision": MultimodalEncoderSpec(
             cls=MyTower, weight_prefix="model.visual.", modalities=("image", "video")
@@ -287,9 +288,9 @@ can still load an entire shard before calling the model.
 | GPU vision normalization | Image and video towers opt in with `supports_vision_gpu_normalize`. The architecture's processor must support raw pixels with `VisionNormalization`. The packer calls `normalize_vision_pixels` after staging. |
 | Encoder attention | The model exposes each tower's `supported_encoder_attention_backends` by spec name. An empty set declares fixed attention. Configurable towers receive a private `model_config` with explicit selections applied. Use `get_encoder_attention_backend(name, default)` when the tower's default differs from the decoder's. |
 
-The default fusion uses the decoder's text embedding layer. A decoder that
-needs the original IDs sets `llm_requires_input_ids = True` and receives
-`input_ids`, the current `mm_embeds` and their `mm_token_indices`.
+The default fusion uses the decoder's text embedding layer. If the decoder
+needs the original IDs, set `llm_requires_input_ids = True` on the composite.
+The decoder then receives `input_ids`, the current `mm_embeds` and their `mm_token_indices`.
 Both Qwen targets use this path for PLE. Their processor supplies M-RoPE
 positions, item partitions and merged lengths. Their towers use fixed attention.
 
@@ -300,22 +301,25 @@ Subclass registration checks all three.
 Modeling V2 checks admission before batching. The base accepts in-vocabulary
 prompt IDs. A target using out-of-vocabulary media sentinels needs admission
 that validates them against its processor's exact IDs and placement.
-A V2 worker without a local
-encoder rejects raw media. Precomputed embeddings require a multimodal V2
-model in encoder/prefill disaggregated mode. M-RoPE positions alone pass
-this check. Modeling V1 models keep their existing admission behavior.
-MiniMax-M3.1 DEP uses its registered model's vision tower.
+A V2 worker without a local encoder rejects raw media when it runs the request's
+context. A generation-only request may still carry the original media.
+Composites reject attached embeddings. Other routed V2 targets accept them only
+in supported encoder/prefill disaggregated configurations. This check also applies
+to generation-only requests. M-RoPE positions alone pass these checks.
+Targets with their own tower expose it as `mm_encoder`.
 
 | Media architecture | Composite | Existing encoder | Text-only targets |
 | --- | --- | --- | --- |
 | Qwen3.8-Flash-Next (sm103, sm107) | FP8 and NVFP4 | — | — |
 | GLM-5.3-Flash | — | — | FP8 and NVFP4 TP4 on sm100/sm103, NVFP4 default and default MTP-fused on sm100 |
 | Kimi K3 | — | — | Both sm100 MXFP4 TP16 targets and the sm107 NVFP4 TP1, DEP16 and both Helix8 targets |
+| Kimi K3.1 Pro | — | MXFP4 TEP/DEP on sm103, MXFP4 and NVFP4 default on sm10x, NVFP4 DEP16/TEP8 on sm107 | NVFP4 helix8 on sm107 |
 | MiniMax-M3 | — | — | NVFP4 TP4/TP8 on sm103 and TP2/TP4/TP8 on sm107 |
 | MiniMax-M3.1-Flash (sm107) | — | DEP | TP2, TP4, TP8, TP2 context and DEP2 context |
 
-The Qwen vision towers encode inline by default, support side-stream prefetch and decline
-encoder CUDA graphs. The composites reject encoder/prefill disaggregated mode at startup.
+The Qwen vision towers encode inline or with side-stream prefetch. They support neither
+item scheduling nor encoder CUDA graphs. The composites reject encoder/prefill
+disaggregated mode at startup.
 
 Name a new composite `ModelingV2<Target>ForConditionalGeneration`. Its decoder
 keeps the name `ModelingV2<Target>`.
