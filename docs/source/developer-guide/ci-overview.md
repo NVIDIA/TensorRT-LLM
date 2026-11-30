@@ -225,10 +225,11 @@ Avoid habitually using `--disable-fail-fast` as it wastes scarce hardware resour
 
 ## Experimental disaggregated QA timeout budgets
 
-Four disaggregated cases in the QA functional list
-(`tests/integration/test_lists/qa/functional/llm_function_core.txt`) use
-`@pytest.mark.disagg_weight_loading(seconds)` to give loading and execution
-separate wall-clock budgets.
+The normal CI timeout includes weight loading. For a targeted run, set
+`TRTLLM_TEST_DISAGG_SPLIT_TIMEOUT=1` in the pytest environment and use
+`--timeout-method=thread` with a whole-test timeout. This enables separate
+budgets for the four cases marked with `@pytest.mark.disagg_weight_loading(seconds)`
+in `tests/integration/test_lists/qa/functional/llm_function_core.txt`.
 
 1. From pytest setup until every context and generation rank has returned from
    loading its main model, including checkpoint preparation and weight finalization.
@@ -237,7 +238,7 @@ separate wall-clock budgets.
    inference or accuracy evaluation, and teardown. This budget is the existing
    `pytest.mark.timeout` value (or `--timeout` for cases without that marker).
 
-The opt-in markers on individual tests define the loading budgets. Set
+The markers on individual tests define the loading budgets for opted-in runs. Set
 `TRTLLM_TEST_WEIGHT_LOADING_TIMEOUT` to a positive number of seconds to override
 the loading budget for every marked test.
 
@@ -261,12 +262,11 @@ before launching each supervised worker with `trtllm-serve`. Build the wheel
 from the same checkout as the tests and use a PATH that selects Python 3 and
 `trtllm-serve` from the same environment.
 
-Use `--timeout-method=thread` with a whole-test pytest timeout to enable the
-supervisor. It emits `[disagg-timeout] phase=weight_loading` and
+The supervisor emits `[disagg-timeout] phase=weight_loading` and
 `phase=post_loading` messages and preserves exact-nodeid timeout evidence and
 hang tracebacks. Local signal timeouts and `func_only=True` use pytest-timeout's
-single timer. Set Jenkins process and group limits to cover both budgets,
-cleanup, and any configured retries.
+single timer. Slurm, Jenkins process, and group wall-clock limits include both
+phases, cleanup, and any configured retries.
 
 CPU regression checks are in `tests/unittest/tools/test_disagg_timeout.py`,
 already covered by the `unittest/tools` parent entry in the CPU test list.

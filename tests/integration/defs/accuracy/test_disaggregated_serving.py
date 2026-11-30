@@ -262,22 +262,23 @@ def _terminate_server_processes(processes: list[subprocess.Popen]) -> None:
 
 @contextlib.contextmanager
 def launch_disaggregated_llm(
-        disaggregated_server_config: Dict[str, Any],
-        ctx_server_config: Dict[str, Any],
-        gen_server_config: Dict[str, Any],
-        model_name: str,
-        tensor_parallel_size: int = 1,
-        ctx_model: str = None,
-        gen_model: str = None,
-        server_waiting_timeout: int = DEFAULT_SERVER_WAITING_TIMEOUT,
-        max_workers: int = 16,
-        enable_perf=False,
-        extra_env: Optional[Dict[str, str]] = None,
-        gen_extra_env: Optional[Dict[str, str]] = None,
-        request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
-        request_max_retries: Optional[int] = None,
-        assert_worker_log_contains: str | None = None,
-        assert_worker_log_excludes: tuple[str, ...] = (),
+    disaggregated_server_config: Dict[str, Any],
+    ctx_server_config: Dict[str, Any],
+    gen_server_config: Dict[str, Any],
+    model_name: str,
+    tensor_parallel_size: int = 1,
+    ctx_model: str = None,
+    gen_model: str = None,
+    server_waiting_timeout: int = DEFAULT_SERVER_WAITING_TIMEOUT,
+    max_workers: int = 16,
+    enable_perf=False,
+    extra_env: Optional[Dict[str, str]] = None,
+    gen_extra_env: Optional[Dict[str, str]] = None,
+    request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
+    request_max_retries: Optional[int] = None,
+    assert_worker_log_contains: str | None = None,
+    assert_worker_log_excludes: tuple[str, ...] = (),
+    post_loading_readiness_timeout: int | None = None,
 ):
     temp_dir = tempfile.TemporaryDirectory()
     disaggregated_serving_config_path = os.path.join(
@@ -477,6 +478,9 @@ def launch_disaggregated_llm(
                                           for worker_env, _ in gen_servers])
     safety_timeout = (readiness.safety_timeout
                       if readiness is not None else server_waiting_timeout)
+    readiness_timeout = (post_loading_readiness_timeout
+                         if post_loading_readiness_timeout is not None else
+                         server_waiting_timeout)
 
     worker_log_paths = []
     capture_worker_logs = bool(assert_worker_log_contains
@@ -573,7 +577,7 @@ def launch_disaggregated_llm(
             deadline = start + safety_timeout
             while time.monotonic() < deadline:
                 if readiness is not None:
-                    readiness.remaining(start, server_waiting_timeout,
+                    readiness.remaining(start, readiness_timeout,
                                         time.monotonic())
                 for process in itertools.chain(ctx_processes, gen_processes,
                                                server_processes):
@@ -590,7 +594,7 @@ def launch_disaggregated_llm(
                     if cluster_info.get("is_ready"):
                         if readiness is not None:
                             readiness.require_complete()
-                            readiness.remaining(start, server_waiting_timeout,
+                            readiness.remaining(start, readiness_timeout,
                                                 time.monotonic())
                         print(f"Cluster ready: {cluster_info}")
                         return
@@ -3310,13 +3314,14 @@ class TestDeepSeekV4FlashBase(LlmapiAccuracyTestHarness):
                 "num_instances": 1
             },
         }
-        readiness_timeout = 5400 if get_sm_version() == 107 else 3600
+        post_loading_timeout = 5400 if get_sm_version() == 107 else None
         with launch_disaggregated_llm(
                 disaggregated_server_config,
                 ctx_server_config,
                 gen_server_config,
                 self.MODEL_PATH,
-                server_waiting_timeout=readiness_timeout) as llm:
+                server_waiting_timeout=3600,
+                post_loading_readiness_timeout=post_loading_timeout) as llm:
             task = MMLU(self.MODEL_NAME)
             task.evaluate(llm, is_integration_test=True)
 

@@ -20,6 +20,11 @@ pytestmark = pytest.mark.cpu_only
 pytest_plugins = ["pytester"]
 
 
+@pytest.fixture(autouse=True)
+def opt_in_split_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TRTLLM_TEST_DISAGG_SPLIT_TIMEOUT", "1")
+
+
 def _event(root: Path, name: str, completed: float) -> None:
     path = root / name
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -551,21 +556,30 @@ def test_signal_mode_keeps_session_running(pytester: pytest.Pytester) -> None:
     assert "[disagg-timeout]" not in result.stdout.str()
 
 
-def test_func_only_keeps_standard_timeout(pytester: pytest.Pytester) -> None:
+@pytest.mark.parametrize(
+    ("enable_split", "func_only"),
+    [(False, False), (True, True)],
+    ids=["default", "func_only"],
+)
+def test_inactive_supervision_keeps_standard_timeout(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, enable_split: bool, func_only: bool
+) -> None:
+    if not enable_split:
+        monkeypatch.delenv("TRTLLM_TEST_DISAGG_SPLIT_TIMEOUT")
     _prepare_pytester(pytester)
-    pytester.makepyfile("""
+    pytester.makepyfile(f"""
         import time
         import pytest
         from test_common.disagg_timeout import configure_weight_loading
 
-        @pytest.mark.timeout(1, func_only=True)
+        @pytest.mark.timeout(1, func_only={func_only})
         @pytest.mark.disagg_weight_loading(5)
         def test_no_phase_supervisor():
-            assert configure_weight_loading([({}, 1)]) is None
+            assert configure_weight_loading([({{}}, 1)]) is None
             time.sleep(5)
     """)
     result = pytester.runpytest_subprocess(
-        "--timeout=1", "--timeout-method=thread", "-s", timeout=20
+        "--timeout=1", "--timeout-method=thread", "--strict-markers", "-s", timeout=20
     )
     assert result.ret != 0
     assert "Timeout" in result.stdout.str()

@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 from pytest_timeout import Settings
 
+_ENABLE_SPLIT_TIMEOUT = "TRTLLM_TEST_DISAGG_SPLIT_TIMEOUT"
 _ATTEMPT_ENV = "TRTLLM_TEST_DISAGG_TIMEOUT_DIR"
 _WORKER_ENV = "TRTLLM_STARTUP_EVENT_DIR"
 _WEIGHT_LOADING_PHASE = "model_weight_loading"
@@ -452,7 +453,7 @@ def _positive_seconds(item: pytest.Item, setting: str, value: object) -> float:
 
 
 def register(config: pytest.Config, report_timeout: _ReportTimeout | None = None) -> None:
-    """Register once from the integration conftest.
+    """Declare the marker and register the supervisor when the run opts in.
 
     Args:
         config: Pytest session configuration.
@@ -461,5 +462,7 @@ def register(config: pytest.Config, report_timeout: _ReportTimeout | None = None
     config.addinivalue_line(
         "markers", "disagg_weight_loading(seconds): separate loading and post-loading budgets"
     )
-    if not config.pluginmanager.hasplugin(PLUGIN_NAME):
+    if os.environ.get(_ENABLE_SPLIT_TIMEOUT) == "1" and not config.pluginmanager.hasplugin(
+        PLUGIN_NAME
+    ):
         config.pluginmanager.register(DisaggTimeoutPlugin(report_timeout), PLUGIN_NAME)
