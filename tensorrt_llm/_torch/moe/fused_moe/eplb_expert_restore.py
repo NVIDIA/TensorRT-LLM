@@ -892,6 +892,8 @@ class EplbExpertRestore:
 
         self._stage_slots(plan.staged, workspace, allgather, load_local_slots, progress)
         load_local_slots(len(layers))
+        if any(t.is_cuda for layer in layers for t in layer.slot_tensors.values()):
+            torch.cuda.current_stream().synchronize()
         start_s = _phase_done(times, "load", start_s)
         balancer.load_balancer_impl.restore_placement(
             [rank for rank, active in enumerate(plan.active_ranks) if not active],
@@ -924,7 +926,7 @@ class EplbExpertRestore:
             expert = int(plan.placements[layer_idx][ep_rank, slot])
             for name, tensor in layer.slot_tensors.items():
                 host = layer.host_tensor_sharer.node_host_weights[(expert, name)]
-                _bytes(tensor[slot]).copy_(_bytes(host))
+                _bytes(tensor[slot]).copy_(_bytes(host), non_blocking=True)
         progress()
 
     def _stage_slots(
@@ -964,7 +966,9 @@ class EplbExpertRestore:
                     host = layers[piece.layer].host_tensor_sharer.node_host_weights[
                         (piece.expert, name)
                     ]
-                    workspace[piece.target, piece.row_range].copy_(_bytes(host)[piece.weight_range])
+                    workspace[piece.target, piece.row_range].copy_(
+                        _bytes(host)[piece.weight_range], non_blocking=True
+                    )
             load_local_slots(max(piece.layer for piece in chunk_pieces) + 1)
             stream.synchronize()
             allgather(None)

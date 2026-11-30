@@ -1250,3 +1250,55 @@ def test_host_weights_outlive_a_failed_rank(monkeypatch, tracked):
         sharer.post_shutdown_cleanup()
     assert not tracked
     assert _shm_names() == sorted(sharer.get_shared_memory_name() for sharer in sharers)
+
+
+def test_restore_copies_host_weights_non_blocking_and_syncs_before_install(monkeypatch):
+    """Local host-weight restores copy with non_blocking=True and sync before restore_placement."""
+    events: list[str] = []
+    orig_copy = torch.Tensor.copy_
+
+    def spy_copy(self, src, non_blocking=False):
+        events.append(f"copy:{non_blocking}")
+        return orig_copy(self, src, non_blocking=non_blocking)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", spy_copy)
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda: SimpleNamespace(synchronize=lambda: events.append("sync")),
+    )
+    online = _placement([1, 1, 0, -1], [-1] * 4, [2, 3, -1, -1], [1, 2, -1, -1])
+    load_balancer, layer = _online_balancer(monkeypatch, online)
+    restore = load_balancer.expert_restore
+    layer.host_tensor_sharer.node_host_weights = {
+        (expert, "w"): torch.full((4,), expert, dtype=torch.int32) for expert in range(EXPERTS)
+    }
+    slots = torch.tensor([[expert] * 4 for expert in online[0].tolist()], dtype=torch.int32)
+
+    class _CudaView:
+        is_cuda = True
+
+        def __getitem__(self, idx):
+            return slots[idx]
+
+    layer.slot_tensors = {"w": _CudaView()}
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "moe_unbacked_slots_set_backed",
+        lambda tensors, slot_ids, slot_counts, backed: 0,
+        raising=False,
+    )
+    load_balancer.load_balancer_impl.restore_placement.side_effect = lambda *a, **kw: events.append(
+        "install"
+    )
+    rejoined = np.array(online, dtype=np.int32)
+    rejoined[1] = [2, 3, -1, -1]
+    plan = restore.plan_expert_restore([True] * WORLD_SIZE, [rejoined])
+    restore.restore_lost_experts(
+        plan,
+        torch.empty((WORLD_SIZE, 0), dtype=torch.uint8),
+        lambda v: [v] * WORLD_SIZE,
+    )
+    assert "copy:True" in events
+    assert "copy:False" not in events
+    assert events.index("sync") < events.index("install")
