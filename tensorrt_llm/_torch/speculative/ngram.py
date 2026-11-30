@@ -101,8 +101,13 @@ class NGramPoolManager(BaseResourceManager):
         prefix: list[int],
         request_id: int,
         max_sequence_length: int,
+        *,
+        prefix_offset: int = 0,
     ):
-        prefix_len = len(prefix)
+        """Update the index and look up drafts. Token zero of the supplied
+        prefix is at ``prefix_offset`` in the complete request history.
+        """
+        prefix_len = prefix_offset + len(prefix)
         max_draft_token_length_this_step = max_sequence_length - 1 - prefix_len
         if max_draft_token_length_this_step <= 0:  # No draft token is need if the prefix is long enough
             return []
@@ -115,7 +120,8 @@ class NGramPoolManager(BaseResourceManager):
         pool = (self.pool if self.is_public_pool else self.pool[request_id])
 
         # Update pool
-        sequence = prefix[self.start_index[request_id]:]
+        start = self.start_index[request_id] - prefix_offset
+        sequence = prefix[start:] if start else prefix
         for size in range(min(self.max_matching_ngram_size, prefix_len - 1), 0,
                           -1):
             # Find each possible pattern-match combination, and use tuple for hash
@@ -154,6 +160,23 @@ class NGramPoolManager(BaseResourceManager):
             (self.max_total_draft_tokens + self.max_matching_ngram_size - 1))
 
         return draft_tokens
+
+    def get_request_draft_tokens(self, request: LlmRequest) -> list[int]:
+        request_id = request.request_id
+        length = request.get_num_tokens(0)
+        limit = request.py_orig_prompt_len + request.py_max_new_tokens
+        if length + 1 >= limit:
+            return []
+
+        # Keep both the unindexed suffix and enough history to look up the
+        # current pattern, even if the request was rewound since its last step.
+        begin = min(self.start_index.get(request_id, 0),
+                    max(0, length - self.max_matching_ngram_size))
+        prefix = request.get_tokens_range(0, begin, length)
+        return self.get_draft_tokens(prefix,
+                                     request_id,
+                                     limit,
+                                     prefix_offset=begin)
 
     def print_pool(self):  # For debug
         if self.is_public_pool:
@@ -207,17 +230,8 @@ class NGramDrafter(Drafter):
                 key=lambda r:
             (r.py_batch_idx is None, r.py_batch_idx or r.request_id),
         ):
-            # Add new token to a copy of the generated tokens to find new draft tokens
-            prefix = list(request.get_tokens(0))  # Get a copy
-
-            # Generate draft tokens
-            draft_tokens = self.spec_resource_manager.get_draft_tokens(
-                prefix,
-                request.request_id,
-                max_sequence_length=request.py_orig_prompt_len +
-                request.py_max_new_tokens,
-            )
-            request.py_draft_tokens = draft_tokens
+            request.py_draft_tokens = self.spec_resource_manager.get_request_draft_tokens(
+                request)
 
     def update_max_total_draft_tokens(self,
                                       new_max_total_draft_tokens: int) -> None:
