@@ -191,6 +191,7 @@ def llm(fixed_params, input_prompts, model_kwargs, single_process: bool,
             )
         width_profile = getattr(request, "param", "default")
         if width_profile != "default":
+            assert not with_cuda_graph_and_overlap
             assert single_process
             assert width_profile in ("width_four_eager", "width_four_overlap")
             llm_kwargs.update(
@@ -926,18 +927,17 @@ def test_beam_search_vbws_e2e(beam_width_array: list[int], llm: LLM,
 @pytest.mark.parametrize("llm", ["width_four_eager"],
                          indirect=True,
                          scope="module")
-@force_ampere
 class TestParameterValidation:
     """Ensure that unsupported request parameters do not crash/hang the engine."""
 
     @pytest.fixture(scope="module")
     @staticmethod
-    def validation_params():
+    def validation_params() -> dict[str, int]:
         return {"max_tokens": 8, "max_beam_width": 4}
 
     def _check_engine_responds(self, llm: LLM, input_prompts: list[list[int]],
                                validation_params: dict[str, Any], *,
-                               early_stopping: int):
+                               early_stopping: int) -> None:
         outputs = llm.generate(input_prompts,
                                sampling_params=SamplingParams(
                                    max_tokens=validation_params["max_tokens"],
@@ -962,7 +962,7 @@ class TestParameterValidation:
         llm: LLM,
         input_prompts: list[list[int]],
         validation_params: dict[str, Any],
-    ):
+    ) -> None:
         """Reject invalid widths, then accept both exhaustive stopping modes."""
         assert validation_params["max_beam_width"] > 2
 
@@ -1011,7 +1011,7 @@ class TestParameterValidation:
         llm: LLM,
         input_prompts: list[list[int]],
         validation_params: dict[str, Any],
-    ):
+    ) -> None:
 
         with pytest.raises(
                 RequestError,
@@ -1326,7 +1326,7 @@ def _with_cba(meta: BeamSearchMetadata,
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-def test_beam_topk_flashinfer_parity():
+def test_beam_topk_flashinfer_parity() -> None:
     """_beam_topk's flashinfer path (rows wider than the 10k crossover) must
     match torch.topk on beam-search-shaped inputs, including -inf-dominated rows
     (finished beams)."""
@@ -1351,7 +1351,7 @@ def test_beam_topk_flashinfer_parity():
 
 
 @_kernel_test
-def test_beam_search_sampling_batch_diversity_rate():
+def test_beam_search_sampling_batch_diversity_rate() -> None:
     """diversity_rate wired through beam_search_sampling_batch changes beam
     selection while stored cum_log_probs stay raw."""
 
@@ -1526,7 +1526,7 @@ def _make_cba_metadata(max_batch, K, attn_len, snap_len, seq_len, prompt_len,
 
 
 @_kernel_test
-def test_beam_search_cba_insert_and_slots():
+def test_beam_search_cba_insert_and_slots() -> None:
     """One EOS candidate goes to CBA; slots continue with the 2 best actives."""
     K, vocab, end_id = 2, 5, 4
     prompt, gen = 2, 3
@@ -1592,7 +1592,7 @@ def test_beam_search_cba_insert_and_slots():
 @_kernel_test
 @pytest.mark.parametrize("early_stopping, expect_done", [(0, True), (2, False)])
 def test_beam_search_cba_done_bound_by_early_stopping(early_stopping,
-                                                      expect_done):
+                                                      expect_done) -> None:
     """The done verdict's attainability bound depends on early_stopping when
     length_penalty > 0: FALSE (0) bounds by the current length, NEVER (2) by
     max_seq_len. With the same terrible actives and full CBA, FALSE stops but
@@ -1649,7 +1649,7 @@ def test_beam_search_cba_done_bound_by_early_stopping(early_stopping,
 
 @_kernel_test
 @pytest.mark.parametrize("penalty_as_tensor", [False, True])
-def test_beam_search_cba_length_penalty_orders_pool(penalty_as_tensor):
+def test_beam_search_cba_length_penalty_orders_pool(penalty_as_tensor) -> None:
     """A longer EOS candidate overtakes a shorter pool entry only with a penalty."""
     K, vocab, end_id = 2, 5, 4
     prompt, gen = 2, 3
@@ -1719,7 +1719,7 @@ def test_beam_search_cba_length_penalty_orders_pool(penalty_as_tensor):
 
 
 @_kernel_test
-def test_beam_search_cba_replace_min():
+def test_beam_search_cba_replace_min() -> None:
     """A better finished path replaces the worst CBA entry when full."""
     K, vocab, end_id = 2, 5, 4
     prompt, gen = 2, 3
@@ -1765,7 +1765,7 @@ def test_beam_search_cba_replace_min():
 
 
 @_kernel_test
-def test_beam_search_cba_harvest_latch_clears_after_refill():
+def test_beam_search_cba_harvest_latch_clears_after_refill() -> None:
     """A harvested slot must not be harvested again on the next step.
 
     The harvest mask reads first_finish_reasons, which is also the request's
@@ -1871,7 +1871,7 @@ def test_beam_search_cba_harvest_latch_clears_after_refill():
 
 
 @_kernel_test
-def test_beam_search_cba_reorders_stop_window():
+def test_beam_search_cba_reorders_stop_window() -> None:
     """The finish handler's stop-word window must follow beam swaps."""
     from tensorrt_llm._torch.pyexecutor.sampler.beam_search import \
         beam_search_sampling_batch_cba
@@ -1951,7 +1951,7 @@ def create_default_sampler(test_params: GeneralTestParams) -> TorchSampler:
 
 
 @force_ampere
-def test_beam_groups_split_context_and_generation_rows():
+def test_beam_groups_split_context_and_generation_rows() -> None:
     """A context and a generation request with the same beam widths are sampled
     in separate steps.
 
@@ -1987,7 +1987,7 @@ def test_beam_groups_split_context_and_generation_rows():
                                    return_probs=False)
 
 
-def test_beam_histories_follow_beam_reordering():
+def test_beam_histories_follow_beam_reordering() -> None:
     """Mid-flight histories are the beams' hypotheses, not the per-slot appends.
 
     Each step is applied to the store the way a beam-search step leaves it:
@@ -2069,7 +2069,7 @@ def test_beam_histories_follow_beam_reordering():
     [(0.5, 0.0), (2.0, 2.0), (0.0, 0.5)],
 )
 def test_beam_candidate_topk_equivalence(length_penalty, diversity_rate,
-                                         params_as_tensors):
+                                         params_as_tensors) -> None:
     """The two-stage op must match naive full-matrix adjustment + flat topk
     for length penalty, diversity, and their combination."""
     from tensorrt_llm._torch.pyexecutor.sampler.beam_search import \
@@ -2139,7 +2139,7 @@ def test_beam_candidate_topk_equivalence(length_penalty, diversity_rate,
     ids=["widening", "flat_then_widening", "constant"],
 )
 def test_vbws_beam_width_by_iter_follows_array(beam_width_array: list[int],
-                                               expected: list[int]):
+                                               expected: list[int]) -> None:
     """Python and C++ widths follow the schedule and clamp past its end."""
     request = make_beam_request(beam_width_array)
     # Explicit expected prefixes cover the context step and every width change;
@@ -2167,7 +2167,7 @@ def test_vbws_beam_width_by_iter_follows_array(beam_width_array: list[int],
 
 
 @pytest.mark.cpu_only
-def test_vbws_width_follows_python_iter_when_response_handling_lags():
+def test_vbws_width_follows_python_iter_when_response_handling_lags() -> None:
     """The width schedule tracks the counter the sampling loop advances.
 
     Under the overlap scheduler the sampler advances ``py_decoding_iter`` in
@@ -2204,7 +2204,7 @@ def test_vbws_width_follows_python_iter_when_response_handling_lags():
     ],
 )
 def test_vbws_rejects_decreasing_beam_width_array(beam_width_array: list[int],
-                                                  accepted: bool):
+                                                  accepted: bool) -> None:
     """Only non-decreasing beam_width_array values are supported.
 
     The documented VBWS semantics only cover widening (see getBeamWidthByIter
@@ -2248,7 +2248,7 @@ def test_vbws_rejects_decreasing_beam_width_array(beam_width_array: list[int],
 
 
 @pytest.mark.cpu_only
-def test_gather_beam_path_follows_cache_indirection():
+def test_gather_beam_path_follows_cache_indirection() -> None:
     """Beam ancestry is reconstructed by following cache_indirection.
 
     Where C++ walks parent pointers back one step at a time, the Python side
@@ -2299,7 +2299,7 @@ def test_gather_beam_path_follows_cache_indirection():
 
 
 @pytest.mark.cpu_only
-def test_cba_finalize_merges_pool_and_orders_by_score():
+def test_cba_finalize_merges_pool_and_orders_by_score() -> None:
     """CBA finalization ranks pool entries against the live beams.
 
     _prepare_beam_history_cba concatenates the finished-candidate pool with
@@ -2380,7 +2380,7 @@ def test_cba_finalize_merges_pool_and_orders_by_score():
 
 
 @pytest.mark.cpu_only
-def test_cba_finalize_collects_beams_a_widening_step_produced():
+def test_cba_finalize_collects_beams_a_widening_step_produced() -> None:
     """CBA finalization reads the width the step produced, not its input width.
 
     A VBWS run whose last step widens (3 -> 4 here) leaves four live beams in
@@ -2500,7 +2500,7 @@ def _reference_assemble_final_beams(
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("with_log_probs", [False, True])
 @pytest.mark.parametrize("seed", [0, 1, 2, 3])
-def test_assemble_final_beams_matches_reference(seed, with_log_probs):
+def test_assemble_final_beams_matches_reference(seed, with_log_probs) -> None:
     """The vectorized final-beam assembly reproduces the per-beam loop.
 
     Random pools mix finished entries of varying length, unused (-inf) pool
@@ -2563,7 +2563,7 @@ def test_assemble_final_beams_matches_reference(seed, with_log_probs):
 
 
 @pytest.mark.cpu_only
-def test_cba_finalize_reads_snapshot_from_token_base():
+def test_cba_finalize_reads_snapshot_from_token_base() -> None:
     """The group snapshot may start at the smallest prompt length.
 
     prepare_cba_group_host copies cache_indirection / original_tokens from
@@ -2635,7 +2635,7 @@ def _beam_params(
 
 
 @pytest.mark.cpu_only
-def test_beam_step_from_params():
+def test_beam_step_from_params() -> None:
     for early_stopping in BeamSearchEarlyStop:
         step = BeamSearchStep.from_params(
             [_beam_params(early_stopping=early_stopping)],
@@ -2659,7 +2659,7 @@ def test_beam_step_from_params():
 
 
 @pytest.mark.cpu_only
-def test_beam_step_rejects_mixed_row_stride():
+def test_beam_step_rejects_mixed_row_stride() -> None:
     params = _beam_params(early_stopping=BeamSearchEarlyStop.FALSE)
     with pytest.raises(ValueError):
         BeamSearchStep.from_params(
@@ -2670,7 +2670,7 @@ def test_beam_step_rejects_mixed_row_stride():
 
 
 @pytest.mark.cpu_only
-def test_finalize_beam_trims_padding():
+def test_finalize_beam_trims_padding() -> None:
     request = make_beam_request(None, max_beam_width=3)
     prompt = [1, 2, 3]
     tokens = torch.tensor([[10, 11, 12], [20, 21, 22], [30, 31, 32]],
@@ -2687,7 +2687,8 @@ def test_finalize_beam_trims_padding():
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("use_beam_search", [False, None])
-def test_use_beam_search_disabled_rejects_multiple_returns(use_beam_search):
+def test_use_beam_search_disabled_rejects_multiple_returns(
+        use_beam_search: bool | None) -> None:
     params = dict(max_tokens=8, n=1, best_of=4, end_id=-1)
     if use_beam_search is not None:
         params["use_beam_search"] = use_beam_search
