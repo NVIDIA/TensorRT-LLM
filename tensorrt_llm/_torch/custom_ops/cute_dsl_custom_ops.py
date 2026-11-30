@@ -20546,6 +20546,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
         if IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE:
             # MXFP8: E4M3 operands with UE8M0 scales over 32 elements.
             MXFP8_FUSED_FC12_SF_VEC_SIZE = 32
+            # The FC1 SFA gather fetches 16-byte chunks of scales per row.
+            MXFP8_FUSED_FC12_K_ALIGNMENT = 16 * MXFP8_FUSED_FC12_SF_VEC_SIZE
 
             class Sm107Mxfp8FusedFc12InputsHelper(GatherGroupedGemmInputsHelper
                                                   ):
@@ -20576,6 +20578,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     13: output                    - [num_tokens, H] bf16 (accumulated)
                     14: token_final_scales        - [num_tokens, top_k] float32
                 """
+                # IDX_A (0) and IDX_PERMUTED_IDX_TO_EXPANDED_IDX (7) come from
+                # the gather helper.
+                IDX_FC1_B = 1
+                IDX_SFA = 2
+                IDX_FC1_SFB = 3
                 IDX_FC2_B = 10
                 IDX_FC2_SFB = 11
                 IDX_FC2_ALPHA = 12
@@ -20635,7 +20642,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 kernel_class = Sm107Mxfp8BlockScaledContiguousGroupedGemmFusedFc12Kernel
                 kernel_cache = dict()
                 tuning_config_cache = dict()
-                # (use_pdl, zero_output, input dtype) -> compiled reset
+                # (use_pdl, zero_output, input dtype) -> compiled reset for one
+                # workspace (forward), or ("locality_domain_parent", use_pdl,
+                # zero_output, input dtype) -> compiled reset for both
+                # locality-domain shards (launch_locality_domain_parent_reset)
                 reset_kernel_cache = dict()
                 sf_vec_size = MXFP8_FUSED_FC12_SF_VEC_SIZE
                 # FP8 UMMA_K is 64; the CTA K tile may be one or two 128-byte atoms.
@@ -20654,8 +20664,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 # weights come from HBM as in serving, where a layer's experts
                 # leave L2 before the layer runs again.
                 cold_l2_flush_bytes = 256 << 20
-                # The FC1 SFA gather fetches 16-byte chunks of scales per row.
-                fc1_k_alignment = 16 * MXFP8_FUSED_FC12_SF_VEC_SIZE
+                fc1_k_alignment = MXFP8_FUSED_FC12_K_ALIGNMENT
                 # Int32 slots per 128-byte line: the work-ID counters each
                 # take a line of their own in the per-launch workspace.
                 int32_per_line = 128 // 4
@@ -20786,10 +20795,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     and released after the join, so the shards' streams never
                     see them reused while in flight.
                     """
-                    input_raw = inputs[0]
-                    scale_holder = inputs[2]
-                    output = inputs[13]
-                    m = inputs[7].size(0)
+                    slots = Sm107Mxfp8FusedFc12InputsHelper
+                    input_raw = inputs[slots.IDX_A]
+                    scale_holder = inputs[slots.IDX_SFA]
+                    output = inputs[slots.IDX_OUTPUT]
+                    m = inputs[slots.IDX_PERMUTED_IDX_TO_EXPANDED_IDX].size(0)
                     device = input_raw.device
                     assert m % 128 == 0
                     workspaces = [
@@ -21813,6 +21823,53 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         "locality domain MXFP8 fused FC12 MoE shards must split the "
                         f"inner channels: FC2 K {fc2_weight_0.size(2)} vs FC1 N "
                         f"{fc1_weight_0.size(1)}.")
+                # The parent reset sizes the quantization scratch from
+                # input_scale and clears the output before any shard launch
+                # checks them, so reject a malformed call here.
+                _validate_mxfp8_fused_fc12_op_inputs(
+                    {
+                        "input": input,
+                        "input_scale": input_scale,
+                        "fc1_weight_0": fc1_weight_0,
+                        "fc1_weight_1": fc1_weight_1,
+                        "fc1_weight_scale_0": fc1_weight_scale_0,
+                        "fc1_weight_scale_1": fc1_weight_scale_1,
+                        "fc2_weight_0": fc2_weight_0,
+                        "fc2_weight_1": fc2_weight_1,
+                        "fc2_weight_scale_0": fc2_weight_scale_0,
+                        "fc2_weight_scale_1": fc2_weight_scale_1,
+                        "output": output,
+                    },
+                    {
+                        "fc1_alpha": fc1_alpha,
+                        "fc2_alpha": fc2_alpha,
+                        "fc1_norm_const": fc1_norm_const,
+                        "tile_idx_to_group_idx": tile_idx_to_group_idx,
+                        "tile_idx_to_mn_limit": tile_idx_to_mn_limit,
+                        "permuted_idx_to_expanded_idx":
+                        permuted_idx_to_expanded_idx,
+                        "num_non_exiting_tiles": num_non_exiting_tiles,
+                        "token_final_scales": token_final_scales,
+                    },
+                    input,
+                    fc1_weight_0,
+                    output,
+                    token_final_scales,
+                    top_k,
+                    MXFP8_FUSED_FC12_K_ALIGNMENT,
+                )
+                if input.dtype not in (torch.float8_e4m3fn, torch.bfloat16,
+                                       torch.float16):
+                    raise ValueError(
+                        "locality domain MXFP8 fused FC12 MoE input must be E4M3, "
+                        f"BF16 or FP16, got {input.dtype}.")
+                scale_shape = (input.size(0),
+                               input.size(1) // MXFP8_FUSED_FC12_SF_VEC_SIZE)
+                if (input_scale.dtype != torch.uint8
+                        or tuple(input_scale.shape) != scale_shape):
+                    raise ValueError(
+                        f"input_scale must be uint8 {list(scale_shape)}, got "
+                        f"{input_scale.dtype} {tuple(input_scale.shape)}.")
 
                 runtime = LocalityDomainRuntime(num_partitions=2)
                 tuner_key = (
@@ -21870,15 +21927,16 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 ) -> None:
                     (fc1_weight, fc1_weight_scale, fc2_weight,
                      fc2_weight_scale) = shard_weights[partition_id]
+                    slots = Sm107Mxfp8FusedFc12InputsHelper
                     shard_inputs = list(partition_inputs)
-                    if shard_inputs[0].dtype != torch.float8_e4m3fn:
+                    if shard_inputs[slots.IDX_A].dtype != torch.float8_e4m3fn:
                         # Quantized by the parent reset into this call's scratch.
-                        shard_inputs[0], shard_inputs[2] = call_buffers[
-                            "scratch"]
-                    shard_inputs[1] = fc1_weight
-                    shard_inputs[3] = fc1_weight_scale
-                    shard_inputs[10] = fc2_weight
-                    shard_inputs[11] = fc2_weight_scale
+                        (shard_inputs[slots.IDX_A],
+                         shard_inputs[slots.IDX_SFA]) = call_buffers["scratch"]
+                    shard_inputs[slots.IDX_FC1_B] = fc1_weight
+                    shard_inputs[slots.IDX_FC1_SFB] = fc1_weight_scale
+                    shard_inputs[slots.IDX_FC2_B] = fc2_weight
+                    shard_inputs[slots.IDX_FC2_SFB] = fc2_weight_scale
                     op_runner(
                         shard_inputs,
                         tactic=tactic,

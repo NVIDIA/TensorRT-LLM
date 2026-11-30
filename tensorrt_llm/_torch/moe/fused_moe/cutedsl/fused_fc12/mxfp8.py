@@ -497,29 +497,20 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
         # shards exist and every shape runs the split.
         use_locality_domain = self._locality_domain_runtime is not None
         if use_locality_domain:
-            assert self._locality_domain_weight_shards is not None, (
-                "locality-domain MXFP8 MoE needs transform_weights before the first forward"
-            )
-            runner = CuteDslFusedMoEMxfp8Runner(
-                forward_impl=self._run_moe_mxfp8_locality_domain,
-                num_experts=self.num_slots,
-                top_k=effective_top_k,
-                num_local_experts=self.expert_size_per_partition,
-                local_expert_offset=self.slot_start,
-                enable_alltoall=enable_alltoall,
-                tune_max_num_tokens=self.tune_max_num_tokens,
-                workload_identity=self._locality_domain_workload_identity(x.dtype),
-            )
+            forward_impl = self._run_moe_mxfp8_locality_domain
+            workload_identity = self._locality_domain_tuning_identity()
         else:
-            runner = CuteDslFusedMoEMxfp8Runner(
-                forward_impl=self.run_moe_mxfp8_impl,
-                num_experts=self.num_slots,
-                top_k=effective_top_k,
-                num_local_experts=self.expert_size_per_partition,
-                local_expert_offset=self.slot_start,
-                enable_alltoall=enable_alltoall,
-                tune_max_num_tokens=self.tune_max_num_tokens,
-            )
+            forward_impl, workload_identity = self.run_moe_mxfp8_impl, None
+        runner = CuteDslFusedMoEMxfp8Runner(
+            forward_impl=forward_impl,
+            num_experts=self.num_slots,
+            top_k=effective_top_k,
+            num_local_experts=self.expert_size_per_partition,
+            local_expert_offset=self.slot_start,
+            enable_alltoall=enable_alltoall,
+            tune_max_num_tokens=self.tune_max_num_tokens,
+            workload_identity=workload_identity,
+        )
         inputs = [x, token_selected_experts, token_final_scales, x_sf, moe_output]
         _, best_tactic = tuner.choose_one(
             # Locality-domain runs time another op, so they keep entries of
@@ -742,6 +733,31 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
     # ------------------------------------------------------------------
     # Locality domain
     # ------------------------------------------------------------------
+    def _locality_domain_tuning_identity(self) -> tuple:
+        """The split's workload identity for the runner, computed once per split.
+
+        It always names E4M3 input: the op quantizes raw BF16/FP16 input
+        itself, so raw and quantized input share one tuning entry, as on the
+        full-GPU path (see ``_TUNER_KEY``). :meth:`transform_weights` fills the
+        cache after each split; before the shards exist the identity raises.
+        """
+        identity = getattr(self, "_locality_domain_tuning_identity_cache", None)
+        if identity is None:
+            identity = self._locality_domain_workload_identity(torch.float8_e4m3fn)
+            self._locality_domain_tuning_identity_cache = identity
+        return identity
+
+    def transform_weights(self) -> None:
+        """Split the weights as the mixin does, then cache the split's identity.
+
+        Caching it here keeps the topology query off the forward path; a refit
+        refreshes the shards in place and recomputes it.
+        """
+        super().transform_weights()
+        if self._locality_domain_weight_shards is not None:
+            self._locality_domain_tuning_identity_cache = None
+            self._locality_domain_tuning_identity()
+
     def pre_reload_weights(self) -> None:
         """Recreate the full weights from the shards before a reload.
 
@@ -754,6 +770,8 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
         """
         shards = self._locality_domain_weight_shards
         super().pre_reload_weights()
+        # The shards are dropped until the next split, which recomputes it.
+        self._locality_domain_tuning_identity_cache = None
         if shards is not None:
             self._restore_full_weights_from_shards(shards)
             self._locality_domain_shard_buffers = shards

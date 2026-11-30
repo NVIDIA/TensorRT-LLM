@@ -180,6 +180,14 @@ def prepare_fc12_launch(
     the same ``num_ready`` extent (the other locality-domain partition); all
     three must be given together.
     """
+    if cutlass.const_expr(
+        (fc1_counter_1_ptr is None) != (ready_1_ptr is None)
+        or (fc2_counter_1_ptr is None) != (ready_1_ptr is None)
+    ):
+        raise ValueError(
+            "ready_1_ptr, fc1_counter_1_ptr and fc2_counter_1_ptr name one second "
+            "workspace and must be given together"
+        )
     block_threads = (
         _QUANT_BLOCK_THREADS
         if cutlass.const_expr(input_raw_ptr is not None)

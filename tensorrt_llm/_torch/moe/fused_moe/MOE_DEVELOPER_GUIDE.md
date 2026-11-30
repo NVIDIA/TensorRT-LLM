@@ -676,8 +676,10 @@ finalize (scatter-add) into one persistent kernel, driven through
   `moe_output_memset_inplace` first. The readiness/scheduler counters and the
   fused input-quantization scratch are allocated per call (uninitialized; the
   same launch clears the counters): the caching allocator is stream-ordered,
-  so calls in flight on different streams, such as overlapped chunks or
-  locality-domain partitions, never share them.
+  so calls in flight on different streams, such as overlapped chunks, never
+  share them. The two locality-domain shards of one call each get their own
+  counters, but both read the one input-quantization scratch the parent reset
+  writes before the fork.
 - Tactic = `(mma_tiler, mma_inst_shape, cluster_shape_mn, scheduler,
   stream_weights)` with
   `mma_tiler_m == routing tile_size in {128, 256}`, `mma_n in {128, 256}`,
@@ -716,7 +718,10 @@ finalize (scatter-add) into one persistent kernel, driven through
   refit (RLHF) re-creates the full parameters from the shards in
   `pre_reload_weights`, so a partial refit keeps the untouched experts and
   projections, and the next `transform_weights` refreshes the shard tensors
-  in place, so captured CUDA graphs stay valid. The split helps decode and
+  in place, so captured CUDA graphs stay valid. Between `begin_weight_update`
+  and the finalize, the layer therefore holds the re-created full weights next
+  to the shards, about one extra copy of its expert weights; that copy is what
+  lets a partial refit keep the untouched experts. The split helps decode and
   hurts prefill: TEP8 gains from 16-32 tokens and DEP from 2-4 tokens/rank,
   it is 7-15% slower at TEP8 4-8 tokens and 10% slower at DEP4 1 token/rank,
   and about 20% slower at prefill-sized rows (16K rows/rank). Enable it on

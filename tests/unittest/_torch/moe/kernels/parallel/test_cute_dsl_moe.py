@@ -6677,8 +6677,7 @@ def test_rubin_mxfp8_fused_fc12_locality_domain_composite_fake_signature():
     op = _get_registered_rubin_moe_op("cute_dsl_mxfp8_fused_fc12_moe_locality_domain_inplace_rubin")
     with FakeTensorMode():
         tensors = _make_fake_rubin_moe_tensors(quantized=True)
-        result = op(
-            input=tensors.input,
+        kwargs = dict(
             fc1_weight_0=tensors.fc1_weight,
             fc1_weight_1=tensors.fc1_weight,
             input_scale=tensors.input_scale,
@@ -6703,7 +6702,11 @@ def test_rubin_mxfp8_fused_fc12_locality_domain_composite_fake_signature():
             local_expert_offset=0,
             tile_size=128,
         )
-        assert result is None
+        assert op(input=tensors.input, **kwargs) is None
+        # Raw BF16 input, which the parent reset quantizes, with the output
+        # cleared inside the op.
+        raw_input = torch.empty(tensors.input.shape, dtype=torch.bfloat16, device="cuda")
+        assert op(input=raw_input, zero_output=True, **kwargs) is None
 
 
 @pytest.mark.skipif(
@@ -6907,7 +6910,8 @@ def test_mxfp8_fused_fc12_locality_domain_op_matches_full_gpu(
     order changes, so the comparison uses the MoE tolerances, not bitwise
     equality. A second split call feeds raw BF16 activations and a dirty
     output with ``zero_output``: the parent reset must quantize once for both
-    shards and clear the output, reproducing the E4M3-input split exactly.
+    shards and clear the output, matching the E4M3-input split within the
+    split tolerance.
     """
     _skip_if_no_locality_domain()
     torch.manual_seed(0)
@@ -7440,6 +7444,14 @@ def test_mxfp8_leaf_tunes_raw_and_quantized_input_under_one_key(
     """
     leaf, _, tuned = _mxfp8_leaf_stub(monkeypatch)
     impl = TrtllmCutedslFusedFc12Mxfp8Impl
+    _run_mxfp8_leaf_on_raw_and_e4m3_input(leaf)
+    assert [key for key, _, _ in tuned] == [impl._TUNER_KEY] * 3
+    assert {config.tune_max_num_tokens for _, config, _ in tuned} == {leaf.tune_max_num_tokens}
+    assert len({id(config) for _, config, _ in tuned}) == 1
+
+
+def _run_mxfp8_leaf_on_raw_and_e4m3_input(leaf: SimpleNamespace) -> None:
+    """Run ``run_moe_mxfp8`` on raw BF16, E4M3 and raw FP16 input in turn."""
     hidden, top_k = leaf.hidden_size, 2
     for num_tokens, dtype in ((3, torch.bfloat16), (5, torch.float8_e4m3fn), (1, torch.float16)):
         routing = dict(
@@ -7452,10 +7464,113 @@ def test_mxfp8_leaf_tunes_raw_and_quantized_input_under_one_key(
             if dtype == torch.float8_e4m3fn
             else None
         )
-        impl.run_moe_mxfp8(leaf, x=x, x_sf=x_sf, **routing)
-    assert [key for key, _, _ in tuned] == [impl._TUNER_KEY] * 3
-    assert {config.tune_max_num_tokens for _, config, _ in tuned} == {leaf.tune_max_num_tokens}
+        TrtllmCutedslFusedFc12Mxfp8Impl.run_moe_mxfp8(leaf, x=x, x_sf=x_sf, **routing)
+
+
+@pytest.mark.cpu_only
+def test_mxfp8_locality_domain_leaf_tunes_raw_and_quantized_input_under_one_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The locality-domain split keeps one tuning entry for raw and E4M3 input.
+
+    The runner's workload identity is part of the AutoTuner cache key. It
+    names the partitions, their topology and the shard shapes, but not the
+    input dtype, since the composite op quantizes raw input itself; and it is
+    computed once per split, not on every forward.
+    """
+    from tensorrt_llm._torch.moe.fused_moe.cutedsl.locality_domain import CuteDslLocalityDomainMixin
+
+    leaf, _, tuned = _mxfp8_leaf_stub(monkeypatch)
+    impl = TrtllmCutedslFusedFc12Mxfp8Impl
+    topology_queries = []
+
+    def topology_identity() -> tuple:
+        topology_queries.append(True)
+        return ((64, 0), (64, 0))
+
+    leaf._locality_domain_runtime = SimpleNamespace(topology_identity=topology_identity)
+    leaf._locality_domain_plan = SimpleNamespace(num_partitions=2)
+    leaf._locality_domain_weight_shards = [
+        {
+            "w3_w1_weight": torch.empty((8, 256, 512), dtype=torch.float8_e4m3fn),
+            "w2_weight": torch.empty((8, 512, 128), dtype=torch.float8_e4m3fn),
+        }
+        for _ in range(2)
+    ]
+    leaf._locality_domain_workload_identity = (
+        CuteDslLocalityDomainMixin._locality_domain_workload_identity.__get__(leaf)
+    )
+    leaf._locality_domain_tuning_identity = impl._locality_domain_tuning_identity.__get__(leaf)
+    split_calls = []
+
+    def run_split(*inputs: torch.Tensor, **kwargs) -> torch.Tensor:
+        split_calls.append(inputs)
+        return inputs[4]
+
+    leaf._run_moe_mxfp8_locality_domain = run_split
+    tuner = AutoTuner.get()
+    record = tuner.choose_one
+    runner_ids = []
+
+    def choose_one(key: str, runners: list, config: TuningConfig, inputs: list) -> tuple:
+        runner_ids.append(runners[0].unique_id())
+        return record(key, runners, config, inputs)
+
+    monkeypatch.setattr(tuner, "choose_one", choose_one)
+
+    _run_mxfp8_leaf_on_raw_and_e4m3_input(leaf)
+
+    assert [key for key, _, _ in tuned] == [impl._TUNER_KEY + "::locality_domain"] * 3
+    assert len(set(runner_ids)) == 1
+    assert str(torch.float8_e4m3fn) in runner_ids[0][-1]
     assert len({id(config) for _, config, _ in tuned}) == 1
+    assert len(split_calls) == 3
+    assert len(topology_queries) == 1
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("intermediate_size_per_partition", "partition_sm_counts", "reason"),
+    [
+        pytest.param(512, ((64, 0), (64, 0)), None, id="accepted"),
+        # 384 channels split into 192 per shard, not a multiple of 128.
+        pytest.param(384, ((64, 0), (64, 0)), "multiples of 128", id="inner-not-128-multiple"),
+        pytest.param(512, ((64, 0), (63, 1)), "partition 1 to hold whole", id="odd-sm-count"),
+        pytest.param(512, (None, (64, 0)), "partition 0 to hold whole", id="no-sm-count"),
+    ],
+)
+def test_mxfp8_locality_domain_plan_vetoes_shards_the_fused_kernel_cannot_run(
+    monkeypatch: pytest.MonkeyPatch,
+    intermediate_size_per_partition: int,
+    partition_sm_counts: tuple,
+    reason: str | None,
+) -> None:
+    """The MXFP8 leaf runs the split only when each shard takes whole
+    128-channel groups and each partition holds whole 2-CTA clusters (an even
+    SM count); otherwise the layer runs the full-GPU fused FC12 kernel."""
+    from tensorrt_llm._torch.locality_domain.policy import PartitionPlan
+    from tensorrt_llm._torch.moe.fused_moe.cutedsl.fused_fc12 import mxfp8 as fc12_mxfp8
+
+    impl = TrtllmCutedslFusedFc12Mxfp8Impl
+    monkeypatch.setattr(
+        fc12_mxfp8,
+        "get_locality_domain_compute_sm_counts",
+        lambda partition_id: partition_sm_counts[partition_id],
+    )
+    host = SimpleNamespace(
+        intermediate_size_per_partition=intermediate_size_per_partition,
+        _INTERMEDIATE_ALIGNMENT=impl._INTERMEDIATE_ALIGNMENT,
+    )
+    plan = PartitionPlan(enabled=True, num_partitions=2)
+    adjusted = impl._adjust_locality_domain_plan(host, plan)
+    if reason is None:
+        assert adjusted is plan
+    else:
+        assert not adjusted.enabled
+        assert reason in adjusted.reason_if_disabled
+        assert "full-GPU fused FC12 kernel" in adjusted.reason_if_disabled
+    disabled = PartitionPlan(enabled=False, reason_if_disabled="policy off")
+    assert impl._adjust_locality_domain_plan(host, disabled) is disabled
 
 
 def test_locality_domain_reload_drops_stale_shards():
