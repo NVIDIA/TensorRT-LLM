@@ -12,12 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MPI metadata contracts; real two-rank smoke runs under mpirun -n 2."""
+"""MPI profiler metadata contracts and two-rank collective and point-to-point coverage."""
 
+import os
+import subprocess
+import sys
 from collections.abc import Sequence
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, NoReturn, cast
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import pytest
@@ -782,13 +786,12 @@ def test_torch_backend_is_not_labeled_as_mpi(
     record.assert_not_called()
 
 
-def test_two_rank_collective_p2p_profiler_smoke(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Validate real MPI results and real CPU user scopes on every rank."""
-    comm = communicator.mpi_comm()
-    if comm.Get_size() != 2:
-        pytest.skip("Requires exactly two real MPI ranks")
+def _profile_mpi_rank() -> None:
+    """Exercise real collective and point-to-point operations on one of two ranks."""
     from tensorrt_llm.mapping import Mapping
 
+    comm = communicator.mpi_comm()
+    assert comm.Get_size() == 2
     rank = comm.Get_rank()
     mpi_dist = communicator.MPIDist(Mapping(world_size=2, rank=rank, tp_size=2))
     captured: list[str] = []
@@ -798,20 +801,51 @@ def test_two_rank_collective_p2p_profiler_smoke(monkeypatch: pytest.MonkeyPatch)
         captured.append(args)
         return real_record(name, args=args)
 
-    select_regions(monkeypatch, "mpi")
-    monkeypatch.setattr(torch.profiler, "record_function", recording)
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
-        assert mpi_dist.tp_allgather(rank, small_payload=True) == [0, 1]
-        np.testing.assert_array_equal(mpi_dist.tp_allgather_int64([rank]), [[0], [1]])
+    with (
+        patch.object(torch.profiler, "record_function", recording),
+        torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace,
+    ):
+        gathered = mpi_dist.tp_allgather(rank, small_payload=True)
+        gathered_ints = mpi_dist.tp_allgather_int64([rank])
         if rank == 0:
             mpi_dist.send_object({"value": 7}, 1, tag=17)
         else:
-            assert mpi_dist.recv_object(0, tag=17) == {"value": 7}
+            received = mpi_dist.recv_object(0, tag=17)
         mpi_dist.barrier()
+    assert gathered == [0, 1]
+    np.testing.assert_array_equal(gathered_ints, [[0], [1]])
+    if rank == 1:
+        assert received == {"value": 7}
     assert "trtllm::mpi_tp_allgather" in {event.name for event in trace.events()}
     decoded = [decode_profiler_metadata(value)[1] for value in captured]
     assert len(decoded) == 4
     assert all(fields["mpi.rank"] == rank and fields["mpi.group"] == "0,1" for fields in decoded)
+
+
+def test_two_rank_collective_p2p_profiler_smoke(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Require both workers to complete their collective and point-to-point profiler checks."""
+    module = Path(__file__).resolve()
+    monkeypatch.setenv("PYTHONPATH", str(module.parents[2]), prepend=os.pathsep)
+    monkeypatch.setenv("TLLM_PROFILE_CUSTOM_REGIONS", "mpi")
+    subprocess.run(
+        [
+            "mpirun",
+            "--allow-run-as-root",
+            "--host",
+            "localhost",
+            "--oversubscribe",
+            "--timeout",
+            "300",
+            "-n",
+            "2",
+            sys.executable,
+            "-m",
+            "mpi4py",
+            str(module),
+        ],
+        check=True,
+        timeout=330,
+    )
 
 
 @pytest.mark.parametrize("group_name", ["tp", "pp", "cp"])
@@ -851,3 +885,7 @@ def test_translated_subgroup_cache_is_bound_to_comm_and_parent(
     assert mpi_dist._profile_group("tp") == [1, 0]
     assert group.translate.call_count == 2
     assert group.translate.call_args.args[2] is replacement.Get_group.return_value
+
+
+if __name__ == "__main__":
+    _profile_mpi_rank()
