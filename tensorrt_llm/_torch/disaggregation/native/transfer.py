@@ -123,8 +123,10 @@ _FALLBACK_TX_WAIT_SLICE_S = 1.0
 # an overall deadline. KvCacheTransceiverV2 requires a configured transfer
 # timeout before it creates either sender or receiver sessions.
 _FALLBACK_TX_OVERALL_TIMEOUT_S = 60.0
-# Consecutive failed metadata loads for one peer before the local agent is rebuilt.
+# Consecutive failed metadata loads or peer disconnects before the local agent is rebuilt.
 _PEER_LOAD_ATTEMPTS_BEFORE_RECOVERY = 3
+_PEER_DISCONNECT_ATTEMPTS_BEFORE_RECOVERY = 3
+_NIXL_REMOTE_DISCONNECT_STATUS = "NIXL_ERR_REMOTE_DISCONNECT"
 _RANK_INFO_AUTH_CONTEXT = b"trtllm-rank-info-request-v1\0"
 _RANK_INFO_NONCE_BYTES = 32
 _RANK_INFO_AUTH_TAG_BYTES = 32
@@ -904,6 +906,9 @@ class Sender(SenderBase):
         self._peer_load_failures: dict[str, int] = {}
         # Peer name -> descriptor whose failed loads already rebuilt the agent once.
         self._peer_rebuild_descriptors: dict[str, bytes] = {}
+        self._peer_disconnect_failures: dict[str, int] = {}
+        # Peer name -> descriptor whose repeated disconnects already rebuilt the agent once.
+        self._peer_disconnect_rebuild_descriptors: dict[str, bytes] = {}
         self._peer_transfer_counts: dict[str, int] = {}
         self._peer_refresh_enabled = (
             _ucx_peer_refresh_supported()
@@ -1424,8 +1429,69 @@ class Sender(SenderBase):
             return True
         return fence_unless_receiving(fence)
 
+    @staticmethod
+    def _is_remote_disconnect_detail(detail: Optional[str]) -> bool:
+        return detail is not None and _NIXL_REMOTE_DISCONNECT_STATUS in detail
+
+    def _clear_peer_disconnect_failures_locked(
+        self, names: set[str], succeeded_generation: int
+    ) -> None:
+        if succeeded_generation != self._agent_generation:
+            return
+        failures = getattr(self, "_peer_disconnect_failures", None)
+        rebuilt_for = getattr(self, "_peer_disconnect_rebuild_descriptors", None)
+        for name in names:
+            if name in self._deferred_remote_agents:
+                continue
+            if failures is not None:
+                failures.pop(name, None)
+            if rebuilt_for is not None:
+                rebuilt_for.pop(name, None)
+
+    def _handle_peer_disconnect_locked(self, name: str, failed_generation: int) -> None:
+        if (
+            failed_generation != self._agent_generation
+            or self._agent_failed
+            or self._shutdown_requested
+            or name in self._deferred_remote_agents
+        ):
+            return
+        descriptor = self._remote_agent_descriptors.get(name)
+        if descriptor is None:
+            return
+        failures = self.__dict__.setdefault("_peer_disconnect_failures", {})
+        failures[name] = failures.get(name, 0) + 1
+        rebuilt_for = self.__dict__.setdefault("_peer_disconnect_rebuild_descriptors", {})
+        recover = getattr(self, "_recover_agent", None)
+        if (
+            recover is not None
+            and failures[name] >= _PEER_DISCONNECT_ATTEMPTS_BEFORE_RECOVERY
+            and rebuilt_for.get(name) != descriptor
+            and self._fence_agent_unless_receiving()
+        ):
+            logger.error(
+                f"NIXL peer {name} disconnected {failures[name]} times; rebuilding the local agent"
+            )
+            rebuilt_for[name] = descriptor
+            failures.clear()
+            getattr(self, "_peer_load_failures", {}).clear()
+            return
+        retry_at = (
+            0.0
+            if failures[name] == 1 and rebuilt_for.get(name) != descriptor
+            else time.monotonic() + 1.0
+        )
+        if failures[name] == 1:
+            logger.warning(f"NIXL peer {name} disconnected; refreshing peer metadata")
+        self._deferred_remote_agents[name] = (descriptor, retry_at)
+
     @contextmanager
-    def _peer_transfers(self, requests: tuple[TransferRequest, ...]):
+    def _peer_transfers(
+        self,
+        requests: tuple[TransferRequest, ...],
+        *,
+        on_release: Optional[Callable[[], None]] = None,
+    ):
         names = {request.remote_name for request in requests}
         with self._loaded_remote_agents_lock:
             for name in names:
@@ -1440,11 +1506,16 @@ class Sender(SenderBase):
             yield
         finally:
             with self._loaded_remote_agents_lock:
+                drained: list[str] = []
                 for name in names:
                     self._peer_transfer_counts[name] -= 1
                     if self._peer_transfer_counts[name] == 0:
                         del self._peer_transfer_counts[name]
-                        self._load_deferred_peer_locked(name)
+                        drained.append(name)
+                if on_release is not None:
+                    on_release()
+                for name in drained:
+                    self._load_deferred_peer_locked(name)
 
     def _submit_direct_transfer(
         self,
@@ -1458,7 +1529,27 @@ class Sender(SenderBase):
         recover = self._recover_agent
         assert recover is not None
         retirement_event = None
-        with self._peer_transfers(requests), self._agent_operation_gate.transfer():
+        disconnected_peer: Optional[str] = None
+        succeeded_peers: set[str] = set()
+        peer_state_generation: Optional[int] = None
+
+        def finalize_peer_state() -> None:
+            if peer_state_generation is None:
+                return
+            cleared = (
+                succeeded_peers - {disconnected_peer}
+                if disconnected_peer is not None
+                else succeeded_peers
+            )
+            if cleared:
+                self._clear_peer_disconnect_failures_locked(cleared, peer_state_generation)
+            if disconnected_peer is not None:
+                self._handle_peer_disconnect_locked(disconnected_peer, peer_state_generation)
+
+        with (
+            self._peer_transfers(requests, on_release=finalize_peer_state),
+            self._agent_operation_gate.transfer(),
+        ):
             generation = self._agent_generation
             if agent_generation is not None and agent_generation != generation:
                 return False, "transfer belongs to a retired NIXL agent generation"
@@ -1539,7 +1630,12 @@ class Sender(SenderBase):
                                 completed, detail = False, "NIXL request awaits agent teardown"
                             del status
                         if not completed:
+                            if retired and self._is_remote_disconnect_detail(detail):
+                                disconnected_peer = member.remote_name
+                                peer_state_generation = generation
                             break
+                        succeeded_peers.add(member.remote_name)
+                        peer_state_generation = generation
                 finally:
                     if retirement_event is None:
                         with task.lock:
@@ -2763,6 +2859,10 @@ class Sender(SenderBase):
                         self._deferred_remote_agents[agent_name] = (descriptor, 0.0)
                         # Earlier failures describe a descriptor the peer replaced.
                         getattr(self, "_peer_load_failures", {}).pop(agent_name, None)
+                        getattr(self, "_peer_disconnect_failures", {}).pop(agent_name, None)
+                        rebuilt = getattr(self, "_peer_disconnect_rebuild_descriptors", {})
+                        if rebuilt.get(agent_name) != descriptor:
+                            rebuilt.pop(agent_name, None)
                     self._load_deferred_peer_locked(agent_name)
         logger.debug(
             f"Completed handling REGISTER_RANK_INFO for instance='{ri.instance_name}', rank={ri.instance_rank}"
@@ -6601,6 +6701,7 @@ class TransferWorker:
                 receiver._sender_ep_instance_map.clear()
                 sender._agent_generation += 1
                 sender._agent_failed = False
+                getattr(sender, "_peer_disconnect_failures", {}).clear()
                 logger.warning(
                     f"Recovered NIXL agent {agent.name}, generation={sender._agent_generation}"
                 )
