@@ -713,6 +713,22 @@ void ArenaGpuSlotPool::rebindInOrder(SlotWindow groupWindow)
     }
 }
 
+void ArenaGpuSlotPool::bindPositions(SlotWindow groupWindow, std::vector<SlotCount> const& positions)
+{
+    TLLM_CHECK_WITH_INFO(mBound && groupWindow.size() == mWindow.size()
+            && slotCountValueFromSize(positions.size()) == groupWindow.size()
+            && toSizeT(groupWindow.end) <= mGroupToLocal.size(),
+        "ArenaGpuSlotPool::bindPositions: one position per id of a group window as large as this pool's");
+    std::fill(mGroupToLocal.begin(), mGroupToLocal.end(), -1);
+    mLocalToGroup.assign(slotCountToSizeT(slotIdUpperBound()), -1);
+    for (size_t i = 0; i < positions.size(); ++i)
+    {
+        TLLM_CHECK_WITH_INFO(positions[i] >= 0 && positions[i] < groupWindow.size(),
+            "ArenaGpuSlotPool::bindPositions: position %ld out of range", static_cast<long>(positions[i]));
+        bind(groupWindow.begin + static_cast<SlotCount>(i), mWindow.begin + positions[i]); // checks uniqueness
+    }
+}
+
 std::optional<SlotId> ArenaGpuSlotPool::localId(SlotId slot) const noexcept
 {
     if (slot < SlotId{0} || toSizeT(slot) >= mGroupToLocal.size() || mGroupToLocal[toSizeT(slot)] < 0)

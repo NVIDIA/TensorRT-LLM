@@ -693,6 +693,10 @@ public:
     //! to its window again (a lane after a relayout, CoReba doc 44).
     void rebindInOrder(SlotWindow groupWindow);
 
+    //! Drop every binding and bind group slot id groupWindow.begin + i to window().begin + positions[i]; `positions`
+    //! is a permutation of [0, groupWindow.size()) (a lane group's id -> position map, CoReba doc 44).
+    void bindPositions(SlotWindow groupWindow, std::vector<SlotCount> const& positions);
+
     //! The pool's own id bound to group slot id `slot`, if any.
     [[nodiscard]] std::optional<SlotId> localId(SlotId slot) const noexcept;
     //! The group slot id bound to this pool's id `local`, if any.

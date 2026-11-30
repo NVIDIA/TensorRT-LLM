@@ -1961,6 +1961,27 @@ def _copy_per_layer_block_offsets_compiled(
 
 
 @maybe_compile(options={"max-autotune": True})
+def _copy_lane_block_offsets_compiled(
+    block_offsets: torch.Tensor,
+    copy_idx: torch.Tensor,
+    pool_ids: torch.Tensor,
+    lane_offsets: torch.Tensor,
+    positions: torch.Tensor,
+    output: torch.Tensor,
+) -> None:
+    """Per-layer tables of a layer-major manager (doc 44): a block's page is its id's position in its lane
+    group plus the lane's start (scale 1)."""
+    base = block_offsets[pool_ids[:, :, None], copy_idx[None, None, :], 0, :]
+    pos = positions[pool_ids[:, :, None, None], base.clamp(min=0).long()]
+    converted = torch.where(
+        base == BAD_PAGE_INDEX,
+        BAD_PAGE_INDEX,
+        pos + lane_offsets[:, :, None, None],
+    )
+    output.copy_(converted.permute(0, 2, 1, 3))
+
+
+@maybe_compile(options={"max-autotune": True})
 def _overlay_swa_scratch_pages_compiled(
     tables: torch.Tensor,
     pool_ids: torch.Tensor,
@@ -4999,6 +5020,27 @@ class KVCacheManagerV2(BaseResourceManager):
         if converters is not None:
             # The scratch-reuse path converts through (pool, scale, layer offset) triples instead.
             converters[..., 2].copy_(offsets.to(dtype=converters.dtype), non_blocking=False)
+        # Positions per lane group: pos(id) = binding(id) - lane start, the same in every lane of the group, so one
+        # representative (layer, role) per group gives the table.
+        rows = {}
+        for local in range(self.num_local_layers):
+            group = self._get_layer_execution_group(LayerId(local))
+            if group not in rows:
+                role = self._lane_page_table_roles(LayerId(local))[0]
+                bindings = self.impl.get_page_index_bindings(LayerId(local), role)
+                first, _ = self.impl.get_page_index_range(LayerId(local), role)
+                b = np.asarray(bindings, dtype=np.int64)
+                rows[group] = np.where(b >= 0, b - first, 0).astype(np.int32)
+        width = max(len(r) for r in rows.values())
+        table = getattr(self, "_device_lane_positions", None)
+        if table is None or table.shape[1] < width:
+            # Sized once, from the bound on group ids (a binding table spans every id a group can have).
+            table = torch.zeros(self.num_pools, width, dtype=torch.int32, device=self._device_attention_op_layer_offsets.device)
+            self._device_lane_positions = table
+        host = np.zeros((self.num_pools, table.shape[1]), dtype=np.int32)
+        for group, r in rows.items():
+            host[group, : len(r)] = r
+        table.copy_(torch.from_numpy(host), non_blocking=False)
         self._lane_binding_version = version
 
     def _copy_batch_block_offsets_per_layer(
@@ -5012,6 +5054,23 @@ class KVCacheManagerV2(BaseResourceManager):
     ) -> None:
         if self._layer_major:
             self._refresh_lane_offsets()
+            self._device_kv_cache_block_offsets_input.copy_(
+                self.host_kv_cache_block_offsets, non_blocking=True
+            )
+            self._device_copy_idx_staging[:num_seqs].copy_(copy_idx, non_blocking=True)
+            _copy_lane_block_offsets_compiled(
+                self._device_kv_cache_block_offsets_input,
+                self._device_copy_idx_staging,
+                self._device_attention_op_pool_ids,
+                self._device_attention_op_layer_offsets,
+                self._device_lane_positions,
+                self._device_attention_op_block_offsets_staging,
+            )
+            dst_tensor[: self.num_attention_op_pools, :num_seqs].copy_(
+                self._device_attention_op_block_offsets_staging[:, :num_seqs],
+                non_blocking=True,
+            )
+            return
         if not self.enable_swa_scratch_reuse:
             self._device_kv_cache_block_offsets_input.copy_(
                 self.host_kv_cache_block_offsets, non_blocking=True

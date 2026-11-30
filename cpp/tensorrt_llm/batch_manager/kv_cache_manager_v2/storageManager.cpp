@@ -38,6 +38,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <random>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -3976,8 +3977,79 @@ void StorageManager::adjustArenaLanes(TypedVec<PoolGroupIndex, TypedVec<PoolInde
         }
     }
 
-    // 3. Relayout: the cell of every block in use, in every lane of every changed group, goes from where its
-    //    binding points to the lane's new window start plus its id. One plan for all groups orders the copies.
+    // 3. Positions. Every id of a lane group has a position (pool 0's binding less its window start), the same in
+    //    every lane. A block in use keeps its position if it is below the new size; the others take the free
+    //    positions below it, lowest first. Ids not in use take the positions left, in order.
+    //    COREBA_LANES_SCRAMBLE=1 (test only) shuffles the positions of the blocks in use instead.
+    bool const scramble = [] {
+        char const* const v = std::getenv("COREBA_LANES_SCRAMBLE");
+        return v != nullptr && std::string(v) == "1";
+    }();
+    TypedVec<PoolGroupIndex, std::vector<SlotCount>> newPositions(numPg);
+    for (PoolGroupIndex pgIdx{0}; pgIdx < numPg; ++pgIdx)
+    {
+        if (!changed[pgIdx])
+            continue;
+        auto& group = poolGroup(kHotLevel, pgIdx);
+        auto const& pool0 = group.arenaPool(PoolIndex{0});
+        SlotCount const oldBegin0 = oldWindows[pgIdx][PoolIndex{0}].begin.value();
+        SlotCount const n = newWindows[pgIdx][PoolIndex{0}].size();
+        auto inUse = group.slotAllocator().occupiedSlotIds();
+        std::ranges::sort(inUse);
+        std::vector<SlotCount> positions(slotCountToSizeT(n), -1);
+        std::vector<std::uint8_t> taken(slotCountToSizeT(n), 0);
+        std::vector<SlotId> displaced;
+        for (SlotId const slot : inUse)
+        {
+            TLLM_CHECK_WITH_INFO(slot.value() < n, "adjustArenaLanes: id %ld in use past the new size %ld",
+                static_cast<long>(slot.value()), static_cast<long>(n));
+            auto const local = pool0.localId(slot);
+            TLLM_CHECK_WITH_INFO(local.has_value(), "adjustArenaLanes: group slot id %ld is in use but not bound",
+                static_cast<long>(slot.value()));
+            SlotCount const pos = local->value() - oldBegin0;
+            if (!scramble && pos >= 0 && pos < n && !taken[static_cast<size_t>(pos)])
+            {
+                positions[static_cast<size_t>(slot.value())] = pos;
+                taken[static_cast<size_t>(pos)] = 1;
+            }
+            else
+            {
+                displaced.push_back(slot);
+            }
+        }
+        if (scramble)
+        {
+            std::vector<SlotCount> order(slotCountToSizeT(n));
+            std::iota(order.begin(), order.end(), SlotCount{0});
+            std::mt19937 rng(static_cast<std::uint32_t>(arena.bindingVersion() * 7919 + pgIdx.value()));
+            std::shuffle(order.begin(), order.end(), rng);
+            for (size_t i = 0; i < displaced.size(); ++i)
+            {
+                positions[static_cast<size_t>(displaced[i].value())] = order[i];
+                taken[static_cast<size_t>(order[i])] = 1;
+            }
+            displaced.clear();
+        }
+        SlotCount next = 0;
+        auto nextFree = [&]()
+        {
+            while (taken[static_cast<size_t>(next)])
+                ++next;
+            taken[static_cast<size_t>(next)] = 1;
+            return next;
+        };
+        for (SlotId const slot : displaced)
+            positions[static_cast<size_t>(slot.value())] = nextFree();
+        for (SlotCount id = 0; id < n; ++id)
+        {
+            if (positions[static_cast<size_t>(id)] < 0)
+                positions[static_cast<size_t>(id)] = nextFree();
+        }
+        newPositions[pgIdx] = std::move(positions);
+    }
+
+    // 4. Relayout: the cell of every block in use, in every lane of every changed group, goes from where its
+    //    binding points to the lane's new window start plus its new position. One plan for all groups.
     std::vector<ByteMove> moves;
     size_t maxSlot = 0;
     size_t movedBytes = 0;
@@ -3999,7 +4071,8 @@ void StorageManager::adjustArenaLanes(TypedVec<PoolGroupIndex, TypedVec<PoolInde
                 auto const local = pool.localId(slot);
                 TLLM_CHECK_WITH_INFO(local.has_value(), "adjustArenaLanes: group slot id %ld is in use but not bound",
                     static_cast<long>(slot.value()));
-                MemAddress const dst = base + s * toSizeT(target.begin + slot.value());
+                MemAddress const dst
+                    = base + s * toSizeT(target.begin + newPositions[pgIdx][static_cast<size_t>(slot.value())]);
                 MemAddress const src = pool.localAddress(*local);
                 if (dst != src)
                 {
@@ -4034,8 +4107,8 @@ void StorageManager::adjustArenaLanes(TypedVec<PoolGroupIndex, TypedVec<PoolInde
                 {
                     for (size_t offset = 0; offset < copy.size; offset += kMaxTask)
                     {
-                        size_t const n = std::min(kMaxTask, copy.size - offset);
-                        bySize[n].push_back(CopyTask{Address{std::in_place_type<MemAddress>, copy.dst + offset},
+                        size_t const sz = std::min(kMaxTask, copy.size - offset);
+                        bySize[sz].push_back(CopyTask{Address{std::in_place_type<MemAddress>, copy.dst + offset},
                             Address{std::in_place_type<MemAddress>, copy.src + offset}});
                         ++numCopies;
                     }
@@ -4049,7 +4122,7 @@ void StorageManager::adjustArenaLanes(TypedVec<PoolGroupIndex, TypedVec<PoolInde
         tempStream.takeFinishEvent().synchronize();
     }
 
-    // 4. Every lane at its new window, bound in order.
+    // 5. Every lane at its new window, bound by position.
     for (PoolGroupIndex pgIdx{0}; pgIdx < numPg; ++pgIdx)
     {
         if (!changed[pgIdx])
@@ -4062,7 +4135,7 @@ void StorageManager::adjustArenaLanes(TypedVec<PoolGroupIndex, TypedVec<PoolInde
         {
             auto& pool = group.arenaPool(poolIdx);
             pool.setWindow(newWindows[pgIdx][poolIdx]);
-            pool.rebindInOrder(logical);
+            pool.bindPositions(logical, newPositions[pgIdx]);
         }
     }
     arena.bumpBindingVersion();
