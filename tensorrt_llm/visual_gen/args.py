@@ -509,8 +509,9 @@ class AttentionConfig(StrictBaseModel):
             return self
 
         # VSA and SOL replace the dense attention path. On TRTLLM every call
-        # carries the SageAttention recipe to the attention kernels, which either
-        # apply it or reject the call, so the recipe is never silently dropped.
+        # carries a SageAttention recipe to the attention kernels, which either
+        # apply it or reject the call; the per-tensor recipe quantizes the dense
+        # calls only, the routed calls run in the input dtype.
         # The other backends never consume quant_attention_config on that path,
         # so accepting a recipe there would silently ignore user configuration.
         # SkipSoftmax is part of the dense path itself and can compose.
