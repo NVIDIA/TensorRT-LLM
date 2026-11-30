@@ -10,6 +10,7 @@ from typing import Any
 import torch
 
 from tensorrt_llm._startup import _StartupTimer
+from tensorrt_llm._startup_events import publish_phase_completion
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
 from tensorrt_llm._torch.peft.lora.manager import LoraModelConfig
 from tensorrt_llm._torch.peft.lora.ownership import DecoderLoraOwner
@@ -145,7 +146,11 @@ class ModelEngine:
         model_weights_memory_tag: str | None = None,
         model_weights_restore_mode=None,
         startup_timer: _StartupTimer | None = None,
+        defer_checkpoint: bool = False,
     ):
+        """``defer_checkpoint``: build the engine on dummy weights for a KernelBuilder
+        rehearsal, where the loader can (``ModelLoader.load``); ``has_deferred_checkpoint``
+        then tells, and the caller runs ``rehearse`` and ``load_deferred_checkpoint``."""
         # cleanup() also runs on an engine whose construction failed part-way.
         self._cleanup_done = False
         self.model_loader: ModelLoader | None = None
@@ -166,6 +171,7 @@ class ModelEngine:
             model_weights_memory_tag=model_weights_memory_tag,
             model_weights_restore_mode=model_weights_restore_mode,
             startup_timer=startup_timer,
+            defer_checkpoint=defer_checkpoint,
         )
         if not self.model.model_config.is_generation:
             raise ValueError(
@@ -285,9 +291,14 @@ class ModelEngine:
         model_weights_memory_tag: str | None,
         model_weights_restore_mode,
         startup_timer: _StartupTimer | None = None,
+        defer_checkpoint: bool = False,
     ) -> None:
         """Load the model, or take the given one, at the requested capacity."""
         self.moe_load_balancer: BaseMoeLoadBalancer | None = None
+        # With a startup timer, a ``model_weight_loading`` completion event tells
+        # startup observers the checkpoint is loaded: after the load below, or after
+        # load_deferred_checkpoint when the loader deferred it.
+        self._publishes_weight_loading = startup_timer is not None
         if model is None:
             # Keep the model_loader to support reloading the model weights later
             self.model_loader = create_model_loader(
@@ -301,14 +312,18 @@ class ModelEngine:
             )
             # Open checkpoint and load the LLM module object.
             load_phase = (
-                startup_timer.phase("model_weight_loading", completion_rank=self.mapping.rank)
+                startup_timer.phase("model_weight_loading")
                 if startup_timer is not None
                 else nullcontext()
             )
             with load_phase:
                 self.model, moe_load_balancer = self.model_loader.load(
-                    checkpoint_dir=model_path, checkpoint_loader=checkpoint_loader
+                    checkpoint_dir=model_path,
+                    checkpoint_loader=checkpoint_loader,
+                    defer_checkpoint=defer_checkpoint,
                 )
+            if not self.has_deferred_checkpoint:
+                self._publish_weight_loading_completion()
             if isinstance(moe_load_balancer, BaseMoeLoadBalancer):
                 self.moe_load_balancer = moe_load_balancer
         else:
@@ -1160,6 +1175,32 @@ class ModelEngine:
         self._release_cuda_graphs()
         if isinstance(self._runner, DecoderRunner):
             self._runner.attn_metadata = None
+
+    @property
+    def has_deferred_checkpoint(self) -> bool:
+        """True while the model holds the dummy weights of a deferred checkpoint load."""
+        return self.model_loader is not None and self.model_loader.has_deferred_checkpoint
+
+    def rehearse(self, resource_manager: ResourceManager) -> None:
+        """Warmup forwards on the dummy weights, inside the caller's KernelBuilder
+        rehearsal, so the ops list their kernels; every rank calls it."""
+        if not isinstance(self._runner, DecoderRunner):
+            return
+        self.set_warmup_purpose("rehearsal")
+        with self.warmup_scope():
+            self._runner.rehearse(resource_manager)
+
+    def load_deferred_checkpoint(self) -> None:
+        """Load the checkpoint the model loader deferred, as a weight update does."""
+        self.unwrap_compiled_model_for_refit()
+        self.model_loader.load_deferred_checkpoint(self.model)
+        self.restore_compiled_model_after_refit(None)
+        self.invalidate_multimodal_encoder_cache()
+        self._publish_weight_loading_completion()
+
+    def _publish_weight_loading_completion(self) -> None:
+        if self._publishes_weight_loading:
+            publish_phase_completion("model_weight_loading", self.mapping.rank)
 
     def unwrap_compiled_model_for_refit(self) -> None:
         """Release compiled state before refit.

@@ -44,7 +44,7 @@ def load_kernel(obj: str, name: str, meta: str):
         return pickle.load(f)
 
 
-@process_built(NAME, use_build_pool_in_warmup=True)
+@process_built(NAME, use_build_pool_in_warmup=True, use_build_pool_in_rehearsal=True)
 def compile_kernel(value: int, in_worker: str = "") -> Kernel:
     """Compile a kernel; in a worker process, ``in_worker="raise"`` raises and
     ``in_worker="exit"`` ends the process instead."""

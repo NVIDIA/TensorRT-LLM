@@ -3900,6 +3900,69 @@ def test_small_inputs_of_any_dtype_reach_a_worker_with_their_values(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_the_build_state_queues_every_tactic_on_the_workers_and_times_none(
+        tune_mode_workers, tmp_path, monkeypatch):
+    """In the build state (a rehearsal's, beside the checkpoint load), choose_one queues the
+    builds of every (profile, tactic) the op's tuning would time on the worker processes, times
+    none, and returns the tactic the op runs now; join_builds waits for the builds."""
+    import autotuner_worker_targets as targets
+
+    tuner = AutoTuner.get()
+    tuner.clear_cache()
+    runner = targets.RecordingRunner(str(tmp_path))
+    config = TuningConfig(
+        dynamic_tensor_specs=(DynamicTensorSpec(0, 0, (1, 2, 4)), ),
+        use_build_pool_in_rehearsal=True,
+    )
+    x = torch.randn(4, 8, device="cuda")
+    timed = []
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel",
+                        lambda self, *args, **kwargs: timed.append(args))
+    with (tune_mode_workers.pass_scope(overlapped=True),
+          autotuner.build_kernels()):
+        best_runner, tactic = tuner.choose_one("test::build_state", [runner],
+                                               config, [x])
+        assert (best_runner, tactic) == (runner, -1)
+        assert tuner.join_builds() == {"built": 6}
+    built = sorted(os.listdir(tmp_path))
+    assert built == sorted(f"m{m}-t{t}" for m in (1, 2, 4) for t in (0, 1))
+    assert all(
+        int((tmp_path / name).read_text()) != os.getpid() for name in built)
+    assert timed == []
+    tuner.clear_cache()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_the_build_state_keeps_no_input_of_the_call_alive(
+        tune_mode_workers, tmp_path):
+    """The queued builds hold specs of the call's inputs, not the inputs: a dummy weight that
+    the checkpoint load replaces is freed while the builds go on."""
+    import gc
+    import weakref
+
+    import autotuner_worker_targets as targets
+
+    tuner = AutoTuner.get()
+    tuner.clear_cache()
+    runner = targets.RecordingRunner(str(tmp_path), build_s=0.5)
+    config = TuningConfig(
+        dynamic_tensor_specs=(DynamicTensorSpec(0, 0, (1, 2, 4)), ),
+        use_build_pool_in_rehearsal=True,
+    )
+    x = torch.randn(4, 8, device="cuda")
+    weight = torch.randn(1 << 21, device="cuda")
+    alive = weakref.ref(weight)
+    with (tune_mode_workers.pass_scope(overlapped=True),
+          autotuner.build_kernels()):
+        tuner.choose_one("test::no_inputs_kept", [runner], config, [x, weight])
+        del weight
+        gc.collect()
+        assert alive() is None
+        assert tuner.join_builds() == {"built": 6}
+    tuner.clear_cache()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_a_runner_that_builds_from_shapes_builds_on_meta_inputs_in_the_workers(
         tune_mode_workers, tmp_path):
     """A runner that ``builds_from_shapes`` builds every (profile, tactic) in the worker
