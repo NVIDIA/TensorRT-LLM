@@ -20,6 +20,10 @@ from tensorrt_llm._torch import cute_dsl_utils
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import modeling_v2_resolve
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import archs, ple_host_table, routing
+from tensorrt_llm._torch.speculative.utils import (
+    resolve_mtp_checkpoint_source,
+    update_spec_config_from_model_config,
+)
 from tensorrt_llm.functional import AllReduceStrategy
 from tensorrt_llm.llmapi.llm_args import (
     KvCacheConfig,
@@ -342,6 +346,18 @@ def test_other_layouts_at_four_ranks_decline(mapping_kwargs):
 )
 def test_unsupported_speculation_declines(spec_config):
     _declined(_model_config(spec_config, **_LAYOUTS["tep4"]))
+
+
+@pytest.mark.parametrize("draft_dir", [_DUMMY_MODEL, "/draft"], ids=["target", "separate"])
+def test_mtp_checkpoint_source(draft_dir: str) -> None:
+    spec = MTPDecodingConfig(max_draft_len=3, speculative_model=draft_dir)
+    config = _model_config(spec, **_LAYOUTS["tep4"])
+    resolve_mtp_checkpoint_source(spec, _DUMMY_MODEL)
+    update_spec_config_from_model_config(spec, config.pretrained_config)
+    if draft_dir == _DUMMY_MODEL:
+        _claimed(config)
+    else:
+        _declined(config, match="separate draft checkpoint")
 
 
 def test_another_checkpoint_shape_declines():

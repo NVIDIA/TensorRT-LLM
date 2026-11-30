@@ -14,6 +14,7 @@ from tensorrt_llm._torch.configs import Qwen4ExpVisionConfig
 from tensorrt_llm._torch.modeling_v2.multimodal import MultimodalModelForCausalLM
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import EncoderGroup
 from tensorrt_llm._torch.pyexecutor.engine.multimodal import mm_item_scheduling_enabled
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
 from tensorrt_llm._utils import get_sm_version
 
 requires_blackwell = pytest.mark.skipif(
@@ -71,6 +72,7 @@ def check_declarations(
     shell.llm.model = body.__new__(body)
     torch.nn.Module.__init__(shell.llm.model)
     shell.llm.model.embed_tokens = torch.nn.Embedding.from_pretrained(torch.arange(4.0)[:, None])
+    shell.llm.lm_head = shell.llm.model.embed_tokens
     with torch.device("meta"):
         shell.mm_encoders = torch.nn.ModuleDict(
             {"vision": tower(Qwen4ExpVisionConfig(**_VISION), torch.bfloat16)}
@@ -89,6 +91,7 @@ def check_declarations(
     assert media["inputs_embeds"] is fused
     args = SimpleNamespace(disable_mm_encoder=False, pipeline_parallel_size=1)
     executor = make_partial_executor(
+        model_engine=SimpleNamespace(model=shell),
         _execution_stream_loop_armed=True,
         _mm_encoder_item_scheduling_enabled=mm_item_scheduling_enabled(args, shell),
         drafter=None,
@@ -98,6 +101,17 @@ def check_declarations(
     with patch.object(torch.cuda, "stream") as stream, executor._overlap_loop_stream_scope():
         assert executor._loop_on_execution_stream
     stream.assert_called_once_with(executor.execution_stream)
+
+    request = LlmRequest(
+        request_id=1,
+        max_new_tokens=1,
+        input_tokens=[0],
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+    )
+    request.py_multimodal_data = {"audio": {"input_audio_features": torch.zeros(1)}}
+    with pytest.raises(ValueError, match=r"No local multimodal encoder supports \['audio'\]"):
+        executor._validate_request(request)
 
 
 def decoder_prompt_embeddings(cls, tower, params, num_mm_tokens, hidden_size):
