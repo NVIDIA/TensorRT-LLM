@@ -138,7 +138,7 @@ Finer scales only decide where the representable range sits, and a rotation only
 
 A quantized kernel computes the scores from the rounded Q and K. The score of key *j* therefore carries an error *e*<sub>j</sub>, the quantized score minus the exact score *s*<sub>j</sub>, and the softmax sees *s*<sub>j</sub> + *e*<sub>j</sub> in place of *s*<sub>j</sub>, which multiplies every attention weight by the exponential of the score error of that key before the weights are normalized again.
 
-$$\tilde p_j = \frac{p_j \exp(e_j)}{\sum_l p_l \exp(e_l)} \approx p_j \,(1 + e_j - \bar e), \qquad \bar e = \sum_l p_l e_l$$
+$$\tilde p_j = \frac{p_j \exp(e_j)}{\sum_l p_l \exp(e_l)} \approx p_j (1 + e_j - \bar e), \qquad \bar e = \sum_l p_l e_l$$
 
 The approximation holds while the errors are small, where exp(*x*) ≈ 1 + *x*, and leads to two conclusions.
 
@@ -182,15 +182,13 @@ $$q \cdot k = \hat q \cdot \hat k + \delta q \cdot \hat k + \hat q \cdot \delta 
 
 A 4-bit kernel computes only the first of the four terms. The two first-order terms, δ*q* · *k̂* and *q̂* · δ*k*, hold most of the error of the 4-bit score, and the second-order term δ*q* · δ*k* is small enough to leave out. Adding the two first-order terms back exactly would take two more full-width matrix products, which costs more than running QK in FP8. A cheaper compensation has to know where the first-order error lies.
 
-Take the Q-side term of one query and add up the squared term over all keys. The total splits along the eigenvectors *u*<sub>m</sub> of the Gram matrix of the quantized keys.
+Take the Q-side term of one query and add up the squared term over all keys. This sum can be written as one contribution per principal direction of the keys, where the principal directions are the eigenvectors *u*<sub>m</sub> of the Gram matrix of the quantized keys and λ<sub>m</sub> are the eigenvalues.
 
-$$\sum_j (\delta q \cdot \hat k_j)^2 = \sum_{m=1}^{d} \lambda_m \, (\delta q \, u_m)^2$$
+$$\sum_j (\delta q \cdot \hat k_j)^2 = \sum_{m=1}^{d} \lambda_m (\delta q\ u_m)^2$$
 
-Each direction contributes the eigenvalue λ<sub>m</sub> times the squared component of the residual along the direction, where λ<sub>m</sub> is the energy of the keys along the direction. The eigenvalues are strongly concentrated (Figure 4(b)). On Wan2.2, the 32 leading eigenvectors hold a median of 74.3% of the energy of K over the heads, while the 32 largest channels hold 46.9%. The error therefore concentrates in a few leading directions, which are the directions to compensate.
+Each direction contributes the eigenvalue λ<sub>m</sub> times the squared component of the residual along the direction. The eigenvalue λ<sub>m</sub> is itself a sum of squares, the squared components of all keys along the direction, and this sum is the energy of K that Figure 4(b) plots. The energy is strongly concentrated. On Wan2.2, the 32 leading eigenvectors hold a median of 74.3% of the energy of K over the heads, while the 32 largest channels hold 46.9%. The error therefore concentrates in a few leading directions, which are the directions to compensate.
 
-DeCo-Attention keeps each first-order term along the *r* leading eigenvectors and computes the kept part inside the QK product, as Figure 8 shows.
-
-The first line of Figure 8(a) repeats the decomposition of the exact score. The second line approximates a first-order term in an orthonormal basis of the head, where most of the sum over the *d* directions lies along the leading eigenvectors of the keys. With *B*<sub>K</sub> holding the *r* leading eigenvectors, the term becomes a dot product of *r* numbers, and the K-side term is treated the same way along the *r* leading eigenvectors *B*<sub>Q</sub> of the queries. The third line appends the two dot products as extra channels of the same product. Figure 8(b) shows the extended operands, whose product *q*′ · *k*′ gives the quantized score plus both corrections in one block-scaled NVFP4 MMA. With *r* = 32, a head of 128 channels grows to 192 without a second matrix product.
+DeCo-Attention keeps each first-order term along the *r* leading eigenvectors and computes the kept part inside the QK product, as Figure 8 shows. The first line of Figure 8(a) repeats the decomposition of the exact score. The second line approximates a first-order term in an orthonormal basis of the head, where most of the sum over the *d* directions lies along the leading eigenvectors of the keys. With *B*<sub>K</sub> holding the *r* leading eigenvectors, the term becomes a dot product of *r* numbers, and the K-side term is treated the same way along the *r* leading eigenvectors *B*<sub>Q</sub> of the queries. The third line appends the two dot products as extra channels of the same product. Figure 8(b) shows the extended operands, whose product *q*′ · *k*′ gives the quantized score plus both corrections in one block-scaled NVFP4 MMA. With *r* = 32, a head of 128 channels grows to 192 without a second matrix product.
 
 <p align="center">
   <img src="../media/tech_blog37_compensation_method.png" alt="Principal residual compensation as equations, and the extended operands with the terms of their product" width="1000">
@@ -198,7 +196,7 @@ The first line of Figure 8(a) repeats the decomposition of the exact score. The 
 
 <p align="center"><sub><em>Figure 8. Principal residual compensation, as three equations in (a) and as the extended operands with the three terms of their product in (b).</em></sub></p>
 
-More directions remove more error but widen the product. Figure 9(a) shows the trade-off on Wan2.2 and [MiniMax-H3](https://minimax.io/blog/minimax-h3). The first 16 directions remove most of the error, and the step to 32 still helps on the hard layers. DeCo-Attention therefore uses *r* = 32 on every model and GPU. Figure 9(b) splits the QK error that remains after the compensation into parts. The largest part is the first-order error in the dropped directions, which a larger *r* would reduce, and the second-order term is the smallest, which justifies leaving the term out.
+More directions remove more error, but every direction adds two channels to the operands. A larger *r* therefore means more data to load for each tile and, beyond a point, more MMAs for the QK product, which costs memory traffic and tensor-core time. Figure 9(a) shows the accuracy side of the trade-off on Wan2.2 and [MiniMax-H3](https://minimax.io/blog/minimax-h3). The first 16 directions remove most of the error, and the step to 32 still helps on the hard layers. A step to 64 would take a third MMA per tile on GB300. DeCo-Attention therefore uses *r* = 32 on every model and GPU as the trade-off between accuracy and cost. Figure 9(b) splits the QK error that remains after the compensation into parts. The largest part is the first-order error in the dropped directions, which a larger *r* would reduce, and the second-order term is the smallest, which justifies leaving the term out.
 
 <p align="center">
   <img src="../media/tech_blog37_compensated_error.png" alt="Kernel error against the number of directions, the parts of the remaining QK error, and the error per compensation term" width="1000">
@@ -219,8 +217,14 @@ Two further techniques complete the algorithm, with the full details in the pape
 
 The rotation, the rounding, the principal directions, the projections, and the smoothing of V together form the preparation, which runs before the attention kernel for every head of every call. The principal directions depend on the data, so DeCo-Attention estimates them at run time, and two optimizations keep this estimate cheap.
 
-- One basis *B* replaces *B*<sub>K</sub> and *B*<sub>Q</sub>, since Q and K project the same activations and the leading subspaces of Q and K overlap by 0.75 on Wan2.2, against 0.25 for unrelated subspaces. Each Gram matrix is divided by the trace so that Q and K weigh equally, and the *r* leading eigenvectors of the summed Gram matrices form the basis. One eigendecomposition per head then serves both operands at almost no loss, 2.80% error on the hard layers of Wan2.2 against 2.91% with separate bases.
-- The Gram matrices come from a random sample of 1/256 of the tokens, at least 64, which costs almost no kernel accuracy on Wan2.2.
+- One basis *B* replaces *B*<sub>K</sub> and *B*<sub>Q</sub>, since Q and K project the same activations and the leading subspaces of Q and K overlap by 0.75 on Wan2.2, against 0.25 for unrelated subspaces. One eigendecomposition per head then serves both operands at almost no loss, 2.80% error on the hard layers of Wan2.2 against 2.91% with separate bases.
+- The basis is estimated from a random sample of 1/256 of the tokens, at least 64, which costs almost no kernel accuracy.
+
+With Q<sub>S</sub> and K<sub>S</sub> holding the sampled tokens of Q and K, the two optimizations give one matrix per head.
+
+$$G = \frac{K_S^\top K_S}{\mathrm{tr}(K_S^\top K_S)} + \frac{Q_S^\top Q_S}{\mathrm{tr}(Q_S^\top Q_S)}$$
+
+Each Gram matrix is divided by its trace so that Q and K weigh equally, and the *r* leading eigenvectors of *G* form the basis *B*.
 
 In the implementation, the whole preparation is fused into a short chain of kernels, linear in the sequence length where attention is quadratic. On Wan2.2 the chain takes 1.55 ms on GB300 and 1.05 ms on VR200 and adds only 2.7% to 3.6% to the attention time.
 
@@ -234,13 +238,13 @@ We implement the kernels of DeCo-Attention in CuTe DSL for GB300, VR200, and RTX
 
 I-ExpCast, our improved ExpCast, does not use the MUFU instructions and rounds its result to the nearest code. One multiply-add builds the bit pattern of an approximation of each probability from the score, which a hardware conversion then rounds to the nearest FP8 or FP4 code. The whole step takes three instructions per pair of scores and nearly matches the exact exponential.
 
-The idea is to form each probability in FP16 and leave the final rounding to a hardware conversion. FP16 has ten mantissa bits and represents every value of E4M3 and of E2M1 exactly. A conversion from FP16 therefore rounds the FP16 value to the nearest code of either format, subnormal codes included. The FP16 value is an approximation of the probability, so the code can differ from the code nearest the exact probability where the approximation crosses a rounding boundary. What remains is to produce the FP16 value cheaply. Let *x* be the base-2 logarithm of a scaled probability, which is a linear function of the score. Read as an integer, the FP16 bit pattern of 2<sup>*x*</sup> is close to a linear function of *x*.
+The idea is to form each probability in FP16 and leave the final rounding to a hardware conversion. FP16 has ten mantissa bits and represents every value of E4M3 and of E2M1 exactly. A conversion from FP16 therefore rounds the FP16 value to the nearest code of either format, subnormal codes included. The FP16 value itself approximates the exact probability to within 6%. What remains is to produce the FP16 value cheaply. Let *x* be the base-2 logarithm of a scaled probability, which is a linear function of the score. Read as an integer, the FP16 bit pattern of 2<sup>*x*</sup> is close to a linear function of *x*.
 
-$$\mathrm{bits}_{\mathrm{FP16}}\big(2^x\big) \approx 1024\,(x + 15)$$
+$$\mathrm{bits}_{\mathrm{FP16}}\big(2^x\big) \approx 1024 (x + 15)$$
 
 I-ExpCast evaluates this linear function in the subnormal range of FP32, where the values are evenly spaced and the bit pattern of a value is the multiple of the spacing. One FMA therefore maps a score to the bit pattern and rounds the pattern to an integer in the same step. A saturating pack then narrows the pattern to the 16 bits of FP16, and the last step converts the FP16 value to E4M3 or E2M1.
 
-$$\hat p_j = \mathcal{Q}\Big(\mathrm{sat}_{16}\big(\mathrm{bits}_{\mathrm{FP32}}(a\,s_j + c)\big)\Big)$$
+$$\hat p_j = \mathcal{Q}\Big(\mathrm{sat}_{16}\big(\mathrm{bits}_{\mathrm{FP32}}(a s_j + c)\big)\Big)$$
 
 The same routine serves FP8 and FP4 probabilities, and Figure 10 compares the decoded probabilities with the exact ones. I-ExpCast stays close to the exact exponential over the whole range including the subnormal codes, where ExpCast drops to zero. Direct-P departs from the exact value over much of the range. With exact scores and only P rounded to FP4, the Direct-P codes give an error of 5.06% over all layers of Wan2.2 against 1.90% for I-ExpCast.
 
@@ -250,7 +254,7 @@ The same routine serves FP8 and FP4 probabilities, and Figure 10 compares the de
 
 <p align="center"><sub><em>Figure 10. Ratio of the decoded probability to the exact probability for each way of forming the codes, for (a) FP8 and (b) FP4 probabilities.</em></sub></p>
 
-Inside the kernel, the way of forming P shows directly in the time (Figure 11). Computing the exponential on the SFU takes 21.5% longer with FP8 PV and 34.3% longer with NVFP4 PV. The polynomial of FlashAttention-4 does not close this gap. A score pair takes 13 instructions on the polynomial against 4 on the SFU. With the polynomial on one eighth of the score pairs, the FP8-PV kernel takes 25.7% longer than with I-ExpCast, which is more than with the SFU alone. ExpCast is close in time, 3.6% longer than I-ExpCast. Direct-P needs the fewest instructions for this step. The Direct-P bar (†) times the released Direct-P kernel as a whole, which is a different implementation from the other bars and takes 40.2% longer than the NVFP4-PV kernel of DeCo-Attention.
+Inside the kernel, the way of forming P shows directly in the time (Figure 11). Computing the exponential on the SFU takes 21.5% longer with FP8 PV and 34.3% longer with NVFP4 PV. The polynomial of FlashAttention-4, which replaces the SFU for one eighth of the score pairs, is slower still, 25.7% longer with FP8 PV, because it takes 13 instructions per score pair against 4 on the SFU. ExpCast is close in time, 3.6% longer than I-ExpCast. Direct-P needs the fewest instructions for this step. The Direct-P bar (†) times the released Direct-P kernel as a whole, which is a different implementation from the other bars and takes 40.2% longer than the NVFP4-PV kernel of DeCo-Attention.
 
 <p align="center">
   <img src="../media/tech_blog37_forming_p.png" alt="Kernel time per way of forming the probabilities" width="760">
@@ -276,7 +280,7 @@ The online softmax rescales the accumulated output whenever a new tile raises th
 
 An FP8 P is the more sensitive of the two. FP8 has a fixed range, and a larger *T* keeps more of that range free at the top for probabilities that grow above the base. That leaves less room at the bottom for the small probabilities. At *T* = 8, which FlashAttention-4 uses, probabilities below 2<sup>−9</sup> of the base underflow to zero, and the error over all layers of Wan2.2 is 4.50% (Figure 13). With *T* = 4, probabilities survive down to 2<sup>−13</sup> and the error is 3.73%, against 3.70% with a rescale at every tile, while the kernel runs within 0.5% of the time of *T* = 8.
 
-An NVFP4 P hardly reacts to *T*. NVFP4 has two levels of scale, a global scale and one scale per block of 16 keys. The room for *T* comes out of these scales. Inside a block, the largest probability still maps to the largest 4-bit value, which keeps the full 4-bit range in use at every *T*. FP8 lacks a block scale, and the room for *T* is taken from the values themselves. The error with NVFP4 PV therefore changes only in the second decimal from *T* = 0 to *T* = 8.
+An NVFP4 P hardly reacts to *T*. NVFP4 has two levels of scale, a global scale and one scale per block of 16 keys. The room for the probabilities that grow above the base, up to a factor of 2<sup>*T*</sup>, comes out of these scales. The global scale grows by 2<sup>*T*</sup> and every block scale shrinks by the same factor, which the block scale can absorb because it is an FP8 number with a wide range of its own. Inside a block, the largest probability still maps to the largest 4-bit value, which keeps the full 4-bit range in use at every *T*. FP8 lacks a block scale, and the room for *T* is taken from the values themselves. The error with NVFP4 PV therefore changes only in the second decimal from *T* = 0 to *T* = 8.
 
 DeCo-Attention therefore uses *T* = 4 for both formats, as the balance of accuracy and speed.
 
@@ -338,7 +342,7 @@ The ablation gives three conclusions:
 - The softmax bottleneck has to be removed to turn the 4-bit QK into real speedup. With compensation only, the softmax bounds the kernel and hides the gain of the 4-bit QK, 79.0 ms against 82.1 ms for the same kernel with an FP8 QK. I-ExpCast, the row sum in the PV MMA, and the lazy rescale bring the kernel to 55.8 ms. The optimized kernel also does more work per cycle and draws more power, which lowers the SM clock under the power limit from 2017 to 1582 MHz and gives back part of the gain.
 - The kernel optimizations must not cost accuracy. I-ExpCast and the lazy rescale change the numerics of the softmax, yet the error stays between 2.92% and 2.95% through all three additions. I-ExpCast rounds to the nearest code, subnormal codes included, which is what lets the two combine. V smoothing comes last and costs 2.2 ms while lowering the error to 2.80%.
 
-Neither half is enough alone, which is why DeCo-Attention co-designs the compensation algorithm with the kernel. The compensation alone gives an accurate 4-bit QK that is hardly faster than an FP8 QK. The kernel optimizations alone gain less, because with an FP8 QK the slower FP8 MMAs bound the kernel earlier. The same four changes speed up the FP8-QK reference by 1.20x against 1.36x with the NVFP4 QK, or 1.67x at a fixed clock. Together, the two halves bring out both the accuracy and the speed of 4-bit attention. The full DeCo kernel is 1.17x faster than the optimized FP8-QK reference and more accurate on the hard layers, and the MMAs nearly bound the kernel time.
+Neither half is enough alone, which is why DeCo-Attention co-designs the compensation algorithm with the kernel. The compensation alone gives an accurate 4-bit QK that is hardly faster than an FP8 QK. The kernel optimizations alone gain less, because with an FP8 QK the slower FP8 MMAs bound the kernel earlier. The same four changes speed up the FP8-QK reference by 1.20x against 1.36x with the NVFP4 QK, or 1.67x at a fixed clock, which leaves the full DeCo kernel 1.17x faster than the optimized FP8-QK reference. Together, the two halves bring out both the accuracy and the speed of 4-bit attention, giving a kernel that is more accurate on the hard layers than the FP8-QK reference and runs close to the time of its MMAs.
 
 Both halves are also general. The compensation needs no training, calibration, or model-specific code, and the softmax optimizations work for FP8 and FP4 probabilities alike. Both therefore carry over to other models and attention kernels.
 
