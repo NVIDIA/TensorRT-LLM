@@ -764,9 +764,9 @@ def test_moe_rows32_caps(on):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("on, expected", [(False, 16), (True, 24)])
+@pytest.mark.parametrize("on, expected", [(False, 16), (True, 20)])
 def test_decode_front_rows32_cap(on, expected):
-    """Under `TEP_MOE_ROWS32_ENV` the decode front serves to 24 rows; the route front and the fused
+    """Under `TEP_MOE_ROWS32_ENV` the decode front serves to 20 rows; the route front and the fused
     finalize all-reduce to 32."""
     core = SimpleNamespace(tep_moe_rows32=on)
     assert M._tep_decode_front_max_rows(core) == expected

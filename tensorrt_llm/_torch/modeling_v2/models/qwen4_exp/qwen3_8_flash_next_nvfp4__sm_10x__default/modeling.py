@@ -1440,10 +1440,12 @@ def _tep_moe_max_rows(core, base: int) -> int:
 
 
 #: Rows up to which the decode front (`TEP_MOE_FRONT_ENV`) serves under `TEP_MOE_ROWS32_ENV`;
-#: 25..32 rows keep the route front's router GEMM and routing. GB300 tep4, the route and front
-#: launches of a step (rank 0, ~96k-token contexts, us): with the decode front 74 / 212 / 325 /
-#: 337 at 20 / 24 / 28 / 32 rows, with the stock router 273 / 267 / 298 / 297.
-_TEP_DECODE_FRONT_ROWS32_MAX_ROWS = 24  # capacity: fixed: a dispatch threshold
+#: 21..32 rows keep the route front over the step's decode router. GB300: a one-GPU graph of 48
+#: MoE blocks (front + pre-routed runner) puts the route front ahead from 20 rows (1.8 us a block
+#: at 20, 5.0 at 24-32); a tep4 engine A/B (four ranks, ~110k-token contexts) of the decode front
+#: to 20 rows against 24 cut the step at 24 rows by 0.129 ms (two pairs) and left 20 rows
+#: unchanged within its content drift.
+_TEP_DECODE_FRONT_ROWS32_MAX_ROWS = 20  # capacity: fixed: a dispatch threshold
 
 
 def _tep_decode_front_max_rows(core) -> int:
