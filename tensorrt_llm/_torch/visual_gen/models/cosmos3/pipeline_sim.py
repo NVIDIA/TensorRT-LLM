@@ -163,17 +163,15 @@ def largest_tier_frame(resolution: Optional[str]) -> tuple[int, int]:
 
 class _ChunkDecoder:
     """Pixel frames of a rollout, decoded chunk by chunk as the chunks finish. Each
-    chunk's uint8 frames are copied straight into one pinned host buffer, so GPU
-    memory does not grow with the video's length; ``finish`` returns that buffer,
-    ``[1, T, H, W, 3]``, the video the pipeline would otherwise decode after the
-    rollout. The VAE takes the rollout's latents as they are: the checkpoint's latent
-    statistics are folded into it.
+    chunk's uint8 frames are copied into one host buffer (pinned when
+    ``prefer_pinned()``), so the decoded pixels take no GPU memory past one chunk's;
+    ``finish`` returns that buffer, ``[1, T, H, W, 3]``. The VAE takes the rollout's
+    latents as they are: the checkpoint's latent statistics are folded into it.
 
-    On the generator's GPU the decode runs on the main stream, between one chunk's
-    last denoising step and the next chunk's first: a GPU at its power cap gains
-    nothing from overlapping the two. With ``stream`` on another GPU holding its own
-    copy of the VAE, each chunk's latents (a few hundred KB) hop over as they finish
-    and the decode leaves the generator's GPU alone."""
+    With ``stream`` ``None`` the VAE runs on the caller's current stream, between one
+    chunk's last denoising step and the next chunk's first. With ``stream`` on another
+    GPU, which holds its own copy of the VAE, each chunk's latents are copied there as
+    they finish and the VAE runs on that stream."""
 
     def __init__(self, vae, stream: Optional[torch.cuda.Stream], num_pixel_frames: int) -> None:
         self.vae = vae
@@ -266,12 +264,10 @@ class _SimRollout:
     doc="Cosmos3 Nano Sim: chunked causal world model with a rolling K/V cache.",
 )
 class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
-    """``Cosmos3OmniMoTPipeline`` with the chunked causal rollout in place of the
-    whole-clip denoising loop. The generic request resolution (with the embodiment
-    taken from the checkpoint), the action rows and guardrails are inherited. Its own:
-    the VAE (WinoVae with the latent statistics folded in), the first frame encoded
-    alone, prompts tokenized without padding, warmup with served requests and the K/V
-    cache sized from their measured peak."""
+    """Cosmos3 Nano Sim checkpoints: the video generated chunk by chunk over a K/V
+    cache. A request is a prompt alone, or forward dynamics: a first frame and an
+    action trajectory. It returns the video, and for forward dynamics the trajectory
+    with it."""
 
     def __init__(self, pipeline_config):
         super().__init__(pipeline_config)

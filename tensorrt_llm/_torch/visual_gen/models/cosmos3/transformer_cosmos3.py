@@ -451,11 +451,19 @@ def sim_rotary_positions(
     prompt keeps its own positions before them; its tokens are read from the K/V cache
     and are not part of the chunk.
 
-    Vision tokens of absolute frame ``f`` sit at time ``text_len + margin +
-    f * base_fps / fps``; frame ``f``'s ``A`` action rows sit ``1/A`` of a frame apart
-    just before it, ending at its time, like the bidirectional model's actions
-    for frames ``1 ..`` with ``action_start_frame_offset = 1``. Frame 0's rows are
-    the null action and all sit at frame 0's time.
+    Both streams start at ``text_len + margin`` and keep their own clock:
+
+    - the vision tokens of latent frame ``f`` sit at ``f * base_fps / fps`` with FPS
+      modulation, at ``f`` without;
+    - action row ``j`` (of ``A``) of frame ``f`` stands for source frame
+      ``s = f * tcf - (A - 1) + j``, the rows that lead into ``f``, and sits at
+      ``s * base_fps / (tcf * action_fps)`` with FPS modulation, at ``s`` without
+      (``tcf`` is ``temporal_compression_factor``).
+
+    With FPS modulation, ``fps == action_fps`` and ``A == tcf``, frame ``f``'s last row
+    lands on its vision time, as the bidirectional model's actions for frames ``1 ..``
+    do with ``action_start_frame_offset = 1``. Frame 0's rows are the null action and
+    all sit at frame 0's vision time.
     """
     if grid_h * grid_w != packing.vision_tokens:
         raise ValueError(

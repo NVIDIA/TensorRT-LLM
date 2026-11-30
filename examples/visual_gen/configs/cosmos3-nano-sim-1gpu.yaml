@@ -46,10 +46,11 @@ pipeline_config:
   # Share of the GPU memory left after warmup that the K/V cache takes.
   kv_cache_free_gpu_memory_fraction: 0.9
   # The history window. These two values are the recipe the cosmos-framework
-  # example runs this checkpoint with: each latent frame attends to 64 latent
-  # frames counting itself, of which the first 8 of the video stay visible for
-  # the whole rollout, so a frame sees those 8 and the 55 before it. Remove both
-  # keys to run what the checkpoint declares.
+  # example runs this checkpoint with: 64 latent frames counting the frame
+  # itself, of which the first 8 of the video stay visible for the whole
+  # rollout. A chunk being denoised sees those 8, the 55 finished frames before
+  # it, and every frame of the chunk. Remove both keys to run what the
+  # checkpoint declares.
   # With a window the cache does not limit how long a request may be. With full
   # history it does: a request whose frames do not fit the cache is refused.
   kv_cache_inference_size: 64
