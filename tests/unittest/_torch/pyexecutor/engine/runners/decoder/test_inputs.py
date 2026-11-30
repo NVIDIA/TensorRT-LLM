@@ -1133,7 +1133,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
             requests.append(request)
         host = HostInputs(
             use_mrope=True,
-            mrope_dummy_seq_slot=config.max_num_tokens,
+            mrope_dummy_seq_slot=config.num_seq_slots,
             extra_inputs=preparer._new_extra_inputs(),
             context_prompt_lookahead=None,
         )
@@ -1199,7 +1199,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
                 requests.append(request)
             host = HostInputs(
                 use_mrope=True,
-                mrope_dummy_seq_slot=config.max_num_tokens,
+                mrope_dummy_seq_slot=config.num_seq_slots,
                 extra_inputs=preparer._new_extra_inputs(),
                 context_prompt_lookahead=None,
             )
@@ -1239,6 +1239,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         config = decoder_config(
             **{
                 "max_num_tokens": max_num_tokens,
+                "num_seq_slots": 32,
                 "spec_config": spec_config,
                 "use_mrope": True,
                 **config_changes,
@@ -1346,7 +1347,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
             [[[13, 14, 4, 5, 25, 26, 1, 2]]] * 3, dtype=torch.int32, device="cuda"
         )
         torch.testing.assert_close(position_ids, expected, atol=0, rtol=0)
-        # Slot 32 is the reserved zero slot (max_num_tokens * pp_size).
+        # Slot 32 is the reserved zero slot (after the real seats).
         self.assertEqual(result["mrope_delta_read_seq_slots"].cpu().tolist(), [0, 32, 2, 32])
         self.assertEqual(result["mrope_delta_write_seq_slots"].cpu().tolist(), [0, 2])
         self.assertEqual(
@@ -1485,7 +1486,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         # Packed order: verify_mm, verify_text, plain_mm, plain_text. The
         # verify groups hold two rows each, the plain requests one.
         self._assert_mrope_positions(result, [13, 14, 2, 3, 25, 4])
-        # Slot 32 is the reserved zero slot (max_num_tokens * pp_size) read by
+        # Slot 32 is the reserved zero slot (after the real seats) read by
         # the text-only requests.
         self.assertEqual(result["mrope_delta_read_seq_slots"].cpu().tolist(), [1, 32, 0, 32])
         self.assertEqual(result["mrope_delta_write_seq_slots"].cpu().tolist(), [1, 0])
