@@ -40,9 +40,9 @@ add_tllm_gtest(
   SOURCES
   attentionWorkspaceTest.cpp
   LINK_LIBRARIES
-  tllm::common_logging
+  tllm::common_attention_workspace
   LABELS
-  "unit;common;host")
+  "unit;common;attention;host")
 add_tllm_gtest(
   memoryUtilsTest
   OWNER
@@ -147,3 +147,14 @@ add_tllm_gtest(
   Threads::Threads
   LABELS
   "unit;common;host")
+
+add_tllm_gtest(
+  ncclWindowSupportTest
+  OWNER
+  common
+  SOURCES
+  ncclWindowSupportTest.cpp
+  LINK_LIBRARIES
+  tllm::common_nccl
+  LABELS
+  "unit;common;nccl;host")
