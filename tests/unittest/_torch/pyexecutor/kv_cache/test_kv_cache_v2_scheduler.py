@@ -1979,6 +1979,32 @@ class TestKVCacheFailuresCtx:
         assert ids(out.context_requests) == [0]
         assert draft_mgr.prepare_context_cache.call_args_list == [call(req, expected)]
         mgr.prepare_context_cache.assert_called_once_with(req, expected)
+        if tail == -1:
+            draft_mgr.probe_context_reuse.assert_not_called()
+            mgr.probe_context_reuse.assert_not_called()
+            mgr.note_context_fork.assert_not_called()
+
+    def test_paired_context_logits_short_circuits_probes_and_fork_hint(self) -> None:
+        """A context-logits request caps reuse to 0 before probing either pool,
+        avoiding redundant radix probes and branch-snapshot fork hints."""
+        mgr = make_kv_cache_manager(tokens_per_block=64, enable_joint_kv_cache_reuse=True)
+        draft_mgr = make_kv_cache_manager(tokens_per_block=64)
+        draft_mgr.prepare_context_cache.side_effect = [0]
+        mgr.prepare_context_cache.side_effect = [0]
+        req = make_ctx_request(0, context_remaining_length=600, prompt_len=600)
+        req.context_chunk_size = 600
+        req.is_dummy = False
+        req.py_return_context_logits = True
+
+        sched = make_scheduler(mgr, max_num_tokens=2000, draft_kv_cache_manager=draft_mgr)
+        out = sched.schedule_request([req], set())
+
+        assert ids(out.context_requests) == [0]
+        draft_mgr.probe_context_reuse.assert_not_called()
+        mgr.probe_context_reuse.assert_not_called()
+        mgr.note_context_fork.assert_not_called()
+        assert draft_mgr.prepare_context_cache.call_args_list == [call(req, 0)]
+        mgr.prepare_context_cache.assert_called_once_with(req, 0)
 
     def test_paired_reuse_falls_back_to_zero_when_pools_disagree(self):
         mgr = make_kv_cache_manager(
@@ -5618,38 +5644,55 @@ class TestPrefixAwareSkip:
         assert 1 not in ids(out.paused_requests)
         assert ids(out.context_requests) in ([1], [])
 
-    def test_zero_claim_limit_request_is_not_deferred_but_still_contributes(self):
+    def test_zero_claim_limit_request_is_neither_deferred_nor_a_prefix_contributor(self):
         """A request whose reuse claim is capped to 0 (e.g. context logits) cannot
-        benefit from waiting for a duplicate prefix, so it is scheduled alongside
-        an earlier contributor. Once scheduled, it still registers its block so a
-        normal duplicate behind it defers."""
+        benefit from waiting for a duplicate prefix, and recomputes from token 0
+        so its first uncached block may sit chunks ahead under warm caches. It is
+        therefore excluded from both prefix-skip deferral and contributor tracking."""
         mgr = self._keyed_manager({0: b"blockA", 1: b"blockA", 2: b"blockA"})
         sched = make_scheduler(mgr, max_num_tokens=10000)
 
-        # Case 1: normal req0 contributes blockA; context-logits req1 is not deferred.
+        # Case 1: normal req0 contributes blockA; context-logits req1 is not deferred
+        # and is not probed (only req0 and normal req2 would probe).
         req0 = make_ctx_request(0, 500)
         req1 = make_ctx_request(1, 500)
         req1.py_return_context_logits = True
-        out = sched.schedule_request([req0, req1], set())
+        req2 = make_ctx_request(2, 500)
+        out = sched.schedule_request([req0, req1, req2], set())
         assert ids(out.context_requests) == [0, 1]
+        assert all(c.args[0] is not req1 for c in mgr.probe_first_new_block_key.call_args_list)
 
-        # Case 2: context-logits req1 runs first and still defers normal req2 behind it.
-        sched2 = make_scheduler(mgr, max_num_tokens=10000)
+        # Case 2: context-logits req1 ahead of a lone normal req2 does not register
+        # blockA or defer req2, and issues no probes.
+        mgr2 = self._keyed_manager({1: b"blockA", 2: b"blockA"})
+        sched2 = make_scheduler(mgr2, max_num_tokens=10000)
         req1b = make_ctx_request(1, 500)
         req1b.py_return_context_logits = True
-        req2 = make_ctx_request(2, 500)
-        out2 = sched2.schedule_request([req1b, req2], set())
-        assert ids(out2.context_requests) == [1]
+        req2b = make_ctx_request(2, 500)
+        out2 = sched2.schedule_request([req1b, req2b], set())
+        assert ids(out2.context_requests) == [1, 2]
+        mgr2.probe_first_new_block_key.assert_not_called()
 
-        # Case 3: only context-logits requests -> none can be deferred, no probes issued.
-        mgr3 = self._keyed_manager({0: b"blockA", 1: b"blockA"})
+        # Case 3: an in-flight chunk continuation with claim limit 0 also does not
+        # register a block or defer a normal duplicate.
+        mgr3 = self._keyed_manager({5: b"blockA", 2: b"blockA"})
         sched3 = make_scheduler(mgr3, max_num_tokens=10000)
+        inflight_cl = make_ctx_request(5, 100, is_first_context_chunk=False)
+        inflight_cl.py_return_context_logits = True
+        req2c = make_ctx_request(2, 500)
+        out3 = sched3.schedule_request([req2c, inflight_cl], {5})
+        assert ids(out3.context_requests) == [2]
+        mgr3.probe_first_new_block_key.assert_not_called()
+
+        # Case 4: only context-logits requests -> none can be deferred, no probes issued.
+        mgr4 = self._keyed_manager({0: b"blockA", 1: b"blockA"})
+        sched4 = make_scheduler(mgr4, max_num_tokens=10000)
         cl0, cl1 = make_ctx_request(0, 500), make_ctx_request(1, 500)
         cl0.py_return_context_logits = True
         cl1.py_return_context_logits = True
-        out3 = sched3.schedule_request([cl0, cl1], set())
-        assert ids(out3.context_requests) == [0, 1]
-        mgr3.probe_first_new_block_key.assert_not_called()
+        out4 = sched4.schedule_request([cl0, cl1], set())
+        assert ids(out4.context_requests) == [0, 1]
+        mgr4.probe_first_new_block_key.assert_not_called()
 
 
 @pytest.mark.parametrize("chunked", [False, True])

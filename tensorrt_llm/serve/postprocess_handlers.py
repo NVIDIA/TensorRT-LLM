@@ -953,14 +953,20 @@ def create_echo_prompt_logprobs(
     token ``t + 1``; an entry past the prompt scores the first generated token,
     which the generated logprobs report.
     """
+    if not prompt_token_ids:
+        raise ValueError("prompt_token_ids must be non-empty")
     first_token = tokenizer.decode(prompt_token_ids[0])
     scored_ids = prompt_token_ids[1:]
+    if len(prompt_logprobs) < len(scored_ids):
+        raise ValueError(
+            f"prompt_logprobs length ({len(prompt_logprobs)}) is shorter than "
+            f"scored prompt tokens ({len(scored_ids)})")
     scored = create_completion_logprobs(scored_ids,
                                         tokenizer,
                                         prompt_logprobs[:len(scored_ids)],
                                         initial_offset=len(first_token))
-    top_logprobs = ([None] + scored.top_logprobs if isinstance(
-        prompt_logprobs[0], dict) else [])
+    top_logprobs = ([None] + scored.top_logprobs if prompt_logprobs
+                    and isinstance(prompt_logprobs[0], dict) else [])
     return CompletionLogProbs(text_offset=[0] + scored.text_offset,
                               token_logprobs=[None] + scored.token_logprobs,
                               tokens=[first_token] + scored.tokens,

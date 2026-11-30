@@ -1131,10 +1131,15 @@ class KVCacheV2Scheduler(RequestScheduler):
                 # are allocated inline, so a skip decided after prepare_context
                 # would pay a create/suspend cycle. Chunk continuations are probed
                 # too -- they cannot be deferred, but they do contribute a block, so
-                # they register once scheduled.
+                # they register once scheduled. Requests whose reuse claim is capped
+                # to 0 (e.g. context logits) recompute from token 0, so
+                # probe_first_new_block_key's uncached block may sit chunks ahead
+                # and must not be probed or registered as a contributor.
                 first_new_block = None
-                if contributed_blocks is not None and (
-                    req.state_value == self._context_init_state_value
+                if (
+                    contributed_blocks is not None
+                    and req.state_value == self._context_init_state_value
+                    and self.kv_cache_manager.context_reuse_claim_limit(req) != 0
                 ):
                     first_new_block = self.kv_cache_manager.probe_first_new_block_key(req)
                     if (
@@ -1575,17 +1580,18 @@ class KVCacheV2Scheduler(RequestScheduler):
             if req.state_value == self._context_init_state_value
             and not req.is_first_context_chunk
             and req.request_id in inflight_request_ids
+            and self.kv_cache_manager.context_reuse_claim_limit(req) != 0
         ]
         if not in_flight and num_candidates < 2:
             # A lone candidate with nothing running can still be deferred behind
-            # a pending context request that cannot itself be skipped (a chunk
-            # continuation or a zero-claim-limit request such as context logits).
-            has_non_candidate_contributor = any(
+            # a pending chunk continuation that cannot itself be skipped.
+            has_pending_continuation = any(
                 req.state_value == self._context_init_state_value
-                and not self._is_prefix_skip_candidate(req)
+                and not req.is_first_context_chunk
+                and self.kv_cache_manager.context_reuse_claim_limit(req) != 0
                 for req in pending_ctx
             )
-            if not has_non_candidate_contributor:
+            if not has_pending_continuation:
                 return None
         contributed = set()
         for req in in_flight:
@@ -2103,6 +2109,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         if draft_manager is None:
             return None
         tail_limit = self.kv_cache_manager.context_reuse_claim_limit(req)
+        if tail_limit == 0:
+            return 0
         draft_match = draft_manager.probe_context_reuse(req)
         target_match = self.kv_cache_manager.probe_context_reuse(req)
         if draft_match is None or target_match is None:

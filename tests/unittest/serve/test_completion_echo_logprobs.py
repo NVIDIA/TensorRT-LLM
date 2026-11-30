@@ -119,6 +119,25 @@ def test_echo_with_logprobs_skips_prompt_logprobs_on_disagg_generation_only(
     assert request.to_sampling_params(backend="pytorch").prompt_logprobs == expected_prompt_logprobs
 
 
+@pytest.mark.parametrize(
+    "backend, gather_generation_logits, expected_prompt_logprobs",
+    [
+        ("pytorch", False, 1),
+        ("trt", True, None),
+        (None, True, None),
+    ],
+)
+def test_echo_with_logprobs_requests_prompt_logprobs_only_on_pytorch_backend(
+    backend, gather_generation_logits, expected_prompt_logprobs
+):
+    request = CompletionRequest(model="m", prompt="The sky is", echo=True, logprobs=1)
+    params = request.to_sampling_params(
+        backend=backend, gather_generation_logits=gather_generation_logits
+    )
+    assert params.logprobs == 1
+    assert params.prompt_logprobs == expected_prompt_logprobs
+
+
 def test_response_reports_prompt_then_generated_logprobs():
     output = SimpleNamespace(
         index=0,
@@ -305,6 +324,22 @@ def test_echo_prompt_logprobs_single_token_with_dicts_reports_none_top_logprob()
     assert result.token_logprobs == [None]
     assert result.text_offset == [0]
     assert result.top_logprobs == [None]
+
+
+def test_echo_prompt_logprobs_single_token_with_empty_logprobs_handles_empty_list():
+    result = create_echo_prompt_logprobs([1], _Tokenizer(), [])
+    assert result.tokens == ["<s>"]
+    assert result.token_logprobs == [None]
+    assert result.text_offset == [0]
+    assert result.top_logprobs == []
+
+
+def test_echo_prompt_logprobs_rejects_empty_prompt_and_short_logprobs():
+    with pytest.raises(ValueError, match="non-empty"):
+        create_echo_prompt_logprobs([], _Tokenizer(), [])
+
+    with pytest.raises(ValueError, match="shorter than scored prompt tokens"):
+        create_echo_prompt_logprobs([1, 10, 11], _Tokenizer(), [-2.0])
 
 
 # threadleak is off for this test: serve_env creates a TestClient portal thread

@@ -903,10 +903,11 @@ class CompletionRequest(OpenAIBaseModel):
             frequency_penalty=self.frequency_penalty,
             logprobs=sampling_logprobs,
             # As in the OpenAI API, an echoed prompt reports its logprobs too.
-            # Disaggregated generation-only workers do not run prefill, so they
-            # have no context logits to score the prompt.
+            # Restrict to PyTorch where context logits are available on demand,
+            # and skip disaggregated generation-only workers which run no prefill.
             prompt_logprobs=(sampling_logprobs
-                             if self.echo and not is_disagg_gen_only else None),
+                             if self.echo and backend == "pytorch"
+                             and not is_disagg_gen_only else None),
             max_tokens=self.max_tokens,
             n=self.n,
             presence_penalty=self.presence_penalty,
