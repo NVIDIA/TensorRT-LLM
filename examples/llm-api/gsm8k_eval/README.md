@@ -103,7 +103,7 @@ not an accuracy result. Completed records are retained where storage permits.
 ## Protocol
 
 The Beam-specific protocol id is `beam-gsm8k-first100-public-v1`;
-`gsm8k_eval/manifest.json` freezes its settings, including `reasoning_effort: 128`. To reproduce or resume a historical Beam run, pass
+`gsm8k_eval/manifest.json` freezes its settings, including `reasoning_effort: 128`. To select this protocol, pass
 `--chat-template-kwargs '{"reasoning_effort":128}'`. Beam CI supplies this explicitly.
 Other template settings, including the default with no kwargs, use `gsm8k-chat-v1`;
 changing the request fields requires a fresh output directory.
@@ -236,7 +236,7 @@ The separate `tests/integration/defs/accuracy/modeling_v2/beam/full_model_nvfp4_
 on four GB300 GPUs. QA selects it separately in
 `tests/integration/test_lists/qa/functional/llm_function_core.txt`.
 
-For nightly evaluation, stage the authorized target and matching drafter in
+For nightly evaluation, stage the [target and matching drafter](../../../docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md#prerequisites) in
 `LLM_MODELS_ROOT/beam/nvfp4-dflash2-fp8kv/{target,drafter}/`. The test uses the Beam recipe’s
 bundled FP8 scales by default. A staged `kv_cache_scales.json` beside those directories takes precedence.
 The public dataset belongs at `datasets/openai/gsm8k`. QA can override the three

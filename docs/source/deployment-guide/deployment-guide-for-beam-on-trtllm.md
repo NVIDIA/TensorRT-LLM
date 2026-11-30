@@ -39,11 +39,11 @@ or pass an empty list for text-only requests.
 
   | Placeholder | Input |
   |---|---|
-  | `<TARGET_CHECKPOINT>` | An authorized, compatible Beam NVFP4 checkpoint directory containing `config.json`, the tokenizer files (`tokenizer.json`), `chat_template.jinja`, `model.safetensors.index.json` and all indexed weight shards, with the checkpoint's quantization metadata and scales preserved. |
-  | `<DRAFTER_CHECKPOINT>` | The matching DFlash2 drafter checkpoint directory (`config.json` and weights) for this target. |
+  | `<TARGET_CHECKPOINT>` | [reflection/Beam-1.0-501B-A23B-NVFP4](https://huggingface.co/reflection/Beam-1.0-501B-A23B-NVFP4/tree/80a30d8345244752aef49aa9ad66c9f6df1e2dea). Download the full snapshot, including all indexed weight shards, quantization metadata, tokenizer and chat template. |
+  | `<DRAFTER_CHECKPOINT>` | [reflection/Beam-1.0-501B-A23B-DFlash2](https://huggingface.co/reflection/Beam-1.0-501B-A23B-DFlash2/tree/163b276be744c8ce2b8385ea85de54edb3088211). Download its `config.json` and `model.safetensors`. |
   | `<KV_SCALES>` | Use `examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json` for the Beam 1.0 NVFP4 target and matching DFlash2 drafter. |
 
-  The server does not download or convert weights.
+  Point the recipe at the local directories for these revisions. The server reads the weights directly.
 
   For the target weights, the loader reads `hf_quant_config.json` when present,
   otherwise `quantization_config` in `config.json`. It requires ModelOpt NVFP4

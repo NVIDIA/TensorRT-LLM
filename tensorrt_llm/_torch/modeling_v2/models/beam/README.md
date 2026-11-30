@@ -31,10 +31,9 @@ synchronization. This is a functional baseline, not a throughput-optimized MoE p
 ## Launch and request
 
 Use a TensorRT-LLM installation built from the commit containing this target, with
-matching native libraries and access to the four GPUs of a node. Supply an
-authorized, compatible checkpoint directory containing its original configuration,
-tokenizer, chat template, and indexed safetensors weights. No checkpoint download
-or conversion is performed.
+matching native libraries and access to the four GPUs of a node. Download the target and matching DFlash2 drafter from the
+[deployment guide’s prerequisites](../../../../../docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md#prerequisites).
+Keep the target’s original configuration, tokenizer, chat template and indexed safetensors weights together.
 
 The curated recipes under `examples/configs/curated/` hold the qualified
 configuration: the NVFP4 target with the DFlash2 drafter and FP8 target/draft KV
@@ -154,10 +153,8 @@ Some native target attention outputs exceed the original FP32-reference limits
 (relative RMS 0.0314 and worst-row normalized maximum error 0.142). Isolated
 native-operator replays reproduce those outputs bitwise; query and intermediate
 probability rounding in the native FP8 kernel explains the localized deviation.
-The bounded implementation was accepted with an explicit numerical exception;
-the strict failures are retained, and no kernel correction is claimed. Evaluate
-quality and performance for the intended workload before promoting FP8 to a
-recommended default.
+Use BF16 KV when the workload requires the tighter reference tolerance. Evaluate
+greedy output quality on representative prompts before enabling FP8.
 
 ## Disaggregated serving with DFlash2 and prefix reuse
 
@@ -180,8 +177,7 @@ reused-cache execution, between speculative and ordinary decoding, and between
 aggregated and disaggregated serving, because the target's own numerics differ
 across these execution shapes; exact token parity across these modes is not
 established. Context-side timeout observation can be delayed while its loop is idle; the
-configured transfer deadline is not a hard wall-clock response guarantee. The
-inherited FP8 numerical exception remains in force, and BF16 stays the default.
+configured transfer deadline is not a hard wall-clock response guarantee. The [FP8 rounding behavior](#optional-fp8-kv-cache) also applies to these workers.
 
 ## Validation and regression coverage
 
@@ -197,8 +193,7 @@ The comparison baseline is the recorded BF16 mean of **95.53%** across three run
 not a same-precision NVFP4 reference. Precision, runtime, and batching differ.
 Greedy token trajectories are not guaranteed to be identical across batch sizes,
 and this small score difference is not evidence that quantization improves
-accuracy. Private checkpoint identifiers, evaluation traces, and reference captures
-are not part of this source distribution.
+accuracy.
 
 Portable generated-input tests cover the component implementations and their
 composition. CPU coverage includes parsing, routing, registration, recipes, sampler row selection and handoff validation.
