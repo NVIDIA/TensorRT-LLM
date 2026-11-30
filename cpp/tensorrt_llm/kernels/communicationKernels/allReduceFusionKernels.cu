@@ -25,6 +25,8 @@ TRTLLM_NAMESPACE_BEGIN
 
 namespace kernels::ar_fusion
 {
+constexpr int kMaxClusterSize = 8;
+
 template <int NRanks>
 struct SyncComm
 {
@@ -199,7 +201,6 @@ template <AllReduceFusionPattern Pattern, typename DType, bool UseParallelCluste
 class FusedOp
 {
     static constexpr int kMathCount = sizeof(float4) / sizeof(DType);
-    static constexpr int kMaxClusterSize = 8;
 
 public:
     __device__ __forceinline__ FusedOp(AllReduceFusionParams const& params, int access_id, int access_id_in_token)
@@ -688,7 +689,7 @@ void allreduce_fusion_kernel_launcher(AllReduceFusionParams const& params)
     bool const supports_cluster = (SM >= 90 && SM < 120);
     if (supports_cluster)
     {
-        cluster_size = 8;
+        cluster_size = kMaxClusterSize;
     }
     else
     {

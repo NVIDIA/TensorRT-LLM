@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -290,7 +290,10 @@ public:
         m_rms_gamma.allocate(hidden_dim * sizeof(DType));
         m_scale_factor.allocate(sizeof(float));
         m_stream = std::make_shared<tr::CudaStream>();
-        m_workspace = std::make_shared<ar_fusion::Workspace>(m_rank, m_world_size, max_token_num, hidden_dim, m_stream);
+        // Workspace sizes its communication buffers in half elements, including for FP32 tests.
+        int const workspaceWidth = hidden_dim * (sizeof(DType) / sizeof(half));
+        m_workspace
+            = std::make_shared<ar_fusion::Workspace>(m_rank, m_world_size, max_token_num, workspaceWidth, m_stream);
 
         m_params.nranks = m_world_size;
         m_params.rank = m_rank;
@@ -468,6 +471,8 @@ public:
 
     void run_kernel(int token_num, int hidden_dim)
     {
+        m_params.use_oneshot
+            = token_num <= ar_fusion::kOneShotMaxToken || hidden_dim / ar_fusion::kElemsPerAccess<DType> < m_world_size;
         ar_fusion::allreduce_fusion_op(m_params);
     }
 
