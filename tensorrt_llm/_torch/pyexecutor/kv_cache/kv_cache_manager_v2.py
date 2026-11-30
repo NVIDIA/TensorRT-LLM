@@ -929,6 +929,34 @@ def _sync_host_tier_quota(host_quota: int, mapping: Mapping) -> int:
     return host_quota
 
 
+def _layer_major_requested() -> bool:
+    """Prototype switch (doc 44 step 2): one pool per (layer, role) laid out as lanes of the arena."""
+    return os.environ.get("COREBA_LAYER_MAJOR", "0") == "1"
+
+
+def _layer_major_coalescing_group(layer_id: int, role_idx: int) -> int:
+    """A coalescing group of its own for every (layer, role), so no two buffers share a slot."""
+    return 1 << 20 | (int(layer_id) << 4) | role_idx
+
+
+def layer_major_lane_offset(impl: KVCacheManagerPy, layer_id, role) -> int:
+    """Offset of a buffer's lane: its page index is the group slot id plus this.
+
+    Pool 0 of a group uses the group's ids (offset 0). A bound pool's bindings must be in order
+    (``local = slot + offset`` for every bound slot); anything else is not a lane layout.
+    """
+    bindings = impl.get_page_index_bindings(layer_id, role)
+    if bindings is None:
+        return 0
+    offsets = {local - slot for slot, local in enumerate(bindings) if local >= 0}
+    if len(offsets) != 1:
+        raise RuntimeError(
+            f"layer-major KV layout: layer {int(layer_id)} role {role} is not an in-order lane "
+            f"({len(offsets)} distinct binding offsets)"
+        )
+    return offsets.pop()
+
+
 def bound_pool_ids(impl: KVCacheManagerPy) -> List[Tuple[int, int]]:
     """Pools that copy-based rebalancing addresses with slot ids of their own ("bound pools").
 
@@ -2528,6 +2556,8 @@ class KVCacheManagerV2(BaseResourceManager):
     hosts_unified_draft_layers: bool = False
     # Layer specs coalesce NVFP4 data and scales apart; a subclass addressing its pools by size opts out.
     _separate_nvfp4_coalescing: bool = True
+    # Doc 44 step 2: every (layer, role) its own pool, laid out as arena lanes (COREBA_LAYER_MAJOR=1).
+    _layer_major: bool = False
     # Declared regions and, once laid out, the ownership of their buffers; see region_layout.
     _region_layout: Optional[RegionLayout] = None
     # In-flight prefix sharing counters, logged by managers that report them:
@@ -3540,7 +3570,8 @@ class KVCacheManagerV2(BaseResourceManager):
         assert candidate is not None
         if host_tier_numa_node is not None:
             logger.info(f"KV cache manager v2 host tier bound to NUMA node {host_tier_numa_node}")
-        if not self._translates_bound_pools:
+        self._layer_major = _layer_major_requested()
+        if not self._translates_bound_pools and not self._layer_major:
             bound = bound_pool_ids(candidate)
             if bound:
                 candidate.shutdown()
@@ -4307,6 +4338,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 for layer in self._appended_draft_layer_specs.values()
             }
             self._use_per_layer_page_tables |= len(storage_layouts) > 1
+        if self._layer_major:
+            # Lanes: a buffer's page index is the group slot id plus its lane offset, per layer.
+            self._use_per_layer_page_tables = True
         if self._use_per_layer_page_tables:
             self.num_attention_op_pools = self.num_local_layers
         else:
@@ -4725,6 +4759,15 @@ class KVCacheManagerV2(BaseResourceManager):
                 pool_ids[local_layer_idx, role_idx] = pool_id
                 scales[local_layer_idx, role_idx] = int(converter.scale)
                 layer_offsets[local_layer_idx, role_idx] = int(converter.layer_offset)
+                if self._layer_major:
+                    if converter.scale != 1:
+                        raise RuntimeError(
+                            f"layer-major KV layout: layer {int(layer_id)} role {role} coalesces "
+                            f"{converter.scale} buffers per slot"
+                        )
+                    layer_offsets[local_layer_idx, role_idx] += layer_major_lane_offset(
+                        self.impl, layer_id, role
+                    )
                 scratch_pages[local_layer_idx, role_idx] = int(converter.scratch_pages_per_block)
 
         staging_capacity = index_mapper_capacity * self.max_copy_beam_width
@@ -5014,12 +5057,14 @@ class KVCacheManagerV2(BaseResourceManager):
                     # Keep NVFP4 data (1), its scales (2), and other data (0)
                     # separate while preserving matching K/V page order.
                     coalescing_group=(
-                        1 + int(role in scale_roles)
+                        _layer_major_coalescing_group(local_layer_id, role_idx)
+                        if _layer_major_requested()
+                        else 1 + int(role in scale_roles)
                         if layer.dtype == DataType.NVFP4 and self._separate_nvfp4_coalescing
                         else 0
                     ),
                 )
-                for role in (Role.KEY, Role.VALUE, *scale_roles)
+                for role_idx, role in enumerate((Role.KEY, Role.VALUE, *scale_roles))
                 if role in layer.buffer_roles
             ]
             + list(extra_buffers),
@@ -5189,8 +5234,13 @@ class KVCacheManagerV2(BaseResourceManager):
                             local_layer_idx=layer_id, data_role=role
                         )
                         * tokens_per_block,
+                        coalescing_group=(
+                            _layer_major_coalescing_group(int(layer_id), role_idx)
+                            if _layer_major_requested()
+                            else 0
+                        ),
                     )
-                    for role in buffer_type
+                    for role_idx, role in enumerate(buffer_type)
                 ]
                 for extra in extra_buffers_per_layer.get(int(layer_id), ()):
                     assert extra.role not in buffer_type, (
@@ -6480,6 +6530,8 @@ class KVCacheManagerV2(BaseResourceManager):
         layer_offset = self.layer_offsets[layer_idx]
         if layer_offset in self.mixed_precision_high_layers:
             return self._get_mixed_precision_buffers(layer_offset, kv_layout, mixed_precision_pool)
+        if self._layer_major:
+            return self._get_layer_major_buffers(layer_offset, kv_layout)
         addr_key = self.impl.get_mem_pool_base_address(layer_offset, Role.KEY, PageIndexMode.SHARED)
         layer_kv_factor = self._get_layer_kv_factor_by_local_id(layer_offset)
         if layer_kv_factor == 2:
@@ -6537,6 +6589,55 @@ class KVCacheManagerV2(BaseResourceManager):
                 page_elements,
                 *[math.prod(shape[i + 1 :]) for i in range(2, len(shape))],
             ]
+        return convert_to_torch_tensor(wrapper)
+
+    def _layer_major_slot_range(self, layer_offset: int) -> Tuple[int, int]:
+        """Group slot ids [begin, end) of a layer-major layer: its K lane's window less its offset."""
+        off = layer_major_lane_offset(self.impl, LayerId(layer_offset), Role.KEY)
+        first, last = self.impl.get_page_index_range(LayerId(layer_offset), Role.KEY)
+        return first - off, last - off
+
+    def _get_layer_major_buffers(self, layer_offset: int, kv_layout: str) -> torch.Tensor:
+        """KV view of a layer-major layer, indexed by group slot id: [slot, kv, ...].
+
+        K and V are separate lanes, so the kv dimension strides by the distance between the
+        lanes instead of one page. Only ids inside the group's window address this layer's
+        memory (see _layer_major_slot_range).
+        """
+        assert kv_layout in ["NHD", "HND"], f"Unsupported kv_layout: {kv_layout}"
+        layer_id = LayerId(layer_offset)
+        dtype = self._get_layer_dtype_by_local_id(layer_offset)
+        if dtype == DataType.NVFP4:
+            raise NotImplementedError("layer-major KV layout: NVFP4 views")
+        kv_factor = self._get_layer_kv_factor_by_local_id(layer_offset)
+        page_bytes = self.impl.get_page_stride(layer_id, Role.KEY)
+
+        def lane_base(role):
+            base = self.impl.get_mem_pool_base_address(layer_id, role, PageIndexMode.PER_LAYER)
+            return base + layer_major_lane_offset(self.impl, layer_id, role) * page_bytes
+
+        base_k = lane_base(Role.KEY)
+        heads, head_dim = self.num_kv_heads_per_layer[layer_offset], self.head_dim_per_layer[layer_offset]
+        inner = (
+            [self.tokens_per_block, heads, head_dim]
+            if kv_layout == "NHD"
+            else [heads, self.tokens_per_block, head_dim]
+        )
+        _, end = self._layer_major_slot_range(layer_offset)
+        wrapper = TensorWrapper(base_k, dtype, [end, kv_factor, *inner])
+        element_size = torch.empty(0, dtype=wrapper.dtype).element_size()
+        page_elements = exact_div(page_bytes, element_size)
+        kv_stride = page_elements
+        if kv_factor == 2:
+            assert self.impl.get_page_stride(layer_id, Role.VALUE) == page_bytes
+            delta = lane_base(Role.VALUE) - base_k
+            assert delta > 0, "layer-major KV layout: the V lane must follow the K lane"
+            kv_stride = exact_div(delta, element_size)
+        wrapper.strides = [
+            page_elements,
+            kv_stride,
+            *[math.prod(inner[i + 1 :]) for i in range(len(inner))],
+        ]
         return convert_to_torch_tensor(wrapper)
 
     def get_index_k_buffer(
@@ -10570,6 +10671,15 @@ class KVCacheManagerV2(BaseResourceManager):
         # PCIe for every page of the host budget.
         skip_sparse = self._sparse_kv_offload is not None
         pool_handled = set()
+        if self._layer_major:
+            # One view per layer over its group's ids only: a lane view must not reach
+            # another lane. No guard page key (guard pages index the coalesced layout).
+            for layer_id, layer_offset in self.layer_offsets.items():
+                if not self.is_attention_layer(layer_id):
+                    continue
+                begin, end = self._layer_major_slot_range(layer_offset)
+                yield None, self.get_buffers(layer_id)[begin:end]
+            return
         for layer_id, layer_offset in self.layer_offsets.items():
             if skip_sparse and self.impl.is_sparse(LayerId(layer_offset), Role.KEY):
                 continue
