@@ -74,10 +74,6 @@ class _TinyModel(MultimodalModelForCausalLM):
     mm_encoder_specs = {"vision": MultimodalEncoderSpec(_TinyTower, "model.visual.", ("image",))}
 
 
-class _InputIdsModel(_TinyModel):
-    llm_requires_input_ids = True
-
-
 def _model(cls=_TinyModel, disable=False):
     config = PretrainedConfig(
         text_config=PretrainedConfig(hidden_size=1, torch_dtype=torch.float32),
@@ -266,30 +262,23 @@ def test_registration_rejects_an_inherited_custom_forward():
             pass
 
 
-@pytest.mark.parametrize("cls", [_TinyModel, _InputIdsModel], ids=["fused", "input_ids"])
-def test_caller_and_multimodal_embeddings_conflict(cls):
+def test_caller_and_multimodal_embeddings_conflict():
     with pytest.raises(ValueError, match="caller-supplied inputs_embeds"):
-        _forward(_model(cls), _params(8, 9), inputs_embeds=torch.ones(len(PROMPT), 1))
+        _forward(_model(), _params(8, 9), inputs_embeds=torch.ones(len(PROMPT), 1))
 
 
-@pytest.mark.parametrize("cls", [_TinyModel, _InputIdsModel], ids=["fused", "input_ids"])
-def test_embeddings_and_placeholder_positions_reach_language_model(cls):
-    received = _forward(_model(cls), _params(8, 9))
-    if cls.llm_requires_input_ids:
-        assert received["input_ids"] is PROMPT and received["inputs_embeds"] is None
-        assert received["mm_embeds"].tolist() == [[8], [9]]
-        assert received["mm_token_indices"].tolist() == [1, 3]
-    else:
-        assert received["input_ids"] is None
-        assert received["inputs_embeds"].tolist() == [[1], [8], [2], [9], [3]]
+def test_fused_embeddings_reach_language_model():
+    received = _forward(_model(), _params(8, 9))
+    assert received["input_ids"] is None
+    assert received["inputs_embeds"].tolist() == [[1], [8], [2], [9], [3]]
 
 
 def test_a_chunk_hands_over_its_multimodal_embeddings():
     runtime = MultimodalRuntimeData(
         embed_mask_cumsum=torch.arange(1, 5), past_seen_token_num=2, chunk_end_pos=4
     )
-    received = _forward(_model(_InputIdsModel), _params(6, 7, 8, 9, runtime=runtime))
-    assert received["mm_embeds"].tolist() == [[8], [9]]
+    received = _forward(_model(), _params(6, 7, 8, 9, runtime=runtime))
+    assert received["inputs_embeds"].tolist() == [[1], [8], [2], [9], [3]]
 
 
 @pytest.mark.parametrize(
@@ -308,5 +297,5 @@ def test_a_step_without_media_runs_no_tower(num_contexts, params):
 
 
 def test_the_multimodal_token_count_must_match_the_placeholder_indices():
-    with pytest.raises(AssertionError, match="2 multimodal tokens and 1 placeholder indices"):
-        _forward(_model(_InputIdsModel), _params(8, 9), indices=(1,))
+    with pytest.raises(ValueError, match="Multimodal token count mismatch"):
+        _forward(_model(), _params(8, 9), indices=(1,))

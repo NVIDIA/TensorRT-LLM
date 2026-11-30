@@ -52,10 +52,8 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
     """Compose ``llm_class`` with the towers declared in ``mm_encoder_specs``.
 
     Each tower packs compatible requests with ``build_batched_input``. Its forward
-    returns [num_mm_tokens, hidden] in the same modality-major order. By default
-    the mixin fuses these embeddings into the language model input. Set
-    ``llm_requires_input_ids`` to pass the original token IDs, ``mm_embeds`` and
-    the engine's ``mm_token_indices`` to the language model.
+    returns [num_mm_tokens, hidden] in the same modality-major order. The mixin
+    fuses these embeddings into the language model input.
     """
 
     llm_class: ClassVar[type[DecoderModelForCausalLM]]
@@ -106,17 +104,13 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
         ):
             raise ValueError("Multimodal encoder weight prefixes must not overlap")
 
-        if not cls.llm_requires_input_ids and (
-            not callable(cls._fuse_multimodal_embeddings)
-            or getattr(cls._fuse_multimodal_embeddings, "__isabstractmethod__", False)
+        if not callable(cls._fuse_multimodal_embeddings) or getattr(
+            cls._fuse_multimodal_embeddings, "__isabstractmethod__", False
         ):
             raise TypeError("A V2 model that fuses embeddings needs a concrete fusion hook")
         if cls.encode_multimodal_inputs is not MultimodalModelMixin.encode_multimodal_inputs:
             raise TypeError("V2 encoders must use the grouped encode_multimodal_inputs template")
-        if (
-            cls.prepare_multimodal_inputs is not MultimodalModelMixin.prepare_multimodal_inputs
-            or cls.prepare_multimodal_embeds is not MultimodalModelMixin.prepare_multimodal_embeds
-        ):
+        if cls.prepare_multimodal_inputs is not MultimodalModelMixin.prepare_multimodal_inputs:
             raise TypeError("V2 models must use shared multimodal input preparation")
         if cls.forward is not MultimodalModelMixin.forward:
             raise TypeError("V2 models must use the shared multimodal forward")

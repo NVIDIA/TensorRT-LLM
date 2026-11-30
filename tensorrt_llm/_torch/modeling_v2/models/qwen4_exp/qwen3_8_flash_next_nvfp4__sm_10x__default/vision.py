@@ -1,11 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The vision tower and the multimodal splice's host bookkeeping.
+"""The Qwen3.8-Flash-Next-NVFP4 vision tower.
 
 The replicated 27-block ViT and its patch merger return one multimodal embedding per
 image or video placeholder. Each rank encodes the media for its requests. The mixin
-caches the resulting embeddings and selects the active chunk. The language model writes
-those embeddings at the placeholder positions during prefill.
+caches the resulting embeddings and fuses the active chunk with the text embeddings.
 
 The tower validates the request before scheduling and runs eagerly using the host grids.
 """
