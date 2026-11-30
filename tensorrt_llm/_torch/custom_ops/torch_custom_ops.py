@@ -1412,12 +1412,36 @@ def _(
                              dtype=output_dtype)
 
 
+def _nvfp4_gemm_tuning_buckets(max_num_tokens: int) -> Tuple[int, ...]:
+    """Power-of-2 buckets plus a bucket for M just above the CUDA-core limit.
+
+    The power-of-2 bucket at MAX_M_DIMENSION would also serve the next M
+    values up to twice the limit, which the CUDA-core kernel cannot run. A
+    separate bucket starting at MAX_M_DIMENSION + 1 lets those M values be
+    tuned among the other backends.
+    """
+    buckets = get_last_power_of_2_num_tokens_buckets(max_num_tokens)
+    split = CudaCoreNVFP4Runner.MAX_M_DIMENSION + 1
+    if max_num_tokens >= split:
+        buckets = tuple(sorted(set(buckets) | {split}))
+    return buckets
+
+
+def _map_nvfp4_gemm_tuning_bucket(m: int) -> int:
+    bucket = last_positive_power_of_2(m)
+    if bucket == CudaCoreNVFP4Runner.MAX_M_DIMENSION and m > bucket:
+        return bucket + 1
+    return bucket
+
+
 class NVFP4GemmUnifiedRunner(TunableRunner):
     runner_dict = dict()
+    # Fallback backend for a cuda_core tactic seen with M above its limit,
+    # keyed by everything that decides which backends can run.
+    _cuda_core_fallback_cache: ClassVar[dict[tuple, str]] = {}
     tuning_config = TuningConfig(
         dynamic_tensor_specs=(DynamicTensorSpec(
-            0, 0, get_last_power_of_2_num_tokens_buckets,
-            last_positive_power_of_2), ),
+            0, 0, _nvfp4_gemm_tuning_buckets, _map_nvfp4_gemm_tuning_bucket), ),
         constraint_specs=(ConstraintSpec(2, 0, fp4_scale_infer_shape), ),
         distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL,
     )
@@ -1592,6 +1616,38 @@ class NVFP4GemmUnifiedRunner(TunableRunner):
 
         return tactics
 
+    def _get_cuda_core_fallback_backend(self, inputs: List[torch.Tensor],
+                                        fallback_backends: List[str]) -> str:
+        """First backend in fallback_backends that can run these inputs."""
+        if "cutlass" in fallback_backends:
+            return "cutlass"
+        key = (tuple(fallback_backends), self.output_buffer_kind,
+               self.output_dtype, inputs[0].device, inputs[1].shape[0],
+               inputs[0].shape[1])
+        backend = self._cuda_core_fallback_cache.get(key)
+        if backend is None:
+            # Skip backends that cannot run here (e.g. CuteDSL off
+            # SM100/103/107) and take the first allowed one, in
+            # allowed_backends order, that has valid tactics.
+            runnable = {
+                b
+                for b, _ in NVFP4GemmUnifiedRunner(
+                    self.output_buffer_kind,
+                    self.output_dtype,
+                    fallback_backends,
+                    group=self.group).get_valid_tactics(inputs, profile=None)
+            }
+            backend = next((b for b in fallback_backends if b in runnable),
+                           None)
+            if backend is None:
+                raise ValueError(
+                    f"CUDA Core backend requires M <= "
+                    f"{CudaCoreNVFP4Runner.MAX_M_DIMENSION}, but got "
+                    f"M={inputs[0].shape[0]}, and none of {fallback_backends} "
+                    "supports this shape on this device.")
+            self._cuda_core_fallback_cache[key] = backend
+        return backend
+
     def forward(
         self,
         inputs: List[torch.Tensor],
@@ -1618,10 +1674,10 @@ class NVFP4GemmUnifiedRunner(TunableRunner):
         backend, sub_tactic = tactic
         m = inputs[0].shape[0]
         if (backend == "cuda_core" and m > CudaCoreNVFP4Runner.MAX_M_DIMENSION):
-            # Tuning buckets round M down to a power of two, so a cuda_core
-            # tactic tuned for M=16 is also selected for 16 < M < 32. The
-            # kernel only handles M <= MAX_M_DIMENSION, so use another
-            # allowed backend for larger M.
+            # M above the limit has its own tuning bucket, so this is only
+            # reached with a cuda_core tactic that was not tuned for this M
+            # (e.g. passed explicitly). The kernel only handles
+            # M <= MAX_M_DIMENSION, so use another allowed backend.
             fallback_backends = [
                 b for b in self.allowed_backends if b != "cuda_core"
             ]
@@ -1630,28 +1686,8 @@ class NVFP4GemmUnifiedRunner(TunableRunner):
                     f"CUDA Core backend requires M <= "
                     f"{CudaCoreNVFP4Runner.MAX_M_DIMENSION}, but got M={m}. "
                     "Please add other backends to allowed_backends.")
-            if "cutlass" in fallback_backends:
-                backend = "cutlass"
-            else:
-                # Skip backends that cannot run here (e.g. CuteDSL off
-                # SM100/103/107) and take the first allowed one, in
-                # allowed_backends order, that has valid tactics.
-                runnable = {
-                    b
-                    for b, _ in NVFP4GemmUnifiedRunner(self.output_buffer_kind,
-                                                       self.output_dtype,
-                                                       fallback_backends,
-                                                       group=self.group).
-                    get_valid_tactics(inputs, profile=None)
-                }
-                backend = next((b for b in fallback_backends if b in runnable),
-                               None)
-                if backend is None:
-                    raise ValueError(
-                        f"CUDA Core backend requires M <= "
-                        f"{CudaCoreNVFP4Runner.MAX_M_DIMENSION}, but got "
-                        f"M={m}, and none of {fallback_backends} supports "
-                        "this shape on this device.")
+            backend = self._get_cuda_core_fallback_backend(
+                inputs, fallback_backends)
             sub_tactic = -1
 
         if backend == "cuda_core":

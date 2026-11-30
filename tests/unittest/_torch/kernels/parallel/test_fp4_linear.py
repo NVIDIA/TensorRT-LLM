@@ -23,7 +23,8 @@ from utils.util import skip_pre_blackwell
 import tensorrt_llm.quantization.utils.fp4_utils as fp4_utils
 from tensorrt_llm._torch.autotuner import autotune
 from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
-    CudaCoreNVFP4Runner, NVFP4GemmUnifiedRunner)
+    CudaCoreNVFP4Runner, NVFP4GemmUnifiedRunner, _map_nvfp4_gemm_tuning_bucket,
+    _nvfp4_gemm_tuning_buckets)
 from tensorrt_llm._torch.cute_dsl_utils import (IS_CUTLASS_DSL_AVAILABLE,
                                                 IS_CUTLASS_DSL_RUBIN_AVAILABLE)
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
@@ -1011,6 +1012,8 @@ def test_nvfp4_gemm_cuda_core_fallback_skips_unavailable_backend(monkeypatch):
 
     monkeypatch.setattr(NVFP4GemmUnifiedRunner, "_get_cutedsl_runner",
                         no_cutedsl)
+    # Keep the choice made with CuteDSL disabled out of the shared cache.
+    monkeypatch.setattr(NVFP4GemmUnifiedRunner, "_cuda_core_fallback_cache", {})
     m = CudaCoreNVFP4Runner.MAX_M_DIMENSION + 1
     inputs = list(_make_nvfp4_inputs_for_bias_test(m, 1024, 1024))
     runner = NVFP4GemmUnifiedRunner(0, torch.bfloat16,
@@ -1022,6 +1025,29 @@ def test_nvfp4_gemm_cuda_core_fallback_skips_unavailable_backend(monkeypatch):
                                                  allowed_backends="cublaslt")
     torch.cuda.synchronize()
     torch.testing.assert_close(output, output_ref, rtol=1e-2, atol=0.15)
+    assert list(NVFP4GemmUnifiedRunner._cuda_core_fallback_cache.values()) == [
+        "cublaslt"
+    ]
+
+
+def test_nvfp4_gemm_tuning_buckets_split_above_cuda_core_limit():
+    """M just above the CUDA-core limit is tuned in its own bucket.
+
+    Otherwise the power-of-2 bucket at the limit also serves those M values,
+    and a cuda_core tactic tuned there would leave them untuned.
+    """
+    limit = CudaCoreNVFP4Runner.MAX_M_DIMENSION
+    assert _map_nvfp4_gemm_tuning_bucket(limit) == limit
+    assert _map_nvfp4_gemm_tuning_bucket(limit + 1) == limit + 1
+    assert _map_nvfp4_gemm_tuning_bucket(2 * limit - 1) == limit + 1
+    assert _map_nvfp4_gemm_tuning_bucket(2 * limit) == 2 * limit
+    assert _map_nvfp4_gemm_tuning_bucket(limit // 2 + 1) == limit // 2
+    assert limit + 1 in _nvfp4_gemm_tuning_buckets(8 * limit)
+    assert limit + 1 in _nvfp4_gemm_tuning_buckets(limit + 1)
+    assert limit + 1 not in _nvfp4_gemm_tuning_buckets(limit)
+    # Every bucket maps to itself, so tuned profiles are found at runtime.
+    for bucket in _nvfp4_gemm_tuning_buckets(8 * limit):
+        assert _map_nvfp4_gemm_tuning_bucket(bucket) == bucket
 
 
 @pytest.mark.skipif(not IS_CUTLASS_DSL_AVAILABLE
