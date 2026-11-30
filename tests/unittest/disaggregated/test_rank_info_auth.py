@@ -950,6 +950,7 @@ def test_one_rank_timeout_enrolls_unpublished_peer_without_starting_its_clock(mo
             registry=registry,
             enable_attention_dp=False,
             defer_unready_gen_receives=True,
+            enable_transfer_metrics=True,
         )
         if rank == 1:
             coordinator._unpublished_gen_receives[7] = (req, fence)
@@ -1002,11 +1003,13 @@ def test_one_rank_timeout_enrolls_unpublished_peer_without_starting_its_clock(mo
             coordinator._effects.fail_requests.assert_called_once_with(
                 "Error in kv cache transfer for generation requests", [req], charge_budget=False
             )
+            assert coordinator.transfer_outcomes == (0, 0, 1)
             assert healthy in coordinator._registry.active_requests()
             assert healthy.state == LlmRequestState.GENERATION_IN_PROGRESS
             assert not healthy.py_kv_transfer_timed_out
             assert healthy.py_kv_receive_cancel_outcome is None
             assert not tc._recv_reqs
             tc._start_async_receive.assert_not_called()
+        assert requests[1].py_kv_transfer_start_time is None
         owner.close.assert_called_once_with()
         assert histories[0] == histories[1]

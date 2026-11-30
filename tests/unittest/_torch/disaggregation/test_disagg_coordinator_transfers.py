@@ -782,6 +782,7 @@ def test_receive_admission_fence_only_fails_the_unpublished_request(
         _local_agent_ready=lambda: not sender._agent_failed,
     )
     node._init_gen_idle_poll(False)
+    node._init_receive_cancellation_state()
     h.transceiver.request_and_receive_async = node.request_and_receive_async
     h.transceiver.request_and_receive_sync = node.request_and_receive_sync
     h.transceiver.check_gen_transfer_status = node.check_gen_transfer_status
@@ -980,6 +981,7 @@ def test_pp_receive_counts_backend_evidence_during_client_abort(
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._gen_need_sync = True
     transceiver._init_gen_idle_poll(False)
+    transceiver._init_receive_cancellation_state()
     transceiver._gen_idle_probe = False
     transceiver._ever_had_recv_session = True
     transceiver._pending_rank_info_admissions = None

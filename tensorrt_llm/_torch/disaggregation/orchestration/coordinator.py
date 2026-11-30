@@ -218,6 +218,10 @@ class DisaggTransferCoordinator:
         if self._has_observed_transfer_timeout(request):
             outcome = "timeout"
         elif rid in canceled_ids and outcome == "error" and not backend_failure:
+            if getattr(request, "py_kv_receive_cancel_outcome", None) is ReceiveCancellation.FAILED:
+                # This retired peer cancellation stays uncharged after the
+                # executor consumes the client abort and delivers the error.
+                self._settled_transfer_ids.add(transfer_id)
             return
         self._settled_transfer_ids.add(transfer_id)
         counts[("success", "error", "timeout").index(outcome)] += 1
@@ -1303,7 +1307,13 @@ class DisaggTransferCoordinator:
                 if self._has_observed_transfer_timeout(req):
                     self._record_transfer_outcome(req, "timeout")
                 elif rid in failed_ids or getattr(req, "kv_cache_transfer_failed", False) is True:
-                    self._record_transfer_outcome(req, "error", backend_failure=True)
+                    backend_failure = (
+                        rid in backend_failed_ids
+                        or getattr(req, "kv_cache_transfer_failed", False) is True
+                        or getattr(req, "py_kv_receive_cancel_outcome", None)
+                        is not ReceiveCancellation.FAILED
+                    )
+                    self._record_transfer_outcome(req, "error", backend_failure=backend_failure)
                 elif rid in completed_ids or (
                     not benchmark and req.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
                 ):
@@ -1680,13 +1690,25 @@ class DisaggTransferCoordinator:
             )
             return False
         try:
-            return self._transceiver.cancel_request(request)
+            retired = self._transceiver.cancel_request(request)
         except Exception as error:
             logger.error(
                 f"KV transfer cancellation failed for request "
                 f"{request.py_request_id}; will retry: {error}"
             )
             return False
+
+        if (
+            retired
+            and self._transfer_outcomes is not None
+            and getattr(request, "py_kv_receive_cancel_outcome", None) is ReceiveCancellation.FAILED
+        ):
+            self._record_transfer_outcome(
+                request,
+                "error",
+                backend_failure=getattr(request, "py_kv_transfer_committed_cause", None) == "error",
+            )
+        return retired
 
     def fail_timed_out(self, requests: List[LlmRequest]) -> None:
         """Fail generation requests whose transfer timed out.

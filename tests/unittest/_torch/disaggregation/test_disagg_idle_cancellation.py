@@ -1508,17 +1508,24 @@ def test_receive_outcome_does_not_depend_on_cancellation_cleanup_order(
     watchdog.stop()
 
 
-@pytest.mark.parametrize("abort_first", [False, True], ids=["poll-first", "abort-first"])
+@pytest.mark.parametrize(
+    ("abort_first", "context_first"),
+    [(False, False), (True, False), (True, True)],
+    ids=["poll-first", "abort-first", "bf16-group-abort-first"],
+)
 def test_committed_receive_timeout_survives_either_cancellation_order(
-    executor: PyExecutor, abort_first: bool
+    executor: PyExecutor, abort_first: bool, context_first: bool
 ) -> None:
     """A receive whose deadline has committed counts one timeout however a later abort lands.
 
     Args:
         executor: Real cancellation and retirement path with controlled resources.
         abort_first: Whether the client abort is handled before the next receive poll.
+        context_first: Whether the receive uses protected BF16 group cancellation.
     """
     request = _request(1)
+    if context_first:
+        _enable_context_first(executor, request)
     executor.active_requests = [request]
     executor._fatal_error = None
     executor.perf_manager = Mock()
@@ -1541,8 +1548,12 @@ def test_committed_receive_timeout_survives_either_cancellation_order(
     assert session.resources_drained()
 
     if abort_first:
+        assert not request.py_kv_transfer_timed_out
         _abort(executor, request)
         executor._cancel_waiting_disagg_requests([])
+        if context_first:
+            executor.disagg.reap_gen_receives(0)
+            executor._cancel_waiting_disagg_requests([])
         assert request.py_kv_transfer_committed_cause == "timeout"
         assert not request.py_kv_transfer_timed_out
         assert transceiver._recv_sessions == transceiver._recv_reqs == {}
@@ -3438,12 +3449,14 @@ def test_context_first_post_batch_cancel_releases_a_prior_failure_vote(
 
 
 @pytest.mark.parametrize("peer_first", [False, True], ids=["local-first", "peer-first"])
+@pytest.mark.parametrize("context_first", [True, False], ids=["bf16", "fp4"])
 def test_moving_connector_preserves_agreed_receive_outcome_after_drain(
-    executor: PyExecutor, peer_first: bool
+    executor: PyExecutor, peer_first: bool, context_first: bool
 ) -> None:
     """Only a local-first cancel may offer the settled destination to the connector."""
     request, healthy = _request(1), _request(2)
-    _enable_context_first(executor, request)
+    if context_first:
+        _enable_context_first(executor, request)
     healthy.state = LlmRequestState.GENERATION_IN_PROGRESS
     executor.active_requests = [request, healthy]
     executor._fatal_error = None
@@ -3457,7 +3470,8 @@ def test_moving_connector_preserves_agreed_receive_outcome_after_drain(
         assert not session.cancel_local(by_peer=True)
     executor.disagg.reap_gen_receives(0)
     expected = ReceiveCancellation.FAILED if peer_first else ReceiveCancellation.CANCELLED
-    assert executor.kv_cache_transceiver._cancelled_gen_receives[1].outcome is expected
+    if context_first:
+        assert executor.kv_cache_transceiver._cancelled_gen_receives[1].outcome is expected
     executor._handle_canceled_requests()
     assert executor.canceled_req_ids == [1]
     assert not request.is_finished_due_to_cancellation
@@ -3469,7 +3483,10 @@ def test_moving_connector_preserves_agreed_receive_outcome_after_drain(
     session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
     session.process_aux_agent_result(0, AgentResult.SUCCESS)
     executor.disagg.reap_gen_receives(0)
-    assert request.py_kv_receive_cancel_outcome is expected
+    if context_first:
+        assert request.py_kv_receive_cancel_outcome is expected
+    elif peer_first:
+        assert request.py_kv_receive_cancel_disposition is ReceiveCancellation.FAILED
     executor._handle_canceled_requests()
     assert not executor.canceled_req_ids
     assert request.is_finished_due_to_cancellation is not peer_first
@@ -3656,6 +3673,8 @@ def test_context_first_cancel_emits_settlement_only_after_session_close(
     transceiver._mapping = Mapping()
     transceiver._instance_name = "gen"
     transceiver._dp_rank = 0
+    session = None
+    ready = None
     if published:
         session, _ = _published_receive(executor, request)
     else:
@@ -3668,6 +3687,7 @@ def test_context_first_cancel_emits_settlement_only_after_session_close(
     def observe_event(event: str, **kwargs) -> None:
         if event == "gen_transfer_settled":
             # Observe closure at emission, not only after the poll returns.
+            assert session is not None
             observed_closed.append(session._closed)
         if diagnostics_raise:
             raise RuntimeError("diagnostic sink failed")
@@ -3682,9 +3702,11 @@ def test_context_first_cancel_emits_settlement_only_after_session_close(
     executor._flush_pending_transfer_responses()
     assert not any(call.args[0] == "gen_transfer_settled" for call in emitted.call_args_list)
     if published:
+        assert session is not None
         session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
         session.process_aux_agent_result(0, AgentResult.SUCCESS)
     else:
+        assert ready is not None
         ready.query.return_value = True
     executor.disagg.reap_gen_receives(0)
     _assert_released_once(executor, request)
@@ -4098,6 +4120,7 @@ def test_fp4_receive_cancellation_disposition_survives_retry_and_retirement(
     request.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
     tc = executor.kv_cache_transceiver
     ready = None
+    session = aux = None
     if published:
         session, aux = _published_receive(executor, request)
     else:
@@ -4114,10 +4137,12 @@ def test_fp4_receive_cancellation_disposition_survives_retry_and_retirement(
     executor.resource_manager.free_resources.assert_not_called()
 
     if published:
+        assert session is not None and aux is not None
         aux.free_slot.assert_not_called()
         session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
         session.process_aux_agent_result(0, AgentResult.SUCCESS)
     else:
+        assert ready is not None
         ready.query.return_value = True
     assert tc.cancel_request(request)
     assert not tc.has_inflight_transfer(request)
@@ -4352,12 +4377,19 @@ def _gen_cancel_rank(
 
 
 @pytest.mark.parametrize(
-    "peer_first_by_rank",
-    [(True,), (None, True), (None, False), (False, True)],
-    ids=["tp1-peer-first", "tp2-one-peer-first", "tp2-local-first", "tp2-local-and-peer-first"],
+    ("peer_first_by_rank", "backend_failure"),
+    [
+        pytest.param((True,), False, id="tp1-peer-first"),
+        pytest.param((True,), True, id="tp1-backend-before-peer"),
+        pytest.param((None, True), False, id="tp2-one-peer-first"),
+        pytest.param((None, False), False, id="tp2-local-first"),
+        pytest.param((False, True), False, id="tp2-local-and-peer-first"),
+    ],
 )
 def test_deferred_receive_reaps_prior_cancel_before_executor_abort(
-    monkeypatch: pytest.MonkeyPatch, peer_first_by_rank: tuple[bool | None, ...]
+    monkeypatch: pytest.MonkeyPatch,
+    peer_first_by_rank: tuple[bool | None, ...],
+    backend_failure: bool,
 ) -> None:
     """Starting B reaps A before its queued abort; one peer's failure applies to all ranks."""
     tp_size = len(peer_first_by_rank)
@@ -4371,6 +4403,11 @@ def test_deferred_receive_reaps_prior_cancel_before_executor_abort(
         engine.active_requests = [request, next_request]
         tc = engine.kv_cache_transceiver
         session, aux = _published_receive(engine, request)
+        engine.disagg._transfer_outcomes = [0, 0, 0]
+        engine.disagg._started_gen_receives[request.py_request_id] = request
+        if backend_failure:
+            session.fail_admission(RuntimeError("receive failed before peer cancellation"))
+        assert session.committed_failure is backend_failure
         peer_first = peer_first_by_rank[rank]
         if peer_first is not None:
             assert session.cancel_local(by_peer=peer_first)
@@ -4387,6 +4424,7 @@ def test_deferred_receive_reaps_prior_cancel_before_executor_abort(
 
     group.run(lambda rank: engines[rank].disagg.start_deferred_gen_receives())
     for engine, (request, next_request, aux) in zip(engines, requests):
+        assert engine.disagg.transfer_outcomes == (0, int(backend_failure), 0)
         assert engine.canceled_req_ids == [request.py_request_id]
         assert engine.kv_cache_transceiver._recv_reqs == {next_request.py_request_id: next_request}
         aux.free_slot.assert_called_once_with(0)
@@ -4399,6 +4437,7 @@ def test_deferred_receive_reaps_prior_cancel_before_executor_abort(
         group.run(lambda rank: engines[rank]._flush_pending_transfer_responses())
     failed = any(peer_first_by_rank)
     for engine, (request, next_request, aux) in zip(engines, requests):
+        assert engine.disagg.transfer_outcomes == (0, int(backend_failure), 0)
         assert request.is_finished_due_to_cancellation is not failed
         assert engine.active_requests == [next_request]
         assert not engine.canceled_req_ids
@@ -4455,6 +4494,59 @@ def test_fp4_reaped_receive_keeps_first_outcome(
     aux.free_slot.assert_called_once_with(0)
     executor.resource_manager.free_resources.assert_called_once_with(request)
     tc._gen_allgather.assert_not_called()
+
+
+@pytest.mark.parametrize("source", ["fail_admission", "record_recovery_failure"])
+@pytest.mark.parametrize("failure_first", [False, True], ids=["cancel-first", "failure-first"])
+@pytest.mark.parametrize("live", [False, True], ids=["reaped", "live"])
+def test_fp4_receive_uses_committed_failure_not_drain_status(
+    executor: PyExecutor, source: str, failure_first: bool, live: bool
+) -> None:
+    """Cancellation order controls the result; reaping does not change it or its accounting."""
+    req = _request(1)
+    tc = executor.kv_cache_transceiver
+    session, aux = _published_receive(executor, req)
+    failure = getattr(session, source)
+    error = RuntimeError("receive failed")
+    if failure_first:
+        failure(error)
+    assert session.cancel_local()
+    if not failure_first:
+        failure(error)
+    assert session.committed_failure is failure_first
+    expected = ReceiveCancellation.FAILED if failure_first else ReceiveCancellation.CANCELLED
+    if live:
+        assert executor.disagg.cancel_gen_logically(req) is expected
+        aux.free_slot.assert_not_called()
+    session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
+    session.process_aux_agent_result(0, AgentResult.SUCCESS)
+    result = tc.check_gen_transfer_status(0)
+    assert not tc.has_inflight_transfer(req)
+    assert result.backend_failed_request_ids == ((1,) if failure_first else ())
+    assert executor.disagg.cancel_gen_logically(req) is expected
+    aux.free_slot.assert_called_once_with(0)
+
+
+@pytest.mark.parametrize("agent_ready", [True, False])
+def test_receive_failure_vote_is_independent_of_agent_readiness(
+    executor: PyExecutor, agent_ready: bool
+) -> None:
+    tc = executor.kv_cache_transceiver
+    # A peer-first cancellation is a client error, not backend-failure evidence.
+    result = tc._consensus_outcome(
+        [17, 23],
+        [17, 23],
+        [],
+        [],
+        lambda payload: [payload, payload],
+        True,
+        locally_timed_out=[23],
+        preserve_failures=True,
+        failure_intents=[],
+        agent_ready=agent_ready,
+        failed_cancellations=[17],
+    )
+    assert result == ([23], [17], [], {23}, set(), set(), agent_ready)
 
 
 def test_keyed_start_failure_without_session_on_one_rank_survives_queued_abort(

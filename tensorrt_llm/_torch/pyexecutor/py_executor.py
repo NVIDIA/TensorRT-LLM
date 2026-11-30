@@ -13885,20 +13885,21 @@ class PyExecutor:
             if request.py_request_id not in aligned_ids)
         for request in aligned:
             if (self._kv_connector_moves_kv
-                    and getattr(request, "py_kv_receive_cancel_outcome",
-                                None) is ReceiveCancellation.FAILED):
+                    and (getattr(request, "py_kv_receive_cancel_outcome",
+                                 None) is ReceiveCancellation.FAILED
+                         or getattr(request, "py_kv_receive_cancel_disposition",
+                                    None) is ReceiveCancellation.FAILED)):
                 # Retirement permits error cleanup, not a save of the failed KV.
                 request.state = LlmRequestState.DISAGG_TRANS_ERROR
                 continue
             if (request.state == LlmRequestState.DISAGG_TRANS_ERROR
                     and request.is_generation_only_request
-                    and self.kv_cache_transceiver is not None
-                    and ((not self._kv_connector_moves_kv and
-                          self.kv_cache_transceiver.supports_idle_request_cancellation(
-                              request) is True) or
-                         (getattr(self, "kv_connector_manager", None) is None and
-                          getattr(self.kv_cache_transceiver, "_agent_recovery",
-                                  False) is True))):
+                    and self.kv_cache_transceiver is not None and
+                ((not self._kv_connector_moves_kv and self.kv_cache_transceiver.
+                  supports_idle_request_cancellation(request) is True) or
+                 (getattr(self, "kv_connector_manager", None) is None
+                  and getattr(self.kv_cache_transceiver, "_agent_recovery",
+                              False) is True))):
                 # Drop the pending cancel so synchronized error cleanup
                 # can report the committed failure without rewriting it.
                 continue
