@@ -32,6 +32,10 @@ Differences from upstream:
 * The merge kernel zeroes rows whose chunks are all empty instead of letting
   them produce NaN, since CUDA-graph padding rows flow on into the rest of the
   network here.
+* The producers do not specialize on the sequence-length and block-table
+  pointers or the token count, so a mixed step's context-row offset compiles no
+  new variant, and prewarm_sparse_attn_decode compiles every launch policy a
+  request count can select ahead of serving.
 """
 
 from __future__ import annotations
@@ -126,7 +130,16 @@ def _dequant_nvfp4_rows(
         "BLOCK_SIZE_D": lambda args: triton.next_power_of_2(args["head_dim"]),
     }
 )
-@triton.jit(do_not_specialize=["decode_query_len"])
+# A mixed (context + generation) step passes seq_lens and block_table from its
+# first generation row, past the context rows, and total_q is its generation
+# token count. The kernel reads both tables one scalar at a time and uses
+# total_q only to split the program id: none of them feeds a vectorized
+# access, so specializing on their alignment, divisibility or == 1 gains
+# nothing and would compile a new variant for each step composition.
+@triton.jit(
+    do_not_specialize=["decode_query_len", "total_q"],
+    do_not_specialize_on_alignment=["block_table_ptr", "seq_lens"],
+)
 def _gqa_sparse_decode_kernel(
     q_ptr,  # [total_q, num_heads, head_dim]
     k_ptr,  # paged K: [num_pages, num_kv_heads, page_size, head_dim (or /2 packed)]
@@ -400,7 +413,11 @@ def _gqa_sparse_decode_kernel(
         "BLOCK_SIZE_D": lambda args: triton.next_power_of_2(args["head_dim"]),
     }
 )
-@triton.jit(do_not_specialize=["decode_query_len"])
+# Not specialized on these, for the reason given at _gqa_sparse_decode_kernel.
+@triton.jit(
+    do_not_specialize=["decode_query_len", "total_q"],
+    do_not_specialize_on_alignment=["block_table_ptr", "seq_lens"],
+)
 def _gqa_sparse_decode_pair_kernel(
     q_ptr,  # [total_q, num_heads, head_dim]
     k_ptr,  # paged K: [num_pages, num_kv_heads, page_size, head_dim (or /2 packed)]
@@ -1502,6 +1519,121 @@ def minimax_m3_sparse_attn_decode(
         kernel[grid](*args, **kwargs)
 
 
+# Argument layouts prewarm_sparse_attn_decode has run every request count for,
+# in this process.
+_PREWARMED_LAYOUTS: set[tuple] = set()
+
+
+def _layout_key(tensor: torch.Tensor) -> tuple:
+    """What of a tensor argument can reach a compile key or the launch policy."""
+    return (
+        tensor.dtype,
+        tuple(tensor.shape[1:]),
+        tuple(tensor.stride()),
+        tensor.data_ptr() % 16 == 0,
+    )
+
+
+def _zeroed_rows(like: torch.Tensor, rows: int) -> torch.Tensor:
+    """Zeros with `like`'s dtype, strides and trailing dims, and `rows` rows."""
+    sizes = (rows, *like.shape[1:])
+    span = 1 + sum((size - 1) * stride for size, stride in zip(sizes, like.stride()))
+    raw = torch.zeros(span * like.element_size(), dtype=torch.uint8, device=like.device)
+    return raw.view(like.dtype).as_strided(sizes, like.stride())
+
+
+@torch.no_grad()
+def prewarm_sparse_attn_decode(
+    q: torch.Tensor,
+    k_paged: torch.Tensor,
+    v_paged: torch.Tensor,
+    topk_idx: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    *,
+    sm_scale: float,
+    output: torch.Tensor,
+    decode_query_len: int,
+    max_num_requests: int,
+    kv_scale: Optional[torch.Tensor] = None,
+    k_block_scale: Optional[torch.Tensor] = None,
+    v_block_scale: Optional[torch.Tensor] = None,
+    k_global_scale: Optional[torch.Tensor] = None,
+    v_global_scale: Optional[torch.Tensor] = None,
+) -> int:
+    """Compile minimax_m3_sparse_attn_decode for 1..max_num_requests requests.
+
+    Takes the arguments of one minimax_m3_sparse_attn_decode call. The launch
+    policy (split-K factor, query pairing, softmax recurrence, warps, stages)
+    follows the request count, and each policy is its own producer and merge
+    kernel, so this calls the function once per request count: on zeroed q,
+    output and head-major top-k tensors with the given dtypes, strides and
+    trailing dims, a zeroed block table with the given row stride, and zero
+    sequence lengths. Zero lengths take the CUDA-graph padding path, which
+    reads no K/V page, block scale, top-k or block-table entry, so the given
+    K/V and scales only contribute their dtype, strides and alignment. Only
+    the scratch output and the split-K scratch arena, which every call writes
+    before reading, are written.
+
+    The scratch tensors are 16-byte aligned, as a step's q, output and top-k
+    slices are when their rows are multiples of 16 bytes (MiniMax-M3's are).
+    Runs once per argument layout in a process, never under CUDA-graph
+    capture; returns the number of calls made.
+    """
+    if torch.cuda.is_current_stream_capturing():
+        return 0
+    scales = {
+        name: tensor
+        for name, tensor in (
+            ("kv_scale", kv_scale),
+            ("k_block_scale", k_block_scale),
+            ("v_block_scale", v_block_scale),
+            ("k_global_scale", k_global_scale),
+            ("v_global_scale", v_global_scale),
+        )
+        if tensor is not None
+    }
+    num_kv_heads, _, max_topk = (int(size) for size in topk_idx.shape)
+    row_stride, width = int(block_table.stride(0)), int(block_table.shape[1])
+    layout = (
+        _layout_key(q),
+        _layout_key(output),
+        _layout_key(k_paged),
+        _layout_key(v_paged),
+        tuple((name, _layout_key(tensor)) for name, tensor in scales.items()),
+        topk_idx.dtype,
+        num_kv_heads,
+        max_topk,
+        block_table.dtype,
+        row_stride,
+        width,
+        seq_lens.dtype,
+        decode_query_len,
+        max_num_requests,
+        q.device,
+    )
+    if layout in _PREWARMED_LAYOUTS:
+        return 0
+    for num_requests in range(1, max_num_requests + 1):
+        total_q = num_requests * decode_query_len
+        minimax_m3_sparse_attn_decode(
+            _zeroed_rows(q, total_q),
+            k_paged,
+            v_paged,
+            torch.zeros((num_kv_heads, total_q, max_topk), dtype=topk_idx.dtype, device=q.device),
+            torch.zeros((num_requests, row_stride), dtype=block_table.dtype, device=q.device)[
+                :, :width
+            ],
+            torch.zeros((num_requests,), dtype=seq_lens.dtype, device=q.device),
+            sm_scale=sm_scale,
+            output=_zeroed_rows(output, total_q),
+            decode_query_len=decode_query_len,
+            **scales,
+        )
+    _PREWARMED_LAYOUTS.add(layout)
+    return max_num_requests
+
+
 __all__ = [
     "NVFP4_SF_VEC_SIZE",
     "SPARSE_BLOCK_SIZE",
@@ -1510,5 +1642,6 @@ __all__ = [
     "_sm100f_nvfp4_query_group_size",
     "_sm100f_nvfp4_use_linear_softmax",
     "minimax_m3_sparse_attn_decode",
+    "prewarm_sparse_attn_decode",
     "resolve_num_topk_chunks",
 ]

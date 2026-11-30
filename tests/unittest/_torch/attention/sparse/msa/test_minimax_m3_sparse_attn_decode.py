@@ -21,6 +21,7 @@ from typing import Optional
 
 import pytest
 import torch
+import triton
 
 from tensorrt_llm._torch.attention.backends.fmha.msa_prefill import run_msa_nvfp4_sparse_gqa
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils import (
@@ -37,6 +38,7 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.triton_spa
     _sm100f_nvfp4_query_group_size,
     _sm100f_nvfp4_use_linear_softmax,
     minimax_m3_sparse_attn_decode,
+    prewarm_sparse_attn_decode,
     resolve_num_topk_chunks,
 )
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_backend import (
@@ -1176,6 +1178,88 @@ def test_nvfp4_sparse_decode_split_k_invariant(num_topk_chunks):
     reference = _run_nvfp4(case, num_topk_chunks=1)
     out = _run_nvfp4(case, num_topk_chunks=num_topk_chunks)
     torch.testing.assert_close(out.float(), reference.float(), rtol=1e-2, atol=1e-2)
+
+
+@skip_not_sm100
+@pytest.mark.parametrize("num_kv_heads", [1, 4], ids=["kv1", "kv4"])
+def test_nvfp4_sparse_decode_prewarm_leaves_served_steps_nothing_to_compile(
+    num_kv_heads: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After the prewarm, no request count or step composition compiles a kernel.
+
+    The engine prewarms from one step's arguments. A mixed step passes seq_lens
+    and block-table rows from its first generation request, past its context
+    requests, and q, output and top-k rows past its context tokens, for any
+    number of generation requests up to the prewarm's bound. MiniMax-M3 shapes:
+    16 query heads per KV head, four-token Eagle3 verification, FP8 q over an
+    NVFP4 cache; four KV heads also take the paired producer on SM103.
+    """
+    from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels import (
+        triton_sparse_decode,
+    )
+
+    monkeypatch.setattr(triton_sparse_decode, "_PREWARMED_LAYOUTS", set())
+    decode_query_len, max_requests, num_pages, width = 4, 40, 4, 3
+    num_heads = num_kv_heads * 16
+    pool = torch.zeros(
+        num_pages, 2, num_kv_heads, PAGE_SIZE, HEAD_DIM // 2, device="cuda", dtype=torch.uint8
+    )
+    scale_pool = torch.zeros(
+        num_pages,
+        2,
+        num_kv_heads,
+        PAGE_SIZE,
+        HEAD_DIM // NVFP4_SF_VEC_SIZE,
+        device="cuda",
+        dtype=torch.uint8,
+    )
+    global_scales = torch.ones(2, 4, device="cuda", dtype=torch.float32)
+
+    def step(ctx_requests: int, ctx_tokens: int, requests: int) -> dict:
+        """One step's generation-phase arguments, sliced as MsaDecodeFmha slices them."""
+        rows = ctx_requests + requests
+        tokens = ctx_tokens + requests * decode_query_len
+        q = torch.zeros(tokens, num_heads, HEAD_DIM, device="cuda", dtype=torch.float8_e4m3fn)
+        output = torch.empty(tokens, num_heads, HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+        # Head-major, as the selector backs it; every query attends block 0.
+        topk_idx = torch.zeros(
+            num_kv_heads, tokens, MSA_REQUIRED_TOPK, device="cuda", dtype=torch.int32
+        )
+        block_table = torch.zeros(rows, width, device="cuda", dtype=torch.int32)
+        seq_lens = torch.full((rows,), decode_query_len, device="cuda", dtype=torch.int32)
+        return dict(
+            q=q[ctx_tokens:],
+            k_paged=pool[:, 0],
+            v_paged=pool[:, 1],
+            topk_idx=topk_idx[:, ctx_tokens:],
+            block_table=block_table[ctx_requests:],
+            seq_lens=seq_lens[ctx_requests:],
+            sm_scale=HEAD_DIM**-0.5,
+            output=output[ctx_tokens:],
+            decode_query_len=decode_query_len,
+            k_block_scale=scale_pool[:, 0],
+            v_block_scale=scale_pool[:, 1],
+            k_global_scale=global_scales[0, :1],
+            v_global_scale=global_scales[1, :1],
+        )
+
+    # The template the prewarm copies layouts from: one decode request at row 0.
+    warm = step(0, 0, 1)
+    assert prewarm_sparse_attn_decode(**warm, max_num_requests=max_requests) == max_requests
+    assert prewarm_sparse_attn_decode(**warm, max_num_requests=max_requests) == 0
+    compiles = []
+    monkeypatch.setattr(
+        triton.knobs.runtime,
+        "jit_post_compile_hook",
+        lambda **kwargs: compiles.append(kwargs["repr"]),
+    )
+    # One and three context requests put the seq_lens and block-table rows off
+    # 16-byte boundaries (4-byte entries, 3-entry rows).
+    for ctx_requests, ctx_tokens in ((0, 0), (1, 7), (3, 300)):
+        for requests in range(1, max_requests - ctx_requests + 1):
+            minimax_m3_sparse_attn_decode(**step(ctx_requests, ctx_tokens, requests))
+    torch.cuda.synchronize()
+    assert not compiles
 
 
 @pytest.mark.parametrize(("num_kv_heads", "group"), [(1, 8), (2, 16)], ids=["h1-g8", "h2-g16"])
