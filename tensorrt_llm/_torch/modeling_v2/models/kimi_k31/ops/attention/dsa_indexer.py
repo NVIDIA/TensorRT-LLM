@@ -343,7 +343,9 @@ class K31Indexer(nn.Module):
             metadata.get_indexer_max_seq_len(),
             metadata.num_sms,
         )
-        page = manager.get_indexer_k_cache_buffers(self.layer_idx).shape[1]
+        # The indexer K-cache pages hold tokens_per_block tokens; the manager has the size even
+        # where this layer owns no indexer K-cache.
+        page = manager.tokens_per_block
         pdl = self._k31_perf and self._k31_logits_pdl
         compiled = 0
         for launch_next_n, num_atoms, atom, native in launches:
