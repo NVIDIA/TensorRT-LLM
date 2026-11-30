@@ -499,6 +499,8 @@ def dflash_windowed_block_attention(
     """
     keep = gather.valid.unsqueeze(-1).unsqueeze(-1)
     if kv_scale is None:
+        if layer_cache.dtype == torch.float8_e4m3fn:
+            raise ValueError("reading an FP8 pool requires kv_scale")
         k = layer_cache[gather.pages, 0, :, gather.offsets]
         v = layer_cache[gather.pages, 1, :, gather.offsets]
     else:

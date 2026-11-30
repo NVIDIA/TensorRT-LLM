@@ -281,10 +281,8 @@ def test_reading_an_fp8_pool_without_its_scale_is_refused():
     with pytest.raises(ValueError, match="FP8 pool"):
         bf16_pool = torch.zeros(pool.shape, dtype=torch.bfloat16, device="cuda")
         dflash_windowed_block_attention(q, bf16_pool, gather, SCALE, kv_scale=2.0)
-    with pytest.raises((RuntimeError, TypeError, NotImplementedError)):
-        # Codes are not BF16 values: the read without a scale cannot run on FP8 storage.
+    with pytest.raises(ValueError, match="reading an FP8 pool requires kv_scale"):
         dflash_windowed_block_attention(q, pool, gather, SCALE)
-        torch.cuda.synchronize()
 
 
 @pytest.mark.parametrize("ctx", [4095, 4096, 4097])

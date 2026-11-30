@@ -502,6 +502,12 @@ def _expected_settings(mode: str) -> dict:
     return {**_COMMON, "max_batch_size": batch, "kv": {**_KV, "max_tokens": max_tokens}}
 
 
+def _engine_tokenizer(args):
+    from tensorrt_llm.llmapi.llm import BaseLLM
+
+    return BaseLLM._try_load_tokenizer(SimpleNamespace(args=args))
+
+
 def _effective(args) -> dict:
     spec = args.speculative_config
     transceiver = args.cache_transceiver_config
@@ -535,7 +541,7 @@ def test_recipe_effective_settings_through_trtllm_serve(tmp_path, cuda_shape, mo
     kwargs = _serve_llm_kwargs(model, config)
     assert kwargs["cuda_graph_config"] is None and kwargs["enable_chunked_prefill"] is False
     args = TorchLlmArgs(**kwargs)
-    assert isinstance(args.tokenizer, TransformersTokenizer)
+    assert isinstance(_engine_tokenizer(args), TransformersTokenizer)
     disagg = mode != "aggregated"
     assert _effective(args) == {
         **_expected_settings(mode),
@@ -556,66 +562,47 @@ def test_explicit_cli_flags_win_over_the_recipe(tmp_path, cuda_shape):
     assert args.kv_cache_config.dtype == "fp8" and not args.enable_chunked_prefill
 
 
-def _documented_llm_kwargs(model: str, drafter: str, mode: str) -> dict:
-    """The public ``LLM()`` arguments of the deployment guide's Python example for ``mode``."""
-    from tensorrt_llm.llmapi import CacheTransceiverConfig, DFlashDecodingConfig, KvCacheConfig
-
-    batch, max_tokens = _CAPACITY[mode]
-    kwargs = dict(
-        model=model,
-        modeling_v2="require",
-        checkpoint_format="beam_nvfp4",
-        reasoning_parser="beam_harmony_text",
-        tensor_parallel_size=4,
-        pipeline_parallel_size=1,
-        moe_tensor_parallel_size=4,
-        moe_expert_parallel_size=1,
-        enable_attention_dp=False,
-        attn_backend="TRTLLM",
-        disable_overlap_scheduler=True,
-        enable_chunked_prefill=False,
-        cuda_graph_config=None,
-        max_batch_size=batch,
-        max_seq_len=69632,
-        max_num_tokens=8192,
-        kv_cache_config=KvCacheConfig(
-            enable_block_reuse=True,
-            enable_partial_reuse=False,
-            use_kv_cache_manager_v2=True,
-            max_tokens=max_tokens,
-            dtype="fp8",
-        ),
-        speculative_config=DFlashDecodingConfig(
-            max_draft_len=7, speculative_model=drafter, attention_backend="TRTLLM"
-        ),
-    )
-    if mode != "aggregated":
-        kwargs["cache_transceiver_config"] = CacheTransceiverConfig(
-            backend="NIXL", transceiver_runtime="PYTHON", kv_transfer_timeout_ms=60000
-        )
-    return kwargs
-
-
-@pytest.mark.parametrize("mode", sorted(_RECIPES))
-def test_documented_llm_api_example_matches_the_recipe(tmp_path, cuda_shape, mode):
-    """The guide's public ``LLM()`` example and the recipe through ``trtllm-serve`` describe one
-    deployment: the same registered names, engine settings, KV cache and speculation."""
+def test_documented_llm_api_example_matches_the_recipe(tmp_path, cuda_shape):
+    """Run the guide up to LLM construction and compare its arguments with the aggregated CLI."""
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
+    guide = _REPO / "docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md"
+    section = guide.read_text().split("### Python LLM API\n", 1)[1]
+    example = section.split("```python\n", 1)[1].split("\n```", 1)[0]
     model = _tokenizer_dir(tmp_path / "ckpt")
     drafter = _drafter_dir(tmp_path / "drafter")
-    recipe = TorchLlmArgs(
-        **_serve_llm_kwargs(model, _materialize(_RECIPES[mode], tmp_path, drafter))
+    example = example.replace("<TARGET_CHECKPOINT>", model).replace("<DRAFTER_CHECKPOINT>", drafter)
+
+    class ReachedLLM(Exception):
+        """Stop the documented example before it loads weights or runs inference."""
+
+    with (
+        mock.patch.dict(os.environ),
+        mock.patch("tensorrt_llm.LLM", side_effect=ReachedLLM) as llm,
+        pytest.raises(ReachedLLM),
+    ):
+        exec(compile(example, str(guide), "exec"), {})
+
+    llm.assert_called_once()
+    documented = TorchLlmArgs(**llm.call_args.kwargs)
+    config = _materialize(_RECIPES["aggregated"], tmp_path, drafter)
+    recipe = TorchLlmArgs(**_serve_llm_kwargs(model, config))
+    assert documented.model == recipe.model
+    assert _effective(documented) == _effective(recipe)
+    assert (
+        type(_engine_tokenizer(documented))
+        is type(_engine_tokenizer(recipe))
+        is TransformersTokenizer
     )
-    example = TorchLlmArgs(**_documented_llm_kwargs(model, drafter, mode))
-    assert _effective(example) == _effective(recipe)
-    assert type(example.tokenizer) is type(recipe.tokenizer) is TransformersTokenizer
 
 
 def test_recipes_hold_only_public_placeholders():
+    scales = Path("examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json")
+    assert (_REPO / scales).is_file()
     for path in _RECIPES.values():
         text = path.read_text()
         config = yaml.safe_load(text)
         assert config["speculative_config"]["speculative_model"] == "<DRAFTER_CHECKPOINT>"
         assert "/" not in config["speculative_config"]["speculative_model"]
-        assert "<KV_SCALES>" in text and "<TARGET_CHECKPOINT>" in text
+        assert f'export {_ENV}="$PWD/{scales.as_posix()}"' in text
+        assert "<TARGET_CHECKPOINT>" in text
