@@ -28,7 +28,7 @@ tests pin that contract by asserting bitwise equality against a single-shot
 load across every bucket order, including the case that regressed the BF16
 path (a w2-only bucket arriving after the w3/w1 bucket).
 
-``MXFP8CuteDslFusedMoEMethod`` (the CUTEDSL backend on Rubin/SM107) layers a
+``MXFP8CuteDslFusedMoEMethod`` (the CUTEDSL backend on SM100/SM103/SM107) layers a
 second non-involutive transform on top -- the SwiGLU gate/up interleave of the
 FC1 weight and its scales for the fused FC12 kernel -- so the same matrix runs
 for both backends, plus a layout check that the CuTe DSL storage is exactly the

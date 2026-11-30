@@ -11298,6 +11298,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE = False
             from .. import cute_dsl_utils
             cute_dsl_utils.IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE = False
+            cute_dsl_utils.MXFP8_FUSED_FC12_BLACKWELL_UNAVAILABLE_REASON = (
+                "importing the Blackwell MXFP8 fused FC12 kernel failed: "
+                f"{e!r}")
 
     if IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE:
         # MXFP8: E4M3 operands with UE8M0 scales over 32 elements.
@@ -11754,7 +11757,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         num_tokens: cutlass.Int64,
                         max_active_clusters: cutlass.Constexpr,
                         stream: cuda.CUstream,
-                    ):
+                    ) -> None:
                         interm_size = fc1_n // 2
                         scale_k = k // sf_vec_cx
                         fc2_scale_k = fc2_k // sf_vec_cx

@@ -342,8 +342,10 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
         are always produced in the linear layout, which is also what post-quant
         communication transports. With ``post_quant_comm=False`` (no
         communication, or after a pre-quant dispatch), a small enough input is
-        left raw: the op quantizes it in its workspace-reset launch, saving
-        the separate quantize launch.
+        left raw on Rubin (SM107): the op quantizes it in its workspace-reset
+        launch, saving the separate quantize launch. On Blackwell
+        (SM100/SM103) the input is always quantized here (see
+        ``_fuses_input_quant``).
 
         Args:
             x: ``[num_tokens, hidden_size]`` bfloat16 activations.
@@ -525,10 +527,11 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
         # The fused finalize scatter-adds into moe_output, so the rows this
         # rank produces must be zero on entry. In the dense case (the same
         # condition under which moe_output_memset_inplace falls back to a full
-        # cudaMemsetAsync) the fused op clears the whole output inside its
-        # workspace reset launch, saving the memset launch. Alltoall with
+        # cudaMemsetAsync) the fused op clears the whole output itself: on
+        # SM107 inside its workspace reset launch, saving the memset launch;
+        # on SM100/SM103 with a full memset ahead of the kernel. Alltoall with
         # ep > top_k keeps the sparse row memset, and so does an output past
-        # the reset kernel's Int32 element count.
+        # the Rubin reset kernel's Int32 element count.
         zero_output_in_kernel = (
             not enable_alltoall or self.mapping.moe_ep_size <= effective_top_k
         ) and moe_output.numel() <= self._ZERO_OUTPUT_MAX_ELEMENTS

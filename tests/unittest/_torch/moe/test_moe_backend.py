@@ -9022,9 +9022,10 @@ def _mxfp8_fp32_oracle(
     ],
     ids=["e60_k4_h2048_i1408", "e128_k10_h4096_i1024", "e128_k10_h4096_i1024_decode"],
 )
-# Every shape above is under FUSED_INPUT_QUANT_MAX_ELEMENTS, so quantize_input
-# hands the op raw BF16 that it quantizes in its workspace reset; the
-# "prequantized" case lowers the threshold to 0 so the op gets E4M3 input.
+# Every shape above is under FUSED_INPUT_QUANT_MAX_ELEMENTS, so on SM107
+# quantize_input hands the op raw BF16 that it quantizes in its workspace reset;
+# the "prequantized" case lowers the threshold to 0 so the op gets E4M3 input.
+# SM100/SM103 always quantize in quantize_input, so only "prequantized" runs.
 @pytest.mark.parametrize("fused_input_quant", [True, False], ids=["raw_input", "prequantized"])
 def test_cutedsl_mxfp8_fused_fc12_accuracy_ab(
     num_experts: int,

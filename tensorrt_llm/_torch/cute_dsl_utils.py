@@ -61,6 +61,9 @@ IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE = False
 # the public Blackwell helpers plus the same ``cutlass.memory`` /
 # ``cutlass.tensor_utils`` submodules; it does not need ``rubin_helpers``.
 IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE = False
+# Why the flag above is False (the failed import), for the MoE dependency
+# probe; empty while the flag is True or when CuTe DSL itself is absent.
+MXFP8_FUSED_FC12_BLACKWELL_UNAVAILABLE_REASON = ""
 
 # The MXFP8 fused FC12 workspace reset indexes the output it zeroes and the raw
 # input it quantizes with Int32, so each holds at most this many elements.
@@ -102,12 +105,15 @@ if platform.system() != "Windows":
             logger.info("cutlass dsl supports the Blackwell (SM100/SM103) "
                         "MXFP8 fused FC12 MoE kernel")
             IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE = True
-        except ImportError:
+        except ImportError as e:
+            MXFP8_FUSED_FC12_BLACKWELL_UNAVAILABLE_REASON = (
+                "installed CuTe DSL lacks a module the Blackwell MXFP8 fused "
+                "FC12 kernel needs (cutlass.memory / cutlass.tensor_utils / "
+                "cutlass.utils.blackwell_helpers / "
+                f"cutlass.utils.blockscaled_layout): {e!r}")
             logger.info(
-                "cutlass dsl build is too old for the Blackwell MXFP8 fused FC12 MoE "
-                "kernel (needs cutlass.memory / cutlass.tensor_utils / "
-                "cutlass.utils.blackwell_helpers); MXFP8 CuTe DSL MoE on "
-                "SM100/SM103 is disabled")
+                f"{MXFP8_FUSED_FC12_BLACKWELL_UNAVAILABLE_REASON}; MXFP8 CuTe "
+                "DSL MoE on SM100/SM103 is disabled")
     except ImportError:
         pass
 

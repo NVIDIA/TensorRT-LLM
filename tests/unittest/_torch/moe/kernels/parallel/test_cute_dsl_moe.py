@@ -5811,6 +5811,7 @@ def test_mxfp8_fused_fc12_moe_rubin(
         tile_size,
         swiglu_limit,
         monkeypatch,
+        is_rubin=True,
     )
 
 
@@ -5838,7 +5839,7 @@ def test_mxfp8_fused_fc12_moe_blackwell(
 
     Same adapter contract as the Rubin op; the tactic additionally carries the
     weight-streaming, L2-prefetch and sparse-gather policies (every enumerated
-    tactic is run on the small shapes).
+    tactic is run on the 16-expert shape).
     """
     from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import Sm100Mxfp8FusedFc12MoeRunner
 
@@ -5854,6 +5855,7 @@ def test_mxfp8_fused_fc12_moe_blackwell(
         tile_size,
         swiglu_limit,
         monkeypatch,
+        is_rubin=False,
     )
 
 
@@ -5869,16 +5871,20 @@ def _run_mxfp8_fused_fc12_moe_case(
     tile_size: int,
     swiglu_limit: float,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    is_rubin: bool,
 ) -> None:
     """End-to-end check of a fused MXFP8 FC1+FC2 MoE op against a float oracle.
 
     Exercises the full adapter contract: linear per-token activation scales,
     swizzled + gate/up-interleaved FC1 weights and scales, swizzled FC2 scales,
     unit alphas / norm const, moe_sort metadata, and the scatter-add finalize
-    into a pre-zeroed output. The small shapes additionally run every tactic
-    the runner enumerates for the routing tile. A finite ``swiglu_limit``
-    (smallest shape only) clamps a large share of the FC1 gate and up values,
-    which are O(1) here.
+    into a pre-zeroed output. The smallest shape additionally runs every
+    tactic the runner enumerates for the routing tile. A finite
+    ``swiglu_limit`` (smallest shape only) clamps a large share of the FC1
+    gate and up values, which are O(1) here. ``is_rubin`` (set by the SM107
+    test) adds the checks that only the Rubin runner supports: forced gather
+    variants, CUDA-graph replay and the shared tuner key.
     """
     if swiglu_limit != float("inf") and num_experts != 16:
         pytest.skip("The clamp runs on the smallest shape only")
@@ -6001,8 +6007,9 @@ def _run_mxfp8_fused_fc12_moe_case(
     torch.cuda.synchronize()
     check(output, "default tactic")
 
-    # 1b. zero_output=True: the op clears the output inside its workspace
-    #     reset launch, so a garbage-filled buffer must give the same result.
+    # 1b. zero_output=True: the op clears the output itself (inside its
+    #     workspace reset launch on SM107, with a separate memset on
+    #     SM100/SM103), so a garbage-filled buffer must give the same result.
     output_dirty = torch.full(
         (num_tokens, hidden_size), float("nan"), dtype=torch.bfloat16, device="cuda"
     )
@@ -6015,24 +6022,23 @@ def _run_mxfp8_fused_fc12_moe_case(
     # bf16 rounding noise between the two launches.
     torch.testing.assert_close(output_dirty.float(), output.float(), rtol=2e-2, atol=2e-2)
 
-    # Raw BF16 input quantizes in the workspace reset. A poisoned scale
-    # placeholder must stay unread and unmodified by the custom op.
+    # Raw BF16 input: the op quantizes it (inside the workspace reset on
+    # SM107, with a separate mxfp8_quantize launch on SM100/SM103). A
+    # poisoned scale placeholder must stay unread and unmodified by the op.
     raw_kwargs = dict(common_kwargs, input=a, input_scale=torch.full_like(a_sf, 255))
     raw_output = torch.empty_like(output)
     with torch.inference_mode():
         fused_op(output=raw_output, zero_output=True, **raw_kwargs)
     torch.cuda.synchronize()
-    check(raw_output, "raw BF16 input, quantize/reset fusion")
+    check(raw_output, "raw BF16 input, zero_output=True")
     assert (raw_kwargs["input_scale"] == 255).all()
     torch.testing.assert_close(raw_output.float(), output.float(), rtol=2e-2, atol=2e-2)
 
     # Raw input without zero_output, as after a dispatch with ep > top_k: the
-    # caller clears the output, and the reset only quantizes the input.
+    # caller clears the output, and the op only quantizes the input.
     raw_output_prezeroed = torch.zeros_like(output)
     with torch.inference_mode():
-        torch.ops.trtllm.cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin(
-            output=raw_output_prezeroed, zero_output=False, **raw_kwargs
-        )
+        fused_op(output=raw_output_prezeroed, zero_output=False, **raw_kwargs)
     torch.cuda.synchronize()
     check(raw_output_prezeroed, "raw BF16 input, zero_output=False")
     assert (raw_kwargs["input_scale"] == 255).all()
@@ -6040,7 +6046,6 @@ def _run_mxfp8_fused_fc12_moe_case(
 
     # The Blackwell tactic carries its gather variant; the Rubin runner picks
     # it at the tuning bucket's shape.
-    is_rubin = runner_cls.__name__ == "Sm107Mxfp8FusedFc12MoeRunner"
     if is_rubin and num_experts == 16 and swiglu_limit == float("inf"):
         # 1c. Each FC1 A gather variant. The bucket rule picks the sparse
         #     gather for every shape here, so force each variant once and check
@@ -6134,9 +6139,9 @@ def _run_mxfp8_fused_fc12_moe_case(
         )
         assert hit, "a raw BF16 decode lookup missed the tuning done with E4M3 input"
 
-    # 2. Every tactic the runner enumerates (small shapes only: each distinct
-    #    geometry is a DSL compile).
-    if num_experts > 64 or swiglu_limit != float("inf"):
+    # 2. Every tactic the runner enumerates (the 16-expert shape only: each
+    #    distinct geometry and top_k is a DSL compile).
+    if num_experts != 16 or swiglu_limit != float("inf"):
         return
     runner = runner_cls(
         num_experts, top_k, num_local_experts, 0, tile_size, swiglu_limit=swiglu_limit

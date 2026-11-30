@@ -706,11 +706,11 @@ finalize (scatter-add) into one persistent kernel, driven through
 
 `blackwell_contiguous_grouped_blockscaled_gemm_fused_fc12_mxfp8.py` (+
 `fused_fc12_mxfp8_blackwell_compat.py`) is the SM100/SM103 port of the Rubin
-MXFP8 kernel above, vendored from the dynamic-kernel-generator
-`mxf8-opt/blackwell-port` branch. It keeps the Rubin kernel's `__call__` ABI
-and every adapter fact listed above (linear activation scales, swizzled weight
-scales, gate/up interleave at 64, unit alphas / norm const, pre-zeroed
-accumulated output, routing tile == MMA tile M), so
+MXFP8 kernel above and the maintained copy in this repository. It keeps the
+Rubin kernel's `__call__` ABI and every adapter fact listed above (linear
+activation scales, swizzled weight scales, gate/up interleave at 64, unit
+alphas / norm const, pre-zeroed accumulated output, routing tile == MMA tile
+M), so
 `TrtllmCutedslFusedFc12Mxfp8Impl` dispatches by SM to
 `trtllm::cute_dsl_mxfp8_fused_fc12_moe_inplace_blackwell`
 (`Sm100Mxfp8FusedFc12MoeRunner`). Differences:
@@ -738,8 +738,11 @@ accumulated output, routing tile == MMA tile M), so
 - **DSL build requirement.** `IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE`
   (true when `cutlass.memory`, `cutlass.tensor_utils`,
   `cutlass.utils.blackwell_helpers` and `cutlass.utils.blockscaled_layout` are
-  importable; no `rubin_helpers` needed, e.g. `4.8.0a0+20260821`) gates the op
-  registration and `MoEDep.CUTEDSL_MXFP8_FUSED_FC12_BLACKWELL`.
+  importable; no `rubin_helpers` needed; the `nvidia-cutlass-dsl==4.8.0`
+  pinned in `requirements.txt` has them) gates the op registration and
+  `MoEDep.CUTEDSL_MXFP8_FUSED_FC12_BLACKWELL`. If any of them, or anything
+  else the kernel module imports, is missing, the op stays unregistered and
+  the dependency probe reports the failed import.
 
 ## Backend Selection
 

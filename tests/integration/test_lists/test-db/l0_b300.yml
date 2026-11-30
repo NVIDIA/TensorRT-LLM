@@ -283,7 +283,8 @@ l0_b300:
   - unittest/_torch/moe/test_moe_backend.py::test_trtllm_gen_nvfp4_situ_selects_padded_quant_method
   - unittest/_torch/moe/test_moe_backend.py::test_trtllm_gen_nvfp4_situ_fc31_scale_c_drops_dequant_scale
   # MXFP8 fused FC12 leaf on SM103: A/B against the MXFP8 reference module and the
-  # gate/up interleave across partial refits (the op itself runs via kernels/parallel).
+  # gate/up interleave across partial refits (the op test runs pre-merge via
+  # moe/kernels/parallel).
   - unittest/_torch/moe/test_moe_backend.py::test_cutedsl_mxfp8_fused_fc12_accuracy_ab
   - unittest/_torch/moe/test_mxfp8_moe_partial_refit.py
   # qwen4_exp target at tp1, post-merge: three drafts over CuteDSL experts, fp8 KV and a bf16
