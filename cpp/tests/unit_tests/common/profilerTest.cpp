@@ -407,7 +407,6 @@ TEST_F(ProfilerScopeTest, CallbackWithoutInputsDoesNotInspectMetadata)
     EXPECT_TRUE(observation().inputsEmpty);
 }
 
-#if TRTLLM_ENABLE_NCCL_PROFILING
 //! Evaluate NCCL fields only for an active callback that requests inputs.
 TEST_F(ProfilerScopeTest, NcclMetadataExtractionIsLazy)
 {
@@ -490,7 +489,6 @@ TEST_F(ProfilerScopeTest, NcclThrowingNameDoesNotPreventBodyOrMaskItsException)
     EXPECT_EQ(observation().starts, 0);
     EXPECT_EQ(observation().ends, 0);
 }
-#endif
 
 //! Verify missing callbacks and excluded regions both bypass name and metadata factories.
 TEST_F(ProfilerScopeTest, InactiveAndUnselectedScopesDoNotEvaluateFactories)
