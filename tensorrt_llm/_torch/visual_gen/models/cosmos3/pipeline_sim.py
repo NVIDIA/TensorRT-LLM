@@ -85,8 +85,6 @@ SIM_EXTRA_PARAMS = (
     "use_guardrails",
     "enable_audio",
     "output_type",
-    "flow_shift",
-    "sigma_grid",
     "action_mode",
     "domain_name",
     "domain_id",
@@ -97,8 +95,8 @@ SIM_EXTRA_PARAMS = (
     "action_fps",
 )
 """The Cosmos3 request parameters a rollout takes. The family's other parameters belong
-to inputs it refuses: transfer controls, a reference video and the policy mode's state
-row."""
+to inputs it refuses (transfer controls, a reference video, the policy mode's state row)
+or select a sampling schedule, which a Sim checkpoint fixes."""
 
 
 def _validate_audio_off(value: Any) -> None:
