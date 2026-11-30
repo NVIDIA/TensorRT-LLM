@@ -1193,6 +1193,7 @@ def _run_tiny_eagle3(context: SpawnProcessContext, tmp_path: Path,
                 lora_prompts = prompts + [[1, 9, 11, 13]]
                 greedy = SamplingParams(max_tokens=8, temperature=0, end_id=-1)
                 baseline = llm_spec.generate(lora_prompts, greedy)
+                assert any(key.batch_size == 4 for key in replayed)
                 replayed.clear()
                 adapted = llm_spec.generate(
                     lora_prompts,
@@ -1200,7 +1201,9 @@ def _run_tiny_eagle3(context: SpawnProcessContext, tmp_path: Path,
                     lora_request=[LoRARequest("tiny", 1, str(adapter_dir))] * 3)
                 assert any(key.batch_size == 4 and key.use_lora_graph
                            for key in replayed)
+                replayed.clear()
                 restored = llm_spec.generate(lora_prompts, greedy)
+                assert any(key.batch_size == 4 for key in replayed)
                 for outputs in (baseline, adapted, restored):
                     assert len(outputs) == 3
                     for result in outputs:
