@@ -204,6 +204,30 @@ kv_cache_config:
   * `backend`: The backend to use for MoE operations.
     **Default**: `CUTLASS`
 
+#### `attention_dp_config`
+
+* **Description**: Controls how requests are scheduled across ranks when `enable_attention_dp: true`. See [ADP Balance Strategy](../blogs/tech_blog/blog10_ADP_Balance_Strategy.md) for how it works.
+
+* **Options**:
+
+  * `enable_balance`: If `true`, ranks briefly hold new context requests so that they run their context (prefill) phases together, instead of one rank's mixed context-and-generation iteration stalling the others.
+    **Default**: `false`
+
+  * `batching_wait_iters`: The number of iterations a rank waits to batch context requests before scheduling them.
+    **Default**: `10`
+
+  * `timeout_iters`: The number of iterations after which a waiting rank schedules context requests anyway.
+    **Default**: `50`
+
+  **Recommendation**: For throughput deployments that combine attention DP with MTP speculative decoding, as the throughput configuration above does, try `enable_balance: true`. With MTP, ranks that land on a mixed context-and-generation iteration slow down every other rank. In one GB200 throughput test (DeepSeek-R1 FP4, 8 GPUs, ISL/OSL 128/2048, MTP with 3 draft tokens) balancing raised output throughput by about 45% at the same concurrency. Balancing can increase time to first token at low concurrency, so measure it before enabling it for latency-sensitive deployments.
+
+```yaml
+attention_dp_config:
+  enable_balance: true
+  batching_wait_iters: 10
+  timeout_iters: 50
+```
+
 #### `attn_backend`
 
 * **Description**: The backend to use for attention calculations.
