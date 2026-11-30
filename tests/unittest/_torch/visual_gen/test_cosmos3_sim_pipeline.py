@@ -1214,9 +1214,12 @@ def test_sim_vae_takes_the_latents_as_the_model_writes_them(monkeypatch):
     """A VAE loaded on a GPU gets the checkpoint's latent statistics folded in, and the
     pipeline then hands it latents untouched. A VAE loaded on the CPU is an offload
     stage, moved for every decode: it stays unfolded and the pipeline undoes the
-    statistics."""
+    statistics. A GPU load waits for the folded weights once, so a decode stream of
+    another GPU cannot read them early."""
     mean, std = [0.5, -1.0, 2.0], [1.0, 2.0, 0.5]
     loaded_with = []
+    synchronized = []
+    monkeypatch.setattr(torch.cuda, "synchronize", synchronized.append)
 
     def load(checkpoint_dir, device, dtype, options=None):
         loaded_with.append(options)
@@ -1249,14 +1252,16 @@ def test_sim_vae_takes_the_latents_as_the_model_writes_them(monkeypatch):
     # its own depth.
     assert loaded_with == [{"conv_autotuning": False, "frame_buffer_chunks": 1}]
     pipe._decode_device = torch.device("cuda:1")
-    pipe._load_vae("checkpoint", torch.device("cuda:0"))
+    pipe._load_vae("checkpoint", torch.device("cuda:1"))
     assert loaded_with[-1] == {"conv_autotuning": False}
+    assert synchronized == [torch.device("cuda:0"), torch.device("cuda:1")]
     pipe._decode_device = None
     assert pipe.vae.latent_affine_folded
     assert pipe._scale_latents_for_decode(latents) is latents
 
     pipe.vae = pipe._load_vae("checkpoint", torch.device("cpu"))
     assert not pipe.vae.latent_affine_folded
+    assert len(synchronized) == 2, "a VAE loaded on the CPU has nothing to wait for"
     std_bf16, mean_bf16 = (
         torch.tensor(values).view(1, 3, 1, 1, 1).to(torch.bfloat16) for values in (std, mean)
     )
