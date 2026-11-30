@@ -190,7 +190,9 @@ def test_gemma4_breakable_inputs_preserve_per_layer_token_ids(use_multimodal_emb
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("vision,audio", [(True, False), (False, True), (False, False)])
+@pytest.mark.parametrize(
+    "vision,audio", [(True, False), (False, True), (False, False), (True, True)]
+)
 def test_gemma4_unified_encoder_cache_follows_local_projections(vision, audio):
     model = Gemma4UnifiedForConditionalGeneration.__new__(Gemma4UnifiedForConditionalGeneration)
     torch.nn.Module.__init__(model)
