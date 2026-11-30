@@ -591,6 +591,7 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
         world_size=4,
         pp_size=1,
         cp_size=1,
+        is_last_pp_rank=True,
         mapping=object(),
         barrier=Mock(),
     )
@@ -663,7 +664,9 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
         resource_manager,
         scheduler,
         engine,
-        SimpleNamespace(warmup=lambda model_engine: None),
+        SimpleNamespace(
+            warmup=lambda model_engine: None, prewarm_kernels=lambda *, vocab_size: None
+        ),
         dist,
         max_num_sequences=8,
         kv_cache_transceiver=transceiver,

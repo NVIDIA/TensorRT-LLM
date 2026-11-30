@@ -7,6 +7,7 @@ from typing import Any, Final, Generator, cast
 import numpy as np
 import pytest
 import torch
+import triton
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from utils.llm_data import llm_models_root
 from utils.util import force_ampere
@@ -18,12 +19,17 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
     get_draft_token_length,
 )
 from tensorrt_llm._torch.pyexecutor.sampler.ops.custom import fused_compute_probs_from_logits
-from tensorrt_llm._torch.pyexecutor.sampler.ops.triton import selected_raw_logprobs
+from tensorrt_llm._torch.pyexecutor.sampler.ops.triton import (
+    prewarm_selected_raw_logprobs,
+    prewarm_store_selected_logprobs,
+    selected_raw_logprobs,
+    store_selected_logprobs,
+)
 from tensorrt_llm._torch.pyexecutor.sampler.sampler import Logprob, ScheduledRequests, TorchSampler
 from tensorrt_llm.bindings import SamplingConfig
 from tensorrt_llm.executor.result import TokenLogprobs
 from tensorrt_llm.llmapi.llm_utils import KvCacheConfig
-from tensorrt_llm.sampling_params import LogprobMode
+from tensorrt_llm.sampling_params import MAX_TOP_LOGPROBS, LogprobMode
 
 prompts = ["A B C"]
 global_kvcache_config = KvCacheConfig(
@@ -1784,3 +1790,65 @@ def test_selected_raw_logprobs():
     )
     sorted_tokens = top_tokens.sort(-1).values
     assert (sorted_tokens[:, 1:] != sorted_tokens[:, :-1]).all()
+
+
+# 123 takes the single-kernel path, where a row offset misaligns the logits; 4100 every tiled path.
+@pytest.mark.parametrize("vocab_size", [123, 4100])
+def test_raw_logprobs_prewarm_covers_every_top_k(vocab_size: int, monkeypatch) -> None:
+    """After the prewarm, no top-logprob count, batch shape or logits row offset compiles."""
+    max_top_k = min(MAX_TOP_LOGPROBS, vocab_size)
+    max_rows = 64
+    prewarm_selected_raw_logprobs(vocab_size, max_top_k, max_rows, torch.device("cuda"))
+    prewarm_store_selected_logprobs(max_top_k, torch.device("cuda"))
+    compiles = []
+    monkeypatch.setattr(
+        triton.knobs.runtime,
+        "jit_post_compile_hook",
+        lambda **kwargs: compiles.append(kwargs["repr"]),
+    )
+
+    generator = torch.Generator(device="cuda").manual_seed(7)
+    logits = torch.randn((max_rows + 1, vocab_size), device="cuda", generator=generator)
+    out_values = torch.empty(max_rows, device="cuda")
+    out_ranks = torch.empty(max_rows, device="cuda", dtype=torch.int32)
+    out_tokens = torch.empty_like(out_ranks)
+    out_top_values = torch.empty((max_rows, MAX_TOP_LOGPROBS), device="cuda")
+    out_top_tokens = torch.empty_like(out_top_values, dtype=torch.int32)
+    # Up to and beyond 16 selected rows and 32 logits rows: every path of the tiled kernels.
+    for num_rows, count in ((1, 1), (8, 3), (33, 1), (40, 16), (64, 17), (64, 40)):
+        for offset in (0, 1):
+            batch = logits[offset : offset + num_rows]
+            rows = torch.randperm(num_rows, device="cuda", generator=generator)[:count]
+            tokens = torch.randint(
+                vocab_size, (count,), device="cuda", dtype=torch.int32, generator=generator
+            )
+            destinations = torch.randperm(count, device="cuda", generator=generator)
+            reference = batch[rows].log_softmax(-1)
+            sampled = reference.gather(1, tokens.long()[:, None]).squeeze(1)
+            for top_k in range(max_top_k + 1):
+                result = selected_raw_logprobs(batch, rows, tokens, top_k)
+                values, _, top_values, top_tokens = result
+                torch.testing.assert_close(values, sampled, atol=2e-6, rtol=1e-6)
+                torch.testing.assert_close(
+                    top_values, reference.topk(top_k).values, atol=2e-6, rtol=1e-6
+                )
+                torch.testing.assert_close(
+                    top_values, reference.gather(1, top_tokens.long()), atol=2e-6, rtol=1e-6
+                )
+                store_selected_logprobs(
+                    result,
+                    result,
+                    0,
+                    tokens,
+                    destinations,
+                    out_values,
+                    out_ranks,
+                    out_tokens,
+                    out_top_values,
+                    out_top_tokens,
+                    top_k,
+                )
+                assert torch.equal(out_top_values[destinations, :top_k], top_values)
+                assert torch.equal(out_top_tokens[destinations, :top_k], top_tokens)
+                assert torch.equal(out_tokens[destinations], tokens)
+    assert not compiles
