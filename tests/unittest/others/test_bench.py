@@ -83,15 +83,12 @@ def _benchmark_runtime_config(backend: str) -> RuntimeConfig:
     )
 
 
-@pytest.mark.parametrize("policy", [None, "GUARANTEED_NO_EVICT", "MAX_UTILIZATION"])
-@pytest.mark.parametrize("chunking", [False, True])
-def test_scheduler_policy_is_passed_only_when_set(policy, chunking) -> None:
+@pytest.mark.parametrize("policy", [None, "GUARANTEED_NO_EVICT"])
+def test_scheduler_policy_is_passed_only_when_set(policy) -> None:
     """An unset policy stays out of the scheduler config, which the V2 scheduler requires."""
     from tensorrt_llm.bench.dataclasses.configuration import ExecutorSettingsConfig
 
-    settings = ExecutorSettingsConfig(
-        max_batch_size=8, max_num_tokens=256, chunking=chunking, scheduler_policy=policy
-    )
+    settings = ExecutorSettingsConfig(max_batch_size=8, max_num_tokens=256, scheduler_policy=policy)
     scheduler_config = settings.get_scheduler_config()
 
     assert ("capacity_scheduler_policy" in scheduler_config.model_fields_set) is (

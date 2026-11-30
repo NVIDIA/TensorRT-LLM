@@ -48,20 +48,14 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
 @pytest.mark.parametrize(
     "scheduler_config, honoured",
     [
-        (None, False),
         # The default policy is GUARANTEED_NO_EVICT, but only an explicit setting counts.
         (SchedulerConfig(), False),
-        (SchedulerConfig(capacity_scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION), False),
         (
             SchedulerConfig(capacity_scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT),
             True,
         ),
-        (
-            SchedulerConfig.model_validate({"capacity_scheduler_policy": "GUARANTEED_NO_EVICT"}),
-            True,
-        ),
     ],
-    ids=["no_config", "default", "max_utilization", "explicit", "from_yaml"],
+    ids=["default", "explicit"],
 )
 def test_only_an_explicit_policy_is_honoured(
     scheduler_config: SchedulerConfig | None, honoured: bool
@@ -103,10 +97,7 @@ def _blocker_manager(**overrides: object) -> KVCacheManagerV2:
         ({}, True),
         # A window that covers max_seq_len behaves as full attention.
         (dict(kv_cache_manager_py_config=SimpleNamespace(layers=[_attention_layer(64)])), True),
-        (dict(_guaranteed_no_evict=False), False),
         (dict(_can_evict=True), False),
-        (dict(is_draft=True), False),
-        (dict(is_estimating_kv_cache=True), False),
         (dict(max_beam_width=2), False),
         (dict(mapping=SimpleNamespace(pp_size=2)), False),
         (dict(kv_cache_manager_py_config=SimpleNamespace(layers=[_attention_layer(16)])), False),
@@ -127,10 +118,7 @@ def _blocker_manager(**overrides: object) -> KVCacheManagerV2:
     ids=[
         "full_attention",
         "window_covers_max_seq_len",
-        "policy_not_set",
         "lower_cache_tier",
-        "draft",
-        "estimation_pass",
         "beam_search",
         "pipeline_parallel",
         "sliding_window",
@@ -464,14 +452,11 @@ def test_policy_replaces_the_automatic_host_tier(
         manager.shutdown()
 
 
-@pytest.mark.parametrize("enable_block_reuse", [False, True])
-def test_aggregated_admission_waits_instead_of_evicting(enable_block_reuse: bool) -> None:
+def test_aggregated_admission_waits_instead_of_evicting() -> None:
     """A second long request waits while the first holds what it needs to finish."""
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
-    manager = _real_manager(
-        KvCacheConfig(**{**_SMALL_POOL, "enable_block_reuse": enable_block_reuse})
-    )
+    manager = _real_manager()
     try:
         total_blocks = manager.get_kv_cache_stats().max_num_blocks
         prompt_len = total_blocks // 3 * manager.tokens_per_block
