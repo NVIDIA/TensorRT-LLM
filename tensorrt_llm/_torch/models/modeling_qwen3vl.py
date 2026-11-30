@@ -30,7 +30,6 @@ from tensorrt_llm._torch.models.modeling_multimodal_utils import (
     vision_normalization_from_processor,
 )
 from tensorrt_llm.functional import PositionEmbeddingType
-from tensorrt_llm.mapping import Mapping
 
 from ..._utils import async_tensor_h2d
 from ...inputs import (
@@ -55,7 +54,6 @@ from ..attention.backends import AttentionMetadata
 from ..attention.backends.interface import PositionalEmbeddingParams, RopeParams
 from ..attention.backends.utils import get_attention_backend
 from ..attention.rotary_embedding import MRotaryEmbedding, RotaryEmbedding
-from ..modules.embedding import Embedding
 from ..modules.layer_norm import LayerNorm
 from ..modules.linear import Linear, TensorParallelMode
 from ..modules.mlp import MLP
@@ -68,10 +66,12 @@ from .modeling_multimodal_mixin import (
     MultimodalModelMixin,
     PreparedLlmInputs,
     encode_multimodal_by_groups,
+    make_multimodal_encoder_model_config,
 )
 from .modeling_qwen2vl import (
     Qwen2_5_VLVisionAttention,
     Qwen2VLInputProcessorBase,
+    _pad_qwen_vl_mrope_deltas,
     _prepare_qwen_vl_mrope_config,
     _qwen_processor_for_media,
     _qwen_vision_item_partitions,
@@ -781,19 +781,9 @@ class Qwen3VLVisionPatchMerger(torch.nn.Module):
         )
 
         self.mapping = model_config.mapping
-        overridden_tp_size = 1 if model_config.mapping.enable_attention_dp else None
-        if overridden_tp_size is not None:
-            assert self.mapping.tp_size % overridden_tp_size == 0
-            tp_size = overridden_tp_size
-            # "Misuse" pp_size here to perform all-reduce within smaller groups
-            pp_size = self.mapping.pp_size * self.mapping.tp_size // overridden_tp_size
-            mapping = Mapping(
-                world_size=tp_size * pp_size,
-                rank=self.mapping.rank,
-                gpus_per_node=self.mapping.gpus_per_node,
-                tp_size=tp_size,
-                pp_size=pp_size,
-            )
+        if self.mapping.enable_attention_dp:
+            # Each rank runs the merger alone.
+            mapping = self.mapping.split_tp(self.mapping.tp_size)
         else:
             mapping = self.mapping
 
@@ -1595,6 +1585,7 @@ class Qwen3VLModelBase(MultimodalModelMixin, PreTrainedModel):
 
     supports_mm_encoder_item_scheduling = True
     supports_vision_gpu_normalize = True
+    supports_mm_encoder_data_parallel = True
 
     def get_multimodal_item_partitions(
         self,
@@ -1704,14 +1695,8 @@ class Qwen3VLModelBase(MultimodalModelMixin, PreTrainedModel):
         llm_arch = vlm_to_llm_arch.get(self.original_arch)
         if llm_arch is None:
             raise ValueError(f"Unsupported architecture: {self.original_arch}")
-        llm_model_config = copy.deepcopy(model_config)
+        llm_model_config = model_config.deepcopy_with_shared_extra_attrs()
         llm_model_config.pretrained_config = config.text_config
-        # The LM attention modules use extra_attrs through the outer wrapper.
-        # Share the dict after deepcopy so compiled LM attention lookups see
-        # the same per-layer metadata as DecoderRunner._model_forward.
-        # Vision attention unregisters itself from this dict during init,
-        # so it does not pollute LM lookups.
-        llm_model_config.extra_attrs = model_config.extra_attrs
         llm_model_config.pretrained_config.architectures = [llm_arch]
         # Qwen3ForCausalLM.
         self.llm = AutoModelForCausalLM.from_config(llm_model_config)
@@ -1722,12 +1707,13 @@ class Qwen3VLModelBase(MultimodalModelMixin, PreTrainedModel):
         # saves the encoder's GPU memory for the KV cache pool.
         if not (_is_mm_disagg() or model_config.disable_mm_encoder):
             vision_encoder_class = kwargs.get("vision_encoder_class")
+            encoder_model_config = make_multimodal_encoder_model_config(model_config)
             if vision_encoder_class is None:
                 self.mm_encoder = Qwen3VisionModelBase(
-                    copy.deepcopy(model_config), kwargs.get("vision_model_class", None)
+                    encoder_model_config, kwargs.get("vision_model_class", None)
                 ).eval()
             else:
-                self.mm_encoder = vision_encoder_class(copy.deepcopy(model_config)).eval()
+                self.mm_encoder = vision_encoder_class(encoder_model_config).eval()
             # Reuse the encoder's own group definition so the aggregated and
             # mm-encoder-only paths share a single source of truth.
             self.mm_encoder_groups = self.mm_encoder.mm_encoder_groups
@@ -1775,10 +1761,6 @@ class Qwen3VLModelBase(MultimodalModelMixin, PreTrainedModel):
     def multimodal_token_ids(self) -> torch.Tensor:
         return self._mm_token_ids
 
-    @property
-    def language_model(self) -> torch.nn.Module:
-        return self.llm
-
     # Draft-model (two-model speculative decoding, e.g. DFlash / Eagle3)
     # delegation: `ModelLoader.load` reads `draft_config` / `draft_model` and
     # calls `load_draft_weights` on the *outer* model it resolved, but the
@@ -1798,10 +1780,6 @@ class Qwen3VLModelBase(MultimodalModelMixin, PreTrainedModel):
 
     def load_draft_weights(self, weights: Dict, weight_mapper: Optional[BaseWeightMapper] = None):
         return self.llm.load_draft_weights(weights, weight_mapper=weight_mapper)
-
-    @property
-    def text_embedding_layer(self) -> Embedding:
-        return self.llm.model.embed_tokens
 
     @property
     def embedding_dim(self) -> int:
@@ -1970,6 +1948,26 @@ class Qwen3VLModelBase(MultimodalModelMixin, PreTrainedModel):
         )
         return fused_input_ids, inputs_embeds, tuple(deepstack_buffer.unbind(0))
 
+    def prepare_breakable_cuda_graph_inputs(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
+        prepared_inputs = _pad_qwen_vl_mrope_deltas(
+            super().prepare_breakable_cuda_graph_inputs(inputs)
+        )
+        if self.deepstack_num_level > 0 and not prepared_inputs.get("deepstack_embeds"):
+            # Text batches replay the same body as image batches, with zero DeepStack embeddings.
+            # Image batches scatter their features into this same scratch buffer (see
+            # `_fuse_multimodal_embeddings`), so clear the last image batch's features. The graph
+            # reads this buffer in place (see `breakable_cuda_graph_input_buffers`).
+            num_tokens = prepared_inputs["inputs_embeds"].shape[0]
+            deepstack_buffer = self.deepstack_input_embeds[:, :num_tokens, :]
+            deepstack_buffer.zero_()
+            prepared_inputs["deepstack_embeds"] = list(deepstack_buffer.unbind(0))
+        return prepared_inputs
+
+    def breakable_cuda_graph_input_buffers(self) -> tuple[torch.Tensor, ...]:
+        # The model writes DeepStack embeddings and packed MRoPE cos/sin before each body call.
+        names = ("deepstack_input_embeds", "mrope_rotary_cos_sin_workspace")
+        return tuple(getattr(self, name) for name in names if hasattr(self, name))
+
     def get_language_model_extra_forward_kwargs(
         self,
         *,
@@ -2050,6 +2048,7 @@ class Qwen3VLModel(Qwen3VLModelBase):
     supported_encoder_attention_backends = Qwen3VLModelBase.supported_encoder_attention_backends
 
     supports_encoder_cache = True
+    supports_multimodal_breakable_cuda_graph = True
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig], *args, **kwargs):
         # NOTE: HF implementation.
