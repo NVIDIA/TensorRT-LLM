@@ -127,14 +127,26 @@ All three recipes use the same limits:
 | Concurrent requests per engine step (`max_batch_size`) | 64 | In each serving mode, 64 concurrent GSM8K requests were answered (64/64, finish reason `stop`). |
 | Prompt plus generated tokens per request (`max_seq_len`) | 69,632 | The 65,536-token completion allowance plus the rendered prompt. |
 | New token rows per engine step (`max_num_tokens`) | 8,192 | The target's maximum per model call. |
-| KV-cache capacity in tokens (`kv_cache_config.max_tokens`) | 4,456,448 | 64 × 69,632: every concurrent request can reach `max_seq_len`. |
+| KV-cache sizing limit (`kv_cache_config.max_tokens`) | 4,456,448 | The worker uses this limit to size the shared KV cache. Full-length concurrency depends on the capacity of each attention pool. |
 
 - `max_seq_len` bounds the prompt plus all generated tokens, including reasoning tokens. A
   configured capacity is not a claim of evaluated accuracy at that length.
 - With chunked prefill disabled, a prompt must fit `max_num_tokens` in one step.
-- The KV-cache capacity is allocated when a worker starts. With the recipe values each GPU held
-  about 103 GB in the 64-request runs. A lower `max_batch_size` is safe with the same capacity;
-  a higher one needs a larger capacity and was not qualified.
+- In the qualified four-GB300 aggregated run, startup reported a device KV quota of
+  21.79 GiB per rank and 32 tokens per block. Replaying that build's allocator with the
+  logged settings gives the initial capacities below. Each pool serves a different set
+  of layers, so spare blocks in one pool cannot be counted toward another pool's capacity.
+
+  | Attention pool | Layers | Blocks per rank | Token positions |
+  |---|---:|---:|---:|
+  | Target, full attention | 9 | 52,792 | 1,689,344 |
+  | Target, 512-token sliding window | 43 | 11,097 | 355,104 |
+  | Drafter, 4,096-token sliding window | 5 | 95,436 | 3,053,952 |
+
+  A 69,632-token request needs 2,176 full-attention blocks. With no shared prefix, that
+  pool holds at most 24 such requests before scheduler reserves. The 64-request result
+  above was measured on shorter GSM8K requests, with about 103 GB of total memory in use
+  per GPU. Higher concurrency was not qualified.
 - The drafter is trained with a larger block than the eight verification rows of this recipe, so
   the server logs a warning recommending a larger `max_draft_len`. Seven proposals is the
   qualified setting; the target accepts no other draft length.
