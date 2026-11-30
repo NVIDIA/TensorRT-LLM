@@ -287,7 +287,7 @@ def test_cute_dsl_fmha_blockscaled_forward(
         * 0.5
     )
 
-    # Exercise both V modes: one tensor scale (0) and an (H, D) scale tensor (1).
+    # Exercise both V modes: one tensor scale and an (H, D) scale tensor per channel.
     q_q, q_sf, scale_q = _quantize_blockscaled_one(q_bf16, qk_sf_vec)
     k_q, k_sf, scale_k = _quantize_blockscaled_one(k_bf16, qk_sf_vec)
     v_q, scale_v, scale_v_channels = _quantize_fp8(

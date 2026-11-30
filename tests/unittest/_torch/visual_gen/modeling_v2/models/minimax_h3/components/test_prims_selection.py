@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -28,15 +30,6 @@ def prims_available(monkeypatch):
         monkeypatch.setattr(FMHA_LIBS[name], "is_available", staticmethod(lambda layer: True))
 
 
-def test_v2_dense_attention_rejects_deco_on_cute():
-    """V2 has no DeCo-Attention path; the recipe is refused when the attention is built."""
-    from types import SimpleNamespace
-
-    attention = AttentionConfig(backend="CUTEDSL", quant_attention_config=DeCoAttentionConfig())
-    with pytest.raises(NotImplementedError, match="deco_attention"):
-        H3DenseAttention(SimpleNamespace(attention=attention), "CUTEDSL", 8, 128, 0, None)
-
-
 def test_h3_rejects_unknown_fmha_provider(monkeypatch):
     monkeypatch.setenv("TLLM_FMHA_LIBS", "+unknown")
     with pytest.raises(ValueError, match="Unknown FMHA library"):
@@ -58,6 +51,10 @@ def test_sparse_only_admission_for_fp8_and_vc(monkeypatch):
     assert not probes
     prims.H3PrimTS(QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"), {})
     assert probes == [False]
+    # V2 has no DeCo-Attention path; the recipe is refused when the attention is built.
+    attention = AttentionConfig(backend="CUTEDSL", quant_attention_config=DeCoAttentionConfig())
+    with pytest.raises(NotImplementedError, match="deco_attention"):
+        H3DenseAttention(SimpleNamespace(attention=attention), "CUTEDSL", 8, 128, 0, None)
 
 
 @pytest.mark.parametrize(

@@ -19,8 +19,10 @@ and fails it when the kernel package does not import.
 """
 
 import importlib
+import inspect
 import itertools
 import multiprocessing
+from typing import Callable
 
 import pytest
 import torch
@@ -40,7 +42,13 @@ from tensorrt_llm._torch.visual_gen.attention.backends.utils import (
 )
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import deco_attention
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention.runtime import num_sms
-from tensorrt_llm.visual_gen.args import AttentionConfig, QuantAttentionConfig, VCAttentionConfig
+from tensorrt_llm.visual_gen.args import (
+    AttentionConfig,
+    BaseQuantAttentionConfig,
+    DeCoAttentionConfig,
+    QuantAttentionConfig,
+    VCAttentionConfig,
+)
 
 HEAD_DIM = 128
 V_DTYPES = ("fp8", "nvfp4")
@@ -69,29 +77,25 @@ def kernel_ranks(monkeypatch: pytest.MonkeyPatch) -> list:
     ``prepare`` during the test, in call order."""
     ranks: list = []
     package = deco_backend.deco_attention
-    sample_rows, workspace_size, prepare = (
-        package.sample_rows,
-        package.workspace_size,
-        package.prepare,
-    )
 
-    def sampling(s, device, token_tags=None, rank=deco_attention.constants.DEFAULT_RANK, **kwargs):
-        ranks.append(rank)
-        return sample_rows(s, device, token_tags, rank, **kwargs)
+    def spied(fn: Callable, signature: inspect.Signature) -> Callable:
+        def spy(*args, **kwargs):
+            # The rank the caller passed; None when it left the kernel default to apply.
+            ranks.append(signature.bind(*args, **kwargs).arguments.get("rank"))
+            return fn(*args, **kwargs)
 
-    def sizing(batch, seq_len, heads, device, pv=None, rank=deco_attention.constants.DEFAULT_RANK):
-        ranks.append(rank)
-        return workspace_size(batch, seq_len, heads, device, pv, rank)
+        return spy
 
-    def preparing(
-        q, k, v, workspace, pv=None, rank=deco_attention.constants.DEFAULT_RANK, **kwargs
+    # The signatures of the kernel functions themselves: another fixture may have wrapped the
+    # package attributes in (*args, **kwargs) spies already.
+    for name, original in (
+        ("sample_rows", deco_attention.inputs.sample_rows),
+        ("workspace_size", deco_attention.api.workspace_size),
+        ("prepare", deco_attention.api.prepare),
     ):
-        ranks.append(rank)
-        return prepare(q, k, v, workspace, pv, rank, **kwargs)
-
-    monkeypatch.setattr(package, "sample_rows", sampling)
-    monkeypatch.setattr(package, "workspace_size", sizing)
-    monkeypatch.setattr(package, "prepare", preparing)
+        monkeypatch.setattr(
+            package, name, spied(getattr(package, name), inspect.signature(original))
+        )
     return ranks
 
 
@@ -117,7 +121,7 @@ def _kernels_serve_short_calls(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(deco_backend, "MIN_SEQ_LEN", 1)
 
 
-def _backend(num_heads: int, recipe: QuantAttentionConfig) -> DeCoAttention:
+def _backend(num_heads: int, recipe: DeCoAttentionConfig) -> DeCoAttention:
     """A DeCo layer from the factory."""
     attn = create_attention(
         backend="CUTEDSL",
@@ -253,7 +257,7 @@ def test_deco_selection(deco_recipe) -> None:
     # (supports_mask, supports_length, requires_trailing): a quantized FLASHINFER recipe rejects
     # a mask and a quantized TRTLLM recipe the valid prefix, which their classes alone do not say.
     # The configs skip the recipe validator, which binds a recipe to the GPU generation.
-    def config(backend: str, quant_attention_config: QuantAttentionConfig | None = None):
+    def config(backend: str, quant_attention_config: BaseQuantAttentionConfig | None = None):
         return AttentionConfig.model_construct(
             backend=backend, quant_attention_config=quant_attention_config
         )

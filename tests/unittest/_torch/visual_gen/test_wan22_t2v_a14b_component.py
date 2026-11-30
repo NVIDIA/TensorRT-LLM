@@ -65,7 +65,7 @@ QUANT_LOSS_BUDGET = {"FP8": 0.05, "FP8_BLOCK_SCALES": 0.05, "NVFP4": 0.1}
 SAGE_LOSS_BUDGET = 0.05
 # Below the error of the same recipe without the compensation of Q and K.
 DECO_LOSS_BUDGET = 0.02
-# The SageAttention recipe the perf sweep uses: int8 Q/K, FP8 V, block sizes 1/16/1.
+# The SageAttention recipe the perf sweep uses: int8 Q/K, FP8 V, block sizes 1/16.
 SAGE_RECIPE = SageAttentionConfig(qk_dtype="int8", v_dtype="fp8", q_block_size=1, k_block_size=16)
 
 

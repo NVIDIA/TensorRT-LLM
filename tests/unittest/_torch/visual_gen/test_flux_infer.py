@@ -123,8 +123,9 @@ def test_batching_attention_quantization_eligibility(
         ({"qk_dtype": "fp8", "v_dtype": "fp8"}, False),
         ({"algorithm": "sage_attention", "qk_dtype": "int8", "k_block_size": 4}, True),
         ({"algorithm": "sage_attention", "qk_dtype": "fp8", "k_block_size": 4}, True),
+        ({"algorithm": "vc_attention", "qk_dtype": "bf16"}, True),
     ],
-    ids=["per-tensor-v", "per-tensor-qkv", "sage-int8", "sage-fp8"],
+    ids=["per-tensor-v", "per-tensor-qkv", "sage-int8", "sage-fp8", "vc-qk16"],
 )
 def test_batching_trtllm_attention_recipe_eligibility(
     pipeline_cls: type[FluxPipeline] | type[Flux2Pipeline],

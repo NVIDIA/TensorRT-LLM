@@ -786,10 +786,10 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
                     "sage_attn_smooth_v": quant_cfg.smooth_v,
                 }
             elif quant_cfg is not None:
+                # The per-tensor PrimTS recipes: bf16 or fp8 Q/K with per-tensor fp8 V.
                 quantization_kwargs = {
                     "qk_fp8_per_tensor": quant_cfg.qk_dtype == "fp8",
-                    "v_fp8_per_tensor": quant_cfg.v_scale == "per_tensor"
-                    and quant_cfg.v_dtype == "fp8",
+                    "v_fp8_per_tensor": True,
                 }
         else:
             if k is None and v is None:

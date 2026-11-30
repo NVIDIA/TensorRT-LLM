@@ -42,12 +42,9 @@ def has_unsupported_batch_quantization(
         (attention_config.backend == "CUDNN" and attention_quant.qk_dtype == "fp8")
         or attention_config.backend in ("FLASHINFER", "CUTEDSL")
         or (
+            # The TRTLLM recipes of this class are the per-tensor PrimTS ones.
             attention_config.backend == "TRTLLM"
             and isinstance(attention_quant, QuantAttentionConfig)
-            and (
-                attention_quant.qk_dtype == "fp8"
-                or (attention_quant.v_dtype == "fp8" and attention_quant.v_scale == "per_tensor")
-            )
         )
     ):
         # These attention recipes derive global scales from the merged Q/K/V.

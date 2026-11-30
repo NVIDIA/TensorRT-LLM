@@ -2280,6 +2280,7 @@ def test_nested_validation_alias(schemas: dict[str, dict]) -> None:
         (generator.SERVE_SCHEMA, "examples/configs/curated", "*.yaml"),
         (generator.SERVE_SCHEMA, "examples/configs/database", "**/*.yaml"),
         (generator.DISAGG_SCHEMA, "examples/disaggregated", "**/disagg_config.yaml"),
+        (generator.VISUAL_GEN_SCHEMA, "examples/visual_gen/configs", "*.yaml"),
     ],
 )
 def test_existing_configs(

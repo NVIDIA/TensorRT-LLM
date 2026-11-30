@@ -411,8 +411,9 @@ class AttentionConfig(StrictBaseModel):
             if recipe not in recipes:
                 raise ValueError(
                     f"Unsupported quant_attention_config={self.quant_attention_config!r} "
-                    f"for backend='TRTLLM'. Supported VC-Attention recipes on this device: "
-                    f"{sorted(recipes)}."
+                    f"for backend='TRTLLM' on SM{sm_version}. Supported VC-Attention recipes on "
+                    f"this device: {sorted(recipes)}; VC-Attention runs on "
+                    f"SM{sorted(VC_ATTENTION_RECIPES)}."
                 )
             return self
         if isinstance(q_config, SageAttentionConfig):
@@ -428,8 +429,9 @@ class AttentionConfig(StrictBaseModel):
             if recipe not in recipes:
                 raise ValueError(
                     f"Unsupported quant_attention_config={self.quant_attention_config!r} "
-                    f"for backend='TRTLLM'. Supported SageAttention recipes on this device: "
-                    f"{sorted(recipes)}."
+                    f"for backend='TRTLLM' on SM{sm_version}. Supported SageAttention recipes on "
+                    f"this device: {sorted(recipes)}; SageAttention runs on "
+                    f"SM{sorted(SAGE_RECIPES)}."
                 )
             if q_config.smooth_v and sm_version not in (100, 103):
                 raise ValueError(
@@ -444,8 +446,9 @@ class AttentionConfig(StrictBaseModel):
             if recipe not in recipes:
                 raise ValueError(
                     f"Unsupported quant_attention_config={self.quant_attention_config!r} "
-                    f"for backend='TRTLLM'. Supported PrimTS recipes on this device: "
-                    f"{sorted(recipes)}."
+                    f"for backend='TRTLLM' on SM{sm_version}. Supported PrimTS recipes on "
+                    f"this device: {sorted(recipes)}; PrimTS runs on "
+                    f"SM{sorted(PRIMSTS_RECIPES)}."
                 )
         elif self.backend == "CUTEDSL":
             if recipe not in CUTEDSL_RECIPES:
