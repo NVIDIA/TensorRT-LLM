@@ -184,7 +184,7 @@ from .scheduler.ctx_decoder_batch import (CtxDecoderBatcher,
 from .scheduler.gen_admission_queue import (GenAdmissionConfig,
                                             GenAdmissionWaitingQueue)
 from .scheduler.gen_preemption import create_gen_preemption
-from .scheduler.scheduler import RemoteTailPhase
+from .scheduler.scheduler import RemoteTailPhase, get_llm_scheduler
 from .scheduler.scheduler_v2 import KVCacheV2Scheduler
 
 if TYPE_CHECKING:
@@ -1655,11 +1655,12 @@ class PyExecutor:
             should_store_blocks=self.enable_disagg_partial_reuse_store)
 
         # Wire the transfer manager into the V2 scheduler's deadlock detector.
-        if hasattr(self.scheduler, "set_async_transfer_manager"):
-            self.scheduler.set_async_transfer_manager(
+        llm_scheduler = get_llm_scheduler(self.scheduler)
+        if hasattr(llm_scheduler, "set_async_transfer_manager"):
+            llm_scheduler.set_async_transfer_manager(
                 self.async_transfer_manager)
-        if hasattr(self.scheduler, "set_retiring_gen_receives_probe"):
-            self.scheduler.set_retiring_gen_receives_probe(
+        if hasattr(llm_scheduler, "set_retiring_gen_receives_probe"):
+            llm_scheduler.set_retiring_gen_receives_probe(
                 self._has_scheduler_transfer_holds)
 
         # Router is built after async_transfer_manager so KVCacheAwareADPRouter
@@ -1682,7 +1683,7 @@ class PyExecutor:
         # scheduler's long-prefill demotion consumes it.
         if hasattr(self.adp_router, "set_publish_uncached_estimate"):
             self.adp_router.set_publish_uncached_estimate(
-                getattr(self.scheduler, "ctx_demote_uncached_tokens", 0) > 0)
+                getattr(llm_scheduler, "ctx_demote_uncached_tokens", 0) > 0)
 
         self.previous_batch: Optional[BatchState] = None
         self.num_scheduled_requests: int = 0
@@ -2062,7 +2063,7 @@ class PyExecutor:
                 and not is_gen_only_no_context_benchmark()):
             # The scheduler skips the KV allocation of generation-init requests
             # the window would defer (DisaggTransferCoordinator.admit).
-            self.scheduler.set_disagg_transfer_admission_controller(
+            llm_scheduler.set_disagg_transfer_admission_controller(
                 self._disagg_transfer_admission_controller)
         self.is_benchmark_disagg = (self.benchmark_req_queues_size > 0
                                     and self.kv_cache_transceiver is not None)
@@ -5088,7 +5089,8 @@ class PyExecutor:
         self._num_skipped_forward_ctx_chunks = 0
         self._num_dropped_ctx_chunks = 0
         self._num_reverted_ctx_tokens = 0
-        take_holds = getattr(self.scheduler, "take_decision_counters", None)
+        take_holds = getattr(get_llm_scheduler(self.scheduler),
+                             "take_decision_counters", None)
         if take_holds is not None:
             (ifb.num_gen_init_cap_holds, ifb.num_gen_init_transfer_budget_holds,
              ifb.num_ctx_decoder_hold_passes,
@@ -6849,10 +6851,11 @@ class PyExecutor:
         supports_speculation = spec_config is None or (
             spec_config.spec_dec_mode.is_dspark()
             and spec_config.draft_is_embedded_in_target)
-        if (not isinstance(self.scheduler, KVCacheV2Scheduler)
-                or self.dist.pp_size != 1 or self.dist.cp_size != 1
-                or not supports_speculation or self.max_beam_width != 1
-                or not runner.enabled or not runner.padding_enabled):
+        if (not isinstance(get_llm_scheduler(self.scheduler),
+                           KVCacheV2Scheduler) or self.dist.pp_size != 1
+                or self.dist.cp_size != 1 or not supports_speculation
+                or self.max_beam_width != 1 or not runner.enabled
+                or not runner.padding_enabled):
             raise ValueError(
                 "Conditional disaggregation with attention DP requires V2 "
                 "scheduling, PP=CP=1, beam width 1, speculation disabled or "
@@ -6905,7 +6908,8 @@ class PyExecutor:
         else:
             phase = RemoteTailPhase.NONE
         self._remote_tail_phase = phase
-        self.scheduler.set_remote_tail_phase(phase, context_ids, generation_ids)
+        get_llm_scheduler(self.scheduler).set_remote_tail_phase(
+            phase, context_ids, generation_ids)
 
     @nvtx_range("_can_queue")
     def _can_queue(self, scheduled_batch):
@@ -10477,7 +10481,8 @@ class PyExecutor:
                     "CSA2 context model without decoder weights requires a valid "
                     "remote-tail split and replay window")
             return
-        context_limit = getattr(self.scheduler, "max_context_length", None)
+        context_limit = getattr(get_llm_scheduler(self.scheduler),
+                                "max_context_length", None)
         if self.max_num_tokens is not None and window > self.max_num_tokens:
             raise ValueError(
                 "CSA2 disaggregated remote-tail replay window exceeds max_num_tokens"
@@ -11824,8 +11829,8 @@ class PyExecutor:
                 active_requests, self.request_broadcaster.rank0_now,
                 self._get_request_admission_capacity(),
                 total_num_active_requests, waiting_queue)
-            self.scheduler.set_gen_paused_ids(preemption.paused_ids,
-                                              preemption.resumed_ids)
+            get_llm_scheduler(self.scheduler).set_gen_paused_ids(
+                preemption.paused_ids, preemption.resumed_ids)
             if self.dist.rank == 0:
                 preemption.maybe_log()
 
@@ -12573,7 +12578,8 @@ class PyExecutor:
                 for req in held_requests
             }
             if self._is_kv_manager_v2:
-                self.scheduler.set_transfer_held_requests(held_requests)
+                get_llm_scheduler(
+                    self.scheduler).set_transfer_held_requests(held_requests)
         scheduling_requests = [
             request for request in self.active_requests
             if request.py_request_id not in excluded_model_ids
@@ -12599,9 +12605,9 @@ class PyExecutor:
         finally:
             if batcher is not None:
                 batcher.after_schedule()
-        # Requests whose KV pages a failed remote cache level took with it, unable to recompute them here; a
-        # wrapping scheduler (e.g. MultimodalScheduler) forwards them from the scheduler it wraps.
-        for request, error_msg in self.scheduler.take_lost_kv_requests():
+        # Fail requests whose KV pages a failed remote cache level took with it.
+        for request, error_msg in get_llm_scheduler(
+                self.scheduler).take_lost_kv_requests():
             self._handle_errors(error_msg,
                                 requests=[request],
                                 charge_budget=False)

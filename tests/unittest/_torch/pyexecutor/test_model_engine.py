@@ -557,10 +557,10 @@ class DecoderForwardTestCase(unittest.TestCase):
         self.assertNotIn("mrope_delta_write_seq_slots", model_kwargs)
         # Read slots are dense w.r.t. the generation batch: the padded dummy
         # has no MRoPE metadata, so it resolves to the reserved zero slot
-        # (max_num_tokens * pp_size) rather than being dropped, which would
+        # after the real seats rather than being dropped, which would
         # shift every later request onto another request's delta.
         self.assertEqual(
-            model_kwargs["mrope_delta_read_seq_slots"].cpu().tolist(), [0, engine.max_num_tokens]
+            model_kwargs["mrope_delta_read_seq_slots"].cpu().tolist(), [0, engine.max_num_seq_slots]
         )
         self.assertNotIn("multimodal_embedding", multimodal.py_multimodal_data)
 
@@ -586,7 +586,8 @@ class DecoderForwardTestCase(unittest.TestCase):
         # One entry per generation request, in batch order; the reserved zero
         # slot stands in for the text-only request's zero delta.
         self.assertEqual(
-            model_kwargs["mrope_delta_read_seq_slots"].cpu().tolist(), [0, engine.max_num_tokens, 2]
+            model_kwargs["mrope_delta_read_seq_slots"].cpu().tolist(),
+            [0, engine.max_num_seq_slots, 2],
         )
         # Only the two multimodal requests are seeded, which only marks their slots.
         self.assertEqual(
@@ -1221,9 +1222,6 @@ def test_pcg_fx_fallback_policy_is_model_specific(
         "setup_mm_encoder_attn_metadata",
     ):
         monkeypatch.setattr(model_engine_module, name, Mock())
-    monkeypatch.setattr(
-        model_engine_module, "resolve_mrope_position_deltas_cache", lambda model: None
-    )
     monkeypatch.setattr(
         model_engine_module,
         "declares_recurrent_state",

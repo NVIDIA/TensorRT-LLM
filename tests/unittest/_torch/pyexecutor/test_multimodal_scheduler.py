@@ -40,7 +40,10 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
     is_multimodal_encoder_ready,
     release_consumed_mm_items,
 )
+from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager, ResourceManagerType
+from tensorrt_llm._torch.pyexecutor.scheduler import scheduler as scheduler_module
+from tensorrt_llm._torch.pyexecutor.scheduler.ctx_decoder_batch import install_ctx_decoder_batch
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
     MultimodalEagerEncoderScheduler,
     MultimodalScheduler,
@@ -1639,14 +1642,14 @@ def _make_v2_request(request_id, prompt_len, item_rows=()):
 def test_default_wrapper_accepts_retiring_receive_probe_with_v1_scheduler() -> None:
     scheduler = _scheduler(max_batch_size=1, max_num_tokens=10)
     probe = Mock(return_value=True)
-    scheduler.set_retiring_gen_receives_probe(probe)
+    scheduler_module.get_llm_scheduler(scheduler).set_retiring_gen_receives_probe(probe)
     request = _make_v2_request(1, 10)
 
     assert scheduler.schedule_request([request], set()).context_requests == [request]
     probe.assert_not_called()
 
 
-def test_default_wrapper_forwards_live_retiring_receive_probe_to_v2() -> None:
+def test_wrapped_v2_uses_live_retiring_receive_probe() -> None:
     scheduler, _ = _make_v2_multimodal_scheduler(
         kv_capacity=0,
         max_num_tokens=10,
@@ -1658,7 +1661,7 @@ def test_default_wrapper_forwards_live_retiring_receive_probe_to_v2() -> None:
     inner.kv_cache_manager.kv_connector_manager = None
     inner.kv_cache_manager.has_pending_preemption.return_value = False
     probe = Mock(return_value=True)
-    scheduler.set_retiring_gen_receives_probe(probe)
+    scheduler_module.get_llm_scheduler(scheduler).set_retiring_gen_receives_probe(probe)
     request = _make_v2_request(1, 10)
 
     for _ in range(inner._DEADLOCK_STALL_ITERS + 1):
@@ -1677,7 +1680,7 @@ def test_default_wrapper_forwards_live_retiring_receive_probe_to_v2() -> None:
 def test_default_wrapper_accepts_async_transfer_manager_with_v1_scheduler() -> None:
     scheduler = _scheduler(max_batch_size=1, max_num_tokens=10)
     transfer_manager = Mock()
-    scheduler.set_async_transfer_manager(transfer_manager)
+    scheduler_module.get_llm_scheduler(scheduler).set_async_transfer_manager(transfer_manager)
     request = _make_v2_request(1, 10)
 
     assert scheduler.schedule_request([request], set()).context_requests == [request]
@@ -1685,7 +1688,7 @@ def test_default_wrapper_accepts_async_transfer_manager_with_v1_scheduler() -> N
 
 
 @pytest.mark.parametrize("scheduler_cls", [MultimodalScheduler, MultimodalEagerEncoderScheduler])
-def test_wrapper_forwards_async_transfer_manager_to_v2(scheduler_cls) -> None:
+def test_wrapped_v2_checks_inflight_transfers(scheduler_cls) -> None:
     scheduler, _ = _make_v2_multimodal_scheduler(
         kv_capacity=0,
         max_num_tokens=10,
@@ -1699,7 +1702,7 @@ def test_wrapper_forwards_async_transfer_manager_to_v2(scheduler_cls) -> None:
     inner.kv_cache_manager.has_pending_preemption.return_value = False
     transfer_manager = Mock()
     transfer_manager.has_any_inflight_requests.return_value = True
-    scheduler.set_async_transfer_manager(transfer_manager)
+    scheduler_module.get_llm_scheduler(scheduler).set_async_transfer_manager(transfer_manager)
     request = _make_v2_request(1, 10)
 
     # Finished sends still hold KV pages until they land, so this is not a stall.
@@ -1712,8 +1715,9 @@ def test_wrapper_forwards_async_transfer_manager_to_v2(scheduler_cls) -> None:
     assert inner._stalled_schedules == 1
 
 
-def test_wrapper_forwards_ctx_demote_threshold() -> None:
-    assert _scheduler(max_batch_size=1, max_num_tokens=10).ctx_demote_uncached_tokens == 0
+def test_wrapped_llm_scheduler_exposes_ctx_demote_threshold() -> None:
+    v1 = _scheduler(max_batch_size=1, max_num_tokens=10)
+    assert scheduler_module.get_llm_scheduler(v1).ctx_demote_uncached_tokens == 0
 
     scheduler, _ = _make_v2_multimodal_scheduler(
         kv_capacity=0,
@@ -1723,7 +1727,49 @@ def test_wrapper_forwards_ctx_demote_threshold() -> None:
     )
     scheduler.scheduler._ctx_demote_uncached_tokens = 7
     # PyExecutor reads this to decide whether the router publishes uncached-prefill estimates.
-    assert scheduler.ctx_demote_uncached_tokens == 7
+    assert scheduler_module.get_llm_scheduler(scheduler).ctx_demote_uncached_tokens == 7
+
+
+def test_wrapper_exposes_llm_scheduler_hooks() -> None:
+    wrapper, _ = _make_v2_multimodal_scheduler(
+        kv_capacity=0, max_num_tokens=10, encoder_max_num_tokens=4, encoder_batch_size=1
+    )
+    engine = Mock(spec=ModelEngine, spec_config=None)
+    engine.model = SimpleNamespace(
+        model=SimpleNamespace(decoder_replay_window=4, decoder_replay_split=1)
+    )
+    executor = SimpleNamespace(
+        model_engine=engine,
+        scheduler=wrapper,
+        enable_attention_dp=True,
+        kv_cache_transceiver=object(),
+        dist=Mapping(tp_size=2, world_size=2),
+    )
+
+    batcher = install_ctx_decoder_batch(executor)
+    assert batcher is not None
+    inner = wrapper.scheduler
+    for name in (
+        "chunking_enabled",
+        "chunking_policy",
+        "ctx_demote_uncached_tokens",
+        "max_context_length",
+        "max_num_tokens",
+        "plan_context_pass",
+        "release_context_admission",
+        "set_async_transfer_manager",
+        "set_ctx_decoder_hold",
+        "set_disagg_transfer_admission_controller",
+        "set_gen_paused_ids",
+        "set_remote_tail_phase",
+        "set_retiring_gen_receives_probe",
+        "set_transfer_held_requests",
+        "take_decision_counters",
+        "take_lost_kv_requests",
+    ):
+        assert getattr(batcher.scheduler, name) == getattr(inner, name)
+    assert wrapper.max_num_tokens == 4 and batcher.scheduler.max_num_tokens == 10
+    assert wrapper.max_batch_size == 1 and batcher.scheduler.max_num_requests == 8
 
 
 @pytest.mark.parametrize("scheduler_cls", [MultimodalScheduler, MultimodalEagerEncoderScheduler])

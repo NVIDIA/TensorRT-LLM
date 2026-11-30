@@ -524,6 +524,117 @@ def test_qwen3vl_breakable_inputs_text_clears_stale_visual_features(num_levels):
         )
 
 
+def _cpu_mrope_model(monkeypatch, owner, *, disable_fuse_rope=False):
+    from transformers import Qwen2_5_VLConfig
+
+    if owner is modeling_qwen2vl.Qwen2VLModelBase:
+        hf = Qwen2_5_VLConfig(architectures=["Qwen2_5_VLForConditionalGeneration"])
+    else:
+        hf = Qwen3VLConfig.from_dict(copy.deepcopy(QWEN3_VL_8B_CONFIG))
+        hf.vision_config.deepstack_visual_indexes = []
+    hf._attn_implementation = "eager"
+    config = ModelConfig(pretrained_config=hf, max_num_tokens=8)
+
+    # Exercise the real wrapper and engine setup with small, deterministic CPU weights.
+    def language_model(config):
+        llm = torch.nn.Embedding.from_pretrained(torch.ones(1, 2))
+        llm.config = config.pretrained_config
+        llm.infer_max_seq_len = lambda: 32
+        return llm
+
+    for factory in ("zeros", "empty"):
+        original = getattr(torch, factory)
+        monkeypatch.setattr(
+            torch, factory, lambda *args, op=original, **kw: op(*args, **(kw | {"device": "cpu"}))
+        )
+    module = modeling_qwen2vl if owner is modeling_qwen2vl.Qwen2VLModelBase else modeling_qwen3vl
+    monkeypatch.setattr(module, "_is_mm_disagg", lambda: True)
+    monkeypatch.setattr(module.AutoModelForCausalLM, "from_config", language_model)
+    monkeypatch.setattr(
+        owner,
+        "init_mrope_embedding",
+        lambda self, c: setattr(
+            self, "rotary_emb", SimpleNamespace(rotary_cos_sin=torch.zeros(1, 2))
+        ),
+    )
+    return owner(config, disable_fuse_rope=disable_fuse_rope)
+
+
+def _mrope_engine_on_cpu(monkeypatch, owner, overlap):
+    from tensorrt_llm._torch.pyexecutor import model_engine
+    from tensorrt_llm.llmapi.llm_args import (
+        GenPreemptionConfig,
+        KvCacheConfig,
+        SchedulerConfig,
+        TorchLlmArgs,
+    )
+
+    monkeypatch.setenv("TLLM_GEN_ADMISSION_TTFT_PERCENTILE", "90")
+    args = TorchLlmArgs(
+        model="dummy",
+        max_batch_size=8,
+        max_num_tokens=8,
+        disable_overlap_scheduler=not overlap,
+        disable_mm_encoder=True,
+        kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=True),
+        scheduler_config=SchedulerConfig(gen_preemption=GenPreemptionConfig(tpot_budget=0.25)),
+    )
+    monkeypatch.setattr(model_engine, "init_process_setup", lambda *args: None)
+    monkeypatch.setattr(model_engine, "create_input_processor", lambda *args, **kwargs: None)
+    for stage in ("_compile_model", "_init_execution_services"):
+        monkeypatch.setattr(model_engine.ModelEngine, stage, lambda *args: None)
+    model = _cpu_mrope_model(monkeypatch, owner)
+    return model_engine.ModelEngine(
+        model_path="dummy", llm_args=args, mapping=model.model_config.mapping, model=model
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "owner", [modeling_qwen2vl.Qwen2VLModelBase, modeling_qwen3vl.Qwen3VLModelBase]
+)
+@pytest.mark.parametrize("overlap,seats", [(False, 11), (True, 19)])
+def test_mrope_cache_covers_resident_and_dummy_slots(monkeypatch, owner, overlap, seats):
+    engine = _mrope_engine_on_cpu(monkeypatch, owner, overlap)
+    cache = engine.model.mrope_position_deltas_cache
+    cache.index_fill_(0, torch.arange(seats), 7)
+    assert cache.shape == (engine.max_num_seq_slots + 1,) == (seats + 1,)
+    assert cache[seats].item() == 0
+
+
+@pytest.mark.cpu_only
+def test_standalone_mrope_cache_follows_model_device(monkeypatch):
+    owner = modeling_qwen3vl.Qwen3VLModelBase
+    model = _cpu_mrope_model(monkeypatch, owner)
+    cache = model.mrope_position_deltas_cache
+    assert cache is model.mrope_position_deltas_cache
+    assert cache.shape == (model.model_config.max_num_tokens + 1,)
+    assert cache.device.type == "cpu"
+    model.to_empty(device="meta")
+    assert model.mrope_position_deltas_cache.device.type == "meta"
+    unfused = _cpu_mrope_model(monkeypatch, owner, disable_fuse_rope=True)
+    assert not hasattr(unfused, "mrope_position_deltas_cache")
+
+
+@pytest.mark.cpu_only
+def test_mrope_engine_seat_count_preserves_weight_manifest(monkeypatch):
+    from tensorrt_llm._torch.weight_sharing.weight_manifest import (
+        build_weight_manifest,
+        compare_weight_manifests,
+    )
+
+    owner = modeling_qwen3vl.Qwen3VLModelBase
+    first, second = (_mrope_engine_on_cpu(monkeypatch, owner, overlap) for overlap in (False, True))
+    assert first.max_num_seq_slots != second.max_num_seq_slots
+    first.model.mrope_position_deltas_cache[0] = 7
+    baseline = build_weight_manifest(first.model)
+    actual = build_weight_manifest(second.model)
+    assert "llm.weight" in baseline.entries_by_fqn()
+    assert "mrope_position_deltas_cache" not in baseline.entries_by_fqn()
+    diff = compare_weight_manifests(baseline, actual)
+    assert diff.is_empty, diff.describe("first", "second")
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("owner_cls", [Qwen2_5_VLModel, Qwen3VLModel])
 @pytest.mark.parametrize("num_generations", [0, 1, 3])

@@ -649,6 +649,7 @@ def _decoder_runner(
         batch_size=2,
         max_beam_width=1,
         max_num_tokens=2,
+        num_seq_slots=2,
         use_mrope=False,
         spec_config=None,
         enable_attention_dp=False,

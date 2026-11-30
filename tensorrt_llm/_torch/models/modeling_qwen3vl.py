@@ -83,6 +83,7 @@ from .modeling_qwen2vl import (
     _qwen_vision_batch,
     _qwen_vision_groups,
     _qwen_vision_item_partitions,
+    _QwenVLMropeCacheMixin,
 )
 from .modeling_utils import (
     ModelConfig,
@@ -1638,7 +1639,7 @@ class Qwen3VisionModelBase(nn.Module):
         return [encode_multimodal_by_groups(self.mm_encoder_groups, multimodal_params, self)]
 
 
-class Qwen3VLModelBase(MultimodalModelMixin, PreTrainedModel):
+class Qwen3VLModelBase(_QwenVLMropeCacheMixin, MultimodalModelMixin, PreTrainedModel):
     # mRoPE positions of prompt-embedding rows are text positions.
     supports_prompt_embeds = True
 
@@ -1748,17 +1749,6 @@ class Qwen3VLModelBase(MultimodalModelMixin, PreTrainedModel):
         super().__init__(config)
         if not disable_fuse_rope:
             self.init_mrope_embedding(model_config)
-            # Extra slot is reserved for CUDA graph / warmup dummy requests.
-            max_mrope_delta_slots = model_config.max_num_tokens * model_config.mapping.pp_size + 1
-            self.register_buffer(
-                "mrope_position_deltas_cache",
-                torch.zeros(
-                    max_mrope_delta_slots,
-                    dtype=torch.int32,
-                    device="cuda",
-                ),
-                persistent=False,
-            )
             rotary_dim = self.rotary_emb.rotary_cos_sin.shape[-1]
             # Zero-filled so that every rank and role starts from identical
             # buffer bytes; weight manifests and staged-receiver checks hash
