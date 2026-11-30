@@ -939,22 +939,38 @@ def _layer_major_coalescing_group(layer_id: int, role_idx: int) -> int:
     return 1 << 20 | (int(layer_id) << 4) | role_idx
 
 
+# Lane offsets per manager, valid while its page-index binding version holds.
+_LANE_OFFSET_CACHE: Dict[int, Dict[Any, int]] = {}
+
+
 def layer_major_lane_offset(impl: KVCacheManagerPy, layer_id, role) -> int:
     """Offset of a buffer's lane: its page index is the group slot id plus this.
 
     Pool 0 of a group uses the group's ids (offset 0). A bound pool's bindings must be in order
     (``local = slot + offset`` for every bound slot); anything else is not a lane layout.
     """
+    version = impl.get_page_index_binding_version()
+    cache = _LANE_OFFSET_CACHE.setdefault(id(impl), {})
+    if cache.get("version") != version:
+        cache.clear()
+        cache["version"] = version
+    key = (int(layer_id), str(role))
+    if key in cache:
+        return cache[key]
     bindings = impl.get_page_index_bindings(layer_id, role)
     if bindings is None:
+        cache[key] = 0
         return 0
-    offsets = {local - slot for slot, local in enumerate(bindings) if local >= 0}
-    if len(offsets) != 1:
+    local = np.asarray(bindings, dtype=np.int64)
+    bound = np.flatnonzero(local >= 0)
+    offsets = np.unique(local[bound] - bound)
+    if offsets.size != 1:
         raise RuntimeError(
             f"layer-major KV layout: layer {int(layer_id)} role {role} is not an in-order lane "
-            f"({len(offsets)} distinct binding offsets)"
+            f"({offsets.size} distinct binding offsets)"
         )
-    return offsets.pop()
+    cache[key] = int(offsets[0])
+    return cache[key]
 
 
 def bound_pool_ids(impl: KVCacheManagerPy) -> List[Tuple[int, int]]:

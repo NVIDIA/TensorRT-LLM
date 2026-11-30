@@ -511,6 +511,8 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         }
     }
 
+    // Before the byte weights below: an arena group is one range, which slotsToBytes rounds as a whole.
+    mGpuArena = config.gpuArena;
     // Derive hot-tier lifecycle byte weights. Cold initialization preserves the slot-count proportions implied by
     // those weights while accounting for the cold representation's page sizes.
     TypedVec<LifeCycleId, float> lifeCycleRatio;
@@ -571,8 +573,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     // bounds the slot counts and each sparse pool's address-space reservation alike.
     mHostSparsePoolQuota = config.hostSparsePoolQuota.has_value() ? *config.hostSparsePoolQuota
                                                                   : defaultHostSparsePoolQuota(config.cacheTiers);
-    // From the descriptors: the level's storage does not exist yet.
-    mGpuArena = config.gpuArena;
+    // From the descriptors: the level's storage does not exist yet. (mGpuArena is set above, before the weights.)
     mDropUnreferencedOnRebalance = config.dropUnreferencedOnRebalance;
     mInPlaceRelocation = config.inPlaceRelocation;
     // An arena is one contiguous device range whose pool windows move; locality domains instead back each
@@ -4456,12 +4457,25 @@ TypedVec<LifeCycleId, size_t> StorageManager::slotsToBytes(TypedVec<LifeCycleId,
         auto const poolGroup = getPoolGroupIndex(kHotLevel, lifeCycle);
         auto const& sparse = sparsePools.at(poolGroup);
         auto const& sizes = slotSize(kHotLevel, poolGroup);
+        // Each pool of a VMM group is its own allocation, rounded on its own. An arena group's device pools share
+        // one range, so they round once: per pool, a group of many small pools (one per buffer, CoReba doc 44)
+        // would weigh by its pool count rather than its bytes.
+        size_t arenaDeviceBytes = 0;
         for (PoolIndex pool{0}; pool < sizes.size(); ++pool)
         {
             auto const medium
                 = std::ranges::find(sparse, pool) == sparse.end() ? CacheTier::GPU_MEM : CacheTier::HOST_MEM;
-            numBytes[lifeCycle] += roundUp(
-                slotCountToSizeT(numSlots[lifeCycle]) * sizes[pool], hotPoolSizeGranularity(medium, deviceGranularity));
+            size_t const bytes = slotCountToSizeT(numSlots[lifeCycle]) * sizes[pool];
+            if (mGpuArena && medium == CacheTier::GPU_MEM)
+            {
+                arenaDeviceBytes += bytes;
+                continue;
+            }
+            numBytes[lifeCycle] += roundUp(bytes, hotPoolSizeGranularity(medium, deviceGranularity));
+        }
+        if (arenaDeviceBytes > 0)
+        {
+            numBytes[lifeCycle] += roundUp(arenaDeviceBytes, hotPoolSizeGranularity(CacheTier::GPU_MEM, deviceGranularity));
         }
     }
     return numBytes;
