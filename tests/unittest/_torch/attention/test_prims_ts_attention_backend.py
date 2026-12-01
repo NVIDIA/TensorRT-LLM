@@ -2080,10 +2080,10 @@ def test_prims_ts_cache_free_fp8_recipes(
     covering both float/tensor and tensor/tensor global-scale combinations.
     """
     from tensorrt_llm._torch.attention.backends.prims_ts.context import BatchPrefillTSWrapper
-    from tensorrt_llm.visual_gen.args import QuantAttentionConfig, VCAttentionConfig
+    from tensorrt_llm.visual_gen.args import QuantAttentionConfig, VCQuantAttentionConfig
 
     recipe = (
-        VCAttentionConfig(qk_dtype=qk_dtype, v_dtype=v_dtype, repair_budget=vc_repair_budget)
+        VCQuantAttentionConfig(qk_dtype=qk_dtype, v_dtype=v_dtype, repair_budget=vc_repair_budget)
         if vc_attention
         else QuantAttentionConfig(qk_dtype=qk_dtype, v_dtype=v_dtype)
     )
