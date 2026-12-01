@@ -5275,7 +5275,13 @@ class OpenAIServer(_VideoRoutesMixin):
                 path_error = self._reject_disabled_path(request.response_format)
                 if path_error is not None:
                     return path_error
-                params = await self._parse_visual_gen_params(request)
+                if request_reads_files(request):
+                    params = await self._parse_visual_gen_params(request)
+                else:
+                    # Off the event loop: decoding and validating multi-MB inline
+                    # references (base64, PIL header checks) is blocking work.
+                    params = await asyncio.to_thread(parse_visual_gen_params,
+                                                     request, self.generator)
                 logger.info(
                     f"Editing image: {image_id} with params: {_params_for_log(params)} and prompt: {request.prompt}"
                 )

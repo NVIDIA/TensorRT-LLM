@@ -387,7 +387,24 @@ def _b64(key: str, value: str) -> bytes:
 
 # Below this many encoded characters the CPU decode is already cheap.
 _B64_GPU_MIN_CHARS = 1 << 20
-_b64_gpu_luts: Dict[Any, Any] = {}
+# Per-device (lookup table, side stream) of the GPU decode.
+_b64_gpu_state: Dict[Any, Any] = {}
+
+
+def _b64_gpu_resources(torch, dev):
+    state = _b64_gpu_state.get(dev)
+    if state is None:
+        # A pool stream is created non-blocking, so the decode never waits behind
+        # (or orders) work that this process queued on the legacy default stream.
+        stream = torch.cuda.Stream(device=dev)
+        table = torch.full((256,), -1, dtype=torch.int32)
+        table[torch.frombuffer(bytearray(_B64_ALPHABET), dtype=torch.uint8).long()] = torch.arange(
+            64, dtype=torch.int32
+        )
+        with torch.cuda.stream(stream):
+            lut = table.to(dev)
+        state = _b64_gpu_state[dev] = (lut, stream)
+    return state
 
 
 def _b64decode_canonical_gpu(payload: str) -> Optional[bytes]:
@@ -403,44 +420,47 @@ def _b64decode_canonical_gpu(payload: str) -> Optional[bytes]:
     The GPU path runs only when this process has already initialized CUDA
     (``torch.cuda.is_initialized()``); it never creates a CUDA context, so an
     API-server process that has not touched the GPU always decodes on the CPU.
+    Its kernels and its two host syncs run on a dedicated non-blocking stream,
+    so they wait only for this decode, never for other GPU work of the process.
+    A CUDA out-of-memory falls back to the CPU decode; any other error (a CUDA
+    fault in particular) propagates: it is not an input problem and must not be
+    hidden behind a silent CPU fallback.
     """
     n = len(payload)
     if n < _B64_GPU_MIN_CHARS or n % 4 or not payload.isascii():
         return None
     try:
         import torch
-
-        if not torch.cuda.is_initialized():
-            return None
-        raw = payload.encode("ascii")
-        pad = 2 if raw.endswith(b"==") else (1 if raw.endswith(b"=") else 0)
-        dev = torch.device("cuda", torch.cuda.current_device())
-        lut = _b64_gpu_luts.get(dev)
-        if lut is None:
-            table = torch.full((256,), -1, dtype=torch.int32)
-            table[torch.frombuffer(bytearray(_B64_ALPHABET), dtype=torch.uint8).long()] = (
-                torch.arange(64, dtype=torch.int32)
-            )
-            lut = _b64_gpu_luts[dev] = table.to(dev)
-        chars = torch.frombuffer(raw, dtype=torch.uint8).to(dev)
-        vals = lut[chars.long()]
-        if pad:
-            vals[n - pad :] = 0
-        q = vals.view(-1, 4)
-        # Any non-alphabet character (an '=' anywhere but the tail included).
-        bad = (vals < 0).any()
-        last = q[-1]
-        if pad == 1:
-            bad = bad | ((last[2] & 0x3) != 0)
-        elif pad == 2:
-            bad = bad | ((last[1] & 0xF) != 0)
-        w = (q[:, 0] << 18) | (q[:, 1] << 12) | (q[:, 2] << 6) | q[:, 3]
-        out = torch.stack(((w >> 16) & 0xFF, (w >> 8) & 0xFF, w & 0xFF), dim=1).to(torch.uint8)
-        out = out.view(-1)[: (n // 4) * 3 - pad]
-        if bool(bad.item()):
-            return None
-        return out.cpu().numpy().tobytes()
-    except Exception:
+    except ImportError:
+        return None
+    if not torch.cuda.is_initialized():
+        return None
+    raw = payload.encode("ascii")
+    pad = 2 if raw.endswith(b"==") else (1 if raw.endswith(b"=") else 0)
+    dev = torch.device("cuda", torch.cuda.current_device())
+    try:
+        lut, stream = _b64_gpu_resources(torch, dev)
+        with torch.cuda.stream(stream):
+            chars = torch.frombuffer(raw, dtype=torch.uint8).to(dev)
+            vals = lut[chars.long()]
+            if pad:
+                vals[n - pad :] = 0
+            q = vals.view(-1, 4)
+            # Any non-alphabet character (an '=' anywhere but the tail included).
+            bad = (vals < 0).any()
+            last = q[-1]
+            if pad == 1:
+                bad = bad | ((last[2] & 0x3) != 0)
+            elif pad == 2:
+                bad = bad | ((last[1] & 0xF) != 0)
+            w = (q[:, 0] << 18) | (q[:, 1] << 12) | (q[:, 2] << 6) | q[:, 3]
+            out = torch.stack(((w >> 16) & 0xFF, (w >> 8) & 0xFF, w & 0xFF), dim=1)
+            out = out.to(torch.uint8).view(-1)[: (n // 4) * 3 - pad]
+            if bool(bad.item()):
+                return None
+            return out.cpu().numpy().tobytes()
+    except torch.cuda.OutOfMemoryError:
+        logger.warning("GPU base64 decode ran out of memory; decoding on the CPU")
         return None
 
 

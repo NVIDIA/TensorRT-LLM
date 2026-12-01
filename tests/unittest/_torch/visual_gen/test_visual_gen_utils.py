@@ -734,6 +734,57 @@ class TestBase64MediaDecode:
             assert visual_gen_utils._b64decode_canonical_gpu(value) is None
         assert visual_gen_utils._b64decode_canonical_gpu(payload[:64]) is None  # below threshold
 
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+    def test_gpu_decode_does_not_wait_for_other_gpu_work(self):
+        """The decode syncs only its own stream: work this process queued on the
+        default stream (e.g. an in-process worker) must not block it."""
+        torch.cuda.init()
+        payload = self._payload(0)
+        assert visual_gen_utils._b64decode_canonical_gpu(payload) is not None  # set up
+        torch.cuda.synchronize()
+        # Calibrate a default-stream spin of about 2 s.
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        start.record()
+        torch.cuda._sleep(10_000_000)
+        end.record()
+        end.synchronize()
+        cycles = int(10_000_000 * 2000 / max(start.elapsed_time(end), 1e-3))
+        torch.cuda._sleep(cycles)
+        decoded = visual_gen_utils._b64decode_canonical_gpu(payload)
+        busy = not torch.cuda.current_stream().query()
+        torch.cuda.synchronize()
+        assert decoded == base64.b64decode(payload, validate=True)
+        assert busy, "the decode waited for the default stream"
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+    def test_gpu_decode_falls_back_only_on_out_of_memory(self, monkeypatch):
+        """An OOM takes the CPU decode; any other failure (a CUDA fault) propagates
+        instead of being hidden behind a silent fallback."""
+        torch.cuda.init()
+        payload = self._payload(0)
+        visual_gen_utils._b64decode_canonical_gpu(payload)  # set up the device state
+
+        def fail(error):
+            def resources(torch_module, dev):
+                raise error
+
+            return resources
+
+        monkeypatch.setattr(
+            visual_gen_utils, "_b64_gpu_resources", fail(torch.cuda.OutOfMemoryError("oom"))
+        )
+        assert visual_gen_utils._b64decode_canonical_gpu(payload) is None
+        assert visual_gen_utils._decode_base64_media(payload) == base64.b64decode(payload)
+
+        monkeypatch.setattr(
+            visual_gen_utils,
+            "_b64_gpu_resources",
+            fail(RuntimeError("CUDA error: an illegal memory access was encountered")),
+        )
+        with pytest.raises(RuntimeError, match="illegal memory access"):
+            visual_gen_utils._decode_base64_media(payload)
+
+
 class TestPrepareReferenceSlots:
     """The engine choke point: every declared form resolves to raw bytes."""
 
