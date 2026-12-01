@@ -249,9 +249,11 @@ def mamba_params_from_recurrent_state_spec(
 ) -> MambaKVCacheParams:
     """Return the Mamba-style cache parameters of a declaration.
 
-    The inverse of :func:`recurrent_state_spec_from_mamba_params`: it accepts the convolution and
-    SSM planes that function declares, in either section order, and no others. The cache managers
-    take one geometry for all recurrent layers, so these layers must declare the same two planes.
+    The inverse of :func:`recurrent_state_spec_from_mamba_params`: it validates and converts the
+    convolution and SSM planes that function declares, in either section order, and leaves any
+    family-specific planes (such as Qwen4Exp's PLE planes) out of :class:`MambaKVCacheParams`. The
+    cache managers take one geometry for all recurrent layers, so these layers must declare the
+    same two base planes.
 
     Args:
         spec: Declaration of the target-model layers.
