@@ -1949,6 +1949,18 @@ def _settle_context_cursor(req: LlmRequest, reuse: int, tokens_per_block: int) -
     req.context_chunk_size = req.context_remaining_length
 
 
+def _requests_prompt_logprobs(req: LlmRequest) -> bool:
+    """Whether ``req`` requests prompt logprobs (requiring full prompt forward).
+
+    Accepts non-negative ``int`` values (including ``bool``, which
+    ``SamplingParams`` and ``context_logits_plan`` also accept as enabled)
+    while ignoring ``None``, negative sentinels, and unset test ``Mock``
+    attributes.
+    """
+    prompt_logprobs = getattr(req, "py_prompt_logprobs", None)
+    return isinstance(prompt_logprobs, int) and prompt_logprobs >= 0
+
+
 def _spec_recompute_claim_limit(
     req: LlmRequest,
     *,
@@ -7490,8 +7502,9 @@ class KVCacheManagerV2(BaseResourceManager):
         capped rather than the cursor rewound afterwards: a capped claim is a
         shorter match, so the core materializes every page the recompute needs
         (SWA life cycles onboard only the sink and live-window pages at the
-        matched endpoint). The tail check runs first: partially constructed
-        managers carry only the class-level zero tail.
+        matched endpoint). The spec-tail check short-circuits before reading
+        any other manager fields so partially constructed managers carrying
+        only the class-level zero tail still work.
 
         A context-only (disaggregated) request is not capped for the spec
         recompute tail unless the drafter's layers share this manager: only
@@ -7499,12 +7512,7 @@ class KVCacheManagerV2(BaseResourceManager):
         generation worker's drafter starts from an empty context whatever the
         context server recomputes.
         """
-        prompt_logprobs = getattr(req, "py_prompt_logprobs", None)
-        if (
-            isinstance(prompt_logprobs, int)
-            and not isinstance(prompt_logprobs, bool)
-            and getattr(req, "is_dummy", False) is not True
-        ):
+        if _requests_prompt_logprobs(req) and getattr(req, "is_dummy", False) is not True:
             return 0
         if not self._spec_recompute_tail:
             return None
@@ -8164,8 +8172,7 @@ class KVCacheManagerV2(BaseResourceManager):
             # The connector API rejects these outright; a disagg generation
             # server gets its prompt KV from the context worker.
             return False
-        prompt_logprobs = getattr(req, "py_prompt_logprobs", None)
-        if isinstance(prompt_logprobs, int) and not isinstance(prompt_logprobs, bool):
+        if _requests_prompt_logprobs(req):
             # A request asking for prompt logprobs must run the full prompt
             # forward rather than skipping over a connector-served prefix.
             return False

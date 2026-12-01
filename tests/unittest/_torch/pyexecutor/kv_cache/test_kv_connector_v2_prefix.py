@@ -735,6 +735,8 @@ class TestExclusions:
             ("is_disagg_generation_init_state", True),
             ("py_prompt_logprobs", 0),
             ("py_prompt_logprobs", 2),
+            ("py_prompt_logprobs", True),
+            ("py_prompt_logprobs", False),
         ],
     )
     def test_request_kinds_that_are_never_asked(self, attribute, excluded):
@@ -748,15 +750,18 @@ class TestExclusions:
         assert connector.queries == []
         assert connector.commits == []
 
-    def test_context_logits_without_prompt_logprobs_may_still_use_connector_prefix(self):
+    @pytest.mark.parametrize("prompt_logprobs", [None, -1])
+    def test_context_logits_without_prompt_logprobs_may_still_use_connector_prefix(
+        self, prompt_logprobs
+    ):
         connector = FakeConnectorManager(num_matched=64)
         manager = make_manager(connector)
         req = FakeRequest()
         req.py_return_context_logits = True
-        req.py_prompt_logprobs = None
+        req.py_prompt_logprobs = prompt_logprobs
 
         assert serve(manager, req, FakeKvCache(committed=0, capacity=PROMPT_LEN))
-        assert connector.queries == [(0,)]
+        assert connector.queries == [(0, 0)]
         assert req.context_current_position == 64
 
     def test_no_connector_is_a_no_op(self):
