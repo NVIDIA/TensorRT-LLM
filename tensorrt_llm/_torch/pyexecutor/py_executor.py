@@ -798,6 +798,8 @@ class PyExecutor:
     # None without disaggregated serving; on the class for instances built
     # without running __init__.
     kv_cache_transceiver: Optional[KvCacheTransceiver] = None
+    # Set under PP with block reuse and a transceiver; on the class likewise.
+    _disagg_pp_termination_handler: Optional[DisaggPPTerminationHandler] = None
     # Whether the model forward runs under torch.compile; read once at construction.
     _uses_torch_compile = False
     # TLLM_BENCHMARK_REQ_QUEUES_SIZE schedule state; see _configure_benchmark_req_queues_size.
@@ -8370,7 +8372,8 @@ class PyExecutor:
         return time.monotonic() < self._disagg_rebalance_retry_at
 
     def _rebalance_kv_pools_now(self) -> None:
-        """Suspend every active request, ``adjust()``, resume.
+        """Suspend every active request (and every request still waiting for
+        PP-synchronized termination), ``adjust()``, resume.
 
         The caller guarantees quiescence -- no forward may be in flight and
         no _KVCache may be mid-update -- because ``adjust()`` moves pages
@@ -8382,7 +8385,14 @@ class PyExecutor:
             mgr.flush_deferred_closes()
 
         paused: List[LlmRequest] = []
-        for req in self.active_requests:
+        # Under PP with block reuse, a finished disagg context request waits in
+        # the termination handler, outside active_requests, with its cache still
+        # active until every PP rank agrees to free it; adjust() needs every
+        # cache suspended.
+        handler = self._disagg_pp_termination_handler
+        pending_termination = (handler.pending_requests()
+                               if handler is not None else [])
+        for req in itertools.chain(self.active_requests, pending_termination):
             if mgr.is_request_active(req.py_request_id):
                 mgr.suspend_request(req)
                 paused.append(req)
