@@ -654,9 +654,11 @@ def test_nccl_profiler_build_contract(llm_root: str,
     if os.path.exists(report_path):
         os.remove(report_path)
     test_root = os.path.join(llm_root, "tests", "unittest")
+    eager_p2p = "test_nccl_owner_boundaries[point-to-point-2]"
+    nccl = os.path.join(test_root, "_torch", "distributed",
+                        "test_nccl_profiler.py")
     contracts = [
-        os.path.join(test_root, "_torch", "distributed",
-                     "test_nccl_profiler.py"),
+        nccl if enabled else f"{nccl}::{eager_p2p}",
         os.path.join(test_root, "bindings", "test_nanobind_profiler.py"),
     ]
     launcher = (
@@ -694,16 +696,17 @@ def test_nccl_profiler_build_contract(llm_root: str,
         f"test_nanobind_results_errors_and_selection[{selector}]"
         for selector in ("None", "nanobind", "none", "mpi")
     }, "Binding profiler must run all four batched selector cases"
-    p2p_cases = [
-        case for case in cases if case.get("name", "").startswith(
-            "test_nccl_owner_boundaries[point-to-point")
+    owner_cases = [
+        case.get("name", "") for case in cases
+        if case.get("name", "").startswith("test_nccl_owner_boundaries[")
     ]
-    assert len(
-        p2p_cases) == 2, "NCCL profiler must run eager and captured P2P cases"
-    assert any(
-        case.get("name", "").startswith(
-            "test_nccl_owner_boundaries[process-group") for case in
-        cases), "NCCL profiler must run the ProcessGroup ownership case"
+    expected_owners = [eager_p2p]
+    if enabled:
+        expected_owners.extend([
+            "test_nccl_owner_boundaries[point-to-point-capture-2]",
+            "test_nccl_owner_boundaries[process-group-2]",
+        ])
+    assert sorted(owner_cases) == sorted(expected_owners), owner_cases
     for case_result in cases:
         for status in ("skipped", "failure", "error"):
             assert case_result.find(status) is None, (
