@@ -1989,6 +1989,8 @@ def qsa_index_topk_hybrid_cute(
         return
     max_blocks = block_table.shape[1] * tokens_per_block // compress_ratio
     width = max_blocks if live_cols is None or live_cols <= 0 else min(max_blocks, int(live_cols))
+    if chunk_tiles == 16 and width <= 8192:
+        chunk_tiles = 4
     s_stride = ((width + 3) // 4) * 4
     nch = max(1, -(-width // (BM * chunk_tiles)))
     gcols = nch * BM
