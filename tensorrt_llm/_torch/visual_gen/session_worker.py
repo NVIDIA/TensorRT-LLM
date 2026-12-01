@@ -19,7 +19,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed.constants import default_pg_timeout
 
-from tensorrt_llm._torch.visual_gen.pipeline import AdvanceResult
+from tensorrt_llm._torch.visual_gen.pipeline import AdvanceResult, SessionCapabilities
 from tensorrt_llm._torch.visual_gen.session_protocol import (
     AdmissionFailure,
     ControlType,
@@ -31,7 +31,12 @@ from tensorrt_llm._torch.visual_gen.session_protocol import (
     SessionSubmit,
 )
 from tensorrt_llm._torch.visual_gen.session_state import SessionState
-from tensorrt_llm._torch.visual_gen.slot_pool import DeliverySlot, SlotPool
+from tensorrt_llm._torch.visual_gen.slot_pool import (
+    DeliverySlot,
+    SlotPool,
+    make_return_events,
+    needs_return_events,
+)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.session_errors import SessionEnded, SessionQueueFull
 
@@ -77,10 +82,28 @@ class SessionWorker:
         # The process group of the session steps' status all-reduce; made at the
         # first session, so no collective a pipeline runs can pair up with it.
         self._status_group = None
+        # The per-slot events of device-placed delivery slots, made at the first
+        # session that needs them and kept for the life of this worker: a
+        # client may still record one after its session's pool is gone.
+        self._return_events: List[torch.cuda.Event] = []
 
     def _session_slot_count(self) -> int:
         cfg = self.executor.session_config
         return int(getattr(cfg, "delivery_slots", 2)) if cfg is not None else 2
+
+    def _session_return_events(
+        self, caps: SessionCapabilities, num_slots: int, device: torch.device
+    ) -> Optional[List[torch.cuda.Event]]:
+        """This worker's events for a pool of ``num_slots`` slots; ``None`` when
+        the session has no device-placed stream."""
+        if not needs_return_events(caps, device):
+            return None
+        missing = num_slots - len(self._return_events)
+        if missing > 0:
+            self._return_events += make_return_events(
+                missing, device, local=self.executor.in_client_process
+            )
+        return self._return_events
 
     def _session_idle_timeout(self) -> Optional[float]:
         cfg = self.executor.session_config
@@ -304,8 +327,13 @@ class SessionWorker:
                 if torch.cuda.is_available()
                 else torch.device("cpu")
             )
+            num_slots = self._session_slot_count()
             pool = SlotPool(
-                caps, self._session_slot_count(), device, local=self.executor.in_client_process
+                caps,
+                num_slots,
+                device,
+                local=self.executor.in_client_process,
+                return_events=self._session_return_events(caps, num_slots, device),
             )
             logger.info(
                 f"Worker {self.executor.device_id}: session {session_id} slot pool: "

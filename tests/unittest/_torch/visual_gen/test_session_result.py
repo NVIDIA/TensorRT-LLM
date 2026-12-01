@@ -14,17 +14,28 @@
 # limitations under the License.
 """Device-placed media of a session: the caller's queued reads against slot reuse."""
 
+import gc
 import multiprocessing
+import threading
 from types import SimpleNamespace
 
 import pytest
 import torch
-from test_session_executor import CountingPipeline, Harness, _wait_until
+from test_session_executor import CountingPipeline, Harness, _make_executor, _wait_until
 
+from tensorrt_llm._torch.shared_tensor.shared_tensor import _LocalTensorStore
+from tensorrt_llm._torch.visual_gen import executor as executor_module
+from tensorrt_llm._torch.visual_gen import slot_pool as slot_pool_module
+from tensorrt_llm._torch.visual_gen.executor import DiffusionRequest
 from tensorrt_llm._torch.visual_gen.pipeline import (
     AdvanceResult,
     SessionCapabilities,
     SessionStreamSpec,
+)
+from tensorrt_llm._torch.visual_gen.session_protocol import (
+    SessionClosed,
+    SessionOpened,
+    SessionResultMessage,
 )
 from tensorrt_llm._torch.visual_gen.slot_pool import (
     SlotPool,
@@ -32,6 +43,7 @@ from tensorrt_llm._torch.visual_gen.slot_pool import (
     map_slots,
     open_return_events,
 )
+from tensorrt_llm.visual_gen.session import VisualGenSession
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="device media needs CUDA")
 
@@ -214,6 +226,90 @@ def test_pool_in_another_process_waits_for_the_reads_recorded_on_its_slot():
         if owner.is_alive():
             owner.kill()
             owner.join()
+
+
+def test_slot_pool_whose_events_fail_releases_what_it_exported(monkeypatch):
+    def refuse(*args, **kwargs):
+        raise RuntimeError("no event")
+
+    monkeypatch.setattr(torch.cuda, "Event", refuse)
+    before = set(_LocalTensorStore._store)
+    with pytest.raises(RuntimeError, match="no event"):
+        SlotPool(_device_caps(), 2, torch.device("cuda:0"), local=True)
+    assert set(_LocalTensorStore._store) == before
+
+
+class EndsAtOpen(CountingPipeline):
+    """Device-placed and declared with no advance: the session is over at open."""
+
+    def __init__(self):
+        super().__init__(queued=False, initial=False, length=0)
+
+    def session_capabilities(self, req):
+        return _device_caps().model_copy(update={"length": 0})
+
+
+def test_session_over_before_the_client_saw_it_open_still_opens_and_ends():
+    """The worker has ended the session and dropped its pool before the client
+    reads any of its replies; the open still succeeds and yields the terminal."""
+    with Harness(EndsAtOpen(), SimpleNamespace(delivery_slots=1, idle_timeout=None)) as h:
+        served = threading.Event()
+        serve = h.executor.session_worker.serve
+
+        def serve_then_signal(req):
+            try:
+                return serve(req)
+            finally:
+                served.set()
+
+        h.executor.session_worker.serve = serve_then_signal
+        h.hold(SessionOpened, SessionResultMessage, SessionClosed)
+        request = DiffusionRequest(request_id=1, prompt=["p"], params=SimpleNamespace())
+        channel = h.client.open_session(request)
+        assert served.wait(60), "the worker did not finish the session"
+        gc.collect()
+        h.release()
+        channel.wait_open(timeout=10)
+        session = VisualGenSession(h.client, channel)
+        terminal = next(session.results())
+        assert terminal.done and terminal.error is None
+        session.close()
+    assert slot_pool_module._local_return_events == {}
+
+
+def test_worker_keeps_one_set_of_return_events_for_all_its_sessions():
+    """The events outlive each session's pool, so a client that records one
+    after its session ended records an event that still exists."""
+    worker = _make_executor(DeviceMediaPipeline(), in_client_process=False).session_worker
+    device = torch.device("cuda:0")
+    caps = _device_caps()
+    first = SlotPool(caps, 1, device, return_events=worker._session_return_events(caps, 1, device))
+    second = SlotPool(caps, 2, device, return_events=worker._session_return_events(caps, 2, device))
+    try:
+        assert len(worker._return_events) == 2
+        assert first._return_events[0] is worker._return_events[0]
+        assert second._return_events == worker._return_events
+        host_caps = CountingPipeline().session_capabilities(None)
+        assert worker._session_return_events(host_caps, 2, device) is None
+    finally:
+        first.release_handles()
+        second.release_handles()
+
+
+def test_slots_that_fail_to_map_leave_no_return_events_registered(monkeypatch):
+    pipe = DeviceMediaPipeline()
+    real = executor_module.map_slots
+
+    def map_then_fail(handles):
+        real(handles)
+        raise OSError("no map")
+
+    with Harness(pipe, SimpleNamespace(delivery_slots=1, idle_timeout=None)) as h:
+        monkeypatch.setattr(executor_module, "map_slots", map_then_fail)
+        with pytest.raises(RuntimeError, match="cannot map the delivery slots"):
+            h.open()
+        _wait_until(lambda: pipe.closed == 1, what="the worker to close the unusable session")
+    assert slot_pool_module._local_return_events == {}
 
 
 def test_failed_host_registration_leaves_no_error_for_the_next_kernel():

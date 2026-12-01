@@ -131,36 +131,36 @@ class SlotPool:
         device: torch.device,
         *,
         local: bool = False,
+        return_events: Optional[List[torch.cuda.Event]] = None,
     ) -> None:
         if num_slots < 1:
             raise ValueError("a session needs at least one delivery slot")
         self._slots: List[DeliverySlot] = []
+        self._device = device
+        self._local = local
+        # One event per slot when a stream lives in device memory. The client
+        # records a slot's event on its stream as it returns the slot, and the
+        # worker's stream waits on that event before the slot is written again:
+        # CUDA orders work within one stream of one process only. Host-placed
+        # streams need none, the client reads its mapping of them synchronously.
+        # ``return_events`` are events that outlive this pool, at least one per
+        # slot; without them the pool creates its own.
+        self._return_events: List[torch.cuda.Event] = []
         try:
             for _ in range(num_slots):
                 slot: DeliverySlot = {}
                 self._slots.append(slot)
                 for spec in capabilities.streams:
                     slot[spec.name] = _stream_buffer(spec, device, local=local)
+            if needs_return_events(capabilities, device):
+                if return_events is None:
+                    return_events = make_return_events(num_slots, device, local=local)
+                self._return_events = return_events[:num_slots]
         except BaseException:
             self.release_handles()
             raise
         # Indices of the slots nobody holds, oldest return first.
         self._free: Deque[int] = deque(range(num_slots))
-        # One event per slot when a stream lives in device memory. The client
-        # records a slot's event on its stream as it returns the slot, and the
-        # worker's stream waits on that event before the slot is written again:
-        # CUDA orders work within one stream of one process only. Host-placed
-        # streams need none, the client reads its mapping of them synchronously.
-        self._device = device
-        self._local = local
-        self._return_events: List[torch.cuda.Event] = []
-        on_device = any(spec.placement == "device" for spec in capabilities.streams)
-        if device.type == "cuda" and on_device:
-            with torch.cuda.device(device):
-                for _ in range(num_slots):
-                    event = torch.cuda.Event(enable_timing=False, interprocess=not local)
-                    event.record()  # creates it on this device, already complete
-                    self._return_events.append(event)
 
     def __len__(self) -> int:
         return len(self._slots)
@@ -218,15 +218,36 @@ class SlotPool:
             return None
         if self._local:
             token = next(_local_tokens)
-            _local_pools[token] = self
+            _local_return_events[token] = self._return_events
             return token
         return [event.ipc_handle() for event in self._return_events]
 
 
-# Pools whose client lives in this process, by token. The handle of a CUDA event
-# cannot be opened by the process that created it, so such a client takes the
-# pool's own event objects.
-_local_pools: "weakref.WeakValueDictionary[int, SlotPool]" = weakref.WeakValueDictionary()
+def needs_return_events(capabilities: SessionCapabilities, device: torch.device) -> bool:
+    """Whether a pool for ``capabilities`` on ``device`` orders its writes behind
+    the client's reads with per-slot events: a stream lives in device memory."""
+    return device.type == "cuda" and any(
+        spec.placement == "device" for spec in capabilities.streams
+    )
+
+
+def make_return_events(count: int, device: torch.device, *, local: bool) -> List[torch.cuda.Event]:
+    """``count`` events on ``device``, already complete; ``local`` when the
+    client lives in this process and takes the objects, not their handles."""
+    events = []
+    with torch.cuda.device(device):
+        for _ in range(count):
+            event = torch.cuda.Event(enable_timing=False, interprocess=not local)
+            event.record()  # creates it on this device, already complete
+            events.append(event)
+    return events
+
+
+# The events of sessions whose client lives in this process, by the token sent
+# in ``SessionOpened``, until that client takes or discards them. The handle of
+# a CUDA event cannot be opened by the process that created it, so such a
+# client takes the event objects.
+_local_return_events: Dict[int, List[torch.cuda.Event]] = {}
 _local_tokens = itertools.count()
 
 
@@ -309,19 +330,29 @@ def open_return_events(
     if handles is None:
         return None
     if isinstance(handles, int):
-        pool = _local_pools.pop(handles, None)
-        if pool is None:
-            raise RuntimeError("the slot pool of this session is gone")
-        return pool._return_events
+        events = _local_return_events.pop(handles, None)
+        if events is None:
+            raise RuntimeError("the return events of this session are gone")
+        return events
     device = next(t.device for slot in slots for t in slot.values() if t.is_cuda)
     return [torch.cuda.Event.from_ipc_handle(device, handle) for handle in handles]
+
+
+def discard_return_events(handles: Optional[ReturnEventHandles]) -> None:
+    """Drop what ``SessionOpened`` carried for the events when the client will
+    not open them."""
+    if isinstance(handles, int):
+        _local_return_events.pop(handles, None)
 
 
 __all__ = [
     "DeliverySlot",
     "SlotPool",
     "StreamBuffer",
+    "discard_return_events",
+    "make_return_events",
     "make_view",
     "map_slots",
+    "needs_return_events",
     "open_return_events",
 ]

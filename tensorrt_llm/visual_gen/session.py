@@ -81,6 +81,8 @@ class SessionResult:
     tensor that are queued on the CUDA stream current at that moment run before
     the slot is written again. Reads queued on any other stream must have
     finished by then.
+    A tensor taken from ``outputs`` and kept past that point keeps the slot's
+    memory allocated after the session has ended; use ``copy()`` to keep media.
 
     A terminal result (``done=True``) carries no outputs and ``error`` is ``None``
     for normal completion or a description. ``advance_index`` is ``None`` for an
@@ -98,6 +100,7 @@ class SessionResult:
         error: Optional[str],
         *,
         slot_hold: Optional[_SlotHold] = None,
+        slot_streams: Optional[Dict[str, Tuple[Tuple[int, ...], torch.dtype]]] = None,
     ):
         self.request_id: int = request_id  # the session
         self.sequence: int = sequence  # delivery order within the session
@@ -105,12 +108,17 @@ class SessionResult:
         self.position: Dict[str, Tuple[int, int]] = dict(position)  # per stream: start, count
         self.done: bool = done
         self.error: Optional[str] = error
-        # Views over the worker's slot, or the caller's own memory after copy().
+        # The caller's own memory after copy(); empty for a terminal and for a
+        # result that views the worker's slot.
         self._outputs: Dict[str, torch.Tensor] = dict(outputs)
         # The session's hold on the delivery slot the media views; reading outputs
         # raises once the session released it. None when outputs is the caller's
         # own memory (a copy) or empty (a terminal).
         self._slot_hold: Optional[_SlotHold] = slot_hold
+        # Per stream, the shape and dtype of what the slot carries. The views
+        # are built from the session's mapping at each read and never kept, so
+        # a kept result does not keep the slot's storage.
+        self._slot_streams = dict(slot_streams or {})
 
     @property
     def outputs(self) -> Dict[str, torch.Tensor]:
@@ -126,6 +134,16 @@ class SessionResult:
                     f"result {self.sequence} of session {self.request_id} expired: "
                     f"{hold.channel.lease_lost}"
                 )
+            try:
+                slot = hold.channel.slots[hold.slot_id]
+            except RuntimeError as e:  # the session ended meanwhile
+                raise SessionLeaseExpired(
+                    f"result {self.sequence} of session {self.request_id} expired: {e}"
+                ) from e
+            return {
+                name: make_view(slot[name], shape, dtype)
+                for name, (shape, dtype) in self._slot_streams.items()
+            }
         return self._outputs
 
     @property
@@ -160,6 +178,7 @@ class SessionResult:
 
     def __repr__(self) -> str:
         streams = {name: tuple(t.shape) for name, t in self._outputs.items()}
+        streams.update({name: shape for name, (shape, _) in self._slot_streams.items()})
         return (
             f"SessionResult(sequence={self.sequence}, advance_index={self.advance_index}, "
             f"streams={streams}, position={self.position}, done={self.done}, error={self.error!r})"
@@ -240,8 +259,11 @@ class VisualGenSession:
     An open session occupies its model instance: ``generate()`` and
     ``open_session()`` on that instance are refused until the session ends. A
     session that reaches its terminal result ends by itself once the caller has
-    requested that result; any other session ends at ``close`` or at the idle
-    timeout, so close it, or use it as a context manager.
+    requested that result, and releases the model instance shortly after that
+    request, not within it; ``close`` (or leaving the context manager) waits for
+    the release, so call it before using the instance for something else. Any
+    other session ends at ``close`` or at the idle timeout, so close it, or use
+    it as a context manager.
 
     A session is driven from one thread or one asyncio task. One submit and one
     result request can be in progress at a time; a second raises
@@ -518,23 +540,26 @@ class VisualGenSession:
             self._client.session_return_slot(self._channel, hold.slot_id)
 
     def _build_result(self, message: SessionResultMessage) -> SessionResult:
-        outputs: Dict[str, torch.Tensor] = {}
+        slot_hold, slot_streams = None, {}
         if message.slot_id is not None:
             slot = self._channel.slots[message.slot_id]
-            for name, (shape, dtype) in message.streams.items():
-                outputs[name] = make_view(slot[name], tuple(shape), dtype)
-        # The channel takes the result it has built, so the slot is held from here.
-        slot_hold = None if message.slot_id is None else _SlotHold(self._channel, message.slot_id)
-        if slot_hold is not None:
-            slot_hold.device = next((t.device for t in outputs.values() if t.is_cuda), None)
+            slot_streams = {
+                name: (tuple(shape), dtype) for name, (shape, dtype) in message.streams.items()
+            }
+            # The channel takes the result it has built, so the slot is held from here.
+            slot_hold = _SlotHold(self._channel, message.slot_id)
+            slot_hold.device = next(
+                (slot[name].device for name in slot_streams if slot[name].is_cuda), None
+            )
         self._hold = slot_hold
         return SessionResult(
             self.request_id,
             message.sequence,
             message.advance_index,
-            outputs,
+            {},
             message.position,
             message.type is ResultType.TERMINAL,
             message.error,
             slot_hold=slot_hold,
+            slot_streams=slot_streams,
         )

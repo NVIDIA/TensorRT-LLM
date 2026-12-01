@@ -19,6 +19,7 @@ no worker processes, no model."""
 
 import asyncio
 import contextlib
+import gc
 import json
 import os
 import queue
@@ -35,6 +36,7 @@ from typing import Any, Dict, Optional, Tuple
 import pytest
 import torch
 import torch.distributed as dist
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from tensorrt_llm._torch.shared_tensor.shared_tensor import _LocalTensorStore
 from tensorrt_llm._torch.visual_gen import executor as executor_module
@@ -251,6 +253,7 @@ def _make_client():
     client = DiffusionRemoteClient.__new__(DiffusionRemoteClient)
     client._sessions = {}
     client._sessions_lock = threading.Lock()
+    client._sessions_closed = None
     client.pending_requests = queue.Queue()
     client._controls = OrderedDict()
     client._controls_lock = threading.Lock()
@@ -1018,6 +1021,64 @@ def test_engine_shutdown_settles_a_session_the_worker_never_confirmed(harness):
         assert "error" in outcome, outcome
         assert isinstance(closing.exception(timeout=10), SessionEnded)
         assert h.client._sessions == {}
+
+
+def test_open_after_the_shutdown_sweep_is_refused_and_releases_its_payload():
+    client = _make_client()
+    client._fail_open_sessions(SessionEnded("the engine shut down"))
+    req, ref = _request_with_payload(2)
+    with pytest.raises(SessionEnded, match="the engine shut down"):
+        client.open_session(req)
+    assert client._sessions == {} and client.pending_requests.empty()
+    assert req.ref_handles is None and ref.content == b"\x07" * 4096
+
+
+def test_requests_queued_behind_the_shutdown_signal_are_released_and_later_opens_refused():
+    """The coordinator loop leaves at the shutdown signal with an open and a
+    generate still queued behind it: neither will be sent, so the opener is
+    failed and both payloads are released."""
+
+    async def check():
+        client = _make_client()
+        client.args = SimpleNamespace(batching_config=SimpleNamespace(max_batch_size=1))
+        client.shutdown_event = threading.Event()
+        client._check_worker_liveness = lambda: None
+        client._init_ipc = lambda: True
+        client._cleanup_ipc = lambda: None
+        client._process_controls = lambda: None
+        client._send_shutdown = lambda: None
+        client._process_responses = lambda max_responses: False
+        client.pending_requests.put(None)
+        open_req, open_ref = _request_with_payload(2)
+        channel = client.open_session(open_req)
+        generate_req, generate_ref = _request_with_payload(3)
+        client.pending_requests.put(generate_req)
+        await client._serve_forever()
+        with pytest.raises(SessionEnded, match="the engine shut down"):
+            channel.wait_open(timeout=1)
+        assert client._sessions == {} and client.pending_requests.empty()
+        for req, ref in ((open_req, open_ref), (generate_req, generate_ref)):
+            assert req.ref_handles is None and ref.content == b"\x07" * 4096
+        with pytest.raises(SessionEnded, match="the engine shut down"):
+            client.open_session(_request(4))
+
+    asyncio.run(check())
+
+
+def test_expired_result_does_not_keep_the_slot_storage(harness):
+    """A result the caller keeps for its metadata holds no view of the slot:
+    the slot's storage goes with the session."""
+    with harness(CountingPipeline(initial=False)) as h:
+        with h.open() as s:
+            first = s.advance(1)
+            storage = StorageWeakRef(first.outputs["video"].untyped_storage())
+            assert s.advance(2).advance_index == 1
+    del h
+    gc.collect()
+    assert storage.expired()
+    assert "(1, 4, 2, 3, 3)" in repr(first)
+    with pytest.raises(SessionLeaseExpired):
+        first.outputs
 
 
 def test_a_result_offers_no_public_way_to_drop_its_slot(harness):

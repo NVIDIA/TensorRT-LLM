@@ -49,7 +49,11 @@ from tensorrt_llm._torch.visual_gen.session_protocol import (
     SessionSubmit,
 )
 from tensorrt_llm._torch.visual_gen.session_worker import SessionExit, SessionWorker
-from tensorrt_llm._torch.visual_gen.slot_pool import map_slots, open_return_events
+from tensorrt_llm._torch.visual_gen.slot_pool import (
+    discard_return_events,
+    map_slots,
+    open_return_events,
+)
 from tensorrt_llm.bindings.BuildInfo import check_cuda_architecture_supported
 from tensorrt_llm.bindings.internal import start_coordinator_watchdog
 from tensorrt_llm.executor.ipc import ZeroMqQueue
@@ -1179,6 +1183,8 @@ class DiffusionRemoteClient:
             self.completed_responses: Dict[int, DiffusionResponse] = {}
             self._sessions: Dict[int, SessionChannel] = {}
             self._sessions_lock = threading.Lock()
+            # Why no session can be opened any more, once none can.
+            self._sessions_closed: Optional[str] = None
             # Request ids the caller has given up on (e.g., aresult timed out).
             # _store_response drops late-arriving responses for these ids so a
             # full PipelineOutput tensor does not pin in completed_responses for
@@ -1725,6 +1731,9 @@ class DiffusionRemoteClient:
             if self._worker_failure is not None:
                 self._discard_unsent_request(request)
                 raise RuntimeError(self._worker_failure)
+            if self._sessions_closed is not None:
+                self._discard_unsent_request(request)
+                raise SessionEnded(self._sessions_closed)
             if self._sessions:
                 self._discard_unsent_request(request)
                 raise EngineBusy(self._busy_message())
@@ -1860,6 +1869,7 @@ class DiffusionRemoteClient:
                 # cannot use it, so the open fails and the worker is told to close.
                 logger.error(f"DiffusionClient: session {reply.session_id} slots: {e}")
                 error = RuntimeError(f"Session open failed: cannot map the delivery slots: {e}")
+                discard_return_events(reply.return_events)
                 self._enqueue_control(SessionControl(reply.session_id, ControlType.CLOSE))
         if error is not None:
             self._forget_session(reply.session_id)
@@ -1966,6 +1976,7 @@ class DiffusionRemoteClient:
         # on this loop; they run before the loop is left.
         await asyncio.sleep(0.001)
         self._fail_open_sessions(SessionEnded("the engine shut down"))
+        self._discard_unsent_requests()
         self._cleanup_ipc()
 
         # Keep the event loop available long enough for outstanding result
@@ -1975,13 +1986,32 @@ class DiffusionRemoteClient:
         while self._worker_failure is not None and not self._shutdown_started:
             await asyncio.sleep(POLL_TIMEOUT)
 
+    def _discard_unsent_requests(self) -> None:
+        """Nothing will be sent any more: release the shared-memory payloads of
+        the requests still queued and of the one parked on the request socket."""
+        sessions_lock = getattr(self, "_sessions_lock", None) or contextlib.nullcontext()
+        parked = getattr(self, "_request_to_send", None)
+        self._request_to_send = None
+        self._discard_unsent_request(parked)
+        pending = getattr(self, "pending_requests", None)
+        if pending is None:
+            return
+        with sessions_lock:  # serialized against a submit being published
+            while True:
+                try:
+                    self._discard_unsent_request(pending.get_nowait())
+                except queue.Empty:
+                    break
+
     def _fail_open_sessions(self, error: Exception) -> None:
         """No reply will be read any more (the engine shut down, or the worker
         group is gone): every session still registered ends with ``error``, which
         wakes its pending open, read, submit and close and expires its results.
-        The registry is emptied under its lock and the sessions are failed outside
+        A session opened from here on is refused with the same reason. The
+        registry is emptied under its lock and the sessions are failed outside
         it, so a caller woken here can call back into the client."""
         with self._sessions_lock:
+            self._sessions_closed = str(error)
             channels = list(self._sessions.values())
             self._sessions.clear()
         for channel in channels:

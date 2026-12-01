@@ -87,8 +87,9 @@ class SessionChannel:
     @property
     def slots(self) -> List[Dict[str, torch.Tensor]]:
         """The client's mapping of the delivery slots, ``slots[slot_id][stream]``.
-        Only while the session is open. Read from a result builder, which ``take``
-        runs inside its critical section, so no lock is taken here."""
+        Only while the session is open: raises ``RuntimeError`` otherwise. Read
+        without the lock, by a result builder inside ``take``'s critical section
+        and by a result building its views, which can find the session ended."""
         slots = self._slots
         if slots is None:
             raise RuntimeError(f"session {self.session_id} is not open")
