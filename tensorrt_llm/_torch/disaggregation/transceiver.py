@@ -400,6 +400,7 @@ class _CancelledGenReceive:
 
     request: LlmRequest
     failed_before_cancel: bool
+    rank_info_rejected: bool
     outcome: ReceiveCancellation = ReceiveCancellation.PENDING
     unhanded_ready: Optional[torch.cuda.Event] = None
 
@@ -2696,12 +2697,14 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             records = self._cancelled_gen_receives
             if rid not in records:
                 session = self._recv_sessions.get(rid)
+                rank_info_rejected = admission is not None and admission[1] is not None
                 records[rid] = _CancelledGenReceive(
                     req,
                     prior_failure
-                    or (admission is not None and admission[1] is not None)
+                    or rank_info_rejected
                     or rid in (self._rank_info_start_failures or {})
                     or (session is not None and session.status == SessionStatus.ERROR),
+                    rank_info_rejected=rank_info_rejected,
                 )
                 self._recv_reqs[rid] = req
                 self._ever_had_recv_session = True
@@ -2794,7 +2797,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 record.failed_before_cancel,
                 safe,
                 timed_out=self._observed_timeout(session, req) or cause == "timeout",
-                backend_failed=getattr(session, "committed_failure", False) is True
+                backend_failed=record.rank_info_rejected
+                or getattr(session, "committed_failure", False) is True
                 or cause == "error"
                 or rid in (self._rank_info_start_failures or {}),
             )

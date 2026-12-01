@@ -708,7 +708,7 @@ def test_protected_cancel_joins_keyed_admission_and_retains_peer_access(
 
 @pytest.mark.parametrize("entry_point", ["cancel_gen_logically", "cancel_request"])
 def test_protected_cancel_preserves_rejected_rank_info_outcome(entry_point):
-    """One rank's rejected admission wins on both participants before publication."""
+    """A queued abort cannot hide or double-count one rank's admission failure."""
     barrier = threading.Barrier(2, timeout=5)
     payloads = [None, None]
     transceivers, requests = [], []
@@ -739,6 +739,7 @@ def test_protected_cancel_preserves_rejected_rank_info_outcome(entry_point):
             ),
             state=LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
             py_kv_receive_cancel_outcome=None,
+            py_kv_transfer_timed_out=False,
         )
         tc._pending_rank_info_admissions = {
             7: (req, "peer authentication rejected" if rank == 1 else None)
@@ -758,7 +759,19 @@ def test_protected_cancel_preserves_rejected_rank_info_outcome(entry_point):
         assert not tc._pending_rank_info_admissions
         assert not tc._recv_reqs
         assert tc.cancel_gen_logically(req) is ReceiveCancellation.FAILED
-        assert tc.cancel_request(req)
+        coordinator = DisaggTransferCoordinator(
+            transceiver=tc,
+            transfer_manager=Mock(),
+            kv_cache_manager=None,
+            dist=SimpleNamespace(world_size=2),
+            effects=Mock(),
+            registry=SimpleNamespace(canceled_request_ids=lambda: [7]),
+            enable_attention_dp=False,
+            enable_transfer_metrics=True,
+        )
+        assert coordinator.request_cancellation(req)
+        assert coordinator.request_cancellation(req)
+        assert coordinator.transfer_outcomes == (0, 1, 0)
         tc._start_async_receive.assert_not_called()
 
 
