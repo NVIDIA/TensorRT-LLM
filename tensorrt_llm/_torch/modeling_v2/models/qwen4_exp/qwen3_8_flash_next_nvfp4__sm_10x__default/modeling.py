@@ -334,6 +334,10 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_exp
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_expand_cluster__decode import (  # noqa: E501
     supports as _topk_expand_cluster_supports,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_index_topk_hybrid_cute import (  # noqa: E501
+    qsa_index_topk_hybrid_cute,
+    qsa_index_topk_hybrid_cute_supports,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_expand_decode import (
     qsa_topk_expand_decode,
 )
@@ -1081,6 +1085,9 @@ _DRAFT_GQA_G1_ROWS = (4, 96)  # capacity: fixed: the measured row range
 #: top-2048 block overlap with bf16 keys p50 0.976. Read once, when the core is built, at every
 #: layout.
 INDEX_KEY_FP8_ENV = "TRTLLM_QWEN4_EXP_INDEX_KEY_FP8"
+#: Opt-in 1-sweep CuTe DSL hybrid scorer + streaming SMEM top-512 select/expand for e4m3 context
+#: rows on SM10x (bitwise identical to `qsa_index_scores_fp8` + `qsa_topk_expand_decode`).
+CTX_INDEX_HYBRID_CUTE_ENV = "TRTLLM_QWEN4_EXP_CTX_INDEX_HYBRID_CUTE"
 #: Off by default (race-risk: two launches read step inputs before their grid-dependency wait).
 #: At a dep4 / dep8 rank on SM103 (`_dp_decode_rank`) with `INDEX_KEY_FP8_ENV` on and PDL: a
 #: trunk attention layer's anchor convert behind the attention decode prologue is launched with
@@ -5293,6 +5300,8 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             )
         # The cold index codec's group marks (`CTX_COLDIDX_ENV`): only over e4m3 anchors.
         self.cold_index_marks = self.index_key_fp8 and _switch(CTX_COLDIDX_ENV)
+        # 1-sweep hybrid CuTe DSL context index scorer + top-512 select/expand (opt-in).
+        self.ctx_index_hybrid_cute = self.index_key_fp8 and _switch(CTX_INDEX_HYBRID_CUTE_ENV)
         # The most generation rows the cluster top-k serves (`DP_TOPK_CLUSTER_ROWS_ENV`).
         self.dp_topk_cluster_rows = _dp_topk_cluster_rows(self)
         # The trunk verify's early index scores (`DP_SCORES_EARLY_ENV`, opt-in), settled after load.
@@ -9284,6 +9293,35 @@ def _score_and_select(
     columns = block_table.shape[1] * tokens_per_block // core.compress_ratio
     chunk = max(1, (_SCORE_TABLE_ELEMENTS - 1) // columns)
     for lo, hi, context_rows in parts:
+        if (
+            context_rows
+            and getattr(core, "ctx_index_hybrid_cute", False)
+            and qsa_index_topk_hybrid_cute_supports(
+                q_index[lo:hi],
+                index_cache,
+                block_table,
+                tokens_per_block,
+                core.compress_ratio,
+                core.token_topk,
+                selected[lo:hi],
+            )
+        ):
+            _ctx_form("ctx index hybrid cute", hi - lo)
+            qsa_index_topk_hybrid_cute(
+                q_index[lo:hi],
+                index_cache,
+                block_table,
+                logical[lo:hi],
+                req_idx[lo:hi],
+                visible_blocks[lo:hi],
+                seq_lens_q[lo:hi],
+                topk_indices[lo:hi],
+                selected[lo:hi],
+                tokens_per_block=tokens_per_block,
+                compress_ratio=core.compress_ratio,
+                live_cols=live_cols,
+            )
+            continue
         for a in range(lo, hi, chunk):
             b = min(a + chunk, hi)
             scores = _index_scores(
