@@ -545,8 +545,9 @@ class CUDAGraphRunner:
         promoted_context_request_ids: frozenset[int] = frozenset()
     ) -> List[int]:
         """Total sequence length each generation row of ``batch`` reads, as
-        ``_max_total_seq_len`` takes the longest of. HELIX uses the global
-        prompt length plus the rank-invariant generated-token count."""
+        ``_max_total_seq_len`` takes the longest of. Live HELIX rows use the
+        global prompt length plus the rank-invariant generated-token count;
+        warmup dummies already retain a global token vector."""
         new_tokens_device, next_draft_tokens_device = None, None
         if new_tensors_device is not None:
             new_tokens_device = new_tensors_device.new_tokens
@@ -557,7 +558,7 @@ class CUDAGraphRunner:
         total_seq_lens = []
         for request in batch.generation_requests:
             num_tokens = request.max_beam_num_tokens
-            if has_cp_helix:
+            if has_cp_helix and not request.is_dummy:
                 num_tokens += request.total_input_len_cp - request.py_prompt_len
             is_spec_request = get_draft_token_length(
                 request) > 0 or next_draft_tokens_device is not None

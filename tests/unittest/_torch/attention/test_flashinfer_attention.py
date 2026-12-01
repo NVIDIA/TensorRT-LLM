@@ -33,6 +33,8 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs, CustomAttentionMask, PredefinedAttentionMask)
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.pyexecutor import resource_manager
+from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
+    CUDAGraphRunner, CUDAGraphRunnerConfig)
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.dummy_requests import \
     DummyRequestFactory
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import \
@@ -1032,6 +1034,26 @@ def test_helix_v1_unmodified_warmup_window(
                 requests = batch.generation_requests
                 assert [len(request.get_tokens(0))
                         for request in requests] == [255, 2]
+                graph_runner = CUDAGraphRunner(
+                    CUDAGraphRunnerConfig(
+                        use_cuda_graph=False,
+                        cuda_graph_padding_enabled=False,
+                        cuda_graph_batch_sizes=[batch_size],
+                        max_cuda_graph_batch_size=batch_size,
+                        max_beam_width=1,
+                        max_num_tokens=config.max_num_tokens,
+                        spec_config=None,
+                        use_mrope=False,
+                        original_max_total_draft_tokens=0,
+                        enable_attention_dp=False,
+                        is_encoder_decoder=False,
+                        batch_size=batch_size,
+                        mapping=mapping,
+                        dist=None,
+                        short_long_seq_len_threshold=config.max_seq_len))
+                graph_key = graph_runner.get_graph_key(batch)
+                assert graph_key is not None
+                assert graph_key.short_seq_len_mode
                 for dummy in requests:
                     assert dummy.py_prompt_len == helix_local_len(
                         dummy.total_input_len_cp, page_size, 2, rank)
