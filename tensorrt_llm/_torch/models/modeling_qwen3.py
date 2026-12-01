@@ -157,6 +157,8 @@ class Qwen3DecoderLayer(DecoderLayer):
         can_skip_attn_for_dp = self.enable_attention_dp and not has_cp
         self.disable_attn_allreduce = (self.mapping.tp_size == 1
                                        or can_skip_attn_for_dp)
+        # This selects the collective at layer construction. To toggle it,
+        # restart all TP ranks with the same environment setting.
         self.fuse_attn_residual_norm = (
             needs_tp_reduce and not has_cp and self.mapping.cp_size == 1
             and model_config.is_generation and config.model_type == "qwen3"
