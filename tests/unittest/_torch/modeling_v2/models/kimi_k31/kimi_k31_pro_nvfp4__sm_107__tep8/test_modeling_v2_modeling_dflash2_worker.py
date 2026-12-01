@@ -18,6 +18,8 @@ draft cache (``_prepare_paged_latent_gen_inputs``) and the drafter's block forwa
 
 - Both acceptance paths, greedy strict acceptance and the sampled block verification, end in the
   forced-acceptance hook ``_apply_force_accepted_tokens(..., spec_metadata=...)``, once per step.
+- Natural sampled verification rejects a banned proposal and records only the emitted token in
+  the request's bad-word history for each worker layout.
 - A generation step captured in a CUDA graph on one set of inputs and replayed on another equals the
   eager step on the second set, outputs and draft cache alike. helix8's drafter runs across CP
   ranks, so one GPU captures no step of it.
@@ -634,6 +636,83 @@ def test_both_accept_paths_call_the_force_hook(layout, monkeypatch):
 
     accept("greedy acceptance", rig.spec)
     accept("sampled block verification", sampled_metadata(rig))
+
+
+@GPU
+@pytest.mark.parametrize("layout", ["dep16", "helix8", "tep8"])
+def test_sampled_verification_applies_edits_and_commits_emitted_tokens(layout, monkeypatch):
+    from tensorrt_llm._torch.speculative.interface import SpecMetadata
+    from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode, DFlashDecodingConfig
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.setenv("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", "0")
+    module = target_module(case(_target(layout)))
+    config = DFlashDecodingConfig(
+        max_draft_len=1,
+        attention_backend="VANILLA",
+        use_rejection_sampling=True,
+        enable_penalty=True,
+    )
+    worker = getattr(module, WORKER)(config, Mapping(world_size=1, tp_size=1, rank=0))
+    draft_model = torch.nn.Module()
+    draft_model.dflash_attention_backend = "VANILLA"
+    draft_model.has_candidate_selector = True
+    draft_model.candidate_selector = SimpleNamespace(top_k=32)
+    worker.set_draft_model(draft_model)
+    proposed_token, emitted_token, prompt_token = 3, 7, 11
+    logits = torch.full((2, _VOCAB), float("-inf"), device="cuda")
+    logits[:, proposed_token] = 0.0
+    logits[:, emitted_token] = -100.0
+    metadata = SpecMetadata(
+        max_num_requests=1,
+        max_draft_len=1,
+        max_total_draft_tokens=1,
+        runtime_draft_len=1,
+        draft_tokens=torch.tensor([[proposed_token]], dtype=torch.int32, device="cuda"),
+        use_rejection_sampling=config.use_rejection_sampling,
+        enable_penalty=config.enable_penalty,
+        vocab_size=_VOCAB,
+        is_all_greedy_sample=False,
+        advanced_sampling_mode=AdvancedSamplingMode.FULL,
+        temperatures=torch.ones(2, device="cuda"),
+        top_ks=torch.zeros(2, dtype=torch.int32, device="cuda"),
+        top_ps=torch.ones(2, device="cuda"),
+        min_ps=torch.zeros(2, device="cuda"),
+        request_temperatures=torch.ones(1, device="cuda"),
+        request_seeds=torch.tensor([1234], dtype=torch.int64, device="cuda"),
+        request_offsets=torch.zeros(1, dtype=torch.int64, device="cuda"),
+        batch_slot_ids=torch.zeros(1, dtype=torch.int64, device="cuda"),
+        num_seq_slots=1,
+    )
+    metadata.prepare_logit_edit_buffers()
+    edit_state = metadata.logit_edit_state
+    assert edit_state is not None
+    edit_state.observe(
+        [
+            SimpleNamespace(
+                py_seq_slot=0,
+                py_bad_words=[[prompt_token, proposed_token]],
+                get_tokens=lambda beam_idx: [prompt_token],
+            )
+        ]
+    )
+    initial_tail = edit_state.tail[0].tolist()
+    proposal_probs = torch.zeros((1, 1, 32), device="cuda")
+    proposal_probs[0, 0, proposed_token] = 1.0
+    worker._proposal_store(metadata).store(
+        metadata.batch_slot_ids,
+        torch.arange(32, device="cuda").reshape(1, 1, 32),
+        proposal_probs,
+        metadata.draft_tokens,
+    )
+
+    tokens, counts = worker.sample_and_accept_draft_tokens(
+        logits, SimpleNamespace(num_seqs=1, num_contexts=0), metadata
+    )
+
+    assert counts.tolist() == [1]
+    assert tokens[0, 0].item() == emitted_token
+    assert edit_state.tail[0].tolist() == initial_tail[1:] + [emitted_token]
 
 
 @GPU

@@ -171,6 +171,16 @@ def schemas(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
             },
             False,
         ),
+        (
+            generator.SERVE_SCHEMA,
+            {"tensor_parallel_size": 2, "multimodal_config": {"encoder_data_parallel_size": 2}},
+            True,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"multimodal_config": {"encoder_data_parallel_size": 0}},
+            False,
+        ),
         (generator.SERVE_SCHEMA, {"num_serve_frontends": 0}, False),
         (generator.SERVE_SCHEMA, {"cuda_graph_config": {}}, True),
         (generator.SERVE_SCHEMA, {"cuda_graph_config": {"batch_sizes": [1, 2, 4]}}, True),
@@ -274,6 +284,16 @@ def schemas(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
         ),
         (
             generator.DISAGG_SCHEMA,
+            {
+                "context_servers": {
+                    "tensor_parallel_size": 2,
+                    "multimodal_config": {"encoder_data_parallel_size": 2},
+                }
+            },
+            True,
+        ),
+        (
+            generator.DISAGG_SCHEMA,
             {"context_servers": {"moe_config": {"backend_typo": "CUTLASS"}}},
             False,
         ),
@@ -287,6 +307,12 @@ def schemas(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
             {"watermark_config": {"key": 0, "algorithm": "gumbel_dual_key", "context_width": 64}},
             True,
         ),
+        (
+            generator.SERVE_SCHEMA,
+            {"watermark_config": {"key": 0, "algorithm": "gumbel_dual_key", "alpha": 0.5}},
+            True,
+        ),
+        (generator.SERVE_SCHEMA, {"watermark_config": {"key": 0, "alpha": 1.5}}, False),
         (generator.SERVE_SCHEMA, {"watermark_config": {"key": -1}}, False),
         (generator.SERVE_SCHEMA, {"watermark_config": {"key": 2**64}}, False),
         (generator.SERVE_SCHEMA, {"watermark_config": {"key": 1, "context_width": 0}}, False),
@@ -491,6 +517,165 @@ def test_config_validation(
     schemas: dict[str, dict], filename: str, config: dict, valid: bool
 ) -> None:
     errors = list(Draft202012Validator(schemas[filename]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize(
+    "steps,valid",
+    [
+        ([], True),
+        ([0, 19], True),
+        ([-1], False),
+        ([True], False),
+        ([1.5], False),
+        (["1"], False),
+        ("0,1", False),
+        (None, False),
+    ],
+)
+@pytest.mark.parametrize("attention", [False, True])
+def test_visual_gen_ignore_steps_schema(schemas, steps, valid, attention):
+    config = (
+        {
+            "attention_config": {
+                "backend": "CUTEDSL",
+                "quant_attention_config": {"ignore_steps": steps},
+            }
+        }
+        if attention
+        else {"quant_config": {"quant_algo": "NVFP4", "dynamic": True, "ignore_steps": steps}}
+    )
+    errors = list(Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize(
+    "linear_ignore,attention_ignore,linear_steps,attention_steps,ignore_field",
+    [
+        (["blocks.0.*"], [], [0], [], "ignore"),
+        (["blocks.0.*"], [], [], [0], "exclude_modules"),
+        ([], ["blocks.0.attn1"], [0], [], "ignore"),
+        ([], ["blocks.0.attn1"], [], [0], "ignore"),
+        (["blocks.0.*"], ["blocks.1.attn1"], [], [], "ignore"),
+        ([], [], [0], [1], "ignore"),
+        ("blocks.0", [], [], [], "ignore"),
+        ("blocks.0", [], [0], [], "ignore"),
+        ("blocks.0", [], [], [], "exclude_modules"),
+        ("blocks.0", [], [0], [], "exclude_modules"),
+    ],
+)
+def test_visual_gen_block_and_step_modes_are_globally_exclusive(
+    schemas, linear_ignore, attention_ignore, linear_steps, attention_steps, ignore_field
+):
+    config = {
+        "quant_config": {
+            "quant_algo": "NVFP4",
+            ignore_field: linear_ignore,
+            "ignore_steps": linear_steps,
+        },
+        "attention_config": {
+            "backend": "FLASHINFER",
+            "quant_attention_config": {
+                "qk_dtype": "nvfp4",
+                "v_dtype": "fp8",
+                "ignore": attention_ignore,
+                "ignore_steps": attention_steps,
+            },
+        },
+    }
+    valid = not ((linear_ignore or attention_ignore) and (linear_steps or attention_steps))
+    errors = list(Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+def test_visual_gen_attention_steps_allow_static_linear_weights_and_lora(schemas):
+    config = {
+        "quant_config": {"quant_algo": "FP8", "dynamic": False},
+        "runtime_lora_config": {"path": "adapter.safetensors"},
+        "attention_config": {
+            "backend": "FLASHINFER",
+            "quant_attention_config": {
+                "qk_dtype": "nvfp4",
+                "v_dtype": "fp8",
+                "ignore_steps": [0, 1],
+            },
+        },
+    }
+    assert Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).is_valid(config)
+
+
+@pytest.mark.parametrize("steps,valid", [([], True), ([0], False)])
+@pytest.mark.parametrize("attention", [False, True])
+def test_visual_gen_quant_ignore_cache_combinations(schemas, steps, valid, attention):
+    config = {
+        "cache_config": {"cache_backend": "teacache"},
+        "quant_config": {"quant_algo": "NVFP4", "ignore_steps": steps},
+    }
+    if attention:
+        config.pop("quant_config")
+        config["attention_config"] = {
+            "backend": "CUTEDSL",
+            "quant_attention_config": {"ignore_steps": steps},
+        }
+    errors = list(Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize(
+    "quant,lora,valid",
+    [
+        ({"quant_algo": "NVFP4", "ignore_steps": []}, True, True),
+        ({"quant_algo": "NVFP4", "ignore_steps": [0]}, True, False),
+        ({"quant_algo": "NVFP4", "ignore_steps": [0]}, False, True),
+        ({"quant_algo": "NVFP4", "dynamic": False, "ignore_steps": [0]}, False, False),
+        ({"quant_algo": "NVFP4", "dynamic": True, "ignore_steps": [0]}, False, True),
+        ({"quant_algo": "W4A16_AWQ", "dynamic": True, "ignore_steps": [0]}, False, True),
+        (
+            {
+                "quant_algo": "FP8",
+                "dynamic": False,
+                "config_groups": {"group_0": {"weights": {"dynamic": True}}},
+                "ignore_steps": [0],
+            },
+            False,
+            True,
+        ),
+        ({"ignore_steps": [0]}, False, False),
+        ({"quant_algo": None, "ignore_steps": [0]}, False, False),
+        ({"quant_algo": "", "ignore_steps": [0]}, False, False),
+        ({"quant_algo": 1, "ignore_steps": [0]}, False, False),
+    ],
+)
+def test_visual_gen_linear_steps_require_quant_and_reject_lora(schemas, quant, lora, valid):
+    config = {"quant_config": quant}
+    if lora:
+        config["runtime_lora_config"] = {"path": "adapter.safetensors"}
+    errors = list(Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize(
+    ("group_config", "steps", "valid"),
+    [
+        pytest.param({}, [], True, id="no-step-exclusion"),
+        pytest.param({}, [0], False, id="missing-weights"),
+        pytest.param({"weights": {}}, [0], False, id="missing-dynamic"),
+        pytest.param({"weights": {"dynamic": False}}, [0], False, id="static-weights"),
+        pytest.param({"weights": {"dynamic": True}}, [0], True, id="dynamic-weights"),
+    ],
+)
+def test_visual_gen_grouped_linear_steps_require_dynamic_weights(
+    schemas: dict[str, dict], group_config: dict, steps: list[int], valid: bool
+) -> None:
+    config = {
+        "quant_config": {
+            "quant_algo": "FP8",
+            "dynamic": True,
+            "config_groups": {"group_0": group_config},
+            "ignore_steps": steps,
+        }
+    }
+    errors = list(Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).iter_errors(config))
     assert (not errors) == valid, [error.message for error in errors]
 
 
@@ -1235,6 +1420,147 @@ def test_deferred_release_launch_rule_matches_runtime(
                 assert validator.is_valid({section: config}) == valid, section
 
 
+_COMPARES_TWO_SIZES = "runtime-only: the rule compares two sizes"
+
+
+@pytest.mark.parametrize(
+    ("config", "runtime_only"),
+    [
+        ({"tensor_parallel_size": 2, "multimodal_config": {"encoder_data_parallel_size": 2}}, None),
+        (
+            {"pipeline_parallel_size": 2, "multimodal_config": {"encoder_data_parallel_size": 1}},
+            None,
+        ),
+        (
+            {"context_parallel_size": 2, "multimodal_config": {"encoder_data_parallel_size": 1}},
+            None,
+        ),
+        (
+            {
+                "pipeline_parallel_size": 2,
+                "multimodal_config": {"encoder_data_parallel_size": None},
+            },
+            None,
+        ),
+        ({"orchestrator_type": "ray", "multimodal_config": {}}, None),
+        (
+            {"orchestrator_type": "ray", "multimodal_config": {"encoder_data_parallel_size": None}},
+            None,
+        ),
+        (
+            {
+                "orchestrator_type": "ray",
+                "tensor_parallel_size": 2,
+                "multimodal_config": {"encoder_data_parallel_size": 1},
+            },
+            None,
+        ),
+        (
+            {
+                "orchestrator_type": "ray",
+                "tensor_parallel_size": 2,
+                "multimodal_config": {"encoder_data_parallel_size": 2},
+            },
+            None,
+        ),
+        (
+            {
+                "orchestrator_type": "ray",
+                "tensor_parallel_size": 4,
+                "multimodal_config": {"encoder_data_parallel_size": 2},
+            },
+            _COMPARES_TWO_SIZES,
+        ),
+        (
+            {
+                "tensor_parallel_size": 2,
+                "enable_attention_dp": True,
+                "mm_encoder_only": True,
+                "multimodal_config": {"encoder_data_parallel_size": 2},
+            },
+            None,
+        ),
+        (
+            {
+                "tensor_parallel_size": 2,
+                "enable_attention_dp": False,
+                "mm_encoder_only": True,
+                "multimodal_config": {"encoder_data_parallel_size": 2},
+            },
+            None,
+        ),
+        ({"mm_encoder_only": True, "multimodal_config": {"encoder_data_parallel_size": 1}}, None),
+        (
+            {
+                "tensor_parallel_size": 2,
+                "enable_attention_dp": False,
+                "multimodal_config": {
+                    "encoder_data_parallel_size": 2,
+                    "encoder_cuda_graph": {"image": {"max_batch_size": 1}},
+                },
+            },
+            None,
+        ),
+        (
+            {
+                "tensor_parallel_size": 2,
+                "enable_attention_dp": False,
+                "disable_mm_encoder": True,
+                "multimodal_config": {
+                    "encoder_data_parallel_size": 2,
+                    "encoder_side_stream_max_ahead": 1,
+                },
+            },
+            None,
+        ),
+        (
+            {"tensor_parallel_size": 3, "multimodal_config": {"encoder_data_parallel_size": 2}},
+            _COMPARES_TWO_SIZES,
+        ),
+        (
+            {
+                "tensor_parallel_size": 2,
+                "enable_attention_dp": True,
+                "multimodal_config": {
+                    "encoder_data_parallel_size": 1,
+                    "encoder_side_stream_max_ahead": 1,
+                },
+            },
+            None,
+        ),
+    ],
+)
+def test_encoder_parallel_launch_rules_match_runtime(
+    schemas: dict[str, dict], config: dict, runtime_only: str | None
+) -> None:
+    """Both schemas reject an encoder parallel config as TorchLlmArgs does, where they can tell."""
+    from tensorrt_llm.llmapi.llm_args import MultimodalConfig, TorchLlmArgs
+
+    args = SimpleNamespace(
+        multimodal_config=MultimodalConfig(**config["multimodal_config"]),
+        tensor_parallel_size=config.get("tensor_parallel_size", 1),
+        pipeline_parallel_size=config.get("pipeline_parallel_size", 1),
+        context_parallel_size=config.get("context_parallel_size", 1),
+        orchestrator_type=config.get("orchestrator_type"),
+        enable_attention_dp=config.get("enable_attention_dp", False),
+        mm_encoder_only=config.get("mm_encoder_only", False),
+    )
+    try:
+        TorchLlmArgs._validate_encoder_data_parallel(args)
+    except ValueError:
+        valid = False
+    else:
+        valid = True
+    schema_valid = _schema_verdict(valid, runtime_only)
+
+    for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
+        validator = Draft202012Validator(schemas[filename])
+        assert validator.is_valid(config) == schema_valid, filename
+        if filename == generator.DISAGG_SCHEMA:
+            for section in ("context_servers", "generation_servers"):
+                assert validator.is_valid({section: config}) == schema_valid, section
+
+
 _PROMPT_TAIL = {
     "gen_prompt_tail_tokens": 8192,
     "kv_cache_config": {"enable_block_reuse": False},
@@ -1328,6 +1654,16 @@ def test_encoder_attention_backend_schema(
 ) -> None:
     config = {"multimodal_config": {"encoder_attention_backend": {"vision": backend}}}
     errors = list(Draft202012Validator(schemas[generator.SERVE_SCHEMA]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
+@pytest.mark.parametrize("value,valid", [(None, True), (1, True), (0, False), (1.5, False)])
+def test_dflash_spec_dec_variant_schema(schemas, filename, value, valid) -> None:
+    config = {"speculative_config": {"decoding_type": "DFlash", "spec_dec_variant": value}}
+    if filename == generator.DISAGG_SCHEMA:
+        config = {"context_servers": config}
+    errors = list(Draft202012Validator(schemas[filename]).iter_errors(config))
     assert (not errors) == valid, [error.message for error in errors]
 
 
