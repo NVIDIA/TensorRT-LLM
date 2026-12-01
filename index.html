@@ -64,7 +64,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc4';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc5';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -80,7 +80,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc4" />
+  <meta name="docsearch:version" content="1.4.0rc5" />
   
     
     <script src="_static/searchtools.js"></script>
@@ -410,10 +410,13 @@
 <li class="toctree-l1 has-children"><a class="reference internal" href="deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
@@ -437,6 +440,7 @@
 <li class="toctree-l1 has-children"><a class="reference internal" href="commands/trtllm-serve/index.html">trtllm-serve</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="commands/trtllm-serve/trtllm-serve.html">trtllm-serve</a></li>
 <li class="toctree-l2"><a class="reference internal" href="commands/trtllm-serve/render-endpoints.html">Render endpoints</a></li>
+<li class="toctree-l2"><a class="reference internal" href="commands/trtllm-serve/performance-metrics-collection.html">Shared performance metrics collection</a></li>
 <li class="toctree-l2"><a class="reference internal" href="commands/trtllm-serve/run-benchmark-with-trtllm-serve.html">Run benchmarking with <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code></a></li>
 </ul>
 </details></li>
@@ -450,6 +454,7 @@
 <li class="toctree-l2"><a class="reference internal" href="llm-api/reference/ExecutorMemoryType.html">ExecutorMemoryType</a></li>
 <li class="toctree-l2"><a class="reference internal" href="llm-api/reference/RuntimeMemoryStatus.html">RuntimeMemoryStatus</a></li>
 <li class="toctree-l2"><a class="reference internal" href="llm-api/reference/SleepConfig.html">SleepConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="llm-api/reference/MemoryMonitorConfig.html">MemoryMonitorConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="llm-api/reference/MultimodalEncoder.html">MultimodalEncoder</a></li>
 <li class="toctree-l2"><a class="reference internal" href="llm-api/reference/CompletionOutput.html">CompletionOutput</a></li>
 <li class="toctree-l2"><a class="reference internal" href="llm-api/reference/RequestOutput.html">RequestOutput</a></li>
@@ -498,7 +503,9 @@
 <li class="toctree-l2"><a class="reference internal" href="llm-api/reference/LlmArgs.html">LlmArgs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="llm-api/reference/TorchLlmArgs.html">TorchLlmArgs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="llm-api/reference/AutoDecodingConfig.html">AutoDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="llm-api/reference/AutoTunerNvMMHConfig.html">AutoTunerNvMMHConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="llm-api/reference/AttentionDpConfig.html">AttentionDpConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="llm-api/reference/LoraConfig.html">LoraConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="llm-api/reference/LoRARequest.html">LoRARequest</a></li>
 <li class="toctree-l2"><a class="reference internal" href="llm-api/reference/SaveHiddenStatesDecodingConfig.html">SaveHiddenStatesDecodingConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="llm-api/reference/RocketSparseAttentionConfig.html">RocketSparseAttentionConfig</a></li>
@@ -531,6 +538,7 @@
 <li class="toctree-l1"><a class="reference internal" href="features/reranking.html">Reranking</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/kvcache.html">KV Cache System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/kv-hints.html">KV hint request metadata</a></li>
+<li class="toctree-l1"><a class="reference internal" href="features/locality-domains.html">Locality Domains</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/kv-cache-compression.html">KV Cache Compression</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/long-sequence.html">Long Sequences</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/lora.html">LoRA (Low-Rank Adaptation)</a></li>
@@ -540,7 +548,9 @@
 <li class="toctree-l1"><a class="reference internal" href="features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/quantization.html">Quantization</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/sampling.html">Sampling</a></li>
+<li class="toctree-l1"><a class="reference internal" href="features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/watermarking.html">Text Watermarking</a></li>
+<li class="toctree-l1"><a class="reference internal" href="features/beam-search-shared-prefix-attention.html">Shared-Prefix Attention for Wide Beam Search (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/additional-outputs.html">Additional Outputs</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/post-processor-hook.html">Post-Processing Hook</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/guided-decoding.html">Guided Decoding</a></li>
@@ -548,13 +558,15 @@
 <li class="toctree-l1"><a class="reference internal" href="features/checkpoint-loading.html">Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
-<li class="toctree-l1"><a class="reference internal" href="features/ray-orchestrator.html">Ray Orchestrator (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="features/ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/helix.html">Helix Parallelism</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/kv-cache-connector.html">KV Cache Connector</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/sparse-attention.html">Sparse Attention</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="features/visual-generation.html">Visual Generation (Beta)</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="features/visualgen-cuda-graph.html">CUDA Graphs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="features/visualgen-dynamic-batching.html">Dynamic Batching</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/visualgen-quantized-attention.html">Quantized Attention</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/visualgen-sparse-attention.html">Sparse Attention</a></li>
 </ul>
@@ -578,10 +590,14 @@
 <li class="toctree-l1"><a class="reference internal" href="developer-guide/kv-cache-cold-page-codec.html">KVCacheManagerV2 Cold-Page Codec Design</a></li>
 <li class="toctree-l1"><a class="reference internal" href="developer-guide/kv-cache-compression-development.html">KV Cache Compression Development Guide</a></li>
 <li class="toctree-l1"><a class="reference internal" href="developer-guide/sparse-attention-development-guide.html">Sparse Attention Development Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="developer-guide/device-copy-plan.html">Per-Step Device Copies: the Copy Plan</a></li>
 <li class="toctree-l1"><a class="reference internal" href="developer-guide/telemetry.html">Telemetry</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blogs/tech_blog/blog32_ISER-MoE_In-Switch_Expert_Replication_for_Load-Balanced_MoE_Prefill.html">ISER-MoE: In-Switch Expert Replication for Load-Balanced MoE Prefill</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blogs/tech_blog/blog31_Dense_DWDP_Extending_Distributed_Weight_Data_Parallelism_to_Dense_Weights_on_Vera_Rubin_NVL72.html">Dense DWDP: Extending Distributed Weight Data Parallelism to Dense Weights on Vera Rubin NVL72</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blogs/tech_blog/blog30_KV_Cache_Compression_in_TensorRT-LLM.html">KV Cache Compression in TensorRT LLM</a></li>
@@ -738,7 +754,7 @@
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="models/supported-models.html#visual-generation-models">Visual Generation Models</a><ul>
-<li class="toctree-l2"><a class="reference internal" href="models/supported-models.html#id49">Supported Models</a></li>
+<li class="toctree-l2"><a class="reference internal" href="models/supported-models.html#id70">Supported Models</a></li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="models/visual-generation.html">Visual Generation (Beta)</a><ul>
@@ -777,6 +793,7 @@
 <li class="toctree-l1"><a class="reference internal" href="commands/trtllm-serve/index.html">trtllm-serve</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="commands/trtllm-serve/trtllm-serve.html">trtllm-serve</a></li>
 <li class="toctree-l2"><a class="reference internal" href="commands/trtllm-serve/render-endpoints.html">Render endpoints</a></li>
+<li class="toctree-l2"><a class="reference internal" href="commands/trtllm-serve/performance-metrics-collection.html">Shared performance metrics collection</a></li>
 <li class="toctree-l2"><a class="reference internal" href="commands/trtllm-serve/run-benchmark-with-trtllm-serve.html">Run benchmarking with <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code></a></li>
 </ul>
 </li>
@@ -857,6 +874,7 @@
 <li class="toctree-l2"><a class="reference internal" href="features/kv-hints.html#candidate-collection-and-consumer-boundary">Candidate collection and consumer boundary</a></li>
 </ul>
 </li>
+<li class="toctree-l1"><a class="reference internal" href="features/locality-domains.html">Locality Domains</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/kv-cache-compression.html">KV Cache Compression</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="features/kv-cache-compression.html#overview">Overview</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/kv-cache-compression.html#when-compression-runs">When Compression Runs</a></li>
@@ -883,6 +901,7 @@
 <li class="toctree-l1"><a class="reference internal" href="features/multi-modality.html">Multimodal Support in TensorRT LLM</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="features/multi-modality.html#background">Background</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/multi-modality.html#optimizations">Optimizations</a></li>
+<li class="toctree-l2"><a class="reference internal" href="features/multi-modality.html#encoder-attention-backends">Encoder attention backends</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/multi-modality.html#model-support-matrix">Model Support Matrix</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/multi-modality.html#adding-a-model">Adding a Model</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/multi-modality.html#optional-dependencies">Optional dependencies</a></li>
@@ -925,6 +944,12 @@
 <li class="toctree-l2"><a class="reference internal" href="features/sampling.html#logits-processor">Logits processor</a></li>
 </ul>
 </li>
+<li class="toctree-l1"><a class="reference internal" href="features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="features/sampling-shared-prefix-attention.html#support">Support</a></li>
+<li class="toctree-l2"><a class="reference internal" href="features/sampling-shared-prefix-attention.html#usage">Usage</a></li>
+<li class="toctree-l2"><a class="reference internal" href="features/sampling-shared-prefix-attention.html#metrics">Metrics</a></li>
+</ul>
+</li>
 <li class="toctree-l1"><a class="reference internal" href="features/watermarking.html">Text Watermarking</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="features/watermarking.html#enable-it">Enable it</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/watermarking.html#which-requests-are-watermarked">Which requests are watermarked</a></li>
@@ -932,6 +957,11 @@
 <li class="toctree-l2"><a class="reference internal" href="features/watermarking.html#detect-it">Detect it</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/watermarking.html#compatibility">Compatibility</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/watermarking.html#limitations">Limitations</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="features/beam-search-shared-prefix-attention.html">Shared-Prefix Attention for Wide Beam Search (Prototype)</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="features/beam-search-shared-prefix-attention.html#support">Support</a></li>
+<li class="toctree-l2"><a class="reference internal" href="features/beam-search-shared-prefix-attention.html#usage">Usage</a></li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="features/additional-outputs.html">Additional Outputs</a><ul>
@@ -964,9 +994,11 @@
 <li class="toctree-l2"><a class="reference internal" href="features/checkpoint-loading.html#overview">Overview</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/checkpoint-loading.html#core-components">Core Components</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/checkpoint-loading.html#built-in-checkpoint-formats">Built-in Checkpoint Formats</a></li>
-<li class="toctree-l2"><a class="reference internal" href="features/checkpoint-loading.html#checkpoint-i-o-policies">Checkpoint I/O Policies</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/checkpoint-loading.html#using-checkpoint-loaders">Using Checkpoint Loaders</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/checkpoint-loading.html#creating-custom-checkpoint-loaders">Creating Custom Checkpoint Loaders</a></li>
+<li class="toctree-l2"><a class="reference internal" href="features/checkpoint-loading.html#checkpoint-i-o-policies">Checkpoint I/O Policies</a></li>
+<li class="toctree-l2"><a class="reference internal" href="features/checkpoint-loading.html#releasing-the-page-cache-after-loading">Releasing the Page Cache After Loading</a></li>
+<li class="toctree-l2"><a class="reference internal" href="features/checkpoint-loading.html#startup-telemetry">Startup Telemetry</a></li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="features/model-express.html">ModelExpress (MX) Checkpoint Loading</a><ul>
@@ -988,7 +1020,15 @@
 <li class="toctree-l2"><a class="reference internal" href="features/sleep-wakeup.html#implementation-overview">Implementation overview</a></li>
 </ul>
 </li>
-<li class="toctree-l1"><a class="reference internal" href="features/ray-orchestrator.html">Ray Orchestrator (Prototype)</a><ul>
+<li class="toctree-l1"><a class="reference internal" href="features/memory-monitor.html">GPU Memory Monitor (Prototype)</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="features/memory-monitor.html#modes">Modes</a></li>
+<li class="toctree-l2"><a class="reference internal" href="features/memory-monitor.html#asking-for-a-report">Asking for a report</a></li>
+<li class="toctree-l2"><a class="reference internal" href="features/memory-monitor.html#reading-a-report">Reading a report</a></li>
+<li class="toctree-l2"><a class="reference internal" href="features/memory-monitor.html#limitations">Limitations</a></li>
+<li class="toctree-l2"><a class="reference internal" href="features/memory-monitor.html#cost">Cost</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="features/ray-orchestrator.html">Ray Orchestrator</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="features/ray-orchestrator.html#motivation">Motivation</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/ray-orchestrator.html#basic-usage">Basic Usage</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/ray-orchestrator.html#features">Features</a></li>
@@ -1157,6 +1197,12 @@
 <li class="toctree-l2"><a class="reference internal" href="developer-guide/sparse-attention-development-guide.html#roadmap">Roadmap</a></li>
 </ul>
 </li>
+<li class="toctree-l1"><a class="reference internal" href="developer-guide/device-copy-plan.html">Per-Step Device Copies: the Copy Plan</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="developer-guide/device-copy-plan.html#the-mechanism">The mechanism</a></li>
+<li class="toctree-l2"><a class="reference internal" href="developer-guide/device-copy-plan.html#adopting-the-copy-plan-in-a-model">Adopting the copy plan in a model</a></li>
+<li class="toctree-l2"><a class="reference internal" href="developer-guide/device-copy-plan.html#coexistence-with-the-step-input-pack">Coexistence with the step-input pack</a></li>
+</ul>
+</li>
 <li class="toctree-l1"><a class="reference internal" href="developer-guide/telemetry.html">Telemetry</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="developer-guide/telemetry.html#llm-api-configuration-fields">LLM API Configuration Fields</a></li>
 </ul>
@@ -1166,6 +1212,41 @@
 <div class="toctree-wrapper compound">
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul>
+<li class="toctree-l1"><a class="reference internal" href="blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html#introduction">Introduction</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html#mlperf-training-v6-1-results">MLPerf Training v6.1 results</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html#inference-in-rl-a-different-optimization-problem">Inference in RL: A Different Optimization Problem</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html#deriving-the-recipe-from-a-latency-budget">Deriving the Recipe from a Latency Budget</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html#optimizations">Optimizations</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html#how-to-reproduce">How to Reproduce</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html#future-work">Future Work</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html#acknowledgements">Acknowledgements</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html#references">References</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html#table-of-contents">Table of Contents</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html#introduction">Introduction</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html#motivation">Motivation</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html#design">Design</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html#case-study">Case Study</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html#future-work">Future Work</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html#table-of-contents">Table of Contents</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html#introduction">Introduction</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html#why-mla-needs-4-bit-compute-not-just-4-bit-storage">Why MLA Needs 4-bit Compute, Not Just 4-bit Storage</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html#design">Design</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html#the-decode-attention-kernel">The Decode Attention Kernel</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html#integration-in-tensorrt-llm">Integration in TensorRT LLM</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html#how-to-use">How to Use</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html#evaluation">Evaluation</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html#limitations-and-future-work">Limitations and Future Work</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html#acknowledgements">Acknowledgements</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html#references">References</a></li>
+</ul>
+</li>
 <li class="toctree-l1"><a class="reference internal" href="blogs/tech_blog/blog32_ISER-MoE_In-Switch_Expert_Replication_for_Load-Balanced_MoE_Prefill.html">ISER-MoE: In-Switch Expert Replication for Load-Balanced MoE Prefill</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog32_ISER-MoE_In-Switch_Expert_Replication_for_Load-Balanced_MoE_Prefill.html#rank-imbalance-in-expert-parallel-moe-prefill">1. Rank Imbalance in Expert-Parallel MoE Prefill</a></li>
 <li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog32_ISER-MoE_In-Switch_Expert_Replication_for_Load-Balanced_MoE_Prefill.html#challenges-in-per-layer-expert-replication">2. Challenges in Per-Layer Expert Replication</a></li>
@@ -1703,9 +1784,9 @@
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on November 16, 2026.</p>
+  <p>Last updated on December 01, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/ab2dfeb">ab2dfeb</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa">d4314fa</a>.</p>
   
 </div></div>
       

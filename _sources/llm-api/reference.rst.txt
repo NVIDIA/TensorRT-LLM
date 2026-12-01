@@ -40,6 +40,7 @@ API Reference
     reference/ExecutorMemoryType
     reference/RuntimeMemoryStatus
     reference/SleepConfig
+    reference/MemoryMonitorConfig
     reference/MultimodalEncoder
     reference/CompletionOutput
     reference/RequestOutput
@@ -88,7 +89,9 @@ API Reference
     reference/LlmArgs
     reference/TorchLlmArgs
     reference/AutoDecodingConfig
+    reference/AutoTunerNvMMHConfig
     reference/AttentionDpConfig
+    reference/LoraConfig
     reference/LoRARequest
     reference/SaveHiddenStatesDecodingConfig
     reference/RocketSparseAttentionConfig
@@ -135,6 +138,11 @@ This page provides a searchable index of API names and parameters. Open an entry
     :no-index:
 
     :doc:`View the full SleepConfig reference <reference/SleepConfig>`
+
+.. autoclass:: tensorrt_llm.llmapi.MemoryMonitorConfig
+    :no-index:
+
+    :doc:`View the full MemoryMonitorConfig reference <reference/MemoryMonitorConfig>`
 
 .. autoclass:: tensorrt_llm.llmapi.MultimodalEncoder
     :no-index:
@@ -376,10 +384,20 @@ This page provides a searchable index of API names and parameters. Open an entry
 
     :doc:`View the full AutoDecodingConfig reference <reference/AutoDecodingConfig>`
 
+.. autoclass:: tensorrt_llm.llmapi.AutoTunerNvMMHConfig
+    :no-index:
+
+    :doc:`View the full AutoTunerNvMMHConfig reference <reference/AutoTunerNvMMHConfig>`
+
 .. autoclass:: tensorrt_llm.llmapi.AttentionDpConfig
     :no-index:
 
     :doc:`View the full AttentionDpConfig reference <reference/AttentionDpConfig>`
+
+.. autoclass:: tensorrt_llm.llmapi.LoraConfig
+    :no-index:
+
+    :doc:`View the full LoraConfig reference <reference/LoraConfig>`
 
 .. autoclass:: tensorrt_llm.llmapi.LoRARequest
     :no-index:

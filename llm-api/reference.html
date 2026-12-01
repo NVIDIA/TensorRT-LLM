@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc4';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc5';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc4" />
+  <meta name="docsearch:version" content="1.4.0rc5" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -405,10 +405,13 @@
 <li class="toctree-l1 has-children"><a class="reference internal" href="../deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
@@ -432,6 +435,7 @@
 <li class="toctree-l1 has-children"><a class="reference internal" href="../commands/trtllm-serve/index.html">trtllm-serve</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/trtllm-serve.html">trtllm-serve</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/render-endpoints.html">Render endpoints</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/performance-metrics-collection.html">Shared performance metrics collection</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/run-benchmark-with-trtllm-serve.html">Run benchmarking with <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code></a></li>
 </ul>
 </details></li>
@@ -445,6 +449,7 @@
 <li class="toctree-l2"><a class="reference internal" href="reference/ExecutorMemoryType.html">ExecutorMemoryType</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/RuntimeMemoryStatus.html">RuntimeMemoryStatus</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/SleepConfig.html">SleepConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="reference/MemoryMonitorConfig.html">MemoryMonitorConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/MultimodalEncoder.html">MultimodalEncoder</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/CompletionOutput.html">CompletionOutput</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/RequestOutput.html">RequestOutput</a></li>
@@ -493,7 +498,9 @@
 <li class="toctree-l2"><a class="reference internal" href="reference/LlmArgs.html">LlmArgs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/TorchLlmArgs.html">TorchLlmArgs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/AutoDecodingConfig.html">AutoDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="reference/AutoTunerNvMMHConfig.html">AutoTunerNvMMHConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/AttentionDpConfig.html">AttentionDpConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="reference/LoraConfig.html">LoraConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/LoRARequest.html">LoRARequest</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/SaveHiddenStatesDecodingConfig.html">SaveHiddenStatesDecodingConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/RocketSparseAttentionConfig.html">RocketSparseAttentionConfig</a></li>
@@ -526,6 +533,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/reranking.html">Reranking</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/kvcache.html">KV Cache System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/kv-hints.html">KV hint request metadata</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/locality-domains.html">Locality Domains</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/kv-cache-compression.html">KV Cache Compression</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/long-sequence.html">Long Sequences</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/lora.html">LoRA (Low-Rank Adaptation)</a></li>
@@ -535,7 +543,9 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/quantization.html">Quantization</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sampling.html">Sampling</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/watermarking.html">Text Watermarking</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/beam-search-shared-prefix-attention.html">Shared-Prefix Attention for Wide Beam Search (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/additional-outputs.html">Additional Outputs</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/post-processor-hook.html">Post-Processing Hook</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/guided-decoding.html">Guided Decoding</a></li>
@@ -543,13 +553,15 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/checkpoint-loading.html">Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../features/ray-orchestrator.html">Ray Orchestrator (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/helix.html">Helix Parallelism</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/kv-cache-connector.html">KV Cache Connector</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sparse-attention.html">Sparse Attention</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../features/visual-generation.html">Visual Generation (Beta)</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../features/visualgen-cuda-graph.html">CUDA Graphs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../features/visualgen-dynamic-batching.html">Dynamic Batching</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../features/visualgen-quantized-attention.html">Quantized Attention</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../features/visualgen-sparse-attention.html">Sparse Attention</a></li>
 </ul>
@@ -573,10 +585,14 @@
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/kv-cache-cold-page-codec.html">KVCacheManagerV2 Cold-Page Codec Design</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/kv-cache-compression-development.html">KV Cache Compression Development Guide</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/sparse-attention-development-guide.html">Sparse Attention Development Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/device-copy-plan.html">Per-Step Device Copies: the Copy Plan</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/telemetry.html">Telemetry</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog32_ISER-MoE_In-Switch_Expert_Replication_for_Load-Balanced_MoE_Prefill.html">ISER-MoE: In-Switch Expert Replication for Load-Balanced MoE Prefill</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog31_Dense_DWDP_Extending_Distributed_Weight_Data_Parallelism_to_Dense_Weights_on_Vera_Rubin_NVL72.html">Dense DWDP: Extending Distributed Weight Data Parallelism to Dense Weights on Vera Rubin NVL72</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog30_KV_Cache_Compression_in_TensorRT-LLM.html">KV Cache Compression in TensorRT LLM</a></li>
@@ -762,6 +778,24 @@
 <dt class="sig sig-object py">
 <em class="property"><span class="pre">class</span><span class="w"> </span></em><span class="sig-prename descclassname"><span class="pre">tensorrt_llm.llmapi.</span></span><span class="sig-name descname"><span class="pre">SleepConfig</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="o"><span class="pre">*</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">restore_modes</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/tensorrt_llm/llmapi/llm_args.html#SleepConfig"><span class="viewcode-link"><span class="pre">[source]</span></span></a></dt>
 <dd><p><a class="reference internal" href="reference/SleepConfig.html"><span class="doc">View the full SleepConfig reference</span></a></p>
+</dd></dl>
+
+<dl class="py class">
+<dt class="sig sig-object py">
+<em class="property"><span class="pre">class</span><span class="w"> </span></em><span class="sig-prename descclassname"><span class="pre">tensorrt_llm.llmapi.</span></span><span class="sig-name descname"><span class="pre">MemoryMonitorConfig</span></span><span class="sig-paren">(</span>
+
+<dl>
+<dd><em class="sig-param"><span class="o"><span class="pre">*</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">mode</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">ranks</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">record_stacks</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">periodic_report_interval_s</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">oom_report_interval_s</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">report_dir</span></span></em>,</dd>
+</dl>
+
+<span class="sig-paren">)</span><a class="reference internal" href="../_modules/tensorrt_llm/llmapi/llm_args.html#MemoryMonitorConfig"><span class="viewcode-link"><span class="pre">[source]</span></span></a></dt>
+<dd><p><a class="reference internal" href="reference/MemoryMonitorConfig.html"><span class="doc">View the full MemoryMonitorConfig reference</span></a></p>
 </dd></dl>
 
 <dl class="py class">
@@ -985,6 +1019,7 @@
 <dd><em class="sig-param"><span class="o"><span class="pre">*</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">policy</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">max_num_turns</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">drop_extended_turns</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">swa_endpoint_rewind_tokens</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">enable_branch_snapshot</span></span></em>,</dd>
 </dl>
@@ -1008,6 +1043,7 @@
 <dd><em class="sig-param"><span class="n"><span class="pre">host_cache_bind_to_gpu_numa_node</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">disk_cache_size</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">disk_cache_path</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">remote_cache_config</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">disk_io_threads</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">disk_keep_copy_after_restore</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">disk_write_through</span></span></em>,</dd>
@@ -1026,6 +1062,7 @@
 <dd><em class="sig-param"><span class="n"><span class="pre">dtype</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">mixed_precision_first_n</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">mixed_precision_last_n</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">mixed_precision_reuse</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">mamba_ssm_cache_dtype</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">mamba_ssm_stochastic_rounding</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">mamba_ssm_philox_rounds</span></span></em>,</dd>
@@ -1036,6 +1073,7 @@
 <dd><em class="sig-param"><span class="n"><span class="pre">enable_swa_scratch_reuse</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">kv_cache_event_hash_algo</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">max_util_for_resume</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">defer_generation_only_release</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">enable_kv_pool_rebalance</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">kv_pool_rebalance_config</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">disk_prefetch_num_reqs</span></span></em>,</dd>
@@ -1079,6 +1117,7 @@
 <dd><em class="sig-param"><span class="n"><span class="pre">additional_snapshot_offsets_from_start</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">additional_snapshot_offsets_from_end</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">enable_branch_snapshot</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">cold_tier_states_per_request</span></span></em>,</dd>
 </dl>
 
 <span class="sig-paren">)</span><a class="reference internal" href="../_modules/tensorrt_llm/llmapi/llm_args.html#MambaStateConfig"><span class="viewcode-link"><span class="pre">[source]</span></span></a></dt>
@@ -1107,6 +1146,7 @@
 <dd><em class="sig-param"><span class="n"><span class="pre">max_batch_size</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">enable_padding</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">mode</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">sampling_variants</span></span></em>,</dd>
 </dl>
 
 <span class="sig-paren">)</span><a class="reference internal" href="../_modules/tensorrt_llm/llmapi/llm_args.html#DecodeCudaGraphConfig"><span class="viewcode-link"><span class="pre">[source]</span></span></a></dt>
@@ -1176,6 +1216,7 @@
 <dd><em class="sig-param"><span class="n"><span class="pre">acceptance_rate_window_size</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">acceptance_rate_threshold</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">use_rejection_sampling</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">rejection_sample_method</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">allow_advanced_sampling</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">advanced_sampling_mode</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">enable_penalty</span></span></em>,</dd>
@@ -1209,6 +1250,7 @@
 <dd><em class="sig-param"><span class="n"><span class="pre">acceptance_rate_window_size</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">acceptance_rate_threshold</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">use_rejection_sampling</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">rejection_sample_method</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">allow_advanced_sampling</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">advanced_sampling_mode</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">enable_penalty</span></span></em>,</dd>
@@ -1243,6 +1285,7 @@
 <dd><em class="sig-param"><span class="n"><span class="pre">acceptance_rate_window_size</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">acceptance_rate_threshold</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">use_rejection_sampling</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">rejection_sample_method</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">allow_advanced_sampling</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">advanced_sampling_mode</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">enable_penalty</span></span></em>,</dd>
@@ -1276,6 +1319,7 @@
 <dd><em class="sig-param"><span class="n"><span class="pre">context_chunking_policy</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">dynamic_batch_config</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">waiting_queue_policy</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">waiting_queue_max_wait_s</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">use_python_scheduler</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">enable_prefix_aware_scheduling</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">gen_preemption</span></span></em>,</dd>
@@ -1427,6 +1471,7 @@
 <dd><em class="sig-param"><span class="n"><span class="pre">acceptance_rate_window_size</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">acceptance_rate_threshold</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">use_rejection_sampling</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">rejection_sample_method</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">allow_advanced_sampling</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">advanced_sampling_mode</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">enable_penalty</span></span></em>,</dd>
@@ -1459,6 +1504,7 @@
 <dd><em class="sig-param"><span class="n"><span class="pre">acceptance_rate_window_size</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">acceptance_rate_threshold</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">use_rejection_sampling</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">rejection_sample_method</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">allow_advanced_sampling</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">advanced_sampling_mode</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">enable_penalty</span></span></em>,</dd>
@@ -1489,6 +1535,7 @@
 <dd><em class="sig-param"><span class="n"><span class="pre">acceptance_rate_window_size</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">acceptance_rate_threshold</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">use_rejection_sampling</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">rejection_sample_method</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">allow_advanced_sampling</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">advanced_sampling_mode</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">enable_penalty</span></span></em>,</dd>
@@ -1522,6 +1569,7 @@
 <dd><em class="sig-param"><span class="n"><span class="pre">acceptance_rate_window_size</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">acceptance_rate_threshold</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">use_rejection_sampling</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">rejection_sample_method</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">allow_advanced_sampling</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">advanced_sampling_mode</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">enable_penalty</span></span></em>,</dd>
@@ -1531,6 +1579,8 @@
 <dd><em class="sig-param"><span class="n"><span class="pre">block_size</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">markov_rank</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">markov_head_type</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">context_recompute_tail</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">use_ancestral_draft_sampling</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">enable_confidence_scheduling</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">confidence_cost_table_path</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">confidence_calibration_path</span></span></em>,</dd>
@@ -1561,6 +1611,7 @@
 <dd><em class="sig-param"><span class="n"><span class="pre">acceptance_rate_window_size</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">acceptance_rate_threshold</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">use_rejection_sampling</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">rejection_sample_method</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">allow_advanced_sampling</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">advanced_sampling_mode</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">enable_penalty</span></span></em>,</dd>
@@ -1598,6 +1649,7 @@
 <dd><em class="sig-param"><span class="n"><span class="pre">acceptance_rate_window_size</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">acceptance_rate_threshold</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">use_rejection_sampling</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">rejection_sample_method</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">allow_advanced_sampling</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">advanced_sampling_mode</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">enable_penalty</span></span></em>,</dd>
@@ -1647,6 +1699,7 @@
 <dd><em class="sig-param"><span class="n"><span class="pre">acceptance_rate_window_size</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">acceptance_rate_threshold</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">use_rejection_sampling</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">rejection_sample_method</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">allow_advanced_sampling</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">advanced_sampling_mode</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">enable_penalty</span></span></em>,</dd>
@@ -1772,6 +1825,7 @@
 <dd><em class="sig-param"><span class="n"><span class="pre">prefill_cuda_graph_backend</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">prefill_capture_num_tokens</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">enable_autotuner</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">autotuner_nvmmh_config</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">use_fine_grained_sync</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">enable_layerwise_nvtx_marker</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">enable_min_latency</span></span></em>,</dd>
@@ -1793,6 +1847,7 @@
 <dd><em class="sig-param"><span class="n"><span class="pre">ray_placement_config</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">ray_worker_nsight_options</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">sleep_config</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">memory_monitor_config</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">reorder_policy_config</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">enable_resource_governor</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">use_cute_dsl_blockscaling_mm</span></span></em>,</dd>
@@ -1826,6 +1881,7 @@
 <dd><em class="sig-param"><span class="n"><span class="pre">acceptance_rate_window_size</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">acceptance_rate_threshold</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">use_rejection_sampling</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">rejection_sample_method</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">allow_advanced_sampling</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">advanced_sampling_mode</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">enable_penalty</span></span></em>,</dd>
@@ -1835,6 +1891,12 @@
 
 <span class="sig-paren">)</span><a class="reference internal" href="../_modules/tensorrt_llm/llmapi/llm_args.html#AutoDecodingConfig"><span class="viewcode-link"><span class="pre">[source]</span></span></a></dt>
 <dd><p><a class="reference internal" href="reference/AutoDecodingConfig.html"><span class="doc">View the full AutoDecodingConfig reference</span></a></p>
+</dd></dl>
+
+<dl class="py class">
+<dt class="sig sig-object py">
+<em class="property"><span class="pre">class</span><span class="w"> </span></em><span class="sig-prename descclassname"><span class="pre">tensorrt_llm.llmapi.</span></span><span class="sig-name descname"><span class="pre">AutoTunerNvMMHConfig</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="o"><span class="pre">*</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">max_tactics</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/tensorrt_llm/llmapi/llm_args.html#AutoTunerNvMMHConfig"><span class="viewcode-link"><span class="pre">[source]</span></span></a></dt>
+<dd><p><a class="reference internal" href="reference/AutoTunerNvMMHConfig.html"><span class="doc">View the full AutoTunerNvMMHConfig reference</span></a></p>
 </dd></dl>
 
 <dl class="py class">
@@ -1857,12 +1919,35 @@
 <dd><em class="sig-param"><span class="n"><span class="pre">kv_cache_routing_conversation_affinity</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">kv_cache_routing_max_sessions</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">kv_cache_routing_new_conv_placement</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">kv_cache_routing_home_wait_rounds</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">kv_cache_routing_strict_conversation_affinity</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">kv_cache_routing_strict_affinity_max_wait_iters</span></span></em>,</dd>
 </dl>
 
 <span class="sig-paren">)</span><a class="reference internal" href="../_modules/tensorrt_llm/llmapi/llm_args.html#AttentionDpConfig"><span class="viewcode-link"><span class="pre">[source]</span></span></a></dt>
 <dd><p><a class="reference internal" href="reference/AttentionDpConfig.html"><span class="doc">View the full AttentionDpConfig reference</span></a></p>
+</dd></dl>
+
+<dl class="py class">
+<dt class="sig sig-object py">
+<em class="property"><span class="pre">class</span><span class="w"> </span></em><span class="sig-prename descclassname"><span class="pre">tensorrt_llm.llmapi.</span></span><span class="sig-name descname"><span class="pre">LoraConfig</span></span><span class="sig-paren">(</span>
+
+<dl>
+<dd><em class="sig-param"><span class="o"><span class="pre">*</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">lora_dir</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">lora_ckpt_source</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">max_lora_rank</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">lora_target_modules</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">trtllm_modules_to_hf_modules</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">max_loras</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">max_cpu_loras</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">swap_gate_up_proj_lora_b_weight</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">overlap_lora_and_base</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">cuda_graph_specialize_lora</span></span></em>,</dd>
+</dl>
+
+<span class="sig-paren">)</span><a class="reference internal" href="../_modules/tensorrt_llm/_torch/peft/lora/config.html#LoraConfig"><span class="viewcode-link"><span class="pre">[source]</span></span></a></dt>
+<dd><p><a class="reference internal" href="reference/LoraConfig.html"><span class="doc">View the full LoraConfig reference</span></a></p>
 </dd></dl>
 
 <dl class="py class">
@@ -1888,6 +1973,7 @@
 <dd><em class="sig-param"><span class="n"><span class="pre">acceptance_rate_window_size</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">acceptance_rate_threshold</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">use_rejection_sampling</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">rejection_sample_method</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">allow_advanced_sampling</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">advanced_sampling_mode</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">enable_penalty</span></span></em>,</dd>
@@ -1954,6 +2040,8 @@
 <dd><em class="sig-param"><span class="o"><span class="pre">*</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">algorithm</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">seq_len_threshold</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">enable_kv_cache_offload</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">kv_cache_offload_config</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">index_n_heads</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">index_head_dim</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">index_topk</span></span></em>,</dd>
@@ -1969,8 +2057,6 @@
 <dd><em class="sig-param"><span class="n"><span class="pre">gvr_deterministic_topk</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">indexer_k_dtype</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">index_share_for_mtp_iteration</span></span></em>,</dd>
-<dd><em class="sig-param"><span class="n"><span class="pre">enable_kv_cache_offload</span></span></em>,</dd>
-<dd><em class="sig-param"><span class="n"><span class="pre">kv_cache_offload_config</span></span></em>,</dd>
 </dl>
 
 <span class="sig-paren">)</span><a class="reference internal" href="../_modules/tensorrt_llm/llmapi/llm_args.html#DeepSeekSparseAttentionConfig"><span class="viewcode-link"><span class="pre">[source]</span></span></a></dt>
@@ -1985,6 +2071,8 @@
 <dd><em class="sig-param"><span class="o"><span class="pre">*</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">algorithm</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">seq_len_threshold</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">enable_kv_cache_offload</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">kv_cache_offload_config</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">index_n_heads</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">index_head_dim</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">index_topk</span></span></em>,</dd>
@@ -2000,8 +2088,6 @@
 <dd><em class="sig-param"><span class="n"><span class="pre">gvr_deterministic_topk</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">indexer_k_dtype</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">index_share_for_mtp_iteration</span></span></em>,</dd>
-<dd><em class="sig-param"><span class="n"><span class="pre">enable_kv_cache_offload</span></span></em>,</dd>
-<dd><em class="sig-param"><span class="n"><span class="pre">kv_cache_offload_config</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">compress_ratios</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">window_size</span></span></em>,</dd>
 </dl>
@@ -2017,6 +2103,8 @@
 <dl>
 <dd><em class="sig-param"><span class="o"><span class="pre">*</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">algorithm</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">enable_kv_cache_offload</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">kv_cache_offload_config</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">sparse_num_index_heads</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">sparse_index_dim</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">sparse_block_size</span></span></em>,</dd>
@@ -2179,6 +2267,8 @@
 <dl>
 <dd><em class="sig-param"><span class="o"><span class="pre">*</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">vision_gpu_normalize</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">encoder_attention_backend</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">encoder_data_parallel_size</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">encoder_cuda_graph</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">encoder_side_stream_max_ahead</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">encoder_cache_max_bytes</span></span></em>,</dd>
@@ -2317,9 +2407,9 @@
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on November 16, 2026.</p>
+  <p>Last updated on December 01, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/ab2dfeb">ab2dfeb</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa">d4314fa</a>.</p>
   
 </div></div>
       

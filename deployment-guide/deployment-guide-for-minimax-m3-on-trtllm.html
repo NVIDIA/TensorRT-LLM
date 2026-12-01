@@ -64,7 +64,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc4';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc5';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -81,7 +81,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc4" />
+  <meta name="docsearch:version" content="1.4.0rc5" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -411,10 +411,13 @@
 <li class="toctree-l1 current active has-children"><a class="reference internal" href="index.html">Model Recipes</a><details open="open"><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul class="current">
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2 current active"><a aria-current="page" class="current reference internal" href="#">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
@@ -438,6 +441,7 @@
 <li class="toctree-l1 has-children"><a class="reference internal" href="../commands/trtllm-serve/index.html">trtllm-serve</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/trtllm-serve.html">trtllm-serve</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/render-endpoints.html">Render endpoints</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/performance-metrics-collection.html">Shared performance metrics collection</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/run-benchmark-with-trtllm-serve.html">Run benchmarking with <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code></a></li>
 </ul>
 </details></li>
@@ -451,6 +455,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/ExecutorMemoryType.html">ExecutorMemoryType</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/RuntimeMemoryStatus.html">RuntimeMemoryStatus</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/SleepConfig.html">SleepConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/MemoryMonitorConfig.html">MemoryMonitorConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/MultimodalEncoder.html">MultimodalEncoder</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/CompletionOutput.html">CompletionOutput</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/RequestOutput.html">RequestOutput</a></li>
@@ -499,7 +504,9 @@
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/LlmArgs.html">LlmArgs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/TorchLlmArgs.html">TorchLlmArgs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/AutoDecodingConfig.html">AutoDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/AutoTunerNvMMHConfig.html">AutoTunerNvMMHConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/AttentionDpConfig.html">AttentionDpConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/LoraConfig.html">LoraConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/LoRARequest.html">LoRARequest</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/SaveHiddenStatesDecodingConfig.html">SaveHiddenStatesDecodingConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/RocketSparseAttentionConfig.html">RocketSparseAttentionConfig</a></li>
@@ -532,6 +539,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/reranking.html">Reranking</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/kvcache.html">KV Cache System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/kv-hints.html">KV hint request metadata</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/locality-domains.html">Locality Domains</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/kv-cache-compression.html">KV Cache Compression</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/long-sequence.html">Long Sequences</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/lora.html">LoRA (Low-Rank Adaptation)</a></li>
@@ -541,7 +549,9 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/quantization.html">Quantization</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sampling.html">Sampling</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/watermarking.html">Text Watermarking</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/beam-search-shared-prefix-attention.html">Shared-Prefix Attention for Wide Beam Search (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/additional-outputs.html">Additional Outputs</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/post-processor-hook.html">Post-Processing Hook</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/guided-decoding.html">Guided Decoding</a></li>
@@ -549,13 +559,15 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/checkpoint-loading.html">Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../features/ray-orchestrator.html">Ray Orchestrator (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/helix.html">Helix Parallelism</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/kv-cache-connector.html">KV Cache Connector</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sparse-attention.html">Sparse Attention</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../features/visual-generation.html">Visual Generation (Beta)</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../features/visualgen-cuda-graph.html">CUDA Graphs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../features/visualgen-dynamic-batching.html">Dynamic Batching</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../features/visualgen-quantized-attention.html">Quantized Attention</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../features/visualgen-sparse-attention.html">Sparse Attention</a></li>
 </ul>
@@ -579,10 +591,14 @@
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/kv-cache-cold-page-codec.html">KVCacheManagerV2 Cold-Page Codec Design</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/kv-cache-compression-development.html">KV Cache Compression Development Guide</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/sparse-attention-development-guide.html">Sparse Attention Development Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/device-copy-plan.html">Per-Step Device Copies: the Copy Plan</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/telemetry.html">Telemetry</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog32_ISER-MoE_In-Switch_Expert_Replication_for_Load-Balanced_MoE_Prefill.html">ISER-MoE: In-Switch Expert Replication for Load-Balanced MoE Prefill</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog31_Dense_DWDP_Extending_Distributed_Weight_Data_Parallelism_to_Dense_Weights_on_Vera_Rubin_NVL72.html">Dense DWDP: Extending Distributed Weight Data Parallelism to Dense Weights on Vera Rubin NVL72</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog30_KV_Cache_Compression_in_TensorRT-LLM.html">KV Cache Compression in TensorRT LLM</a></li>
@@ -697,7 +713,7 @@
 <li><p><strong>MXFP8</strong> — weights are stored in MXFP8. The curated configuration uses BF16 KV cache and is the default for this guide.</p></li>
 <li><p><strong>Mixed MXFP8/NVFP4</strong> — MXFP8 base layers with NVFP4 routed experts. FP8 or NVFP4 KV cache is selected separately at runtime.</p></li>
 </ul>
-<p>The block-sparse attention path requires KV cache reuse to be disabled. The MSA backend supports linear Eagle3 with one shared GQA draft layer; see <a class="reference internal" href="#feature-support-notes">Feature Support Notes</a> for its constraints.</p>
+<p>On the block-sparse attention path, KV cache reuse is limited to received prompt blocks on MSA generation workers with KV cache manager V2; see <a class="reference internal" href="#feature-support-notes">Feature Support Notes</a>. The MSA backend supports linear Eagle3 with one shared GQA draft layer; see the same notes for its constraints.</p>
 <p>This guide deploys MiniMax-M3 on <strong>8x NVIDIA GB200 GPUs across 2 nodes</strong> (4 GPUs per node) using Slurm and the <code class="docutils literal notranslate"><span class="pre">trtllm-llmapi-launch</span></code> multi-node launcher, with the MoE experts distributed via expert parallelism. The attention layers can run with either Tensor-Expert Parallelism (TEP) or Data-Expert Parallelism (DEP); see <a class="reference internal" href="#recommended-performance-settings">Recommended Performance Settings</a>.</p>
 <p>The guide is intended for developers and practitioners seeking high-throughput or low-latency inference using NVIDIA’s accelerated stack.</p>
 </section>
@@ -763,13 +779,24 @@ Evaluate a checkpoint in this packaging through the chat template as well, for
 example <code class="docutils literal notranslate"><span class="pre">trtllm-eval</span> <span class="pre">...</span> <span class="pre">gsm8k</span> <span class="pre">--apply_chat_template</span> <span class="pre">--chat_template_kwargs</span> <span class="pre">'{&quot;thinking_mode&quot;:</span> <span class="pre">&quot;disabled&quot;}'</span></code>; the raw eight-shot prompts of the <code class="docutils literal notranslate"><span class="pre">gsm8k</span></code>
 default bypass the template the model was trained with.</p>
 </section>
+<section id="minimax-m3-1-flash">
+<span id="minimax-m31-flash"></span><h3>MiniMax-M3.1-Flash<a class="headerlink" href="#minimax-m3-1-flash" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><a class="reference external" href="https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash">MiniMaxAI/MiniMax-M3.1-Flash</a> — MiniMaxAI-published checkpoint in the mixed MXFP8/NVFP4 packaging, with its DSpark drafter bundled in the <code class="docutils literal notranslate"><span class="pre">dspark/</span></code> subdirectory. See <a class="reference internal" href="#serving-minimax-m3-1-flash">Serving MiniMax-M3.1-Flash</a>.</p></li>
+</ul>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>git<span class="w"> </span>lfs<span class="w"> </span>install
+git<span class="w"> </span>clone<span class="w"> </span>https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash<span class="w"> </span>/models/MiniMax-M3.1-Flash
+</pre></div>
+</div>
+</section>
 </section>
 <section id="feature-support-notes">
 <h2>Feature Support Notes<a class="headerlink" href="#feature-support-notes" title="Link to this heading">#</a></h2>
 <ul>
 <li><p><strong>Block-sparse attention is required.</strong> MiniMax-M3 runs on the block-sparse attention backend, which must be selected via <code class="docutils literal notranslate"><span class="pre">sparse_attention_config.algorithm:</span> <span class="pre">minimax_m3</span></code> in the YAML configuration. There is no dense fallback for the sparse layers.</p></li>
 <li><p><strong>Weight and KV precision.</strong> BF16, MXFP8, and mixed MXFP8/NVFP4 checkpoints are supported. On SM100/SM103, the MSA backend supports FP8 and NVFP4 KV cache. NVFP4 storage is used in sparse target layers; dense target layers and the shared Eagle3 draft layer use FP8. The curated BF16-KV YAML remains a separate starting configuration.</p></li>
-<li><p><strong>KV cache reuse must be disabled.</strong> KV cache reuse is not supported on the sparse-attention path, so set <code class="docutils literal notranslate"><span class="pre">kv_cache_config.enable_block_reuse:</span> <span class="pre">false</span></code>.</p></li>
+<li><p><strong>KV cache reuse on generation workers.</strong> With KV cache manager V2 and MSA, set <code class="docutils literal notranslate"><span class="pre">kv_cache_config.enable_block_reuse:</span> <span class="pre">true</span></code> on the generation worker to reuse received prompt blocks, including with sparse KV offload. This is for text-only deployments: the <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> handoff from the context worker does not carry the hashes of image and video inputs, so keep reuse disabled on the generation worker when serving image or video inputs. Reuse covers main K/V, NVFP4 scales, and index keys. Offloaded generation history is not published to the reuse tree. The offload configuration keeps reuse disabled on the context worker. Leave <code class="docutils literal notranslate"><span class="pre">FORCE_DETERMINISTIC</span></code> unset or set it to <code class="docutils literal notranslate"><span class="pre">0</span></code>; <code class="docutils literal notranslate"><span class="pre">1</span></code> disables block reuse.</p></li>
+<li><p><strong>Sparse KV offload.</strong> MSA generation workers can keep sparse main K/V history and NVFP4 block scales in host memory with <code class="docutils literal notranslate"><span class="pre">sparse_attention_config.enable_kv_cache_offload:</span> <span class="pre">true</span></code>. Dense layers and index keys remain on the GPU. This requires disaggregated single-token generation, KV cache manager V2, 128-token pages, pipeline parallel size 1, and no beam search or speculative decoding. Keep offload disabled on the context worker and use the same KV dtype on both workers. See the <a class="reference internal" href="../features/sparse-attention.html#minimax-m3-block-sparse-gqa"><span class="std std-ref">M3 offload configuration</span></a> for GPU cache and host history sizing.</p></li>
 <li><p><strong>Eagle3.</strong> The MSA path supports one shared GQA draft layer with linear Eagle3 drafting. Other MTP and tree-drafting configurations are unsupported. Keep NVFP4 KV and piecewise CUDA graph qualification separate: the existing PCG accuracy cases use FP8 KV.</p></li>
 <li><p><strong>Rubin (SM107) Eagle3 draft layer.</strong> On SM107 the shared Eagle3 draft layer runs at 128-token pages through FlashInfer’s TRTLLM-Gen FMHA, the only FMHA with kernels for that page size there: keep <code class="docutils literal notranslate"><span class="pre">flashinfer_trtllm_gen</span></code> enabled in <code class="docutils literal notranslate"><span class="pre">TLLM_FMHA_LIBS</span></code>. <code class="docutils literal notranslate"><span class="pre">flashinfer-python</span></code> downloads those kernels on first use. On nodes without internet access, or to keep the download off the serving path, pre-populate the cubin directory and serve offline:</p>
 <ol class="arabic simple">
@@ -783,6 +810,60 @@ default bypass the template the model was trained with.</p>
 <li><p><strong>Parallelism.</strong> MoE experts run with expert parallelism. The attention layers support both Tensor-Expert Parallelism (TEP) and Data-Expert Parallelism (DEP, via <code class="docutils literal notranslate"><span class="pre">enable_attention_dp:</span> <span class="pre">true</span></code>). The overlap scheduler is enabled by default.</p></li>
 <li><p><strong>Multimodal.</strong> <code class="docutils literal notranslate"><span class="pre">MiniMaxM3SparseForConditionalGeneration</span></code> supports text, image, and video inputs. The text decoder is also usable standalone (text-only) via the <code class="docutils literal notranslate"><span class="pre">MiniMaxM3SparseForCausalLM</span></code> architecture.</p></li>
 </ul>
+</section>
+<section id="serving-minimax-m3-1-flash">
+<span id="serving-minimax-m31-flash"></span><h2>Serving MiniMax-M3.1-Flash<a class="headerlink" href="#serving-minimax-m3-1-flash" title="Link to this heading">#</a></h2>
+<p>MiniMax-M3.1-Flash is served with the same <code class="docutils literal notranslate"><span class="pre">MiniMaxM3SparseForConditionalGeneration</span></code> architecture, CLI flags, and YAML options as MiniMax-M3. On SM107 (Rubin) it runs on the MiniMax-M3.1-Flash targets of the Modeling V2 <code class="docutils literal notranslate"><span class="pre">minimax_m3</span></code> family. All 60 of its attention layers are sparse (its <code class="docutils literal notranslate"><span class="pre">sparse_attention_freq</span></code> has no dense entries), so there are no dense target layers. The examples use a local copy of the checkpoint at <code class="docutils literal notranslate"><span class="pre">/models/MiniMax-M3.1-Flash</span></code>.</p>
+<section id="checkpoint">
+<h3>Checkpoint<a class="headerlink" href="#checkpoint" title="Link to this heading">#</a></h3>
+<p>The checkpoint ships MXFP8 base layers with NVFP4 routed experts in the compressed-tensors packaging described in <a class="reference internal" href="#mixed-mxfp8-nvfp4">Mixed MXFP8/NVFP4</a>. The DSpark drafter is bundled in the <code class="docutils literal notranslate"><span class="pre">dspark/</span></code> subdirectory and is loaded only when <code class="docutils literal notranslate"><span class="pre">speculative_config</span></code> selects it.</p>
+</section>
+<section id="msa-kernels">
+<h3>MSA kernels<a class="headerlink" href="#msa-kernels" title="Link to this heading">#</a></h3>
+<p>These targets use their own copy of the MSA kernels, which compiles at run time on first use (it needs <code class="docutils literal notranslate"><span class="pre">nvcc</span></code> and the CUTLASS headers packaged with TensorRT LLM, or <code class="docutils literal notranslate"><span class="pre">CUTLASS_ROOT</span></code>).</p>
+</section>
+<section id="speculative-decoding-with-the-dspark-drafter">
+<h3>Speculative decoding with the DSpark drafter<a class="headerlink" href="#speculative-decoding-with-the-dspark-drafter" title="Link to this heading">#</a></h3>
+<p>DSpark is a target-dependent block drafter: it reads hidden states from several target layers and proposes a block of up to 7 draft tokens per step, which the target verifies in one forward. Select it with <code class="docutils literal notranslate"><span class="pre">decoding_type:</span> <span class="pre">DSpark</span></code> and point <code class="docutils literal notranslate"><span class="pre">speculative_model</span></code> at the bundled drafter, <code class="docutils literal notranslate"><span class="pre">MiniMaxAI/MiniMax-M3.1-Flash/dspark</span></code> (or the <code class="docutils literal notranslate"><span class="pre">dspark/</span></code> folder of a local checkpoint). The target attention backend must be <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code>. The drafter attends over a sliding window, so leave chunked prefill off unless a host KV cache is configured, and size <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code> to the longest prompt. The TP targets need <code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size:</span> <span class="pre">1</span></code>, and the DEP target needs <code class="docutils literal notranslate"><span class="pre">enable_attention_dp:</span> <span class="pre">true</span></code> with <code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size</span></code> equal to the world size. For example, the min-latency TP4 configuration (set <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> to the longest prompt plus output you serve):</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="c1"># SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION &amp; AFFILIATES. All rights reserved.</span>
+<span class="c1"># SPDX-License-Identifier: Apache-2.0</span>
+<span class="c1"># MiniMax-M3.1-Flash, min latency on 4 Vera Rubin GPUs: TP4 attention and experts, DSpark drafter, NVFP4 KV cache.</span>
+<span class="nt">tensor_parallel_size</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">4</span>
+<span class="nt">moe_expert_parallel_size</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1</span>
+<span class="nt">trust_remote_code</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="nt">max_batch_size</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">8</span>
+<span class="c1"># Chunked prefill stays off: the DSpark drafter's sliding-window draft pool needs whole-prompt prefill when there is no</span>
+<span class="c1"># host KV cache, so max_num_tokens covers max_seq_len.</span>
+<span class="nt">max_num_tokens</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">32768</span>
+<span class="nt">max_seq_len</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">32768</span>
+<span class="nt">cuda_graph_config</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">enable_padding</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="w">  </span><span class="nt">max_batch_size</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">8</span>
+<span class="nt">kv_cache_config</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">dtype</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">nvfp4</span>
+<span class="w">  </span><span class="nt">free_gpu_memory_fraction</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.85</span>
+<span class="nt">moe_config</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">backend</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">TRTLLM</span>
+<span class="nt">sparse_attention_config</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">algorithm</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">minimax_m3</span>
+<span class="w">  </span><span class="nt">implementation</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">msa</span>
+<span class="w">  </span><span class="nt">indexer_kv_dtype</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">fp8</span>
+<span class="w">  </span><span class="nt">fuse_qkv_index_projection</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="nt">speculative_config</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">decoding_type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">DSpark</span>
+<span class="w">  </span><span class="nt">max_draft_len</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">7</span>
+<span class="w">  </span><span class="c1"># The drafter ships in the checkpoint's dspark/ subfolder; with a local checkpoint, point this at its dspark/ folder.</span>
+<span class="w">  </span><span class="nt">speculative_model</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">MiniMaxAI/MiniMax-M3.1-Flash/dspark</span>
+<span class="nt">reasoning_parser</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">minimax_m3</span>
+</pre></div>
+</div>
+<p>For max throughput, <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa/examples/configs/curated/minimax-m3.1-flash-throughput.yaml"><code class="docutils literal notranslate"><span class="pre">minimax-m3.1-flash-throughput.yaml</span></code></a> runs the DEP8 target (attention data parallel, MegaMoE expert-parallel MoE) on 2 nodes of 4 GPUs with the same drafter. Launch it with one MPI rank per GPU, for example <code class="docutils literal notranslate"><span class="pre">srun</span> <span class="pre">--mpi=pmix</span> <span class="pre">-N</span> <span class="pre">2</span> <span class="pre">--ntasks-per-node</span> <span class="pre">4</span> <span class="pre">trtllm-llmapi-launch</span> <span class="pre">trtllm-serve</span> <span class="pre">MiniMaxAI/MiniMax-M3.1-Flash</span> <span class="pre">--config</span> <span class="pre">minimax-m3.1-flash-throughput.yaml</span></code>.</p>
+<p><code class="docutils literal notranslate"><span class="pre">max_draft_len</span></code> is the number of draft tokens per step, up to the drafter’s native block of 7. Launch the server with the same command as in <a class="reference internal" href="#launch-the-tensorrt-llm-server">Launch the TensorRT LLM Server</a>, pointing <code class="docutils literal notranslate"><span class="pre">$MODEL</span></code> at <code class="docutils literal notranslate"><span class="pre">/models/MiniMax-M3.1-Flash</span></code> and <code class="docutils literal notranslate"><span class="pre">--extra_llm_api_options</span></code> at this file.</p>
+</section>
+<section id="thinking-mode-and-reasoning-parsing">
+<h3>Thinking mode and reasoning parsing<a class="headerlink" href="#thinking-mode-and-reasoning-parsing" title="Link to this heading">#</a></h3>
+<p>The MiniMax-M3.1-Flash chat template has no thinking-mode switch: it ends the prompt at the assistant header without prefilling <code class="docutils literal notranslate"><span class="pre">&lt;mm:think&gt;</span></code>, so the model decides per turn whether to emit a reasoning block. A <code class="docutils literal notranslate"><span class="pre">thinking_mode</span></code> key in <code class="docutils literal notranslate"><span class="pre">chat_template_kwargs</span></code> is ignored by this template; the key it reads is <code class="docutils literal notranslate"><span class="pre">reasoning_effort</span></code> (one of <code class="docutils literal notranslate"><span class="pre">low</span></code>, <code class="docutils literal notranslate"><span class="pre">medium</span></code>, <code class="docutils literal notranslate"><span class="pre">high</span></code>, <code class="docutils literal notranslate"><span class="pre">xhigh</span></code>, or <code class="docutils literal notranslate"><span class="pre">max</span></code>). With <code class="docutils literal notranslate"><span class="pre">--reasoning_parser</span> <span class="pre">minimax_m3</span></code> the reasoning block is returned in <code class="docutils literal notranslate"><span class="pre">reasoning_content</span></code> and the answer in <code class="docutils literal notranslate"><span class="pre">content</span></code>.</p>
+</section>
 </section>
 <section id="deployment-steps">
 <h2>Deployment Steps<a class="headerlink" href="#deployment-steps" title="Link to this heading">#</a></h2>
@@ -814,7 +895,7 @@ in place so CUDA-graph replay retains valid addresses.</p>
 <section id="container-image">
 <h3>Container Image<a class="headerlink" href="#container-image" title="Link to this heading">#</a></h3>
 <p>The TensorRT LLM NVIDIA NGC image is used as the Slurm container:</p>
-<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc4
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc5
 </pre></div>
 </div>
 <p>Note:</p>
@@ -884,7 +965,7 @@ MiniMax-M3’s automatic backend selection and uses the requested policy.</p>
 srun<span class="w"> </span>-N<span class="w"> </span><span class="m">2</span><span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>--ntasks<span class="w"> </span><span class="m">8</span><span class="w"> </span>--ntasks-per-node<span class="w"> </span><span class="m">4</span><span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>--mpi<span class="o">=</span>pmix<span class="w"> </span>--gres<span class="o">=</span>gpu:4<span class="w"> </span><span class="se">\</span>
-<span class="w">    </span>--container-image<span class="o">=</span>nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc4<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--container-image<span class="o">=</span>nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc5<span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>--container-mounts<span class="o">=</span>/models:/models,/workspace:/workspace,<span class="si">${</span><span class="nv">TRTLLM_DIR</span><span class="si">}</span>:<span class="si">${</span><span class="nv">TRTLLM_DIR</span><span class="si">}</span><span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>--container-workdir<span class="w"> </span>/workspace<span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>bash<span class="w"> </span>-c<span class="w"> </span><span class="s2">"trtllm-llmapi-launch \</span>
@@ -917,14 +998,22 @@ Adjust <code class="docutils literal notranslate"><span class="pre">-N</span></c
 </section>
 <section id="extra-llm-api-options-yaml-options">
 <span id="--extra_llm_api_options-yaml-options"></span><h4><code class="docutils literal notranslate"><span class="pre">--extra_llm_api_options</span></code> YAML options<a class="headerlink" href="#extra-llm-api-options-yaml-options" title="Link to this heading">#</a></h4>
-<p>The curated config sets all the YAML knobs; this section only documents the two MiniMax-M3-specific constraints. Every other field in the YAML is a standard TensorRT LLM throughput knob — see the <a class="reference external" href="https://nvidia.github.io/TensorRT-LLM/llm-api/reference.html#tensorrt_llm.llmapi.TorchLlmArgs"><code class="docutils literal notranslate"><span class="pre">TorchLlmArgs</span></code> class</a> for the full reference.</p>
+<p>The curated config sets all the YAML knobs; this section documents attention selection and block reuse. Every other field in the YAML is a standard TensorRT LLM throughput knob — see the <a class="reference external" href="https://nvidia.github.io/TensorRT-LLM/llm-api/reference.html#tensorrt_llm.llmapi.TorchLlmArgs"><code class="docutils literal notranslate"><span class="pre">TorchLlmArgs</span></code> class</a> for the full reference.</p>
 <section id="sparse-attention-config-algorithm">
 <span id="sparse_attention_configalgorithm"></span><h5><code class="docutils literal notranslate"><span class="pre">sparse_attention_config.algorithm</span></code><a class="headerlink" href="#sparse-attention-config-algorithm" title="Link to this heading">#</a></h5>
 <p>Must be set to <code class="docutils literal notranslate"><span class="pre">minimax_m3</span></code>. There is no dense fallback for the MiniMax-M3 sparse-attention layers.</p>
 </section>
 <section id="kv-cache-config-enable-block-reuse">
 <span id="kv_cache_configenable_block_reuse"></span><h5><code class="docutils literal notranslate"><span class="pre">kv_cache_config.enable_block_reuse</span></code><a class="headerlink" href="#kv-cache-config-enable-block-reuse" title="Link to this heading">#</a></h5>
-<p>Must be <code class="docutils literal notranslate"><span class="pre">false</span></code>. The sparse-attention path does not support KV cache block reuse across requests with shared prefixes.</p>
+<p>The curated Triton configuration keeps this <code class="docutils literal notranslate"><span class="pre">false</span></code>. With MSA and KV cache
+manager V2, a disaggregated generation worker can set this to <code class="docutils literal notranslate"><span class="pre">true</span></code> to reuse
+received prompt blocks, including with sparse KV offload. Use this only for
+text-only deployments; when serving image or video inputs, keep it <code class="docutils literal notranslate"><span class="pre">false</span></code> on
+the generation worker, because the <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> handoff from the context
+worker does not carry media hashes. The offload recipe keeps reuse disabled on
+the context worker. See the
+<a class="reference internal" href="../features/sparse-attention.html#minimax-m3-block-sparse-gqa"><span class="std std-ref">M3 offload configuration</span></a>
+for the reuse policy and deterministic-mode settings.</p>
 </section>
 </section>
 </section>
@@ -986,7 +1075,7 @@ Adjust <code class="docutils literal notranslate"><span class="pre">-N</span></c
 <h2>Troubleshooting Tips<a class="headerlink" href="#troubleshooting-tips" title="Link to this heading">#</a></h2>
 <ul class="simple">
 <li><p><strong>Sparse attention not applied:</strong> Ensure <code class="docutils literal notranslate"><span class="pre">sparse_attention_config.algorithm</span></code> is set to <code class="docutils literal notranslate"><span class="pre">minimax_m3</span></code> in the YAML file passed to <code class="docutils literal notranslate"><span class="pre">--extra_llm_api_options</span></code>.</p></li>
-<li><p><strong>KV cache reuse errors:</strong> Confirm <code class="docutils literal notranslate"><span class="pre">kv_cache_config.enable_block_reuse</span></code> is <code class="docutils literal notranslate"><span class="pre">false</span></code>; KV cache reuse is not supported on the sparse-attention path.</p></li>
+<li><p><strong>KV cache reuse not taking effect:</strong> For received-prompt reuse on an MSA generation worker, use KV cache manager V2 and set <code class="docutils literal notranslate"><span class="pre">kv_cache_config.enable_block_reuse:</span> <span class="pre">true</span></code>. Leave <code class="docutils literal notranslate"><span class="pre">FORCE_DETERMINISTIC</span></code> unset or set it to <code class="docutils literal notranslate"><span class="pre">0</span></code>; <code class="docutils literal notranslate"><span class="pre">1</span></code> disables block reuse.</p></li>
 <li><p><strong>Model fails to load:</strong> Make sure <code class="docutils literal notranslate"><span class="pre">--trust_remote_code</span></code> is set and that the checkpoint path is correct and fully downloaded (Git LFS).</p></li>
 <li><p><strong>Multi-node startup hangs or ranks can’t find each other:</strong> Verify that the model weights, the curated YAML, and all mounted paths resolve identically on both nodes (shared filesystem), that the total Slurm task count equals <code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code> (<code class="docutils literal notranslate"><span class="pre">8</span></code>), and that the inter-node interconnect (e.g., InfiniBand) is healthy.</p></li>
 <li><p><strong>Reasoning/tool output not parsed:</strong> Verify <code class="docutils literal notranslate"><span class="pre">--reasoning_parser</span> <span class="pre">minimax_m3</span></code>, <code class="docutils literal notranslate"><span class="pre">--tool_parser</span> <span class="pre">minimax_m3</span></code>, and <code class="docutils literal notranslate"><span class="pre">--chat_template</span> <span class="pre">$MODEL/chat_template.jinja</span></code> are all passed.</p></li>
@@ -1163,9 +1252,17 @@ chmod<span class="w"> </span>+x<span class="w"> </span>bench.sh
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mxfp8-recommended-for-throughput">MXFP8 (recommended for throughput)</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#bf16-upstream">BF16 (upstream)</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mixed-mxfp8-nvfp4">Mixed MXFP8/NVFP4</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#minimax-m3-1-flash">MiniMax-M3.1-Flash</a></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#feature-support-notes">Feature Support Notes</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#serving-minimax-m3-1-flash">Serving MiniMax-M3.1-Flash</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#checkpoint">Checkpoint</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#msa-kernels">MSA kernels</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#speculative-decoding-with-the-dspark-drafter">Speculative decoding with the DSpark drafter</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#thinking-mode-and-reasoning-parsing">Thinking mode and reasoning parsing</a></li>
+</ul>
+</li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#deployment-steps">Deployment Steps</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#nvfp4-kv-cache-configuration">NVFP4 KV-cache configuration</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#container-image">Container Image</a></li>
@@ -1290,9 +1387,9 @@ chmod<span class="w"> </span>+x<span class="w"> </span>bench.sh
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on November 16, 2026.</p>
+  <p>Last updated on December 01, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/ab2dfeb">ab2dfeb</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa">d4314fa</a>.</p>
   
 </div></div>
       

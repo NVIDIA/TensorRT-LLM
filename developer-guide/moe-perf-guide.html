@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc4';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc5';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc4" />
+  <meta name="docsearch:version" content="1.4.0rc5" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -409,10 +409,13 @@
 <li class="toctree-l1 has-children"><a class="reference internal" href="../deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
@@ -436,6 +439,7 @@
 <li class="toctree-l1 has-children"><a class="reference internal" href="../commands/trtllm-serve/index.html">trtllm-serve</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/trtllm-serve.html">trtllm-serve</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/render-endpoints.html">Render endpoints</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/performance-metrics-collection.html">Shared performance metrics collection</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/run-benchmark-with-trtllm-serve.html">Run benchmarking with <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code></a></li>
 </ul>
 </details></li>
@@ -449,6 +453,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/ExecutorMemoryType.html">ExecutorMemoryType</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/RuntimeMemoryStatus.html">RuntimeMemoryStatus</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/SleepConfig.html">SleepConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/MemoryMonitorConfig.html">MemoryMonitorConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/MultimodalEncoder.html">MultimodalEncoder</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/CompletionOutput.html">CompletionOutput</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/RequestOutput.html">RequestOutput</a></li>
@@ -497,7 +502,9 @@
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/LlmArgs.html">LlmArgs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/TorchLlmArgs.html">TorchLlmArgs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/AutoDecodingConfig.html">AutoDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/AutoTunerNvMMHConfig.html">AutoTunerNvMMHConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/AttentionDpConfig.html">AttentionDpConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/LoraConfig.html">LoraConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/LoRARequest.html">LoRARequest</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/SaveHiddenStatesDecodingConfig.html">SaveHiddenStatesDecodingConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/RocketSparseAttentionConfig.html">RocketSparseAttentionConfig</a></li>
@@ -530,6 +537,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/reranking.html">Reranking</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/kvcache.html">KV Cache System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/kv-hints.html">KV hint request metadata</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/locality-domains.html">Locality Domains</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/kv-cache-compression.html">KV Cache Compression</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/long-sequence.html">Long Sequences</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/lora.html">LoRA (Low-Rank Adaptation)</a></li>
@@ -539,7 +547,9 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/quantization.html">Quantization</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sampling.html">Sampling</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/watermarking.html">Text Watermarking</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/beam-search-shared-prefix-attention.html">Shared-Prefix Attention for Wide Beam Search (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/additional-outputs.html">Additional Outputs</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/post-processor-hook.html">Post-Processing Hook</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/guided-decoding.html">Guided Decoding</a></li>
@@ -547,13 +557,15 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/checkpoint-loading.html">Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../features/ray-orchestrator.html">Ray Orchestrator (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/helix.html">Helix Parallelism</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/kv-cache-connector.html">KV Cache Connector</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sparse-attention.html">Sparse Attention</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../features/visual-generation.html">Visual Generation (Beta)</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../features/visualgen-cuda-graph.html">CUDA Graphs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../features/visualgen-dynamic-batching.html">Dynamic Batching</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../features/visualgen-quantized-attention.html">Quantized Attention</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../features/visualgen-sparse-attention.html">Sparse Attention</a></li>
 </ul>
@@ -577,10 +589,14 @@
 <li class="toctree-l1"><a class="reference internal" href="kv-cache-cold-page-codec.html">KVCacheManagerV2 Cold-Page Codec Design</a></li>
 <li class="toctree-l1"><a class="reference internal" href="kv-cache-compression-development.html">KV Cache Compression Development Guide</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sparse-attention-development-guide.html">Sparse Attention Development Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="device-copy-plan.html">Per-Step Device Copies: the Copy Plan</a></li>
 <li class="toctree-l1"><a class="reference internal" href="telemetry.html">Telemetry</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog32_ISER-MoE_In-Switch_Expert_Replication_for_Load-Balanced_MoE_Prefill.html">ISER-MoE: In-Switch Expert Replication for Load-Balanced MoE Prefill</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog31_Dense_DWDP_Extending_Distributed_Weight_Data_Parallelism_to_Dense_Weights_on_Vera_Rubin_NVL72.html">Dense DWDP: Extending Distributed Weight Data Parallelism to Dense Weights on Vera Rubin NVL72</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog30_KV_Cache_Compression_in_TensorRT-LLM.html">KV Cache Compression in TensorRT LLM</a></li>
@@ -919,8 +935,8 @@
 <td><p>unquantized, FP8 QDQ, FP8 block-scale, NVFP4, W4A16_NVFP4, W4A8_AWQ, W8A16, MXFP4, MXFP8</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code></p></td>
-<td><p>SM100 / SM103</p></td>
-<td><p>NVFP4, FP8 block-scale, W4A8_NVFP4_FP8, W4A16_MXFP4, W4A8_MXFP4_FP8, W4A8_MXFP4_MXFP8, BF16</p></td>
+<td><p>SM100 / SM103 / SM107</p></td>
+<td><p>NVFP4, FP8 block-scale, W4A8_NVFP4_FP8 (SM100 / SM103), W4A16_MXFP4, W4A8_MXFP4_FP8, W4A8_MXFP4_MXFP8, BF16</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code></p></td>
 <td><p>SM100 / SM103 / SM107, SM120 / SM121 (CUTLASS prefill / FlashInfer decode)</p></td>
@@ -943,7 +959,7 @@
 <td><p>NVFP4</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MEGAMOE_DEEPGEMM</span></code></p></td>
-<td><p>SM100 / SM103</p></td>
+<td><p>SM100 / SM103 / SM107</p></td>
 <td><p>W4A8_MXFP4_MXFP8</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MARLIN</span></code></p></td>
@@ -1028,122 +1044,134 @@
 </tr>
 </thead>
 <tbody>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">deepgemm.cuda.hopper_grouped_gemm.fp8_block_scales</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">hopper_grouped_gemm</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">CUTLASS</span></code></p></td>
-<td><p>20</p></td>
-<td><p>DeepGEMM grouped GEMM over FP8 block scales, driven by CutlassMoeFCRunner, SM90.</p></td>
-</tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.triton.grouped_gemm.fp8_block_scales</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">triton</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.triton.fp8_act_grouped_gemm.fp8_block_scales</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">fp8_act_grouped_gemm</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">CUTLASS</span></code></p></td>
 <td><p>21</p></td>
-<td><p>Internal Triton FP8 block-scale grouped GEMM, SM120/121.</p></td>
+<td><p>Triton FP8-activation grouped GEMM for decode-sized batches, the DeepGEMM grouped GEMM otherwise, SM90.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutlass.grouped_gemm.nvfp4</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">cutlass.nvfp4</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">deepgemm.cuda.hopper_grouped_gemm.fp8_block_scales</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">hopper_grouped_gemm</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">CUTLASS</span></code></p></td>
 <td><p>22</p></td>
-<td><p>CUTLASS grouped GEMM over NVFP4 weights and activations, Blackwell.</p></td>
+<td><p>DeepGEMM grouped GEMM over FP8 block scales, driven by CutlassMoeFCRunner, SM90.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutlass.grouped_gemm.w4a16_nvfp4</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">trtllm.w4a16_nvfp4</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.triton.grouped_gemm.fp8_block_scales</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">triton.grouped_gemm</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">CUTLASS</span></code></p></td>
 <td><p>23</p></td>
-<td><p>NVFP4 weights dequantized to the activation dtype every forward, SM80+.</p></td>
+<td><p>Internal Triton FP8 block-scale grouped GEMM, SM120/121.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutlass.grouped_gemm.mxfp8</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">mxfp8</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutlass.grouped_gemm.nvfp4</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">cutlass.nvfp4</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">CUTLASS</span></code></p></td>
 <td><p>24</p></td>
-<td><p>CUTLASS grouped GEMM over MXFP8 weights and dynamic MXFP8 activations.</p></td>
+<td><p>CUTLASS grouped GEMM over NVFP4 weights and activations, Blackwell.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutlass.grouped_gemm.w4a8_mxfp4_fp8</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">cutlass.w4a8_mxfp4_fp8</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutlass.grouped_gemm.w4a16_nvfp4</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">trtllm.w4a16_nvfp4</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">CUTLASS</span></code></p></td>
 <td><p>25</p></td>
-<td><p>CUTLASS grouped GEMM over MXFP4 weights with static FP8 activations.</p></td>
+<td><p>NVFP4 weights dequantized to the activation dtype every forward, SM80+.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutlass.grouped_gemm.w4a8_mxfp4_mxfp8</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">cutlass.w4a8_mxfp4_mxfp8</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutlass.grouped_gemm.mxfp8</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">cutlass.mxfp8</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">CUTLASS</span></code></p></td>
 <td><p>26</p></td>
-<td><p>CUTLASS grouped GEMM over MXFP4 weights with dynamic MXFP8 activations.</p></td>
+<td><p>CUTLASS grouped GEMM over MXFP8 weights and dynamic MXFP8 activations.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutlass.grouped_gemm.w4a16_mxfp4</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">cutlass.w4a16_mxfp4</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutlass.grouped_gemm.w4a8_mxfp4_fp8</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">cutlass.w4a8_mxfp4_fp8</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">CUTLASS</span></code></p></td>
 <td><p>27</p></td>
-<td><p>CUTLASS grouped GEMM over MXFP4 weights with high-precision activations, SM90.</p></td>
+<td><p>CUTLASS grouped GEMM over MXFP4 weights with static FP8 activations.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutlass.grouped_gemm.w4a8_awq</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">w4a8_awq</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutlass.grouped_gemm.w4a8_mxfp4_mxfp8</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">cutlass.w4a8_mxfp4_mxfp8</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">CUTLASS</span></code></p></td>
 <td><p>28</p></td>
-<td><p>CUTLASS grouped GEMM over INT4 group-scaled weights with FP8 activations.</p></td>
+<td><p>CUTLASS grouped GEMM over MXFP4 weights with dynamic MXFP8 activations.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutlass.grouped_gemm.w8a16</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">w8a16</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutlass.grouped_gemm.w4a16_mxfp4</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">cutlass.w4a16_mxfp4</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">CUTLASS</span></code></p></td>
 <td><p>29</p></td>
-<td><p>CUTLASS grouped GEMM over INT8 per-channel weight-only, SM80+.</p></td>
+<td><p>CUTLASS grouped GEMM over MXFP4 weights with high-precision activations, SM90.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutlass.grouped_gemm.fp8</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">fp8</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutlass.grouped_gemm.w4a8_awq</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">w4a8_awq</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">CUTLASS</span></code></p></td>
 <td><p>30</p></td>
-<td><p>CUTLASS grouped GEMM over per-tensor FP8 (qdq) weights, SM89+.</p></td>
+<td><p>CUTLASS grouped GEMM over INT4 group-scaled weights with FP8 activations.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutlass.grouped_gemm.none</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">cutlass.none</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutlass.grouped_gemm.w8a16</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">w8a16</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">CUTLASS</span></code></p></td>
 <td><p>31</p></td>
+<td><p>CUTLASS grouped GEMM over INT8 per-channel weight-only, SM80+.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutlass.grouped_gemm.fp8</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">fp8</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">CUTLASS</span></code></p></td>
+<td><p>32</p></td>
+<td><p>CUTLASS grouped GEMM over per-tensor FP8 (qdq) weights, SM89+.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutlass.grouped_gemm.none</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">cutlass.none</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">CUTLASS</span></code></p></td>
+<td><p>33</p></td>
 <td><p>CUTLASS grouped GEMM over unquantized fp16/bf16 weights, SM80+.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">marlin.cuda.fused_moe.nvfp4</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">marlin.cuda.fused_moe.nvfp4</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">marlin.nvfp4</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">MARLIN</span></code></p></td>
-<td><p>18</p></td>
+<td><p>19</p></td>
 <td><p>Marlin fused W4A16 MoE GEMM over NVFP4 weights, SM89-SM99 (Ada/Hopper).</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">marlin.cuda.fused_moe.w4a16_nvfp4</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">marlin.cuda.fused_moe.w4a16_nvfp4</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">marlin.w4a16_nvfp4</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">MARLIN</span></code></p></td>
-<td><p>19</p></td>
+<td><p>20</p></td>
 <td><p>Marlin fused W4A16 MoE GEMM over W4A16-NVFP4 weights, SM89-SM99 (Ada/Hopper).</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">flashinfer.cutedsl.b12x.nvfp4</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">flashinfer.cutedsl.b12x.nvfp4</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">flashinfer.nvfp4</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code></p></td>
 <td><p>1</p></td>
 <td><p>FlashInfer CuTe DSL SM12x fused MoE for decode, CUTLASS NVFP4 grouped GEMM for prefill; SM120/SM121.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">flashinfer.cutedsl.b12x.w4a16_nvfp4</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">flashinfer.cutedsl.b12x.w4a16_nvfp4</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">flashinfer.w4a16_nvfp4</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code></p></td>
 <td><p>2</p></td>
 <td><p>FlashInfer CuTe DSL SM12x fused MoE, BF16 activations and NVFP4 weights; SM120/SM121.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutedsl.grouped_gemm.nvfp4</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutedsl.grouped_gemm.nvfp4</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">cutedsl.grouped_gemm.nvfp4</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code></p></td>
 <td><p>5</p></td>
 <td><p>CuTe DSL NVFP4 grouped GEMM: gather + FC1 + fused activation, then FC2 + finalize; SM100/SM103/SM107.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutedsl.grouped_gemm.nvfp4_plus</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutedsl.grouped_gemm.nvfp4_plus</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">nvfp4_plus</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code></p></td>
 <td><p>6</p></td>
 <td><p>CuTe DSL NVFP4_PLUS (E2M1 with UE5M3 scales per 32 values) grouped GEMM: gather + FC1 + fused SwiGLU, then FC2 + finalize; SM107.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutedsl.grouped_gemm.none</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutedsl.grouped_gemm.none</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">cutedsl.none</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code></p></td>
 <td><p>7</p></td>
 <td><p>CuTe DSL BF16 grouped GEMM on Rubin (SM107): gather + FC1 + fused SwiGLU, then FC2 + fused finalize.</p></td>
 </tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutedsl.fused_fc12.mxfp8</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">cutedsl.mxfp8</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code></p></td>
+<td><p>9</p></td>
+<td><p>Rubin (SM107) MXFP8 fused FC1 + SwiGLU + FC2 + finalize persistent CuTe DSL grouped GEMM.</p></td>
+</tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutedsl.fused_fc12.nvfp4</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">fused_fc12</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">fused_fc12.nvfp4</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">CUTEDSL_FC12</span></code></p></td>
 <td><p>8</p></td>
 <td><p>Rubin (SM107) NVFP4 fused FC1 + SwiGLU/SiTU + FC2 + finalize persistent CuTe DSL grouped GEMM.</p></td>
@@ -1151,55 +1179,55 @@
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">deepgemm.cuda.grouped_gemm.fp8_block_scales</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">deepgemm.grouped_gemm</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">DEEPGEMM</span></code></p></td>
-<td><p>16</p></td>
+<td><p>17</p></td>
 <td><p>DeepGEMM masked grouped GEMM over FP8 block scales, SM100/SM103/SM107.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.cutedsl.dense_gemm.nvfp4</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">dense_gemm</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">DENSEGEMM</span></code></p></td>
-<td><p>17</p></td>
+<td><p>18</p></td>
 <td><p>CuTe DSL dense GEMM with fused SwiGLU over NVFP4, SM100/SM103 min-latency.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.trtllm_gen.fused_moe.none</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">trtllm_gen.none</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code></p></td>
-<td><p>9</p></td>
+<td><p>10</p></td>
 <td><p>TRTLLM-Gen batched-GEMM cubins, BF16 activations and weights, SM100 family.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.trtllm_gen.fused_moe.nvfp4</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">trtllm_gen.nvfp4</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code></p></td>
-<td><p>10</p></td>
+<td><p>11</p></td>
 <td><p>TRTLLM-Gen batched-GEMM cubins over NVFP4, SM100 family.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.trtllm_gen.fused_moe.fp8_block_scales</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">trtllm_gen.fp8_block_scales</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code></p></td>
-<td><p>11</p></td>
+<td><p>12</p></td>
 <td><p>TRTLLM-Gen batched-GEMM cubins over FP8 1x128 block scales, SM100 family.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.trtllm_gen.fused_moe.w4a16_mxfp4</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">trtllm_gen.w4a16_mxfp4</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code></p></td>
-<td><p>12</p></td>
+<td><p>13</p></td>
 <td><p>TRTLLM-Gen batched-GEMM cubins over MXFP4 weights with bf16 activations.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.trtllm_gen.fused_moe.w4a8_mxfp4_mxfp8</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">trtllm_gen.w4a8_mxfp4_mxfp8</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code></p></td>
-<td><p>13</p></td>
+<td><p>14</p></td>
 <td><p>TRTLLM-Gen batched-GEMM cubins over MXFP4 weights with MXFP8 activations.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.trtllm_gen.fused_moe.w4a8_nvfp4_fp8</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">w4a8_nvfp4_fp8</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code></p></td>
-<td><p>14</p></td>
+<td><p>15</p></td>
 <td><p>TRTLLM-Gen fp8_fp4 block-scale runner: NVFP4 weights, FP8 activations.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm.trtllm_gen.fused_moe.w4a8_mxfp4_fp8</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">trtllm_gen.w4a8_mxfp4_fp8</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code></p></td>
-<td><p>15</p></td>
+<td><p>16</p></td>
 <td><p>TRTLLM-Gen e4m3_mxe2m1 block-scale runner: MXFP4 weights, FP8 activations.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">deepgemm.cuda.mega_moe.w4a8_mxfp4_mxfp8</span></code></p></td>
@@ -1221,7 +1249,7 @@
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">provider</span></code>: <code class="docutils literal notranslate"><span class="pre">deepgemm</span></code>, <code class="docutils literal notranslate"><span class="pre">flashinfer</span></code>, <code class="docutils literal notranslate"><span class="pre">marlin</span></code>, <code class="docutils literal notranslate"><span class="pre">trtllm</span></code></p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">technique</span></code>: <code class="docutils literal notranslate"><span class="pre">cuda</span></code>, <code class="docutils literal notranslate"><span class="pre">cutedsl</span></code>, <code class="docutils literal notranslate"><span class="pre">cutlass</span></code>, <code class="docutils literal notranslate"><span class="pre">triton</span></code>, <code class="docutils literal notranslate"><span class="pre">trtllm_gen</span></code></p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">kernel_name</span></code>: <code class="docutils literal notranslate"><span class="pre">b12x</span></code>, <code class="docutils literal notranslate"><span class="pre">dense_gemm</span></code>, <code class="docutils literal notranslate"><span class="pre">fused_fc12</span></code>, <code class="docutils literal notranslate"><span class="pre">fused_moe</span></code>, <code class="docutils literal notranslate"><span class="pre">grouped_gemm</span></code>, <code class="docutils literal notranslate"><span class="pre">hopper_grouped_gemm</span></code>, <code class="docutils literal notranslate"><span class="pre">mega_moe</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">kernel_name</span></code>: <code class="docutils literal notranslate"><span class="pre">b12x</span></code>, <code class="docutils literal notranslate"><span class="pre">dense_gemm</span></code>, <code class="docutils literal notranslate"><span class="pre">fp8_act_grouped_gemm</span></code>, <code class="docutils literal notranslate"><span class="pre">fused_fc12</span></code>, <code class="docutils literal notranslate"><span class="pre">fused_moe</span></code>, <code class="docutils literal notranslate"><span class="pre">grouped_gemm</span></code>, <code class="docutils literal notranslate"><span class="pre">hopper_grouped_gemm</span></code>, <code class="docutils literal notranslate"><span class="pre">mega_moe</span></code></p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">quant</span></code>: <code class="docutils literal notranslate"><span class="pre">fp8</span></code>, <code class="docutils literal notranslate"><span class="pre">fp8_block_scales</span></code>, <code class="docutils literal notranslate"><span class="pre">mxfp8</span></code>, <code class="docutils literal notranslate"><span class="pre">none</span></code>, <code class="docutils literal notranslate"><span class="pre">nvfp4</span></code>, <code class="docutils literal notranslate"><span class="pre">nvfp4_plus</span></code>, <code class="docutils literal notranslate"><span class="pre">w4a16_mxfp4</span></code>, <code class="docutils literal notranslate"><span class="pre">w4a16_nvfp4</span></code>, <code class="docutils literal notranslate"><span class="pre">w4a8_awq</span></code>, <code class="docutils literal notranslate"><span class="pre">w4a8_mxfp4_fp8</span></code>, <code class="docutils literal notranslate"><span class="pre">w4a8_mxfp4_mxfp8</span></code>, <code class="docutils literal notranslate"><span class="pre">w4a8_nvfp4_fp8</span></code>, <code class="docutils literal notranslate"><span class="pre">w8a16</span></code></p></li>
 </ul>
 <!-- END GENERATED MOE IMPL CATALOG -->
@@ -1232,7 +1260,7 @@
 <h3>Terminology<a class="headerlink" href="#terminology" title="Link to this heading">#</a></h3>
 <ul class="simple">
 <li><p><strong><code class="docutils literal notranslate"><span class="pre">world_size</span></code></strong>: number of ranks (GPUs) the model is served on.</p></li>
-<li><p><strong>NVLink domain</strong>: the set of GPUs reachable over NVLink. GB300 (NVL72) forms one domain of up to 72 GPUs, so EP crosses the domain only when <code class="docutils literal notranslate"><span class="pre">world_size</span> <span class="pre">&gt;</span> <span class="pre">72</span></code>. B300 forms one domain per 8-GPU node, so EP crosses the domain when <code class="docutils literal notranslate"><span class="pre">world_size</span> <span class="pre">&gt;</span> <span class="pre">8</span></code> and falls back to the slower network.</p></li>
+<li><p><strong>NVLink domain</strong>: the set of GPUs reachable over NVLink. GB300 (NVL72) and Vera Rubin NVL72 support up to 72 GPUs per domain; EP stays within NVLink only when all its ranks are placed in the same physical domain. B300 forms one domain per 8-GPU node, so EP crosses the domain when <code class="docutils literal notranslate"><span class="pre">world_size</span> <span class="pre">&gt;</span> <span class="pre">8</span></code> and falls back to the slower network.</p></li>
 <li><p><strong>prefill / decode</strong>: prefill processes the whole prompt at once (large GEMM <code class="docutils literal notranslate"><span class="pre">M</span></code>, compute bound), decode produces one token per request per step (small <code class="docutils literal notranslate"><span class="pre">M</span></code>, communication and memory bound). The two phases usually need different configurations.</p></li>
 </ul>
 </section>
@@ -1269,34 +1297,78 @@ Backend
 │      ├─ NVFP4, tokens per rank &lt; 64, ep_size==1, no attention DP  → CUTEDSL
 │      └─ else                                                      → CUTLASS
 │
-└─ SM100 / SM103  (B300 / GB300)
+├─ SM100 / SM103  (B300 / GB300)
+│      │
+│      ├─ attention TP
+│      │      │
+│      │      ├─ NVFP4
+│      │      │      ├─ decode (CUDA graph on)
+│      │      │      │      ├─ intermediate_size &lt;= 2304            → CUTEDSL
+│      │      │      │      ├─ else if activated_tokens_per_rank &lt;= 8192
+│      │      │      │      │                                       → TRTLLM
+│      │      │      │      └─ else                                 → CUTEDSL
+│      │      │      └─ prefill (CUDA graph off)
+│      │      │             ├─ top_k &lt;= 4                           → TRTLLM
+│      │      │             └─ else                                 → CUTEDSL
+│      │      │
+│      │      └─ W4A8_MXFP4_MXFP8
+│      │             ├─ decode, top_k == 6,
+│      │             │  activated_tokens_per_rank &gt;= 768 and num_tokens &lt;= 8192
+│      │             │                                              → CUTLASS
+│      │             └─ else                                        → TRTLLM
+│      │
+│      └─ attention DP
+│             │
+│             ├─ NVFP4
+│             │      ├─ decode (CUDA graph on)
+│             │      │      ├─ activated_tokens_per_rank &lt;= 512
+│             │      │      │                                       → TRTLLM
+│             │      │      └─ else                                 → MEGAMOE_CUTEDSL
+│             │      └─ prefill (CUDA graph off)
+│             │             ├─ activated_tokens_per_rank &gt; 32768,
+│             │             │  world_size &lt;= 4 and top_k &gt; 6        → CUTEDSL
+│             │             └─ else                                 → MEGAMOE_CUTEDSL
+│             │
+│             └─ W4A8_MXFP4_MXFP8
+│                    ├─ top_k &lt;= 4                                  → TRTLLM
+│                    └─ else                                        → MEGAMOE_DEEPGEMM
+│
+└─ SM107 (Vera Rubin NVL72, within one NVLink domain)
        │
-       ├─ attention TP                                          → TRTLLM
+       ├─ attention TP
+       │      │
+       │      ├─ NVFP4
+       │      │      ├─ decode (CUDA graph on)
+       │      │      │      ├─ top_k &lt;= 4 or activated_tokens_per_rank &lt;= 32
+       │      │      │      │                                       → TRTLLM
+       │      │      │      └─ else                                 → CUTEDSL
+       │      │      └─ prefill (CUDA graph off)
+       │      │             ├─ top_k &lt;= 4 and intermediate_size &lt;= 3072
+       │      │             │                                       → TRTLLM
+       │      │             └─ else                                 → CUTEDSL
+       │      │
+       │      └─ W4A8_MXFP4_MXFP8
+       │             ├─ decode, top_k == 6,
+       │             │  activated_tokens_per_rank &gt;= 768 and num_tokens &lt;= 8192
+       │             │                                              → CUTLASS
+       │             └─ else                                        → TRTLLM
        │
        └─ attention DP
               │
-              ├─ GB300 with world_size &lt;= 72, or B300 with world_size &lt;= 8
-              │  (EP within one NVLink domain)
-              │      │
-              │      ├─ NVFP4
-              │      │      ├─ decode (CUDA graph on)
-              │      │      │      ├─ activated_tokens_per_rank &lt;= 512
-              │      │      │      │      ├─ world_size &lt;= 8      → TRTLLM
-              │      │      │      │      └─ else                 → CUTEDSL
-              │      │      │      └─ else                        → MEGAMOE_CUTEDSL
-              │      │      │
-              │      │      └─ prefill (CUDA graph off)
-              │      │             ├─ activated_tokens_per_rank &lt;= 16384
-              │      │             │                              → TRTLLM
-              │      │             └─ else                        → MEGAMOE_CUTEDSL
-              │      │
-              │      └─ W4A8_MXFP4_MXFP8                          → MEGAMOE_DEEPGEMM
+              ├─ NVFP4
+              │      ├─ decode (CUDA graph on)
+              │      │      ├─ activated_tokens_per_rank &lt;= 16,
+              │      │      │  or top_k &gt; 4 and activated_tokens_per_rank &lt;= 128
+              │      │      │                                       → TRTLLM
+              │      │      └─ else                                 → MEGAMOE_CUTEDSL
+              │      └─ prefill (CUDA graph off)
+              │             ├─ activated_tokens_per_rank &gt; 32768,
+              │             │  world_size &lt;= 8 and top_k &gt; 6        → CUTEDSL
+              │             └─ else                                 → MEGAMOE_CUTEDSL
               │
-              └─ B300 with world_size &gt; 8
-                 (EP crosses the NVLink domain)
-                        ├─ NVFP4             → CUTEDSL
-                        └─ W4A8_MXFP4_MXFP8  → TRTLLM
-
+              └─ W4A8_MXFP4_MXFP8
+                     ├─ top_k &lt;= 4                                  → TRTLLM
+                     └─ else                                        → MEGAMOE_DEEPGEMM
 
 ═════════════════ STEP3: Communication ═════════════════
 
@@ -1325,9 +1397,11 @@ selects the strategy itself.</p>
 <blockquote>
 <div><p><strong>Notes</strong></p>
 <ul class="simple">
-<li><p>The tree is an empirical summary from <code class="docutils literal notranslate"><span class="pre">bench_moe</span></code> sweeps on TensorRT-LLM <code class="docutils literal notranslate"><span class="pre">v1.3.0rc26</span></code> (<code class="docutils literal notranslate"><span class="pre">21dc97fbc8</span></code>, 2026-09-13).</p></li>
-<li><p>Coverage: GB300 / B300, typical workloads of key models (DeepSeek-V4-Pro, GLM-5, Kimi-K2, Kimi-K3, Qwen3.8) on the MoE Perf Dashboard, module-level <code class="docutils literal notranslate"><span class="pre">bench_moe</span></code> with perfect routing and <code class="docutils literal notranslate"><span class="pre">--use_low_precision_moe_combine</span></code>. GB300 is covered only through <code class="docutils literal notranslate"><span class="pre">world_size</span> <span class="pre">&lt;=</span> <span class="pre">72</span></code>; larger GB300 deployments (EP crossing the NVLink domain) were not benchmarked.</p></li>
-<li><p>Perfect routing assigns tokens evenly across experts. Relative rankings of backends and communication strategies hold under this configuration, but a real router can be skewed, so absolute latency can differ from what the deployment sees.</p></li>
+<li><p>The backend recommendations summarize <code class="docutils literal notranslate"><span class="pre">bench_moe</span></code> sweeps of the five models below on TensorRT-LLM <code class="docutils literal notranslate"><span class="pre">v1.4.0rc3</span></code> (<code class="docutils literal notranslate"><span class="pre">9e334fbaae</span></code>).</p></li>
+<li><p>Coverage: B300 at <code class="docutils literal notranslate"><span class="pre">world_size</span></code> 4/8; GB300 and Vera Rubin NVL72 at 4/8/16/32, within one NVLink domain. All five models cover NVFP4 and W4A8_MXFP4_MXFP8.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">MEGAMOE_*</span></code> requires <code class="docutils literal notranslate"><span class="pre">num_slots</span> <span class="pre">%</span> <span class="pre">moe_ep_size</span> <span class="pre">==</span> <span class="pre">0</span></code> (<code class="docutils literal notranslate"><span class="pre">num_slots</span> <span class="pre">==</span> <span class="pre">num_experts</span></code> without EPLB).</p></li>
+<li><p>For MiniMax M3.1 Flash W4A8 attention-DP prefill at 16/32 GPUs, NVLINK_TWO_SIDED was faster than NVLINK_ONE_SIDED on GB300 and Rubin.</p></li>
+<li><p>The sweeps use balanced routing and request <code class="docutils literal notranslate"><span class="pre">--use_low_precision_moe_combine</span></code>. Real routing imbalance can change latency and backend rankings.</p></li>
 <li><p>The decision tree is a fit to those sweeps, and may not be optimal for a specific workload. Meanwhile, results can become outdated as kernels and autotuning change. To push performance further, test the options yourself with <code class="docutils literal notranslate"><span class="pre">bench_moe</span></code>, as described in <em>Tuning a Specific Workload</em>.</p></li>
 </ul>
 </div></blockquote>
@@ -1357,18 +1431,15 @@ selects the strategy itself.</p>
 </section>
 <section id="rationale-behind-each-threshold">
 <h4>Rationale Behind Each Threshold<a class="headerlink" href="#rationale-behind-each-threshold" title="Link to this heading">#</a></h4>
-<p><strong>The MoE layout is always expert parallelism.</strong> Under attention DP, expert parallelism is always the optimum at every workload point in the sweep. Under attention TP, a hybrid TP x EP layout can be slightly better at small token counts, but the gain is small (0.3% at the median and 4% at the 90th percentile). A deployment that is squeezing the last few percent out of a low-latency configuration should still measure <code class="docutils literal notranslate"><span class="pre">TP&lt;k&gt;EP&lt;m&gt;</span></code>.</p>
-<p><strong>The fused path is not always the best choice.</strong> The fused scheme carries a fixed setup cost: three cross-rank NVLink barriers inside the kernel, plus metadata preparation whose cost follows the token bucket size rather than the number of tokens actually present. With few tokens in flight that cost exceeds the overlapped dispatch and combine cost, and fusion only takes off once the workload is large enough for the cost to be amortised and for the overlap to repay it. The threshold <code class="docutils literal notranslate"><span class="pre">activated_tokens_per_rank</span> <span class="pre">=</span> <span class="pre">512</span></code> with CUDA graph on is derived from the <code class="docutils literal notranslate"><span class="pre">bench_moe</span></code> sweep over typical workloads.</p>
-<p><strong>We prefer <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> over <code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code> when <code class="docutils literal notranslate"><span class="pre">world_size</span> <span class="pre">&lt;=</span> <span class="pre">8</span></code>.</strong> A small world size leaves many experts on each rank (<code class="docutils literal notranslate"><span class="pre">num_experts</span> <span class="pre">/</span> <span class="pre">world_size</span></code> can be 32 to 224), so the grouped GEMM has many groups with a small <code class="docutils literal notranslate"><span class="pre">M</span></code> dimension. In these cases, TRTLLM-Gen’s tuned kernels fit that shape better than the generic CuteDSL grouped GEMM.</p>
+<p><strong>The default MoE layout is expert parallelism.</strong> Under attention DP, expert parallelism is a strong starting point. Under attention TP, a hybrid TP x EP layout can be better at small token counts. A deployment that is squeezing the last few percent out of a low-latency configuration should still measure <code class="docutils literal notranslate"><span class="pre">TP&lt;k&gt;EP&lt;m&gt;</span></code>.</p>
+<p><strong>The fused path is not always the best choice.</strong> The fused scheme carries a fixed setup cost: three cross-rank NVLink barriers inside the kernel, plus metadata preparation whose cost follows the token bucket size rather than the number of tokens actually present. With few tokens in flight that cost exceeds the overlapped dispatch and combine cost, and fusion only takes off once the workload is large enough for the cost to be amortised and for the overlap to repay it. The threshold <code class="docutils literal notranslate"><span class="pre">activated_tokens_per_rank</span> <span class="pre">=</span> <span class="pre">512</span></code> applies to SM100 / SM103 NVFP4 attention-DP decode; SM107 uses the conditions in the tree.</p>
+<p><strong>A small <code class="docutils literal notranslate"><span class="pre">world_size</span></code> does not always favor <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> over <code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code>.</strong> A small world size leaves many experts on each rank (<code class="docutils literal notranslate"><span class="pre">num_experts</span> <span class="pre">/</span> <span class="pre">world_size</span></code> can be 32 to 224), so the grouped GEMM has many groups with a small <code class="docutils literal notranslate"><span class="pre">M</span></code> dimension. Which backend fits that shape better depends on the model and workload.</p>
 <p><strong>The crossover moves out much further with CUDA graph off.</strong> A CUDA graph replays a recorded launch sequence and reduces the kernel launch overhead during forward. Without CUDA graph, <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> drives its whole MoE from one host-side call that issues its kernels internally, while the fused path is a chain of separate host-side steps, including quantize, staging copies, the fused kernel, and a separate top-k reduce, each carrying its own dispatch and autotuner lookup. With CUDA graph off, the host overhead dominates the execution of the MoE module. The fused path’s expert-GEMM advantage therefore stays out of the comparison until <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code>’s GPU work has grown past that dispatch cost, which moves the crossover point much further out. In a disaggregated deployment, CUDA graph off maps to the prefill phase.</p>
-<p><strong>Attention TP always uses <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code>.</strong> Attention TP is a low-latency choice, and the MoE forward never gets a large batch: across the disaggregated-serving workloads behind this guide, attention TP appears only in the decode phase and <code class="docutils literal notranslate"><span class="pre">activated_tokens_per_rank</span></code> never exceeds 64. <code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code> does overtake <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> once the expert GEMM becomes compute bound, but that only happens above roughly 24576 activated tokens per rank, which attention TP does not reach in a disaggregated deployment.</p>
+<p><strong>Attention TP does not always use <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code>.</strong> The choice depends on precision, shape and phase; follow the attention-TP branch above.</p>
 </section>
 <section id="impacts-of-crossing-the-nvlink-domain">
 <h4>Impacts of Crossing the NVLink Domain<a class="headerlink" href="#impacts-of-crossing-the-nvlink-domain" title="Link to this heading">#</a></h4>
-<p>An NVL72 system keeps up to 72 GPUs in one domain, while B300 keeps 8 per node. Once expert parallelism extends beyond that, the tokens go over the network, where per-GPU bandwidth drops. The same bytes then cost close to twenty times more, which moves every crossover earlier and is why the cross-domain branch switches on absolute dispatch bytes (<code class="docutils literal notranslate"><span class="pre">dispatch_KB</span></code>) rather than on a token count (<code class="docutils literal notranslate"><span class="pre">activated_tokens_per_rank</span></code>).</p>
-<blockquote>
-<div><p>The thresholds above were obtained from sweeps over typical workloads on key models, all measured with <code class="docutils literal notranslate"><span class="pre">--use_low_precision_moe_combine</span></code> enabled. This flag speeds up <code class="docutils literal notranslate"><span class="pre">NVLINK_ONE_SIDED</span></code> by about 4% while leaving the fused <code class="docutils literal notranslate"><span class="pre">NONE</span></code> path untouched.</p>
-</div></blockquote>
+<p>An NVL72 system keeps up to 72 GPUs in one domain, while B300 keeps 8 per node. Once expert parallelism extends beyond that, tokens travel over the network and communication costs change. The current recommendations cover EP within one NVLink domain; cross-domain deployments require their own measurements.</p>
 </section>
 </section>
 <section id="typical-deployment-scenarios">
@@ -1390,7 +1461,7 @@ selects the strategy itself.</p>
 <td><p>EP</p></td>
 </tr>
 <tr class="row-even"><td><p>Backend</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> on SM100 / SM103</p></td>
+<td><p>Follow the attention-TP branch above</p></td>
 </tr>
 <tr class="row-odd"><td><p>Communication</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">NONE</span></code> (attention TP needs no dispatch)</p></td>
@@ -1420,10 +1491,10 @@ selects the strategy itself.</p>
 <td><p>EP, typically wide</p></td>
 </tr>
 <tr class="row-even"><td><p>Backend</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">MEGAMOE_CUTEDSL</span></code> (NVFP4) / <code class="docutils literal notranslate"><span class="pre">MEGAMOE_DEEPGEMM</span></code> (W4A8_MXFP4_MXFP8)</p></td>
+<td><p>Follow the attention-DP branch above</p></td>
 </tr>
 <tr class="row-odd"><td><p>Communication</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">NONE</span></code></p></td>
+<td><p>Follow the communication branch above; fused backends use <code class="docutils literal notranslate"><span class="pre">NONE</span></code></p></td>
 </tr>
 <tr class="row-even"><td><p>CUDA graph</p></td>
 <td><p>On for decode, off for prefill</p></td>
@@ -1437,8 +1508,8 @@ selects the strategy itself.</p>
 <h4>Disaggregated Serving<a class="headerlink" href="#disaggregated-serving" title="Link to this heading">#</a></h4>
 <p>In a disaggregated deployment the two phases are separate services and should be configured separately rather than compromised into one profile:</p>
 <ul class="simple">
-<li><p><strong>Prefill / context servers</strong>: large <code class="docutils literal notranslate"><span class="pre">M</span></code>, compute bound, CUDA graph off. Follow the CUDA-graph-off branch of the tree (crossover at <code class="docutils literal notranslate"><span class="pre">activated_tokens_per_rank</span> <span class="pre">=</span> <span class="pre">16384</span></code>). This is also the only phase where DWDP applies.</p></li>
-<li><p><strong>Decode / generation servers</strong>: small <code class="docutils literal notranslate"><span class="pre">M</span></code> per step, communication and memory bound, CUDA graph on. Follow the CUDA-graph-on branch (crossover at 512). This is the phase where EPLB pays off, since expert imbalance shows up as a straggler on every step.</p></li>
+<li><p><strong>Prefill / context servers</strong>: large <code class="docutils literal notranslate"><span class="pre">M</span></code>, compute bound, CUDA graph off. Follow the CUDA-graph-off branch of the tree for the target platform and shape. This is also the only phase where DWDP applies.</p></li>
+<li><p><strong>Decode / generation servers</strong>: small <code class="docutils literal notranslate"><span class="pre">M</span></code> per step, communication and memory bound, CUDA graph on. Follow the CUDA-graph-on branch for the target platform and shape. This is the phase where EPLB pays off, since expert imbalance shows up as a straggler on every step.</p></li>
 </ul>
 </section>
 </section>
@@ -1451,15 +1522,15 @@ selects the strategy itself.</p>
 mpirun<span class="w"> </span>--allow-run-as-root<span class="w"> </span>--oversubscribe<span class="w"> </span>--bind-to<span class="w"> </span>none<span class="w"> </span>--map-by<span class="w"> </span>slot<span class="w"> </span>-np<span class="w"> </span><span class="m">8</span><span class="w"> </span><span class="se">\</span>
 <span class="w">  </span>python3<span class="w"> </span>-m<span class="w"> </span>bench_moe<span class="w"> </span><span class="se">\</span>
 <span class="w">  </span>--world_size<span class="w"> </span><span class="m">8</span><span class="w"> </span><span class="se">\</span>
-<span class="w">  </span>--model<span class="w"> </span>deepseek_v4_pro<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--model<span class="w"> </span>deepseek_v4_1_flash<span class="w"> </span><span class="se">\</span>
 <span class="w">  </span>--quant<span class="w"> </span>NVFP4<span class="w"> </span><span class="se">\</span>
 <span class="w">  </span>--search<span class="w"> </span>full<span class="w"> </span><span class="se">\</span>
 <span class="w">  </span>--balanced_total_num_tokens<span class="w"> </span><span class="m">256</span><span class="w"> </span><span class="m">8192</span><span class="w"> </span><span class="se">\</span>
 <span class="w">  </span>--use_low_precision_moe_combine<span class="w"> </span><span class="se">\</span>
-<span class="w">  </span>--output_file<span class="w"> </span>out/deepseek_v4_pro_ws8.json
+<span class="w">  </span>--output_file<span class="w"> </span>out/deepseek_v4_1_flash_ws8.json
 </pre></div>
 </div>
-<p>This writes <code class="docutils literal notranslate"><span class="pre">out/deepseek_v4_pro_ws8.json</span></code> and <code class="docutils literal notranslate"><span class="pre">out/deepseek_v4_pro_ws8.analysis.xlsx</span></code>. If attention parallelism is already decided, pin <code class="docutils literal notranslate"><span class="pre">--parallel_mode</span> <span class="pre">DEP</span></code> or <code class="docutils literal notranslate"><span class="pre">TEP</span></code> and <code class="docutils literal notranslate"><span class="pre">--search</span> <span class="pre">backend</span> <span class="pre">comm</span></code> instead.</p>
+<p>This writes <code class="docutils literal notranslate"><span class="pre">out/deepseek_v4_1_flash_ws8.json</span></code> and <code class="docutils literal notranslate"><span class="pre">out/deepseek_v4_1_flash_ws8.analysis.xlsx</span></code>. If attention parallelism is already decided, pin <code class="docutils literal notranslate"><span class="pre">--parallel_mode</span> <span class="pre">DEP</span></code> or <code class="docutils literal notranslate"><span class="pre">TEP</span></code> and <code class="docutils literal notranslate"><span class="pre">--search</span> <span class="pre">backend</span> <span class="pre">comm</span></code> instead.</p>
 <p>The JSON has <code class="docutils literal notranslate"><span class="pre">results</span></code> (one object per candidate) and <code class="docutils literal notranslate"><span class="pre">rankings</span></code> grouped by <code class="docutils literal notranslate"><span class="pre">(num_tokens,</span> <span class="pre">parallel_mode)</span></code>. Start at <code class="docutils literal notranslate"><span class="pre">rankings</span></code>: <code class="docutils literal notranslate"><span class="pre">best</span></code> is the <code class="docutils literal notranslate"><span class="pre">status=success</span></code> candidate with the lowest <code class="docutils literal notranslate"><span class="pre">score_ms</span></code> in that group.</p>
 <div class="highlight-json notranslate"><div class="highlight"><pre><span></span><span class="p">{</span>
 <span class="w">  </span><span class="nt">"num_tokens"</span><span class="p">:</span><span class="w"> </span><span class="mi">256</span><span class="p">,</span>
@@ -1476,7 +1547,7 @@ mpirun<span class="w"> </span>--allow-run-as-root<span class="w"> </span>--overs
 </div>
 <p><code class="docutils literal notranslate"><span class="pre">score_ms</span></code> is the trimmed mean of per-iteration slowest-rank forward times; lower is better. In the workbook, <code class="docutils literal notranslate"><span class="pre">best_by_workload</span></code> lists those winners and <code class="docutils literal notranslate"><span class="pre">all_results</span></code> is the full table. Take the <code class="docutils literal notranslate"><span class="pre">DEP</span></code> or <code class="docutils literal notranslate"><span class="pre">TEP</span></code> group that matches the serving job. CUDA Graph on/off share that group, so if the job pins Graph (on for decode, off for prefill), filter <code class="docutils literal notranslate"><span class="pre">cuda_graph</span></code> in <code class="docutils literal notranslate"><span class="pre">all_results</span></code>. Set the winner with <code class="docutils literal notranslate"><span class="pre">moe_config.backend</span></code> and <code class="docutils literal notranslate"><span class="pre">TRTLLM_FORCE_COMM_METHOD</span></code> as in <em>Configuration Options</em>.</p>
 <p>Search axes and further recipes: <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/tests/microbenchmarks/bench_moe/BENCH_MOE_USER_GUIDE.md"><code class="docutils literal notranslate"><span class="pre">BENCH_MOE_USER_GUIDE.md</span></code></a>.</p>
-<p>One thing to know before trusting a <code class="docutils literal notranslate"><span class="pre">bench_moe</span></code> ranking: it has been cross-validated against end-to-end disaggregated serving, detailed in <em>Appendix</em>.</p>
+<p>Historical cross-validation against end-to-end disaggregated serving is detailed in <em>Appendix</em>. The five-model sweep above measures the MoE module only.</p>
 </section>
 <section id="advanced-techniques">
 <h2>Advanced Techniques<a class="headerlink" href="#advanced-techniques" title="Link to this heading">#</a></h2>
@@ -1559,43 +1630,44 @@ mpirun<span class="w"> </span>--allow-run-as-root<span class="w"> </span>--overs
 </tr>
 </thead>
 <tbody>
-<tr class="row-even"><td><p>DeepSeek-V4-Pro</p></td>
+<tr class="row-even"><td><p>DeepSeek v4.1 Flash</p></td>
 <td><p>384</p></td>
 <td><p>6</p></td>
-<td><p>7168</p></td>
-<td><p>3072</p></td>
+<td><p>5120</p></td>
+<td><p>2304</p></td>
 </tr>
-<tr class="row-odd"><td><p>GLM-5</p></td>
-<td><p>256</p></td>
-<td><p>8</p></td>
-<td><p>6144</p></td>
-<td><p>2048</p></td>
-</tr>
-<tr class="row-even"><td><p>Kimi-K2</p></td>
-<td><p>384</p></td>
-<td><p>8</p></td>
-<td><p>7168</p></td>
-<td><p>2048</p></td>
-</tr>
-<tr class="row-odd"><td><p>Kimi-K3</p></td>
+<tr class="row-odd"><td><p>Kimi K3.1 Pro</p></td>
 <td><p>896</p></td>
 <td><p>16</p></td>
-<td><p>3584</p></td>
+<td><p>3584†</p></td>
 <td><p>3072</p></td>
 </tr>
-<tr class="row-even"><td><p>Qwen3.8</p></td>
-<td><p>512</p></td>
-<td><p>10</p></td>
-<td><p>8192</p></td>
+<tr class="row-even"><td><p>GLM 5.3 Flash</p></td>
+<td><p>288</p></td>
+<td><p>8</p></td>
+<td><p>4096</p></td>
 <td><p>2048</p></td>
+</tr>
+<tr class="row-odd"><td><p>MiniMax M3.1 Flash</p></td>
+<td><p>128</p></td>
+<td><p>4</p></td>
+<td><p>6144</p></td>
+<td><p>3072</p></td>
+</tr>
+<tr class="row-even"><td><p>Inkling 2 Small</p></td>
+<td><p>384</p></td>
+<td><p>8</p></td>
+<td><p>4608</p></td>
+<td><p>2304</p></td>
 </tr>
 </tbody>
 </table>
 </div>
+<p>† For latent/pooled MoE models, <code class="docutils literal notranslate"><span class="pre">hidden_size</span></code> is the routed-expert input width rather than the checkpoint’s top-level model hidden size.</p>
 </section>
 <section id="cross-validation-of-microbenchmark-with-end-to-end-performance">
 <h3>Cross Validation of Microbenchmark with End-to-end Performance<a class="headerlink" href="#cross-validation-of-microbenchmark-with-end-to-end-performance" title="Link to this heading">#</a></h3>
-<p>The microbenchmark ranks MoE configurations by module latency, without serving the full model. This ranking is validated against disaggregated serving.</p>
+<p>The microbenchmark ranks MoE configurations by module latency, without serving the full model. The end-to-end validation below uses the previous set of key models.</p>
 <section id="baseline-the-pareto-serving-configuration">
 <h4>Baseline: the Pareto serving configuration<a class="headerlink" href="#baseline-the-pareto-serving-configuration" title="Link to this heading">#</a></h4>
 <p>The <strong>baseline</strong> is the MoE configuration on the <strong>Pareto Curve</strong> of the <a class="reference external" href="https://inferencex.com">InferenceX</a> Dashboard. The curve comes from InferenceX’s public benchmark (fixed ISL/OSL, sweeping concurrency and parallelism), and each point is Pareto-optimal for system throughput and per-user interactivity (<code class="docutils literal notranslate"><span class="pre">tps_per_user</span></code>).</p>
@@ -1886,9 +1958,9 @@ mpirun<span class="w"> </span>--allow-run-as-root<span class="w"> </span>--overs
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on November 16, 2026.</p>
+  <p>Last updated on December 01, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/ab2dfeb">ab2dfeb</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa">d4314fa</a>.</p>
   
 </div></div>
       
