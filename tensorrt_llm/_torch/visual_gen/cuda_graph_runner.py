@@ -152,11 +152,13 @@ class CUDAGraphRunner:
         self.static_inputs: Dict[KeyType, Tuple[List[Any], Dict[str, Any]]] = {}
         self.memory_pool = config.cuda_graph_mem_pool
         # Copy skip for step-invariant tensor kwargs (see register_reusable_inputs).
-        # _last_src holds STRONG references to the source tensor last copied into
-        # each (graph key, kwarg) static buffer, so a freed object's id can never
-        # fake a match. An empty allowlist copies every kwarg on every replay.
+        # _last_src holds WEAK references to the source tensor last copied into
+        # each (graph key, kwarg) static buffer: identity is compared on the live
+        # object, so a freed object (whose id may be reused) never matches, and a
+        # request's inputs are not kept alive after the request. An empty
+        # allowlist (the default) copies every kwarg on every replay.
         self._reusable_inputs: FrozenSet[str] = frozenset()
-        self._last_src: Dict[Tuple[KeyType, str], torch.Tensor] = {}
+        self._last_src: Dict[Tuple[KeyType, str], "weakref.ref[torch.Tensor]"] = {}
 
     def register_reusable_inputs(self, names: Iterable[str]) -> None:
         """Let replay skip ``copy_`` for the tensor kwargs named in ``names``.
@@ -319,10 +321,11 @@ class CUDAGraphRunner:
             if isinstance(v, torch.Tensor):
                 if k in reusable:
                     slot = (key, k)
-                    if last_src.get(slot) is v:
+                    last = last_src.get(slot)
+                    if last is not None and last() is v:
                         continue
                     static_kwargs[k].copy_(v)
-                    last_src[slot] = v
+                    last_src[slot] = weakref.ref(v)
                 else:
                     static_kwargs[k].copy_(v)
             else:
