@@ -335,15 +335,15 @@ def test_fetch_completes_queued_aggregate_cancel(
     assert not executor.waiting_queue
     assert executor.canceled_req_ids == []
     responses = _results(executor, request_id)
-    assert [response.result.sequence_index for response in responses] == list(range(sequences))
-    assert [response.result.is_final for response in responses] == [False] * (sequences - 1) + [
-        True
-    ]
-    for response in responses:
-        assert response.client_id == 101
-        assert response.result.finish_reasons == [FinishReason.CANCELLED] * beams
-        assert response.result.output_token_ids == [[] for _ in range(beams)]
-        assert response.result.context_phase_params is None
+    assert all(response.client_id == 101 for response in responses)
+    results = [response.result for response in responses if response.result is not None]
+    assert len(results) == len(responses)
+    assert [result.sequence_index for result in results] == list(range(sequences))
+    assert [result.is_final for result in results] == [False] * (sequences - 1) + [True]
+    for result in results:
+        assert result.finish_reasons == [FinishReason.CANCELLED] * beams
+        assert result.output_token_ids == [[] for _ in range(beams)]
+        assert result.context_phase_params is None
     _assert_no_resource_cleanup(executor)
 
 

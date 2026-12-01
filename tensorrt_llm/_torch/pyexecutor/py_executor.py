@@ -10524,6 +10524,7 @@ class PyExecutor:
         responses = []
         for item in cancelled_items if emit_response else ():
             raw = item.request
+            assert raw is not None  # filtered above
             # Reuse native beam/sequence completion and result serialization,
             # without activation or copying multimodal/LoRA execution inputs.
             request = LlmRequest(
