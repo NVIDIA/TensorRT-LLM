@@ -55,14 +55,14 @@ from ...sampling_params import SamplingParams
 from ..attention.backends import AttentionMetadata
 from ..attention.backends.utils import get_attention_backend
 from ..model_config import ModelConfig
-from ..modeling_v2.models.kimi_k31.input_processor import (
+from ..modules.linear import Linear, TensorParallelMode
+from ..modules.mlp import MLP
+from ..pyexecutor.config_utils import resolve_hf_torch_dtype
+from .kimi_k3_processor_utils import (
     kimi_k3_call_with_token_ids,
     kimi_k3_expand_prompt_token_ids_for_mm,
     kimi_k3_text_with_mm_placeholders,
 )
-from ..modules.linear import Linear, TensorParallelMode
-from ..modules.mlp import MLP
-from ..pyexecutor.config_utils import resolve_hf_torch_dtype
 from .modeling_kimi_k25 import (
     _MEDIA_PLACEHOLDER_TOKEN_ID,
     DISAGG,
