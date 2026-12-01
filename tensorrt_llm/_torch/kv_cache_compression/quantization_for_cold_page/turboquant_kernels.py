@@ -13,26 +13,26 @@ Cold layout of one quantized buffer (offsets relative to the buffer's section, e
 to 16 bytes; ``R`` rows, ``G`` coordinates per group, chunks of ``C`` coordinates):
 
 * code planes: for each group and each bit plane of width ``w`` (``bits`` split into 4, 2 or 1
-  bit planes), ``[G / C chunks][R rows][C * w / 8 bytes]``;
+  bit planes), ``[G / C chunks][R rows][C * w / 8 bytes]`` (``G`` coordinates in the group);
 * per-row bf16 scalars ``[scalar][R]``: the least-squares scale of every instance (rows wider
   than 512 hold several); fractional bits store one scale per group;
 * fractional bits: one ``N``-bit mask of the high-bit channels per KV head (channel ``c`` in bit
   ``c % 8`` of byte ``c / 8``);
 * the elements of each row outside the quantized range, copied unchanged.
 
-With fractional bits, each of the two groups is a TurboQuant instance of ``G = N / 2``
-coordinates: its channels in channel order. The kernels load and store a group's channels by
-index, so both groups use fixed rotations, the diagonal blocks of one block-diagonal matrix. Which
-channels form the high-bit group is decided once per KV head of a buffer (``_tq_split_kernel``)
-and kept, so that a decoded Page encodes to the same codes again; each Page still stores the mask,
-so decoding needs nothing but the Page.
+With fractional bits ``b + 0.5``, as in the paper's KV cache experiments, a quarter of the channels
+(the high-bit group, ``N / 4`` channels: 32 of 128) takes ``b + 1`` bits and the rest ``b`` bits;
+with one BF16 scale per group, a 128-value vector takes ``b + 0.5`` bits per value. Each group is a
+TurboQuant instance over its channels in channel order (high-bit pieces ``Q0..Q3``, the other's
+``R0..R3``). The kernels load and store a group's channels by index, so both groups use fixed
+rotations, the diagonal blocks of one block-diagonal matrix. Which channels form the high-bit group
+is decided once per KV head of a buffer (``_tq_split_kernel``) and kept, so that a decoded Page
+encodes to the same codes again; each Page still stores the mask, so decoding needs nothing but
+the Page.
 """
 
 import triton
 import triton.language as tl
-
-OUTLIER_RATIO: tl.constexpr = tl.constexpr(4.0)
-"""Energy ratio to the median channel above which a channel is an outlier (fractional bits)."""
 
 LUT_STRIDE: tl.constexpr = tl.constexpr(16)
 """fp32 entries per codebook in the centroid table (codebook 0, then codebook 1)."""
@@ -247,7 +247,7 @@ def _float_bits(x):
 def _energy_bits(energy):
     """Channel energies as uint32 bit patterns, which order like the non-negative floats."""
     # Non-finite rows do not vote, so the energies are finite; a NaN would rank lowest, so exactly
-    # G channels win whatever the input.
+    # K channels win whatever the input.
     return tl.where(energy == energy, energy, 0.0).to(tl.uint32, bitcast=True)
 
 
@@ -258,10 +258,10 @@ def _count_at_least(bits, candidates):
 
 
 @triton.jit
-def _fill(outlier, taken, need):
-    """Add the first regular channels (in channel order) until ``need`` more are outliers."""
-    free = (outlier == 0).to(tl.int32)
-    chosen = outlier | ((free == 1) & (taken + tl.cumsum(free, axis=0) - free < need))
+def _fill(chosen, tied, taken, need):
+    """Add the first ``tied`` channels (in channel order) until ``need`` more are chosen."""
+    free = (tied & (chosen == 0)).to(tl.int32)
+    chosen = chosen | ((free == 1) & (taken + tl.cumsum(free, axis=0) - free < need))
     return chosen, taken + tl.sum(free, axis=0)
 
 
@@ -275,24 +275,21 @@ def _select_outliers(
     P1: tl.constexpr,
     P2: tl.constexpr,
     P3: tl.constexpr,
-    G: tl.constexpr,
+    K: tl.constexpr,
 ):
-    """Choose the ``G`` channels of the high-bit group from the channel energies.
+    """Choose the ``K`` channels of the high-bit group: those with the largest energy.
 
-    Channels whose energy exceeds ``OUTLIER_RATIO`` times the median channel energy are
-    outliers; the remaining places go to the lowest-numbered other channels. The error of a round
-    trip does move channels across that margin (on real K, the outliers of one head number 11 to
-    29 from Page to Page), so the split is chosen once per KV head (``_tq_split_kernel``) and not
-    from each Page that is encoded.
-    ``e*`` hold the non-negative float energies as uint32 bit patterns, which order like the
-    floats; the median (the G-th largest energy) is found four bits at a time, without sorting.
+    As in the paper's KV cache experiments (TurboQuant, Sec. 4.3: of 128 channels, the 32 outlier
+    channels with the largest norm take the higher bit width), ties going to the lowest-numbered
+    channels. ``e*`` hold the non-negative float energies as uint32 bit patterns, which order like
+    the floats; the K-th largest energy is found four bits at a time, without sorting.
     """
     digits = tl.arange(0, 16).to(tl.uint32)
-    median = tl.sum(tl.zeros([16], tl.uint32), axis=0)
+    kth = tl.sum(tl.zeros([16], tl.uint32), axis=0)
     for step in tl.static_range(8):
-        # Digit `step` (bits 28 - 4 * step and up) of the median. The counts fall as the digit
-        # grows, and digit 0 (the median so far) always has G.
-        candidates = median | (digits << (28 - 4 * step))
+        # Digit `step` (bits 28 - 4 * step and up) of the K-th largest energy. The counts fall as
+        # the digit grows, and digit 0 (the value so far) always has K.
+        candidates = kth | (digits << (28 - 4 * step))
         count = _count_at_least(e0, candidates)
         if P1 > 0:
             count += _count_at_least(e1, candidates)
@@ -300,29 +297,29 @@ def _select_outliers(
             count += _count_at_least(e2, candidates)
         if P3 > 0:
             count += _count_at_least(e3, candidates)
-        median = median | ((tl.sum((count >= G).to(tl.uint32), axis=0) - 1) << (28 - 4 * step))
-    limit = OUTLIER_RATIO * median.to(tl.float32, bitcast=True)
-    o0 = e0.to(tl.float32, bitcast=True) > limit
-    need = G - tl.sum(o0.to(tl.int32), axis=0)
+        kth = kth | ((tl.sum((count >= K).to(tl.uint32), axis=0) - 1) << (28 - 4 * step))
+    # Fewer than K channels lie above the K-th largest energy; ties with it fill the rest.
+    o0 = e0 > kth
+    need = K - tl.sum(o0.to(tl.int32), axis=0)
     o1 = o0
     o2 = o0
     o3 = o0
     if P1 > 0:
-        o1 = e1.to(tl.float32, bitcast=True) > limit
+        o1 = e1 > kth
         need -= tl.sum(o1.to(tl.int32), axis=0)
     if P2 > 0:
-        o2 = e2.to(tl.float32, bitcast=True) > limit
+        o2 = e2 > kth
         need -= tl.sum(o2.to(tl.int32), axis=0)
     if P3 > 0:
-        o3 = e3.to(tl.float32, bitcast=True) > limit
+        o3 = e3 > kth
         need -= tl.sum(o3.to(tl.int32), axis=0)
-    o0, taken = _fill(o0, 0, need)
+    o0, taken = _fill(o0, e0 == kth, 0, need)
     if P1 > 0:
-        o1, taken = _fill(o1, taken, need)
+        o1, taken = _fill(o1, e1 == kth, taken, need)
     if P2 > 0:
-        o2, taken = _fill(o2, taken, need)
+        o2, taken = _fill(o2, e2 == kth, taken, need)
     if P3 > 0:
-        o3, taken = _fill(o3, taken, need)
+        o3, taken = _fill(o3, e3 == kth, taken, need)
     return o0, o1, o2, o3
 
 
@@ -777,6 +774,7 @@ def _tq_split_kernel(
     P2: tl.constexpr,
     P3: tl.constexpr,
     TILE_ROWS: tl.constexpr,
+    K: tl.constexpr,
 ):
     """Vote on the fractional-bit channel split of one KV head of one buffer (one program each).
 
@@ -785,9 +783,9 @@ def _tq_split_kernel(
     (``_select_outliers``) replaces the head's mask (``split_ptr``, ``N / 8`` bytes per head),
     from which ``_encode_fractional`` codes. The provider stops calling this kernel once enough
     rows have voted, so from then on every encode of the head uses the same split: re-encoding a
-    decoded Page reproduces its codes instead of choosing again from the decoded values.
+    decoded Page reproduces its codes instead of choosing again from the decoded values. The
+    high-bit group has ``K`` channels.
     """
-    G: tl.constexpr = N // 2
     buffer = tl.program_id(0)
     head = tl.program_id(1)
     state = (buffer * tl.num_programs(1) + head).to(tl.int64)
@@ -811,7 +809,7 @@ def _tq_split_kernel(
     _store_energies(energy, e2, P0 + P1, P2)
     _store_energies(energy, e3, P0 + P1 + P2, P3)
     o0, o1, o2, o3 = _select_outliers(
-        _energy_bits(e0), _energy_bits(e1), _energy_bits(e2), _energy_bits(e3), P0, P1, P2, P3, G
+        _energy_bits(e0), _energy_bits(e1), _energy_bits(e2), _energy_bits(e3), P0, P1, P2, P3, K
     )
     mask_ptr = split_ptr + state * (N // 8)
     _store_mask(mask_ptr, o0, 0, P0)
@@ -924,6 +922,10 @@ def _encode_fractional(
     Q1: tl.constexpr,
     Q2: tl.constexpr,
     Q3: tl.constexpr,
+    R0: tl.constexpr,
+    R1: tl.constexpr,
+    R2: tl.constexpr,
+    R3: tl.constexpr,
     C: tl.constexpr,
     ROWS: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -953,7 +955,9 @@ def _encode_fractional(
     ``split_ptr`` (see ``_tq_split_kernel``), stored with the Page for decoding; then each group of
     every row is encoded as one TurboQuant instance, ``SUB_ROWS`` rows at a time.
     """
-    G: tl.constexpr = N // 2
+    # The high-bit group's channels (positions as pieces Q0..Q3), then the other's (R0..R3).
+    G_HI: tl.constexpr = Q0 + Q1 + Q2 + Q3
+    G_LO: tl.constexpr = R0 + R1 + R2 + R3
     PARTS: tl.constexpr = TILE_ROWS // SUB_ROWS
     page = tl.program_id(0)
     buffer = tl.program_id(1)
@@ -990,7 +994,7 @@ def _encode_fractional(
         _copy_mask(split, mask_ptr, P0 + P1 + P2, P3)
         w3 = _load_mask_words(split, P0 + P1 + P2, P3)
     h0, h1, h2, h3 = _group_channel_pieces(w0, w1, w2, w3, True, P0, P1, P2, P3, Q0, Q1, Q2, Q3)
-    l0, l1, l2, l3 = _group_channel_pieces(w0, w1, w2, w3, False, P0, P1, P2, P3, Q0, Q1, Q2, Q3)
+    l0, l1, l2, l3 = _group_channel_pieces(w0, w1, w2, w3, False, P0, P1, P2, P3, R0, R1, R2, R3)
 
     cold_rows = cold + tl.zeros([BLOCK_M], tl.int64)
     scale_ptr = (cold + OFF_SCALE).to(tl.pointer_type(tl.bfloat16))
@@ -1010,7 +1014,7 @@ def _encode_fractional(
             h2,
             h3,
             0,
-            G,
+            G_HI,
             BITS0,
             CB0,
             lut_ptr,
@@ -1039,8 +1043,8 @@ def _encode_fractional(
             l1,
             l2,
             l3,
-            G,
-            G,
+            G_HI,
+            G_LO,
             BITS1,
             CB1,
             lut_ptr + LUT_STRIDE,
@@ -1049,10 +1053,10 @@ def _encode_fractional(
             OFF_B1,
             W_B1,
             N,
-            Q0,
-            Q1,
-            Q2,
-            Q3,
+            R0,
+            R1,
+            R2,
+            R3,
             ROWS,
             BLOCK_M,
             C,
@@ -1398,6 +1402,10 @@ def _tq_encode_kernel(
     Q2: tl.constexpr,
     Q3: tl.constexpr,
     SUB_ROWS: tl.constexpr,
+    R0: tl.constexpr = 0,
+    R1: tl.constexpr = 0,
+    R2: tl.constexpr = 0,
+    R3: tl.constexpr = 0,
 ):
     # Fractional bits (MODE 1): one program per KV head of a Page (see _encode_fractional). Other
     # modes ignore split_ptr.
@@ -1423,6 +1431,10 @@ def _tq_encode_kernel(
             Q1,
             Q2,
             Q3,
+            R0,
+            R1,
+            R2,
+            R3,
             C,
             ROWS,
             BLOCK_M,
@@ -1913,6 +1925,10 @@ def _decode_fractional(
     Q1: tl.constexpr,
     Q2: tl.constexpr,
     Q3: tl.constexpr,
+    R0: tl.constexpr,
+    R1: tl.constexpr,
+    R2: tl.constexpr,
+    R3: tl.constexpr,
     C: tl.constexpr,
     ROWS: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -1934,7 +1950,9 @@ def _decode_fractional(
 ):
     """Decode one KV head (``TILE_ROWS`` rows) of one buffer of one Page with fractional bits,
     ``SUB_ROWS`` rows at a time: each group into its channels, as the head's mask records them."""
-    G: tl.constexpr = N // 2
+    # The high-bit group's channels (positions as pieces Q0..Q3), then the other's (R0..R3).
+    G_HI: tl.constexpr = Q0 + Q1 + Q2 + Q3
+    G_LO: tl.constexpr = R0 + R1 + R2 + R3
     page = tl.program_id(0)
     buffer = tl.program_id(1)
     head = tl.program_id(2)
@@ -1981,7 +1999,7 @@ def _decode_fractional(
             w3,
             True,
             0,
-            G,
+            G_HI,
             lut_ptr,
             OFF_A0,
             W_A0,
@@ -2013,8 +2031,8 @@ def _decode_fractional(
             w2,
             w3,
             False,
-            G,
-            G,
+            G_HI,
+            G_LO,
             lut_ptr + LUT_STRIDE,
             OFF_B0,
             W_B0,
@@ -2025,10 +2043,10 @@ def _decode_fractional(
             P1,
             P2,
             P3,
-            Q0,
-            Q1,
-            Q2,
-            Q3,
+            R0,
+            R1,
+            R2,
+            R3,
             ROWS,
             BLOCK_M,
             C,
@@ -2264,6 +2282,10 @@ def _tq_decode_kernel(
     Q2: tl.constexpr,
     Q3: tl.constexpr,
     SUB_ROWS: tl.constexpr,
+    R0: tl.constexpr = 0,
+    R1: tl.constexpr = 0,
+    R2: tl.constexpr = 0,
+    R3: tl.constexpr = 0,
 ):
     # Fractional bits (MODE 1): one program per KV head of a Page (see _decode_fractional).
     if MODE == 1:
@@ -2287,6 +2309,10 @@ def _tq_decode_kernel(
             Q1,
             Q2,
             Q3,
+            R0,
+            R1,
+            R2,
+            R3,
             C,
             ROWS,
             BLOCK_M,

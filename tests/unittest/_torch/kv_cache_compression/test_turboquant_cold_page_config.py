@@ -189,7 +189,7 @@ def test_unsupported_settings_are_rejected_at_construction(options, match) -> No
     ("bits", "width", "error", "match"),
     [
         (4, 24, ValueError, "divisible by 16"),  # alignment of integer widths
-        (2.5, 48, ValueError, "divisible by 32"),  # alignment of fractional widths
+        (2.5, 96, ValueError, "divisible by 64"),  # fractional widths: a quarter in 16s
         (4, 560, NotImplementedError, "power-of-two rest"),  # 2 x 256 + 48
         (4, 1024, NotImplementedError, "fewer than 1024"),  # instance size
         (4, 496, NotImplementedError, "at most 4 power-of-two pieces"),  # 256+128+64+32+16

@@ -37,13 +37,15 @@ values, applies the scale, and rotates back.
 | `turboquant_bits` | Algorithm | Use it for |
 | --- | --- | --- |
 | 2, 3, or 4 | The paper's TurboQuant-mse (Algorithm 1): the smallest reconstruction error for the bit width | K and V reconstruction whose error stays the same when a Page is re-encoded |
-| 2.5 or 3.5 | Two Algorithm 1 instances per vector: in each group of vectors that share a page, layer, buffer, and KV head, half of the channels use one bit more than the other half; channels with more than four times the median channel energy are always in that half | The default (3.5 bits), where the paper reports quality neutrality for the KV cache; bit widths between the integer settings, with outlier channels kept more precise |
+| 2.5 or 3.5 | Two Algorithm 1 instances per vector, as in the paper's KV cache experiments: for each layer, buffer, and KV head, the quarter of the channels with the largest energy uses one bit more than the other three quarters (3.5 bits: 32 of 128 channels at 4 bits, 96 at 3 bits, and two BF16 scales) | The default (3.5 bits), where the paper reports quality neutrality for the KV cache; bit widths between the integer settings, with outlier channels kept more precise |
 
-The fractional settings choose the high-bit half from the channel energies in
-the Page being encoded: the outlier channels, whose energy exceeds four times
-the median channel energy, and then the lowest-numbered other channels until
-half of the channels are chosen. The split adapts to every Page without
-calibration. The rotation matrices are fixed by `turboquant_seed` and generated
+The fractional settings choose the high-bit quarter of the channels of every
+layer, buffer, and KV head from the channel energies of the first 1024 tokens
+the codec encodes, without calibration, and keep it from then on, so that a
+Page decoded and encoded again gets the same codes. At 2.5 bits three quarters
+of the channels keep only 2 bits, which can cost long-context retrieval
+accuracy well beyond what 3 bits costs; prefer 3.5 or 4 bits where accuracy
+matters. The rotation matrices are fixed by `turboquant_seed` and generated
 identically in every process.
 
 The paper's TurboQuant-prod (Algorithm 2), which spends one bit on a QJL sign
@@ -67,7 +69,7 @@ Disk tiers share one TurboQuant representation.
 
 | `turboquant_bits` | Bits per stored value, head dimension 128[^bits] | BF16 Page compression |
 | --- | --- | --- |
-| `2`, `2.5`, `3`, `3.5`, `4` | 2.125, 2.78, 3.125, 3.78, 4.125 | 7.5x, 5.8x, 5.1x, 4.2x, 3.9x |
+| `2`, `2.5`, `3`, `3.5`, `4` | 2.125, 2.53, 3.125, 3.53, 4.125 | 7.5x, 6.3x, 5.1x, 4.5x, 3.9x |
 | NVFP4, for comparison | 4.5 | 3.6x |
 
 [^bits]: Including per-vector scales and, for 2.5 and 3.5
@@ -348,15 +350,19 @@ channels 10-25x larger than the rest, like real K):
 | Bits | Paper (d = 128) | Gaussian | Outlier channels | Sparse | One-hot | All-equal | Norms 1e-6..1e6 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 2 | 0.117 | 0.115 | 0.110 | 0.116 | 0.115 | 0.127 | 0.115 |
-| 2.5 | between | 0.073 | 0.045 | 0.041 | 0.032 | 0.055 | 0.073 |
+| 2.5 | between | 0.092 | 0.056 | 0.088 | 0.085 | 0.093 | 0.092 |
 | 3 | 0.034 | 0.034 | 0.032 | 0.034 | 0.034 | 0.035 | 0.033 |
-| 3.5 | between | 0.021 | 0.012 | 0.011 | 0.009 | 0.017 | 0.021 |
+| 3.5 | between | 0.027 | 0.017 | 0.025 | 0.024 | 0.030 | 0.027 |
 | 4 | 0.0094 | 0.0092 | 0.0086 | 0.0092 | 0.0092 | 0.0094 | 0.0091 |
 | NVFP4 | | 0.0091 | 0.0084 | 0.0014 | 0 | 0 | 0.51 |
 
 The per-vector least-squares scale puts TurboQuant slightly below the paper's distortion on most
 inputs; the all-equal vector, a single direction and so a single sample of the error, lands up
 to 8% above it.
+Fractional bits give their extra bit to the quarter of the channels with the largest energy over
+the first 1024 tokens of each head. Inputs whose large channels stay the same from token to token
+(the outlier-channel column, like real K) gain the most; inputs whose large values move between
+channels (sparse, one-hot) gain little over the Gaussian case.
 
 KVCacheManagerV2 re-encodes a Page each time it offloads the Page again after an onboard.
 Repeating the round trip on the outlier-channel input, each time re-encoding the decoded Page,
@@ -365,36 +371,36 @@ gives:
 | Bits | 1 round trip | 4 round trips | 16 round trips |
 | --- | --- | --- | --- |
 | 4 / 3 / 2 | 0.0086 / 0.0314 / 0.1092 | 0.0086 / 0.0314 / 0.1092 | 0.0086 / 0.0314 / 0.1092 |
-| 3.5 / 2.5 | 0.0123 / 0.0448 | 0.0137 / 0.0497 | 0.0137 / 0.0497 |
+| 3.5 / 2.5 | 0.0176 / 0.0593 | 0.0185 / 0.0593 | 0.0185 / 0.0593 |
 | NVFP4 | 0.0084 | 0.0084 | 0.0084 |
 
 The cold bytes settle after a few round trips and then repeat with period 1 or 2: most vectors
 reproduce their codes, and a few alternate between two codes (the unit tests run 32 round trips
 and check that the last 8 repeat with period 1 or 2). At integer bit widths the error stays where
 one round trip leaves it (within 1.5% with an FP8 KV cache, whose decoded values are rounded
-again). Fractional bits also choose the outlier channels from the decoded data again, so channels
-move between the two groups before a Page settles: the error grows by 10-20% on these 128-value
-heads, and by more on MLA latents (below). The paper's TurboQuant-prod is not offered because its
+again). Fractional bits keep each KV head's channel split, so their codes settle the same way: on
+this input the 3.5-bit error moves once, by 5%, as a few codes next to a decision boundary change,
+and then stays; on the GLM-5.3 latents below it does not move. The paper's TurboQuant-prod is not
+offered because its
 error compounds instead; a prototype measured 0.55, 16.9, and 2.3e6 after 1, 4, and 16 round trips
 at 2 bits, and 0.051, 0.31, and 7.0 at 4 bits.
 
-The same round trips on real vectors, 6,144 MLA latents of GLM-5.3 (BF16, 512 NoPE + 64 RoPE
-values; 48 layers x 128 tokens read from the KV cache of an end-to-end run), give this normalized
+The same round trips on real vectors, 24,576 MLA latents of GLM-5.3 (BF16, 512 NoPE + 64 RoPE
+values; 48 layers x 512 tokens read from the KV cache of an end-to-end run), give this normalized
 MSE for the whole latent:
 
 | Bits | 1 / 4 / 16 round trips | 1 / 4 / 16 round trips with `skip_rope_quantization` |
 | --- | --- | --- |
 | 2 | 0.1148 / 0.1148 / 0.1148 | 0.0213 / 0.0213 / 0.0213 |
-| 2.5 | 0.0427 / 0.0701 / 0.0736 | 0.0136 / 0.0148 / 0.0148 |
+| 2.5 | 0.0468 / 0.0468 / 0.0468 | 0.0175 / 0.0175 / 0.0175 |
 | 3 | 0.0328 / 0.0328 / 0.0328 | 0.0062 / 0.0062 / 0.0062 |
-| 3.5 | 0.0120 / 0.0172 / 0.0178 | 0.0039 / 0.0045 / 0.0045 |
+| 3.5 | 0.0131 / 0.0131 / 0.0131 | 0.0051 / 0.0051 / 0.0051 |
 | 4 | 0.0089 / 0.0089 / 0.0089 | 0.0017 / 0.0017 / 0.0017 |
 
 The 64 RoPE values carry most of a latent's energy (median norm 13.5, against 4.2 for the 512 NoPE
-values), so keeping them lossless lowers the error of the whole latent. On whole latents the
-error of fractional bit widths grows by 50-70% over repeated round trips before it settles; at the
-default 3.5 bits it stays below the error of 3 bits, and 4 bits keeps the error of one round trip
-where Pages migrate repeatedly.
+values), so keeping them lossless lowers the error of the whole latent. Every setting keeps the
+error of one round trip, the fractional ones too, since each latent head keeps the channel split
+of the first 1024 tokens; the default 3.5 bits stays well below the error of 3 bits.
 
 ### Encode and Decode Time
 
@@ -432,13 +438,13 @@ their RoPE as two FP4 components, which makes its encode slow, so `dsv4-csa-skip
 compares like with like. Small calls are bound by fixed costs, such as the one decode launch per
 instance of a 576-value latent.
 
-Fractional bit widths, including the default 3.5 bits, take longer: every KV head of a Page is
-coded on its own, 32 rows at a time, whereas integer bit
-widths code larger tiles across heads and Pages. On the faster link MLA latents take 3.3-3.6x the
-NVFP4 time to encode and about 3.2x to decode, Llama-3.1-8B K/V Pages 1.8x to encode and about the
-NVFP4 time to decode, and DeepSeek-V4 CSA rows about the NVFP4 time to encode and 1.5x to decode;
-2.5 bits takes about as long. Where the migration time matters more than a 9-12% smaller cold
-Page, 4 bits is faster and more accurate. The launch shapes of rows wider than 256 values were
+Fractional bit widths, including the default 3.5 bits, code every KV head of a Page on its own, 32
+rows at a time, whereas integer bit widths code larger tiles across heads and Pages. Measured on
+GB300 at 3.5 bits against NVFP4 in the same process, Llama-3.1-8B K/V Pages take 0.8x the NVFP4
+time to encode and 0.9x to decode, DeepSeek-V4 CSA rows 0.6x and 1.2x, and MLA latents 2.3-2.7x to
+encode and about 4.4x to decode: a 576-value latent forms groups of 144 and 432 values, which the
+kernels code in chunks of 16. Where the migration time matters more than a 14% smaller cold Page,
+4 bits is faster and more accurate. The launch shapes of rows wider than 256 values were
 measured on GB300 (SM103) and apply to SM100-family GPUs; other GPUs use generic shapes. Measure on
 your system before relying on these numbers.
 
