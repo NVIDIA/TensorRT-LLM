@@ -463,3 +463,39 @@ def test_warmup_reseeds_generation_slots_from_the_batch_positions() -> None:
     worker._reseed_warmup_generation_slots(spec_metadata)
     assert worker._ctx_len.tolist() == [40, 1000, 900, 900, 0]
     assert worker._ctx_len_host == [40, 1000, 900, 900, 0]
+
+
+@pytest.mark.parametrize(
+    ("addressable", "joins_reuse", "helix", "raises", "warns"),
+    [
+        (True, True, True, False, False),
+        (False, False, True, False, False),
+        (False, True, False, False, True),
+        (False, True, True, True, False),
+    ],
+    ids=["addressable", "unpaired", "paired_no_helix_warns", "paired_helix_raises"],
+)
+def test_dflash_unreachable_reused_prefix_raises_under_helix(
+    addressable: bool,
+    joins_reuse: bool,
+    helix: bool,
+    raises: bool,
+    warns: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A paired draft pool whose prefixes the drafter cannot read loses only
+    acceptance length: helix context parallelism refuses it, others warn."""
+    from tensorrt_llm._torch.speculative import dflash
+    from tensorrt_llm._torch.speculative.dspark import DSparkWorker
+
+    worker = object.__new__(DSparkWorker)
+    worker._ctx_reuse_addressable = addressable
+    worker.mapping = SimpleNamespace(has_cp_helix=lambda: helix)
+    warnings = []
+    monkeypatch.setattr(dflash.logger, "warning", warnings.append)
+    if raises:
+        with pytest.raises(ValueError, match="DSparkWorker: .*Helix context parallelism"):
+            worker._check_ctx_reuse_addressable(joins_reuse)
+    else:
+        worker._check_ctx_reuse_addressable(joins_reuse)
+    assert bool(warnings) == warns
