@@ -587,6 +587,24 @@ class TestCUDAGraphReusableInputs:
         runner.clear()
         assert runner._last_src == {}
 
+    def test_reusable_inputs_do_not_keep_request_tensors_alive(self):
+        """The skip compares identity through weak references: a request's input
+        is freed after the request, and a later tensor never matches it."""
+        import gc
+        import weakref
+
+        runner, key = self._runner(reusable=["rope"])
+        static = runner.static_inputs[key][1]
+        rope = torch.ones(4)
+        alive = weakref.ref(rope)
+        runner.replay(key, (), {"rope": rope, "x": torch.zeros(4)})
+        del rope
+        gc.collect()
+        assert alive() is None
+        fresh = torch.full((4,), 7.0)
+        runner.replay(key, (), {"rope": fresh, "x": torch.zeros(4)})
+        assert torch.equal(static["rope"], fresh)
+
     def test_empty_allowlist_copies_every_replay(self):
         runner, key = self._runner()
         static = runner.static_inputs[key][1]
