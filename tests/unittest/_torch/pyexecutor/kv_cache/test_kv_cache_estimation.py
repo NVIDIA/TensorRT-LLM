@@ -12,6 +12,7 @@ share, not all copies.
 
 import gc
 import inspect
+import weakref
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
@@ -423,14 +424,20 @@ def test_encoder_profiling_uses_full_budget_independent_of_llm_limit(
 
 
 @pytest.mark.parametrize(
-    ("fraction", "decoder_workspace", "expected_quota"),
+    ("fraction", "decoder_workspace", "cache_bytes", "item_scheduling", "expected_quota"),
     [
-        pytest.param(0.5, 32 << 20, 396 << 20, id="encoder_peak"),
-        pytest.param(0.3, 1000 << 20, int(728 * 0.3 * (1 << 20)), id="decoder_peak_control"),
+        pytest.param(0.5, 32 << 20, 0, False, 396 << 20, id="encoder_peak"),
+        pytest.param(
+            0.3, 1000 << 20, 0, False, int(728 * 0.3 * (1 << 20)), id="decoder_peak_control"
+        ),
+        pytest.param(0.5, 32 << 20, 128 << 20, False, 332 << 20, id="inline_encoder_store"),
+        pytest.param(
+            0.5, 32 << 20, 128 << 20, True, (364 << 20) - 256, id="item_encoder_store_and_joins"
+        ),
     ],
 )
 def test_multimodal_profiling_sizes_cache_without_a_temporary_pool(
-    monkeypatch, fraction, decoder_workspace, expected_quota
+    monkeypatch, fraction, decoder_workspace, cache_bytes, item_scheduling, expected_quota
 ):
     """Price both forward peaks without requiring the encoder to fit beside the probe cache."""
     memory = SimpleNamespace(total=2048 << 20, current=128 << 20, peak=128 << 20, temporary_cache=0)
@@ -455,7 +462,7 @@ def test_multimodal_profiling_sizes_cache_without_a_temporary_pool(
             assert multimodal_params[0].multimodal_data["image"]["item_count"] == 2
             record_workspace(1000 << 20)
             memory.current += 64 << 20
-            return torch.arange(256, dtype=self.dtype).reshape(2, 128)
+            return torch.zeros((2, 8 << 20), dtype=self.dtype)
 
     model = Model(encoder_cache_max_bytes=0)
     model.model_config.pretrained_config = PretrainedConfig(
@@ -476,13 +483,16 @@ def test_multimodal_profiling_sizes_cache_without_a_temporary_pool(
         max_seq_len=131072,
         max_cuda_graph_batch_size=2,
         attn_runtime_features=AttentionRuntimeFeatures(chunked_prefill=False),
-        mm_encoder_cache=None,
+        mm_encoder_cache=SimpleNamespace(max_bytes=cache_bytes) if cache_bytes else None,
+        mm_encoder_item_scheduling_enabled=item_scheduling,
+        bytes_per_mm_encoder_embedding=64,
     )
     kv_cache_config = KvCacheConfig(
         free_gpu_memory_fraction=fraction,
         use_kv_cache_manager_v2=True,
     )
     llm_args = TorchLlmArgs(model="dummy", checkpoint_format="HF")
+    profiling_data = {"enable_mm_reqs": True}
     creator = KvCacheCreator(
         model_engine=model_engine,
         mapping=Mapping(),
@@ -497,7 +507,7 @@ def test_multimodal_profiling_sizes_cache_without_a_temporary_pool(
         llm_args=llm_args,
         speculative_config=None,
         sparse_attention_config=None,
-        profiling_stage_data=None,
+        profiling_stage_data=profiling_data,
         is_disagg=False,
     )
 
@@ -511,6 +521,7 @@ def test_multimodal_profiling_sizes_cache_without_a_temporary_pool(
         memory.peak = memory.current
 
     def await_responses(request_ids):
+        assert retained_output() is not None
         record_workspace(decoder_workspace)
         return []
 
@@ -534,6 +545,12 @@ def test_multimodal_profiling_sizes_cache_without_a_temporary_pool(
     )
 
     assert creator.try_prepare_estimation()
+    assert isinstance(creator._encoder_profile_output, torch.Tensor)
+    retained_output = weakref.ref(creator._encoder_profile_output)
+    assert (
+        creator._encoder_profile_output.numel() * creator._encoder_profile_output.element_size()
+        == 64 << 20
+    )
     memory.temporary_cache = kv_cache_config.max_gpu_total_bytes
     memory.current += 128 << 20
     kv_manager = SimpleNamespace(
@@ -555,6 +572,9 @@ def test_multimodal_profiling_sizes_cache_without_a_temporary_pool(
     )
     creator.configure_kv_cache_capacity(executor)
     assert kv_cache_config.max_gpu_total_bytes == expected_quota
+    assert retained_output() is None
+    expected_activation = max(1000 << 20, (64 << 20) + decoder_workspace)
+    assert profiling_data["activation_bytes"] == expected_activation
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -611,7 +631,6 @@ def _make_creator(
     c._net_max_seq_len = 2048
     c._speculative_config = None
     c._dummy_reqs = dummy_reqs
-    c._dummy_encoder_inputs = []
 
     c._mapping = Mock(enable_attention_dp=enable_attention_dp, tp_size=tp_size, cp_config={})
 

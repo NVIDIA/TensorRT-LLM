@@ -8,7 +8,7 @@ import importlib
 import os
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from itertools import chain
 from typing import TYPE_CHECKING, Optional, Tuple
@@ -59,7 +59,6 @@ from ..memory.monitor import settings as monitor_settings
 from ..memory.monitor import startup as monitor_startup
 from ..memory.monitor import tagging as monitor_tagging
 from ..memory.monitor import triggers as monitor_triggers
-from ..models.modeling_multimodal_mixin import MultimodalModelMixin
 from ..models.modeling_utils import timing_metric
 from ..speculative import (get_num_extra_kv_tokens, get_spec_drafter,
                            get_spec_resource_manager,
@@ -216,7 +215,7 @@ class _ExecutorMemoryMonitor:
         ExecutorMemoryType.EXTRA_RESOURCES:
         "reduce max_num_tokens",
         ExecutorMemoryType.MODEL_EXTRA:
-        "reduce max_num_tokens",
+        "reduce encoder_max_num_tokens (defaults to max_num_tokens) and/or max_num_tokens",
     }
 
     def _maybe_explain_if_oom(self, e: Exception, *,
@@ -1101,6 +1100,8 @@ def _create_py_executor(
             else:
                 restore_mode = sleep_config.restore_modes[current_stage]
                 with virtual_memory_scope(stage, restore_mode) as memory_pool:
+                    # Repeated stages can retain startup tensors from distinct
+                    # pools; transfer every pool owner to executor teardown.
                     vm_pools.setdefault(stage, []).append(memory_pool)
                     yield
 
@@ -1525,13 +1526,9 @@ def _create_py_executor(
     if not skip_est:
         log_memory_usage("after loading weights")
 
-    profiling_model = getattr(model_engine.model, "_orig_mod",
-                              model_engine.model)
-    estimation_scope = (allocation_scope(ExecutorMemoryType.MODEL_EXTRA)
-                        if isinstance(profiling_model, MultimodalModelMixin)
-                        else nullcontext())
-    with estimation_scope:
-        estimating_kv_cache = kv_cache_creator.try_prepare_estimation()
+    estimating_kv_cache = kv_cache_creator.try_prepare_estimation(
+        encoder_profile_scope=functools.partial(allocation_scope,
+                                                ExecutorMemoryType.MODEL_EXTRA))
 
     # Resources each executor owns are named for the final executor only.
     monitor_startup.set_sizing_pass(estimating_kv_cache)

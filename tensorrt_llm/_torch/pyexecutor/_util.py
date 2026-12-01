@@ -16,8 +16,10 @@ import copy
 import dataclasses
 import functools
 import os
-from contextlib import ExitStack
-from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Union
+from contextlib import (AbstractContextManager, ExitStack, contextmanager,
+                        nullcontext)
+from typing import (TYPE_CHECKING, Callable, Dict, Iterator, List, Optional,
+                    Sequence, Union)
 
 import torch
 from torch.utils._pytree import tree_flatten
@@ -1971,7 +1973,11 @@ class KvCacheCreator:
                 "dictionary")
         return [MultimodalParams(multimodal_data=mm_data)], token_cap, item_cap
 
-    def _encode_dummy_inputs(self) -> Optional[torch.Tensor]:
+    def _encode_dummy_inputs(
+        self,
+        encoder_profile_scope: Callable[
+            [], AbstractContextManager[None]] = nullcontext,
+    ) -> Optional[torch.Tensor]:
         """Run the full-budget MM encoder and retain equivalent store output."""
         profile = self._create_dummy_encoder_inputs()
         if profile is None:
@@ -1980,7 +1986,7 @@ class KvCacheCreator:
 
         model = self._model_engine.model
         model = getattr(model, "_orig_mod", model)
-        with torch.inference_mode():
+        with encoder_profile_scope(), torch.inference_mode():
             for encoder_input in encoder_inputs:
                 encoder_input.to_device(
                     "multimodal_data",
@@ -2171,12 +2177,20 @@ class KvCacheCreator:
         """Drop the retained encoder output when profiling or startup ends."""
         self._encoder_profile_output = None
 
-    def try_prepare_estimation(self) -> bool:
-        """Prepare for possible KV cache capacity estimation.
+    def try_prepare_estimation(
+        self,
+        encoder_profile_scope: Callable[
+            [], AbstractContextManager[None]] = nullcontext,
+    ) -> bool:
+        """Prepare the temporary KV cache budget and profile an eligible encoder.
 
-        This updates `kv_cache_config` and returns a boolean indicating whether KV cache
-        estimation is to be performend.
+        The encoder runs before temporary executor allocation, resets CUDA peak
+        statistics, and retains its output until capacity configuration or startup
+        cleanup. The scope factory is entered only when the encoder probe runs.
+        Return whether temporary-executor capacity estimation is required.
         """
+        self.release_encoder_profile_output()
+        self._encoder_transient_bytes = 0
         if self._skip_est:
             return False
 
@@ -2226,10 +2240,19 @@ class KvCacheCreator:
             # before budgeting, then restore it in configure_kv_cache_capacity().
             self._kv_cache_config.pool_ratio = None
             estimate_max_tokens = self._get_token_num_for_estimation()
-            if self._dummy_encoder_inputs:
+
+            @contextmanager
+            def profile_encoder_scope() -> Iterator[None]:
                 torch.cuda.empty_cache()
                 torch.cuda.reset_peak_memory_stats()
-                self._encoder_profile_output = self._encode_dummy_inputs()
+                with encoder_profile_scope():
+                    yield
+
+            # Keep the output live for the later text-only run; the temporary
+            # KV cache must not coexist with the full-budget encoder forward.
+            self._encoder_profile_output = self._encode_dummy_inputs(
+                encoder_profile_scope=profile_encoder_scope)
+            if self._encoder_profile_output is not None:
                 torch.cuda.empty_cache()
                 encoder_stats = torch.cuda.memory_stats()
                 self._encoder_transient_bytes = (
@@ -2335,21 +2358,22 @@ class KvCacheCreator:
         end, total_gpu_memory = torch.cuda.mem_get_info()
         total_used_bytes = total_gpu_memory - end
         model_bytes = torch.cuda.memory_stats()["allocated_bytes.all.current"]
+        encoder_profile_output = (self._encoder_profile_output
+                                  if py_executor is not None
+                                  and not self._skip_est else None)
+        profiled_output_bytes = (encoder_profile_output.numel() *
+                                 encoder_profile_output.element_size()
+                                 if encoder_profile_output is not None else 0)
+        model_weights_bytes = model_bytes - profiled_output_bytes
         logger.info(
-            f"Memory used after loading model weights (inside torch) in memory usage profiling: {model_bytes / (GB):.2f} GiB"
+            f"Memory used after loading model weights (inside torch) in memory usage profiling: {model_weights_bytes / (GB):.2f} GiB"
         )
         logger.info(
             f"Memory used after loading model weights (outside torch) in memory usage profiling: {((total_used_bytes - model_bytes) if total_used_bytes > model_bytes else 0) / (GB):.2f} GiB"
         )
 
-        profiled_output_bytes = 0
-
         if py_executor is not None and not self._skip_est:
-            encoder_profile_output = self._encoder_profile_output
             self.release_encoder_profile_output()
-            if encoder_profile_output is not None:
-                profiled_output_bytes = (encoder_profile_output.numel() *
-                                         encoder_profile_output.element_size())
             py_executor.set_gather_responses(True)
             origin_iter_stats = py_executor.enable_iter_perf_stats
             py_executor.enable_iter_perf_stats = False
@@ -2370,6 +2394,8 @@ class KvCacheCreator:
                         if response.has_error():
                             raise RuntimeError(response.error_msg)
 
+                # The encoder transient and text-only activations do not
+                # coexist; model_bytes already includes the retained output.
                 torch_peak_memory = max(
                     torch.cuda.memory_stats()["allocated_bytes.all.peak"],
                     model_bytes + self._encoder_transient_bytes)
@@ -2407,7 +2433,7 @@ class KvCacheCreator:
                 py_executor.set_gather_responses(False)
 
             total_used_bytes = total_gpu_memory - end
-            activation_bytes = torch_peak_memory - model_bytes
+            activation_bytes = torch_peak_memory - model_weights_bytes
             extra_cost = max(total_used_bytes - torch_used_bytes, 0)
             peak_memory = torch_peak_memory + extra_cost
             logger.info(

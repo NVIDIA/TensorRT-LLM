@@ -152,7 +152,7 @@ class _DummyKvCacheCreator:
         self._kv_cache_config = kwargs["kv_cache_config"]
         self._execution_stream = kwargs["execution_stream"]
 
-    def try_prepare_estimation(self):
+    def try_prepare_estimation(self, encoder_profile_scope=None):
         """Skip estimation phase (no-op)."""
         return False
 
@@ -546,21 +546,27 @@ def test_total_py_executor_creation_metric_finishes_on_success_and_error(monkeyp
 
 
 @pytest.mark.parametrize(
-    ("failure_stage", "compiled_encoder", "sleep_enabled"),
+    ("failure_stage", "compiled_encoder", "sleep_enabled", "profile_state"),
     [
-        pytest.param("manager", False, False, id="manager"),
-        pytest.param("executor", False, False, id="executor"),
-        pytest.param("manager", False, True, id="eager_sleep"),
-        pytest.param("manager", True, True, id="compiled_encoder_parallel"),
+        pytest.param("manager", False, False, "enabled", id="manager"),
+        pytest.param("executor", False, False, "enabled", id="executor"),
+        pytest.param("manager", False, True, "enabled", id="eager_sleep"),
+        pytest.param("manager", True, True, "enabled", id="compiled_encoder_parallel"),
+        pytest.param("manager", False, True, "skip_estimation", id="skip_estimation"),
+        pytest.param("manager", False, True, "disabled", id="disabled_encoder"),
+        pytest.param("manager", False, True, "no_encoder", id="no_encoder"),
+        pytest.param("manager", False, True, "vanilla", id="vanilla"),
     ],
 )
 def test_executor_startup_releases_encoder_profile_after_failure(
-    monkeypatch, failure_stage, compiled_encoder, sleep_enabled
+    monkeypatch, failure_stage, compiled_encoder, sleep_enabled, profile_state
 ):
     memory_scopes = []
+    entered_memory_scopes = []
 
     @contextmanager
     def record_memory_scope(stage, _restore_mode):
+        entered_memory_scopes.append(stage)
         memory_scopes.append(stage)
         try:
             yield SimpleNamespace()
@@ -607,6 +613,12 @@ def test_executor_startup_releases_encoder_profile_after_failure(
             return self.encoder_resident_tensor
 
     model = Model()
+    if profile_state == "no_encoder":
+        model.mm_encoder = None
+    if profile_state == "vanilla":
+        model.model_config.attn_backend = "VANILLA"
+    if profile_state == "skip_estimation":
+        monkeypatch.setenv("TRTLLM_SKIP_KV_CACHE_ESTIMATION", "1")
     executor_model = torch.compile(model, backend="eager") if compiled_encoder else model
     if compiled_encoder:
         assert executor_model._orig_mod is model
@@ -619,6 +631,7 @@ def test_executor_startup_releases_encoder_profile_after_failure(
         max_seq_len=128,
         enable_chunked_prefill=False,
         disable_overlap_scheduler=True,
+        disable_mm_encoder=profile_state == "disabled",
         multimodal_config=model.model_config.multimodal_config,
         sleep_config=SleepConfig() if sleep_enabled else None,
     )
@@ -645,9 +658,12 @@ def test_executor_startup_releases_encoder_profile_after_failure(
     construction_error = RuntimeError(f"{failure_stage} construction failed")
 
     def build_managers(creator, resources, estimating_kv_cache):
-        assert estimating_kv_cache
-        assert isinstance(creator._encoder_profile_output, torch.Tensor)
-        output_refs.append(weakref.ref(creator._encoder_profile_output))
+        assert estimating_kv_cache == (profile_state not in {"skip_estimation", "vanilla"})
+        if profile_state == "enabled":
+            assert isinstance(creator._encoder_profile_output, torch.Tensor)
+            output_refs.append(weakref.ref(creator._encoder_profile_output))
+        else:
+            assert creator._encoder_profile_output is None
         if failure_stage == "manager":
             raise construction_error
 
@@ -692,11 +708,16 @@ def test_executor_startup_releases_encoder_profile_after_failure(
 
     assert raised.value is construction_error
     assert raised.value.__traceback__ is not None
-    assert len(output_refs) == 1
-    assert output_refs[0]() is None
-    assert isinstance(model.encoder_resident_tensor, torch.Tensor)
-    expected_scope = ExecutorMemoryType.MODEL_EXTRA.value if sleep_enabled else None
-    assert model.encoder_tensor_scope == expected_scope
+    if profile_state == "enabled":
+        assert len(output_refs) == 1
+        assert output_refs[0]() is None
+        assert isinstance(model.encoder_resident_tensor, torch.Tensor)
+        expected_scope = ExecutorMemoryType.MODEL_EXTRA.value if sleep_enabled else None
+        assert model.encoder_tensor_scope == expected_scope
+    else:
+        assert output_refs == []
+        assert model.encoder_resident_tensor is None
+        assert ExecutorMemoryType.MODEL_EXTRA.value not in entered_memory_scopes
     assert memory_scopes == []
 
 
@@ -1014,7 +1035,7 @@ def test_startup_allocation_phases(monkeypatch, estimate):
     class EstimatingCacheCreator(_DummyKvCacheCreator):
         """Drive capacity estimation without CUDA allocations."""
 
-        def try_prepare_estimation(self):
+        def try_prepare_estimation(self, encoder_profile_scope=None):
             return estimate
 
         def build_managers(self, resources, estimating_kv_cache):
@@ -1108,7 +1129,7 @@ def test_failed_resource_transition_closes_executor(monkeypatch, failure_stage):
     executors = []
 
     class FailingCacheCreator(_DummyKvCacheCreator):
-        def try_prepare_estimation(self):
+        def try_prepare_estimation(self, encoder_profile_scope=None):
             return True
 
         def configure_kv_cache_capacity(self, executor):
