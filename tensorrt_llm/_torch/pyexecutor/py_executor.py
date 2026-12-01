@@ -7236,8 +7236,8 @@ class PyExecutor:
         if (not isinstance(get_llm_scheduler(self.scheduler),
                            KVCacheV2Scheduler) or self.dist.pp_size != 1
                 or self.dist.cp_size != 1 or not supports_speculation
-                or self.max_beam_width != 1 or not runner.enabled
-                or not runner.padding_enabled):
+                or self.max_beam_width != 1 or runner is None
+                or not runner.enabled or not runner.padding_enabled):
             raise ValueError(
                 "Conditional disaggregation with attention DP requires V2 "
                 "scheduling, PP=CP=1, beam width 1, speculation disabled or "
