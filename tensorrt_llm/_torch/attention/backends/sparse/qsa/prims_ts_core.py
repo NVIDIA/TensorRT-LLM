@@ -6,6 +6,9 @@ import bisect
 import functools
 import re
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import torch
 
@@ -44,6 +47,21 @@ _SUPPORTED_KV_DTYPES = (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
 # flashinfer wheel whose metadata csrc is older or newer than the vendored
 # tree fails the TVM-FFI arity check at the first run instead of launching.
 _METADATA_RUN_FIXED_ARGS = 15
+
+PrimsTSGraphResources = dict[int, tuple[object, torch.Tensor]]
+_graph_resources: ContextVar[PrimsTSGraphResources | None] = ContextVar(
+    "qsa_prims_ts_graph_resources", default=None
+)
+
+
+@contextmanager
+def capture_prims_ts_graph_resources(resources: PrimsTSGraphResources) -> Iterator[None]:
+    """Give the graph runner ownership of storage used by captured PrimTS launches."""
+    token = _graph_resources.set(resources)
+    try:
+        yield
+    finally:
+        _graph_resources.reset(token)
 
 
 @functools.cache
@@ -241,11 +259,8 @@ class _PrimsTSSparseCore:
     def __init__(self) -> None:
         self._plans: dict[tuple, _Plan] = {}
         self._workspace: torch.Tensor | None = None
-        # Graphs captured before a growth keep the old buffer's address and
-        # read device tensors their plans own besides it, such as the query
-        # offsets of a decode plan, so a growth retires both.
-        self._retired_workspaces: list[torch.Tensor] = []
-        self._retired_plans: list[_Plan] = []
+        # Captures outside the graph runner have no teardown hook for these references.
+        self._unmanaged_graph_resources: PrimsTSGraphResources = {}
         self._qo_indptr: dict[tuple, torch.Tensor] = {}
         self._qo_indptr_key: tuple | None = None
         self._qo_indptr_buffer_key: tuple | None = None
@@ -255,12 +270,19 @@ class _PrimsTSSparseCore:
     def _workspace_for(self, nbytes: int, device: torch.device) -> torch.Tensor:
         ws = self._workspace
         if ws is None or ws.device != device or ws.numel() < nbytes:
-            # Plans bind typed views into the workspace; growth invalidates them.
-            self._retired_plans.extend(self._plans.values())
-            self._plans.clear()
             if ws is not None:
-                self._retired_workspaces.append(ws)
+                # PrimTS launches use one ordered lane. Protect eager uses still
+                # queued on that lane when tensors were allocated on another stream.
+                stream = torch.cuda.current_stream(ws.device)
+                ws.record_stream(stream)
+                for plan in self._plans.values():
+                    prepared = plan.wrapper._prepared_plan
+                    if prepared is not None:
+                        offsets = prepared._attention_plan._qo_indptr
+                        if offsets is not None:
+                            offsets.record_stream(stream)
             ws = torch.zeros(nbytes, dtype=torch.uint8, device=device)
+            self._plans.clear()
             self._workspace = ws
         return ws
 
@@ -453,6 +475,17 @@ class _PrimsTSSparseCore:
                     out_dtype=out_dtype,
                 )
                 plan = self._plans[key] = _Plan(wrapper)
+            else:
+                resources = _graph_resources.get()
+                if resources is not None or torch.cuda.is_current_stream_capturing():
+                    # Retain the prepared state itself since the wrapper can replace it.
+                    prepared = plan.wrapper._prepared_plan
+                    workspace = self._workspace
+                    assert workspace is not None
+                    if prepared is not None:
+                        if resources is None:
+                            resources = self._unmanaged_graph_resources
+                        resources[id(prepared)] = (prepared, workspace)
             wrapper = plan.wrapper
             run_out = out.view_as(route_q) if is_decode else out
             run_args = (
@@ -553,6 +586,8 @@ def prims_ts_sparse_gqa(
 
 
 __all__ = [
+    "PrimsTSGraphResources",
+    "capture_prims_ts_graph_resources",
     "prims_ts_available",
     "prims_ts_sparse_gqa",
     "resolve_sparse_core_backend",

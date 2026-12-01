@@ -3,6 +3,7 @@
 
 import gc
 import itertools
+import weakref
 from types import SimpleNamespace
 from unittest import mock
 
@@ -18,6 +19,13 @@ from tensorrt_llm._torch.attention.backends.sparse.qsa.prims_ts_core import (
     prims_ts_sparse_gqa,
     slice_request_boundaries,
 )
+from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
+    CUDAGraphRunner,
+    CUDAGraphRunnerConfig,
+    KeyType,
+)
+from tensorrt_llm.llmapi.llm_args import QSASparseAttentionConfig
+from tensorrt_llm.mapping import Mapping
 
 NUM_QO_HEADS = 12
 NUM_KV_HEADS = 1
@@ -596,8 +604,9 @@ def test_decode_graph_capture_replay(kv_dtype) -> None:
     assert torch.equal(out, eager)
 
 
+@pytest.mark.parametrize("managed", [True, False], ids=["runner", "raw-graph"])
 def test_decode_graph_replay_survives_prefill_workspace_growth(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, managed: bool
 ) -> None:
     """A prefill that grows the shared workspace keeps captured decode plans alive.
 
@@ -615,23 +624,65 @@ def test_decode_graph_replay_survives_prefill_workspace_growth(
     core = prims_ts_core._PrimsTSSparseCore()
     monkeypatch.setattr(prims_ts_core, "_CORE", core)
     _sparse_gqa(*small_prefill[:7], is_decode=False, **kwargs)
+    eager_plan = weakref.ref(next(iter(core._plans.values())).wrapper._prepared_plan)
     out = torch.empty_like(q)
-    _sparse_gqa(
-        q, k_cache, v_cache, block_table, block_ids, request_indices, positions,
-        out=out, is_decode=True, **kwargs,
-    )  # fmt: skip
-    torch.cuda.synchronize()
-    expected = out.clone()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        _sparse_gqa(
+
+    def forward(_inputs: dict[str, object]) -> torch.Tensor:
+        return _sparse_gqa(
             q, k_cache, v_cache, block_table, block_ids, request_indices, positions,
             out=out, is_decode=True, **kwargs,
         )  # fmt: skip
-    workspace = core._workspace
+
+    forward({})
+    torch.cuda.synchronize()
+    expected = out.clone()
+
+    runner = None
+    if managed:
+        runner = CUDAGraphRunner(
+            CUDAGraphRunnerConfig(
+                use_cuda_graph=True,
+                cuda_graph_padding_enabled=False,
+                cuda_graph_batch_sizes=[8],
+                max_cuda_graph_batch_size=8,
+                max_beam_width=1,
+                max_num_tokens=q.shape[0],
+                spec_config=None,
+                use_mrope=False,
+                original_max_total_draft_tokens=0,
+                enable_attention_dp=False,
+                is_encoder_decoder=False,
+                batch_size=8,
+                mapping=Mapping(),
+                dist=None,
+                sparse_attention_config=QSASparseAttentionConfig(),
+            )
+        )
+        key = KeyType(batch_size=8, draft_len=3)
+        runner.capture(key, forward, {"attn_metadata": object()})
+        graph = runner.graphs[key]
+    else:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            forward({})
+
+    assert core._workspace is not None
+    workspace = weakref.ref(core._workspace)
+    wrapper = next(reversed(core._plans.values())).wrapper
+    prepared = weakref.ref(wrapper._prepared_plan)
+    # A later eager ABI can replace the wrapper's prepared state before growth.
+    _sparse_gqa(
+        q, k_cache, v_cache, block_table, block_ids, request_indices, positions.to(torch.int64),
+        out=out, is_decode=True, **kwargs,
+    )  # fmt: skip
+    assert wrapper._prepared_plan is not prepared()
+    del wrapper
     _sparse_gqa(*large_prefill[:7], is_decode=False, **kwargs)
-    assert core._workspace is not workspace, "the large prefill must grow the workspace"
+    assert core._workspace is not workspace(), "the large prefill must grow the workspace"
     gc.collect()
+    assert eager_plan() is None
+    assert prepared() is not None
+    assert workspace() is not None
     # Small allocations that would take over any storage the decode plan released.
     filler = [torch.full((64,), -(2**30), dtype=torch.int32, device=q.device) for _ in range(4096)]
     out.fill_(float("nan"))
@@ -639,6 +690,15 @@ def test_decode_graph_replay_survives_prefill_workspace_growth(
     torch.cuda.synchronize()
     del filler
     assert torch.equal(out, expected)
+    if runner is not None:
+        replay_done = torch.cuda.Event()
+        with torch.cuda.stream(torch.cuda.Stream()):
+            graph.replay()
+            replay_done.record()
+        runner.clear()
+        assert replay_done.query()
+        assert prepared() is None
+        assert workspace() is None
 
 
 def test_decode_rows_get_exact_plans(monkeypatch: pytest.MonkeyPatch) -> None:

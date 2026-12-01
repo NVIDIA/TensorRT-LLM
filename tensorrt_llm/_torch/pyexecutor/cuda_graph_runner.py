@@ -14,6 +14,7 @@ from tensorrt_llm._utils import prefer_pinned, wait_event
 from tensorrt_llm.llmapi.llm_args import (BaseSparseAttentionConfig,
                                           DecodingBaseConfig,
                                           EncodeExtraInputSpec,
+                                          QSASparseAttentionConfig,
                                           SeqLenAwareSparseAttentionConfig)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -1345,8 +1346,17 @@ class CUDAGraphRunner:
             output = None
             graph_pool = self.memory_pool or torch.cuda.graph_pool_handle()
             num_hostfuncs = len(HOSTFUNC_USER_DATA_HANDLES)
+            qsa_resources: "prims_ts_core.PrimsTSGraphResources" = {}
+            qsa_scope: contextlib.AbstractContextManager = contextlib.nullcontext(
+            )
+            if isinstance(self.sparse_config, QSASparseAttentionConfig):
+                from ..attention.backends.sparse.qsa import prims_ts_core
+
+                qsa_scope = prims_ts_core.capture_prims_ts_graph_resources(
+                    qsa_resources)
             with capture_scope(), nccl_window_graph_capture(
-                    graph, graph_pool, stream=self._priority_capture_stream()):
+                    graph, graph_pool,
+                    stream=self._priority_capture_stream()), qsa_scope:
                 # A pre-replay hook reads the static inputs before the replay, so their copies must land before it.
                 prologue_pack = (None if self._pre_replay_hooks else
                                  step_inputs.capture_prologue())
@@ -1365,6 +1375,8 @@ class CUDAGraphRunner:
                                                saved_kv_lens_cuda)
 
         self.graphs[key] = graph
+        if qsa_resources:
+            self.graph_metadata[key]["qsa_prims_ts_resources"] = qsa_resources
         graph_output = make_weak_ref(output)
         self.graph_outputs[key] = graph_output
         self.memory_pool = graph.pool()
@@ -2154,6 +2166,16 @@ class CUDAGraphRunner:
     def clear(self, *, release_nccl_window_owners: bool = True):
         """Releases all captured graphs and the associated memory pool."""
         graph_pool = self.memory_pool
+        # PrimTS scratch was allocated before capture and can still be in use
+        # by asynchronously queued replays.
+        devices = {
+            workspace.device
+            for metadata in self.graph_metadata.values()
+            for _, workspace in metadata.get("qsa_prims_ts_resources",
+                                             {}).values()
+        }
+        for device in devices:
+            torch.cuda.synchronize(device)
         for graph in self.graphs.values():
             graph.reset()
         self.graphs.clear()
