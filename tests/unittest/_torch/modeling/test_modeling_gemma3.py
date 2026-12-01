@@ -30,7 +30,9 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
     KVCacheManagerV2
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.llmapi.llm_args import (CacheTransceiverConfig, KvCacheConfig,
-                                          SleepConfig, TorchLlmArgs)
+                                          KvCacheConnectorConfig, SleepConfig,
+                                          TorchLlmArgs)
+from tensorrt_llm.llmapi.llm_utils import apply_model_defaults_to_llm_args
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
@@ -158,9 +160,14 @@ class Scenario:
 
 class TestGemma3(unittest.TestCase):
 
-    def get_kv_cache_manager(self, dtype: torch.dtype, config: Gemma3TextConfig,
-                             tokens_per_block: int, max_seq_len: int,
-                             batch_size: int, num_blocks: int):
+    def get_kv_cache_manager(self,
+                             dtype: torch.dtype,
+                             config: Gemma3TextConfig,
+                             tokens_per_block: int,
+                             max_seq_len: int,
+                             batch_size: int,
+                             num_blocks: int,
+                             max_attention_window=None):
         if dtype == torch.half:
             kv_cache_dtype = tensorrt_llm.bindings.DataType.HALF
         elif dtype == torch.bfloat16:
@@ -169,11 +176,12 @@ class TestGemma3(unittest.TestCase):
             raise ValueError("Invalid dtype")
 
         mapping = Mapping(world_size=1, tp_size=1, rank=0)
-        kv_cache_config = KvCacheConfig(enable_block_reuse=False,
-                                        enable_partial_reuse=False,
-                                        copy_on_partial_reuse=False,
-                                        max_tokens=num_blocks *
-                                        tokens_per_block)
+        kv_cache_config = KvCacheConfig(
+            enable_block_reuse=False,
+            enable_partial_reuse=False,
+            copy_on_partial_reuse=False,
+            max_tokens=num_blocks * tokens_per_block,
+            max_attention_window=max_attention_window)
         kv_cache_manager = KVCacheManagerV2(
             kv_cache_config,
             tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
@@ -441,6 +449,100 @@ class TestGemma3(unittest.TestCase):
                                               atol=0.4,
                                               rtol=0.4,
                                               max_failed_fraction=0.001)
+                if backend == "TRTLLM":
+                    # Verify a kv_cache_config.max_attention_window cap on global
+                    # layers is honored by TRTLLM's compact variable-window bounds
+                    # and matches the dense TRTLLM path.
+                    global_window_cap = 3
+                    capped_windows = [
+                        global_window_cap if not layer.self_attn.is_sliding else
+                        gemma3_config.sliding_window
+                        for layer in gemma3.model.layers
+                    ]
+                    capped_kv_mgr = self.get_kv_cache_manager(
+                        dtype=dtype,
+                        config=gemma3_config,
+                        tokens_per_block=tokens_per_block,
+                        max_seq_len=max_seq_len,
+                        batch_size=batch_size,
+                        num_blocks=num_blocks,
+                        max_attention_window=capped_windows)
+                    try:
+                        capped_kv_mgr.add_dummy_requests(
+                            request_ids, token_nums)
+                        capped_meta = metadata_cls(
+                            seq_lens=torch.tensor([input_ids.size(-1)],
+                                                  dtype=torch.int),
+                            num_contexts=1,
+                            kv_cache_params=KVCacheParams(
+                                use_cache=True,
+                                num_cached_tokens_per_seq=[0],
+                            ),
+                            max_num_requests=batch_size,
+                            max_num_tokens=8192,
+                            kv_cache_manager=capped_kv_mgr,
+                            request_ids=request_ids,
+                            prompt_lens=prompt_lens,
+                        )
+                        capped_meta.prepare()
+                        # Use a 5-token image span (> sliding_window=4 and >
+                        # global_window_cap=3) so the starts assertion separates
+                        # strict global capping (starts[5]==3) from image widening.
+                        long_img_mask = torch.tensor(
+                            [False, True, True, True, True, True, False, False],
+                            device=device)
+                        dense_capped = gemma3.forward(
+                            input_ids=input_ids,
+                            position_ids=position_ids,
+                            attn_metadata=capped_meta,
+                            image_token_mask=long_img_mask,
+                            return_context_logits=True)
+                        global_layer = next(layer
+                                            for layer in gemma3.model.layers
+                                            if not layer.self_attn.is_sliding)
+                        orig_global_attn_forward = global_layer.self_attn.forward
+                        observed_global_starts = []
+
+                        def _capture_global_starts(*args, **kwargs):
+                            observed_global_starts.append(
+                                kwargs.get("variable_window_token_starts"))
+                            return orig_global_attn_forward(*args, **kwargs)
+
+                        with patch(
+                                "tensorrt_llm._torch.models.modeling_gemma3._MIN_COMPACT_IMAGE_MASK_EFFECTIVE_TOKENS",
+                                1), patch.object(
+                                    gemma3,
+                                    "get_attention_mask",
+                                    side_effect=AssertionError(
+                                        "Dense mask allocated")), patch.object(
+                                            global_layer.self_attn,
+                                            "forward",
+                                            side_effect=_capture_global_starts):
+                            compact_capped = gemma3.forward(
+                                input_ids=input_ids,
+                                position_ids=position_ids,
+                                attn_metadata=capped_meta,
+                                image_token_mask=long_img_mask,
+                                return_context_logits=True)
+                        expected_global_starts = torch.clamp(
+                            torch.arange(input_ids.size(-1),
+                                         device=device,
+                                         dtype=torch.int32) -
+                            global_window_cap + 1,
+                            min=0)
+                        assert len(observed_global_starts) == 1
+                        assert observed_global_starts[0] is not None
+                        assert int(observed_global_starts[0][5].item()) == 3
+                        torch.testing.assert_close(observed_global_starts[0],
+                                                   expected_global_starts)
+                        self._assert_most_elems_close(
+                            actual_value=compact_capped,
+                            ref_value=dense_capped,
+                            atol=0.4,
+                            rtol=0.4,
+                            max_failed_fraction=0.001)
+                    finally:
+                        capped_kv_mgr.shutdown()
                 # Restore the text prefill cache used by the HF decode comparison.
                 gemma3.forward(input_ids=input_ids,
                                position_ids=position_ids,
@@ -1222,4 +1324,672 @@ def test_gemma3_vlm_rejects_swa_scratch_reuse() -> None:
         ),
     ]
     for args in allowed_cases:
-        assert Gemma3VLM.get_model_defaults(args) == {}
+        assert Gemma3VLM.get_model_defaults(args) == {
+            "kv_cache_config": {
+                "enable_block_reuse": False
+            }
+        }
+
+
+@pytest.mark.cpu_only
+def test_gemma3_vlm_model_defaults_block_reuse(tmp_path) -> None:
+    default_args = TorchLlmArgs(model="/tmp/dummy_model")
+    assert default_args.kv_cache_config.enable_block_reuse is True
+    apply_model_defaults_to_llm_args(default_args,
+                                     Gemma3VLM.get_model_defaults(default_args))
+    assert default_args.kv_cache_config.enable_block_reuse is False
+
+    override_args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        kv_cache_config={"enable_block_reuse": True},
+    )
+    apply_model_defaults_to_llm_args(
+        override_args, Gemma3VLM.get_model_defaults(override_args))
+    assert override_args.kv_cache_config.enable_block_reuse is True
+
+    exempt_cases = [
+        TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config={
+                "block_reuse_config": {
+                    "swa_endpoint_rewind_tokens": 16,
+                    "policy": "all_reusable",
+                },
+            },
+        ),
+        TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config={
+                "block_reuse_config": {
+                    "enable_branch_snapshot": True,
+                },
+            },
+        ),
+        TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_connector_config=KvCacheConnectorConfig(
+                connector_module="dummy_mod",
+                connector_scheduler_class="DummySched",
+                connector_worker_class="DummyWorker",
+            ),
+        ),
+        TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config={
+                "use_kv_cache_manager_v2": True,
+                "disk_cache_path": str(tmp_path),
+                "disk_cache_size": 64 * 1024 * 1024,
+                "disk_io_threads": 1,
+                "disk_write_through": True,
+            },
+        ),
+        TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config={
+                "use_kv_cache_manager_v2": True,
+                "disk_cache_path": str(tmp_path),
+                "disk_cache_size": 64 * 1024 * 1024,
+                "disk_keep_copy_after_restore": True,
+            },
+        ),
+    ]
+    for exempt_args in exempt_cases:
+        defaults = Gemma3VLM.get_model_defaults(exempt_args)
+        assert defaults == {}
+        apply_model_defaults_to_llm_args(exempt_args, defaults)
+        assert exempt_args.kv_cache_config.enable_block_reuse is True
+
+    # Explicit user enable_block_reuse=False must remain honored even with disk options.
+    explicit_false_disk = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        kv_cache_config={
+            "use_kv_cache_manager_v2": True,
+            "enable_block_reuse": False,
+            "disk_cache_path": str(tmp_path),
+            "disk_cache_size": 64 * 1024 * 1024,
+            "disk_io_threads": 1,
+            "disk_write_through": True,
+        },
+    )
+    apply_model_defaults_to_llm_args(
+        explicit_false_disk, Gemma3VLM.get_model_defaults(explicit_false_disk))
+    assert explicit_false_disk.kv_cache_config.enable_block_reuse is False
+
+
+@pytest.mark.cpu_only
+def test_eval_and_quickstart_preserve_block_reuse_defaults(tmp_path) -> None:
+    import importlib.util
+    import pickle
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from click.testing import CliRunner
+
+    from tensorrt_llm._torch.pyexecutor.model_loader import ModelLoader
+    from tensorrt_llm.commands import eval as eval_cmd
+    from tensorrt_llm.usage import config as _telemetry_config
+
+    class _StopAtLlm(Exception):
+
+        def __init__(self, kwargs: dict):
+            self.kwargs = kwargs
+
+    def _capture_eval(cli_args: list[str]) -> dict:
+        captured: dict = {}
+
+        def _fake_llm(**kwargs):
+            captured.update(kwargs)
+            raise _StopAtLlm(kwargs)
+
+        runner = CliRunner()
+        with patch.object(eval_cmd,
+                          "profiler"), patch.object(eval_cmd,
+                                                    "PyTorchLLM",
+                                                    side_effect=_fake_llm):
+            result = runner.invoke(eval_cmd.main, cli_args)
+        assert isinstance(
+            result.exception,
+            _StopAtLlm), (f"Unexpected CLI result: exit={result.exit_code}, "
+                          f"exc={result.exception!r}, out={result.output!r}")
+        return captured
+
+    def _run_loader(pretrained_cfg, llm_args: TorchLlmArgs) -> TorchLlmArgs:
+        model_cfg = ModelConfig(pretrained_config=pretrained_cfg)
+        fake_loader = SimpleNamespace(
+            load_config=lambda *args, **kwargs: model_cfg)
+        resolved, _ = ModelLoader.load_config_with_defaults(
+            str(tmp_path), llm_args, fake_loader)
+        return resolved
+
+    gemma_cfg = Gemma3Config()
+    gemma_cfg.architectures = ["Gemma3ForConditionalGeneration"]
+    qwen_next_cfg = SimpleNamespace(model_type="qwen3_next",
+                                    architectures=["Qwen3NextForCausalLM"])
+    qwen35_dense_vl_cfg = SimpleNamespace(
+        model_type="qwen3_5",
+        architectures=["Qwen3_5ForConditionalGeneration"],
+        text_config=SimpleNamespace(model_type="qwen3_5_text",
+                                    architectures=["Qwen3_5ForCausalLM"]),
+    )
+    qwen35_moe_vl_cfg = SimpleNamespace(
+        model_type="qwen3_5_moe",
+        architectures=["Qwen3_5MoeForConditionalGeneration"],
+        text_config=SimpleNamespace(model_type="qwen3_5_moe_text",
+                                    architectures=["Qwen3_5MoeForCausalLM"]),
+    )
+    ds_v41_cfg = SimpleNamespace(model_type="deepseek_v3",
+                                 architectures=["DeepseekV41ForCausalLM"])
+
+    # 1. trtllm-eval with omitted --disable_kv_cache_reuse lets Gemma3VLM apply
+    #    enable_block_reuse=False (including after pickle round-trip to workers),
+    #    while explicit YAML enable_block_reuse: true wins and CLI
+    #    --disable_kv_cache_reuse overrides conflicting YAML.
+    eval_default_args = TorchLlmArgs(
+        **_capture_eval(["--model", "/tmp/dummy_model", "gsm8k"]))
+    eval_default_unpickled = pickle.loads(pickle.dumps(eval_default_args))
+    _run_loader(gemma_cfg, eval_default_unpickled)
+    assert eval_default_unpickled.kv_cache_config.enable_block_reuse is False
+
+    conflict_yaml = tmp_path / "enable_reuse.yaml"
+    conflict_yaml.write_text("kv_cache_config:\n  enable_block_reuse: true\n",
+                             encoding="utf-8")
+    eval_yaml_true = TorchLlmArgs(**_capture_eval([
+        "--model",
+        "/tmp/dummy_model",
+        "--extra_llm_api_options",
+        str(conflict_yaml),
+        "gsm8k",
+    ]))
+    _run_loader(gemma_cfg, eval_yaml_true)
+    assert eval_yaml_true.kv_cache_config.enable_block_reuse is True
+
+    eval_explicit_cli = TorchLlmArgs(**_capture_eval([
+        "--model",
+        "/tmp/dummy_model",
+        "--disable_kv_cache_reuse",
+        "--extra_llm_api_options",
+        str(conflict_yaml),
+        "gsm8k",
+    ]))
+    _run_loader(gemma_cfg, eval_explicit_cli)
+    assert eval_explicit_cli.kv_cache_config.enable_block_reuse is False
+
+    # 2. Quoted YAML values behave like their unquoted equivalents for Gemma3VLM,
+    #    irrelevant Mamba snapshot intervals keep Gemma3VLM reuse off, and
+    #    Gemma3-relevant reuse options (rewind, prefetch, retention policy)
+    #    keep reuse on.
+    gemma_quoted_false_yaml = tmp_path / "gemma_quoted_false.yaml"
+    gemma_quoted_false_yaml.write_text(
+        "kv_cache_config:\n"
+        "  use_kv_cache_manager_v2: true\n"
+        "  block_reuse_config:\n"
+        '    enable_branch_snapshot: "false"\n',
+        encoding="utf-8",
+    )
+    gemma_quoted_false = TorchLlmArgs(**_capture_eval([
+        "--model",
+        "/tmp/dummy_model",
+        "--extra_llm_api_options",
+        str(gemma_quoted_false_yaml),
+        "gsm8k",
+    ]))
+    _run_loader(gemma_cfg, gemma_quoted_false)
+    assert gemma_quoted_false.kv_cache_config.enable_block_reuse is False
+
+    gemma_quoted_rewind_yaml = tmp_path / "gemma_quoted_rewind.yaml"
+    gemma_quoted_rewind_yaml.write_text(
+        "kv_cache_config:\n"
+        "  use_kv_cache_manager_v2: true\n"
+        "  block_reuse_config:\n"
+        "    policy: all_reusable\n"
+        '    swa_endpoint_rewind_tokens: "16"\n',
+        encoding="utf-8",
+    )
+    gemma_quoted_rewind = TorchLlmArgs(**_capture_eval([
+        "--model",
+        "/tmp/dummy_model",
+        "--extra_llm_api_options",
+        str(gemma_quoted_rewind_yaml),
+        "gsm8k",
+    ]))
+    _run_loader(gemma_cfg, gemma_quoted_rewind)
+    assert gemma_quoted_rewind.kv_cache_config.enable_block_reuse is True
+
+    gemma_mamba_interval_yaml = tmp_path / "gemma_mamba_interval.yaml"
+    gemma_mamba_interval_yaml.write_text(
+        "kv_cache_config:\n"
+        "  use_kv_cache_manager_v2: true\n"
+        "  mamba_state_config:\n"
+        "    periodic_snapshot_interval: 128\n",
+        encoding="utf-8",
+    )
+    gemma_mamba_interval = TorchLlmArgs(**_capture_eval([
+        "--model",
+        "/tmp/dummy_model",
+        "--extra_llm_api_options",
+        str(gemma_mamba_interval_yaml),
+        "gsm8k",
+    ]))
+    _run_loader(gemma_cfg, gemma_mamba_interval)
+    assert gemma_mamba_interval.kv_cache_config.enable_block_reuse is False
+
+    # 3. Non-Gemma models in trtllm-eval keep identical behavior to main:
+    #    Qwen3Next (branch, periodic, quoted periodic, fixed offsets, inactive
+    #    cp_size=1 HELIX) AND composite Qwen3.5 dense & MoE VLMs preserve
+    #    enable_block_reuse=True, while explicit False (YAML or CLI) still wins.
+    qwen_snapshot_yamls = {
+        "branch": ("kv_cache_config:\n"
+                   "  use_kv_cache_manager_v2: true\n"
+                   "  mamba_state_config:\n"
+                   "    periodic_snapshot_interval: 128\n"
+                   "  block_reuse_config:\n"
+                   "    enable_branch_snapshot: true\n"),
+        "periodic": ("kv_cache_config:\n"
+                     "  use_kv_cache_manager_v2: true\n"
+                     "  mamba_state_config:\n"
+                     "    periodic_snapshot_interval: 128\n"),
+        "quoted_periodic": ("kv_cache_config:\n"
+                            "  use_kv_cache_manager_v2: true\n"
+                            "  mamba_state_config:\n"
+                            '    periodic_snapshot_interval: "128"\n'),
+        "from_start": ("kv_cache_config:\n"
+                       "  use_kv_cache_manager_v2: true\n"
+                       "  mamba_state_config:\n"
+                       "    additional_snapshot_offsets_from_start: [128]\n"),
+        "from_end": ("kv_cache_config:\n"
+                     "  use_kv_cache_manager_v2: true\n"
+                     "  mamba_state_config:\n"
+                     "    additional_snapshot_offsets_from_end: [0]\n"),
+        "inactive_helix_cp1": ("context_parallel_size: 1\n"
+                               "cp_config:\n"
+                               "  cp_type: HELIX\n"
+                               "kv_cache_config:\n"
+                               "  use_kv_cache_manager_v2: true\n"
+                               "  mamba_state_config:\n"
+                               "    periodic_snapshot_interval: 128\n"),
+    }
+    for name, body in qwen_snapshot_yamls.items():
+        yfile = tmp_path / f"qwen3_next_{name}.yaml"
+        yfile.write_text(body, encoding="utf-8")
+        eval_qwen_args = TorchLlmArgs(**_capture_eval([
+            "--model",
+            "/tmp/dummy_model",
+            "--extra_llm_api_options",
+            str(yfile),
+            "gsm8k",
+        ]))
+        _run_loader(qwen_next_cfg, eval_qwen_args)
+        assert eval_qwen_args.kv_cache_config.enable_block_reuse is True
+
+    # Composite Qwen3.5 dense and MoE VLM checkpoints through ModelLoader.
+    for vl_name, vl_cfg in (("dense", qwen35_dense_vl_cfg),
+                            ("moe", qwen35_moe_vl_cfg)):
+        eval_vl_args = TorchLlmArgs(**_capture_eval([
+            "--model",
+            "/tmp/dummy_model",
+            "--extra_llm_api_options",
+            str(tmp_path / "qwen3_next_periodic.yaml"),
+            "gsm8k",
+        ]))
+        _run_loader(vl_cfg, eval_vl_args)
+        assert eval_vl_args.kv_cache_config.enable_block_reuse is True, vl_name
+
+    # Explicit YAML enable_block_reuse: false and CLI --disable_kv_cache_reuse
+    # must still win over snapshot rules.
+    explicit_false_yaml = tmp_path / "qwen3_next_explicit_false.yaml"
+    explicit_false_yaml.write_text(
+        "kv_cache_config:\n"
+        "  use_kv_cache_manager_v2: true\n"
+        "  enable_block_reuse: false\n"
+        "  mamba_state_config:\n"
+        "    periodic_snapshot_interval: 128\n",
+        encoding="utf-8",
+    )
+    eval_yaml_false = TorchLlmArgs(**_capture_eval([
+        "--model",
+        "/tmp/dummy_model",
+        "--extra_llm_api_options",
+        str(explicit_false_yaml),
+        "gsm8k",
+    ]))
+    _run_loader(qwen_next_cfg, eval_yaml_false)
+    assert eval_yaml_false.kv_cache_config.enable_block_reuse is False
+
+    eval_cli_false = TorchLlmArgs(**_capture_eval([
+        "--model",
+        "/tmp/dummy_model",
+        "--disable_kv_cache_reuse",
+        "--extra_llm_api_options",
+        str(tmp_path / "qwen3_next_periodic.yaml"),
+        "gsm8k",
+    ]))
+    _run_loader(qwen_next_cfg, eval_cli_false)
+    assert eval_cli_false.kv_cache_config.enable_block_reuse is False
+
+    # 4. DeepSeek-V4.1 replay-enabled defaults:
+    #    - in trtllm-eval, disk_write_through, disk_keep_copy_after_restore,
+    #      disk_prefetch_num_reqs=2, policy="per_request", and
+    #      policy="per_conversation" (max_num_turns=4) all preserve reuse=True;
+    #    - in direct Python API, telemetry_config.usage_context ("unknown" OR
+    #      "cli_eval") NEVER alters KV-cache behavior (both resolve False).
+    with patch(
+            "tensorrt_llm._torch.models.modeling_deepseekv41."
+            "decoder_bounded_replay_enabled",
+            return_value=True):
+        ds_eval_cases = {
+            "disk_write_through": ("kv_cache_config:\n"
+                                   "  use_kv_cache_manager_v2: true\n"
+                                   f"  disk_cache_path: {tmp_path}\n"
+                                   "  disk_cache_size: 67108864\n"
+                                   "  disk_io_threads: 1\n"
+                                   "  disk_write_through: true\n"),
+            "disk_keep_copy_after_restore":
+            ("kv_cache_config:\n"
+             "  use_kv_cache_manager_v2: true\n"
+             f"  disk_cache_path: {tmp_path}\n"
+             "  disk_cache_size: 67108864\n"
+             "  disk_io_threads: 1\n"
+             "  disk_keep_copy_after_restore: true\n"),
+            "disk_prefetch": ("kv_cache_config:\n"
+                              "  use_kv_cache_manager_v2: true\n"
+                              "  host_cache_size: 67108864\n"
+                              f"  disk_cache_path: {tmp_path}\n"
+                              "  disk_cache_size: 67108864\n"
+                              "  disk_io_threads: 1\n"
+                              "  disk_prefetch_num_reqs: 2\n"),
+            "policy_per_request": ("kv_cache_config:\n"
+                                   "  use_kv_cache_manager_v2: true\n"
+                                   "  block_reuse_config:\n"
+                                   "    policy: per_request\n"),
+            "policy_per_conversation": ("kv_cache_config:\n"
+                                        "  use_kv_cache_manager_v2: true\n"
+                                        "  block_reuse_config:\n"
+                                        "    policy: per_conversation\n"
+                                        "    max_num_turns: 4\n"),
+        }
+        for name, body in ds_eval_cases.items():
+            yfile = tmp_path / f"ds_v41_{name}.yaml"
+            yfile.write_text(body, encoding="utf-8")
+            eval_ds = TorchLlmArgs(**_capture_eval([
+                "--model",
+                "/tmp/dummy_model",
+                "--extra_llm_api_options",
+                str(yfile),
+                "gsm8k",
+            ]))
+            _run_loader(ds_v41_cfg, eval_ds)
+            assert eval_ds.kv_cache_config.enable_block_reuse is True, name
+
+        for usage_ctx in (_telemetry_config.UsageContext.UNKNOWN,
+                          _telemetry_config.UsageContext.CLI_EVAL):
+            direct_ds = TorchLlmArgs(
+                model="/tmp/dummy_model",
+                telemetry_config=_telemetry_config.TelemetryConfig(
+                    disabled=True, usage_context=usage_ctx),
+                kv_cache_config={
+                    "use_kv_cache_manager_v2": True,
+                    "disk_cache_path": str(tmp_path),
+                    "disk_cache_size": 64 * 1024 * 1024,
+                    "disk_io_threads": 1,
+                    "disk_write_through": True,
+                },
+            )
+            _run_loader(ds_v41_cfg, direct_ds)
+            assert direct_ds.kv_cache_config.enable_block_reuse is False
+
+    # 5. Direct Python API with active Helix CP (cp_size=2, cp_type=HELIX) keeps
+    #    enable_block_reuse=False regardless of telemetry usage_context.
+    helix_defaults = {
+        "kv_cache_config": {
+            "enable_block_reuse": False,
+            "tokens_per_block": 64,
+        },
+    }
+    for usage_ctx in (_telemetry_config.UsageContext.UNKNOWN,
+                      _telemetry_config.UsageContext.CLI_EVAL):
+        direct_helix = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            context_parallel_size=2,
+            cp_config={"cp_type": "HELIX"},
+            telemetry_config=_telemetry_config.TelemetryConfig(
+                disabled=True, usage_context=usage_ctx),
+            kv_cache_config={
+                "use_kv_cache_manager_v2": True,
+                "disk_cache_path": str(tmp_path),
+                "disk_cache_size": 64 * 1024 * 1024,
+                "disk_io_threads": 1,
+                "disk_write_through": True,
+                "mamba_state_config": {
+                    "periodic_snapshot_interval": 128,
+                },
+            },
+        )
+        apply_model_defaults_to_llm_args(direct_helix, helix_defaults)
+        assert direct_helix.kv_cache_config.enable_block_reuse is False
+
+    # 6. Gemma3VLM direct API honors active V2 disk_prefetch_num_reqs (usable
+    #    host destination + colder disk/remote source) and V2 non-default
+    #    block_reuse_config.policy, while keeping reuse off when prefetch or
+    #    retention policy cannot operate (V1, GPU-only V2, host-only V2,
+    #    disk-only V2 with host_cache_size=0, donor-only remote V2, or V1 with
+    #    per_request / per_conversation policy).
+    for extra_kv in (
+        {
+            "use_kv_cache_manager_v2": True,
+            "host_cache_size": 64 * 1024 * 1024,
+            "disk_cache_path": str(tmp_path),
+            "disk_cache_size": 64 * 1024 * 1024,
+            "disk_io_threads": 1,
+            "disk_prefetch_num_reqs": 2,
+        },
+        {
+            "use_kv_cache_manager_v2": True,
+            "disk_cache_path": str(tmp_path),
+            "disk_cache_size": 64 * 1024 * 1024,
+            "disk_io_threads": 1,
+            "disk_prefetch_num_reqs": 2,
+        },
+        {
+            "use_kv_cache_manager_v2": True,
+            "host_cache_size": -1,
+            "disk_cache_path": str(tmp_path),
+            "disk_cache_size": 64 * 1024 * 1024,
+            "disk_io_threads": 1,
+            "disk_prefetch_num_reqs": 2,
+        },
+        {
+            "use_kv_cache_manager_v2": True,
+            "host_cache_size": 0,
+            "disk_cache_path": str(tmp_path),
+            "disk_cache_size": 64 * 1024 * 1024,
+            "disk_keep_copy_after_restore": True,
+            "disk_protected_copy_fraction": 0.0,
+        },
+        {
+            "use_kv_cache_manager_v2": True,
+            "host_cache_size": 64 * 1024 * 1024,
+            "disk_cache_path": str(tmp_path),
+            "disk_cache_size": 64 * 1024 * 1024,
+            "disk_io_threads": 1,
+            "disk_prefetch_num_reqs": 2,
+            "disk_protected_copy_fraction": 0.0,
+        },
+        {
+            "use_kv_cache_manager_v2": True,
+            "remote_cache_config": {
+                "directory": str(tmp_path),
+                "level": {
+                    "size": 64 * 1024 * 1024,
+                },
+            },
+            "disk_prefetch_num_reqs": 2,
+        },
+        {
+            "use_kv_cache_manager_v2": True,
+            "block_reuse_config": {
+                "policy": "per_request",
+            },
+        },
+        {
+            "use_kv_cache_manager_v2": True,
+            "block_reuse_config": {
+                "policy": "per_conversation",
+                "max_num_turns": 4,
+            },
+        },
+    ):
+        gemma_exempt = TorchLlmArgs(model="/tmp/dummy_model",
+                                    kv_cache_config=extra_kv)
+        _run_loader(gemma_cfg, gemma_exempt)
+        assert gemma_exempt.kv_cache_config.enable_block_reuse is True
+
+    for inactive_kv in (
+        {
+            "use_kv_cache_manager_v2": False,
+            "disk_prefetch_num_reqs": 2,
+        },
+        {
+            "use_kv_cache_manager_v2": True,
+            "disk_prefetch_num_reqs": 2,
+        },
+        {
+            "use_kv_cache_manager_v2": True,
+            "host_cache_size": 64 * 1024 * 1024,
+            "disk_prefetch_num_reqs": 2,
+        },
+        {
+            "use_kv_cache_manager_v2": True,
+            "host_cache_size": 0,
+            "disk_cache_path": str(tmp_path),
+            "disk_cache_size": 64 * 1024 * 1024,
+            "disk_prefetch_num_reqs": 2,
+        },
+        {
+            "use_kv_cache_manager_v2": True,
+            "host_cache_size": 0,
+            "disk_cache_path": str(tmp_path),
+            "disk_cache_size": 64 * 1024 * 1024,
+            "disk_io_threads": 1,
+            "disk_write_through": True,
+        },
+        {
+            "use_kv_cache_manager_v2": True,
+            "host_cache_size": 64 * 1024 * 1024,
+            "disk_cache_path": str(tmp_path),
+            "disk_cache_size": 64 * 1024 * 1024,
+            "disk_io_threads": 1,
+            "disk_write_through": True,
+            "disk_protected_copy_fraction": 0.0,
+        },
+        {
+            "use_kv_cache_manager_v2": True,
+            "remote_cache_config": {
+                "directory": str(tmp_path),
+                "donor": {
+                    "size": 1024**3,
+                },
+            },
+            "disk_prefetch_num_reqs": 2,
+        },
+        {
+            "use_kv_cache_manager_v2": False,
+            "block_reuse_config": {
+                "policy": "per_request",
+            },
+        },
+        {
+            "use_kv_cache_manager_v2": False,
+            "block_reuse_config": {
+                "policy": "per_conversation",
+                "max_num_turns": 4,
+            },
+        },
+    ):
+        gemma_inactive = TorchLlmArgs(model="/tmp/dummy_model",
+                                      kv_cache_config=inactive_kv)
+        _run_loader(gemma_cfg, gemma_inactive)
+        assert gemma_inactive.kv_cache_config.enable_block_reuse is False
+
+    # 7. quickstart_advanced.setup_llm (used by quickstart_multimodal.py):
+    #    omitted --disable_kv_cache_reuse lets Gemma3VLM disable reuse WITHOUT
+    #    mutating a shared KvCacheConfig reused by a subsequent non-Gemma load,
+    #    and model_copy(update={"enable_block_reuse": True}) clears the
+    #    launcher-default tag so Gemma3VLM honors the explicit choice.
+    qa_path = (Path(__file__).resolve().parents[4] / "examples" / "llm-api" /
+               "quickstart_advanced.py")
+    spec = importlib.util.spec_from_file_location("_quickstart_advanced_test",
+                                                  qa_path)
+    assert spec is not None and spec.loader is not None
+    qa_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(qa_mod)
+
+    captured_qa: list[dict] = []
+
+    def _fake_qa_llm(**kwargs):
+        captured_qa.append(kwargs)
+        return SimpleNamespace()
+
+    with patch.object(qa_mod, "LLM", side_effect=_fake_qa_llm):
+        with patch.object(sys, "argv", [
+                "quickstart_advanced.py",
+                "--model_dir",
+                "/tmp/dummy_model",
+        ]):
+            qa_mod.setup_llm(qa_mod.parse_arguments())
+        with patch.object(sys, "argv", [
+                "quickstart_advanced.py",
+                "--model_dir",
+                "/tmp/dummy_model",
+                "--disable_kv_cache_reuse",
+        ]):
+            qa_mod.setup_llm(qa_mod.parse_arguments())
+
+    assert len(captured_qa) == 2
+    shared_qa_kv = captured_qa[0]["kv_cache_config"]
+    qa_gemma_args = TorchLlmArgs(model="/tmp/dummy_model",
+                                 kv_cache_config=shared_qa_kv)
+    _run_loader(gemma_cfg, qa_gemma_args)
+    assert qa_gemma_args.kv_cache_config.enable_block_reuse is False
+    # Shared KvCacheConfig must still retain its original explicit fields.
+    assert "enable_block_reuse" in shared_qa_kv.model_fields_set
+
+    # Reusing the exact same shared KvCacheConfig object for DeepSeek must still
+    # resolve enable_block_reuse=True.
+    with patch(
+            "tensorrt_llm._torch.models.modeling_deepseekv41."
+            "decoder_bounded_replay_enabled",
+            return_value=True):
+        qa_ds_args = TorchLlmArgs(model="/tmp/dummy_model",
+                                  kv_cache_config=shared_qa_kv)
+        _run_loader(ds_v41_cfg, qa_ds_args)
+        assert qa_ds_args.kv_cache_config.enable_block_reuse is True
+
+    # Explicit override on a copy of a launcher-tagged KvCacheConfig (via dict,
+    # UserDict, MappingProxyType, or attribute assignment) must win over
+    # Gemma3VLM's default.
+    from collections import UserDict
+    from types import MappingProxyType
+
+    for update_map in (
+        {
+            "enable_block_reuse": True
+        },
+            UserDict({"enable_block_reuse": True}),
+            MappingProxyType({"enable_block_reuse": True}),
+    ):
+        copied_explicit_true = shared_qa_kv.model_copy(update=update_map)
+        qa_gemma_explicit = TorchLlmArgs(model="/tmp/dummy_model",
+                                         kv_cache_config=copied_explicit_true)
+        _run_loader(gemma_cfg, qa_gemma_explicit)
+        assert qa_gemma_explicit.kv_cache_config.enable_block_reuse is True
+
+    assigned_explicit_true = shared_qa_kv.model_copy()
+    assigned_explicit_true.enable_block_reuse = True
+    qa_gemma_assigned = TorchLlmArgs(model="/tmp/dummy_model",
+                                     kv_cache_config=assigned_explicit_true)
+    _run_loader(gemma_cfg, qa_gemma_assigned)
+    assert qa_gemma_assigned.kv_cache_config.enable_block_reuse is True
+
+    qa_explicit_kv = captured_qa[1]["kv_cache_config"]
+    assert qa_explicit_kv.enable_block_reuse is False

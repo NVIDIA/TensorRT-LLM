@@ -192,14 +192,13 @@ class Gemma3VLM(PreTrainedModel):
 
     @classmethod
     def get_model_defaults(cls, llm_args: "TorchLlmArgs") -> dict:
-        """Reject SWA scratch reuse when KV cache manager V2 is active."""
+        """Disable prefix block reuse by default (unless an option requiring it
+        is configured) and reject SWA scratch reuse when KV cache manager V2 is
+        active."""
         kv_cache_config = llm_args.kv_cache_config
-        if not kv_cache_config.enable_swa_scratch_reuse:
-            return {}
         use_v2 = kv_cache_config.use_kv_cache_manager_v2
-        if use_v2 is False or llm_args.sleep_config is not None:
-            return {}
-        if use_v2 == "auto":
+        v2_active = use_v2 is not False and llm_args.sleep_config is None
+        if v2_active and use_v2 == "auto":
             transceiver_config = llm_args.cache_transceiver_config
             if (transceiver_config is not None
                     and transceiver_config.backend is not None):
@@ -210,11 +209,53 @@ class Gemma3VLM(PreTrainedModel):
                                     == "auto" else
                                     transceiver_config.transceiver_runtime)
                 if effective_backend != "NIXL" or resolved_runtime != "PYTHON":
-                    return {}
-        raise ValueError(
-            "Gemma3ForConditionalGeneration image prompts do not support "
-            "kv_cache_config.enable_swa_scratch_reuse=True with KV cache "
-            "manager V2; set kv_cache_config.enable_swa_scratch_reuse=False.")
+                    v2_active = False
+        if kv_cache_config.enable_swa_scratch_reuse and v2_active:
+            raise ValueError(
+                "Gemma3ForConditionalGeneration image prompts do not "
+                "support kv_cache_config.enable_swa_scratch_reuse=True "
+                "with KV cache manager V2; set "
+                "kv_cache_config.enable_swa_scratch_reuse=False.")
+        has_host_dest = kv_cache_config.host_cache_size != 0
+        remote_cfg = kv_cache_config.remote_cache_config
+        has_cold_source = bool(
+            (kv_cache_config.disk_cache_size or 0) > 0
+            or (remote_cfg is not None and remote_cfg.level is not None))
+        disk_prefetch_active = (v2_active
+                                and kv_cache_config.disk_prefetch_num_reqs > 0
+                                and has_host_dest and has_cold_source)
+        disk_write_through_active = (
+            v2_active and kv_cache_config.disk_write_through and has_host_dest
+            and kv_cache_config.disk_protected_copy_fraction > 0.0)
+        block_reuse_config = getattr(kv_cache_config, "block_reuse_config",
+                                     None)
+        requires_block_reuse = (
+            (block_reuse_config is not None and
+             (block_reuse_config.swa_endpoint_rewind_tokens > 0
+              or block_reuse_config.enable_branch_snapshot or
+              (v2_active and block_reuse_config.policy != "all_reusable")))
+            or getattr(llm_args, "kv_connector_config", None) is not None
+            or disk_write_through_active
+            or (v2_active and kv_cache_config.disk_keep_copy_after_restore)
+            or disk_prefetch_active)
+        defaults: dict = ({} if requires_block_reuse else {
+            "kv_cache_config": {
+                "enable_block_reuse": False
+            }
+        })
+        if (defaults and
+                getattr(kv_cache_config,
+                        "_enable_block_reuse_from_launcher_default", False)):
+            # CLI launchers (eval, quickstart_advanced) set
+            # enable_block_reuse=True by default when --disable_kv_cache_reuse
+            # is omitted so non-Gemma models keep their existing behavior; let
+            # Gemma3VLM's default override that launcher default on a copy
+            # local to this engine without mutating a shared KvCacheConfig.
+            kv_copy = kv_cache_config.model_copy()
+            kv_copy.model_fields_set.discard("enable_block_reuse")
+            kv_copy._enable_block_reuse_from_launcher_default = False
+            llm_args.kv_cache_config = kv_copy
+        return defaults
 
     @classmethod
     def get_preferred_kv_cache_manager_version(cls,

@@ -291,6 +291,8 @@ def setup_llm(args, **kwargs):
         mamba_ssm_stochastic_rounding=args.mamba_ssm_stochastic_rounding,
         mamba_ssm_philox_rounds=args.mamba_ssm_philox_rounds,
         event_buffer_max_size=1024 if args.log_kv_cache_events else 0)
+    if not args.disable_kv_cache_reuse:
+        kv_cache_config._enable_block_reuse_from_launcher_default = True
 
     spec_decode_algo = args.spec_decode_algo.upper(
     ) if args.spec_decode_algo is not None else None

@@ -8,6 +8,7 @@ import pytest
 
 from tensorrt_llm._torch.attention.backends.fmha import fallback
 from tensorrt_llm._torch.attention.backends.fmha.interface import FmhaPhase
+from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
 
 pytestmark = pytest.mark.cpu_only
 
@@ -39,7 +40,9 @@ def _context_batch(tokens_per_block: int = 128, paged: bool = True):
 def test_extra_page_paged_prefill_is_refused(monkeypatch, sm) -> None:
     monkeypatch.setattr(fallback, "get_sm_version", lambda: sm)
     with pytest.raises(RuntimeError, match="cannot serve paged prefill with 128-token KV pages"):
-        _fmha()._is_supported(None, None, None, _context_batch(), None, phase=FmhaPhase.CONTEXT)
+        _fmha()._is_supported(
+            None, None, None, _context_batch(), AttentionForwardArgs(), phase=FmhaPhase.CONTEXT
+        )
 
 
 @pytest.mark.parametrize("sm", [100, 107])
@@ -47,4 +50,6 @@ def test_other_page_sizes_and_unpaged_prefill_pass_the_check(monkeypatch, sm) ->
     monkeypatch.setattr(fallback, "get_sm_version", lambda: sm)
     for batch in (_context_batch(tokens_per_block=32), _context_batch(paged=False)):
         with pytest.raises(_PastRefusal):
-            _fmha()._is_supported(None, None, None, batch, None, phase=FmhaPhase.CONTEXT)
+            _fmha()._is_supported(
+                None, None, None, batch, AttentionForwardArgs(), phase=FmhaPhase.CONTEXT
+            )

@@ -558,3 +558,352 @@ def test_trtllm_variable_window_paged_context_and_mixed_matches_dense_reference(
         torch.testing.assert_close(actual_ctx_chunk, expected_ctx_chunk, atol=0.05, rtol=0.02)
     finally:
         kv_cache_manager.shutdown()
+
+
+def _make_long_image_key_visibility_inputs(
+    *,
+    num_heads: int = 4,
+    num_kv_heads: int = 2,
+    head_dim: int = 128,
+    seq_len: int = 8,
+    dtype: torch.dtype = torch.bfloat16,
+):
+    """Build uniform Q/K with a sharp value marker on key 1 channel 0."""
+    device = torch.device("cuda:0")
+    q_dim = num_heads * head_dim
+    kv_dim = num_kv_heads * head_dim
+    qkv = torch.zeros(seq_len, q_dim + 2 * kv_dim, dtype=dtype, device=device)
+    qkv[:, :q_dim] = 0.1
+    qkv[:, q_dim : q_dim + kv_dim] = 0.1
+    v_view = qkv[:, q_dim + kv_dim :].view(seq_len, num_kv_heads, head_dim)
+    v_view[1, :, 0] = 10.0
+
+    group = num_heads // num_kv_heads
+
+    def _sdpa(mask_2d):
+        q = qkv[:, :q_dim].reshape(-1, num_heads, head_dim).transpose(0, 1).unsqueeze(0)
+        k = (
+            qkv[:, q_dim : q_dim + kv_dim]
+            .reshape(-1, num_kv_heads, head_dim)
+            .repeat_interleave(group, dim=1)
+            .transpose(0, 1)
+            .unsqueeze(0)
+        )
+        v = (
+            qkv[:, q_dim + kv_dim :]
+            .reshape(-1, num_kv_heads, head_dim)
+            .repeat_interleave(group, dim=1)
+            .transpose(0, 1)
+            .unsqueeze(0)
+        )
+        return (
+            F.scaled_dot_product_attention(q, k, v, attn_mask=mask_2d[None, None])
+            .squeeze(0)
+            .transpose(0, 1)
+            .reshape(-1, q_dim)
+        )
+
+    image_token_mask = torch.tensor(
+        [False, True, True, True, True, True, True, False],
+        dtype=torch.bool,
+        device=device,
+    )
+    return device, qkv, image_token_mask, _sdpa
+
+
+def test_trtllm_gemma3_sliding_layer_long_image_key_visibility():
+    """Gemma3 sliding layer (W=4, image [1..6]): dense and compact TRTLLM
+    backends both preserve full bidirectional visibility of key 1 at query 5
+    and exclude key 1 at text query 7."""
+    from transformers import Gemma3TextConfig
+
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.models.modeling_gemma3 import (
+        Gemma3Attention,
+        build_gemma_attention_mask,
+        build_gemma_context_variable_window,
+    )
+
+    num_heads, num_kv_heads, head_dim = 4, 2, 128
+    tokens_per_block, sliding_window, seq_len = 32, 4, 8
+    dtype = torch.bfloat16
+    device, qkv, image_token_mask, _sdpa = _make_long_image_key_visibility_inputs(
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        seq_len=seq_len,
+        dtype=dtype,
+    )
+
+    gemma_cfg = Gemma3TextConfig(
+        hidden_size=num_heads * head_dim,
+        num_attention_heads=num_heads,
+        num_key_value_heads=num_kv_heads,
+        head_dim=head_dim,
+        sliding_window=sliding_window,
+        query_pre_attn_scalar=head_dim,
+        max_position_embeddings=256,
+        torch_dtype=dtype,
+    )
+    model_cfg = ModelConfig(pretrained_config=gemma_cfg, attn_backend="TRTLLM")
+    sliding_layer = Gemma3Attention(model_cfg, layer_idx=0, is_sliding=True).to(device)
+
+    dense_local_mask = build_gemma_attention_mask(image_token_mask, [seq_len], [0], sliding_window)
+    local_starts, ends = build_gemma_context_variable_window(
+        image_token_mask.to(torch.int32), sliding_window
+    )
+    assert int(local_starts[5].item()) == 1
+    assert int(ends[5].item()) == 6
+
+    kv_mgr = KVCacheManager(
+        KvCacheConfig(max_tokens=8 * tokens_per_block, enable_block_reuse=False),
+        CacheType.SELF,
+        num_layers=1,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        tokens_per_block=tokens_per_block,
+        max_seq_len=8 * tokens_per_block,
+        max_batch_size=2,
+        mapping=Mapping(),
+        dtype=DataType.BF16,
+    )
+    try:
+        kv_mgr.add_dummy_requests([1, 2], [seq_len, seq_len])
+
+        def _meta(req_id):
+            m = sliding_layer.attn.Metadata(
+                seq_lens=torch.tensor([seq_len], dtype=torch.int32),
+                num_contexts=1,
+                kv_cache_params=KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[0]),
+                kv_cache_manager=kv_mgr,
+                request_ids=[req_id],
+                prompt_lens=[seq_len],
+                max_num_requests=2,
+                max_num_tokens=64,
+            )
+            m.prepare()
+            return m
+
+        sliding_dense_out = sliding_layer.attn.forward(
+            qkv.clone(),
+            None,
+            None,
+            _meta(1),
+            forward_args=AttentionForwardArgs(
+                attention_input_type=AttentionInputType.context_only,
+                attention_mask=CustomAttentionMask.CUSTOM,
+                attention_mask_data=dense_local_mask,
+                attention_window_size=sliding_window,
+            ),
+        )
+        meta_compact = _meta(2)
+        assert sliding_layer.attn.supports_variable_window(meta_compact)
+        sliding_compact_out = sliding_layer.attn.forward(
+            qkv.clone(),
+            None,
+            None,
+            meta_compact,
+            forward_args=AttentionForwardArgs(
+                attention_input_type=AttentionInputType.context_only,
+                attention_window_size=sliding_window,
+                variable_window_token_starts=local_starts,
+                variable_window_token_ends=ends,
+            ),
+        )
+        kv_pos = torch.arange(seq_len, device=device)
+        expected_out = _sdpa((kv_pos >= local_starts[:, None]) & (kv_pos <= ends[:, None]))
+        assert float(sliding_dense_out[5, 0].item()) > 1.0
+        assert float(sliding_compact_out[5, 0].item()) > 1.0
+        assert abs(float(sliding_dense_out[7, 0].item())) < 1e-2
+        assert abs(float(sliding_compact_out[7, 0].item())) < 1e-2
+        torch.testing.assert_close(sliding_dense_out, expected_out, atol=0.05, rtol=0.02)
+        torch.testing.assert_close(sliding_compact_out, expected_out, atol=0.05, rtol=0.02)
+        torch.testing.assert_close(sliding_dense_out, sliding_compact_out, atol=0.05, rtol=0.02)
+    finally:
+        kv_mgr.shutdown()
+
+
+def test_trtllm_gemma3_capped_global_layer_long_image_key_visibility():
+    """Gemma3 global layer capped at W=3 (image [1..6]): dense and compact
+    TRTLLM backends both enforce left bound q - W + 1 = 3 for query 5 (key 1
+    excluded even inside the image)."""
+    from transformers import Gemma3TextConfig
+
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.models.modeling_gemma3 import (
+        Gemma3Attention,
+        build_gemma_attention_mask,
+        build_gemma_context_variable_window,
+    )
+
+    num_heads, num_kv_heads, head_dim = 4, 2, 128
+    tokens_per_block, sliding_window, global_cap, seq_len = 32, 4, 3, 8
+    dtype = torch.bfloat16
+    device, qkv, image_token_mask, _sdpa = _make_long_image_key_visibility_inputs(
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        seq_len=seq_len,
+        dtype=dtype,
+    )
+
+    gemma_cfg = Gemma3TextConfig(
+        hidden_size=num_heads * head_dim,
+        num_attention_heads=num_heads,
+        num_key_value_heads=num_kv_heads,
+        head_dim=head_dim,
+        sliding_window=sliding_window,
+        query_pre_attn_scalar=head_dim,
+        max_position_embeddings=256,
+        torch_dtype=dtype,
+    )
+    model_cfg = ModelConfig(pretrained_config=gemma_cfg, attn_backend="TRTLLM")
+    global_layer = Gemma3Attention(model_cfg, layer_idx=0, is_sliding=False).to(device)
+
+    dense_global_mask = build_gemma_attention_mask(image_token_mask, [seq_len], [0], None)
+    _, ends = build_gemma_context_variable_window(image_token_mask.to(torch.int32), sliding_window)
+    global_capped_starts = torch.clamp(
+        torch.arange(seq_len, device=device, dtype=torch.int32) - global_cap + 1, min=0
+    )
+    assert int(global_capped_starts[5].item()) == 3
+    assert int(ends[5].item()) == 6
+
+    capped_kv_mgr = KVCacheManager(
+        KvCacheConfig(
+            max_tokens=8 * tokens_per_block,
+            enable_block_reuse=False,
+            max_attention_window=[global_cap],
+        ),
+        CacheType.SELF,
+        num_layers=1,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        tokens_per_block=tokens_per_block,
+        max_seq_len=8 * tokens_per_block,
+        max_batch_size=2,
+        mapping=Mapping(),
+        dtype=DataType.BF16,
+    )
+    try:
+        capped_kv_mgr.add_dummy_requests([1, 2], [seq_len, seq_len])
+
+        def _capped_meta(req_id):
+            m = global_layer.attn.Metadata(
+                seq_lens=torch.tensor([seq_len], dtype=torch.int32),
+                num_contexts=1,
+                kv_cache_params=KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[0]),
+                kv_cache_manager=capped_kv_mgr,
+                request_ids=[req_id],
+                prompt_lens=[seq_len],
+                max_num_requests=2,
+                max_num_tokens=64,
+            )
+            m.prepare()
+            return m
+
+        global_dense_out = global_layer.attn.forward(
+            qkv.clone(),
+            None,
+            None,
+            _capped_meta(1),
+            forward_args=AttentionForwardArgs(
+                attention_input_type=AttentionInputType.context_only,
+                attention_mask=CustomAttentionMask.CUSTOM,
+                attention_mask_data=dense_global_mask,
+                attention_window_size=None,
+            ),
+        )
+        meta_compact = _capped_meta(2)
+        assert global_layer.attn.supports_variable_window(meta_compact)
+        global_compact_out = global_layer.attn.forward(
+            qkv.clone(),
+            None,
+            None,
+            meta_compact,
+            forward_args=AttentionForwardArgs(
+                attention_input_type=AttentionInputType.context_only,
+                attention_window_size=None,
+                variable_window_token_starts=global_capped_starts,
+                variable_window_token_ends=ends,
+            ),
+        )
+        kv_pos = torch.arange(seq_len, device=device)
+        expected_out = _sdpa((kv_pos >= global_capped_starts[:, None]) & (kv_pos <= ends[:, None]))
+        assert float(global_dense_out[2, 0].item()) > 1.0
+        assert float(global_compact_out[2, 0].item()) > 1.0
+        assert abs(float(global_dense_out[5, 0].item())) < 1e-2
+        assert abs(float(global_compact_out[5, 0].item())) < 1e-2
+        torch.testing.assert_close(global_dense_out, expected_out, atol=0.05, rtol=0.02)
+        torch.testing.assert_close(global_compact_out, expected_out, atol=0.05, rtol=0.02)
+        torch.testing.assert_close(global_dense_out, global_compact_out, atol=0.05, rtol=0.02)
+    finally:
+        capped_kv_mgr.shutdown()
+
+
+def test_trtllm_generic_dense_custom_mask_enforces_window_left():
+    """Generic TRTLLM dense custom-mask callers still enforce an independently
+    supplied attention_window_size (triangular mask + W=3 excludes key 1 at
+    query 5)."""
+    num_heads, num_kv_heads, head_dim = 4, 2, 128
+    tokens_per_block, window_size, seq_len = 32, 3, 8
+    dtype = torch.bfloat16
+    device, qkv, _, _ = _make_long_image_key_visibility_inputs(
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        seq_len=seq_len,
+        dtype=dtype,
+    )
+
+    generic_attn = create_attention(
+        "TRTLLM",
+        layer_idx=0,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        dtype=dtype,
+    )
+    kv_mgr = KVCacheManager(
+        KvCacheConfig(max_tokens=4 * tokens_per_block, enable_block_reuse=False),
+        CacheType.SELF,
+        num_layers=1,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        tokens_per_block=tokens_per_block,
+        max_seq_len=8 * tokens_per_block,
+        max_batch_size=1,
+        mapping=Mapping(),
+        dtype=DataType.BF16,
+    )
+    try:
+        kv_mgr.add_dummy_requests([1], [seq_len])
+        meta = generic_attn.Metadata(
+            seq_lens=torch.tensor([seq_len], dtype=torch.int32),
+            num_contexts=1,
+            kv_cache_params=KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[0]),
+            kv_cache_manager=kv_mgr,
+            request_ids=[1],
+            prompt_lens=[seq_len],
+            max_num_requests=1,
+            max_num_tokens=64,
+        )
+        meta.prepare()
+        triangular_mask = torch.tril(
+            torch.ones((seq_len, seq_len), dtype=torch.bool, device=device)
+        )
+        generic_out = generic_attn.forward(
+            qkv.clone(),
+            None,
+            None,
+            meta,
+            forward_args=AttentionForwardArgs(
+                attention_input_type=AttentionInputType.context_only,
+                attention_mask=CustomAttentionMask.CUSTOM,
+                attention_mask_data=triangular_mask.reshape(-1),
+                attention_window_size=window_size,
+            ),
+        )
+        assert float(generic_out[2, 0].item()) > 1.0
+        assert abs(float(generic_out[5, 0].item())) < 1e-2
+    finally:
+        kv_mgr.shutdown()

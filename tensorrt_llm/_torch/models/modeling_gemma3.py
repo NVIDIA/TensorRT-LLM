@@ -279,6 +279,10 @@ class Gemma3Attention(QKNormRoPEAttention):
             config=model_config,
             q_scaling=q_scaling,
         )
+        # Gemma3 sliding-layer dense image masks already encode the sliding
+        # window together with full bidirectional image spans.
+        if is_sliding and hasattr(self.attn, "custom_mask_includes_window"):
+            self.attn.custom_mask_includes_window = True
 
     @inference_mode_unless_compiling
     def forward(
@@ -424,6 +428,8 @@ class Gemma3TextModel(DecoderModel):
         global_attention_mask_data: Optional[torch.Tensor] = None,
         local_variable_window_token_starts: Optional[torch.Tensor] = None,
         global_variable_window_token_starts: Optional[torch.Tensor] = None,
+        global_capped_variable_window_token_starts: Optional[dict[
+            int, torch.Tensor]] = None,
         variable_window_token_ends: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
@@ -438,6 +444,15 @@ class Gemma3TextModel(DecoderModel):
         hidden_states = inputs_embeds.to(self.dtype)
 
         for decoder_layer in self.layers:
+            if decoder_layer.self_attn.is_sliding:
+                layer_starts = local_variable_window_token_starts
+            elif (global_capped_variable_window_token_starts is not None
+                  and decoder_layer.self_attn.layer_idx
+                  in global_capped_variable_window_token_starts):
+                layer_starts = global_capped_variable_window_token_starts[
+                    decoder_layer.self_attn.layer_idx]
+            else:
+                layer_starts = global_variable_window_token_starts
             hidden_states = decoder_layer(
                 position_ids=position_ids,
                 hidden_states=hidden_states,
@@ -445,10 +460,7 @@ class Gemma3TextModel(DecoderModel):
                 attention_mask_data=local_attention_mask_data
                 if decoder_layer.self_attn.is_sliding else
                 global_attention_mask_data,
-                variable_window_token_starts=(
-                    local_variable_window_token_starts
-                    if decoder_layer.self_attn.is_sliding else
-                    global_variable_window_token_starts),
+                variable_window_token_starts=layer_starts,
                 variable_window_token_ends=variable_window_token_ends,
                 **kwargs,
             )
@@ -582,6 +594,7 @@ class Gemma3ForCausalLM(DecoderModelForCausalLM[Gemma3TextModel,
         global_attention_mask_data = None
         local_variable_window_token_starts = None
         global_variable_window_token_starts = None
+        global_capped_variable_window_token_starts = None
         variable_window_token_ends = None
         if image_token_mask is not None:
             context_lens = self._get_image_context_lengths(attn_metadata)
@@ -603,6 +616,43 @@ class Gemma3ForCausalLM(DecoderModelForCausalLM[Gemma3TextModel,
                 global_variable_window_token_starts = torch.zeros_like(
                     local_variable_window_token_starts)
                 variable_window_token_ends = torch.cat(ends)
+                if (isinstance(attn_metadata, TrtllmAttentionMetadata)
+                        and attn_metadata.kv_cache_manager is not None):
+                    kv_cache_manager = attn_metadata.kv_cache_manager
+                    layer_offsets = getattr(kv_cache_manager, "layer_offsets",
+                                            None)
+                    max_window_vec = getattr(kv_cache_manager,
+                                             "max_attention_window_vec", None)
+                    max_ctx_len = max(context_lens, default=0)
+                    if (layer_offsets is not None and max_window_vec is not None
+                            and max_ctx_len > 0):
+                        capped_by_window: dict[int, torch.Tensor] = {}
+                        capped_by_layer: dict[int, torch.Tensor] = {}
+                        for decoder_layer in self.model.layers:
+                            if decoder_layer.self_attn.is_sliding:
+                                continue
+                            layer_idx = decoder_layer.self_attn.layer_idx
+                            if layer_idx not in layer_offsets:
+                                continue
+                            window = max_window_vec[layer_offsets[layer_idx]]
+                            if window is None or window <= 0 or window >= max_ctx_len:
+                                continue
+                            if window not in capped_by_window:
+                                capped_by_window[window] = torch.cat([
+                                    torch.clamp(
+                                        torch.arange(
+                                            length,
+                                            device=image_token_mask.device,
+                                            dtype=torch.int32,
+                                        ) - window + 1,
+                                        min=0,
+                                    ) for length in context_lens
+                                ])
+                            capped_by_layer[layer_idx] = capped_by_window[
+                                window]
+                        if capped_by_layer:
+                            global_capped_variable_window_token_starts = (
+                                capped_by_layer)
             else:
                 global_attention_mask_data = self.get_attention_mask(
                     image_token_mask=image_token_mask,
@@ -615,6 +665,10 @@ class Gemma3ForCausalLM(DecoderModelForCausalLM[Gemma3TextModel,
                     effective_sliding_window=self.config.sliding_window,
                 )
 
+        model_kwargs = dict(kwargs)
+        if global_capped_variable_window_token_starts is not None:
+            model_kwargs["global_capped_variable_window_token_starts"] = (
+                global_capped_variable_window_token_starts)
         output = self.model(
             input_ids=input_ids,
             attn_metadata=attn_metadata,
@@ -627,7 +681,7 @@ class Gemma3ForCausalLM(DecoderModelForCausalLM[Gemma3TextModel,
             global_variable_window_token_starts=
             global_variable_window_token_starts,
             variable_window_token_ends=variable_window_token_ends,
-            **kwargs,
+            **model_kwargs,
         )
 
         return self.logits_processor.forward(

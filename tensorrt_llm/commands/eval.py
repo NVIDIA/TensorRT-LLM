@@ -188,8 +188,9 @@ def main(ctx, model: str, tokenizer: Optional[str],
         translate=_CLICK_TO_LLM_ARG)
 
     kv_cache_config = KvCacheConfig(
+        enable_block_reuse=not disable_kv_cache_reuse,
         free_gpu_memory_fraction=kv_cache_free_gpu_memory_fraction,
-        enable_block_reuse=not disable_kv_cache_reuse)
+    )
 
     llm_args = {
         "model":
@@ -227,6 +228,7 @@ def main(ctx, model: str, tokenizer: Optional[str],
     }
 
     # Pre-check YAML telemetry settings before full config validation.
+    yaml_set_block_reuse = False
     if extra_llm_api_options is not None:
         with open(extra_llm_api_options, 'r') as f:
             llm_args_extra_dict = yaml.safe_load(f)
@@ -240,11 +242,19 @@ def main(ctx, model: str, tokenizer: Optional[str],
             component="llm",
             explicit_cli_telemetry="telemetry" in explicit_cli_keys,
         )
+        yaml_kv = llm_args_extra_dict.get("kv_cache_config")
+        yaml_set_block_reuse = (isinstance(yaml_kv, dict)
+                                and "enable_block_reuse" in yaml_kv)
         llm_args = update_llm_args_with_extra_dict(
             llm_args,
             llm_args_extra_dict,
             extra_llm_api_options,
             explicit_cli_keys=explicit_cli_keys)
+
+    if not disable_kv_cache_reuse and not yaml_set_block_reuse:
+        llm_args[
+            "kv_cache_config"]._enable_block_reuse_from_launcher_default = (
+                True)
 
     # Update telemetry state or disable the early session.
     apply_usage_session_config(

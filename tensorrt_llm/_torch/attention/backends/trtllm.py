@@ -3338,6 +3338,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         super().__init__(layer_idx, num_heads, head_dim, num_kv_heads,
                          quant_config, **kwargs)
         self.dtype = dtype
+        self.custom_mask_includes_window = False
         self.sparse_params = sparse_params
         self.kv_cache_dtype = kv_cache_dtype
         self.use_fp8_ds_mla = kv_cache_dtype == "fp8_ds_mla"

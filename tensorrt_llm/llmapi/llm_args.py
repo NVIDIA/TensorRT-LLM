@@ -6580,6 +6580,20 @@ class MixedPrecisionKV(NamedTuple):
 @PybindMirror.mirror_pybind_fields(_KvCacheConfig)
 class KvCacheConfig(StrictBaseModel, PybindMirror):
     """Configuration for the KV cache."""
+    # Internal marker set by CLI launchers (eval, quickstart_advanced) when
+    # `enable_block_reuse=True` comes only from an omitted `--disable_kv_cache_reuse`
+    # flag rather than an explicit user or YAML override. Deliberately absent
+    # from the public schema and telemetry.
+    _enable_block_reuse_from_launcher_default: bool = PrivateAttr(default=False)
+
+    def model_copy(self, *, update=None, deep: bool = False):
+        from collections.abc import Mapping as AbcMapping
+
+        copied = super().model_copy(update=update, deep=deep)
+        if isinstance(update, AbcMapping) and "enable_block_reuse" in update:
+            copied._enable_block_reuse_from_launcher_default = False
+        return copied
+
     enable_block_reuse: bool = Field(
         default=True,
         description=
@@ -6990,7 +7004,10 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
 
     def __setattr__(self, name: str, value: Any) -> None:
         super().__setattr__(name, value)
-        if name == 'secondary_offload_min_priority':
+        if name == 'enable_block_reuse':
+            super().__setattr__('_enable_block_reuse_from_launcher_default',
+                                False)
+        elif name == 'secondary_offload_min_priority':
             super().__setattr__('cold_tier_offload_min_priority', value)
         elif (name == 'cold_tier_offload_min_priority'
               and 'secondary_offload_min_priority' in self.model_fields_set):

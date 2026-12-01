@@ -371,6 +371,15 @@ class TritonCustomMaskFmha(PhasedFmha):
             if fwd.attention_mask_data is not None
             else None
         )
+        # Only skip window_left for layers (such as Gemma3 sliding layers) whose
+        # dense custom_mask already encodes the sliding window together with full
+        # bidirectional image spans; generic callers and capped global layers
+        # still enforce window_left on top of custom_mask.
+        triton_window_left = (
+            -1
+            if (custom_mask is not None and getattr(attn, "custom_mask_includes_window", False))
+            else window_left
+        )
         triton_prefill_with_custom_mask(
             q=q_processed,
             k=k_processed,
@@ -384,7 +393,7 @@ class TritonCustomMaskFmha(PhasedFmha):
             page_size=params.tokens_per_block,
             custom_mask=custom_mask,
             sm_scale=bmm1_scale,
-            window_left=window_left,
+            window_left=triton_window_left,
             kv_scale_quant_orig=(
                 fwd.kv_scale_quant_orig if QuantMode(attn.quant_mode).has_fp8_kv_cache() else None
             ),

@@ -190,7 +190,7 @@ not used to mark a feature as supported here.
 
 [^30]: The encoder TP and DP columns apply when `multimodal_config.encoder_data_parallel_size` is set. `No` means the model does not support the option. `Untested` marks integrated modes that still need a GPU check with multimodal requests. Qwen2.5-VL-7B, Qwen3-VL-8B, and Gemma4-E4B were checked with four images on TP4. Qwen2.5-VL checkpoint coverage used LLM attention DP off. Both two and four encoder replicas produced the same four greedy output tokens as the default. See [multimodal encoder parallelism](../features/parallel-strategy.md#multimodal-encoders) for configuration and restrictions.
 [^31]: Gemma4 vision shards weights within each replica. Gemma4 audio, Gemma4 Unified front ends, and the Hugging Face Qwen2-VL vision tower run replicated within a replica, including when the replica has multiple TP ranks.
-[^32]: Supports the `TRTLLM` (default) and `FLASHINFER` attention backends (`VANILLA` is not supported). With `attn_backend="TRTLLM"`, image prompts require an unquantized or FP8 KV cache. With KV cache manager V2, image prompts do not support `kv_cache_config.enable_swa_scratch_reuse=True`.
+[^32]: Supports the `TRTLLM` (default) and `FLASHINFER` attention backends (`VANILLA` is not supported). With `attn_backend="TRTLLM"`, image prompts require an unquantized or FP8 KV cache. Image prompts require `kv_cache_config.enable_block_reuse=False` and chunked prefill disabled (prefix caching is off by default for this model). With KV cache manager V2, image prompts do not support `kv_cache_config.enable_swa_scratch_reuse=True`.
 
 Note:
 - L: Language
