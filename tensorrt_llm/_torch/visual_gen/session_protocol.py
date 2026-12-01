@@ -51,10 +51,11 @@ ReturnEventHandles = Union[int, List[bytes]]
 # Replies travel back on the response socket. Every message names its session.
 
 
-@dataclass
 class SessionCommand:
     """A message from the coordinator to rank 0 about one session; every subclass
     answers ``session_id``."""
+
+    session_id: int
 
 
 @dataclass
