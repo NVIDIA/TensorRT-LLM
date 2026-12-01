@@ -167,7 +167,8 @@ class TestGemma3(unittest.TestCase):
                              max_seq_len: int,
                              batch_size: int,
                              num_blocks: int,
-                             max_attention_window=None):
+                             max_attention_window=None,
+                             mapping=None):
         if dtype == torch.half:
             kv_cache_dtype = tensorrt_llm.bindings.DataType.HALF
         elif dtype == torch.bfloat16:
@@ -175,7 +176,8 @@ class TestGemma3(unittest.TestCase):
         else:
             raise ValueError("Invalid dtype")
 
-        mapping = Mapping(world_size=1, tp_size=1, rank=0)
+        if mapping is None:
+            mapping = Mapping(world_size=1, tp_size=1, rank=0)
         kv_cache_config = KvCacheConfig(
             enable_block_reuse=False,
             enable_partial_reuse=False,
@@ -676,6 +678,10 @@ class TestGemma3(unittest.TestCase):
                                 # First row of second context (index 8) restarts at 0.
                                 assert int(got[8].item()) == 0
                                 torch.testing.assert_close(got, expected_packed)
+                            expected_packed_shape = (sum(ctx_lens),
+                                                     multi_cfg.vocab_size)
+                            assert packed_dense.shape == expected_packed_shape
+                            assert packed_compact.shape == expected_packed_shape
                             self._assert_most_elems_close(
                                 actual_value=packed_compact,
                                 ref_value=packed_dense,
@@ -685,6 +691,116 @@ class TestGemma3(unittest.TestCase):
                             )
                         finally:
                             multi_kv_mgr.shutdown()
+
+                        # Also verify a non-identity cache layer_offsets mapping
+                        # (PP rank 1 owning layers [3, 4, 5] at local slots
+                        # [0, 1, 2]) runs the real decoder forward, delivers
+                        # global layer 5's cap from local slot 2 to layer 5's
+                        # attention forward (not global index 5 or local key 2),
+                        # and matches dense TRTLLM logits.
+                        pp_kv_mgr = self.get_kv_cache_manager(
+                            dtype=dtype,
+                            config=multi_cfg,
+                            tokens_per_block=tokens_per_block,
+                            max_seq_len=max_seq_len,
+                            batch_size=2,
+                            num_blocks=4,
+                            max_attention_window=[4, 4, 5, 4, 4, 3],
+                            mapping=Mapping(world_size=2, pp_size=2, rank=1),
+                        )
+                        try:
+                            assert pp_kv_mgr.layer_offsets == {3: 0, 4: 1, 5: 2}
+                            assert list(pp_kv_mgr.max_attention_window_vec) == [
+                                4, 4, 3
+                            ]
+                            pp_kv_mgr.add_dummy_requests(
+                                [1, 2], [ctx_len + 2 for ctx_len in ctx_lens])
+                            pp_meta = metadata_cls(
+                                seq_lens=torch.tensor(ctx_lens,
+                                                      dtype=torch.int),
+                                num_contexts=2,
+                                kv_cache_params=KVCacheParams(
+                                    use_cache=True,
+                                    num_cached_tokens_per_seq=[0, 0],
+                                ),
+                                max_num_requests=2,
+                                max_num_tokens=8192,
+                                kv_cache_manager=pp_kv_mgr,
+                                request_ids=[1, 2],
+                                prompt_lens=ctx_lens,
+                            )
+                            pp_meta.prepare()
+                            pp_gemma3 = Gemma3ForCausalLM(multi_model_cfg).to(
+                                dtype).to(device)
+                            pp_weight_mapper = Gemma3HfWeightMapper()
+                            pp_weight_mapper.init_model_and_config(
+                                pp_gemma3, multi_model_cfg)
+                            pp_gemma3.load_weights(hf_gemma3.state_dict(),
+                                                   pp_weight_mapper)
+                            pp_gemma3.model.layers = torch.nn.ModuleList(
+                                list(pp_gemma3.model.layers)[3:])
+                            pp_layer5 = pp_gemma3.model.layers[-1]
+                            assert pp_layer5.self_attn.layer_idx == 5
+                            assert not pp_layer5.self_attn.is_sliding
+                            orig_pp_layer5_fwd = pp_layer5.self_attn.forward
+                            observed_pp_layer5_starts: list[torch.Tensor
+                                                            | None] = []
+
+                            def _observe_pp_layer5_starts(*args, **kwargs):
+                                observed_pp_layer5_starts.append(
+                                    kwargs.get("variable_window_token_starts"))
+                                return orig_pp_layer5_fwd(*args, **kwargs)
+
+                            pp_dense = pp_gemma3.forward(
+                                input_ids=packed_ids,
+                                position_ids=packed_pos,
+                                attn_metadata=pp_meta,
+                                image_token_mask=packed_img_mask,
+                                return_context_logits=True,
+                            )
+                            with patch(
+                                    "tensorrt_llm._torch.models.modeling_gemma3._MIN_COMPACT_IMAGE_MASK_EFFECTIVE_TOKENS",
+                                    1), patch.object(
+                                        pp_gemma3,
+                                        "get_attention_mask",
+                                        side_effect=AssertionError(
+                                            "Dense mask allocated")
+                                    ), patch.object(
+                                        pp_layer5.self_attn,
+                                        "forward",
+                                        side_effect=_observe_pp_layer5_starts):
+                                pp_compact = pp_gemma3.forward(
+                                    input_ids=packed_ids,
+                                    position_ids=packed_pos,
+                                    attn_metadata=pp_meta,
+                                    image_token_mask=packed_img_mask,
+                                    return_context_logits=True,
+                                )
+                            assert len(observed_pp_layer5_starts) == 1
+                            got_pp_layer5 = observed_pp_layer5_starts[0]
+                            assert got_pp_layer5 is not None
+                            expected_pp_layer5 = torch.cat([
+                                torch.clamp(
+                                    torch.arange(ctx_len,
+                                                 device=device,
+                                                 dtype=torch.int32) - 3 + 1,
+                                    min=0,
+                                ) for ctx_len in ctx_lens
+                            ])
+                            assert int(got_pp_layer5[8].item()) == 0
+                            torch.testing.assert_close(got_pp_layer5,
+                                                       expected_pp_layer5)
+                            assert pp_dense.shape == expected_packed_shape
+                            assert pp_compact.shape == expected_packed_shape
+                            self._assert_most_elems_close(
+                                actual_value=pp_compact,
+                                ref_value=pp_dense,
+                                atol=0.4,
+                                rtol=0.4,
+                                max_failed_fraction=0.001,
+                            )
+                        finally:
+                            pp_kv_mgr.shutdown()
                 # Restore the text prefill cache used by the HF decode comparison.
                 gemma3.forward(input_ids=input_ids,
                                position_ids=position_ids,
@@ -2148,17 +2264,21 @@ def test_eval_and_quickstart_preserve_block_reuse_defaults(tmp_path) -> None:
                                      kv_cache_config=shared_qa_kv)
     qa_edited_args = TorchLlmArgs(model="/tmp/dummy_model",
                                   kv_cache_config=assigned_explicit_true)
-    for label, telemetry_args in (
-        ("eval_omitted", eval_telemetry_args),
-        ("quickstart_omitted", qa_telemetry_args),
-        ("quickstart_edited", qa_edited_args),
+    qa_disabled_args = TorchLlmArgs(model="/tmp/dummy_model",
+                                    kv_cache_config=qa_explicit_kv)
+    for label, telemetry_args, expected_reuse in (
+        ("eval_omitted", eval_telemetry_args, True),
+        ("quickstart_omitted", qa_telemetry_args, True),
+        ("quickstart_edited", qa_edited_args, True),
+        ("quickstart_disabled", qa_disabled_args, False),
     ):
         assert type(telemetry_args.kv_cache_config) is KvCacheConfig, label
         cfg_json, meta_json = collect_llm_api_config_payloads(telemetry_args)
         captured_cfg = json.loads(cfg_json)
         captured_meta = json.loads(meta_json)
         assert captured_meta["capture_succeeded"] is True, label
-        assert captured_cfg["kv_cache_config.enable_block_reuse"] is True, label
+        assert captured_cfg[
+            "kv_cache_config.enable_block_reuse"] is expected_reuse, label
         assert "kv_cache_config.free_gpu_memory_fraction" in captured_cfg, label
         assert "_enable_block_reuse_from_launcher_default" not in cfg_json, (
             label)
