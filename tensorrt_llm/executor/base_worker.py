@@ -2115,6 +2115,7 @@ def _send_rsp_to_postproc(
     sampling_params, postproc_params, disaggregated_params = (
         _get_params_for_first_rsp(worker, response.client_id))
     if (sampling_params is not None and disaggregated_params is None
+            and not isinstance(response, ErrorResponse)
             and is_llm_response(response) and not response.has_error() and
             getattr(response.result, "mm_embedding_handles", None) is not None):
         disaggregated_params = DisaggregatedParams(

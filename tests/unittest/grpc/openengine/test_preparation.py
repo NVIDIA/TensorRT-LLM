@@ -293,6 +293,7 @@ def test_prepared_decode_preserves_multimodal_cache_identity_and_item_layout():
     llm.args.kv_cache_config = SimpleNamespace(enable_block_reuse=True)
     _handoff(request, payload)
     restored = _prepared_decode_from_request(request, llm)
+    assert restored is not None and restored.multimodal_params is not None
     try:
         assert restored.prompt_token_ids == preprocessed.prompt_token_ids
         assert restored.multimodal_params.multimodal_input == identity
@@ -308,6 +309,7 @@ def test_native_image_encoder_without_hf_configuration_can_export_decode_state()
     llm.input_processor._processor = SimpleNamespace(image_processor=object())
     _handoff(request, _decode_preparation(request, llm, capture))
     restored = _prepared_decode_from_request(request, llm)
+    assert restored is not None and restored.multimodal_params is not None
     assert restored.prompt_token_ids == capture["prompt_token_ids"]
     restored.multimodal_params.release_handles()
 

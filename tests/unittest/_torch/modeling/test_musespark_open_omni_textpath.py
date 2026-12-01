@@ -747,10 +747,10 @@ def test_counting_an_audio_item_matches_its_expansion(kind):
         },
         SamplingParams(),
     )
-    assert (
-        ids.count(AUDIO_TOKEN_IDS["audio"])
-        == processor.get_mm_item_metadata(ids, extra["multimodal_data"]).output_embedding_lengths[0]
-    )
+    assert extra is not None
+    metadata = processor.get_mm_item_metadata(ids, extra["multimodal_data"])
+    assert metadata is not None
+    assert metadata.output_embedding_lengths == (ids.count(AUDIO_TOKEN_IDS["audio"]),)
 
 
 def test_the_multimodal_ids_do_not_route_through_the_absent_processor():

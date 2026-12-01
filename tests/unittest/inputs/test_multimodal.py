@@ -238,6 +238,7 @@ def test_prompt_builder_hashes_current_image_once(tmp_path, mocker, async_builde
     pixels.assert_not_called()
     process = create_input_processor_with_hash(_ItemMetadataFakeProcessor([2]))
     image = request["multi_modal_data"]["image"][0]
+    assert isinstance(image, Image.Image)
     _, first = process(request, None)
     pixels.assert_called_once_with(image)
     image.putpixel((0, 0), (11, 22, 99))
@@ -273,6 +274,7 @@ def test_whisper_request_returns_encoder_features_without_decoder_identity(mocke
     ids, _, params, encoder_ids = BaseLLM._preprocess(llm, request, SamplingParams(max_tokens=1))
 
     assert ids == processor._decoder_prompt
+    assert params is not None and params.multimodal_data is not None
     assert encoder_ids is None and params.multimodal_input is None
     assert set(params.multimodal_data) == {"audio"}
     params.to_tensor("multimodal_data")

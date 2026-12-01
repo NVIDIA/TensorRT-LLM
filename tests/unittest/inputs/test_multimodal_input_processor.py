@@ -134,6 +134,7 @@ def test_raw_dummy_maximum_uses_the_processed_item_cost():
     creator._llm_args = SimpleNamespace(disable_mm_encoder=False)
     (batch,), token_cap, item_cap = creator._create_dummy_encoder_inputs()
     assert (token_cap, item_cap) == (24, 8)
+    assert batch.item_metadata is not None
     assert batch.item_metadata.encoder_token_lengths == (12, 12)
     processor.include_encoder_cost = False
     with pytest.raises(ValueError, match="encoder_token_lengths"):

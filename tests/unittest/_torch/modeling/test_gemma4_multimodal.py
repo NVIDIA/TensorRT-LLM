@@ -2076,6 +2076,7 @@ class TestGemma4EncoderItems(unittest.TestCase):
             ),
         }
         metadata = unified.get_mm_item_metadata([], data)
+        assert metadata is not None
         self.assertEqual(metadata.output_embedding_lengths, (5, 7))
         self.assertIsNone(metadata.encoder_token_lengths)
         image = {"pixel_values": torch.zeros(2, 4, 6), "image_seq_lens": [2, 4]}

@@ -282,10 +282,12 @@ def test_context_result_preserves_multimodal_spans(with_item_counts) -> None:
     result._handle_response(response)
 
     params = result.outputs[0].disaggregated_params
+    assert params is not None
     assert params.first_gen_tokens == [17]
     assert params.disagg_request_id == 42
     assert params.multimodal_positions == [1, 5]
     assert params.multimodal_lengths == [2, 1]
+    assert params.multimodal_input_layout is not None
     assert params.multimodal_input_layout.multimodal_embedding_lengths == [1, 1]
     assert params.multimodal_input_layout.special_token_offsets == [1]
     handoff = replace(params, request_type="generation_only")
@@ -296,6 +298,7 @@ def test_context_result_preserves_multimodal_spans(with_item_counts) -> None:
             }
     }):
         _, _, restored, _ = llm._preprocess(inputs, sampling_params, handoff)
+        assert restored is not None and restored.multimodal_input is not None
         assert restored.multimodal_input.multimodal_hashes == [[0] * 8, [1] * 8]
         assert restored.multimodal_input.multimodal_run_positions == [1, 3, 5]
     llm.args.kv_cache_config.enable_block_reuse = False
@@ -347,6 +350,8 @@ def test_decode_cannot_bind_a_local_identity_to_an_unkeyed_handoff():
             "_unkeyed_decode_salt"]
         salts.add(call.kwargs["cache_salt"])
     assert len(salts) == 2 and "tenant" not in salts
+    assert local.multimodal_params is not None
+    assert local.multimodal_params.multimodal_input is not None
     assert local.multimodal_params.multimodal_input.multimodal_hashes == [[9] *
                                                                           8]
 
@@ -391,6 +396,7 @@ def test_encoder_reply_preserves_digest_and_handles(postproc):
     else:
         result._handle_response(response)
     assert result.outputs[0].disaggregated_params is result.disaggregated_params
+    assert result.disaggregated_params is not None
     assert result.disaggregated_params.multimodal_hashes == [[7] * 8]
     assert result.disaggregated_params.multimodal_embedding_handles == handles
 

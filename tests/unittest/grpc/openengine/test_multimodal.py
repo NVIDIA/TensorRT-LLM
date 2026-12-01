@@ -450,7 +450,8 @@ async def test_decode_uses_context_prompt_without_loading_media(
     )
     request.media.add(modality=generation_pb2.MODALITY_IMAGE, url="https://example.invalid/expired")
     identity = MultimodalInput.from_components([[1] * 8], [0], [1], None, [0, 1], [0], [1])
-    prepared = PreprocessedInputs([1, 2, 3], MultimodalParams(identity if has_identity else None))
+    expected_identity = identity if has_identity else None
+    prepared = PreprocessedInputs([1, 2, 3], MultimodalParams(expected_identity))
     payload = _decode_preparation(request, llm, {}, prepared)
     request.kv.session.session_id = "42"
     request.kv.session.attributes_struct.update(
@@ -467,9 +468,7 @@ async def test_decode_uses_context_prompt_without_loading_media(
     assert responses[-1].HasField("finished")
     restored = llm.generate_kwargs["inputs"]
     assert restored.prompt_token_ids == prepared.prompt_token_ids
-    assert (
-        restored.multimodal_params.multimodal_input == prepared.multimodal_params.multimodal_input
-    )
+    assert restored.multimodal_params.multimodal_input == expected_identity
 
 
 @pytest.mark.asyncio
