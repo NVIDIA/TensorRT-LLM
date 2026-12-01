@@ -182,6 +182,7 @@ def test_pool_view_covers_rows_a_rebalance_grows_into() -> None:
     manager.pp_layers = [0]
     manager._compress_ratios = {0: 4}
     manager.dtype = torch.bfloat16
+    manager.enable_kv_pool_rebalance = True
     # VMM growth keeps the base address and extends the buffer behind it.
     manager.get_buffers = lambda layer, attn_type: storage[: manager.live_rows]
 
@@ -198,6 +199,16 @@ def test_pool_view_covers_rows_a_rebalance_grows_into() -> None:
         assert view.data_ptr() == storage.data_ptr()
         assert view.shape[0] == rows_at_first_use >= 64
         assert view.shape[0] <= (1 << 31) - 1
+
+    # Without rebalancing the pools keep their startup size: the view is the buffers.
+    manager.enable_kv_pool_rebalance = False
+    manager.live_rows = 8
+    fmha = PrimsTSSparseMlaFmha(_Owner())
+    for attn_type, ratio in (
+        (DeepseekV4AttentionType.SWA, 1),
+        (DeepseekV4AttentionType.COMPRESS, 4),
+    ):
+        assert tuple(fmha._pool_view(manager, attn_type, ratio).shape) == (8, 1, LATENT)
 
 
 def test_plans_are_shared_through_the_metadata_cache(monkeypatch) -> None:

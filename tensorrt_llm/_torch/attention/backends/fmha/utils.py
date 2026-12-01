@@ -205,6 +205,16 @@ def get_current_kv_pool_growth_bound_bytes() -> int:
     return get_kv_pool_growth_bound_bytes(torch.cuda.current_device())
 
 
+def kv_pool_rebalance_enabled(kv_cache_manager: object) -> bool:
+    """Whether KV pool rebalancing may grow this manager's pools after startup.
+
+    Only then must an extent that outlives the step be sized to the growth bound;
+    otherwise the pools keep their startup size and the current extent is exact.
+    Anything but a real ``True`` (a manager without the flag, a mock) counts as off.
+    """
+    return getattr(kv_cache_manager, "enable_kv_pool_rebalance", False) is True
+
+
 def get_bmm1_scale(attn: "TrtllmAttention") -> float:
     return 1.0 / (math.sqrt(attn.head_dim) * attn.q_scaling)
 

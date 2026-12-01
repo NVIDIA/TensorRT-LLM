@@ -68,7 +68,11 @@ from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, get_sm_v
 from tensorrt_llm.logger import logger
 
 from .interface import Fmha
-from .utils import MAX_KV_POOL_INDEX, get_current_kv_pool_growth_bound_bytes
+from .utils import (
+    MAX_KV_POOL_INDEX,
+    get_current_kv_pool_growth_bound_bytes,
+    kv_pool_rebalance_enabled,
+)
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.prims_ts.mla_decode import (
@@ -467,8 +471,9 @@ class PrimsTSSparseMlaFmha(Fmha):
         the view must start there and span every layer sharing the pool. The
         kernel bounds every read by the view's rows, and the view is cached and
         captured by decode CUDA graphs, while KV pool rebalancing grows pools in
-        place. The view is therefore sized to rows no pool can outgrow, not to
-        the current buffers, which would cut off rows a later grow adds.
+        place. With rebalancing the view is therefore sized to rows no pool can
+        outgrow, not to the current buffers, which would cut off rows a later
+        grow adds. Without it the pools keep their startup size.
         """
         from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import (
             DeepseekV4AttentionType,
@@ -512,7 +517,7 @@ class PrimsTSSparseMlaFmha(Fmha):
             total_rows = max(total_rows, offset // row_bytes + span_rows)
             max_offset_rows = max(max_offset_rows, offset // row_bytes)
             max_span_rows = max(max_span_rows, span_rows)
-        if row_bytes:
+        if row_bytes and kv_pool_rebalance_enabled(manager):
             growth_rows = get_current_kv_pool_growth_bound_bytes() // row_bytes
             stable_rows = max_offset_rows + max_span_rows + growth_rows
             total_rows = min(MAX_KV_POOL_INDEX, max(total_rows, stable_rows))
