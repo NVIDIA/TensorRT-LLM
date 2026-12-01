@@ -637,6 +637,28 @@ def test_scheduler_encodes_only_the_items_of_the_prompt_window(
     assert bound_items == [item_idx in expected_items for item_idx in range(2)]
 
 
+def test_bidirectional_images_in_one_chunk_accumulate_across_encoder_steps() -> None:
+    scheduler = _scheduler(max_batch_size=1, max_num_tokens=2, context_chunk_unit_size=64)
+    req = make_mm_request(1, [1, 1], embedding_lengths=[256, 256], prompt_len=527)
+    mask = torch.zeros(527, dtype=torch.int64)
+    mask[4:260] = mask[264:520] = 1
+    data = req.py_multimodal_data
+    assert data is not None
+    data.update(mm_bidirectional_blocks=True, multimodal_embed_mask_cumsum=mask.cumsum(0))
+    first = scheduler.schedule_request([req], set())
+    assert first.scheduled_mm_encoder_items == {1: [0]}
+    assert first.context_requests == []
+    state = req.py_mm_encoder_state
+    assert state is not None
+    key = state.item_cache_keys[0]
+    scheduler.encoder_cache.commit(key, torch.zeros(256, 1))
+    state.mark_cache_key_ready(key)
+    second = scheduler.schedule_request([req], set())
+    assert second.scheduled_mm_encoder_items == {1: [1]}
+    assert second.context_requests == [req]
+    assert req.context_chunk_size == 527
+
+
 def test_first_chunk_reclaims_an_output_another_request_is_consuming():
     # Each request holds the item at its chunk start and needs the next item
     # in the same chunk; with the cache full, neither could progress unless
@@ -744,6 +766,21 @@ def test_admission_checks_only_outputs_resident_at_once(context_chunk_unit_size,
         with pytest.raises(ValueError, match="raise encoder_max_num_tokens") as error:
             initialize_multimodal_encoder_request(request, **budget)
         assert ("enable chunked prefill" in str(error.value)) == (context_chunk_unit_size is None)
+
+
+def test_admission_counts_all_images_in_an_indivisible_chunk():
+    # No aligned cut separates [1,6), [7,14), and [15,18). Each 4-token unit
+    # touches at most two images, but all three outputs must be resident.
+    request = make_mm_request(1, [1, 1, 1], embedding_lengths=[5, 7, 3], interleaved=True)
+    request.py_multimodal_data["mm_bidirectional_blocks"] = True
+    with pytest.raises(ValueError, match="needs 15 bytes of resident encoder output"):
+        initialize_multimodal_encoder_request(
+            request,
+            max_num_tokens=32,
+            max_output_bytes=14,
+            bytes_per_encoder_embedding=1,
+            context_chunk_unit_size=4,
+        )
 
 
 def test_completed_context_chunk_releases_only_consumed_items():

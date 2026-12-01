@@ -17,6 +17,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -101,6 +102,7 @@ class FakeRequest:
         self.is_generation_only_request = False
         self.is_context_only_request = False
         self.is_disagg_generation_init_state = False
+        self.py_multimodal_data = None
         self.py_num_connector_matched_tokens = 0
         self.py_connector_allocation_reported = False
         self.py_served_prefix_end = 0
@@ -422,6 +424,33 @@ class TestAskTiming:
 
 
 class TestOfferIsClamped:
+    @pytest.mark.parametrize("reserve", [True, False], ids=["reservation", "final-batch"])
+    def test_gemma4_offer_stops_before_a_bidirectional_image(self, reserve: bool) -> None:
+        connector = FakeConnectorManager(num_matched=128)
+        connector.prefix_reservations_enabled = reserve
+        manager = make_manager(connector)
+        req = FakeRequest()
+        req.py_multimodal_data = {
+            "mm_bidirectional_blocks": True,
+            "multimodal_embed_mask_cumsum": np.cumsum([0] * 70 + [1] * 80 + [0] * 106),
+        }
+        cache = FakeKvCache(capacity=req.prompt_len)
+        manager.kv_cache_map[req.request_id] = cache
+        assert manager.prepare_context(req)
+        # With a reservation the legal whole-block prefix ends at 64. A late
+        # offer also has to leave work in the scheduled text chunk [0, 64).
+        end = req.prompt_len if reserve else 64
+        req.context_chunk_size = end - req.context_current_position
+        assert manager.resize_context(req, req.context_chunk_size)
+        batch = scheduled(req)
+        manager._run_kv_connector_hooks(batch)
+        manager.report_batch_to_connector(batch)
+        served = 64 if reserve else 32
+        assert req.context_current_position == cache.history_length == served
+        assert served + req.context_chunk_size == end
+        assert req.py_num_connector_matched_tokens == served
+        assert cache.connector_reuse_calls == [(0, served)]
+
     def test_the_last_prompt_token_stays_local(self):
         """The first generation step consumes its activations, so it must be computed."""
         connector = FakeConnectorManager(num_matched=PROMPT_LEN)

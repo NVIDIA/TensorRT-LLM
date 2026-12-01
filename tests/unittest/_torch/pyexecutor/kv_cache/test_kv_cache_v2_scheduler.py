@@ -4946,10 +4946,7 @@ class TestPartialReuse:
 
 
 class TestMultimodalAwareChunkingV2:
-    """Tests for ``KVCacheV2Scheduler._align_chunk_to_mm_block`` — keeps
-    bidirectional MM blocks intact across chunk boundaries via snap-up,
-    snap-down, or last-resort straddle. Gated on the
-    ``mm_bidirectional_blocks`` marker propagated from the input processor."""
+    """Gemma 3 and Gemma 4 prefill boundaries must keep every image whole."""
 
     @staticmethod
     def _build_cumsum(prompt_len, mm_runs):
@@ -4987,202 +4984,74 @@ class TestMultimodalAwareChunkingV2:
             ctx_chunk_config=(None, chunk_unit_size),
         )
 
-    # ---- snap-up ----
+    @pytest.mark.parametrize("remaining", [300, 400, 600])
+    def test_adjacent_gemma_images_wait_for_a_legal_chunk(self, remaining: int) -> None:
+        sched = self._make_sched(chunk_unit_size=32, max_num_tokens=822)
+        req = self._make_mm_req(0, 822, [(6, 262), (265, 521), (524, 780)])
+        # Every unit boundary in the leftover budget lies inside one of the three images.
+        text = make_ctx_request(1, context_remaining_length=822 - remaining)
+        assert ids(sched.schedule_request([text, req], set()).context_requests) == [1]
+        sched.kv_cache_manager.resize_context.assert_called_once_with(text, 822 - remaining)
+        assert ids(sched.schedule_request([req], set()).context_requests) == [0]
+        assert req.context_chunk_size == 822
 
-    def test_snap_up_extends_chunk_to_block_end(self):
-        sched = self._make_sched(chunk_unit_size=4, max_num_tokens=64)
-        req = self._make_mm_req(0, context_remaining=32, mm_runs=[(8, 20)])
-        # Chunk ends at pos 12, mid-block. Block ends at 20 (unit-aligned).
-        out = sched._align_chunk_to_mm_block(
-            req, chunk_size=12, remaining_budget=64, context_remaining=32
-        )
-        assert out == 20
+    @pytest.mark.parametrize(
+        ("prompt", "start", "limit", "runs", "expected"),
+        [
+            (64, 0, 20, [(8, 20)], 20),  # End on a run boundary.
+            (64, 0, 32, [(17, 40)], 16),  # End on the last unit before a run.
+            (64, 3, 24, [(8, 21)], 21),  # Partial reuse, align the absolute end.
+            (21, 8, 21, [(8, 21)], 13),  # Unaligned prompt end.
+            (3, 0, 3, [(1, 3)], 3),  # The whole prompt fits below one unit.
+        ],
+    )
+    def test_legal_image_chunk_size(
+        self, prompt: int, start: int, limit: int, runs: list[tuple[int, int]], expected: int
+    ) -> None:
+        sched = self._make_sched(chunk_unit_size=4, max_num_tokens=limit - start)
+        req = self._make_mm_req(0, prompt, runs)
+        req.context_current_position = start
+        req.context_remaining_length = prompt - start
+        assert ids(sched.schedule_request([req], set()).context_requests) == [0]
+        assert req.context_chunk_size == expected
 
-    def test_snap_up_rounds_up_past_unaligned_block_end(self):
-        sched = self._make_sched(chunk_unit_size=8, max_num_tokens=128)
-        req = self._make_mm_req(0, context_remaining=64, mm_runs=[(8, 21)])
-        # Block ends at 21 → round up to 24.
-        out = sched._align_chunk_to_mm_block(
-            req, chunk_size=16, remaining_budget=128, context_remaining=64
-        )
-        assert out == 24
+    def test_no_op_when_bidirectional_flag_false(self) -> None:
+        sched = self._make_sched(chunk_unit_size=4, max_num_tokens=12)
+        req = self._make_mm_req(0, 32, [(8, 20)], bidirectional=False)
+        assert ids(sched.schedule_request([req], set()).context_requests) == [0]
+        assert req.context_chunk_size == 12
 
-    def test_snap_up_two_adjacent_blocks_only_swallows_first(self):
-        sched = self._make_sched(chunk_unit_size=4, max_num_tokens=128)
-        req = self._make_mm_req(0, context_remaining=64, mm_runs=[(8, 20), (24, 40)])
-        # Chunk ends at 12, mid-block-A. Snap-up should reach end of block A
-        # (20) only — text gap [20, 24) breaks the run.
-        out = sched._align_chunk_to_mm_block(
-            req, chunk_size=12, remaining_budget=128, context_remaining=64
-        )
-        assert out == 20
+    @pytest.mark.parametrize(("run", "expected"), [((10, 24), 8), ((1, 24), 0), ((4, 10), 16)])
+    def test_context_hold_keeps_image_whole(self, run: tuple[int, int], expected: int) -> None:
+        from tensorrt_llm._torch.pyexecutor.scheduler.ctx_decoder_batch import hold_chunk
 
-    # ---- snap-down ----
+        req = self._make_mm_req(0, 32, [run])
+        assert hold_chunk(req, 0, 32, window=16, unit=4) == expected
 
-    def test_snap_down_when_budget_exceeded(self):
-        sched = self._make_sched(chunk_unit_size=4, max_num_tokens=128)
-        req = self._make_mm_req(0, context_remaining=64, mm_runs=[(16, 60)])
-        # Snap-up needs 60 (block end is unit-aligned), but budget is 33 →
-        # snap-down to block start = 16.
-        out = sched._align_chunk_to_mm_block(
-            req, chunk_size=32, remaining_budget=33, context_remaining=64
-        )
-        assert out == 16
+    def test_shortest_first_counts_image_tokens_after_clipping(self) -> None:
+        mgr = make_kv_cache_manager(tokens_per_block=64)
+        mgr.probe_context_reuse.side_effect = lambda req: 192 if req.request_id == 0 else 0
+        sched = _make_srpt_scheduler(mgr=mgr)
+        # A hit inside the image leaves 192 tokens to compute, so the 128-token text goes first.
+        image = self._make_mm_req(0, 256, [(64, 224)])
+        text = make_ctx_request(1, context_remaining_length=128)
+        assert sched._order_ctx_shortest_first([image, text]) == [text, image]
 
-    def test_snap_down_floors_to_chunk_unit_size(self):
-        sched = self._make_sched(chunk_unit_size=4, max_num_tokens=128)
-        req = self._make_mm_req(0, context_remaining=64, mm_runs=[(17, 60)])
-        # Snap-up needs 60, budget is 33. Block start = 17 → floor to 16.
-        out = sched._align_chunk_to_mm_block(
-            req, chunk_size=32, remaining_budget=33, context_remaining=64
-        )
-        assert out == 16
+    def test_starved_image_gets_a_whole_chunk_before_younger_contexts(self) -> None:
+        sched = _make_srpt_scheduler(budget=512, starvation_iterations=8)
+        req = self._make_mm_req(0, 450, [(3, 259)])
+        req.py_ctx_sched_since_iter = 0
+        out = sched.schedule_request([req, *_ctx_batch(1, [64] * 6)], set())
+        assert req in out.context_requests
+        assert req.context_chunk_size == 320
 
-    def test_snap_down_when_max_context_length_exceeded(self):
-        # max_context_length is set from max_num_tokens by V2.
-        sched = self._make_sched(chunk_unit_size=4, max_num_tokens=20)
-        # block_size = 22 - 4 = 18 ≤ max_context_length=20 (no impossibility
-        # raise), but round_up(22, 4) = 24 > 20, so snap-up busts max ctx →
-        # snap-down to block_start=4.
-        req = self._make_mm_req(0, context_remaining=64, mm_runs=[(4, 22)])
-        out = sched._align_chunk_to_mm_block(
-            req, chunk_size=16, remaining_budget=200, context_remaining=64
-        )
-        assert out == 4
-
-    def test_up_block_end_clamps_to_prompt_end(self):
-        """Block runs to (prompt_len-1); round-up of block_end_abs must be
-        clamped to prompt_len so up_chunk_size doesn't exceed context_remaining.
-        """
-        sched = self._make_sched(chunk_unit_size=4, max_num_tokens=512)
-        # context_remaining=21, MM block at [8, 21). End_abs=12 is mid-block;
-        # block walks to 21 (=prompt_len). Without the min() clamp, round-up
-        # would push to 24 > prompt_len.
-        req = self._make_mm_req(0, context_remaining=21, mm_runs=[(8, 21)])
-        out = sched._align_chunk_to_mm_block(
-            req, chunk_size=12, remaining_budget=512, context_remaining=21
-        )
-        assert out == 21  # snap-up to prompt end (last chunk, no round-up)
-
-    # ---- impossibility (block > max_context_length) ----
-
-    def test_raises_when_block_exceeds_max_context_length(self):
-        """A bidirectional MM block bigger than max_context_length cannot
-        ever fit in a chunk; deferring would livelock. Raise a clear
-        ValueError so the user sees the misconfiguration immediately."""
-        # max_context_length = max_num_tokens = 16, but block is 60 tok.
-        sched = self._make_sched(chunk_unit_size=4, max_num_tokens=16)
-        req = self._make_mm_req(0, context_remaining=128, mm_runs=[(8, 68)])
-        with pytest.raises(ValueError, match=r"exceeds max_context_length=16"):
-            sched._align_chunk_to_mm_block(
-                req, chunk_size=12, remaining_budget=16, context_remaining=128
-            )
-
-    # ---- last-resort defer ----
-
-    def test_last_resort_defers_when_snap_down_would_starve(self):
-        """Block at chunk left edge + snap-up doesn't fit + snap-down would
-        zero → return 0 so caller SKIPs the request this iteration. Better
-        than straddling and corrupting bidirectional attention."""
-        sched = self._make_sched(chunk_unit_size=4, max_num_tokens=128)
-        # Block from 0 to 60 → block_start = 0 = lo → snap-down impossible.
-        req = self._make_mm_req(0, context_remaining=64, mm_runs=[(0, 60)])
-        # Snap-up needs 60 but budget=33 → snap-down → block_start=0 → defer.
-        out = sched._align_chunk_to_mm_block(
-            req, chunk_size=32, remaining_budget=33, context_remaining=64
-        )
-        assert out == 0
-
-    # ---- gates ----
-
-    def test_no_op_when_bidirectional_flag_false(self):
-        """Causal-MM models (most VLMs) — flag False suppresses alignment."""
-        sched = self._make_sched(chunk_unit_size=4, max_num_tokens=64)
-        req = self._make_mm_req(0, context_remaining=32, mm_runs=[(8, 20)], bidirectional=False)
-        out = sched._align_chunk_to_mm_block(
-            req, chunk_size=12, remaining_budget=64, context_remaining=32
-        )
-        assert out == 12
-
-    def test_no_op_when_no_multimodal_data(self):
-        sched = self._make_sched(chunk_unit_size=4, max_num_tokens=64)
-        req = make_ctx_request(0, context_remaining_length=32, prompt_len=32)
-        # py_multimodal_data unset
-        req.py_multimodal_data = None
-        out = sched._align_chunk_to_mm_block(
-            req, chunk_size=12, remaining_budget=64, context_remaining=32
-        )
-        assert out == 12
-
-    def test_no_op_when_cumsum_missing(self):
-        sched = self._make_sched(chunk_unit_size=4, max_num_tokens=64)
-        req = make_ctx_request(0, context_remaining_length=32, prompt_len=32)
-        req.py_multimodal_data = {"mm_bidirectional_blocks": True}
-        out = sched._align_chunk_to_mm_block(
-            req, chunk_size=12, remaining_budget=64, context_remaining=32
-        )
-        assert out == 12
-
-    def test_no_op_when_boundary_not_in_block(self):
-        sched = self._make_sched(chunk_unit_size=4, max_num_tokens=64)
-        req = self._make_mm_req(0, context_remaining=32, mm_runs=[(8, 20)])
-        # Chunk ends at 8: pos 7 is non-MM (specials), pos 8 is MM — boundary
-        # is at block start, not mid-block. Helper returns chunk untouched.
-        out = sched._align_chunk_to_mm_block(
-            req, chunk_size=8, remaining_budget=64, context_remaining=32
-        )
-        assert out == 8
-
-    def test_no_op_when_chunk_reaches_prompt_end(self):
-        sched = self._make_sched(chunk_unit_size=4, max_num_tokens=64)
-        req = self._make_mm_req(0, context_remaining=32, mm_runs=[(8, 20)])
-        out = sched._align_chunk_to_mm_block(
-            req, chunk_size=32, remaining_budget=64, context_remaining=32
-        )
-        assert out == 32
-
-    # ---- mid-prompt (partial reuse) ----
-
-    def test_aligns_relative_to_context_current_position(self):
-        """When block reuse moved context_current_position past 0, the helper
-        must reason in absolute prompt coordinates (cumsum is indexed there)."""
-        sched = self._make_sched(chunk_unit_size=4, max_num_tokens=128)
-        prompt_len = 96  # full prompt; first 32 already cached
-        req = make_ctx_request(0, context_remaining_length=64, prompt_len=prompt_len)
-        req.py_multimodal_data = {
-            "multimodal_embed_mask_cumsum": self._build_cumsum(prompt_len, [(40, 56)]),
-            "mm_bidirectional_blocks": True,
-        }
-        req.context_current_position = 32  # 32 tokens already cached
-        # Remaining starts at absolute pos 32. Chunk_size=16 → end_abs=48
-        # which lands mid-block [40,56). Snap-up to 56 (unit-aligned) →
-        # chunk_size = 56 - 32 = 24.
-        out = sched._align_chunk_to_mm_block(
-            req, chunk_size=16, remaining_budget=128, context_remaining=64
-        )
-        assert out == 24
-
-    # ---- end-to-end: defer propagates as SKIP through schedule_request ----
-
-    def test_defer_skips_request_in_schedule_request(self):
-        """When alignment returns 0 (last-resort defer), the caller must SKIP
-        the request — it must not appear in scheduled context_requests, and
-        resize_context must not be called for it."""
-        # block_size=18 ≤ max_context_length=20 (no impossibility raise),
-        # but unit_size=8 round-up pushes up_block_end to 24 > 20, so
-        # snap-up fails. Block at lo=0 → snap-down zeros → defer.
-        resize_calls = []
-
-        def track_resize(req, n):
-            resize_calls.append((req.request_id, n))
-            return True
-
-        mgr = make_kv_cache_manager(tokens_per_block=8, resize_context_fn=track_resize)
-        sched = make_scheduler(mgr, max_num_tokens=20, ctx_chunk_config=(None, 8))
-        req = self._make_mm_req(0, context_remaining=32, mm_runs=[(0, 18)])
-        out = sched.schedule_request([req], set())
-        assert ids(out.context_requests) == []
-        assert resize_calls == []  # SKIP path: no commit to KV cache
+    def test_forced_snapshot_inside_an_image_does_not_block_prefill(self) -> None:
+        sched = self._make_sched(chunk_unit_size=32, max_num_tokens=384)
+        sched.chunking_policy = ContextChunkingPolicy.FORCE_CHUNK
+        req = self._make_mm_req(0, 512, [(66, 322)])
+        req.expect_snapshot_points = [192, 384]
+        assert ids(sched.schedule_request([req], set()).context_requests) == [0]
+        assert req.context_chunk_size == 384
 
 
 class TestPrefixAwareSkip:
@@ -5853,11 +5722,7 @@ class TestPregrownContextCapacity:
             "multimodal_embed_mask_cumsum": mask.cumsum(0, dtype=torch.int64),
             "mm_bidirectional_blocks": True,
         }
-        with patch.object(
-            sched, "_align_chunk_to_mm_block", wraps=sched._align_chunk_to_mm_block
-        ) as align:
-            out = sched.schedule_request([req], set())
-        align.assert_not_called()
+        out = sched.schedule_request([req], set())
         assert ids(out.context_requests) == [0]
         assert req.context_chunk_size == 512
         mgr.resize_context.assert_called_once_with(req, 512)

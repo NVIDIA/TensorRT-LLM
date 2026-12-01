@@ -18,6 +18,7 @@ from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        ExtraProcessedInputs, MultimodalPlaceholderMetadata,
                        MultimodalPlaceholderPlacement, TextPrompt,
                        register_input_processor)
+from ...inputs.multimodal import MultimodalParams
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ..attention.backends import AttentionMetadata
@@ -27,13 +28,16 @@ from ..modules.rms_norm import RMSNorm
 from ..peft.lora.ownership import DecoderLoraOwner
 from .modeling_gemma3 import Gemma3ForCausalLM
 from .modeling_multimodal_utils import (_MULTIMODAL_ENV_NAME, _is_mm_disagg,
-                                        fuse_input_embeds)
+                                        find_input_mm_embeds, fuse_input_embeds,
+                                        get_multimodal_embeddings)
 from .modeling_siglip import SiglipVisionModel
 from .modeling_utils import ModelConfig, filter_weights, register_auto_model
 
 
 class Gemma3InputProcessor(BaseMultimodalInputProcessor,
                            BaseMultimodalDummyInputsBuilder):
+
+    mm_bidirectional_blocks = True
 
     def __init__(self,
                  model_path: str,
@@ -54,6 +58,7 @@ class Gemma3InputProcessor(BaseMultimodalInputProcessor,
             trust_remote_code=trust_remote_code,
             use_fast=self.use_fast)
         self._dtype = self.config.torch_dtype
+        self.multimodal_hashing_supported = True
 
     @property
     def config(self) -> PretrainedConfig:
@@ -75,6 +80,9 @@ class Gemma3InputProcessor(BaseMultimodalInputProcessor,
     def dtype(self) -> torch.dtype:
         return self._dtype
 
+    def get_mm_token_ids(self) -> torch.Tensor:
+        return torch.tensor([self.config.image_token_index], dtype=torch.int32)
+
     @nvtx_range("[Vision] preprocess")
     def _preprocess(self, inputs):
         text_prompt, mm_data = inputs.get("prompt"), inputs.get(
@@ -83,6 +91,8 @@ class Gemma3InputProcessor(BaseMultimodalInputProcessor,
             raise KeyError("Expected image data in multimodal data for Gemma3.")
 
         images = mm_data.get("image")
+        if isinstance(images, (list, tuple)) and not images:
+            images = None
         do_rescale = self.processor.image_processor.do_rescale
         if images is not None and isinstance(images[0], torch.Tensor):
             do_rescale = False
@@ -307,21 +317,13 @@ class Gemma3VLM(PreTrainedModel):
             f"[Gemma3Model::forward]{num_context_requests=}, {num_generation_requests=}"
         )
 
-        multimodal_params = kwargs.get("multimodal_params", [])
-        pixel_values = [
-            multimodal_param.multimodal_data["image"]["pixel_values"]
-            for multimodal_param in multimodal_params
-        ]
-
-        mm_embeds = []
-        mm_token_mask = None
-        if len(pixel_values) > 0:
-            image_features = self._get_image_features(
-                pixel_values=torch.cat(pixel_values))
-            mm_embeds = [image_features.contiguous()]
-
-            # Get token type ids. 0 corresponds to text tokens, 1 corresponds to image tokens.
-            mm_token_mask = torch.isin(input_ids, self.image_token_ids)
+        multimodal_params = kwargs.get("multimodal_params",
+                                       [])[:num_context_requests]
+        mm_embeds = get_multimodal_embeddings(self._get_image_features,
+                                              multimodal_params)
+        mm_embeds = find_input_mm_embeds(mm_embeds, multimodal_params)
+        mm_token_mask = torch.isin(input_ids,
+                                   self.image_token_ids) if mm_embeds else None
 
         input_ids, inputs_embeds = fuse_input_embeds(
             embedding_layer=self.llm.model.embed_tokens,
@@ -343,14 +345,19 @@ class Gemma3VLM(PreTrainedModel):
         return logits
 
     @nvtx_range("[Vision] process")
-    def _get_image_features(self, pixel_values):
+    def _get_image_features(
+            self, multimodal_params: list[MultimodalParams]) -> torch.Tensor:
+        pixel_values = torch.cat([
+            param.multimodal_data["image"]["pixel_values"]
+            for param in multimodal_params
+        ])
         attn_metadata = self.siglip_tower.prepare_attn_metadata(
             pixel_values.shape[0])
         with torch.autocast(device_type="cuda", dtype=self.model_dtype):
             image_features = self.siglip_tower(pixel_values,
                                                attn_metadata=attn_metadata)[-1]
             image_features = self.mm_projector(image_features)
-        return image_features
+        return image_features.contiguous()
 
     @property
     def mm_token_ids(self):

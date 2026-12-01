@@ -227,7 +227,9 @@ class TestGemma4_31B(LlmapiAccuracyTestHarness):
             [
                 {
                     "role": "user",
-                    "content": [{"type": "image"}] * num_images
+                    # Leave an aligned chunk boundary between successive images.
+                    "content": [{"type": "text", "text": " detail" * 256}, {"type": "image"}]
+                    * num_images
                     + [{"type": "text", "text": "Describe these images."}],
                 }
             ],
@@ -252,8 +254,7 @@ class TestGemma4_31B(LlmapiAccuracyTestHarness):
             output = llm.generate(
                 {"prompt": prompt, "multi_modal_data": {"image": images}}, sampling_params
             )
-            # About 8.7k prompt tokens at 1120 soft tokens per image, about 2.1k at the default 280.
-            assert len(output.prompt_token_ids) > num_images * 1000
+            assert output.prompt_token_ids.count(processor.image_token_id) > num_images * 1000
             assert output.outputs[0].token_ids
             output = llm.generate("Hello", sampling_params)
             assert output.outputs[0].token_ids

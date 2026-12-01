@@ -51,7 +51,8 @@ from ...logger import logger
 from ...mapping import Mapping
 from .config_utils import uses_vswa_kv_cache_layout
 from .connectors.kv_cache_connector import KvCacheConnectorManager
-from .llm_request import LlmRequest, LlmRequestState, get_draft_token_length
+from .llm_request import (LlmRequest, LlmRequestState, bidirectional_runs,
+                          get_draft_token_length)
 from .scheduler import ScheduledRequests
 
 BufferManagerCpp = tensorrt_llm.bindings.internal.runtime.BufferManager
@@ -1102,19 +1103,6 @@ class KVCacheManager(BaseResourceManager):
                                               request.max_new_tokens,
                                               beam_width=1)
 
-    @staticmethod
-    def _has_mm_bidirectional_block(req: LlmRequest) -> bool:
-        """Whether ``req`` carries a bidirectional multimodal block that makes
-        re-chunking unsafe.
-
-        Mirrors the gate in ``scheduler_v2._align_chunk_to_mm_block``:
-        re-chunking a request whose boundary would split a bidirectional
-        multimodal block silently breaks attention, so such requests are left
-        at their scheduled chunk size rather than shrunk.
-        """
-        mm = getattr(req, "py_multimodal_data", None)
-        return isinstance(mm, dict) and mm.get("mm_bidirectional_blocks", False)
-
     def _request_forward_tokens(self, req: LlmRequest, *,
                                 is_context: bool) -> int:
         """Number of position ids ``req`` contributes to the forward pass.
@@ -1254,7 +1242,7 @@ class KVCacheManager(BaseResourceManager):
                 continue
             # Re-chunking a request whose boundary would split a bidirectional
             # multimodal block silently breaks attention.
-            if self._has_mm_bidirectional_block(req):
+            if bidirectional_runs(req):
                 continue
             shed += self._shrink_context_chunk(req, excess - shed)
 

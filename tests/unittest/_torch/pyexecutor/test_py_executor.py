@@ -866,6 +866,70 @@ def _make_admission_request(request_id: int) -> types.SimpleNamespace:
     )
 
 
+@pytest.mark.parametrize(
+    "request_type",
+    [
+        LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION,
+        LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
+        LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY,
+    ],
+)
+def test_admission_rejects_an_indivisible_chunk(request_type: LlmRequestType) -> None:
+    request = LlmRequest(
+        request_id=0,
+        max_new_tokens=1,
+        input_tokens=[1] * 64,
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+        draft_tokens=None,
+        llm_request_type=request_type,
+    )
+    mask = torch.zeros(64, dtype=torch.int64)
+    mask[4:18] = mask[19:46] = 1
+    request.py_multimodal_data = {
+        "mm_bidirectional_blocks": True,
+        "multimodal_embed_mask_cumsum": mask.cumsum(0),
+    }
+    executor = _make_admission_executor(None, [request])
+    scheduler = object.__new__(KVCacheV2Scheduler)
+    scheduler.chunking_enabled = True
+    scheduler.chunk_unit_size = 8
+    scheduler.max_num_tokens = 32
+    executor.scheduler = scheduler
+    if request_type == LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY:
+        executor._validate_request(request)
+    else:
+        with pytest.raises(ValueError, match="Increase max_num_tokens from 32 to at least 48"):
+            executor._validate_request(request)
+
+
+def test_admission_rejects_bidirectional_chunked_prefill_without_v2() -> None:
+    image = _make_admission_request(0)
+    image.is_generation_only_request = False
+    image.py_multimodal_data = {
+        "mm_bidirectional_blocks": True,
+        "multimodal_embed_mask_cumsum": torch.tensor([0, 1, 2]),
+    }
+    text = _make_admission_request(1)
+    generation_only = _make_admission_request(2)
+    generation_only.is_generation_only_request = True
+    generation_only.py_multimodal_data = image.py_multimodal_data
+    executor = _make_admission_executor(None, [image, text, generation_only])
+    executor.scheduler = object()
+    executor.model_engine.attn_runtime_features = types.SimpleNamespace(chunked_prefill=True)
+
+    executor._validate_request(generation_only)
+    with pytest.raises(
+        ValueError,
+        match=r"kv_cache_config\.use_kv_cache_manager_v2=True.*sleep_config"
+        r".*enable_chunked_prefill=False",
+    ):
+        executor._validate_request(image)
+    executor._validate_request(text)
+    executor.model_engine.attn_runtime_features.chunked_prefill = False
+    executor._validate_request(image)
+
+
 @pytest.mark.parametrize("offload", [False, True], ids=["resident", "offload"])
 @pytest.mark.parametrize(
     "request_type",

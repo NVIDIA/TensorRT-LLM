@@ -60,7 +60,14 @@ class _FakeRequest:
         self.py_beam_width = py_beam_width
         self.py_draft_tokens = py_draft_tokens
         self.is_disagg_generation_init_state = is_disagg_generation_init_state
-        self.py_multimodal_data = {"mm_bidirectional_blocks": True} if mm_bidirectional else None
+        self.py_multimodal_data = (
+            {
+                "mm_bidirectional_blocks": True,
+                "multimodal_embed_mask_cumsum": range(1, context_chunk_size + 1),
+            }
+            if mm_bidirectional
+            else None
+        )
 
     @property
     def is_last_context_chunk(self):

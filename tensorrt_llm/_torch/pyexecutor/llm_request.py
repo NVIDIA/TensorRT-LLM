@@ -1025,6 +1025,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         # The request owns one MM aggregate. Compatibility properties below
         # expose the existing field names without duplicate data or state.
         mm_data = kwargs.pop("py_multimodal_data", None)
+        self.py_mm_bidirectional_runs: list[tuple[int, int]] | None = None
         self.py_multimodal_params: MultimodalParams | None = (MultimodalParams(
             multimodal_data=mm_data) if mm_data is not None else None)
         # Per-item MM encoder state, created at admission by
@@ -1468,6 +1469,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
 
     @py_multimodal_data.setter
     def py_multimodal_data(self, data: dict[str, Any] | None) -> None:
+        self.py_mm_bidirectional_runs = None
         if self.py_multimodal_params is None:
             if data is not None:
                 self.py_multimodal_params = MultimodalParams(
@@ -1580,6 +1582,30 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.child_requests.append(child)
 
 
+def bidirectional_runs(request: LlmRequest) -> list[tuple[int, int]]:
+    """Return prompt spans whose multimodal tokens attend to one another."""
+    data = getattr(request, "py_multimodal_data", None)
+    if not isinstance(data, dict) or not data.get("mm_bidirectional_blocks"):
+        return []
+    cached = getattr(request, "py_mm_bidirectional_runs", None)
+    if isinstance(cached, list):
+        return cached
+    cumsum = data.get("multimodal_embed_mask_cumsum")
+    if cumsum is None:
+        return []
+    multimodal = np.diff(np.asarray(cumsum, dtype=np.int64), prepend=0) == 1
+    edges = np.flatnonzero(
+        np.diff(np.concatenate([[False], multimodal, [False]]).astype(np.int8)))
+    runs = [(int(b), int(e)) for b, e in zip(edges[::2], edges[1::2])]
+    request.py_mm_bidirectional_runs = runs
+    return runs
+
+
+def clip_to_bidirectional_runs(runs: list[tuple[int, int]], end: int) -> int:
+    """Lower a prefix ending strictly inside a bidirectional span to its start."""
+    return next((b for b, e in runs if b < end < e), end)
+
+
 def _validate_optional_int_sequence(values: Any,
                                     field_name: str) -> Optional[Sequence[int]]:
     if values is None:
@@ -1664,16 +1690,15 @@ def format_multimodal_encoder_output_budget_error(
 
 
 def get_mm_max_resident_embeddings(
-        request: LlmRequest, embedding_lengths: List[int],
+        request: LlmRequest, embedding_lengths: Sequence[int],
         context_chunk_unit_size: Optional[int]) -> int:
-    """Return the most encoder output rows that prefill needs resident at once.
+    """Return the most encoder output embeddings that prefill needs resident at once.
 
     Without context chunking, or without `multimodal_embed_mask_cumsum` to
-    place item rows in the prompt, prefill uses every item at once. Otherwise
+    place items in the prompt, prefill uses every item at once. Otherwise
     prefill holds only the items of its current chunk and releases each item
-    after consuming it. A chunk can end at any multiple of
-    `context_chunk_unit_size`, so the items that share one unit of the prompt
-    are the ones that must be resident together.
+    after consuming it. Items in the same chunk unit or spanning units that
+    cannot be separated without splitting a bidirectional run must fit together.
     """
     mm_data = request.py_multimodal_data
     cumsum = (mm_data.get("multimodal_embed_mask_cumsum") if isinstance(
@@ -1692,14 +1717,19 @@ def get_mm_max_resident_embeddings(
     positions = torch.searchsorted(
         cumsum, torch.tensor(first_rows + last_rows,
                              dtype=cumsum.dtype)).tolist()
-    unit_ranges = [(first // context_chunk_unit_size,
-                    last // context_chunk_unit_size) for first, last in zip(
-                        positions[:len(lengths)], positions[len(lengths):])]
-    # A unit shared by several items is the last unit of the first of them.
-    return max((sum(length
-                    for (first, last), length in zip(unit_ranges, lengths)
-                    if first <= unit <= last) for _, unit in unit_ranges),
-               default=0)
+    items = list(
+        zip(positions[:len(lengths)], positions[len(lengths):], lengths))
+    # A shared unit is the last unit of its earliest item. Bidirectional runs
+    # can force multiple successive units to be consumed in a single chunk.
+    windows = list(indivisible_mm_chunks(request, context_chunk_unit_size))
+    for _, last, _ in items:
+        begin = last - last % context_chunk_unit_size
+        windows.append((begin, begin + context_chunk_unit_size))
+    return max(
+        (sum(length
+             for first, last, length in items if first < end and last >= begin)
+         for begin, end in windows),
+        default=0)
 
 
 def needs_multimodal_item_encoding(mm_data: Optional[dict]) -> bool:
@@ -2143,6 +2173,33 @@ def executor_request_to_llm_request(
             llm_request.create_child_request(child_id)
 
     return llm_request
+
+
+def indivisible_mm_chunks(request: LlmRequest,
+                          unit: int) -> list[tuple[int, int]]:
+    """Aligned intervals that must be processed in a single prefill chunk.
+
+    Runs without a unit boundary between them need the same chunk. The
+    prompt end is always a legal boundary even when it is unaligned.
+    """
+    chunks: list[tuple[int, int]] = []
+    for start, end in bidirectional_runs(request):
+        start = start // unit * unit
+        end = min((end + unit - 1) // unit * unit, request.prompt_len)
+        if chunks and start < chunks[-1][1]:
+            chunks[-1] = (chunks[-1][0], end)
+        else:
+            chunks.append((start, end))
+    return chunks
+
+
+def legal_chunk_end(request: LlmRequest, lo: int, limit: int, unit: int) -> int:
+    """Largest aligned end in (lo, limit] outside every run, or 0 to defer."""
+    if limit >= request.prompt_len:
+        return request.prompt_len if lo < request.prompt_len else 0
+    end = limit // unit * unit
+    end = clip_to_bidirectional_runs(indivisible_mm_chunks(request, unit), end)
+    return end if end > lo else 0
 
 
 def rewind_context_after_cache_drop(request: LlmRequest,

@@ -203,12 +203,9 @@ class BaseMultimodalInputProcessor(ABC):
         return MULTIMODAL_PLACEHOLDER_REGISTRY.get_registered_modalities(
             resolve_top_level_model_type(config))
 
-    # Whether multimodal soft-token runs need bidirectional attention spanning
-    # the full block. When True, the chunked-prefill scheduler must keep each
-    # MM block intact within a single iteration (snap-up or snap-down at chunk
-    # boundaries) so the second half does not attend to a frozen first half.
-    # Default False: most VLMs (Llava, Qwen-VL) use causal attention over MM
-    # tokens and tolerate splitting. Gemma4 sets True.
+    # Bidirectional tokens attend to later tokens in the same run. The V2
+    # scheduler keeps each declared run in one chunk and the KV manager
+    # shortens any prefix match that ends inside it.
     mm_bidirectional_blocks: ClassVar[bool] = False
 
     # Whether the subclass implements the tokenized+MM fast path — i.e. both

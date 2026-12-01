@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Callable
 
 import numpy as np
 
+from ...llm_request import clip_to_bidirectional_runs
 from . import _manager, _ranges
 from ._types import ResumeBounds
 
@@ -331,9 +332,7 @@ class _FetchLedger:
         the lowest floor that then leaves no position strictly inside a run below that end: the end
         of the last run at or below it. Runs are those the scheduler keeps within one chunk."""
         runs = _manager.bidirectional_runs(request)
-        for b, e in runs:
-            if b < usable < e:
-                usable = b
+        usable = clip_to_bidirectional_runs(runs, usable)
         return int(usable), max((e for _, e in runs if e <= usable), default=0)
 
     def _min_resume_position(self, manager: KVCacheManagerV2, history: int, origin: int) -> int:

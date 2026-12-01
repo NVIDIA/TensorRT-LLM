@@ -136,9 +136,9 @@ from .kv_cache_stats import (ConversationActivityStats,
 # yapf: disable
 from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, ExecutorRequest,
                           LlmRequest, LlmRequestState, LlmResponse,
-                          MultimodalEncoderRequestError, get_draft_token_length,
-                          get_mm_context_chunk_start, get_mm_items_for_chunk,
-                          get_mm_pending_items,
+                          MultimodalEncoderRequestError, bidirectional_runs,
+                          get_draft_token_length, get_mm_context_chunk_start,
+                          get_mm_items_for_chunk, get_mm_pending_items,
                           initialize_multimodal_encoder_request,
                           is_mm_context_chunk_ready,
                           needs_multimodal_item_encoding,
@@ -173,7 +173,7 @@ from .scheduler.ctx_decoder_batch import (CtxDecoderBatcher,
 from .scheduler.gen_admission_queue import (GenAdmissionConfig,
                                             GenAdmissionWaitingQueue)
 from .scheduler.gen_preemption import create_gen_preemption
-from .scheduler.scheduler import RemoteTailPhase
+from .scheduler.scheduler import MultimodalScheduler, RemoteTailPhase
 from .scheduler.scheduler_v2 import KVCacheV2Scheduler
 
 if TYPE_CHECKING:
@@ -9357,6 +9357,20 @@ class PyExecutor:
         # handled batch-wide.
         mm_data = getattr(request, 'py_multimodal_data', None)
         if mm_data:
+            if (bidirectional_runs(request)
+                    and not request.is_generation_only_request):
+                scheduler = (self.scheduler.scheduler if isinstance(
+                    self.scheduler, MultimodalScheduler) else self.scheduler)
+                if isinstance(scheduler, KVCacheV2Scheduler):
+                    scheduler.validate_mm_chunk_budget(request)
+                elif self.model_engine.attn_runtime_features.chunked_prefill:
+                    raise ValueError(
+                        "Bidirectional multimodal requests need the V2 KV cache "
+                        "manager for chunked prefill. Set "
+                        "kv_cache_config.use_kv_cache_manager_v2=True and remove "
+                        "any setting that forces a fallback to V1, such as "
+                        "sleep_config. Alternatively, set "
+                        "enable_chunked_prefill=False.")
             validate_mm = getattr(model, 'validate_multimodal_request_data',
                                   None)
             if validate_mm is not None:

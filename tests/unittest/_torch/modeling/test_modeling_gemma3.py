@@ -4,7 +4,7 @@
 import unittest
 from copy import deepcopy
 from dataclasses import dataclass
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 from _torch.helpers import make_hf_hybrid_cache_for_tests
@@ -24,8 +24,13 @@ from tensorrt_llm._torch.models.checkpoints.hf.gemma3_weight_mapper import \
 from tensorrt_llm._torch.models.modeling_gemma3 import (
     _MIN_COMPACT_IMAGE_MASK_EFFECTIVE_TOKENS, Gemma3ForCausalLM,
     _use_compact_image_mask_for_lengths)
+from tensorrt_llm._torch.models.modeling_gemma3vl import (Gemma3InputProcessor,
+                                                          Gemma3VLM)
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
     KVCacheManagerV2
+from tensorrt_llm.inputs import maybe_compute_mm_embed_cumsum
+from tensorrt_llm.inputs.multimodal import (MultimodalParams,
+                                            MultimodalRuntimeData)
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 
@@ -113,9 +118,14 @@ class Scenario:
 
 class TestGemma3(unittest.TestCase):
 
-    def get_kv_cache_manager(self, dtype: torch.dtype, config: Gemma3TextConfig,
-                             tokens_per_block: int, max_seq_len: int,
-                             batch_size: int, num_blocks: int):
+    def get_kv_cache_manager(self,
+                             dtype: torch.dtype,
+                             config: Gemma3TextConfig,
+                             tokens_per_block: int,
+                             max_seq_len: int,
+                             batch_size: int,
+                             num_blocks: int,
+                             max_attention_window: list[int] | None = None):
         if dtype == torch.half:
             kv_cache_dtype = tensorrt_llm.bindings.DataType.HALF
         elif dtype == torch.bfloat16:
@@ -124,11 +134,12 @@ class TestGemma3(unittest.TestCase):
             raise ValueError("Invalid dtype")
 
         mapping = Mapping(world_size=1, tp_size=1, rank=0)
-        kv_cache_config = KvCacheConfig(enable_block_reuse=False,
-                                        enable_partial_reuse=False,
-                                        copy_on_partial_reuse=False,
-                                        max_tokens=num_blocks *
-                                        tokens_per_block)
+        kv_cache_config = KvCacheConfig(
+            max_attention_window=max_attention_window,
+            enable_block_reuse=False,
+            enable_partial_reuse=False,
+            copy_on_partial_reuse=False,
+            max_tokens=num_blocks * tokens_per_block)
         kv_cache_manager = KVCacheManagerV2(
             kv_cache_config,
             tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
@@ -443,13 +454,120 @@ class TestGemma3(unittest.TestCase):
 
         kv_cache_manager.shutdown()
 
+    @torch.inference_mode()
+    def test_flashinfer_image_attention_after_cached_prefix(self) -> None:
+        torch.manual_seed(0)
+        config = Gemma3TextConfig.from_dict({
+            **GEMMA3_1B_CONFIG,
+            "hidden_size":
+            128,
+            "head_dim":
+            64,
+            "num_attention_heads":
+            2,
+            "num_hidden_layers":
+            2,
+            "layer_types": ["sliding_attention", "full_attention"],
+            "intermediate_size":
+            256,
+            "sliding_window":
+            32,
+            "vocab_size":
+            128,
+        })
+        model_config = ModelConfig(pretrained_config=config,
+                                   attn_backend="FLASHINFER")
+        model = Gemma3ForCausalLM(model_config).to("cuda", config.torch_dtype)
+        weights = HFGemma3ForCausalLM(config).state_dict()
+        mapper = Gemma3HfWeightMapper()
+        mapper.init_model_and_config(model, model_config)
+        model.load_weights(weights, mapper)
+        ids = torch.randint(config.vocab_size, (80, ),
+                            device="cuda",
+                            dtype=torch.int)
+        positions = torch.arange(len(ids), device="cuda", dtype=torch.int)
+        image_mask = (positions >= 34) & (positions < 50)
+        cache = self.get_kv_cache_manager(
+            config.torch_dtype, config, 16, len(ids), 4, 32,
+            [config.sliding_window, len(ids)])
+        self.addCleanup(cache.shutdown)
+        cache.add_dummy_requests([0, 1, 2, 3], [len(ids)] * 4)
+
+        def forward(request_id: int, start: int, end: int) -> torch.Tensor:
+            metadata = FlashInferAttentionMetadata(
+                seq_lens=torch.tensor([end - start], dtype=torch.int),
+                num_contexts=1,
+                kv_cache_params=KVCacheParams(use_cache=True,
+                                              num_cached_tokens_per_seq=[start
+                                                                         ]),
+                kv_cache_manager=cache,
+                request_ids=[request_id],
+                prompt_lens=[len(ids)],
+                max_num_requests=1,
+                max_num_tokens=len(ids),
+            )
+            metadata.prepare()
+            return model.forward(input_ids=ids[start:end],
+                                 position_ids=positions[None, start:end],
+                                 attn_metadata=metadata,
+                                 image_token_mask=image_mask[start:end],
+                                 return_context_logits=True)
+
+        full = forward(0, 0, len(ids))
+        for request_id, prefix in enumerate((32, 34, 54), start=1):
+            forward(request_id, 0, prefix)
+            actual = forward(request_id, prefix, len(ids))
+            torch.testing.assert_close(actual,
+                                       full[prefix:],
+                                       rtol=0.01,
+                                       atol=0.01)
+
+    def test_prefill_after_cached_image(self) -> None:
+        image_token = 6
+        ids = [1, image_token, image_token, 2, image_token, image_token, 3]
+        processor = Gemma3InputProcessor.__new__(Gemma3InputProcessor)
+        processor._config = Gemma3Config(image_token_index=image_token)
+        processor._tokenizer = Mock(vocab_size=8)
+        processor._processor = object()
+        features = torch.arange(8, dtype=torch.float32,
+                                device="cuda").reshape(4, 2)
+        data = {"image": {"pixel_values": torch.empty(2, 3, 1, 1)}}
+        maybe_compute_mm_embed_cumsum(ids, {"multimodal_data": data}, processor)
+        runtime = MultimodalRuntimeData(3, len(ids),
+                                        data["multimodal_embed_mask_cumsum"])
+        model = Mock(image_token_ids=torch.tensor([image_token], device="cuda"))
+        model._get_image_features.return_value = features
+        embed = torch.nn.Embedding(8, 2, device="cuda")
+        model.llm.model.embed_tokens = embed
+        input_ids = torch.tensor(ids[3:], device="cuda")
+        Gemma3VLM.forward(model,
+                          Mock(num_contexts=1, num_generations=0),
+                          input_ids,
+                          multimodal_params=[
+                              MultimodalParams(multimodal_data=data,
+                                               multimodal_runtime=runtime)
+                          ])
+        args = model.llm.forward.call_args.kwargs
+        expected = embed(input_ids)
+        expected[1:3] = features[2:]
+        torch.testing.assert_close(args["inputs_embeds"],
+                                   expected,
+                                   rtol=0,
+                                   atol=0)
+        torch.testing.assert_close(args["image_token_mask"],
+                                   input_ids == image_token)
+        self.assertTrue(data["mm_bidirectional_blocks"])
+
     def test_gemma3_attention_mask(self):
         # Check the real routing boundary before constructing this test's model.
         self.assertEqual(_MIN_COMPACT_IMAGE_MASK_EFFECTIVE_TOKENS, 8192)
         for lengths, expected in (([], False), ([0], False), ([8191], False),
                                   ([8192], True), ([8192, 1], False)):
-            self.assertEqual(_use_compact_image_mask_for_lengths(lengths),
-                             expected)
+            self.assertEqual(
+                _use_compact_image_mask_for_lengths(lengths,
+                                                    [0] * len(lengths)),
+                expected)
+        self.assertTrue(_use_compact_image_mask_for_lengths([4096], [120000]))
         config_dict = deepcopy(GEMMA3_1B_CONFIG)
         gemma3_config = Gemma3TextConfig.from_dict(config_dict)
 
@@ -468,7 +586,7 @@ class TestGemma3(unittest.TestCase):
         # needed for generating mask.
         context_sequence_lengths = [3, 2, 1]
         sequence_lengths = context_sequence_lengths + [1, 1]
-        past_seen_tokens = [0, 0, 0, 2, 1]
+        past_seen_tokens = [2, 0, 0, 2, 1]
         request_ids = list(range(len(sequence_lengths)))
         token_nums = (torch.tensor(past_seen_tokens) +
                       torch.tensor(sequence_lengths)).tolist()
@@ -511,7 +629,8 @@ class TestGemma3(unittest.TestCase):
             image_token_mask=image_token_mask, attn_metadata=attn_metadata)
         # Causal mask for context request 1.
         ctx_request_1_mask = torch.tensor(
-            [[True, True, False], [True, True, False], [True, True, True]],
+            [[True, True, True, True, False], [True, True, True, True, False],
+             [True, True, True, True, True]],
             device=device)
         # Causal mask for context request 2.
         ctx_request_2_mask = torch.tensor([[True, True], [True, True]],
@@ -539,15 +658,19 @@ class TestGemma3(unittest.TestCase):
                            image_token_mask=image_token_mask)
         bounds = packed.call_args.kwargs
         offset = 0
-        for length in context_sequence_lengths:
+        for length, prefix_len in zip(context_sequence_lengths,
+                                      past_seen_tokens[:3],
+                                      strict=True):
             rows = slice(offset, offset + length)
-            keys = torch.arange(length, device=device)[None, :]
+            keys = torch.arange(prefix_len + length, device=device)[None, :]
             ends = bounds["variable_window_token_ends"][rows, None]
             for kind, window in (("local", 2), ("global", None)):
                 starts = bounds[f"{kind}_variable_window_token_starts"][rows,
                                                                         None]
-                expected = gemma3.get_context_mask(image_token_mask[rows],
-                                                   window)
+                prefix = image_token_mask.new_zeros(prefix_len)
+                expected = gemma3.get_context_mask(
+                    torch.cat((prefix, image_token_mask[rows])),
+                    window)[prefix_len:]
                 torch.testing.assert_close((keys >= starts) & (keys <= ends),
                                            expected)
             offset += length
