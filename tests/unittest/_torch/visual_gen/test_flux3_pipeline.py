@@ -842,6 +842,20 @@ def test_index_padding_is_np_pad():
             np.testing.assert_array_equal(gathered.numpy(), np.pad(image, pads, mode=mode))
 
 
+@pytest.mark.cpu_only
+def test_warmup_compiles_the_png_decoder_first(monkeypatch):
+    """The first edit with a PNG reference must not JIT-compile the GPU decoder."""
+    pipeline = bare_pipeline()
+    calls = []
+    monkeypatch.setattr(pipeline_flux3.png_decode, "warmup", lambda device: calls.append(device))
+    monkeypatch.setattr(BasePipeline, "warmup", lambda self: calls.append("base"), raising=True)
+    monkeypatch.setattr(
+        pipeline_flux3.prims_ts, "autotune_context", lambda *a, **k: contextlib.nullcontext()
+    )
+    pipeline.warmup()
+    assert calls == [pipeline.device, "base"]
+
+
 # =============================================================================
 # Scheduler and text encoder
 # =============================================================================

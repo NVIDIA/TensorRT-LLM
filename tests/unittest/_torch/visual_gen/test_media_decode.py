@@ -487,3 +487,50 @@ class TestPngDecode:
         buffer = BytesIO()
         Image.fromarray(pixels).save(buffer, format="PNG", compress_level=6)
         return buffer.getvalue()
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+    def test_warmup_compiles_every_kernel_a_request_uses(self, monkeypatch):
+        """After warmup, decoding any in-scope size compiles nothing."""
+        from triton.runtime.jit import JITFunction
+
+        png_decode.warmup("cuda")
+        compiled = []
+        original = JITFunction.run
+
+        def run(self, *args, **kwargs):
+            before = _compiled_count(self)
+            out = original(self, *args, **kwargs)
+            if _compiled_count(self) != before:
+                compiled.append(self.fn.__name__)
+            return out
+
+        monkeypatch.setattr(JITFunction, "run", run)
+        for shape in ((16, 16), (999, 333), (2049, 40), (4096, 17)):
+            pixels = self._RNG.integers(0, 256, (*shape, 3), dtype=np.uint8)
+            data = self._pillow_png(pixels)
+            decoded = png_decode.decode_png_rgb8_to_device(data, "cuda")
+            np.testing.assert_array_equal(decoded.cpu().numpy(), _pil_rgb(data))
+        assert compiled == []
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+    def test_warmup_failure_turns_the_gpu_decode_off(self, monkeypatch):
+        """A kernel that cannot compile must not fail requests: decode returns None
+        (PIL) for the rest of the process."""
+        monkeypatch.setattr(png_decode, "_enabled", True)
+
+        def broken(*args, **kwargs):
+            raise png_decode.TritonError("PTX assembly failed")
+
+        monkeypatch.setattr(png_decode, "unfilter_rgb8_on_device", broken)
+        png_decode.warmup("cuda")
+        assert png_decode._enabled is False
+        data = self._pillow_png(self._PIXELS)
+        assert png_decode.decode_png_rgb8_to_device(data, "cuda") is None
+
+
+def _compiled_count(kernel) -> int:
+    """Number of compiled variants a Triton JITFunction holds (across Triton versions)."""
+    caches = getattr(kernel, "device_caches", None)
+    if caches is not None:
+        return sum(len(entry[0]) for entry in caches.values())
+    return sum(len(cache) for cache in kernel.cache.values())

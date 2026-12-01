@@ -43,12 +43,15 @@ import torch
 from torch import Tensor
 
 from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm.logger import logger
 
 try:
     import triton
     import triton.language as tl
+    from triton.errors import TritonError
 except ImportError:  # pragma: no cover
     triton = None
+    TritonError = None
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _ALLOWED_CHUNKS = frozenset(
@@ -343,7 +346,7 @@ def unfilter_rgb8_on_device(raw_dev: Tensor, width: int, height: int) -> Tensor:
 def decode_png_rgb8_to_device(data, device) -> Optional[Tensor]:
     """[H, W, 3] uint8 pixels on `device` (bitwise PIL's), or None to use PIL."""
     device = torch.device(device)
-    if triton is None or device.type != "cuda":
+    if triton is None or not _enabled or device.type != "cuda":
         return None
     if not isinstance(data, (bytes, bytearray, memoryview)):
         return None
@@ -363,22 +366,35 @@ def decode_png_rgb8_to_device(data, device) -> Optional[Tensor]:
         return unfilter_rgb8_on_device(raw_dev, width, height)
 
 
+# Cleared when warmup cannot compile or run the kernels: every decode then returns None (PIL).
+_enabled = True
+
+
 def warmup(device) -> None:
     """Compile the kernels outside any timed request.
 
-    One compile per lane block covers all sizes (shape arguments are not specialized).
+    One compile per lane block covers all sizes (shape arguments are not specialized). A
+    Triton error here (the kernels cannot be compiled or launched on this platform) turns the
+    GPU decode off for the process, so callers take PIL; CUDA errors propagate.
     """
+    global _enabled
     device = torch.device(device)
-    if triton is None or device.type != "cuda":
+    if triton is None or not _enabled or device.type != "cuda":
         return
     rng = np.random.default_rng(0)
-    for h in _LANE_BLOCKS:
-        w = 16
-        rows = [
-            bytes([r % 5]) + rng.integers(0, 256, 3 * w, dtype=np.uint8).tobytes() for r in range(h)
-        ]
-        raw = torch.frombuffer(bytearray(b"".join(rows)), dtype=torch.uint8).to(device)
-        with torch.cuda.device(device):
-            unfilter_rgb8_on_device(raw, w, h)
+    try:
+        for h in _LANE_BLOCKS:
+            w = 16
+            rows = [
+                bytes([r % 5]) + rng.integers(0, 256, 3 * w, dtype=np.uint8).tobytes()
+                for r in range(h)
+            ]
+            raw = torch.frombuffer(bytearray(b"".join(rows)), dtype=torch.uint8).to(device)
+            with torch.cuda.device(device):
+                unfilter_rgb8_on_device(raw, w, h)
+        torch.cuda.synchronize(device)
+    except TritonError as e:
+        _enabled = False
+        logger.warning(f"GPU PNG decode disabled, using PIL: warmup failed with {e!r}")
+        return
     _libdeflate()
-    torch.cuda.synchronize(device)

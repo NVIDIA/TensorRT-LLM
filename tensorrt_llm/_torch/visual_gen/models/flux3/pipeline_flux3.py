@@ -701,6 +701,8 @@ class Flux3Pipeline(BasePipeline):
     # -------------------------------------------------------------------------
 
     def warmup(self) -> None:
+        # PNG references decode on the GPU; compile its kernels now, not in the first edit.
+        png_decode.warmup(self.device)
         self._warmup_reference_keys = set()
         super().warmup()
         self._warmed_up_shapes |= self._warmup_reference_keys
