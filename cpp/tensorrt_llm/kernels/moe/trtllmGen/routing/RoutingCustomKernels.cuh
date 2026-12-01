@@ -38,7 +38,8 @@ namespace moe::dev::routing
 namespace routingCustom
 {
 
-#if (defined(TRTLLM_ROUTING_CUSTOM_BLOCK_GROUP) + defined(TRTLLM_ROUTING_CUSTOM_CLUSTER_SMALL)                         \
+#if (defined(TRTLLM_ROUTING_CUSTOM_BLOCK) + defined(TRTLLM_ROUTING_CUSTOM_COOP_BLOCK)                                  \
+    + defined(TRTLLM_ROUTING_CUSTOM_DYN_BLOCK) + defined(TRTLLM_ROUTING_CUSTOM_CLUSTER_SMALL)                          \
     + defined(TRTLLM_ROUTING_CUSTOM_CLUSTER_LARGE) + defined(TRTLLM_ROUTING_CUSTOM_ENTRY)                              \
     + defined(TRTLLM_ROUTING_CUSTOM_SMALL_TOKEN))                                                                      \
     != 1
@@ -417,14 +418,14 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
 #endif
 }
 
-#if defined(TRTLLM_ROUTING_CUSTOM_BLOCK_GROUP)
+#if defined(TRTLLM_ROUTING_CUSTOM_BLOCK)
 void launchBlockKernel(Data const& data, uint32_t numThreadsHist, void* stream)
 {
     LAUNCH_ROUTING_CUSTOM(data, false, routingIndicesBlockKernel, 1, numThreadsHist,
         /*smemSize=*/0, // No dynamic smem
         stream);
 }
-#endif // defined(TRTLLM_ROUTING_CUSTOM_BLOCK_GROUP)
+#endif // defined(TRTLLM_ROUTING_CUSTOM_BLOCK)
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 //
@@ -818,14 +819,14 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
     }
 }
 
-#if defined(TRTLLM_ROUTING_CUSTOM_BLOCK_GROUP)
+#if defined(TRTLLM_ROUTING_CUSTOM_COOP_BLOCK)
 void launchCoopBlockKernel(Data const& data, uint32_t numThreadsHist, void* stream)
 {
-    LAUNCH_ROUTING_CUSTOM(data, false, routingIndicesCoopBlockKernel, 1, numThreadsHist,
+    LAUNCH_ROUTING_CUSTOM_WITH_TRAITS(data, false, routingIndicesCoopBlockKernel, 1, numThreadsHist,
         /*smemSize=*/0, // No dynamic smem
-        stream);
+        stream, CoopBlockPolicyTraits);
 }
-#endif // defined(TRTLLM_ROUTING_CUSTOM_BLOCK_GROUP)
+#endif // defined(TRTLLM_ROUTING_CUSTOM_COOP_BLOCK)
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 //
@@ -1136,7 +1137,7 @@ __global__ void __launch_bounds__(1024) routingIndicesDynBlockKernel(KernelParam
 #endif
 }
 
-#if defined(TRTLLM_ROUTING_CUSTOM_BLOCK_GROUP)
+#if defined(TRTLLM_ROUTING_CUSTOM_DYN_BLOCK)
 void launchDynBlockKernel(Data const& data, uint32_t numThreadsHist, void* stream)
 {
     int32_t const maxExperts = queryDispatchedMaxExperts(data);
@@ -1145,9 +1146,10 @@ void launchDynBlockKernel(Data const& data, uint32_t numThreadsHist, void* strea
         = numSlots + numSlots * 2 + 128 + 2 * (maxExperts / WarpSize) * static_cast<int>(sizeof(int32_t));
     int const threads = std::min(std::max(data.mNumTokens * static_cast<int>(WarpSize), maxExperts), 1024);
 
-    LAUNCH_ROUTING_CUSTOM(data, false, routingIndicesDynBlockKernel, 1, threads, smemSize, stream);
+    LAUNCH_ROUTING_CUSTOM_WITH_TRAITS(
+        data, false, routingIndicesDynBlockKernel, 1, threads, smemSize, stream, DynBlockPolicyTraits);
 }
-#endif // defined(TRTLLM_ROUTING_CUSTOM_BLOCK_GROUP)
+#endif // defined(TRTLLM_ROUTING_CUSTOM_DYN_BLOCK)
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 //
@@ -1499,15 +1501,6 @@ static constexpr int ClusterBlockDim512 = NumExperts512Experts;
 static constexpr int ClusterBlockDim1024 = NumThreads;
 static constexpr int MaxNumTokensClusterScores256 = NumBlocksPerCluster * (ClusterBlockDim256 / WarpSize);
 static constexpr int MaxNumTokensClusterScores512 = NumBlocksPerCluster * (ClusterBlockDim512 / WarpSize);
-
-template <typename TierT, typename TierListT>
-struct PrependTier;
-
-template <typename TierT, typename... Tiers>
-struct PrependTier<TierT, TierList<Tiers...>>
-{
-    using type = TierList<TierT, Tiers...>;
-};
 
 template <int ClusterBlockDim, typename TierListT>
 struct FilterClusterTiers;
