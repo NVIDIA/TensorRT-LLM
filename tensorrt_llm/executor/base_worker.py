@@ -1927,7 +1927,7 @@ def _send_rsp(
         _send_rsp_to_postproc(worker, response, None)
 
     if worker._rank_failure_requests is not None:
-        worker._rank_failure_requests.stop_tracking(response.client_id)
+        worker._rank_failure_requests.record_sent(response)
     # Eliminate the finished GenerationRequest instances timely, which may
     # take considerable memory.
     if is_llm_response(response):

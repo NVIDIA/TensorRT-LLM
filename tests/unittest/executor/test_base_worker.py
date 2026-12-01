@@ -16,8 +16,10 @@ from unittest.mock import MagicMock, Mock, patch
 import pytest
 import torch
 
-from tensorrt_llm._torch.pyexecutor.llm_request import (LlmRequest, LlmResponse,
-                                                        LlmResult, PyResult)
+from tensorrt_llm._torch.pyexecutor.llm_request import (LlmRequest,
+                                                        LlmRequestState,
+                                                        LlmResponse, LlmResult,
+                                                        PyResult)
 from tensorrt_llm._utils import mpi_comm, mpi_rank, mpi_world_size
 from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
@@ -1091,6 +1093,8 @@ def _ipc_worker(monkeypatch, fault_tolerance=True):
 
 def _submit(worker, client_id, multimodal_params=None):
     request = SimpleNamespace(id=client_id,
+                              streaming=False,
+                              sampling_params=SamplingParams(),
                               multimodal_params=multimodal_params,
                               disaggregated_params=None)
     worker.submit(request)
@@ -1175,6 +1179,105 @@ def test_worker_reenqueues_multimodal_input(monkeypatch):
     assert enqueued == [(params, multimodal_input)] * 2
     assert _sent(worker) == {}
     assert worker.outstanding_requests() == {102: 7}
+
+
+def _engine_request(client_id, prompt, max_tokens):
+    return LlmRequest(request_id=100,
+                      client_id=client_id,
+                      max_new_tokens=max_tokens,
+                      input_tokens=prompt,
+                      sampling_config=SamplingParams()._get_sampling_config(),
+                      is_streaming=True,
+                      exclude_input_from_output=True)
+
+
+def _stream(request, tokens, final=False):
+    """Return the responses of ``request`` streaming ``tokens``; the last one ends it if ``final``."""
+    request.state = LlmRequestState.GENERATION_IN_PROGRESS
+    responses = []
+    for index, token in enumerate(tokens):
+        request.add_new_token(token, 0)
+        if final and index == len(tokens) - 1:
+            request.finish_by_reason(FinishReason.LENGTH)
+        responses.append(request.create_response())
+    return responses
+
+
+def _streaming_request(client_id, **sampling):
+    request = GenerationRequest(prompt_token_ids=[10, 11, 12],
+                                sampling_params=SamplingParams(**sampling),
+                                streaming=True)
+    request.set_id(client_id)
+    return request
+
+
+@pytest.mark.cpu_only
+def test_worker_continues_streamed_request_after_rank_failure(monkeypatch):
+    """Check that a streamed request a rank failure ended continues after the tokens its client has.
+
+    The continuation's prompt is the prompt plus the tokens sent, it generates the tokens left, and
+    its client receives the same tokens as without the failure. It is resubmitted once.
+    """
+    worker, helper = _ipc_worker(monkeypatch)
+    request = _streaming_request(7, max_tokens=8, min_tokens=4)
+    worker.submit(request)
+    sent = _stream(_engine_request(7, [10, 11, 12], 8), [20, 21, 22])
+    for response in sent:
+        helper.handle_for_ipc_batched([response])
+    helper.handle_for_ipc_batched([_ended_by_rank_failure(7)])
+    continuation, = worker._enqueue_request.call_args.args
+    params = continuation.sampling_params
+    assert continuation.id == 7
+    assert continuation.prompt_token_ids == [10, 11, 12, 20, 21, 22]
+    assert (params.max_tokens, params.min_tokens) == (5, 1)
+    assert request.prompt_token_ids == [10, 11, 12]
+    assert (request.sampling_params.max_tokens,
+            request.sampling_params.min_tokens) == (8, 4)
+    # The client has the sampling params since the first output.
+    assert _sent(worker) == {
+        7: [("output", "sampling params"), ("output", None), ("output", None)]
+    }
+    assert worker.outstanding_requests() == {101: 7}
+
+    result = GenerationResult(request)
+    rest = _stream(_engine_request(7, continuation.prompt_token_ids,
+                                   params.max_tokens), [23, 24, 25, 26, 27],
+                   final=True)
+    for response in [*sent, *rest]:
+        result._handle_response(response)
+    assert result.finished
+    assert result.outputs[0].token_ids == [20, 21, 22, 23, 24, 25, 26, 27]
+
+    helper.handle_for_ipc_batched([_ended_by_rank_failure(7)])
+    assert _sent(worker)[7][-1] == ("error", RankFailureError)
+    assert worker._enqueue_request.call_count == 2
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("case", ["two_sequences", "logits", "not_streaming"])
+def test_worker_fails_request_it_cannot_continue(monkeypatch, case):
+    """Check that a request a continuation cannot finish gets its RankFailureError after output."""
+    worker, helper = _ipc_worker(monkeypatch)
+    sampling = {
+        "two_sequences": {
+            "n": 2,
+            "temperature": 1.0
+        },
+        "logits": {
+            "return_generation_logits": True
+        },
+        "not_streaming": {},
+    }[case]
+    request = _streaming_request(7, max_tokens=8, **sampling)
+    request.streaming = case != "not_streaming"
+    worker.submit(request)
+    helper.handle_for_ipc_batched(
+        _stream(_engine_request(7, [10, 11, 12], 8), [20]))
+    helper.handle_for_ipc_batched([_ended_by_rank_failure(7)])
+    assert worker._enqueue_request.call_count == 1
+    assert _sent(worker) == {
+        7: [("output", "sampling params"), ("error", RankFailureError)]
+    }
 
 
 @pytest.mark.cpu_only
