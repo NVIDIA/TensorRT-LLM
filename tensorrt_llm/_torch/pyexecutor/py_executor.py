@@ -121,6 +121,7 @@ from .cuda_graph_runner import ADPShapeAgreement, CUDAGraphRunner
 from .disagg_adapter import PyExecutorEffects, PyExecutorRequestRegistry
 from .dwdp import DwdpManager
 from .engine.model_setup import DYNAMO_RECOMPILE_LIMIT
+from .engine.multimodal import validate_mrope_positions
 from .error_classification import ErrorBudget
 from .executor_request_queue import (PREFIX_LOAD_COMPLETION_REQUEST_ID,
                                      ExecutorRequestQueue,
@@ -10119,6 +10120,13 @@ class PyExecutor:
         # handled batch-wide.
         mm_data = getattr(request, 'py_multimodal_data', None)
         if mm_data:
+            mrope_config = mm_data.get('mrope_config')
+            if mrope_config and model is not None:
+                text_config = model.model_config.pretrained_config.get_text_config(
+                )
+                validate_mrope_positions(
+                    request, mrope_config, text_config.max_position_embeddings,
+                    self.model_engine.original_max_total_draft_tokens)
             validate_mm = getattr(model, 'validate_multimodal_request_data',
                                   None)
             if validate_mm is not None:
