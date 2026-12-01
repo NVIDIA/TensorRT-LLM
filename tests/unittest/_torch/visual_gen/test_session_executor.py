@@ -1101,6 +1101,43 @@ def test_async_open_cancelled_during_preparation_releases_the_request(harness, m
             engine.executor = None
 
 
+def test_async_open_timed_out_right_before_the_event_loop_exits_releases_the_request(
+    harness, monkeypatch
+):
+    """The loop's shutdown cancels whatever is still pending on it; the request the
+    preparing thread finishes afterwards is still released."""
+    pipe = CountingPipeline(initial=False)
+    with harness(pipe) as h:
+        engine = VisualGen.__new__(VisualGen)
+        engine.executor = h.client
+        started, release = threading.Event(), threading.Event()
+        released = []
+        request = SimpleNamespace(refs_from_shm=lambda: released.append(True))
+
+        def prepare(prompt, params):
+            started.set()
+            assert release.wait(timeout=10)
+            return request
+
+        monkeypatch.setattr(engine, "_session_request", prepare)
+        try:
+
+            async def run():
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(engine.open_session_async("p"), timeout=0.2)
+                assert started.is_set()
+
+            # The loop's shutdown waits for the thread, which is let go after it.
+            timer = threading.Timer(0.5, release.set)
+            timer.start()
+            asyncio.run(run())
+            timer.join()
+            assert released == [True]
+            assert h.client._sessions == {} and pipe.opened == 0
+        finally:
+            engine.executor = None
+
+
 def test_generation_requests_queue_under_the_session_lock():
     """A session's retirement filters the queue under ``_sessions_lock``; a
     generation request enqueued meanwhile waits for it instead of landing in the

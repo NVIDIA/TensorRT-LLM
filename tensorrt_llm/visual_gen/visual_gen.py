@@ -16,8 +16,9 @@ import asyncio
 import itertools
 import secrets
 import sys
+import threading
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Union
+from typing import Any, AsyncIterator, Callable, Dict, List, Literal, Optional, Union
 
 from tensorrt_llm._torch.visual_gen import DiffusionRequest, DiffusionResponse
 from tensorrt_llm._torch.visual_gen.executor import (
@@ -50,18 +51,46 @@ from tensorrt_llm.llmapi.utils import set_api_status
 from tensorrt_llm.logger import logger
 
 
+class _SessionRequestPreparation:
+    """Builds a session request on a worker thread for a caller that may leave.
+
+    The thread cannot be stopped. A request it finishes after the caller
+    abandoned it is never sent, so its shared-memory payload is released: by
+    the thread when it finishes later, by ``abandon`` when it already has.
+    """
+
+    def __init__(self, build: Callable[[], DiffusionRequest]):
+        self._build = build
+        self._lock = threading.Lock()
+        self._request: Optional[DiffusionRequest] = None
+        self._abandoned = False
+
+    def run(self) -> DiffusionRequest:
+        request = self._build()
+        with self._lock:
+            if not self._abandoned:
+                self._request = request
+                return request
+        self._release(request)
+        return request
+
+    def abandon(self) -> None:
+        with self._lock:
+            self._abandoned = True
+            request, self._request = self._request, None
+        if request is not None:
+            self._release(request)
+
+    @staticmethod
+    def _release(request: DiffusionRequest) -> None:
+        try:
+            # Rebuilding the references from shared memory drops the producer's hold.
+            request.refs_from_shm()
+        except RuntimeError as e:
+            logger.warning(f"VisualGen: failed to release an unsent session request: {e}")
+
+
 @set_api_status("prototype")
-def _release_unsent_request(preparing: "asyncio.Future[DiffusionRequest]") -> None:
-    """Release the shared-memory payload of a prepared request nobody will send."""
-    if preparing.cancelled() or preparing.exception() is not None:
-        return
-    try:
-        # Rebuilding the references from shared memory drops the producer's hold.
-        preparing.result().refs_from_shm()
-    except RuntimeError as e:
-        logger.warning(f"VisualGen: failed to release an unsent session request: {e}")
-
-
 class VisualGenResult:
     """Future-like awaitable handle for a VisualGen request.
 
@@ -542,13 +571,11 @@ class VisualGen:
         """
         # Preparing the request validates the params and loads reference media
         # (network and file reads), so it runs off the caller's event loop.
-        preparing = asyncio.ensure_future(asyncio.to_thread(self._session_request, prompt, params))
+        preparation = _SessionRequestPreparation(lambda: self._session_request(prompt, params))
         try:
-            request = await asyncio.shield(preparing)
+            request = await asyncio.to_thread(preparation.run)
         except asyncio.CancelledError:
-            # The thread runs on; the request it produces was never queued, so
-            # its shared-memory payload is released here.
-            preparing.add_done_callback(_release_unsent_request)
+            preparation.abandon()
             raise
         channel = await self.executor.open_session_async(request)
         return VisualGenSession(self.executor, channel)
