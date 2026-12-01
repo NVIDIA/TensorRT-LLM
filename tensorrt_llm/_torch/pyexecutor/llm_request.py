@@ -1775,6 +1775,7 @@ def initialize_multimodal_encoder_request(
                 f"the effective startup maximum {max_num_tokens}")
 
     if has_full_embedding:
+        assert isinstance(mm_data, dict)
         cumsum = mm_data.get("multimodal_embed_mask_cumsum")
         embedding = mm_data["multimodal_embedding"]
         tensors = (embedding if isinstance(embedding,

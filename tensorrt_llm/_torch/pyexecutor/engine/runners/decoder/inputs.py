@@ -1808,9 +1808,9 @@ class DecoderInputPreparer:
             # embeddings) stays off the request, so chunked prefill does not retain
             # rows outside one forward and keeps the full payload for later chunks
             # and a restarted prefill. Legacy requests keep their generation payload.
-            if request.py_mm_encoder_state is None and not multimodal_params.multimodal_data.get(
-                "multimodal_embedding_is_chunk", False
-            ):
+            if request.py_mm_encoder_state is None and not (
+                multimodal_params.multimodal_data or {}
+            ).get("multimodal_embedding_is_chunk", False):
                 request.py_multimodal_data = multimodal_params.multimodal_data
             multimodal_params_list.append(multimodal_params)
 

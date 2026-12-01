@@ -15,9 +15,9 @@ from tensorrt_llm import MultimodalEncoder
 from tensorrt_llm._torch.pyexecutor.engine.multimodal import resolve_mm_encoder_token_budget
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm.inputs import default_multimodal_input_loader
-from tensorrt_llm.inputs.registry import create_input_processor
+from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor, create_input_processor
 from tensorrt_llm.llmapi import KvCacheConfig
-from tensorrt_llm.llmapi.llm import LLM, SamplingParams
+from tensorrt_llm.llmapi.llm import LLM, RequestOutput, SamplingParams
 
 _MODEL_DIR = llm_models_root() / "Qwen3" / "Qwen3-VL-2B-Instruct"
 _TEST_DATA = llm_models_root() / "multimodals" / "test_data"
@@ -62,6 +62,13 @@ def engines() -> Generator[tuple[LLM, LLM, MultimodalEncoder], None, None]:
         yield llm, chunked_llm, encoder
 
 
+def _generate(llm: LLM, inputs: dict, params: SamplingParams, **kwargs: str) -> RequestOutput:
+    """Generate for one prompt."""
+    output = llm.generate(inputs, params, **kwargs)
+    assert isinstance(output, RequestOutput)
+    return output
+
+
 def _load_inputs(llm: LLM, prompt: str, images: list[str]) -> dict:
     model_type = json.loads((Path(llm._hf_model_dir) / "config.json").read_text())["model_type"]
     (inputs,) = default_multimodal_input_loader(
@@ -81,6 +88,7 @@ def _attached_inputs(
 ) -> dict:
     """The raw request with the encoder's outputs attached in place of its images."""
     (output,) = encoder.generate([raw_inputs])
+    assert output.disaggregated_params is not None
     handles = output.disaggregated_params.multimodal_embedding_handles
     image_processor = AutoProcessor.from_pretrained(_MODEL_DIR).image_processor
     grids = image_processor(images=[Image.open(image) for image in images], return_tensors="pt")[
@@ -103,6 +111,7 @@ def _attached_inputs(
 def _old_attachment_bound_rows() -> int:
     """Rows the encoder-output budget held when attachments stayed resident whole."""
     processor = create_input_processor(str(_MODEL_DIR), AutoTokenizer.from_pretrained(_MODEL_DIR))
+    assert isinstance(processor, BaseMultimodalInputProcessor)
     atomic = max(processor.get_mm_max_tokens_per_item().values())
     return processor.get_max_mm_encoder_output_embeddings(
         resolve_mm_encoder_token_budget(_CHUNK_TOKENS, atomic)
@@ -129,10 +138,10 @@ def test_chunked_long_attachment_matches_raw_image(
         inputs = _attached_inputs(encoder, raw_inputs, media, "cpu")
         rows = inputs["multi_modal_embeddings"]["image"][0]["mm_embeddings"].shape[0]
         assert rows > 3 * _CHUNK_TOKENS
-        expected = llm.generate(raw_inputs, params)
-        assert llm.generate(inputs, params).outputs[0].token_ids == expected.outputs[0].token_ids
-        output = chunked_llm.generate(inputs, params)
-        chunked_expected = chunked_llm.generate(raw_inputs, params)
+        expected = _generate(llm, raw_inputs, params)
+        assert _generate(llm, inputs, params).outputs[0].token_ids == expected.outputs[0].token_ids
+        output = _generate(chunked_llm, inputs, params)
+        chunked_expected = _generate(chunked_llm, raw_inputs, params)
         assert output.outputs[0].token_ids == chunked_expected.outputs[0].token_ids
         image_positions = [
             position
@@ -158,8 +167,8 @@ def test_sequences_above_the_old_attachment_bound_are_served(
     num_sequences = 3
     assert num_sequences * rows > _old_attachment_bound_rows()
 
-    output = chunked_llm.generate(
-        inputs, SamplingParams(max_tokens=8, n=num_sequences, temperature=1.0, seed=0)
+    output = _generate(
+        chunked_llm, inputs, SamplingParams(max_tokens=8, n=num_sequences, temperature=1.0, seed=0)
     )
 
     assert len(output.outputs) == num_sequences
@@ -177,7 +186,7 @@ def test_chunked_attachment_without_item_scheduling(
     raw_inputs = _load_inputs(chunked_llm, "Describe the image in detail.", media)
     inputs = _attached_inputs(encoder, raw_inputs, media, "cpu")
     # Same chunk boundaries; the salt keeps blocks cached by earlier tests out.
-    expected = chunked_llm.generate(inputs, params, cache_salt="no-item-scheduler-reference")
+    expected = _generate(chunked_llm, inputs, params, cache_salt="no-item-scheduler-reference")
 
     with LLM(
         **_COMMON,
@@ -186,6 +195,6 @@ def test_chunked_attachment_without_item_scheduling(
         max_num_tokens=_CHUNK_TOKENS,
         disable_mm_encoder=True,
     ) as prefill_llm:
-        output = prefill_llm.generate(inputs, params)
+        output = _generate(prefill_llm, inputs, params)
 
     assert output.outputs[0].token_ids == expected.outputs[0].token_ids

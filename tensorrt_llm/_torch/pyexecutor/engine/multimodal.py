@@ -398,9 +398,9 @@ def slice_attached_embedding(
     devices, or when its rows do not fill the prompt's embedding slots,
     which the consumer then reports.
     """
-    embedding = (
-        multimodal_data.get("multimodal_embedding") if isinstance(multimodal_data, dict) else None
-    )
+    if not isinstance(multimodal_data, dict):
+        return multimodal_data
+    embedding = multimodal_data.get("multimodal_embedding")
     if embedding is None or runtime is None:
         return multimodal_data
     if any(multimodal_data.get(modality) is not None for modality in ("image", "video", "audio")):
