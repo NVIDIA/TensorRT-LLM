@@ -346,39 +346,12 @@ def moe_eplb_mode(config: "ModelConfig") -> Optional[str]:
 
     ``static``, ``online`` or ``per_layer_dynamic`` (see ``moe_load_balancer_mode``),
     or None when the engine creates no MoE load balancer. Which modes a target
-    implements is not a route's check: the resolver compares this mode with the
-    target's ``EPLB_MODES``.
+    implements is not a route's check: the target declares them with
+    ``@MoeLoadBalancer.supported`` (``_features``).
     """
     from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import moe_load_balancer_mode
 
     return moe_load_balancer_mode(config, config.mapping)
-
-
-def _check_eplb_mode(target: type, config: "ModelConfig") -> None:
-    """Raise ``NoTarget`` unless ``target`` implements the EPLB mode this deployment runs.
-
-    The loader creates the MoE load balancer around whichever class it builds
-    (``maybe_create_moe_load_balancer``). A target takes part only by
-    registering its MoE layers with it, so a target that does not would run an
-    EPLB deployment on fixed expert windows: no replicas under static EPLB and
-    no layer to update under online EPLB. A target lists the modes it
-    implements in the class attribute ``EPLB_MODES``; without it, none.
-    """
-    from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import MOE_LOAD_BALANCER_MODES
-
-    implemented = frozenset(getattr(target, "EPLB_MODES", ()))
-    unknown = implemented - MOE_LOAD_BALANCER_MODES
-    if unknown:
-        raise ValueError(
-            f"{target.__qualname__}.EPLB_MODES names {sorted(unknown)}; the EPLB modes are "
-            f"{sorted(MOE_LOAD_BALANCER_MODES)}"
-        )
-    eplb = moe_eplb_mode(config)
-    if eplb is not None and eplb not in implemented:
-        raise NoTarget(
-            f"{eplb} EPLB (moe_config.load_balancer at moe_ep_size={config.mapping.moe_ep_size}); "
-            f"{target.__name__} implements {', '.join(sorted(implemented)) or 'no EPLB mode'}"
-        )
 
 
 def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Optional[type]:
@@ -386,12 +359,12 @@ def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Opti
 
     Returns the target class, or None when ``llm_args.modeling_v2`` is ``off``.
     In ``auto``, a missing route or a route refusal falls back to the built-in
-    implementation. This includes a requested EPLB mode outside the target's
-    ``EPLB_MODES`` and an advanced functional feature that a step target of the
-    returned class does not declare (``_features``). For an architecture without
-    a built-in fallback, ``auto`` raises ``NoTarget``. In ``require``, these
-    refusals raise ``ValueError``. A ``@disable_v2_by_default`` target also falls
-    back when ``modeling_v2`` was left at its default.
+    implementation. This includes an advanced functional feature, such as an EPLB
+    mode, that a step target of the returned class does not declare
+    (``_features``). For an architecture without a built-in fallback, ``auto``
+    raises ``NoTarget``. In ``require``, these refusals raise ``ValueError``. A
+    ``@disable_v2_by_default`` target also falls back when ``modeling_v2`` was
+    left at its default.
     It raises ``ValueError`` in every mode when the deployment turns on a basic
     feature that a step target of the returned class declares it does not serve,
     and it warns when the target it builds does not declare an advanced perf
@@ -413,7 +386,6 @@ def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Opti
             raise NoTarget(f"no route for this architecture; routed architectures: {known}")
         target = route(config, llm_args, _device_compute_capability())
         if target is not None:
-            _check_eplb_mode(target, config)
             _refuse_unhonored_moe_tactics(config, target, arch)
             unserved = BasicFeature.gaps(target, config, llm_args)
             if unserved:

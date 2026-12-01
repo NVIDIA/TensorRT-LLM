@@ -204,6 +204,31 @@ class KvCacheBlockReuse(BasicFeature):
 
 
 @dataclass(frozen=True)
+class MoeLoadBalancer(AdvancedFunctionalFeature):
+    """Expert load balancing (EPLB) in the mode the engine runs it (``moe_eplb_mode``).
+
+    The loader creates the load balancer around whichever class it builds
+    (``maybe_create_moe_load_balancer``). A target takes part only by registering its MoE
+    layers with it, so one that does not would run an EPLB deployment on fixed expert
+    windows: no replicas under static EPLB and no layer to update under online EPLB.
+    """
+
+    #: ``static``, ``online`` or ``per_layer_dynamic``.
+    mode: str
+    moe_ep_size: int
+
+    @classmethod
+    def from_args(cls, model_config, llm_args) -> Optional["MoeLoadBalancer"]:
+        from ._router_index import moe_eplb_mode
+
+        mode = moe_eplb_mode(model_config)
+        return None if mode is None else cls(mode, model_config.mapping.moe_ep_size)
+
+    def __str__(self) -> str:
+        return f"{self.mode} EPLB (moe_config.load_balancer at moe_ep_size={self.moe_ep_size})"
+
+
+@dataclass(frozen=True)
 class PrefillCudaGraph(AdvancedPerfFeature):
     """A prefill CUDA graph (``prefill_cuda_graph_backend`` other than ``disabled``).
 

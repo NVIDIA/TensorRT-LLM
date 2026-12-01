@@ -71,13 +71,13 @@ before they are classified.
 | `ReturnRoutedExperts` | `enable_return_routed_experts` | planned | |
 | `GuidedDecoding` | `guided_decoding_backend` | planned | GLM-5.3-Flash mtp_fused refuses it in `route`. |
 | `ReturnGenerationLogits` | `gather_generation_logits` | planned | |
+| `MoeLoadBalancer` | `moe_config.load_balancer` (the EPLB mode the engine runs) | in code | DeepSeek R1 declares static EPLB; no other target declares a mode. A target that does not register its MoE layers with the load balancer runs on fixed expert windows. |
 
 ### Advanced perf features
 
 | Feature | Turned on by | Status | Today |
 |---|---|---|---|
 | `PrefillCudaGraph` | `prefill_cuda_graph_backend` | in code | Declared by GLM-5.2 sm103 tp8 and sm107 low_latency (all backends), Kimi K3 tp16 (breakable), MiniMax-M3 sm107 tp2 (breakable; decode left uncompiled), Qwen3.8-Flash-Next (breakable under attention TP; decode left uncompiled). MiniMax-M3 sm103 tp4/tp8 and sm107 tp4/tp8 raise at runtime under any prefill CUDA graph and need a refusal in `route`. |
-| `MoeLoadBalancer` | `moe_config.load_balancer` | planned | Qwen3.8-Flash-Next (with expert parallelism) and GLM-5.2 sm107 high_throughput refuse it because it would do nothing; a warning fits. |
 
 ### Kept in `route`
 
