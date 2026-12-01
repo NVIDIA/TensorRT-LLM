@@ -70,6 +70,7 @@ from transformers.video_processing_utils import BaseVideoProcessor
 from transformers.video_utils import VideoInput
 
 from ...inputs import (
+    BaseMultimodalDummyInputsBuilder,
     BaseMultimodalInputProcessor,
     ContentFormat,
     MultimodalPlaceholderMetadata,
@@ -215,9 +216,9 @@ class Gemma4UnifiedInputProcessor(Gemma4InputProcessor):
     def get_mm_max_tokens_per_item(
         self, max_num_encoder_tokens: int | None = None
     ) -> dict[str, int]:
-        if max_num_encoder_tokens is not None:
-            raise NotImplementedError
-        return {}
+        return BaseMultimodalDummyInputsBuilder.get_mm_max_tokens_per_item(
+            self, max_num_encoder_tokens
+        )
 
     def get_mm_item_metadata(
         self,

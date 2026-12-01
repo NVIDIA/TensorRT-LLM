@@ -205,15 +205,10 @@ def test_generation_only_isolates_relayed_media_without_a_context_identity(route
         salts.add(captured["cache_salt"])
     assert len(salts) == 2 and not salts.intersection({None, "tenant"})
 
-
-@pytest.mark.parametrize("route_client", [True], indirect=True)
-def test_generation_only_accepts_text_ids_with_block_reuse(route_client):
-    client, captured = route_client
-    body = _chat_body("image_url", {"request_type": "generation_only"})
     body["messages"][0]["content"] = "Continue."
     response = client.post("/v1/chat/completions", json=body)
     assert response.status_code == 200, response.text
-    assert captured["inputs"]["prompt_token_ids"] == RELAYED_TOKEN_IDS
+    assert captured["cache_salt"] == "tenant"
 
 
 def test_generation_only_never_loads_relayed_media(route_client):

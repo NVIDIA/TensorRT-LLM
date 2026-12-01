@@ -31,9 +31,7 @@ from tensorrt_llm._errors import ResourceError, UnsupportedError
 from tensorrt_llm._utils import (confidential_compute_enabled, get_sm_version,
                                  is_sm_100f, prefer_pinned,
                                  str_dtype_to_binding, torch_dtype_to_str)
-from tensorrt_llm.inputs.multimodal import (MultimodalParams,
-                                            get_multimodal_item_metadata)
-from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+from tensorrt_llm.inputs.multimodal import MultimodalParams
 
 # isort: off
 from tensorrt_llm.llmapi.llm_args import (
@@ -51,7 +49,6 @@ from tensorrt_llm.mapping import CpType, Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
 from tensorrt_llm.runtime.kv_cache_manager_v2 import ReusePolicy
-from tensorrt_llm.sampling_params import SamplingParams
 
 from ..attention.backends import get_sparse_attn_kv_cache_manager
 from ..attention.backends.interface import AttentionRuntimeFeatures
@@ -1941,7 +1938,7 @@ class KvCacheCreator:
             max_tokens_per_item = input_processor.get_mm_max_tokens_per_item(
                 max_num_encoder_tokens=encoder_max_num_tokens)
             token_cap, item_cap, counts = _mm_encoder_profile_capacity(
-                max_tokens_per_item or {}, encoder_max_num_tokens,
+                max_tokens_per_item, encoder_max_num_tokens,
                 self._model_engine.encoder_batch_size)
             if not counts:
                 return None
@@ -1961,30 +1958,6 @@ class KvCacheCreator:
             raise ValueError(
                 "get_dummy_mm_data() must return a multimodal_data "
                 "dictionary")
-        if "multi_modal_data" in mm_data:
-            _, extra = create_input_processor_with_hash(input_processor)(
-                mm_data, SamplingParams())
-            if not extra or extra.get("multimodal_input") is None:
-                raise ValueError(
-                    "Cannot locate multimodal profiling items in the expanded prompt"
-                )
-            mm_data = extra["multimodal_data"]
-            metadata = get_multimodal_item_metadata(mm_data)
-            expected_refs = tuple((modality, i)
-                                  for modality, count in counts.items()
-                                  for i in range(count))
-            if (metadata is None or metadata.item_refs != expected_refs
-                    or not metadata.output_embedding_lengths):
-                raise ValueError(
-                    "Multimodal profiling item counts do not match the workload"
-                )
-            if metadata.encoder_token_lengths is None:
-                raise ValueError(
-                    "Missing encoder_token_lengths for the profiling workload")
-            if sum(metadata.encoder_token_lengths) > encoder_max_num_tokens:
-                raise ValueError(
-                    "Multimodal profiling input exceeds the encoder token budget"
-                )
         return [MultimodalParams(multimodal_data=mm_data)], token_cap, item_cap
 
     def _encode_dummy_inputs(

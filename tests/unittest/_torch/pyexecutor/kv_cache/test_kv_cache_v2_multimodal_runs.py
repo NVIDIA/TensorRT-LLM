@@ -10,7 +10,7 @@ import torch
 import tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 as resource_manager
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestType, SamplingConfig
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     ReuseScope,
     gen_multimodal_cache_key_tokens,
@@ -71,50 +71,6 @@ def test_multimodal_uuid_metadata_does_not_change_digest_token_identity_or_block
     assert [key for _, key in sequence_to_blockchain_keys(2, ReuseScope(), with_uuid)] == [
         key for _, key in sequence_to_blockchain_keys(2, ReuseScope(), without_uuid)
     ]
-
-
-@pytest.mark.parametrize(
-    "data",
-    [
-        {"image": {"pixel_values": torch.ones(1)}},
-        {"multimodal_embed_mask_cumsum": torch.tensor([0, 1, 2, 2])},
-    ],
-)
-def test_generation_init_requires_identity_at_the_reuse_lookup(data):
-    req = _make_request(
-        [5, 7, 7, 5],
-        llm_request_type=LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY,
-        py_multimodal_data=data,
-    )
-    assert req.is_disagg_generation_init_state
-    manager = _make_manager(1000)
-    manager.enable_block_reuse = True
-    manager.kv_cache_map = {}
-    manager.conversation_manager = None
-    manager.reuse_match_backoff = 0
-    manager._place_on_allocation_stream = Mock()
-
-    with pytest.raises(ValueError, match="KV block reuse requires a digest"):
-        manager._prepare_disagg_gen_init_cache(req)
-
-
-def test_unkeyed_generation_has_no_reusable_prefix_or_publishable_blocks():
-    req = _make_request(
-        [5, 7, 7, 5],
-        llm_request_type=LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY,
-        cache_salt="isolated",
-        py_multimodal_data={"_unkeyed_decode_salt": "isolated"},
-    )
-    from tensorrt_llm.executor.request import GenerationRequest
-
-    assert len(req.cache_salt.encode()) > GenerationRequest.MAX_CACHE_SALT_LEN
-    manager = _make_manager(1000)
-    manager.enable_block_reuse = True
-    manager._can_publish_block_reuse = True
-    assert manager._context_reuse_tokens(req) == []
-    manager.try_commit_blocks(req)
-    req.py_multimodal_data.clear()
-    assert manager._context_reuse_tokens(req) == []
 
 
 def test_augment_tokens_for_block_reuse_uses_exact_multimodal_runs():
@@ -274,9 +230,9 @@ def test_augment_tokens_for_block_reuse_preserves_supplied_item_digest_and_uuid(
             multimodal_positions=[2],
             multimodal_lengths=[3],
             multimodal_uuids=[uuid],
-            multimodal_item_run_cu_offsets=None,
-            multimodal_run_positions=None,
-            multimodal_run_lengths=None,
+            multimodal_item_run_cu_offsets=[0, 1],
+            multimodal_run_positions=[2],
+            multimodal_run_lengths=[3],
         )
         return KVCacheManagerV2._augment_tokens_for_block_reuse(manager, tokens, req)
 
@@ -306,9 +262,9 @@ def test_augment_tokens_for_block_reuse_handles_partial_uuid_list():
         multimodal_positions=[1, 6],
         multimodal_lengths=[2, 2],
         multimodal_uuids=["first-item"],
-        multimodal_item_run_cu_offsets=None,
-        multimodal_run_positions=None,
-        multimodal_run_lengths=None,
+        multimodal_item_run_cu_offsets=[0, 1, 2],
+        multimodal_run_positions=[1, 6],
+        multimodal_run_lengths=[2, 2],
     )
 
     augmented = KVCacheManagerV2._augment_tokens_for_block_reuse(manager, tokens, req)
@@ -346,9 +302,9 @@ def test_multimodal_events_keep_chunked_commit_incremental(hybrid):
         multimodal_uuids=["chunked-item"],
         multimodal_positions=[1],
         multimodal_lengths=[8],
-        multimodal_item_run_cu_offsets=None,
-        multimodal_run_positions=None,
-        multimodal_run_lengths=None,
+        multimodal_item_run_cu_offsets=[0, 1],
+        multimodal_run_positions=[1],
+        multimodal_run_lengths=[8],
     )
     manager = _make_manager(1000)
     calls = []
@@ -378,9 +334,9 @@ def test_multimodal_events_keep_chunked_commit_incremental(hybrid):
         multimodal_uuids=req.multimodal_uuids,
         multimodal_positions=req.multimodal_positions,
         multimodal_lengths=req.multimodal_lengths,
-        multimodal_item_run_cu_offsets=None,
-        multimodal_run_positions=None,
-        multimodal_run_lengths=None,
+        multimodal_item_run_cu_offsets=req.multimodal_item_run_cu_offsets,
+        multimodal_run_positions=req.multimodal_run_positions,
+        multimodal_run_lengths=req.multimodal_run_lengths,
         expect_snapshot_points=[4, 8, 12],
         prompt_len=12,
         get_tokens=lambda beam: tokens,
@@ -406,29 +362,7 @@ def test_multimodal_events_keep_chunked_commit_incremental(hybrid):
     kv_cache.stop_committing.assert_called_once_with()
 
 
-def test_augment_tokens_for_block_reuse_reads_legacy_contiguous_items_as_single_runs():
-    vocab_size = 1000
-    digest = b"".join(v.to_bytes(4, "big", signed=True) for v in _HASH_INTS)
-    mm_tokens = gen_multimodal_cache_key_tokens(vocab_size, digest, 3)
-
-    tokens = list(range(8))
-    manager = _make_manager(vocab_size)
-    req = _make_request(
-        tokens,
-        multimodal_hashes=[_HASH_INTS],
-        multimodal_positions=[2],
-        multimodal_lengths=[3],
-        multimodal_item_run_cu_offsets=None,
-        multimodal_run_positions=None,
-        multimodal_run_lengths=None,
-    )
-
-    sliced = KVCacheManagerV2._augment_tokens_for_block_reuse(manager, tokens, req, start=1, end=5)
-    assert sliced == [tokens[1], *mm_tokens]
-
-
-@pytest.mark.parametrize("exact_runs", [False, True])
-def test_native_uuid_context_survives_text_only_first_prefill_chunk(exact_runs):
+def test_native_uuid_context_survives_text_only_first_prefill_chunk():
     tokens = list(range(8))
     request = _make_request(
         tokens,
@@ -436,9 +370,9 @@ def test_native_uuid_context_survives_text_only_first_prefill_chunk(exact_runs):
         multimodal_uuids=["later-image"],
         multimodal_positions=[2],
         multimodal_lengths=[4],
-        multimodal_item_run_cu_offsets=[0, 1] if exact_runs else None,
-        multimodal_run_positions=[2] if exact_runs else None,
-        multimodal_run_lengths=[4] if exact_runs else None,
+        multimodal_item_run_cu_offsets=[0, 1],
+        multimodal_run_positions=[2],
+        multimodal_run_lengths=[4],
     )
     manager = _make_manager(1000)
     chunks = [

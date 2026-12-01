@@ -162,8 +162,6 @@ def _prepared_decode_from_request(request: Any, llm: Any) -> PreprocessedInputs 
             )
         ):
             raise ValueError("prepared multimodal runs exceed the prompt")
-        if len(mm_input.multimodal_hashes) != len(request.media):
-            raise ValueError("prepared decode requires one multimodal identity per media item")
         if mm_input.multimodal_item_run_cu_offsets is None:
             mm_input = None
 

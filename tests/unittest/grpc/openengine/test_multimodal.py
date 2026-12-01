@@ -43,7 +43,7 @@ from tensorrt_llm.grpc.openengine.errors import UnsupportedFeatureError  # noqa:
 from tensorrt_llm.grpc.openengine.servicer import OpenEngineInferenceServicer  # noqa: E402
 from tensorrt_llm.inputs import media_io  # noqa: E402
 from tensorrt_llm.inputs.media_io import MediaFetchError  # noqa: E402
-from tensorrt_llm.inputs.multimodal import MultimodalInput, MultimodalParams  # noqa: E402
+from tensorrt_llm.inputs.multimodal import MultimodalParams  # noqa: E402
 from tensorrt_llm.inputs.multimodal_data import AudioData, VideoData  # noqa: E402
 from tensorrt_llm.inputs.registry import (  # noqa: E402
     MULTIMODAL_PLACEHOLDER_REGISTRY,
@@ -433,10 +433,7 @@ def test_media_capability_rejects_a_registered_non_callable_processor(monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("has_identity", [True, False])
-async def test_decode_uses_context_prompt_without_loading_media(
-    image_llm, monkeypatch, has_identity
-):
+async def test_decode_uses_context_prompt_without_loading_media(image_llm, monkeypatch):
     from tensorrt_llm.grpc.openengine.preparation import (
         _DECODE_PREPARATION_KEY,
         _decode_preparation,
@@ -449,9 +446,7 @@ async def test_decode_uses_context_prompt_without_loading_media(
         model="image-model", request_id="decode", prompt="<image_1>"
     )
     request.media.add(modality=generation_pb2.MODALITY_IMAGE, url="https://example.invalid/expired")
-    identity = MultimodalInput.from_components([[1] * 8], [0], [1], None, [0, 1], [0], [1])
-    expected_identity = identity if has_identity else None
-    prepared = PreprocessedInputs([1, 2, 3], MultimodalParams(expected_identity))
+    prepared = PreprocessedInputs([1, 2, 3], MultimodalParams())
     payload = _decode_preparation(request, llm, {}, prepared)
     request.kv.session.session_id = "42"
     request.kv.session.attributes_struct.update(
@@ -468,7 +463,7 @@ async def test_decode_uses_context_prompt_without_loading_media(
     assert responses[-1].HasField("finished")
     restored = llm.generate_kwargs["inputs"]
     assert restored.prompt_token_ids == prepared.prompt_token_ids
-    assert restored.multimodal_params.multimodal_input == expected_identity
+    assert restored.multimodal_params.multimodal_input is None
 
 
 @pytest.mark.asyncio

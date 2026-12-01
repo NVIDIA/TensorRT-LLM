@@ -963,13 +963,16 @@ class BaseMultimodalInputProcessor(ABC):
 class BaseMultimodalDummyInputsBuilder(ABC):
     """Build deterministic multimodal data for KV-cache profiling.
 
-    The profiler selects a modality and passes its item count to
-    :meth:`get_dummy_mm_data`. Raw dummy prompts use the same input preparation
-    as requests. Processors can provide sizes directly and build encoder tensors.
+    Concrete processors report per-modality item sizes through
+    :meth:`get_mm_max_tokens_per_item` and directly implement
+    :meth:`get_dummy_mm_data`. The profiler owns modality selection and passes
+    the selected per-modality item counts to the processor.
 
     Token unit is **encoder attention** (pre-merger), matching
     ``encoder_max_num_tokens`` and ``AttentionMetadata.max_num_tokens``.
 
+    Note: a concrete multimodal processor inherits both this builder and
+    ``BaseMultimodalInputProcessor`` (the prompt-side token-counting path).
     """
 
     @property
@@ -990,7 +993,7 @@ class BaseMultimodalDummyInputsBuilder(ABC):
     def get_mm_max_tokens_per_item(
         self,
         max_num_encoder_tokens: Optional[int] = None,
-    ) -> Optional[Dict[str, int]]:
+    ) -> Dict[str, int]:
         """Return the largest legal item size for every encoder modality.
 
         ``max_num_encoder_tokens=None`` asks for bounded startup maxima used to
@@ -998,45 +1001,13 @@ class BaseMultimodalDummyInputsBuilder(ABC):
         item of each modality under that encoder-token budget; the profiler
         uses those values to select its workload.
 
-        By default, prepare a maximum-size raw prompt for each modality.
-        Item metadata supplies the physical encoder cost, including padding
-        and patches merged into each output embedding. A processor without
-        profiling dummies returns None.
+        Default ``{}`` → no multimodal encoder profiling (text-only fallback);
+        a processor opts in by overriding this method together with
+        :meth:`get_dummy_mm_data`.
         """
-        default_builder = BaseMultimodalDummyInputsBuilder.get_dummy_mm_data
-        if type(self).get_dummy_mm_data is default_builder:
-            return None
-        if not isinstance(self, BaseMultimodalInputProcessor):
-            return None
-        process = create_input_processor_with_hash(self)
-        sizes = {}
-        for modality in sorted(self.supported_modalities):
-            dummy = self.get_dummy_mm_data(
-                max_num_encoder_tokens=max_num_encoder_tokens,
-                mm_counts={modality: 1})
-            if not dummy:
-                continue
-            if "multi_modal_data" not in dummy:
-                raise ValueError(
-                    "Deriving multimodal encoder sizes requires a raw dummy prompt"
-                )
-            _, extra = process(dummy, SamplingParams())
-            metadata = get_multimodal_item_metadata(
-                (extra or {}).get("multimodal_data", {}))
-            if (not extra or extra.get("multimodal_input") is None
-                    or metadata is None
-                    or metadata.item_refs != ((modality, 0), )
-                    or not metadata.output_embedding_lengths):
-                raise ValueError(
-                    f"Cannot locate the {modality} profiling item in the expanded prompt"
-                )
-            if metadata.encoder_token_lengths is None:
-                raise ValueError(
-                    f"Missing encoder_token_lengths for {modality} profiling")
-            cost = metadata.encoder_token_lengths[0]
-            if max_num_encoder_tokens is None or cost <= max_num_encoder_tokens:
-                sizes[modality] = cost
-        return sizes
+        if max_num_encoder_tokens is not None:
+            raise NotImplementedError
+        return {}
 
     def get_max_mm_encoder_output_embeddings(
             self, max_num_encoder_tokens: int) -> Optional[int]:
@@ -1073,24 +1044,24 @@ class BaseMultimodalDummyInputsBuilder(ABC):
     def get_dummy_mm_data(
         self,
         *,
-        max_num_encoder_tokens: Optional[int],
+        max_num_encoder_tokens: int,
         mm_counts: Mapping[str, int],
         dtype: Optional[torch.dtype] = None,
     ) -> Dict[str, Any]:
-        """Build maximum-size inputs for MM encoder profiling.
+        """Build processed ``multimodal_data`` for MM encoder profiling.
 
         Args:
-            max_num_encoder_tokens: Aggregate encoder-attention token budget,
-                or None for the raw dummy's startup maximum.
+            max_num_encoder_tokens: Aggregate encoder-attention token budget.
             mm_counts: Number of items to materialize for each modality. The
                 profiler computes these counts within the token and item-count
                 limits before calling the model-specific builder.
             dtype: Data type for floating-point encoder inputs.
 
         Returns:
-            A regular prompt with ``multi_modal_data``, or an empty dict when
-            no selected item fits. Processors that override item sizes can
-            return their processed encoder data directly.
+            The model-specific tensors consumed directly by the encoder.
+
+        Concrete processors construct the processed tensors consumed directly
+        by their encoder. The default keeps profiling unsupported.
         """
         raise NotImplementedError
 

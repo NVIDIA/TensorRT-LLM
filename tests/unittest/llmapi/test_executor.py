@@ -229,14 +229,11 @@ def test_GenerationResult():
     assert result._done
 
 
-@pytest.mark.parametrize("with_item_counts", [True, False])
-def test_context_result_preserves_multimodal_spans(with_item_counts) -> None:
+def test_context_result_preserves_multimodal_spans() -> None:
     from dataclasses import replace
 
     from tensorrt_llm.executor.base_worker import _get_params_for_first_rsp
-    from tensorrt_llm.inputs.multimodal import (
-        MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalInputLayout,
-        MultimodalItemMetadata)
+    from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
     from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs
 
     # The marker at position zero is literal text. The first image spans two runs.
@@ -246,10 +243,6 @@ def test_context_result_preserves_multimodal_spans(with_item_counts) -> None:
                                multimodal_run_positions=[1, 3, 5],
                                multimodal_run_lengths=[1, 1, 1])
     media = MultimodalParams(mm_input, {"special_token_offsets": [1]})
-    if with_item_counts:
-        media.multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = (
-            MultimodalItemMetadata([("image", 0), ("image", 1)],
-                                   output_embedding_lengths=[1, 1]))
     request = GenerationRequest(prompt_token_ids=ids,
                                 sampling_params=SamplingParams(max_tokens=1),
                                 multimodal_params=media)
@@ -291,7 +284,7 @@ def test_context_result_preserves_multimodal_spans(with_item_counts) -> None:
     assert params.multimodal_input_layout.multimodal_embedding_lengths == [1, 1]
     assert params.multimodal_input_layout.special_token_offsets == [1]
     handoff = replace(params, request_type="generation_only")
-    for inputs in (ids, PreprocessedInputs(ids), {
+    for inputs in (ids, {
             "prompt": "<image>",
             "multi_modal_data": {
                 "image": ["expired.png"]

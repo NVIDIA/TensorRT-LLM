@@ -387,7 +387,12 @@ def test_deferred_input_error_fails_only_its_request():
             Request(input_token_ids=[1, 2], max_tokens=1, embedding_bias=torch.ones(1))
         )
         missing_length = h.submit(
-            py_multimodal_data={"audio": {"encoder_input_features": torch.ones(8)}}
+            py_multimodal_data={
+                "audio": {"encoder_input_features": torch.ones(8)},
+                MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
+                    [("audio", 0)], output_embedding_lengths=[1]
+                ),
+            }
         )
         good = h.submit()
         h.executor.start_worker()

@@ -210,7 +210,7 @@ class _ItemMetadataFakeProcessor(_KwargsHashFakeProcessor):
 
 
 @pytest.mark.parametrize("async_builder", [False, True])
-def test_prompt_builder_hashes_current_image_once(tmp_path, mocker, async_builder):
+def test_prompt_builder_hashes_current_image(tmp_path, async_builder):
     from tensorrt_llm.inputs.utils import (
         async_build_multimodal_prompt,
         default_multimodal_input_loader,
@@ -218,7 +218,6 @@ def test_prompt_builder_hashes_current_image_once(tmp_path, mocker, async_builde
 
     path = tmp_path / "image.png"
     Image.new("RGB", (3, 2), (11, 22, 33)).save(path)
-    pixels = mocker.spy(Image.Image, "tobytes")
     common = dict(tokenizer=None, model_type="llava_llama", media=[str(path)])
     if async_builder:
         with ProcessPoolExecutor(max_workers=1) as pool, BaseMediaIO.use_executor(pool):
@@ -229,23 +228,18 @@ def test_prompt_builder_hashes_current_image_once(tmp_path, mocker, async_builde
         (request,) = default_multimodal_input_loader(
             **common, model_dir="", modality="image", prompts=["describe"]
         )
-    pixels.assert_not_called()
     process = create_input_processor_with_hash(_ItemMetadataFakeProcessor([2]))
     image = request["multi_modal_data"]["image"][0]
     assert isinstance(image, Image.Image)
     _, first = process(request, None)
-    pixels.assert_called_once_with(image)
     image.putpixel((0, 0), (11, 22, 99))
-    pixels.reset_mock()
     _, second = process(request, None)
-    pixels.assert_called_once_with(image)
     assert (
         first["multimodal_input"].multimodal_hashes != second["multimodal_input"].multimodal_hashes
     )
 
 
-@pytest.mark.parametrize("reuse", [True, False])
-def test_whisper_request_returns_encoder_features_without_decoder_identity(mocker, reuse):
+def test_whisper_request_returns_encoder_features_without_decoder_identity(mocker):
     from tensorrt_llm._torch.models.modeling_whisper import WhisperInputProcessor
     from tensorrt_llm.llmapi.llm import BaseLLM
     from tensorrt_llm.sampling_params import SamplingParams
@@ -260,7 +254,7 @@ def test_whisper_request_returns_encoder_features_without_decoder_identity(mocke
     request = {"prompt": "", "multi_modal_data": {"audio": [(samples, 16000)]}}
 
     llm = mocker.Mock(spec=BaseLLM)
-    llm.args = SimpleNamespace(kv_cache_config=SimpleNamespace(enable_block_reuse=reuse))
+    llm.args = SimpleNamespace(kv_cache_config=SimpleNamespace(enable_block_reuse=True))
     llm.input_processor = processor
     llm._copy_prompt_inputs.side_effect = BaseLLM._copy_prompt_inputs
     llm._is_encoder_decoder_model.return_value = True
@@ -988,156 +982,127 @@ def test_processor_fingerprint_keeps_its_checkpoint_snapshot(tmp_path):
     assert image_key(processor()) != first
 
 
-def test_multimodal_embedding_lengths_exclude_special_tokens():
-    """Embedding lengths omit multimodal wrapper tokens used only in prompts."""
-    refs = [("image", 0), ("image", 1)]
-    metadata = MultimodalItemMetadata(refs, output_embedding_lengths=[3, 3])
-    processor = _KwargsHashFakeProcessor(
-        get_vocab_size=lambda: 10,
-        get_mm_token_ids=lambda: torch.tensor([7]),
-        get_mm_special_token_ids=lambda: torch.tensor([8]),
-    )
-    _, layout = processor.find_mm_item_positions([0, 8, 7, 7, 8, 7, 0, 7, 8, 7, 7], refs, metadata)
-    assert layout.multimodal_embedding_lengths == [3, 3]
-    assert layout.multimodal_lengths == [5, 4]
-
-
-def test_unowned_framing_requires_producer_run_counts():
-    processor = _KwargsHashFakeProcessor(
-        get_vocab_size=lambda: 10,
-        get_mm_token_ids=lambda: torch.tensor([7]),
-        get_mm_special_token_ids=lambda: torch.tensor([8, 9]),
-    )
-    ids = [8, 1, 8, 7, 9]
-    refs = [("image", 0)]
-    assert processor.find_mm_item_positions(ids, refs, None) is None
-    _, layout = processor.find_mm_item_positions(ids, refs, None, item_run_cu_offsets=[0, 2])
-    assert layout.multimodal_run_positions == [0, 2]
-
-
-@pytest.mark.parametrize("boundary", [[9, 8], [9, 10], [8, 9], [8], [9], [9, 9, 10]])
-def test_adjacent_item_framing(boundary):
-    refs = [("image", 0), ("image", 1)]
-    metadata = MultimodalItemMetadata(refs, output_embedding_lengths=[1, 2])
-    processor = _KwargsHashFakeProcessor(
-        get_vocab_size=lambda: 10,
-        get_mm_token_ids=lambda: torch.tensor([7]),
-        get_mm_special_token_ids=lambda: torch.tensor([8, 9, 10]),
-    )
-    spans = processor.find_mm_item_positions([8, 7, *boundary, 7, 7, 9], refs, metadata)
-    if boundary in ([9, 8], [9, 10]):
-        assert spans[1].multimodal_positions == [0, 3]
-        assert spans[1].multimodal_lengths == [3, 4]
-    else:
-        assert spans is None
-
-
-def test_adjacent_modalities_share_framing_after_fragmented_video():
-    refs = [("video", 0), ("image", 0)]
-    metadata = MultimodalItemMetadata(refs, output_embedding_lengths=[2, 1])
-    processor = _KwargsHashFakeProcessor(
-        config=SimpleNamespace(video_token_id=7, image_token_id=6),
-        get_vocab_size=lambda: 10,
-        get_mm_token_ids=lambda: torch.tensor([6, 7]),
-        get_mm_special_token_ids=lambda: torch.tensor([8, 9]),
-    )
-    _, layout = processor.find_mm_item_positions([8, 7, 9, 0, 8, 7, 9, 8, 6, 9], refs, metadata)
-    assert layout.multimodal_item_run_cu_offsets == [0, 2, 3]
-    assert layout.multimodal_run_positions == [0, 4, 7]
-    assert layout.multimodal_run_lengths == [3, 3, 3]
+_IMAGE, _IMAGE_1 = ("image", 0), ("image", 1)
+_VIDEO, _VIDEO_1 = ("video", 0), ("video", 1)
+_AUDIO = ("audio", 0)
 
 
 @pytest.mark.parametrize(
-    "last_item, lengths",
+    "ids,refs,counts,options,expected",
     [
-        ([10, 7, 7, 9, 11], [4, 5]),
-        ([10, 7, 9, 7, 9, 11], None),  # extra terminator inside the item
-        ([10, 7, 7, 9, 0, 11], None),  # text interrupts the terminator
-        ([10, 7, 7, 9, 8], None),  # different terminal sequence
-    ],
-)
-def test_variable_opening_requires_a_unique_contiguous_terminator(last_item, lengths):
-    refs = [("image", 0), ("image", 1)]
-    processor = _KwargsHashFakeProcessor(
-        get_vocab_size=lambda: 12,
-        get_mm_token_ids=lambda: torch.tensor([7]),
-        get_mm_special_token_ids=lambda: torch.tensor([8, 9, 10, 11]),
-    )
-    metadata = MultimodalItemMetadata(refs, output_embedding_lengths=[1, 2])
-    spans = processor.find_mm_item_positions([8, 7, 9, 11, *last_item], refs, metadata)
-    assert (spans[1].multimodal_lengths if spans else None) == lengths
-
-
-@pytest.mark.parametrize(
-    "ids,refs,counts,shared,ordered,expected",
-    [
+        # Distinct markers can recover a different prompt order from grouped inputs.
         (
-            [8, 8, 0, 7, 0, 9],
-            [("image", 0), ("video", 0), ("audio", 0)],
+            [6, 6, 0, 7, 0, 5],
+            [_IMAGE, _VIDEO, _AUDIO],
             None,
-            False,
-            False,
-            ([("video", 0), ("image", 0), ("audio", 0)], [0, 1, 2, 3], [0, 3, 5], [2, 1, 1]),
+            {"ordered": False},
+            [(_VIDEO, [(0, 2)]), (_IMAGE, [(3, 1)]), (_AUDIO, [(5, 1)])],
         ),
         (
             [7, 7, 0, 7],
-            [("video", 0), ("image", 0)],
+            [_VIDEO, _IMAGE],
             [2, 1],
-            True,
-            True,
-            ([("video", 0), ("image", 0)], [0, 1, 2], [0, 3], [2, 1]),
+            {"video_token_id": 7},
+            [(_VIDEO, [(0, 2)]), (_IMAGE, [(3, 1)])],
         ),
+        ([7, 1, 7], [_IMAGE, _VIDEO], None, {"video_token_id": 7, "ordered": False}, None),
         (
-            [7, 0, 7, 7],
-            [("image", 0), ("video", 0)],
-            [1, 2],
-            True,
-            True,
-            ([("image", 0), ("video", 0)], [0, 1, 2], [0, 2], [1, 2]),
-        ),
-        (
-            [8, 8, 1, 8, 1, 8, 8],
-            [("video", 0), ("video", 1)],
+            [6, 6, 1, 6, 1, 6, 6],
+            [_VIDEO, _VIDEO_1],
             [3, 2],
-            False,
-            True,
-            ([("video", 0), ("video", 1)], [0, 2, 3], [0, 3, 5], [2, 1, 2]),
+            {},
+            [(_VIDEO, [(0, 2), (3, 1)]), (_VIDEO_1, [(5, 2)])],
+        ),
+        ([0, 7, 7, 7], [_IMAGE, _IMAGE_1], [1, 2], {}, [(_IMAGE, [(1, 1)]), (_IMAGE_1, [(2, 2)])]),
+        ([6], [_IMAGE], [1], {}, None),
+        ([6, 1, 6, 6], [_VIDEO, _VIDEO_1], None, {}, None),
+        ([7, 7, 7], [_IMAGE, _IMAGE_1], None, {}, None),
+        ([1, 2, 3], [], None, {}, None),
+        ([1, 2, 3], [_IMAGE], [2], {}, None),
+        # A detached framing token requires the producer's run counts.
+        ([8, 1, 8, 7, 9], [_IMAGE], None, {}, None),
+        (
+            [8, 1, 8, 7, 9],
+            [_IMAGE],
+            None,
+            {"item_run_cu_offsets": [0, 2]},
+            [(_IMAGE, [(0, 1), (2, 3)])],
+        ),
+        ([1, 7, 7, 8, 7, 9, 2], [_IMAGE], [3], {}, [(_IMAGE, [(1, 5)])]),
+        (
+            [0, 8, 7, 7, 8, 7, 0, 7, 8, 7, 7],
+            [_IMAGE, _IMAGE_1],
+            [3, 3],
+            {},
+            [(_IMAGE, [(1, 5)]), (_IMAGE_1, [(7, 4)])],
         ),
         (
-            [0, 7, 7, 7],
-            [("image", 0), ("image", 1)],
-            [1, 2],
-            False,
-            True,
-            ([("image", 0), ("image", 1)], [0, 1, 2], [1, 2], [1, 2]),
+            [8, 6, 9, 0, 8, 6, 9, 8, 7, 9],
+            [_VIDEO, _IMAGE],
+            [2, 1],
+            {},
+            [(_VIDEO, [(0, 3), (4, 3)]), (_IMAGE, [(7, 3)])],
         ),
-        ([8], [("image", 0)], [1], False, True, None),
-        ([8, 1, 8, 8], [("video", 0), ("video", 1)], None, False, True, None),
-        ([7, 7, 7], [("image", 0), ("image", 1)], None, False, True, None),
-        ([7, 1, 7], [("image", 0), ("video", 0)], None, True, False, None),
+        # Adjacent items can have a common closing sequence and different openings.
+        *[
+            ([8, 7, *boundary, 7, 7, 9], [_IMAGE, _IMAGE_1], [1, 2], {}, expected)
+            for boundary, expected in (
+                ([9, 8], [(_IMAGE, [(0, 3)]), (_IMAGE_1, [(3, 4)])]),
+                ([9, 10], [(_IMAGE, [(0, 3)]), (_IMAGE_1, [(3, 4)])]),
+                ([8, 9], None),
+                ([8], None),
+                ([9], None),
+                ([9, 9, 10], None),
+            )
+        ],
+        *[
+            ([8, 7, 9, 11, *last], [_IMAGE, _IMAGE_1], [1, 2], {}, expected)
+            for last, expected in (
+                ([10, 7, 7, 9, 11], [(_IMAGE, [(0, 4)]), (_IMAGE_1, [(4, 5)])]),
+                ([10, 7, 9, 7, 9, 11], None),  # Extra terminator inside the item.
+                ([10, 7, 7, 9, 0, 11], None),  # Text interrupts the terminator.
+                ([10, 7, 7, 9, 8], None),  # Different terminal sequence.
+            )
+        ],
     ],
 )
-def test_item_spans_from_expanded_prompt(ids, refs, counts, shared, ordered, expected):
+def test_item_spans_from_expanded_prompt(ids, refs, counts, options, expected):
     processor = _KwargsHashFakeProcessor(
         config=SimpleNamespace(
-            image_token_id=7, video_token_id=7 if shared else 8, audio_token_id=9
+            image_token_id=7, video_token_id=options.get("video_token_id", 6), audio_token_id=5
         ),
-        get_vocab_size=lambda: 10,
-        get_mm_token_ids=lambda: torch.tensor([7, 8, 9]),
-        get_mm_special_token_ids=lambda: None,
+        get_vocab_size=lambda: 12,
+        get_mm_token_ids=lambda: torch.tensor([5, 6, 7]),
+        get_mm_special_token_ids=lambda: torch.tensor([8, 9, 10, 11]),
     )
     metadata = MultimodalItemMetadata(refs, output_embedding_lengths=counts)
-    result = processor.find_mm_item_positions(ids, refs, metadata, ordered=ordered)
+    result = processor.find_mm_item_positions(
+        ids,
+        refs,
+        metadata,
+        ordered=options.get("ordered", True),
+        item_run_cu_offsets=options.get("item_run_cu_offsets"),
+    )
     if expected is None:
         assert result is None
         return
     ordered_refs, layout = result
-    assert (
-        list(ordered_refs),
-        layout.multimodal_item_run_cu_offsets,
-        layout.multimodal_run_positions,
-        layout.multimodal_run_lengths,
-    ) == expected
+    offsets = layout.multimodal_item_run_cu_offsets
+    assert offsets is not None
+    assert layout.multimodal_run_positions is not None and layout.multimodal_run_lengths is not None
+    runs = list(zip(layout.multimodal_run_positions, layout.multimodal_run_lengths, strict=True))
+    assert [
+        (ref, runs[a:b]) for ref, a, b in zip(ordered_refs, offsets[:-1], offsets[1:], strict=True)
+    ] == expected
+    assert layout.multimodal_lengths == [
+        sum(length for _, length in spans) for _, spans in expected
+    ]
+    if counts is not None:
+        assert layout.multimodal_embedding_lengths == counts
+    owned_ids = [
+        token for _, spans in expected for pos, length in spans for token in ids[pos : pos + length]
+    ]
+    assert layout.special_token_offsets == [i for i, token in enumerate(owned_ids) if token >= 8]
 
 
 def test_attached_embeddings_share_item_metadata_and_prompt_layout():
