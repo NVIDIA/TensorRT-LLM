@@ -595,7 +595,9 @@ class LoraManager(object):
             with open(f"{model_dir}/adapter_config.json", "r") as f:
                 config = json.load(f)
                 if config.get("use_dora", False):
-                    raise NotImplementedError("DoRA adapters are not supported")
+                    raise NotImplementedError(
+                        f"DoRA adapters are not supported: {model_dir}/adapter_config.json sets use_dora"
+                    )
                 lora_hf_configs.append(config)
 
         self.lora_target_modules = model_config.lora_target_modules
@@ -693,15 +695,6 @@ class LoraManager(object):
                 owner=getattr(model_config, "owner", DecoderLoraOwner()),
                 hf_modules_to_trtllm_modules=hf_modules_to_trtllm_modules,
             )
-            for layer_weights in all_weights.values():
-                for module_weights in layer_weights.values():
-                    weights_to_check = (
-                        module_weights.values()
-                        if _is_moe_module_weights(module_weights)
-                        else [module_weights]
-                    )
-                    if any("magnitude" in weights for weights in weights_to_check):
-                        raise NotImplementedError("DoRA adapters are not supported")
             rank = int(hf_config["r"])
             rs_lora = bool(hf_config.get("use_rslora", False))
             model_dtype = str_dtype_to_torch(model_config.dtype)

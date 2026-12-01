@@ -30,8 +30,13 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from tensorrt_llm._torch.peft.lora.loaders import HfLoraLoader
-from tensorrt_llm._torch.peft.lora.manager import LoraManager, supports_native_fp8_lora
+from tensorrt_llm._torch.peft.lora.config import LoraConfig
+from tensorrt_llm._torch.peft.lora.loaders import HfLoraLoader, get_all_hf_lora_weights
+from tensorrt_llm._torch.peft.lora.manager import (
+    LoraManager,
+    load_torch_hf_lora,
+    supports_native_fp8_lora,
+)
 from tensorrt_llm.mapping import Mapping
 
 
@@ -170,7 +175,8 @@ def test_dora_is_rejected(
         weights[f"{prefix}.lora_magnitude_vector"] = torch.ones(128)
         save_file(weights, str(weights_path))
     else:
-        _create_dummy_hf_lora_adapter(tmp_path, dtype=dtype, use_dora=True)
+        _create_dummy_hf_lora_adapter(tmp_path, dtype=dtype, use_dora=True, modules=["q_proj"])
+        prefix = "base_model.model.model.layers.0.self_attn.q_proj"
         model_config = MockModelConfig()
 
     config_path = tmp_path / "adapter_config.json"
@@ -192,10 +198,16 @@ def test_dora_is_rejected(
     with (
         patch.object(torch.Tensor, "cuda") as transfer,
         patch.object(torch.cuda, "get_device_capability") as capability,
-        pytest.raises(NotImplementedError, match="DoRA adapters are not supported"),
+        pytest.raises(NotImplementedError, match="DoRA adapters are not supported") as error,
     ):
         manager.load_from_hf([str(tmp_path)], model_config, uids=["dora"])
 
+    trigger = (
+        f"{config_path} sets use_dora"
+        if use_dora
+        else f"{prefix}.lora_magnitude_vector is a DoRA magnitude vector"
+    )
+    assert trigger in str(error.value)
     transfer.assert_not_called()
     capability.assert_not_called()
     assert manager.num_lora_adapters == 0
@@ -203,6 +215,30 @@ def test_dora_is_rejected(
     assert not manager.cpp_lora_config
     assert not manager.lora_weights
     assert not manager.lora_weights_pointers_list
+
+    if use_dora:
+        save_file({}, str(tmp_path / "adapter_model.safetensors"))
+    lora_config = LoraConfig(
+        lora_dir=[str(tmp_path)],
+        trtllm_modules_to_hf_modules=model_config.trtllm_modules_to_hf_modules,
+    )
+    with pytest.raises(NotImplementedError, match="DoRA adapters are not supported") as error:
+        load_torch_hf_lora(lora_config)
+    assert trigger in str(error.value)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "hf_modules,component",
+    [
+        pytest.param({"k_proj"}, None, id="unsupported-module"),
+        pytest.param({"q_proj"}, "decoder", id="other-component"),
+    ],
+)
+def test_dora_magnitude_filters(hf_modules: set[str], component: str | None) -> None:
+    """Magnitude vectors outside the selected modules or component remain ignored."""
+    key = "base_model.model.model.layers.0.self_attn.q_proj.lora_magnitude_vector"
+    assert not get_all_hf_lora_weights({key: torch.ones(64)}, hf_modules, component)
 
 
 @pytest.mark.cpu_only
