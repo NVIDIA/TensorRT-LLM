@@ -3176,14 +3176,12 @@ def _shared_draft_kv_blocker(
 
 
 def _shared_draft_kv_default(server_configs, blocker: Optional[str]) -> str:
-    """Default TRTLLM_DISAGG_SHARED_DRAFT_KV value set by the launcher.
+    """Select a launcher-wide policy when the launcher must choose for both roles.
 
-    The launcher sets it when the variable is unset or "auto". Only a config
-    that lists both sides and passes the check turns sharing on.
-    A one-sided config cannot see how the other side is launched, and a
-    generation server started with the variable unset keeps a separate draft
-    KV cache, so it gets "0"; sharing across separate launches needs the
-    variable set to "1" on both.
+    Only a compatible two-sided configuration gets worker-level automatic
+    selection. With the variable unset, the caller can also defer a one-sided
+    launch or an attention-TP-only mismatch to the workers. Explicit "auto"
+    uses this conservative launcher policy in those cases.
     """
     sides = {cfg.type for cfg in server_configs}
     return "auto" if blocker is None and sides == {"ctx", "gen"} else "0"

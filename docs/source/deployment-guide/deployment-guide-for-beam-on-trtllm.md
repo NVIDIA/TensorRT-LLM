@@ -116,7 +116,7 @@ Export these in the shell that starts each `trtllm-serve` worker. The MPI sessio
 
 | Variable | Value | Purpose |
 |---|---|---|
-| `TRTLLM_SKIP_KV_CACHE_ESTIMATION` | `1` | Size the KV caches from the recipe's explicit `kv_cache_config.max_tokens` instead of an estimation pass. |
+| `TRTLLM_SKIP_KV_CACHE_ESTIMATION` | `1` | Skip the startup profiling pass used to estimate KV capacity. The qualified recipes use the available device memory and the configured token cap. |
 | `TRTLLM_MODELING_V2_KV_CACHE_SCALES` | `<KV_SCALES>` (optional) | Overrides the recipe file for this process. The worker validates the selected table during argument processing and checks that all ranks agree at model load. |
 | `TLLM_LOG_LEVEL` | `info` (optional) | Shows the rank logs used in [Verify the deployment](#verify-the-deployment). |
 
@@ -131,6 +131,9 @@ All three recipes use the same limits:
 | New token rows per engine step (`max_num_tokens`) | 8,192 | The target's maximum per model call. |
 | KV-cache sizing limit (`kv_cache_config.max_tokens`) | 4,456,448 | The worker uses this limit to size the shared KV cache. Full-length concurrency depends on the capacity of each attention pool. |
 
+- `kv_cache_config.max_tokens` caps the shared cache across requests. Setting it leaves the
+  startup profiling pass enabled unless the skip flag is set. The qualified recipes use
+  the skip flag to reproduce the sizing path used for the capacities below.
 - `max_seq_len` bounds the prompt plus all generated tokens, including reasoning tokens. A
   configured capacity is not a claim of evaluated accuracy at that length.
 - With chunked prefill disabled, a prompt must fit `max_num_tokens` in one step.
