@@ -784,6 +784,7 @@ class TestNixlFunctionalTransfer:
 
         src_descs = _create_memory_descs_from_tensor(src_tensor, tab.MemoryType.VRAM)
         dst_descs = _create_memory_descs_from_tensor(dst_tensor, tab.MemoryType.VRAM)
+        active_statuses = []
         try:
             agent_a.register_memory(src_descs)
             agent_b.register_memory(dst_descs)
@@ -799,8 +800,10 @@ class TestNixlFunctionalTransfer:
             )
             torch.cuda.synchronize()
             status1 = agent_a.submit_transfer_requests(req1)
+            active_statuses.append(status1)
             assert status1.wait(timeout_ms=5000) == tab.TransferState.SUCCESS
             assert status1.release()
+            active_statuses.pop()
             torch.cuda.synchronize()
             assert torch.equal(src_tensor, dst_tensor)
 
@@ -818,15 +821,24 @@ class TestNixlFunctionalTransfer:
                 "agent_b_reload",
             )
             status2 = agent_a.submit_transfer_requests(req2)
+            active_statuses.append(status2)
             assert status2.wait(timeout_ms=5000) == tab.TransferState.SUCCESS
             assert status2.release()
+            active_statuses.pop()
             torch.cuda.synchronize()
             assert torch.equal(src_tensor, dst_tensor)
         finally:
-            agent_a.deregister_memory(src_descs)
-            agent_b.deregister_memory(dst_descs)
-            agent_a.shutdown()
-            agent_b.shutdown()
+            all_terminal = True
+            for status in active_statuses:
+                if status.wait(timeout_ms=5000) == tab.TransferState.IN_PROGRESS:
+                    all_terminal = False
+                else:
+                    status.release()
+            if all_terminal:
+                agent_a.deregister_memory(src_descs)
+                agent_b.deregister_memory(dst_descs)
+                agent_a.shutdown()
+                agent_b.shutdown()
 
 
 @pytest.mark.skipif(
