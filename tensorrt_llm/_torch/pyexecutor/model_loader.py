@@ -46,7 +46,7 @@ from ..memory.monitor import names as monitor_names
 from ..mmap_utils import (page_cache_bytes, release_file_page_cache,
                           wait_for_page_migration_to_settle)
 from ..model_config import ModelConfig
-from ..modeling_v2 import modeling_v2_resolve_on_all_ranks
+from ..modeling_v2 import modeling_v2_resolve, modeling_v2_resolve_on_all_ranks
 from ..models import AutoModelForCausalLM
 from ..models.checkpoints import memory_init, model_hooks
 from ..models.checkpoints.base_weight_mapper import BaseWeightMapper
@@ -97,6 +97,24 @@ def _reject_unsupported_model_llm_args(llm_args: TorchLlmArgs,
     for name in _MODEL_SPECIFIC_LLM_ARGS:
         if getattr(llm_args, name) and name not in supported:
             raise ValueError(f"{name} is not supported by {model_cls.__name__}")
+
+
+def _validate_multimodal_encoder_parallelism(config: ModelConfig) -> None:
+    mm_config = getattr(config, "multimodal_config", None)
+    if mm_config is None or mm_config.encoder_data_parallel_size is None:
+        return
+    if config.mm_encoder_only:
+        # The standalone tower uses the composite model's capability.
+        model_cls = get_registered_model_class(
+            config.pretrained_config.architectures[0])
+    else:
+        model_cls = AutoModelForCausalLM._resolve_class(config)
+    if model_cls is None:
+        return  # Model construction reports an unsupported architecture.
+    if not getattr(model_cls, "supports_mm_encoder_data_parallel", False):
+        raise NotImplementedError(
+            f"{model_cls.__name__} does not support multimodal encoder data parallelism."
+        )
 
 
 def _validate_encoder_attention_backend_support(
@@ -1326,6 +1344,12 @@ class ModelLoader:
         if architectures:
             preference_cls = get_registered_model_class(
                 architectures[0]) or model_cls
+        if preference_cls is None:
+            # An architecture served only by modeling_v2 targets: the target
+            # supplies the model defaults and engine preferences.
+            preference_cls = model_cls = modeling_v2_resolve(config, llm_args)
+            if model_cls is not None:
+                _reject_unsupported_model_llm_args(llm_args, model_cls)
 
         _validate_encoder_attention_backend_support(preference_cls,
                                                     llm_args.multimodal_config)
@@ -1514,6 +1538,7 @@ class ModelLoader:
         self._checkpoint_loader = checkpoint_loader
         config: ModelConfig = self._load_and_validate_config(
             checkpoint_dir, checkpoint_loader)
+        _validate_multimodal_encoder_parallelism(config)
         load_format = self.llm_args.load_format
         gms_loading.check_gms_locality_domain_compat(load_format, config)
         if os.environ.get("MEGAMOE_UGPU_LAYOUT", "none") != "none":
@@ -1918,6 +1943,8 @@ class ModelLoader:
         config = replace(config,
                          modeling_v2_target=modeling_v2_resolve_on_all_ranks(
                              config, self.llm_args))
+
+        self.llm_args._validate_dflash_target(config)
 
         if uses_mtp_head_checkpoint(self.spec_config):
             # `load_config_and_apply_defaults` already ran this, but against a
