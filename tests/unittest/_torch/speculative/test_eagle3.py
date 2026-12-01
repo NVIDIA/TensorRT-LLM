@@ -819,7 +819,9 @@ def test_llama_eagle3(use_cuda_graph: bool, disable_overlap_scheduler: bool,
     with LLM(**common,
              speculative_config=spec_config,
              enable_iter_perf_stats=check_stats) as llm_spec:
-        acceptance_prompt = long_prompt if enable_chunked_prefill else "The future of AI is"
+        acceptance_prompt = (
+            "The capital of France is a city of romance, art, fashion, and cuisine. Paris is a must-visit destination for anyone who loves history, architecture, and culture. From the iconic Eiffel Tower to the world-famous Louvre Museum, Paris has something to offer for every interest and age.\nThe city is divided into 20 arrondissements, each with its own unique character and charm. The Latin Quarter is a popular area for students and young travelers, while the Champs-Élysées is a hub for shopping and dining. The Montmartre neighborhood is famous for its bohemian vibe and stunning views of the city.\nParis is also known for its beautiful parks and gardens, such as the Luxembourg Gardens and the Tuileries Garden. The city has a rich history, with landmarks like the Notre-Dame Cathedral and the Arc de Triomphe. Visitors can also explore the city's many museums, including the Musée d'Orsay and the Musée Rodin.\nIn addition to its cultural and historical attractions, Paris is also a great destination for foodies. The city is famous for its cuisine, including croissants, baguettes, and cheese. Visitors can sample the city's famous dishes at one of the many restaurants, cafes, and "
+            if enable_chunked_prefill else "The future of AI is")
         token_ids = llm_spec.tokenizer.encode(acceptance_prompt)
         if enable_chunked_prefill:
             assert len(token_ids) > common["max_num_tokens"]
