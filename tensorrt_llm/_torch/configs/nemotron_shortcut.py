@@ -39,6 +39,7 @@ class NemotronShortcutTextConfig(PretrainedConfig):
     """Decoder block order, GDP state geometry and expert routing configuration."""
 
     model_type = "nemotron4_text"
+    media_model_type = "nemotron4"
     base_config_key = "text_config"
     causal_lm_architecture = "NemotronShortcutForCausalLM"
     media_config: dict | None = None

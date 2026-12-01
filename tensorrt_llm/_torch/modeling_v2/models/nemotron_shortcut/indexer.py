@@ -257,7 +257,7 @@ class IndexState:
         self.num_sms = num_sms
         self.batch_invariant = batch_invariant
         self.nvfp4_kv = nvfp4_kv
-        self._layout: _Layout | None = None
+        self._layouts: weakref.WeakKeyDictionary[object, _Layout] = weakref.WeakKeyDictionary()
         self._rows: torch.Tensor | None = None
         self._width = 0
         self._buffers: _DecodeBuffers | None = None
@@ -291,9 +291,11 @@ class IndexState:
 
     def _cache_layout(self, md) -> _Layout:
         manager = md.kv_cache_manager
-        if self._layout is None or self._layout.manager() is not manager:
-            self._layout = _Layout(manager, md, self.layers, self.index_dim, self.nvfp4_kv)
-        return self._layout
+        layout = self._layouts.get(manager)
+        if layout is None:
+            layout = _Layout(manager, md, self.layers, self.index_dim, self.nvfp4_kv)
+            self._layouts[manager] = layout
+        return layout
 
     def _prefill_passes(self, seq_lens: list[int], width: int, device: torch.device) -> list[_Pass]:
         """Partition contiguous rows of each request without exceeding the score-buffer budget."""

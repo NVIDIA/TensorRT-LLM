@@ -146,11 +146,16 @@ def test_verify_sparse_queries_see_only_their_own_causal_prefix(case):
         index_scales = [2]
         mixed_precision_max_seq_len = blocks * page_size
 
+        def __init__(self):
+            self.builds = 0
+
         def get_index_k_buffer(self, layer, head_dim):
+            self.builds += 1
             return cache
 
+    primary = Pages()
     md = SimpleNamespace(
-        kv_cache_manager=Pages(),
+        kv_cache_manager=primary,
         host_kv_cache_pool_mapping=torch.tensor([[0, 0]]),
         kv_cache_block_offsets=offsets.unsqueeze(0),
         seq_lens=seq_lens,
@@ -171,6 +176,17 @@ def test_verify_sparse_queries_see_only_their_own_causal_prefix(case):
     md.max_seq_len = blocks * page_size
     n_rows = int(seq_lens.sum())
     plan = state.plan(md, n_rows)
+    if long:
+        # Alternating target and draft KV managers must reuse each cached layout once.
+        draft = Pages()
+        md.kv_cache_manager = draft
+        state.plan(md, n_rows)
+        md.kv_cache_manager = primary
+        state.plan(md, n_rows)
+        md.kv_cache_manager = draft
+        state.plan(md, n_rows)
+        md.kv_cache_manager = primary
+        assert primary.builds == 1 and draft.builds == 1
     assert plan.sparse
     query = cache.new_zeros(n_rows, dim)
     query[:, 0] = 64

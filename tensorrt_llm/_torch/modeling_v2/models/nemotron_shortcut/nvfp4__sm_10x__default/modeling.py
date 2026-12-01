@@ -7,7 +7,7 @@ import torch
 from ..decoder import ShortcutDecoder, ShortcutForCausalLM
 from ..manifest import build_manifest, excluded_prefixes
 from .ops import grouped_experts
-from .weights import load, projection_parts
+from .weights import check_expert_bank_formats, load, projection_parts
 
 
 class Nvfp4Decoder(ShortcutDecoder):
@@ -18,6 +18,7 @@ class Nvfp4Decoder(ShortcutDecoder):
         self.projections = {}
         self.weight_manifest = None
         super().__init__(model_config)
+        check_expert_bank_formats(self.projections)
         head = self.recipe.get("lm_head")
         if head is None or head.quant_algo != "FP8":
             raise ValueError("The mixed-precision decoder requires a calibrated FP8 output head")

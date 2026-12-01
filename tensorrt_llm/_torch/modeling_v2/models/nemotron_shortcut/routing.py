@@ -7,6 +7,7 @@ import os
 import torch
 
 from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
+from tensorrt_llm.functional import AllReduceStrategy
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import (
@@ -112,6 +113,18 @@ def route(model_config, llm_args, compute_capability):
         or mapping.is_multi_node()
     ):
         raise NoTarget("The text decoder requires single-node attention TP or DP with MoE TP/EP.")
+    if not mapping.enable_attention_dp and mapping.tp_size > 1:
+        for raw in (
+            getattr(llm_args, "allreduce_strategy", None),
+            getattr(model_config, "allreduce_strategy", None),
+        ):
+            if raw is None:
+                continue
+            name = raw.name if isinstance(raw, AllReduceStrategy) else str(raw).upper()
+            if name in ("UB", "LOWPRECISION"):
+                raise NoTarget(
+                    f"allreduce_strategy={name} is not supported by the direct all-reduce path."
+                )
     lb = model_config.moe_load_balancer
     if lb is not None and (
         moe_eplb_mode(model_config) == "online"

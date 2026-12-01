@@ -126,11 +126,26 @@ class ShortcutDecoder(DecoderModel):
         # A request's output is independent of the requests batched with it only under
         # FORCE_DETERMINISTIC=1. The fixed launch shapes this takes cost throughput.
         self.batch_invariant = os.getenv("FORCE_DETERMINISTIC", "0") == "1"
-        self.allreduce_args = (
-            allreduce_group_args(mapping, strategy=int(AllReduceStrategy.NCCL))
-            if mapping.tp_size > 1
-            else {}
-        )
+        if mapping.tp_size > 1:
+            if self.tp_size > 1 and not self.deterministic_allreduce:
+                raw_strategy = getattr(model_config, "allreduce_strategy", AllReduceStrategy.AUTO)
+                strategy = (
+                    AllReduceStrategy[raw_strategy.upper()]
+                    if isinstance(raw_strategy, str)
+                    else AllReduceStrategy(int(raw_strategy))
+                )
+                if strategy in (AllReduceStrategy.UB, AllReduceStrategy.LOWPRECISION):
+                    raise ValueError(
+                        f"allreduce_strategy={strategy.name} is not supported by ShortcutDecoder."
+                    )
+                if strategy in (AllReduceStrategy.MNNVL, AllReduceStrategy.SYMM_MEM):
+                    strategy = AllReduceStrategy.AUTO
+                ar_strategy = int(strategy)
+            else:
+                ar_strategy = int(AllReduceStrategy.NCCL)
+            self.allreduce_args = allreduce_group_args(mapping, strategy=ar_strategy)
+        else:
+            self.allreduce_args = {}
         self.process_group = self.allreduce_args.get("process_group")
         self.dp_rank = mapping.tp_rank
         self.kinds = list(cfg.block_types)

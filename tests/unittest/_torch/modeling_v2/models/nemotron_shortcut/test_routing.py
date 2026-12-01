@@ -32,6 +32,7 @@ def _route(
     stochastic=False,
     rebalance=False,
     attn_dp=False,
+    allreduce_strategy="AUTO",
     moe_load_balancer=None,
     lora_config=None,
     capability=(10, 3),
@@ -71,6 +72,7 @@ def _route(
     args = TorchLlmArgs(
         model="/tmp/dummy_model",
         modeling_v2="require",
+        allreduce_strategy=allreduce_strategy,
         kv_cache_config=KvCacheConfig(
             mamba_ssm_cache_dtype=state,
             mamba_ssm_stochastic_rounding=stochastic,
@@ -170,6 +172,9 @@ def test_rejects_online_expert_placement():
     static = MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=0)
     cls = _route(QuantAlgo.MIXED_PRECISION, 4, 2, moe_load_balancer=static)
     assert cls.EPLB_MODES == frozenset({"static"})
+    for strategy in ("UB", "LOWPRECISION"):
+        with pytest.raises(NoTarget, match=f"allreduce_strategy={strategy}"):
+            _route(QuantAlgo.MIXED_PRECISION, 4, 2, allreduce_strategy=strategy)
 
 
 @pytest.mark.parametrize(

@@ -15,6 +15,7 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__def
     _kv_scale_keys,
     _load_kv_scales,
     _load_projection,
+    check_expert_bank_formats,
     projection_parts,
 )
 
@@ -61,6 +62,14 @@ def test_unquantized_mtp_experts_use_per_expert_tp_windows():
     expected = torch.stack([checkpoint[f"{prefix}.{i}.down_proj.weight"][:, 2:] for i in (3, 1)])
     torch.testing.assert_close(part.view(target), expected)
     assert part.suffixes == ("weight",)
+
+    up_bf16 = Projection("mtp_experts_up", f"{prefix}.up_proj", "BF16", (2, 3, 2), [])
+    up_fp4 = Projection("mtp_experts_up", f"{prefix}.up_proj", "NVFP4", (2, 3, 2), [])
+    down_fp4 = Projection("mtp_experts_down", f"{prefix}.down_proj", "NVFP4", (2, 3, 2), [])
+    check_expert_bank_formats({"mtp_experts_up": [up_bf16], "mtp_experts_down": [part]})
+    check_expert_bank_formats({"mtp_experts_up": [up_fp4], "mtp_experts_down": [down_fp4]})
+    with pytest.raises(ValueError, match="must use the same format"):
+        check_expert_bank_formats({"mtp_experts_up": [up_bf16], "mtp_experts_down": [down_fp4]})
 
 
 @pytest.mark.skipif(

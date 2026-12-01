@@ -247,9 +247,26 @@ def _check_keys(core, weights):
     return kv_scale_keys
 
 
+def check_expert_bank_formats(projections):
+    """Require each MoE layer's up and down expert banks to use the same format."""
+    for name, parts in projections.items():
+        if not name.endswith("experts_up"):
+            continue
+        down_name = name.removesuffix("up") + "down"
+        down_parts = projections.get(down_name)
+        if not down_parts:
+            continue
+        up_algo, down_algo = parts[0].algorithm, down_parts[0].algorithm
+        if up_algo != down_algo:
+            raise ValueError(
+                f"{name} ({up_algo}) and {down_name} ({down_algo}) must use the same format"
+            )
+
+
 @torch.no_grad()
 def load(model, weights):
     core = model.model
+    check_expert_bank_formats(core.projections)
     kv_scale_keys = _check_keys(core, weights)
     for name, entries in core.weight_manifest.items():
         if core.nvfp4_kv and name in kv_scale_keys:
