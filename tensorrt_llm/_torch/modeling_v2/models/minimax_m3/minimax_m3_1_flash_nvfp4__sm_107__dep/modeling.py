@@ -10,7 +10,8 @@ from typing import TYPE_CHECKING, List, Optional
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, disable_v2_by_default
+from tensorrt_llm._torch.modeling_v2._router_index import disable_v2_by_default
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import deployment as _deployment
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark import (
     dflash_merge as _dflash_merge,
 )
@@ -56,13 +57,7 @@ from . import shared_mxfp8 as _sm
 from . import softmax_mc as _softmax
 from . import tail as _tail
 from . import topp_det as _topp
-from .engagement import (
-    ARM_IDENTITIES,
-    arm_identity,
-    deployment_mismatch,
-    identity_lines,
-    moe_engagement,
-)
+from .engagement import ARM_IDENTITIES, arm_identity, identity_lines, moe_engagement
 from .m31_switches import m31_disabled, m31_enabled
 
 if TYPE_CHECKING:
@@ -343,9 +338,9 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
     (DEP_SE_SIDE, ``se_side``, the same outputs), and
     qkv_proj / o_proj run the CuTe DSL MXFP8 GEMM at its pinned tuned tactic (DEP_PROJ_PIN,
     ``proj_pin``, bitwise the default tactic). With TRTLLM_M31_DISABLE_DEP_LC2=1 the outputs are bitwise the stock DEP
-    deployment's when both run the same autotuner tactics. Construction refuses a deployment other than DEP on
-    MEGAMOE_CUTEDSL, and any of
-    the config's MoE layers (``get_moe_layer_ids``) whose implementation identity is not the arm's exact one
+    deployment's when both run the same autotuner tactics. ``check_deployment`` declines a deployment other than DEP
+    on MEGAMOE_CUTEDSL before the weights load; construction refuses any of the config's MoE layers
+    (``get_moe_layer_ids``) whose implementation identity is not the arm's exact one
     (``engagement.ARM_IDENTITIES``; the resolver's fallback is CutlassFusedMoE), then logs each rank's MoE identity.
 
     Built only for a deployment that sets ``modeling_v2`` itself (``@disable_v2_by_default``).
@@ -353,25 +348,22 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
 
     runtime_hooks = dep_runtime_hooks()
 
-    def __init__(self, model_config: "ModelConfig[PretrainedConfig]"):
-        assert torch.cuda.get_device_capability() == _SM, (
-            f"this target is built for sm_{_SM[0]}{_SM[1]}, the device is sm_"
-            f"{''.join(map(str, torch.cuda.get_device_capability()))}"
+    @staticmethod
+    def check_deployment(model_config, llm_args, compute_capability) -> None:
+        """Raise ``NoTarget`` naming what of this deployment the core does not run (``deployment.CORE_CHECKS``):
+        ``routing.route`` calls it with the engine"s ``TorchLlmArgs`` and the device"s compute capability before any
+        weight loads, so ``modeling_v2="auto"`` falls back to the built-in model and ``"require"`` fails with the
+        reason."""
+        _deployment.check(
+            "minimax_m3_1_flash_nvfp4__sm_107__dep", model_config, llm_args, compute_capability
         )
+
+    def __init__(self, model_config: "ModelConfig[PretrainedConfig]"):
         mapping = model_config.mapping
-        mismatch = deployment_mismatch(mapping, model_config.moe_backend)
-        if mismatch is not None:
-            raise NoTarget(
-                f"the MiniMax-M3.1 DEP target does not serve this deployment: {mismatch}"
-            )
         super().__init__(model_config)
         # The family's MSA backend in place of main's when the engine builds its step metadata (msa.engine).
         for layer in self.model.layers:
             _msa_engine.use_family_backend(layer.self_attn)
-        if getattr(self.model, "disagg_remote_tail_replay", False):
-            raise NoTarget(
-                "the MiniMax-M3.1 DEP target does not serve the attention-DP remote tail replay"
-            )
         _, moe_layer_ids = get_moe_layer_ids(get_text_config(model_config.pretrained_config))
         identities = moe_engagement(
             self.model.layers,

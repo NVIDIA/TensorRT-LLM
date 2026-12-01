@@ -49,7 +49,7 @@ exchange) are passed explicitly from the layer to the producer and back.
 
 **What this target asserts rather than adapts**: SM 10.3, the topology and checkpoint (``routing.py``); the
 MiniMax-M3 MSA sparse attention runtime with the fused five-way QKV/index projection, an FP8 indexer and an FP8 or
-NVFP4 KV cache, no torch.compile and no piecewise prefill graphs (``_validate_runtime``); text-only input (the vision
+NVFP4 KV cache, no torch.compile and no piecewise prefill graphs (``check_deployment``); text-only input (the vision
 tower is not built and a step carrying image input raises).
 """
 
@@ -94,7 +94,6 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import (
     ANY_MOE_IMPL,
     ModelingV2Mode,
-    NoTarget,
     resolved_mode,
     step_contract_enabled,
 )
@@ -108,6 +107,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm i
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import deployment as _deployment
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._torch.models.modeling_speculative import (
     _draft_loader_moe_kwargs,
@@ -733,31 +733,6 @@ def _text_model_config(model_config: ModelConfig) -> ModelConfig:
     ):
         text.tie_word_embeddings = cfg.pretrained_config.tie_word_embeddings
     return dataclasses.replace(cfg, pretrained_config=text)
-
-
-def _validate_runtime(model_config: ModelConfig) -> None:
-    """The runtime this target is written for. It is set by engine arguments rather than the checkpoint, so routing
-    sees only its KV cache algorithm; this check at construction refuses every other runtime.
-
-    The MiniMax-M3 MSA backend (it owns the step metadata and the index-K cache), the fused five-way QKV/index
-    projection or the separate QKV and index projections, an FP8 indexer and an FP8 or NVFP4 main KV cache.
-    """
-    sparse = model_config.sparse_attention_config
-    if (
-        sparse is None
-        or getattr(sparse, "algorithm", None) != "minimax_m3"
-        or sparse.implementation != "msa"
-    ):
-        raise NoTarget(
-            "this MiniMax-M3 target requires sparse_attention_config.algorithm='minimax_m3' with implementation='msa'"
-        )
-    if getattr(sparse, "indexer_kv_dtype", None) != "fp8":
-        raise NoTarget(
-            "this MiniMax-M3 target requires sparse_attention_config.indexer_kv_dtype='fp8'"
-        )
-    mode = model_config.quant_config.quant_mode
-    if mode is None or not (mode.has_fp8_kv_cache() or mode.has_fp4_kv_cache()):
-        raise NoTarget("this MiniMax-M3 target requires an FP8 or NVFP4 KV cache")
 
 
 def _sparse_layer_ids(cfg: PretrainedConfig) -> List[int]:
@@ -1415,7 +1390,6 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
     """The MiniMax-M3 text model of this target: its weights, its runtime resources, and the per-step dispatch."""
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig]) -> None:
-        _validate_runtime(model_config)
         super().__init__(model_config)
         cfg = model_config.pretrained_config
         mapping = model_config.mapping
@@ -1599,6 +1573,7 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
         w = self.w
         isc1, isc3, isc2 = w[f"l{i}_e_isc1"].data, w[f"l{i}_e_isc3"].data, w[f"l{i}_e_isc2"].data
         if not torch.allclose(isc1, isc3):
+            # MV2-EXCEPTION(routing): the input scales are checkpoint tensors, read only once the weights load.
             raise ValueError(f"layer {i}: the routed experts' w1 and w3 input scales differ")
         fc31_input_scale = isc1.max().reciprocal()
         fc2_input_scale = isc2.max().reciprocal()
@@ -3070,25 +3045,7 @@ class M3Eagle3Draft(nn.Module):
         self.return_hidden_post_norm = bool(
             eagle.get("return_hidden_post_norm", False) or getattr(cfg, "norm_output", False)
         )
-        if (
-            int(cfg.num_hidden_layers) != 1
-            or eagle.get("eh_proj_before_attn", False)
-            or eagle.get("norm_before_fc", False)
-            or not getattr(cfg, "fc_norm", False)
-            or getattr(cfg, "kv_lora_rank", None)
-            or self.capture_layers <= 1
-            or self.hidden_size_in != self.hidden
-            or cfg.draft_vocab_size != cfg.vocab_size
-            or getattr(cfg, "attention_bias", False)
-            or getattr(cfg, "mlp_bias", False)
-            or getattr(cfg, "bias", False)
-            or getattr(cfg, "tie_word_embeddings", False)
-        ):
-            raise NoTarget(
-                "this MiniMax-M3 target drafts with a one-layer Llama-style Eagle3 drafter with per-layer "
-                "fc_norms over "
-                "several captured layers, the target's hidden size and vocabulary and no biases"
-            )
+        # The core's check_deployment declines any other drafter before the weights load.
         tp = mapping.tp_size
         self.heads = cfg.num_attention_heads // tp
         self.kv_heads = (cfg.num_key_value_heads + tp - 1) // tp
@@ -3129,10 +3086,6 @@ class M3Eagle3Draft(nn.Module):
             attention_chunk_size=None,
             sparse_params=None,
         )
-        if not self.attn.support_fused_rope() or not self.attn.support_fused_qkv():
-            raise NoTarget(
-                f"the drafter's attention backend {type(self.attn).__name__} must fuse RoPE and QKV"
-            )
         self.attn.update_quant_config(quant_config)
         # The drafter embeds with the target's table, read off the core on every call (the engine materializes the
         # core's weights after construction).
@@ -4104,15 +4057,6 @@ def _build_speculation(shell, model_config: ModelConfig):
     """The drafter config, the drafter and the worker of one-model Eagle3 (the in-tree one-engine construction for
     the llama3 drafter architecture)."""
     spec = model_config.spec_config
-    if (
-        not spec.spec_dec_mode.use_one_engine()
-        or not spec.spec_dec_mode.is_eagle3_one_model()
-        or spec.eagle3_model_arch != "llama3"
-        or getattr(spec, "use_dynamic_tree", False)
-    ):
-        raise NoTarget(
-            "this MiniMax-M3 target speculates with linear one-model Eagle3 (llama3 drafter) only"
-        )
     draft_config = ModelConfig.from_pretrained(
         spec.speculative_model,
         trust_remote_code=True,
@@ -4192,11 +4136,17 @@ class ModelingV2MiniMaxM3Nvfp4Sm103Tp8(
     # moe_config.tactic names, so it declares no moe_impls_honored.
     draft_moe_impls_honored = frozenset({ANY_MOE_IMPL})
 
-    def __init__(self, model_config: ModelConfig[PretrainedConfig]) -> None:
-        assert torch.cuda.get_device_capability() == _SM, (
-            f"this target is built for sm_{_SM[0]}{_SM[1]}, the device is sm_"
-            f"{''.join(map(str, torch.cuda.get_device_capability()))}"
+    @staticmethod
+    def check_deployment(model_config, llm_args, compute_capability) -> None:
+        """Raise ``NoTarget`` naming what of this deployment the core does not run (``deployment.CORE_CHECKS``):
+        ``routing.route`` calls it with the engine"s ``TorchLlmArgs`` and the device"s compute capability before any
+        weight loads, so ``modeling_v2="auto"`` falls back to the built-in model and ``"require"`` fails with the
+        reason."""
+        _deployment.check(
+            "minimax_m3_nvfp4__sm_103__tp8", model_config, llm_args, compute_capability
         )
+
+    def __init__(self, model_config: ModelConfig[PretrainedConfig]) -> None:
         # The fused all-reduces run the family library's fixed copies: an installation without the library
         # refuses here (NoTarget), and modeling_v2='auto' keeps the built-in model.
         family_ops()

@@ -56,31 +56,6 @@ def _text_model_config(model_config: ModelConfig) -> ModelConfig:
     return dataclasses.replace(cfg, pretrained_config=text)
 
 
-def _validate_runtime(model_config: ModelConfig) -> None:
-    """The runtime this target is written for. It is set by engine arguments rather than the checkpoint, so routing
-    sees only its KV cache algorithm; this check at construction refuses every other runtime.
-
-    The MiniMax-M3 MSA backend (it owns the step metadata and the index-K cache), the fused five-way QKV/index
-    projection or the separate QKV and index projections, an FP8 indexer and an FP8 or NVFP4 main KV cache.
-    """
-    sparse = model_config.sparse_attention_config
-    if (
-        sparse is None
-        or getattr(sparse, "algorithm", None) != "minimax_m3"
-        or sparse.implementation != "msa"
-    ):
-        raise ValueError(
-            "this MiniMax-M3 target requires sparse_attention_config.algorithm='minimax_m3' with implementation='msa'"
-        )
-    if getattr(sparse, "indexer_kv_dtype", None) != "fp8":
-        raise ValueError(
-            "this MiniMax-M3 target requires sparse_attention_config.indexer_kv_dtype='fp8'"
-        )
-    mode = model_config.quant_config.quant_mode
-    if mode is None or not (mode.has_fp8_kv_cache() or mode.has_fp4_kv_cache()):
-        raise ValueError("this MiniMax-M3 target requires an FP8 or NVFP4 KV cache")
-
-
 def _sparse_layer_ids(cfg: PretrainedConfig) -> List[int]:
     freq = cfg.sparse_attention_config["sparse_attention_freq"]
     return [i for i, f in enumerate(freq) if int(f) != 0]

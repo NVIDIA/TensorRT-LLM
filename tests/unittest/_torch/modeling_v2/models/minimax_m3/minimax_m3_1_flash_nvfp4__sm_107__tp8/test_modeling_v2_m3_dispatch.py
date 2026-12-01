@@ -8,8 +8,6 @@ Every range's covered shapes are listed in ``ENABLED``; a range not listed cover
 CPU only: nothing here launches a kernel.
 """
 
-from types import SimpleNamespace
-
 import pytest
 
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp8 import (  # noqa: E501
@@ -224,31 +222,3 @@ def test_a_miss_raises_only_under_require() -> None:
 
 
 # ------------------------------------------------------------------ the drafter's low-M linears (TP8 port)
-
-
-def _runtime(fused: bool, indexer: str = "fp8", kv: str = "fp8"):
-    """A model config with the runtime fields ``_validate_runtime`` reads."""
-    sparse = SimpleNamespace(
-        algorithm="minimax_m3",
-        implementation="msa",
-        fuse_qkv_index_projection=fused,
-        indexer_kv_dtype=indexer,
-    )
-    mode = SimpleNamespace(
-        has_fp8_kv_cache=lambda: kv == "fp8", has_fp4_kv_cache=lambda: kv == "nvfp4"
-    )
-    return SimpleNamespace(
-        sparse_attention_config=sparse, quant_config=SimpleNamespace(quant_mode=mode)
-    )
-
-
-@pytest.mark.parametrize("fused", [True, False], ids=["five_way", "unfused"])
-def test_the_target_takes_both_projection_layouts(fused) -> None:
-    """The packed five-way projection and the separate QKV + MXFP8 index projections
-    (fuse_qkv_index_projection=False) are both this target's; a BF16 indexer or a BF16 KV cache is not."""
-    dispatch._validate_runtime(_runtime(fused))
-    dispatch._validate_runtime(_runtime(fused, kv="nvfp4"))
-    with pytest.raises(ValueError, match="indexer_kv_dtype='fp8'"):
-        dispatch._validate_runtime(_runtime(fused, indexer="bf16"))
-    with pytest.raises(ValueError, match="FP8 or NVFP4 KV cache"):
-        dispatch._validate_runtime(_runtime(fused, kv="bf16"))

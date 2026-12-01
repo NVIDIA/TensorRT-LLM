@@ -66,6 +66,7 @@ from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.distributed import AllReduce, AllReduceParams, MiniMaxAllReduceRMS
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2._native import namespace_of
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import deployment as _deployment
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__dep2ctx import (
     native_ops,
 )
@@ -464,61 +465,19 @@ def _nvfp4_cache_supports_fused_write(
     return data.stride(2) == 128 * 64 and data.stride(0) % 2 == 0 and data.stride(1) % 2 == 0
 
 
-def _validate_sparse_attention_runtime_config(
+def _recommend_msa_implementation(
     model_config: "ModelConfig[PretrainedConfig]",
 ) -> None:
-    """Require the runtime backend that owns M3's metadata and index cache.
-
-    Both dense and sparse M3 layers use that cache manager, independent of
-    checkpoint precision or GPU architecture. Backend-specific constraints,
-    such as MSA requiring SM100, are validated by the backend itself.
-    """
+    """Log the recommendation of the MSA implementation over Triton. The core's ``check_deployment`` declines a
+    sparse-attention runtime that cannot run this model before the weights load."""
     sparse_config = model_config.sparse_attention_config
-    if sparse_config is None or sparse_config.algorithm != "minimax_m3":
-        raise ValueError(
-            "MiniMax-M3 requires sparse_attention_config.algorithm='minimax_m3' "
-            "to create its KV-cache manager and prepare attn_metadata.minimax_m3. "
-            "Set the following in the LLM API configuration:\n"
-            "sparse_attention_config:\n  algorithm: minimax_m3"
-        )
-    implementation = sparse_config.implementation
-    if implementation == "triton":
+    if getattr(sparse_config, "implementation", None) == "triton":
         logger.warning_once(
             "MiniMax-M3 is using implementation='triton'. "
             "Set sparse_attention_config.implementation='msa' to use the recommended "
             "MiniMax-M3 backend on SM100/SM103 GPUs.",
             key="minimax_m3_recommend_msa",
         )
-    quant_config = model_config.quant_config
-    if (
-        quant_config is not None
-        and quant_config.quant_mode is not None
-        and quant_config.quant_mode.has_fp4_kv_cache()
-        and implementation != "msa"
-    ):
-        raise ValueError(
-            "MiniMax-M3 NVFP4 KV cache requires sparse_attention_config.implementation='msa'."
-        )
-    if getattr(sparse_config, "fuse_qkv_index_projection", False):
-        if implementation != "msa":
-            raise ValueError(
-                "MiniMax-M3 fuse_qkv_index_projection=True requires the 'msa' implementation."
-            )
-        if getattr(sparse_config, "indexer_kv_dtype", None) not in ("fp8", "nvfp4"):
-            raise ValueError(
-                "MiniMax-M3 fuse_qkv_index_projection=True requires indexer_kv_dtype='fp8' or 'nvfp4'."
-            )
-        if (
-            quant_config is None
-            or quant_config.quant_mode is None
-            or not (
-                quant_config.quant_mode.has_fp8_kv_cache()
-                or quant_config.quant_mode.has_fp4_kv_cache()
-            )
-        ):
-            raise ValueError(
-                "MiniMax-M3 fuse_qkv_index_projection=True requires an FP8 or NVFP4 main KV cache."
-            )
 
 
 def get_sparse_layer_ids(text_config: PretrainedConfig) -> Tuple[List[int], List[int]]:
@@ -3367,12 +3326,8 @@ class MiniMaxM3Attention(Attention):
         # The family's MSA backend in place of main's when the engine builds its step metadata (msa.engine).
         _msa_engine.use_family_backend(self)
 
+        # The core's check_deployment declines any other qk_norm_type.
         self.qk_norm_type = getattr(config, "qk_norm_type", "per_layer")
-        if self.qk_norm_type != "per_head":
-            raise ValueError(
-                f"MiniMaxM3Attention only supports qk_norm_type='per_head', "
-                f"got {self.qk_norm_type!r}"
-            )
         self.use_gemma_norm = bool(getattr(config, "use_gemma_norm", False))
         self.head_dim_value = int(
             getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
@@ -5087,7 +5042,7 @@ class MiniMaxM3Model(DecoderModel):
     """M3 text decoder model."""
 
     def __init__(self, model_config: "ModelConfig[PretrainedConfig]"):
-        _validate_sparse_attention_runtime_config(model_config)
+        _recommend_msa_implementation(model_config)
         super().__init__(model_config)
         quant_config = model_config.quant_config
         if quant_config is None or (
@@ -5482,17 +5437,17 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx(MiniMaxM3ForCausalLM):
         target=__name__,
     )
 
-    def __init__(self, model_config: "ModelConfig[PretrainedConfig]"):
-        assert torch.cuda.get_device_capability() == _SM, (
-            f"this target is built for sm_{_SM[0]}{_SM[1]}, the device is sm_"
-            f"{''.join(map(str, torch.cuda.get_device_capability()))}"
+    @staticmethod
+    def check_deployment(model_config, llm_args, compute_capability) -> None:
+        """Raise ``NoTarget`` naming what of this deployment the core does not run (``deployment.CORE_CHECKS``):
+        ``routing.route`` calls it with the engine"s ``TorchLlmArgs`` and the device"s compute capability before any
+        weight loads, so ``modeling_v2="auto"`` falls back to the built-in model and ``"require"`` fails with the
+        reason."""
+        _deployment.check(
+            "minimax_m3_1_flash_nvfp4__sm_107__dep2ctx", model_config, llm_args, compute_capability
         )
-        mapping = model_config.mapping
-        if mapping.tp_size > 1 and not mapping.enable_attention_dp:
-            raise ValueError(
-                f"the MiniMax-M3.1 dep2ctx target runs attention DP (no TP all-reduce); got tp {mapping.tp_size} "
-                "with attention DP off"
-            )
+
+    def __init__(self, model_config: "ModelConfig[PretrainedConfig]"):
         # The CuTe DSL kernels' exported objects (TRTLLM_M31_CUTE_AOT_DIR) serve this process from here on.
         cute_aot.arm()
         if _A1_FUSED_IN_BCG_REQUESTED and not _A1_FUSED_IN_BCG:

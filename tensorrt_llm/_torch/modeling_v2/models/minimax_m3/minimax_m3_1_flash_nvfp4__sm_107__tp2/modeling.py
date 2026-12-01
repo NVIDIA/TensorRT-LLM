@@ -48,7 +48,7 @@ exchange) are passed explicitly from the layer to the producer and back.
 
 **What this target asserts rather than adapts**: SM 10.3, the topology and checkpoint (``routing.py``); the
 MiniMax-M3 MSA sparse attention runtime with the fused five-way QKV/index projection, an FP8 indexer and an FP8 or
-NVFP4 KV cache, no torch.compile and no piecewise prefill graphs (``_validate_runtime``); text-only input (the vision
+NVFP4 KV cache, no torch.compile and no piecewise prefill graphs (``check_deployment``); text-only input (the vision
 tower is not built and a step carrying image input raises).
 """
 
@@ -115,7 +115,6 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import (
     ANY_MOE_IMPL,
     ModelingV2Mode,
-    NoTarget,
     resolved_mode,
     step_contract_enabled,
 )
@@ -126,6 +125,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner impo
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import deployment as _deployment
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp2 import (
     native_ops,
 )
@@ -2034,32 +2034,6 @@ def _text_model_config(model_config: ModelConfig) -> ModelConfig:
     ):
         text.tie_word_embeddings = cfg.pretrained_config.tie_word_embeddings
     return dataclasses.replace(cfg, pretrained_config=text)
-
-
-def _validate_runtime(model_config: ModelConfig) -> None:
-    """The runtime this target is written for (it is not in the checkpoint): routing declines every other one
-    (``routing._runtime_mismatch``), so this is the backstop for a construction that did not go through routing.
-
-    The MiniMax-M3 MSA backend (it owns the step metadata and the index-K cache), the fused five-way QKV/index
-    projection or the separate QKV and index projections, an FP8 indexer and an FP8 or NVFP4 main KV cache.
-    """
-    sparse = model_config.sparse_attention_config
-    if (
-        sparse is None
-        or getattr(sparse, "algorithm", None) != "minimax_m3"
-        or sparse.implementation != "msa"
-    ):
-        raise NoTarget(
-            "this MiniMax-M3 target requires sparse_attention_config.algorithm='minimax_m3' with implementation='msa'"
-        )
-    if getattr(sparse, "indexer_kv_dtype", None) not in ("fp8", "nvfp4"):
-        raise NoTarget(
-            "this MiniMax-M3 target requires sparse_attention_config.indexer_kv_dtype='fp8' (or the agg opt-in "
-            "'nvfp4', AGG_NVFP4_INDEXK)"
-        )
-    mode = model_config.quant_config.quant_mode
-    if mode is None or not (mode.has_fp8_kv_cache() or mode.has_fp4_kv_cache()):
-        raise NoTarget("this MiniMax-M3 target requires an FP8 or NVFP4 KV cache")
 
 
 def _sparse_layer_ids(cfg: PretrainedConfig) -> List[int]:
@@ -4353,7 +4327,6 @@ class MiniMaxM3Tp2ModelingV2(DecoderModel):
     """The MiniMax-M3 text model of this target: its weights, its runtime resources, and the per-step dispatch."""
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig]) -> None:
-        _validate_runtime(model_config)
         super().__init__(model_config)
         cfg = model_config.pretrained_config
         mapping = model_config.mapping
@@ -4586,6 +4559,7 @@ class MiniMaxM3Tp2ModelingV2(DecoderModel):
         w = self.w
         isc1, isc3, isc2 = w[f"l{i}_e_isc1"].data, w[f"l{i}_e_isc3"].data, w[f"l{i}_e_isc2"].data
         if not torch.allclose(isc1, isc3):
+            # MV2-EXCEPTION(routing): the input scales are checkpoint tensors, read only once the weights load.
             raise ValueError(f"layer {i}: the routed experts' w1 and w3 input scales differ")
         fc31_input_scale = isc1.max().reciprocal()
         fc2_input_scale = isc2.max().reciprocal()
@@ -9322,11 +9296,17 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp2(
     # moe_config.tactic names, so it declares no moe_impls_honored.
     draft_moe_impls_honored = frozenset({ANY_MOE_IMPL})
 
-    def __init__(self, model_config: ModelConfig[PretrainedConfig]) -> None:
-        assert torch.cuda.get_device_capability() == _SM, (
-            f"this target is built for sm_{_SM[0]}{_SM[1]}, the device is sm_"
-            f"{''.join(map(str, torch.cuda.get_device_capability()))}"
+    @staticmethod
+    def check_deployment(model_config, llm_args, compute_capability) -> None:
+        """Raise ``NoTarget`` naming what of this deployment the core does not run (``deployment.CORE_CHECKS``):
+        ``routing.route`` calls it with the engine"s ``TorchLlmArgs`` and the device"s compute capability before any
+        weight loads, so ``modeling_v2="auto"`` falls back to the built-in model and ``"require"`` fails with the
+        reason."""
+        _deployment.check(
+            "minimax_m3_1_flash_nvfp4__sm_107__tp2", model_config, llm_args, compute_capability
         )
+
+    def __init__(self, model_config: ModelConfig[PretrainedConfig]) -> None:
         # Under modeling_v2='require' a covered decode shape that cannot take its fast path raises.
         set_require(resolved_mode(type(self)) is ModelingV2Mode.REQUIRE)
         # The CuTe DSL kernels' exported objects (TRTLLM_M31_CUTE_AOT_DIR) serve this process from here on.

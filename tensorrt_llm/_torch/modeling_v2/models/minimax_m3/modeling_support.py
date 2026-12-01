@@ -289,15 +289,6 @@ def _build_speculation(state: ModelingSupport, /, shell: Any, model_config: Mode
     """The drafter config, the drafter and the worker of one-model Eagle3 (the in-tree one-engine construction for
     the llama3 drafter architecture)."""
     spec = model_config.spec_config
-    if (
-        not spec.spec_dec_mode.use_one_engine()
-        or not spec.spec_dec_mode.is_eagle3_one_model()
-        or spec.eagle3_model_arch != "llama3"
-        or getattr(spec, "use_dynamic_tree", False)
-    ):
-        raise ValueError(
-            "this MiniMax-M3 target speculates with linear one-model Eagle3 (llama3 drafter) only"
-        )
     draft_config = state.ModelConfig.from_pretrained(
         spec.speculative_model,
         trust_remote_code=True,
