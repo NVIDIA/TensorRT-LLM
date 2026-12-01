@@ -145,8 +145,7 @@ def mount_decision_endpoints(app: FastAPI, server: "OpenAIServer") -> None:
     async def decisions(request: OpenAIDecisionRequest, raw: Request):
         if request.model not in (server.model, str(server.generator.args.model)):
             raise HTTPException(404, "The requested model is not served.")
-        max_choices = 26 if server.encode_batcher is None else 255
-        questions = [openai.read_question(q, max_choices) for q in request.questions]
+        questions = [openai.read_question(q) for q in request.questions]
         rows = await _read(raw, server, request.evidence(), questions)
         if rows is None:
             return Response(status_code=499)

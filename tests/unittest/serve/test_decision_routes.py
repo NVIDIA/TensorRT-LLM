@@ -48,7 +48,11 @@ def test_systemone_named_answers(serve_env, scoring):
         "state": state,
         "client_revision": "v7",
         "questions": {
-            "has_topic": {"type": "noul", "criteria": {"true": {"topic": "AI"}}},
+            "has_topic": {
+                "type": "noul",
+                "client_tag": "topic",
+                "criteria": {"true": {"topic": "AI"}, "client_tag": "label"},
+            },
             "topic": {"type": "choice", "criteria": {"science": None, "computing": "Computers"}},
             "strength": {"type": "score", "criteria": levels},
         },
@@ -83,12 +87,22 @@ def test_openai_order_optional_name_typed_options_and_usage(serve_env, scoring):
         "/v1/decisions",
         json={
             "model": server.model,
+            "prompt_cache_key": None,
+            "prompt_cache_options": None,
             "input": [
-                {"role": "user", "content": [{"type": "input_text", "text": "One."}]},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "One.", "prompt_cache_breakpoint": None}
+                    ],
+                },
                 {"type": "message", "role": "user", "content": "Two."},
             ],
             "questions": [
-                {"type": "predicate", "instructions": "True?"},
+                {
+                    "type": "predicate",
+                    "instructions": [{"type": "input_text", "text": t} for t in ("Read.", "True?")],
+                },
                 {
                     "type": "choice",
                     "name": "x",
@@ -123,11 +137,12 @@ def test_openai_order_optional_name_typed_options_and_usage(serve_env, scoring):
         "input_tokens_details": {"cached_tokens": 2, "cache_write_tokens": 0},
         "output_tokens_details": {"reasoning_tokens": 0},
     }
-    _, state, _ = scoring.await_args.args
+    _, state, questions = scoring.await_args.args
     assert state == [
         {"role": "user", "content": "One."},
         {"role": "user", "content": "Two."},
     ]
+    assert questions[0].instructions == "Read.\nTrue?"
 
 
 def test_evidence_preserves_literal_strings_and_message_boundaries():
@@ -140,6 +155,19 @@ def test_evidence_preserves_literal_strings_and_message_boundaries():
     assert evidence("One") == evidence(two[:1])
     assert evidence(two) != evidence(json.dumps(two))
     assert evidence(two) != evidence("One\n\nTwo")
+
+
+def test_openai_returns_all_400_answers_in_order(serve_env, scoring):
+    server = serve_env.build_openai_server(AggConfig())
+    questions = [
+        {"type": "predicate", "name": str(i), "instructions": "Is it text?"} for i in range(400)
+    ]
+    scoring.return_value = [ReadResult([0.75, 0.25], 1)] * len(questions)
+    response = serve_env.client(server.app).post(
+        "/v1/decisions", json={"model": server.model, "input": "x", "questions": questions}
+    )
+    assert response.status_code == 200, response.text
+    assert [a["name"] for a in response.json()["answers"]] == [q["name"] for q in questions]
 
 
 @pytest.mark.parametrize("value", ["same", True])
@@ -233,7 +261,15 @@ def test_excludes_other_wire_formats_and_unsupported_standard_features(serve_env
         ("decisions", {**oa, "input": [{"role": "developer", "content": "Test"}]}, 400, "error"),
         ("decisions", {**oa, "input": [{"role": "system", "content": "Test"}]}, 400, "error"),
         ("decisions", {**oa, "kv_hints": {}}, 400, "error"),
-        ("decisions", {**oa, "questions": oa["questions"] * 65}, 400, "error"),
+        (
+            "decisions",
+            {**oa, "questions": [{"type": "predicate", "instructions": []}]},
+            400,
+            "error",
+        ),
+        ("decisions", {**oa, "prompt_cache_key": "key"}, 400, "error"),
+        ("decisions", {**oa, "prompt_cache_options": {"mode": "explicit"}}, 400, "error"),
+        ("decisions", {**oa, "questions": oa["questions"] * 401}, 400, "error"),
         (
             "decisions",
             {
@@ -242,7 +278,7 @@ def test_excludes_other_wire_formats_and_unsupported_standard_features(serve_env
                     {
                         "type": "choice",
                         "instructions": "pick",
-                        "choices": [{"value": str(i)} for i in range(27)],
+                        "choices": [{"value": str(i)} for i in range(256)],
                     }
                 ],
             },
@@ -278,8 +314,6 @@ def test_excludes_other_wire_formats_and_unsupported_standard_features(serve_env
     ):
         assert client.post("/v1/systemone", json={**state, field: None}).status_code == 422
     for field in (
-        "prompt_cache_key",
-        "prompt_cache_options",
         "joint",
         "cache_salt",
         "temperature",

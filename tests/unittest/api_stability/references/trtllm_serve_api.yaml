@@ -1804,6 +1804,18 @@ models:
         default: null
         status: stable
         required: false
+      prompt_cache_key:
+        kind: openai
+        type: "None"
+        default: null
+        status: prototype
+        required: false
+      prompt_cache_options:
+        kind: openai
+        type: "None"
+        default: null
+        status: prototype
+        required: false
   tensorrt_llm.serve.decision.openai.OpenAIDecisionResponse:
     fields:
       model:

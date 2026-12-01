@@ -6,6 +6,7 @@ See https://developers.openai.com/api/reference/resources/decisions/methods/crea
 """
 
 import json
+from collections.abc import Sequence
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, field_validator
@@ -29,15 +30,23 @@ class TextPart(_Model):
     text: InputText
 
 
+class InputTextPart(TextPart):
+    prompt_cache_breakpoint: None = None
+
+
+def _text(value: str | Sequence[TextPart]) -> str:
+    return value if isinstance(value, str) else "\n".join(part.text for part in value)
+
+
 class UserMessage(_Model):
     type: Literal["message"] = "message"
     role: Literal["user"]
-    content: InputText | Annotated[list[TextPart], Field(max_length=16384)]
+    content: InputText | Annotated[list[InputTextPart], Field(max_length=16384)]
 
 
 class _OpenAIQuestion(_Model):
     name: ShortText | SkipJsonSchema[None] = None
-    instructions: ShortText
+    instructions: ShortText | Annotated[list[TextPart], Field(min_length=1, max_length=16384)]
 
     @field_validator("name")
     @classmethod
@@ -86,21 +95,15 @@ OpenAIQuestion = Annotated[
 class OpenAIDecisionRequest(_Model):
     model: ShortText
     input: InputText | Annotated[list[UserMessage], Field(max_length=131072)]
-    questions: list[OpenAIQuestion] = Field(min_length=1, max_length=64)
+    questions: list[OpenAIQuestion] = Field(min_length=1, max_length=400)
     safety_identifier: Annotated[StrictStr, Field(max_length=128)] | None = None
+    prompt_cache_key: None = None
+    prompt_cache_options: None = None
 
     def evidence(self) -> list[dict[str, str]]:
         if isinstance(self.input, str):
             return [{"role": "user", "content": self.input}]
-        return [
-            {
-                "role": m.role,
-                "content": m.content
-                if isinstance(m.content, str)
-                else "\n".join(p.text for p in m.content),
-            }
-            for m in self.input
-        ]
+        return [{"role": m.role, "content": _text(m.content)} for m in self.input]
 
 
 class PredicateAnswer(_Model):
@@ -142,18 +145,17 @@ class OpenAIDecisionResponse(_Model):
     usage: ResponseUsage
 
 
-def read_question(question: OpenAIQuestion, max_choices: int) -> ReadQuestion:
+def read_question(question: OpenAIQuestion) -> ReadQuestion:
+    instructions = _text(question.instructions)
     if isinstance(question, PredicateQuestion):
-        return ReadQuestion("noul", question.instructions, ["yes", "no"], [None, None])
+        return ReadQuestion("noul", instructions, ["yes", "no"], [None, None])
     if isinstance(question, OpenAIChoiceQuestion):
-        if len(question.choices) > max_choices:
-            raise ValueError(f"This model supports at most {max_choices} OpenAI choice candidates.")
         names = [json.dumps(c.value, ensure_ascii=False) for c in question.choices]
         descriptions = [c.description for c in question.choices]
     else:
         names = [level.label for level in question.levels]
         descriptions = [level.description for level in question.levels]
-    return ReadQuestion("choice", question.instructions, names, descriptions)
+    return ReadQuestion("choice", instructions, names, descriptions)
 
 
 def answer(q: OpenAIQuestion, result: ReadResult) -> dict:
