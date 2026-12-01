@@ -192,6 +192,10 @@ def main():
                 xcvr.end_kv_pool_resize()
         elif MODE == "skiptail":
             tm = sys.modules[type(worker).__module__]
+            # Pools are registered whole until the first resize, which switches
+            # them to segments; a resize without adjust() does only that.
+            xcvr.begin_kv_pool_resize()
+            xcvr.end_kv_pool_resize()
             assert worker._kv_segments is not None, "needs incremental registration (14)"
             orig_pools = tm._paged_kv_pools
             old_pools = orig_pools(pt_before)
