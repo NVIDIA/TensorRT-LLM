@@ -3508,6 +3508,37 @@ def test_moving_connector_preserves_agreed_receive_outcome_after_drain(
     executor.resource_manager.free_resources.assert_called_once_with(request)
 
 
+def test_moving_connector_does_not_save_reaped_fp4_failure(executor: PyExecutor) -> None:
+    """An abort handled after the failed receive is reaped cannot offer its KV to a connector."""
+    request, healthy = _request(1), _request(2)
+    healthy.state = LlmRequestState.GENERATION_IN_PROGRESS
+    executor.active_requests = [request, healthy]
+    executor._fatal_error = None
+    connector = _receive_save_connector(executor, capacity_only=False)
+    session, aux = _published_receive(executor, request)
+    executor.disagg._transfer_outcomes = [0, 0, 0]
+    executor.disagg._started_gen_receives[request.py_request_id] = request
+    session.process_kv_agent_result(0, 0, True, AgentResult.FAILED, _KV_RESULT_REPORT_TOKEN)
+    session.process_aux_agent_result(0, AgentResult.SUCCESS)
+    assert session.status is SessionStatus.ERROR
+    assert session.resources_drained()
+    _abort(executor, request)
+    executor.disagg.reap_gen_receives(0)
+    assert request.py_request_id not in executor.kv_cache_transceiver._recv_sessions
+
+    executor._handle_canceled_requests()
+    for _ in range(2):
+        executor.disagg.reap_gen_receives(0)
+        executor._flush_pending_transfer_responses()
+    (response,) = executor.await_responses(timeout=timedelta(0))
+    assert response.error_msg is not None
+    assert executor.active_requests == [healthy]
+    assert executor.disagg.transfer_outcomes == (0, 1, 0)
+    connector.request_finished.assert_not_called()
+    aux.free_slot.assert_called_once_with(0)
+    executor.resource_manager.free_resources.assert_called_once_with(request)
+
+
 @pytest.mark.parametrize("context_first", [False, True], ids=["fp4-post-batch", "bf16-idle"])
 def test_failed_receive_pages_remain_visible_to_scheduler(
     executor: PyExecutor, context_first: bool

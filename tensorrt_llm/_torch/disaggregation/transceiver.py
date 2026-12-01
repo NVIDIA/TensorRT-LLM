@@ -1505,6 +1505,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         req.state = LlmRequestState.DISAGG_TRANS_ERROR
         if self._supports_group_receive_cancellation(req):
             req.py_kv_receive_cancel_outcome = ReceiveCancellation.FAILED
+        elif (
+            getattr(self, "_fp4_mla_bridge_enabled", False) is True
+            and getattr(req, "py_kv_receive_cancel_disposition", None) is None
+        ):
+            req.py_kv_receive_cancel_disposition = ReceiveCancellation.FAILED
 
     def _close_failed_sessions(
         self, sessions: dict, reqs: dict, failed: list, mark_retired: bool = False
