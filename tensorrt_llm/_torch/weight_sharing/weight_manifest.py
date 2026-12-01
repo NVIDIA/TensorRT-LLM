@@ -46,10 +46,12 @@ chunk of the canonical bytes, computed on the device that holds the tensor
 before and after the digest is taken; the two passes must agree. Comparison
 stays byte-exact on the digests; the checksums only explain a digest
 difference. The report names the byte ranges of the differing chunks, at chunk
-resolution, and the byte and amount when a single changed byte explains a
-chunk's difference. When every chunk of a CUDA tensor agrees, it says the device
-bytes most likely match and the hashed host copies differ. Checksums are not
-collision-free, so agreement is strong evidence, not proof.
+resolution. When a change to one byte would explain a chunk's difference, it
+gives that byte and amount as consistent with the difference, not as a
+certainty: several changed bytes can add up to the same checksum change. When
+every chunk of a CUDA tensor agrees, it says the device bytes most likely match
+and the hashed host copies differ. Checksums are not collision-free, so
+agreement is strong evidence, not proof.
 """
 
 from __future__ import annotations
@@ -512,7 +514,8 @@ def _single_byte_changes(
     """Return every `(offset, delta)` by which one changed byte explains a chunk's checksums.
 
     `chunk_length` is the chunk's size in bytes, which is `chunk_bytes` except
-    for a shorter last chunk.
+    for a shorter last chunk. A match is a possible explanation, not proof:
+    several changed bytes can move the checksum by the same amount.
     """
     difference = int(actual, 16) - int(expected, 16)
     if difference == 0:
@@ -541,7 +544,8 @@ def describe_chunk_differences(
     the entries carry no comparable checksums or differ in size (the metadata
     report covers that), or, when every chunk agrees, a note on what that means
     for the tensor's device. With `locate_bytes`, each of up to `limit` differing
-    chunks is also searched for one changed byte that explains its checksum;
+    chunks is also searched for one changed byte that would explain its
+    checksum, and a unique match is reported as consistent with the difference;
     both entries' checksums must then come from `CHUNK_CHECKSUM_SCHEME`.
     """
     if (
@@ -592,7 +596,9 @@ def describe_chunk_differences(
         span = f"bytes {start}-{start + length}"
         if len(changes) == 1:
             offset, delta = changes[0]
-            findings.append(f"byte {start + offset} changed by {delta:+d}")
+            findings.append(
+                f"consistent with a single change of {delta:+d} at byte {start + offset}"
+            )
         elif changes:
             findings.append(
                 f"more than one byte, or one of {len(changes)} bytes, changed in {span}"

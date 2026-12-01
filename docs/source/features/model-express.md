@@ -357,10 +357,12 @@ byte:
 Each manifest entry also records a checksum per 1 MiB chunk of the tensor,
 computed on the tensor's device before and after the digest is taken. The
 checksums never decide pass or fail; they explain a digest difference. The
-report names the differing byte ranges at 1 MiB resolution, and the byte and
-amount when one changed byte explains a chunk. When every chunk of a GPU tensor
-agrees, it says the device bytes most likely match and the hashed host copies
-differ. A final-tier failure reports every differing pair of roles and names the
+report names the differing byte ranges at 1 MiB resolution. When a change to one
+byte would explain a chunk, it also gives that byte and amount, as consistent
+with the difference rather than certain, because several changed bytes can add
+up to the same checksum change. When every chunk of a GPU tensor agrees, it says
+the device bytes most likely match and the hashed host copies differ. A
+final-tier failure reports every differing pair of roles and names the
 role that differs from the two others. Receiver parameters are the donor's
 transferred bytes, so a baseline that differs from both on a parameter can also
 mean a bad donor load.

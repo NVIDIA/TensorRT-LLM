@@ -356,7 +356,9 @@ def test_final_tier_failure_locates_a_changed_parameter_byte(tmp_path: Path) -> 
     with pytest.raises(pytest.fail.Exception) as failure:
         assert_weight_manifests(_case(), manifests)
 
-    assert "1 of 1 1 MiB chunks differ (bytes 0-32); byte 26 changed by -32" in str(failure.value)
+    assert (
+        "1 of 1 1 MiB chunks differ (bytes 0-32); consistent with a single change of -32 at byte 26"
+    ) in str(failure.value)
 
 
 class _ScalarBuffersModule(nn.Module):

@@ -612,10 +612,34 @@ def test_describe_names_a_single_changed_byte_and_its_delta() -> None:
 
     delta = (original ^ 8) - original
     assert (
-        f"1 of 4 1 KiB chunks differ (bytes 2048-3072); byte 2053 changed by {delta:+d}" in report
-    )
+        "1 of 4 1 KiB chunks differ (bytes 2048-3072); "
+        f"consistent with a single change of {delta:+d} at byte 2053"
+    ) in report
     lowered = report.lower()
     assert not any(marker in lowered for marker in _FAILURE_MARKERS)
+
+
+@pytest.mark.cpu_only
+def test_describe_does_not_claim_a_change_that_several_bytes_can_mimic() -> None:
+    # Raising bytes 45252 and 45253 by one and lowering byte 64564 by one moves the
+    # checksum exactly as raising byte 64565 by one would, so the unchanged byte
+    # 64565 is the only single-byte match.
+    weight = _reference_weight
+    assert weight(45252) + weight(45253) - weight(64564) == weight(64565)
+    values = [100] * 65536
+    before = build_weight_manifest(_UInt8BufferModule(values))
+    values[45252] += 1
+    values[45253] += 1
+    values[64564] -= 1
+    after = build_weight_manifest(_UInt8BufferModule(values))
+
+    report = compare_weight_manifests(before, after).describe("baseline", "donor")
+
+    assert (
+        "1 of 1 1 MiB chunks differ (bytes 0-65536); "
+        "consistent with a single change of +1 at byte 64565"
+    ) in report
+    assert "byte 64565 changed" not in report
 
 
 @pytest.mark.cpu_only
@@ -630,7 +654,8 @@ def test_describe_merges_adjacent_chunks_and_ends_at_the_tensor_size() -> None:
     report = compare_weight_manifests(before, after).describe("baseline", "donor")
 
     assert "3 of 4 1 KiB chunks differ (bytes 0-1024, bytes 2048-4000)" in report
-    assert "byte 100 changed by" in report and "byte 3990 changed by" in report
+    assert report.count("consistent with a single change of") == 2
+    assert "at byte 100;" in report and "at byte 3990" in report
     assert "more than one byte changed in bytes 2048-3072" in report
 
 
@@ -791,7 +816,9 @@ def test_describe_locates_a_changed_byte_under_a_cuda_default_device() -> None:
     with torch.device("cuda"):
         report = diff.describe("baseline", "donor")
 
-    assert "1 of 1 1 MiB chunks differ (bytes 0-4); byte 2 changed by +4" in report
+    assert (
+        "1 of 1 1 MiB chunks differ (bytes 0-4); consistent with a single change of +4 at byte 2"
+    ) in report
 
 
 # --------------------------------------------------------------------------- #
