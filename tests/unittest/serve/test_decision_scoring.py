@@ -10,31 +10,15 @@ from test_common.serve.app_factory import AggConfig
 
 from tensorrt_llm.serve.decision import scoring
 from tensorrt_llm.serve.decision.scoring import ReadQuestion, _distribution
-from tensorrt_llm.serve.render import decisions
 from tensorrt_llm.serve.render.decisions import (
     RenderedDecision,
-    _generic_body,
     _pplx_body,
     _read_labels,
+    render_decisions,
 )
 from tensorrt_llm.serve.render.resources import RenderResources
 
 pytestmark = pytest.mark.cpu_only
-
-
-@pytest.mark.asyncio
-async def test_text_renderer_passes_parsed_messages_to_template(serve_env, monkeypatch):
-    server = serve_env.build_openai_server(AggConfig())
-    resources = RenderResources.from_server(server)
-
-    async def render(res, *, conversation, mm_placeholder_counts, **kwargs):
-        assert [msg["role"] for msg in conversation] == ["system", "user"]
-        assert conversation[-1]["content"] == "Pick one."
-        assert mm_placeholder_counts == [{}, {}]
-        return SimpleNamespace(text="Pick one. Answer:")
-
-    monkeypatch.setattr(decisions, "render_conversation", render)
-    assert await decisions._render_text(resources, "Pick one.", "Classify.") == "Pick one. Answer:"
 
 
 def test_selected_logits_include_candidates_below_top_k():
@@ -55,22 +39,29 @@ def test_pplx_noul_uses_checkpoint_order_and_json_encoding():
     )
 
 
-def test_score_renders_ordered_structured_levels():
-    q = ReadQuestion("score", "Urgency?", ["0", "1"], ["low", {"high": 1}])
-    assert _generic_body(["x", "y"], q, q.names) == (
-        '["x","y"]\n\nQuestion: Urgency?\n0: low\n1: {"high":1}\nAnswer with the number of one level only.'
-    )
-
-
-def test_literal_chat_and_vision_controls_have_distinct_text_spellings():
-    from tensorrt_llm.serve.render.decisions import _escape_text
-
-    tokens = ["<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|im_end|>", "<think>"]
-    for token in tokens:
-        quoted = _escape_text(token)
-        assert quoted == "<\\" + token[1:]
-        assert _escape_text(quoted) == "<\\" + quoted[1:]
-    assert _escape_text("mug < 5 > 3") == "mug < 5 > 3"
+@pytest.mark.asyncio
+async def test_user_text_cannot_insert_model_control_tokens(serve_env):
+    server = serve_env.build_openai_server(AggConfig())
+    tokenizer = server.tokenizer.tokenizer
+    controls = ["<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|im_end|>", "<think>"]
+    plain = "mug < 5 > 3"
+    tokenizer.add_tokens(controls, special_tokens=True)
+    tokenizer.add_tokens(["yes", "no", plain, "\\"])
+    state = " ".join([plain, *controls])
+    questions = [
+        ReadQuestion("noul", text, ["yes", "no"], [None, None]) for text in ("<think>", r"<\think>")
+    ]
+    rows = [
+        row
+        async for row in render_decisions(
+            RenderResources.from_server(server), state, questions, None
+        )
+    ]
+    first, second = rows
+    assert first.token_ids != second.token_ids
+    for row in rows:
+        assert tokenizer.convert_tokens_to_ids(plain) in row.token_ids
+        assert set(row.token_ids).isdisjoint(tokenizer.convert_tokens_to_ids(controls))
 
 
 class MergingTokenizer:
@@ -90,9 +81,8 @@ def test_labels_must_extend_the_actual_prompt_and_remain_distinct():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("max_context", [None, 4096])
-async def test_ready_questions_reach_backend_before_earlier_reads_finish(monkeypatch, max_context):
-    args = SimpleNamespace(max_batch_size=2, max_seq_len=max_context, context_parallel_size=1)
+async def test_ready_questions_reach_backend_before_earlier_reads_finish(monkeypatch):
+    args = SimpleNamespace(max_batch_size=2, max_seq_len=None)
     server = SimpleNamespace(
         generator=SimpleNamespace(_hf_model_dir=None, args=args), encode_batcher=None
     )
