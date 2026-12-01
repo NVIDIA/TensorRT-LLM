@@ -1059,6 +1059,168 @@ def test_cute_dsl_fp4_paged_mqa_logits_cand(
             assert void == 1, f"void not set on overflow: {tag}"
 
 
+@skip_not_sm100
+@pytest.mark.parametrize("phys_block_kv", [64, 128])
+def test_cute_dsl_fp4_paged_mqa_logits_pdl_bitwise_exact(phys_block_kv):
+    """FP4MQALogitsKernel with L2::evict_first + use_pdl=True is bitwise identical to use_pdl=False."""
+    import cutlass
+    import cutlass.cute as cute
+
+    from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.fp4_paged_mqa_logits import (
+        FP4MQALogitsKernel,
+    )
+
+    torch.manual_seed(17)
+    torch.cuda.manual_seed(17)
+    batch_size, next_n, num_heads, head_dim = 4, 2, 64, 128
+    avg_ctx, max_model_len, device = 4096, 8192, "cuda"
+    context_lens = torch.randint(
+        int(0.7 * avg_ctx), int(1.3 * avg_ctx) + 1, (batch_size,), dtype=torch.int32, device=device
+    ).clamp(max=max_model_len)
+    num_blocks_per_seq = ceil_div_tensor(context_lens, phys_block_kv)
+    num_total_blocks = int(num_blocks_per_seq.sum().item()) + batch_size * 2
+    block_table = torch.zeros(
+        (batch_size, int(num_blocks_per_seq.max().item())), dtype=torch.int32, device=device
+    )
+    pool = torch.randperm(num_total_blocks, device=device, dtype=torch.int32)
+    offset = 0
+    for i, n_blks in enumerate(num_blocks_per_seq.tolist()):
+        block_table[i, :n_blks] = pool[offset : offset + n_blks]
+        offset += n_blks
+
+    q = torch.randn((batch_size, next_n, num_heads, head_dim), device=device, dtype=torch.bfloat16)
+    kv_cache = torch.randn(
+        (num_total_blocks, phys_block_kv, 1, head_dim), device=device, dtype=torch.bfloat16
+    )
+    weights = torch.randn((batch_size * next_n, num_heads), device=device, dtype=torch.float32)
+
+    q_packed, sf_q_packed = DSAVanillaIndexer.quantize_fp4(
+        q.view(-1, head_dim), use_ue8m0=True, gran_k=32, use_packed_ue8m0=True
+    )
+    q_fp4 = q_packed.view(torch.uint8).view(batch_size, next_n, num_heads, head_dim // 2)
+    sf_q = sf_q_packed.view(torch.int32).view(batch_size, next_n, num_heads)
+    remove_online_sf_transpose = phys_block_kv == 128
+    kv_fused, _ = kv_cache_cast_to_fp4(
+        kv_cache, remove_online_sf_transpose=remove_online_sf_transpose
+    )
+
+    num_sms = deep_gemm.get_num_sms()
+    schedule_meta = deep_gemm.get_paged_mqa_logits_metadata(context_lens.unsqueeze(-1), 64, num_sms)
+
+    n_tile = next_n * num_heads
+    half_d = head_dim // 2
+    q_3d = q_fp4.reshape(-1).as_strided((n_tile, half_d, batch_size), (half_d, 1, n_tile * half_d))
+    sf_q_2d = sf_q.reshape(-1).as_strided((n_tile, batch_size), (1, n_tile))
+    w_2d = weights.reshape(-1).as_strided((n_tile, batch_size), (1, n_tile))
+    kv_flat = kv_fused.reshape(num_total_blocks, -1)
+    aligned_max_ctx = align(max_model_len, 256)
+
+    def _run_kernel(use_pdl: bool) -> torch.Tensor:
+        out_buf = torch.zeros(
+            (batch_size * next_n, aligned_max_ctx), dtype=torch.bfloat16, device=device
+        )[:, :max_model_len]
+        kernel = FP4MQALogitsKernel(
+            block_kv=128,
+            phys_block_kv=phys_block_kv,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            next_n=next_n,
+            num_sms=num_sms,
+            num_epi_subtiles=1,
+            epi_dtype=cutlass.Float32,
+            output_dtype=cutlass.BFloat16,
+            remove_online_sf_transpose=remove_online_sf_transpose,
+            use_pdl=use_pdl,
+        )
+        kv_fake = cute.runtime.make_fake_tensor(
+            cutlass.Uint8,
+            (cute.sym_int(), kv_flat.shape[1]),
+            stride=(cute.sym_int64(), 1),
+            assumed_align=16,
+        )
+        q_fake = cute.runtime.make_fake_compact_tensor(
+            cutlass.Uint8,
+            (n_tile, half_d, cute.sym_int()),
+            stride_order=(1, 0, 2),
+            assumed_align=16,
+        )
+        sf_q_fake = cute.runtime.make_fake_compact_tensor(
+            cutlass.Int32, (n_tile, cute.sym_int()), stride_order=(0, 1), assumed_align=16
+        )
+        w_fake = cute.runtime.make_fake_compact_tensor(
+            cutlass.Float32, (n_tile, cute.sym_int()), stride_order=(0, 1), assumed_align=16
+        )
+        logits_fake = cute.runtime.make_fake_tensor(
+            cutlass.BFloat16,
+            (cute.sym_int(), cute.sym_int()),
+            stride=(cute.sym_int64(), 1),
+            assumed_align=16,
+        )
+        bt_fake = cute.runtime.make_fake_compact_tensor(
+            cutlass.Int32, (cute.sym_int(), cute.sym_int()), stride_order=(1, 0), assumed_align=4
+        )
+        cl_fake = cute.runtime.make_fake_compact_tensor(
+            cutlass.Int32, (cute.sym_int(),), stride_order=(0,), assumed_align=4
+        )
+        sm_fake = cute.runtime.make_fake_compact_tensor(
+            cutlass.Int32, (num_sms + 1, 2), stride_order=(1, 0), assumed_align=4
+        )
+        fake_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+        compiled = cute.compile(
+            kernel,
+            kv_fake,
+            q_fake,
+            sf_q_fake,
+            w_fake,
+            logits_fake,
+            bt_fake,
+            cl_fake,
+            sm_fake,
+            cutlass.Int32(1),
+            cutlass.Int32(1),
+            fake_stream,
+            options="--enable-tvm-ffi",
+        )
+        compiled(
+            kv_flat,
+            q_3d,
+            sf_q_2d,
+            w_2d,
+            out_buf,
+            block_table,
+            context_lens,
+            schedule_meta,
+            num_total_blocks,
+            batch_size,
+        )
+        torch.cuda.synchronize()
+        return out_buf.clone()
+
+    logits_pdl = _run_kernel(use_pdl=True)
+    logits_no_pdl = _run_kernel(use_pdl=False)
+    positions = torch.arange(max_model_len, device=device).unsqueeze(0)
+    rows = torch.arange(batch_size * next_n, device=device)
+    limits = (context_lens[rows // next_n] - next_n + rows % next_n).unsqueeze(1)
+    valid = positions <= limits
+    assert torch.equal(logits_pdl[valid], logits_no_pdl[valid])
+
+    # Also verify default custom-op path matches bitwise on all valid positions.
+    logits_op = torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
+        q_fp4,
+        sf_q,
+        kv_fused,
+        weights,
+        context_lens,
+        block_table,
+        schedule_meta,
+        max_model_len,
+        output_dtype=torch.bfloat16,
+        remove_online_sf_transpose=remove_online_sf_transpose,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(logits_op[valid], logits_pdl[valid])
+
+
 # ---------------------------------------------------------------------------
 # Benchmarking entry point (run module directly).
 # ---------------------------------------------------------------------------
