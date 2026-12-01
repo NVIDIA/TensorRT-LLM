@@ -26,6 +26,7 @@ of that contract:
 No GPU: the KV cache manager is stubbed down to the attributes both paths touch.
 """
 
+from typing import cast
 from unittest.mock import Mock
 
 import numpy as np
@@ -182,16 +183,21 @@ class TestTokenParity:
         req = make_request(tokens)
         assert probed_tokens_and_scope(mgr, req)[0] == tokens[:-1]
 
-    def test_reuse_scope_matches_prepare_context(self):
+    @pytest.mark.parametrize("unkeyed_generation", [False, True])
+    def test_reuse_scope_matches_prepare_context(self, unkeyed_generation):
         mgr = make_stub_manager()
-        req = make_request(range(20), lora_task_id=7, cache_salt="tenant-a")
+        salt = "request-unique" if unkeyed_generation else "tenant-a"
+        req = make_request(range(20), lora_task_id=7, cache_salt=salt)
+        req.py_unkeyed_generation = unkeyed_generation
         _, probe_scope = probed_tokens_and_scope(mgr, req)
         _, create_scope = prepared_tokens_and_scope(mgr, req)
         # Iterate rather than read attributes: both the NamedTuple and the C++
         # binding are field-iterable (see reuse_scope_to_bytes), lora_id first.
         assert tuple(probe_scope) == tuple(create_scope)
         assert tuple(probe_scope)[0] == 7
-        assert tuple(probe_scope)[1] == "tenant-a"
+        assert tuple(probe_scope)[1] == salt
+        cache = cast(Mock, mgr.kv_cache_map[req.py_request_id])
+        assert cache.stop_committing.called is unkeyed_generation
 
     def test_cache_salt_changes_the_scope(self) -> None:
         """Different reuse namespaces must not dedup against each other."""

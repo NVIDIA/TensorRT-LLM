@@ -1053,6 +1053,12 @@ def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) 
         py_multimodal_data={"_unkeyed_decode_salt": "private"},
     )
     isolated.py_disaggregated_params = gen.py_disaggregated_params
+    positions_only = request(11, llm_request_type=generation_only, multimodal_positions=[0])
+    mask_only = request(
+        12,
+        llm_request_type=generation_only,
+        py_multimodal_data={"multimodal_embed_mask_cumsum": mask},
+    )
     requests = [
         sparse,
         missing,
@@ -1064,6 +1070,8 @@ def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) 
         framed,
         text,
         isolated,
+        positions_only,
+        mask_only,
     ]
     executor = _make_admission_executor(None, requests)
     executor.enable_kv_cache_reuse = reuse
@@ -1074,7 +1082,7 @@ def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) 
         for call in executor._handle_errors.call_args_list
     }
     assert admitted == ([sparse, prepared, framed, text, isolated] if reuse else requests), errors
-    assert list(errors) == ([2, 3, 4, 5, 7] if reuse else [])
+    assert list(errors) == ([2, 3, 4, 5, 7, 11, 12] if reuse else [])
 
 
 def test_model_validation_fails_only_the_request_it_rejects() -> None:

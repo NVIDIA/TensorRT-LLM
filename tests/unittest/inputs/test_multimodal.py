@@ -647,7 +647,7 @@ def test_reject_mixed_media_representations(modality, caller, decoded, kinds, re
 
     with pytest.raises(
         ValueError,
-        match=rf"cannot mix floating-point and byte-range media \(got {kinds}\)",
+        match=f"{modality} inputs in one request must use one representation; got {kinds}",
     ):
         wrapped({"prompt": "two items", "multi_modal_data": {modality: items}}, None)
 
@@ -690,7 +690,7 @@ def test_mixed_hashing_uses_processor_metadata_without_frontend_order() -> None:
     assert image_hash != mm_input.multimodal_hashes[1]
 
 
-def test_mixed_image_video_scales_raise_with_reuse_disabled(mocker):
+def test_media_scales_are_checked_per_modality_with_reuse_disabled(mocker) -> None:
     from tensorrt_llm.llmapi.llm import BaseLLM
     from tensorrt_llm.sampling_params import SamplingParams
 
@@ -698,9 +698,17 @@ def test_mixed_image_video_scales_raise_with_reuse_disabled(mocker):
     llm.args = SimpleNamespace(kv_cache_config=SimpleNamespace(enable_block_reuse=False))
     llm.input_processor = _KwargsHashFakeProcessor()
     llm._copy_prompt_inputs.side_effect = BaseLLM._copy_prompt_inputs
-    media = {"image": [Image.new("RGB", (8, 4))], "video": [VideoData([torch.zeros(3, 4, 8)], {})]}
-    with pytest.raises(ValueError, match="float tensor and PIL image"):
-        BaseLLM._preprocess(llm, {"prompt": "", "multi_modal_data": media}, SamplingParams())
+    llm._is_encoder_decoder_model.return_value = False
+    image = torch.zeros(3, 4, 8)
+    frame = Image.new("RGB", (8, 4))
+    media = {"image": [image], "video": [VideoData([frame], {})]}
+    inputs = {"prompt": "", "multi_modal_data": media}
+    ids, _, _, _ = BaseLLM._preprocess(llm, inputs, SamplingParams())
+    assert ids == [10, 101, 102, 20]
+
+    media["image"].append(frame)
+    with pytest.raises(ValueError, match="image inputs in one request must use one representation"):
+        BaseLLM._preprocess(llm, inputs, SamplingParams())
 
 
 @pytest.mark.parametrize("hook_returns_metadata", [False, True])
