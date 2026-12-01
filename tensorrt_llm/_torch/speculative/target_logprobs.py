@@ -123,7 +123,7 @@ def _target_logprob_kernel(
         token = tl.load(tokens_ptr + b * tokens_stride + j).to(tl.int64)
         logit = tl.load(logits_ptr + row * stride + token).to(tl.float32) / temperature
         safe_max = tl.where(part_max == float("-inf"), 0.0, part_max)
-        tl.store(out_ptr + pid, logit - (safe_max + tl.log(part_sum)))
+        tl.store(out_ptr + pid, (logit - safe_max) - tl.log(part_sum))
     else:
         tl.store(part_max_ptr + pid * SPLITS + split, part_max)
         tl.store(part_sum_ptr + pid * SPLITS + split, part_sum)
@@ -163,7 +163,7 @@ def _combine_kernel(
     row = _row_of(b, j, num_contexts, width, row_start_ptr, HAS_ROW_START)
     token = tl.load(tokens_ptr + b * tokens_stride + j).to(tl.int64)
     logit = tl.load(logits_ptr + row * stride + token).to(tl.float32) / temperature
-    tl.store(out_ptr + pid, logit - (safe + tl.log(total)))
+    tl.store(out_ptr + pid, (logit - safe) - tl.log(total))
 
 
 @triton.jit
@@ -363,7 +363,7 @@ def combine_shard_stats(gathered: torch.Tensor, batch: int, width: int) -> torch
     top = row_max.max(dim=0).values
     safe_top = torch.where(torch.isinf(top), torch.zeros_like(top), top)
     total = (row_sum * torch.exp(row_max - safe_top)).sum(dim=0)
-    scores = logit.sum(dim=0) - (safe_top + torch.log(total))
+    scores = (logit.sum(dim=0) - safe_top) - torch.log(total)
     return torch.where(total > 0, scores, torch.zeros_like(scores)).view(batch, width)
 
 
@@ -462,6 +462,7 @@ def publish_target_logprobs(
         vocab_sharded or outputs.get("logits_vocab_shard") or spec_metadata.sharded_target_logits
     )
     view = _shard_view(logits, flagged, target_lm_head)
+    col_base = vocab_size = mapping = None
     if view is not None:
         local, col_base, vocab_size, mapping = view
         if mapping.tp_size < 2 or mapping.enable_attention_dp:
@@ -481,13 +482,19 @@ def publish_target_logprobs(
     batch, width = new_tokens_lens.shape[0], new_tokens.shape[1]
     # The layout is one row per context request and ``width`` rows per generation request, so the row count
     # fixes the number of context requests. Reading it from the attention metadata is not safe: a worker may
-    # leave that field changed after its draft passes.
+    # leave that field changed after its draft passes. A step without drafts (width 1) gives every request one
+    # row, so there every request can be read as a context request.
     missing_rows = batch * width - local.shape[0]
-    if batch > divisors.numel() or width < 2 or missing_rows < 0 or missing_rows % (width - 1):
+    if width == 1:
+        valid = missing_rows == 0
+        num_contexts = batch
+    else:
+        valid = missing_rows >= 0 and missing_rows % (width - 1) == 0
+        num_contexts = missing_rows // (width - 1)
+    if batch > divisors.numel() or width < 1 or not valid:
         return _unavailable(
             f"unexpected logits layout: {local.shape[0]} rows for {batch} requests of width {width}"
         )
-    num_contexts = missing_rows // (width - 1)
     if view is not None:
         from ..distributed import allgather
 

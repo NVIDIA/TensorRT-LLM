@@ -107,6 +107,11 @@ UNSUPPORTED_LOGPROBS_MODE_MSG = (
     "logprobs are not supported with this speculative decoding mode (SA). Drop logprobs, or disable "
     "speculative decoding."
 )
+UNSUPPORTED_LOGPROBS_RAGGED_MSG = (
+    "logprobs are not supported with DSpark confidence scheduling: its verification windows differ in "
+    "length from request to request and are not scored. Drop logprobs, disable "
+    "enable_confidence_scheduling, or disable speculative decoding."
+)
 _TARGET_LOGPROBS_LIMIT_MSGS = {
     "tree": UNSUPPORTED_LOGPROBS_TREE_MSG,
     "relaxed_acceptance": UNSUPPORTED_LOGPROBS_RELAXED_ACCEPTANCE_MSG,
@@ -221,7 +226,33 @@ def target_logprobs_unsupported_reason(spec_config) -> Optional[str]:
     rows are tree nodes, or whose emitted tokens are not draws from the target row, cannot serve them.
     """
     limit = _edit_pass_limit(spec_config)
-    return None if limit is None else _TARGET_LOGPROBS_LIMIT_MSGS[limit]
+    if limit is not None:
+        return _TARGET_LOGPROBS_LIMIT_MSGS[limit]
+    if getattr(spec_config, "enable_confidence_scheduling", False):
+        return UNSUPPORTED_LOGPROBS_RAGGED_MSG
+    return None
+
+
+def _is_sampled_temperature_only(sampling_params) -> bool:
+    """Whether ``sampling_params`` sample with a temperature alone, resolved with the function the executor
+    resolves a request with, so the early check and the executor-side check agree on unset fields."""
+    from tensorrt_llm._torch.pyexecutor.sampler.sampling_resolution import (
+        SamplingMode,
+        resolve_row_params,
+    )
+
+    row = resolve_row_params(
+        temperature=sampling_params.temperature,
+        top_k=sampling_params.top_k,
+        top_p=sampling_params.top_p,
+        min_p=sampling_params.min_p,
+    )
+    return (
+        row.mode is not SamplingMode.GREEDY
+        and row.top_k <= 0
+        and row.top_p >= 1.0
+        and row.min_p <= 0.0
+    )
 
 
 def _logprobs_rejection_reason(
@@ -280,10 +311,7 @@ def one_model_sampling_rejection_reason(
         num_logprobs=sampling_params.logprobs,
         simple_format=sampling_params.logprobs_simple_format,
         processed=processed,
-        sampled_temperature_only=bool(sampling_params.temperature)
-        and not sampling_params.top_k
-        and sampling_params.top_p in (None, 1.0)
-        and not sampling_params.min_p,
+        sampled_temperature_only=_is_sampled_temperature_only(sampling_params),
         has_penalty_or_edits=(
             sampling_params.repetition_penalty not in (None, 1.0)
             or bool(sampling_params.presence_penalty)

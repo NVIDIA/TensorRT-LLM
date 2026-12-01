@@ -15,6 +15,7 @@
 
 import copy
 import functools
+import itertools
 import os
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
@@ -130,6 +131,25 @@ def _set_temperature_only(spec_metadata, all_temperature_only: bool) -> None:
         and not spec_metadata.is_all_greedy_sample)
 
 
+_SCAN_SERIALS = itertools.count()
+
+
+def _scan_serial(request) -> Optional[int]:
+    """A number no other request object of this process ever has, or None when the object cannot carry one.
+
+    ``id(request)`` is not enough: once a request is freed its address, and with it the id, can go to the next
+    request created, which then looks like the old one to a cache that kept only the id.
+    """
+    serial = getattr(request, "_scan_serial", None)
+    if serial is None:
+        serial = next(_SCAN_SERIALS)
+        try:
+            request._scan_serial = serial
+        except AttributeError:
+            return None
+    return serial
+
+
 def _sampling_scan_cache_key(spec_metadata, requests: list["LlmRequest"]):
     """Key under which ``SpecMetadata._scan_one_model_sampling`` may reuse its
     last result, or None to scan.
@@ -148,7 +168,10 @@ def _sampling_scan_cache_key(spec_metadata, requests: list["LlmRequest"]):
         if (getattr(request, "is_dummy_request", False)
                 and not getattr(request, "is_cuda_graph_dummy", False)):
             return None
-        entries.append((request.py_request_id, id(request),
+        serial = _scan_serial(request)
+        if serial is None:
+            return None
+        entries.append((request.py_request_id, serial,
                         request.state == LlmRequestState.GENERATION_IN_PROGRESS,
                         request.py_seq_slot))
     return (tuple(entries), spec_metadata.runtime_draft_len,

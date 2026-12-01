@@ -1562,10 +1562,9 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
         hidden_states = self.mlp(
             mlp_input,
             attn_metadata,
-            all_reduce_params=AllReduceParams(
-                enable_allreduce=not (self.fusion_config.POST_MOE_FUSION
-                                      or self.mapping.tp_size == 1
-                                      or self.enable_attention_dp)),
+            all_reduce_params=AllReduceParams(enable_allreduce=not (
+                self.fusion_config.POST_MOE_FUSION or self.mapping.tp_size == 1
+                or self.enable_attention_dp)),
             do_finalize=do_finalize,
             lora_params=lora_params,
             defer_shared_expert_finalize=defer_shared_expert_finalize,

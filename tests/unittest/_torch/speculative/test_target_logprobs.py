@@ -35,8 +35,9 @@ def _reference(logits, tokens, lens, temperature, num_contexts, width, row_start
     [
         # Many rows: one program per row, uniform layout.
         (torch.bfloat16, 2, 6, 32003, False),
-        # Few rows over a large vocabulary: rows are split and combined, ragged layout.
-        (torch.float32, 1, 1, 151936, True),
+        # Few rows over a large vocabulary: rows are split and combined, ragged layout with windows of
+        # different lengths, so uniform row offsets would read the wrong rows.
+        (torch.float32, 1, 3, 151936, True),
         (torch.bfloat16, 0, 1, 151936, False),
     ],
 )
@@ -47,9 +48,7 @@ def test_target_logprobs_matches_reference(dtype, num_contexts, num_gens, vocab,
     lens = torch.randint(1, width + 1, (batch,))
     lens[:num_contexts] = 1
     if ragged:
-        windows = torch.where(
-            torch.arange(batch) < num_contexts, 1, torch.randint(1, width + 1, (batch,))
-        )
+        windows = torch.tensor([1] * num_contexts + [2, 5, 3][:num_gens])
         lens = torch.minimum(lens, windows)
         row_start = torch.cumsum(windows, 0) - windows
         rows = int(windows.sum())
@@ -137,3 +136,44 @@ def test_sharded_scores_equal_dense_scores(tp):
     ]
     sharded = combine_shard_stats(torch.cat(stats), batch, width)
     torch.testing.assert_close(sharded, dense, atol=1e-5, rtol=1e-6)
+
+
+def test_target_logprobs_subtracts_the_row_maximum_first():
+    """Equal large fp32 logits score -log 2; folding the maximum into the normaliser first would score 0."""
+    logits = torch.full((1, 2), 16777216.0, device="cuda")
+    out = target_logprobs(
+        logits,
+        torch.zeros((1, 1), dtype=torch.int32, device="cuda"),
+        torch.ones(1, dtype=torch.int32, device="cuda"),
+        torch.ones(1, device="cuda"),
+        num_contexts=1,
+        width=1,
+    )
+    torch.testing.assert_close(
+        out[0, 0].double().cpu(), -torch.log(torch.tensor(2.0, dtype=torch.float64))
+    )
+
+
+def test_publish_scores_a_step_without_drafts():
+    """A linear step with no drafts (width 1) has one row per request and still publishes its scores."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.speculative.target_logprobs import OUTPUT_KEY, publish_target_logprobs
+
+    torch.manual_seed(2)
+    batch, vocab = 3, 512
+    logits = torch.randn(batch, vocab, device="cuda")
+    tokens = torch.randint(0, vocab, (batch, 1), dtype=torch.int32, device="cuda")
+    outputs = {
+        "new_tokens": tokens,
+        "new_tokens_lens": torch.ones(batch, dtype=torch.int32, device="cuda"),
+    }
+    metadata = SimpleNamespace(
+        request_logprob_temperatures=torch.tensor([1.0, 0.0, 1.0], device="cuda"),
+        is_ragged_verify=False,
+        sharded_target_logits=False,
+    )
+    publish_target_logprobs(outputs, logits, False, metadata)
+    expected = torch.log_softmax(logits.double(), dim=-1).gather(1, tokens.long()).cpu()
+    expected[1] = 0
+    torch.testing.assert_close(outputs[OUTPUT_KEY].cpu().double(), expected, atol=1e-5, rtol=1e-6)

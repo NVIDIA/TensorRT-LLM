@@ -265,6 +265,7 @@ def test_pre_moe_allreduce_runs_in_mixer_output_projection() -> None:
         allreduce=allreduce,
         mlp=mlp,
         mapping=SimpleNamespace(tp_size=2),
+        enable_attention_dp=False,
     )
 
     _Qwen3NextDecoderLayerBase.forward(
@@ -519,6 +520,7 @@ def test_post_moe_allreduce_folds_the_shared_expert(can_defer_finalize) -> None:
         allreduce=allreduce,
         mlp=mlp,
         mapping=SimpleNamespace(tp_size=2),
+        enable_attention_dp=False,
     )
 
     _Qwen3NextDecoderLayerBase.forward(
@@ -562,6 +564,8 @@ def test_attention_dp_post_moe_chain_takes_the_norm_fold(monkeypatch, fold) -> N
     def mlp_forward(hidden_states, *args, defer_shared_expert_finalize, fold_shared_expert, **kw):
         assert not fold_shared_expert
         assert defer_shared_expert_finalize is fold
+        # Under attention DP the dense MLP is built without tensor parallelism, so it must not be asked to all-reduce.
+        assert kw["all_reduce_params"].enable_allreduce is False
         return deferred if defer_shared_expert_finalize else mlp_out
 
     folded = (torch.empty(rows, hidden, dtype=torch.float8_e4m3fn), residual)
@@ -586,6 +590,7 @@ def test_attention_dp_post_moe_chain_takes_the_norm_fold(monkeypatch, fold) -> N
         disable_attn_allreduce=True,
         mlp=MagicMock(side_effect=mlp_forward),
         mapping=SimpleNamespace(tp_size=4),
+        enable_attention_dp=True,
     )
 
     out = _Qwen3NextDecoderLayerBase.forward(
@@ -634,6 +639,7 @@ def _kept_rows_layer(rows, hidden, norm_fold=False):
         disable_attn_allreduce=True,
         mlp=mlp,
         mapping=SimpleNamespace(tp_size=1),
+        enable_attention_dp=False,
         post_moe_norm_fold=norm_fold,
     )
     return layer, seen
@@ -871,6 +877,7 @@ def test_standalone_norms_hand_over_their_fp8_copy(next_layer_reads_bf16) -> Non
         allreduce=MagicMock(),
         mlp=mlp,
         mapping=SimpleNamespace(tp_size=1),
+        enable_attention_dp=False,
         post_moe_norm_fold=False,
     )
 
@@ -921,6 +928,7 @@ def test_kept_rows_gather_the_fp8_copy_with_the_rows() -> None:
         allreduce=MagicMock(),
         mlp=mlp,
         mapping=SimpleNamespace(tp_size=1),
+        enable_attention_dp=False,
         post_moe_norm_fold=False,
     )
 
