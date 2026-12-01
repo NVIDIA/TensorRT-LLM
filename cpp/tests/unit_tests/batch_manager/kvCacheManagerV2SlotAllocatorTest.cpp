@@ -682,8 +682,8 @@ TEST(KvCacheManagerV2BoundPoolTest, CompleteBindingsAfterMove)
 }
 
 // Host arena (copy-based rebalancing): a page that straddles two host registrations is copied by the copy engine
-// in one piece per registration once its range is listed with addHostCopySplitRange. Without the listing the driver
-// rejects the copy, which is what the second half checks where the copy engine is used.
+// in one piece per registration once its range is listed with addHostCopySplitRange. Whether the driver rejects the
+// unsplit copy varies by driver and GPU, so only the split copies are checked.
 TEST(HostArenaCopySplit, StraddlingPagesAreSplitAtRegistrationBoundaries)
 {
     ASSERT_EQ(cudaFree(nullptr), cudaSuccess); // a current context for the copier and the registrations
@@ -742,12 +742,6 @@ TEST(HostArenaCopySplit, StraddlingPagesAreSplitAtRegistrationBoundaries)
     EXPECT_EQ(0, std::memcmp(bytes + 25 * size_t{kPageBytes}, back.data() + kPageBytes, kPageBytes));
 
     removeHostCopySplitRange(host.address());
-    if (copier.pageIndexLocation() == PageIndexLocation::kHost)
-    {
-        // The copy engine: unsplit, the straddling page is rejected.
-        EXPECT_ANY_THROW(copier.launch(
-            args(deviceBase, hostBase, onboard), CopyDirection::kH2D, reinterpret_cast<CUstream>(stream)));
-    }
     cudaStreamSynchronize(stream);
     cudaStreamDestroy(stream);
     cudaFree(devicePairs);
