@@ -365,8 +365,6 @@ class Flux3KleinNvfp4Sm120Tp1Pipeline(BasePipeline):
         compiled shape."""
         if self.text_encoder is not None:
             self.text_encoder.warmup()
-        if self.vae is not None:
-            self.vae.warmup([(height, width)])
         reference = PIL.Image.new("RGB", (width, height), (128, 128, 128))
         references, _, _ = self._prepare_references([reference], height, width)
         self._warmup_reference_keys.add(self._reference_cache_key(height, width, references))
@@ -415,6 +413,12 @@ class Flux3KleinNvfp4Sm120Tp1Pipeline(BasePipeline):
 
         input_ids, attention_mask = self.text_encoder.tokenize(prompt)
         context = self.text_encoder.encode(input_ids, attention_mask)
+        if self.vae is not None:
+            # As V1: the VAE modes build each output and reference size on first use (warmup
+            # covers the warmup shapes); an unbuilt shape would run the eager FP32 VAE.
+            self.vae.warmup([(height, width)], encode=False)
+            if references is not None:
+                self.vae.warmup([tuple(r.shape[-2:]) for r in references.images], decode=False)
         conditioning = self._encode_references(references) if references is not None else None
         latents, latent_ids = self._prepare_latents(height, width, seed)
 
