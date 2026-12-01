@@ -123,7 +123,7 @@ def test_unstarted_load_can_be_released_before_teardown() -> None:
     executor = _executor()
     request = _request()
     calls = []
-    assert executor.kv_connector_manager is not None
+    assert isinstance(executor.kv_connector_manager, Mock)
     executor.kv_connector_manager.release_unstarted_prefix_loads.side_effect = lambda req: (
         calls.append("release")
     )
