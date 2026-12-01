@@ -52,7 +52,7 @@ POST_PDL = PdlSpec(
     "rule-2/3 site that needs a waiver. Boot-time trap risk: the 2 s rx deadline against the lr4 router kernel's "
     "lazy compile on the first eager call.",
 )
-# DEV (opt-in, not this spec): M3LL_DEV_OPROJ_PTRIG=1 runs the o_proj at ptrig 1 (GEMV warp 1 and the router CTAs
+# DEV (compile-time option, not this spec): ptrig 1 runs the o_proj (GEMV warp 1 and the router CTAs
 # trigger right after their wait, before the push) and the post with PW 1 (griddepcontrol.wait at the end of every
 # CTA). Shipped source note: in push mode 4 the GEMV CTAs already trigger after their push (kernel_tp4.py, tx 128
 # after bar.sync 1, ar_push >= 2) and the router CTAs exit right after theirs, so the shipped edge is after_push.

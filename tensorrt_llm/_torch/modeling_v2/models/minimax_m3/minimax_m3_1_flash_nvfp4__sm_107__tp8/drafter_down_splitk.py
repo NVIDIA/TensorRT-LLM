@@ -9,8 +9,6 @@ FlashInfer's low-M split-K kernel (``flashinfer.gemm.kernels.dense_bf16_gemm_sm1
 returns an ordinary tensor to the same consumer. Every other call (other rows, an all-reduce or fusion request, LoRA,
 grad mode, a replaced weight) runs the original complete Linear.forward. The provider is admitted by behavior, not by
 version: the module must expose the split-K entry points and accept the pinned tactics at every admitted shape.
-Kill switches TRTLLM_M31_DISABLE_DRAFTER_DOWN_SPLITK=1 / TRTLLM_M31_DISABLE_DRAFTER_OPROJ_SPLITK=1 restore the stock
-BF16 GEMM of the down / o_proj projection.
 """
 
 from __future__ import annotations
@@ -151,9 +149,9 @@ def _prepare_aot(provider) -> None:
 def _route(draft_model, enabled, name, select, shape, tactic_args, attr) -> int:
     """Prewarm then install the five scoped forwards, outside CUDA capture.
 
-    The caller latches the target kill switch at import/prebuild. A killed
-    process never imports or prewarms FI through this route. Kernel/compile
-    errors propagate; they are never retried through stock after a launch.
+    The caller decides ``enabled`` at prebuild; a process that does not take the
+    route never imports or prewarms FI through it. Kernel/compile errors
+    propagate; they are never retried through stock after a launch.
     """
     if not enabled:
         return 0

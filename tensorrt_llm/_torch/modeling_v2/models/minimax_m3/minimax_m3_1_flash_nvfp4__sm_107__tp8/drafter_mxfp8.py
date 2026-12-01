@@ -26,7 +26,6 @@ from ..ops.mxfp8_recover import (  # noqa: F401 (family helper, re-exported)
     mxfp8_from_bf16,
 )
 from .kernels.mx_gemv import op as _gemv
-from .m31_switches import m31_disabled
 from .ops.comm.m3_mc_allreduce_norm import swizzle_sf
 
 
@@ -43,9 +42,8 @@ def _projections(draft_model) -> Iterable[torch.nn.Module]:
                 yield lin
 
 
-# DRAFT_QKV_RING2: the drafter QKV GEMV at 7 rows on ring depth 2 (exact: only the ring depth changes). Default ON;
-# TRTLLM_M31_DISABLE_DRAFT_QKV_RING2=1 restores the default 7-row key. GU is unchanged.
-def _draft_qkv_ring2_cfg(m: int, is_qkv: bool, key: tuple, disabled: bool) -> Optional[tuple]:
+# The drafter QKV GEMV at 7 rows on ring depth 2 (exact: only the ring depth changes). GU is unchanged.
+def _draft_qkv_ring2_cfg(m: int, is_qkv: bool, key: tuple) -> Optional[tuple]:
     """Select only the exact M7 drafter QKV key qualified by the MB.
 
     GU retains its default. Pinning the full old key fails closed if an upstream
@@ -72,7 +70,7 @@ def _draft_qkv_ring2_cfg(m: int, is_qkv: bool, key: tuple, disabled: bool) -> Op
         False,
         False,
     )
-    if disabled or m != 7 or not is_qkv or key != qualified:
+    if m != 7 or not is_qkv or key != qualified:
         return None
     return (key[2], 2, key[5], key[7], key[8], key[9])
 
@@ -110,9 +108,7 @@ def route_mx_linears(draft_model, rows: Iterable[int]) -> int:
         if 7 in served and id(lin) in qkv_ids:
             resolved = _gemv._resolve(7, n, k, True, True, None, None, ar=None)
             if resolved is not None:
-                qkv_cfg = _draft_qkv_ring2_cfg(
-                    7, True, resolved[0], m31_disabled("DRAFT_QKV_RING2")
-                )
+                qkv_cfg = _draft_qkv_ring2_cfg(7, True, resolved[0])
                 if qkv_cfg is not None:
                     candidate = _gemv._resolve(7, n, k, True, True, qkv_cfg, None, ar=None)
                     expected = resolved[0][:3] + (2,) + resolved[0][4:]
@@ -168,9 +164,9 @@ def route_mx_linears(draft_model, rows: Iterable[int]) -> int:
 
 # DRAFT_GU_SWIGLU_EPI (F5, exact): the drafter MLP's gate_up GEMV writes swigluoai(gate, up) from its epilogue (the
 # interleaved gate_up weight, m3_mx_gemv_gu_swiglu) instead of the bf16 gate | up rows plus the separate Triton
-# silu_and_mul launch; bit for bit the same h (tests: test_mxdraft_gu_swiglu.py). Kill switch
-# TRTLLM_M31_DISABLE_DRAFT_GU_SWIGLU_EPI=1. Engagement: "[M3.1 drafter_mxfp8] DRAFT_GU_SWIGLU_EPI taken rows=<m>" once
-# per row count and process, from the code doing the work.
+# silu_and_mul launch; bit for bit the same h (tests: test_mxdraft_gu_swiglu.py). Engagement:
+# "[M3.1 drafter_mxfp8] DRAFT_GU_SWIGLU_EPI taken rows=<m>" once per row count and process, from the code doing the
+# work.
 DRAFT_GU_SWIGLU_EPI_PATH = "DRAFT_GU_SWIGLU_EPI"
 _GU_SWIGLU = (7.0, 1.702, 1.0)  # (limit, alpha, beta) of the kernel's swigluoai
 _gu_logged: set = set()
@@ -179,8 +175,6 @@ _gu_logged: set = set()
 def route_gu_swiglu(draft_model, rows: Iterable[int]) -> int:
     """Fold each drafter MLP's SwiGLU into its gate_up GEMV epilogue where the MLP is the swigluoai GatedMLP the kernel
     implements; compiles those kernels now (outside capture). Returns how many MLPs were routed."""
-    if m31_disabled("DRAFT_GU_SWIGLU_EPI"):
-        return 0
     import torch.nn.functional as F
 
     rows = sorted({int(m) for m in rows if 0 < int(m) <= _gemv.MAX_TOKENS})
@@ -262,22 +256,14 @@ HIS_SHAPES = {
     "gate_up_proj": (3072, 6144),
     "down_proj": (6144, 1536),
 }
-# DRAFT_GEMV_RING_RETUNE: QKV ring 6 -> 2 and o ring 12 -> 2 (bitwise-identical outputs);
-# TRTLLM_M31_DISABLE_DRAFT_GEMV_RING_RETUNE=1 restores rings 6 and 12.
-HIS_CFGS = (
-    {(1280, 6144): (8, 6), (6144, 1024): (2, 12), (3072, 6144): (4, 12)}
-    if m31_disabled("DRAFT_GEMV_RING_RETUNE")
-    else {(1280, 6144): (8, 2), (6144, 1024): (2, 2), (3072, 6144): (4, 12)}
-)
+# QKV ring 2 and o ring 2 (bitwise-identical outputs to the deeper rings).
+HIS_CFGS = {(1280, 6144): (8, 2), (6144, 1024): (2, 2), (3072, 6144): (4, 12)}
 HIS_DOWN_CFGS = {(6144, 1536): (2, 3, 0)}
 
 
 def route_his_layout(draft_model, rows: Iterable[int]) -> Tuple[int, int]:
     """Reuse family layout routing with TP8 providers and dimensions, including ROW forward dispatch."""
-    logger.info(
-        f"[M31_TP8_GVC8] RING_RETUNE={int(not m31_disabled('DRAFT_GEMV_RING_RETUNE'))} "
-        f"qkv={HIS_CFGS[(1280, 6144)]} o={HIS_CFGS[(6144, 1024)]}"
-    )
+    logger.info(f"[M31_TP8_GVC8] qkv={HIS_CFGS[(1280, 6144)]} o={HIS_CFGS[(6144, 1024)]}")
     return _route_his_layout(
         draft_model,
         rows,

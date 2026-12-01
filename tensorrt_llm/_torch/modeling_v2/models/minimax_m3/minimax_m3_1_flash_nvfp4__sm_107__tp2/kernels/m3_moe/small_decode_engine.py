@@ -17,14 +17,13 @@ def engine_path() -> str:
     return M3_MOE_KERNEL_PATH
 
 
-def configure(config: dict, disabled, *, enabled: bool = True) -> None:
+def configure(config: dict, *, enabled: bool = True) -> None:
     """Apply the established default-on keys; caller admits the small-row engine."""
     if not enabled:
         return
-    if config["sfa_cp"] and not disabled("MOE_SFA_BULK"):
+    if config["sfa_cp"]:
         config["sfa_bulk"] = 1
-    if not disabled("MOE_K128"):
-        config["k128"] = 1
+    config["k128"] = 1
 
 
 def prepare_layer(config: dict, layer) -> None:

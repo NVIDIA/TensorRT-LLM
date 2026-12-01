@@ -25,52 +25,18 @@ _UNSET = frozenset(("", "0", "false", "off", "no"))
 
 #: The target's items: id -> what ``TRTLLM_M31_DISABLE_<id>=1`` restores.
 SWITCHES: Dict[str, str] = {
-    "CTX_MOE_TAIL": "the MegaMoE launch's own top-k reduce and the separate shared-expert add",
-    "DEP2CTX_A1_FUSED_IN_BCG": "the stock QKV projection under a breakable prefill graph capture",
-    "DEP2CTX_A1_IN_BCG": "the stock QKV projection and producer under a breakable prefill graph capture",
-    "DEP2CTX_BCG_LARGE": "the prefill graph capture capped at the base bucket",
     "DEP2CTX_BCG_PAD_MASK": "graph padding rows routed to experts like live rows",
     "DEP2CTX_BCG_RAW_BREAK": "the attention break through the torch custom-op dispatcher",
-    "DEP2CTX_C1_BCG": "o_proj quantizing its input itself under a breakable prefill graph capture",
-    "DEP2CTX_COMBINE_DROP_BF16": "the combine's BF16 store of the attention output",
-    "DEP2CTX_COMBINE_MXFP8": "o_proj quantizing the sparse prefill combine's output itself",
-    "DEP2CTX_CUTEDSL_MOE": "the routed experts off the CuTe DSL backend",
-    "DEP2CTX_GATE_CAST": "aten's dtype-converting copy for the router input",
-    "DEP2CTX_IDX_SCORER": "the fmha_sm100 OnlyScore proxy pass for the prefill indexer scores",
-    "DEP2CTX_ITEMS_IN_BCG": "the stock paths of the boundary items under a breakable prefill graph capture",
-    "DEP2CTX_K2Q_LPT_REUSE": "the LPT k2q CSR build allocating its buffers per layer",
-    "DEP2CTX_LARGE_PREFILL_GRAPHS": "every item that rides on the prefill breakable-graph buckets above 4096 tokens",
-    "DEP2CTX_MOE_RUNNER_CACHE": "the routed experts' FC1 / FC2 through torch.library dispatch per call",
-    "DEP2CTX_MXFP8_CUBLASLT": "the CUTLASS MXFP8 GEMM for the prefill MXFP8 GEMMs",
-    "DEP2CTX_NORMQ": "the stock residual add + RMSNorm at the prefill layer boundary",
-    "DEP2CTX_NORMQ_F32": "the plain boundary op and the gate's own FP32 cast",
-    "DEP2CTX_NORMQ_FP4": "the routed experts quantizing their NVFP4 input themselves",
-    "DEP2CTX_NORMQ_STAGE": "the routed experts' own route-quant launch",
-    "DEP2CTX_NORMQ_STAGE_DROP_NORM": "the BF16 norm always written at a staged boundary",
-    "DEP2CTX_NORMQ_V2": "the served boundary op instead of the ring kernel",
     "DEP2CTX_PROXY_Q128": "the engine's prefill proxy plan (no 128-row query tiles)",
-    "DEP2CTX_QKV_FUSED": "the stock MXFP8 QKV GEMM and the separate producer",
-    "DEP2CTX_QKV_ROWS": "the per-token NVFP4 QKV + indexer producer",
     "DEP2CTX_ROUTER_BF16S": "the TF32 router on the boundary's FP32 copy",
-    "DEP2CTX_SCHED_LPT": "the k2q CSR schedule in its stock order",
-    "DEP2CTX_SPARSE_OUT": "the sparse prefill combine's copied output",
-    "DEP2CTX_SWIGLU_MXFP8": "down_proj quantizing the SwiGLU output itself",
-    "DEP2CTX_SWIGLU_NOH": "the SwiGLU's bf16 activation always written",
-    "DEP2CTX_TOPK_CAPTURE": "a speculative capture layer declining the top-k fold",
-    "DEP2CTX_TOPK_FOLD": "the separate top-k reduce + shared add and the stock boundary",
-    "DEP2CTX_TSEL": "the built-in prefill top-16 block select",
     "DEP2CTX_TSEL_ROWS": "the row-major tile select off (the exact prefill scorer then stays off too)",
-    "DEP2CTX_UNPERMUTE_ADD": "the separate shared-expert add after the unpermute",
     # Read by the family DSpark prefill store (ops/dspark/dspark_prefill_store) through the callable the target passes.
     "DEP2CTX_DSPARK_STORE": "the stock drafter prefill store (every store item off)",
     "DEP2CTX_DSPARK_STORE_FOLD": "the drafter's k_norm weight unfolded",
     "DRAFTER_LEAN_GLUE": "the drafter's stock strided-view glue",
-    "CTXNORM_LB2": "the CTX norm + MXFP8 boundary kernel at one CTA per SM",
     "CBNQ_P2": "the CTX boundary ring kernel's one-chunk launch (no two-chunk P2 kernel)",
     "CBNQ_2CTA": "the CTX boundary ring at three stages without a shared-memory carveout",
-    "CBNQ_TOPK_DUAL": "the top-k fold boundary at one row group per CTA",
     "SWIGLU_MXFP8_ROWS": "the SwiGLU + MXFP8 op's one-row launch at every row count",
-    "TSEL_NARROW": "the prefill tile select's tile kernel for every tile (no narrow-row kernel)",
     "NOAUX_TC_FP32": "the routing weights' FP64 expression for every weight",
 }
 
@@ -112,13 +78,6 @@ def m31_disabled(item_id: str) -> bool:
             f"{item_id!r} is not a switch of the {_TARGET} target (see m31_switches.SWITCHES)"
         )
     return item_id in _DISABLED
-
-
-def large_prefill_graphs_disabled(item_id: str) -> bool:
-    """Whether a large-prefill-graph item (prefill breakable-graph buckets above 4096 and the items that ride on them)
-    is off: ``TRTLLM_M31_DISABLE_DEP2CTX_LARGE_PREFILL_GRAPHS=1`` turns every such item off,
-    ``TRTLLM_M31_DISABLE_<item_id>=1`` that one."""
-    return m31_disabled("DEP2CTX_LARGE_PREFILL_GRAPHS") or m31_disabled(item_id)
 
 
 # Default-off items (opt-ins): ``TRTLLM_M31_ENABLE_<ID>=1`` turns item ``<ID>`` on. Each changes the target's numerics

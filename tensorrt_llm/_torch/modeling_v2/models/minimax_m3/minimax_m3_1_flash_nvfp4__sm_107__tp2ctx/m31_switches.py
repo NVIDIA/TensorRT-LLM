@@ -25,37 +25,11 @@ _UNSET = frozenset(("", "0", "false", "off", "no"))
 
 #: The target's items: id -> what ``TRTLLM_M31_DISABLE_<id>=1`` restores.
 SWITCHES: Dict[str, str] = {
-    "TP2CTX_A1_IN_BCG": "the stock QKV projection and producer under a breakable prefill graph capture",
-    "TP2CTX_COMBINE_DROP_BF16": "the combine's BF16 store of the attention output",
-    "TP2CTX_COMBINE_MXFP8": "o_proj quantizing the sparse prefill combine's output itself",
-    "TP2CTX_CUTEDSL_MOE": "the routed experts off the CuTe DSL backend",
-    "TP2CTX_GATE_CAST": "aten's dtype-converting copy for the router input",
-    "TP2CTX_GEN_FINALIZE": "the routed experts' own finalize and the separate shared-expert add",
-    "TP2CTX_ITEMS_IN_BCG": "the stock paths of the boundary items under a breakable prefill graph capture",
-    "TP2CTX_MOE_RUNNER_CACHE": "the routed experts' FC1 / FC2 through torch.library dispatch per call",
-    "TP2CTX_MXFP8_CUBLASLT": "the CUTLASS MXFP8 GEMM for the prefill MXFP8 GEMMs",
-    "TP2CTX_NORMQ": "the fused all-reduce + RMSNorm at the prefill layer boundary",
-    "TP2CTX_NORMQ_F32": "the plain boundary op and the gate's own FP32 cast",
-    "TP2CTX_NORMQ_FP4": "the routed experts quantizing their NVFP4 input themselves",
     "TP2CTX_PROXY_Q128": "the engine's prefill proxy plan (no 128-row query tiles)",
-    "TP2CTX_QKV_FUSED": "the stock MXFP8 QKV GEMM and the separate producer",
-    "TP2CTX_QKV_ROWS": "the per-token NVFP4 QKV + indexer producer",
     "TP2CTX_SCHED_LPT": "the k2q CSR schedule in its stock order",
     "TP2CTX_SP": "the full-T all-reduce boundaries (no sequence-parallel boundaries)",
-    "TP2CTX_SP_ADDNORM": "the owned-row peer add and the boundary op as two kernels",
-    "TP2CTX_SP_ADDOUT": "the MoE output copied into the sequence-parallel boundary's input slot",
-    "TP2CTX_SP_CAPTURE": "the full-T boundary on a speculative capture layer",
-    "TP2CTX_SP_LOGITS": "the full-T pre-MoE boundary for experts that route in their kernel",
-    "TP2CTX_SP_OVL": "the pre-attention push waited for before the fused QKV",
-    "TP2CTX_SP_PMOVL": "the pre-MoE products pushed after the routing on the current stream",
-    "TP2CTX_SPARSE_OUT": "the sparse prefill combine's copied output",
-    "TP2CTX_SWIGLU_MXFP8": "down_proj quantizing the SwiGLU output itself",
     "TP2CTX_SWIGLU_NOH": "the SwiGLU's bf16 activation always written",
-    "TP2CTX_TSEL": "the built-in prefill top-16 block select",
-    "TP2CTX_UNPERMUTE_ADD": "the separate shared-expert add after the unpermute",
-    "CTXNORM_LB2": "the CTX norm + MXFP8 boundary kernel at one CTA per SM",
     "SWIGLU_MXFP8_ROWS": "the SwiGLU + MXFP8 op's one-row launch at every row count",
-    "TSEL_NARROW": "the prefill tile select's tile kernel for every tile (no narrow-row kernel)",
 }
 
 
@@ -106,11 +80,7 @@ _ENABLE_PREFIX = "TRTLLM_M31_ENABLE_"
 
 # Opt-in id -> what TRTLLM_M31_ENABLE_<id>=1 turns on.
 OPT_INS: Dict[str, str] = {
-    "AR_AUTOTUNE": (
-        "AllReduce AUTO's per-process timing autotuner (the target otherwise pins the C++ size / world heuristic)"
-    ),
     "TP2CTX_DRAFT_FC_SPLIT": "the drafter's context fc split over the TP pair at 16384 rows plus one all-gather",
-    "TP2CTX_IDX_SCORER": "the exact K=32 Q8KV8 prefill scorer for the prefill indexer (instead of the proxy pass)",
 }
 
 

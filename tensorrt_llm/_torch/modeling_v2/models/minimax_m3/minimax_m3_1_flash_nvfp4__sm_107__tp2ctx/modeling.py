@@ -137,18 +137,16 @@ from ..kernels import m31_moe_finalize_out as _m31_finalize_out
 from ..msa import engine as _msa_engine
 from ..ops import swiglu_rows_plan
 from ..tile_select import TileSelect, TileSelectSettings
-from . import idx_scorer as _idx_scorer
 from .m31_switches import m31_disabled, m31_enabled
 
-# TP2CTX_TSEL: the prefill tile select (tile_select). Kill switches TRTLLM_M31_DISABLE_TP2CTX_TSEL=1 (the built-in
-# select) and TRTLLM_M31_DISABLE_TSEL_NARROW=1 (the op's tile kernel for every tile).
+# TP2CTX_TSEL: the prefill tile select (tile_select).
 _tsel = TileSelect(
     TileSelectSettings(
         target="tp2ctx",
         switch="TP2CTX_TSEL",
-        enabled=not m31_disabled("TP2CTX_TSEL"),
+        enabled=True,
         rows_enabled=False,
-        narrow=not m31_disabled("TSEL_NARROW"),
+        narrow=True,
     )
 )
 
@@ -610,9 +608,7 @@ _EAGER_MULTISTREAM = False  # EMS is not carried by this fork (sm_103 only)
 # epilogue (moe_unpermute_inplace addend, C++), instead of a separate bf16 add kernel. The unpermuted sum is rounded to
 # bf16 first and the add is done in float and rounded once, i.e. bitwise shared_output.add_(routed_output). The shared
 # expert runs first (same stream, same kernels). Taken only on the CuTe DSL unfused-finalize path with an op that has
-# the addend argument, eager, without EMS / MOE_GRAPH / LoRA; any other call keeps the separate add. Default ON; kill
-# switch TRTLLM_M31_DISABLE_TP2CTX_UNPERMUTE_ADD=1.
-_UNPERMUTE_ADD = not m31_disabled("TP2CTX_UNPERMUTE_ADD")
+# the addend argument, eager, without EMS / MOE_GRAPH / LoRA; any other call keeps the separate add.
 _UNPERMUTE_ADD_STATE: Dict[str, Any] = {}
 
 
@@ -635,8 +631,7 @@ def _unpermute_add_supported() -> bool:
 # one native kernel (mv2_minimax_m3::minimax_m31_moe_finalize) does the top-k weighted sum and the shared expert's add.
 # This replaces the runner's finalize kernel and the separate bf16 add kernel. The sum is accumulated in fp32 over k in
 # order with fma and rounded to bf16, then the add is done in float and rounded once: bitwise
-# shared_output.add_(routed_output). Default ON; kill switch TRTLLM_M31_DISABLE_TP2CTX_GEN_FINALIZE=1.
-_GEN_FINALIZE = not m31_disabled("TP2CTX_GEN_FINALIZE")
+# shared_output.add_(routed_output).
 _GEN_FINALIZE_STATE: Dict[str, Any] = {}
 # The native op's (threads, vectors per thread) table entry; only the work split differs between entries. Entry 4
 # (64 threads x 2 vectors) serves 2.5K to 16K rows.
@@ -655,8 +650,6 @@ def _gen_finalize_note(key: str, msg: str) -> None:
 
 def _gen_finalize_reason(moe: "MiniMaxM3MoE", rows: int, lora_params) -> Optional[str]:
     """None when TP2CTX_GEN_FINALIZE can run this MoE call, else the first failing condition."""
-    if not _GEN_FINALIZE:
-        return "killed"
     backend = getattr(moe.experts, "backend", moe.experts)
     checks = (
         ("no shared expert", moe.shared_experts is None),
@@ -693,8 +686,7 @@ def _gen_finalize(
     layout: the runner did not finalize them, so there is no stock result to fall back to."""
     if not (isinstance(parts, (list, tuple)) and len(parts) == 3):
         raise RuntimeError(
-            "TP2CTX_GEN_FINALIZE: the routed experts did not return the unfinalized (fc2, scales, perm) triple; "
-            "run with TRTLLM_M31_DISABLE_TP2CTX_GEN_FINALIZE=1"
+            "TP2CTX_GEN_FINALIZE: the routed experts did not return the unfinalized (fc2, scales, perm) triple"
         )
     fc2, scales, perm = parts
     if (
@@ -715,7 +707,7 @@ def _gen_finalize(
         raise RuntimeError(
             f"TP2CTX_GEN_FINALIZE: operand layout not supported (fc2 {tuple(fc2.shape)} {fc2.dtype} stride "
             f"{tuple(fc2.stride())}, scales {tuple(scales.shape)}, perm {tuple(perm.shape)}, shared "
-            f"{tuple(shared.shape)}); run with TRTLLM_M31_DISABLE_TP2CTX_GEN_FINALIZE=1"
+            f"{tuple(shared.shape)})"
         )
     scales = scales.reshape(rows, -1).contiguous()
     perm = perm.reshape(rows, -1).to(torch.int32).contiguous()
@@ -742,8 +734,7 @@ def _gen_finalize(
 # TP2CTX_ROUTER_CAST (the MiniMax-M3 router cast): from 2048 tokens the router input is cast to float32 by one
 # vectorized Triton pass instead of aten's dtype-converting copy. bf16 -> fp32 is exact, so the cast and the router
 # logits are bitwise unchanged. Small / non-contiguous / non-BF16 inputs and compiled or captured calls keep the aten
-# cast. Default ON; kill switch TRTLLM_M31_DISABLE_TP2CTX_GATE_CAST=1 (CTX's item ROUTER_CAST).
-_ROUTER_CAST = not m31_disabled("TP2CTX_GATE_CAST")
+# cast.
 _ROUTER_CAST_MIN_TOKENS = 1024  # covers the 1160-row tail chunk
 _ROUTER_CAST_STATE: Dict[str, Any] = {}
 
@@ -777,18 +768,15 @@ def _router_cast_op():
 # and GATE_CAST. Each one's Python hand-off (the MXFP8 slot, the MoE prequant / router / addend attributes) is produced
 # and consumed inside the same captured segment (the eager break is the attention core), and its lazy state (op lookup,
 # M2 band self-check) is set by the bucket's eager warm-up, which runs the same shapes before capture. C1 (the combine's
-# MXFP8 hand-off crosses the attention break) stays eager-only. Default ON (the captured steps' outputs are bitwise the
-# eager steps' with A1_IN_BCG); kill switch TRTLLM_M31_DISABLE_TP2CTX_ITEMS_IN_BCG=1.
-_ITEMS_IN_BCG = not m31_disabled("TP2CTX_ITEMS_IN_BCG")
+# MXFP8 hand-off crosses the attention break) stays eager-only. The captured steps' outputs are bitwise the eager
+# steps' with A1_IN_BCG.
 _BCG_NOTED: set = set()
 
 
 def _tp2ctx_capture_blocked() -> bool:
     """Whether a tp2ctx item must keep the stock path because the stream is capturing (any capture other than a
-    breakable prefill graph capture with TP2CTX_ITEMS_IN_BCG on, the default)."""
-    return torch.cuda.is_current_stream_capturing() and not (
-        _ITEMS_IN_BCG and is_in_breakable_cuda_graph()
-    )
+    breakable prefill graph capture)."""
+    return torch.cuda.is_current_stream_capturing() and not is_in_breakable_cuda_graph()
 
 
 def _bcg_note(item: str, x: Any) -> None:
@@ -833,9 +821,7 @@ def _nccl_window_probe(mapping) -> None:
 # kernel's own bf16 GEMM output", kernels/qkv_fusion/kernel.py), and the stock rows producer then runs in the eager
 # attention break, so a captured step reproduces eager A1 bit for bit. Same row rule as A1 (> 1024 rows, here the
 # captured bucket's rows): exact against eager only when no bucket straddles 1024 (1024 is a bucket boundary). The
-# handle compiles on A1's first eager take (the bucket's warm-up), never inside a capture. Kill switch
-# TRTLLM_M31_DISABLE_TP2CTX_A1_IN_BCG=1.
-_A1_IN_BCG = not m31_disabled("TP2CTX_A1_IN_BCG")
+# handle compiles on A1's first eager take (the bucket's warm-up), never inside a capture.
 # This target's name for the fused QKV kernel's AOT objects (kernels/qkv_fusion).
 _QKV_FUSION_AOT_NAME = "m31_tp2ctx_qkv_fusion"
 _A1_BCG_GEMMS: Dict[int, Any] = {}
@@ -843,7 +829,7 @@ _A1_BCG_GEMMS: Dict[int, Any] = {}
 
 def _a1_bcg_warm(proj, act, act_sf, rows: int, n_total: int) -> None:
     """Compile and load A1's GEMM-only handle once per N, eagerly (on A1's first eager take)."""
-    if not (_ITEMS_IN_BCG and _A1_IN_BCG) or n_total in _A1_BCG_GEMMS:
+    if n_total in _A1_BCG_GEMMS:
         return
     from ..kernels.qkv_fusion.plain_gemm import get_gemm
 
@@ -856,12 +842,7 @@ def _a1_bcg_warm(proj, act, act_sf, rows: int, n_total: int) -> None:
 
 def _a1_bcg_gemm(attn, hidden_states: torch.Tensor) -> Optional[torch.Tensor]:
     """The packed QKV-index projection on A1's GEMM-only handle inside a breakable capture, or None (stock)."""
-    if not (
-        _ITEMS_IN_BCG
-        and _A1_IN_BCG
-        and is_in_breakable_cuda_graph()
-        and torch.cuda.is_current_stream_capturing()
-    ):
+    if not (is_in_breakable_cuda_graph() and torch.cuda.is_current_stream_capturing()):
         return None
     proj = attn.qkv_proj
     method = getattr(proj, "quant_method", None)
@@ -872,7 +853,6 @@ def _a1_bcg_gemm(attn, hidden_states: torch.Tensor) -> Optional[torch.Tensor]:
     gemm = _A1_BCG_GEMMS.get(n_total)
     if (
         gemm is None
-        or not _CTX_QKV_FUSED
         or hidden_states.dim() != 2
         or not hidden_states.is_contiguous()
         or not _ctx_qkv_fused_takes_rows(rows)
@@ -965,42 +945,33 @@ def _sp_workspace(mapping) -> Optional[Any]:
 # peer's slot rows exactly as tp2ctxPeerAddKernel sums it, then goes through ctxResidualRmsNormMxfp8Kernel's
 # arithmetic statement for statement, so every output is bit for bit the two-kernel sequence's; the summed row never
 # round-trips HBM and the norm / quantize work runs under the NVLink pull. Taken with the zero-copy NORMQ out= path.
-# Kill switch TRTLLM_M31_DISABLE_TP2CTX_SP_ADDNORM=1.
-_SP_ADDNORM = not m31_disabled("TP2CTX_SP_ADDNORM")
 # TP2CTX_SP_OVL (SPLIT, prefill cold cells): at a pre-attention SP boundary of at least _SP_OVL_MIN_ROWS rows the
 # owned MXFP8 rows + scales go to the peer by copy engine on a side stream (with the boundary's barrier there,
 # push_owned_async) while the fused QKV GEMM + producer runs on this rank's own rows; the peer's rows run after its push
 # landed. Every output row of the fused QKV kernel depends only on its own activation row (no split-K, one token per
 # epilogue thread), so the two row-range calls are bit for bit the full-step call. Below the threshold, or when the
 # fused QKV does not take the step, the consumer waits for the push first.
-# Kill switch TRTLLM_M31_DISABLE_TP2CTX_SP_OVL=1.
-_SP_OVL = not m31_disabled("TP2CTX_SP_OVL")
 _SP_OVL_MIN_ROWS = 12288
 # TP2CTX_SP_PMOVL (SPLIT, prefill cold cells): at a pre-MoE SP boundary the MXFP8 / NVFP4 products (+ scales) go to
 # the peer by the peer push kernel on a side stream right after the NORMQ op, under the router GEMM + routing; the
 # top-k ids / weights follow on the current stream with the boundary's barrier. Scheduling only (the same bytes land
 # before the same barrier). Taken from _SP_PMOVL_MIN_ROWS rows: below that the side-stream push does not pay for
-# itself. Kill switch TRTLLM_M31_DISABLE_TP2CTX_SP_PMOVL=1.
-_SP_PMOVL = not m31_disabled("TP2CTX_SP_PMOVL")
+# itself.
 _SP_PMOVL_MIN_ROWS = 12288
 # TP2CTX_SP_LOGITS (prefill): routed experts that route in their own kernel (TRTLLM-gen) take an SP pre-MoE boundary
 # too. Instead of the top-k pair, the owned rows' router logits (route_owned_full_shape: bit for bit the full-T
 # router call's rows) go to the peer through the workspace's "logits" view (128 fp32 per row), and the experts get
 # the gathered full-T logits plus the gathered NVFP4 products. Their in-kernel routing is row-local, so every routed
 # output row is unchanged, while the boundary drops the full-T NCCL all-reduce, the full-T NORMQ pass and the residual
-# gather (the residual stays owned-only). Kill switch TRTLLM_M31_DISABLE_TP2CTX_SP_LOGITS=1.
-_SP_LOGITS = not m31_disabled("TP2CTX_SP_LOGITS")
+# gather (the residual stays owned-only).
 # TP2CTX_SP_ADDOUT (prefill): when the next boundary reduces the MoE output sequence-parallel, the shared + routed
 # sum is written straight into the workspace's input slot (the same bf16 add, out= the slot), so that boundary takes
-# it zero-copy instead of copying the T x hidden partial in. Kill switch TRTLLM_M31_DISABLE_TP2CTX_SP_ADDOUT=1.
-_SP_ADDOUT = not m31_disabled("TP2CTX_SP_ADDOUT")
+# it zero-copy instead of copying the T x hidden partial in.
 # TP2CTX_SP_CAPTURE (prefill): a DSpark / Eagle capture layer keeps its SP post-feed-forward boundary on a step in the
 # SP band. The capture stores hidden_states + residual, which is bit for bit the boundary's new residual (the same two
 # bf16 operands, one fp32 add, one rounding), so the capture reads the new residual after the boundary (gathered to
 # full T through the workspace's bf16 view when it is owned-only) instead of forcing the full-T all-reduce, the
 # unfused add + RMSNorm, the separate MXFP8 quantize and two residual gathers.
-# Kill switch TRTLLM_M31_DISABLE_TP2CTX_SP_CAPTURE=1.
-_SP_CAPTURE = not m31_disabled("TP2CTX_SP_CAPTURE")
 
 
 class _SpOvl(NamedTuple):
@@ -1030,17 +1001,11 @@ def _sp_init(mapping) -> None:
         family_ops(), "minimax_m31_ctx_residual_rmsnorm_mxfp8_out", None
     )
     _SP_STATE["addnorm"] = None
-    if _SP_ADDNORM and _SP_STATE["normq_out"] is not None:
+    if _SP_STATE["normq_out"] is not None:
         _SP_STATE["addnorm"] = getattr(family_ops(), "minimax_m31_tp2ctx_peer_add_normq_out", None)
     logger.info(
         "[M3.1 tp2ctx] TP2CTX_SP_ADDNORM peer add + NORMQ in one kernel: "
-        + (
-            "on"
-            if _SP_STATE["addnorm"] is not None
-            else "off (TRTLLM_M31_DISABLE_TP2CTX_SP_ADDNORM)"
-            if not _SP_ADDNORM
-            else "off (the op or NORMQ out= is not built)"
-        )
+        + ("on" if _SP_STATE["addnorm"] is not None else "off (the op or NORMQ out= is not built)")
     )
     _SP_STATE["gemm_out"] = getattr(family_ops(), "minimax_m31_mxfp8_cublaslt_gemm_out", None)
     logger.info(
@@ -1193,16 +1158,7 @@ def _sp_boundary(
     rows = hidden_states.shape[0]
     # TP2CTX_SP_LOGITS: experts that route in their kernel take the gathered router logits.
     route_logits = moe is not None and not moe.sp_routes_through_apply
-    if route_logits and not _SP_LOGITS:
-        backend = type(getattr(moe.experts, "backend", moe.experts)).__name__
-        if backend not in _SP_STATE.setdefault("premoe_declined", set()):
-            _SP_STATE["premoe_declined"].add(backend)
-            logger.info(
-                f"[M3.1 tp2ctx] TP2CTX_SP pre-MoE not taken: the routed experts on {backend} route in their kernel "
-                "and TP2CTX_SP_LOGITS is off; the pre-MoE boundary runs full-T"
-            )
-        return None
-    fp4_scale = moe.fp4_input_scale(rows) if moe is not None and _NORMQ_FP4 else None
+    fp4_scale = moe.fp4_input_scale(rows) if moe is not None else None
     if moe is not None and fp4_scale is None:
         return None
     first, count = ws.own_rows(rows)
@@ -1230,7 +1186,7 @@ def _sp_boundary(
         g4sf = ws.gather_view("nvfp4_sf", rows) if fp4_scale is not None else None
         normed = torch.empty_like(owned) if moe is not None else None
         x32 = None
-        if moe is not None and _NORMQ_F32:
+        if moe is not None:
             # TP2CTX_ROUTER_ZC: the fp32 router rows land in the router's full-step buffer (no copy, no zero fill).
             zc = getattr(ws, "router_owned_input", None)
             x32 = zc(rows, owned.shape[1]) if zc is not None else None
@@ -1255,18 +1211,13 @@ def _sp_boundary(
             addnorm(local_ptr, peer_ptr, owned, *outs_args, 1, False)
             _addnorm_note(rows, moe is not None)
         else:
-            normq_out(owned, *outs_args, False, lb2=_CTXNORM_LB2)
+            normq_out(owned, *outs_args, False, lb2=True)
         xq, xsf = gq.view(torch.float8_e4m3fn), gsf
         if fp4_scale is not None:
             fp4, fp4_sf = g4, g4sf.reshape(-1)
         if moe is not None and x32 is None:
             x32 = _router_input_fp32(normed)
-        if (
-            moe is not None
-            and _SP_PMOVL
-            and rows >= _SP_PMOVL_MIN_ROWS
-            and hasattr(ws, "push_owned_async")
-        ):
+        if moe is not None and rows >= _SP_PMOVL_MIN_ROWS and hasattr(ws, "push_owned_async"):
             # TP2CTX_SP_PMOVL: the products go now, under the router GEMM; the top-k pair and the barrier follow.
             ws.push_owned_async(kinds, rows, engine="sm", barrier=False)
             pushed_products = True
@@ -1280,12 +1231,10 @@ def _sp_boundary(
                 norm.weight,
                 norm.variance_epsilon,
                 fp4_scale,
-                lb2=_CTXNORM_LB2,
+                lb2=True,
             )
         elif fp4_scale is None:
-            outs = op(
-                owned, res.contiguous(), norm.weight, norm.variance_epsilon, True, lb2=_CTXNORM_LB2
-            )
+            outs = op(owned, res.contiguous(), norm.weight, norm.variance_epsilon, True, lb2=True)
         else:
             outs = op(
                 owned,
@@ -1294,7 +1243,7 @@ def _sp_boundary(
                 norm.variance_epsilon,
                 True,
                 fp4_scale,
-                lb2=_CTXNORM_LB2,
+                lb2=True,
             )
         xq = _sp_put(ws, "mxfp8", rows, outs[1]).view(outs[1].dtype)
         xsf = _sp_put(ws, "mxfp8_sf", rows, outs[2]).view(outs[2].dtype)
@@ -1319,7 +1268,6 @@ def _sp_boundary(
     ovl = None
     if (
         moe is None
-        and _SP_OVL
         and rows >= _SP_OVL_MIN_ROWS
         and normq_out is not None
         and hasattr(ws, "push_owned_async")
@@ -1367,14 +1315,12 @@ def _sp_addout_slot(
     to an SP-capable next boundary (eager, rows in the band), else None. The slot is free here: the pre-MoE boundary's
     last barrier ordered every peer read of it before this write, as for o_proj's gemm_out."""
     if (
-        not _SP_ADDOUT
-        or moe.allreduce is None
+        moe.allreduce is None
         or moe.routed_output_is_global
         or final_all_reduce_params is None
         or final_all_reduce_params.enable_allreduce
         or out.dim() != 2
         or out.dtype != torch.bfloat16
-        or not _NORMQ
         or out.shape[0] < _NORMQ_MIN_ROWS
         or _tp2ctx_capture_blocked()
     ):
@@ -1392,7 +1338,7 @@ def _sp_addout_slot(
 
 
 def _sp_capture_rows(spec_metadata, layer_idx: int, hidden_states: torch.Tensor, residual) -> None:
-    """TP2CTX_SP_CAPTURE: capture the boundary's new residual (see _SP_CAPTURE), gathered to full T when owned-only.
+    """TP2CTX_SP_CAPTURE: capture the boundary's new residual, gathered to full T when owned-only.
     The gather writes the workspace's bf16 view (an SP boundary's key, whose data no consumer reads) and the capture
     copies it out on this stream before any later gather rewrites it, so the view is not cloned."""
     rows = hidden_states.shape[0]
@@ -1474,8 +1420,7 @@ def _sp_routed_call(moe: "MiniMaxM3MoE", sp, final_all_reduce_params, call):
 def _router_input_fp32(hidden_states: torch.Tensor) -> torch.Tensor:
     """``hidden_states.to(torch.float32)``; large contiguous BF16 eager inputs take the Triton cast (bitwise equal)."""
     if (
-        not _ROUTER_CAST
-        or hidden_states.dtype != torch.bfloat16
+        hidden_states.dtype != torch.bfloat16
         or hidden_states.shape[0] < _ROUTER_CAST_MIN_TOKENS
         or not hidden_states.is_contiguous()
         or is_torch_compiling()
@@ -1672,10 +1617,9 @@ class MiniMaxM3MoE(nn.Module):
         experts_quant_config = MiniMaxM3MoE._get_experts_quant_config(model_config, layer_idx)
         # TP2CTX_CUTEDSL_MOE: the routed experts on the CuTe DSL NVFP4 MoE (SwigluBias epilogue) when the installed
         # build implements it. Requested with degradation disallowed, so a layer it cannot serve raises instead of
-        # running another backend; the role's LlmArgs keep their backend, so the kill switch restores it exactly.
-        # The unfused finalize (FC2 to permuted rows + moe_unpermute_inplace: fixed top-k order, fp32 accumulate) is
-        # run-to-run deterministic; the fused finalize's bf16 bulk scatter-add is not.
-        cutedsl = _CUTEDSL_MOE and getattr(CuteDslFusedMoE, "SUPPORTS_SWIGLU_BIAS", False)
+        # running another backend. The unfused finalize (FC2 to permuted rows + moe_unpermute_inplace: fixed top-k
+        # order, fp32 accumulate) is run-to-run deterministic; the fused finalize's bf16 bulk scatter-add is not.
+        cutedsl = getattr(CuteDslFusedMoE, "SUPPORTS_SWIGLU_BIAS", False)
         self.experts = create_moe(
             routing_method=self.gate.routing_method,
             num_experts=self.num_experts,
@@ -1699,7 +1643,7 @@ class MiniMaxM3MoE(nn.Module):
             )
         # TP2CTX_MOE_RUNNER_CACHE: enabled on the first eager routed-experts call, once the weights and the
         # backend's quant state exist (not here: __init__ runs before create_weights / load_weights).
-        self._moe_runner_cache_pending = bool(cutedsl and _MOE_RUNNER_CACHE)
+        self._moe_runner_cache_pending = bool(cutedsl)
         self.routed_output_is_global = _moe_routed_output_is_global(self.experts)
         # TP2CTX_SP hands the routed experts the gathered top-k through routing_method.apply (_sp_routed_call): only a
         # backend that routes through it (the CuTe DSL MoE) can take an SP pre-MoE boundary. TRTLLM-gen routes the
@@ -1878,8 +1822,7 @@ class MiniMaxM3MoE(nn.Module):
             routed_output = _compute_routed_output()
             result = routed_output
         elif (
-            _UNPERMUTE_ADD
-            and not _EAGER_MULTISTREAM
+            not _EAGER_MULTISTREAM
             and not getattr(self, "_moe_graph_on", False)
             and not lora_params
             and not self.routed_output_is_global
@@ -2017,8 +1960,7 @@ def _extract_minimax_m3_attention_extra_attrs(layer_idx: str):
 # producer (per-head RMSNorm, RoPE, FP8 Q / index-Q, NVFP4 K/V + scales, FP8 index-K paged inserts) in its epilogue,
 # bitwise the stock producer applied to its own BF16 GEMM output (the GEMM itself is deterministic, not bitwise to the
 # stock MXFP8 GEMM). Steps above 1024 rows; eager only (the compiled prefill reaches it inside the fused-producer op).
-# Kernel: SM107, #20629's kernel verbatim. Kill switch: TRTLLM_M31_DISABLE_TP2CTX_QKV_FUSED=1.
-_CTX_QKV_FUSED = not m31_disabled("TP2CTX_QKV_FUSED")
+# Kernel: SM107, #20629's kernel verbatim.
 _CTX_QKV_FUSED_MIN_ROWS = 1024
 _CTX_QKV_FUSED_LOGGED = False
 _CTX_QKV_FUSED_YIELD_LOGGED = False
@@ -2114,14 +2056,12 @@ def _ctx_qkv_fused_runner(num_heads_q: int, num_heads_kv: int, num_heads_index: 
 # TP2CTX_QKV_ROWS (#20629 L2): chunks of at least 1024 tokens run the NVFP4 QKV + indexer producer as the rows
 # kernel (minimax_m31_nvfp4_qkv_indexer_producer_rows: one warp per head slot and 4 consecutive tokens, the norm weight
 # loaded once per warp), bitwise the per-token producer's outputs. A build without the op keeps the per-token producer.
-# Kill switch: TRTLLM_M31_DISABLE_TP2CTX_QKV_ROWS=1.
-_QKV_ROWS = not m31_disabled("TP2CTX_QKV_ROWS")
 _QKV_ROWS_MIN_TOKENS = 1024
 
 
 def _nvfp4_qkv_producer(num_tokens: int):
     """The NVFP4 QKV + indexer producer op for a step of num_tokens tokens (the rows producer for long chunks)."""
-    if _QKV_ROWS and num_tokens >= _QKV_ROWS_MIN_TOKENS:
+    if num_tokens >= _QKV_ROWS_MIN_TOKENS:
         rows = getattr(family_ops(), "minimax_m31_nvfp4_qkv_indexer_producer_rows", None)
         if rows is not None:
             return rows
@@ -2133,21 +2073,12 @@ def _nvfp4_qkv_producer(num_tokens: int):
 # rows, bitwise mxfp8_quantize of them) instead of the fused all-reduce + norm; the next MXFP8 linear reading the normed
 # rows (the next layer's QKV, the shared expert's or dense MLP's gate_up) takes the activation and skips its quantize.
 # Eager steps only (the slot compares data pointers). A build without the op keeps the fused all-reduce.
-# Kill switch: TRTLLM_M31_DISABLE_TP2CTX_NORMQ=1.
-_NORMQ = not m31_disabled("TP2CTX_NORMQ")
 # TP2CTX_CUTEDSL_MOE: the routed experts on the CuTe DSL backend; not bitwise the stock backend, deterministic with the
-# unfused finalize (identical token ids across server starts). Kill switch TRTLLM_M31_DISABLE_TP2CTX_CUTEDSL_MOE=1.
-_CUTEDSL_MOE = not m31_disabled("TP2CTX_CUTEDSL_MOE")
+# unfused finalize (identical token ids across server starts).
 # TP2CTX_MOE_RUNNER_CACHE: the CuTe DSL routed experts' FC1 / FC2 run through pre-built runners with their tactic
 # cached (CuteDslFusedMoE.enable_nvfp4_runner_cache): the same kernels without torch.library dispatch, runner
-# construction or a tuner lookup per call -- bitwise unchanged, less host time per MoE call.
-# Eager only. Kill switch TRTLLM_M31_DISABLE_TP2CTX_MOE_RUNNER_CACHE=1.
-_MOE_RUNNER_CACHE = not m31_disabled("TP2CTX_MOE_RUNNER_CACHE")
+# construction or a tuner lookup per call -- bitwise unchanged, less host time per MoE call. Eager only.
 
-
-_NORMQ_FP4 = not m31_disabled(
-    "TP2CTX_NORMQ_FP4"
-)  # kill switch TRTLLM_M31_DISABLE_TP2CTX_NORMQ_FP4=1
 # the smallest boundary the fused pass takes
 _NORMQ_MIN_ROWS = 1024
 _NORMQ_STATE: Dict[str, Any] = {}
@@ -2223,9 +2154,7 @@ _C1_MIN_ROWS = 12288
 # output: o_proj reads only the MXFP8 copy, whose bytes do not change. Any reader that misses the copy (a slot
 # mismatch, a replaced entry, o_proj on its stock path) first writes the BF16 output through the entry's materialize
 # (the same forward + combine without the MXFP8 copy: the bytes the skipped store would have written), so no path
-# reads an unwritten output. Default ON; kill switch
-# TRTLLM_M31_DISABLE_TP2CTX_COMBINE_DROP_BF16=1.
-_C1_DROP_BF16 = not m31_disabled("TP2CTX_COMBINE_DROP_BF16")
+# reads an unwritten output.
 _C1_MATERIALIZED = [0]
 
 
@@ -2244,7 +2173,7 @@ def _combine_mxfp8_drop_bf16(out: torch.Tensor) -> bool:
     The pair will be published (_c1_publishes) and ``out`` is the whole attention output buffer (offset 0, every byte
     of its storage), i.e. the tensor the attention hands o_proj, so o_proj's take matches it; a padded step's live
     slice (the buffer outruns the live rows) keeps the store."""
-    if not _C1_DROP_BF16 or not _c1_publishes(out):
+    if not _c1_publishes(out):
         return False
     whole = (
         out.dim() == 2
@@ -2309,9 +2238,7 @@ _combine_mxfp8_sink.drop_bf16 = _combine_mxfp8_drop_bf16
 
 
 # CTXNORM_LB2: the CTX residual add + RMSNorm + MXFP8 kernel launches at two CTAs per SM (a two-CTA launch bound) where
-# hidden / 8 <= 768, the same outputs bit for bit. Default ON; kill switch TRTLLM_M31_DISABLE_CTXNORM_LB2=1 (one CTA per
-# SM), passed to the op as its lb2 argument.
-_CTXNORM_LB2 = not m31_disabled("CTXNORM_LB2")
+# hidden / 8 <= 768, the same outputs bit for bit: the op's lb2 argument is always set.
 
 
 def _normq_op():
@@ -2330,22 +2257,16 @@ def _normq_op():
 # minimax_m31_ctx_residual_rmsnorm_mxfp8_f32 also writes the normed rows as float32 (bit for bit norm_out.float()), and
 # the router consumes them, so neither the router input cast (GATE_CAST / aten) nor a second read of the rows runs.
 # The router GEMM's input is bitwise unchanged. A build without the op keeps the plain NORMQ op and the gate's own cast.
-# Default ON; kill switch TRTLLM_M31_DISABLE_TP2CTX_NORMQ_F32=1.
-_NORMQ_F32 = not m31_disabled("TP2CTX_NORMQ_F32")
 _NORMQ_F32_STATE: Dict[str, Any] = {}
 
 
 def _normq_f32_op():
     if "op" not in _NORMQ_F32_STATE:
-        op = (
-            getattr(family_ops(), "minimax_m31_ctx_residual_rmsnorm_mxfp8_f32", None)
-            if _NORMQ_F32
-            else None
-        )
+        op = getattr(family_ops(), "minimax_m31_ctx_residual_rmsnorm_mxfp8_f32", None)
         _NORMQ_F32_STATE["op"] = op
         logger.info(
             f"[M3.1 tp2ctx] TP2CTX_NORMQ_F32 router fp32 input from the boundary: "
-            f"{'engaged' if op is not None else 'not taken (switched off or the op is not built)'}"
+            f"{'engaged' if op is not None else 'not taken (the op is not built)'}"
         )
     return _NORMQ_F32_STATE["op"]
 
@@ -2361,8 +2282,7 @@ def _normq_boundary(
     quantize (the pair waits in _NORMQ_SLOT), or None for the fused all-reduce + norm (switched off, a short or
     compiled / captured step, the op not built)."""
     if (
-        not _NORMQ
-        or hidden_states.dim() != 2
+        hidden_states.dim() != 2
         or hidden_states.shape[0] < _NORMQ_MIN_ROWS
         or hidden_states.dtype != torch.bfloat16
         or is_torch_compiling()
@@ -2388,9 +2308,7 @@ def _normq_boundary(
     )
     # TP2CTX_NORMQ_FP4: at the pre-MoE boundary the same pass writes the routed experts' NVFP4 input, bitwise
     # fp4_quantize(normed, fc31_input_scale, 16, False, False), which is their own quantize_input.
-    fp4_scale = (
-        moe.fp4_input_scale(hidden_states.shape[0]) if moe is not None and _NORMQ_FP4 else None
-    )
+    fp4_scale = moe.fp4_input_scale(hidden_states.shape[0]) if moe is not None else None
     f32_op = _normq_f32_op() if moe is not None else None
     if f32_op is not None:
         outs = f32_op(
@@ -2399,7 +2317,7 @@ def _normq_boundary(
             norm.weight,
             norm.variance_epsilon,
             fp4_scale,
-            lb2=_CTXNORM_LB2,
+            lb2=True,
         )
         moe._router_input_f32 = (outs[0], outs[5])
     elif fp4_scale is None:
@@ -2409,7 +2327,7 @@ def _normq_boundary(
             norm.weight,
             norm.variance_epsilon,
             True,
-            lb2=_CTXNORM_LB2,
+            lb2=True,
         )
     else:
         outs = op(
@@ -2419,7 +2337,7 @@ def _normq_boundary(
             norm.variance_epsilon,
             True,
             fp4_scale,
-            lb2=_CTXNORM_LB2,
+            lb2=True,
         )
     normed, xq, xsf = outs[0], outs[1], outs[2]
     if fp4_scale is not None:
@@ -2450,8 +2368,6 @@ def _normq_boundary(
 # (cublasLtMatmulAlgoCheck is not the gate: it rejects every pin on sm_103 and sm_107, though the pinned launch runs).
 # Otherwise, and for every shape outside the table (decode, other models), the CUTLASS op runs. Eager
 # prefill steps only.
-# Kill switch: TRTLLM_M31_DISABLE_TP2CTX_MXFP8_CUBLASLT=1.
-_MXFP8_CUBLASLT = not m31_disabled("TP2CTX_MXFP8_CUBLASLT")
 # (N, K) -> ((M_lo, M_hi, (algo_id, tile_id, stages_id, splitk_num, reduction_scheme, cta_swizzling, custom_option,
 # inner_shape_id, cluster_shape_id)), ...), recorded on this arch (SM107).
 _MXFP8_CUBLASLT_PINS: Dict[Tuple[int, int], Tuple[Tuple[int, int, Tuple[int, ...]], ...]] = {
@@ -2551,10 +2467,9 @@ def _mxfp8_cublaslt_gemm(
     prequant: Optional[Tuple[torch.Tensor, torch.Tensor]],
     bias: Optional[torch.Tensor],
 ) -> Optional[torch.Tensor]:
-    """The pinned cuBLASLt MXFP8 GEMM of this linear, or None for the CUTLASS op (see _MXFP8_CUBLASLT)."""
+    """The pinned cuBLASLt MXFP8 GEMM of this linear, or None for the CUTLASS op (see TP2CTX_MXFP8_CUBLASLT)."""
     if (
-        not _MXFP8_CUBLASLT
-        or bias is not None
+        bias is not None
         or input.dim() != 2
         or not method.use_cutlass
         or is_torch_compiling()
@@ -2631,9 +2546,7 @@ def _mxfp8_cublaslt_gemm(
 # (kernels/minimaxM31/swigluOaiMxfp8Sm103.cu: swigluOaiSm103's instruction sequence, bitwise the Triton silu_and_mul,
 # then quantize_with_block_size's per-element MXFP8 math), and publish the pair so down_proj skips its quantize. Bitwise
 # the stock silu_and_mul + mxfp8_quantize(h, True); the bf16 activation is still written, so any down_proj path that
-# does not take the pair reads the same operand. From _NORMQ_MIN_ROWS rows, eager only (no compile / capture); kill
-# switch TRTLLM_M31_DISABLE_TP2CTX_SWIGLU_MXFP8=1.
-_SWIGLU_MXFP8 = not m31_disabled("TP2CTX_SWIGLU_MXFP8")
+# does not take the pair reads the same operand. From _NORMQ_MIN_ROWS rows, eager only (no compile / capture).
 _SWIGLU_MXFP8_STATE: Dict[str, Any] = {}
 
 
@@ -3637,7 +3550,7 @@ class MiniMaxM3Attention(Attention):
         norm_weights: Tuple[torch.Tensor, ...],
         norm_eps: float,
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
-        """The QKV-index MXFP8 GEMM with the NVFP4 producer in its epilogue (see _CTX_QKV_FUSED), or None."""
+        """The QKV-index MXFP8 GEMM with the NVFP4 producer in its epilogue (see TP2CTX_QKV_FUSED), or None."""
         from tensorrt_llm._torch.modules.linear import MXFP8LinearMethod
 
         proj = self.qkv_proj
@@ -3647,8 +3560,7 @@ class MiniMaxM3Attention(Attention):
             self.num_heads + 2 * self.num_key_value_heads + self.sparse_num_index_heads + 1
         ) * 128
         if (
-            not _CTX_QKV_FUSED
-            or is_torch_compiling()
+            is_torch_compiling()
             or torch.compiler.is_compiling()
             or get_sm_version() != 107
             or hidden_states.dim() != 2
@@ -4659,8 +4571,7 @@ class MiniMaxM3DecoderLayer(DecoderLayer):
             # does on capture layers). TP2CTX_SP_CAPTURE: on a step in the SP band the
             # boundary stays fused and the capture reads its new residual instead.
             self._sp_capture = bool(
-                _SP_CAPTURE
-                and self._post_ff_fusion_cfg
+                self._post_ff_fusion_cfg
                 and self._normq_feeds_mxfp8
                 and self.next_layer_layernorm is not None
                 and isinstance(hidden_states, torch.Tensor)
@@ -5116,34 +5027,30 @@ class MiniMaxM3ForCausalLM(SpecDecOneEngineForCausalLM[MiniMaxM3Model, Pretraine
             if type(getattr(module, "quant_method", None)) is MXFP8LinearMethod:
                 module.quant_method.__class__ = _NormqMXFP8LinearMethod
         # TP2CTX_SWIGLU_MXFP8 (#5): swigluoai MLPs at the kernel's constants whose down_proj is a TP2CTX_NORMQ consumer.
-        if _SWIGLU_MXFP8:
-            for module in self.modules():
-                if (
-                    type(module) is GatedMLP
-                    and type(getattr(module.down_proj, "quant_method", None))
-                    is _NormqMXFP8LinearMethod
-                    and module.activation is torch.nn.functional.silu
-                    and (module.swiglu_alpha, module.swiglu_beta, module.swiglu_limit)
-                    == (1.702, 1.0, 7.0)
-                ):
-                    module.__class__ = _SwigluMxfp8GatedMLP
+        for module in self.modules():
+            if (
+                type(module) is GatedMLP
+                and type(getattr(module.down_proj, "quant_method", None)) is _NormqMXFP8LinearMethod
+                and module.activation is torch.nn.functional.silu
+                and (module.swiglu_alpha, module.swiglu_beta, module.swiglu_limit)
+                == (1.702, 1.0, 7.0)
+            ):
+                module.__class__ = _SwigluMxfp8GatedMLP
         # TP2CTX_SPARSE_OUT (#20629 NVFP4_OUT_IN_PLACE): the NVFP4 sparse prefill's MSA combine writes the
         # attention output in place (msa_prefill: msa_sparse_out_in_place, bitwise the copied result) when the loaded
-        # MSA build accepts a caller-owned output. Kill switch: TRTLLM_M31_DISABLE_TP2CTX_SPARSE_OUT=1.
-        if not m31_disabled("TP2CTX_SPARSE_OUT"):
-            for layer in layers:
-                layer.self_attn.attn.msa_sparse_out_in_place = True
-            # TP2CTX_COMBINE_MXFP8 (#7): the in-place combine also writes o_proj's MXFP8 input (msa_prefill:
-            # msa_sparse_out_mxfp8_sink, bitwise mxfp8_quantize(out, True)) when the loaded MSA build takes o_fp8 /
-            # sf_out (the old NVFP4 sparse func, or the E4M3X / BF16X fork's combine); o_proj then skips its quantize.
-            # Default ON (exact: bitwise the stock quantize). Kill switch: TRTLLM_M31_DISABLE_TP2CTX_COMBINE_MXFP8=1.
-            if not m31_disabled("TP2CTX_COMBINE_MXFP8"):
-                for layer in layers:
-                    if (
-                        type(getattr(layer.self_attn.o_proj, "quant_method", None))
-                        is _NormqMXFP8LinearMethod
-                    ):
-                        layer.self_attn.attn.msa_sparse_out_mxfp8_sink = _combine_mxfp8_sink
+        # MSA build accepts a caller-owned output.
+        for layer in layers:
+            layer.self_attn.attn.msa_sparse_out_in_place = True
+        # TP2CTX_COMBINE_MXFP8 (#7): the in-place combine also writes o_proj's MXFP8 input (msa_prefill:
+        # msa_sparse_out_mxfp8_sink, bitwise mxfp8_quantize(out, True)) when the loaded MSA build takes o_fp8 /
+        # sf_out (the old NVFP4 sparse func, or the E4M3X / BF16X fork's combine); o_proj then skips its quantize.
+        # Exact: bitwise the stock quantize.
+        for layer in layers:
+            if (
+                type(getattr(layer.self_attn.o_proj, "quant_method", None))
+                is _NormqMXFP8LinearMethod
+            ):
+                layer.self_attn.attn.msa_sparse_out_mxfp8_sink = _combine_mxfp8_sink
         # TP2CTX_SCHED_LPT (R1-SCHED): the NVFP4 sparse prefill's k2q CSR schedule runs its work items
         # heaviest first (msa_prefill: msa_k2q_schedule_order, MSA build_k2q_csr schedule_order="lpt") when the
         # loaded MSA build accepts it. Exact: the order only changes which CTA runs which item (no cross-CTA
@@ -5188,9 +5095,7 @@ def _strip_language_model_prefix(
 
 # AR-DET: AllReduce AUTO's per-process timing autotuner made SM107 runs differ across server starts. The target turns it
 # off for the whole process at init (AUTO then takes the C++ size / world heuristic, a pure function of the shape). An
-# explicit TLLM_DISABLE_ALLREDUCE_AUTOTUNE is left as given. TRTLLM_M31_ENABLE_AR_AUTOTUNE=1 (opt-in) keeps the
-# autotuner. Read once, at import.
-AR_AUTOTUNE_ENABLED = m31_enabled("AR_AUTOTUNE")
+# explicit TLLM_DISABLE_ALLREDUCE_AUTOTUNE is left as given.
 
 
 # TP2CTX_DRAFT_FC_SPLIT (opt-in, TRTLLM_M31_ENABLE_TP2CTX_DRAFT_FC_SPLIT=1): with TP attention both CTX ranks hold the
@@ -5230,8 +5135,7 @@ _SM = (10, 7)
 
 def _pin_allreduce_heuristic(rank: int) -> bool:
     """Default the AllReduce autotune off for this process (see AR-DET); returns whether it is off. Logs one line."""
-    if not AR_AUTOTUNE_ENABLED:
-        os.environ.setdefault("TLLM_DISABLE_ALLREDUCE_AUTOTUNE", "1")
+    os.environ.setdefault("TLLM_DISABLE_ALLREDUCE_AUTOTUNE", "1")
     off = os.environ.get("TLLM_DISABLE_ALLREDUCE_AUTOTUNE", "0") == "1"
     if off:
         logger.info(f"[M3.1] rank {rank}: AR_DET engaged (AllReduce autotune off for this process)")
@@ -5291,8 +5195,6 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp2ctx(MiniMaxM3ForCausalLM):
         _pin_allreduce_heuristic(model_config.mapping.tp_rank)
         # TP2CTX_TSEL (#20629 TILE_SELECT): the prefill top-16 select as the tile select, on every layer's MSA indexer.
         _tsel.register(self)
-        # TP2CTX_IDX_SCORER (opt-in; exact): the prefill indexer scores from the exact K=32 Q8KV8 scorer, not the proxy.
-        _idx_scorer.register(self)
         # TP2CTX_DRAFT_FC_SPLIT (opt-in): the 16384-row drafter fc split over the TP pair (bitwise).
         _enable_draft_fc_split(self, model_config.mapping)
         # One line for the AR1 route's prerequisite: whether this worker has a torch.distributed group.

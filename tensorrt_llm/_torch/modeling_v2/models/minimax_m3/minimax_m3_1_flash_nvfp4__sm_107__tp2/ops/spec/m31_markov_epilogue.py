@@ -69,10 +69,8 @@ def markov_epilogue_op():
 
 def _prev_embeddings(first_prev: torch.Tensor, w1: torch.Tensor) -> torch.Tensor:
     """Position 0's embedding: TAIL_BK3 (B) ``mv2_minimax_m3::minimax_m31_markov_prev_embed`` (one gather, bitwise the
-    in-tree masked embedding) when on and in layout, else the in-tree ``markov_prev_embeddings``."""
-    from ...dspark_markov_worker import TAIL_BK3
-
-    op = getattr(family_ops(), "minimax_m31_markov_prev_embed", None) if TAIL_BK3 else None
+    in-tree masked embedding) when built and in layout, else the in-tree ``markov_prev_embeddings``."""
+    op = getattr(family_ops(), "minimax_m31_markov_prev_embed", None)
     prev = first_prev.long()
     if (
         op is not None

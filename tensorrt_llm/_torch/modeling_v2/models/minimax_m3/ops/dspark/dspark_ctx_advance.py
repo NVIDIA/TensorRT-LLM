@@ -33,7 +33,7 @@
 #
 # Both layouts are CUDA C++ ops (kernels/minimaxM31/dsparkGlueSm107.cu, no Triton): minimax_m31_dspark_advance
 # (one launch) and minimax_m31_dspark_advance_par (ADV_PAR, PDL launches). Where an op is not taken (not an sm_107
-# device, the op not built, TRTLLM_M31_DISABLE_DSPARK_GLUE_CPP=1, non-contiguous ctx_len / block_counts / base_pages),
+# device, the op not built, non-contiguous ctx_len / block_counts / base_pages),
 # the function returns None and the caller keeps the stock torch path.
 
 import functools
@@ -41,15 +41,13 @@ from typing import Optional
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.m31_switches import m31_disabled
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 _adv_par_logged = False
 _PAR_COLS = 512  # minimax_m31_dspark_advance_par: columns per copy CTA (128 threads x 4)
 
 # DSPARK_GLUE_CPP: the C++ ops (family_ops().minimax_m31_dspark_advance / _advance_par) on SM107 when they are
-# built; None (the caller's stock path) otherwise or with TRTLLM_M31_DISABLE_DSPARK_GLUE_CPP=1 (read once, at import).
-_GLUE_CPP_OFF = m31_disabled("DSPARK_GLUE_CPP")
+# built; None (the caller's stock path) otherwise.
 
 
 @functools.lru_cache(maxsize=None)
@@ -59,8 +57,6 @@ def _is_sm107(device_index: int) -> bool:
 
 def _glue_cpp_op(name: str, device: torch.device):
     """The C++ op, or None with the reason logged once (the caller's stock path runs)."""
-    if _GLUE_CPP_OFF:
-        return _glue_log(name, "killed (TRTLLM_M31_DISABLE_DSPARK_GLUE_CPP=1)")
     if not _is_sm107(device.index if device.index is not None else torch.cuda.current_device()):
         return _glue_log(name, "not an sm_107 device")
     op = getattr(family_ops(), name, None)

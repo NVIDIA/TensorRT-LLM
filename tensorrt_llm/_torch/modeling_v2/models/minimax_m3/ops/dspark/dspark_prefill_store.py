@@ -37,10 +37,9 @@
 # Kill switches (read once, at import, by the target's m31_switches): TRTLLM_M31_DISABLE_DEP2CTX_DSPARK_STORE=1 (the
 # target installs nothing: today's path, its position copy included); TRTLLM_M31_DISABLE_DEP2CTX_DSPARK_STORE_FOLD=1
 # (the weight multiply stays torch's); TRTLLM_M31_DISABLE_DRAFTER_LEAN_GLUE=1 (lean glue off for the chunks the store
-# declines); the op's own TRTLLM_M31_DISABLE_DSPARK_CTX_STORE_CPP=1 (fused_ctx_store returns False: the stock lines run
-# per chunk).
-# TRTLLM_M31_DISABLE_DEP2CTX_DSPARK_STORE=1 is the only switch that restores the stock path exactly: under the op
-# switch alone every chunk declines into the stock lines, but with lean glue on, the hook's call
+# declines). Without the op, fused_ctx_store returns False and the stock lines run per chunk.
+# TRTLLM_M31_DISABLE_DEP2CTX_DSPARK_STORE=1 is the only switch that restores the stock path exactly: without the op
+# every chunk declines into the stock lines, but with lean glue on, the hook's call
 # per chunk and the eager position copy gone (the same bytes, not the same launches).
 #
 # The fold flag is process-wide and also read by the decode store. ``install`` sets it only on a worker with no

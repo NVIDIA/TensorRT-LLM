@@ -35,8 +35,8 @@ nominal value); the gathered copy's own columns bitwise and every rank's copy eq
 and 0.7, exact one-hot at T 0, exact 1 / V for padding; 2,048 draws at T 1 from 16 candidate tokens (2 per rank)
 against q by a chi-square test at every position.
 
-Default ON; kill switch ``TRTLLM_M31_DISABLE_TP8_PROBLL=1`` (DRAFT_PROB1 serves every step). The kernels compile with
-plain ``cute.compile`` / Triton at set-up (no AOT cache entry).
+Always on at TP8 (DRAFT_PROB1 serves the steps it declines). The kernels compile with plain ``cute.compile`` / Triton
+at set-up (no AOT cache entry).
 
 Waits. The gather traps after 30 s without a peer (the stock allgather_bf16 kernel). The chain's LL exchange polls
 without a bound, exactly as the stock batch-1 LL chain (MARKOV_LL) already serves greedy steps; PROB1's bounded waits
@@ -51,14 +51,12 @@ rank r: <why>``.
 from __future__ import annotations
 
 import math
-import os
 from typing import List, Optional, Tuple
 
 import torch
 
 from tensorrt_llm.logger import logger
 
-SWITCH = "TRTLLM_M31_DISABLE_TP8_PROBLL"
 TAG = "[M3.1 PROBLL]"
 WORLD = 8  # the TP8 decode worker only
 ROWS = 1  # one generation request (TP8 serves decode batch 1)
@@ -73,26 +71,6 @@ Q_TOL = 2e-5  # max |q - softmax| (fp32 exp of the Triton kernels against torch)
 SUM_TOL = 1e-4
 LG_OFF_RATE = 0.01  # check (a): at most 1% of the lg elements off their nominal value (expected: far below 0.1%)
 LG_CHUNK = 4096  # check (a): shard rows per fp64 recomputation block (8 MB of fp64 w2)
-
-_ON = ("1", "true", "on", "yes")
-_OFF = ("", "0", "false", "off", "no")
-
-
-def _read_switch(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    v = raw.strip().lower()
-    if v in _ON:
-        return True
-    if v in _OFF:
-        return False
-    raise ValueError(f"{name}={raw!r}: use 1/true/on/yes or 0/false/off/no")
-
-
-ENABLED = not _read_switch(
-    SWITCH, False
-)  # read once, at import: every step of a process sees the same setting
 
 try:  # the image ships Triton (its sparse-attention kernels use it); a build without it leaves this path off
     import triton
@@ -863,9 +841,6 @@ def attach(p1, mapping, comm, w1, w2_shard, voff: int, vocab: int, k: int) -> Op
     rank = int(getattr(mapping, "tp_rank", -1))
     if world != WORLD:
         return None  # TP2 / TP4 share draft_prob1.py: no line, no collective
-    if not ENABLED:
-        logger.info(f"{TAG} off on rank {rank}: {SWITCH} set")
-        return None
     st, why = None, None
     try:
         st = ProbLL(p1, mapping, w1, w2_shard, voff, vocab, k)

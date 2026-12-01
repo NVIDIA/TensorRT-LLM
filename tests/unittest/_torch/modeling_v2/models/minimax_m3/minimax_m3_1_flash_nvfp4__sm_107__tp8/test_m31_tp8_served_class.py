@@ -51,11 +51,8 @@ def _selector(served, monkeypatch):
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("rows", [8, 9])
-@pytest.mark.parametrize("mode", ["native", "killed", "declined"])
-@pytest.mark.parametrize("early", [False, True])
-def test_imported_decode_selector_keeps_native_and_stock_paths(
-    served, monkeypatch, rows, mode, early
-):
+@pytest.mark.parametrize("mode", ["native", "declined"])
+def test_imported_decode_selector_keeps_native_and_stock_paths(served, monkeypatch, rows, mode):
     model = served.modeling
     target, config = _selector(served, monkeypatch)
     scores = torch.zeros(config.num_kv_heads, model.LONG_SELECT_MIN_BLOCKS, rows)
@@ -68,26 +65,20 @@ def test_imported_decode_selector_keeps_native_and_stock_paths(
     monkeypatch.setattr(model._fsel, "fsel_select_blocks", select)
     monkeypatch.setattr(model, "long_select_blocks", fallback)
     monkeypatch.setattr(model, "LONG_SELECT_DSL", SimpleNamespace(keys=frozenset(), path="dsl"))
-    monkeypatch.setattr(
-        model,
-        "FSEL_SELECT",
-        SimpleNamespace(keys={"fsel"} if mode != "killed" else set(), path="tp8_fsel"),
-    )
-    monkeypatch.setattr(model, "SELECT_EARLY_MAX_ROWS", model.FSEL_MAX_ROWS if early else 0)
-    monkeypatch.setattr(model, "FSEL_TRIGGER_PHASE", 0 if early else 1)
+    monkeypatch.setattr(model, "FSEL_SELECT", SimpleNamespace(keys={"fsel"}, path="tp8_fsel"))
     monkeypatch.setattr(model, "taken", taken)
     result = target._select(0, scores, {"msa_n_valid_blocks": valid}, rows)
-    eligible = mode != "killed" and rows <= model.FSEL_MAX_ROWS
+    eligible = rows <= model.FSEL_MAX_ROWS
     uses_native = eligible and mode == "native"
     assert result is (native if uses_native else stock)
     assert select.call_count == int(eligible)
     assert fallback.call_count == int(not uses_native)
     if eligible:
-        assert select.call_args.kwargs["trigger_phase"] == (0 if early else 1)
+        assert select.call_args.kwargs["trigger_phase"] == 0
     if not uses_native:
-        assert fallback.call_args.kwargs["early_trigger"] == (early and rows <= model.FSEL_MAX_ROWS)
+        assert fallback.call_args.kwargs["early_trigger"] == (rows <= model.FSEL_MAX_ROWS)
     assert any(c.args[0] == "SELECT_EARLY" for c in taken.call_args_list) == (
-        early and rows <= model.FSEL_MAX_ROWS
+        rows <= model.FSEL_MAX_ROWS
     )
 
 
@@ -150,29 +141,16 @@ def moe_operands():
 @NEEDS_SM107
 @pytest.mark.parametrize("rows", [1, 8])
 @pytest.mark.parametrize("case", ["random", "concentrated"])
-@pytest.mark.parametrize("disabled", [False, True])
-def test_imported_decode_moe_engine_native_and_graph(
-    served, monkeypatch, moe_operands, rows, case, disabled
-):
+def test_imported_decode_moe_engine_native_and_graph(served, monkeypatch, moe_operands, rows, case):
     model, moe = served.modeling, served.moe
     monkeypatch.setattr(model, "step_contract_enabled", lambda: False)
     monkeypatch.setattr(model, "MOE_ENGINE_MAX_TOKENS", 8)
     device = torch.device("cuda")
     sms = torch.cuda.get_device_properties(device).multi_processor_count
-
-    def state(killed):
-        monkeypatch.setattr(moe, "m31_disabled", killed.__contains__)
-        return moe.M3MoeState(
-            device, rows, num_ctas=sms - moe.shared_ctas_for(rows, True), shared=True
-        )
-
-    baseline = state({"MOE_SFA_BULK", "MOE_K128"})
-    baseline_layer = moe_operands.layer_for(baseline, moe.INTER, case)
-    current = baseline if disabled else state(set())
-    layer = baseline_layer if disabled else moe_operands.layer_for(current, moe.INTER, case)
-    assert current.config.get("sfa_bulk", 0) == int(not disabled)
-    assert current.config.get("k128", 0) == int(not disabled)
-    assert current.mod.SFA_BULK == (not disabled) and current.mod.K128 == (not disabled)
+    baseline = moe.M3MoeState(
+        device, rows, num_ctas=sms - moe.shared_ctas_for(rows, True), shared=True
+    )
+    layer = baseline_layer = moe_operands.layer_for(baseline, moe.INTER, case)
     core = SimpleNamespace(engine=lambda i, n, shared: layer)
     target = model.DecodeTarget(core)
     hidden = moe_operands.hidden_states(rows, seed=190)

@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""TAILFOLD: three bitwise folds of the TP4 batch-1 DSpark step tail, each with its own kill switch.
+"""TAILFOLD: two bitwise folds of the TP4 batch-1 DSpark step tail.
 
-``M3DSparkWorker`` (dspark.py) wires them; every one leaves every byte the step writes as it was. All three serve only
+``M3DSparkWorker`` (dspark.py) wires them; each leaves every byte the step writes as it was. All three serve only
 the steps TAIL_FORK forks (``M3DSparkWorker._tf_arm``: decode-only, not ragged, n x (K + 1) rows within FC_SHARD's
 MAX_ROWS = 8, so batch 1 at K7, the context bound to the draft pool); every other step runs the stock code.
 
-TAILGLUE_A (``TRTLLM_M31_DISABLE_TAILGLUE_A=1``; needs the C++ op ``minimax_m31_tail_glue_a``)
+TAILGLUE_A (needs the C++ op ``minimax_m31_tail_glue_a``)
     After the fork joins, the DRAFTER_CTX_KV_STORE_FUSED context store (``dspark_tailfork.ctx_store_launch``), the
     DRAFTER_CTX_ADVANCE_FUSED advance + read view (``ops/dspark/dspark_ctx_advance``, two launches with ADV_PAR) and,
     inside the drafter forward, the DRAFTER_FORWARD_INDICES_FUSED forward indices
@@ -23,23 +23,13 @@ TAILGLUE_A (``TRTLLM_M31_DISABLE_TAILGLUE_A=1``; needs the C++ op ``minimax_m31_
     leaves this rank on the stock ops for good (a warning; no collective is involved, and the stock ops write the same
     bytes); a build without the op never defers a store.
 
-MEMCPY86K (``TRTLLM_M31_DISABLE_MEMCPY86K=1``)
+MEMCPY86K
     The drafter forward's first layer copies the noise block into its residual stream (``residual =
     hidden_states.clone()``, modeling_dflash.py): an 86,016-byte graph memcpy node at K7 b1 ([1, 7, 6144] bf16) right
     before the first RMSNorm. The DRAFTER_INPUTS_FUSED drafter-inputs launch writes that block into a fresh tensor that
     only the drafter forward reads, so on a forked step the worker names it to the drafter
     (``DFlashForCausalLM._dflash_owned_noise``) and the residual stream starts in it: layer 0 reads the block only
     through its input norm, before the residual's first write, so every value read is the copy's.
-
-MEMCPY4B (default OFF: ``TRTLLM_M31_ENABLE_MEMCPY4B=1`` opts in; ``TRTLLM_M31_DISABLE_MEMCPY4B=1`` still wins)
-    DFlash's ``_prepare_attn_metadata_for_dflash`` swaps in a copy of ``_seq_lens_cuda`` (``prepare_for_spec_dec``:
-    a 4-byte graph memcpy node at b1) between the forced acceptance and the KV rewind, on the sampling chain, the
-    critical one. On a forked step the same copy of the same tensor is taken first on the fork's stream (nothing writes
-    ``_seq_lens_cuda`` during the forward: the setter's upload precedes the replay) and swapped in at the stock point,
-    after an event wait on that copy, so every later reader on the main stream sees the copy's bytes. The saved-state
-    dict ends as the stock one (the original host and device tensors, in the stock order). Off by default: the copy's
-    event adds a full cross-branch edge into the sampling chain's KV rewind node (a PDL kernel), which costs the step
-    more than the copy it moves; off, the stock prepare runs on every step.
 
 Each item's engagement line is logged once per rank, the first time the item is taken while a CUDA graph is captured
 (the replayed path; the eager warmup before the capture does not count). TAILGLUE_A and MEMCPY86K also log, once per
@@ -60,13 +50,6 @@ from tensorrt_llm.logger import logger
 
 from .dspark_tailfork import StoreOperands, ctx_store_operands, view_key
 from .kernels import m3_tail_glue_op
-from .m31_switches import m31_disabled, m31_enabled
-
-# Each item's switch, read once at import (the same on every rank and every step). TAILGLUE_A and MEMCPY86K are on by
-# default; MEMCPY4B is off by default (opt in with TRTLLM_M31_ENABLE_MEMCPY4B=1; its kill switch still wins).
-TAILGLUE_A = not m31_disabled("TAILGLUE_A")
-MEMCPY86K = not m31_disabled("MEMCPY86K")
-MEMCPY4B = m31_enabled("MEMCPY4B") and not m31_disabled("MEMCPY4B")
 
 TAILGLUE_A_MAX_REQUESTS = (
     8  # capacity: fixed: the fork's batch-1 rows; MAX_FAST_BATCH bounds the drafter's batch
@@ -414,108 +397,24 @@ def own_noise(draft_model, inputs, recorded: Optional[StepInputs]) -> bool:
     return True
 
 
-# --------------------------------------------------------------------------------------------------------- MEMCPY4B
-
-
-class SeqLensSnapshot:
-    """The fork's copy of ``_seq_lens_cuda`` (taken first on the fork's stream) and the event recorded after it."""
-
-    __slots__ = ("attn", "src", "copy", "event")
-
-
-def stock_two_field_prepare(spec_metadata) -> bool:
-    """Whether DFlash's _prepare_attn_metadata_for_dflash takes its two-field branch (("_seq_lens", "_seq_lens_cuda")):
-    every step but the CUDA-graph warmup, which also saves kv_lens_cuda."""
-    return not (
-        getattr(spec_metadata, "is_cuda_graph", False)
-        and not torch.cuda.is_current_stream_capturing()
-    )
-
-
-def _stock_prepare(attn_metadata) -> bool:
-    """Whether the metadata's prepare_for_spec_dec is the base class's (save the original, swap in a clone)."""
-    fn = getattr(type(attn_metadata), "prepare_for_spec_dec", None)
-    return getattr(fn, "__qualname__", "") == "AttentionMetadata.prepare_for_spec_dec"
-
-
-def take_seq_lens_snapshot(attn_metadata, spec_metadata) -> Optional[SeqLensSnapshot]:
-    """On the fork's stream (the current one), the copy prepare_for_spec_dec would take of ``_seq_lens_cuda`` at this
-    step's two-field prepare, and an event after it; None where the stock prepare must run."""
-    if attn_metadata is None or not stock_two_field_prepare(spec_metadata):
-        return None
-    src = getattr(attn_metadata, "_seq_lens_cuda", None)
-    if not isinstance(src, torch.Tensor) or not src.is_cuda or not _stock_prepare(attn_metadata):
-        return None
-    snap = SeqLensSnapshot()
-    snap.attn = attn_metadata
-    snap.src = src
-    snap.copy = src.clone()
-    snap.event = torch.cuda.Event()
-    snap.event.record()
-    return snap
-
-
-def install_seq_lens_snapshot(
-    snap: Optional[SeqLensSnapshot], attn_metadata, spec_metadata
-) -> bool:
-    """The stock two-field prepare_for_spec_dec with the fork's copy swapped in for the device field (after an event
-    wait on it); False (nothing done) where the stock prepare must run."""
-    if (
-        snap is None
-        or snap.attn is not attn_metadata
-        or getattr(attn_metadata, "_seq_lens_cuda", None) is not snap.src
-        or not stock_two_field_prepare(spec_metadata)
-        or getattr(attn_metadata, "_saved_tensors", None)
-        or not _stock_prepare(attn_metadata)
-    ):
-        return False
-    main = torch.cuda.current_stream()
-    main.wait_event(snap.event)
-    attn_metadata.prepare_for_spec_dec("_seq_lens")
-    attn_metadata._saved_tensors["_seq_lens_cuda"] = snap.src
-    attn_metadata._seq_lens_cuda = snap.copy
-    if not torch.cuda.is_current_stream_capturing():
-        snap.copy.record_stream(main)
-    return True
-
-
-def _memcpy4b_off_reason() -> str:
-    """Why MEMCPY4B's switch leaves it off in this process ('' when the switch has it on)."""
-    if m31_disabled("MEMCPY4B"):
-        return " (TRTLLM_M31_DISABLE_MEMCPY4B set)"
-    if not m31_enabled("MEMCPY4B"):
-        return " (default off: opt in with TRTLLM_M31_ENABLE_MEMCPY4B=1)"
-    return ""
-
-
-def tailfold_setup_line(worker, glue: bool, owned: bool, fork4b: bool) -> Tuple[str, str, str]:
-    """The three set-up lines (one per item) for this rank, in the worker's set-up line form '<item> on|off on rank N'
-    (as DRAFTER_CTX_KV_STORE_FUSED..E, TAILBK_F and TAILGLUE_B); MEMCPY4B's off line ends with why its switch has it
-    off."""
+def tailfold_setup_line(worker, glue: bool, owned: bool) -> Tuple[str, str]:
+    """The two set-up lines (one per item) for this rank, in the worker's set-up line form '<item> on|off on rank N'
+    (as DRAFTER_CTX_KV_STORE_FUSED..E, TAILBK_F and TAILGLUE_B)."""
     rank = _rank(worker)
     return (
         f"M3.1 DSpark TAILGLUE_A: ctx store + context advance + read view + forward indices in one launch "
         f"{'on' if glue else 'off'} on rank {rank}",
         f"M3.1 DSpark MEMCPY86K: drafter residual stream starts in the DRAFTER_INPUTS_FUSED noise block "
         f"{'on' if owned else 'off'} on rank {rank}",
-        f"M3.1 DSpark MEMCPY4B: seq_lens copy on the fork's stream {'on' if fork4b else 'off'} on rank {rank}"
-        f"{'' if fork4b else _memcpy4b_off_reason()}",
     )
 
 
 __all__ = [
-    "MEMCPY4B",
-    "MEMCPY86K",
-    "TAILGLUE_A",
-    "SeqLensSnapshot",
     "StepInputs",
     "TailGlue",
     "capturing",
     "drafter_owns_noise_hook",
-    "install_seq_lens_snapshot",
     "own_noise",
     "recording_inputs",
-    "stock_two_field_prepare",
     "tailfold_setup_line",
-    "take_seq_lens_snapshot",
 ]

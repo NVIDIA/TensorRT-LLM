@@ -7,11 +7,11 @@ split-K 2.
 
 DEP_GEMM_CUBLASLT (algo 66 tile 20 stages 36 split 1 cluster 3, no workspace): deterministic, rel-L2 <= 2.2e-5
 against the pinned tactic (<= 4 bf16 ulp), not bitwise; its numerics gate is the natural acceptance length, like
-split-K 2. ``TRTLLM_M31_DISABLE_DEP_GEMM_CUBLASLT=1`` returns the four to split-K 2 / the pinned tactic (o_proj and the
-shared gate_up on split-K 2, qkv / shared down on the pinned tactic). Split-K 2 also zero-fills its output before every
+split-K 2. A shape whose cuBLASLt route declines returns to split-K 2 / the pinned tactic (o_proj and the shared
+gate_up on split-K 2, qkv / shared down on the pinned tactic). Split-K 2 also zero-fills its output before every
 call (the kernel reduces with TMA reduce-add stores); the cuBLASLt algorithm does not.
 
-Split-K 2 (o_proj and the shared gate_up without DEP_GEMM_CUBLASLT):
+Split-K 2 (o_proj and the shared gate_up where cuBLASLt declines):
 
 At 65..128 decode rows per rank the two shapes, o_proj [6144, 8192] and the shared gate_up [6144, 6144] ([N, K]), stream
 their weight through ceil(6144 / 64) x 2 CTAs instead of one CTA per output tile. Deterministic (the two K halves reduce
@@ -35,7 +35,6 @@ from .. import m31_mxfp8_cublaslt, m31_rubin_mxfp8
 from .m31_switches import m31_disabled
 
 DEP_GEMM_PROVIDER = not m31_disabled("DEP_GEMM_PROVIDER")
-DEP_GEMM_CUBLASLT = not m31_disabled("DEP_GEMM_CUBLASLT")
 
 _TAG = "[M3.1 DEP] DEP_GEMM_PROVIDER"
 #: The decode rows the route takes; outside them the pinned tactic runs.
@@ -64,7 +63,7 @@ def route(m: int, n: int, k: int):
         return None
     chosen = ROUTES.get((n, k))
     if chosen is not None and chosen[0] == CUBLASLT:
-        if not DEP_GEMM_CUBLASLT or m31_mxfp8_cublaslt.declined(n, k):
+        if m31_mxfp8_cublaslt.declined(n, k):
             chosen = PHASE1.get((n, k))
     if chosen is not None and chosen[0] == RUBIN and m31_rubin_mxfp8.declined(n, k):
         return None

@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """SM107 QA gates for the Path-B catalog, routing and capture lifecycle."""
 
-import importlib
 from unittest import mock
 
 import pytest
@@ -88,25 +87,6 @@ def test_capture_first_use_does_not_load_or_poison_state(monkeypatch) -> None:
     with mock.patch.object(torch.ops, "load_library", side_effect=AssertionError("capture load")):
         assert entry.softmax_pathb_op() is None
     assert entry._STATE == {}
-
-
-@pytest.mark.parametrize("kill", ["SOFTMAX_MC"])
-def test_import_time_kill_hierarchy(kill, monkeypatch) -> None:
-    _gpu()
-    logits = torch.zeros(129, entry.VOCAB, device="cuda")
-    switches = importlib.import_module(
-        entry.__package__.rsplit(".ops.sampling", 1)[0] + ".m31_switches"
-    )
-    try:
-        with monkeypatch.context() as patch:
-            patch.setenv("TRTLLM_M31_DISABLE_" + kill, "1")
-            importlib.reload(switches)
-            importlib.reload(entry)
-            assert entry.ENABLED == (kill == "SOFTMAX_MC_128")
-            assert (dispatch.softmax_mc(logits, None) is not None) == (kill == "SOFTMAX_MC_128")
-    finally:
-        importlib.reload(switches)
-        importlib.reload(entry)
 
 
 def test_invalid_inputs_and_native_alias_guards() -> None:

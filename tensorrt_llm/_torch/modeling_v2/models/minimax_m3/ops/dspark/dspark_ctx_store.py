@@ -39,30 +39,19 @@ from typing import Dict, Optional, Sequence, Tuple, Union
 import torch
 import torch.nn.functional as F
 
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.m31_switches import m31_disabled
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 # DSPARK_CTX_STORE_CPP (no Triton in served paths): the store is the CUDA C++ op
 # family_ops().minimax_m31_dspark_ctx_store (the family's csrc/m31/dsparkCtxStore.cu), bit for bit the Triton kernel
-# it replaces. Without the op, or with TRTLLM_M31_DISABLE_DSPARK_CTX_STORE_CPP=1 (the kill switch), ``fused_ctx_store``
-# returns False and the stock store runs.
-_CPP_OFF = m31_disabled("DSPARK_CTX_STORE_CPP")
+# it replaces. Without the op ``fused_ctx_store`` returns False and the stock store runs.
 _OP = "minimax_m31_dspark_ctx_store"
 _logged: set = set()
 
 
 def _cpp_op():
-    """The C++ op, or None (killed or not registered), with the engagement line logged once per outcome."""
-    op = None if _CPP_OFF else getattr(family_ops(), _OP, None)
-    why = (
-        None
-        if op is not None
-        else (
-            "killed (TRTLLM_M31_DISABLE_DSPARK_CTX_STORE_CPP=1)"
-            if _CPP_OFF
-            else "the op is not registered"
-        )
-    )
+    """The C++ op, or None (not registered), with the engagement line logged once per outcome."""
+    op = getattr(family_ops(), _OP, None)
+    why = None if op is not None else "the op is not registered"
     if why not in _logged:
         _logged.add(why)
         from tensorrt_llm.logger import logger

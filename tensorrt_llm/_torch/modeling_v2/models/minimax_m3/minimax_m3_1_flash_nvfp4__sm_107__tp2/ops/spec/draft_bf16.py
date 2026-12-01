@@ -125,13 +125,7 @@ def try_head_and_refine(worker, model, hidden, metadata, inputs, spec_metadata, 
         or not getattr(model, "has_markov_head", False)
     ):
         return None
-    from ... import dspark_markov_worker as s4
-
-    if (
-        not s4.S4FE
-        or model.lm_head is not processor._head[0]
-        or num_gens * 7 not in processor._rows
-    ):
+    if model.lm_head is not processor._head[0] or num_gens * 7 not in processor._rows:
         return None
     w1, w2 = model.markov_w1, model.markov_w2
     if (

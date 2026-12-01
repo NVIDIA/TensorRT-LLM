@@ -66,13 +66,16 @@ TP8_PROJECTIONS = (
     (3072, 6144),
     (6144, 1536),
 )
-# R1VR8: the step bound is 32 rows; the TP2-lineage paths keep their 8 certified rows;
+# The step bound is 32 rows; the TP2-lineage paths keep their 8 certified rows;
 # on an MXFP8 activation the GEMV serves the QKV and both gate_up projections up to 32 rows and the o_proj up to 16
-# (the downs, bf16 input: 8). TRTLLM_M31_DISABLE_DECODE_LAYER_WIDE_ROWS=1: every range is 8 rows.
-_STEP_MAX = 32 if dispatch.R1VR8 else 8
+# (the downs, bf16 input: 8).
+_STEP_MAX = 32
 _DECODE_ROWS = range(1, 8 + 1)  # the TP2-lineage rows
 _STEP_ROWS = range(1, _STEP_MAX + 1)
 _GEMV_MAX = dict.fromkeys(TP8_PROJECTIONS, 8)
+_GEMV_MAX.update(
+    {(1536, 6144): 32, (1280, 6144): 32, (768, 6144): 32, (3072, 6144): 32, (6144, 1024): 16}
+)
 # Past the decode bound (VR_GEMV48 / LINEAR_CUBLASLT): the generation steps of 33..64 rows.
 _WIDE_ROWS = range(max(33, dispatch.DECODE_MAX_TOKENS + 1), 64 + 1)
 _GEMV48_ROWS = range(max(33, dispatch.DECODE_MAX_TOKENS + 1), 48 + 1)
@@ -89,11 +92,6 @@ _CUBLASLT_SHAPES = (
     (3072, 6144),
     (6144, 1536),
 )
-if dispatch.R1VR8:
-    _GEMV_MAX.update(
-        {(1536, 6144): 32, (1280, 6144): 32, (768, 6144): 32, (3072, 6144): 32, (6144, 1024): 16}
-    )
-
 #: Fast paths turned on, each with the shapes it covers (the rest of the skeleton stays off).
 ENABLED = {
     # Sampled (temperature + top-p) verify of 1-2 requests at draft length 3 (the shard kernel).
@@ -147,21 +145,14 @@ ENABLED = {
     # Past the decode bound, the GEMV (VR_GEMV48) on the QKV and shared gate_up projections at 33..48 rows and
     # cuBLASLt's MXFP8 GEMM (LINEAR_CUBLASLT) on its six projections at every other row up to 64.
     "m3_mx_gemv48": frozenset((nk, m) for nk in _GEMV48_SHAPES for m in _GEMV48_ROWS)
-    if (dispatch.MX_GEMV_TP2 and dispatch.VR_GEMV48)
+    if dispatch.MX_GEMV_TP2
     else frozenset(),
     "m3_mxfp8_cublaslt": frozenset(
         (nk, m)
         for nk in _CUBLASLT_SHAPES
         for m in _WIDE_ROWS
-        if not (
-            dispatch.MX_GEMV_TP2
-            and dispatch.VR_GEMV48
-            and nk in _GEMV48_SHAPES
-            and m in _GEMV48_ROWS
-        )
-    )
-    if dispatch.LINEAR_CUBLASLT
-    else frozenset(),
+        if not (dispatch.MX_GEMV_TP2 and nk in _GEMV48_SHAPES and m in _GEMV48_ROWS)
+    ),
     # The multicast boundary all-reduce, the o_proj's push into it, the fused embedding + first RMSNorm.
     "mc_allreduce_norm": frozenset(_STEP_ROWS) if dispatch.MC_AR_TP2 else frozenset(),
     "attn_push": frozenset(_DECODE_ROWS)
@@ -177,8 +168,8 @@ ENABLED = {
     "m3_draft_mc_allreduce_norm": frozenset(range(1, dispatch.DRAFT_MC_AR_MAX_ROWS + 1)),
     # The Eagle3 drafter layer's generation passes of 1-2 requests on the same recipes.
     "m3_drafter_fullctx": frozenset({(4, 1), (1, 1), (4, 2), (1, 2)}),
-    # The FSEL select: one key, default ON (TRTLLM_M31_DISABLE_TP8_FSEL=1 turns it off).
-    "tp8_fsel": frozenset({"fsel"}) if dispatch.FSEL_TOPK else frozenset(),
+    # The FSEL select: one key.
+    "tp8_fsel": frozenset({"fsel"}),
 }
 
 

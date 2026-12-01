@@ -34,11 +34,6 @@ from typing import Optional
 
 import torch
 
-from .m31_switches import m31_disabled
-
-# Read once at import (the same on every rank and every step). Default ON; kill switch TRTLLM_M31_DISABLE_MEMCPY86K=1.
-MEMCPY86K = not m31_disabled("MEMCPY86K")
-
 
 def capturing() -> bool:
     """Whether the current stream is capturing a CUDA graph (the engagement lines report the captured path)."""
@@ -106,7 +101,6 @@ def memcpy86k_setup_line(rank, owned: bool, why: str = "") -> str:
 
 
 __all__ = [
-    "MEMCPY86K",
     "StepInputs",
     "capturing",
     "drafter_owns_noise_hook",

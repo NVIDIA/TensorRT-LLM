@@ -30,21 +30,9 @@ from ..ops.comm.m3_mc_allreduce_norm import swizzle_sf
 from ..ops.gemm.m3_mxfp8_pinned_quantize import m3_mxfp8_pinned_quantize
 from .kernels import m3_report
 from .kernels.mx_gemv import op as _gemv
-from .m31_switches import m31_disabled
 
 E4M3_MAX = 448.0
 BLOCK = 32
-
-# W8 HIS_WIDE (TP2-wide): the K7 c2..c4 drafter passes (14 / 21 / 28 rows). The bf16-input GEMV declines a call whose
-# in-kernel quantize exceeds 8 rounds per CTA (mx_gemv._declines: k-tiles x 4 x MMA width > 1024), so on the drafter
-# shapes it serves 7 rows on all four projections and 14 only on qkv / o: gate_up / down at 14 and every projection at
-# 21 / 28 fell back to the stock BF16 GEMM on the dequantized weights (2x the bytes). With HIS_WIDE those rows run the
-# decode-graph MXFP8 quantize (m3_mxfp8_pinned_quantize at the decode tactic, bitwise mxfp8_quantize(x, True) = the
-# bf16 GEMV's in-kernel quantize) + the MXFP8-input GEMV on the same config: the drafter precision of the 7-row
-# DRAFTER_HISLAYOUT path (not bitwise to the stock BF16 GEMM those rows ran; drafter-only precision).
-# Kill: TRTLLM_M31_DISABLE_DRAFTER_HISLAYOUT_WIDE=1 (TRTLLM_M31_DISABLE_DRAFTER_HISLAYOUT=1 turns all of HISLAYOUT
-# off). Read once, at import.
-W8_HIS_WIDE = not m31_disabled("DRAFTER_HISLAYOUT_WIDE")
 HIS_WIDE_MAX_ROWS = 28  # capacity: fixed: the K7 c4 drafter rows (4 x 7)
 HIS_QUANT_TACTIC = (
     0  # capacity: fixed: a tactic id (modeling.MXFP8_DECODE_QUANT_TACTIC), not a size
@@ -218,8 +206,8 @@ def route_projection_layout(draft_model, rows: Iterable[int]) -> Tuple[int, int]
         down_configs={},
         fuse_mlp=False,
         max_rows=_gemv.MAX_TOKENS,
-        quantize=_his_quantize if W8_HIS_WIDE else None,
-        quantize_max_rows=HIS_WIDE_MAX_ROWS if W8_HIS_WIDE else 0,
+        quantize=_his_quantize,
+        quantize_max_rows=HIS_WIDE_MAX_ROWS,
     )
     wide = sorted(
         {
@@ -238,7 +226,6 @@ def route_projection_layout(draft_model, rows: Iterable[int]) -> Tuple[int, int]
         _HIS_WIDE_LOGGED.append(True)
         logger.info(
             f"[TP2WIDE] W8 HIS rows={'|'.join(map(str, wide)) or 'none'} "
-            f"{'on' if W8_HIS_WIDE and wide else 'off'} (quantize + MXFP8-input GEMV, rows <= {HIS_WIDE_MAX_ROWS}; "
-            "kill TRTLLM_M31_DISABLE_DRAFTER_HISLAYOUT_WIDE)"
+            f"{'on' if wide else 'off'} (quantize + MXFP8-input GEMV, rows <= {HIS_WIDE_MAX_ROWS})"
         )
     return routed

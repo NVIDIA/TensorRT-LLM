@@ -11,8 +11,7 @@ so the top-4 ids (slot order) and bf16 weights are bitwise the stock routing's; 
 
 The split factor and the weights operand's layout (a strided view of the router weight, or a laid-out copy) are pinned
 together per row count at prebuild, by a bitwise probe of this device's cuBLASLt; every pin is then re-validated with
-its final operand before capture (a failure drops the row count, which keeps the stock path). Kill switch
-TRTLLM_M31_DISABLE_S1B_FOLD=1.
+its final operand before capture (a failure drops the row count, which keeps the stock path).
 """
 
 from __future__ import annotations
@@ -27,9 +26,6 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4_
 )
 from tensorrt_llm.logger import logger
 
-from ...m31_switches import m31_disabled
-
-S1B_FOLD = not m31_disabled("S1B_FOLD")
 SPLITS = (
     16,
     8,
@@ -93,10 +89,8 @@ def prebuild(router_weights, rows_range) -> Dict[int, int]:
     _PINS.clear()
     _LAYOUT.clear()
     _LAID.clear()
-    if not S1B_FOLD or fold_op() is None or not router_weights:
-        logger.info(
-            f"[M3.1] S1B_FOLD not taken: {'switched off' if not S1B_FOLD else 'library not built'}"
-        )
+    if fold_op() is None or not router_weights:
+        logger.info("[M3.1] S1B_FOLD not taken: library not built")
         return dict(_PINS)
     w0 = router_weights[0]
     gen = torch.Generator(device=w0.device).manual_seed(20261102)

@@ -24,16 +24,9 @@ _UNSET = frozenset(("", "0", "false", "off", "no"))
 SWITCHES: Dict[str, str] = {
     "DEP_IDXK_NATIVE_LAYOUT": "msa/kernels/nvfp4_index_k: the reader's row-contiguous index-K page layout",
     "DRAFT_PROB1": "kernels/m3ll/prob1/draft_prob1: the in-tree DSpark draft (no fused probabilistic draft op)",
-    "DSPARK_CTX_STORE_CPP": "ops/dspark/dspark_ctx_store: the stock drafter context store",
-    "DSPARK_GLUE_CPP": "ops/dspark/dspark_ctx_advance and dspark_forward_indices: the stock drafter glue lines",
-    "DSPARK_MARKOV_CPP": "ops/dspark/dspark_markov_bias: the in-tree Markov bias lines",
     "MXFP8_CUTE_PIN": "ops/gemm/mxfp8_cute_pinned_tactics: FlashInfer's default MXFP8 CuTe DSL GEMM tactic",
-    "NATIVE_ADD_RMSNORM": "ops/add_rmsnorm: the CuTe DSL add + RMSNorm kernels (FlashInfer for the plain form)",
-    "NATIVE_MARKOV_SAMPLING": "ops/markov_sampling: the torch Markov sampling lines",
     "NATIVE_SWIGLU": "ops/native_swiglu: the stock SwiGLU",
     "NVFP4_COMPACT_NOSYNC": "msa/kernels/nvfp4_index_k: the pageable offset copy of the compaction",
-    "ROUTER_HALF_PIN": "ops/gemm/router_half_pin: the full-row router GEMM",
-    "TP2CTX_ROUTER_ZC": "ops/comm/tp2ctx_ipc: the per-call zero fill + copy of the router's full-step input",
     "TP2CTX_SP": "ops/comm/tp2ctx_ipc: the all-reduce prefill boundary",
 }
 

@@ -17,18 +17,14 @@ otherwise. A norm call or a SwiGLU the kernels do not serve (more than MAX_ROWS 
 16-byte-aligned BF16 rows, torch.compile, LoRA) is stock and publishes nothing. Each rank logs once which producers
 published and, per step width, whether a projection took the hand-off or missed a published one.
 
-``TRTLLM_M31_DISABLE_DEP_SHARED_MXFP8=1`` installs neither hand-off; ``TRTLLM_M31_DISABLE_DEP_SHARED_GU_MXFP8=1`` or
-``TRTLLM_M31_DISABLE_DEP_SHARED_DOWN_MXFP8=1`` keeps that one stock. Read at import.
-
 DEP_SHARED_PIN: both GEMMs run inside ``mxfp8_cute_pinned_tactics.engaged_for``, so the SM107 pinned CuTe DSL table
 serves them at 33..64 rows (65..128 rows stay on DEP_GEMM_PROVIDER's cuBLASLt) through the table's run() in the
 hand-off apply. Both take the table's entries: gate_up's own bucket-64 tactic GATE_UP_PIN ((128, 64), (1, 4), no swap,
 prefetch, split 1) is the faster tactic for the GEMM alone behind the post-attention norm, not inside the full chain
 (norm -> gate_up -> SwiGLU -> down), so gate_up carries no override (GATE_UP_PIN stays defined, unused). Every pinned
-tactic is non-split-K, so the outputs are the default tactic's bit for bit. ``TRTLLM_M31_DISABLE_DEP_SHARED_PIN=1``
-engages nothing: the GEMMs take the engine's choice. On DEP_SE_SIDE's 28-SM side stream (``se_side``) both GEMMs take
-the table's own 2-CTA-cluster entries instead (no gate_up override: a 4-CTA cluster cannot launch on 28 SMs), still
-bitwise the default tactic. Read at import."""
+tactic is non-split-K, so the outputs are the default tactic's bit for bit. On DEP_SE_SIDE's 28-SM side stream
+(``se_side``) both GEMMs take the table's own 2-CTA-cluster entries instead (no gate_up override: a 4-CTA
+cluster cannot launch on 28 SMs), still bitwise the default tactic. Read at import."""
 
 from __future__ import annotations
 
@@ -48,13 +44,8 @@ from tensorrt_llm._torch.utils import is_torch_compiling
 from tensorrt_llm.logger import logger
 
 from . import se_side as _se_side
-from .m31_switches import m31_disabled
 from .merge_mxfp8 import MAX_ROWS, DepMergeMxfp8LinearMethod, HandoffSlot, scale_bytes
 
-DEP_SHARED_MXFP8 = not m31_disabled("DEP_SHARED_MXFP8")
-DEP_SHARED_GU_MXFP8 = DEP_SHARED_MXFP8 and not m31_disabled("DEP_SHARED_GU_MXFP8")
-DEP_SHARED_DOWN_MXFP8 = DEP_SHARED_MXFP8 and not m31_disabled("DEP_SHARED_DOWN_MXFP8")
-DEP_SHARED_PIN = not m31_disabled("DEP_SHARED_PIN")
 #: gate_up's own bucket-64 tactic, not engaged (it does not help inside the full chain); gate_up takes the table's.
 GATE_UP_PIN = {(6144, 6144, 64): ((128, 64), (1, 4), False, True, 1)}
 
@@ -154,8 +145,6 @@ class _DepSharedPinnedMxfp8LinearMethod(DepMergeMxfp8LinearMethod):
     pin_overrides = None
 
     def apply(self, module, input: torch.Tensor, bias: Optional[torch.Tensor]):
-        if not DEP_SHARED_PIN:
-            return super().apply(module, input, bias)
         if _se_side.on_side():
             # DEP_SE_SIDE's 28-SM stream: the table's 2-CTA-cluster entries (a 4-CTA cluster cannot launch there).
             with _pin.engaged_for(
@@ -262,10 +251,8 @@ def install(
 ) -> Tuple[int, int]:
     """Install the hand-offs on each MoE layer whose shared expert ``shared_decline_reason`` admits: the gate_up_proj
     one where ``router_site(layer)`` (its post-attention norm is a DEP_ROUTER_OPERAND site), the down_proj one
-    everywhere. Returns how many layers carry each, (gate_up, down), including any an earlier call installed; (0, 0)
-    with TRTLLM_M31_DISABLE_DEP_SHARED_MXFP8=1. Logs each distinct decline once."""
-    if not DEP_SHARED_MXFP8:
-        return 0, 0
+    everywhere. Returns how many layers carry each, (gate_up, down), including any an earlier call installed. Logs
+    each distinct decline once."""
     gate_up = down = 0
     for layer in layers:
         moe = getattr(layer, "block_sparse_moe", None)
@@ -276,31 +263,27 @@ def install(
         if reason is not None:
             _log_once("not installed", reason)
             continue
-        if DEP_SHARED_GU_MXFP8:
-            norm = layer.post_attention_layernorm
-            if not router_site(layer):
-                _log_once(
-                    "gate_up_proj not installed",
-                    "the post-attention norm is not a DEP_ROUTER_OPERAND site",
-                )
-            elif norm.weight.numel() != mlp.gate_up_proj.in_features:
-                _log_once(
-                    "gate_up_proj not installed",
-                    "the post-attention norm and the shared expert disagree on the width",
-                )
-            else:
-                norm.__dict__[_GATE_UP_NORM] = True
-                mlp.gate_up_proj.quant_method.__class__ = DepSharedGateUpMxfp8LinearMethod
-                _WIDTHS.add(mlp.gate_up_proj.in_features)
-                gate_up += 1
-        if DEP_SHARED_DOWN_MXFP8:
-            if "forward" in mlp.__dict__ and not _wrapped(mlp, _shared_forward):
-                _log_once(
-                    "down_proj not installed", "the shared expert's forward is already replaced"
-                )
-            else:
-                mlp.forward = types.MethodType(_shared_forward, mlp)
-                mlp.down_proj.quant_method.__class__ = DepSharedDownMxfp8LinearMethod
-                _WIDTHS.add(mlp.down_proj.in_features)
-                down += 1
+        norm = layer.post_attention_layernorm
+        if not router_site(layer):
+            _log_once(
+                "gate_up_proj not installed",
+                "the post-attention norm is not a DEP_ROUTER_OPERAND site",
+            )
+        elif norm.weight.numel() != mlp.gate_up_proj.in_features:
+            _log_once(
+                "gate_up_proj not installed",
+                "the post-attention norm and the shared expert disagree on the width",
+            )
+        else:
+            norm.__dict__[_GATE_UP_NORM] = True
+            mlp.gate_up_proj.quant_method.__class__ = DepSharedGateUpMxfp8LinearMethod
+            _WIDTHS.add(mlp.gate_up_proj.in_features)
+            gate_up += 1
+        if "forward" in mlp.__dict__ and not _wrapped(mlp, _shared_forward):
+            _log_once("down_proj not installed", "the shared expert's forward is already replaced")
+        else:
+            mlp.forward = types.MethodType(_shared_forward, mlp)
+            mlp.down_proj.quant_method.__class__ = DepSharedDownMxfp8LinearMethod
+            _WIDTHS.add(mlp.down_proj.in_features)
+            down += 1
     return gate_up, down

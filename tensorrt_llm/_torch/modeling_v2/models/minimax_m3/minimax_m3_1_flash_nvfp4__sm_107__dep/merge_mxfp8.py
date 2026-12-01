@@ -14,14 +14,10 @@ or missed a published one.
 The step's scales fill whole 128-row tiles; LC2 does not write the rows past the step's (the quantize zero-fills them).
 They scale only GEMM rows past the step's, which are not stored.
 
-``TRTLLM_M31_DISABLE_DEP_MERGE_MXFP8=1`` reserves no buffers, so the decode publishes nothing, and swaps no o_proj.
-Read at import.
-
 DEP_PROJ_CUTE: where DEP_PROJ_PIN engages the table for the projection (qkv_proj and o_proj, through their hand-offs),
 the GEMM runs the pinned CuTe DSL tactic itself rather than the backend the decode-graph AutoTuner picked for the
 bucket, which profiles with the weight L2-resident and can pick CUTLASS. Every FlashInfer CUTLASS tactic and the pinned
 tactic write the same output bit for bit at these shapes, so only the time changes.
-``TRTLLM_M31_DISABLE_DEP_PROJ_CUTE=1`` restores the AutoTuner's choice. Read at import.
 """
 
 from __future__ import annotations
@@ -40,10 +36,6 @@ from tensorrt_llm._torch.utils import is_torch_compiling
 from tensorrt_llm.logger import logger
 
 from . import gemm_provider as _provider
-from .m31_switches import m31_disabled
-
-DEP_MERGE_MXFP8 = not m31_disabled("DEP_MERGE_MXFP8")
-DEP_PROJ_CUTE = not m31_disabled("DEP_PROJ_CUTE")
 
 # The (outcome, detail) pairs already logged: one line per distinct step width an o_proj takes or misses the hand-off.
 _LOGGED: set = set()
@@ -98,9 +90,7 @@ _BUFFERS: dict = {}
 
 def reserve(device: torch.device) -> int:
     """Allocate the hand-off buffers on ``device`` (scales zeroed) once, outside any graph capture; returns their
-    bytes (0 with TRTLLM_M31_DISABLE_DEP_MERGE_MXFP8=1)."""
-    if not DEP_MERGE_MXFP8:
-        return 0
+    bytes."""
     if device not in _BUFFERS:
         _BUFFERS[device] = (
             torch.empty((MAX_ROWS, WIDTH), dtype=torch.float8_e4m3fn, device=device),
@@ -145,7 +135,7 @@ class DepMergeMxfp8LinearMethod(MXFP8LinearMethod):
         output = _provider.run(act_e4m3, act_sf, module.weight, module.weight_scale, module.dtype)
         via = " (DEP_GEMM_PROVIDER)" if output is not None else ""
         # None outside DEP_PROJ_PIN's engagement of this projection, or for a shape / bucket the table does not hold.
-        if output is None and DEP_PROJ_CUTE:
+        if output is None:
             output = _pin.run(act_e4m3, act_sf, module.weight, module.weight_scale, module.dtype)
             via = " (DEP_PROJ_CUTE: the pinned CuTe DSL tactic)" if output is not None else ""
         self._log(
@@ -204,10 +194,7 @@ class DepMergeMxfp8LinearMethod(MXFP8LinearMethod):
 
 def install(layers: Iterable[torch.nn.Module], serves) -> int:
     """Swap to ``DepMergeMxfp8LinearMethod`` the MXFP8 o_proj of each layer whose attention ``serves(attn)`` (LC2's
-    decode hook is set); returns how many carry it, including any an earlier call swapped (0 with
-    TRTLLM_M31_DISABLE_DEP_MERGE_MXFP8=1)."""
-    if not DEP_MERGE_MXFP8:
-        return 0
+    decode hook is set); returns how many carry it, including any an earlier call swapped."""
     count = 0
     for layer in layers:
         attn = getattr(layer, "self_attn", None)

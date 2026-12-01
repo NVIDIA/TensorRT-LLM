@@ -32,16 +32,15 @@ argmax) runs instead, with the same tokens.
 Setup (``prebuild_s4``, from the worker's ``prebuild``, outside capture, on every rank): the padded ``markov_w2``
 shard, one padded logits buffer per (batch, block), the exchange workspace (collective) and the compiles.
 
-Every routing decision is Python, so it is fixed into each decode graph when the graph is captured:
-``TRTLLM_M31_DISABLE_DRAFT_S4`` is read once, at import, not a switch that can be toggled at run time. The set-up
-decision must be the same on every rank (the workspace is collective); it follows from the config and the
-environment, and ``prebuild_s4`` checks that the ranks agree before the collective.
+Every routing decision is Python, so it is fixed into each decode graph when the graph is captured. The set-up
+decision must be the same on every rank (the workspace is collective); it follows from the config, and
+``prebuild_s4`` checks that the ranks agree before the collective.
 """
 
 from __future__ import annotations
 
 import atexit
-from typing import Callable, Dict, Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -56,12 +55,8 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark import (
 from tensorrt_llm._torch.models.modeling_speculative import dspark_markov_step_bias
 from tensorrt_llm.logger import logger
 
-from . import dspark_markov_grid as markov_grid
-from .m31_switches import m31_disabled, m31_enabled
-
 MARKOV_RANK = 256
 MAX_FAST_BATCH = 8  # capacity: fixed: the chain's batch bound
-DISABLE_ENV = "TRTLLM_M31_DISABLE_DRAFT_S4"
 S4_COUNT_LOG_EVERY = 1000  # generation steps between the per-rank "served x/y" engagement lines
 
 # TAILBK_SPEC (DSpark-worker sites): bookkeeping launches
@@ -72,14 +67,10 @@ S4_COUNT_LOG_EVERY = 1000  # generation steps between the per-rank "served x/y" 
 # Site S4L (the Markov chain's logits path under advanced draft sampling): the biased block logits' glue around the bias
 # GEMM -- the prevs cat / casts, get_masked_input_and_mask, F.embedding, masked_fill, the two widening copies and the
 # add (14 launches per step) -- in two launches (catalog dspark_markov_bias; the GEMM unchanged).
-# Bitwise the same tokens, kv_lens and biased logits. Default ON; kill switch TRTLLM_M31_DISABLE_TAIL_BOOKKEEP_SPEC=1,
-# read at import.
-TAILBK_SPEC = not m31_disabled("TAIL_BOOKKEEP_SPEC")
+# Bitwise the same tokens, kv_lens and biased logits.
 # MARKOV_LL: the batch-1 kernel's per-position exchange as one 16-byte {value, tag, index,
 # tag} multicast store per CTA (no fence, no flag word), polled and reduced by warp 0 alone (no CTA barrier after the
 # poll). Bitwise the batch-1 kernel's (MARKOV_CHAIN_BATCH1_KERNEL) tokens (same entries, same total argmax order).
-# Default ON; kill switch TRTLLM_M31_DISABLE_MARKOV_LL=1, read at import.
-MARKOV_LL = not m31_disabled("MARKOV_LL")
 # PADFOLD: on a greedy ("tokens") step the draft head's vocab-shard GEMM writes
 # straight into the padded logits buffer -- torch.mm(hidden, W.t(), out=buf[..., :shard] viewed [B*K, shard] with the
 # buffer's row stride), the ATen mm that F.linear runs, handed the padded row stride as cuBLAS's ldc -- instead of
@@ -91,27 +82,11 @@ MARKOV_LL = not m31_disabled("MARKOV_LL")
 # PADFOLD, S4-logits steps fold too (as the sm_107 TP8 target's FOLD_F5B does): the S4L glue reads the strided rows
 # through the catalog's strided-logits arm (_S4L_ARM), bitwise its contiguous read. DHEAD_MX4 (dspark.DHEAD_MX4), when
 # set up, is offered every call first: a call it takes is its own write of the buffer and does not fold here; PADFOLD
-# serves the calls it declines, and every call when it is off or killed. Default ON; kill switch
-# TRTLLM_M31_DISABLE_PADFOLD=1, read at import.
-PADFOLD = not m31_disabled("PADFOLD")
+# serves the calls it declines, and every call when it is off.
 # The catalog's strided-logits arm (dspark_markov_bias ``strided_by``): PADFOLD's and DHEAD_MX4's block logits are the
 # first ``shard`` columns of the padded buffer, so the S4L glue takes them at the buffer's row stride (contiguous logits
 # are taken as before). Always armed: a strided view only reaches S4L from those two writers.
 _S4L_ARM = "minimax_m3_1_flash_nvfp4__sm_107__tp4 PADFOLD/DHEAD_MX4"
-# MARKOV_GRID: batch-1 chain calls (S4B8, and MARKOV_LL's exchange) launch the catalog's batch-1 kernel on
-# this target's wider grid (dspark_markov_grid: on SM107 198 CTAs x 256 markov_w2 rows instead of the catalog's
-# 132 x 384; 4 row blocks per warp instead of 6, 792 exchange entries per position instead of 528). Bitwise the same
-# tokens and KV-length rewind. Set up only when every rank plans the same wider grid. Opt-in until its micro bench
-# (>= 1.5 us per call) and a disaggregated GEN run (198 of 212 SMs co-resident beside the transfer kernels) back it:
-# TRTLLM_M31_ENABLE_MARKOV_GRID=1; TRTLLM_M31_DISABLE_MARKOV_GRID=1 still wins (the catalog grid). Read at import.
-MARKOV_GRID = m31_enabled("MARKOV_GRID") and not m31_disabled("MARKOV_GRID")
-
-# Read once, at import (the target's switch registry): every rank and every step of a process sees the same setting.
-_DISABLED = m31_disabled("DRAFT_S4")
-
-
-def disabled() -> bool:
-    return _DISABLED
 
 
 class _S4State:
@@ -131,7 +106,6 @@ class _S4State:
         self.block = block
         self.bufs: Dict[Tuple[int, int], torch.Tensor] = {}
         self.padfold_logged = False
-        self.grid_b1 = 0  # MARKOV_GRID: the batch-1 calls' grid (0: the catalog op's)
 
     def buffer(self, batch: int) -> torch.Tensor:
         return self.bufs[(batch, self.block)]
@@ -156,7 +130,6 @@ def _biased_shard_logits(
     if (
         fp32
         and S4_LOGITS_BATCHED
-        and TAILBK_SPEC
         and markov_bias.supports(shard_logits, first_prev, tokens, w1, strided_by=_S4L_ARM)
     ):
         # TAILBK_SPEC S4L: the same prevs, embedding rows, GEMM and fp32 sum, in two launches around the GEMM.
@@ -214,40 +187,18 @@ def padfold_linear(
     return torch.mm(hidden_states, weight.t(), out=out)
 
 
-# capacity: fixed: ranks_agree_value compares values below 2**16 (a batch-1 grid is at most 256 CTAs).
-AGREE_VALUE_BITS = 16
-
-
-def ranks_agree_value(all_ranks: Callable[[bool], bool], value: int) -> bool:
-    """Whether every rank holds the same nonzero ``value``, given ``all_ranks(local)``: a collective that returns, on
-    every rank, whether ``local`` is True on every rank. The answer is the same on every rank, and so is every call
-    each rank makes (each call's result is), so the collective rounds stay matched: one for "nonzero everywhere", then
-    per bit "1 everywhere" or else "0 everywhere", stopping at the first bit the ranks disagree on. A value outside
-    [0, 2**AGREE_VALUE_BITS) counts as 0 (disagreement), never as an exception that would leave the peers waiting."""
-    if not 0 <= value < (1 << AGREE_VALUE_BITS):
-        value = 0
-    if not all_ranks(value != 0):
-        return False
-    for bit in range(AGREE_VALUE_BITS):
-        one = (value >> bit) & 1 == 1
-        if not (all_ranks(one) or all_ranks(not one)):
-            return False
-    return True
-
-
 class _ShardedDraftLogits(nn.Module):
     """The step's draft logits processor: this rank's vocab shard of ``lm_head`` over the gathered block rows, written
     into the padded buffer by exactly one of, in this order: the DHEAD_MX4 copy (``state.head4``, when it is set up and
-    takes the call), PADFOLD (``fold``: the head's own GEMM straight into the buffer), the head's GEMM + a copy. None of
+    takes the call), PADFOLD (the head's own GEMM straight into the buffer), the head's GEMM + a copy. None of
     them writes past the shard, so the buffer's -inf tail holds on every path. Any other call goes to the drafter's own
     processor."""
 
-    def __init__(self, inner: nn.Module, state: _S4State, batch: int, fold: bool = False) -> None:
+    def __init__(self, inner: nn.Module, state: _S4State, batch: int) -> None:
         super().__init__()
         self.inner = inner
         self._state = [state]
         self.batch = batch
-        self.fold = fold
 
     def forward(self, hidden_states, lm_head, attn_metadata, return_context_logits: bool = False):
         state = self._state[0]
@@ -269,7 +220,7 @@ class _ShardedDraftLogits(nn.Module):
         if hidden_states.dim() != 2 or hidden_states.shape[0] != self.batch * state.block:
             return self.inner(hidden_states, lm_head, attn_metadata, return_context_logits)
         buf = state.buffer(self.batch)
-        if self.fold and padfold_applies(lm_head, hidden_states, state.shard):
+        if padfold_applies(lm_head, hidden_states, state.shard):
             logits = padfold_linear(hidden_states, lm_head.weight, buf, state.shard)
             if not state.padfold_logged:
                 state.padfold_logged = True
@@ -322,12 +273,7 @@ class S4WorkerMixin:
         self._s4 = None
         if not getattr(draft_model, "has_markov_head", False):
             return False
-        # The kill switch and the config both decide through the agreement: a rank leaving before it alone would hang
-        # the ranks waiting in it.
-        if disabled():
-            logger.info(f"M3.1 DSpark S4: off ({DISABLE_ENV} set); the in-tree Markov chain runs")
-            self._s4_ranks_agree(False)
-            return False
+        # The config decides through the agreement: a rank leaving before it alone would hang the ranks waiting in it.
         w1 = draft_model.markov_w1
         w2 = draft_model.markov_w2
         mapping = self.mapping
@@ -354,32 +300,19 @@ class S4WorkerMixin:
         for batch in range(1, MAX_FAST_BATCH + 1):
             state.bufs[(batch, block)] = chain.pad_logits_buffer(batch, block, rows, w1.device)
         # S4 fp32 sum: the chain compares base + bias as the in-tree chain does, the unrounded fp32 sum (its logits are
-        # fp32 from LogitsProcessor's .float()). Kill switch TRTLLM_M31_DISABLE_S4_FP32SUM (bf16-rounded sums).
-        self._s4_fp32 = chain.enable_fp32_sum(not m31_disabled("S4_FP32SUM"))
+        # fp32 from LogitsProcessor's .float()).
+        self._s4_fp32 = chain.enable_fp32_sum(True)
         # MARKOV_CHAIN_BATCH1_KERNEL: batch-1 calls take the chain's batch-1 kernel (bitwise the same tokens).
-        # Kill switch TRTLLM_M31_DISABLE_MARKOV_CHAIN_BATCH1_KERNEL, read at import.
-        s4b8 = chain.enable_batch1_variant(not m31_disabled("MARKOV_CHAIN_BATCH1_KERNEL"))
+        s4b8 = chain.enable_batch1_variant(True)
         # TAILBK_SPEC site C: the chain's read-only accepted inputs from a per-shape cache (bitwise; see TAILBK_SPEC).
-        tailbk_c = chain.enable_cached_inputs(TAILBK_SPEC)
+        tailbk_c = chain.enable_cached_inputs(True)
         # MARKOV_LL: those batch-1 calls exchange through the LL flag-in-payload kernel (bitwise; see MARKOV_LL).
-        markov_ll = chain.enable_ll_exchange(MARKOV_LL)
+        markov_ll = chain.enable_ll_exchange(True)
         # S4-logits: under advanced (rejection) draft sampling the chain still computes the greedy chain's tokens; the
         # biased block logits are rebuilt from them (_biased_shard_logits) and the stock sampler gathers and samples
-        # them as it would the in-tree chain's. Kill switch TRTLLM_M31_DISABLE_S4_LOGITS, read at import.
-        self._s4_logits_on = not m31_disabled("S4_LOGITS")
+        # them as it would the in-tree chain's.
+        self._s4_logits_on = True
         chain.precompile(mapping, rows, w1, w2s, offset, blocks=(block,), max_batch=MAX_FAST_BATCH)
-        # MARKOV_GRID: the batch-1 calls' wider grid, when every rank plans the same one (collective).
-        grid_b1 = markov_grid.plan(rows, block, w1.device) if MARKOV_GRID else 0
-        if grid_b1 and not markov_grid.fits_workspace(block, grid_b1, state.ws):
-            grid_b1 = 0
-        if self._s4_ranks_agree_value(grid_b1):
-            markov_grid.precompile(rows, w1, w2s, offset, block, grid_b1, state.ws)
-            state.grid_b1 = grid_b1
-        grid_note = (
-            f" x {rows // state.grid_b1} rows (catalog {markov_grid.catalog_grid(rows, block, w1.device)})"
-            if state.grid_b1
-            else ""
-        )
         self._s4 = state
         self._s4_draft = draft_model
         atexit.register(self._s4_log_count)
@@ -389,8 +322,7 @@ class S4WorkerMixin:
             f"(shard {shard} rows padded to {rows}, K={block}, batches 1..{MAX_FAST_BATCH}; fp32 sum "
             f"{'on' if self._s4_fp32 else 'off'}; S4-logits {'on' if self._s4_logits_on else 'off'}; "
             f"S4B8 batch-1 kernel {'on' if s4b8 else 'off'}; MARKOV_LL {'on' if markov_ll and s4b8 else 'off'}; "
-            f"TAILBK_SPEC cached inputs {'on' if tailbk_c else 'off'}; PADFOLD {'on' if PADFOLD else 'off'}; "
-            f"MARKOV_GRID batch-1 grid {state.grid_b1 or 'off'}{grid_note})"
+            f"TAILBK_SPEC cached inputs {'on' if tailbk_c else 'off'}; PADFOLD on)"
         )
         return True
 
@@ -410,17 +342,6 @@ class S4WorkerMixin:
                 "m31 DSpark S4: the TP ranks disagree on setting up the one-launch Markov chain"
             )
         return all_on
-
-    def _s4_ranks_agree_value(self, value: int) -> bool:
-        """Whether every rank of the TP group holds the same nonzero ``value`` (MARKOV_GRID's batch-1 grid: the
-        exchange layout follows it, so a rank may launch it only if all do); False otherwise, on every rank."""
-        from tensorrt_llm._torch.distributed.ops import (
-            _get_mnnvl_workspace_comm,
-            _mnnvl_workspace_all_succeeded,
-        )
-
-        comm = _get_mnnvl_workspace_comm(self.mapping)
-        return ranks_agree_value(lambda local: _mnnvl_workspace_all_succeeded(comm, local), value)
 
     def _s4_serves(self, num_gens: int, spec_metadata, draft_model) -> bool:
         return self._s4_mode(num_gens, spec_metadata, draft_model) is not None
@@ -476,7 +397,7 @@ class S4WorkerMixin:
             return super()._forward_impl(input_ids, position_ids, hidden_states, logits, attn_metadata,
                                          spec_metadata, draft_model, resource_manager)  # fmt: skip
         inner = draft_model.logits_processor
-        draft_model.logits_processor = _ShardedDraftLogits(inner, self._s4, num_gens, fold=PADFOLD)
+        draft_model.logits_processor = _ShardedDraftLogits(inner, self._s4, num_gens)
         self._s4_step = self._s4
         self._s4_step_mode = mode
         self._s4_step_meta = (attn_metadata.num_contexts, attn_metadata.num_seqs, spec_metadata)
@@ -536,18 +457,7 @@ class S4WorkerMixin:
         the stock _apply_kv_rewind_after_draft would (a real step: not the eager warmup of a graph batch, whose
         kv_lens is restored wholesale), and marks it done for that method."""
         rewind = self._tailbk_rewind_args(base.shape[0], spec_metadata)
-        grid = state.grid_b1 if base.shape[0] == 1 else 0
-        if grid and markov_grid.supports(base, state.w1, state.w2s, grid):
-            # MARKOV_GRID: the same batch-1 call on this target's wider grid (with the rewind when it applies).
-            kv_lens, amount, first = rewind if rewind is not None else (None, None, 0)
-            tokens = markov_grid.markov_chain_b1(base, first_prev, state.w1, state.w2s, state.offset, grid,
-                                                 kv_lens=kv_lens, rewind=amount, rewind_first=first,
-                                                 **state.ws)  # fmt: skip
-            self._markov_grid_log(grid, base.shape[-1] // grid)
-            if rewind is None:
-                self._tailbk_c_log()
-                return tokens
-        elif rewind is None:
+        if rewind is None:
             tokens = chain.dspark_markov_chain(
                 base, first_prev, state.w1, state.w2s, state.offset, **state.ws
             )
@@ -567,19 +477,6 @@ class S4WorkerMixin:
             )
         return tokens
 
-    _markov_grid_logged: bool = False
-
-    def _markov_grid_log(self, grid: int, rows: int) -> None:
-        """The MARKOV_GRID engagement line: once per rank, on the first chain call launched on this target's grid
-        (host only; a captured step logs it while it is captured)."""
-        if self._markov_grid_logged:
-            return
-        self._markov_grid_logged = True
-        logger.info(
-            f"[M3 dispatch] MARKOV_GRID taken: k3_markov batch-1 grid {grid} x {rows} rows "
-            f"({'LL' if chain.ll_exchange_engaged(1) else 'Lamport'} exchange) on rank {self.mapping.tp_rank}"
-        )
-
     def _tailbk_c_log(self) -> None:
         """The TAILBK_SPEC C engagement line: once per rank, after the first chain call that took its accepted inputs
         from the precompile cache (host only; a captured step logs it while it is captured)."""
@@ -593,7 +490,7 @@ class S4WorkerMixin:
 
     def _tailbk_rewind_args(self, batch: int, spec_metadata):
         """(kv_lens, rewind amounts, first row) for the chain to apply, or None (the stock rewind runs)."""
-        if not TAILBK_SPEC or not getattr(self, "_kv_rewind_pending", False):
+        if not getattr(self, "_kv_rewind_pending", False):
             return None
         amount = getattr(self, "_kv_rewind_amount", None)
         attn = self._s4_step_attn
@@ -620,9 +517,7 @@ class S4WorkerMixin:
     def _s4l_log(self, shard_logits, first_prev, tokens, w1) -> None:
         """The TAILBK_SPEC S4L engagement line: once per rank, on the first step whose biased logits took the
         two-launch glue (host only; a captured step logs it while it is captured)."""
-        if self._tailbk_s4l_logged or not (
-            getattr(self, "_s4_fp32", True) and S4_LOGITS_BATCHED and TAILBK_SPEC
-        ):
+        if self._tailbk_s4l_logged or not (getattr(self, "_s4_fp32", True) and S4_LOGITS_BATCHED):
             return
         if markov_bias.supports(shard_logits, first_prev, tokens, w1, strided_by=_S4L_ARM):
             self._tailbk_s4l_logged = True

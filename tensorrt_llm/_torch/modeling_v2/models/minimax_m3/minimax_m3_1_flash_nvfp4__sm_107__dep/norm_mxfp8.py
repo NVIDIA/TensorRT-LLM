@@ -14,13 +14,9 @@ input is that output. A call the kernel does not serve (no residual, more than M
 contiguous 16-byte-aligned BF16 rows, torch.compile) is the stock norm and publishes nothing. Each rank logs once
 which producers published and, per step width, whether a qkv_proj took the hand-off or missed a published one.
 
-``TRTLLM_M31_DISABLE_DEP_NORM_MXFP8=1`` wraps no norm and swaps no qkv_proj, so nothing is reserved or published.
-Read at import.
-
 NORM_L2PF: at a site, the norm's CTAs also pull the first quarter of the next qkv_proj's MXFP8 weight and of
 its weight scales into L2 before the PDL wait, at 65..128 rows (``ops/add_rmsnorm.l2pf_ranges``); the outputs are
 unchanged. A boundary whose norm a DEP_TAIL form (b) runs does not prefetch (the tail kernel runs that norm).
-``TRTLLM_M31_DISABLE_NORM_L2PF=1`` arms no site. Read at import.
 """
 
 from __future__ import annotations
@@ -36,11 +32,8 @@ from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 from tensorrt_llm._torch.utils import is_torch_compiling
 from tensorrt_llm.logger import logger
 
-from .m31_switches import m31_disabled
 from .merge_mxfp8 import MAX_ROWS, DepMergeMxfp8LinearMethod, HandoffSlot, scale_bytes
 
-DEP_NORM_MXFP8 = not m31_disabled("DEP_NORM_MXFP8")
-NORM_L2PF = not m31_disabled("NORM_L2PF")
 # The site attribute holding (qkv_proj,) of the next layer when NORM_L2PF armed the site (a tuple: no submodule).
 _L2PF_TARGET = "_m31_l2pf_qkv"
 
@@ -95,9 +88,7 @@ def l2pf_prefetch(norm: torch.nn.Module, rows: int):
 
 def reserve(device: torch.device, hidden_size: int) -> int:
     """Allocate the hand-off buffers of ``hidden_size``-wide rows on ``device`` (scales zeroed) once, outside any graph
-    capture; returns their bytes (0 with TRTLLM_M31_DISABLE_DEP_NORM_MXFP8=1)."""
-    if not DEP_NORM_MXFP8:
-        return 0
+    capture; returns their bytes."""
     key = (device, hidden_size)
     if key not in _BUFFERS:
         _BUFFERS[key] = (
@@ -208,9 +199,7 @@ def site_decline_reason(layer: torch.nn.Module, next_layer: torch.nn.Module) -> 
 def install(layers: Iterable[torch.nn.Module]) -> int:
     """Wrap each boundary norm ``site_decline_reason`` admits and swap the qkv_proj after it to
     ``DepNormMxfp8LinearMethod``; returns how many boundaries carry the hand-off, including any an earlier call
-    installed (0 with TRTLLM_M31_DISABLE_DEP_NORM_MXFP8=1). Logs each distinct decline once."""
-    if not DEP_NORM_MXFP8:
-        return 0
+    installed. Logs each distinct decline once."""
     layers = list(layers)
     count = 0
     for layer, next_layer in zip(layers, layers[1:]):
@@ -221,8 +210,7 @@ def install(layers: Iterable[torch.nn.Module]) -> int:
         norm = next_layer.input_layernorm
         norm.forward = types.MethodType(_norm_forward, norm)
         next_layer.self_attn.qkv_proj.quant_method.__class__ = DepNormMxfp8LinearMethod
-        if NORM_L2PF:
-            norm.__dict__[_L2PF_TARGET] = (next_layer.self_attn.qkv_proj,)
+        norm.__dict__[_L2PF_TARGET] = (next_layer.self_attn.qkv_proj,)
         count += 1
     _log_l2pf_engagement(count)
     return count
@@ -232,9 +220,7 @@ def _log_l2pf_engagement(sites: int) -> None:
     """The NORM_L2PF engagement line (once per distinct state)."""
     from ..ops.add_rmsnorm import L2PF_DIVISOR, L2PF_MAX_ROWS, L2PF_MIN_ROWS, takes_prefetch
 
-    if not NORM_L2PF:
-        _log_l2pf_once("off (TRTLLM_M31_DISABLE_NORM_L2PF=1)")
-    elif not takes_prefetch():
+    if not takes_prefetch():
         _log_l2pf_once("not taken: the add + RMSNorm op has no prefetch arguments (or is off)")
     else:
         _log_l2pf_once(

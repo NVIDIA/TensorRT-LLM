@@ -25,14 +25,13 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.tile_select import (
 from tensorrt_llm._utils import get_sm_version
 
 # The dep2ctx target's tile select (its modeling module builds the same one).
-_TSEL_ON = not m31_disabled("DEP2CTX_TSEL")
 tile_select = TileSelect(
     TileSelectSettings(
         target="dep2ctx",
         switch="DEP2CTX_TSEL",
-        enabled=_TSEL_ON,
-        rows_enabled=_TSEL_ON and not m31_disabled("DEP2CTX_TSEL_ROWS"),
-        narrow=not m31_disabled("TSEL_NARROW"),
+        enabled=True,
+        rows_enabled=not m31_disabled("DEP2CTX_TSEL_ROWS"),
+        narrow=True,
     )
 )
 

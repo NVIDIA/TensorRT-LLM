@@ -593,13 +593,9 @@ def _tp2ctx_counters_atexit() -> None:
 def _tp2ctx_e4m3x_ok():
     """None when TP2CTX_E4M3X may take an fp8-q call, else the skip reason.
 
-    TRTLLM_M31_DISABLE_TP2CTX_E4M3X=1 (read per call) keeps the CuTe-DSL fp8 forward. The loaded fork must be an E4M3X
-    build (its E4M3 path the exact DSL transcription), else the upstream Q8KV4 kernel would run: probed once.
+    The loaded fork must be an E4M3X build (its E4M3 path the exact DSL transcription), else the upstream Q8KV4 kernel
+    would run: probed once.
     """
-    import os
-
-    if os.environ.get("TRTLLM_M31_DISABLE_TP2CTX_E4M3X", "0") == "1":
-        return "e4m3x_disabled_by_env"
     if "e4m3x_build" not in _TP2CTX_BF16X_STATE:
         try:
             from fmha_sm100_prefill_bf16x import jit as _bf16x_jit
@@ -653,10 +649,7 @@ def _tp2ctx_fwd_path_log(bf16x_run, bf16x_reason) -> None:
         return
     _TP2CTX_BF16X_STATE["path_logged"] = True
     if bf16x_run is not None:
-        path = (
-            "BF16X for bf16 q / E4M3X for fp8 q (default; TRTLLM_M31_DISABLE_TP2CTX_BF16X=1 or "
-            "TRTLLM_M31_DISABLE_TP2CTX_E4M3X=1 keeps the DSL)"
-        )
+        path = "BF16X for bf16 q / E4M3X for fp8 q (default; TRTLLM_M31_DISABLE_TP2CTX_BF16X=1 keeps the DSL)"
     else:
         path = f"DSL (BF16X off: {bf16x_reason})"
     logger.info(f"[M3.1 prefill-fwd] active path: {path}")

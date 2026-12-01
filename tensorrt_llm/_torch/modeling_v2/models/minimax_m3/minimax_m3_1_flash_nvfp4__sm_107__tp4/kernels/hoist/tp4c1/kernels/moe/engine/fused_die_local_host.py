@@ -5,7 +5,6 @@ uGPU expert shards."""
 
 import importlib
 import os
-import sys
 
 from ....runtime.knobs import KNOBS as _K
 from ..knobs import knob, require
@@ -38,7 +37,7 @@ def _build(blk, over, reg, shared_ctas_le4=None):
     )
 
 
-# DEV (opt-in, M3LL_DEV_MOE_B2LAG=1, or "b2buf,stages,lag"): the 5-8 row engine with a double-buffered FC2 B image
+# B2LAG (seams.py seam 7 makes ``_dev_b2lag`` return it): the 5-8 row engine with a double-buffered FC2 B image
 # and the kernel's FC2 six phases behind FC1 (b2buf 2, stages 6, lag 6) instead of b2buf 1, stages 7, lag 2; the
 # host's phase plan stays at lag 2 (M3_MOE_LAG untouched: a plan built for lag 6 measured slower at D >= 20).
 # Scheduling only (same MMAs, same reduction order): outputs bitwise equal to the shipped config (a microbenchmark,
@@ -47,25 +46,9 @@ def _build(blk, over, reg, shared_ctas_le4=None):
 # it. Standalone (cold L2, 8 rows): -2.4 / -2.7 / -3.2 / -2.7 us per layer at D 16 / 20 / 24 / 32 distinct experts,
 # 0 at D 4..8. Same smem footprint as the shipped config (stages 7 with b2buf 2 adds 18 KB
 # and lost 0.5 us at D 4).
-_B2LAG_ENV = "M3LL_DEV_MOE_B2LAG"
-
-
 def _dev_b2lag():
-    import os
-
-    v = os.environ.get(_B2LAG_ENV, "").strip()
-    if v in ("", "0"):
-        return None
-    b, s, lag = (2, 6, 6) if v == "1" else (int(x) for x in v.split(","))
-    cfg = {"b2buf": b, "stages": s, "lag": lag}
-    if not _st.get("b2lag_logged"):
-        _st["b2lag_logged"] = True
-        print(
-            f"tp4c1: {_B2LAG_ENV}={v} engaged: m3_moe 5-8 rows b2buf={b} stages={s} lag={lag}",
-            file=sys.stderr,
-            flush=True,
-        )
-    return cfg
+    """The 5-8 row B2LAG override (None: the reference schedule); seams.py seam 7 replaces it."""
+    return None
 
 
 def _c2(blk):

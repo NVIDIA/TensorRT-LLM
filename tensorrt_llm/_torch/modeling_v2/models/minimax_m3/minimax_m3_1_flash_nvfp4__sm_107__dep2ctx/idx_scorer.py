@@ -27,8 +27,8 @@ compiles or loads the scorer's kernels before the server is ready. Per step:
 
 Declines (the proxy runs) under CUDA-graph capture, for non-FP8 operands, for a page / head size other than 128, for an
 index-Q that is not contiguous or not 16-byte aligned, for rows whose causal offset is not bottom-right aligned, past
-8192 pages per row, and when the scorer is not the exact K = 32 build. Kill switch:
-``TRTLLM_M31_DISABLE_DEP2CTX_IDX_SCORER=1`` (``TRTLLM_M31_DISABLE_DEP2CTX_TSEL_ROWS=1`` turns it off too).
+8192 pages per row, and when the scorer is not the exact K = 32 build. ``TRTLLM_M31_DISABLE_DEP2CTX_TSEL_ROWS=1``
+turns it off.
 Registration: ``IDX_SCORER_REGISTERED:`` (vs
 ``IDX_SCORER_OFF:``); engagement (a step taken): ``IDX_SCORER_ON:`` and the family's ``MSA_PREFILL_SCORER taken``.
 
@@ -49,9 +49,8 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.kernels.msa_utils imp
 from tensorrt_llm._utils import maybe_pin_memory
 from tensorrt_llm.logger import logger
 
-from .m31_switches import m31_disabled, m31_enabled
+from .m31_switches import m31_enabled
 
-IDX_SCORER = not m31_disabled("DEP2CTX_IDX_SCORER")
 # Not bitwise: an opt-in (see the header).
 IDX_SCORER_K64 = m31_enabled("DEP2CTX_IDX_SCORER_K64")
 # The scorer's interface module (MSA's Q8KV8 indexer package, fetched as the msa_vllm dependency).
@@ -323,8 +322,6 @@ def prewarm(num_heads: int, device: Optional[torch.device] = None) -> None:
 
 def _off_reason(model, tile_select) -> Optional[str]:
     """Why the scorer must not register on this model, or None."""
-    if not IDX_SCORER:
-        return "TRTLLM_M31_DISABLE_DEP2CTX_IDX_SCORER=1"
     if not tile_select.settings.enabled or tile_select.rows_op() is None:
         # Without the row-major tile select the zero-copy view would go to the one-CTA-per-row built-in select.
         return "the row-major tile select is off or not built (DEP2CTX_TSEL / DEP2CTX_TSEL_ROWS)"

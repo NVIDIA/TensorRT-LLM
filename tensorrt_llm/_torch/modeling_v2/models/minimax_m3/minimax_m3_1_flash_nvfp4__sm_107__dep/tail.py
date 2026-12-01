@@ -23,8 +23,7 @@ A deferred launch is another kernel class, and once a CUDA graph captured a laun
 the captured class. So whether a launch defers may not change from step to step, and the install declines where it
 would (``config_decline_reason``).
 
-``TRTLLM_M31_DISABLE_DEP_TAIL=1`` installs nothing; ``TRTLLM_M31_DISABLE_DEP_TAIL_NORM=1`` keeps every layer on form
-(a). The backend's ``TRTLLM_M31_DISABLE_MEGAMOE_LOCAL_TAIL=1`` declines every request. Read at import.
+The backend's ``TRTLLM_M31_DISABLE_MEGAMOE_LOCAL_TAIL=1`` declines every request.
 """
 
 from __future__ import annotations
@@ -48,7 +47,6 @@ from ..ops.moe.megamoe_local.local_impl import MegaMoEDeferredTopkReduce
 from ..ops.moe.megamoe_local.local_plan import SHARED_SERIAL_DISABLE_ENV
 from . import norm_mxfp8 as _norm_mxfp8
 from . import se_side as _se_side
-from .m31_switches import m31_disabled
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -107,9 +105,6 @@ def _routed_beside_shared_expert(moe, hidden_states, max_rows, compute_experts, 
     return compute_experts(router_logits), shared_output
 
 
-DEP_TAIL = not m31_disabled("DEP_TAIL")
-DEP_TAIL_NORM = not m31_disabled("DEP_TAIL_NORM")
-
 # The (outcome, detail) pairs already logged: one line per distinct reason a forward takes a form or the stock tail.
 _LOGGED: set = set()
 
@@ -164,8 +159,6 @@ def _matches_flashinfer(device: torch.device, hidden_size: int) -> bool:
 def norm_decline_reason(layer: torch.nn.Module) -> Optional[str]:
     """Why ``layer``'s boundary norm stays outside the tail, or None if it is ``flashinfer_fused_add_rmsnorm`` on BF16
     rows and form (b) copies that kernel (``RMSNorm.forward``'s FlashInfer branch)."""
-    if not DEP_TAIL_NORM:
-        return "TRTLLM_M31_DISABLE_DEP_TAIL_NORM=1"
     return boundary_norm_decline_reason(layer)
 
 
@@ -360,10 +353,8 @@ def _forward_moe_norm(
 def install(layers: Iterable[torch.nn.Module], model_config: ModelConfig) -> Tuple[int, int]:
     """Install the tail on each decoder layer whose MoE block ``moe_decline_reason`` admits: form (b) where
     ``norm_decline_reason`` finds none, else form (a). Returns how many layers carry each form, (a) then (b), including
-    any an earlier call installed; (0, 0) with TRTLLM_M31_DISABLE_DEP_TAIL=1 or where ``config_decline_reason`` finds
-    one for the model's ``model_config``. Logs each distinct decline once."""
-    if not DEP_TAIL:
-        return 0, 0
+    any an earlier call installed; (0, 0) where ``config_decline_reason`` finds one for the model's
+    ``model_config``. Logs each distinct decline once."""
     reason = config_decline_reason(model_config)
     if reason is not None:
         _log_once("not installed", reason)

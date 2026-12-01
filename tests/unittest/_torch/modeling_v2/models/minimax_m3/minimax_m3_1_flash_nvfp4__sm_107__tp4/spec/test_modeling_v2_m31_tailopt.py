@@ -4,14 +4,12 @@
 replaces:
 
 - BLOCKOFF_GUARD / BLOCKOFF_PATCH (modeling.py): the runtime hooks of the separate draft KV cache's block-table copy,
-  on by default, each with its kill switch (CPU: the constants evaluated from modeling.py's source).
-- TAIL_DSFOLD_FWD (modeling.py): the DSpark step fold with the in-forward store + staging, on by default, kill switch.
-- TAIL_FORK / TAIL_FORK_KV / TAIL_DEFER_CAPTURE / TAIL_FC_GATHER / TAIL_FORK_REFRESH / TAIL_FORCEVEC /
-  TAIL_LEAN_WORKER (dspark.py): default on, kill switches.
+  on by default.
+- TAIL_DSFOLD_FWD (modeling.py): the DSpark step fold with the in-forward store + staging.
+- TAIL_FORK / TAIL_FC_GATHER / TAIL_FORK_REFRESH / TAIL_FORCEVEC / TAIL_LEAN_WORKER (dspark.py).
 - dspark_tailfork.ctx_store_prep + ctx_store_launch == catalog fused_ctx_store, the prep on another stream (eager and
   forked inside a captured CUDA graph), at the live TP4 drafter shapes (5 layers, 1 KV head per rank, head dim 128,
   rotary dim 64, 8 rows = one request x (K7 + 1)).
-- dspark_tailfork.copy_captures == DFlash's per-layer inplace_slice_copy (concatenation and slice forms).
 - M3DSparkWorker._apply_force_accepted_tokens under TAIL_FORCEVEC == the in-tree draw (counts and counter), over many
   steps and fractions.
 """
@@ -112,31 +110,6 @@ def test_ctx_store_split_on_a_forked_stream_is_bitwise(graph):
     for a, b in zip(kv_ref, kv_new):
         assert torch.equal(a.view(torch.int16), b.view(torch.int16))
     assert any(t.abs().sum() > 0 for t in kv_new), "the store wrote nothing"
-
-
-@needs_gpu
-@pytest.mark.parametrize("all_layers", [True, False])
-def test_copy_captures_is_the_slice_copy(all_layers):
-    from tensorrt_llm._torch.custom_ops import inplace_slice_copy
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp4 import (  # noqa: E501
-        dspark_tailfork as tf,
-    )
-
-    dev = torch.device("cuda")
-    g = torch.Generator(device="cpu").manual_seed(7)
-    layers, rows, cap = 5, 8, 64
-    want = torch.randn(cap, layers * H, generator=g).to(torch.bfloat16).to(dev)
-    got = want.clone()
-    parts = [
-        (i, torch.randn(rows, H, generator=g).to(torch.bfloat16).to(dev)) for i in range(layers)
-    ]
-    if not all_layers:
-        parts = parts[1:4]
-    for i, t in parts:
-        inplace_slice_copy(want, t, i * H, (i + 1) * H)
-    used_cat = tf.copy_captures(got, rows, H, layers, parts)
-    assert used_cat is all_layers
-    assert torch.equal(want.view(torch.int16), got.view(torch.int16))
 
 
 def _worker(force: float, warm: bool, device):

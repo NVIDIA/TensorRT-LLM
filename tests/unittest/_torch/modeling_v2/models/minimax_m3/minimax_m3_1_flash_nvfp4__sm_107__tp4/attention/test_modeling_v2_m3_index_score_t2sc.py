@@ -119,71 +119,7 @@ def test_guard_refuses_a_request_past_its_block_table() -> None:
             op(idx_q, index_k, block_table, seq, _score(stride + 16, 1), 1, 1536, True)
 
 
-# T2SC_QOWN (opt-in): Q in its own buffer, so the CTA's second block is issued at the grid wait. The blocks and the
-# per-block code are the default's, so the scores are the default schedule's bit for bit at every length, request
-# count and query length, through repeated launches and graph replays.
-_QOWN_CASES = [  # one served case per query length
-    ((600000,), 1, 1272),
-    ((600000,), 3, 1272),
-    ((400000, 70000), 4, 768),
-    ((165521,), 8, 1272),
-]
-
-
-def _kern():
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp4.kernels import (  # noqa: E501
-        m3_index_score_t2sc as kern,
-    )
-
-    return kern
-
-
-@pytest.mark.parametrize("seq_lens,qlen,split", _QOWN_CASES)
-def test_qown_schedule_is_bitwise_the_default(seq_lens, qlen, split) -> None:
-    kern = _kern()
-    idx_q, index_k, block_table, seq, stride = _inputs(seq_lens, qlen, 11 + sum(seq_lens) % 1009)
-    key = (idx_q.dtype, HEADS, qlen, HEAD_DIM, split, True)
-    base = kern.IndexScoreRunner.compile_schedule(key)
-    alt = kern.IndexScoreRunner.compile_schedule(key, qown=True)
-    s_base = _score(stride, idx_q.shape[0])
-    base(idx_q, index_k, block_table, s_base, seq)
-    for _ in range(3):
-        s_alt = _score(stride, idx_q.shape[0])
-        alt(idx_q, index_k, block_table, s_alt, seq)
-        torch.cuda.synchronize()
-        assert torch.equal(s_base.view(torch.int32), s_alt.view(torch.int32)), (
-            "a score differs from the default"
-        )
-
-
-def test_qown_in_a_cuda_graph_replays_bitwise() -> None:
-    kern = _kern()
-    cases = []
-    for length in (600000, 330000):
-        idx_q, index_k, block_table, seq, stride = _inputs((length,), 8, 77 + length % 1000)
-        key = (idx_q.dtype, HEADS, 8, HEAD_DIM, 1272, True)
-        base = kern.IndexScoreRunner.compile_schedule(key)
-        alt = kern.IndexScoreRunner.compile_schedule(key, qown=True)
-        ref = _score(stride, 8)
-        base(idx_q, index_k, block_table, ref, seq)
-        cases.append((alt, idx_q, index_k, block_table, seq, _score(stride, 8), ref))
-    for alt, idx_q, index_k, block_table, seq, out, _ in cases:
-        alt(idx_q, index_k, block_table, out, seq)  # load the modules before capture
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        for alt, idx_q, index_k, block_table, seq, out, _ in cases:
-            alt(idx_q, index_k, block_table, out, seq)
-    for _ in range(50):
-        for c in cases:
-            c[5].fill_(-float("inf"))
-        graph.replay()
-        torch.cuda.synchronize()
-        for c in cases:
-            assert torch.equal(c[5].view(torch.int32), c[6].view(torch.int32))
-
-
-# T2SC_TOKEN_MAJOR (modeling.T2SC_TOKEN_MAJOR) on the target's own routes: the scorer and the select the target takes
+# T2SC_TOKEN_MAJOR (modeling.t2sc_token_major) on the target's own routes: the scorer and the select the target takes
 # at that row count (FSEL at <= FSEL_MAX_ROWS rows plus the 384-thread DSL select, the DSL select alone wider) run once
 # on a block-major view of a flat store and once on the token-major view of a second store. The logical scores must be
 # the same bit for bit, the token-major store must hold them token-major, and the top-16 tables must be the same bit for

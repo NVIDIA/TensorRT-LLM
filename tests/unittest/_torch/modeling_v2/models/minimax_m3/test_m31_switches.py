@@ -36,8 +36,8 @@ PREFIX = "TRTLLM_M31_DISABLE_"
 ENABLE_PREFIX = "TRTLLM_M31_ENABLE_"
 
 # Reader -> index of its first switch-id argument: m31_disabled / m31_enabled take the id first; tp2's gen_glue
-# glue_disabled(part, *legacy_ids) takes a part name first; dep2ctx's large_prefill_graphs_disabled takes the id.
-_DISABLE_READERS = {"m31_disabled": 0, "glue_disabled": 1, "large_prefill_graphs_disabled": 0}
+# glue_disabled(part, *legacy_ids) takes a part name first.
+_DISABLE_READERS = {"m31_disabled": 0, "glue_disabled": 1}
 
 
 def test_every_target_with_a_registry_is_covered():
@@ -110,7 +110,8 @@ def test_every_id_the_target_reads_is_registered(monkeypatch, target):
         disabled - set(_kill_switches(switches))
     )
     enabled = _literal_ids(target, {"m31_enabled": 0})
-    opt_ins = set(switches.OPT_INS)
+    # A target with no opt-in left has no OPT_INS / m31_enabled at all.
+    opt_ins = set(getattr(switches, "OPT_INS", ()))
     assert not enabled - opt_ins, sorted(enabled - opt_ins)
     assert not opt_ins - enabled, f"registered opt-ins nothing reads: {sorted(opt_ins - enabled)}"
 
@@ -118,6 +119,8 @@ def test_every_id_the_target_reads_is_registered(monkeypatch, target):
 @pytest.mark.parametrize("target", TARGETS)
 def test_every_opt_in_is_off_by_default(monkeypatch, target):
     switches = _load(monkeypatch, target, {})
+    if not hasattr(switches, "OPT_INS"):
+        return
     assert switches._ENABLED == frozenset()
     assert not any(switches.m31_enabled(item_id) for item_id in switches.OPT_INS)
     if target not in _OVERLAP_ALLOWED:

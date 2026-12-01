@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU tests for TP2WIDE_LC2_SPLIT: mv2_minimax_m3::minimax_m3_sm107_tp2_sparse_decode_lc with ``allow_split=True``
 runs LC2-split (LC2 without its thread-block cluster: a per-(row, block) grid storing LC2's partials, then a merge grid
-in LC2's slot order); with ``allow_split=False`` it runs the cluster kernel. The target passes ``allow_split`` unless
-TRTLLM_M31_DISABLE_TP2WIDE_LC2_SPLIT=1.
+in LC2's slot order); with ``allow_split=False`` it runs the cluster kernel. The target always passes ``allow_split``.
 
 Contract: on every case of test_modeling_v2_m3_sparse_decode_lc.py (the M3 cases, the K3 / K7 wide steps to 448 rows,
 the N1 cases), in every variant (log-domain softmax without pre-wait staging, linear softmax with it, MXFP8 hand-off on
@@ -21,7 +20,7 @@ from tensorrt_llm._torch.modeling_v2._native import NoTarget
 
 try:
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp2.ops.attention import (  # noqa: E501
-        m3_sparse_decode_lc,
+        m3_sparse_decode_lc,  # noqa: F401 (imported for its NoTarget guard)
     )
 except NoTarget as exc:
     pytest.skip(str(exc), allow_module_level=True)
@@ -40,10 +39,6 @@ lc = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(lc)
 
 _ALL = {**lc._CASES, **lc._WIDE_CASES, **{f"n1-{k}": v for k, v in lc._N1_CASES.items()}}
-
-
-def _split_enabled():
-    return m3_sparse_decode_lc.LC2_SPLIT
 
 
 def _call(allow_split, c, out, q8, sf, linear, use_pdl, prewait, n1):
@@ -102,7 +97,6 @@ def _assert_same(a, b, what):
         assert torch.equal(x.view(torch.uint8), y.view(torch.uint8)), (what, name)
 
 
-@pytest.mark.skipif(not _split_enabled(), reason="TRTLLM_M31_DISABLE_TP2WIDE_LC2_SPLIT=1")
 @pytest.mark.parametrize("name", ["b1-padded-topk", "b4", "k7-c16", "k3-c46", "k7-c56", "n1-m32"])
 @pytest.mark.parametrize("linear,prewait", [(False, False), (True, True)])
 def test_split_bitwise_vs_cluster(name, linear, prewait) -> None:
@@ -117,7 +111,6 @@ def test_split_bitwise_vs_cluster(name, linear, prewait) -> None:
                 )
 
 
-@pytest.mark.skipif(not _split_enabled(), reason="TRTLLM_M31_DISABLE_TP2WIDE_LC2_SPLIT=1")
 @pytest.mark.parametrize("name", ["k7-c24", "k3-c56"])
 def test_split_graph_replay_bitwise(name) -> None:
     """The split captured in a CUDA graph (its workspace is allocated by the eager warmup call) and replayed twice

@@ -5,10 +5,8 @@
 Each 768-column shard computed by ``mv2_minimax_m3::minimax_m31_fc_shard_gemm`` with the pinned algo equals the matching
 columns of ``torch.nn.functional.linear(x, w)``, for every shard, every row count up to MAX_ROWS, real-scale and
 2^+-12 block-scaled inputs, eager and in a CUDA graph; the shards gathered in rank order are the full fc. The wrapper
-takes a shard only for the fc it was built from and the checked row counts. Default on;
-TRTLLM_M31_DISABLE_FC_SHARD=1 turns it off."""
+takes a shard only for the fc it was built from and the checked row counts."""
 
-import importlib
 from types import SimpleNamespace
 
 import pytest
@@ -108,25 +106,3 @@ def test_a_non_applicable_fc_keeps_the_stock_path():
     fc = torch.nn.Linear(K, N, bias=True, device="cuda", dtype=torch.bfloat16)
     shard, why = m31_fc_shard.FcShard._check(fc, TP, 0, SimpleNamespace(tp_size=TP, tp_rank=0))
     assert shard is None and "do not apply" in why
-
-
-@pytest.mark.parametrize(
-    "env, expected", [({}, True), ({"TRTLLM_M31_DISABLE_FC_SHARD": "1"}, False)]
-)
-def test_fc_shard_default_on_and_kill_switch(monkeypatch, env, expected):
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp8 import (  # noqa: E501
-        dspark,
-        m31_switches,
-    )
-
-    monkeypatch.delenv("TRTLLM_M31_DISABLE_FC_SHARD", raising=False)
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
-    importlib.reload(m31_switches)
-    try:
-        assert importlib.reload(dspark).FC_SHARD is expected
-    finally:
-        monkeypatch.delenv("TRTLLM_M31_DISABLE_FC_SHARD", raising=False)
-        importlib.reload(m31_switches)
-        importlib.reload(dspark)
-    assert dspark.FC_SHARD is True

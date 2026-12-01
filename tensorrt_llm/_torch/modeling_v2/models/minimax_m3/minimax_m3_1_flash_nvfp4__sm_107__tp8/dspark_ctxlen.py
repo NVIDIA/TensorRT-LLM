@@ -9,8 +9,7 @@ nine eager kernels), which :func:`resume_ctx_len` runs as one CUDA C++ launch (`
 only, bitwise). Operands outside that launch's contract take the in-tree eager lines. The unit test
 ``test_m31_tp8_ctxlen_fuse`` checks that this copy still matches the in-tree method apart from that block.
 
-Default ON for this target; kill switch ``TRTLLM_M31_DISABLE_TP8_CTXLEN_FUSE=1`` (read at import) restores the
-in-tree method.
+Always on for this target.
 """
 
 from __future__ import annotations
@@ -29,9 +28,6 @@ from tensorrt_llm._torch.speculative.dflash import (
 from tensorrt_llm.logger import logger
 
 from .kernels import m3_ctxlen_resume
-from .m31_switches import m31_disabled
-
-TP8_CTXLEN_FUSE = not m31_disabled("TP8_CTXLEN_FUSE")
 
 _LOGGED: set = set()
 
@@ -49,8 +45,6 @@ _WORKER_HELPERS = ("_static_arange",)
 def prepare(device: int, worker=None) -> bool:
     """Compile the resume kernels for ``device`` (outside capture). Whether the item is on for this rank: off when
     ``worker`` lacks the in-tree helpers :func:`prepare_1st_drafter_inputs_ctxlen_fused` copies."""
-    if not TP8_CTXLEN_FUSE:
-        return False
     missing = [name for name in _WORKER_HELPERS if worker is not None and not hasattr(worker, name)]
     if missing:
         _log_once(

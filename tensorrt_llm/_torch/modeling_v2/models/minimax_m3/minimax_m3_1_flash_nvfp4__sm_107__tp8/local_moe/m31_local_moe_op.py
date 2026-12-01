@@ -28,8 +28,8 @@ from both domains on every CTA. This variant (kernel m31_local_moe_kernel.py, LO
   unit's split stage (head + tail sums) is the stock plan's (local_plan.split_structure), so outputs are bit-identical.
 
 Package: the TP8 target's ``local_moe`` (see ``aot_sources``).
-Kill switch TRTLLM_M31_DISABLE_LOCAL_MOE (read at state build, i.e. load / capture time): :func:`make_state` builds
-the stock :class:`M3MoeState` instead (its own CUDA graphs, stock weights only). Both states log an engagement line.
+Other calls (:func:`make_state`) build the stock :class:`M3MoeState` (its own CUDA graphs, stock weights only). Both
+states log an engagement line.
 The variant compiles under its own AOT key ("m31_local_moe ...").
 """
 
@@ -133,10 +133,6 @@ _PLACED: Dict[tuple, tuple] = {}
 _LOGGED: set = set()
 
 
-def local_moe_enabled() -> bool:
-    return not m31_disabled("LOCAL_MOE")
-
-
 def _log(msg: str):
     from tensorrt_llm.logger import logger
 
@@ -144,15 +140,11 @@ def _log(msg: str):
 
 
 def make_state(device, num_tokens: int, shared: bool = True, **kw):
-    """The m3_moe state for ``num_tokens`` rows: the locality variant at LOCAL_TOKENS on a two-domain device unless
-    TRTLLM_M31_DISABLE_LOCAL_MOE, else the stock engine. Decided once here (load / capture time)."""
+    """The m3_moe state for ``num_tokens`` rows: the locality variant at LOCAL_TOKENS on a two-domain device, else
+    the stock engine. Decided once here (load / capture time)."""
     why = None
-    if not local_moe_enabled():
-        why = "TRTLLM_M31_DISABLE_LOCAL_MOE"
-    elif num_tokens not in LOCAL_TOKENS or not shared:
+    if num_tokens not in LOCAL_TOKENS or not shared:
         why = f"tokens={num_tokens} shared={shared} (variant: {sorted(LOCAL_TOKENS)} rows, shared expert on)"
-    elif not _stock.SH20:
-        why = "SH20 off (the variant needs 192 routed + 20 shared CTAs)"
     if why is None:
         st = LocalMoeState(device, num_tokens, **kw)
         key = ("on", torch.device(device).index, num_tokens)

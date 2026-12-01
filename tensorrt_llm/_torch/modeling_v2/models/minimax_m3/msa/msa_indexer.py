@@ -542,6 +542,8 @@ def _prefill_tile_select(
 # reader. Not exact: it ranks on a 16-bit key quantized over each row's [min, max] (ties to the lower block), so blocks
 # within one key step of the 16th can be picked differently. The select is measured faster per layer on SM107.
 # Default ON; TRTLLM_M31_DISABLE_DEP_VLLM_TOPK=1 restores minimax_m3_select_blocks.
+# MV2-EXCEPTION(modelcore): lossy decode top-16 select (vLLM parity ranker on 16-bit quantized scores) instead of the
+# exact minimax_m3_select_blocks; kept as an off-switch by the kill-switch review. Read once, at import.
 DEP_VLLM_TOPK = os.environ.get("TRTLLM_M31_DISABLE_DEP_VLLM_TOPK", "0") != "1"
 # The op's bounds (kDepVllmTopkMaxColumns = the vendored select's m3_max_n() in the DEP build, kDepVllmTopkMaxRows).
 DEP_VLLM_TOPK_MAX_BLOCKS = 9217
