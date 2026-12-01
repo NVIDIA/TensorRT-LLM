@@ -539,6 +539,41 @@ def test_non_dwdp_ctx_servers_keep_one_node_slice_each(submit_module: ModuleType
     assert hardware["total_nodes"] == 16 + 3 * 2
 
 
+def _two_worker_disagg_config(gpus_per_node, ctx_tp, gen_tp):
+    return {
+        "hardware": {"gpus_per_node": gpus_per_node, "num_ctx_servers": 1, "num_gen_servers": 1},
+        "worker_config": {
+            "ctx": {"tensor_parallel_size": ctx_tp},
+            "gen": {"tensor_parallel_size": gen_tp},
+        },
+    }
+
+
+@pytest.mark.parametrize(("gpus_per_node", "ctx_tp", "gen_tp"), ((8, 4, 4), (4, 2, 2), (4, 1, 2)))
+def test_single_node_disagg_runs_as_one_task_on_one_node(
+    local_submit_module: ModuleType, gpus_per_node, ctx_tp, gen_tp
+):
+    config = _two_worker_disagg_config(gpus_per_node, ctx_tp, gen_tp)
+    hardware = _disagg_hardware(local_submit_module, config)
+    assert hardware["total_nodes"] == 2
+    single = local_submit_module.single_node_disagg_hardware(config, "e2e", hardware)
+    assert single["total_nodes"] == 1
+    assert single["total_gpus"] == gpus_per_node
+    assert single["gpus_per_node_per_server"] == 1
+
+
+@pytest.mark.parametrize(
+    ("gpus_per_node", "ctx_tp", "gen_tp", "benchmark_mode"),
+    ((4, 4, 4, "e2e"), (8, 4, 8, "e2e"), (8, 4, 4, "gen_only")),
+)
+def test_single_node_disagg_keeps_per_role_launch_otherwise(
+    local_submit_module: ModuleType, gpus_per_node, ctx_tp, gen_tp, benchmark_mode
+):
+    config = _two_worker_disagg_config(gpus_per_node, ctx_tp, gen_tp)
+    hardware = _disagg_hardware(local_submit_module, config, benchmark_mode)
+    assert local_submit_module.single_node_disagg_hardware(config, benchmark_mode, hardware) is None
+
+
 @pytest.mark.parametrize(
     ("overrides", "message"),
     (
