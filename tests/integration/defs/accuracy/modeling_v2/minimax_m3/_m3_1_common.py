@@ -68,11 +68,10 @@ skip_not_sm103 = pytest.mark.skipif(
     reason="the MiniMax-M3.1-Flash GB300 modeling_v2 targets are certified on sm_103 only",
 )
 
-# The DSpark acceptance-length floor. The repo has no measured GSM8K acceptance length for this drafter (the one
-# M3.1 number, cold AL 4.56 on 8000-token prompts in docs/source/features/speculative-decoding.md, is another
-# workload), so the gate only catches a drafter that never gets a token accepted; the measured value is logged.
-# Raise it to the measured GSM8KInferenceX value once a run of every target records it.
-MIN_ACCEPTANCE_LENGTH = 1.0
+# The DSpark acceptance-length floor, from one GSM8K run per ModelCore on Rubin (sm_107): measured 4.47 (TP4) to
+# 4.61 (TP2); TP8, DEP and DEP2CTX 4.52 to 4.53. The floor is about 95 % of the lowest, so a real drafter or
+# verify regression fails while run-to-run noise does not. The measured value is logged.
+MIN_ACCEPTANCE_LENGTH = 4.2
 
 
 class _MiniMaxM31Target(LlmapiAccuracyTestHarness):
