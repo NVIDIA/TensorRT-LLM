@@ -27,6 +27,9 @@ byte offsets exceed 2**31, and the stale negative-position case the eager cuda
 path defends against.
 """
 
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
 import pytest
 import torch
 
@@ -40,12 +43,18 @@ from tensorrt_llm._torch.attention.backends.sparse.dsa import (  # noqa: E402
     _compute_slot_mappings,
     build_req_idx_per_token,
 )
+from tensorrt_llm._torch.attention.backends.sparse.dsa import metadata as dsa_metadata  # noqa: E402
 from tensorrt_llm._torch.attention.backends.sparse.dsa.kernels import (  # noqa: E402
     fused_dsa_decode_metadata,
 )
 from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import (  # noqa: E402
+    _DG_SCHEDULE_BLOCK_KV,
+    DSAtrtllmAttentionMetadata,
     _fused_dsa_meta_enabled,
 )
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata  # noqa: E402
+from tensorrt_llm._utils import get_sm_version  # noqa: E402
+from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata  # noqa: E402
 
 DEVICE = "cuda"
 INDEX_HEAD_DIM = 128
@@ -327,6 +336,264 @@ def test_fused_negative_gpos_matches_eager():
         INDEX_HEAD_DIM,
     )
     _assert_bit_identical(fused, eager)
+
+
+@pytest.mark.parametrize("num_seqs", [1, 2, 33], ids=lambda v: f"bs{v}")
+@pytest.mark.parametrize("next_n", [1, 6], ids=lambda v: f"nextn{v}")
+@pytest.mark.parametrize("use_fp4", [False, True], ids=["fp8", "fp4"])
+@pytest.mark.parametrize("row_lens", [False, True], ids=["slots", "slots_and_rows"])
+def test_fused_helix_options_match_eager(num_seqs, next_n, use_fp4, row_lens):
+    """A Helix verify group: the launch addresses each token's rank-local slot and writes -1 where
+    another CP rank owns the token, as ``_apply_helix_gen_ownership`` does, and with the row-length
+    option each token's scoring-row length ``max(bound, 1)``. Eagerly, and from a CUDA graph
+    replayed on new slots and bounds; nothing is written past the live tokens."""
+    max_blocks = 32
+    data_bytes_per_token = INDEX_HEAD_DIM // 2 if use_fp4 else INDEX_HEAD_DIM
+    seq_lens, kv_lens, block_offsets = _build_inputs(
+        num_seqs, next_n, max_blocks, seed=num_seqs * 100 + next_n
+    )
+    num_tokens = int(seq_lens.sum())
+    gen = torch.Generator(device="cpu").manual_seed(7 * num_seqs + next_n)
+    pad = -77
+    local_slots = torch.empty(num_tokens, dtype=torch.int32, device=DEVICE)
+    kv_bounds = torch.empty(num_tokens, dtype=torch.int32, device=DEVICE)
+    req_idx = torch.full((num_tokens + 7,), pad, dtype=torch.int32, device=DEVICE)
+    slot_fp8 = torch.full((num_tokens + 7,), pad, dtype=torch.int64, device=DEVICE)
+    slot_scale = torch.full((num_tokens + 7,), pad, dtype=torch.int64, device=DEVICE)
+    rows = torch.full((num_tokens + 7,), pad, dtype=torch.int32, device=DEVICE)
+    gen_kv_indptr = torch.full((num_seqs + 1,), pad, dtype=torch.int64, device=DEVICE)
+    gen_cached = torch.full((num_seqs + 1,), pad, dtype=torch.int64, device=DEVICE)
+
+    def fill():
+        kv_per_token = kv_lens.repeat_interleave(next_n).cpu()
+        slot = (torch.rand(num_tokens, generator=gen) * kv_per_token).to(torch.int32)
+        owned = torch.rand(num_tokens, generator=gen) < 0.6
+        local_slots.copy_(torch.where(owned, slot, torch.full_like(slot, -1)))
+        bound = (torch.rand(num_tokens, generator=gen) * (kv_per_token + 1)).to(torch.int32)
+        bound[torch.rand(num_tokens, generator=gen) < 0.2] = 0
+        kv_bounds.copy_(bound)
+
+    def launch():
+        fused_dsa_decode_metadata(
+            seq_lens,
+            kv_lens,
+            block_offsets,
+            req_idx[:num_tokens],
+            slot_fp8[:num_tokens],
+            slot_scale[:num_tokens],
+            gen_kv_indptr,
+            gen_cached,
+            num_tokens=num_tokens,
+            max_query_len=next_n,
+            tokens_per_block=TOKENS_PER_BLOCK,
+            index_head_dim=INDEX_HEAD_DIM,
+            quant_block_size=QUANT_BLOCK_SIZE,
+            data_bytes_per_token=data_bytes_per_token,
+            helix_local_slots=local_slots,
+            helix_kv_bounds=kv_bounds if row_lens else None,
+            helix_row_lens=rows[:num_tokens] if row_lens else None,
+        )
+
+    def check():
+        eager_req, _, _, eager_kv_indptr, eager_cached = _eager_reference(
+            seq_lens,
+            kv_lens,
+            block_offsets,
+            num_tokens,
+            INDEX_HEAD_DIM,
+            TOKENS_PER_BLOCK,
+            QUANT_BLOCK_SIZE,
+            data_bytes_per_token,
+        )
+        # The eager chain of _apply_helix_gen_ownership for a verify group.
+        local = local_slots.to(torch.int64)
+        owned = local >= 0
+        fp8, scale = _compute_slot_mappings(
+            local.clamp(min=0),
+            block_offsets,
+            eager_req.to(torch.int64),
+            INDEX_HEAD_DIM,
+            TOKENS_PER_BLOCK,
+            QUANT_BLOCK_SIZE,
+            data_bytes_per_token=data_bytes_per_token,
+        )
+        eager = (
+            eager_req,
+            torch.where(owned, fp8, -1),
+            torch.where(owned, scale, -1),
+            eager_kv_indptr,
+            eager_cached,
+        )
+        fused = (
+            req_idx[:num_tokens],
+            slot_fp8[:num_tokens],
+            slot_scale[:num_tokens],
+            gen_kv_indptr,
+            gen_cached,
+        )
+        _assert_bit_identical(fused, eager)
+        if row_lens:
+            assert torch.equal(rows[:num_tokens], kv_bounds.clamp(min=1))
+        # Nothing past the live tokens, and no row lengths unless they were asked for.
+        for tail in (req_idx[num_tokens:], slot_fp8[num_tokens:], slot_scale[num_tokens:]):
+            assert bool((tail == pad).all())
+        assert bool((rows[num_tokens if row_lens else 0 :] == pad).all())
+
+    fill()
+    launch()
+    check()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch()
+    for _ in range(3):
+        fill()
+        graph.replay()
+        check()
+
+
+def test_fused_helix_options_reject_bad_buffers():
+    """The Helix buffers are int32 views of at least ``num_tokens`` entries; the bounds and the row
+    lengths come together."""
+    seq_lens, kv_lens, block_offsets = _build_inputs(2, 6, 32)
+    num_tokens = int(seq_lens.sum())
+    good = torch.zeros(num_tokens, dtype=torch.int32, device=DEVICE)
+
+    def launch(**helix):
+        _run_fused_with(seq_lens, kv_lens, block_offsets, num_tokens, **helix)
+
+    with pytest.raises(ValueError, match="given together"):
+        launch(helix_kv_bounds=good)
+    with pytest.raises(ValueError, match="given together"):
+        launch(helix_row_lens=good)
+    with pytest.raises(ValueError, match="helix_local_slots"):
+        launch(helix_local_slots=good.to(torch.int64))
+    with pytest.raises(ValueError, match="helix_row_lens"):
+        launch(helix_kv_bounds=good, helix_row_lens=good[:-1])
+
+
+def _run_fused_with(seq_lens, kv_lens, block_offsets, num_tokens, **helix):
+    num_seqs = seq_lens.shape[0]
+    fused_dsa_decode_metadata(
+        seq_lens,
+        kv_lens,
+        block_offsets,
+        torch.empty(num_tokens, dtype=torch.int32, device=DEVICE),
+        torch.empty(num_tokens, dtype=torch.int64, device=DEVICE),
+        torch.empty(num_tokens, dtype=torch.int64, device=DEVICE),
+        torch.empty(num_seqs + 1, dtype=torch.int64, device=DEVICE),
+        torch.empty(num_seqs + 1, dtype=torch.int64, device=DEVICE),
+        num_tokens=num_tokens,
+        max_query_len=6,
+        tokens_per_block=TOKENS_PER_BLOCK,
+        index_head_dim=INDEX_HEAD_DIM,
+        quant_block_size=QUANT_BLOCK_SIZE,
+        data_bytes_per_token=INDEX_HEAD_DIM,
+        **helix,
+    )
+
+
+_REFRESH_OUTPUTS = (
+    "req_idx_per_token",
+    "slot_mapping_fp8",
+    "slot_mapping_scale",
+    "gen_kv_indptr",
+    "gen_cached_token_indptr",
+    "kv_lens_expanded_cuda",
+    "scheduler_metadata_buffer",
+    "scheduler_metadata_buffer_full_next_n",
+    "scheduler_metadata_buffer_expanded",
+)
+
+
+def _helix_verify_metadata(num_seqs, next_n, use_fp4, expanded, seed):
+    """A stand-in ``DSAtrtllmAttentionMetadata`` of a pure-decode Helix verify group that holds what
+    ``on_update_kv_lens`` reads and writes."""
+    seq_lens, kv_lens, block_offsets = _build_inputs(num_seqs, next_n, 32, seed=seed)
+    num_tokens = num_seqs * next_n
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    kv_per_token = kv_lens.repeat_interleave(next_n).cpu()
+    slot = (torch.rand(num_tokens, generator=gen) * kv_per_token).to(torch.int32)
+    owned = torch.rand(num_tokens, generator=gen) < 0.6
+    bound = (torch.rand(num_tokens, generator=gen) * (kv_per_token + 1)).to(torch.int32)
+    bound[torch.rand(num_tokens, generator=gen) < 0.2] = 0
+
+    md = DSAtrtllmAttentionMetadata.__new__(DSAtrtllmAttentionMetadata)
+    md.kv_cache_manager = SimpleNamespace(
+        index_head_dim=INDEX_HEAD_DIM, indexer_k_dtype="fp4" if use_fp4 else "fp8"
+    )
+    md._seq_lens = seq_lens.cpu()
+    md._seq_lens_cuda = seq_lens
+    md.kv_lens_cuda = kv_lens
+    md._num_tokens, md._num_ctx_tokens = num_tokens, 0
+    md._num_generations, md._num_contexts = num_seqs, 0
+    md.enable_helix = md._helix_spec_tokens_valid = True
+    md.use_fp8_ds_mla = md.use_nvfp4_ds_mla = False
+    md.enable_ragged_verification = False
+    md.ragged_verify_lens = None
+    md.expand_for_dsl = False
+    md.key_shard_world = 1
+    md.use_expanded_buffers_for_mtp = expanded
+    # One scoring row per token of a request: next_n = 1 + max_draft_tokens.
+    md.max_draft_tokens, md.runtime_tokens_per_gen_step = next_n - 1, 0
+    md._indexer_compress_ratio = 1
+    md._tokens_per_block = TOKENS_PER_BLOCK
+    md.indexer_quant_block_size = QUANT_BLOCK_SIZE
+    md.indexer_k_cache_block_offsets = block_offsets
+    md.num_sms = torch.cuda.get_device_properties(0).multi_processor_count
+    md.helix_local_slots = torch.where(owned, slot, torch.full_like(slot, -1)).to(DEVICE)
+    md.helix_kv_bounds = bound.to(DEVICE)
+    md.kv_lens_cuda_2d = torch.zeros((num_seqs, next_n), dtype=torch.int32, device=DEVICE)
+    md.req_idx_per_token = torch.zeros(num_tokens + 5, dtype=torch.int32, device=DEVICE)
+    md.slot_mapping_fp8 = torch.zeros(num_tokens + 5, dtype=torch.int64, device=DEVICE)
+    md.slot_mapping_scale = torch.zeros(num_tokens + 5, dtype=torch.int64, device=DEVICE)
+    md.gen_kv_indptr = torch.zeros(num_seqs + 1, dtype=torch.int64, device=DEVICE)
+    md.gen_cached_token_indptr = torch.zeros(num_seqs + 1, dtype=torch.int64, device=DEVICE)
+    md.kv_lens_expanded_cuda = torch.zeros(num_tokens + 5, dtype=torch.int32, device=DEVICE)
+    schedule = get_paged_mqa_logits_metadata(kv_lens.view(-1, 1), _DG_SCHEDULE_BLOCK_KV, md.num_sms)
+    for name in _REFRESH_OUTPUTS[-3:]:
+        setattr(md, name, torch.zeros_like(schedule))
+    md._invalidate_pool_view_cache = Mock()
+    md._compute_kv_lens_row_reorder = Mock()
+    md.prepare_dense_topk_indices = Mock()
+    return md
+
+
+def _refresh(md, fused):
+    """Run ``on_update_kv_lens`` on buffers that hold a marker, and return what it left in them."""
+    for name in _REFRESH_OUTPUTS:
+        getattr(md, name).fill_(-7)
+    md.gen_kv_indptr[0] = md.gen_cached_token_indptr[0] = 0
+    md._fused_dsa_meta_armed = False
+    with (
+        patch.object(TrtllmAttentionMetadata, "on_update_kv_lens"),
+        patch.object(dsa_metadata, "_fused_dsa_meta_enabled", return_value=fused),
+    ):
+        md.on_update_kv_lens()
+    torch.cuda.synchronize()
+    assert md._fused_dsa_meta_armed == fused, "the refresh took the other path"
+    return {name: getattr(md, name).clone() for name in _REFRESH_OUTPUTS}
+
+
+@pytest.mark.skipif(get_sm_version() < 90, reason="the paged-MQA schedule needs DeepGEMM (SM90+)")
+@pytest.mark.parametrize("num_seqs, next_n", [(1, 6), (5, 6), (3, 1)], ids=["bs1", "bs5", "nextn1"])
+@pytest.mark.parametrize("use_fp4", [False, True], ids=["fp8", "fp4"])
+@pytest.mark.parametrize("expanded", [False, True], ids=["rows_by_request", "rows_by_token"])
+def test_helix_verify_group_refresh_fused_matches_eager(num_seqs, next_n, use_fp4, expanded):
+    """``on_update_kv_lens`` of a Helix verify group leaves the same values in every buffer whether
+    it takes the fused launch (the default) or the eager chain with ``_apply_helix_gen_ownership``
+    (``TRTLLM_DISABLE_FUSED_DSA_METADATA=1``): the request index, the slot mappings with -1 for
+    tokens of other ranks, the indptrs, the schedules and, with one scoring row per token, the row
+    lengths."""
+    md = _helix_verify_metadata(num_seqs, next_n, use_fp4, expanded, seed=11 * num_seqs + next_n)
+    eager = _refresh(md, fused=False)
+    fused = _refresh(md, fused=True)
+    for name in _REFRESH_OUTPUTS:
+        assert torch.equal(fused[name], eager[name]), name
+    # The refresh wrote what the test reads: the mappings of the live tokens are not the marker.
+    num_tokens = num_seqs * next_n
+    assert bool((eager["req_idx_per_token"][:num_tokens] >= 0).all())
+    assert bool((eager["slot_mapping_fp8"][:num_tokens] != -7).all())
+    assert bool((eager["kv_lens_expanded_cuda"][:num_tokens] >= 1).all()) == expanded
 
 
 @pytest.mark.parametrize(

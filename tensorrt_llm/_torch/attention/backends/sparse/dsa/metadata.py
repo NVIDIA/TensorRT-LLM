@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import os
+import weakref
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar, FrozenSet, List, Optional, Tuple
 
@@ -15,7 +16,11 @@ import tensorrt_llm
 import tensorrt_llm.bindings
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
-from tensorrt_llm._torch.pyexecutor.input_commit import flush_input_commit, stage_or_copy
+from tensorrt_llm._torch.pyexecutor.input_commit import (
+    active_input_commit,
+    flush_input_commit,
+    stage_or_copy,
+)
 from tensorrt_llm._torch.utils import maybe_compile
 from tensorrt_llm._utils import get_sm_version, prefer_pinned
 from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
@@ -56,6 +61,14 @@ from .key_shard import (
 from .params import DSAMetadataParams, disagg_role, is_kimi_k31_dsa
 
 ModelConfig = tensorrt_llm.bindings.ModelConfig
+
+# Device page tables that were clamped as a whole after an upload, by id: none of their entries is
+# negative (see DSAtrtllmAttentionMetadata._upload_sanitized_block_table). The record is kept per tensor
+# object while the property belongs to its storage, so it holds only as long as every writer of these
+# tables stores non-negative entries, as the uploads here and DeepSeek-V4's metadata do.
+_SANITIZED_BLOCK_TABLES: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+# Largest page-table upload staged in the input commit; larger ones use a direct copy.
+_STAGED_BLOCK_TABLE_MAX_BYTES = 512 * 1024
 
 # Indexer MQA-logits are currently always fp32. The dtype is part of the
 # CuTe DSL Top-K compile key, so warmup must use the runtime dtype.
@@ -728,12 +741,16 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self.helix_row_prompt_lens_cpu[num_contexts:num_rows].fill_(1)
         self.helix_row_request_types_host[:num_contexts].zero_()
         self.helix_row_request_types_host[num_contexts:num_rows].fill_(1)
+        # The row index is read on the device right below. The two length buffers are not read before
+        # the forward: staged with the step's other uploads when a batched input commit is open.
+        self.helix_row_req_idx_cuda[:num_rows].copy_(
+            self.helix_row_req_idx_host[:num_rows], non_blocking=True
+        )
         for dst, src in (
             (self.helix_row_kv_lens_cuda, self.helix_row_kv_lens_host),
-            (self.helix_row_req_idx_cuda, self.helix_row_req_idx_host),
             (self.helix_row_prompt_lens_cuda, self.helix_row_prompt_lens_cpu),
         ):
-            dst[:num_rows].copy_(src[:num_rows], non_blocking=True)
+            stage_or_copy(dst[:num_rows], src[:num_rows])
         source = self.kv_cache_block_offsets
         num_pools = min(source.shape[0], self.helix_row_block_offsets.shape[0])
         width = min(source.shape[-1], self.helix_row_block_offsets.shape[-1])
@@ -1124,7 +1141,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 "will JIT-compile lazily on first touch instead."
             )
 
-    def _apply_helix_gen_ownership(self) -> None:
+    def _apply_helix_gen_ownership(self, slots_done: bool = False) -> None:
         """Restrict generation indexer-K writes and scoring to this CP rank's tokens.
 
         Under Helix each generation token's KV lives on the rank that owns its
@@ -1133,10 +1150,17 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         scatter skips it) when another rank owns the token. Verify groups also
         score one row per token against helix_kv_bounds, its rank-local causal
         extent. Device-only and allocation-free, so safe under graph capture.
+
+        ``slots_done``: the fused decode-metadata launch already wrote the slots
+        and the row lengths of a verify group; only the rows' schedule is left.
         """
         num_ctx_tokens = self.num_ctx_tokens
         num_gen_tokens = self.num_tokens - num_ctx_tokens
         if num_gen_tokens <= 0:
+            return
+        if slots_done:
+            if self.use_expanded_buffers_for_mtp:
+                self._schedule_helix_rows(num_gen_tokens)
             return
         if self._helix_spec_tokens_valid:
             local = self.helix_local_slots[:num_gen_tokens].to(torch.int64)
@@ -1173,14 +1197,18 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             # the indexer drops those rows' candidates (helix_spec_row_kv_lens).
             bounds = self.helix_kv_bounds[:num_gen_tokens]
             self.kv_lens_expanded_cuda[:num_gen_tokens].copy_(bounds.clamp(min=1))
-            scheduler_metadata_buffer_expanded = get_paged_mqa_logits_metadata(
-                self.kv_lens_expanded_cuda[:num_gen_tokens].view(-1, 1),
-                _DG_SCHEDULE_BLOCK_KV,
-                self.num_sms,
-            )
-            self.scheduler_metadata_buffer_expanded.copy_(
-                scheduler_metadata_buffer_expanded, non_blocking=True
-            )
+            self._schedule_helix_rows(num_gen_tokens)
+
+    def _schedule_helix_rows(self, num_gen_tokens: int) -> None:
+        """Paged-MQA schedule of a Helix verify group's per-token scoring rows (kv_lens_expanded_cuda)."""
+        scheduler_metadata_buffer_expanded = get_paged_mqa_logits_metadata(
+            self.kv_lens_expanded_cuda[:num_gen_tokens].view(-1, 1),
+            _DG_SCHEDULE_BLOCK_KV,
+            self.num_sms,
+        )
+        self.scheduler_metadata_buffer_expanded.copy_(
+            scheduler_metadata_buffer_expanded, non_blocking=True
+        )
 
     def on_update_kv_lens(self) -> None:
         # After changing the kv_lens/kv_lens_cuda, we may need to update other metadatas.
@@ -1211,6 +1239,11 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         # use_fp8_ds_mla is set (consumed by the FlashInfer sparse-attention
         # paths for RoPE). Exclude that cache mode so the fused path never leaves
         # it stale; those configs keep the eager chain.
+        #
+        # For a Helix verify group the same launch writes each token's rank-local
+        # slot and scoring-row length (what _apply_helix_gen_ownership derives);
+        # Helix steps without verify groups keep the eager chain.
+        helix_fused = self.enable_helix and self._helix_spec_tokens_valid
         fused_eligible = (
             _fused_dsa_meta_enabled()
             and self.kv_cache_manager is not None
@@ -1219,9 +1252,9 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             and self.num_contexts == 0
             and not self.use_fp8_ds_mla
             and not self.use_nvfp4_ds_mla
-            # Helix rewrites the generation slots per rank below.
-            and not self.enable_helix
+            and (helix_fused or not self.enable_helix)
         )
+        helix_fused = helix_fused and fused_eligible
 
         # The draft loop can rewrite seq_lens after prepare() built this map.
         if self.num_tokens > 0 and not fused_eligible:
@@ -1303,7 +1336,17 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 self.scheduler_metadata_buffer_full_next_n.copy_(
                     scheduler_metadata_buffer_full_next_n, non_blocking=True
                 )
-            if self.use_expanded_buffers_for_mtp:
+            # A Helix verify group scores one row per token against that token's own bound:
+            # _apply_helix_gen_ownership (or the fused launch) fills the expanded buffers below.
+            helix_rows = (
+                self.enable_helix
+                and self.kv_cache_manager is not None
+                and self._helix_spec_tokens_valid
+                and not self.is_ragged_verify
+                and self.num_tokens - self.num_ctx_tokens
+                == self.num_generations * self.gen_token_stride
+            )
+            if self.use_expanded_buffers_for_mtp and not helix_rows:
                 kv_lens_expanded, num_tokens = self.expand_per_gen_token(gen_indexer_kv_lens)
                 self.kv_lens_expanded_cuda[:num_tokens].copy_(kv_lens_expanded)
                 scheduler_metadata_buffer_expanded = get_paged_mqa_logits_metadata(
@@ -1352,19 +1395,25 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                     f"num_tokens={self.num_tokens})."
                 )
                 self._fused_dsa_meta_armed = True
-            self._run_fused_dsa_decode_metadata()
+            self._run_fused_dsa_decode_metadata(helix_fused)
 
         if self.enable_helix and self.kv_cache_manager is not None and self.num_generations > 0:
-            self._apply_helix_gen_ownership()
+            self._apply_helix_gen_ownership(slots_done=helix_fused)
 
         self._compute_kv_lens_row_reorder()
         self.prepare_dense_topk_indices(self.kv_lens_cuda, device=True)
 
-    def _run_fused_dsa_decode_metadata(self):
+    def _run_fused_dsa_decode_metadata(self, helix: bool = False):
         """Fill req_idx_per_token + slot mappings + gen indptrs via one Triton
         launch (see kernels.py), replacing the eager chain for the
         pure-decode step. Capture-safe: the launch is pre-compiled at warmup and
-        replays inside the decode CUDA graph."""
+        replays inside the decode CUDA graph.
+
+        With ``helix`` the same launch writes the rank-local slots and the
+        scoring-row lengths of a Helix verify group (the generation-relative
+        Helix buffers are batch-indexed here: a pure-decode step has no context
+        tokens)."""
+        write_row_lens = helix and self.use_expanded_buffers_for_mtp
         num_tokens = self.num_tokens
         num_seqs = self.num_seqs
         # The fused header writes gen_*_indptr[1 : num_seqs + 1] while the eager
@@ -1395,6 +1444,9 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             index_head_dim=index_head_dim,
             quant_block_size=self.indexer_quant_block_size,
             data_bytes_per_token=data_bytes_per_token,
+            helix_local_slots=self.helix_local_slots[:num_tokens] if helix else None,
+            helix_kv_bounds=self.helix_kv_bounds[:num_tokens] if write_row_lens else None,
+            helix_row_lens=self.kv_lens_expanded_cuda[:num_tokens] if write_row_lens else None,
         )
 
     def _compute_kv_lens_row_reorder(self) -> None:
@@ -2036,6 +2088,34 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         if resize_radix_workspace:
             self._create_radix_aux_buffers(capture_graph)
 
+    @staticmethod
+    def _upload_sanitized_block_table(dst: torch.Tensor, host: torch.Tensor, num_rows: int) -> None:
+        """``dst[:num_rows] = host[:num_rows]`` with unallocated (negative) entries as 0.
+
+        An upload clamps the whole device buffer after the copy, which also covers the rows of graph
+        padding. Once a buffer has been clamped that way none of its entries is negative, so an upload
+        staged in the step's input commit clamps its own rows on the host instead and the commit does
+        not run early for a device clamp; the other rows keep what an earlier upload left there.
+        """
+        rows = dst[:num_rows]
+        src = host[:num_rows]
+        commit = active_input_commit()
+        if (
+            commit is not None
+            and commit.is_open
+            and _SANITIZED_BLOCK_TABLES.get(id(dst)) is dst
+            and rows.is_contiguous()
+            and rows.numel() == src.numel()
+            and rows.numel() * rows.element_size() <= _STAGED_BLOCK_TABLE_MAX_BYTES
+        ):
+            stage_or_copy(rows, src.clamp(min=0))
+            return
+        stage_or_copy(rows, src)
+        flush_input_commit()
+        dst.clamp_(min=0)
+        if _SANITIZED_BLOCK_TABLES.get(id(dst)) is not dst:
+            _SANITIZED_BLOCK_TABLES[id(dst)] = dst
+
     def _update_indexer_k_cache_block_offsets(self) -> torch.Tensor:
         """Refresh INDEX_KEY offsets and return their physical pool slots."""
         cache_manager = self.kv_cache_manager
@@ -2050,14 +2130,13 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         page_indices = pool_indices * cache_manager.indexer_k_cache_page_scale
         num_blocks = page_indices.shape[1]
         self.host_indexer_k_cache_block_offsets[: self.num_seqs, :num_blocks].copy_(page_indices)
-        stage_or_copy(
-            self.indexer_k_cache_block_offsets[: self.num_seqs],
-            self.host_indexer_k_cache_block_offsets[: self.num_seqs],
+        # Unallocated entries are stored as 0, also in graph-padding rows that may be stale after
+        # cache eviction or host-cache onboarding.
+        self._upload_sanitized_block_table(
+            self.indexer_k_cache_block_offsets,
+            self.host_indexer_k_cache_block_offsets,
+            self.num_seqs,
         )
-        # Sanitize graph-padding entries that may be stale after cache
-        # eviction or host-cache onboarding.
-        flush_input_commit()
-        self.indexer_k_cache_block_offsets.clamp_(min=0)
         return pool_indices
 
     def set_skip_topk(self, skip: bool) -> None:
@@ -2329,8 +2408,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             gen_kv_lens = self.get_indexer_kv_lens(kv_lens[self.num_contexts : self.num_seqs])
             gen_kv_lens_expanded, num_tokens = self.expand_per_gen_token(gen_kv_lens)
             self.kv_lens_expanded_host[:num_tokens].copy_(gen_kv_lens_expanded)
-            self.kv_lens_expanded_cuda[:num_tokens].copy_(
-                self.kv_lens_expanded_host[:num_tokens], non_blocking=True
+            stage_or_copy(
+                self.kv_lens_expanded_cuda[:num_tokens], self.kv_lens_expanded_host[:num_tokens]
             )
 
             if self.kv_cache_manager is not None and self.num_generations > 0:
@@ -2340,10 +2419,9 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 ]
                 expanded_blocks, _ = self.expand_per_gen_token(gen_blocks, dim=0)
                 self.host_block_table_expanded[:num_tokens, :max_len].copy_(expanded_blocks)
-                self.block_table_expanded[:num_tokens].copy_(
-                    self.host_block_table_expanded[:num_tokens], non_blocking=True
+                self._upload_sanitized_block_table(
+                    self.block_table_expanded, self.host_block_table_expanded, num_tokens
                 )
-                self.block_table_expanded.clamp_(min=0)
 
             if self.is_ragged_verify:
                 self._prepare_ragged_row_kv_lens(kv_lens)
@@ -2638,11 +2716,9 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self.host_block_table_expanded[:num_tokens, :max_len].copy_(
             expanded_blocks, non_blocking=True
         )
-        stage_or_copy(
-            self.block_table_expanded[:num_tokens], self.host_block_table_expanded[:num_tokens]
+        self._upload_sanitized_block_table(
+            self.block_table_expanded, self.host_block_table_expanded, num_tokens
         )
-        flush_input_commit()
-        self.block_table_expanded.clamp_(min=0)
 
     def prepare_for_indexer_k_cache(self):
         if self.kv_cache_manager is None:

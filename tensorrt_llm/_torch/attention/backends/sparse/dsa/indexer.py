@@ -1607,11 +1607,10 @@ class Indexer(nn.Module):
         gen_rows = slice(num_ctx_tokens, num_ctx_tokens + num_gen_tokens)
         metadata.host_slot_mapping_fp8[gen_rows] = fp8_flat_indices
         metadata.host_slot_mapping_scale[gen_rows] = scale_flat_indices
-        metadata.slot_mapping_fp8[gen_rows].copy_(
-            metadata.host_slot_mapping_fp8[gen_rows], non_blocking=True
-        )
-        metadata.slot_mapping_scale[gen_rows].copy_(
-            metadata.host_slot_mapping_scale[gen_rows], non_blocking=True
+        # Staged after recompute_slot_mappings' generic rows: a commit keeps the value staged last.
+        stage_or_copy(metadata.slot_mapping_fp8[gen_rows], metadata.host_slot_mapping_fp8[gen_rows])
+        stage_or_copy(
+            metadata.slot_mapping_scale[gen_rows], metadata.host_slot_mapping_scale[gen_rows]
         )
 
     @staticmethod
@@ -1827,7 +1826,8 @@ class Indexer(nn.Module):
         This should be called during metadata.prepare() stage.
 
         - Computes slot_mapping for KV cache updates
-        - Prepares schedule_metadata for fp8_paged_mqa_logits
+        - Prepares schedule_metadata for fp8_paged_mqa_logits (not for a Helix verify group, whose
+          forward rebuilds it from the corrected lengths)
         - Stores generation request IDs for decode phase
         """
 
@@ -1879,11 +1879,23 @@ class Indexer(nn.Module):
 
         # Prepare for decode phase if there are generation requests
         if num_generations > 0:
-            # Prepare schedule metadata for fp8_paged_mqa_logits
-            # This is a preprocessing step that computes scheduling information for the kernel
-            # from the device KV lengths, which a batched input commit may still hold.
-            flush_input_commit()
-            Indexer.prepare_scheduler_metadata(metadata)
+            if (
+                metadata.enable_helix
+                and getattr(metadata, "_helix_spec_tokens_valid", False)
+                and metadata._indexer_compress_ratio <= 1
+            ):
+                # A Helix verify group: the host lengths are provisional and preprocess_inputs rebuilds
+                # the schedule from the corrected ones in the forward (on_update_kv_lens), so it is not
+                # built here and the input commit does not run early for it.
+                metadata.gen_indexer_kv_lens_cuda_runtime = metadata.kv_lens_cuda_runtime[
+                    num_contexts : num_contexts + num_generations
+                ]
+            else:
+                # Prepare schedule metadata for fp8_paged_mqa_logits
+                # This is a preprocessing step that computes scheduling information for the kernel
+                # from the device KV lengths, which a batched input commit may still hold.
+                flush_input_commit()
+                Indexer.prepare_scheduler_metadata(metadata)
 
     def _update_k_cache(
         self, k_fp8: torch.Tensor, k_scale: torch.Tensor, metadata: DSAtrtllmAttentionMetadata
