@@ -5,6 +5,7 @@
 import hashlib
 import struct
 from io import BytesIO
+from types import SimpleNamespace
 from typing import Callable, Protocol
 
 import numpy as np
@@ -17,13 +18,8 @@ from PIL import Image
 
 from tensorrt_llm.inputs import multimodal_data as md
 from tensorrt_llm.inputs.media_io import _INPUT_MEDIA_IO
-from tensorrt_llm.inputs.multimodal import _HASH_SCHEME_TAG, apply_mm_hashes
-from tensorrt_llm.inputs.multimodal_data import (
-    _VIDEO_HASH_METADATA_FIELDS,
-    AudioData,
-    VideoData,
-    serialize_item,
-)
+from tensorrt_llm.inputs.multimodal import MultimodalItemMetadata
+from tensorrt_llm.inputs.multimodal_data import AudioData, MultimodalHasher, VideoData
 
 pytestmark = pytest.mark.cpu_only
 
@@ -61,7 +57,9 @@ def _reference_serialize(obj: object) -> bytes:
         return _u8(0x04) + struct.pack(">d", obj)
     if isinstance(obj, Image.Image):
         width, height = obj.size
-        rgba = obj.mode in ("RGB", "RGBA", "L", "LA", "1", "P", "PA")
+        rgba = obj.mode in ("RGBA", "L", "LA", "1", "P", "PA") or (
+            obj.mode == "RGB" and "transparency" in obj.info
+        )
         payload = np.array(obj.convert("RGBA") if rgba else obj).tobytes()
         return (
             _u8(0x10 if rgba else 0x13)
@@ -73,7 +71,7 @@ def _reference_serialize(obj: object) -> bytes:
     if isinstance(obj, (torch.Tensor, np.ndarray)):
         if isinstance(obj, torch.Tensor):
             obj = obj.detach().cpu().contiguous().numpy()
-        array = np.ascontiguousarray(obj)
+        array = np.asarray(obj, order="C")
         parts = [
             _u8(0x11),
             _len_prefixed(array.dtype.str.encode("utf-8")),
@@ -98,18 +96,16 @@ def _reference_serialize(obj: object) -> bytes:
 
 
 def _reference_content(item: object) -> bytes:
-    """Bytes the previous `_update_hash` fed to the hasher for one item."""
-    out = [_HASH_SCHEME_TAG]
+    """Reference content encoding for a caller-owned item."""
+    out = [b"trtllm.mm.hash.v1"]
     if isinstance(item, AudioData):
         out += [b"<audio>", _reference_serialize((item.samples, item.sample_rate))]
     elif isinstance(item, VideoData):
-        meta = {k: item.metadata[k] for k in _VIDEO_HASH_METADATA_FIELDS if k in item.metadata}
+        keys = ("frames_indices", "frame_indices", "fps", "duration", "total_num_frames")
+        meta = {k: item.metadata[k] for k in keys if k in item.metadata}
         out += [b"<video>", _reference_serialize(meta)]
-        if item.raw_bytes_hash is not None:
-            out += [b"<raw_bytes>", item.raw_bytes_hash.encode("utf-8")]
-        else:
-            for frame in item.frames:
-                out += [b"<frame>", _reference_serialize(frame)]
+        for frame in item.frames:
+            out += [b"<frame>", _reference_serialize(frame)]
         if item.audio is not None:
             out += [b"<audio>", _reference_serialize((item.audio.samples, item.audio.sample_rate))]
     else:
@@ -341,7 +337,7 @@ _ALL_ITEM_CASES = (
     "item", [*_SCALAR_CASES, *_ARRAY_CASES, *_TENSOR_CASES, *_IMAGE_CASES, *_NESTED_CASES]
 )
 def test_serialize_item_matches_reference(item: object) -> None:
-    assert serialize_item(item) == _reference_serialize(item)
+    assert MultimodalHasher.serialize_item(item) == _reference_serialize(item)
 
 
 def _assert_streamed_hash_matches_reference(
@@ -349,13 +345,13 @@ def _assert_streamed_hash_matches_reference(
 ) -> None:
     reference = hash_lib()
     if uuid is not None:
-        reference.update(b"<uuid>" + uuid.encode("utf-8") + b"</uuid><content>")
+        reference.update(b"<uuid-v2>" + _reference_serialize(uuid))
     reference.update(_reference_content(item))
-    if uuid is not None:
-        reference.update(b"</content>")
 
     uuids = None if uuid is None else {modality: [uuid]}
-    hashes, actual_uuids = apply_mm_hashes({modality: [item]}, uuids, hash_lib=hash_lib)
+    hashes, actual_uuids = MultimodalHasher.apply_mm_hashes(
+        {modality: [item]}, uuids, hash_lib=hash_lib
+    )
 
     assert hashes[modality] == [reference.hexdigest()]
     assert actual_uuids == uuids
@@ -391,35 +387,65 @@ def test_streamed_hash_with_uuid_matches_reference(
 @pytest.mark.parametrize("hash_lib", _HASH_LIBS, ids=_HASH_IDS)
 def test_float_image_hash_matches_reference(size: tuple[int, int], hash_lib: _HashLib) -> None:
     item = _image("F", size)
-    assert serialize_item(item) == _reference_serialize(item)
+    assert MultimodalHasher.serialize_item(item) == _reference_serialize(item)
     _assert_streamed_hash_matches_reference("image", item, hash_lib, None)
+
+
+def test_array_hash_preserves_scalar_shape() -> None:
+    scalar = np.array(7, dtype=np.int32)
+    for item in (scalar, torch.from_numpy(scalar)):
+        assert MultimodalHasher.serialize_item(item) != MultimodalHasher.serialize_item(
+            item.reshape(1)
+        )
+
+
+def test_rgb_hash_preserves_transparency() -> None:
+    opaque = Image.new("RGB", (1, 1), (11, 22, 33))
+    transparent = opaque.copy()
+    transparent.info["transparency"] = (11, 22, 33)
+    assert MultimodalHasher.serialize_item(opaque) != MultimodalHasher.serialize_item(transparent)
+
+
+def test_video_hash_includes_frame_indices_alias() -> None:
+    frames = np.zeros((2, 8, 8, 3), dtype=np.uint8)
+    earlier = VideoData(frames=frames, metadata={"fps": 30.0, "frame_indices": [0, 15]})
+    later = VideoData(frames=frames, metadata={"fps": 30.0, "frame_indices": [30, 45]})
+    assert MultimodalHasher.apply_mm_hashes({"video": earlier}) != MultimodalHasher.apply_mm_hashes(
+        {"video": later}
+    )
 
 
 def test_high_precision_image_values_survive_color_clipping():
     first = Image.fromarray(np.array([[1024]], dtype=np.int32))
     second = Image.fromarray(np.array([[2048]], dtype=np.int32))
     assert first.convert("RGBA").tobytes() == second.convert("RGBA").tobytes()
-    assert apply_mm_hashes({"image": first}).hashes != apply_mm_hashes({"image": second}).hashes
+    assert (
+        MultimodalHasher.apply_mm_hashes({"image": first}).hashes
+        != MultimodalHasher.apply_mm_hashes({"image": second}).hashes
+    )
 
 
-@pytest.mark.parametrize("hash_lib", _HASH_LIBS, ids=_HASH_IDS)
-def test_array_payload_buffer_contract(hash_lib: _HashLib, monkeypatch: pytest.MonkeyPatch) -> None:
-    hasher = hash_lib()
-    original_update = md._update_serialized_item
-    updates: list[Callable[[md._Chunk], None]] = []
-
-    def record_update(update: Callable[[md._Chunk], None], item: object) -> None:
-        updates.append(update)
-        original_update(update, item)
-
-    monkeypatch.setattr(md, "_update_serialized_item", record_update)
+def test_contiguous_array_hash_stream_shares_storage():
     item = np.arange(12, dtype=np.float32)
-    md._hash_serialized_item(hasher, item)
-    reference = hash_lib()
-    reference.update(_reference_serialize(item))
-    assert hasher.hexdigest() == reference.hexdigest()
-    if hash_lib is not _BytesOnlySha256:
-        assert updates[0] == hasher.update
+    *_, payload = MultimodalHasher._iter_serialized_item(item)
+    assert isinstance(payload, memoryview)
+    assert np.shares_memory(item, np.asarray(payload))
+
+
+def test_hash_pool_uses_total_payload_size(monkeypatch):
+    threads = []
+
+    def factory(*, max_threads: int):
+        threads.append(max_threads)
+        return blake3(max_threads=max_threads)
+
+    monkeypatch.setattr(md, "blake3", factory)
+    monkeypatch.setattr(MultimodalHasher, "_PARALLEL_HASH_BYTES", 8)
+    for payload in (b"0123456", b"01234567", b"012345678"):
+        chunks = iter((payload[:3], payload[3:8], payload[8:]))
+        digest = MultimodalHasher._hash_chunks(chunks, factory).digest()
+        assert digest == blake3(payload).digest()
+    assert threads == [1, 4, 4]
 
 
 @pytest.mark.parametrize(
@@ -435,7 +461,7 @@ def test_array_payload_buffer_contract(hash_lib: _HashLib, monkeypatch: pytest.M
         ),
         (
             Image.new("RGB", (5, 3), (10, 20, 30)),
-            "65fa5adbfedf9a284d2a3979d5d2781d42034243ede81b4bd382fa1a17abf2b9",
+            "4f32474212f55ccd101b56f48cb2d91af275c8172c4c2f132faae6f46afbfed0",
         ),
         (
             {
@@ -452,7 +478,7 @@ def test_streamed_hash_pinned_digests(item: object, expected: str) -> None:
     reference.update(_reference_content(item))
     assert reference.hexdigest() == expected
 
-    hashes, _ = apply_mm_hashes({"image": [item]})
+    hashes, _ = MultimodalHasher.apply_mm_hashes({"image": [item]})
 
     assert hashes["image"] == [expected]
 
@@ -469,19 +495,19 @@ def test_streamed_hash_pinned_digests(item: object, expected: str) -> None:
 def test_tensor_without_numpy_dtype_pinned_digests(dtype: torch.dtype, expected: str) -> None:
     tensor = torch.arange(12, dtype=torch.float32).reshape(3, 4).to(dtype)
 
-    assert apply_mm_hashes({"image": [tensor]}).hashes["image"] == [expected]
+    assert MultimodalHasher.apply_mm_hashes({"image": [tensor]}).hashes["image"] == [expected]
 
 
 @pytest.mark.parametrize("uuids", [None, {"image": ["client"]}])
 def test_encoded_media_identity_uses_file_contents(tmp_path, uuids) -> None:
     path = tmp_path / "item"
     path.write_bytes(b"first")
-    first = apply_mm_hashes({"image": [path]}, uuids)
-    assert first == apply_mm_hashes({"image": [b"first"]}, uuids)
+    first = MultimodalHasher.apply_mm_hashes({"image": [path]}, uuids)
+    assert first == MultimodalHasher.apply_mm_hashes({"image": [b"first"]}, uuids)
     path.write_bytes(b"second")
-    assert first != apply_mm_hashes({"image": [path.as_uri()]}, uuids)
+    assert first != MultimodalHasher.apply_mm_hashes({"image": [path.as_uri()]}, uuids)
     with pytest.raises(ValueError, match="file could not be read"):
-        apply_mm_hashes({"image": [tmp_path / "missing"]}, uuids)
+        MultimodalHasher.apply_mm_hashes({"image": [tmp_path / "missing"]}, uuids)
 
 
 @pytest.mark.parametrize("uuid", [None, "user-id"])
@@ -500,27 +526,12 @@ def test_image_identity_keeps_source_bytes_and_effective_format(tmp_path, uuid):
         loader = _INPUT_MEDIA_IO["image"].create({"format": output_format}, None)
         items = [loader.load_bytes(data) for data in sources]
         items.append(loader.load_file(str(path)))
-        hashes = apply_mm_hashes({"image": items}, uuids).hashes["image"]
+        hashes = MultimodalHasher.apply_mm_hashes({"image": items}, uuids).hashes["image"]
         assert hashes[0] != hashes[1] and hashes[0] == hashes[2]
         format_keys.append(hashes[0])
     assert len(set(format_keys)) == 3
     cpu = torch.empty(1)
     assert md._DecodedMedia.format(cpu) != md._DecodedMedia.format(cpu.to("meta"))
-
-    # Offline prompt builders expose editable decoded values.
-    item = _INPUT_MEDIA_IO["image"].create({"format": "pil"}, None).load_bytes(sources[0])
-    exported = md._DecodedMediaItems.expose({"image": [item]})
-    pair = md._DecodedMediaItems.expose({"image": items[:2]})
-    before = apply_mm_hashes(pair).hashes["image"]
-    pair["image"].reverse()
-    assert apply_mm_hashes(pair).hashes["image"] == before[::-1]
-    single_uuid = {"image": [uuid]} if uuid is not None else None
-    original = apply_mm_hashes(exported, single_uuid)
-    assert original == apply_mm_hashes({"image": [item]}, single_uuid)
-    exported["image"][0].putpixel((0, 0), (1, 2, 4))
-    changed = apply_mm_hashes(exported, single_uuid)
-    assert changed != original
-    assert changed == apply_mm_hashes({"image": [item.value]}, single_uuid)
 
 
 def test_audio_identity_keeps_the_original_encoding():
@@ -532,5 +543,124 @@ def test_audio_identity_keeps_the_original_encoding():
         soundfile.write(stream, samples, 16000, format=encoding, subtype="PCM_16")
         items.append(loader.load_bytes(stream.getvalue()))
     np.testing.assert_array_equal(items[0].value[0], items[1].value[0])
-    hashes = apply_mm_hashes({"audio": items}).hashes["audio"]
+    hashes = MultimodalHasher.apply_mm_hashes({"audio": items}).hashes["audio"]
     assert hashes[0] != hashes[1]
+
+
+@pytest.mark.parametrize(
+    "uuid,expected",
+    [
+        (
+            None,
+            {
+                "encoded": "94148b292bb2eb2873ffe281873968cd5daa0b550d6639ceba19ddf72b8e9a4d",
+                "loader_image": "ec66ceac6b11c359bb8e1a3dd321bf1061546860b2083f9b26bea41a373ec955",
+                "opaque_rgb": "2a67c9488ca002226fa28d46c660e4a840a623d63ff9e13f87029f87b24e1c6d",
+                "rgba": "db8f8f0913edbf7f8fe3495f2f32b4e331ecc248861d35108eb16fe0e240a178",
+                "palette": "37aa09a2ba6515c9fa607398cc70b64851158c91fd793f73e21acd0796741fc8",
+                "uint8": "dabd863ee8f18002ba3ee141bdcb8500f8712e0911491e8c32327acf8c035db7",
+                "float32": "e0c56b8ff05ebb5b19eb87026c2106d0f17b806b5770ba8eb97c5bc305c0155c",
+                "bf16": "9489b487b87e92bc5b10640ddb4978aeafe82a4e703ca72d76bfa8d36f4bef8d",
+                "video_frames": "a887c58b001ee34b8ea00ec5a624a2648d2cd3adc9f0a8018d63da5174444d26",
+                "loader_video": "9d1f4ce4684874975829bd9baa1b19b81c1e392e97441fc3a95f96ad7fae3a78",
+                "scalar": "f8c6b1332c80f9272fbede45bca4ef076a103f76df26830179028a57c2ec5c6f",
+                "vector": "1e824c9fe30684d13ac93e3b3a2a401e2622b7592cc2211c5d62b0c77f42fdab",
+                "frame_indices": "e55e085596e193379d293643255643a00b06fe9ebf16fef1ed4e72335b8cc3b9",
+            },
+        ),
+        (
+            "id-한글",
+            {
+                "encoded": "2674beafe4667f5b2b455ed21dbde5733cb0d125962001df12ec5ebd6ccaaee0",
+                "loader_image": "13f9a089ecf99955a32187857feb67bc219f589f3af27169c6d2aee913e33c2f",
+                "opaque_rgb": "013a2b323ce0bbc4ece7bccb8f599a2a1727ed313d20cb34a62c68f1c0d9af71",
+                "rgba": "be0773b439e6cba3a49b50bae0bd9e9c133f2938e533f905ec8375c25db4b7c1",
+                "palette": "667959c917913916f2c97ef948f745a7296e39084dd84b97d804b1a9c0e6e33a",
+                "uint8": "feae38254448bb459230dae610144e0068a870c5ac38e5dc04a6310d251eeb50",
+                "float32": "a6d1815a1fb85c0bd5cc4f34368ced2f111b84c811c825e9da6a609f6eee20f3",
+                "bf16": "c8c4c10b55e11f7b39c3189784060048deae53a44351f1cf5f423ce01643a2bb",
+                "video_frames": "26e05a49e08e70bc017c920d8d8ccec50b202da30e0db4fb4fb72a8e09f61dcd",
+                "loader_video": "e07655aa31cc1598e04572006538cf2198cf52967796e27aef3b0de76f03edb3",
+                "scalar": "6a562cdafd0810d227faed1b7a5d4600d54a907018c485c11c7c7715d958593c",
+                "vector": "ae9c4f3e4d85e070cfd27eb87b713407b122d295509255e89e5c0bfb1ba58794",
+                "frame_indices": "8496cb360dbaf9dd8ffb4fcbae3c3bc219810f9ace58daaeaf4711c78b593e8f",
+            },
+        ),
+    ],
+    ids=["content-only", "uuid"],
+)
+def test_scoped_media_digest_goldens(uuid, expected):
+    encoded = b"P6\n2 1\n255\n" + bytes(range(6))
+    rgb = Image.new("RGB", (2, 1), (11, 22, 33))
+    palette = Image.new("P", (2, 1), 1)
+    palette.putpalette([0, 0, 0, 11, 22, 33])
+    pixels = np.arange(6, dtype=np.uint8).reshape(1, 2, 3)
+    frames = pixels[None]
+    video_metadata = {"frames_indices": [0], "fps": 2.0}
+    source = bytes.fromhex("ab" * 32)
+    video = VideoData(frames, video_metadata, raw_bytes_hash=source.hex())
+    images = {
+        "encoded": encoded,
+        "loader_image": _INPUT_MEDIA_IO["image"](format="pil").load_bytes(encoded),
+        "opaque_rgb": rgb,
+        "rgba": rgb.convert("RGBA"),
+        "palette": palette,
+        "uint8": pixels,
+        "float32": pixels.astype(np.float32),
+        "bf16": torch.from_numpy(pixels).bfloat16(),
+        "scalar": np.array(7, dtype=np.int32),
+        "vector": np.array([7], dtype=np.int32),
+    }
+    videos = {
+        "video_frames": VideoData(frames, video_metadata),
+        "loader_video": md._DecodedMedia(video, source, ()),
+        "frame_indices": VideoData(frames, {"frame_indices": [0], "fps": 2.0}),
+    }
+    for modality, items in (("image", images), ("video", videos)):
+        uuids = None if uuid is None else {modality: [uuid] * len(items)}
+        result = MultimodalHasher.apply_mm_hashes(
+            {modality: list(items.values())}, uuids, settings_digest=bytes(range(32))
+        )
+        assert dict(zip(items, result.hashes[modality], strict=True)) == {
+            name: expected[name] for name in items
+        }
+        assert result.uuids == uuids
+
+    # Once the caller owns the frames, the original file digest can be stale.
+    uuids = None if uuid is None else {"video": [uuid]}
+    public_video = MultimodalHasher.apply_mm_hashes(
+        {"video": [video]}, uuids, settings_digest=bytes(range(32))
+    )
+    assert public_video.hashes["video"] == [expected["video_frames"]]
+
+
+@pytest.mark.parametrize(
+    "uuid,plain,with_grid",
+    [
+        (
+            None,
+            "7f22db8e8399d2c474aa2270ea24ba3a28efa49f69fa20730f5fdcf6432be4a4",
+            "d88eb2b082e669c038f6a42aee445d9a45967d494bb97c8d9c1277c0deb0988b",
+        ),
+        (
+            "id-한글",
+            "2529d3a6191c2deb130c3f2b1999c9e525eea856f87e261f4ac9fc63d970fb86",
+            "b27803520cb127f5b6bf601c7ee0ddb21737551794052fcb64383f6b96b003c9",
+        ),
+    ],
+    ids=["content-only", "uuid"],
+)
+def test_attached_embedding_digest_goldens(uuid, plain, with_grid):
+    processor = SimpleNamespace(_processor_fingerprint=bytes(range(32)))
+    embedding = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+    metadata = MultimodalItemMetadata([("image", 0)], output_embedding_lengths=[2])
+    uuids = None if uuid is None else {"image": [uuid]}
+    for item, expected in (
+        (embedding, plain),
+        ({"mm_embeddings": embedding, "image_grid_thw": [1, 2, 4]}, with_grid),
+    ):
+        result = MultimodalHasher.hash_attached_embeddings(
+            processor, metadata, embedding, {"image": [item]}, uuids, {"size": 2}
+        )
+        assert result.hashes["image"] == [expected]
+        assert result.uuids == uuids

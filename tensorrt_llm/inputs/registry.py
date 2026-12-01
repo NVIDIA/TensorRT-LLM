@@ -15,6 +15,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Input processor registry and multimodal preprocessing helpers."""
 
+import copy
 import enum
 import importlib
 from abc import ABC, abstractmethod
@@ -22,13 +23,15 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from io import BytesIO
+from itertools import accumulate
+from operator import itemgetter
 from pathlib import Path
 from typing import (TYPE_CHECKING, Any, ClassVar, Dict, Iterator, List, Mapping,
-                    Optional, Protocol, Tuple, Type, TypeVar, Union)
+                    Optional, Protocol, Sequence, Tuple, Type, TypeVar, Union)
 
 import numpy as np
 import torch
-import transformers
+from blake3 import blake3
 from PIL import Image
 from torch import Tensor, nn
 from transformers import (AutoProcessor, PretrainedConfig,
@@ -39,7 +42,6 @@ from tensorrt_llm.checkpoint_format import CheckpointFormat
 from .._errors import ConfigInputError, UnsupportedError
 from ..logger import logger
 from ..sampling_params import SamplingParams
-from ..version import __version__
 from . import multimodal
 from .content_format import ContentFormat
 from .data import TextPrompt
@@ -48,13 +50,9 @@ from .model_config import resolve_top_level_model_type
 # yapf: disable
 from .multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalInput,
                          MultimodalItemMetadata, _as_cpu_tensor,
-                         _compute_mm_masks, _find_mm_item_spans,
-                         apply_mm_hashes, attached_embedding_hasher,
-                         default_hasher, get_multimodal_item_metadata,
-                         hexdigest_to_int32, split_multimodal_embedding_items)
+                         _compute_mm_masks, get_multimodal_item_metadata)
 # yapf: enable
-from .multimodal_data import (MEDIA_MODALITIES, _DecodedMedia,
-                              _DecodedMediaItems, _to_host, serialize_item)
+from .multimodal_data import MEDIA_MODALITIES, MultimodalHasher, _DecodedMedia
 from .prefix_token_cache import (OffsetTokenizer, PrefixTokenCache,
                                  create_prefix_token_cache)
 from .tokenization import tokenize_prompt
@@ -65,39 +63,6 @@ if TYPE_CHECKING:
 N = TypeVar("N", bound=Type[nn.Module])
 
 ExtraProcessedInputs = Dict[str, Any]
-
-
-def _processor_fingerprint(processor) -> bytes:
-    """Identify the checkpoint, processor configuration and processing implementation."""
-    cached = getattr(processor, "_processor_fingerprint", None)
-    if isinstance(cached, bytes):
-        return cached
-    config = getattr(processor, "config", None)
-    model_path = (getattr(processor, "_model_path", None)
-                  or getattr(config, "_name_or_path", "") or "")
-    hf_processor = getattr(processor, "processor", None)
-    media_preferences = getattr(processor, "get_preferred_media_io_kwargs",
-                                None)
-    settings = (media_preferences() if media_preferences else {},
-                str(model_path), getattr(config, "_commit_hash", None)
-                or "", type(processor).__module__, type(processor).__qualname__,
-                type(hf_processor).__module__, type(hf_processor).__qualname__,
-                transformers.__version__, __version__,
-                bool(getattr(processor, "_use_fast", True)),
-                bool(getattr(processor, "_vision_gpu_normalize", False)))
-    hasher = default_hasher(serialize_item(settings))
-    if model_path:
-        directory = Path(model_path)
-        for name in ("config.json", "processor_config.json",
-                     "preprocessor_config.json",
-                     "video_preprocessor_config.json",
-                     "feature_extractor_config.json"):
-            config_file = directory / name
-            if config_file.is_file():
-                hasher.update(serialize_item((name, config_file.read_bytes())))
-    digest = hasher.digest()
-    processor._processor_fingerprint = digest
-    return digest
 
 
 def _merge_mm_item_metadata(
@@ -303,6 +268,205 @@ class BaseMultimodalInputProcessor(ABC):
         """
         return None
 
+    def find_mm_item_positions(
+        self,
+        prompt_token_ids: torch.Tensor | Sequence[int],
+        item_refs: Sequence[tuple[str, int]],
+        item_metadata: MultimodalItemMetadata | None,
+        *,
+        ordered: bool = True,
+        embeddings_only: bool = False,
+        item_run_cu_offsets: Sequence[int] | None = None,
+    ) -> tuple[tuple[tuple[str, int], ...],
+               multimodal.MultimodalInputLayout] | None:
+        """Map every media slot to one item or return None for ambiguous ownership.
+
+        Distinct modality markers determine the order across modalities. For
+        shared markers the caller supplies that order. Output lengths constrain
+        boundaries when one item spans multiple runs or two items are adjacent.
+        """
+        if not item_refs or len(set(item_refs)) != len(item_refs):
+            return None
+        ids = _as_cpu_tensor(prompt_token_ids)
+        tokens = self.get_mm_token_ids()
+        vocab_size = self.get_vocab_size()
+        if tokens is None and vocab_size is None:
+            return None
+        mm, embed, special = _compute_mm_masks(ids, vocab_size, tokens,
+                                               self.get_mm_special_token_ids())
+        if embeddings_only:
+            mm, special = embed, None
+        positions = torch.where(mm)[0]
+        if not positions.numel():
+            return None
+
+        # Distinct tokens identify modalities even when the caller grouped the
+        # media. Shared tokens need the producer's prompt order.
+        modalities = {modality for modality, _ in item_refs}
+        config = getattr(self, "config", None)
+        token_groups = {
+            modality:
+            getattr(config, f"{modality}_token_id",
+                    getattr(config, f"{modality}_token_index", None))
+            for modality in modalities
+        }
+        # Configured markers may expand to different (out-of-vocab) IDs.
+        declared = set(tokens.tolist()) if tokens is not None else set()
+        distinguishable = all(token in declared
+                              for token in token_groups.values())
+        if distinguishable:
+            owned_ids = ids.new_tensor(list(token_groups.values()))
+            if torch.any(embed & ~torch.isin(ids, owned_ids)):
+                return None
+        declared_groups = token_groups.copy()
+        if not distinguishable or torch.any(
+                mm & ~embed) or item_run_cu_offsets is not None:
+            if len(modalities) > 1 and not ordered:
+                return None
+            token_groups = dict.fromkeys(modalities)
+        groups = {}
+        for ref in item_refs:
+            groups.setdefault(token_groups[ref[0]], []).append(ref)
+
+        expected = {}
+        if item_metadata is not None and item_metadata.output_embedding_lengths is not None:
+            if set(item_metadata.item_refs) != set(item_refs):
+                return None
+            expected = dict(
+                zip(item_metadata.item_refs,
+                    item_metadata.output_embedding_lengths))
+
+        items = []
+        for token, refs in groups.items():
+            if not ordered and len({ref[0] for ref in refs}) > 1:
+                return None
+            group_pos = positions if token is None else positions[ids[positions]
+                                                                  == token]
+            if not group_pos.numel():
+                return None
+            cuts = []
+            if item_run_cu_offsets is not None:
+                # A run containing only framing has no embedding slot to identify
+                # its owner. The producer can state how many runs each item emitted.
+                gaps = torch.where(group_pos.diff() != 1)[0] + 1
+                offsets = item_run_cu_offsets
+                if (len(offsets) != len(refs) + 1 or offsets[0] != 0
+                        or offsets[-1] != gaps.numel() + 1
+                        or any(a >= b for a, b in zip(offsets, offsets[1:]))):
+                    return None
+                cuts = [int(gaps[n - 1]) for n in offsets[1:-1]]
+            elif len(refs) > 1:
+                if expected:
+                    counts = [expected[ref] for ref in refs]
+                elif group_pos.numel() == len(refs):
+                    counts = [1] * len(refs)
+                else:
+                    # An item may span several runs while its neighbor is adjacent.
+                    # Separators alone cannot prove which item owns each token.
+                    return None
+                indices = torch.where(embed[group_pos])[0]
+                if sum(counts) != indices.numel() or min(counts) <= 0:
+                    return None
+                ends = list(accumulate(counts))
+                checked_closing = False
+                for count in ends[:-1]:
+                    left, right = int(indices[count - 1]), int(indices[count])
+                    cut = right
+                    if right > left + 1:
+                        # Framing tokens between embedding slots belong to the
+                        # occurrences on either side of the intervening text.
+                        gaps = torch.where(group_pos[left:right +
+                                                     1].diff() != 1)[0]
+                        if gaps.numel() == 1:
+                            cut = left + int(gaps[0]) + 1
+                        elif not gaps.numel() and (len(modalities) == 1
+                                                   or distinguishable):
+                            opening = ids[group_pos[:indices[0]]]
+                            closing = ids[group_pos[indices[-1] + 1:]]
+                            boundary = ids[group_pos[left + 1:right]]
+                            if torch.isin(opening, closing).any():
+                                return None
+                            if not torch.equal(boundary,
+                                               torch.cat((closing, opening))):
+                                if len(modalities) > 1:
+                                    return None
+                                # An optional patch block can change the next item's opening.
+                                # Accept a common terminator only if every item ends with it
+                                # immediately after its final embedding and it occurs nowhere else.
+                                width = closing.numel()
+                                next_opening = boundary[width:]
+                                if (not width or not opening.numel()
+                                        or not next_opening.numel()
+                                        or torch.isin(next_opening,
+                                                      closing).any()):
+                                    return None
+                                if not checked_closing:
+                                    close_starts = indices[
+                                        indices.new_tensor(ends) - 1] + 1
+                                    owned = ids[group_pos]
+                                    if not torch.equal(
+                                            torch.where(owned == closing[0])[0],
+                                            close_starts):
+                                        return None
+                                    if not torch.all(group_pos[close_starts +
+                                                               width - 1] -
+                                                     group_pos[close_starts -
+                                                               1] == width):
+                                        return None
+                                    if any(not torch.equal(
+                                            owned[s:s + width], closing)
+                                           for s in close_starts.tolist()):
+                                        return None
+                                    checked_closing = True
+                            cut = left + 1 + closing.numel()
+                        else:
+                            return None
+                    cuts.append(cut)
+            chunks = group_pos.tensor_split(cuts)
+            for ref, chunk in zip(refs, chunks):
+                embedding_tokens = ids[chunk[embed[chunk]]]
+                if distinguishable and torch.any(
+                        embedding_tokens != declared_groups[ref[0]]):
+                    return None
+                embedding_length = embedding_tokens.numel()
+                if not embedding_length or expected.get(
+                        ref, embedding_length) != embedding_length:
+                    return None
+                items.append((int(chunk[0]), ref, chunk, embedding_length))
+
+        items.sort(key=itemgetter(0))
+        refs = tuple(ref for _, ref, _, _ in items)
+        if ordered and refs != tuple(item_refs):
+            return None
+        offsets = [0]
+        starts = []
+        lengths = []
+        last = -1
+        for start, _, chunk, _ in items:
+            if start <= last:
+                return None
+            cuts = torch.where(chunk.diff() != 1)[0] + 1
+            run_starts = torch.cat((chunk.new_zeros(1), cuts))
+            starts.extend(chunk[run_starts].tolist())
+            lengths.extend(
+                torch.diff(run_starts,
+                           append=chunk.new_tensor([len(chunk)])).tolist())
+            offsets.append(len(starts))
+            last = int(chunk[-1])
+        return refs, multimodal.MultimodalInputLayout(
+            prompt_token_ids=ids.tolist(),
+            multimodal_positions=[starts[i] for i in offsets[:-1]],
+            multimodal_lengths=[
+                sum(lengths[a:b]) for a, b in zip(offsets, offsets[1:])
+            ],
+            multimodal_embedding_lengths=[count for _, _, _, count in items],
+            multimodal_item_run_cu_offsets=offsets,
+            multimodal_run_positions=starts,
+            multimodal_run_lengths=lengths,
+            special_token_offsets=(torch.where(special[positions])[0].tolist()
+                                   if special is not None else None),
+        )
+
     def get_mm_item_metadata(
         self,
         prompt_token_ids: List[int],
@@ -382,10 +546,7 @@ class BaseMultimodalInputProcessor(ABC):
         before delegating to `_attach_multimodal_embeddings_impl`. Subclasses
         override `_attach_multimodal_embeddings_impl` (not this wrapper).
 
-        The returned `multimodal_input` keys each attached item by the content
-        of its embedding rows and of any metadata passed with them, as
-        `apply_mm_hashes` keys media items, so KV-cache reuse matches only
-        identical embeddings.
+        Each attached item's cache key covers its embedding tensor and metadata.
         """
         if (inputs.get("prompt_token_ids") is not None
                 and inputs.get("prompt") is None
@@ -414,28 +575,11 @@ class BaseMultimodalInputProcessor(ABC):
         attached_items: dict[str, Any],
         processor_kwargs: dict[str, Any],
     ) -> MultimodalInput:
-        """Hash each attached item and locate it in the prompt.
+        """Locate each attached embedding using the mask consumed by fusion.
 
-        The rows of each item fill that item's embedding slots in prompt order,
-        so positions and runs come from the embedding mask that fusion uses.
-        Attached items are keyed on their embedding slots only: unlike media
-        items, `multimodal_lengths` holds each item's row count, and positions
-        and runs leave out framing tokens such as Llama 4's tile separators.
-        Metadata passed with an item, such as Qwen-VL's `image_grid_thw`, sets
-        the item's positions, so it is hashed together with the rows.
-        The mask's prefix sum is also cached in `multimodal_data`.
-
-        Args:
-            prompt_token_ids: Prompt token IDs with expanded placeholders.
-            multimodal_data: Processed data holding the item metadata record and
-                `multimodal_embedding`: one `[rows, hidden]` tensor per item, or
-                all items concatenated along rows.
-            multimodal_uuids: Optional user-provided UUIDs per modality.
-            attached_items: The caller's items per modality, as passed to
-                `attach_multimodal_embeddings`.
-
-        Returns:
-            Hashes, prompt positions, lengths and runs of the attached items.
+        Prompt positions and lengths cover embedding slots, excluding framing
+        tokens such as tile separators. Item metadata can affect these positions
+        and participates in the embedding's cache key.
         """
         item_metadata = get_multimodal_item_metadata(multimodal_data)
         if (item_metadata is None
@@ -444,38 +588,13 @@ class BaseMultimodalInputProcessor(ABC):
                 f"{type(self).__name__} must publish MultimodalItemMetadata "
                 "with output_embedding_lengths for attached embeddings")
         item_refs = item_metadata.item_refs
-        item_lengths = list(item_metadata.output_embedding_lengths)
-        embeddings = multimodal_data["multimodal_embedding"]
-        if isinstance(embeddings, torch.Tensor):
-            embeddings = torch.split(_to_host(embeddings), item_lengths)
-
-        item_extras = {
-            modality: split_multimodal_embedding_items(items)[1]
-            for modality, items in attached_items.items()
-        }
-        # apply_mm_hashes takes each modality's items in modality-local order.
-        items_by_modality: dict[str, list[Any]] = {}
-        for (modality, index), rows in sorted(zip(item_refs,
-                                                  embeddings,
-                                                  strict=True),
-                                              key=lambda item: item[0]):
-            # A packed tensor holds several items and no metadata.
-            extras = item_extras.get(modality, [])
-            extra = extras[index] if index < len(extras) else {}
-            item = (rows, extra) if extra else rows
-            items_by_modality.setdefault(modality, []).append(item)
-        settings_digest = default_hasher(
-            b"<attached embeddings>" + _processor_fingerprint(self) +
-            serialize_item(processor_kwargs)).digest()
-        hashes, uuids = apply_mm_hashes(items_by_modality,
-                                        multimodal_uuids,
-                                        hash_lib=attached_embedding_hasher,
-                                        settings_digest=settings_digest)
-        spans = _find_mm_item_spans(prompt_token_ids,
-                                    item_refs,
-                                    item_metadata,
-                                    processor=self,
-                                    embeddings_only=True)
+        hashes, uuids = MultimodalHasher.hash_attached_embeddings(
+            self, item_metadata, multimodal_data["multimodal_embedding"],
+            attached_items, multimodal_uuids, processor_kwargs)
+        spans = self.find_mm_item_positions(prompt_token_ids,
+                                            item_refs,
+                                            item_metadata,
+                                            embeddings_only=True)
         if spans is None:
             raise ValueError(
                 "Attached embeddings do not match the expanded prompt")
@@ -486,8 +605,10 @@ class BaseMultimodalInputProcessor(ABC):
                                       {"multimodal_data": multimodal_data},
                                       self)
         return MultimodalInput.from_components(
-            [hexdigest_to_int32(hashes[m][i]) for m, i in refs],
-            layout.multimodal_positions, layout.multimodal_lengths,
+            [
+                MultimodalHasher.hexdigest_to_int32(hashes[m][i])
+                for m, i in refs
+            ], layout.multimodal_positions, layout.multimodal_lengths,
             [uuids[m][i] for m, i in refs] if uuids is not None else None,
             layout.multimodal_item_run_cu_offsets,
             layout.multimodal_run_positions, layout.multimodal_run_lengths)
@@ -686,11 +807,10 @@ class BaseMultimodalInputProcessor(ABC):
         metadata = self.get_mm_item_metadata(dummy_ids, processed)
         refs = tuple(
             (m, i) for m, count in mm_counts.items() for i in range(count))
-        spans = _find_mm_item_spans(
+        spans = self.find_mm_item_positions(
             dummy_ids,
             refs,
             metadata,
-            processor=self,
             ordered=False,
             item_run_cu_offsets=extra_processed_inputs.get(
                 "multimodal_item_run_cu_offsets"))
@@ -1525,9 +1645,82 @@ def _validate_media_representations(modality: str, items: list | tuple) -> None:
                 f"got {float_kind} and {byte_kind}")
 
 
+def _process_mixed_images(processor: BaseMultimodalInputProcessor,
+                          inputs: TextPrompt, sampling_params: SamplingParams,
+                          images: list | tuple):
+    hf = getattr(processor, "processor", None)
+    component = getattr(hf, "image_processor", None)
+    names = getattr(component, "model_input_names", ())
+    if (component is None or hf is not getattr(processor, "_processor", None)
+            or getattr(component, "backend", None) != "torchvision" or
+            "disable_grouping" not in getattr(component, "_valid_kwargs_names",
+                                              ()) or "image_sizes" in names):
+        # Batch-padded image_sizes processors in Transformers 5.5 either group
+        # patches within one image or need grouping to compute padding.
+        _validate_media_representations("image", images)
+        return processor(inputs, sampling_params), False
+
+    # Packed patches and per-image grids can be concatenated without padding.
+    # Checkpoint-defined processors can convert the submitted pixels differently.
+    packed = names == ["pixel_values", "image_grid_thw"]
+    same_scale = all(isinstance(image, torch.Tensor)
+                     for image in images) or all(
+                         isinstance(image, (Image.Image, np.ndarray))
+                         for image in images)
+    can_isolate = type(component).__module__.startswith(
+        "transformers.models.") and (packed or same_scale)
+    if not can_isolate:
+        _validate_media_representations("image", images)
+
+    options = inputs.get("mm_processor_kwargs") or {}
+    rescale = []
+    if can_isolate and packed and "do_rescale" not in options and "do_rescale" not in options.get(
+            "images_kwargs", {}):
+        from transformers.image_utils import is_scaled_image
+
+        rescale = [
+            not (isinstance(image, torch.Tensor) or
+                 (isinstance(image, np.ndarray) and np.issubdtype(
+                     image.dtype, np.floating) and is_scaled_image(image)))
+            for image in images
+        ]
+
+    originals = tuple(images)
+    independent = False
+
+    def preprocess(images, **kwargs):
+        nonlocal independent
+        kwargs["disable_grouping"] = True
+        independent = can_isolate and len(images) == len(originals) and all(
+            image is original for image, original in zip(images, originals))
+        if not independent or len(set(rescale)) < 2:
+            return component.preprocess(images, **kwargs)
+        # HF takes one rescale flag per call. Preserve each item's integer
+        # resize rounding and standalone rescale setting before packing.
+        parts = [
+            component.preprocess(image, **{
+                **kwargs, "do_rescale": scale
+            }) for image, scale in zip(images, rescale, strict=True)
+        ]
+        return {key: torch.cat([part[key] for part in parts]) for key in names}
+
+    local = copy.copy(processor)
+    local_hf = copy.copy(hf)
+    local_component = copy.copy(component)
+    local_component.preprocess = preprocess
+    local_hf.image_processor = local_component
+    vars(local)["_processor"] = local_hf
+    if getattr(processor, "_image_processor", None) is component:
+        vars(local)["_image_processor"] = local_component
+    result = local(inputs, sampling_params)
+    if can_isolate and not independent:
+        _validate_media_representations("image", originals)
+    return result, independent
+
+
 def create_input_processor_with_hash(
     input_processor: BaseMultimodalInputProcessor,
-    hash_lib=default_hasher,
+    hash_lib=blake3,
     *,
     encoder_cache_enabled: bool = False,
 ) -> _InputProcessorCallable:
@@ -1557,8 +1750,6 @@ def create_input_processor_with_hash(
         decoded = {}
         for modality, payload in media.items():
             items = payload if isinstance(payload, list) else [payload]
-            if isinstance(items, _DecodedMediaItems):
-                items = items.with_sources()
             if not any(
                     isinstance(item, (bytes, str, Path, _DecodedMedia))
                     for item in items):
@@ -1600,11 +1791,18 @@ def create_input_processor_with_hash(
                     **decoded
                 }
             }
-        for modality in ("image", "video"):
-            items = decoded.get(modality, media.get(modality))
-            if isinstance(items, (list, tuple)) and len(items) > 1:
-                _validate_media_representations(modality, items)
-        prompt_ids, extra = input_processor(inputs, sampling_params)
+        videos = (inputs.get("multi_modal_data") or {}).get("video")
+        if isinstance(videos, (list, tuple)) and len(videos) > 1:
+            _validate_media_representations("video", videos)
+        images = (inputs.get("multi_modal_data") or {}).get("image")
+        independent_images = False
+        if isinstance(images, (list, tuple)) and len(images) > 1 and len(
+            {_DecodedMedia.format(image)
+             for image in images}) > 1:
+            (prompt_ids, extra), independent_images = _process_mixed_images(
+                input_processor, inputs, sampling_params, images)
+        else:
+            prompt_ids, extra = input_processor(inputs, sampling_params)
         maybe_compute_mm_embed_cumsum(prompt_ids, extra, input_processor)
         if extra is None or not isinstance(extra.get("multimodal_data"), dict):
             return prompt_ids, extra
@@ -1644,13 +1842,13 @@ def create_input_processor_with_hash(
         if not media or not refs or (metadata is not None
                                      and set(metadata.item_refs) != set(refs)):
             return prompt_ids, extra
-        spans = _find_mm_item_spans(prompt_ids,
-                                    metadata.item_refs if metadata else refs,
-                                    metadata,
-                                    processor=input_processor,
-                                    ordered=bool(manifest or metadata),
-                                    item_run_cu_offsets=extra.pop(
-                                        "multimodal_item_run_cu_offsets", None))
+        spans = input_processor.find_mm_item_positions(
+            prompt_ids,
+            metadata.item_refs if metadata else refs,
+            metadata,
+            ordered=bool(manifest or metadata),
+            item_run_cu_offsets=extra.pop("multimodal_item_run_cu_offsets",
+                                          None))
         if spans is None:
             return prompt_ids, extra
         refs, layout = spans
@@ -1662,79 +1860,26 @@ def create_input_processor_with_hash(
         if layout.special_token_offsets:
             processed["special_token_offsets"] = layout.special_token_offsets
         try:
-            settings_digest = default_hasher(
-                _processor_fingerprint(input_processor) +
-                serialize_item(inputs.get("mm_processor_kwargs") or {})).digest(
-                )
-            # Vision processors can infer rescaling for the whole call from
-            # the first image or video frame. Keep those input-format facts
-            # separate from the source content, including for caller UUIDs.
-            formats = {}
-            first_formats = []
-            for modality in ("image", "video"):
-                items = inputs["multi_modal_data"].get(modality)
-                if items is None:
-                    items = []
-                items = items if isinstance(items, list) else [items]
-                item_formats = []
-                for item in items:
-                    if isinstance(item, multimodal.VideoData):
-                        item = item.frames
-                    frames = item if modality == "video" and isinstance(
-                        item, (list, tuple)) else [item]
-                    item_formats.append(
-                        [_DecodedMedia.format(frame) for frame in frames])
-                formats[modality] = item_formats
-                first = item_formats[0][0][
-                    0] if item_formats and item_formats[0] else "raw"
-                # Encoded video can use the model's own decoder.
-                first_formats.append(first if first in ("pt",
-                                                        "bytes") else "raw")
-            item_scopes = dict.fromkeys(refs, settings_digest)
-            for modality, item_formats in formats.items():
-                data = processed.get(modality)
-                data = data if isinstance(data, dict) else {}
-                # Geometry belongs to the processed item: a dynamic tiler can
-                # choose a different target size for the same source image.
-                geometry = {}
-                for name in ("image_sizes", f"{modality}_grid_thw",
-                             "video_size"):
-                    sizes = data.get(name)
-                    if sizes is not None and len(sizes) == len(item_formats):
-                        geometry[name] = sizes
-                # Processors can select a different conversion path when a
-                # batch contains several supported input formats.
-                distinct_formats = sorted(
-                    {f
-                     for frames in item_formats
-                     for f in frames})
-                for i, frames in enumerate(item_formats):
-                    item_format = frames[0] if len(set(frames)) == 1 else frames
-                    options = [
-                        item_format, first_formats,
-                        data.get("vision_normalization") is not None, {
-                            k: sizes[i]
-                            for k, sizes in geometry.items()
-                        }
-                    ]
-                    if len(distinct_formats) > 1:
-                        options.append(distinct_formats)
-                    if modality == "video" and getattr(input_processor,
-                                                       "video_pruning_rate", 0):
-                        options.append(input_processor.video_pruning_rate)
-                    item_scopes[modality, i] = default_hasher(
-                        settings_digest + serialize_item(options)).digest()
-            hashes, uuids = apply_mm_hashes(media,
-                                            inputs.get("multi_modal_uuids"),
-                                            hash_lib,
-                                            settings_digest=item_scopes)
+            item_scopes = MultimodalHasher.item_scopes(
+                input_processor,
+                inputs,
+                processed,
+                refs,
+                independent_images=independent_images)
+            hashes, uuids = MultimodalHasher.apply_mm_hashes(
+                media,
+                inputs.get("multi_modal_uuids"),
+                hash_lib,
+                settings_digest=item_scopes)
         except (TypeError, ValueError, OSError, RuntimeError) as error:
             logger.warning(
                 f"Could not compute multimodal item identity: {error}")
             return prompt_ids, extra
         extra["multimodal_input"] = MultimodalInput.from_components(
-            [hexdigest_to_int32(hashes[m][i]) for m, i in refs],
-            layout.multimodal_positions, layout.multimodal_lengths,
+            [
+                MultimodalHasher.hexdigest_to_int32(hashes[m][i])
+                for m, i in refs
+            ], layout.multimodal_positions, layout.multimodal_lengths,
             [uuids[m][i] for m, i in refs] if uuids is not None else None,
             layout.multimodal_item_run_cu_offsets,
             layout.multimodal_run_positions, layout.multimodal_run_lengths)

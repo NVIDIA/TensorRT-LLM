@@ -15,9 +15,10 @@ from urllib.parse import urlparse
 import grpc
 
 from tensorrt_llm.conversation_params import ConversationParams
-from tensorrt_llm.inputs.media_io import MediaFetchError, VideoMediaIO, _decoded_video_bytes
+from tensorrt_llm.inputs.media_io import MediaFetchError, _decoded_video_bytes
 from tensorrt_llm.inputs.media_io import _InputAudioMediaIO as AudioMediaIO
 from tensorrt_llm.inputs.media_io import _InputImageMediaIO as ImageMediaIO
+from tensorrt_llm.inputs.media_io import _InputVideoMediaIO as VideoMediaIO
 from tensorrt_llm.inputs.multimodal import _validate_media_io_kwargs
 from tensorrt_llm.inputs.multimodal_data import AudioData, _DecodedMedia
 from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor

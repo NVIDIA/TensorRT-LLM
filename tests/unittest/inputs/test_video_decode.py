@@ -19,10 +19,10 @@ from transformers.video_utils import make_batched_videos
 
 pytest.importorskip("cv2")
 import cv2  # noqa: E402
+from blake3 import blake3
 
 from tensorrt_llm.inputs import media_io  # noqa: E402
 from tensorrt_llm.inputs.media_io import VideoMediaIO, _load_video_by_cv2  # noqa: E402
-from tensorrt_llm.inputs.multimodal import default_hasher  # noqa: E402
 from tensorrt_llm.inputs.multimodal_data import VideoData  # noqa: E402
 from tensorrt_llm.inputs.utils import (  # noqa: E402
     async_load_video,
@@ -227,7 +227,7 @@ def test_offline_loaders_match_serve_video_hash(
 
     def digest(video: VideoData) -> str:
         """Hash the video data and sampling metadata."""
-        hasher = default_hasher()
+        hasher = blake3()
         video.update_hash(hasher)
         return hasher.hexdigest()
 
@@ -255,7 +255,7 @@ def test_offline_loaders_match_serve_video_hash(
         assert video.frames.shape == (10, 64, 64, 3)
         np.testing.assert_array_equal(video.frames, serve.frames)
         assert video.metadata == serve.metadata
-    assert serve.raw_bytes_hash == default_hasher(encoded).hexdigest()
+    assert serve.raw_bytes_hash == blake3(encoded).hexdigest()
     assert offline.raw_bytes_hash == serve.raw_bytes_hash
     assert offline_async.raw_bytes_hash == serve.raw_bytes_hash
     assert digest(offline) == digest(serve) == digest(offline_async)
@@ -328,7 +328,11 @@ def test_oversized_video_bytes_are_rejected_before_hashing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(media_io, "_MAX_RESPONSE_BYTES", 4)
-    with patch.object(media_io, "blake3", side_effect=AssertionError("Oversized video was hashed")):
+    with patch.object(
+        media_io.MultimodalHasher,
+        "source_digest",
+        side_effect=AssertionError("Oversized video was hashed"),
+    ):
         with pytest.raises(ValueError, match="maximum allowed size"):
             VideoMediaIO().load_bytes(b"video")
 
@@ -346,7 +350,11 @@ def test_oversized_base64_video_is_rejected(
     decoder = media_io.base64.b64decode
     with (
         patch.object(media_io.base64, "b64decode", wraps=decoder) as decode,
-        patch.object(media_io, "blake3", side_effect=AssertionError("Oversized video was hashed")),
+        patch.object(
+            media_io.MultimodalHasher,
+            "source_digest",
+            side_effect=AssertionError("Oversized video was hashed"),
+        ),
     ):
         with pytest.raises(ValueError, match="maximum allowed size"):
             if loader == "serve":

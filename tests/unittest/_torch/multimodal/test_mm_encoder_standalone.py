@@ -32,8 +32,7 @@ from utils.llm_data import llm_models_root
 from tensorrt_llm import MultimodalEncoder
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm.inputs import TextPrompt, default_multimodal_input_loader
-from tensorrt_llm.inputs.multimodal import apply_mm_hashes
-from tensorrt_llm.inputs.multimodal_data import VideoData
+from tensorrt_llm.inputs.multimodal_data import MultimodalHasher, VideoData
 from tensorrt_llm.llmapi import (CacheTransceiverConfig, DisaggregatedParams,
                                  KvCacheConfig)
 from tensorrt_llm.llmapi.llm import LLM, SamplingParams
@@ -328,8 +327,10 @@ def test_attached_embedding_digest_does_not_depend_on_device(
     """A CUDA embedding hashes through a host copy to the CPU digest."""
     embedding = torch.arange(24, dtype=torch.float32).reshape(4, 6).to(dtype)
 
-    on_cuda = apply_mm_hashes({"image": [embedding.cuda()]}).hashes
-    on_cpu = apply_mm_hashes({"image": [embedding]}).hashes
+    on_cuda = MultimodalHasher.apply_mm_hashes({
+        "image": [embedding.cuda()]
+    }).hashes
+    on_cpu = MultimodalHasher.apply_mm_hashes({"image": [embedding]}).hashes
 
     assert on_cuda == on_cpu
 

@@ -117,6 +117,10 @@ runs alone.
 
 ## Processor Hooks
 
+`BaseMultimodalInputProcessor.find_mm_item_positions` maps the media items to
+their token runs in the expanded prompt. It returns `None` when the available
+markers and output lengths cannot identify every item.
+
 Processors implement
 `get_mm_item_metadata(prompt_token_ids, multimodal_data, mm_item_order=None)` and
 return `MultimodalItemMetadata`. Generic preparation supplies prompt order and

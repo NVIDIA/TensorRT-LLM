@@ -34,7 +34,6 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalItemMetadata,
     MultimodalItemPartition,
     MultimodalParams,
-    _find_mm_item_spans,
 )
 
 from ...inputs import (
@@ -1599,8 +1598,7 @@ class NemotronHMultimodalInputProcessor(
         Replaces each occurrence of `context_token_id` in `prompt_token_ids`
         with `start_token_ids + [context_token_id] * (N - num_start - num_end) + end_token_ids`,
         where `N = num_mm_tokens_per_placeholder[i]` is the total expanded
-        length (including start / end special tokens) reported by the
-        corresponding `get_num_tokens_per_<modality>`.
+        length supplied for that placeholder, including its start and end tokens.
 
         Args:
             prompt_token_ids: Input prompt token IDs with single-token
@@ -2528,11 +2526,10 @@ class NemotronHMultimodalInputProcessor(
             [(modalities[0], i) for i in range(len(mm_handles))],
             output_embedding_lengths=multimodal_embedding_lengths,
         )
-        spans = _find_mm_item_spans(
+        spans = self.find_mm_item_positions(
             expanded_ids,
             metadata.item_refs,
             metadata,
-            processor=self,
             item_run_cu_offsets=item_run_cu_offsets,
         )
         if spans is None:
@@ -2700,8 +2697,7 @@ class NemotronHMultimodalInputProcessor(
                 rate), or a `(samples, sample_rate)` tuple. If the provided
                 sample rate differs from the extractor's, the audio is
                 resampled before counting tokens.
-            **kwargs: Ignored; accepted for interface compatibility with
-                other `get_num_tokens_per_*` methods.
+            **kwargs: Additional processor arguments are ignored.
 
         Returns:
             int: The total number of MM tokens (feature tokens + 2 for
