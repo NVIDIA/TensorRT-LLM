@@ -127,17 +127,17 @@ def refit(model, mapper, buckets: list[dict[str, torch.Tensor]]) -> None:
     finalize_moe_refit(model)
 
 
-def collapse_index(name: str, kinds: tuple[str, ...] = ("layers", "experts")) -> str:
-    """``layers.3.mixer.experts.7.up_proj`` becomes ``layers.*.mixer.experts.*.up_proj``."""
-    return re.sub(r"(\.(?:%s)\.)\d+\." % "|".join(kinds), r"\1*.", name)
+def collapse_layer_index(name: str) -> str:
+    """``layers.3.mixer.experts.7.up_proj`` becomes ``layers.*.mixer.experts.7.up_proj``."""
+    return re.sub(r"(\.layers\.)\d+\.", r"\1*.", name)
 
 
 def buckets_by_kind(checkpoint: dict[str, torch.Tensor], reverse: bool = False):
-    """One bucket per weight kind, as the end-to-end tests send: the layer and expert index are
-    collapsed, and a weight and its scale are separate buckets."""
-    groups = sorted({collapse_index(name) for name in checkpoint}, reverse=reverse)
+    """One bucket per weight kind: the layer index is collapsed, every expert projection is a
+    bucket of its own, and a weight and its scale are separate buckets."""
+    groups = sorted({collapse_layer_index(name) for name in checkpoint}, reverse=reverse)
     return [
-        {name: tensor for name, tensor in checkpoint.items() if collapse_index(name) == group}
+        {name: tensor for name, tensor in checkpoint.items() if collapse_layer_index(name) == group}
         for group in groups
     ]
 
@@ -832,7 +832,9 @@ def _qwen35_model_and_mapper(precision: str, moe_tactic: str | None = None):
 
 
 def _is_expert_down_proj(name: str) -> bool:
-    return "experts" in name and "down_proj" in name and "_scale" not in name
+    """The first expert's down projection: BF16 carries the experts fused, the quantized
+    checkpoints one projection per expert."""
+    return bool(re.search(r"\.experts\.(0\.)?down_proj", name)) and "_scale" not in name
 
 
 @requires_cuda
