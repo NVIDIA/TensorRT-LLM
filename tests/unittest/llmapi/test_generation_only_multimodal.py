@@ -8,14 +8,18 @@ import torch
 
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
+from tensorrt_llm.inputs.registry import InputProcessor
 from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs
 from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
 
 
-class Processor:
+class Processor(InputProcessor):
     uses_mrope = True
+
+    def __init__(self) -> None:
+        pass
 
     def get_mrope_config(self):
         raise AssertionError("mRoPE must be supplied by context")
@@ -357,9 +361,12 @@ def test_context_result_carries_cache_identity():
     original = DisaggregatedParams(request_type="context_only")
     result = GenerationResult(request, disaggregated_params=original)
     assert original.multimodal_input is None
-    assert result.disaggregated_params.multimodal_input == asdict(identity)
+    assert result.disaggregated_params is not None
+    exported = result.disaggregated_params.multimodal_input
+    assert exported is not None
+    assert exported == asdict(identity)
     identity.multimodal_hashes[0][0] = 99
-    assert result.disaggregated_params.multimodal_input["multimodal_hashes"][0][0] == 1
+    assert exported["multimodal_hashes"][0][0] == 1
 
 
 def test_generation_only_cache_reuse_requires_multimodal_identity(llm):

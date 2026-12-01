@@ -300,6 +300,7 @@ def _canonical_ctx_info_endpoint(endpoint: object) -> object:
 
 def _auth_payload(request: UCompletionRequest) -> bytes:
     disaggregated_params = request.disaggregated_params
+    assert disaggregated_params is not None
     payload = {
         field_name: _canonical_ctx_info_endpoint(value)
         if field_name == "ctx_info_endpoint"

@@ -1577,9 +1577,6 @@ class BaseLLM:
         # and BaseMultimodalInputProcessor.attach_multimodal_embeddings, gated
         # on the `supports_token_id_mm_expansion` class flag.
 
-        is_mm_disagg = (disaggregated_params is not None
-                        and disaggregated_params.multimodal_embedding_handles
-                        is not None)
         from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 
         is_gen_only = (disaggregated_params is not None and
@@ -1593,7 +1590,8 @@ class BaseLLM:
 
         # This branch is applicable for Encode --> Prefill handoff scenario,
         # in E/P/D/ and E/PD settings. Prefill worker executes this code path.
-        if is_mm_disagg:
+        if (disaggregated_params is not None and
+                disaggregated_params.multimodal_embedding_handles is not None):
             build_prefill_inputs = getattr(
                 self.input_processor, "build_disagg_prefill_multimodal_inputs",
                 None)
@@ -1671,7 +1669,7 @@ class BaseLLM:
                     "mrope_position_deltas"] = disaggregated_params.mrope_position_deltas_handle
                 multimodal_data["mrope_config"] = mrope_config
             multimodal_input = None
-            if (is_gen_only
+            if (is_gen_only and disaggregated_params is not None
                     and disaggregated_params.multimodal_input is not None):
                 multimodal_input = MultimodalInput(
                     **disaggregated_params.multimodal_input)
@@ -1737,7 +1735,8 @@ class BaseLLM:
                 if not multimodal_params.has_content():
                     multimodal_params = None
                 else:
-                    if disaggregated_params is not None:
+                    if (disaggregated_params is not None
+                            and multimodal_params.multimodal_data is not None):
                         mrope_config = multimodal_params.multimodal_data.get(
                             "mrope_config", {})
                         mrope_position_ids = mrope_config.get(

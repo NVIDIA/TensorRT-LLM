@@ -819,8 +819,9 @@ def _load_inputs(llm: LLM, prompts, media, mm_embeddings=None):
     return inputs
 
 
-def _assert_handles_hold_same_tensor(x: dict, y: dict) -> None:
+def _assert_handles_hold_same_tensor(x: dict | None, y: dict | None) -> None:
     # mRoPE handles carry the tensor by value, so compare the decoded tensors.
+    assert x is not None and y is not None
     torch.testing.assert_close(
         SharedTensorContainer.from_dict(x).get_local_view(),
         SharedTensorContainer.from_dict(y).get_local_view(),
@@ -892,6 +893,7 @@ def test_single_request_chat_multiple_images(
         assert context_result.mrope_position_ids_handle is not None
         assert context_result.mrope_position_deltas_handle is not None
         pd_disaggregated_params = outputs[0].disaggregated_params
+        assert pd_disaggregated_params is not None
 
         _assert_handles_hold_same_tensor(
             ep_disaggregated_params.mrope_position_ids_handle,
