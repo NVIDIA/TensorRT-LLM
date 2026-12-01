@@ -509,7 +509,7 @@ def test_remote_disconnect_refreshes_peer_after_drain_without_fencing_unrelated_
     agent.submit_transfer_requests.return_value = _ok_status()
     assert submit(sender, task, 0) == (True, None)
     assert not sender._peer_disconnect_failures
-    assert not sender._peer_disconnect_rebuild_descriptors
+    assert not sender._peer_rebuild_descriptors
 
 
 def test_repeated_remote_disconnect_escalates_to_bounded_agent_rebuild(worker, task, monkeypatch):
@@ -577,16 +577,16 @@ def test_repeated_remote_disconnect_escalates_to_bounded_agent_rebuild(worker, t
     # so a later independent disconnect episode can rebuild again.
     replacement.submit_transfer_requests.side_effect = lambda _req: _ok_status()
     assert submit(sender, task, 1) == (True, None)
-    assert "decode11" not in sender._peer_disconnect_rebuild_descriptors
+    assert "decode11" not in sender._peer_rebuild_descriptors
 
     # A new descriptor from the peer also resets disconnect state without needing a transfer.
-    sender._peer_disconnect_rebuild_descriptors["decode11"] = b"peer"
+    sender._peer_rebuild_descriptors["decode11"] = b"peer"
     sender._peer_disconnect_failures["decode11"] = 2
     fresh = SimpleNamespace(instance_name="decode", instance_rank=11, transfer_engine_info=b"fresh")
     monkeypatch.setattr(transfer.RankInfo, "from_bytes", Mock(return_value=fresh))
     sender._register_peer_rank(b"", [transfer.MessageType.REGISTER_RANK_INFO, b""])
     assert not sender._peer_disconnect_failures
-    assert "decode11" not in sender._peer_disconnect_rebuild_descriptors
+    assert "decode11" not in sender._peer_rebuild_descriptors
 
     replacement.submit_transfer_requests.side_effect = lambda _req: _disconnect_status()
     for _ in range(transfer._PEER_DISCONNECT_ATTEMPTS_BEFORE_RECOVERY):
@@ -594,6 +594,39 @@ def test_repeated_remote_disconnect_escalates_to_bounded_agent_rebuild(worker, t
         now[0] += 1.1
     assert sender._agent_generation == 2
     replacement.shutdown.assert_called_once()
+
+
+def test_disconnect_rebuild_guard_blocks_subsequent_metadata_load_rebuild(
+    worker, task, monkeypatch
+):
+    sender, old = worker._sender, worker._agent
+    sender._agent_failed = False
+    now = [0.0]
+    monkeypatch.setattr(transfer, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    sender._recover_agent.side_effect = worker._recover_transfer_agent
+    old.submit_transfer_requests.side_effect = lambda _req: _disconnect_status()
+
+    for _ in range(transfer._PEER_DISCONNECT_ATTEMPTS_BEFORE_RECOVERY):
+        assert submit(sender, task, 0) == (False, "NIXL_ERR_REMOTE_DISCONNECT")
+        now[0] += 1.1
+    assert sender._agent_generation == 1
+    assert sender._peer_rebuild_descriptors == {"decode11": b"peer"}
+
+    replacement = worker._agent
+    assert replacement is not old
+    replacement.submit_transfer_requests.side_effect = lambda _req: _disconnect_status()
+    assert submit(sender, task, 1) == (False, "NIXL_ERR_REMOTE_DISCONNECT")
+    assert "decode11" in sender._deferred_remote_agents
+
+    # Three metadata-load failures for the same unchanged descriptor must not rebuild again.
+    replacement.load_remote_agent.side_effect = RuntimeError("NIXL_ERR_INVALID_PARAM")
+    for _ in range(transfer._PEER_LOAD_ATTEMPTS_BEFORE_RECOVERY):
+        now[0] += 1.1
+        with pytest.raises(transfer._TransferNotSubmittedError):
+            submit(sender, task, 1)
+    assert sender._agent_generation == 1
+    assert not sender._agent_failed
+    replacement.shutdown.assert_not_called()
 
 
 def test_grouped_partial_success_clears_completed_peer_and_refreshes_disconnected_peer(
@@ -604,7 +637,7 @@ def test_grouped_partial_success_clears_completed_peer_and_refreshes_disconnecte
     sender._loaded_remote_agents.add("other0")
     sender._remote_agent_descriptors["other0"] = b"other"
     sender._peer_disconnect_failures = {"other0": 2}
-    sender._peer_disconnect_rebuild_descriptors = {"other0": b"other"}
+    sender._peer_rebuild_descriptors = {"other0": b"other"}
     sender._recover_agent.side_effect = worker._recover_transfer_agent
 
     agent.submit_transfer_requests.side_effect = lambda req: (
@@ -623,8 +656,60 @@ def test_grouped_partial_success_clears_completed_peer_and_refreshes_disconnecte
         "NIXL_ERR_REMOTE_DISCONNECT",
     )
     assert "other0" not in sender._peer_disconnect_failures
-    assert "other0" not in sender._peer_disconnect_rebuild_descriptors
+    assert "other0" not in sender._peer_rebuild_descriptors
     assert sender._peer_disconnect_failures == {"decode11": 1}
     agent.invalidate_remote_agent.assert_called_once_with("decode11")
     agent.load_remote_agent.assert_called_once_with("decode11", b"peer")
     assert sender._agent_generation == 0
+
+
+def test_same_peer_grouped_partial_success_preserves_disconnect_escalation(worker, task):
+    sender, old = worker._sender, worker._agent
+    sender._agent_failed = False
+    sender._peer_disconnect_failures = {"decode11": 2}
+    sender._peer_rebuild_descriptors = {}
+    sender._recover_agent.side_effect = worker._recover_transfer_agent
+
+    old.submit_transfer_requests.side_effect = [_ok_status(), _disconnect_status()]
+    group = transfer._TransferRequestGroup(
+        (
+            SimpleNamespace(
+                op=transfer.TransferOp.WRITE, remote_name="decode11", dst_descs=object()
+            ),
+            SimpleNamespace(
+                op=transfer.TransferOp.WRITE, remote_name="decode11", dst_descs=object()
+            ),
+        )
+    )
+    assert sender._submit_transfer(task, 11, group, agent_generation=0) == (
+        False,
+        "NIXL_ERR_REMOTE_DISCONNECT",
+    )
+    assert sender._agent_generation == 1
+    assert not sender._agent_failed
+    assert sender._peer_rebuild_descriptors == {"decode11": b"peer"}
+    old.shutdown.assert_called_once()
+
+
+def test_sibling_success_on_fenced_generation_preserves_rebuild_guard(worker, task):
+    sender, old = worker._sender, worker._agent
+    sender._agent_failed = False
+    sender._peer_disconnect_failures = {"decode11": 2}
+    sender._peer_rebuild_descriptors = {}
+    # Defer recovery execution to model an in-flight sibling finishing before async rebuild runs.
+    sender._recover_agent = Mock()
+
+    sibling = SimpleNamespace(remote_name="decode11")
+    with sender._peer_transfers(
+        (sibling,),
+        on_release=lambda: sender._clear_peer_disconnect_failures_locked({"decode11"}, 0),
+    ):
+        old.submit_transfer_requests.return_value = _disconnect_status()
+        assert submit(sender, task, 0) == (False, "NIXL_ERR_REMOTE_DISCONNECT")
+        assert sender._agent_failed
+        assert sender._peer_rebuild_descriptors == {"decode11": b"peer"}
+    # The sibling's success finalized while generation 0 was fenced must not clear the guard.
+    assert sender._peer_rebuild_descriptors == {"decode11": b"peer"}
+    assert worker._recover_transfer_agent(0)
+    assert sender._agent_generation == 1
+    assert sender._peer_rebuild_descriptors == {"decode11": b"peer"}

@@ -823,20 +823,14 @@ the MPI executor containment path; other launchers retain their existing path.
 It requires bindings that
 expose `TransferStatus.release`; older bindings log
 `NIXL agent recovery requires rebuilt request-release bindings` and retain the
-legacy path. Released terminal peer errors remain request scoped, except
-`NIXL_ERR_REMOTE_DISCONNECT`, which invalidates and reloads that peer's
-retained metadata once in-flight transfers to it drain so healthy peers stay
-available; an unretirable native handle fences the local agent and starts
-recovery. If replaying a peer's metadata fails, or a peer still reports
-`NIXL_ERR_REMOTE_DISCONNECT` after refresh, healthy peers remain available. The
-sender retains the descriptor and retries it on a later request, at most once
-per second per peer, without requiring the receiver to send a new registration
-message. After three consecutive load or disconnect failures for one peer (at
-most once per unchanged peer descriptor until a transfer to that peer succeeds
-or it registers a new descriptor, and only when no receives are active), the
-sender rebuilds its local agent and replays every retained descriptor, because
-a failed load or disconnected backend connection can leave state that blocks
-later transfers to that peer on the same agent.
+legacy path. Released terminal peer errors remain request scoped; an unretirable
+native handle fences the local agent and starts recovery. If replaying a peer's
+metadata fails, healthy peers remain available. The sender retains the failed
+descriptor and retries it on a later request, at most once per second per peer,
+without requiring the receiver to send a new registration message. After three
+consecutive failures for one peer, the sender rebuilds its local agent and replays
+every retained descriptor, because a failed load can leave state that blocks
+later loads of the same peer on that agent.
 
 The fence closes new send and receive admission. Pending GEN admissions remain
 queued and return speculative allocations while the agent recovers. New CTX

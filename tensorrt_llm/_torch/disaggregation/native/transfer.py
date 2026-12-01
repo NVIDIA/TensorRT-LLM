@@ -904,11 +904,9 @@ class Sender(SenderBase):
         self._remote_agent_descriptors: dict[str, bytes] = {}
         self._deferred_remote_agents: dict[str, tuple[bytes, float]] = {}
         self._peer_load_failures: dict[str, int] = {}
-        # Peer name -> descriptor whose failed loads already rebuilt the agent once.
-        self._peer_rebuild_descriptors: dict[str, bytes] = {}
         self._peer_disconnect_failures: dict[str, int] = {}
-        # Peer name -> descriptor whose repeated disconnects already rebuilt the agent once.
-        self._peer_disconnect_rebuild_descriptors: dict[str, bytes] = {}
+        # Peer name -> descriptor whose failed loads or disconnects already rebuilt the agent once.
+        self._peer_rebuild_descriptors: dict[str, bytes] = {}
         self._peer_transfer_counts: dict[str, int] = {}
         self._peer_refresh_enabled = (
             _ucx_peer_refresh_supported()
@@ -1408,10 +1406,13 @@ class Sender(SenderBase):
             )
             rebuilt_for[name] = descriptor
             failures.clear()
+            getattr(self, "_peer_disconnect_failures", {}).clear()
             recover(self._agent_generation)
             return
         getattr(self, "_peer_load_failures", {}).pop(name, None)
-        getattr(self, "_peer_rebuild_descriptors", {}).pop(name, None)
+        rebuilt = getattr(self, "_peer_rebuild_descriptors", {})
+        if rebuilt.get(name) != descriptor:
+            rebuilt.pop(name, None)
         self._remote_agent_descriptors[name] = descriptor
         self._loaded_remote_agents.add(name)
         del self._deferred_remote_agents[name]
@@ -1436,10 +1437,10 @@ class Sender(SenderBase):
     def _clear_peer_disconnect_failures_locked(
         self, names: set[str], succeeded_generation: int
     ) -> None:
-        if succeeded_generation != self._agent_generation:
+        if succeeded_generation != self._agent_generation or self._agent_failed:
             return
         failures = getattr(self, "_peer_disconnect_failures", None)
-        rebuilt_for = getattr(self, "_peer_disconnect_rebuild_descriptors", None)
+        rebuilt_for = getattr(self, "_peer_rebuild_descriptors", None)
         for name in names:
             if name in self._deferred_remote_agents:
                 continue
@@ -1461,7 +1462,7 @@ class Sender(SenderBase):
             return
         failures = self.__dict__.setdefault("_peer_disconnect_failures", {})
         failures[name] = failures.get(name, 0) + 1
-        rebuilt_for = self.__dict__.setdefault("_peer_disconnect_rebuild_descriptors", {})
+        rebuilt_for = self.__dict__.setdefault("_peer_rebuild_descriptors", {})
         recover = getattr(self, "_recover_agent", None)
         if (
             recover is not None
@@ -2860,7 +2861,7 @@ class Sender(SenderBase):
                         # Earlier failures describe a descriptor the peer replaced.
                         getattr(self, "_peer_load_failures", {}).pop(agent_name, None)
                         getattr(self, "_peer_disconnect_failures", {}).pop(agent_name, None)
-                        rebuilt = getattr(self, "_peer_disconnect_rebuild_descriptors", {})
+                        rebuilt = getattr(self, "_peer_rebuild_descriptors", {})
                         if rebuilt.get(agent_name) != descriptor:
                             rebuilt.pop(agent_name, None)
                     self._load_deferred_peer_locked(agent_name)
@@ -6685,7 +6686,9 @@ class TransferWorker:
                                 sender._remote_agent_descriptors[name] = descriptor
                                 sender._deferred_remote_agents.pop(name, None)
                                 sender._loaded_remote_agents.add(name)
-                                getattr(sender, "_peer_rebuild_descriptors", {}).pop(name, None)
+                                rebuilt = getattr(sender, "_peer_rebuild_descriptors", {})
+                                if rebuilt.get(name) != descriptor:
+                                    rebuilt.pop(name, None)
                         descriptor = bytes(agent.get_local_agent_desc())
                         check_deadline()
                     except Exception:
