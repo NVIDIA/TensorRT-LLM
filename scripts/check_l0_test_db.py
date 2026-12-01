@@ -78,6 +78,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -907,7 +908,11 @@ def main(argv: list[str] | None = None) -> int:
     ] or ["liveness"]
 
     try:
-        scope = resolve_scope(repo, args.base, args.to_ref)
+        scope = resolve_scope(
+            repo,
+            args.base or os.environ.get("PRE_COMMIT_FROM_REF"),
+            args.to_ref or os.environ.get("PRE_COMMIT_TO_REF"),
+        )
     except (OSError, RuntimeError) as exc:
         print(f"l0 test-db check could not run: {exc}", file=sys.stderr)
         return 2
