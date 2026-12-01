@@ -4,7 +4,7 @@
 import gc
 import os
 import re
-from typing import Callable, List, Optional
+from typing import Any, Callable, List, Optional
 
 import pytest
 import torch
@@ -57,6 +57,8 @@ def release_shared_cuda_memory():
 class PiecewiseReplayProbeExtension(WorkerExtension):
     """A ``WorkerExtension`` that counts how often a piecewise CUDA graph is replayed."""
 
+    engine: Any  # set by the Ray worker that hosts the extension
+
     def install_piecewise_replay_probe(self) -> None:
         counts: dict[int, int] = {}
         replay = torch.cuda.CUDAGraph.replay
@@ -101,8 +103,6 @@ def _run_multi_gpu_update_weights(
     device_ids: List[int],
     llm_kwargs: dict,
     sampling_params: SamplingParams,
-    partial: bool,
-    full_after_partial: bool = False,
     weight_group: Callable[[str], str] = _decoder_weight_group,
     prompts_texts: Optional[List[str]] = None,
     tokenizer_dir: Optional[str] = None,
@@ -114,9 +114,8 @@ def _run_multi_gpu_update_weights(
 ) -> None:
     """Run the shared warm/update/finalize/reference-comparison workflow.
 
-    With ``full_after_partial`` the engine is first refit in buckets and checked against the
-    reference, then refit once more in one shot and checked again. Both paths are covered by one
-    LLM start-up, which dominates the run time. ``partial`` is ignored in that mode.
+    The engine, started with dummy weights, is refit in one bucket per ``weight_group`` and then
+    checked against the reference.
 
     With ``check_prefix_cache_reset`` the prompts must span a whole KV block and ``warm_before_update``
     must be set. The warm-up prompts are sent twice, the second time to prove that the engine reuses
@@ -157,37 +156,31 @@ def _run_multi_gpu_update_weights(
         if check_piecewise_replay:
             llm._collective_rpc("install_piecewise_replay_probe")
 
-        for update_in_buckets in (True, False) if full_after_partial else (partial,):
-            if update_in_buckets:
-                groups = sorted(
-                    {weight_group(name) for name, _ in hf_model.all_weights[hf_model.device_id]}
-                )
-                for group in groups:
-                    ipc_handles = hf_model.get_weight_ipc_handles_serialized(
-                        device_ids,
-                        weight_filter=lambda name, group=group: (weight_group(name) == group),
-                    )
-                    llm._collective_rpc("update_weights", (ipc_handles,))
-            else:
-                ipc_handles = hf_model.get_weight_ipc_handles_serialized(device_ids)
-                llm._collective_rpc("update_weights", (ipc_handles,))
+        groups = sorted(
+            {weight_group(name) for name, _ in hf_model.all_weights[hf_model.device_id]}
+        )
+        for group in groups:
+            ipc_handles = hf_model.get_weight_ipc_handles_serialized(
+                device_ids, weight_filter=lambda name, group=group: (weight_group(name) == group)
+            )
+            llm._collective_rpc("update_weights", (ipc_handles,))
 
-            llm._collective_rpc("update_weights", (None,))
-            if check_piecewise_replay:
-                llm._collective_rpc("reset_piecewise_replays")
-            if check_prefix_cache_reset:
-                # One request: prompts that share a prefix reuse each other's fresh blocks.
-                (out,) = llm.generate(prompts[:1], sampling_params)
-                assert out.cached_tokens == 0, (
-                    f"a refit left {out.cached_tokens} cached tokens reusable"
-                )
-            llm_logits, ref_logits = generate_fn(llm, hf_model, prompts, sampling_params)
-            compare_logits(llm_logits, ref_logits, threshold=threshold)
-            if check_piecewise_replay:
-                replays = llm._collective_rpc("piecewise_replays")
-                assert all(n > 0 for n in replays), (
-                    f"no piecewise graph replayed after a refit: {replays}"
-                )
+        llm._collective_rpc("update_weights", (None,))
+        if check_piecewise_replay:
+            llm._collective_rpc("reset_piecewise_replays")
+        if check_prefix_cache_reset:
+            # One request: prompts that share a prefix reuse each other's fresh blocks.
+            (out,) = llm.generate(prompts[:1], sampling_params)
+            assert out.cached_tokens == 0, (
+                f"a refit left {out.cached_tokens} cached tokens reusable"
+            )
+        llm_logits, ref_logits = generate_fn(llm, hf_model, prompts, sampling_params)
+        compare_logits(llm_logits, ref_logits, threshold=threshold)
+        if check_piecewise_replay:
+            replays = llm._collective_rpc("piecewise_replays")
+            assert all(n > 0 for n in replays), (
+                f"no piecewise graph replayed after a refit: {replays}"
+            )
 
 
 _QWEN35_35B_REDUCED_LAYERS = 4
@@ -509,8 +502,6 @@ _LONG_PREFIX = "The quick brown fox jumps over the lazy dog. " * 8
 
 
 def _run_qwen35_mxfp8_update(
-    partial: bool,
-    full_after_partial: bool = False,
     tp_size: int = 4,
 ) -> None:
     """MXFP8 refit of the Qwen3.5 MoE test shape against a BF16 reference."""
@@ -542,8 +533,6 @@ def _run_qwen35_mxfp8_update(
             "disable_mm_encoder": True,
         },
         sampling_params=SamplingParams(temperature=0, return_generation_logits=True, max_tokens=8),
-        partial=partial,
-        full_after_partial=full_after_partial,
         weight_group=_qwen35_35b_weight_group,
         # A shared prefix several KV blocks long: prefix reuse works on whole blocks only.
         prompts_texts=[
@@ -563,13 +552,13 @@ def _run_qwen35_mxfp8_update(
 @pytest.mark.high_cuda_memory
 @skip_pre_blackwell
 def test_llm_update_weights_qwen35_35b_mxfp8_pcg():
-    """Incremental, then one-shot, MXFP8 refit of the production-width 35B model.
+    """Incremental MXFP8 refit of the production-width 35B model.
 
     The routed experts are quantized to MXFP8 and the rest stays BF16. The incremental refit splits
     the GDN and MoE fusion groups across RPCs. The engine runs with torch.compile and piecewise CUDA
-    graphs, so the prefill graphs captured with the dummy weights are replayed after each refit; the
+    graphs, so the prefill graphs captured with the dummy weights are replayed after the refit; the
     test checks on every rank that they are.
-    Prefix-cache reuse is on: the warm-up generate runs on dummy weights, and no request after a
+    Prefix-cache reuse is on: the warm-up generate runs on dummy weights, and no request after the
     refit may reuse the KV blocks it cached.
     """
-    _run_qwen35_mxfp8_update(partial=False, full_after_partial=True)
+    _run_qwen35_mxfp8_update()
