@@ -130,6 +130,35 @@ def _assert_fp8_close(output: torch.Tensor,
     assert torch.isfinite(output).all(), msg
     assert calc_diff(output, expected) < max_diff, msg
 
+    # Per-128x128-tile calc_diff catches localized tile corruption that a
+    # global metric over large outputs would dilute.
+    tile = 128
+    m, n = output.shape[-2], output.shape[-1]
+    if m > tile or n > tile or output.ndim > 2:
+        pad_m = (-m) % tile
+        pad_n = (-n) % tile
+        x = output.float()
+        y = expected.float()
+        if pad_m or pad_n:
+            x = torch.nn.functional.pad(x, (0, pad_n, 0, pad_m))
+            y = torch.nn.functional.pad(y, (0, pad_n, 0, pad_m))
+        batch_shape = x.shape[:-2]
+        x = x.reshape(*batch_shape, x.shape[-2] // tile, tile,
+                      x.shape[-1] // tile, tile)
+        y = y.reshape(*batch_shape, y.shape[-2] // tile, tile,
+                      y.shape[-1] // tile, tile)
+        reduce_dims = (-3, -1)
+        denom = (x.square().sum(dim=reduce_dims, dtype=torch.float64) +
+                 y.square().sum(dim=reduce_dims, dtype=torch.float64))
+        numer = 2.0 * (x * y).sum(dim=reduce_dims, dtype=torch.float64)
+        tile_diff = torch.where(denom > 0, 1.0 - numer / denom.clamp(min=1e-30),
+                                0.0)
+        tile_max_diff = max(5e-3, 2.0 * max_diff)
+        max_tile = tile_diff.max().item()
+        assert max_tile < tile_max_diff, (
+            f"{msg}: max 128x128 tile calc_diff {max_tile:.3e} >= "
+            f"{tile_max_diff:.3e}")
+
 
 def _isolate_autotuner_cache(monkeypatch: pytest.MonkeyPatch) -> AutoTuner:
     """Replace the singleton AutoTuner's mutable state for the current test."""
@@ -192,10 +221,11 @@ def _n_block_magnitudes(n: int, k: int) -> torch.Tensor:
     """Per-128x128-block magnitudes of B that differ between the N blocks of
     every K block, so a tile that applied the scale of another N block would
     not compute the product."""
-    n_blocks = torch.arange(n // 128, device="cuda")[:, None]
-    k_blocks = torch.arange(k // 128, device="cuda")[None, :]
+    n_blocks = torch.arange((n + 127) // 128, device="cuda")[:, None]
+    k_blocks = torch.arange((k + 127) // 128, device="cuda")[None, :]
     magnitudes = torch.exp2(((n_blocks + 2 * k_blocks) % 5).float())
-    return magnitudes.repeat_interleave(128, 0).repeat_interleave(128, 1)
+    return magnitudes.repeat_interleave(128, 0)[:n].repeat_interleave(128,
+                                                                      1)[:, :k]
 
 
 def _sm100_fp8_tile_shape_tactics(runner, inputs):
@@ -264,7 +294,7 @@ def test_fp8_block_scale_small_m_matches_reference(m, k, n, monkeypatch):
 @pytest.mark.parametrize(
     "m, k, n, run_autotune",
     [(m, k, n, False) for k, n in _GEMM_SHAPES for m in _GEMM_MS] +
-    [pytest.param(7, 1024, 1024, True, id="autotune-7-1024-1024")],
+    [pytest.param(7, 7168, 2112, True, id="autotune-7-7168-2112")],
 )
 def test_fp8_block_scale_deep_gemm(m, k, n, run_autotune, monkeypatch):
     a, b = _make_bf16_gemm_inputs(m, n, k, seed=0)
@@ -318,7 +348,7 @@ def test_fp8_block_scale_gemm(m, k, n):
     "m, k, n, use_tvm_ffi, run_autotune",
     [(m, k, n, True, False) for k, n in _GEMM_SHAPES for m in _GEMM_MS] + [
         pytest.param(7, 1024, 1024, False, False, id="no_tvm_ffi-7-1024-1024"),
-        pytest.param(7, 1024, 1024, True, True, id="autotune-7-1024-1024"),
+        pytest.param(7, 7168, 2112, True, True, id="autotune-7-7168-2112"),
     ],
 )
 def test_cute_dsl_fp8_block_scale_gemm(m, k, n, use_tvm_ffi, run_autotune,
@@ -446,7 +476,7 @@ def test_fp8_block_scale_moe_gemm(num_rows, num_experts, top_k, k, n):
     [
         pytest.param(
             7, 2048, 7168, 8, False, False, id="no_tvm_ffi-7-2048-7168-8"),
-        pytest.param(7, 2048, 7168, 8, True, True, id="autotune-7-2048-7168-8"),
+        pytest.param(7, 7168, 2112, 8, True, True, id="autotune-7-7168-2112-8"),
     ],
 )
 def test_cute_dsl_fp8_block_scale_bmm(m, k, n, num_groups, use_tvm_ffi,
@@ -611,50 +641,54 @@ def test_cute_dsl_fp8_block_scale_bmm_split_k(split_k, monkeypatch):
 @pytest.mark.parametrize("m", [7, 200])
 def test_cute_dsl_fp8_block_scale_gemm_tile_shapes(m, monkeypatch):
     """Every MMA tile of the SM100 blockwise GEMM computes the product,
-    including the N = 32 and 64 tiles inside a 128-row scale block of B."""
-    k, n = 1024, 384
-    torch.random.manual_seed(0)
-    a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
-    b = (torch.randn(
-        (n, k), device="cuda") * _n_block_magnitudes(n, k)).to(torch.bfloat16)
-    a_fp8, a_sf = torch.ops.trtllm.fp8_quantize_1x128(a)
-    b_fp8, b_sf = per_block_cast_to_fp8(b)
-    expected = _dequantize_1x128(a_fp8, a_sf) @ _dequantize_128x128(
-        b_fp8, b_sf).t()
-
+    including N = 32/64 tiles and a partial-N tail (n = 336)."""
+    k = 1024
     monkeypatch.setattr(AutoTuner.get(), "nvmmh_config", None)
     runner = cute_dsl_custom_ops.CuteDSLFp8BlackwellRunner()
-    inputs = [a_fp8, b_fp8, a_sf, b_sf]
-    for tactic in _sm100_fp8_tile_shape_tactics(runner, inputs):
-        output = runner(inputs, tactic=tactic)
-        torch.cuda.synchronize()
-        _assert_matches_dequantized(output, expected, tactic)
-        # The next tactic's output is likely allocated in this memory.
-        output.fill_(float("nan"))
+    # n=384 aligns with all tile N (32/64/128); n=336 leaves a partial tail
+    # for every tile N while reusing the compiled kernels in kernel_cache.
+    for n in (384, 336):
+        torch.random.manual_seed(0)
+        a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
+        b = (torch.randn((n, k), device="cuda") * _n_block_magnitudes(n, k)).to(
+            torch.bfloat16)
+        a_fp8, a_sf = torch.ops.trtllm.fp8_quantize_1x128(a)
+        b_fp8, b_sf = per_block_cast_to_fp8(b)
+        expected = _dequantize_1x128(a_fp8, a_sf) @ _dequantize_128x128(
+            b_fp8, b_sf).t()
+
+        inputs = [a_fp8, b_fp8, a_sf, b_sf]
+        for tactic in _sm100_fp8_tile_shape_tactics(runner, inputs):
+            output = runner(inputs, tactic=tactic)
+            torch.cuda.synchronize()
+            _assert_matches_dequantized(output, expected, (n, tactic))
+            # The next tactic's output is likely allocated in this memory.
+            output.fill_(float("nan"))
 
 
 @_SKIP_NOT_SM100_CUTE_DSL
 @pytest.mark.parametrize("m", [7, 200])
 def test_cute_dsl_fp8_block_scale_bmm_tile_shapes(m, monkeypatch):
     """Every MMA tile of the SM100 blockwise BMM computes the product,
-    including the N = 32 and 64 tiles inside a 128-row scale block of B."""
-    k, n, num_groups = 1024, 384, 3
-    _, _, a_fp8, a_scales, b_fp8, b_scales = _make_fp8_bmm_inputs(
-        num_groups, m, n, k, seed=0, b_magnitudes=_n_block_magnitudes(n, k))
-    expected = _dequantize_1x128(a_fp8, a_scales) @ _dequantize_128x128(
-        b_fp8, b_scales).transpose(1, 2)
-    output = torch.empty((num_groups, m, n),
-                         device="cuda",
-                         dtype=torch.bfloat16)
-
+    including N = 32/64 tiles and a partial-N tail (n = 336)."""
+    k, num_groups = 1024, 3
     monkeypatch.setattr(AutoTuner.get(), "nvmmh_config", None)
     runner = cute_dsl_custom_ops.CuteDSLFp8BlackwellBmmRunner()
-    inputs = [a_fp8, b_fp8, a_scales, b_scales, output]
-    for tactic in _sm100_fp8_tile_shape_tactics(runner, inputs):
-        output.fill_(float("nan"))
-        runner(inputs, tactic=tactic)
-        torch.cuda.synchronize()
-        _assert_matches_dequantized(output, expected, tactic)
+    for n in (384, 336):
+        _, _, a_fp8, a_scales, b_fp8, b_scales = _make_fp8_bmm_inputs(
+            num_groups, m, n, k, seed=0, b_magnitudes=_n_block_magnitudes(n, k))
+        expected = _dequantize_1x128(a_fp8, a_scales) @ _dequantize_128x128(
+            b_fp8, b_scales).transpose(1, 2)
+        output = torch.empty((num_groups, m, n),
+                             device="cuda",
+                             dtype=torch.bfloat16)
+
+        inputs = [a_fp8, b_fp8, a_scales, b_scales, output]
+        for tactic in _sm100_fp8_tile_shape_tactics(runner, inputs):
+            output.fill_(float("nan"))
+            runner(inputs, tactic=tactic)
+            torch.cuda.synchronize()
+            _assert_matches_dequantized(output, expected, (n, tactic))
 
 
 @_SKIP_NOT_SM107_CUTE_DSL
@@ -662,7 +696,7 @@ def test_cute_dsl_fp8_block_scale_bmm_tile_shapes(m, monkeypatch):
     "m, k, n, use_tvm_ffi, run_autotune",
     [(m, k, n, True, False) for k, n in _GEMM_SHAPES for m in _GEMM_MS] + [
         pytest.param(7, 1024, 1024, False, False, id="no_tvm_ffi-7-1024-1024"),
-        pytest.param(7, 1024, 1024, True, True, id="autotune-7-1024-1024"),
+        pytest.param(7, 7168, 2112, True, True, id="autotune-7-7168-2112"),
     ],
 )
 def test_cute_dsl_fp8_block_scale_gemm_rubin(m, k, n, use_tvm_ffi, run_autotune,
@@ -1230,49 +1264,51 @@ def test_cute_dsl_fp8_block_scale_bmm_rubin(m, use_tvm_ffi):
 @_SKIP_NOT_SM107_CUTE_DSL
 @pytest.mark.parametrize("m", [7, 300])
 def test_cute_dsl_fp8_block_scale_bmm_rubin_tile_shapes(m, monkeypatch):
-    """Every MMA tile of the SM107 blockwise BMM, including the 256-row tiles
-    whose accumulator update is split over two warp groups."""
+    """Every MMA tile of the SM107 blockwise BMM, including 256-row tiles and
+    a partial-N tail (n = 336)."""
     # 8 K tiles wrap the A/B pipeline; 3 N tiles and 3 groups give every CTA
     # several persistent tiles.
-    k, n, num_groups = 1024, 384, 3
-    a, b, a_fp8, a_scales, b_fp8, b_scales = _make_fp8_bmm_inputs(num_groups,
-                                                                  m,
-                                                                  n,
-                                                                  k,
-                                                                  seed=0)
-    output_expected = torch.einsum("mgk,gnk->gmn", a.float(), b.float())
-    output = torch.empty((num_groups, m, n),
-                         device="cuda",
-                         dtype=torch.bfloat16)
-
+    k, num_groups = 1024, 3
     monkeypatch.setattr(AutoTuner.get(), "nvmmh_config", None)
     runner = cute_dsl_custom_ops.CuteDSLFp8RubinBmmRunner()
-    inputs = [a_fp8, b_fp8, a_scales, b_scales, output]
     clusters = {False: ((1, 1), (2, 2)), True: ((2, 1), (2, 2))}
-    tactics = [
-        tactic for tactic in runner.get_valid_tactics(inputs, None)
-        if tactic[3] in clusters[tactic[0]]
-    ]
-    assert len({tactic[:3] for tactic in tactics}) == 4
 
-    # Run 128-row CTA tiles before 256-row tiles regardless of candidate order.
-    tactics.sort(key=lambda t: t[1][0] // (2 if t[0] else 1))
-    outputs_128_rows = {}
-    for tactic in tactics:
-        use_2cta_instrs, mma_tiler, mma_inst_shape = tactic[:3]
-        output.fill_(float("nan"))
-        runner(inputs, tactic=tactic)
-        torch.cuda.synchronize()
-        _assert_fp8_close(output, output_expected, max_diff=1e-3, msg=tactic)
-        # A 256-row tile runs the same MMAs and FP32 promotion per element as
-        # the 128-row tile of its instruction.
-        if mma_tiler[0] // (2 if use_2cta_instrs else 1) == 128:
-            outputs_128_rows.setdefault(mma_inst_shape, output.clone())
-        else:
-            torch.testing.assert_close(output,
-                                       outputs_128_rows[mma_inst_shape],
-                                       rtol=0,
-                                       atol=0)
+    for n in (384, 336):
+        a, b, a_fp8, a_scales, b_fp8, b_scales = _make_fp8_bmm_inputs(
+            num_groups, m, n, k, seed=0)
+        output_expected = torch.einsum("mgk,gnk->gmn", a.float(), b.float())
+        output = torch.empty((num_groups, m, n),
+                             device="cuda",
+                             dtype=torch.bfloat16)
+
+        inputs = [a_fp8, b_fp8, a_scales, b_scales, output]
+        tactics = [
+            tactic for tactic in runner.get_valid_tactics(inputs, None)
+            if tactic[3] in clusters[tactic[0]]
+        ]
+        assert len({tactic[:3] for tactic in tactics}) == 4
+
+        # Run 128-row CTA tiles before 256-row tiles regardless of order.
+        tactics.sort(key=lambda t: t[1][0] // (2 if t[0] else 1))
+        outputs_128_rows = {}
+        for tactic in tactics:
+            use_2cta_instrs, mma_tiler, mma_inst_shape = tactic[:3]
+            output.fill_(float("nan"))
+            runner(inputs, tactic=tactic)
+            torch.cuda.synchronize()
+            _assert_fp8_close(output,
+                              output_expected,
+                              max_diff=1e-3,
+                              msg=(n, tactic))
+            # A 256-row tile runs the same MMAs and FP32 promotion per element
+            # as the 128-row tile of its instruction.
+            if mma_tiler[0] // (2 if use_2cta_instrs else 1) == 128:
+                outputs_128_rows.setdefault(mma_inst_shape, output.clone())
+            else:
+                torch.testing.assert_close(output,
+                                           outputs_128_rows[mma_inst_shape],
+                                           rtol=0,
+                                           atol=0)
 
 
 def _allocate_fp8_bmm_quant_outputs(a_fp8, b_fp8):
