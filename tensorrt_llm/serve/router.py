@@ -1122,6 +1122,13 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
             except RuntimeError:
                 pass
 
+    def _forget_requests_of_removed_servers(self,
+                                            new_servers: List[str]) -> None:
+        # Seats are released on the state they were taken from, which a
+        # leaving server keeps (see _on_servers_updated), so granted request
+        # ids stay routed until their release.
+        del new_servers
+
     async def _redispatch(self) -> None:
         async with self._lock:
             await self._dispatch_locked()
@@ -2015,9 +2022,9 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 if entry[0] not in removed_servers
             }
             self._coord_pending = {
-                req_id: server
-                for req_id, server in self._coord_pending.items()
-                if server not in removed_servers
+                req_id: pending
+                for req_id, pending in self._coord_pending.items()
+                if pending[0] not in removed_servers
             }
 
         self._server_sessions = new_server_sessions
