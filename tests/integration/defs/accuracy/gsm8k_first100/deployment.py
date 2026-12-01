@@ -198,27 +198,17 @@ def describe_checkpoint(
 
 
 def _check_scale_section(table: Mapping[str, Any], section: str, layers: Optional[int]) -> str:
-    entry = table.get(section)
-    if not isinstance(entry, dict):
+    from tensorrt_llm._torch.models.checkpoints.beam.kv_cache_scales import scale_section
+
+    scales = scale_section(table, section, "FP8 KV-cache scale table")
+    if scales is None:
         raise ValueError(f"the scale table has no {section!r} section")
-    count, scales = entry.get("layers"), entry.get("scales")
-    if type(count) is not int or count < 1 or not isinstance(scales, dict):
-        raise ValueError(f"scale section {section!r} needs an integer 'layers' and a 'scales' map")
-    if sorted(scales) != sorted(str(i) for i in range(count)):
-        raise ValueError(f"scale section {section!r} must name layers 0..{count - 1}")
-    for key, value in scales.items():
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or not math.isfinite(value)
-            or value <= 0
-        ):
-            raise ValueError(f"scale section {section!r} layer {key} is not finite and > 0")
+    count = len(scales)
     if layers is not None and count != layers:
         raise ValueError(
             f"scale section {section!r} covers {count} layers; its checkpoint has {layers}"
         )
-    return protocol.sha256_text(protocol.canonical_json(entry))
+    return protocol.sha256_text(protocol.canonical_json(table[section]))
 
 
 def describe_kv_scales(

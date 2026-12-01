@@ -394,6 +394,17 @@ class Role:
     ALL = DataRole("all")
 
 
+def kv_cache_buffer_roles(dtype: DataType, *, k_only: bool) -> tuple[DataRole, ...]:
+    roles = [Role.KEY]
+    if not k_only:
+        roles.append(Role.VALUE)
+    if dtype == DataType.NVFP4:
+        roles.append(Role.KEY_BLOCK_SCALE)
+        if not k_only:
+            roles.append(Role.VALUE_BLOCK_SCALE)
+    return tuple(roles)
+
+
 # The roles the base manager splits by KV head (page_table_spec).
 _HEAD_SPLIT_ROLES = frozenset(
     str(role) for role in (Role.KEY, Role.VALUE, Role.KEY_BLOCK_SCALE, Role.VALUE_BLOCK_SCALE)
@@ -4921,19 +4932,15 @@ class KVCacheManagerV2(BaseResourceManager):
         layer = self._explicit_layer_spec(local_layer_idx)
         if layer is not None:
             return list(layer.buffer_roles)
-        roles = [Role.KEY]
-        if self.kv_cache_type != CacheTypeCpp.SELFKONLY:
-            roles.append(Role.VALUE)
         if self.dtype == DataType.NVFP4:
             head_dim = self.head_dim_per_layer[local_layer_idx]
             assert head_dim % 2 == 0, (
                 f"head_dim must be divisible by 2 for nvfp4 kv cache, "
                 f"but layer {local_layer_idx} has head_dim={head_dim}"
             )
-            roles.append(Role.KEY_BLOCK_SCALE)
-            if self.kv_cache_type != CacheTypeCpp.SELFKONLY:
-                roles.append(Role.VALUE_BLOCK_SCALE)
-        return roles
+        return list(
+            kv_cache_buffer_roles(self.dtype, k_only=self.kv_cache_type == CacheTypeCpp.SELFKONLY)
+        )
 
     def _explicit_layer_config(
         self,

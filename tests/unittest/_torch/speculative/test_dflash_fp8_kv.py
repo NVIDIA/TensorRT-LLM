@@ -359,6 +359,16 @@ def test_drafter_fp8_configuration_accepts_only_what_it_reads():
         assert stub.kv_cache_scales is None
     with pytest.raises(ValueError, match="not configured as FP8"):
         _stub_drafter(fp8_config=False).set_kv_cache_scales(DRAFT_SCALES)
+    # The configured decimal rounds to an FP32 scale before taking the reciprocal.
+    decimal = 1.00000007
+    model = _stub_drafter()
+    model.set_kv_cache_scales([decimal] * 5)
+    rounded = torch.tensor(decimal, dtype=torch.float32)
+    assert model.kv_cache_scales == (rounded.item(),) * 5
+    model.set_kv_cache_scales([decimal] * 5)
+    with pytest.raises(ValueError, match="fixed"):
+        model.set_kv_cache_scales([rounded.item()] * 5)
+
     for kwargs, reason in [
         ({"backend": "VANILLA"}, "not TRTLLM"),
         ({"backend": "FA4"}, "not TRTLLM"),

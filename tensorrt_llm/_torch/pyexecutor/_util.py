@@ -87,7 +87,8 @@ from .engine.multimodal import is_multimodal, use_mrope
 from .guided_decoder import CapturableGuidedDecoder, GuidedDecoder
 from .kv_cache.kv_cache_manager_v2 import (KVCacheLayerOwner, KVCacheLayerSpec,
                                            KVCacheManagerV2, Role,
-                                           _resolve_v2_max_attention_window_vec)
+                                           _resolve_v2_max_attention_window_vec,
+                                           kv_cache_buffer_roles)
 from .kv_cache.mamba_cache_manager import (BaseMambaCacheManager,
                                            CppMambaHybridCacheManager,
                                            MambaHybridCacheManagerV2,
@@ -1078,6 +1079,16 @@ def _derive_v2_layer_type_attention_windows(
             key="derived_attention_windows_pool_ratio_arity")
         return None
     return derived_windows
+
+
+def _kv_cache_dtype(
+        quant_config: Optional[QuantConfig],
+        fallback_dtype: torch.dtype) -> tensorrt_llm.bindings.DataType:
+    if quant_config is not None and quant_config.quant_mode.has_fp8_kv_cache():
+        return tensorrt_llm.bindings.DataType.FP8
+    if quant_config is not None and quant_config.quant_mode.has_fp4_kv_cache():
+        return tensorrt_llm.bindings.DataType.NVFP4
+    return str_dtype_to_binding(torch_dtype_to_str(fallback_dtype))
 
 
 def _get_num_storage_pool_groups(layer_specs: Sequence[KVCacheLayerSpec],
@@ -3346,32 +3357,10 @@ class KvCacheCreator:
             head_dim = getattr(config, "head_dim", None)
             if not isinstance(head_dim, int):
                 head_dim = config.hidden_size // config.num_attention_heads
-        dtype = self._layer_spec_dtype(model_config, fallback_dtype)
+        dtype = _kv_cache_dtype(model_config.quant_config, fallback_dtype)
         # Attention DP replicates attention weights, so every rank holds all heads.
         tp_size = 1 if self._mapping.enable_attention_dp else self._mapping.tp_size
         return ceil_div(heads, tp_size), head_dim, dtype, k_only
-
-    @staticmethod
-    def _layer_spec_dtype(model_config: ModelConfig, fallback_dtype) -> object:
-        quant_config = model_config.quant_config
-        if quant_config is not None and quant_config.quant_mode.has_fp8_kv_cache(
-        ):
-            return tensorrt_llm.bindings.DataType.FP8
-        if quant_config is not None and quant_config.quant_mode.has_fp4_kv_cache(
-        ):
-            return tensorrt_llm.bindings.DataType.NVFP4
-        return str_dtype_to_binding(torch_dtype_to_str(fallback_dtype))
-
-    @staticmethod
-    def _layer_spec_roles(dtype, *, k_only: bool) -> tuple:
-        roles = [Role.KEY]
-        if not k_only:
-            roles.append(Role.VALUE)
-        if dtype == tensorrt_llm.bindings.DataType.NVFP4:
-            roles.append(Role.KEY_BLOCK_SCALE)
-            if not k_only:
-                roles.append(Role.VALUE_BLOCK_SCALE)
-        return tuple(roles)
 
     def _build_unified_dflash_layer_specs(
             self,
@@ -3404,8 +3393,8 @@ class KvCacheCreator:
                 dtype=target_dtype,
                 num_kv_heads=target_heads,
                 head_dim=target_head_dim,
-                buffer_roles=self._layer_spec_roles(target_dtype,
-                                                    k_only=target_k_only),
+                buffer_roles=kv_cache_buffer_roles(target_dtype,
+                                                   k_only=target_k_only),
                 sliding_window_size=window,
                 reuse_policy=ReusePolicy.REQUIRED,
             ) for layer_id, window in zip(target_local_ids, target_windows)
@@ -3438,8 +3427,8 @@ class KvCacheCreator:
                 dtype=draft_dtype,
                 num_kv_heads=draft_heads,
                 head_dim=draft_head_dim,
-                buffer_roles=self._layer_spec_roles(draft_dtype,
-                                                    k_only=draft_k_only),
+                buffer_roles=kv_cache_buffer_roles(draft_dtype,
+                                                   k_only=draft_k_only),
                 sliding_window_size=window,
                 reuse_policy=ReusePolicy.REQUIRED,
             ) for layer_id, window in zip(draft_local_ids, draft_windows))
@@ -5048,13 +5037,7 @@ def _create_kv_cache_manager(
         kv_cache_config = copy.copy(kv_cache_config)
         kv_cache_config.max_attention_window = derived_windows
 
-    if quant_config is not None and quant_config.quant_mode.has_fp8_kv_cache():
-        kv_cache_dtype = tensorrt_llm.bindings.DataType.FP8
-    elif quant_config is not None and quant_config.quant_mode.has_fp4_kv_cache(
-    ):
-        kv_cache_dtype = tensorrt_llm.bindings.DataType.NVFP4
-    else:
-        kv_cache_dtype = str_dtype_to_binding(torch_dtype_to_str(dtype))
+    kv_cache_dtype = _kv_cache_dtype(quant_config, dtype)
 
     # Use provided num_layers if available, otherwise use config.
     # When layer_mask is set (e.g., KV sharing), num_layers for the cache

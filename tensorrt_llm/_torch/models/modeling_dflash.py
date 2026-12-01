@@ -19,6 +19,7 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 from ...functional import AllReduceFusionOp, AllReduceParams, RotaryScalingType
 from ..attention.backends import AttentionMetadata
 from ..attention.rotary_embedding import RotaryEmbedding
+from ..kv_cache_scales import fp8_kv_scale_pairs
 from ..modules.logits_processor import LogitsProcessor
 
 try:
@@ -1024,7 +1025,8 @@ class DFlashForCausalLM(nn.Module):
         self._sliding_layers_causal = False
         # Per-layer FP8 KV-cache scales (set_kv_cache_scales); None stores the context cache
         # in the activation dtype.
-        self._kv_cache_scales: Optional[tuple] = None
+        self._configured_kv_scales: tuple[float, ...] = ()
+        self._kv_cache_scales: Optional[tuple[float, ...]] = None
         self._validate_gqa_shape()
         self._warn_inferred_attention_windows()
 
@@ -1066,19 +1068,7 @@ class DFlashForCausalLM(nn.Module):
                 f"FP8 draft KV cache needs {num_layers} finite positive per-layer scales, "
                 f"got {list(values)}"
             )
-        # The FP32 factors the store (x * fp32(1 / s)) and the read (code * fp32(s)) use: a
-        # zero, subnormal or infinite one would erase or overflow every stored value.
-        read = torch.tensor(values, dtype=torch.float32)
-        write = torch.tensor([1.0 / s for s in values], dtype=torch.float32)
-        tiny = torch.finfo(torch.float32).tiny
-        usable = torch.isfinite(read) & (read >= tiny) & torch.isfinite(write) & (write >= tiny)
-        for layer, ok in enumerate(usable.tolist()):
-            if not ok:
-                raise ValueError(
-                    f"FP8 draft KV cache: layer {layer} scale {values[layer]!r} is unusable in "
-                    f"FP32 (s = {float(read[layer])!r}, 1/s = {float(write[layer])!r}; both "
-                    "must be finite and normal)"
-                )
+        read, _ = fp8_kv_scale_pairs(values, "FP8 draft KV cache", device="cpu")
         quant_config = getattr(self.model_config, "quant_config", None)
         if getattr(quant_config, "kv_cache_quant_algo", None) != QuantAlgo.FP8:
             raise ValueError(
@@ -1087,12 +1077,15 @@ class DFlashForCausalLM(nn.Module):
         reason = self.fp8_kv_cache_unsupported_reason()
         if reason is not None:
             raise ValueError(f"this drafter cannot store its KV cache in FP8: {reason}")
-        if self._kv_cache_scales is not None and self._kv_cache_scales != values:
+        if self._kv_cache_scales is not None and self._configured_kv_scales != values:
             raise ValueError(
-                f"the draft KV-cache scales are fixed at {list(self._kv_cache_scales)}; "
+                f"the draft KV-cache scales are fixed at {list(self._configured_kv_scales)}; "
                 f"got {list(values)}"
             )
-        self._kv_cache_scales = values
+        # Keep exact input identity across repeated configuration, but give every
+        # read and write the FP32 scale whose reciprocal was validated above.
+        self._configured_kv_scales = values
+        self._kv_cache_scales = tuple(read.tolist())
 
     @property
     def kv_cache_scales(self) -> Optional[tuple]:

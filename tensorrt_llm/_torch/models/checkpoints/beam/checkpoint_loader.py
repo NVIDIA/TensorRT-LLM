@@ -34,14 +34,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 from typing import TYPE_CHECKING, Any, Optional, Protocol
 
 from tensorrt_llm._torch.models.checkpoints.base_config_loader import BaseConfigLoader
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import BaseWeightLoader
 from tensorrt_llm._torch.models.checkpoints.base_weight_mapper import BaseWeightMapper
-from tensorrt_llm._torch.models.checkpoints.beam.kv_cache_scales import fp8_kv_scale_pairs
+from tensorrt_llm._torch.models.checkpoints.beam.kv_cache_scales import scale_section
 from tensorrt_llm._torch.models.checkpoints.hf.checkpoint_loader import HfCheckpointLoader
 from tensorrt_llm._torch.models.checkpoints.hf.config_loader import HfConfigLoader
 from tensorrt_llm._torch.models.checkpoints.hf.weight_loader import HfWeightLoader
@@ -71,34 +70,6 @@ register_config_loader(BEAM_NVFP4_CHECKPOINT_FORMAT)(HfConfigLoader)
 KV_CACHE_SCALES_ENV = "TRTLLM_MODELING_V2_KV_CACHE_SCALES"
 
 
-def _scale_section(table: dict, section: str, path: str) -> Optional[tuple]:
-    entry = table.get(section)
-    if entry is None:
-        return None
-    scales = entry.get("scales") if isinstance(entry, dict) else None
-    layers = entry.get("layers") if isinstance(entry, dict) else None
-    if not isinstance(scales, dict) or type(layers) is not int or layers < 1:
-        raise ValueError(f"{path}: {section!r} must hold 'layers' and a 'scales' map")
-    if sorted(scales) != sorted(str(i) for i in range(layers)):
-        raise ValueError(
-            f"{path}: {section!r} scales must name logical layers 0..{layers - 1}, got "
-            f"{sorted(scales)}"
-        )
-    values = []
-    for i in range(layers):
-        value = scales[str(i)]
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or not math.isfinite(value)
-            or value <= 0
-        ):
-            raise ValueError(f"{path}: {section} layer {i} scale {value!r} is not finite and > 0")
-        values.append(float(value))
-    fp8_kv_scale_pairs(values, f"{path}: {section}")
-    return tuple(values)
-
-
 def read_kv_cache_scales(path: str) -> dict:
     """The FP8 KV-cache scale table in the JSON file `path`, validated.
 
@@ -113,12 +84,12 @@ def read_kv_cache_scales(path: str) -> dict:
     table = json.loads(data)
     if not isinstance(table, dict):
         raise ValueError(f"{path}: a KV-cache scale table is a JSON object")
-    target = _scale_section(table, "target", path)
+    target = scale_section(table, "target", path)
     if target is None:
         raise ValueError(f"{path}: the KV-cache scale table has no 'target' section")
     return {
         "target": target,
-        "draft": _scale_section(table, "draft", path),
+        "draft": scale_section(table, "draft", path),
         "source": os.path.abspath(path),
         "sha256": hashlib.sha256(data).hexdigest(),
     }
