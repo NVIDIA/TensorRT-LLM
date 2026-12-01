@@ -32,6 +32,7 @@ pytestmark = pytest.mark.cpu_only
 
 class _WorkerBaseStub:
     submit = BaseWorker.submit
+    proxy_holds_results = False  # an RPC worker keeps every request's result
 
     def start(self) -> None:
         pass

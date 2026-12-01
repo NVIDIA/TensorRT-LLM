@@ -3532,6 +3532,7 @@ def test_rebalance_discard_plan_orders_release_and_allows_next_reuse():
     group._scheduled_generation = 1
     group._route_wait_generation = 0
     group._pending_release = None
+    group.is_capturing_parent_graph = False
     group.plan_calls = 0
     group._execution_stream_handle = 23
     group.copy_stream = copy_stream
@@ -4997,7 +4998,7 @@ def test_megamoe_cutedsl_tactic_autotune_defaults_off(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "sm_version,decode_count,prefill_count", [(100, 36, 40), (103, 36, 40), (107, 11, 13)]
+    "sm_version,decode_count,prefill_count", [(100, 36, 40), (103, 36, 40), (107, 11, 14)]
 )
 def test_enumerate_megamoe_candidate_tactics_curated_space(
     sm_version: int, decode_count: int, prefill_count: int
