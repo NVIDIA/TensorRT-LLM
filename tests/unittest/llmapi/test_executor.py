@@ -234,15 +234,14 @@ def test_context_result_preserves_multimodal_spans() -> None:
 
     from tensorrt_llm.executor.base_worker import _get_params_for_first_rsp
 
+    identity = MultimodalInput(multimodal_hashes=[[0] * 8, [1] * 8],
+                               multimodal_positions=[1, 5],
+                               multimodal_lengths=[2, 1])
     request = GenerationRequest(
         # The first image-token ID is literal text, outside both image spans.
         prompt_token_ids=[129264, 129264, 129264, 42, 43, 129264],
         sampling_params=SamplingParams(max_tokens=1),
-        multimodal_params=MultimodalParams(multimodal_input=MultimodalInput(
-            multimodal_hashes=[[0] * 8, [1] * 8],
-            multimodal_positions=[1, 5],
-            multimodal_lengths=[2, 1],
-        )),
+        multimodal_params=MultimodalParams(multimodal_input=identity),
     )
     request.set_id(42)
     original = DisaggregatedParams(request_type="context_only",
@@ -261,10 +260,16 @@ def test_context_result_preserves_multimodal_spans() -> None:
     result._handle_response(response)
 
     params = result.outputs[0].disaggregated_params
+    assert params is not None
     assert params.first_gen_tokens == [17]
     assert params.disagg_request_id == 42
     assert params.multimodal_positions == [1, 5]
     assert params.multimodal_lengths == [2, 1]
+    exported = params.multimodal_input
+    assert exported == identity
+    identity.multimodal_hashes[0][0] = 99
+    assert isinstance(exported, MultimodalInput)
+    assert exported.multimodal_hashes[0][0] == 0
     assert request.prompt_token_ids[0] == 129264
 
 

@@ -847,14 +847,18 @@ class MistralNativeInputProcessor(MistralPixtralEncoderContract,
     def get_vocab_size(self) -> int:
         return self.config.get_text_config().vocab_size
 
-    def get_mm_token_ids(self) -> torch.Tensor:
+    def get_mm_token_ids(self) -> Optional[torch.Tensor]:
+        if not self._has_vision_encoder():
+            return None
         return torch.tensor([
             self.processor.image_token_id,
             self.processor.image_break_token_id,
             self.processor.image_end_token_id,
         ])
 
-    def get_mm_special_token_ids(self) -> torch.Tensor:
+    def get_mm_special_token_ids(self) -> Optional[torch.Tensor]:
+        if not self._has_vision_encoder():
+            return None
         return torch.tensor([
             self.processor.image_break_token_id,
             self.processor.image_end_token_id,

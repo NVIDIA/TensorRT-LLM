@@ -16,7 +16,7 @@ from google.protobuf import struct_pb2
 from tensorrt_llm._torch.disaggregation.encoder_output import _config_digest
 from tensorrt_llm.inputs.model_config import resolve_top_level_model_type
 from tensorrt_llm.inputs.multimodal import MultimodalInput, MultimodalParams
-from tensorrt_llm.llmapi.llm import PreprocessedInputs
+from tensorrt_llm.llmapi.llm import PreprocessedInputs, _decode_max_length
 
 _DECODE_PREPARATION_KEY = "trtllm_decode_preparation"
 _MAX_DECODE_PREPARATION_BYTES = 2 * 1024 * 1024
@@ -105,10 +105,12 @@ def _prepared_decode_from_request(request: Any, llm: Any) -> PreprocessedInputs 
     state = payload.get("state")
     if not isinstance(state, dict):
         raise ValueError("prepared decode model state must be an object")
-    max_length = getattr(llm.args, "max_seq_len", None)
-    if request.HasField("stopping") and request.stopping.HasField("max_tokens"):
-        requested_length = len(tokens) + request.stopping.max_tokens
-        max_length = min(max_length, requested_length) if max_length else requested_length
+    max_tokens = (
+        request.stopping.max_tokens
+        if request.HasField("stopping") and request.stopping.HasField("max_tokens")
+        else None
+    )
+    max_length = _decode_max_length(len(tokens), max_tokens, getattr(llm.args, "max_seq_len", None))
     restored = llm.input_processor.restore_decode_state(state, len(tokens), max_length=max_length)
     mm_input = payload.get("multimodal_input")
     if mm_input is not None:
@@ -134,23 +136,7 @@ def _prepared_decode_from_request(request: Any, llm: Any) -> PreprocessedInputs 
             mm_input = MultimodalInput(**normalize(mm_input))
         except (TypeError, RecursionError) as error:
             raise ValueError("invalid prepared multimodal identity fields") from error
-        if any(
-            len(digest) != 8 or any(type(value) is not int for value in digest)
-            for digest in mm_input.multimodal_hashes
-        ):
-            raise ValueError("prepared multimodal hashes must contain eight int32 values")
-        if any(
-            position + length > len(tokens)
-            for position, length in zip(mm_input.multimodal_positions, mm_input.multimodal_lengths)
-        ):
-            raise ValueError("prepared multimodal identity exceeds the prompt")
-        if mm_input.multimodal_run_positions is not None and any(
-            position + length > len(tokens)
-            for position, length in zip(
-                mm_input.multimodal_run_positions, mm_input.multimodal_run_lengths
-            )
-        ):
-            raise ValueError("prepared multimodal runs exceed the prompt")
+        mm_input.validate_for_prompt(len(tokens))
     params = MultimodalParams(multimodal_input=mm_input, multimodal_data=restored)
     try:
         params.to_handle("multimodal_data")

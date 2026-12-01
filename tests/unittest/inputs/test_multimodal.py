@@ -653,6 +653,24 @@ _UUID_HASH_SNAPSHOT = {
 }
 
 
+def test_failed_first_prompt_does_not_disable_multimodal_hashing():
+    class Processor(_KwargsHashFakeProcessor):
+        multimodal_hashing_supported = None
+
+        def __call__(self, inputs, sampling_params):
+            if inputs["prompt"] == "invalid":
+                raise ValueError("invalid image")
+            return super().__call__(inputs, sampling_params)
+
+    processor = Processor()
+    wrapped = create_input_processor_with_hash(processor)
+    inputs = {"prompt": "invalid", "multi_modal_data": {"image": [torch.tensor([1])]}}
+    with pytest.raises(ValueError, match="invalid image"):
+        wrapped(inputs, None)
+    _, extra = wrapped({**inputs, "prompt": "valid"}, None)
+    assert extra["multimodal_input"].multimodal_positions == [1]
+
+
 def test_mixed_hashing_uses_processor_metadata_without_frontend_order() -> None:
     class Processor(_KwargsHashFakeProcessor):
         multimodal_hashing_supported = None

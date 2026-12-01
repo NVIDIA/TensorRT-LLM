@@ -2,10 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The multimodal encoder route and the exports in the encoder's result.
 
-The result carries the embeddings and the MRoPE positions as exported handles, which only
-a consumer that opens them, or ``release_dict``, consumes. The route answers with the
-embedding handles alone. The exports here are CPU tensors: each lives in a ``/dev/shm``
-file until its handles are consumed.
+Older encoder results can carry shared handles for both embeddings and MRoPE positions.
+The route returns only the embeddings and releases any unforwarded shared storage.
 """
 
 import asyncio
@@ -35,7 +33,7 @@ def _export(tensor: torch.Tensor) -> tuple[dict, Path]:
 
 
 @pytest.mark.asyncio
-async def test_the_route_delivers_the_embedding_exports_and_releases_the_mrope_exports(serve_env):
+async def test_the_route_delivers_embeddings_and_releases_legacy_mrope_exports(serve_env):
     server = serve_env.build_openai_server(AggConfig(role=ServerRole.MM_ENCODER))
     server.model = "test-model"
     server.allow_request_chat_template = False

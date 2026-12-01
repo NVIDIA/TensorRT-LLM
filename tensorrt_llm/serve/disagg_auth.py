@@ -73,11 +73,15 @@ def _auth_payload(request: UCompletionRequest) -> bytes:
     }
     # The multimodal handoff is signed only when present, so other requests
     # keep the signature that older routers and workers compute.
-    payload.update(
-        disaggregated_params.model_dump(
-            mode="json", include=set(_MULTIMODAL_HANDOFF_FIELDS), exclude_none=True
-        )
-    )
+    if disaggregated_params.multimodal_input is not None:
+        payload.update(disaggregated_params.model_dump(mode="json", include={"multimodal_input"}))
+    for name in ("mrope_position_ids_handle", "mrope_position_deltas_handle"):
+        handle = getattr(disaggregated_params, name)
+        if handle is not None:
+            payload[name] = handle.model_dump(exclude={"data"})
+            payload[name]["data_sha256"] = hashlib.sha256(
+                handle.data.encode("utf-8", "surrogatepass")
+            ).hexdigest()
     return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 

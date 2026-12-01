@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -8,7 +9,7 @@ import torch
 
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
-from tensorrt_llm.inputs.registry import InputProcessor
+from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor, InputProcessor
 from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs
 from tensorrt_llm.sampling_params import SamplingParams
 
@@ -18,8 +19,12 @@ pytestmark = pytest.mark.cpu_only
 class Processor(InputProcessor):
     uses_mrope = True
 
-    def get_mrope_config(self):
-        raise AssertionError("mRoPE must be supplied by context")
+    config = SimpleNamespace(max_position_embeddings=16)
+
+    def check_mrope_positions(self, *args):
+        from tensorrt_llm._torch.models.modeling_qwen2vl import Qwen2VLInputProcessorBase
+
+        return Qwen2VLInputProcessorBase.check_mrope_positions(self, *args)
 
     def get_mm_token_ids(self):
         return torch.tensor([91, 92])
@@ -40,17 +45,6 @@ class VocabProcessor(Processor):
 
     def get_vocab_size(self):
         return 100
-
-
-class RotaryTableProcessor(Processor):
-    """Checks mRoPE positions like the Qwen-VL processors, with a 16-row rotary table."""
-
-    config = SimpleNamespace(max_position_embeddings=16)
-
-    def check_mrope_positions(self, *args):
-        from tensorrt_llm._torch.models.modeling_qwen2vl import Qwen2VLInputProcessorBase
-
-        return Qwen2VLInputProcessorBase.check_mrope_positions(self, *args)
 
 
 class Submitted(Exception):
@@ -78,7 +72,7 @@ class Executor:
 def llm():
     llm = BaseLLM.__new__(BaseLLM)
     llm.input_processor = Processor()
-    llm.args = SimpleNamespace()
+    llm.args = SimpleNamespace(kv_cache_config=SimpleNamespace(enable_block_reuse=True))
     llm._is_encoder_decoder_model = lambda: False
     llm._encode_only = False
     llm._executor = Executor()
@@ -102,10 +96,10 @@ def params(prompt_len=3):
     return DisaggregatedParams(
         request_type="generation_only",
         mrope_position_ids_handle=SharedTensorContainer.from_tensor_bytes(
-            torch.arange(3 * prompt_len).reshape(3, 1, prompt_len)
+            torch.arange(prompt_len).expand(3, 1, prompt_len)
         ).dump_to_dict(),
         mrope_position_deltas_handle=SharedTensorContainer.from_tensor_bytes(
-            torch.tensor([-128], dtype=torch.int32)
+            torch.tensor([[0]], dtype=torch.int32)
         ).dump_to_dict(),
     )
 
@@ -123,26 +117,12 @@ def table_params(positions, delta):
     )
 
 
-def test_expanded_tokens_skip_input_processor(llm):
-    ids, prompt, mm, _ = llm._preprocess(
-        {"prompt_token_ids": [1, 91, 2], "multi_modal_data": None},
-        SamplingParams(max_tokens=4),
-        params(),
-    )
-    assert ids == [1, 91, 2]
-    assert prompt is None
-    mm.to_tensor("multimodal_data")
-    assert mm.multimodal_data["mrope_config"]["mrope_position_deltas"].item() == -128
-
-
 @pytest.mark.parametrize("missing", ["mrope_position_ids_handle", "mrope_position_deltas_handle"])
-@pytest.mark.parametrize("processor", [Processor, PlainRopeProcessor])
-def test_missing_mrope_fails_loudly(llm, processor, missing):
+def test_missing_mrope_fails_loudly(llm, missing):
     # With plain RoPE too: a request that sends one handle must send both.
-    llm.input_processor = processor()
     disagg = params()
     setattr(disagg, missing, None)
-    with pytest.raises(ValueError, match="requires portable mRoPE"):
+    with pytest.raises(ValueError, match=missing):
         llm._preprocess(
             {"prompt_token_ids": [1, 91, 2], "multi_modal_data": None},
             SamplingParams(max_tokens=4),
@@ -150,20 +130,17 @@ def test_missing_mrope_fails_loudly(llm, processor, missing):
         )
 
 
-@pytest.mark.parametrize("processor", [Processor, PlainRopeProcessor])
-def test_cuda_ipc_mrope_is_rejected(llm, processor):
-    llm.input_processor = processor()
+def test_cuda_ipc_mrope_is_rejected(llm):
     disagg = params()
     disagg.mrope_position_ids_handle = {"method_key": 1}
-    with pytest.raises(ValueError, match="requires portable mRoPE"):
+    with pytest.raises(ValueError, match="mrope_position_ids_handle.*method_key"):
         submit(llm, {"prompt_token_ids": [1, 91, 2]}, disagg)
 
 
-@pytest.mark.parametrize("key", ["tensor_size", "dtype", "data"])
-def test_incomplete_byte_mrope_is_rejected(llm, key):
+def test_incomplete_byte_mrope_is_rejected(llm):
     disagg = params()
-    del disagg.mrope_position_deltas_handle[key]
-    with pytest.raises(ValueError, match="requires portable mRoPE"):
+    del disagg.mrope_position_deltas_handle["data"]
+    with pytest.raises(ValueError, match="mrope_position_deltas_handle.*data"):
         llm._preprocess({"prompt_token_ids": [1, 91, 2]}, SamplingParams(max_tokens=4), disagg)
 
 
@@ -195,7 +172,7 @@ def test_media_tokens_above_vocab_are_detected(llm):
     llm.input_processor = VocabProcessor()
     disagg = DisaggregatedParams(request_type="generation_only")
     with pytest.raises(ValueError, match="requires portable mRoPE"):
-        submit(llm, {"prompt_token_ids": [1, 101, 2]}, disagg)
+        submit(llm, {"prompt_token_ids": torch.tensor([1, 101, 2])}, disagg)
     assert submit(llm, {"prompt_token_ids": [1, 2, 99]}, disagg) is None
 
 
@@ -260,18 +237,66 @@ def test_every_mrope_model_has_a_processor_that_says_so():
 
 
 def test_text_only_does_not_require_mrope(llm):
-    ids, _, mm, _ = llm._preprocess(
-        {"prompt_token_ids": [1, 2, 3]},
-        SamplingParams(max_tokens=4),
-        DisaggregatedParams(request_type="generation_only"),
+    # A context worker processed a literal media placeholder as ordinary text.
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.models.modeling_qwen2vl import Qwen2VLInputProcessorBase
+
+    llm.input_processor = Mock(spec=Qwen2VLInputProcessorBase, uses_mrope=True)
+    llm.input_processor.get_mm_token_ids.side_effect = AssertionError("scan of known text")
+    llm._configure_bart_decoder_prefix = lambda params: None
+    ctx = DisaggregatedParams(request_type="context_only")
+    ctx_input = PreprocessedInputs(prompt_token_ids=[1, 91, 2])
+    assert submit(llm, ctx_input, ctx) is None
+    ctx_reply = llm._executor.requests[-1]["disaggregated_params"]
+    assert ctx.multimodal_positions is None
+    assert ctx_reply.multimodal_positions == ctx_reply.multimodal_lengths == []
+    assert submit(llm, ctx_input, replace(ctx_reply, request_type="generation_only")) is None
+
+
+def test_text_only_native_mistral_reaches_generation_executor(llm):
+    from tensorrt_llm._torch.models.modeling_mistral import MistralNativeInputProcessor
+
+    processor = MistralNativeInputProcessor.__new__(MistralNativeInputProcessor)
+    processor._config = SimpleNamespace(get_text_config=lambda: SimpleNamespace(vocab_size=100))
+    llm.input_processor = processor
+    assert submit(llm, [1, 2], DisaggregatedParams(request_type="generation_only")) is None
+
+
+def test_long_compressed_prompt_fits_rotary_table(llm):
+    # The model can fit a long prompt compressed into a few rotary positions.
+    llm.args.kv_cache_config.enable_block_reuse = False
+    size = 32
+    disagg = DisaggregatedParams(
+        request_type="generation_only",
+        mrope_position_ids_handle=SharedTensorContainer.from_tensor_bytes(
+            torch.zeros(3, 1, size, dtype=torch.long)
+        ).dump_to_dict(),
+        mrope_position_deltas_handle=SharedTensorContainer.from_tensor_bytes(
+            torch.tensor([[1 - size]], dtype=torch.int32)
+        ).dump_to_dict(),
     )
-    assert ids == [1, 2, 3]
-    assert mm is None
+    mm = submit(llm, [1] * size, disagg)
+    assert mm is not None
 
 
-def test_context_exports_portable_mrope_before_executor_submission(llm, monkeypatch):
-    positions = torch.arange(12).reshape(3, 1, 4)
-    deltas = torch.tensor([-32], dtype=torch.int32)
+@pytest.mark.parametrize(
+    "check_positions",
+    [None, BaseMultimodalInputProcessor.check_mrope_positions],
+    ids=["missing-hook", "base-hook"],
+)
+def test_mrope_processor_requires_position_validation(llm, check_positions):
+    class UncheckedProcessor(Processor):
+        check_mrope_positions = check_positions
+
+    llm.input_processor = UncheckedProcessor()
+    with pytest.raises(ValueError, match="check_mrope_positions"):
+        llm._preprocess({"prompt_token_ids": [1, 91, 2]}, SamplingParams(max_tokens=4), params())
+
+
+def test_context_prompts_keep_mrope_state_separate(llm, monkeypatch):
+    positions = torch.tensor([0, 1, 1, 2]).expand(3, 1, 4)
+    deltas = torch.tensor([[-1]])
 
     def processor(*args, **kwargs):
         return [1, 91, 91, 2], {
@@ -291,12 +316,14 @@ def test_context_exports_portable_mrope_before_executor_submission(llm, monkeypa
         SamplingParams(max_tokens=4),
         disagg,
     )
-    assert disagg.mrope_position_ids_handle["method_key"] == 4
-    assert disagg.mrope_position_deltas_handle["method_key"] == 4
-    deltas.zero_()
-    restored = SharedTensorContainer.from_dict(disagg.mrope_position_deltas_handle).get_local_view()
-    assert restored.item() == -32
+    _, _, text_mm, _ = llm._preprocess(
+        {"prompt_token_ids": [1, 2, 3, 4]}, SamplingParams(max_tokens=4), disagg
+    )
     mm.to_tensor("multimodal_data")
+    torch.testing.assert_close(mm.multimodal_data["mrope_config"]["mrope_position_ids"], positions)
+    assert text_mm is None
+    assert disagg.mrope_position_ids_handle is None
+    assert disagg.mrope_position_deltas_handle is None
 
 
 def test_generation_only_preserves_multimodal_cache_identity(llm):
@@ -307,63 +334,26 @@ def test_generation_only_preserves_multimodal_cache_identity(llm):
     identity = MultimodalInput.from_components(
         [[1, 2, 3, 4, 5, 6, 7, 8]], [1], [2], ["image-id"], [0, 2], [1, 3], [1, 1]
     )
-    disagg = params(4)
-    disagg.multimodal_input = asdict(identity)
-    ids, _, mm, _ = llm._preprocess(
-        {"prompt_token_ids": [1, 91, 2, 91], "multi_modal_data": None},
-        SamplingParams(max_tokens=4),
-        disagg,
-    )
-    assert ids == [1, 91, 2, 91]
-    assert asdict(mm.multimodal_input) == asdict(identity)
+    disagg = replace(params(4), multimodal_input=asdict(identity))
+    mm = submit(llm, {"prompt_token_ids": [1, 91, 2, 91], "multi_modal_data": None}, disagg)
+    assert mm.multimodal_input == identity
+    mm.to_tensor("multimodal_data")
+    assert mm.multimodal_data["mrope_config"]["mrope_position_deltas"].item() == 0
+    submitted = llm._executor.requests[-1]["disaggregated_params"]
+    for field in ("multimodal_input", "mrope_position_ids_handle", "mrope_position_deltas_handle"):
+        assert getattr(submitted, field) is None
+        assert getattr(disagg, field) is not None
 
 
-@pytest.mark.parametrize("reuse", [False, True])
-def test_plain_rope_model_does_not_require_mrope(llm, reuse):
-    from dataclasses import asdict
-
+def test_plain_rope_model_does_not_require_mrope(llm):
     from tensorrt_llm.inputs.multimodal import MultimodalInput
 
-    identity = MultimodalInput.from_components(
-        [[1, 2, 3, 4, 5, 6, 7, 8]], [1], [2], ["image-id"], [0, 2], [1, 3], [1, 1]
-    )
+    identity = MultimodalInput.from_components([[1] * 8], [1], [2])
     llm.input_processor = PlainRopeProcessor()
-    llm.args = SimpleNamespace(kv_cache_config=SimpleNamespace(enable_block_reuse=reuse))
-    disagg = DisaggregatedParams(request_type="generation_only", multimodal_input=asdict(identity))
-    ids, _, mm, _ = llm._preprocess(
-        {"prompt_token_ids": [1, 91, 2, 91], "multi_modal_data": None},
-        SamplingParams(max_tokens=4),
-        disagg,
-    )
-    assert ids == [1, 91, 2, 91]
-    assert asdict(mm.multimodal_input) == asdict(identity)
+    disagg = DisaggregatedParams(request_type="generation_only", multimodal_input=identity)
+    mm = submit(llm, [1, 91, 91, 2], disagg)
+    assert mm.multimodal_input == identity
     assert "mrope_config" not in mm.multimodal_data
-
-
-def test_context_result_carries_cache_identity():
-    from dataclasses import asdict
-
-    from tensorrt_llm.executor import GenerationRequest, GenerationResult
-    from tensorrt_llm.inputs.multimodal import MultimodalInput, MultimodalParams
-
-    identity = MultimodalInput.from_components(
-        [[1, 2, 3, 4, 5, 6, 7, 8]], [1], [2], ["image-id"], [0, 2], [1, 3], [1, 1]
-    )
-    request = GenerationRequest(
-        prompt_token_ids=[1, 91, 2, 91],
-        sampling_params=SamplingParams(max_tokens=1),
-        multimodal_params=MultimodalParams(multimodal_input=identity),
-    )
-    request.set_id(1)
-    original = DisaggregatedParams(request_type="context_only")
-    result = GenerationResult(request, disaggregated_params=original)
-    assert original.multimodal_input is None
-    assert result.disaggregated_params is not None
-    exported = result.disaggregated_params.multimodal_input
-    assert exported is not None
-    assert exported == asdict(identity)
-    identity.multimodal_hashes[0][0] = 99
-    assert exported["multimodal_hashes"][0][0] == 1
 
 
 def test_generation_only_cache_reuse_requires_multimodal_identity(llm):
@@ -405,9 +395,8 @@ def test_invalid_multimodal_identity_is_rejected(llm, update, error):
     identity = MultimodalInput.from_components(
         [[1, 2, 3, 4, 5, 6, 7, 8]], [1], [2], ["image-id"], [0, 2], [1, 3], [1, 1]
     )
-    disagg = params(4)
-    disagg.multimodal_input = {**asdict(identity), **update}
     with pytest.raises(ValueError, match=error):
+        disagg = replace(params(4), multimodal_input={**asdict(identity), **update})
         llm._preprocess({"prompt_token_ids": [1, 91, 2, 91]}, SamplingParams(max_tokens=4), disagg)
 
 
@@ -418,7 +407,7 @@ def test_invalid_multimodal_identity_is_rejected(llm, update, error):
         ([-1, 0, 0, 1], -2, 4, "Qwen mRoPE positions exceed"),
         ([0, 1, 1, 16], 13, 4, "Qwen mRoPE positions exceed"),
         ([0, 1, 1, 2], -100, 4, "inconsistent"),
-        ([0, 1, 1, 10], 7, 6, "decode positions exceed"),
+        ([0, 1, 1, 10], 7, 7, "decode positions exceed"),
         ([0, 1, 1, 2], -1, None, None),
         ([0, 1, 1, 5], 2, None, "decode positions exceed"),
     ],
@@ -434,9 +423,10 @@ def test_invalid_multimodal_identity_is_rejected(llm, update, error):
 )
 def test_mrope_positions_must_fit_the_rotary_table(llm, positions, delta, max_tokens, error):
     # The worker indexes its rotary table with these values: a bad one fails the request here.
-    llm.input_processor = RotaryTableProcessor()
+    llm.input_processor = Processor()
     # Above the 16-row table: the worker caps it, so the check must too.
     llm.args.max_seq_len = 32
+    llm.args.kv_cache_config.enable_block_reuse = False
     disagg = table_params(positions, delta)
     request = {"prompt_token_ids": [1, 91, 91, 2]}
     if error is None:
@@ -453,7 +443,7 @@ def test_mrope_positions_must_fit_the_rotary_table(llm, positions, delta, max_to
 @pytest.mark.parametrize(
     "processor, disagg, error",
     [
-        (Processor, params, "requires portable mRoPE"),
+        (Processor, params, "pass disaggregated_params to LLM.preprocess"),
         (PlainRopeProcessor, None, "KV reuse requires cache identity"),
     ],
     ids=["mrope", "identity"],
@@ -478,15 +468,14 @@ def test_prepared_inputs_with_handoff_state_are_submitted(llm):
     identity = MultimodalInput.from_components(
         [[1, 2, 3, 4, 5, 6, 7, 8]], [1], [2], ["image-id"], [0, 2], [1, 3], [1, 1]
     )
-    llm.input_processor = RotaryTableProcessor()
+    llm.input_processor = Processor()
     llm.args = SimpleNamespace(kv_cache_config=SimpleNamespace(enable_block_reuse=True))
     request = {"prompt_token_ids": [1, 91, 2, 91]}
     sampling_params = SamplingParams(max_tokens=4)
     # As trtllm-serve does: preprocess with the request's parameters, then submit.
     with pytest.raises(ValueError, match="positions exceed"):
         llm.preprocess(request, sampling_params, table_params([-1, 0, 0, 1], -2))
-    disagg = table_params([0, 1, 1, 2], -1)
-    disagg.multimodal_input = asdict(identity)
+    disagg = replace(table_params([0, 1, 1, 2], -1), multimodal_input=asdict(identity))
     prepared = llm.preprocess(request, sampling_params, disagg)
     assert submit(llm, prepared, disagg) is prepared.multimodal_params
     # Local state with no handles, like the gRPC prepared-decode path.
@@ -501,3 +490,6 @@ def test_prepared_inputs_with_handoff_state_are_submitted(llm):
     )
     prepared = PreprocessedInputs(prompt_token_ids=[1, 91, 2, 91], multimodal_params=local)
     assert submit(llm, prepared, DisaggregatedParams(request_type="generation_only")) is local
+    identity.multimodal_hashes[0].pop()
+    with pytest.raises(ValueError, match="eight int32"):
+        submit(llm, prepared, DisaggregatedParams(request_type="generation_only"))

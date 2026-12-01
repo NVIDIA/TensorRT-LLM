@@ -13,10 +13,13 @@ from tensorrt_llm.inputs.multimodal import MultimodalParams
 pytestmark = pytest.mark.cpu_only
 
 
-@pytest.mark.parametrize("dtype", [torch.int32, torch.int64, torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("shape", [(3, 1, 11), (1,), (0, 3), ()])
-def test_bytes_roundtrip_has_no_ipc_dependency(dtype, shape):
-    original = torch.ones(shape, dtype=dtype)
+@pytest.mark.parametrize(
+    "original",
+    [torch.arange(12).reshape(3, 4).T, torch.empty((0, 3)), torch.tensor(2, dtype=torch.bfloat16)],
+    ids=["strided", "empty", "scalar"],
+)
+def test_bytes_roundtrip_has_no_ipc_dependency(original):
+    expected = original.clone()
     with patch(
         "tensorrt_llm._torch.shared_tensor.shared_tensor.reductions.reduce_tensor",
         side_effect=AssertionError("IPC must not be used"),
@@ -26,8 +29,7 @@ def test_bytes_roundtrip_has_no_ipc_dependency(dtype, shape):
     payload = json.loads(json.dumps(payload))
     original.zero_()
     restored = SharedTensorContainer.from_dict(payload).get_local_view()
-    assert torch.equal(restored, torch.ones(shape, dtype=dtype))
-    assert restored.dtype == dtype
+    torch.testing.assert_close(restored, expected)
     params = MultimodalParams(multimodal_data={"mrope_config": {"mrope_position_deltas": payload}})
     params.to_tensor("multimodal_data")
     assert torch.equal(params.multimodal_data["mrope_config"]["mrope_position_deltas"], restored)

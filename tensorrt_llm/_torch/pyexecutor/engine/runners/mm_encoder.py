@@ -35,6 +35,7 @@ class _PayloadBatch:
     request_indices: list[int]
     params: list[MultimodalParams]
     embedding_lengths: list[list[int]]
+    host_mrope_configs: list[dict[str, torch.Tensor]]
 
 
 class MultimodalEncoderRunner(ScheduledModelRunner):
@@ -68,6 +69,7 @@ class MultimodalEncoderRunner(ScheduledModelRunner):
         request_indices = []
         params = []
         embedding_lengths = []
+        host_mrope_configs = []
         start_offset = 0
         for request_idx, request in enumerate(scheduled_requests.context_requests):
             request_start = start_offset
@@ -89,7 +91,8 @@ class MultimodalEncoderRunner(ScheduledModelRunner):
             request_indices.append(request_idx)
             params.append(param)
             embedding_lengths.append(list(lengths))
-        return _PayloadBatch(request_indices, params, embedding_lengths)
+            host_mrope_configs.append(multimodal_data.get("mrope_config") or {})
+        return _PayloadBatch(request_indices, params, embedding_lengths, host_mrope_configs)
 
     def warmup(self, resource_manager: ResourceManager | None = None) -> None:
         del resource_manager
@@ -148,11 +151,10 @@ class MultimodalEncoderRunner(ScheduledModelRunner):
                 "mm_embedding_lengths"
             )
 
-        # Extract mrope position data from multimodal_params if available.
+        # Export from the host so completion can overlap the encoder forward.
         mrope_position_ids_list = []
         mrope_position_deltas_list = []
-        for multimodal_param in batch.params:
-            mrope_config = multimodal_param.multimodal_data.get("mrope_config", {})
+        for mrope_config in batch.host_mrope_configs:
             mrope_position_ids = mrope_config.get("mrope_position_ids")
             mrope_position_deltas = mrope_config.get("mrope_position_deltas")
             if mrope_position_ids is not None:
