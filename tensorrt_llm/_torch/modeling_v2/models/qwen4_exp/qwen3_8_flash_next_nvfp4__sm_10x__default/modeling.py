@@ -1107,6 +1107,16 @@ DP_TOPK_NARROW_ENV = "TRTLLM_QWEN4_EXP_DP_TOPK_NARROW"
 TEP_TOPK_NARROW_ENV = "TRTLLM_QWEN4_EXP_TEP_TOPK_NARROW"
 #: Spellings of the coalesced top-k write's switches that turn it on.
 _TOPK_NARROW_ON = ("1", "w", "16w", "true", "on", "yes")
+#: Off by default (bitwise: the same selection, another form of the same kernel). Where the
+#: coalesced top-k write is on (`DP_TOPK_NARROW_ENV` / `TEP_TOPK_NARROW_ENV`), a generation step's
+#: cluster top-k runs `qsa_topk_expand_cluster(..., lean=True)`: a thread holds consecutive key
+#: groups, so the block order is one CTA scan instead of one a register slot, the selected keys are
+#: kept as bit masks and only their bits are walked into the position map, and the window bound is
+#: one compare a key. The kernel is issue-bound at decode (GB300 dep8, 64 rows: ~7.1 M warp
+#: instructions a call at 54 % issue active, a quarter of them in the position-map walk over every
+#: key slot). Read once, when the target is built; a rank whose build check fails keeps the base
+#: form (the selection is the same bits either way).
+TOPK_LEAN_ENV = "TRTLLM_QWEN4_EXP_TOPK_LEAN"
 #: Off by default (opt-in: a cold-page codec over the KV cache manager's migration bridge, whose
 #: callbacks run on the manager's copy thread). Context servers only, with `INDEX_KEY_FP8_ENV`,
 #: block reuse, a host tier, MTP-3 and the `L - 2` in-forward snapshot: every anchor writer also
@@ -1779,7 +1789,33 @@ def _topk_cowrite_build(core, device) -> bool:
 _TOPK_COWRITE_CHECK_WIDTH = 65568  # capacity: fixed: a check shape
 
 
-def _topk_cowrite_check(core, device) -> str:
+def _topk_lean_build(core, device) -> bool:
+    """`TOPK_LEAN_ENV`, read once at build, where the coalesced write is on (`core.topk_cowrite`):
+    True when the lean kernel's build check passes on this rank; set where it cannot apply, or a
+    failing check: one warning, False."""
+    if not _switch(TOPK_LEAN_ENV):
+        return False
+    if not getattr(core, "topk_cowrite", False):
+        logger.warning(
+            f"{TOPK_LEAN_ENV} is set but ignored: it serves the coalesced cluster top-k "
+            f"({DP_TOPK_NARROW_ENV} / {TEP_TOPK_NARROW_ENV}), which is off on this rank"
+        )
+        return False
+    try:
+        bad = _topk_cowrite_check(core, device, lean=True)
+    except Exception as e:  # noqa: BLE001 -- this rank alone declines; no collective follows
+        bad = f"the check raised {type(e).__name__}: {e}"
+    if bad:
+        logger.warning(f"{TOPK_LEAN_ENV} is set but ignored at rank {core.mapping.tp_rank}: {bad}")
+        return False
+    logger.info(
+        f"cluster top-k in its lean form ({TOPK_LEAN_ENV}=1): rank {core.mapping.tp_rank} of "
+        f"{core.mapping.tp_size}"
+    )
+    return True
+
+
+def _topk_cowrite_check(core, device, lean: bool = False) -> str:
     """The cluster top-k with and without `cowrite` over the same random rows (windows from a few
     blocks to the whole table, ties at the threshold), at every generation row count of this rank
     the cluster serves (the trunk's `max_verify_rows` x a graph batch size, a draft step's batch
@@ -1787,7 +1823,8 @@ def _topk_cowrite_check(core, device) -> str:
     every launch plan (cluster size, `solo_blocks`, row map) the rank runs, on the operand dtypes
     `_selection` passes (int64 positions, int32 sequence lengths); the row count is a runtime
     argument, so the compiles are one per plan. "" when `topk_indices` and the token selection are
-    bitwise equal, else what differs. Rank-local (no collective)."""
+    bitwise equal, else what differs. Rank-local (no collective). `lean`: the coalesced launch
+    against its lean form instead of the scattered write against the coalesced one."""
     limit = getattr(core, "dp_topk_cluster_rows", _TOPK_CLUSTER_MAX_ROWS)
     sizes = getattr(core.model_config, "cuda_graph_batch_sizes", None) or ()
     draft = {int(b) for b in sizes if 1 <= int(b) <= limit}
@@ -1810,10 +1847,15 @@ def _topk_cowrite_check(core, device) -> str:
                 places.append(_topk_placement(scores, True))
         for place in places:
             outs = []
-            for cowrite in (False, True):
+            forms = (
+                (dict(cowrite=True), dict(cowrite=True, lean=True))
+                if lean
+                else (dict(cowrite=False), dict(cowrite=True))
+            )
+            for form in forms:
                 topk = torch.full([rows, k], -7, dtype=torch.int32, device=device)
                 sel = qsa_topk_expand_cluster(
-                    scores, ends, pos, lens, topk, cr, core.token_topk, cowrite=cowrite, **place
+                    scores, ends, pos, lens, topk, cr, core.token_topk, **form, **place
                 )
                 outs.append((topk, sel))
             torch.cuda.synchronize(device)
@@ -4939,6 +4981,7 @@ def _decode_forms(core) -> str:
             "qsa steady": getattr(core, "host_step_forms", {}).get("qsa_steady", False),
             "replay gap": getattr(core, "host_step_forms", {}).get("qsa_replay_gap", False),
             "topk cowrite": getattr(core, "topk_cowrite", False),
+            "topk lean": getattr(core, "topk_lean", False),
         }
     else:
         forms = {
@@ -4955,6 +4998,7 @@ def _decode_forms(core) -> str:
             "index key fp8": getattr(core, "index_key_fp8", False),
             "qsa steady": getattr(core, "host_step_forms", {}).get("qsa_steady", False),
             "topk cowrite": getattr(core, "topk_cowrite", False),
+            "topk lean": getattr(core, "topk_lean", False),
             "tp sum lamport": getattr(core, "_tep_tpsum", None) is not None,
             "index split": getattr(core, "tep_index_split", 0),
             "draft prologue": getattr(core, "tep_draft_prologue", False),
@@ -5411,6 +5455,8 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         # The generation cluster top-k's coalesced write (`DP_TOPK_NARROW_ENV` /
         # `TEP_TOPK_NARROW_ENV`, opt-in), settled after load.
         self.topk_cowrite = False
+        # Its lean form (`TOPK_LEAN_ENV`, opt-in), settled after load.
+        self.topk_lean = False
 
         # Every weight but the n-gram table; meta-init intercepts torch.empty.
         self.w = _weights.MODEL_WEIGHTS.declare(d)
@@ -5641,6 +5687,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             self.moe_site_release = _moe_site_release_build(self, device)
             self.dp_scores_early = _dp_scores_early(self, device)
             self.topk_cowrite = _topk_cowrite_build(self, device)
+            self.topk_lean = _topk_lean_build(self, device)
             self._draft_moe_tactics = _draft_moe_tactics_build(self, device)
             self.tep_attn_inplace = _tep_attn_inplace_build(self, device)
             self.tep_draft_prologue = _tep_draft_prologue_build(self, device)
@@ -9327,6 +9374,8 @@ def _selection(
         placement = _topk_placement(scores, draft) if cluster_rows > _TOPK_CLUSTER_MAX_ROWS else {}
         if not context and getattr(core, "topk_cowrite", False):
             placement["cowrite"] = True
+            if getattr(core, "topk_lean", False):
+                placement["lean"] = True
         qsa_topk_expand_cluster(
             scores,
             visible_blocks,
