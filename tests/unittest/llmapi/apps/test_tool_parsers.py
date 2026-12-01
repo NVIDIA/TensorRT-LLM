@@ -598,6 +598,11 @@ class TestFinishReleasesHeldTail:
         assert expected.normal_text == ""
         assert "<｜tool▁call▁begin｜>" not in streamed
         assert streamed.strip() == ""
+        assert _streamed_calls(parser_cls(), increments, sample_tools) == [
+            ("get_weather", {
+                "location": "Paris"
+            })
+        ]
 
     def test_qwen3_partial_end_marker_after_a_call_is_not_released(
             self, sample_tools):
@@ -624,7 +629,22 @@ class TestFinishReleasesHeldTail:
             self, sample_tools):
         """Content before any call keeps being released when the stream ends mid-marker."""
         assert _streamed_text(Qwen3ToolParser(), ["Hello", " there </to"],
-                              sample_tools).startswith("Hello there")
+                              sample_tools) == "Hello there </to"
+
+    def test_qwen3_pre_call_partial_marker_survives_a_completed_call(
+            self, sample_tools):
+        """A `</to` held before the first call is content, even once a call completes."""
+        call = ('<tool_call>\n{"name": "get_weather", "arguments": '
+                '{"location": "Paris"}}\n</tool_call>')
+        increments = ["Hello </to", call]
+
+        assert _streamed_text(Qwen3ToolParser(), increments,
+                              sample_tools) == "Hello </to"
+        assert _streamed_calls(Qwen3ToolParser(), increments, sample_tools) == [
+            ("get_weather", {
+                "location": "Paris"
+            })
+        ]
 
 
 # ============================================================================

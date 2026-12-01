@@ -48,6 +48,8 @@ class Qwen3ToolParser(BaseToolParser):
         self.eot_token = "\n</tool_call>"  # nosec B105
         self.tool_call_separator = "\n"
         self._normal_text_buffer = ""  # Buffer for handling partial end tokens
+        # True when the text in `_normal_text_buffer` came before the first call.
+        self._held_text_precedes_call = False
         # Bare-JSON streaming fallback state (see NVBug 6240584).
         self._bare_json_buffer = ""
         self._stream_mode = self._STREAM_MODE_UNDECIDED
@@ -135,9 +137,10 @@ class Qwen3ToolParser(BaseToolParser):
         held, self._normal_text_buffer = self._normal_text_buffer, ""
         if self.current_tool_id == -1:
             held += super()._release_held_tail(tools)
-        else:
+        elif not self._held_text_precedes_call:
             # After a streamed call a held `</to` is the start of its end token.
             held = ""
+        self._held_text_precedes_call = False
         # The same scrubbing `_wrapped_streaming` applies to released content.
         return held.replace(self.eot_token[1:], "")
 
@@ -262,6 +265,9 @@ class Qwen3ToolParser(BaseToolParser):
         # Handle partial end tokens that are streamed character by character.
         if result.normal_text:
             self._normal_text_buffer += result.normal_text
+            # Text buffered before the first call is content; later text is not.
+            self._held_text_precedes_call = (self.current_tool_id == -1
+                                             and not result.calls)
 
             # Check if buffer contains complete end token (without leading newline)
             end_token_without_newline = self.eot_token[1:]  # "</tool_call>"
