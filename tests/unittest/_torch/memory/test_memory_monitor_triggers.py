@@ -206,6 +206,7 @@ def armed(monkeypatch):
     def reset():
         monkeypatch.setattr(mod, "_last_report_at", None)
         monkeypatch.setattr(mod, "_last_notice_at", None)
+        monkeypatch.setattr(mod, "_overflow_until", 0.0)
         monkeypatch.setattr(mod, "_recent_failures", {})
         emitted.clear()
 
@@ -269,6 +270,16 @@ def test_torch_observer_only_records(armed, monkeypatch):
     clock[0] += mod._FAILED_ALLOCATION_WINDOW_S + 1
     _oom(mod)
     assert mod._failed_allocation_of(mod._armed, _TORCH_OOM) is not None
+
+    # Overflowing the bounded failure buffer withholds attribution until the evicted entry expires.
+    reset()
+    for i in range(1, mod._MAX_RECENT_FAILURES + 2):
+        clock[0] += 1.0
+        mod._on_out_of_memory(0, i << 30, 80 << 30, 0)
+    ninth = _TORCH_OOM.replace("1.00 GiB", f"{mod._MAX_RECENT_FAILURES + 1}.00 GiB")
+    assert mod._failed_allocation_of(mod._armed, ninth) is None
+    clock[0] += mod._FAILED_ALLOCATION_WINDOW_S - mod._MAX_RECENT_FAILURES + 1
+    assert mod._failed_allocation_of(mod._armed, ninth) is not None
 
 
 @pytest.mark.cpu_only
@@ -361,6 +372,19 @@ def test_oom_reports_are_rate_limited(armed, monkeypatch):
 
     mod._report_oom("matched", armed=mod._armed, incident="retained snapshot", has_capture=True)
     assert emitted[-1]["incident"] == "retained snapshot", "a notice must not delay a capture"
+
+    reset()
+    mod._report_oom("matched", armed=mod._armed, incident="first capture", has_capture=True)
+    mod._report_oom("matched", armed=mod._armed, incident="second capture", has_capture=True)
+    assert len(emitted) == 1, "a capture within the interval"
+    mod.notify_error(_TORCH_OOM)
+    assert len(emitted) == 1, "a notice after a produced capture"
+
+    reset()
+    monkeypatch.setattr(mod, "_report_in_flight", True)
+    mod._report_oom("matched", armed=mod._armed, incident="in flight", has_capture=True)
+    assert emitted == [], "a capture while a report is in flight"
+    monkeypatch.setattr(mod, "_report_in_flight", False)
 
     # A once-per-process budget would leave an OOM hours into serving
     # unreported because something earlier used it up.
