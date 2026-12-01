@@ -1343,7 +1343,9 @@ TEST(UnbackedSlotMemoryTest, CoalescesNonGranularityAlignedSlotsIntoOneMapping)
     EXPECT_EQ(eplbDeviceBytes(), before);
 }
 
-TEST(UnbackedSlotMemoryTest, PartialUnbackPreservesLiveSlotBytes)
+// Unbacking runs while forwards read the slots that stay backed, so a backed mapping that still holds a live slot is
+// never unmapped: it is released once all of its slots are unbacked.
+TEST(UnbackedSlotMemoryTest, PartialUnbackKeepsBackedRunMapped)
 {
     TLLM_CUDA_CHECK(cudaSetDevice(0));
     auto& memory = UnbackedSlotMemory::getInstance();
@@ -1356,13 +1358,21 @@ TEST(UnbackedSlotMemoryTest, PartialUnbackPreservesLiveSlotBytes)
     {
         TLLM_CUDA_CHECK(cudaMemset(slots + s * granularity, static_cast<int>(0x11 * s), granularity));
     }
-    // Unback slots 1 and 3 out of the single coalesced backed run; slots 2 and 4 must keep their bytes.
-    EXPECT_EQ(memory.setBacked(ptr, {1, 3}, false), 2 * granularity);
-    EXPECT_EQ(eplbDeviceBytes() - before, static_cast<int64_t>(3 * granularity));
+    // Slots 1 and 3 leave the single coalesced backed run while slots 2 and 4 stay live: nothing is remapped.
+    sAccessGrantCount = 0;
+    EXPECT_EQ(memory.setBacked(ptr, {1, 3}, false), size_t{0});
+    EXPECT_EQ(sAccessGrantCount, 0);
+    EXPECT_EQ(eplbDeviceBytes() - before, static_cast<int64_t>(5 * granularity));
     EXPECT_EQ(readByte(slots, 2 * granularity), 0x22);
     EXPECT_EQ(readByte(slots, 4 * granularity), 0x44);
-    EXPECT_EQ(memory.setBacked(ptr, {2, 4}, false), 2 * granularity);
+    // Slot 3 is backed again inside the still-mapped run at no cost.
+    EXPECT_EQ(memory.bytesToBack(ptr, {3}), size_t{0});
+    EXPECT_EQ(memory.setBacked(ptr, {3}, true), size_t{0});
+    EXPECT_EQ(memory.setBacked(ptr, {3}, false), size_t{0});
+    // The last live slots leave: the whole run returns to the scratch.
+    EXPECT_EQ(memory.setBacked(ptr, {2, 4}, false), 4 * granularity);
     EXPECT_EQ(eplbDeviceBytes() - before, static_cast<int64_t>(granularity));
+    EXPECT_EQ(memory.bytesToBack(ptr, {1, 2, 3, 4}), 4 * granularity);
     memory.free(ptr);
     EXPECT_EQ(eplbDeviceBytes(), before);
 }

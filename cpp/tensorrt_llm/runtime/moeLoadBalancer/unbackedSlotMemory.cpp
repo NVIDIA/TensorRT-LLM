@@ -182,77 +182,6 @@ struct SharedCreator : CUDAVirtualMemoryChunk::Creator
     CUmemGenericAllocationHandle mHandle;
 };
 
-// RAII device buffer used only when a coalesced backed run is partially unbacked, so the remaining live sub-ranges keep
-// their contents across the remap.
-struct DeviceBackup
-{
-    struct Segment
-    {
-        CUdeviceptr dst;
-        size_t offset;
-        size_t size;
-    };
-
-    DeviceBackup() = default;
-
-    ~DeviceBackup()
-    {
-        if (buffer != nullptr)
-        {
-            TLLM_CUDA_CHECK_WARN(cudaFree(buffer));
-        }
-    }
-
-    DeviceBackup(DeviceBackup const&) = delete;
-    DeviceBackup& operator=(DeviceBackup const&) = delete;
-
-    DeviceBackup(DeviceBackup&& other) noexcept
-        : buffer(std::exchange(other.buffer, nullptr))
-        , segments(std::move(other.segments))
-    {
-    }
-
-    void save(std::vector<std::pair<CUdeviceptr, size_t>> const& liveRanges)
-    {
-        size_t total = 0;
-        for (auto const& [addr, sz] : liveRanges)
-        {
-            total += sz;
-        }
-        if (total == 0)
-        {
-            return;
-        }
-        TLLM_CUDA_CHECK(cudaMalloc(&buffer, total));
-        size_t off = 0;
-        for (auto const& [addr, sz] : liveRanges)
-        {
-            TLLM_CUDA_CHECK(cudaMemcpy(static_cast<uint8_t*>(buffer) + off, reinterpret_cast<void const*>(addr), sz,
-                cudaMemcpyDeviceToDevice));
-            segments.push_back(Segment{addr, off, sz});
-            off += sz;
-        }
-        TLLM_CUDA_CHECK(cudaDeviceSynchronize());
-    }
-
-    void restore() const
-    {
-        if (buffer == nullptr)
-        {
-            return;
-        }
-        for (auto const& seg : segments)
-        {
-            TLLM_CUDA_CHECK(cudaMemcpy(reinterpret_cast<void*>(seg.dst),
-                static_cast<uint8_t const*>(buffer) + seg.offset, seg.size, cudaMemcpyDeviceToDevice));
-        }
-        TLLM_CUDA_CHECK(cudaDeviceSynchronize());
-    }
-
-    void* buffer = nullptr;
-    std::vector<Segment> segments;
-};
-
 } // namespace
 
 struct UnbackedSlotMemory::Scratch
@@ -617,8 +546,10 @@ size_t UnbackedSlotMemory::setBacked(std::vector<SlotRange> const& ranges, bool 
 
     // Each Replacement replaces the contiguous run range [runBegin, runEnd) of allocation->runs with targetRuns.
     // On backed==true, only unbacked runs with at least one newly backed chunk are replaced (already-backed runs stay
-    // untouched). On backed==false, runs losing backed chunks plus any immediately adjacent unbacked runs are merged so
-    // unbacked scratch regions coalesce back into one run across repeated failover/rejoin cycles.
+    // untouched). On backed==false, a backed run is replaced only once none of its chunks needs backing: unbacking may
+    // run while forwards read the slots that stay backed, so a mapping that holds a live slot is never unmapped. The
+    // replaced runs plus any immediately adjacent unbacked runs are merged so unbacked scratch regions coalesce back
+    // into one run across repeated failover/rejoin cycles.
     struct Replacement
     {
         Allocation* allocation;
@@ -627,8 +558,6 @@ size_t UnbackedSlotMemory::setBacked(std::vector<SlotRange> const& ranges, bool 
         size_t changedBytes;
         std::vector<SubRunSpec> oldSpecs;
         std::vector<SubRunSpec> newSpecs;
-        std::vector<std::pair<CUdeviceptr, size_t>> liveSubRanges;
-        DeviceBackup backup;
         std::vector<Run> appliedRuns;
     };
 
@@ -641,14 +570,15 @@ size_t UnbackedSlotMemory::setBacked(std::vector<SlotRange> const& ranges, bool 
         for (size_t i = 0; i < nRuns; ++i)
         {
             auto const& run = runs[i];
+            bool changes = false;
+            bool live = false;
             for (size_t c = run.firstChunk; c < run.firstChunk + run.chunkCount; ++c)
             {
-                if (chunkNeedsBacked(*allocation, c, slotsBacked) != run.backed)
-                {
-                    runChanges[i] = true;
-                    break;
-                }
+                bool const want = chunkNeedsBacked(*allocation, c, slotsBacked);
+                changes |= want != run.backed;
+                live |= run.backed && want;
             }
+            runChanges[i] = changes && !live;
         }
         // Group runs to replace.
         std::vector<bool> includeRun = runChanges;
@@ -701,23 +631,10 @@ size_t UnbackedSlotMemory::setBacked(std::vector<SlotRange> const& ranges, bool 
                 for (size_t c = runs[j].firstChunk; c < runs[j].firstChunk + runs[j].chunkCount; ++c)
                 {
                     bool const want = chunkNeedsBacked(*allocation, c, slotsBacked);
+                    TLLM_CHECK_WITH_INFO(!(runs[j].backed && want), "A replaced backed run still holds a live chunk");
                     if (want != runs[j].backed)
                     {
                         rep.changedBytes += mGranularity;
-                    }
-                    else if (runs[j].backed && want)
-                    {
-                        // A backed run is partially unbacked: preserve this live chunk's bytes across the remap.
-                        CUdeviceptr const addr = allocation->base + c * mGranularity;
-                        if (!rep.liveSubRanges.empty()
-                            && rep.liveSubRanges.back().first + rep.liveSubRanges.back().second == addr)
-                        {
-                            rep.liveSubRanges.back().second += mGranularity;
-                        }
-                        else
-                        {
-                            rep.liveSubRanges.emplace_back(addr, mGranularity);
-                        }
                     }
                 }
             }
@@ -761,7 +678,6 @@ size_t UnbackedSlotMemory::setBacked(std::vector<SlotRange> const& ranges, bool 
                 rep.allocation->runs[rep.runBegin + k].chunk
                     = mapChunk(addr, spec.chunkCount * mGranularity, spec.backed, rep.allocation->hostAccessible);
             }
-            rep.backup.restore();
         };
 
         size_t applied = 0;
@@ -770,8 +686,6 @@ size_t UnbackedSlotMemory::setBacked(std::vector<SlotRange> const& ranges, bool 
             for (; applied < planList.size(); ++applied)
             {
                 auto& rep = planList[applied];
-                // Save any live bytes in partially-unbacked runs before unmapping.
-                rep.backup.save(rep.liveSubRanges);
                 for (size_t j = rep.runBegin; j < rep.runEnd; ++j)
                 {
                     rep.allocation->runs[j].chunk.release();
@@ -786,7 +700,6 @@ size_t UnbackedSlotMemory::setBacked(std::vector<SlotRange> const& ranges, bool 
                             mapChunk(
                                 addr, spec.chunkCount * mGranularity, spec.backed, rep.allocation->hostAccessible)});
                     }
-                    rep.backup.restore();
                 }
                 catch (...)
                 {
