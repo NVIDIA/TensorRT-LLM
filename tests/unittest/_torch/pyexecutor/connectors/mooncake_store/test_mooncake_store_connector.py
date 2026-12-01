@@ -1936,6 +1936,35 @@ def test_node_budget_counts_codec_arenas_without_stage_through_host():
         )
 
 
+@pytest.mark.parametrize(
+    ("quant", "budgets", "rejected"),
+    [
+        ("turboquant", {}, True),
+        ("turboquant", {"host_cache_size": 0, "disk_cache_size": None}, True),
+        ("turboquant", {"host_cache_size": 1 << 30}, False),
+        ("turboquant", {"disk_cache_size": 1 << 30}, False),
+        ("nvfp4", {}, False),
+        (None, {}, False),
+    ],
+)
+def test_turboquant_needs_a_cold_tier_of_its_own(quant, budgets, rejected):
+    """Only NVFP4 encodes pages for the pool; TurboQuant works when a Host or Disk tier runs it."""
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import validation
+
+    llm_args = make_llm_args()
+    llm_args.kv_cache_config = SimpleNamespace(tokens_per_block=TOKENS_PER_BLOCK, **budgets)
+    llm_args.kv_cache_compression_config = (
+        None
+        if quant is None
+        else SimpleNamespace(algorithm="quantization_for_cold_page", quant=quant)
+    )
+    if rejected:
+        with pytest.raises(NotImplementedError, match="TurboQuant cold pages"):
+            validation.validate_llm_args(llm_args)
+    else:
+        validation.validate_llm_args(llm_args)
+
+
 # ---- encoded batch planning ----
 
 
