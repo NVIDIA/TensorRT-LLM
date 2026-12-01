@@ -34,6 +34,7 @@ def _stage_kv_generator():
     if not path.is_file():
         pytest.skip("needs the repository sources")
     spec = importlib.util.spec_from_file_location("gen_stage_kv_cubins", path)
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
