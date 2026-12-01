@@ -26,10 +26,10 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.vision.patch_embed_con
 
 from .._vision import (
     VISION_CALL_MAX_PATCHES,
-    _frame_attention_args,
-    _frame_calls,
-    _validate_request,
-    _VisionInputs,
+    VisionInputs,
+    frame_attention_args,
+    frame_calls,
+    validate_request,
 )
 from . import weights as _weights
 from .ops.attention.vision_rope_2d_packed_qk import vision_rope_2d_packed_qk
@@ -221,7 +221,7 @@ def _rope_tables(
     return angles.cos().contiguous(), angles.sin().contiguous()
 
 
-class VisionTower(nn.Module, _VisionInputs):
+class VisionTower(nn.Module, VisionInputs):
     """A batch of images and videos through the 27-block ViT and its patch merger.
 
     Attention is bidirectional per frame (a video's frame group is a frame): one context
@@ -281,7 +281,7 @@ class VisionTower(nn.Module, _VisionInputs):
             self._run(torch.zeros(rows, self.pixel_width, dtype=self.dtype, device=device), grid)
 
     def validate_request(self, request) -> None:
-        _validate_request(self, request, VISION_CALL_MAX_PATCHES)
+        validate_request(self, request, VISION_CALL_MAX_PATCHES)
 
     def forward(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
         """Return the `[sum(t*h*w) / merge**2, out_hidden_size]` placeholder embeddings in grid order.
@@ -315,7 +315,7 @@ class VisionTower(nn.Module, _VisionInputs):
 
         outputs = []
         start = 0
-        for call in _frame_calls(grid, VISION_CALL_MAX_PATCHES):
+        for call in frame_calls(grid, VISION_CALL_MAX_PATCHES):
             rows = sum(t * h * w for t, h, w in call)
             outputs.append(self._run(pixel_values[start : start + rows], call))
             start += rows
@@ -327,7 +327,7 @@ class VisionTower(nn.Module, _VisionInputs):
         assert pixel_values.is_cuda, "pixel_values must reach the tower on the device"
 
         num_patches = pixel_values.shape[0]
-        attention_args = _frame_attention_args(grid, dev)
+        attention_args = frame_attention_args(grid, dev)
         stream = torch.cuda.current_stream(dev)
         if stream not in self._workspaces:
             self._workspaces[stream] = torch.empty(0, dtype=torch.int8, device=dev)
@@ -350,7 +350,7 @@ class VisionTower(nn.Module, _VisionInputs):
             # The q|k prefix of each packed row, rotated in place; v is never addressed.
             qkv_heads = torch.reshape(qkv, [num_patches, 3 * self.heads, self.head_dim])
             vision_rope_2d_packed_qk(qkv_heads[:, : 2 * self.heads], cos, sin)
-            thop_attention(
+            attn_out = thop_attention(
                 q=qkv,
                 output=attn_out,
                 workspace=workspace,
@@ -370,5 +370,4 @@ class VisionTower(nn.Module, _VisionInputs):
             layer_norm(h, V.m_n_w, V.m_n_b, VISION_NORM_EPS), [-1, self.merge_dim]
         )
         # The erf GELU (`nn.GELU()`); within one bf16 ulp of tanh, hence a separate entry.
-        mlp = cublas_mm(merged, V.m_fc1, V.m_fc1_b)
-        return cublas_mm(gelu_erf(mlp), V.m_fc2, V.m_fc2_b)
+        return cublas_mm(gelu_erf(cublas_mm(merged, V.m_fc1, V.m_fc1_b)), V.m_fc2, V.m_fc2_b)

@@ -27,21 +27,14 @@ the implementation steps below.
 
 ## Modeling V2 targets
 
-Route the target to a `MultimodalModelForCausalLM` subclass. Set `llm_class` to its V2 decoder and declare one `mm_encoder_specs` entry per compatible tower with `MultimodalEncoderSpec(cls, weight_prefix, modalities)`. With `disable_mm_encoder`, the base skips tower construction and never looks up matching keys in the checkpoint mapping passed to `load_weights`.
-
-| Feature | Shared behavior | What the target supplies |
-| --- | --- | --- |
-| Chunked prefill | The mixin reuses request embeddings and selects the active chunk before fusion. | Publish prompt embedding positions. Default fusion uses the decoder's text embedding layer. |
-| Grouped encoding | The base builds an `EncoderGroup` per spec. The shared `encode_multimodal_inputs` restores request and prompt order. | Pack in spec modality order, then request order, with `build_batched_input`. Tower `forward` preserves that order. Supply `item_refs` and exact `output_embedding_lengths` on real and dummy inputs. |
-| Item scheduling | The base derives `supports_mm_encoder_item_scheduling` across all towers. | Opt in for independent items. The processor supplies costs and partitions via `get_mm_item_metadata`, output capacity and legal dummy inputs. Declare `embedding_dim` and `embedding_dtype` when they cannot be inferred from the text embedding layer. A tower with tighter limits supplies paired sizing and dummy hooks. |
-| Cross-request cache | When all towers declare `supports_encoder_cache`, shared preparation can reuse stable media and processor hashes and encode partial misses. | Supply item lengths and partitions. Enable persistent reuse with `encoder_cache_max_bytes`. |
-| Side-stream prefetch | The base combines tower `multimodal_data_device_paths`. | Declare device fields and run safely on the current stream. Exercise `encoder_side_stream_max_ahead` with item scheduling disabled. |
-| GPU vision normalization | The base derives `supports_vision_gpu_normalize` across image and video towers. | The registered architecture must also opt in so the processor receives `_vision_gpu_normalize`. Supply uint8 pixels with `VisionNormalization` and call `normalize_vision_pixels` after transfer. |
-| Encoder attention | The base collects `supported_encoder_attention_backends` by spec name and passes a private `model_config` with explicit overrides applied. | Declare the supported set. An empty set indicates fixed attention. Use `get_encoder_attention_backend(name, default)` for a tower-specific default. |
-
-Both qwen4_exp targets declare `{"vision": MultimodalEncoderSpec(_vision.VisionTower, "model.visual.", ("image", "video"))}`. Their towers encode inline by default, opt into caching and GPU normalization, stage pixels and M-RoPE positions for prefetch, and use fixed attention. The shared forward fuses text and media into `inputs_embeds`. Both composites expose their decoder’s `model.embed_tokens` for breakable prefill and pass the original IDs to per-layer embeddings and one-model MTP through `get_language_model_extra_forward_kwargs`. See the [qwen4_exp implementations](../../../tensorrt_llm/_torch/modeling_v2/models/qwen4_exp).
-
-P0 checks run at subclass definition. Give each modality and checkpoint prefix one owner. Keep the grouped encode and shared preparation methods, concrete tower packing and forward hooks, and concrete fusion. A cache opt-in requires every tower's support. Composites inherit the shared forward. Customize decoder arguments with `get_language_model_extra_forward_kwargs`. See the [V2 target contract](../../../tensorrt_llm/_torch/modeling_v2/README.md#multimodal-targets).
+Route the target to a `MultimodalModelForCausalLM` subclass. Declare its V2
+decoder in `llm_class` and its towers in `mm_encoder_specs`. Use the shared
+`encode_multimodal_inputs`, `prepare_multimodal_inputs` and `forward` unless the
+target has a clear reason to override one. Every V2 multimodal target must
+pass the CPU conformance test. Follow the P0 and P1 feature table for the
+specific tower and processor methods, cache requirements and performance impact.
+See the [V2 multimodal target contract](../../../tensorrt_llm/_torch/modeling_v2/README.md#multimodal-targets)
+and the [Qwen examples](../../../tensorrt_llm/_torch/modeling_v2/models/qwen4_exp).
 
 ## Modeling V1 wrappers
 

@@ -83,6 +83,8 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
             if not weights or not all(weights):
                 raise ValueError(f"Encoder {name!r} requires a nonempty weight prefix")
             prefixes.extend(weights)
+            # nn.Module is not an ABC, and the shared encoder mixin also serves V1 towers
+            # that do not need a batching hook. Check the concrete V2 tower at registration.
             tower = spec.cls
             if (
                 not issubclass(tower, nn.Module)
@@ -108,12 +110,6 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
             cls._fuse_multimodal_embeddings, "__isabstractmethod__", False
         ):
             raise TypeError("A V2 model that fuses embeddings needs a concrete fusion hook")
-        if cls.encode_multimodal_inputs is not MultimodalModelMixin.encode_multimodal_inputs:
-            raise TypeError("V2 encoders must use the grouped encode_multimodal_inputs template")
-        if cls.prepare_multimodal_inputs is not MultimodalModelMixin.prepare_multimodal_inputs:
-            raise TypeError("V2 models must use shared multimodal input preparation")
-        if cls.forward is not MultimodalModelMixin.forward:
-            raise TypeError("V2 models must use the shared multimodal forward")
 
         for flag in (
             "supports_encoder_cache",
@@ -122,15 +118,20 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
         ):
             if "mm_encoder_specs" not in cls.__dict__ and flag not in cls.__dict__:
                 continue
-            required = [
-                spec.cls
-                for spec in specs.values()
+            encoders = {
+                name: bool(getattr(spec.cls, flag, False))
+                for name, spec in specs.items()
                 if flag != "supports_vision_gpu_normalize"
                 or {"image", "video"}.intersection(spec.modalities)
-            ]
-            supported = bool(required) and all(getattr(tower, flag, False) for tower in required)
+            }
+            supported = bool(encoders) and all(encoders.values())
             if cls.__dict__.get(flag) and not supported:
-                raise ValueError(f"{flag} requires support from all participating encoders")
+                supported_by = [name for name, available in encoders.items() if available]
+                unsupported_by = [name for name, available in encoders.items() if not available]
+                raise ValueError(
+                    f"{flag} requires support from all participating encoders; "
+                    f"supported by {supported_by}, unsupported by {unsupported_by}"
+                )
             if flag not in cls.__dict__:
                 setattr(cls, flag, supported)
 
@@ -173,7 +174,7 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
         self.config = self.llm.config
         self.mm_encoders = nn.ModuleDict()
         groups = []
-        if not model_config.disable_mm_encoder:
+        if model_config.has_local_mm_encoder:
             for name, spec in self.mm_encoder_specs.items():
                 kwargs = {}
                 if self.supported_encoder_attention_backends[name]:
@@ -202,11 +203,6 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
     @property
     def embedding_dtype(self) -> torch.dtype:
         return self.text_embedding_layer.weight.dtype
-
-    @property
-    def mm_encoder(self) -> nn.Module | None:
-        """The first local tower for runtime checks that use the single-encoder attribute."""
-        return next(iter(self.mm_encoders.values()), None)
 
     @property
     def dtype(self) -> torch.dtype:
@@ -274,7 +270,7 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
                 raise ValueError("Token ID out of range")
         elif not request.check_token_id_range(num_embeddings):
             raise ValueError("Token ID out of range")
-        if self.mm_encoder is None:
+        if not self.model_config.has_local_mm_encoder:
             return
         if request.py_multimodal_data:
             media = {m for m in MEDIA_MODALITIES if request.py_multimodal_data.get(m) is not None}

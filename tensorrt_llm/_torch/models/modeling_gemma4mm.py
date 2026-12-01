@@ -1080,11 +1080,6 @@ class Gemma4MultimodalModelBase(MultimodalModelMixin, PreTrainedModel):
     supports_vision_gpu_normalize: ClassVar[bool] = True
     lora_owner = DecoderLoraOwner(module_path="language_model")
 
-    @property
-    def mm_encoder(self) -> nn.Module | None:
-        # Unified projects locally even without separate towers.
-        return self.embed_audio if self.embed_audio is not None else self.embed_vision
-
     @classmethod
     def get_model_defaults(cls, llm_args: "TorchLlmArgs") -> dict:
         """Gemma4-specific defaults — see Gemma4ForCausalLM.get_model_defaults."""

@@ -728,6 +728,9 @@ class _VerifiedBreakableMultimodalOwner(_BreakableMultimodalOwner):
         ("text_only", False, 1, "text"),
         ("text_only", False, 2, "text"),
         ("text_only_handoff", False, 1, "text"),
+        ("text_only_rotary", False, 1, "text"),
+        ("text_only_v2", False, 1, "text"),
+        ("text_only_with_projection", True, 1, "staged"),
         # Without an `llm` decoder that path does not apply; the opted-in wrapper stages.
         ("text_only_language_model", True, 1, "staged"),
     ],
@@ -745,8 +748,19 @@ def test_breakable_multimodal_gate_and_runner_agree(
     owner_cls = _VerifiedBreakableMultimodalOwner if verified else _BreakableMultimodalOwner
     owner = owner_cls(decoder, disable_mm_encoder)
     assert (owner.mm_encoder is None) == (deployment != "encoder")
-    if deployment in ("text_only", "text_only_handoff"):
+    if disable_mm_encoder and deployment != "text_only_language_model":
         owner.llm = decoder
+    if deployment == "text_only_rotary":
+        from tensorrt_llm._torch.attention.rotary_embedding import MRotaryEmbedding
+
+        owner.rotary_emb = MRotaryEmbedding.__new__(MRotaryEmbedding)
+        torch.nn.Module.__init__(owner.rotary_emb)
+    elif deployment == "text_only_v2":
+        owner.model_config.modeling_v2_target = type(owner)
+        owner.model_config.has_local_mm_encoder = False
+        owner.mm_encoders = torch.nn.ModuleDict()
+    elif deployment == "text_only_with_projection":
+        owner.embed_vision = torch.nn.Linear(1, 1)
     engine = object.__new__(ModelEngine)
     engine.model = owner
     engine.input_processor = Mock(spec=BaseMultimodalInputProcessor)
