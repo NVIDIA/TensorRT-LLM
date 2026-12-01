@@ -37,15 +37,15 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstdlib>
-#include <random>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <map>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <set>
 #include <string>
 #include <thread>
@@ -3982,7 +3982,8 @@ std::tuple<size_t, size_t, size_t> StorageManager::_relayoutLanes(
     //    every lane. A block in use keeps its position if it is below the new size; the others take the free
     //    positions below it, lowest first. Ids not in use take the positions left, in order.
     //    COREBA_LANES_SCRAMBLE=1 (test only) shuffles the positions of the blocks in use instead.
-    bool const scramble = [] {
+    bool const scramble = []
+    {
         char const* const v = std::getenv("COREBA_LANES_SCRAMBLE");
         return v != nullptr && std::string(v) == "1";
     }();
@@ -4007,8 +4008,8 @@ std::tuple<size_t, size_t, size_t> StorageManager::_relayoutLanes(
             {
                 TLLM_CHECK_WITH_INFO(id >= 0 && id < n && pos >= 0 && pos < n && !taken[static_cast<size_t>(pos)]
                         && positions[static_cast<size_t>(id)] < 0,
-                    "relayoutLanes: wanted position %ld of id %ld is out of range or taken twice", static_cast<long>(pos),
-                    static_cast<long>(id));
+                    "relayoutLanes: wanted position %ld of id %ld is out of range or taken twice",
+                    static_cast<long>(pos), static_cast<long>(id));
                 positions[static_cast<size_t>(id)] = pos;
                 taken[static_cast<size_t>(pos)] = 1;
             }
@@ -4786,7 +4787,8 @@ TypedVec<LifeCycleId, size_t> StorageManager::slotsToBytes(TypedVec<LifeCycleId,
         }
         if (arenaDeviceBytes > 0)
         {
-            numBytes[lifeCycle] += roundUp(arenaDeviceBytes, hotPoolSizeGranularity(CacheTier::GPU_MEM, deviceGranularity));
+            numBytes[lifeCycle]
+                += roundUp(arenaDeviceBytes, hotPoolSizeGranularity(CacheTier::GPU_MEM, deviceGranularity));
         }
     }
     return numBytes;

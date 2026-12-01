@@ -3660,7 +3660,13 @@ class KVCacheManagerV2(BaseResourceManager):
         self._lane_req: Dict[int, LlmRequest] = {}
         self._lane_rings: Dict[Tuple[int, int], bool] = {}  # (group, rid) -> ring
         self._lane_version: Optional[int] = None  # binding version after our last repack
-        self._lane_stats = {"boundaries": 0, "early": 0, "forced": 0, "repack_ms": 0.0, "blocked": 0}
+        self._lane_stats = {
+            "boundaries": 0,
+            "early": 0,
+            "forced": 0,
+            "repack_ms": 0.0,
+            "blocked": 0,
+        }
         self._lane_check_reports = 0
         if self._layer_major and not bound_pool_ids(candidate):
             candidate.shutdown()
@@ -5043,7 +5049,9 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def _lane_page_table_roles(self, layer_id: LayerId) -> List[Any]:
         """The two roles of a layer's per-layer page table rows (K, then V or K again)."""
-        role_a, role_b = self._get_layer_page_table_roles(layer_id, self._get_layer_execution_group(layer_id))
+        role_a, role_b = self._get_layer_page_table_roles(
+            layer_id, self._get_layer_execution_group(layer_id)
+        )
         return [role_a, role_a if role_b is None else role_b]
 
     def _lane_groups(self) -> Dict[int, Tuple[int, Optional[int]]]:
@@ -5054,11 +5062,18 @@ class KVCacheManagerV2(BaseResourceManager):
                 group = self._get_layer_execution_group(LayerId(local))
                 if group in info:
                     continue
-                first, last = self.impl.get_page_index_range(LayerId(local), self._lane_page_table_roles(LayerId(local))[0])
+                first, last = self.impl.get_page_index_range(
+                    LayerId(local), self._lane_page_table_roles(LayerId(local))[0]
+                )
                 window = self.max_attention_window_vec[local]
-                info[group] = (last - first, window if window is not None and window < self.max_seq_len else None)
+                info[group] = (
+                    last - first,
+                    window if window is not None and window < self.max_seq_len else None,
+                )
             self._lane_group_info = info
-            self._lane_extents = {g: _LaneExtents(n) for g, (n, _) in info.items()}  # refilled by the caller
+            self._lane_extents = {
+                g: _LaneExtents(n) for g, (n, _) in info.items()
+            }  # refilled by the caller
         return self._lane_group_info
 
     def _place_lane_extents(self, req: LlmRequest, kv_cache: Any) -> bool:
@@ -5147,7 +5162,9 @@ class KVCacheManagerV2(BaseResourceManager):
     def _lane_boundary_due(self) -> Optional[str]:
         version = self.impl.get_page_index_binding_version()
         if self._lane_version is not None and version != self._lane_version:
-            return "forced"  # a ratio change moved the lanes: positions no longer follow the extents
+            return (
+                "forced"  # a ratio change moved the lanes: positions no longer follow the extents
+            )
         if self._lane_step >= self._lane_next_boundary:
             return "scheduled"
         if (
@@ -5212,7 +5229,10 @@ class KVCacheManagerV2(BaseResourceManager):
             self._lane_stats["verified"] += len(snap)
             self._lane_stats["mismatched"] += len(bad)
             if bad:
-                print(f"[coreba-lanes] repack verify: {len(bad)}/{len(snap)} blocks differ, e.g. {bad[:4]}", flush=True)
+                print(
+                    f"[coreba-lanes] repack verify: {len(bad)}/{len(snap)} blocks differ, e.g. {bad[:4]}",
+                    flush=True,
+                )
         self._lane_stats["boundaries"] += 1
         if reason != "scheduled":
             self._lane_stats[reason] += 1
@@ -5227,7 +5247,9 @@ class KVCacheManagerV2(BaseResourceManager):
         offsets = self._lane_base_layer_offsets.clone()
         for local in range(self.num_local_layers):
             for role_idx, role in enumerate(self._lane_page_table_roles(LayerId(local))):
-                offsets[local, role_idx] += layer_major_lane_offset(self.impl, LayerId(local), role, self._lane_offset_cache)
+                offsets[local, role_idx] += layer_major_lane_offset(
+                    self.impl, LayerId(local), role, self._lane_offset_cache
+                )
         self._device_attention_op_layer_offsets.copy_(offsets, non_blocking=False)
         converters = getattr(self, "_device_attention_op_converters", None)
         if converters is not None:
@@ -5248,7 +5270,12 @@ class KVCacheManagerV2(BaseResourceManager):
         table = getattr(self, "_device_lane_positions", None)
         if table is None or table.shape[1] < width:
             # Sized once, from the bound on group ids (a binding table spans every id a group can have).
-            table = torch.zeros(self.num_pools, width, dtype=torch.int32, device=self._device_attention_op_layer_offsets.device)
+            table = torch.zeros(
+                self.num_pools,
+                width,
+                dtype=torch.int32,
+                device=self._device_attention_op_layer_offsets.device,
+            )
             self._device_lane_positions = table
         host = np.zeros((self.num_pools, table.shape[1]), dtype=np.int32)
         for group, r in rows.items():
@@ -5276,7 +5303,10 @@ class KVCacheManagerV2(BaseResourceManager):
                         self._lane_check[1] += v
                         if v and self._lane_check_reports < 8:
                             self._lane_check_reports += 1
-                            ext = {g: [e for e in x.ext if e[2] == rid] for g, x in self._lane_extents.items()}
+                            ext = {
+                                g: [e for e in x.ext if e[2] == rid]
+                                for g, x in self._lane_extents.items()
+                            }
                             print(
                                 f"[coreba-lanes] violation rid {rid}: {v} blocks, num_blocks {int(cache.num_blocks)} "
                                 f"capacity {cache.capacity} history {cache.history_length} extents {ext} "
@@ -6942,7 +6972,9 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def _layer_major_slot_range(self, layer_offset: int) -> Tuple[int, int]:
         """Group slot ids [begin, end) of a layer-major layer: its K lane's window less its offset."""
-        off = layer_major_lane_offset(self.impl, LayerId(layer_offset), Role.KEY, self._lane_offset_cache)
+        off = layer_major_lane_offset(
+            self.impl, LayerId(layer_offset), Role.KEY, self._lane_offset_cache
+        )
         first, last = self.impl.get_page_index_range(LayerId(layer_offset), Role.KEY)
         return first - off, last - off
 
@@ -6963,10 +6995,17 @@ class KVCacheManagerV2(BaseResourceManager):
 
         def lane_base(role):
             base = self.impl.get_mem_pool_base_address(layer_id, role, PageIndexMode.PER_LAYER)
-            return base + layer_major_lane_offset(self.impl, layer_id, role, self._lane_offset_cache) * page_bytes
+            return (
+                base
+                + layer_major_lane_offset(self.impl, layer_id, role, self._lane_offset_cache)
+                * page_bytes
+            )
 
         base_k = lane_base(Role.KEY)
-        heads, head_dim = self.num_kv_heads_per_layer[layer_offset], self.head_dim_per_layer[layer_offset]
+        heads, head_dim = (
+            self.num_kv_heads_per_layer[layer_offset],
+            self.head_dim_per_layer[layer_offset],
+        )
         inner = (
             [self.tokens_per_block, heads, head_dim]
             if kv_layout == "NHD"

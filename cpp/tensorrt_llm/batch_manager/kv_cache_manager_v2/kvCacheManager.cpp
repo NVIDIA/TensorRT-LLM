@@ -1879,8 +1879,7 @@ void KvCacheManager::repackLanes()
     std::vector<std::tuple<LifeCycleId, SlotId, SlotCount>> blocks;
     for (KvCache* kvc : mLivingKvCaches)
         kvc->collectLanePositions(blocks);
-    TypedVec<PoolGroupIndex, std::vector<std::pair<SlotCount, SlotCount>>> wanted(
-        mStorage->numPoolGroups(kHotLevel));
+    TypedVec<PoolGroupIndex, std::vector<std::pair<SlotCount, SlotCount>>> wanted(mStorage->numPoolGroups(kHotLevel));
     for (auto const& [lc, slot, pos] : blocks)
         wanted[mStorage->getPoolGroupIndex(kHotLevel, lc)].emplace_back(slot.value(), pos);
     mStorage->relayoutLanes(wanted);

@@ -7362,7 +7362,8 @@ class PyExecutor:
 
                 if self._is_kv_manager_v2 and self._can_pause_for_rebalance():
                     self._maybe_rebalance_kv_pools()
-                if self._is_kv_manager_v2 and getattr(self.kv_cache_manager, "_layer_major", False):
+                if self._is_kv_manager_v2 and getattr(self.kv_cache_manager,
+                                                      "_layer_major", False):
                     # Capacity boundary (CoReba doc 44): before this iteration builds any page table, and right
                     # after a ratio change so its displaced positions never reach a forward. A repack moves blocks
                     # under the in-flight batch, so drain it first, as a rebalance does.
@@ -8524,7 +8525,8 @@ class PyExecutor:
 
                 if self._is_kv_manager_v2 and self._can_pause_for_rebalance():
                     self._maybe_rebalance_kv_pools()
-                if self._is_kv_manager_v2 and getattr(self.kv_cache_manager, "_layer_major", False):
+                if self._is_kv_manager_v2 and getattr(self.kv_cache_manager,
+                                                      "_layer_major", False):
                     # Capacity boundary (CoReba doc 44): before this iteration builds any page table, and right
                     # after a ratio change so its displaced positions never reach a forward. A repack moves blocks
                     # under the in-flight batch, so drain it first, as a rebalance does.

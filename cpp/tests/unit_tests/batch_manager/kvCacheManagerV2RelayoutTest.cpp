@@ -138,10 +138,10 @@ TEST(RelayoutTest, ChainRunsInOrder)
 
 TEST(RelayoutTest, SelfOverlappingShiftUpAndDown)
 {
-    check({{48, 0, 1000}}, 2048, 0, 3);   // up by 48
-    check({{0, 48, 1000}}, 2048, 0, 4);   // down by 48
-    check({{1, 0, 1000}}, 2048, 0, 5);    // up by one byte
-    check({{999, 0, 1000}}, 4096, 0, 6);  // up by almost its length
+    check({{48, 0, 1000}}, 2048, 0, 3);  // up by 48
+    check({{0, 48, 1000}}, 2048, 0, 4);  // down by 48
+    check({{1, 0, 1000}}, 2048, 0, 5);   // up by one byte
+    check({{999, 0, 1000}}, 4096, 0, 6); // up by almost its length
 }
 
 TEST(RelayoutTest, SwapNeedsStaging)
@@ -207,8 +207,8 @@ TEST(RelayoutTest, LaneRelayout)
             }
             for (size_t p = 0; p < lanes; ++p)
             {
-                moves.push_back(kv::ByteMove{(begin2 + p * (c2 + gap2) + target) * slot,
-                    (begin + p * (c + gap) + s) * slot, slot});
+                moves.push_back(
+                    kv::ByteMove{(begin2 + p * (c2 + gap2) + target) * slot, (begin + p * (c + gap) + s) * slot, slot});
             }
         }
         check(moves, total * slot, 4 * slot, 100 + static_cast<uint32_t>(trial));

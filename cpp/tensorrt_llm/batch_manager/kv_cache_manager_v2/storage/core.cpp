@@ -749,8 +749,8 @@ void ArenaGpuSlotPool::bindInOrder(SlotWindow groupWindow, SlotCount groupIdBoun
 
 void ArenaGpuSlotPool::rebindInOrder(SlotWindow groupWindow)
 {
-    TLLM_CHECK_WITH_INFO(mBound && groupWindow.size() == mWindow.size()
-            && toSizeT(groupWindow.end) <= mGroupToLocal.size(),
+    TLLM_CHECK_WITH_INFO(
+        mBound && groupWindow.size() == mWindow.size() && toSizeT(groupWindow.end) <= mGroupToLocal.size(),
         "ArenaGpuSlotPool::rebindInOrder: the group window must match this pool's window in size");
     std::fill(mGroupToLocal.begin(), mGroupToLocal.end(), -1);
     mLocalToGroup.assign(slotCountToSizeT(slotIdUpperBound()), -1);
@@ -1498,8 +1498,8 @@ std::vector<HalfOpenRange<SlotCount>> GpuPoolGroup::slotRanges() const
 GpuPoolGroup::GpuPoolGroup(TypedVec<PoolIndex, SlotWindow> const& poolWindows, SlotAllocator::Growth growth,
     TypedVec<PoolIndex, size_t> const& slotSizeList, MemAddress arenaBase, size_t arenaBytes, size_t arenaGranularity,
     bool lanes)
-    : PoolGroupBase(lanes ? SlotWindow{SlotId{0}, SlotId{poolWindows.at(PoolIndex{0}).size()}}
-                          : poolWindows.at(PoolIndex{0}),
+    : PoolGroupBase(
+        lanes ? SlotWindow{SlotId{0}, SlotId{poolWindows.at(PoolIndex{0}).size()}} : poolWindows.at(PoolIndex{0}),
         lanes ? SlotAllocator::Growth::kAscending : growth)
 {
     if (lanes)

@@ -1002,6 +1002,7 @@ private:
         int firstOrdinal = 0;
         bool ring = false;
     };
+
     std::vector<LanePlacement> mLanePlacement;
 
     // This request's slot in the sparse cache arenas, which addresses its cells and the

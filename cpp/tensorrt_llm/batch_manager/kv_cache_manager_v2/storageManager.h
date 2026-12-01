@@ -35,8 +35,8 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <unordered_map>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
@@ -201,6 +201,7 @@ public:
     {
         return mArenaLanes;
     }
+
     //! Position of hot slot id `slot` in its lane group (life cycle `lc`), or nullopt if unbound.
     [[nodiscard]] std::optional<SlotCount> lanePosition(LifeCycleId lc, SlotId slot) const;
     //! Swap a just-allocated, unwritten `slot` of life cycle `lc` for the free id at lane position `pos`, so the
