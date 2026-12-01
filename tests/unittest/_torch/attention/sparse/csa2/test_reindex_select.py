@@ -44,7 +44,6 @@ def test_cluster_limit_is_cached_per_device(monkeypatch: pytest.MonkeyPatch) -> 
         queried.append(kernel)
         return limits[kernel]
 
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: next(devices))
     monkeypatch.setattr(
         cluster,
         "HardwareInfo",
@@ -57,7 +56,9 @@ def test_cluster_limit_is_cached_per_device(monkeypatch: pytest.MonkeyPatch) -> 
     cache = cluster._query_max_cluster_size_for_device
     cache.cache_clear()
     try:
-        assert [cluster._query_max_cluster_size() for _ in range(3)] == [16, 8, 16]
+        with monkeypatch.context() as device_patch:
+            device_patch.setattr(torch.cuda, "current_device", lambda: next(devices))
+            assert [cluster._query_max_cluster_size() for _ in range(3)] == [16, 8, 16]
         assert queried == [0, 1]
     finally:
         cache.cache_clear()
