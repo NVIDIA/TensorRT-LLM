@@ -2630,8 +2630,12 @@ def getPLCRepoUrlKey()
 
 def findCachedPLCSourceScanResult(commit, scanMode) {
     def plcJobUrl = "${trtllm_utils.resolveCurrentJenkinsBaseUrl(this)}/job/LLM/job/helpers/job/PLCScanningSetup"
+    // Omit --scan-mode for pre_merge (the script's default) so older helper
+    // revisions without --scan-mode still reuse pre-merge builds, while
+    // release mode passes --scan-mode release and misses on older helpers.
+    def scanModeArg = scanMode == "pre_merge" ? "" : " --scan-mode ${scanMode}"
     def exitCode = sh(
-        script: "python3 ${LLM_ROOT}/jenkins/scripts/find_plc_build.py --commit ${commit} --jenkins-base ${plcJobUrl} --scan-mode ${scanMode} > find_plc_build.json",
+        script: "python3 ${LLM_ROOT}/jenkins/scripts/find_plc_build.py --commit ${commit} --jenkins-base ${plcJobUrl}${scanModeArg} > find_plc_build.json",
         returnStatus: true
     )
     if (exitCode != 0) {

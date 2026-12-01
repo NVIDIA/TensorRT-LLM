@@ -75,15 +75,20 @@ def find_plc_build(
     )
     data = fetch_json(url)
     for build_info in data.get("allBuilds", []):
-        if build_info.get("building") or build_info.get("result") not in reusable_results:
+        if build_info.get("building"):
             continue
         params = build_parameters(build_info)
         if (
-            params.get("ref") == commit
-            and params.get("scanMode") == scan_mode
-            and params.get("runSourceCodeScanning") == run_source_code_scanning
+            params.get("ref") != commit
+            or params.get("scanMode") != scan_mode
+            or params.get("runSourceCodeScanning") != run_source_code_scanning
         ):
+            continue
+        if build_info.get("result") in reusable_results:
             return build_info
+        # In release mode, a newer unsuccessful scan invalidates older SUCCESS builds.
+        if scan_mode == "release":
+            return None
     return None
 
 

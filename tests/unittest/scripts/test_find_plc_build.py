@@ -56,9 +56,7 @@ def _make_build(
 
 def test_release_mode_only_reuses_completed_release_success(monkeypatch):
     builds = [
-        _make_build(106, result=None, building=True, scan_mode="release"),
-        _make_build(105, result="UNSTABLE", scan_mode="release"),
-        _make_build(104, result="FAILURE", scan_mode="release"),
+        _make_build(106, result="SUCCESS", building=True, scan_mode="release"),
         _make_build(103, result="SUCCESS", scan_mode="release", run_source_code_scanning=False),
         _make_build(102, result="SUCCESS", scan_mode="pre_merge"),
         _make_build(101, result="UNSTABLE", scan_mode="pre_merge"),
@@ -71,6 +69,29 @@ def test_release_mode_only_reuses_completed_release_success(monkeypatch):
     builds.append(release_success)
     assert (
         find_plc_build.find_plc_build(JENKINS_BASE, COMMIT, scan_mode="release") == release_success
+    )
+
+
+@pytest.mark.parametrize("newer_result", ["ABORTED", "FAILURE", "UNSTABLE"])
+def test_release_mode_does_not_fall_back_past_newer_unsuccessful_release(monkeypatch, newer_result):
+    older_release_success = _make_build(100, result="SUCCESS", scan_mode="release")
+    builds = [
+        _make_build(105, result=newer_result, scan_mode="release"),
+        older_release_success,
+    ]
+    monkeypatch.setattr(find_plc_build, "fetch_json", lambda _url: {"allBuilds": builds})
+
+    assert find_plc_build.find_plc_build(JENKINS_BASE, COMMIT, scan_mode="release") is None
+
+    # Newer unsuccessful builds from other scan modes or container-only scans do not shadow it.
+    builds[0] = _make_build(105, result=newer_result, scan_mode="pre_merge")
+    builds.insert(
+        0,
+        _make_build(106, result=newer_result, scan_mode="release", run_source_code_scanning=False),
+    )
+    assert (
+        find_plc_build.find_plc_build(JENKINS_BASE, COMMIT, scan_mode="release")
+        == older_release_success
     )
 
 
