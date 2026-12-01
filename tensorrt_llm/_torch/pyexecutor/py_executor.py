@@ -9134,13 +9134,11 @@ class PyExecutor:
             return self._embedding_bias_vocab_size
         return self._num_embeddings
 
-    def _effective_embedding_bias_logit_dtype(self) -> torch.dtype:
+    def _effective_embedding_bias_logit_dtype(self) -> torch.dtype | None:
         observed = getattr(self.sampler, "_observed_logit_dtype", None)
         if isinstance(observed, torch.dtype) and observed.is_floating_point:
             return observed
-        if self._embedding_bias_logit_dtype is not None:
-            return self._embedding_bias_logit_dtype
-        return torch.float32
+        return self._embedding_bias_logit_dtype
 
     def _validate_embedding_bias(self, request: LlmRequest) -> None:
         embedding_bias = request.py_embedding_bias
@@ -9150,6 +9148,8 @@ class PyExecutor:
         vocab_size = self._effective_embedding_bias_vocab_size()
         logit_dtype = self._effective_embedding_bias_logit_dtype()
         overflow_threshold = embedding_bias_overflow_threshold(logit_dtype)
+        value_dtype = (torch.float64 if logit_dtype is None
+                       or logit_dtype == torch.float64 else torch.float32)
         max_abs_val = 0.0
         normalized: list[tuple[int, float]] = []
         for idx, val in embedding_bias:
@@ -9177,7 +9177,8 @@ class PyExecutor:
                 max_abs_val = abs_val
             normalized.append((norm_idx, norm_val))
         validate_embedding_bias_max_abs(max_abs_val,
-                                        overflow_threshold=overflow_threshold)
+                                        overflow_threshold=overflow_threshold,
+                                        value_dtype=value_dtype)
         request.py_embedding_bias = tuple(normalized)
 
     def _validate_encoder_output_len(self, request: LlmRequest) -> None:
@@ -10745,8 +10746,10 @@ class PyExecutor:
                             self.scheduler, "context_chunk_unit_size", None))
                 if is_sampling_rank and getattr(request, "py_embedding_bias",
                                                 None):
-                    self.sampler.prepare_embedding_bias(request,
-                                                        vocab_size=vocab_size)
+                    self.sampler.prepare_embedding_bias(
+                        request,
+                        vocab_size=vocab_size,
+                        logit_dtype=self._embedding_bias_logit_dtype)
                     staged_requests.append(request)
             except Exception as e:
                 local_failures[request.py_request_id] = str(e)

@@ -6037,25 +6037,147 @@ def test_embedding_bias_admission_wrapped_model_isolates_invalid_request(
         52
     ]
 
-    # Case C: unknown vocabulary width (resolved None) still rejects negative, non-integral,
-    # bool, NaN, and float32-overflow entries per request while admitting valid finite biases.
+    # Case C: unknown vocabulary width and unknown logits dtype (both resolved None) rejects
+    # negative, non-integral, bool, NaN, and Inf entries per request while preserving valid
+    # finite FP64 biases (including 1e100) until runtime logits dtype is observed; once an
+    # observed FP32 dtype is recorded, FP32-overflowing values (1e308) are rejected at admission.
     unknown_exec = _build_real_executor(types.SimpleNamespace())
     assert unknown_exec._embedding_bias_vocab_size is None
+    assert unknown_exec._embedding_bias_logit_dtype is None
     u_ok = _make_req(60, 0, ((42, 1.5),))
+    u_fp64_large = _make_req(66, 6, ((2, 1e100),))
     u_neg = _make_req(61, 1, ((-1, 1.0),))
     u_nan = _make_req(62, 2, ((3, float("nan")),))
+    u_inf = _make_req(65, 5, ((2, float("inf")),))
     u_float_idx = _make_req(63, 3, ((5.7, 1.0),))
     u_bool_idx = _make_req(64, 4, ((True, 1.0),))
-    u_overflow = _make_req(65, 5, ((2, 1e308),))
     unknown_exec._fetch_new_requests = Mock(
-        return_value=[u_ok, u_neg, u_nan, u_float_idx, u_bool_idx, u_overflow]
+        return_value=[u_ok, u_fp64_large, u_neg, u_nan, u_inf, u_float_idx, u_bool_idx]
     )
     unknown_exec._handle_errors = Mock()
-    assert unknown_exec._fetch_and_activate_new_requests() == [u_ok]
+    assert unknown_exec._fetch_and_activate_new_requests() == [u_ok, u_fp64_large]
     assert [call.kwargs["requests"] for call in unknown_exec._handle_errors.call_args_list] == [
         [u_neg],
         [u_nan],
+        [u_inf],
         [u_float_idx],
         [u_bool_idx],
-        [u_overflow],
     ]
+    unknown_exec.sampler._observed_logit_dtype = torch.float32
+    u_overflow = _make_req(67, 7, ((2, 1e308),))
+    unknown_exec._fetch_new_requests = Mock(return_value=[u_overflow])
+    unknown_exec._handle_errors = Mock()
+    assert unknown_exec._fetch_and_activate_new_requests() == []
+    assert [call.kwargs["requests"] for call in unknown_exec._handle_errors.call_args_list] == [
+        [u_overflow]
+    ]
+
+
+def _gloo_torchdist_tp_cp_worker(rank: int, init_file: str, out_queue) -> None:
+    """Real 4-process Gloo TorchDist (tp=2, cp=2) worker verifying tp_cp_allgather(prefer_cpu=True)."""
+    import datetime
+    import os
+    from unittest import mock
+
+    os.environ["TLLM_DISABLE_MPI"] = "1"
+    os.environ["TLLM_CUDA_OBJECT_COLLECTIVES"] = "0"
+
+    import torch
+    import torch.distributed as dist
+
+    from tensorrt_llm._torch import device_mesh as device_mesh_mod
+    from tensorrt_llm._torch.distributed import communicator
+    from tensorrt_llm.mapping import Mapping
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=4,
+        timeout=datetime.timedelta(seconds=30),
+    )
+    try:
+        mapping = Mapping(world_size=4, tp_size=2, cp_size=2, rank=rank)
+        orig_init_mesh = device_mesh_mod.init_device_mesh
+
+        def _cpu_device_mesh(_device_type, **kwargs):
+            return orig_init_mesh("cpu", **kwargs)
+
+        def _fake_setup_local_comm(self):
+            self.local_comm = dist.group.WORLD
+
+        with (
+            mock.patch.object(device_mesh_mod, "init_device_mesh", _cpu_device_mesh),
+            mock.patch.object(communicator.TorchDist, "setup_local_comm", _fake_setup_local_comm),
+            mock.patch.object(communicator, "init_pg", lambda *args, **kwargs: None),
+        ):
+            td = communicator.TorchDist(mapping)
+
+        td._cuda_obj_pgs = {"world": object(), "tp": object(), "pp": object(), "cp": object()}
+        orig_empty = torch.empty
+
+        def _oom_cuda_empty(*args, **kwargs):
+            dev = kwargs.get("device")
+            if dev is not None and torch.device(dev).type == "cuda":
+                raise torch.OutOfMemoryError("injected CUDA OOM during CPxTP host exchange")
+            return orig_empty(*args, **kwargs)
+
+        payload = {rank: f"r{rank}-oom"}
+        with (
+            mock.patch.object(
+                td, "_cuda_allgather_object", side_effect=AssertionError("CUDA allgather used")
+            ),
+            mock.patch.object(torch, "empty", _oom_cuda_empty),
+        ):
+            res = td.tp_cp_allgather(payload, prefer_cpu=True)
+
+        out_queue.put((rank, res))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_torch_dist_tp_cp_allgather_prefer_cpu(tmp_path):
+    """4-rank CPU-Gloo TorchDist (tp_size=2, cp_size=2) verifies tp_cp_allgather(prefer_cpu=True)
+    forwards prefer_cpu across both CP and TP hops without touching _cuda_allgather_object."""
+    import multiprocessing as mp_mod
+
+    ctx = mp_mod.get_context("spawn")
+    init_file = str(tmp_path / "gloo_torchdist_tp_cp_init")
+    out_q = ctx.Queue()
+    procs = [
+        ctx.Process(target=_gloo_torchdist_tp_cp_worker, args=(r, init_file, out_q))
+        for r in range(4)
+    ]
+    started: list = []
+    results: dict[int, list] = {}
+    try:
+        for p in procs:
+            p.start()
+            started.append(p)
+        deadline = time.monotonic() + 60.0
+        for p in started:
+            p.join(timeout=max(0.0, deadline - time.monotonic()))
+        alive = [p.pid for p in started if p.is_alive()]
+        assert not alive, f"Gloo CPxTP worker(s) timed out: {alive}"
+        bad = [(p.name, p.exitcode) for p in started if p.exitcode != 0]
+        assert not bad, f"Gloo CPxTP worker(s) exited non-zero: {bad}"
+        for _ in range(len(started)):
+            r, gathered = out_q.get(timeout=5.0)
+            results[r] = gathered
+    finally:
+        try:
+            for p in started:
+                if p.is_alive():
+                    p.terminate()
+            for p in started:
+                p.join(timeout=5.0)
+                if p.is_alive():
+                    p.kill()
+                    p.join(timeout=5.0)
+        finally:
+            out_q.close()
+            out_q.join_thread()
+
+    expected_tp_major = [{0: "r0-oom"}, {1: "r1-oom"}, {2: "r2-oom"}, {3: "r3-oom"}]
+    for r in range(4):
+        assert results[r] == expected_tp_major

@@ -865,6 +865,9 @@ def store_selected_logprobs(
 
 
 _SPARSE_BIAS_BLOCK = 256
+_SPARSE_BIAS_DTYPE_FP32 = 0
+_SPARSE_BIAS_DTYPE_FP64 = 1
+_SPARSE_BIAS_DTYPE_MIXED = 2
 
 
 @triton.jit
@@ -881,6 +884,7 @@ def _add_sparse_embedding_bias_kernel(
     row_bias_val_ptrs_ptr,
     tile_prefix_sums_ptr,
     BLOCK: tl.constexpr,
+    BIAS_DTYPE_MODE: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
     lo = tl.full([], 0, tl.int64)
@@ -898,16 +902,18 @@ def _add_sparse_embedding_bias_kernel(
         0,
     )
     local_tile = pid - prev_tiles
-    length = tl.load(row_lengths_ptr + row_i)
+    raw_length = tl.load(row_lengths_ptr + row_i)
+    if BIAS_DTYPE_MODE == 2:
+        length = tl.abs(raw_length)
+    else:
+        length = raw_length
     base = local_tile * BLOCK
     if base >= length:
         return
     offsets = base + tl.arange(0, BLOCK)
     mask = offsets < length
     bias_idx_ptr = tl.load(row_bias_idx_ptrs_ptr + row_i).to(tl.pointer_type(tl.int32))
-    bias_val_ptr = tl.load(row_bias_val_ptrs_ptr + row_i).to(tl.pointer_type(tl.float32))
     token_ids = tl.load(bias_idx_ptr + offsets, mask=mask, other=0).to(tl.int64)
-    values = tl.load(bias_val_ptr + offsets, mask=mask, other=0.0)
     logit_row = tl.load(row_indices_ptr + row_i).to(tl.int64)
     in_bounds = (
         mask
@@ -918,10 +924,41 @@ def _add_sparse_embedding_bias_kernel(
     )
     ptrs = logits_ptr + logit_row * stride_logits_row + token_ids * stride_logits_col
     current = tl.load(ptrs, mask=in_bounds, other=0.0)
-    # Round each cached FP32 bias to the logits dtype before addition so
-    # reduced-precision (FP16/BF16) logits match dense logits + bias.to(logits.dtype).
-    bias_rounded = values.to(current.dtype)
-    updated = (current.to(tl.float32) + bias_rounded.to(tl.float32)).to(current.dtype)
+    # Round each cached bias to the logits dtype before addition so reduced-precision
+    # (FP16/BF16) logits match dense float32->logits.dtype rounding identically for both
+    # cold FP64-staged and warm FP32-staged payloads. Keep true FP64 logits and FP64
+    # biases in FP64 without narrowing through FP32.
+    if BIAS_DTYPE_MODE == 1:
+        bias_val_ptr = tl.load(row_bias_val_ptrs_ptr + row_i).to(tl.pointer_type(tl.float64))
+        raw_val = tl.load(bias_val_ptr + offsets, mask=mask, other=0.0)
+        if current.dtype == tl.float64:
+            bias_rounded = raw_val
+        else:
+            bias_rounded = raw_val.to(tl.float32).to(current.dtype)
+    elif BIAS_DTYPE_MODE == 2:
+        if raw_length < 0:
+            bias_val_ptr_f64 = tl.load(row_bias_val_ptrs_ptr + row_i).to(
+                tl.pointer_type(tl.float64)
+            )
+            raw_val_f64 = tl.load(bias_val_ptr_f64 + offsets, mask=mask, other=0.0)
+            if current.dtype == tl.float64:
+                bias_rounded = raw_val_f64
+            else:
+                bias_rounded = raw_val_f64.to(tl.float32).to(current.dtype)
+        else:
+            bias_val_ptr_f32 = tl.load(row_bias_val_ptrs_ptr + row_i).to(
+                tl.pointer_type(tl.float32)
+            )
+            bias_rounded = tl.load(bias_val_ptr_f32 + offsets, mask=mask, other=0.0).to(
+                current.dtype
+            )
+    else:
+        bias_val_ptr = tl.load(row_bias_val_ptrs_ptr + row_i).to(tl.pointer_type(tl.float32))
+        bias_rounded = tl.load(bias_val_ptr + offsets, mask=mask, other=0.0).to(current.dtype)
+    if current.dtype == tl.float64:
+        updated = current + bias_rounded
+    else:
+        updated = (current.to(tl.float32) + bias_rounded.to(tl.float32)).to(current.dtype)
     tl.store(ptrs, updated, mask=in_bounds)
 
 
@@ -934,6 +971,7 @@ def apply_sparse_embedding_bias(
     row_bias_val_ptrs: torch.Tensor,
     tile_prefix_sums: torch.Tensor,
     total_tiles: int,
+    bias_dtype: torch.dtype | None = torch.float32,
 ) -> None:
     """Add sparse per-row embedding biases to ``logits`` in place using an exact 1-D tile grid.
 
@@ -942,18 +980,30 @@ def apply_sparse_embedding_bias(
         row_indices: 1-D contiguous ``int64`` CUDA tensor of shape ``[num_biased_rows]`` mapping
             each biased entry to its row in ``logits``.
         row_lengths: 1-D contiguous ``int64`` CUDA tensor of shape ``[num_biased_rows]`` giving
-            the number of sparse entries in each biased row.
+            the number of sparse entries in each biased row (signed when ``bias_dtype is None``:
+            negative entries indicate ``float64`` value buffers and positive indicate ``float32``).
         row_bias_idx_ptrs: 1-D contiguous ``int64`` CUDA tensor of shape ``[num_biased_rows]``
             holding device addresses of each row's ``int32`` token-ID buffer.
         row_bias_val_ptrs: 1-D contiguous ``int64`` CUDA tensor of shape ``[num_biased_rows]``
-            holding device addresses of each row's ``float32`` bias-value buffer.
+            holding device addresses of each row's ``float32`` or ``float64`` bias-value buffer.
         tile_prefix_sums: 1-D contiguous ``int64`` CUDA tensor of shape ``[num_biased_rows]``
-            containing inclusive prefix sums of ``cdiv(row_lengths[i], _SPARSE_BIAS_BLOCK)``; each
-            1-D program binary-searches this array to locate its ``(row, tile)``.
+            containing inclusive prefix sums of ``cdiv(abs(row_lengths[i]), _SPARSE_BIAS_BLOCK)``;
+            each 1-D program binary-searches this array to locate its ``(row, tile)``.
         total_tiles: Total number of 1-D Triton programs to launch (equals ``tile_prefix_sums[-1]``).
+        bias_dtype: Uniform element dtype of the bias-value buffers (``float32`` or ``float64``),
+            or ``None`` when the batch mixes ``float32`` and ``float64`` rows via signed
+            ``row_lengths``.
     """
     assert logits.ndim == 2, f"Expected 2-D logits tensor, got shape {tuple(logits.shape)}"
     assert logits.is_cuda, "apply_sparse_embedding_bias requires CUDA logits"
+    if bias_dtype == torch.float32:
+        dtype_mode = _SPARSE_BIAS_DTYPE_FP32
+    elif bias_dtype == torch.float64:
+        dtype_mode = _SPARSE_BIAS_DTYPE_FP64
+    elif bias_dtype is None:
+        dtype_mode = _SPARSE_BIAS_DTYPE_MIXED
+    else:
+        raise ValueError(f"Unsupported sparse embedding bias dtype: {bias_dtype}")
     num_rows = row_indices.numel()
     if num_rows == 0 or total_tiles <= 0:
         return
@@ -970,4 +1020,5 @@ def apply_sparse_embedding_bias(
         row_bias_val_ptrs,
         tile_prefix_sums,
         BLOCK=_SPARSE_BIAS_BLOCK,
+        BIAS_DTYPE_MODE=dtype_mode,
     )

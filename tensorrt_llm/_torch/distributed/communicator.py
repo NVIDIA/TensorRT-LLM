@@ -402,6 +402,18 @@ class Distributed(ABC):
         return np.asarray(self.tp_cp_broadcast(vec.tolist(), root=root),
                           dtype=np.int64)
 
+    def pp_allgather(self, obj, *, prefer_cpu: bool = False):
+        raise NotImplementedError
+
+    def tp_gather(self, obj, *args, **kwargs):
+        raise NotImplementedError
+
+    def isend_object(self, obj, dest, tag=0):
+        raise NotImplementedError
+
+    def recv_object(self, src, tag=0):
+        raise NotImplementedError
+
 
 def safe_broadcast(comm, obj, root=0, chunk_size: int = 4 * 1024 * 1024):
     """

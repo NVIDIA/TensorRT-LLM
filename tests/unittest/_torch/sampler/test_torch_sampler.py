@@ -3998,7 +3998,6 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
     # flag. Without record_stream(read_stream), alloc_stream recycles and overwrites the payload
     # blocks before read_stream ever runs apply_bias, corrupting stream_logits deterministically.
     import threading
-    import time
 
     from cuda.bindings import driver
 
@@ -4088,6 +4087,8 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
     watchdog.start()
     poison_bufs = []
     try:
+        # Order side-stream reads after default-stream logits initialization.
+        read_stream.wait_stream(torch.cuda.current_stream())
         with monkeypatch.context() as mp:
             mp.setattr(sf_module, "apply_sparse_embedding_bias", _gated_apply_sparse)
             with torch.cuda.stream(read_stream):
@@ -4109,6 +4110,7 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
         rebind_expected = torch.zeros_like(rebind_logits)
         rebind_expected[0, 2050] = torch.tensor(5.0, dtype=dtype, device="cuda")
         rebind_expected[0, 2051] = torch.tensor(-3.0, dtype=dtype, device="cuda")
+        alloc_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(alloc_stream):
             stream_cache.release_slot(req_stream.py_seq_slot, request_id=req_stream.py_request_id)
             assert [slot.buf.data_ptr() for slot in stream_cache._meta_ring] == ring_ptrs_before
@@ -4165,7 +4167,11 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
     sat_flag_1 = torch.zeros(1, dtype=torch.int32, pin_memory=True)
     sat_done_0 = torch.cuda.Event()
     sat_done_1 = torch.cuda.Event()
+    sat_entered_2 = torch.cuda.Event()
     sat_done_2 = torch.cuda.Event()
+    probe_stream = torch.cuda.Stream()
+    probe_buf = torch.zeros(1024, dtype=torch.float32, device="cuda")
+    probe_stream.wait_stream(torch.cuda.current_stream())
     sat_tripped = False
 
     def _open_sat_gates() -> None:
@@ -4197,6 +4203,12 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
     sat_watchdog = threading.Timer(30.0, _sat_watchdog_trip)
     sat_watchdog.start()
     try:
+        # Order side-stream reads after default-stream logits initialization.
+        init_stream = torch.cuda.current_stream()
+        read_stream.wait_stream(init_stream)
+        alloc_stream.wait_stream(init_stream)
+        third_stream.wait_stream(init_stream)
+
         # Saturate ring slot 0 on read_stream (parked after meta_cuda.copy_, before kernel).
         with monkeypatch.context() as mp:
             mp.setattr(
@@ -4230,14 +4242,33 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
         # Both ring slots are genuinely unfinished on GPU: enqueue third_stream without syncing
         # either reader; it must reuse slot 0 via wait_event with ZERO CUDA allocations.
         rows_1 = torch.tensor([1], dtype=torch.int32)
+        slot0_done_event = stream_cache._meta_ring[0].done_event
+        sat_waits: list[tuple[int, torch.cuda.Event]] = []
+        orig_stream_wait_event = torch.cuda.Stream.wait_event
+
+        def _record_sat_wait(self_stream, event):
+            sat_waits.append((self_stream.cuda_stream, event))
+            return orig_stream_wait_event(self_stream, event)
+
         allocs_before_busy = torch.cuda.memory_stats()["allocation.all.allocated"]
-        with torch.cuda.stream(third_stream):
-            stream_cache.apply_bias(busy_logits, [req_rebind], rows_1)
-            sat_done_2.record(third_stream)
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.cuda.Stream, "wait_event", _record_sat_wait)
+            with torch.cuda.stream(third_stream):
+                sat_entered_2.record(third_stream)
+                stream_cache.apply_bias(busy_logits, [req_rebind], rows_1)
+                sat_done_2.record(third_stream)
         assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocs_before_busy
-        # Give third_stream time to run if wait_event were missing, then verify it is still
-        # blocked behind slot 0's reader (unless wait_event was disabled).
-        time.sleep(0.01)
+        # Directly verify third_stream issued wait_event on slot 0's done_event (independent of
+        # GPU scheduling), and confirm third_stream stays blocked behind slot 0's reader.
+        assert (third_stream.cuda_stream, slot0_done_event) in sat_waits, (
+            "third_stream did not wait on ring slot 0's done_event before reusing it"
+        )
+        sat_entered_2.synchronize()
+        with torch.cuda.stream(probe_stream):
+            for _ in range(16):
+                probe_buf.add_(1.0)
+        probe_stream.synchronize()
+        assert not sat_done_2.query()
         assert not sat_done_0.query()
         assert not sat_done_1.query()
     finally:
@@ -4252,6 +4283,114 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
     torch.testing.assert_close(sat_logits_0, stream_expected)
     torch.testing.assert_close(sat_logits_1, sat_expected_1)
     torch.testing.assert_close(busy_logits, rebind_expected)
+
+    # 7e: cross-stream upload-to-first-read ordering: prime alloc_stream's caching pool with
+    # poisoned buffers so the gated non-blocking H2D copies overwrite recognizable garbage
+    # (-777.0 on token 0) only after the gate opens. Enqueue apply_bias on read_stream without
+    # synchronizing alloc_stream, directly verify read_stream issues wait_event on the payload's
+    # upload_event (schedule-independent dependency check), confirm upload_read_done stays
+    # pending while the upload gate is closed, and verify same-stream reads need no extra wait.
+    upload_bias: EmbeddingBias = tuple((2100 + i, 2.5 if i % 2 == 0 else -1.5) for i in range(64))
+    req_upload = _mock_request(seq_slot=4, bias=upload_bias, request_id=920)
+    upload_logits = torch.zeros((1, vocab_size), dtype=dtype, device="cuda")
+    upload_expected = torch.zeros_like(upload_logits)
+    for idx, val in upload_bias:
+        upload_expected[0, idx] = torch.tensor(val, dtype=dtype, device="cuda")
+    with torch.cuda.stream(alloc_stream):
+        poison_upload_idx = torch.zeros(len(upload_bias), dtype=torch.int32, device="cuda")
+        poison_upload_val = torch.full(
+            (len(upload_bias),), -777.0, dtype=torch.float32, device="cuda"
+        )
+    alloc_stream.synchronize()
+    del poison_upload_idx, poison_upload_val
+    upload_flag = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+    upload_read_entered = torch.cuda.Event()
+    upload_read_done = torch.cuda.Event()
+    upload_tripped = False
+
+    def _open_upload_gate() -> None:
+        upload_flag.numpy()[0] = 1
+
+    def _upload_watchdog_trip() -> None:
+        nonlocal upload_tripped
+        upload_tripped = True
+        _open_upload_gate()
+
+    upload_watchdog = threading.Timer(30.0, _upload_watchdog_trip)
+    upload_watchdog.start()
+    try:
+        read_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(alloc_stream):
+            (uw_err,) = driver.cuStreamWaitValue32(
+                driver.CUstream(alloc_stream.cuda_stream),
+                driver.CUdeviceptr(upload_flag.data_ptr()),
+                1,
+                driver.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_GEQ,
+            )
+            assert uw_err == driver.CUresult.CUDA_SUCCESS, uw_err
+            stream_cache.prepare_request(req_upload)
+        expected_upload_event = stream_cache._bias_payloads[
+            stream_cache._admitted_requests[req_upload.py_request_id]
+        ].upload_event
+        upload_waits: list[tuple[int, torch.cuda.Event]] = []
+        orig_upload_wait_event = torch.cuda.Stream.wait_event
+
+        def _record_upload_wait(self_stream, event):
+            upload_waits.append((self_stream.cuda_stream, event))
+            return orig_upload_wait_event(self_stream, event)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.cuda.Stream, "wait_event", _record_upload_wait)
+            with torch.cuda.stream(read_stream):
+                upload_read_entered.record(read_stream)
+                stream_cache.apply_bias(
+                    upload_logits, [req_upload], torch.tensor([1], dtype=torch.int32)
+                )
+                upload_read_done.record(read_stream)
+        assert (read_stream.cuda_stream, expected_upload_event) in upload_waits, (
+            "read_stream did not wait on payload.upload_event before reading on a foreign stream"
+        )
+        upload_read_entered.synchronize()
+        with torch.cuda.stream(probe_stream):
+            for _ in range(16):
+                probe_buf.add_(1.0)
+        probe_stream.synchronize()
+        assert not upload_read_done.query(), (
+            "read_stream finished before upload_event completed on alloc_stream"
+        )
+    finally:
+        _open_upload_gate()
+        upload_watchdog.cancel()
+        upload_watchdog.join()
+        alloc_stream.synchronize()
+        read_stream.synchronize()
+
+    assert not upload_tripped, "watchdog opened upload gate before test released alloc_stream"
+    torch.testing.assert_close(upload_logits, upload_expected)
+
+    # Confirm same-stream read on alloc_stream issues no wait on upload_event.
+    same_bias: EmbeddingBias = ((2200, 3.25),)
+    req_same = _mock_request(seq_slot=4, bias=same_bias, request_id=921)
+    same_logits = torch.zeros((1, vocab_size), dtype=dtype, device="cuda")
+    same_waits: list[tuple[int, torch.cuda.Event]] = []
+    orig_same_wait = torch.cuda.Stream.wait_event
+
+    def _record_same_wait(self_stream, event):
+        same_waits.append((self_stream.cuda_stream, event))
+        return orig_same_wait(self_stream, event)
+
+    alloc_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(alloc_stream):
+        stream_cache.prepare_request(req_same)
+        same_upload_event = stream_cache._bias_payloads[
+            stream_cache._admitted_requests[req_same.py_request_id]
+        ].upload_event
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.cuda.Stream, "wait_event", _record_same_wait)
+            stream_cache.apply_bias(same_logits, [req_same], torch.tensor([1], dtype=torch.int32))
+    alloc_stream.synchronize()
+    assert (alloc_stream.cuda_stream, same_upload_event) not in same_waits
+    assert float(same_logits[0, 2200]) == pytest.approx(3.25)
     del (
         stream_cache,
         stream_logits,
@@ -4262,6 +4401,10 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
         sat_logits_0,
         sat_logits_1,
         sat_expected_1,
+        upload_logits,
+        upload_expected,
+        same_logits,
+        probe_buf,
     )
 
 
@@ -5257,6 +5400,7 @@ def test_embedding_bias_live_oom_isolated_to_incoming_request(
     b_pp0 = BatchStatePP(sample_state=st_pp0, scheduled_requests=sched_pp0, microbatch_id=0)
     pp_late_1._ring_broadcast_sample_state(b_pp1)
     pp_late_0._ring_broadcast_sample_state(b_pp0)
+    assert b_pp0.sample_state is not None and b_pp0.sample_state.host is not None
     assert b_pp0.sample_state.host.invalid_embedding_bias_requests == [
         (72, "Embedding bias index must be in [0, 15]")
     ]
@@ -5317,22 +5461,25 @@ def test_embedding_bias_live_oom_isolated_to_incoming_request(
     assert float(logits_fp16[1, 2]) == 65504.0
 
     # Cold unknown-dtype executor receiving FP16 logits on the first step applies the exact same
-    # conversion-aware threshold: 65505.0 succeeds and selects token 2, while 65520.0 is isolated.
+    # FP32-staged conversion-aware threshold as warm/known FP16 admission: 65505.0 succeeds and
+    # selects token 2, while BOTH 65520.0 AND sub-ULP FP32 tie 65519.9999999 (which rounds to
+    # FP32 65520.0 -> FP16 inf) are isolated without reallocating any payload.
     cold_fp16_exec = _build_executor(
         vocab_size=16, lm_head_dtype=torch.float16, with_custom_logits_processor=True
     )
     cold_ok = _make_req(84, 0, ((2, 65505.0),))
     cold_inf = _make_req(85, 1, ((2, 65520.0),))
-    cold_fp16_exec._fetch_new_requests = lambda _wq, _ar: [cold_ok, cold_inf]
-    assert cold_fp16_exec._fetch_and_activate_new_requests() == [cold_ok, cold_inf]
+    cold_f32_tie = _make_req(101, 2, ((2, 65519.9999999),))
+    cold_fp16_exec._fetch_new_requests = lambda _wq, _ar: [cold_ok, cold_inf, cold_f32_tie]
+    assert cold_fp16_exec._fetch_and_activate_new_requests() == [cold_ok, cold_inf, cold_f32_tie]
     sched_cold_fp16 = ScheduledRequests()
-    sched_cold_fp16.context_requests_last_chunk = [cold_ok, cold_inf]
+    sched_cold_fp16.context_requests_last_chunk = [cold_ok, cold_inf, cold_f32_tie]
     cold_fp16_exec.sampler.setup_sampler_step(sched_cold_fp16)
-    logits_cold_fp16 = torch.zeros((2, 16), dtype=torch.float16, device="cuda")
+    logits_cold_fp16 = torch.zeros((3, 16), dtype=torch.float16, device="cuda")
     st_cold_fp16 = cold_fp16_exec.sampler.sample_async(
         sched_cold_fp16,
         model_outputs={"logits": logits_cold_fp16},
-        num_context_logits_prefix_sum=[0, 1, 2],
+        num_context_logits_prefix_sum=[0, 1, 2, 3],
         resource_manager=None,
     )
     assert st_cold_fp16.sampler_event is not None
@@ -5340,8 +5487,373 @@ def test_embedding_bias_live_oom_isolated_to_incoming_request(
     assert int(st_cold_fp16.host.new_tokens[0, 0, 0]) == 2
     assert float(logits_cold_fp16[0, 2]) == 65504.0
     assert st_cold_fp16.host.invalid_embedding_bias_requests == [
-        (85, "Embedding bias values must be finite")
+        (85, "Embedding bias values must be finite"),
+        (101, "Embedding bias values must be finite"),
     ]
+    # Direct apply_bias caller (invalid_requests=None) on cold-staged 65520.0 and 65519.9999999
+    # payloads also rejects both with ValueError when FP16 logits are observed.
+    for direct_idx, bad_val in enumerate((65520.0, 65519.9999999)):
+        cold_direct_cache = EmbeddingBiasCache(
+            max_seq_slots=2, vocab_size=8, logit_dtype=None, device=torch.device("cuda")
+        )
+        cold_direct_req = _make_req(102 + direct_idx, 0, ((2, bad_val),))
+        cold_direct_cache.prepare_request(cold_direct_req)
+        with pytest.raises(ValueError, match="Embedding bias values must be finite"):
+            cold_direct_cache.apply_bias(
+                torch.zeros((1, 8), dtype=torch.float16, device="cuda"),
+                [cold_direct_req],
+                torch.tensor([1], dtype=torch.int32),
+            )
+
+    # FP64 logits and sparse biases must preserve full FP64 precision through validation,
+    # storage, and kernel loading:
+    # (1) 16_777_217.0 + 2.0 == 16_777_219.0 (FP32 intermediate would yield 16_777_218.0).
+    # (2) Logits [-1.0, 2**-25] with non-FP32-representable bias 1.0 + 2**-24 on token 0:
+    #     exact FP64 yields [2**-24, 2**-25] (winner = token 0), whereas FP32 bias storage
+    #     rounds 1.0 + 2**-24 to 1.0 -> [0.0, 2**-25] (wrong winner = token 1).
+    # (3) Large finite FP64 bias 1e100 (> float32.max) succeeds while inf is rejected.
+    fp64_cache = EmbeddingBiasCache(
+        max_seq_slots=4,
+        vocab_size=8,
+        logit_dtype=torch.float64,
+        device=torch.device("cuda"),
+    )
+    fp64_req_int = _make_req(87, 0, ((0, 2.0),))
+    fp64_logits_int = torch.zeros((1, 8), dtype=torch.float64, device="cuda")
+    fp64_logits_int[0, 0] = 16_777_217.0
+    fp64_cache.apply_bias(fp64_logits_int, [fp64_req_int], torch.tensor([1], dtype=torch.int32))
+    assert fp64_logits_int[0, 0].item() == 16_777_219.0
+
+    non_f32_bias = 1.0 + 2.0**-24
+    fp64_req_prec = _make_req(88, 1, ((0, non_f32_bias),))
+    fp64_logits_prec = torch.full((1, 8), -100.0, dtype=torch.float64, device="cuda")
+    fp64_logits_prec[0, 0] = -1.0
+    fp64_logits_prec[0, 1] = 2.0**-25
+    fp64_dense_ref = fp64_logits_prec.clone()
+    fp64_dense_ref[0, 0] = fp64_dense_ref[0, 0] + torch.tensor(
+        non_f32_bias, dtype=torch.float64, device="cuda"
+    )
+    fp64_cache.apply_bias(fp64_logits_prec, [fp64_req_prec], torch.tensor([1], dtype=torch.int32))
+    assert torch.equal(fp64_logits_prec, fp64_dense_ref)
+    assert int(torch.argmax(fp64_logits_prec[0]).item()) == 0
+
+    fp64_req_large = _make_req(89, 2, ((3, 1e100),))
+    fp64_logits_large = torch.zeros((1, 8), dtype=torch.float64, device="cuda")
+    fp64_cache.apply_bias(fp64_logits_large, [fp64_req_large], torch.tensor([1], dtype=torch.int32))
+    assert fp64_logits_large[0, 3].item() == 1e100
+
+    # Full PyExecutor admission + sampling for BOTH known FP64 LMHead and cold unknown-dtype
+    # executor (with_custom_logits_processor=True): BOTH must preserve non-FP32-representable
+    # bias (1.0 + 2**-24) AND large finite FP64 bias (1e100) at admission while rejecting inf,
+    # and the first FP64 apply_bias step must perform ZERO CUDA allocations (succeeding even
+    # when CUDA torch.empty raises OutOfMemoryError during apply_bias).
+    orig_torch_empty = torch.empty
+
+    def _oom_cuda_empty(*args, **kwargs):
+        dev = kwargs.get("device")
+        if dev is not None and torch.device(dev).type == "cuda":
+            raise torch.OutOfMemoryError("injected CUDA OOM during first apply_bias")
+        return orig_torch_empty(*args, **kwargs)
+
+    for with_lp in (False, True):
+        fp64_exec = _build_executor(
+            vocab_size=8,
+            lm_head_dtype=(torch.bfloat16 if with_lp else torch.float64),
+            with_custom_logits_processor=with_lp,
+        )
+        base_id = 90 if not with_lp else 93
+        r_prec = _make_req(base_id, 0, ((0, non_f32_bias),))
+        r_huge = _make_req(base_id + 1, 1, ((2, 1e100),))
+        r_inf = _make_req(base_id + 2, 2, ((2, float("inf")),))
+        fetched = [r_prec, r_huge, r_inf]
+        expected_admitted = [r_prec, r_huge]
+        fp64_exec._fetch_new_requests = lambda _wq, _ar, _f=fetched: list(_f)
+        admitted_fp64 = fp64_exec._fetch_and_activate_new_requests()
+        assert admitted_fp64 == expected_admitted
+        assert (
+            "must be finite"
+            in fp64_exec._await_single_response(base_id + 2, timeout=1.0)[0].error_msg
+        )
+        sched_fp64 = ScheduledRequests()
+        sched_fp64.context_requests_last_chunk = expected_admitted
+        fp64_exec.sampler.setup_sampler_step(sched_fp64)
+        logits_fp64 = torch.full((2, 8), -100.0, dtype=torch.float64, device="cuda")
+        logits_fp64[0, 0] = -1.0
+        logits_fp64[0, 1] = 2.0**-25
+        logits_fp64[1, :] = 0.0
+        ref_fp64 = logits_fp64.clone()
+        ref_fp64[0, 0] = ref_fp64[0, 0] + torch.tensor(
+            non_f32_bias, dtype=torch.float64, device="cuda"
+        )
+        ref_fp64[1, 2] = ref_fp64[1, 2] + torch.tensor(1e100, dtype=torch.float64, device="cuda")
+
+        fp64_bias_cache = fp64_exec.sampler._embedding_bias_cache
+        assert fp64_bias_cache is not None
+        orig_apply_bias = fp64_bias_cache.apply_bias
+
+        def _zero_alloc_apply_bias(*args, _orig=orig_apply_bias, **kwargs):
+            allocs_before = torch.cuda.memory_stats()["allocation.all.allocated"]
+            with monkeypatch.context() as inner_mp:
+                inner_mp.setattr(torch, "empty", _oom_cuda_empty)
+                _orig(*args, **kwargs)
+            assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocs_before
+
+        with monkeypatch.context() as mp:
+            mp.setattr(fp64_bias_cache, "apply_bias", _zero_alloc_apply_bias)
+            st_fp64 = fp64_exec.sampler.sample_async(
+                sched_fp64,
+                model_outputs={"logits": logits_fp64},
+                num_context_logits_prefix_sum=[0, 1, 2],
+                resource_manager=None,
+            )
+        assert st_fp64.sampler_event is not None
+        st_fp64.sampler_event.synchronize()
+        assert torch.equal(logits_fp64, ref_fp64)
+        assert int(st_fp64.host.new_tokens[0, 0, 0]) == 0
+        assert int(st_fp64.host.new_tokens[0, 1, 0]) == 2
+
+    # Cold unknown-dtype executor admitting [valid, 1e100] and observing FP32 logits on step 0:
+    # (1) Step 0 isolates ONLY the overflowing 1e100 request while the peer (staged in float64)
+    #     applies cleanly with zero CUDA allocations.
+    # (2) Step 1 admits a new warm request (stored in compact float32) and runs a mixed
+    #     cold-float64 + warm-float32 batch in one Triton launch (BIAS_DTYPE_MODE == 2) with
+    #     zero CUDA allocations.
+    cold_f32_exec = _build_executor(
+        vocab_size=8, lm_head_dtype=torch.bfloat16, with_custom_logits_processor=True
+    )
+    c_ok = _make_req(96, 0, ((5, 12.0),))
+    c_huge = _make_req(97, 1, ((2, 1e100),))
+    cold_f32_exec._fetch_new_requests = lambda _wq, _ar: [c_ok, c_huge]
+    assert cold_f32_exec._fetch_and_activate_new_requests() == [c_ok, c_huge]
+    sched_cf32 = ScheduledRequests()
+    sched_cf32.context_requests_last_chunk = [c_ok, c_huge]
+    cold_f32_exec.sampler.setup_sampler_step(sched_cf32)
+    logits_cf32 = torch.zeros((2, 8), dtype=torch.float32, device="cuda")
+    cf32_cache = cold_f32_exec.sampler._embedding_bias_cache
+    assert cf32_cache is not None
+    orig_cf32_apply = cf32_cache.apply_bias
+
+    def _zero_alloc_cf32(*args, _orig=orig_cf32_apply, **kwargs):
+        allocs_before = torch.cuda.memory_stats()["allocation.all.allocated"]
+        with monkeypatch.context() as inner_mp:
+            inner_mp.setattr(torch, "empty", _oom_cuda_empty)
+            _orig(*args, **kwargs)
+        assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocs_before
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cf32_cache, "apply_bias", _zero_alloc_cf32)
+        st_cf32 = cold_f32_exec.sampler.sample_async(
+            sched_cf32,
+            model_outputs={"logits": logits_cf32},
+            num_context_logits_prefix_sum=[0, 1, 2],
+            resource_manager=None,
+        )
+    assert st_cf32.sampler_event is not None
+    st_cf32.sampler_event.synchronize()
+    assert int(st_cf32.host.new_tokens[0, 0, 0]) == 5
+    assert st_cf32.host.invalid_embedding_bias_requests == [
+        (97, "Embedding bias values must be finite")
+    ]
+    cold_f32_exec._update_requests(st_cf32)
+    assert "must be finite" in cold_f32_exec._await_single_response(97, timeout=1.0)[0].error_msg
+    assert cold_f32_exec.active_requests == [c_ok]
+
+    # Step 1: admit warm FP32 request alongside surviving cold FP64-staged request (mixed mode).
+    w_f32 = _make_req(98, 2, ((7, 9.0),))
+    cold_f32_exec._fetch_new_requests = lambda _wq, _ar: [w_f32]
+    assert cold_f32_exec._fetch_and_activate_new_requests() == [w_f32]
+    cold_pid = cf32_cache._slot_to_request[0][1]
+    warm_pid = cf32_cache._admitted_requests[98]
+    assert cf32_cache._bias_payloads[cold_pid].values.dtype == torch.float64
+    assert cf32_cache._bias_payloads[warm_pid].values.dtype == torch.float32
+    sched_mix = ScheduledRequests()
+    sched_mix.context_requests_last_chunk = [c_ok, w_f32]
+    cold_f32_exec.sampler.setup_sampler_step(sched_mix)
+    logits_mix = torch.zeros((2, 8), dtype=torch.float32, device="cuda")
+    with monkeypatch.context() as mp:
+        mp.setattr(cf32_cache, "apply_bias", _zero_alloc_cf32)
+        st_mix = cold_f32_exec.sampler.sample_async(
+            sched_mix,
+            model_outputs={"logits": logits_mix},
+            num_context_logits_prefix_sum=[0, 1, 2],
+            resource_manager=None,
+        )
+    assert st_mix.sampler_event is not None
+    st_mix.sampler_event.synchronize()
+    assert float(logits_mix[0, 5]) == 12.0
+    assert float(logits_mix[1, 7]) == 9.0
+    assert int(st_mix.host.new_tokens[0, 0, 0]) == 5
+    assert int(st_mix.host.new_tokens[0, 2, 0]) == 7
+
+    # Also verify mixed cold-float64 + warm-float32 batch on FP16 logits preserves exact
+    # dense FP16 rounding for both rows.
+    cold_f16_mix = _build_executor(
+        vocab_size=8, lm_head_dtype=torch.bfloat16, with_custom_logits_processor=True
+    )
+    c16_ok = _make_req(99, 0, ((2, 65505.0),))
+    cold_f16_mix._fetch_new_requests = lambda _wq, _ar: [c16_ok]
+    assert cold_f16_mix._fetch_and_activate_new_requests() == [c16_ok]
+    sched_c16 = ScheduledRequests()
+    sched_c16.context_requests_last_chunk = [c16_ok]
+    cold_f16_mix.sampler.setup_sampler_step(sched_c16)
+    st_c16 = cold_f16_mix.sampler.sample_async(
+        sched_c16,
+        model_outputs={"logits": torch.zeros((1, 8), dtype=torch.float16, device="cuda")},
+        num_context_logits_prefix_sum=[0, 1],
+        resource_manager=None,
+    )
+    assert st_c16.sampler_event is not None
+    st_c16.sampler_event.synchronize()
+    w16_round = _make_req(100, 1, ((0, 64.015625),))
+    cold_f16_mix._fetch_new_requests = lambda _wq, _ar: [w16_round]
+    assert cold_f16_mix._fetch_and_activate_new_requests() == [w16_round]
+    f16_mix_cache = cold_f16_mix.sampler._embedding_bias_cache
+    assert f16_mix_cache is not None
+    assert f16_mix_cache._bias_payloads[f16_mix_cache._slot_to_request[0][1]].values.dtype == (
+        torch.float64
+    )
+    assert f16_mix_cache._bias_payloads[f16_mix_cache._admitted_requests[100]].values.dtype == (
+        torch.float32
+    )
+    sched_f16_mix = ScheduledRequests()
+    sched_f16_mix.context_requests_last_chunk = [c16_ok, w16_round]
+    cold_f16_mix.sampler.setup_sampler_step(sched_f16_mix)
+    logits_f16_mix = torch.full((2, 8), -100.0, dtype=torch.float16, device="cuda")
+    logits_f16_mix[0, :] = 0.0
+    logits_f16_mix[1, 0] = -64.0
+    logits_f16_mix[1, 1] = 0.0078125
+    ref_f16_mix = logits_f16_mix.clone()
+    ref_f16_mix[0, 2] = ref_f16_mix[0, 2] + torch.tensor(
+        65505.0, dtype=torch.float16, device="cuda"
+    )
+    ref_f16_mix[1, 0] = ref_f16_mix[1, 0] + torch.tensor(
+        64.015625, dtype=torch.float16, device="cuda"
+    )
+    st_f16_mix = cold_f16_mix.sampler.sample_async(
+        sched_f16_mix,
+        model_outputs={"logits": logits_f16_mix},
+        num_context_logits_prefix_sum=[0, 1, 2],
+        resource_manager=None,
+    )
+    assert st_f16_mix.sampler_event is not None
+    st_f16_mix.sampler_event.synchronize()
+    assert torch.equal(logits_f16_mix, ref_f16_mix)
+    assert int(st_f16_mix.host.new_tokens[0, 0, 0]) == 2
+    assert int(st_f16_mix.host.new_tokens[0, 1, 0]) == 1
+
+    # Midpoint rounding consistency between cold FP64-staged and warm FP32-staged payloads on
+    # BOTH FP16 and BF16 logits (in both uniform cold-FP64 and mixed cold-FP64 + warm-FP32
+    # launches): cold FP64 values must convert through FP32 -> target just like warm FP32
+    # storage and dense float32 -> target reference.
+    for mid_idx, (target_dtype, half_ulp, mid_bias) in enumerate(
+        (
+            (torch.float16, 2.0**-11, 1.0 + 2.0**-11 + 2.0**-35),
+            (torch.bfloat16, 2.0**-8, 1.0 + 2.0**-8 + 2.0**-35),
+        )
+    ):
+        mid_exec = _build_executor(
+            vocab_size=8, lm_head_dtype=torch.bfloat16, with_custom_logits_processor=True
+        )
+        cold_mid = _make_req(110 + mid_idx * 10, 0, ((0, mid_bias),))
+        mid_exec._fetch_new_requests = lambda _wq, _ar, _r=cold_mid: [_r]
+        assert mid_exec._fetch_and_activate_new_requests() == [cold_mid]
+        mid_cache = mid_exec.sampler._embedding_bias_cache
+        assert mid_cache is not None and mid_cache._num_fp64_payloads == 1
+
+        # (a) Uniform cold FP64 storage (BIAS_DTYPE_MODE == 1) on target_dtype logits:
+        sched_mid_cold = ScheduledRequests()
+        sched_mid_cold.context_requests_last_chunk = [cold_mid]
+        mid_exec.sampler.setup_sampler_step(sched_mid_cold)
+        logits_mid_cold = torch.full((1, 8), -100.0, dtype=target_dtype, device="cuda")
+        logits_mid_cold[0, 0] = -1.0
+        logits_mid_cold[0, 1] = half_ulp
+        ref_mid_1 = logits_mid_cold.clone()
+        ref_mid_1[0, 0] = ref_mid_1[0, 0] + torch.tensor(
+            mid_bias, dtype=torch.float32, device="cuda"
+        ).to(target_dtype)
+        st_mid_cold = mid_exec.sampler.sample_async(
+            sched_mid_cold,
+            model_outputs={"logits": logits_mid_cold},
+            num_context_logits_prefix_sum=[0, 1],
+            resource_manager=None,
+        )
+        assert st_mid_cold.sampler_event is not None
+        st_mid_cold.sampler_event.synchronize()
+        assert torch.equal(logits_mid_cold, ref_mid_1)
+        assert int(st_mid_cold.host.new_tokens[0, 0, 0]) == 1
+
+        # (b) Mixed cold FP64 + warm FP32 storage (BIAS_DTYPE_MODE == 2) in one launch:
+        # give warm_mid a distinct tuple with the exact same token-0 midpoint bias so it
+        # uploads as a fresh warm FP32 payload alongside the surviving cold FP64 payload.
+        warm_mid = _make_req(111 + mid_idx * 10, 1, ((0, mid_bias), (7, 0.0)))
+        mid_exec._fetch_new_requests = lambda _wq, _ar, _r=warm_mid: [_r]
+        assert mid_exec._fetch_and_activate_new_requests() == [warm_mid]
+        assert mid_cache._bias_payloads[mid_cache._slot_to_request[0][1]].is_fp64 is True
+        assert (
+            mid_cache._bias_payloads[mid_cache._admitted_requests[warm_mid.py_request_id]].is_fp64
+            is False
+        )
+        assert mid_cache._num_fp64_payloads == 1
+        assert len(mid_cache._bias_payloads) == 2
+
+        sched_mid_mix = ScheduledRequests()
+        sched_mid_mix.context_requests_last_chunk = [cold_mid, warm_mid]
+        mid_exec.sampler.setup_sampler_step(sched_mid_mix)
+        logits_mid_mix = torch.full((2, 8), -100.0, dtype=target_dtype, device="cuda")
+        logits_mid_mix[:, 0] = -1.0
+        logits_mid_mix[:, 1] = half_ulp
+        ref_mid_2 = logits_mid_mix.clone()
+        bias_f32_to_target = torch.tensor(mid_bias, dtype=torch.float32, device="cuda").to(
+            target_dtype
+        )
+        ref_mid_2[:, 0] = ref_mid_2[:, 0] + bias_f32_to_target
+        st_mid_mix = mid_exec.sampler.sample_async(
+            sched_mid_mix,
+            model_outputs={"logits": logits_mid_mix},
+            num_context_logits_prefix_sum=[0, 1, 2],
+            resource_manager=None,
+        )
+        assert st_mid_mix.sampler_event is not None
+        st_mid_mix.sampler_event.synchronize()
+        assert torch.equal(logits_mid_mix, ref_mid_2)
+        assert torch.equal(logits_mid_mix[0], logits_mid_mix[1])
+        assert int(st_mid_mix.host.new_tokens[0, 0, 0]) == 1
+        assert int(st_mid_mix.host.new_tokens[0, 1, 0]) == 1
+
+        # Also verify a first foreign-stream read while BOTH FP64 and FP32 payloads are resident
+        # issues wait_event on both payloads' upload_events and computes exact mixed logits.
+        foreign_mix_stream = torch.cuda.Stream()
+        cold_payload_ev = mid_cache._bias_payloads[mid_cache._slot_to_request[0][1]].upload_event
+        warm_payload_ev = mid_cache._bias_payloads[mid_cache._slot_to_request[1][1]].upload_event
+        foreign_mix_logits = torch.full((2, 8), -100.0, dtype=target_dtype, device="cuda")
+        foreign_mix_logits[:, 0] = -1.0
+        foreign_mix_logits[:, 1] = half_ulp
+        foreign_waits: list[tuple[int, torch.cuda.Event]] = []
+        orig_foreign_wait = torch.cuda.Stream.wait_event
+
+        def _record_foreign_mix_wait(self_stream, event):
+            foreign_waits.append((self_stream.cuda_stream, event))
+            return orig_foreign_wait(self_stream, event)
+
+        foreign_mix_stream.wait_stream(torch.cuda.current_stream())
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.cuda.Stream, "wait_event", _record_foreign_mix_wait)
+            with torch.cuda.stream(foreign_mix_stream):
+                mid_cache.apply_bias(
+                    foreign_mix_logits,
+                    [cold_mid, warm_mid],
+                    torch.tensor([1, 1], dtype=torch.int32),
+                )
+        foreign_mix_stream.synchronize()
+        assert (foreign_mix_stream.cuda_stream, cold_payload_ev) in foreign_waits
+        assert (foreign_mix_stream.cuda_stream, warm_payload_ev) in foreign_waits
+        assert torch.equal(foreign_mix_logits, ref_mid_2)
+
+        # Evicting the cold payload returns _num_fp64_payloads to 0 (uniform FP32 fast path).
+        mid_exec._free_request_resources(cold_mid)
+        mid_cache._evict_inactive(force_all=True)
+        assert mid_cache._num_fp64_payloads == 0
+        assert len(mid_cache._bias_payloads) == 1
 
     # Clean up remaining live requests.
     executor._free_request_resources(live_req)

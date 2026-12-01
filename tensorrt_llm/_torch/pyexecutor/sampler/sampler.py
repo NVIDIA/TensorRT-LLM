@@ -243,6 +243,7 @@ class Sampler(ABC, Generic[GenericSampleState]):
         request: LlmRequest,
         *,
         vocab_size: int | None = None,
+        logit_dtype: torch.dtype | None = None,
     ) -> None:
         """Pre-stage a biased request's sampler resources before batched sampling."""
 
@@ -1303,13 +1304,15 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         request: LlmRequest,
         *,
         vocab_size: int | None = None,
+        logit_dtype: torch.dtype | None = None,
     ) -> None:
         if not getattr(request, "py_embedding_bias", None) or not torch.cuda.is_available():
             return
         resolved_vocab = self._observed_vocab_size or vocab_size
         # Only bind cache._logit_dtype to an actually observed runtime logits dtype
         # (never an unobserved static guess such as lm_head.weight.dtype when a custom
-        # logits processor widens to float32); payload storage is always float32.
+        # logits processor widens to float32); forward any static hint only for cold
+        # pre-staging precision and overflow validation.
         resolved_dtype = self._observed_logit_dtype
         if self._embedding_bias_cache is None:
             self._embedding_bias_cache = EmbeddingBiasCache(
@@ -1324,7 +1327,9 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                 self._embedding_bias_cache._vocab_size = resolved_vocab
             if self._embedding_bias_cache._logit_dtype is None and resolved_dtype is not None:
                 self._embedding_bias_cache._logit_dtype = resolved_dtype
-        self._embedding_bias_cache.prepare_request(request)
+        self._embedding_bias_cache.prepare_request(
+            request, logit_dtype=resolved_dtype or logit_dtype
+        )
 
     @override
     def pause_embedding_bias(self, request: LlmRequest) -> None:

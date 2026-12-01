@@ -515,14 +515,15 @@ def fast_greedy_sample_kernel(
     return next_tokens
 
 
-def embedding_bias_overflow_threshold(dtype: torch.dtype) -> float:
+def embedding_bias_overflow_threshold(dtype: torch.dtype | None) -> float:
     """Return the smallest non-negative float64 magnitude that rounds to ``inf`` in ``dtype``.
 
     Under IEEE-754 round-to-nearest-even, ``finfo.max`` has an all-ones significand (odd
     LSB), so the exact tie ``finfo.max + 0.5 * ulp(finfo.max)`` rounds up to ``inf`` while
-    strictly smaller magnitudes convert to finite values.
+    strictly smaller magnitudes convert to finite values. Returns ``math.inf`` for
+    ``float64`` or when ``dtype`` is unknown (preserving finite values until observed).
     """
-    if dtype == torch.float64:
+    if dtype is None or dtype == torch.float64:
         return math.inf
     info = torch.finfo(dtype)
     top_pow2 = math.ldexp(1.0, int(math.floor(math.log2(info.max))))
@@ -532,14 +533,26 @@ def embedding_bias_overflow_threshold(dtype: torch.dtype) -> float:
 _FLOAT32_OVERFLOW_THRESHOLD = embedding_bias_overflow_threshold(torch.float32)
 
 
-def validate_embedding_bias_max_abs(max_abs_val: float, *, overflow_threshold: float) -> float:
-    """Round a request's maximum bias magnitude to ``float32`` once and reject target overflow.
+def validate_embedding_bias_max_abs(
+    max_abs_val: float,
+    *,
+    overflow_threshold: float,
+    value_dtype: torch.dtype = torch.float32,
+) -> float:
+    """Validate a request's maximum bias magnitude against ``value_dtype`` and target overflow.
 
-    Because IEEE-754 ``float32`` rounding is monotonically non-decreasing in magnitude,
-    checking ``round_f32(max_i |v_i|)`` once per request is exact without a per-entry
-    ``struct.pack``/``unpack`` round trip; the FP32 tensor upload converts the entries.
+    For ``float32`` storage (used for FP32/FP16/BF16 logits), checking
+    ``round_f32(max_i |v_i|)`` once per request is exact because IEEE-754 ``float32``
+    rounding is monotonically non-decreasing in magnitude. For ``float64`` storage, Python
+    ``float`` is already IEEE-754 ``float64`` so no narrowing occurs.
     """
-    if not math.isfinite(max_abs_val) or max_abs_val >= _FLOAT32_OVERFLOW_THRESHOLD:
+    if not math.isfinite(max_abs_val):
+        raise ValueError("Embedding bias values must be finite")
+    if value_dtype == torch.float64:
+        if max_abs_val >= overflow_threshold:
+            raise ValueError("Embedding bias values must be finite")
+        return max_abs_val
+    if max_abs_val >= _FLOAT32_OVERFLOW_THRESHOLD:
         raise ValueError("Embedding bias values must be finite")
     f32_max_abs = struct.unpack("<f", struct.pack("<f", max_abs_val))[0]
     if f32_max_abs >= overflow_threshold:
@@ -557,6 +570,8 @@ class _CachedBiasPayload:
     max_idx: int
     max_abs_val: float
     alloc_stream_id: int
+    upload_event: torch.cuda.Event
+    is_fp64: bool
     recorded_streams: set[int] = field(default_factory=set)
 
 
@@ -573,7 +588,7 @@ class EmbeddingBiasCache:
     """Sparse, deduplicated CUDA cache for per-request embedding biases.
 
     Each distinct ``EmbeddingBias`` owns an independent contiguous
-    ``(indices: int32, values: float32)`` CUDA tensor pair allocated lazily on
+    ``(indices: int32, values: float32 or float64)`` CUDA tensor pair allocated lazily on
     first use (pre-staged per request at admission via ``prepare_request`` so
     an allocation OOM preserves live payloads in the cache and lets admission
     reject the incoming request). Per-launch metadata is copied into a lazily
@@ -595,6 +610,12 @@ class EmbeddingBiasCache:
     _MAX_CACHED_BIASES = 256
     _META_RING_SLOTS = 2
 
+    @staticmethod
+    def _storage_value_dtype(logit_dtype: torch.dtype | None) -> torch.dtype:
+        return (
+            torch.float64 if logit_dtype is None or logit_dtype == torch.float64 else torch.float32
+        )
+
     def __init__(
         self,
         *,
@@ -610,7 +631,8 @@ class EmbeddingBiasCache:
 
         Args:
             logit_dtype: Expected floating-point dtype of the logits tensor, or ``None`` to bind
-                on the first ``apply_bias`` call (values are stored in ``float32``).
+                on the first ``apply_bias`` call (values are stored in ``float64`` when
+                ``logit_dtype`` is ``None`` or ``float64`` and ``float32`` otherwise).
             vocab_size: Unpadded vocabulary width of the logits tensor's last dimension, or
                 ``None`` to bind on the first ``apply_bias`` call.
             max_seq_slots: Upper bound on request sequence slot indices (``[0, max_seq_slots)``).
@@ -658,6 +680,7 @@ class EmbeddingBiasCache:
         # Content deduplication maps EmbeddingBias -> bias_id only on cache misses so
         # steady-state steps never hash or compare large bias tuples.
         self._bias_payloads: dict[int, _CachedBiasPayload] = {}
+        self._num_fp64_payloads = 0
         self._bias_to_id: dict[EmbeddingBias, int] = {}
         self._id_to_bias: dict[int, EmbeddingBias] = {}
 
@@ -709,7 +732,9 @@ class EmbeddingBiasCache:
             or len(self._inactive_bias_ids) > self._max_cached_biases
         ):
             evicted_id, evicted_len = self._inactive_bias_ids.popitem(last=False)
-            del self._bias_payloads[evicted_id]
+            evicted_payload = self._bias_payloads.pop(evicted_id)
+            if evicted_payload.is_fp64:
+                self._num_fp64_payloads -= 1
             evicted_bias = self._id_to_bias.pop(evicted_id)
             del self._bias_to_id[evicted_bias]
             self._total_entries -= evicted_len
@@ -805,7 +830,11 @@ class EmbeddingBiasCache:
             self._evict_inactive()
 
     def _validate_bias_entries(
-        self, req_bias: EmbeddingBias, *, overflow_threshold: float
+        self,
+        req_bias: EmbeddingBias,
+        *,
+        overflow_threshold: float,
+        value_dtype: torch.dtype,
     ) -> tuple[EmbeddingBias, list[int], list[float], int, float]:
         """Validate every ``(idx, val)`` pair before cache lookup or upload."""
         norm_pairs: list[tuple[int, float]] = []
@@ -842,7 +871,7 @@ class EmbeddingBiasCache:
             indices.append(norm_idx)
             values.append(norm_val)
         max_abs_val = validate_embedding_bias_max_abs(
-            max_abs_val, overflow_threshold=overflow_threshold
+            max_abs_val, overflow_threshold=overflow_threshold, value_dtype=value_dtype
         )
         return tuple(norm_pairs), indices, values, max_idx, max_abs_val
 
@@ -851,23 +880,29 @@ class EmbeddingBiasCache:
         new_biases: list[tuple[EmbeddingBias, int, int, float]],
         flat_indices: list[int],
         flat_values: list[float],
+        *,
+        value_dtype: torch.dtype,
     ) -> list[tuple[EmbeddingBias, int, _CachedBiasPayload]]:
-        """Upload new payloads into independent ``(int32, float32)`` CUDA buffers."""
-        alloc_stream_id = torch.cuda.current_stream(self._device).cuda_stream
+        """Upload new payloads into independent ``(int32, value_dtype)`` CUDA buffers."""
+        alloc_stream = torch.cuda.current_stream(self._device)
+        alloc_stream_id = alloc_stream.cuda_stream
         uploaded: list[tuple[EmbeddingBias, int, _CachedBiasPayload]] = []
         if not new_biases:
             return uploaded
 
         with torch.inference_mode(False):
             indices_host = torch.tensor(flat_indices, pin_memory=prefer_pinned(), dtype=torch.int32)
-            values_host = torch.tensor(flat_values, pin_memory=prefer_pinned(), dtype=torch.float32)
+            values_host = torch.tensor(flat_values, pin_memory=prefer_pinned(), dtype=value_dtype)
+            is_fp64 = value_dtype == torch.float64
             offset = 0
             for bias, bias_id, max_idx, max_abs_val in new_biases:
                 length = len(bias)
                 idx_buf = torch.empty(length, dtype=torch.int32, device=self._device)
-                val_buf = torch.empty(length, dtype=torch.float32, device=self._device)
+                val_buf = torch.empty(length, dtype=value_dtype, device=self._device)
                 idx_buf.copy_(indices_host[offset : offset + length], non_blocking=True)
                 val_buf.copy_(values_host[offset : offset + length], non_blocking=True)
+                upload_event = torch.cuda.Event()
+                upload_event.record(alloc_stream)
                 uploaded.append(
                     (
                         bias,
@@ -881,20 +916,24 @@ class EmbeddingBiasCache:
                             max_idx=max_idx,
                             max_abs_val=max_abs_val,
                             alloc_stream_id=alloc_stream_id,
+                            upload_event=upload_event,
+                            is_fp64=is_fp64,
                         ),
                     )
                 )
                 offset += length
         return uploaded
 
-    def prepare_request(self, req: LlmRequest) -> None:
+    def prepare_request(self, req: LlmRequest, *, logit_dtype: torch.dtype | None = None) -> None:
         """Pre-allocate and pin a request's bias payload and launch workspace at admission.
 
         Called per incoming request during synchronized admission so an OOM under
         live-bias memory pressure preserves existing live payloads in the cache
         and lets admission reject only the incoming request (subsequent cross-rank
         progress and error delivery remain subject to the executor's distributed
-        transport).
+        transport). When ``logit_dtype`` is not yet known, values are staged in
+        ``float64`` at admission so first-step observation requires zero GPU
+        re-allocation and preserves full FP64 precision and range.
         """
         req_bias = req.py_embedding_bias
         if not req_bias:
@@ -902,9 +941,11 @@ class EmbeddingBiasCache:
         req_id = req.py_request_id
         if req_id in self._admitted_requests:
             return
-        overflow_threshold = embedding_bias_overflow_threshold(self._logit_dtype or torch.float32)
+        effective_dtype = self._logit_dtype or logit_dtype
+        value_dtype = self._storage_value_dtype(effective_dtype)
+        overflow_threshold = embedding_bias_overflow_threshold(effective_dtype)
         norm_bias, indices, values, max_idx, max_abs_val = self._validate_bias_entries(
-            req_bias, overflow_threshold=overflow_threshold
+            req_bias, overflow_threshold=overflow_threshold, value_dtype=value_dtype
         )
         meta_ring: list[_MetaRingSlot] = self._meta_ring
         uploaded: list[tuple[EmbeddingBias, int, _CachedBiasPayload]] = []
@@ -921,7 +962,10 @@ class EmbeddingBiasCache:
                     return
                 bias_id = self._next_bias_id
                 uploaded = self._upload_payloads(
-                    [(norm_bias, bias_id, max_idx, max_abs_val)], indices, values
+                    [(norm_bias, bias_id, max_idx, max_abs_val)],
+                    indices,
+                    values,
+                    value_dtype=value_dtype,
                 )
                 break
             except torch.OutOfMemoryError:
@@ -933,6 +977,8 @@ class EmbeddingBiasCache:
         self._meta_ring = meta_ring
         for bias, bid, payload in uploaded:
             self._bias_payloads[bid] = payload
+            if payload.is_fp64:
+                self._num_fp64_payloads += 1
             self._bias_to_id[bias] = bid
             self._id_to_bias[bid] = bias
             self._total_entries += payload.length
@@ -942,7 +988,11 @@ class EmbeddingBiasCache:
         self._evict_inactive()
 
     def _update(
-        self, req_slots: list[tuple[LlmRequest, int]], *, overflow_threshold: float
+        self,
+        req_slots: list[tuple[LlmRequest, int]],
+        *,
+        overflow_threshold: float,
+        value_dtype: torch.dtype,
     ) -> None:
         reqs_needing_update: list[tuple[LlmRequest, int]] = []
         for req, seq_slot in req_slots:
@@ -974,8 +1024,11 @@ class EmbeddingBiasCache:
                         raise ValueError(
                             f"Embedding bias index must be in [0, {self._vocab_size - 1}]"
                         )
-                    if payload.max_abs_val >= overflow_threshold:
-                        raise ValueError("Embedding bias values must be finite")
+                    validate_embedding_bias_max_abs(
+                        payload.max_abs_val,
+                        overflow_threshold=overflow_threshold,
+                        value_dtype=value_dtype,
+                    )
                     req_bias_ids.append((req, seq_slot, admitted_id))
                     continue
 
@@ -984,7 +1037,7 @@ class EmbeddingBiasCache:
                 # Validate index types and value finiteness before dictionary lookup so
                 # non-int indices like True or 1.0 cannot reuse a cached int entry.
                 norm_bias, indices, values, max_idx, max_abs_val = self._validate_bias_entries(
-                    req_bias, overflow_threshold=overflow_threshold
+                    req_bias, overflow_threshold=overflow_threshold, value_dtype=value_dtype
                 )
                 existing_id = self._bias_to_id.get(norm_bias)
                 if existing_id is not None:
@@ -1002,7 +1055,9 @@ class EmbeddingBiasCache:
 
             try:
                 meta_ring = self._allocate_meta_ring()
-                uploaded = self._upload_payloads(new_biases, flat_indices, flat_values)
+                uploaded = self._upload_payloads(
+                    new_biases, flat_indices, flat_values, value_dtype=value_dtype
+                )
                 break
             except torch.OutOfMemoryError:
                 if attempt == 0 and self._inactive_bias_ids:
@@ -1016,6 +1071,8 @@ class EmbeddingBiasCache:
         self._meta_ring = meta_ring
         for bias, bias_id, payload in uploaded:
             self._bias_payloads[bias_id] = payload
+            if payload.is_fp64:
+                self._num_fp64_payloads += 1
             self._bias_to_id[bias] = bias_id
             self._id_to_bias[bias_id] = bias
             self._total_entries += payload.length
@@ -1092,6 +1149,7 @@ class EmbeddingBiasCache:
                 f"Expected logits with shape [rows, {self._vocab_size}], got {tuple(logits.shape)}"
             )
 
+        value_dtype = self._storage_value_dtype(logits.dtype)
         overflow_threshold = embedding_bias_overflow_threshold(logits.dtype)
         # NB: row offsets index rows of 'logits', not requests: each request contributes
         #     'num_rows' consecutive rows (steps * beam_width, > 1 under speculative decoding
@@ -1139,8 +1197,15 @@ class EmbeddingBiasCache:
                                 err_msg = (
                                     f"Embedding bias index must be in [0, {self._vocab_size - 1}]"
                                 )
-                            elif payload.max_abs_val >= overflow_threshold:
-                                err_msg = "Embedding bias values must be finite"
+                            else:
+                                try:
+                                    validate_embedding_bias_max_abs(
+                                        payload.max_abs_val,
+                                        overflow_threshold=overflow_threshold,
+                                        value_dtype=value_dtype,
+                                    )
+                                except ValueError as e:
+                                    err_msg = str(e)
                             if err_msg is not None:
                                 self.release_request(req.py_request_id, seq_slot=seq_slot)
                                 req._embedding_bias_rejected_error = err_msg
@@ -1156,7 +1221,11 @@ class EmbeddingBiasCache:
         if not row_indices:
             return
 
-        self._update(biased_req_slots, overflow_threshold=overflow_threshold)
+        self._update(
+            biased_req_slots,
+            overflow_threshold=overflow_threshold,
+            value_dtype=value_dtype,
+        )
 
         # Build immutable per-launch metadata copied into a contiguous prefix of a
         # pre-allocated ring slot so batched sampling performs zero CUDA allocations.
@@ -1175,16 +1244,43 @@ class EmbeddingBiasCache:
             row_val_ptrs.append(payload.val_ptr)
             running_tiles += (payload.length + _SPARSE_BIAS_BLOCK - 1) // _SPARSE_BIAS_BLOCK
             tile_prefix_sums.append(running_tiles)
-            # Record a non-allocating reader stream once per (payload, stream) so PyTorch's
-            # caching allocator orders deallocation after all reads on that stream without
-            # paying per-step record_stream overhead on the owning allocation stream.
+            # On a foreign reader stream's first use of this payload, wait for the
+            # non-blocking upload event (ordering the kernel read after H2D copies)
+            # and call record_stream once per (payload, stream) so deallocation waits
+            # for all reads on that stream, while same-stream reads need no additional
+            # wait or record_stream.
             if (
                 current_stream_id != payload.alloc_stream_id
                 and current_stream_id not in payload.recorded_streams
             ):
+                current_stream.wait_event(payload.upload_event)
                 payload.indices.record_stream(current_stream)
                 payload.values.record_stream(current_stream)
                 payload.recorded_streams.add(current_stream_id)
+
+        num_fp64 = self._num_fp64_payloads
+        if num_fp64 == 0:
+            launch_bias_dtype: torch.dtype | None = torch.float32
+        elif num_fp64 == len(self._bias_payloads):
+            launch_bias_dtype = torch.float64
+        else:
+            has_fp32 = False
+            has_fp64 = False
+            signed_lengths: list[int] = []
+            for seq_slot, length in zip(row_slots, row_lengths, strict=True):
+                if self._bias_payloads[self._slot_to_request[seq_slot][1]].is_fp64:
+                    has_fp64 = True
+                    signed_lengths.append(-length)
+                else:
+                    has_fp32 = True
+                    signed_lengths.append(length)
+            if has_fp64 and has_fp32:
+                launch_bias_dtype = None
+                row_lengths = signed_lengths
+            elif has_fp64:
+                launch_bias_dtype = torch.float64
+            else:
+                launch_bias_dtype = torch.float32
 
         num_biased_rows = len(row_indices)
         meta_host = torch.tensor(
@@ -1217,6 +1313,7 @@ class EmbeddingBiasCache:
             row_bias_val_ptrs=meta_cuda[3],
             tile_prefix_sums=meta_cuda[4],
             total_tiles=running_tiles,
+            bias_dtype=launch_bias_dtype,
         )
         if ring_slot is not None:
             ring_slot.last_stream_id = current_stream_id
