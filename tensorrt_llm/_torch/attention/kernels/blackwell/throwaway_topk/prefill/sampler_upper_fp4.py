@@ -1718,6 +1718,9 @@ class FP4PrefillMQALogitsKernel:
                         next_num_kv=(cutlass.Int32(self.fixed_samples) if cutlass.const_expr(self.fixed_samples>0) else runtime_samples((num_kv_tokens if cutlass.const_expr(self.pro_common_domain) else mCuSeqLenKEnd[q_last_next]),self.top_k,heads=self.num_heads,coverage=4 if self.qsa_weights==2 or self.num_heads==32 else 8,dsv4=self.dsv4))//128
                     has_work=next_q_block_idx<num_q_blocks
             tmem.relinquish_alloc_permit()
+            # Every math warp has issued and waited for its last tcgen05.ld before math warp 0 frees the
+            # columns (the per-slot barriers 10+slot span one warpgroup only; id 3 belongs to the TMA warps).
+            subset_barrier(barrier_id=4,number_of_threads=self.num_math_threads)
             tmem.free(tmem_ptr)
 
         else:
