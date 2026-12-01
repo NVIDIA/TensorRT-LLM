@@ -327,7 +327,9 @@ def test_fused_router_quant_fail_closed_fallback(monkeypatch):
     )
     for g, w in zip(got_tbl[:4], want_tbl[:4]):
         torch.testing.assert_close(g, w, atol=0, rtol=0)
-    assert got_tbl[4] is not None and got_tbl[4].shape == want_tbl[4].shape
+    assert (
+        got_tbl[4] is not None and want_tbl[4] is not None and got_tbl[4].shape == want_tbl[4].shape
+    )
 
     # 3. Non-SM103 GPU falls back Fail-Closed even at M >= FUSED_ROUTER_MIN_ROWS.
     x_lg, weight_lg, bias_lg, gs_lg = _make_inputs(frq.FUSED_ROUTER_MIN_ROWS, seed=11)
