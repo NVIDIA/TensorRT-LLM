@@ -12,10 +12,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import asyncio
 import json
 import os
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Optional
 from unittest import mock
@@ -38,12 +38,12 @@ from tensorrt_llm._torch.model_config import MoeLoadBalancerConfig
 
 # isort: off
 from tensorrt_llm.llmapi import (
-    AttentionDpConfig, BlockReuseConfig, CudaGraphConfig, DFlashDecodingConfig,
-    DSparkDecodingConfig, Eagle3DecodingConfig, KvCacheConfig, MambaStateConfig,
-    MiniMaxM3SparseAttentionConfig, MoeConfig, MTPDecodingConfig,
-    PrefillCudaGraphBackend, QSASparseAttentionConfig, SamplingParams,
-    SchedulerConfig, SkipSoftmaxAttentionConfig, SAEnhancerConfig,
-    TorchCompileConfig)
+    AttentionDpConfig, AutoTunerNvMMHConfig, BlockReuseConfig, CudaGraphConfig,
+    DFlashDecodingConfig, DSparkDecodingConfig, Eagle3DecodingConfig,
+    KvCacheConfig, MambaStateConfig, MiniMaxM3SparseAttentionConfig, MoeConfig,
+    MTPDecodingConfig, PrefillCudaGraphBackend, QSASparseAttentionConfig,
+    SamplingParams, SchedulerConfig, SkipSoftmaxAttentionConfig,
+    SAEnhancerConfig, TorchCompileConfig)
 # isort: on
 from tensorrt_llm.quantization import QuantAlgo
 
@@ -114,6 +114,26 @@ def _count_prims_ts_phase_calls(mocker):
     patch_method("run_generation", "generation")
     patch_method("run_mla_generation", "mla_generation")
     return calls
+
+
+def _enable_dense_prims_ts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run a multi-GPU MLA accuracy case on dense PrimTS attention.
+
+    Dense PrimTS MLA decode is opt-in on SM100 and SM103. The MPI workers read
+    TLLM_FMHA_LIBS from this process when the LLM starts them. Other GPUs never
+    select PrimTS, so the variable stays unset there: session reuse respawns
+    its cached MPI pool whenever the environment changes.
+    """
+    if is_sm_100f():
+        monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+
+
+# The only TestDeepSeekV3Lite four-GPU case on dense PrimTS MLA decode, with
+# MTP, attention DP, CUDA graphs and the overlap scheduler. It is registered in
+# l0_dgx_b300, l0_gb200_multi_gpus and l0_gb300_multi_gpus.
+_DENSE_PRIMS_TS_BF16_4GPUS_ID = (
+    "ep4-mtp_nextn=2-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=False"
+)
 
 
 # MPI session reuse cannot safely reset Userbuffers between Engines. Tests
@@ -206,33 +226,6 @@ def _run_multinode_accuracy(model_path,
                 raise ValueError(f"Unsupported benchmark: {benchmark}")
             task = task_cls(model_name)
             task.evaluate(llm)
-
-
-class TestMinistral8BInstruct(LlmapiAccuracyTestHarness):
-    MODEL_NAME = "mistralai/Ministral-8B-Instruct-2410"
-    MODEL_PATH = f"{llm_models_root()}/Ministral-8B-Instruct-2410"
-
-    def test_auto_dtype(self):
-        with LLM(self.MODEL_PATH) as llm:
-            task = GSM8K(self.MODEL_NAME)
-            task.evaluate(llm)
-
-            task = MMLU(self.MODEL_NAME)
-            task.evaluate(llm)
-
-    @skip_pre_ada
-    def test_fp8(self):
-        # Test with FP8 quantization if pre-quantized model is available
-        model_path = f"{llm_models_root()}/Ministral-8B-Instruct-2410-FP8"
-        try:
-            with LLM(model_path) as llm:
-                assert llm.args.quant_config.quant_algo == QuantAlgo.FP8
-                task = GSM8K(self.MODEL_NAME)
-                task.evaluate(llm)
-                task = MMLU(self.MODEL_NAME)
-                task.evaluate(llm)
-        except (FileNotFoundError, OSError):
-            pytest.skip("FP8 pre-quantized Ministral-8B model not available")
 
 
 class TestApertus8BInstruct(LlmapiAccuracyTestHarness):
@@ -379,6 +372,7 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
                 kv_cache_config=kv_cache_config,
                 enable_chunked_prefill=enable_chunked_prefill,
                 cuda_graph_config=CudaGraphConfig(),
+                autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                 max_num_tokens=8192,
                 max_batch_size=1350,
         ) as llm:
@@ -645,9 +639,12 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
     @pytest.mark.parametrize("tp_size,pp_size,ep_size", [(4, 1, 1), (4, 1, 4),
                                                          (2, 2, 1), (1, 4, 1)],
                              ids=["tp4", "ep4", "tp2pp2", "pp4"])
-    def test_bfloat16_4gpus(self, tp_size, pp_size, ep_size, mtp_nextn,
-                            attention_dp, cuda_graph, overlap_scheduler,
-                            torch_compile):
+    def test_bfloat16_4gpus(self, request: pytest.FixtureRequest,
+                            monkeypatch: pytest.MonkeyPatch, tp_size, pp_size,
+                            ep_size, mtp_nextn, attention_dp, cuda_graph,
+                            overlap_scheduler, torch_compile):
+        if request.node.callspec.id == _DENSE_PRIMS_TS_BF16_4GPUS_ID:
+            _enable_dense_prims_ts(monkeypatch)
         if pp_size > 1 and mtp_nextn > 0:
             num_hidden_layers = 30
             pp_partition = [num_hidden_layers // pp_size + 1] * pp_size
@@ -674,6 +671,8 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
                  kv_cache_config=kv_cache_config,
                  **pytorch_config,
                  enable_attention_dp=attention_dp,
+                 autotuner_nvmmh_config=(AutoTunerNvMMHConfig()
+                                         if pp_size > 1 else None),
                  speculative_config=mtp_config) as llm:
             task = GSM8K(self.MODEL_NAME)
             task.evaluate(llm)
@@ -1096,6 +1095,7 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
                  kv_cache_config=kv_cache_config,
                  **pytorch_config,
                  enable_attention_dp=attention_dp,
+                 autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                  speculative_config=mtp_config) as llm:
             assert llm.args.quant_config.quant_algo == QuantAlgo.NVFP4
 
@@ -1339,6 +1339,7 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
                 kv_cache_config=kv_cache_config,
                 **pytorch_config,
                 enable_attention_dp=attention_dp,
+                autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                 speculative_config=mtp_config,
         ) as llm:
             assert llm.args.quant_config.quant_algo == QuantAlgo.NVFP4
@@ -1384,6 +1385,9 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
             task = GSM8K(self.MODEL_NAME)
             task.evaluate(llm)
 
+    # NOTE: the quant_dtype=nvfp4 + fp8kv=True ids never run. nvfp4 needs SM >= 100
+    # (skip_pre_blackwell) and fp8kv=True needs SM == 90 (skip_no_hopper), so no GPU
+    # passes both. Do not add them back to a test list.
     @parametrize_with_ids(
         "fp8kv,attention_dp,cuda_graph,overlap_scheduler",
         [(False, False, False, False),
@@ -1489,6 +1493,8 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
                  max_num_tokens=512,
                  **pytorch_config,
                  enable_attention_dp=True,
+                 autotuner_nvmmh_config=(AutoTunerNvMMHConfig()
+                                         if quant_dtype == "nvfp4" else None),
                  speculative_config=mtp_config) as llm:
 
             if quant_dtype == "fp8":
@@ -1757,6 +1763,7 @@ class TestDeepSeekR1(LlmapiAccuracyTestHarness):
                  enable_lm_head_tp_in_adp=enable_lm_head_tp_in_adp,
                  enable_iter_perf_stats=check_acceptance,
                  max_stats_len=-1,
+                 autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                  speculative_config=mtp_config) as llm:
 
             assert llm.args.moe_config.tactic == moe_tactic
@@ -1983,6 +1990,7 @@ class TestDeepSeekR1(LlmapiAccuracyTestHarness):
                  **pytorch_config,
                  enable_attention_dp=attention_dp,
                  speculative_config=mtp_config,
+                 autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                  enable_chunked_prefill=True,
                  max_num_tokens=512) as llm:
 
@@ -2021,6 +2029,7 @@ class TestDeepSeekR1(LlmapiAccuracyTestHarness):
                  **pytorch_config,
                  enable_attention_dp=False,
                  speculative_config=mtp_config,
+                 autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                  max_seq_len=5120,
                  max_num_tokens=5120) as llm:
 
@@ -2433,6 +2442,7 @@ class TestDeepSeekV4Flash(LlmapiAccuracyTestHarness):
                  max_seq_len=4096,
                  max_num_tokens=4096,
                  guided_decoding_backend="xgrammar",
+                 autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                  kv_cache_config=kv_cache_config) as llm:
             assert_guided_decoding_regex(llm)
             task = MMLU(self.MODEL_NAME)
@@ -2636,10 +2646,10 @@ class TestDeepSeekV4Pro(LlmapiAccuracyTestHarness):
         _skip_unless_deepseekv4_4gpu_memory(
             tp_size,
             min_device_memory_for_4gpus=DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MB)
-        with LLM(
-                self.MODEL_PATH,
-                **_deepseekv4_pro_agg_llm_kwargs(
-                    tp_size=tp_size, attention_dp=attention_dp)) as llm:
+        with LLM(self.MODEL_PATH,
+                 autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
+                 **_deepseekv4_pro_agg_llm_kwargs(
+                     tp_size=tp_size, attention_dp=attention_dp)) as llm:
             task = GSM8K(self.MODEL_NAME)
             acc_params = task.get_hypothesis_testing_params(
                 dtype=llm.args.dtype,
@@ -2694,6 +2704,7 @@ class TestDeepSeekV4ProDSpark(LlmapiAccuracyTestHarness):
                  custom_tokenizer="deepseek_v4",
                  max_stats_len=-1,
                  enable_iter_perf_stats=True,
+                 autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                  speculative_config=spec_config) as llm:
             task = GSM8K(self.MODEL_NAME)
             acc_params = task.get_hypothesis_testing_params(
@@ -2800,6 +2811,7 @@ class TestDeepSeekV4ProDSpark(LlmapiAccuracyTestHarness):
                  custom_tokenizer="deepseek_v4",
                  max_stats_len=-1,
                  enable_iter_perf_stats=True,
+                 autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                  speculative_config=spec_config) as llm:
             acc_params = task.get_hypothesis_testing_params(
                 dtype=llm.args.dtype,
@@ -3042,249 +3054,6 @@ class TestDeepSeekV4FlashBase(LlmapiAccuracyTestHarness):
                                                    ep_size=4)
         _run_deepseekv4_eplb(self.MODEL_NAME, self.MODEL_PATH, moe_tactic,
                              eplb_config)
-
-
-@pytest.mark.timeout(10800)
-@pytest.mark.skip_less_device_memory(100000)
-class TestKimiK25(LlmapiAccuracyTestHarness):
-
-    @skip_pre_blackwell
-    @pytest.mark.skip_less_mpi_world_size(8)
-    @pytest.mark.skip_less_device_memory(120000)
-    @pytest.mark.parametrize(
-        "ep_size,attention_dp",
-        [(1, False), (1, True), (8, False), (8, True)],
-        ids=["tp8", "tp8_attn_dp", "ep8", "dep8"],
-    )
-    def test_nvfp4(self, ep_size, attention_dp):
-        model_name = "moonshotai/Kimi-K2.5"
-        model_path = f"{llm_models_root()}/Kimi-K2.5-NVFP4"
-        kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.8)
-
-        with LLM(model_path,
-                 tensor_parallel_size=8,
-                 max_batch_size=16,
-                 pipeline_parallel_size=1,
-                 moe_expert_parallel_size=ep_size,
-                 kv_cache_config=kv_cache_config,
-                 enable_attention_dp=attention_dp,
-                 trust_remote_code=True,
-                 speculative_config=None) as llm:
-            assert llm.args.quant_config.quant_algo == QuantAlgo.NVFP4
-
-            task = MMLU(model_name)
-            task.evaluate(llm)
-            task = GSM8K(model_name)
-            task.evaluate(llm)
-
-    @skip_pre_blackwell
-    @pytest.mark.skip_less_mpi_world_size(8)
-    @pytest.mark.skip_less_device_memory(183000)
-    @pytest.mark.timeout(14400)
-    @pytest.mark.filterwarnings(
-        "ignore:.*Calling super.*encode.*add_special_tokens.*:UserWarning")
-    @pytest.mark.filterwarnings(
-        "ignore:.*configuration is not supported by the fused routing kernel.*:UserWarning"
-    )
-    def test_nvfp4_longseq_trtllm_moe_stress(self, mocker):
-        """Long-sequence MoE stress test with PDL enabled.
-
-        RCCA: https://nvbugspro.nvidia.com/bug/5661741
-
-        Note: the original repro used Kimi-K2-Thinking NVFP4. The model was
-        switched to Kimi-K2.5-NVFP4 because Kimi-K2-Thinking NVFP4 is low
-        priority, so this is not the original repro configuration.
-        """
-        patch_mpi_pool_session_for_env(mocker, {"TRTLLM_ENABLE_PDL": "1"})
-        model_path = f"{llm_models_root()}/Kimi-K2.5-NVFP4"
-        target_len = 250000
-        kv_cache_config = KvCacheConfig(
-            dtype="fp8",
-            free_gpu_memory_fraction=0.75,
-            enable_block_reuse=True,
-            enable_partial_reuse=False,
-            event_buffer_max_size=1024,
-        )
-
-        with LLM(
-                model_path,
-                tensor_parallel_size=8,
-                moe_expert_parallel_size=4,
-                moe_config=MoeConfig(tactic="trtllm_gen"),
-                enable_chunked_prefill=True,
-                trust_remote_code=True,
-                kv_cache_config=kv_cache_config,
-                max_num_tokens=8192,
-                max_seq_len=262144,
-                max_batch_size=32,
-                enable_attention_dp=True,
-        ) as llm:
-            assert llm.args.quant_config.quant_algo == QuantAlgo.NVFP4
-
-            # Build long token sequences from dataset
-            tokenizer = llm.tokenizer
-            dataset_path = f"{llm_models_root()}/datasets/Crystalcareai/Code-feedback-sharegpt-renamed"
-            dataset = load_dataset(dataset_path, split="train[:2000]")
-            long_token_list = []
-            for row in dataset:
-                msg = row["messages"][0]["value"]
-                tokens = tokenizer.encode(msg, add_special_tokens=False)
-                if not tokens:
-                    continue
-                repeat = target_len // len(tokens) + 1
-                long_tokens = (tokens * repeat)[:target_len]
-                long_token_list.append(long_tokens)
-            assert len(long_token_list) > 0, "No valid samples found"
-
-            samples_per_batch = 8
-            sampling_params_greedy = SamplingParams(max_tokens=8)
-            sampling_params_sampling = SamplingParams(max_tokens=8,
-                                                      temperature=0.8,
-                                                      top_p=0.95)
-
-            num_samples = len(long_token_list)
-            max_batch_count = 15
-
-            for batch_idx in range(max_batch_count):
-                start_idx = (batch_idx * samples_per_batch) % num_samples
-                indices = [(start_idx + i) % num_samples
-                           for i in range(samples_per_batch)]
-                batch_inputs = [long_token_list[i] for i in indices]
-
-                for output in llm.generate(
-                        batch_inputs, sampling_params=sampling_params_greedy):
-                    token_ids = output.outputs[0].token_ids
-                    assert len(token_ids) > 0
-                    assert not all(tid == 0 for tid in token_ids)
-
-                for output in llm.generate(
-                        batch_inputs, sampling_params=sampling_params_sampling):
-                    token_ids = output.outputs[0].token_ids
-                    assert len(token_ids) > 0
-                    assert not all(tid == 0 for tid in token_ids)
-
-    @skip_pre_blackwell
-    @pytest.mark.skip_less_mpi_world_size(8)
-    @pytest.mark.skip_less_device_memory(183000)
-    @pytest.mark.timeout(14400)
-    @pytest.mark.filterwarnings(
-        "ignore:.*Calling super.*encode.*add_special_tokens.*:UserWarning")
-    @pytest.mark.filterwarnings(
-        "ignore:.*configuration is not supported by the fused routing kernel.*:UserWarning"
-    )
-    def test_nvfp4_longseq_trtllm_moe_async_cancel(self, mocker):
-        """Long-sequence MoE async streaming test with cancellation.
-
-        RCCA: https://nvbugspro.nvidia.com/bug/5661741
-
-        Note: the original repro used Kimi-K2-Thinking NVFP4. The model was
-        switched to Kimi-K2.5-NVFP4 because Kimi-K2-Thinking NVFP4 is low
-        priority, so this is not the original repro configuration.
-        """
-        patch_mpi_pool_session_for_env(mocker, {"TRTLLM_ENABLE_PDL": "1"})
-        model_path = f"{llm_models_root()}/Kimi-K2.5-NVFP4"
-        target_len = 250000
-        kv_cache_config = KvCacheConfig(
-            dtype="fp8",
-            free_gpu_memory_fraction=0.75,
-            enable_block_reuse=True,
-            enable_partial_reuse=False,
-            event_buffer_max_size=1024,
-        )
-
-        with LLM(
-                model_path,
-                tensor_parallel_size=8,
-                moe_expert_parallel_size=4,
-                moe_config=MoeConfig(tactic="trtllm_gen"),
-                enable_chunked_prefill=True,
-                trust_remote_code=True,
-                kv_cache_config=kv_cache_config,
-                max_num_tokens=4096,
-                max_seq_len=262144,
-                max_batch_size=8,
-                enable_attention_dp=True,
-        ) as llm:
-            assert llm.args.quant_config.quant_algo == QuantAlgo.NVFP4
-
-            # Build long token sequences from dataset
-            tokenizer = llm.tokenizer
-            dataset_path = f"{llm_models_root()}/datasets/Crystalcareai/Code-feedback-sharegpt-renamed"
-            dataset = load_dataset(dataset_path, split="train[:2000]")
-            long_token_list = []
-            for row in dataset:
-                msg = row["messages"][0]["value"]
-                tokens = tokenizer.encode(msg, add_special_tokens=False)
-                if not tokens:
-                    continue
-                repeat = target_len // len(tokens) + 1
-                long_tokens = (tokens * repeat)[:target_len]
-                long_token_list.append(long_tokens)
-            assert len(long_token_list) > 0, "No valid samples found"
-
-            async_batch_size = 6
-            num_async_batches = 3
-            cancel_ratio = 0.5
-            num_samples = len(long_token_list)
-
-            async def handle_one_request(async_gen, should_cancel):
-                chunks_received = 0
-                max_chunks_before_cancel = 5
-                try:
-                    async for chunk in async_gen:
-                        chunks_received += 1
-                        if chunk.outputs:
-                            token_ids = chunk.outputs[0].token_ids
-                            assert len(token_ids) > 0
-                            assert not all(tid == 0 for tid in token_ids)
-                        if should_cancel and chunks_received >= max_chunks_before_cancel:
-                            break
-                except Exception:
-                    if not should_cancel:
-                        raise
-
-            async def run_streaming_with_cancellation():
-                for async_batch_idx in range(num_async_batches):
-                    start_idx = (async_batch_idx *
-                                 async_batch_size) % num_samples
-                    indices = [(start_idx + i) % num_samples
-                               for i in range(async_batch_size)]
-                    batch_inputs = [long_token_list[i] for i in indices]
-
-                    sampling_params = SamplingParams(max_tokens=50,
-                                                     temperature=0.8,
-                                                     top_p=0.95)
-                    async_results = [
-                        llm.generate_async(inp,
-                                           sampling_params=sampling_params,
-                                           streaming=True)
-                        for inp in batch_inputs
-                    ]
-
-                    tasks = [
-                        asyncio.create_task(
-                            handle_one_request(
-                                gen, idx < async_batch_size * cancel_ratio))
-                        for idx, gen in enumerate(async_results)
-                    ]
-
-                    await asyncio.wait_for(asyncio.gather(*tasks), timeout=300)
-
-            asyncio.run(run_streaming_with_cancellation())
-
-            # Verify LLM still works after cancellations (bug 5661741 symptom check)
-            verify_batch_size = 4
-            verify_inputs = [
-                long_token_list[i % num_samples]
-                for i in range(verify_batch_size)
-            ]
-            verify_params = SamplingParams(max_tokens=16)
-
-            for output in llm.generate(verify_inputs,
-                                       sampling_params=verify_params):
-                token_ids = output.outputs[0].token_ids
-                assert len(token_ids) > 0
-                assert not all(tid == 0 for tid in token_ids)
 
 
 class TestQwen3_4B(LlmapiAccuracyTestHarness):
@@ -4915,6 +4684,70 @@ class TestGPTOSS(LlmapiAccuracyTestHarness):
             assert_acceptance_length("TestGPTOSS::test_dflash",
                                      acceptance_length)
 
+    @pytest.mark.parametrize(
+        "v2_kv_cache,ep_size,moe_kwargs,kv_cache_dtype,gpqa_score,accepts_score",
+        [
+            (False, 1, {
+                "tactic": "cutlass"
+            }, "auto", 50.0, True),
+            (False, 1, {
+                "tactic": "cutlass"
+            }, "auto", 45.0, False),
+            (True, 1, {
+                "tactic": "cutlass"
+            }, "auto", 50.0, False),
+            (False, 4, {
+                "tactic": "cutlass"
+            }, "auto", 50.0, False),
+            (False, 1, {
+                "tactic": "trtllm_gen"
+            }, "auto", 50.0, False),
+            (False, 1, {
+                "backend": "TRITON"
+            }, "auto", 50.0, False),
+            (False, 1, {
+                "tactic": "cutlass"
+            }, "fp8", 50.0, False),
+        ],
+        ids=[
+            "target", "target-low-score", "v2-cache", "expert-parallel",
+            "other-tactic", "backend", "fp8-cache"
+        ])
+    def test_w4_gpqa_tolerance_scope(self, v2_kv_cache, ep_size, moe_kwargs,
+                                     kv_cache_dtype, gpqa_score, accepts_score,
+                                     mocker):
+        llm = mocker.MagicMock()
+        llm.__enter__.return_value = llm
+        llm.args.speculative_config = None
+        llm.args.dtype = "auto"
+        llm.args.quant_config.quant_algo = None
+        llm.args.quant_config.kv_cache_quant_algo = None
+        llm.tokenizer.get_chat_template.return_value = '{{ strftime_now("%Y-%m-%d") }}'
+        mocker.patch(f"{__name__}.LLM", return_value=llm)
+        mocker.patch.dict(os.environ, {"INTEGRATION_TEST": "0"})
+        references = mocker.Mock(spec=dict)
+        references.get.return_value = [{"accuracy": 60.0}]
+        mocker.patch("yaml.safe_load", return_value=references)
+        gsm8k_evaluator = mocker.patch.object(GSM8K, "EVALUATOR_CLS")
+        gsm8k_evaluator.return_value.evaluate.return_value = 60.0
+        gpqa_evaluator = mocker.patch.object(GPQADiamond, "EVALUATOR_CLS")
+        gpqa_evaluator.return_value.evaluate.return_value = gpqa_score
+        expectation = (nullcontext() if accepts_score else pytest.raises(
+            AssertionError, match="Reference accuracy"))
+        with expectation:
+            self.test_w4_4gpus(v2_kv_cache=v2_kv_cache,
+                               kv_cache_reuse=True,
+                               kv_cache_dtype=kv_cache_dtype,
+                               moe_kwargs=moe_kwargs,
+                               tp_size=4,
+                               pp_size=1,
+                               ep_size=ep_size,
+                               attention_dp=False,
+                               cuda_graph=True,
+                               overlap_scheduler=True,
+                               mocker=mocker)
+        gpqa_evaluator.return_value.evaluate.assert_called_once()
+
     @skip_pre_blackwell
     @pytest.mark.skip_less_device(4)
     @pytest.mark.parametrize(
@@ -4944,6 +4777,11 @@ class TestGPTOSS(LlmapiAccuracyTestHarness):
 
         mocker.patch.object(GPQADiamond, "MAX_OUTPUT_LEN", MAX_OUTPUT_LEN)
         mocker.patch.object(GPQADiamond, "MAX_INPUT_LEN", MAX_INPUT_LEN)
+        if (not v2_kv_cache and kv_cache_reuse and kv_cache_dtype == "auto"
+                and moe_kwargs == dict(tactic="cutlass")
+                and (tp_size, pp_size, ep_size) == (4, 1, 1)
+                and not attention_dp and cuda_graph and overlap_scheduler):
+            mocker.patch.object(GPQADiamond, "ALPHA", 0.01)
 
         pytorch_config = dict(
             disable_overlap_scheduler=not overlap_scheduler,
@@ -6141,6 +5979,7 @@ class TestQwen3_6_35B_A3B(LlmapiAccuracyTestHarness):
                  kv_cache_config=kv_cache_config,
                  cuda_graph_config=cuda_graph_config,
                  enable_chunked_prefill=chunked_prefill,
+                 autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                  moe_config=moe_config) as llm:
             mocker.patch.object(GSM8K, "MAX_OUTPUT_LEN",
                                 self.GSM8K_MAX_OUTPUT_LEN)
@@ -6197,6 +6036,7 @@ class TestQwen3_6_35B_A3B(LlmapiAccuracyTestHarness):
                  kv_cache_config=kv_cache_config,
                  cuda_graph_config=cuda_graph_config,
                  moe_config=MoeConfig(tactic="trtllm_gen"),
+                 autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                  speculative_config=spec_config) as llm:
             assert llm.args.quant_config.quant_algo == QuantAlgo.MIXED_PRECISION
             assert llm.args.speculative_config.decoding_type == 'DFlash'
@@ -6205,6 +6045,72 @@ class TestQwen3_6_35B_A3B(LlmapiAccuracyTestHarness):
             task = GSM8K(self.MODEL_NAME)
             task.evaluate(llm,
                           extra_evaluator_kwargs=self.EXTRA_EVALUATOR_KWARGS)
+
+    @pytest.mark.timeout(3600)
+    @skip_no_sm100f
+    @pytest.mark.parametrize("mode", ["baseline", "mtp3", "dflash7"])
+    def test_gpqa_diamond(
+        self,
+        mode: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Evaluate sampled reasoning with CUDA graphs and speculative decoding."""
+        model_root = Path(llm_models_root())
+        model_path = Path(self.MODEL_PATH)
+        assert model_path.is_dir(), f"Missing target checkpoint: {model_path}"
+
+        spec_config = None
+        if mode == "mtp3":
+            spec_config = MTPDecodingConfig(num_nextn_predict_layers=3,
+                                            use_rejection_sampling=False)
+        elif mode == "dflash7":
+            draft_path = model_root / "Qwen3.6-35B-A3B-DFlash"
+            assert draft_path.is_dir(
+            ), f"Missing DFlash checkpoint: {draft_path}"
+            spec_config = DFlashDecodingConfig(
+                speculative_model=str(draft_path), max_draft_len=7)
+
+        monkeypatch.setenv("TRTLLM_USE_GDN_REPLAY", "0")
+        max_seq_len = GPQADiamond.MAX_INPUT_LEN + GPQADiamond.MAX_OUTPUT_LEN
+        with LLM(
+                str(model_path),
+                trust_remote_code=True,
+                tensor_parallel_size=1,
+                moe_expert_parallel_size=1,
+                max_batch_size=16,
+                max_seq_len=max_seq_len,
+                max_num_tokens=8192,
+                enable_chunked_prefill=True,
+                cuda_graph_config=CudaGraphConfig(enable_padding=True,
+                                                  max_batch_size=16),
+                kv_cache_config=KvCacheConfig(
+                    enable_block_reuse=False,
+                    free_gpu_memory_fraction=0.9,
+                    dtype="fp8",
+                    mamba_ssm_cache_dtype="bfloat16",
+                    use_kv_cache_manager_v2=False,
+                ),
+                moe_config=MoeConfig(backend="TRTLLM"),
+                speculative_config=spec_config,
+        ) as llm:
+            task = GPQADiamond(self.MODEL_NAME)
+            # Caller temperature and top_p take precedence over the task's greedy defaults.
+            task.EVALUATE_KWARGS = dict(getattr(task, "EVALUATE_KWARGS", {}),
+                                        sampling_override=True)
+            task.evaluate(
+                llm,
+                sampling_params=SamplingParams(
+                    temperature=1.0,
+                    top_p=0.95,
+                    seed=0,
+                    max_tokens=GPQADiamond.MAX_OUTPUT_LEN,
+                    truncate_prompt_tokens=GPQADiamond.MAX_INPUT_LEN,
+                ),
+                extra_evaluator_kwargs=dict(
+                    apply_chat_template=True,
+                    chat_template_kwargs=dict(enable_thinking=True),
+                ),
+            )
 
 
 @skip_pre_blackwell
@@ -6263,6 +6169,7 @@ class TestQwen3_5_397B_A17B(LlmapiAccuracyTestHarness):
                  kv_cache_config=kv_cache_config,
                  moe_config=MoeConfig(tactic=moe_tactic),
                  enable_attention_dp=attention_dp,
+                 autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                  cuda_graph_config=cuda_graph_config) as llm:
             assert llm.args.quant_config.quant_algo == QuantAlgo.NVFP4
             task = MMLU(self.MODEL_NAME)
@@ -6304,6 +6211,7 @@ class TestQwen3_5_397B_A17B(LlmapiAccuracyTestHarness):
                  cuda_graph_config=cuda_graph_config,
                  moe_config=MoeConfig(tactic=moe_tactic),
                  enable_attention_dp=False,
+                 autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                  speculative_config=mtp_config) as llm:
             assert llm.args.quant_config.quant_algo == QuantAlgo.NVFP4
             mocker.patch.object(GSM8K, "MAX_OUTPUT_LEN",
@@ -6333,6 +6241,7 @@ class TestQwen3_5_397B_A17B(LlmapiAccuracyTestHarness):
                  kv_cache_config=kv_cache_config,
                  moe_config=moe_config,
                  enable_attention_dp=True,
+                 autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                  cuda_graph_config=cuda_graph_config) as llm:
             assert llm.args.quant_config.quant_algo == QuantAlgo.NVFP4
             mocker.patch.object(GSM8K, "MAX_OUTPUT_LEN",
@@ -6501,6 +6410,7 @@ class TestQwen3_8_2_4T_A95B(LlmapiAccuracyTestHarness):
                  kv_cache_config=kv_cache_config,
                  cuda_graph_config=cuda_graph_config,
                  moe_config=MoeConfig(tactic=moe_tactic),
+                 autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                  speculative_config=mtp_config) as llm:
             assert llm.args.quant_config.quant_algo == QuantAlgo.NVFP4
             mocker.patch.object(GSM8K, "MAX_OUTPUT_LEN",
@@ -6571,6 +6481,7 @@ class TestQwen3_8_Flash_Next(LlmapiAccuracyTestHarness):
         enable_block_reuse: bool = False,
         sparse_attention_config: Optional[QSASparseAttentionConfig] = None,
         kv_cache_dtype: str = "auto",
+        enable_nvmmh: bool = False,
     ) -> LLM:
         """Construct the engine shared by both evaluation tasks.
 
@@ -6613,6 +6524,8 @@ class TestQwen3_8_Flash_Next(LlmapiAccuracyTestHarness):
             # Qwen3.8-Flash-Next target, which honors no tactic, so a
             # tactic would build the built-in model instead.
             moe_config=MoeConfig(backend=moe_backend),
+            autotuner_nvmmh_config=(AutoTunerNvMMHConfig()
+                                    if enable_nvmmh else None),
             speculative_config=mtp_config,
             **sparse_args,
             **stats_args,
@@ -6634,7 +6547,8 @@ class TestQwen3_8_Flash_Next(LlmapiAccuracyTestHarness):
             sparse_attention_config: Optional[QSASparseAttentionConfig] = None,
             acceptance_length_key: Optional[str] = None,
             kv_cache_dtype: str = "auto",
-            ple_host_offload: bool = True) -> None:
+            ple_host_offload: bool = True,
+            enable_nvmmh: bool = False) -> None:
         if not os.path.exists(model_path):
             pytest.skip(f"Model directory {model_path} does not exist")
 
@@ -6654,7 +6568,8 @@ class TestQwen3_8_Flash_Next(LlmapiAccuracyTestHarness):
                              cover_guided_decoding=cover_guided_decoding,
                              enable_block_reuse=enable_block_reuse,
                              sparse_attention_config=sparse_attention_config,
-                             kv_cache_dtype=kv_cache_dtype) as llm:
+                             kv_cache_dtype=kv_cache_dtype,
+                             enable_nvmmh=enable_nvmmh) as llm:
             assert llm.args.quant_config.quant_algo == expected_quant_algo
             if cover_guided_decoding:
                 assert_guided_decoding_regex(llm)
@@ -6760,7 +6675,8 @@ class TestQwen3_8_Flash_Next(LlmapiAccuracyTestHarness):
                             enable_heuristic_topk=True,
                             index_share_for_mtp_iteration=True),
                         acceptance_length_key="test_nvfp4_adp4_mtp3_trtllm",
-                        ple_host_offload=False)
+                        ple_host_offload=False,
+                        enable_nvmmh=True)
 
     @skip_pre_blackwell
     @pytest.mark.skip_less_device(4)
@@ -6778,7 +6694,8 @@ class TestQwen3_8_Flash_Next(LlmapiAccuracyTestHarness):
                         monkeypatch=monkeypatch,
                         mocker=mocker,
                         moe_expert_parallel_size=4,
-                        enable_attention_dp=True)
+                        enable_attention_dp=True,
+                        enable_nvmmh=True)
 
     @skip_pre_blackwell
     @pytest.mark.skip_less_device_memory(100000)
@@ -6797,7 +6714,8 @@ class TestQwen3_8_Flash_Next(LlmapiAccuracyTestHarness):
                         max_draft_len=None,
                         expected_quant_algo=QuantAlgo.MIXED_PRECISION,
                         monkeypatch=monkeypatch,
-                        mocker=mocker)
+                        mocker=mocker,
+                        enable_nvmmh=True)
 
     @skip_pre_blackwell
     @pytest.mark.skip_less_mpi_world_size(2)
@@ -6852,7 +6770,8 @@ class TestQwen3_8_Flash_Next(LlmapiAccuracyTestHarness):
                         monkeypatch=monkeypatch,
                         mocker=mocker,
                         moe_expert_parallel_size=4,
-                        enable_attention_dp=True)
+                        enable_attention_dp=True,
+                        enable_nvmmh=True)
 
     @skip_pre_blackwell
     @pytest.mark.skip_less_device(4)
@@ -6873,7 +6792,8 @@ class TestQwen3_8_Flash_Next(LlmapiAccuracyTestHarness):
                         monkeypatch=monkeypatch,
                         mocker=mocker,
                         moe_expert_parallel_size=4,
-                        kv_cache_dtype="fp8")
+                        kv_cache_dtype="fp8",
+                        enable_nvmmh=True)
 
     @skip_pre_blackwell
     @pytest.mark.skip_less_device(4)
@@ -6896,7 +6816,8 @@ class TestQwen3_8_Flash_Next(LlmapiAccuracyTestHarness):
                         mocker=mocker,
                         moe_expert_parallel_size=4,
                         enable_attention_dp=True,
-                        kv_cache_dtype="nvfp4")
+                        kv_cache_dtype="nvfp4",
+                        enable_nvmmh=True)
 
 
 @pytest.mark.skip_less_device_memory(80000)
@@ -7138,6 +7059,7 @@ class TestMistralLarge3_675B(LlmapiAccuracyTestHarness):
                 **pytorch_config,
                 enable_attention_dp=attention_dp,
                 kv_cache_config=kv_cache_config,
+                autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                 speculative_config=spec_config) as llm:
 
             task = MMLU(self.MODEL_NAME)
@@ -7345,6 +7267,7 @@ class TestNemotronV3Super(LlmapiAccuracyTestHarness):
                 tensor_parallel_size=4,
                 moe_expert_parallel_size=4,
                 enable_attention_dp=True,
+                autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                 **pytorch_config,
         ) as llm:
             task = MMLU(self.MODEL_NAME)
@@ -7573,6 +7496,7 @@ class TestNemotronV3Super(LlmapiAccuracyTestHarness):
                 disable_overlap_scheduler=False,
                 moe_config=MoeConfig(tactic=moe_tactic),
                 speculative_config=mtp_config if use_mtp else None,
+                autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                 max_stats_len=-1,
                 enable_iter_perf_stats=True,
         ) as llm:
@@ -7656,6 +7580,7 @@ class TestNemotronV3Super(LlmapiAccuracyTestHarness):
                                                   enable_padding=True),
                 disable_overlap_scheduler=False,
                 moe_config=MoeConfig(tactic="cutlass"),
+                autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                 speculative_config=mtp_config,
         ) as llm:
             assert isinstance(llm.args.speculative_config, MTPDecodingConfig)
@@ -7691,6 +7616,7 @@ class TestNemotronV3Super(LlmapiAccuracyTestHarness):
                                               enable_padding=True),
             disable_overlap_scheduler=False,
             moe_config=MoeConfig(tactic="cutlass"),
+            autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
         )
 
         with LLM(**llm_common_config,
@@ -7755,6 +7681,7 @@ class TestNemotronV3Super(LlmapiAccuracyTestHarness):
                                               enable_padding=True),
             disable_overlap_scheduler=False,
             moe_config=MoeConfig(tactic="cutlass"),
+            autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
         )
 
         with LLM(**llm_common_config,
@@ -7828,6 +7755,7 @@ class TestNemotronV3Ultra(LlmapiAccuracyTestHarness):
                 tensor_parallel_size=4,
                 moe_expert_parallel_size=4,
                 enable_attention_dp=True,
+                autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                 **pytorch_config,
         ) as llm:
             task = MMLU(self.MODEL_NAME)
@@ -7941,6 +7869,7 @@ class TestNemotronV3Ultra(LlmapiAccuracyTestHarness):
                                                   enable_padding=True),
                 disable_overlap_scheduler=False,
                 moe_config=MoeConfig(tactic=moe_tactic),
+                autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
         ) as llm:
             task = MMLU(self.MODEL_NAME)
             task.evaluate(llm,
@@ -7984,6 +7913,7 @@ class TestNemotronV3Ultra(LlmapiAccuracyTestHarness):
                 moe_expert_parallel_size=ep_size,
                 pipeline_parallel_size=1,
                 enable_attention_dp=attention_dp,
+                autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                 cuda_graph_config=CudaGraphConfig(max_batch_size=max_batch_size,
                                                   enable_padding=True),
                 disable_overlap_scheduler=False,

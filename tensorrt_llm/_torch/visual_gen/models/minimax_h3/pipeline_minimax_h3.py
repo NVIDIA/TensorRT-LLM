@@ -33,6 +33,7 @@ from diffusers.utils.torch_utils import randn_tensor
 from PIL import Image, ImageOps
 from transformers import Qwen2TokenizerFast, Qwen3VLForConditionalGeneration, Qwen3VLProcessor
 
+from tensorrt_llm._torch.visual_gen.attention.backends.utils import get_padding_support
 from tensorrt_llm._torch.visual_gen.checkpoints import WeightLoader
 from tensorrt_llm._torch.visual_gen.config import (
     DiffusionPipelineConfig,
@@ -244,17 +245,15 @@ class MiniMaxH3Pipeline(BasePipeline):
                     "cfg_size=1, ring_size=1, attn2d_size=(1, 1), and "
                     "tp_size * ulysses_size=world_size."
                 )
-            if vgm.ulysses_size > 1 and pipeline_config.attention.backend not in (
-                "VANILLA",
-                "FA4",
-                "TRTLLM",
-                "FLASHINFER",
-            ):
-                raise NotImplementedError(
-                    "MiniMax-H3 Ulysses requires VANILLA, FA4, TRTLLM, or FLASHINFER attention. "
-                    "Other attention backends do not support the required "
-                    "packed-row padding mask."
-                )
+            if vgm.ulysses_size > 1:
+                # Ulysses pads the packed sequence to a multiple of its size.
+                if not get_padding_support(pipeline_config.attention).supports_padding:
+                    raise NotImplementedError(
+                        "MiniMax-H3 Ulysses requires an attention backend that takes "
+                        "key_padding_mask or valid_seq_len for the padded packed rows, such "
+                        f"as VANILLA; the {pipeline_config.attention.backend} backend takes "
+                        "neither."
+                    )
         self._text_encoder_tp_group = None
         if (
             self._uses_tensor_parallel_text_encoder
@@ -1348,9 +1347,10 @@ class MiniMaxH3Pipeline(BasePipeline):
             )
         ]
         with self.offloader.context_if_requested("transformer"):
-            static_context = self.transformer.prepare_static_context(
-                prompt_embeds,
-                position_ids,
+            static_context = self.prepare_transformer_inputs(
+                "prepare_static_context",
+                encoder_hidden_states=prompt_embeds,
+                position_ids=position_ids,
             )
         condition_rows = layout.num_condition_video_rows
         condition_prefix = latents[:condition_rows][None]
@@ -1416,7 +1416,7 @@ class MiniMaxH3Pipeline(BasePipeline):
                 audio_indices=audio_indices,
                 text_indices=text_indices,
                 return_dict=False,
-                static_context=static_context,
+                static_context=self.resolve_transformer_inputs(static_context),
             )
             if _vsa_active:
                 with set_h3_vsa_context(vsa_metadata):
