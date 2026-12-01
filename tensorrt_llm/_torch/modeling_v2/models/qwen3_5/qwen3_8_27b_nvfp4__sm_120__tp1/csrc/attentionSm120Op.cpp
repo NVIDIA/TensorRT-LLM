@@ -198,6 +198,9 @@ void attention_sm120(Tensor const& qkv, Tensor& output, int64_t num_contexts, in
         "host_* tensors must be on the host");
     int64_t const numTokens = qkv.size(0);
     int64_t const numSeqs = host_context_lengths.size(0);
+    // FORCE_DETERMINISTIC / FORCE_ATTENTION_KERNEL_DETERMINISTIC, as the stock attention op honors them: no work split
+    // sized by the batch (single-block XQA decode, so no shared-prefix pass, and no last q-tile split in prefill).
+    bool const deterministic = tensorrt_llm::common::getEnvForceDeterministicAttention();
     int64_t const numGenerations = numSeqs - num_contexts;
     int64_t const numGenTokens = numTokens - num_ctx_tokens;
     TORCH_CHECK(num_contexts >= 0 && numGenerations >= 0 && num_ctx_tokens >= 0 && numGenTokens == numGenerations,
@@ -324,7 +327,7 @@ void attention_sm120(Tensor const& qkv, Tensor& output, int64_t num_contexts, in
         fmha.bmm1ScaleDevice = bmm1;
         fmha.bmm2ScaleDevice = bmm2;
         fmha.tileCounter = tileCounter;
-        fmha.splitWorkspace = base + ws.split;
+        fmha.splitWorkspace = deterministic ? nullptr : base + ws.split;
         fmha.skipLeadingQTiles = skip_leading_q_tiles;
         fmha.multiProcessorCount = sms;
         kernels::runContextFmhaSm120(fmha, stream);
@@ -380,9 +383,10 @@ void attention_sm120(Tensor const& qkv, Tensor& output, int64_t num_contexts, in
         x.kvCacheScale = kvScaleQuantOrig;
         x.semaphores = reinterpret_cast<uint32_t*>(semaphores.data_ptr<int32_t>());
         x.scratch = base + ws.xqaScratch;
-        x.multiBlock
-            = kernels::xqaSm120MultiBlockCount(static_cast<uint32_t>(batch), static_cast<uint32_t>(maxKv), sms);
-        x.sharedPrefixMinBatch = static_cast<uint32_t>(shared_prefix_min_batch);
+        x.multiBlock = deterministic
+            ? 1U
+            : kernels::xqaSm120MultiBlockCount(static_cast<uint32_t>(batch), static_cast<uint32_t>(maxKv), sms);
+        x.sharedPrefixMinBatch = deterministic ? 0U : static_cast<uint32_t>(shared_prefix_min_batch);
         x.multiProcessorCount = sms;
         x.enablePdl = tensorrt_llm::common::getEnvEnablePDL();
         kernels::xqaSm120Decode(x, stream);

@@ -17,9 +17,13 @@ as a catalog cell is:
 The cases are the ones the target runs: decode with the one-wave multi-block cap,
 decode batches of 8 with and without a shared prefix (the shared-prefix pass), fresh and
 chunked prefill contexts of 1 to 3 sequences (the last q-tile KV split), a mixed step,
-and the final layer's skipped leading q-tiles.
+and the final layer's skipped leading q-tiles. Under FORCE_DETERMINISTIC the op runs
+none of the batch-sized splits (`test_force_deterministic_turns_off_batch_sized_splits`).
 """
 
+import os
+import subprocess
+import sys
 import zlib
 
 import pytest
@@ -376,3 +380,94 @@ def test_attention_sm120(cell, monkeypatch) -> None:
         for rid in rids:
             env.check_cache(rid)
         env.check_unwritten_pool_zero()
+
+
+def _env(spec=_QWEN35) -> _PagedAttnEnv:
+    return _PagedAttnEnv(
+        num_heads=spec["num_heads"],
+        num_kv_heads=spec["num_kv_heads"],
+        head_dim=spec["head_size"],
+        tokens_per_block=spec["tokens_per_block"],
+        num_blocks=spec["num_blocks"],
+        max_batch=spec["max_num_requests"],
+        max_blocks_per_seq=spec["max_blocks_per_seq"],
+        pool_dtype=torch.float8_e4m3fn,
+        quant_mode=spec["quant_mode"],
+        kv_scaling_factor=spec["kv_scale"],
+    )
+
+
+def _decode_first_row(cached) -> torch.Tensor:
+    """One decode step over `len(cached)` sequences; the first sequence's history and
+    query are drawn from their own seeds, so they are the same at every batch size."""
+    env = _env()
+    rids = list(range(len(cached)))
+    for rid in rids:
+        env.add_request(rid, cached[rid] + 1)
+    torch.manual_seed(1)
+    _fill_history(env, rids[:1], [cached[0]])
+    if len(rids) > 1:
+        _fill_history(env, rids[1:], [cached[rid] for rid in rids[1:]])
+    torch.manual_seed(2)
+    qkv = env.random_qkv(1)
+    if len(rids) > 1:
+        qkv = torch.cat([qkv, env.random_qkv(len(rids) - 1)])
+    out = torch.zeros((len(rids), _QWEN35["num_heads"] * _QWEN35["head_size"]), dtype=qkv.dtype,
+                      device=qkv.device)  # fmt: skip
+    env.call_op(
+        qkv,
+        [1] * len(rids),
+        0,
+        rids,
+        MASK_CAUSAL,
+        ctx_lens_override=[env.prompt_lens[rid] for rid in rids],
+        use_paged_context_fmha=True,
+        op_overrides=dict(output=out),
+    )
+    return out[0]
+
+
+def test_force_deterministic_turns_off_batch_sized_splits(monkeypatch) -> None:
+    """FORCE_DETERMINISTIC (read once per process, so checked in a child process): a
+    sequence's decode row is bitwise the same alone and in a batch of 8 (single-block
+    XQA: without the flag it takes 11 blocks alone and 5 in the batch on 188 SMs), and a context this GPU would split writes
+    every row although the caller allows skipping the leading q-tiles (no last q-tile
+    split)."""
+    if os.environ.get("FORCE_DETERMINISTIC") != "1":
+        test = f"{__file__}::test_force_deterministic_turns_off_batch_sized_splits"
+        result = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", test],
+            env={**os.environ, "FORCE_DETERMINISTIC": "1"},
+            capture_output=True,
+            text=True,
+            timeout=1800,
+        )
+        assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
+        return
+
+    monkeypatch.setattr(harness, "op", _AsTargetOp())
+    alone = _decode_first_row((2047,))
+    batched = _decode_first_row((2047, 552, 612, 519, 576, 513, 712, 545))
+    assert torch.equal(alone, batched), "the decode row depends on the batch"
+
+    s = _split_q_len_or_skip(1)
+    monkeypatch.setattr(harness, "op", _AsTargetOp(skip_leading_q_tiles=True))
+    env = _env()
+    env.add_request(0, s)
+    qkv = env.random_qkv(s)
+    out = torch.full((s, _QWEN35["num_heads"] * _QWEN35["head_size"]), -7.0, dtype=qkv.dtype,
+                     device=qkv.device)  # fmt: skip
+    env.call_op(
+        qkv,
+        [s],
+        1,
+        [0],
+        MASK_CAUSAL,
+        ctx_lens_override=[s],
+        use_paged_context_fmha=True,
+        op_overrides=dict(output=out),
+    )
+    assert not (out == -7.0).all(dim=1).any(), "a row was left unwritten: the split ran"
+    ref = _op_reference(env, qkv, [s], [0], causal=True, e4m3=True)
+    compare = _compare_fp8_long_history if s > FP8_ROW_MAX_MODEL_KEYS else _compare
+    compare(out, ref)

@@ -38,4 +38,9 @@ int8 state pool exists only under this target). The Qwen3.8 deployment guide
 (`docs/source/deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.md`) lists the
 settings that select the target and its measured accuracy.
 
+`FORCE_DETERMINISTIC` or `FORCE_ATTENTION_KERNEL_DETERMINISTIC` turns off the attention work
+splits sized by the batch, as the built-in attention does: decode runs single-block XQA (no
+multi-block, no shared-prefix pass) and prefill runs no last q-tile split. Attention is then
+batch-invariant; the GEMMs still choose their kernel by row count, as the built-in ones do.
+
 The target and the entries it owns are certified on sm_120.

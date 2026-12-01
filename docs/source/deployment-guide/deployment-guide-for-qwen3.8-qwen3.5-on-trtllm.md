@@ -198,6 +198,8 @@ The target changes numerics. At load it requantizes the checkpoint's FP8 attenti
 
 The target scores 89.46 on GSM8K.
 
+The target honors `FORCE_DETERMINISTIC` and `FORCE_ATTENTION_KERNEL_DETERMINISTIC` as the built-in attention does: it then runs decode attention single-block and prefill attention without its last-q-tile split, which costs decode speed at long contexts.
+
 Set `modeling_v2: off` to keep the built-in numerics. Because `int8` recurrent state is only accepted by the target, also set `mamba_ssm_cache_dtype` to another value in that case.
 
 ## Qwen3.5 GB300 NVL72 Agentic Disaggregated Serving
