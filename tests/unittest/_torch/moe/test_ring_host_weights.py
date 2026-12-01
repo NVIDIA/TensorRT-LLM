@@ -27,10 +27,13 @@ import numpy as np
 import pytest
 import torch
 
+from tensorrt_llm._torch.moe.fused_moe import eplb_expert_restore
 from tensorrt_llm._torch.moe.fused_moe.eplb_expert_restore import (
     DeploymentHostWeights,
     EplbExpertRestore,
     ExpertRestorePlanMismatchError,
+    coalesced_page_ranges,
+    registered_host_ranges,
     staging_pieces,
 )
 from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
@@ -460,6 +463,128 @@ def _loaded(restore, plan):
         slots = np.flatnonzero((placement >= 0) & (placement != before))
         loaded.append([bool(layer.slot_tensors["w1"][slot].any()) for slot in slots])
     return loaded
+
+
+def test_source_host_weights_are_the_host_weights_copied(monkeypatch):
+    """Collect exactly the host weights that a restore copies from, loaded locally or staged out."""
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: Mock())
+    placement = [rank[:3] for rank in _PLACEMENT]
+    restores = {
+        rank: _restore(_NODES, rank, layers=2, placement=placement, spares=1) for rank in range(4)
+    }
+    plans = {
+        rank: restore.plan_expert_restore(_active([4, 5]), [np.array(placement)] * 2)
+        for rank, restore in restores.items()
+    }
+    sources = {
+        rank: {weight.data_ptr() for weight in restore._source_host_weights(plans[rank])}
+        for rank, restore in restores.items()
+    }
+    host_weights = {
+        rank: {
+            weight.data_ptr()
+            for layer in restore.balancer.single_layer_load_balancers
+            for weight in layer.host_tensor_sharer.node_host_weights.values()
+        }
+        for rank, restore in restores.items()
+    }
+    copied = set()
+    as_bytes = eplb_expert_restore._bytes
+
+    def record(tensor):
+        copied.add(tensor.data_ptr())
+        return as_bytes(tensor)
+
+    monkeypatch.setattr(eplb_expert_restore, "_bytes", record)
+    _restore_in_threads(restores, plans)
+    # Ranks 0 and 1 copy only from the workspace. Ranks 2 and 3 load locally and stage out.
+    assert not sources[0] and not sources[1] and sources[2] and sources[3]
+    for rank in restores:
+        assert sources[rank] == copied & host_weights[rank]
+
+
+@pytest.mark.parametrize(
+    "spans, expected",
+    [
+        ([], []),
+        ([(4096, 0)], []),
+        ([(4096 + 10, 100)], [(4096, 4096)]),
+        ([(2 * 4096 - 1, 2)], [(4096, 2 * 4096)]),
+        ([(0, 100), (100, 100), (0, 100)], [(0, 4096)]),
+        ([(4096, 5000), (0, 5000)], [(0, 3 * 4096)]),
+        ([(4096, 4096), (0, 4096), (4 * 4096, 1)], [(0, 2 * 4096), (4 * 4096, 4096)]),
+    ],
+    ids=["none", "empty_span", "inside_page", "page_boundary", "same_page", "overlap", "adjacent"],
+)
+def test_coalesced_page_ranges(spans, expected):
+    assert coalesced_page_ranges(spans, 4096) == expected
+
+
+def _fake_cudart(monkeypatch, register_error="cudaSuccess"):
+    """Replace the CUDA runtime calls of host registration and return the calls made, in order."""
+    calls = []
+    error_type = eplb_expert_restore.cudart.cudaError_t
+
+    def register(address, size, flags):
+        calls.append(("register", address, size, flags))
+        return (getattr(error_type, register_error),)
+
+    def unregister(address):
+        calls.append(("unregister", address))
+        return (error_type.cudaSuccess,)
+
+    monkeypatch.setattr(
+        eplb_expert_restore,
+        "cudart",
+        SimpleNamespace(
+            cudaError_t=error_type,
+            cudaHostRegister=register,
+            cudaHostUnregister=unregister,
+            cudaGetLastError=lambda: calls.append(("clear",)),
+        ),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda: Mock(synchronize=Mock(side_effect=lambda: calls.append(("synchronize",)))),
+    )
+    return calls
+
+
+def test_registered_host_ranges_without_tensors_does_nothing(monkeypatch):
+    calls = _fake_cudart(monkeypatch)
+    with registered_host_ranges([]):
+        pass
+    assert calls == []
+
+
+def test_registered_host_ranges_unregisters_after_failure(monkeypatch):
+    """Register merged pages once, and on exit synchronize, then unregister, even after an error."""
+    calls = _fake_cudart(monkeypatch)
+    page = os.sysconf("SC_PAGE_SIZE")
+    memory = torch.zeros(4 * page, dtype=torch.uint8)
+    with pytest.raises(RuntimeError, match="restore failed"):
+        with registered_host_ranges([memory[:10], memory[5:page], memory[3 * page :]]):
+            raise RuntimeError("restore failed")
+    # The first and the last page of bytes lie two pages apart, so they stay two ranges.
+    pages = coalesced_page_ranges(
+        [(memory.data_ptr(), page), (memory.data_ptr() + 3 * page, page)], page
+    )
+    assert len(pages) == 2
+    assert calls == [("register", address, size, 0) for address, size in pages] + [
+        ("synchronize",)
+    ] + [("unregister", address) for address, _ in pages]
+
+
+def test_registered_host_ranges_falls_back_to_pageable(monkeypatch):
+    """A failed registration clears the CUDA error and leaves the pages pageable."""
+    calls = _fake_cudart(monkeypatch, register_error="cudaErrorHostMemoryAlreadyRegistered")
+    memory = torch.zeros(10, dtype=torch.uint8)
+    with patch.object(eplb_expert_restore.logger, "warning") as warning:
+        with registered_host_ranges([memory]):
+            pass
+    assert [call[0] for call in calls] == ["register", "clear"]
+    assert "cudaErrorHostMemoryAlreadyRegistered" in warning.call_args.args[0]
 
 
 def _record_backing(restore, plan):

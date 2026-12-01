@@ -22,12 +22,14 @@ half a row. In ``writing`` mode the failed rank keeps dispatching into the survi
 
 import functools
 import sys
+from multiprocessing import shared_memory
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 import torch
+from cuda.bindings import runtime as cudart
 from mnnvl_workers_test_utils import (
     EP_SIZE,
     TIMEOUT,
@@ -40,9 +42,11 @@ from mnnvl_workers_test_utils import (
 )
 
 import tensorrt_llm  # noqa: F401
+from tensorrt_llm._torch.mmap_utils import madvise_range
 from tensorrt_llm._torch.moe.fused_moe.eplb_expert_restore import (
     DeploymentHostWeights,
     EplbExpertRestore,
+    registered_host_ranges,
     staging_pieces,
 )
 from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import SingleLayerMoeLoadBalancer
@@ -159,6 +163,43 @@ def test_staged_restore_is_bit_exact(mode: str) -> None:
         for survivor in survivors:
             assert survivor.wait(timeout=TIMEOUT.total_seconds()) == 0
         assert victim.poll() is None, "the victim exited before the survivors finished"
+
+
+def _memory_type(address: int) -> cudart.cudaMemoryType:
+    error, attributes = cudart.cudaPointerGetAttributes(address)
+    assert error == cudart.cudaError_t.cudaSuccess
+    return attributes.type
+
+
+def _copy_registered(host: torch.Tensor, expected: torch.Tensor) -> None:
+    """Copy unaligned, overlapping pieces of ``host`` to the device while their pages are locked."""
+    pieces = [host[4096 + 7 : 3 << 20], host[1 << 20 : (5 << 20) + 3]]
+    with registered_host_ranges(pieces):
+        assert _memory_type(pieces[0].data_ptr()) == cudart.cudaMemoryType.cudaMemoryTypeHost
+        copies = [piece.to("cuda", non_blocking=True) for piece in pieces]
+    for piece, copy in zip(pieces, copies):
+        offset = piece.data_ptr() - host.data_ptr()
+        assert torch.equal(copy.cpu(), expected[offset : offset + piece.numel()])
+        assert _memory_type(piece.data_ptr()) == cudart.cudaMemoryType.cudaMemoryTypeUnregistered
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_registered_host_ranges_copies_unmapped_shared_memory() -> None:
+    """Copy host weights bit-exactly from shared memory that was unmapped from the process."""
+    size = 8 << 20
+    shm = shared_memory.SharedMemory(create=True, size=size)
+    try:
+        expected = torch.randint(
+            0, 256, (size,), dtype=torch.uint8, generator=torch.Generator().manual_seed(0)
+        )
+        host = torch.frombuffer(shm.buf, dtype=torch.uint8)
+        host.copy_(expected)
+        madvise_range(host.data_ptr(), size)
+        _copy_registered(host, expected)
+        del host
+    finally:
+        shm.close()
+        shm.unlink()
 
 
 if __name__ == "__main__":

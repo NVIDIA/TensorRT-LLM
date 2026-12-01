@@ -22,6 +22,7 @@ workspace from a rank whose node has them.
 """
 
 import collections
+import contextlib
 import ctypes
 import functools
 import hashlib
@@ -29,13 +30,14 @@ import itertools
 import os
 import stat
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from multiprocessing import resource_tracker, shared_memory
 from typing import Any, NamedTuple, Optional
 
 import numpy as np
 import torch
+from cuda.bindings import runtime as cudart
 
 from tensorrt_llm._torch.mmap_utils import madvise_range
 from tensorrt_llm._wide_ep_fault_tolerance import TURN_FAULT_TOLERANCE_OFF
@@ -257,6 +259,69 @@ def staging_pieces(
 def _bytes(tensor: torch.Tensor) -> torch.Tensor:
     """Return a flat uint8 view of the contiguous ``tensor``."""
     return tensor.view(-1).view(torch.uint8)
+
+
+def coalesced_page_ranges(
+    spans: Sequence[tuple[int, int]], page_size: int
+) -> list[tuple[int, int]]:
+    """Return the sorted, disjoint ``(address, bytes)`` page ranges that cover ``spans``.
+
+    Ranges that overlap or touch are merged.
+
+    Args:
+        spans: ``(address, bytes)`` spans, in any order. Empty spans cover no page.
+        page_size: The page size in bytes.
+    """
+    merged: list[list[int]] = []
+    for begin, end in sorted(
+        (address // page_size * page_size, ceil_div(address + size, page_size) * page_size)
+        for address, size in spans
+        if size
+    ):
+        if merged and begin <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([begin, end])
+    return [(begin, end - begin) for begin, end in merged]
+
+
+@contextlib.contextmanager
+def registered_host_ranges(tensors: Sequence[torch.Tensor]) -> Iterator[None]:
+    """Page-lock the host pages of ``tensors`` for CUDA while the context lasts.
+
+    Copies to the device from page-locked memory skip the driver's staging buffer. On exit, the
+    current stream finishes its work before the pages are unlocked, so no copy reads unlocked
+    pages. If the pages cannot be locked, copies read them pageable.
+
+    Memory must not be ``madvise``d while it is locked: copies from it then run far slower than
+    from pageable memory.
+    """
+    registered = []
+    try:
+        for address, size in coalesced_page_ranges(
+            [(tensor.data_ptr(), tensor.nbytes) for tensor in tensors],
+            os.sysconf("SC_PAGE_SIZE"),
+        ):
+            (error,) = cudart.cudaHostRegister(address, size, 0)
+            if error != cudart.cudaError_t.cudaSuccess:
+                cudart.cudaGetLastError()
+                logger.warning(
+                    f"cudaHostRegister of {size} host weight bytes failed ({error.name}); the "
+                    "rest of the expert restore copies them from pageable memory"
+                )
+                break
+            registered.append(address)
+        yield
+    finally:
+        if registered:
+            try:
+                torch.cuda.current_stream().synchronize()
+            finally:
+                for address in registered:
+                    (error,) = cudart.cudaHostUnregister(address)
+                    if error != cudart.cudaError_t.cudaSuccess:
+                        cudart.cudaGetLastError()
+                        logger.warning(f"cudaHostUnregister of host weights failed ({error.name})")
 
 
 def _phase_done(times: Optional[dict[str, float]], phase: str, start_s: float) -> float:
@@ -890,10 +955,12 @@ class EplbExpertRestore:
                 self._load_local_slots(plan, i, progress)
             loaded_layers = max(loaded_layers, end)
 
-        self._stage_slots(plan.staged, workspace, allgather, load_local_slots, progress)
-        load_local_slots(len(layers))
-        if any(t.is_cuda for layer in layers for t in layer.slot_tensors.values()):
-            torch.cuda.current_stream().synchronize()
+        on_device = any(t.is_cuda for layer in layers for t in layer.slot_tensors.values())
+        with registered_host_ranges(self._source_host_weights(plan) if on_device else []):
+            self._stage_slots(plan.staged, workspace, allgather, load_local_slots, progress)
+            load_local_slots(len(layers))
+            if on_device:
+                torch.cuda.current_stream().synchronize()
         start_s = _phase_done(times, "load", start_s)
         balancer.load_balancer_impl.restore_placement(
             [rank for rank, active in enumerate(plan.active_ranks) if not active],
@@ -910,6 +977,37 @@ class EplbExpertRestore:
         placement = plan.placements[layer_idx][ep_rank]
         return (placement >= 0) & (placement != plan.placement_before[layer_idx][ep_rank])
 
+    def _local_slots(self, plan: ExpertRestorePlan, layer_idx: int) -> np.ndarray:
+        """Return the unstaged slots that ``plan`` changes on this rank in layer ``layer_idx``."""
+        ep_rank = self.balancer.ep_rank
+        staged = plan.staged[(plan.staged[:, 0] == layer_idx) & (plan.staged[:, 1] == ep_rank), 2]
+        changed = self._loaded_slots(plan, layer_idx)
+        return np.flatnonzero(changed & ~np.isin(np.arange(changed.size), staged))
+
+    def _source_host_weights(self, plan: ExpertRestorePlan) -> list[torch.Tensor]:
+        """Return the host weights that this rank copies from to restore ``plan``.
+
+        They are the host weights of the experts it loads into its own slots and of those it
+        stages out to other ranks.
+        """
+        ep_rank = self.balancer.ep_rank
+        layers = self.balancer.single_layer_load_balancers
+        experts = [
+            (layer_idx, int(plan.placements[layer_idx][ep_rank, slot]))
+            for layer_idx in range(len(layers))
+            for slot in self._local_slots(plan, layer_idx)
+        ]
+        experts += [
+            (int(layer_idx), int(expert))
+            for layer_idx, _, _, expert, source in plan.staged
+            if source == ep_rank
+        ]
+        return [
+            layers[layer_idx].host_tensor_sharer.node_host_weights[(expert, name)]
+            for layer_idx, expert in experts
+            for name in layers[layer_idx].slot_tensors
+        ]
+
     def _load_local_slots(
         self, plan: ExpertRestorePlan, layer_idx: int, progress: Callable[[], None]
     ) -> None:
@@ -919,10 +1017,7 @@ class EplbExpertRestore:
         """
         ep_rank = self.balancer.ep_rank
         layer = self.balancer.single_layer_load_balancers[layer_idx]
-        staged = plan.staged[(plan.staged[:, 0] == layer_idx) & (plan.staged[:, 1] == ep_rank), 2]
-        changed = self._loaded_slots(plan, layer_idx)
-        slots = np.flatnonzero(changed & ~np.isin(np.arange(changed.size), staged))
-        for slot in slots:
+        for slot in self._local_slots(plan, layer_idx):
             expert = int(plan.placements[layer_idx][ep_rank, slot])
             for name, tensor in layer.slot_tensors.items():
                 host = layer.host_tensor_sharer.node_host_weights[(expert, name)]
