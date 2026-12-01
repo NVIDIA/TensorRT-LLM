@@ -88,12 +88,16 @@ Startup usually dominates instead:
   `TLLM_JIT_SHARE_DIR` for many launches: it replaces the per-launch
   directory. A later test reuses only the caches that outlive a launch, such
   as DeepGEMM's disk cache and the stage's AutoTuner cache file, and only in
-  the same stage. Stages split a test list by recorded duration, not by model,
-  so keep a model's entries in one block of the list, and prefer fewer, longer
-  entries of one model over many short ones.
-- Bound CUDA graph capture to the evaluation's concurrency, for example
-  `CudaGraphConfig(max_batch_size=..., enable_padding=True)`; the default
-  captures a graph for every size up to the default maximum batch size.
+  the same stage. A stage assigns its tests to shards by recorded duration,
+  not by position in the list, so a model's entries can land in different
+  shards wherever they appear; only within a shard do they run in list order.
+  Checks that share one launch share its warm state for certain, so prefer
+  fewer, longer entries of one model over many short ones.
+- Bound CUDA graph capture to the evaluation's concurrency with `batch_sizes`
+  or a smaller `max_batch_size`. Without `batch_sizes`, `CudaGraphConfig`
+  captures 19 sizes up to its default `max_batch_size` of 128 with
+  `enable_padding=True` and 34 without it. Report the captured sizes and the
+  capture time.
 - Cover pipeline logic (DEP, KV transfer, speculative-decoding acceptance) with
   layer-truncated models and logits parity, which finish in minutes. Keep
   full-weight accuracy for the typical configuration.
@@ -119,6 +123,10 @@ Startup usually dominates instead:
   limit. Several post-merge stages already run three hours or more at the
   median. When the case also runs before merge on another GPU, or in the QA
   list, drop the copy instead of moving it.
+- After removing entries, check that every affected stage still gives each of
+  its shards a test: the shard counts in `jenkins/L0_Test.groovy` are fixed,
+  and a shard that selects no test exits 5 and fails the stage. Lower the
+  shard count in the same PR.
 - Register entries so that change-based test selection (CBTS) can skip them:
   one test file or directory per entry, without `-k`. CBTS never skips an entry
   with a `-k` filter, since it cannot map the entry to recorded coverage.
