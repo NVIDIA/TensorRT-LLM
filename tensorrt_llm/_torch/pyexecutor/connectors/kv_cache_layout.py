@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Dict, Iterable, Iterator, List, Optional, Tupl
 import torch
 
 from tensorrt_llm._utils import TensorWrapper, binding_to_torch_dtype, convert_to_torch_tensor
-from tensorrt_llm.runtime.kv_cache_manager_v2 import AttnLifeCycle, SsmLayerConfig
+from tensorrt_llm.runtime.kv_cache_manager_v2 import SsmLayerConfig
 
 if TYPE_CHECKING:
     from ..kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -248,13 +248,6 @@ def _global_layer_ids(manager: "KVCacheManagerV2", local_layer_ids) -> List[int]
     return [int(pp_layers[int(lid)]) for lid in local_layer_ids]
 
 
-def _window_size(impl, layer_group_id: int) -> Optional[int]:
-    """Sliding window of a layer group's life cycle; None without one and for a state group."""
-    life_cycle = impl.get_group_life_cycle(layer_group_id)
-    window = life_cycle.window_size if isinstance(life_cycle, AttnLifeCycle) else None
-    return None if window is None else int(window)
-
-
 def has_state_layers(manager: "KVCacheManagerV2") -> bool:
     """Whether any layer keeps per-request state instead of per-token blocks.
 
@@ -319,7 +312,7 @@ def build_kv_cache_layout_v2(manager: "KVCacheManagerV2") -> KvCacheLayout:
             KvCacheLayerGroupLayout(
                 layer_group_id=layer_group_id,
                 layer_ids=tuple(global_by_local[lid] for lid in local_layer_ids),
-                window_size=_window_size(impl, layer_group_id),
+                window_size=manager.layer_group_window_size(layer_group_id),
                 regions=tuple(regions),
             )
         )

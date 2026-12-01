@@ -857,7 +857,7 @@ def test_pool_group_stats_are_reported(resource_guard) -> None:
     _assert_iteration_delta(pool_group.stats, alloc_total=4, alloc_new=4)
 
     life_cycle_stats = {
-        stats.window_size: stats.stats for stats in stats_report.by_life_cycle.values()
+        stats.life_cycle.window_size: stats.stats for stats in stats_report.by_life_cycle.values()
     }
     assert set(life_cycle_stats) == {manager.max_seq_len, 8}
     _assert_iteration_delta(life_cycle_stats[manager.max_seq_len], missed=2)

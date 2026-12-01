@@ -120,6 +120,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     ReusePolicy,
     ReuseScope,
     SsmLayerConfig,
+    SsmLifeCycle,
     SwaScratchReuseConfig,
     TokenIdExt,
     _KVCache,
@@ -4587,40 +4588,33 @@ class KVCacheManagerV2(BaseResourceManager):
                 f"{self._describe_page_indices(kv_cache, layer_group_id)}"
             )
 
-    def _group_window_size(self, layer_group_id: int) -> Optional[int]:
-        """Sliding window of an attention layer group; None without one and for a state group."""
-        life_cycle = self.impl.get_group_life_cycle(layer_group_id)
+    @cached_property
+    def group_life_cycles(self) -> tuple[AttnLifeCycle | SsmLifeCycle, ...]:
+        """Native life cycles in layer-group order, fixed at construction."""
+        return tuple(
+            self.impl.get_group_life_cycle(group) for group in range(len(self._layer_ids_by_group))
+        )
+
+    def layer_group_window_size(self, group: int) -> int | None:
+        """Sliding window in tokens, or None for full history and recurrent state."""
+        life_cycle = self.group_life_cycles[group]
         return life_cycle.window_size if isinstance(life_cycle, AttnLifeCycle) else None
 
     def _has_windowed_layer_group(self) -> bool:
-        """Whether any attention layer group, a layer config's or a region's, has a window."""
         return any(
-            self._group_window_size(layer_group_id) is not None
-            for layer_group_id in range(len(self._layer_ids_by_group))
+            self.layer_group_window_size(group) is not None
+            for group in range(len(self.group_life_cycles))
         )
 
     def _get_event_window_sizes_by_layer_group(
         self, attention_only: bool = False
     ) -> Dict[int, int]:
-        # A group's window is part of its life cycle, so the native life cycle
-        # reports it for layer-config and region groups alike. A group without a
-        # window reports max_seq_len.
-        #
-        # `attention_only` is set for the streaming event manager, which tracks
-        # attention prefix reuse only: excluding SSM and other non-attention life cycles
-        # prevents a state life cycle (which reports max_seq_len as its window) from
-        # tying with the attention life cycle and being selected as the event target.
-        # The buffered manager keeps every layer group, so its windows are unchanged.
-        window_sizes: Dict[int, int] = {}
-        for layer_group_id in range(len(self._layer_ids_by_group)):
-            life_cycle = self.impl.get_group_life_cycle(layer_group_id)
-            if attention_only and not isinstance(life_cycle, AttnLifeCycle):
-                continue
-            window_size = life_cycle.window_size if isinstance(life_cycle, AttnLifeCycle) else None
-            window_sizes[layer_group_id] = (
-                self.max_seq_len if window_size is None else int(window_size)
-            )
-        return window_sizes
+        # Streaming prefix events select an attention group. Buffered events include state groups.
+        return {
+            group: self._stats_window_size(self.layer_group_window_size(group))
+            for group, life_cycle in enumerate(self.group_life_cycles)
+            if not attention_only or isinstance(life_cycle, AttnLifeCycle)
+        }
 
     def _get_event_regions_by_layer_group(self) -> Dict[int, str]:
         """Region name of each layer group that is a declared region's life cycle."""
@@ -7966,15 +7960,11 @@ class KVCacheManagerV2(BaseResourceManager):
         window, and a state group, yields an empty stale range.
         """
         if self._layer_group_life_cycles is None:
-            life_cycles = [
-                self.impl.get_group_life_cycle(layer_group_id)
-                for layer_group_id in range(len(self.impl.buffer_grouping))
-            ]
             self._layer_group_life_cycles = [
                 life_cycle
                 if isinstance(life_cycle, AttnLifeCycle)
                 else AttnLifeCycle.make(None, None, self.tokens_per_block)
-                for life_cycle in life_cycles
+                for life_cycle in self.group_life_cycles
             ]
         return self._layer_group_life_cycles
 
@@ -8664,11 +8654,6 @@ class KVCacheManagerV2(BaseResourceManager):
     def _stats_window_size(self, window_size: Optional[int]) -> int:
         return self.max_seq_len if window_size is None else int(window_size)
 
-    def _stats_life_cycle_window_size(self, life_cycle) -> Optional[int]:
-        if not isinstance(life_cycle, AttnLifeCycle):
-            return None
-        return self._stats_window_size(life_cycle.window_size)
-
     def _get_storage_statistics(self, cache_level: CacheLevel):
         return self.impl.get_storage_statistics(cache_level)
 
@@ -8730,12 +8715,14 @@ class KVCacheManagerV2(BaseResourceManager):
         for life_cycle_id, layer_ids in enumerate(self._layer_ids_by_group):
             if not layer_ids:
                 continue
-            life_cycle = self.impl.get_group_life_cycle(life_cycle_id)
+            life_cycle = self.group_life_cycles[life_cycle_id]
             is_attention = isinstance(life_cycle, AttnLifeCycle)
             metadata[life_cycle_id] = KVCacheV2LifeCycleDesc(
                 life_cycle_id=life_cycle_id,
                 pool_group_id=int(pool_groups_by_life_cycle[life_cycle_id]),
-                window_size=self._stats_life_cycle_window_size(life_cycle),
+                window_size=self._stats_window_size(life_cycle.window_size)
+                if is_attention
+                else None,
                 kind="attention" if is_attention else "ssm",
                 region=regions.get(life_cycle_id),
             )
@@ -9097,11 +9084,7 @@ class KVCacheManagerV2(BaseResourceManager):
         desc = life_cycle_metadata[life_cycle_id]
         assert desc.kind == "attention"
         return KVCacheV2LifeCycleIterationStats(
-            life_cycle_id=life_cycle_id,
-            pool_group_id=desc.pool_group_id,
-            window_size=desc.window_size,
-            kind=desc.kind,
-            region=desc.region,
+            life_cycle=desc,
             stats=self._build_iteration_stats(
                 (),
                 (),
@@ -9131,9 +9114,7 @@ class KVCacheManagerV2(BaseResourceManager):
         assert desc.kind == "ssm"
         assert desc.window_size is None
         return KVCacheV2SsmLifeCycleIterationStats(
-            life_cycle_id=life_cycle_id,
-            pool_group_id=desc.pool_group_id,
-            region=desc.region,
+            life_cycle=desc,
             snapshot_stats=KVCacheV2SsmSnapshotIterationStats(
                 iter_snapshot_lookups=snapshot_delta.iter_snapshot_lookups,
                 iter_snapshot_hits=snapshot_delta.iter_snapshot_hits,

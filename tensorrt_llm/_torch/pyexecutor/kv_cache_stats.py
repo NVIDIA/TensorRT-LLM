@@ -14,7 +14,7 @@
 # limitations under the License.
 
 from dataclasses import dataclass, field
-from typing import Any, Literal, NamedTuple, cast
+from typing import Any, NamedTuple, cast
 
 
 class ConversationActivityStats(NamedTuple):
@@ -136,10 +136,7 @@ class KVCacheV2LifeCycleDesc:
 
 @dataclass(slots=True)
 class KVCacheV2LifeCycleIterationStats:
-    life_cycle_id: int
-    pool_group_id: int
-    window_size: int | None
-    kind: str
+    life_cycle: KVCacheV2LifeCycleDesc
     stats: Any
     # Reuse block counts split by the cache level the reused pages were resident on. Indexed by
     # CacheLevel, so entry i is the i-th configured tier -- a deployment with a hot and a cold GPU
@@ -151,8 +148,6 @@ class KVCacheV2LifeCycleIterationStats:
     # rather than matching on device. Those blocks sit on no cache level, so they are the part of
     # the full reuse count that `full_reused_blocks_by_level` does not cover.
     connector_reused_blocks: int = 0
-    # Name of the region whose life cycle this is; None for a layer config's life cycle.
-    region: str | None = None
 
 
 @dataclass(slots=True)
@@ -174,13 +169,8 @@ class KVCacheV2SsmSnapshotIterationStats:
 
 @dataclass(slots=True)
 class KVCacheV2SsmLifeCycleIterationStats:
-    life_cycle_id: int
-    pool_group_id: int
+    life_cycle: KVCacheV2LifeCycleDesc
     snapshot_stats: KVCacheV2SsmSnapshotIterationStats
-    # Name of the region whose life cycle this is; None for a layer config's life cycle.
-    region: str | None = None
-    window_size: None = field(default=None, init=False)
-    kind: Literal["ssm"] = field(default="ssm", init=False)
 
 
 @dataclass(slots=True)
@@ -286,11 +276,7 @@ def _serialize_v2_window_iteration_stats(stats) -> dict:
     }
 
 
-def _serialize_life_cycle_identity(
-    life_cycle: KVCacheV2LifeCycleDesc
-    | KVCacheV2LifeCycleIterationStats
-    | KVCacheV2SsmLifeCycleIterationStats,
-) -> dict:
+def _serialize_life_cycle_identity(life_cycle: KVCacheV2LifeCycleDesc) -> dict:
     serialized = {
         "lifeCycleId": life_cycle.life_cycle_id,
         "poolGroupId": life_cycle.pool_group_id,
@@ -379,7 +365,7 @@ def append_kv_cache_iteration_stats(stats_dict: dict, kv_iter_stats) -> None:
 
     stats_by_life_cycle = {}
     for life_cycle_id, stats in kv_iter_stats.by_life_cycle.items():
-        serialized = _serialize_life_cycle_identity(stats)
+        serialized = _serialize_life_cycle_identity(stats.life_cycle)
         if isinstance(stats, KVCacheV2SsmLifeCycleIterationStats):
             serialized["snapshotStats"] = serialize_ssm_snapshot_iteration_stats(
                 stats.snapshot_stats

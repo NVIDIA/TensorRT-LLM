@@ -101,7 +101,7 @@ class KDAReplayRegion:
         return (self.region,) if self.region is not None else ()
 
     def shared_buffers(self, global_layer: int) -> list[BufferConfig]:
-        """Replay buffers the kernel addresses by the recurrent slot."""
+        """Return the layer's replay planes when they share its recurrent slot."""
         if not self.state.replay_shares_state_slot:
             return []
         return [

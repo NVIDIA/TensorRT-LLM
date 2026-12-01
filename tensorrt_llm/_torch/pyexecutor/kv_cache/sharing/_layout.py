@@ -337,16 +337,18 @@ class ManagerLayout:
 
 
 def global_layer_ids(
-    manager: KVCacheManagerV2, internal_ids: Sequence[int], *, layer_group: int | None = None
+    manager: KVCacheManagerV2, internal_ids: Sequence[int], *, layer_group: int
 ) -> list[int]:
     """The global id of each internal layer id, the same under any pipeline split: the declared id;
     else for virtual layers ``model_layer * number_of_attention_types + attention_type``; else the
     model layer."""
-    # One declared id per internal layer of each layer group, in order (FP4 MLA's tail layers).
-    group = (layer_group, internal_ids) if layer_group is not None else None
-    declared = _manager.declared_global_layer_ids(manager, group)
+    declared = _manager.declared_global_layer_ids(manager, layer_group)
     if declared is not None:
-        return [declared[int(lid)] for lid in internal_ids]
+        if len(declared) != len(internal_ids):
+            raise ValueError(
+                f"layer group {layer_group}: {len(declared)} declared global ids for {len(internal_ids)} layers"
+            )
+        return declared
     virtual = _manager.virtual_layers(manager)
     if virtual is None:
         return [int(manager.pp_layers[int(lid)]) for lid in internal_ids]

@@ -198,22 +198,29 @@ def rel(a: torch.Tensor, b: torch.Tensor) -> float:
 # ---------------------------------------------------------------------------------------------------------------
 # Weights and the projection rows
 # ---------------------------------------------------------------------------------------------------------------
-def make_weights(seed: int) -> dict:
-    """One KDA layer's decode weights at the TP16 shapes; the conv taps are bf16 values (kda_decode reads them as
-    bf16, the K3 kernels as fp32)."""
-    g = torch.Generator(device="cuda").manual_seed(seed)
+def make_weights(seed: int | torch.Generator, *, include_projection: bool = True) -> dict:
+    """One TP16 layer's weights. Decode also needs a projection and transposed BF16 convolution taps."""
+    g = (
+        seed
+        if isinstance(seed, torch.Generator)
+        else torch.Generator(device="cuda").manual_seed(seed)
+    )
 
     def rnd(*s, scale=1.0):
         return torch.randn(*s, generator=g, device="cuda") * scale
 
-    conv = rnd(3, HK, W, scale=0.3).bfloat16().float()
+    conv = rnd(3, HK, W, scale=0.3)
+    weights = {}
+    if include_projection:
+        conv = conv.bfloat16().float()
+        weights["w"] = rnd(PROJ, K_IN, scale=0.02).bfloat16()
+        weights["w_t"] = [t.t().bfloat16().contiguous() for t in conv]
     return {
-        "w": rnd(PROJ, K_IN, scale=0.02).bfloat16(),
+        **weights,
         "w_fb": rnd(HK, K, scale=0.05).bfloat16(),
         "w_q": conv[0].contiguous(),
         "w_k": conv[1].contiguous(),
         "w_v": conv[2].contiguous(),
-        "w_t": [conv[i].t().bfloat16().contiguous() for i in range(3)],
         "a_log": rnd(H, scale=0.5),
         "dt_bias": rnd(HK, scale=0.5),
         "onorm_w": (1 + 0.1 * rnd(V)).float(),

@@ -1938,7 +1938,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_rw("window_size", &kv::RegionConfig::windowSize, nb::for_setter(nb::arg("value").none()),
             "Sliding window of a TOKEN_BLOCK region, in tokens; None keeps every block. None on a REQUEST region.")
         .def_rw("fixed_slot_count", &kv::RegionConfig::fixedSlotCount, nb::for_setter(nb::arg("value").none()),
-            "GPU slot count of the region's pool group. When set, the region gets a pool group of its own with "
+            "GPU slot count for a REQUEST region. When set, the region gets a pool group of its own with "
             "exactly this many hot-tier slots, which ratio-based sizing (construction, resize(), adjust() and the "
             "tuner) leaves alone; a GPU quota too small to hold it is raised. None sizes the region by ratio.")
         .def("validate", &kv::RegionConfig::validate) DEF_COPY(kv::RegionConfig);

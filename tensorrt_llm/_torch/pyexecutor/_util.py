@@ -1551,6 +1551,9 @@ class KvCacheCreator:
             extra_kwargs.update(
                 shared_draft_block_width=self._unified_drafter_block_width())
         if not is_draft:
+            extra_kwargs.update(
+                _kda_draft_records_kwargs(self._model_engine, manager_cls,
+                                          self._speculative_config))
             derived_windows = _derive_v2_layer_type_attention_windows(
                 kv_cache_config, manager_cls, model_config, self._max_seq_len)
             if derived_windows is not None:
@@ -1690,10 +1693,7 @@ class KvCacheCreator:
             self._kv_cache_manager_cls,
             model_config,
             kv_cache_config,
-            use_separate_draft_kv_cache=use_separate_draft_kv_cache,
-            **_kda_draft_records_kwargs(self._model_engine,
-                                        self._kv_cache_manager_cls,
-                                        self._speculative_config))
+            use_separate_draft_kv_cache=use_separate_draft_kv_cache)
         if include_cross and self._is_encoder_decoder():
             total += CacheCost.from_raw(self._get_cross_kv_size_per_token())
         draft_cost = self._get_draft_cache_cost(
@@ -3790,10 +3790,7 @@ class KvCacheCreator:
             self._model_engine.model.model_config,
             target_kv_cache_config,
             use_separate_draft_kv_cache=use_separate_draft_kv_cache,
-            include_request_cost=include_request_cost,
-            **_kda_draft_records_kwargs(self._model_engine,
-                                        self._kv_cache_manager_cls,
-                                        self._speculative_config))
+            include_request_cost=include_request_cost)
         # Estimate the draft component directly so its independently modelled
         # affine intercept is preserved exactly.
         draft_kv = self._get_draft_cache_cost(

@@ -673,49 +673,52 @@ TEST(KvCacheManagerV2ConfigTest, RegionOnlyConfigBuildsItsStorage)
     }
 }
 
+template <typename Mutate>
+void expectRejected(KVCacheManagerConfig config, std::string const& what, Mutate mutate)
+{
+    SCOPED_TRACE(what);
+    mutate(config);
+    EXPECT_THROW(config.validate(), std::invalid_argument);
+}
+
 TEST(KvCacheManagerV2ConfigTest, InvalidRegionsAreRejected)
 {
     auto const base = makeReplayRegionConfig(32 << 20, 4);
     ASSERT_NO_THROW(base.validate());
-    auto const expectRejected = [&](std::string const& what, auto&& mutate)
-    {
-        SCOPED_TRACE(what);
-        auto config = base;
-        mutate(config);
-        EXPECT_THROW(config.validate(), std::invalid_argument);
-    };
-    expectRejected("empty name", [](KVCacheManagerConfig& c) { c.regions[0].name.clear(); });
-    expectRejected("token-block PRIVATE region",
+    expectRejected(base, "empty name", [](KVCacheManagerConfig& c) { c.regions[0].name.clear(); });
+    expectRejected(base, "token-block PRIVATE region",
         [](KVCacheManagerConfig& c) { c.regions[0].allocationUnit = RegionAllocationUnit::kTokenBlock; });
-    expectRejected("attention-only policy",
+    expectRejected(base, "attention-only policy",
         [](KVCacheManagerConfig& c) { c.regions[0].reusePolicy = ReusePolicy::SINK_REQUIRED_ONLY; });
-    expectRejected("request region with a window", [](KVCacheManagerConfig& c) { c.regions[0].windowSize = 8; });
-    expectRejected("no buffers", [](KVCacheManagerConfig& c) { c.regions[0].buffers.clear(); });
+    expectRejected(base, "request region with a window", [](KVCacheManagerConfig& c) { c.regions[0].windowSize = 8; });
+    expectRejected(base, "no buffers", [](KVCacheManagerConfig& c) { c.regions[0].buffers.clear(); });
     for (std::int64_t const count : {0, -1})
     {
-        expectRejected(
-            "non-positive fixed slot count", [count](KVCacheManagerConfig& c) { c.regions[0].fixedSlotCount = count; });
+        expectRejected(base, "non-positive fixed slot count",
+            [count](KVCacheManagerConfig& c) { c.regions[0].fixedSlotCount = count; });
     }
-    expectRejected("buffer-level reuse policy",
+    expectRejected(base, "buffer-level reuse policy",
         [](KVCacheManagerConfig& c) { c.regions[0].buffers[0].buffer.reusePolicy = ReusePolicy::PRIVATE; });
-    expectRejected("tokens-per-block override",
+    expectRejected(base, "tokens-per-block override",
         [](KVCacheManagerConfig& c) { c.regions[0].buffers[0].buffer.tokensPerBlockOverride = 2; });
-    expectRejected("sparse buffer", [](KVCacheManagerConfig& c) { c.regions[0].buffers[0].buffer.isSparse = true; });
-    expectRejected("buffer declared twice",
+    expectRejected(
+        base, "sparse buffer", [](KVCacheManagerConfig& c) { c.regions[0].buffers[0].buffer.isSparse = true; });
+    expectRejected(base, "buffer declared twice",
         [](KVCacheManagerConfig& c) { c.regions[0].buffers.push_back(c.regions[0].buffers[0]); });
+    expectRejected(base, "request region on an attention layer",
+        [](KVCacheManagerConfig& c) { c.regions[0].buffers[0].layerId = 0; });
     expectRejected(
-        "request region on an attention layer", [](KVCacheManagerConfig& c) { c.regions[0].buffers[0].layerId = 0; });
-    expectRejected("buffer on a missing layer", [](KVCacheManagerConfig& c) { c.regions[0].buffers[0].layerId = 9; });
-    expectRejected(
-        "buffer a layer config owns", [](KVCacheManagerConfig& c) { c.regions[0].buffers[0].buffer.role = "state"; });
-    expectRejected("buffer another region owns",
+        base, "buffer on a missing layer", [](KVCacheManagerConfig& c) { c.regions[0].buffers[0].layerId = 9; });
+    expectRejected(base, "buffer a layer config owns",
+        [](KVCacheManagerConfig& c) { c.regions[0].buffers[0].buffer.role = "state"; });
+    expectRejected(base, "buffer another region owns",
         [](KVCacheManagerConfig& c)
         {
             auto other = c.regions[0];
             other.name = "other";
             c.regions.push_back(std::move(other));
         });
-    expectRejected("duplicate region name",
+    expectRejected(base, "duplicate region name",
         [](KVCacheManagerConfig& c)
         {
             auto other = c.regions[0];
@@ -796,25 +799,20 @@ TEST(KvCacheManagerV2ConfigTest, InvalidTokenBlockRegionsAreRejected)
     using tensorrt_llm::batch_manager::kv_cache_manager_v2::test::makeMlaRegionConfig;
     auto const base = makeMlaRegionConfig(32 << 20, /*withKda=*/true);
     ASSERT_NO_THROW(base.validate());
-    auto const expectRejected = [&](std::string const& what, auto&& mutate)
-    {
-        SCOPED_TRACE(what);
-        auto config = base;
-        mutate(config);
-        EXPECT_THROW(config.validate(), std::invalid_argument);
-    };
     for (auto const policy : {ReusePolicy::PRIVATE, ReusePolicy::OPTIONAL, ReusePolicy::SINK_REQUIRED_ONLY})
     {
-        expectRejected("non-REQUIRED policy", [policy](KVCacheManagerConfig& c) { c.regions[2].reusePolicy = policy; });
+        expectRejected(
+            base, "non-REQUIRED policy", [policy](KVCacheManagerConfig& c) { c.regions[2].reusePolicy = policy; });
     }
     for (int const window : {0, -1})
     {
-        expectRejected("non-positive window", [window](KVCacheManagerConfig& c) { c.regions[2].windowSize = window; });
+        expectRejected(
+            base, "non-positive window", [window](KVCacheManagerConfig& c) { c.regions[2].windowSize = window; });
     }
-    expectRejected("fixed slot count", [](KVCacheManagerConfig& c) { c.regions[0].fixedSlotCount = 4; });
-    expectRejected(
-        "token-block region on an SSM layer", [](KVCacheManagerConfig& c) { c.regions[0].buffers[0].layerId = 1; });
-    expectRejected("buffer two regions own",
+    expectRejected(base, "fixed slot count", [](KVCacheManagerConfig& c) { c.regions[0].fixedSlotCount = 4; });
+    expectRejected(base, "token-block region on an SSM layer",
+        [](KVCacheManagerConfig& c) { c.regions[0].buffers[0].layerId = 1; });
+    expectRejected(base, "buffer two regions own",
         [](KVCacheManagerConfig& c) { c.regions[2].buffers[0].buffer.role = c.regions[0].buffers[0].buffer.role; });
 }
 

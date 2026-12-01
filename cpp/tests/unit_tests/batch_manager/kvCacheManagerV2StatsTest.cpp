@@ -540,6 +540,16 @@ uint8_t splitSsmPattern(SplitSsmBuffer const& buffer, int salt)
     return static_cast<uint8_t>(buffer.pattern + salt);
 }
 
+void fillSplitSsmBuffers(KvCacheManager const& manager, KvCache const& cache, int salt, cudaStream_t stream)
+{
+    for (auto const& buffer : splitSsmBuffers())
+    {
+        EXPECT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(ssmBufferAddress(manager, cache, buffer, 0)),
+                      splitSsmPattern(buffer, salt), buffer.size, stream),
+            cudaSuccess);
+    }
+}
+
 TEST_F(ReplayCacheTest, SsmBufferPolicySplitsLayerAcrossGroups)
 {
     auto manager = std::make_shared<KvCacheManager>(makeSplitSsmConfig(/*withHostTier=*/true));
@@ -725,26 +735,17 @@ TEST_F(ReplayCacheTest, RequiredRegionIsRestoredAtAnExactCheckpointEndpoint)
         ASSERT_EQ(manager->getBufferGroupId(buffer.layer, buffer.role), buffer.isPrivate ? replay : recurrent);
     }
     auto const tokens = makeTokens(10);
-    auto fill = [&](KvCache const& cache, int salt)
-    {
-        for (auto const& buffer : splitSsmBuffers())
-        {
-            EXPECT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(ssmBufferAddress(*manager, cache, buffer, 0)),
-                          splitSsmPattern(buffer, salt), buffer.size, mStream),
-                cudaSuccess);
-        }
-    };
 
     // Two commits leave recurrent checkpoints at tokens 8 and 10, each holding what was written before it.
     // The live state then moves on.
     auto source = manager->createKvCache({}, {}, 1);
     ASSERT_TRUE(source->resume(mStream));
     ASSERT_TRUE(source->resize(10));
-    fill(*source, 0);
+    fillSplitSsmBuffers(*manager, *source, 0, mStream);
     source->commit(TokenSpan{tokens.data(), 8});
-    fill(*source, 1);
+    fillSplitSsmBuffers(*manager, *source, 1, mStream);
     source->commit(TokenSpan{tokens.data() + 8, 2});
-    fill(*source, 2);
+    fillSplitSsmBuffers(*manager, *source, 2, mStream);
     auto const tree = manager->radixTree().match({}, TokenSpan{tokens.data(), 10}, false, true);
     ASSERT_EQ(tree.numTokens, 10);
     ASSERT_EQ(tree.blocks.size(), BlockOrdinal{3});
@@ -1086,15 +1087,6 @@ TEST_F(ReplayCacheTest, FixedRegionCapacityLetsEveryOwnerResume)
     EXPECT_NE(regionPool, storage.getPoolGroupIndex(kHotLevel, manager->getBufferGroupId(1, "state")));
     EXPECT_EQ(storage.numSlots(regionPool), 5);
 
-    auto fill = [&](KvCache const& cache, int salt)
-    {
-        for (auto const& buffer : splitSsmBuffers())
-        {
-            EXPECT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(ssmBufferAddress(*manager, cache, buffer, 0)),
-                          splitSsmPattern(buffer, salt), buffer.size, mStream),
-                cudaSuccess);
-        }
-    };
     auto check = [&](KvCache const& cache, int salt)
     {
         EXPECT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
@@ -1117,7 +1109,7 @@ TEST_F(ReplayCacheTest, FixedRegionCapacityLetsEveryOwnerResume)
         caches.push_back(manager->createKvCache({}, {}, i));
         ASSERT_TRUE(caches.back()->resume(mStream));
         ASSERT_TRUE(caches.back()->resize(8));
-        fill(*caches.back(), i);
+        fillSplitSsmBuffers(*manager, *caches.back(), i, mStream);
     }
 
     // The rebalance pattern: suspend every cache, then resume them all.

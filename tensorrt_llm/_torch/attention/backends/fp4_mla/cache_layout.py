@@ -407,7 +407,7 @@ class Fp4MlaCacheLayout:
         return tuple(regions)
 
     def apply_cache_config(
-        self, config: KVCacheManagerConfig, *, hp_reuse_policy: ReusePolicy
+        self, config: KVCacheManagerConfig, *, hp_reuse_policy: ReusePolicy = ReusePolicy.REQUIRED
     ) -> KVCacheManagerConfig:
         """Lay out the FP4 MLA layers of ``config`` and record their manager layer IDs.
 
@@ -453,12 +453,20 @@ class Fp4MlaCacheLayout:
                     sliding_window_size=fp8_lifecycle_window,
                     num_sink_tokens=None,
                 )
-        # Draft layers take one more distinct non-evicting lifecycle: the FP4
-        # and FP8 tables address pages with their own pools' index scales.
         self._draft_manager_layer_ids = tuple(
             LayerId(local_layer)
             for local_layer in sorted(self._manager._appended_draft_layer_specs)
         )
+        self._fp4_mla_local_to_compact = {
+            local_layer: compact_layer for compact_layer, local_layer in enumerate(fp4_local_layers)
+        }
+        self._fp4_mla_compact_to_local = fp4_local_layers
+        self._cache_manager_layer_ids = [LayerId(i) for i in fp4_local_layers]
+        if region_storage:
+            self._hp_manager_layer_ids = list(self._cache_manager_layer_ids)
+            return replace(config, layers=cache_layers)
+
+        # Layer-backed draft, FP4 and FP8 page tables have independent index scales.
         for layer_id in self._draft_manager_layer_ids:
             draft_lifecycle_window = (
                 self._manager.max_seq_len
@@ -474,14 +482,6 @@ class Fp4MlaCacheLayout:
                 num_sink_tokens=draft_layer.num_sink_tokens,
                 reuse_policy=draft_layer.reuse_policy,
             )
-        self._fp4_mla_local_to_compact = {
-            local_layer: compact_layer for compact_layer, local_layer in enumerate(fp4_local_layers)
-        }
-        self._fp4_mla_compact_to_local = fp4_local_layers
-        self._cache_manager_layer_ids = [LayerId(i) for i in fp4_local_layers]
-        if region_storage:
-            self._hp_manager_layer_ids = list(self._cache_manager_layer_ids)
-            return replace(config, layers=cache_layers)
 
         self._hp_manager_layer_ids = []
         for local_layer in fp4_local_layers:

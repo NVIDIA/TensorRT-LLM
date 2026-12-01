@@ -492,6 +492,25 @@ class TestStatsSerializer:
             missed=3,
             gen_alloc=0,
         )[16]
+        life_cycles = {
+            3: KVCacheV2LifeCycleDesc(
+                life_cycle_id=3,
+                pool_group_id=7,
+                window_size=16,
+                kind="attention",
+                region="fp4_mla_latent",
+            ),
+            4: KVCacheV2LifeCycleDesc(
+                life_cycle_id=4, pool_group_id=8, window_size=None, kind="ssm"
+            ),
+            5: KVCacheV2LifeCycleDesc(
+                life_cycle_id=5,
+                pool_group_id=9,
+                window_size=None,
+                kind="ssm",
+                region="replay_state",
+            ),
+        }
         kv_iter = KVCacheV2IterationStatsReport(
             by_window,
             {
@@ -506,19 +525,14 @@ class TestStatsSerializer:
             },
             {
                 3: KVCacheV2LifeCycleIterationStats(
-                    life_cycle_id=3,
-                    pool_group_id=7,
-                    window_size=16,
-                    kind="attention",
+                    life_cycle=life_cycles[3],
                     stats=life_cycle_stats,
                     full_reused_blocks_by_level=[1, 1, 0],
                     partial_reused_blocks_by_level=[0, 1, 0],
                     connector_reused_blocks=2,
-                    region="fp4_mla_latent",
                 ),
                 4: KVCacheV2SsmLifeCycleIterationStats(
-                    life_cycle_id=4,
-                    pool_group_id=8,
+                    life_cycle=life_cycles[4],
                     snapshot_stats=KVCacheV2SsmSnapshotIterationStats(
                         iter_snapshot_lookups=4,
                         iter_snapshot_hits=3,
@@ -541,25 +555,7 @@ class TestStatsSerializer:
                     regions=("fp4_mla_latent",),
                 )
             },
-            life_cycles={
-                3: KVCacheV2LifeCycleDesc(
-                    life_cycle_id=3,
-                    pool_group_id=7,
-                    window_size=16,
-                    kind="attention",
-                    region="fp4_mla_latent",
-                ),
-                4: KVCacheV2LifeCycleDesc(
-                    life_cycle_id=4, pool_group_id=8, window_size=None, kind="ssm"
-                ),
-                5: KVCacheV2LifeCycleDesc(
-                    life_cycle_id=5,
-                    pool_group_id=9,
-                    window_size=None,
-                    kind="ssm",
-                    region="replay_state",
-                ),
-            },
+            life_cycles=life_cycles,
         )
 
         result = BaseWorker._stats_serializer((iter_stats, None, kv_iter))

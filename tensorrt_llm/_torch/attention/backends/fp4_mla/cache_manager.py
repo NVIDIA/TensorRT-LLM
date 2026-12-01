@@ -84,8 +84,8 @@ class Fp4MlaV2CacheLayoutPolicy(Fp4MlaLayoutHooks):
     """FP4 MLA storage policy for a KV cache manager V2 lifecycle.
 
     K, K block scales, V scales, and optional packed V share one full-history
-    lifecycle. Each model layer also has a virtual sliding layer whose page is
-    a compact ``16 + max_rewind`` BF16 ring. The HP role therefore follows V2
+    lifecycle. Each FP4 layer has a compact ``16 + max_rewind`` BF16 ring on its
+    own layer group. The standalone manager holds that group on a virtual layer. The HP role therefore follows V2
     allocation, rewind, prefix, and disaggregated-transfer lifecycles without
     storing BF16 values for the full sequence.
 
@@ -282,16 +282,7 @@ class Fp4MlaV2CacheLayoutPolicy(Fp4MlaLayoutHooks):
         self.fp4_mla_layout.align_snapshot_points(request)
 
     def _build_cache_config(self, config: KVCacheManagerConfig) -> KVCacheManagerConfig:
-        # The pure MLA manager resumes a reused prefix only on a block
-        # boundary, where no HP ring content is needed, so its HP rings are
-        # private to the request. A hybrid manager composing this policy keeps
-        # the HP ring with its recurrent snapshots.
-        hp_reuse_policy = (
-            ReusePolicy.PRIVATE
-            if isinstance(self, Fp4MlaV2CacheLayoutPolicy)
-            else ReusePolicy.REQUIRED
-        )
-        return self.fp4_mla_layout.apply_cache_config(config, hp_reuse_policy=hp_reuse_policy)
+        return self.fp4_mla_layout.apply_cache_config(config)
 
     @property
     def blocks_in_primary_pool(self) -> int:
@@ -485,6 +476,10 @@ class Fp4MlaV2CacheLayoutPolicy(Fp4MlaLayoutHooks):
 
 class Fp4MlaKVCacheManagerV2(Fp4MlaV2CacheLayoutPolicy, KVCacheManagerV2):
     """Compatibility manager applying the FP4 MLA V2 layout policy."""
+
+    def _build_cache_config(self, config: KVCacheManagerConfig) -> KVCacheManagerConfig:
+        # Standalone prefix hits end at a block boundary and need no cached HP ring.
+        return self.fp4_mla_layout.apply_cache_config(config, hp_reuse_policy=ReusePolicy.PRIVATE)
 
     @property
     def is_context_only_cache(self) -> bool:

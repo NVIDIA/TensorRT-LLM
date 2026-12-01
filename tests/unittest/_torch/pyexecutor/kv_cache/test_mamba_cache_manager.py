@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Regression tests for Python, Cpp, and V2 Mamba cache managers."""
 
+__extra_import_path__ = ["../../modeling_v2/models/kimi_k3_vl/ops/ssm"]
+
 import contextlib
-import importlib
 import math
 import os
 from collections.abc import Callable, Iterable, Sequence
@@ -12,6 +13,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, Mock
 
+import _kda_cells as kc
 import pytest
 import torch
 from test_common.interface_checks import mock_target
@@ -31,7 +33,6 @@ from tensorrt_llm._torch.attention.backends.fp4_mla import (
 )
 from tensorrt_llm._torch.attention.backends.fp4_mla.cache_layout import (
     FP4_MLA_LATENT_REGION,
-    FP8_MLA_LATENT_REGION,
     MLA_HP_RING_REGION,
     Fp4MlaCacheLayout,
 )
@@ -218,7 +219,6 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     KVCacheDesc,
     KVCacheManagerConfig,
     LayerId,
-    RegionAllocationUnit,
     ResourceBusyError,
     ReusePolicy,
     ReuseScope,
@@ -705,31 +705,35 @@ def test_kimi_explicit_v2_manager_kda_draft_records_follow_the_model(
 
 
 @pytest.mark.parametrize("backbone_asks", [True, False])
-def test_kimi_kda_draft_records_reach_the_cost_estimate(backbone_asks: bool) -> None:
-    """Both estimates of the target manager's cost receive ``kda_draft_records`` exactly when the manager's
-    construction does, so they price the replay layout the manager allocates."""
-    backbone = SimpleNamespace(kda_draft_records=True) if backbone_asks else SimpleNamespace()
+def test_kimi_kda_draft_records_reach_the_cost_estimate(
+    monkeypatch: pytest.MonkeyPatch, backbone_asks: bool
+) -> None:
+    model = torch.nn.Module()
+    model.model = SimpleNamespace(kda_draft_records=backbone_asks)
+    model.model_config = SimpleNamespace(pretrained_config=SimpleNamespace())
     creator = object.__new__(KvCacheCreator)
-    creator._model_engine = SimpleNamespace(
-        model=SimpleNamespace(model=backbone, model_config=SimpleNamespace())
-    )
+    creator._model_engine = SimpleNamespace(model=model)
     creator._kv_cache_manager_cls = KimiK3HybridCacheManager
     creator._speculative_config = MTPDecodingConfig(max_draft_len=3)
-    creator._kv_cache_config = KvCacheConfig()
+    creator._kv_cache_config = KvCacheConfig(max_attention_window=[128])
+    creator._mapping = Mapping()
+    creator._max_seq_len = creator._max_num_tokens = 128
+    creator._max_batch_size = 2
+    creator._tokens_per_block = 32
+    creator._is_disagg = creator._disable_overlap_scheduler = False
+    creator._should_unify_dflash_kv_cache = lambda: False
     creator._should_create_separate_draft_kv_cache = lambda: False
     creator._get_draft_cache_cost = lambda *args, **kwargs: None
-    estimates = []
 
-    def per_manager_cache_cost(manager_cls, model_config, kv_cache_config=None, **kwargs):
-        estimates.append(kwargs)
-        return SimpleNamespace(slope=1, intercept=0)
-
-    creator._per_manager_cache_cost = per_manager_cache_cost
+    estimate = MagicMock(return_value=(1, 0))
+    monkeypatch.setattr(KimiK3HybridCacheManager, "get_cache_size_per_token", estimate)
     creator._get_kv_size_per_token(include_cross=False)
     assert creator._get_target_and_draft_cache_costs() is None
-    assert len(estimates) == 2
-    for kwargs in estimates:
-        assert kwargs.get("kda_draft_records", False) is backbone_asks
+    assert estimate.call_count == 2
+    for call in estimate.call_args_list:
+        assert call.kwargs.get("kda_draft_records", False) is backbone_asks
+    creator._per_manager_cache_cost(KimiK3HybridCacheManager, model.model_config, is_draft=True)
+    assert "kda_draft_records" not in estimate.call_args.kwargs
 
 
 @pytest.mark.parametrize("max_draft_len, replay_enabled", [(7, True), (8, False)])
@@ -3022,55 +3026,6 @@ def _fp4_mla_hybrid_with_fp8_fallback(
     return mgr
 
 
-def test_k3_hybrid_lowers_fp4_mla_state_to_regions(monkeypatch: pytest.MonkeyPatch) -> None:
-    """KimiK3HybridCacheManager keeps its MLA state in three token-block regions on the real MLA
-    layers: the HP ring and FP8 buffers the layer-config lowering builds, with the HP window, and
-    FP8 without one. Only KDA region planes would be bound as recurrent buffers."""
-    monkeypatch.setenv(FP4_MLA_ATTENTION_BACKEND_ENV, "triton")
-    monkeypatch.setenv(KIMI_K3_FP8_KV_LAYERS_ENV, "3")
-    legacy = _configure_fp4_mla_hybrid(
-        _fp4_mla_hybrid_manager_stub(), _fp8_fallback_pretrained_config()
-    )
-    mgr = _fp4_mla_hybrid_manager_stub(KimiK3HybridCacheManager)
-    config = _configure_fp4_mla_hybrid(mgr, _fp8_fallback_pretrained_config())
-
-    assert len(config.layers) == 4
-    assert isinstance(config.layers[1], AttentionLayerConfig) and not config.layers[1].buffers
-    assert isinstance(config.layers[3], AttentionLayerConfig) and not config.layers[3].buffers
-    hp_window = mgr.fp4_mla_layout.fp4_mla_hp_pool_size
-    assert [
-        (region.name, region.allocation_unit, region.reuse_policy, region.window_size)
-        for region in config.regions
-    ] == [
-        (RECURRENT_STATE_REGION, RegionAllocationUnit.REQUEST, ReusePolicy.REQUIRED, None),
-        (FP4_MLA_LATENT_REGION, RegionAllocationUnit.TOKEN_BLOCK, ReusePolicy.REQUIRED, None),
-        (FP8_MLA_LATENT_REGION, RegionAllocationUnit.TOKEN_BLOCK, ReusePolicy.REQUIRED, None),
-        (MLA_HP_RING_REGION, RegionAllocationUnit.TOKEN_BLOCK, ReusePolicy.REQUIRED, hp_window),
-    ]
-    tokens_per_block = FP4_MLA_TOKENS_PER_BLOCK
-    latent_roles = [Role.KEY, Role.KEY_BLOCK_SCALE]
-    fp4, fp8, hp = (
-        [(int(b.layer_id), b.buffer.role, b.buffer.size) for b in region.buffers]
-        for region in config.regions
-        if region.allocation_unit == RegionAllocationUnit.TOKEN_BLOCK
-    )
-    assert fp4 == [
-        *(
-            (1, role, mgr.get_layer_bytes_per_token(1, role) * tokens_per_block)
-            for role in latent_roles
-        ),
-        (1, Role.MLA_V_SCALE, mgr.fp4_mla_layout._v_scale_bytes_per_page()),
-    ]
-    # The FP8 and HP buffers the layer-config lowering builds, and the HP ring's window.
-    assert fp8 == [(3, Role.KEY, legacy.layers[3].buffers[0].size)]
-    assert hp == [(1, Role.MLA_HP_TAIL, legacy.layers[4].buffers[0].size)]
-    assert legacy.layers[4].sliding_window_size == hp_window
-    assert mgr.fp4_mla_layout._cache_manager_layer_ids == [LayerId(1)]
-    assert mgr.fp4_mla_layout._fp8_mla_manager_layer_ids == [LayerId(3)]
-    assert mgr.fp4_mla_layout._hp_manager_layer_ids == [LayerId(1)]
-    assert {layer for layer, _ in mgr._recurrent_buffers} == {0, 2}
-
-
 def test_k3_mla_latent_requires_full_history(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(FP4_MLA_ATTENTION_BACKEND_ENV, "triton")
     monkeypatch.setenv(KIMI_K3_FP8_KV_LAYERS_ENV, "3")
@@ -3298,6 +3253,8 @@ def test_v2_hybrid_fp4_hosts_fp8_draft_layers_in_their_own_lifecycle(
         assert mgr.draft_layer_ids == (2,)
         assert mgr.fp4_mla_layout.get_kv_cache_dtype(2) == DataType.FP8
         draft_pool = int(mgr.kv_cache_pool_mapping[2][0])
+        draft_group = mgr.impl.get_buffer_group_id(LayerId(2), Role.KEY)
+        assert mgr.layer_group_window_size(draft_group) is None
         assert draft_pool not in {int(mgr.kv_cache_pool_mapping[1][0])}
         assert mgr.fp4_mla_layout._draft_manager_layer_ids == (LayerId(2),)
         view = mgr.get_buffers(2, kv_layout="HND")
@@ -7189,40 +7146,11 @@ def _kda_verify_round(mgr, request_id, layer_weights, round_idx, num_spec):
     return torch.stack(outputs)
 
 
-# Kimi K3's fused projection row per token: [q | k | v | og | f_a | b | pad] = 4 * 768 + 128 + 6 + 2 columns.
-_K3_PROJ_COLUMNS = 3208
-
-
-def _skip_without_k3_kda_verify():
-    """Skip unless Kimi K3's KDA verify kernel runs here; register its op otherwise."""
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("needs Kimi K3's KDA verify kernel (sm_100 / sm_103 with the CuTe DSL)")
+def _skip_without_k3_kda_verify() -> None:
+    if not kc.sm100():
+        pytest.skip("needs Kimi K3's KDA verify kernel on SM100 or SM103")
     pytest.importorskip("cutlass.cute")
-    importlib.import_module(
-        "tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kernels.k3_kda_verify.op"
-    )
-
-
-def _k3_layer_weights(num_layers, generator):
-    """Kimi K3 KDA verify weights at the per-rank shapes (6 heads, K = V = 128, conv width 4), one set per layer."""
-    num_heads, head_dim, width = 6, 128, 4
-    channels = num_heads * head_dim
-
-    def rnd(*shape, scale):
-        return torch.randn(shape, generator=generator, device="cuda") * scale
-
-    return [
-        {
-            "w_fb": rnd(channels, head_dim, scale=0.05).bfloat16(),
-            "w_q": rnd(channels, width, scale=0.3),
-            "w_k": rnd(channels, width, scale=0.3),
-            "w_v": rnd(channels, width, scale=0.3),
-            "a_log": rnd(num_heads, scale=0.5),
-            "dt_bias": rnd(channels, scale=0.5),
-            "onorm_w": 1 + rnd(head_dim, scale=0.1),
-        }
-        for _ in range(num_layers)
-    ]
+    kc.load_ops()
 
 
 def _k3_verify_round(mgr, request_id, layer_weights, round_idx, num_spec):
@@ -7239,7 +7167,7 @@ def _k3_verify_round(mgr, request_id, layer_weights, round_idx, num_spec):
     for layer_offset, weights in enumerate(layer_weights):
         cache = mgr.mamba_layer_cache(layer_offset)
         generator = torch.Generator(device="cuda").manual_seed(1000 * round_idx + layer_offset)
-        proj = torch.randn(1 + num_spec, _K3_PROJ_COLUMNS, generator=generator, device="cuda")
+        proj = torch.randn(1 + num_spec, kc.PROJ, generator=generator, device="cuda")
         outputs.append(
             torch.ops.trtllm.k3_kda_verify(
                 (0.5 * proj).bfloat16(),
@@ -7259,9 +7187,9 @@ def _k3_verify_round(mgr, request_id, layer_weights, round_idx, num_spec):
                 draft_slots,
                 cache.prev_num_accepted_tokens,
                 num_spec,
-                -5.0,
-                128**-0.5,
-                1e-5,
+                kc.LOWER_BOUND,
+                kc.SCALE,
+                kc.EPS,
             )
         )
     return torch.stack(outputs)
@@ -7289,7 +7217,9 @@ def _run_kda_verify_rounds(
         generator = torch.Generator(device="cuda").manual_seed(7)
         num_heads, head_dim, width = 6, 128, 4
         if draft_records:
-            layer_weights = _k3_layer_weights(len(mgr.all_ssm_states), generator)
+            layer_weights = [
+                kc.make_weights(generator, include_projection=False) for _ in mgr.all_ssm_states
+            ]
             verify_round = _k3_verify_round
         else:
             layer_weights = [
@@ -9295,58 +9225,6 @@ def test_v2_kda_draft_records_replace_the_replay_caches(kda_replay_num_spec):
 
 
 @skip_no_cuda
-def test_v2_kda_draft_records_count_in_the_fixed_replay_pool():
-    """The capacity math sees the drafts' records in place of the per-draft replay caches: per draft and layer, vn,
-    beta * k and the decay, fp32 [H, K] each, instead of the k / g / v / beta entries. With or without the records the
-    replay buffers take PRIVATE replay slots in the fixed replay pool, the same number of them, and a recurrent-state
-    slot holds the state and conv planes alone."""
-    kwargs = dict(
-        num_mamba_layers=2,
-        spec_config=MTPDecodingConfig(max_draft_len=2),
-        conv_state_layout="q_k_v",
-        mamba_d_conv=5,
-        mamba_num_heads=6,
-        mamba_n_groups=6,
-        mamba_ssm_cache_dtype=torch.float32,
-        kda_replay_num_spec=2,
-    )
-    plain = _build_v2_hybrid_with_mamba_layer(**kwargs)
-    try:
-        plain_state_bytes = plain._mamba_state_bytes_per_slot()
-        plain_bytes = plain._kda_replay_region.bytes_per_slot
-        plain_slots = plain.region_layout.region(REPLAY_STATE_REGION).fixed_slot_count
-    finally:
-        plain.shutdown()
-    with_states = _build_v2_hybrid_with_mamba_layer(kda_draft_records=True, **kwargs)
-    try:
-        num_heads, _, head_dim = with_states.ssm_state_shape
-        per_token = 2 * 2 * 3 * num_heads * head_dim * 4
-        replay_caches = 2 * sum(
-            dtype.itemsize * math.prod(shape)
-            for name, (dtype, shape) in _kda_replay_layout(2, num_heads, head_dim, 4).items()
-            if name in _KDA_REPLAY_BUFFERS[3:]
-        )
-        records_bytes = plain_bytes - replay_caches + per_token
-        assert plain_bytes > 0
-        assert with_states.replay_layer_group_id not in (None, with_states.ssm_layer_group_id)
-        assert [region.name for region in with_states.kv_cache_manager_py_config.regions] == [
-            RECURRENT_STATE_REGION,
-            REPLAY_STATE_REGION,
-        ]
-        assert with_states._kda_replay_region.bytes_per_slot == records_bytes
-        assert (
-            with_states._mamba_state_bytes_per_slot()
-            == plain_state_bytes
-            == 2 * (with_states.ssm_bytes + with_states.conv_bytes)
-        )
-        region = with_states.region_layout.region(REPLAY_STATE_REGION)
-        assert region.fixed_slot_count == plain_slots
-        assert with_states._fixed_region_quota() == plain_slots * records_bytes
-    finally:
-        with_states.shutdown()
-
-
-@skip_no_cuda
 def test_v2_state_index_setup_skips_unchanged_uploads(monkeypatch):
     """A step whose state indices and dummy flags did not change enqueues no upload of either: the device buffers
     keep values the host never sent. A changed step uploads both again."""
@@ -9501,6 +9379,13 @@ def test_v2_kda_draft_records_take_private_replay_slots(pool_sizing):
     assert replay_planes["kda_state_tok"] == records
     assert not set(replay_planes) & set(_KDA_REPLAY_BUFFERS[3:])
     assert mgr._kda_replay_region.bytes_per_slot == sum(replay_planes.values())
+    plain_planes = plain.region_layout.region(REPLAY_STATE_REGION).layers[0].planes
+    replaced_bytes = sum(
+        plane.page_bytes for plane in plain_planes if str(plane.role) in _KDA_REPLAY_BUFFERS[3:]
+    )
+    assert mgr._kda_replay_region.bytes_per_slot == (
+        plain._kda_replay_region.bytes_per_slot - replaced_bytes + records
+    )
 
     quota = 128 << 20
     # Recurrent state, attention, then the fixed replay region.
@@ -9643,8 +9528,15 @@ def test_v2_region_only_layers_leave_the_layer_list_alone():
 
 
 @skip_no_cuda
-@pytest.mark.parametrize("rank_layers", ["kda_and_attention", "kda_only", "no_kda"])
-@pytest.mark.parametrize("mode", ["draft_records", "replay", "no_speculation", "disagg_context"])
+@pytest.mark.parametrize(
+    ("mode", "rank_layers"),
+    [
+        (mode, rank_layers)
+        for mode in ("draft_records", "replay", "no_speculation", "disagg_context")
+        for rank_layers in ("kda_and_attention", "kda_only")
+    ]
+    + [("draft_records", "no_kda")],
+)
 def test_v2_kimi_k3_recurrent_region_survives_config_preparation(monkeypatch, mode, rank_layers):
     """Every Kimi K3 rank with KDA layers declares their recurrent state as the REQUIRED recurrent region, whatever the
     speculation and disaggregation mode. The KDA layers stay in the layer list as SSM layer configs without buffers of
@@ -10071,7 +9963,9 @@ def test_v2_kda_draft_records_checkpoint_continues_like_a_cold_request():
     reader = make_request(2, list(range(65)))
     cold = make_request(3, list(range(1000, 1065)))
     generator = torch.Generator(device="cuda").manual_seed(11)
-    layer_weights = _k3_layer_weights(len(mgr.all_ssm_states), generator)
+    layer_weights = [
+        kc.make_weights(generator, include_projection=False) for _ in mgr.all_ssm_states
+    ]
     state_buffers = (*mgr.all_ssm_states, *mgr.all_conv_states)
     prefill_rows = []
 

@@ -128,6 +128,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     KVCacheManagerConfig,
     LayerId,
     PageIndexMode,
+    RegionAllocationUnit,
     ReusePolicy,
     ReuseScope,
     SparseCacheConfig,
@@ -938,6 +939,13 @@ def _buffer_layout_snapshot(manager: KVCacheManagerV2) -> dict:
         for pool in group.pools
     }
     slots = {int(group.pool_group_index): int(group.num_slots) for group in impl.pool_group_descs}
+    sizes = {
+        (int(buffer.layer_id), str(buffer.role)): pool.single_buffer_size
+        for group in impl.pool_group_descs
+        for variant in group.slot_desc.variants
+        for pool in variant.coalesced_buffers
+        for buffer in pool.buffer_ids
+    }
     hp_model_layers = {
         int(layer_id): manager.pp_layers[manager.fp4_mla_layout._fp4_mla_compact_to_local[compact]]
         for compact, layer_id in enumerate(manager.fp4_mla_layout._hp_manager_layer_ids)
@@ -960,6 +968,7 @@ def _buffer_layout_snapshot(manager: KVCacheManagerV2) -> dict:
             converter = impl.get_page_index_converter(buffer.layer_id, buffer.role)
             snapshot[key(buffer)] = {
                 "group": members,
+                "bytes": sizes[int(buffer.layer_id), str(buffer.role)],
                 "pool": pools[base],
                 "offset": address - base,
                 "slots": slots[pools[base][0]],
@@ -1107,6 +1116,13 @@ def test_k3_mla_regions_keep_every_buffer_layout(monkeypatch, fp8_layers: str) -
                 for key in ((1, str(Role.KEY)), (3, str(Role.KEY)))
             }
             if mla_regions:
+                config = manager.kv_cache_manager_py_config
+                assert {layer for layer, _ in manager._recurrent_buffers} == {0, 2}
+                assert all(not config.layers[layer].buffers for layer in (1, 3))
+                for region in config.regions:
+                    assert region.reuse_policy == ReusePolicy.REQUIRED
+                    if region.name != RECURRENT_STATE_REGION:
+                        assert region.allocation_unit == RegionAllocationUnit.TOKEN_BLOCK
                 assert manager.fp4_mla_layout._hp_manager_layer_ids == [
                     LayerId(layer) for layer in manager.fp4_mla_layout._fp4_mla_compact_to_local
                 ]
@@ -5524,8 +5540,7 @@ def test_iteration_stats_reports_physical_pool_groups_without_window_metadata(
     assert all("restoredBlocks" not in s for s in stats.storage_stats)
     assert stats.life_cycles == life_cycle_metadata
     ssm_stats = stats.by_life_cycle[3]
-    assert ssm_stats.kind == "ssm"
-    assert ssm_stats.pool_group_id == 1
+    assert ssm_stats.life_cycle is life_cycle_metadata[3]
     assert ssm_stats.snapshot_stats.iter_snapshot_hit_rate == 0.5
     assert ssm_stats.snapshot_stats.iter_reused_tokens == 32
     assert stats.disk_prefetch_blocks == 7

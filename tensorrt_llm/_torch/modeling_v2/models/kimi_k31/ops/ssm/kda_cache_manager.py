@@ -211,6 +211,9 @@ class K31GenInitDecodeHeadroom:
 class K31HybridCacheManager(UnifiedDraftCacheMixin, _EngineKimiK3HybridCacheManager):
     """KDA/MLA cache layout and K3-only replay lifecycle handling, with K3.1's replay state."""
 
+    # K3.1 kernels use the recurrent index for state and replay on every worker.
+    _replay_shares_state_slot = True
+
     #: The gate on disaggregated gen-init admission (``prepare_disagg_gen_init``).
     gen_init_admission = K31GenInitDecodeHeadroom(_GEN_INIT_DECODE_HEADROOM_TOKENS)
     # Whether this manager gates gen-init admission: set by __init__, off under Helix, whose ledger blocks span the
@@ -351,13 +354,13 @@ class K31HybridCacheManager(UnifiedDraftCacheMixin, _EngineKimiK3HybridCacheMana
         growth = getattr(self, "_token_growth_slots_per_block", None)
         if growth is None:
             growth = defaultdict(int)
-            for pool_group_id, window_size, kind in self._stats_life_cycle_metadata().values():
+            for desc in self._stats_life_cycle_metadata().values():
                 if (
-                    kind == "attention"
-                    and window_size is not None
-                    and window_size >= self.max_seq_len
+                    desc.kind == "attention"
+                    and desc.window_size is not None
+                    and desc.window_size >= self.max_seq_len
                 ):
-                    growth[pool_group_id] += 1
+                    growth[desc.pool_group_id] += 1
             growth = dict(growth)
             self._token_growth_slots_per_block = growth
         return growth

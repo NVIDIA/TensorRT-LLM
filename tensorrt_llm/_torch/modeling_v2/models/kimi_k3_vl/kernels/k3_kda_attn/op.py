@@ -49,8 +49,7 @@ def _arg(t: torch.Tensor, align: int = 16):
 
 
 def _index_arg(t: torch.Tensor):
-    """An int32 index tensor the kernels read element by element (``slots``, ``pending``), declared at its element's
-    alignment: the mixer passes slices such as ``state_indices[num_prefills:]``, which start on any 4-byte boundary."""
+    """The kernel reads indices individually. A sliced int32 vector can start on any 4-byte boundary."""
     return _arg(t, t.element_size())
 
 

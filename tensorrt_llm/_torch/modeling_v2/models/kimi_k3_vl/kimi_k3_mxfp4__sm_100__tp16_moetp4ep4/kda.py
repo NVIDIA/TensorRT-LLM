@@ -769,7 +769,7 @@ class K3DecodeKDA(nn.Module):
         return core
 
     def _k3_verify(
-        self, x, num_steps, layer_cache, ssm_pool, slot_indices, replay_slot_indices
+        self, x, num_steps, layer_cache, ssm_pool, slot_indices, replay_slot_indices: torch.Tensor
     ) -> torch.Tensor:
         """The core output ``[N T, H, 128]`` of N requests of T verify tokens: ``ssm/k3_kda_attn`` for one request of
         8 tokens, else ``ssm/k3_kda_verify`` on the projection's rows (the ``kda_proj`` decode GEMV site where it

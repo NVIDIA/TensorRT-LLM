@@ -352,6 +352,7 @@ def _make_fake_v2_manager(
     impl.get_group_life_cycle = _fake_group_life_cycle(impl)
     return Mock(
         spec=KVCacheManagerV2,
+        layer_group_window_size=lambda group: impl.get_group_life_cycle(group).window_size,
         get_disagg_pool_view_partition=None,
         get_disagg_ignored_roles=lambda: frozenset(),
         impl=impl,
