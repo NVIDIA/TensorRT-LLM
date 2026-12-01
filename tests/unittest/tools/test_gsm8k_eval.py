@@ -610,7 +610,7 @@ def test_ledger_moves_an_interrupted_last_line_aside(tmp_path):
 def test_non_object_reply_is_recorded_as_error(payload):
     status, error, fields = records.interpret_reply(200, json.dumps(payload))
     assert status == records.ERROR
-    assert error.startswith("malformed reply:")
+    assert error is not None and error.startswith("malformed reply:")
     assert fields == {"http_status": 200}
 
 
