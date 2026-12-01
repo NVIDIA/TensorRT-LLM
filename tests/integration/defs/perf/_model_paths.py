@@ -18,6 +18,8 @@
 MODEL_PATH_DICT = {
     "kimi_k3_nvfp4_dep8": "Kimi-K3-NVFP4",
     "glm_5.3_flash_nvfp4_mtp_bf16_kv": "GLM-5.3-Flash-NVFP4",
+    "qwen3.8_flash_next_nvfp4_mtp_tep4": "Qwen3.8-Flash-Next-NVFP4",
+    "qwen3.8_flash_next_nvfp4_agentx": "Qwen3.8-Flash-Next-NVFP4",
     "qwen3.8_flash_next_fp8_mtp_tep4": "Qwen3.8-Flash-Next-FP8",
     "minimax_m3.1_flash_nvfp4": "MiniMax-M3.1-Flash",
     "minimax_m3.1_flash_nvfp4_dspark": "MiniMax-M3.1-Flash",
