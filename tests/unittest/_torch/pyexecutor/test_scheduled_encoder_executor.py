@@ -669,7 +669,7 @@ def test_a_launched_request_whose_result_is_not_delivered_frees_its_exports(caus
             run_done = threading.Event()
             run = h.executor._run
 
-            def run_and_report(items):
+            def run_and_report(items: list[RequestQueueItem]) -> None:
                 try:
                     return run(items)
                 finally:
@@ -695,6 +695,7 @@ def test_a_launched_request_whose_result_is_not_delivered_frees_its_exports(caus
         )
         del response
         if run_done is not None:
+            # _fail publishes the error while _run still holds the forward's CUDA outputs.
             assert run_done.wait(timeout=30)
 
         assert _cuda_memory_allocated() == allocated
