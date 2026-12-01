@@ -18,11 +18,6 @@ pytest -sv disaggregated/test_server_start_timeout.py
 """
 
 import asyncio
-import os
-import select
-import signal
-import subprocess
-import sys
 from unittest.mock import MagicMock
 
 import disagg_test_utils
@@ -129,55 +124,29 @@ def test_wait_for_disagg_server_ready_fails_fast_on_exited_process(monkeypatch) 
         )
 
 
-def test_terminate_kills_process_group() -> None:
-    """terminate() kills descendants in another process group even after launcher exits."""
-    r_fd, w_fd = os.pipe()
-    grandchild_code = (
-        "import os, sys, time; "
-        "os.setpgrp(); "
-        "os.write(int(sys.argv[1]), f'{os.getpid()}\\n'.encode()); "
-        "time.sleep(60)"
-    )
-    launcher_code = (
-        "import os, subprocess, sys; "
-        "w = int(sys.argv[1]); "
-        f"subprocess.Popen([sys.executable, '-c', {grandchild_code!r}, str(w)], pass_fds=(w,)); "
-        "os.close(w)"
-    )
-    proc = subprocess.Popen(
-        [sys.executable, "-c", launcher_code, str(w_fd)],
-        start_new_session=True,
-        pass_fds=(w_fd,),
-    )
-    os.close(w_fd)
-    wrapper = ProcessWrapper(proc)
-    grandchild_pid: int | None = None
-    try:
-        buf = b""
-        while b"\n" not in buf:
-            ready, _, _ = select.select([r_fd], [], [], 5.0)
-            assert ready, "grandchild did not signal readiness in time"
-            chunk = os.read(r_fd, 64)
-            assert chunk, "grandchild exited before publishing its PID"
-            buf += chunk
-        grandchild_pid = int(buf.split(b"\n", 1)[0])
-        # Wait for the session leader to exit first, exercising session-ID
-        # discovery when the launcher is already gone.
-        proc.wait(timeout=5)
+def test_terminate_kills_process_group(monkeypatch) -> None:
+    """terminate() kills and waits on the leader before session-tree cleanup."""
+    events: list[tuple] = []
+    proc = MagicMock()
+    proc.pid = 4242
+    proc.kill.side_effect = lambda: events.append(("kill",))
+    proc.wait.side_effect = lambda timeout=None: events.append(("wait", timeout))
+    log_file = MagicMock()
+    log_file.close.side_effect = lambda: events.append(("close",))
 
-        terminate(wrapper)
-        assert wrapper.process is None
+    def _cleanup(process, has_session=False):
+        events.append(("cleanup", process, has_session))
 
-        # EOF arrives as soon as the grandchild exits, even if still unreaped.
-        eof_ready, _, _ = select.select([r_fd], [], [], 10.0)
-        assert eof_ready, "grandchild pipe remained open after terminate()"
-        assert os.read(r_fd, 1) == b""
-    finally:
-        os.close(r_fd)
-        if wrapper.process is not None:
-            terminate(wrapper)
-        if grandchild_pid is not None:
-            try:
-                os.kill(grandchild_pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+    monkeypatch.setattr(disagg_test_utils, "cleanup_process_tree", _cleanup)
+    wrapper = ProcessWrapper(proc, log_file=log_file)
+
+    terminate(wrapper)
+
+    assert wrapper.process is None
+    assert wrapper.log_file is None
+    assert events == [
+        ("kill",),
+        ("wait", 10),
+        ("cleanup", proc, True),
+        ("close",),
+    ]

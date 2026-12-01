@@ -465,11 +465,12 @@ def terminate(*args, show_log_lines=30):
                 pid = arg.process.pid
                 print(f"Killing process {pid}")
                 try:
-                    # Workers and disagg servers start in their own session;
-                    # session-based cleanup finds descendants even after the
-                    # launcher exits or a child moves to another process group.
-                    cleanup_process_tree(arg.process, has_session=True)
+                    # Stop the session leader first so healthy teardowns do not
+                    # hit cleanup_process_tree's leftover-process grace sleep,
+                    # then reap any remaining descendants in its session.
+                    arg.process.kill()
                     arg.process.wait(timeout=10)
+                    cleanup_process_tree(arg.process, has_session=True)
                     arg.process = None
                     if arg.log_file:
                         arg.log_file.close()
