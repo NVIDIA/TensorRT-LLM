@@ -20,7 +20,10 @@ and the allocation addresses held by captured graphs.
 """
 
 from contextlib import contextmanager
+from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -38,6 +41,7 @@ class _Pool:
         self.layout = None
         self.channels = 8
         self.released = False
+        self.group = None
 
     @property
     def reserved(self):
@@ -85,7 +89,15 @@ class _Transport:
         return self.recoverable
 
     def close(self):
-        self.pool.released = True
+        self.pool.release()
+
+
+@pytest.fixture(autouse=True)
+def _symmetric_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    def gather(states: list, state: tuple, group: object) -> None:
+        states[:] = [state] * len(states)
+
+    monkeypatch.setattr(ws.dist, "all_gather_object", gather)
 
 
 def _workspace():
@@ -149,6 +161,14 @@ def test_workspace_capture_blocks_growth_and_recovery(monkeypatch):
     workspace.reset()
     with pytest.raises(RuntimeError, match="Recover CE eagerly"):
         workspace.open(0, [(1, 0)])
+    with pytest.raises(RuntimeError, match="Close CE eagerly"):
+        workspace.close()
+    assert "recover" not in ce.events
+    monkeypatch.setattr(ws, "_is_capturing", lambda: False)
+    ce.recoverable = False
+    workspace.close()
+    workspace.close()
+    assert ce.pool.released and not workspace._views
     assert "recover" not in ce.events
 
 
@@ -161,7 +181,8 @@ def test_workspace_growth_discards_views():
     assert new is not old
 
 
-def test_state_uses_collective_transport_factory(monkeypatch):
+@pytest.mark.parametrize("interruption", [None, "eager", "capture"])
+def test_state_uses_collective_transport_factory(monkeypatch, interruption):
     ce = _Transport()
     calls = []
 
@@ -183,5 +204,146 @@ def test_state_uses_collective_transport_factory(monkeypatch):
     assert state.probe_once(min_channels=3, what="gather")
     assert calls == [(group, torch.device("cpu"), 3)]
     assert state.transport.ce is ce and state.pool is ce.pool
+    State.register(state)
+    workspace = state.transport
+    workspace._reserve(512, 2, 3)
+    workspace.view((0, "payload"), lambda: torch.ones(8))
+    if interruption is not None:
+        monkeypatch.setattr(ws, "_is_capturing", lambda: interruption == "capture")
+        workspace.open(0, [(1, 0)])
+        workspace.reset()
+        monkeypatch.setattr(ws, "_is_capturing", lambda: False)
+        ce.recoverable = interruption == "eager"
+    State.release("test")
+    assert ce.pool.released and not workspace._views
+    assert state._closed and state.transport is state.ce is state.pool is None
+    with pytest.raises(KeyError):
+        State.get("test")
+    assert ("recover" in ce.events) == (interruption == "eager")
     state.close()
-    assert ce.pool.released
+    State.release("test")
+
+
+@pytest.mark.parametrize("recoverable", [False, True])
+def test_workspace_close_recovers_eager_work(monkeypatch, recoverable):
+    workspace, ce = _workspace()
+    # A previous successful capture must not make a later eager interruption discardable.
+    monkeypatch.setattr(ws, "_is_capturing", lambda: True)
+    workspace.open(0, [(1, 0)])
+    workspace.done(0)
+    monkeypatch.setattr(ws, "_is_capturing", lambda: False)
+    workspace.open(1, [(1, 1)])
+    workspace.reset()
+    ce.recoverable = recoverable
+    if recoverable:
+        workspace.close()
+    else:
+        with pytest.raises(ws.CeUnavailableError, match="could not recover"):
+            workspace.close()
+    assert "recover" in ce.events
+    assert ce.pool.released == recoverable
+
+
+@pytest.mark.parametrize("operation", ["reset", "done"])
+def test_workspace_records_failed_boundary_exit(
+    monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    workspace, ce = _workspace()
+
+    @contextmanager
+    def boundary(expected: list):
+        try:
+            yield
+        finally:
+            raise RuntimeError("capture exit failed")
+
+    monkeypatch.setattr(ce, "boundary", boundary)
+    monkeypatch.setattr(ws, "_is_capturing", lambda: True)
+    workspace.open(0, [])
+    with pytest.raises(RuntimeError, match="capture exit failed"):
+        if operation == "reset":
+            workspace.reset()
+        else:
+            workspace.done(0)
+    assert workspace._needs_recovery and workspace._interrupted_capture
+    assert not any(workspace._in_flight)
+    monkeypatch.setattr(ws, "_is_capturing", lambda: False)
+    ce.recoverable = False
+    workspace.close()
+    assert ce.pool.released and "recover" not in ce.events
+
+
+class _CollectivePool(_Pool):
+    def release(self) -> None:
+        ws.dist.barrier(group=self.group)
+        super().release()
+
+
+class _CollectiveTransport(_Transport):
+    def ready(self) -> bool:
+        self.events.append("recover")
+        verdicts = [False] * self.pool.world_size
+        ws.dist.all_gather_object(verdicts, self.recoverable, group=self.pool.group)
+        return all(verdicts)
+
+
+def _collective_shutdown_worker(rank: int, rendezvous: str) -> None:
+    ws.dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        for peer_state in (
+            "interrupted_capture",
+            "completed_capture",
+            "both_eager",
+            "eager",
+            "active",
+            "idle",
+        ):
+            ce = _CollectiveTransport()
+            ce.pool = _CollectivePool()
+            ce.recoverable = peer_state == "both_eager"
+            workspace = ws.CeWorkspace(ce, 2, rank, torch.device("cpu"), slots=2)
+            with patch.object(
+                ws,
+                "_is_capturing",
+                return_value=not (
+                    peer_state == "both_eager" or (rank == 1 and peer_state == "eager")
+                ),
+            ):
+                if rank == 0 or peer_state != "idle":
+                    workspace.open(0, [(1 - rank, 0)])
+                    if rank == 1 and peer_state == "completed_capture":
+                        workspace.done(0)
+                    elif rank == 0 or peer_state != "active":
+                        workspace.reset()
+            with torch.inference_mode():
+                if peer_state == "active":
+                    with pytest.raises(RuntimeError, match="in flight"):
+                        workspace.close()
+                elif peer_state in ("eager", "idle"):
+                    with pytest.raises(ws.CeUnavailableError, match="inconsistent"):
+                        workspace.close()
+                else:
+                    workspace.close()
+                    workspace.close()
+            assert ce.pool.released == (
+                peer_state in ("interrupted_capture", "completed_capture", "both_eager")
+            )
+            assert ("recover" in ce.events) == (peer_state == "both_eager")
+    finally:
+        ws.dist.destroy_process_group()
+
+
+def test_workspace_close_agrees_across_ranks(tmp_path: Path) -> None:
+    # One two-rank CPU launch checks both release/barrier agreement and collective refusals.
+    torch.multiprocessing.spawn(
+        _collective_shutdown_worker,
+        args=((tmp_path / "shutdown-store").as_uri(),),
+        nprocs=2,
+        join=True,
+    )
