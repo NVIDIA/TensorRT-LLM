@@ -6415,12 +6415,15 @@ class KvPoolRebalanceConfig(StrictBaseModel):
     allow_cross_node_disagg: bool = Field(
         default=False,
         status="prototype",
-        description=
-        "Disaggregated context servers: keep rebalancing after a KV transfer peer is "
-        "found on another node. Rebalancing there is validated for intra-node "
-        "transfers only, so by default it is switched off on every rank once a peer "
-        "on another host registers, and once this server has rebalanced, generation "
-        "peers on other hosts reject it (their requests to it fail).")
+        description="Disaggregated context servers without "
+        "kv_pool_rebalance_config.copy_based_rebalancing: keep rebalancing after a "
+        "KV transfer peer is found on another node. A resize remaps pool tails, "
+        "which is validated for intra-node transfers only, so by default "
+        "rebalancing is switched off on every rank once a peer on another host "
+        "registers, and once this server has rebalanced, generation peers on "
+        "other hosts reject it (their requests to it fail). With "
+        "copy_based_rebalancing nothing is remapped or re-registered, peers on "
+        "other nodes never veto, and this field has no effect.")
 
     @model_validator(mode='after')
     def _validate_drop_requires_copy_based(self) -> 'KvPoolRebalanceConfig':
@@ -6955,8 +6958,11 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "another node registers unless "
         "``kv_pool_rebalance_config.allow_cross_node_disagg`` is set. With "
         "copy-based rebalancing the pool layout and its registration never "
-        "change, so neither veto applies. Transceivers that cannot support it "
-        "(e.g. pipelined transfer) refuse rebalancing.")
+        "change, so neither veto applies; a generation server then skips (and "
+        "backs off) while any generation-first receive is open, so under steady "
+        "generation-first load it rebalances only in the gaps between such "
+        "receives. Transceivers that cannot support it (e.g. pipelined "
+        "transfer) refuse rebalancing.")
 
     kv_pool_rebalance_config: KvPoolRebalanceConfig = Field(
         default_factory=KvPoolRebalanceConfig,
