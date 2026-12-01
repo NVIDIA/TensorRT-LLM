@@ -15,8 +15,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from typing import Optional
 
 import torch
 import torch.distributed as dist
@@ -72,9 +73,10 @@ class MiniMaxH3Pipeline(H3PipelineBase):
                 "FA4",
                 "TRTLLM",
                 "FLASHINFER",
+                "CUDNN",
             ):
                 raise NotImplementedError(
-                    "MiniMax-H3 Ulysses requires VANILLA, FA4, TRTLLM, or FLASHINFER attention. "
+                    "MiniMax-H3 Ulysses requires VANILLA, FA4, TRTLLM, FLASHINFER or CUDNN attention. "
                     "Other attention backends do not support the required "
                     "packed-row padding mask."
                 )
@@ -174,6 +176,7 @@ class MiniMaxH3Pipeline(H3PipelineBase):
         self,
         prompt: str,
         keyframes: list[Image.Image],
+        while_encoding: Optional[Callable[[], None]] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self._uses_tensor_parallel_text_encoder and keyframes:
             raise NotImplementedError(
@@ -181,13 +184,18 @@ class MiniMaxH3Pipeline(H3PipelineBase):
                 "text-only prompts; set text_encoder_tp_size=1 for keyframe requests."
             )
         if self.world_size == 1:
-            return self._encode_prompt_local(prompt, keyframes)
+            encoded = self._encode_prompt_local(prompt, keyframes)
+            if while_encoding is not None:
+                while_encoding()
+            return encoded
 
         prompt_embeds: torch.Tensor | None = None
         text_token_tags: torch.Tensor | None = None
         with self._coordinate_text_encoder_errors():
             if self._loads_text_encoder_on_this_rank:
                 prompt_embeds, text_token_tags = self._encode_prompt_local(prompt, keyframes)
+            if while_encoding is not None:
+                while_encoding()
 
         prompt_embeds = self._broadcast_tensor_from_rank0(prompt_embeds, dtype=self.dtype)
         text_token_tags = self._broadcast_tensor_from_rank0(text_token_tags, dtype=torch.long)

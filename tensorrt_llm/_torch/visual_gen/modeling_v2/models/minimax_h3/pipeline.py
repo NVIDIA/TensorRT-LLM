@@ -18,7 +18,7 @@
 """TRT-LLM VisualGen pipeline for MiniMax-H3 FL2VA and Ref2VA checkpoints."""
 
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from io import BytesIO
 from typing import TYPE_CHECKING, Any, Optional
@@ -53,10 +53,11 @@ from .packing import (
     MINIMAX_H3_PIXEL_STD,
     MINIMAX_H3_TEXT_TAG,
     MINIMAX_H3_VIDEO_TAG,
+    MiniMaxH3PackedSequence,
+    RowTimestepPlanner,
     align_num_frames,
     audio_latent_num_frames,
     build_packed_sequence,
-    build_row_timesteps,
     keyframe_condition_noise,
     patchify_video_latents,
     prepare_keyframe_image,
@@ -84,6 +85,10 @@ def _check_denoise_step(velocity: torch.Tensor, name: str, step: int) -> None:
     # Reduce both conditions on device and read them back together, so the
     # check costs one sync per call rather than one per condition.
     finite, nonzero = torch.stack([torch.isfinite(velocity).all(), velocity.any()]).tolist()
+    _raise_denoise_check(finite, nonzero, name, step)
+
+
+def _raise_denoise_check(finite: bool, nonzero: bool, name: str, step: int) -> None:
     if not finite:
         raise RuntimeError(
             f"MiniMax-H3 {name} velocity is not finite at denoising step {step}; "
@@ -94,6 +99,20 @@ def _check_denoise_step(velocity: torch.Tensor, name: str, step: int) -> None:
             f"MiniMax-H3 {name} velocity is all zeros at denoising step {step}; "
             "this decodes to a blank output, so the result is rejected."
         )
+
+
+def _denoise_check_flags(velocity: torch.Tensor) -> torch.Tensor:
+    """Device-side ``[finite, nonzero]`` for the deferred velocity check (no host sync)."""
+    return torch.stack([torch.isfinite(velocity).all(), velocity.any()])
+
+
+def _raise_deferred_denoise_checks(pending: list[tuple[str, int, torch.Tensor]]) -> None:
+    """One read-back for every step's flags, raising for the first failing step like the eager check."""
+    if not pending:
+        return
+    flags = torch.stack([f for _, _, f in pending]).tolist()
+    for (name, step, _), (finite, nonzero) in zip(pending, flags):
+        _raise_denoise_check(bool(finite), bool(nonzero), name, step)
 
 
 class H3PipelineBase(BasePipeline):
@@ -536,9 +555,15 @@ class H3PipelineBase(BasePipeline):
         return prepared
 
     def _encode_prompt(
-        self, prompt: str, keyframes: list[Image.Image]
+        self,
+        prompt: str,
+        keyframes: list[Image.Image],
+        while_encoding: Optional[Callable[[], None]] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self._encode_prompt_local(prompt, keyframes)
+        encoded = self._encode_prompt_local(prompt, keyframes)
+        if while_encoding is not None:
+            while_encoding()
+        return encoded
 
     def _encode_prompt_local(
         self,
@@ -591,6 +616,10 @@ class H3PipelineBase(BasePipeline):
         self, token_ids: list[int], vision_inputs: dict[str, torch.Tensor]
     ) -> torch.Tensor:
         """Encode one H3 presentation, shared by keyframes and mixed references."""
+        input_ids = torch.tensor([token_ids], dtype=torch.long, device=self.device)
+        fast = self._text_prefill_fast(input_ids, vision_inputs)
+        if fast is not None:
+            return fast
         return encode_text_tokens(
             self.text_encoder,
             self.processor,
@@ -600,6 +629,12 @@ class H3PipelineBase(BasePipeline):
             dtype=self.dtype,
             offloader=self.offloader,
         )
+
+    def _text_prefill_fast(
+        self, input_ids: torch.Tensor, vision_inputs: dict[str, torch.Tensor]
+    ) -> Optional[torch.Tensor]:
+        """Hook for a target's own text-encoder prefill; ``None`` runs the stock Hugging Face forward."""
+        return None
 
     def _encode_keyframes(
         self,
@@ -649,6 +684,72 @@ class H3PipelineBase(BasePipeline):
         )
         return self.scheduler.scale_noise(condition_rows, MINIMAX_H3_KEYFRAME_NOISE_AUG, noise)
 
+    def _layout_to_device(self, layout: MiniMaxH3PackedSequence) -> tuple[torch.Tensor, ...]:
+        """The layout's position ids, modality tags and stream indices on the device."""
+        position_ids = layout.position_ids.to(self.device)
+        token_tags = layout.token_tags.to(self.device)
+        video_indices = layout.video_indices.to(self.device)
+        audio_indices = layout.audio_indices.to(self.device)
+        text_indices = layout.text_indices.to(self.device)
+        return position_ids, token_tags, video_indices, audio_indices, text_indices
+
+    def _host_timesteps(self, num_inference_steps: int) -> tuple[list[float], list[float]]:
+        """Both schedules as host floats: two read-backs instead of one float() sync per step."""
+        del num_inference_steps
+        return self.scheduler.timesteps.tolist(), self.audio_scheduler.timesteps.tolist()
+
+    def _row_timestep_plan(
+        self,
+        layout: MiniMaxH3PackedSequence,
+        video_timesteps: list[float],
+        audio_timesteps: list[float],
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        """Per step the distinct conditioning times and every row's index into them, on device."""
+        plan_fn = RowTimestepPlanner(layout)
+        host_plan = [
+            plan_fn(
+                float(video_timestep),
+                float(audio_timestep),
+                max(float(video_timestep), MINIMAX_H3_KEYFRAME_NOISE_AUG),
+                1.0,
+            )
+            for video_timestep, audio_timestep in zip(video_timesteps, audio_timesteps)
+        ]
+        unique_sizes = [int(plan[0].numel()) for plan in host_plan]
+        unique_all = torch.cat([plan[0] for plan in host_plan]).to(self.device)
+        indices_all = torch.stack([plan[1] for plan in host_plan]).to(self.device)
+        return [
+            (unique, indices_all[index])
+            for index, unique in enumerate(unique_all.split(unique_sizes))
+        ]
+
+    def _noise_shapes(
+        self,
+        num_latent_frames: int,
+        latent_height: int,
+        latent_width: int,
+        num_audio_latents: int,
+    ) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        """Shapes of the video and the audio noise of a request, in draw order."""
+        return (
+            (1, self.vae.config.latent_channels, num_latent_frames, latent_height, latent_width),
+            (num_audio_latents * MINIMAX_H3_AUDIO_CHANNELS, self.audio_vae.config.latent_channels),
+        )
+
+    def _text_encoding_hook(
+        self,
+        generator: torch.Generator,
+        noise_shapes: tuple[tuple[int, ...], ...],
+        keyframes: list[Image.Image],
+    ) -> Optional[Callable[[], None]]:
+        """Work to do while the text encoder runs; none in the base pipeline."""
+        del generator, noise_shapes, keyframes
+        return None
+
+    def _draw_noise(self, shape: tuple[int, ...], generator: torch.Generator) -> torch.Tensor:
+        """Float32 noise from the request's generator, on the device."""
+        return randn_tensor(shape, generator=generator, device=self.device, dtype=torch.float32)
+
     def _prepare_latents(
         self,
         *,
@@ -659,18 +760,10 @@ class H3PipelineBase(BasePipeline):
         generator: torch.Generator,
         condition_latents: Optional[torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        latents = randn_tensor(
-            (
-                1,
-                self.vae.config.latent_channels,
-                num_latent_frames,
-                latent_height,
-                latent_width,
-            ),
-            generator=generator,
-            device=self.device,
-            dtype=torch.float32,
+        video_shape, audio_shape = self._noise_shapes(
+            num_latent_frames, latent_height, latent_width, num_audio_latents
         )
+        latents = self._draw_noise(video_shape, generator)
         video_rows = patchify_video_latents(
             latents,
             self.transformer.config.patch_size,
@@ -678,15 +771,7 @@ class H3PipelineBase(BasePipeline):
         if condition_latents is not None:
             video_rows = torch.cat((condition_latents, video_rows))
 
-        audio_rows = randn_tensor(
-            (
-                num_audio_latents * MINIMAX_H3_AUDIO_CHANNELS,
-                self.audio_vae.config.latent_channels,
-            ),
-            generator=generator,
-            device=self.device,
-            dtype=torch.float32,
-        )
+        audio_rows = self._draw_noise(audio_shape, generator)
         return video_rows, audio_rows
 
     def _decode_video(
@@ -715,6 +800,35 @@ class H3PipelineBase(BasePipeline):
         num_audio_latents: int,
     ) -> torch.Tensor:
         return decode_audio(self.audio_vae, self.offloader, self.device, rows, num_audio_latents)
+
+    def _decode_latents_overlapped(
+        self,
+        latents: torch.Tensor,
+        decode_video_fn: Any,
+        audio_latents: torch.Tensor,
+        decode_audio_fn: Any,
+    ) -> tuple[Any, Any]:
+        """``decode_latents`` with audio decode on a side stream overlapped with video decode."""
+        if self._parallel_vae_enabled:
+            decode_ranks = set(self.pipeline_config.visual_gen_mapping.vae_ranks)
+        else:
+            decode_ranks = {0}
+        if self.rank not in decode_ranks:
+            return None, None
+        if torch.device(self.device).type != "cuda":
+            return decode_video_fn(latents), decode_audio_fn(audio_latents)
+        side = getattr(self, "_audio_decode_stream", None)
+        if side is None:
+            side = torch.cuda.Stream(device=self.device)
+            self._audio_decode_stream = side
+        main = torch.cuda.current_stream(self.device)
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            audio = decode_audio_fn(audio_latents)
+        video = decode_video_fn(latents)
+        main.wait_stream(side)
+        audio.record_stream(main)
+        return video, audio
 
     @torch.inference_mode()
     def forward(
@@ -799,7 +913,17 @@ class H3PipelineBase(BasePipeline):
         )
         if conditioning is None:
             audio_condition_latents = None
-            prompt_embeds, text_token_tags = self._encode_prompt(prompt, keyframes)
+            prompt_embeds, text_token_tags = self._encode_prompt(
+                prompt,
+                keyframes,
+                self._text_encoding_hook(
+                    generator,
+                    self._noise_shapes(
+                        num_latent_frames, latent_height, latent_width, num_audio_latents
+                    ),
+                    keyframes,
+                ),
+            )
             layout = build_packed_sequence(
                 text_token_tags,
                 num_latent_frames,
@@ -817,11 +941,9 @@ class H3PipelineBase(BasePipeline):
             )
         else:
             prompt_embeds, layout, condition_latents, audio_condition_latents = conditioning
-        position_ids = layout.position_ids.to(self.device)
-        token_tags = layout.token_tags.to(self.device)
-        video_indices = layout.video_indices.to(self.device)
-        audio_indices = layout.audio_indices.to(self.device)
-        text_indices = layout.text_indices.to(self.device)
+        position_ids, token_tags, video_indices, audio_indices, text_indices = (
+            self._layout_to_device(layout)
+        )
 
         latents, audio_latents = self._prepare_latents(
             num_latent_frames=num_latent_frames,
@@ -842,22 +964,9 @@ class H3PipelineBase(BasePipeline):
                 f"{len(self.scheduler.timesteps)} vs "
                 f"{len(self.audio_scheduler.timesteps)} steps."
             )
-        row_timestep_plan = [
-            tuple(
-                tensor.to(self.device)
-                for tensor in build_row_timesteps(
-                    layout,
-                    float(video_timestep),
-                    float(audio_timestep),
-                    max(float(video_timestep), MINIMAX_H3_KEYFRAME_NOISE_AUG),
-                    1.0,
-                )
-            )
-            for video_timestep, audio_timestep in zip(
-                self.scheduler.timesteps,
-                self.audio_scheduler.timesteps,
-            )
-        ]
+        row_timestep_plan = self._row_timestep_plan(
+            layout, *self._host_timesteps(num_inference_steps)
+        )
         with self.offloader.context_if_requested("transformer"):
             static_context = self.transformer.prepare_static_context(
                 prompt_embeds,
@@ -922,11 +1031,14 @@ class H3PipelineBase(BasePipeline):
             if vsa_metadata is not None:
                 transformer_kwargs["vsa_metadata"] = vsa_metadata
             video_velocity, audio_velocity = self.transformer(**transformer_kwargs)
-            _check_denoise_step(video_velocity[:, condition_rows:], "video", index)
             audio_velocity = audio_velocity[:, audio_condition_rows:]
-            _check_denoise_step(audio_velocity, "audio", index)
+            pending_checks.append(
+                ("video", index, _denoise_check_flags(video_velocity[:, condition_rows:]))
+            )
+            pending_checks.append(("audio", index, _denoise_check_flags(audio_velocity)))
             return video_velocity[:, condition_rows:].float(), {"audio": audio_velocity.float()}
 
+        pending_checks: list[tuple[str, int, torch.Tensor]] = []
         timer.mark_denoise_start()
         with self.offloader.context_if_requested("transformer"):
             generated_latents, extra_latents = self.denoise(
@@ -938,21 +1050,20 @@ class H3PipelineBase(BasePipeline):
                 extra_streams={"audio": (audio_latents[None], self.audio_scheduler)},
                 extra_stream_timesteps={"audio": self.audio_scheduler.timesteps},
             )
+        _raise_deferred_denoise_checks(pending_checks)
         latents = torch.cat((condition_prefix, generated_latents), dim=1)[0]
         audio_latents = extra_latents["audio"][0]
         timer.mark_post_start()
-        video, audio = self.decode_latents(
-            latents,
-            decode_fn=lambda rows: self._decode_video(
-                rows,
-                layout.num_condition_video_rows,
-                num_latent_frames,
-                latent_height,
-                latent_width,
-            ),
-            extra_latents={
-                "audio": (audio_latents, lambda rows: self._decode_audio(rows, num_audio_latents))
-            },
+        decode_video_fn = lambda rows: self._decode_video(  # noqa: E731
+            rows,
+            layout.num_condition_video_rows,
+            num_latent_frames,
+            latent_height,
+            latent_width,
+        )
+        decode_audio_fn = lambda rows: self._decode_audio(rows, num_audio_latents)  # noqa: E731
+        video, audio = self._decode_latents_overlapped(
+            latents, decode_video_fn, audio_latents, decode_audio_fn
         )
         timer.mark_end()
         logger.info(f"MiniMax-H3 inference completed in {time.time() - pipeline_start:.2f}s")

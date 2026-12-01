@@ -12,14 +12,41 @@ class H3UlyssesAttention:
 
     heads_first = False
 
-    def __init__(self, inner, group, stream):
+    def __init__(self, inner, group, stream=None):
         self.inner = inner
         self.group = group
         self.size = dist.get_world_size(group)
         self.inner_heads_first = inner.heads_first
+        self._ulysses_rank_cache = None
         if stream is not None:
             self._boxed_group = group.boxed()
             self._stream = stream
+
+    @property
+    def world_size(self) -> int:
+        return self.size
+
+    @property
+    def process_group(self):
+        return self.group
+
+    @property
+    def inner_backend(self):
+        return self.inner
+
+    @property
+    def sharded_num_heads(self) -> int:
+        return self.inner.num_heads
+
+    @property
+    def head_dim(self) -> int:
+        return self.inner.head_dim
+
+    @property
+    def _ulysses_rank(self) -> int:
+        if self._ulysses_rank_cache is None:
+            self._ulysses_rank_cache = dist.get_rank(self.group)
+        return self._ulysses_rank_cache
 
     def _output(self, out, batch, seq):
         if self.inner_heads_first:
@@ -27,9 +54,53 @@ class H3UlyssesAttention:
         out = out.reshape(batch, seq, self.inner.num_heads, self.inner.head_dim).contiguous()
         return exchange_shards(out, self.group, scatter_dim=1, gather_dim=2)
 
+    def _output_a2a(self, out, batch, seq):
+        return self._output(out, batch, seq)
+
     def _run(self, q, k, v, batch, seq, kwargs):
         kwargs.update(batch_size=batch, seq_len=seq, seq_len_kv=seq)
         return self._output(self.inner.forward(q=q, k=k, v=v, **kwargs), batch, seq)
+
+    @torch.compiler.disable
+    def forward_packed_fp8(
+        self,
+        send: torch.Tensor,
+        *,
+        fp8_descales: torch.Tensor,
+        return_pre_a2a: bool = False,
+        **kwargs,
+    ) -> torch.Tensor:
+        """Ulysses forward over a pre-packed FP8 send buffer ``[U, S_local, 3, H/U, D]`` (B=1)."""
+        if send.dim() != 5 or send.shape[0] != self.size:
+            raise ValueError(
+                f"packed send buffer must be [U={self.size}, S_local, 3, H/U, D]; "
+                f"got {tuple(send.shape)}"
+            )
+        _, s_local, three, h_local, d = send.shape
+        if three != 3 or h_local != self.inner.num_heads or d != self.inner.head_dim:
+            raise ValueError(
+                f"packed send buffer shape {tuple(send.shape)} does not match the backend"
+            )
+        recv = torch.empty_like(send)
+        dist.all_to_all_single(
+            recv.view(torch.uint8).view(-1),
+            send.view(torch.uint8).view(-1),
+            group=self.group,
+        )
+        seq_len_full = self.size * s_local
+        qkv = recv.view(seq_len_full, 3, h_local, d)
+        q = qkv[:, 0].unsqueeze(0)
+        k = qkv[:, 1].unsqueeze(0)
+        v = qkv[:, 2].unsqueeze(0)
+        kwargs.pop("batch_size", None)
+        kwargs["seq_len"] = seq_len_full
+        kwargs["seq_len_kv"] = seq_len_full
+        output = self.inner.forward(
+            q=q, k=k, v=v, batch_size=1, fp8_descales=fp8_descales, **kwargs
+        )
+        if return_pre_a2a:
+            return output
+        return self._output(output, 1, seq_len_full)
 
     def forward(self, q, k, v, **kwargs):
         batch, local_rows = q.shape[:2]

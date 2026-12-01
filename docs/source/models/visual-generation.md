@@ -194,8 +194,20 @@ are not supported. See the
   role `reference`. Audio requires an image or video reference. See the
   [Ref2VA example](../../../examples/visual_gen/README.md#minimax-h3-reference-to-video-and-audio)
   for input limits, ordering, and media dependencies.
+- With the FA4 backend, MiniMax-H3 requests FA4's 2-CTA forward kernel for its transformer
+  blocks on SM103 and SM107, where it is the faster BF16 attention at the clip lengths H3
+  runs; SM100 keeps FA4's default. An explicit `FA_DISABLE_2CTA` in the environment overrides
+  the request either way.
 - MiniMax-H3 currently restricts TRTLLM attention to SM100 or SM103. This is a
   model-specific restriction, not a general VisualGen backend requirement.
+- Pre-quantized ModelOpt NVFP4 and per-tensor FP8 checkpoints load as exported:
+  quantized weights, scales, calibrated activation scales and the ModelOpt ignore
+  list are taken from the checkpoint's `quantization_config` when `quant_config`
+  is not set. Passing `quant_config: {quant_algo: NVFP4}` instead keeps the packed
+  weights but quantizes activations dynamically and ignores the exclusion list.
+- The optional SM107 NVFP4 and SM103/SM107 static FP8 scenarios use per-tensor FP8
+  attention with Ulysses 1 or 4 (`examples/visual_gen/configs/minimax-h3-{nvfp4,fp8}-*.yaml`);
+  selection is explicit and defaults to `off`.
 - For H3 TRTLLM attention with sparse routes, choose a block-scaled Sage recipe to quantize Q/K/V. The block-sparse runner uses the input dtype on routed calls with a per-tensor FP8 recipe. See [VisualGen quantized attention](../features/visualgen-quantized-attention.md).
 - The published [MiniMax-H3 checkpoint license](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE)
   restricts use by territory. Obtain legal approval before downloading or running the weights.

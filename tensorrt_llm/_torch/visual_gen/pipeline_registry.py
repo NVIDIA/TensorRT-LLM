@@ -156,12 +156,21 @@ def register_pipeline(
     return decorator
 
 
-def register_pipeline_opt_in(name: str, env_var: str, resolver: _PipelineResolver) -> None:
-    """Attach an opt-in resolver to an existing checkpoint family."""
+def register_pipeline_opt_in(
+    name: str,
+    env_var: str,
+    resolver: _PipelineResolver,
+    *,
+    defaults: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Attach an opt-in resolver (and optional extra pipeline_config defaults) to an existing family."""
     entry = PIPELINE_REGISTRY[name]
     if entry.opt_in is not None:
         raise ValueError(f"Pipeline opt-in already registered: {name}")
     entry.opt_in = (env_var, resolver)
+    if defaults:
+        for key, value in defaults.items():
+            entry.defaults.setdefault(key, value)
 
 
 class AutoPipeline:

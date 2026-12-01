@@ -67,7 +67,17 @@ def _run_sol(
 
 
 class H3DenseAttention:
-    def __init__(self, config, backend, num_heads, head_dim, layer_idx, sparse_params):
+    def __init__(
+        self,
+        config,
+        backend,
+        num_heads,
+        head_dim,
+        layer_idx,
+        sparse_params,
+        *,
+        backend_kwargs=None,
+    ):
         self.backend = backend
         self.num_heads = num_heads
         self.head_dim = head_dim
@@ -77,6 +87,8 @@ class H3DenseAttention:
         self.runner = None
         self.sparse_params = sparse_params
         self.sol = None
+        self._fa4_use_2cta = None
+        extra = dict(backend_kwargs or {})
         if backend == "CUDNN":
             from ....catalog.attention.cudnn_sdpa import CudnnSdpaRunner
 
@@ -95,7 +107,12 @@ class H3DenseAttention:
                 v_dtype=self.recipe.v_dtype if self.recipe else None,
                 graphs=config.attention_metadata_state.setdefault("h3_cudnn_graphs", {}),
                 scales=config.attention_metadata_state.setdefault("h3_cudnn_softmax_scales", {}),
+                fp8_dense_fmha=extra.pop("fp8_dense_fmha", "cudnn"),
+                fp8_skip_corr_threshold=extra.pop("fp8_skip_corr_threshold", 0.0),
+                fp8_strided_views=extra.pop("fp8_strided_views", False),
             )
+        elif backend == "FA4":
+            self._fa4_use_2cta = extra.pop("use_2cta", None)
         elif backend == "FLASHINFER":
             from ....catalog.attention.flashinfer_prefill import FlashInferPrefillRunner
 
@@ -114,6 +131,16 @@ class H3DenseAttention:
             self.sparse_params = None
             self.sol_dense_layer = layer_idx in (sparse_params.dense_layers or ())
             self.cute_dense_available = is_cute_fmha_supported()
+
+    @property
+    def quant_dtype(self):
+        return (
+            self.runner.quant_dtype if self.runner is not None and self.backend == "CUDNN" else None
+        )
+
+    @property
+    def dtype(self):
+        return self.runner.dtype if self.runner is not None and self.backend == "CUDNN" else None
 
     @staticmethod
     def support_fused_qkv():
@@ -168,7 +195,14 @@ class H3DenseAttention:
             dtype = q.dtype
             if dtype not in (torch.float16, torch.bfloat16):
                 q, k, v = q.bfloat16(), k.bfloat16(), v.bfloat16()
-            output, _ = flash_attention_4(q, k, v, softmax_scale=self.scale, seqused_k=lengths)
+            output, _ = flash_attention_4(
+                q,
+                k,
+                v,
+                softmax_scale=self.scale,
+                seqused_k=lengths,
+                use_2cta=self._fa4_use_2cta,
+            )
             return output.to(dtype)
         if self.backend == "FLASHINFER":
             from ....catalog.attention.flashinfer_prefill import flashinfer_prefill
@@ -183,6 +217,18 @@ class H3DenseAttention:
                 key_padding_mask=key_padding_mask,
             )
             return output
+        if self.backend == "CUDNN":
+            from ....catalog.attention.cudnn_sdpa import cudnn_sdpa
+
+            return cudnn_sdpa(
+                q,
+                k,
+                v,
+                runner=self.runner,
+                key_padding_mask=key_padding_mask,
+                discard_padded_queries=bool(kwargs.get("discard_padded_queries", False)),
+                fp8_descales=kwargs.get("fp8_descales"),
+            )
         if key_padding_mask is not None:
             raise NotImplementedError(f"{self.backend} requires an unpadded H3 sequence")
         if self.backend == "CUTEDSL":
@@ -190,14 +236,12 @@ class H3DenseAttention:
                 None, self.sparse_params, timestep
             )
             return _cute_output(q, k, v, self.scale, recipe=self.recipe, threshold=threshold)
-        if self.backend == "CUDNN":
-            from ....catalog.attention.cudnn_sdpa import cudnn_sdpa
-
-            return cudnn_sdpa(q, k, v, runner=self.runner)
         raise ValueError(f"Unsupported H3 attention backend {self.backend}")
 
 
-def create_h3_attention(config, *, num_heads, head_dim, layer_idx, module_name):
+def create_h3_attention(
+    config, *, num_heads, head_dim, layer_idx, module_name, backend_kwargs=None
+):
     backend = config.attention.backend
     sparse = config.attention.sparse_attention_config
     params = None
@@ -234,4 +278,6 @@ def create_h3_attention(config, *, num_heads, head_dim, layer_idx, module_name):
             attention_metadata_state=config.attention_metadata_state,
             sparse_params=params,
         )
-    return H3DenseAttention(config, backend, num_heads, head_dim, layer_idx, params)
+    return H3DenseAttention(
+        config, backend, num_heads, head_dim, layer_idx, params, backend_kwargs=backend_kwargs
+    )

@@ -131,7 +131,9 @@ def load_projection(
         module.weight_scale.copy_(largest)
         if fused:
             values = [
-                w.to(module.dtype).mul_(s).div_(largest).to(torch.float8_e4m3fn)
+                w
+                if torch.equal(s, largest)
+                else w.to(module.dtype).mul_(s).div_(largest).to(torch.float8_e4m3fn)
                 for w, s in zip(values, scales)
             ]
         inputs = [p["input_scale"].reshape(()).to(device) for p in parts if "input_scale" in p]
@@ -190,6 +192,8 @@ def load_projection(
                 module.input_scale / 6.0 if not fused else input_scales[0],
             )
             _set_scale(module, "alpha", input_scales[0] * globals_[0])
+        else:
+            module.input_scale = module.inv_input_scale = module.alpha = None
 
     value = _cat(values)
     if module.has_nvfp4 and module._weights_transformed:

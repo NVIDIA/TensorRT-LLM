@@ -46,7 +46,14 @@ from .qwen_image_layered import QwenImageLayeredPipeline
 from .wan import WanDMDPipeline, WanImageToVideoPipeline, WanPipeline
 
 register_pipeline_opt_in(
-    "MiniMaxH3ModularPipeline", "TLLM_VISUALGEN_MODELING2_H3", resolve_minimax_h3
+    "MiniMaxH3ModularPipeline",
+    "TLLM_VISUALGEN_MODELING2_H3",
+    resolve_minimax_h3,
+    defaults={
+        "visual_gen_scenario": "off",
+        "minimax_h3_scenario": None,
+        "minimax_h3_attention_precision": None,
+    },
 )
 
 __all__ = [
