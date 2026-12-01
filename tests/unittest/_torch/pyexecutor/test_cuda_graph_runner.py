@@ -461,6 +461,89 @@ def test_captured_feature_metadata_avoids_eager_metadata_build() -> None:
     runner.retire_staging.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("padding_enabled", "feature_mode", "expect_zero_fill"),
+    [
+        (True, False, True),
+        (False, False, False),
+        (True, True, False),
+    ],
+)
+def test_encoder_graph_zero_fill_attention_output(
+    padding_enabled: bool,
+    feature_mode: bool,
+    expect_zero_fill: bool,
+) -> None:
+    from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
+    from tensorrt_llm._torch.attention.backends.trtllm import (
+        TrtllmAttention,
+        TrtllmAttentionMetadata,
+    )
+
+    runner = EncoderCUDAGraphRunner.__new__(EncoderCUDAGraphRunner)
+    runner.enabled = True
+    runner.padding_enabled = padding_enabled
+    runner.feature_mode = feature_mode
+    runner.is_encoder_decoder = False
+    runner.use_fixed_sequence_slots = False
+    runner.capture_keys = frozenset()
+    runner.supported_batch_sizes = [2]
+    runner.supported_num_tokens = [4]
+    runner.supported_seq_lens = [2]
+    runner.max_supported_num_tokens = 4
+    runner.config = SimpleNamespace(max_seq_len=2)
+    runner.graph_metadata = {}
+    runner._capture_allowed = True
+    runner.cuda_graph_meta_buffers = None
+    runner.shared_static_tensors_cpu = {"seq_lens": torch.zeros(2, dtype=torch.int32)}
+    runner.retire_staging = Mock()
+
+    graph_metadata = TrtllmAttentionMetadata.__new__(TrtllmAttentionMetadata)
+    graph_metadata.is_cuda_graph = True
+    graph_metadata.zero_fill_attention_output = False
+    graph_metadata.bind_encoder_cuda_graph_seq_lens = Mock()
+    eager_metadata = TrtllmAttentionMetadata.__new__(TrtllmAttentionMetadata)
+    eager_metadata.cross = None
+    eager_metadata.create_cuda_graph_metadata = Mock(return_value=graph_metadata)
+
+    with patch(
+        "tensorrt_llm._torch.pyexecutor.cuda_graph_runner.ExpertStatistic.should_record",
+        return_value=False,
+    ):
+        returned_metadata, key = runner.maybe_get_cuda_graph({"seq_lens": [2, 2]}, eager_metadata)
+
+    assert key == (2, 4, 2)
+    assert returned_metadata is graph_metadata
+    assert graph_metadata.zero_fill_attention_output is expect_zero_fill
+
+    attn = TrtllmAttention.__new__(TrtllmAttention)
+    attn.is_mla_enable = False
+    attn.num_heads = 2
+    attn.head_dim = 4
+    q = torch.ones((4, 8), dtype=torch.float32)
+
+    with (
+        patch.object(torch.Tensor, "new_zeros", wraps=q.new_zeros) as mock_new_zeros,
+        patch.object(torch.Tensor, "new_empty", wraps=q.new_empty) as mock_new_empty,
+    ):
+        outputs = attn.create_output(
+            q,
+            is_quantize_output=False,
+            metadata=graph_metadata,
+            attention_mask=PredefinedAttentionMask.CAUSAL,
+            is_gen_only=False,
+        )
+
+    assert len(outputs) == 1
+    if expect_zero_fill:
+        mock_new_zeros.assert_called_once()
+        mock_new_empty.assert_not_called()
+        assert torch.equal(outputs[0], torch.zeros((4, 8), dtype=torch.float32))
+    else:
+        mock_new_empty.assert_called_once()
+        mock_new_zeros.assert_not_called()
+
+
 def test_encoder_decoder_fixed_slots_restore_source_order() -> None:
     runner = EncoderCUDAGraphRunner.__new__(EncoderCUDAGraphRunner)
     runner.is_encoder_decoder = True

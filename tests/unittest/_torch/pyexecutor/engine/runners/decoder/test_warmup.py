@@ -886,6 +886,71 @@ def test_dynamic_eplb_breakable_runner_rejects_a_fused_shared_expert(
         assert runner._initialize_breakable_cuda_graph_runner().uses_parent_moe_graph
 
 
+@pytest.mark.cpu_only
+def test_autotuner_warmup_hands_pp_cache_off_before_waiting_on_gpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A PP rank exchanges its tuning cache before it waits for the forward's GPU work.
+
+    That work ends with the activation send to the next PP rank, which may wait
+    for this rank's cache in a tuning op before it posts the receive.
+    """
+    events: list[str] = []
+    tuner = SimpleNamespace(
+        profiling_cache={},
+        setup_distributed_state=lambda mapping, dist: None,
+        print_profiling_cache=lambda: None,
+        cache_pp_recv=lambda: events.append("cache_pp_recv"),
+        cache_pp_send=lambda: events.append("cache_pp_send"),
+        clean_pp_flag=lambda: events.append("clean_pp_flag"),
+    )
+    requests = Mock()
+    requests.create_warmup_request.return_value = ScheduledRequests()
+    requests.release_batch_context.side_effect = lambda request, _resources: (
+        contextlib.nullcontext(request)
+    )
+    # The first rank of a two-stage pipeline; the other rank agrees with every
+    # warmup decision this rank reports.
+    mapping = Mapping(world_size=2, rank=0, pp_size=2)
+    peer_dist = SimpleNamespace(
+        world_size=2,
+        rank=0,
+        allgather=lambda value: [value, value],
+        pp_allgather=lambda value: [value, value],
+    )
+    warmup = decoder_warmup(
+        decoder_config(),
+        mapping=mapping,
+        agreement=decoder_warmup_module.WarmupAgreement(peer_dist, mapping),
+        dummy_requests=requests,
+        forward_warmup=Mock(side_effect=lambda *args, **kwargs: events.append("forward")),
+    )
+    cache = SimpleNamespace(get_num_available_tokens=lambda **_: 16)
+    resources = SimpleNamespace(
+        get_resource_manager=lambda key: (
+            cache if key == ResourceManagerType.KV_CACHE_MANAGER else None
+        )
+    )
+    monkeypatch.delenv("TLLM_AUTOTUNER_CACHE_PATH", raising=False)
+    monkeypatch.setattr(decoder_warmup_module.AutoTuner, "get", Mock(return_value=tuner))
+    monkeypatch.setattr(
+        decoder_warmup_module, "autotune", lambda **kwargs: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: events.append("synchronize"))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(decoder_warmup_module, "clear_memory_buffers", Mock())
+
+    warmup._run_autotuner_warmup(resources)
+
+    assert events == [
+        "forward",
+        "cache_pp_recv",
+        "cache_pp_send",
+        "clean_pp_flag",
+        "synchronize",
+    ]
+
+
 @pytest.mark.parametrize("phase", ["general", "attention", "mamba", "prefill"])
 def test_warmup_phases_pass_configured_speculation_state(phase: str) -> None:
     spec = DraftTargetDecodingConfig(max_draft_len=3, speculative_model="dummy")
