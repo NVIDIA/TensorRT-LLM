@@ -214,12 +214,6 @@ __global__ void mergeAttnWithSoftmaxKernel(T* merged_attn, float* merged_softmax
         // load softmax stat
         int const global_softmax_stats_offset = (global_q_offset + local_token_idx) * num_heads + head_idx;
         float2 curr_stats = loadMergeNormalizer<IsLse>(curr_softmax_stats, global_softmax_stats_offset);
-        float2 pre_stats = loadMergeNormalizer<IsLse>(pre_softmax_stats, global_softmax_stats_offset);
-        // When merged_softmax_stats aliases pre_softmax_stats (the in-place merge), every lane of the token must have
-        // read the pre stats before the head_dim_idx == 0 lane overwrites them below. Lanes of a warp are not
-        // implicitly synchronized, so sync the token's lanes. A token's lanes run the same loop iterations, but the
-        // two tokens of a warp may not, so the mask covers only this token's lanes.
-        __syncwarp(KT::tokenLaneMask());
 
         // load attn
         typename KT::VecReader pre_attn_reader{};
@@ -229,8 +223,6 @@ __global__ void mergeAttnWithSoftmaxKernel(T* merged_attn, float* merged_softmax
         int const global_attn_offset
             = (global_q_offset + local_token_idx) * num_heads * head_size + head_idx * head_size;
 
-        pre_attn_reader.reader
-            = *reinterpret_cast<decltype(pre_attn_reader.reader) const*>(pre_attn + global_attn_offset + head_dim_idx);
         curr_attn_reader.reader = *reinterpret_cast<decltype(curr_attn_reader.reader) const*>(
             curr_attn + global_attn_offset + head_dim_idx);
 
@@ -256,6 +248,10 @@ __global__ void mergeAttnWithSoftmaxKernel(T* merged_attn, float* merged_softmax
         }
         else
         {
+            float2 const pre_stats = loadMergeNormalizer<IsLse>(pre_softmax_stats, global_softmax_stats_offset);
+            pre_attn_reader.reader = *reinterpret_cast<decltype(pre_attn_reader.reader) const*>(
+                pre_attn + global_attn_offset + head_dim_idx);
+
             // merge attn and softmax stats
             float2 merged_stats;
             merged_stats.x = fmaxf(pre_stats.x, curr_stats.x);
@@ -296,6 +292,11 @@ __global__ void mergeAttnWithSoftmaxKernel(T* merged_attn, float* merged_softmax
             // write merged attn back to global memory
             *reinterpret_cast<decltype(merged_attn_reader.reader)*>(merged_attn + global_attn_offset + head_dim_idx)
                 = merged_attn_reader.reader;
+            // When merged_softmax_stats aliases pre_softmax_stats (the in-place merge), every lane of the token must
+            // have read the pre stats before the head_dim_idx == 0 lane overwrites them. Lanes of a warp are not
+            // implicitly synchronized, so sync the token's lanes. A token's lanes run the same loop iterations, but
+            // the two tokens of a warp may not, so the mask covers only this token's lanes.
+            __syncwarp(KT::tokenLaneMask());
             // write merged softmax stats back to global memory
             if (head_dim_idx == 0)
             {
