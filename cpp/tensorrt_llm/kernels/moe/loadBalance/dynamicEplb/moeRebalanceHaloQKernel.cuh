@@ -231,16 +231,15 @@ constexpr int kHeldCandidates = 6;
  * warp coloring; an owner's exports past its first S never take a plan past it. */
 constexpr int kFastBroadcasts = 32;
 
-/* Exports per owner: its heaviest max(S, kHeldCandidates) experts, within the
- * records an owner may publish (min(4 * S, home, 32)).  A rank receives at
- * most S experts, in its S helper slots, but its exports take slots on other
- * ranks: a rank whose load is spread over many experts sheds it with more
- * than S of them. */
+/* Exports per owner: its heaviest kHeldCandidates experts, within the records
+ * an owner may publish (min(4 * S, home, 32)).  A rank receives at most S
+ * experts, in its S helper slots, but its exports take slots on other ranks:
+ * a rank whose load is spread over many experts sheds it with more than S of
+ * them. */
 __host__ __device__ __forceinline__ int candidate_count(int ep, int experts, int helpers)
 {
-    int const budget = helpers > kHeldCandidates ? helpers : kHeldCandidates;
     int const records = megamoe_tma_gpu_plan_owner_records(helpers, div_by_ep(experts, ep));
-    return budget < records ? budget : records;
+    return kHeldCandidates < records ? kHeldCandidates : records;
 }
 
 /* Distinct experts and total receive capacity independently bound broadcasts:
@@ -742,7 +741,7 @@ __device__ void prepare_halo_m(
     __syncthreads();
 }
 
-/* The largest total of all rank loads that placement plans with narrow keys: a 27-bit value, a rank's load or a
+/* The largest total of all rank loads that placement plans.  Its keys hold a 27-bit value, a rank's load or a
  * group's room, above a 5-bit lane index.  A load is at most the total.  The room keys are what need the 27th bit:
  * a group's room is the sum of its members' max(0, target - load), which for the group of all ranks at a target of
  * the mean is up to total + ep - 1. */
@@ -779,341 +778,8 @@ __device__ __forceinline__ int append_compact_receivers(
  * wins only if a needs more helper slots (its size plus two per follow-up
  * export).  A level's best group has the most room, then the lowest index.
  * The plan goes to `out` in planner_warp_ints() layout and *max_load gets the
- * highest rank load left.  NarrowKeys packs a load or room with a 5-bit index
- * (kNarrowKeyMaxTotal). */
-template <bool NarrowKeys, int Depth>
-__device__ __forceinline__ int plan_halo_q_impl(int const* histogram, int lane_load, int target, int const* candidates,
-    int* out, int ep, int experts, int helpers, bool dense, int* max_load)
-{
-    constexpr unsigned mask = 0xffffffffu;
-    int const lane = threadIdx.x & 31;
-    bool const is_rank = lane < ep;
-    int const count = candidate_count(ep, experts, helpers);
-    int const plan_capacity = broadcast_capacity(ep, experts, helpers);
-    int const pair_level = pair_level_of(ep);
-    auto const group_size = [ep, pair_level](int level) { return level == pair_level ? 2 : ep >> level; };
-    int* p_expert = out + kPlanExpert * plan_capacity;
-    int* p_level = out + kPlanLevel * plan_capacity;
-    int* p_begin = out + kPlanGroupBegin * plan_capacity;
-    int* p_size = out + kPlanGroupSize * plan_capacity;
-    int* p_owner = out + kPlanOwner * plan_capacity;
-    int* p_rows = out + 5 * plan_capacity; // Dense: quota row b at b * ep.
-    int* p_start = out + 5 * plan_capacity;
-    int* p_entries = p_start + plan_capacity + 1;
-    if (lane == 0 && !dense)
-        p_start[0] = 0;
-    int entries = 0;
-
-    /* The lane's first kHeldCandidates candidates and their masses stay in
-     * registers; a later one is read when it comes up. */
-    int held_expert[kHeldCandidates];
-    int held_mass[kHeldCandidates];
-#pragma unroll
-    for (int k = 0; k < kHeldCandidates; ++k)
-    {
-        held_expert[k] = is_rank && k < count ? candidates[lane * count + k] : 0;
-        held_mass[k] = is_rank && k < count ? histogram[held_expert[k]] : 0;
-    }
-    int lane_expert = held_expert[0];
-    int lane_mass = held_mass[0];
-
-    /* Per level, the lane's group: ranks, index and room; and the mass the level's groups hold at target load. */
-    unsigned group_ranks[Depth];
-    int group_index[Depth];
-    int group_room[Depth];
-    long long level_capacity[Depth];
-    {
-        int prefix = is_rank ? imax(0, target - lane_load) : 0;
-#pragma unroll
-        for (int offset = 1; offset < 32; offset <<= 1)
-        {
-            int const other = __shfl_up_sync(mask, prefix, offset);
-            prefix += lane >= offset ? other : 0;
-        }
-#pragma unroll
-        for (int level = 0; level < Depth; ++level)
-        {
-            int const size = group_size(level);
-            int index;
-            if (size & (size - 1)) // Warp-uniform: with 384 experts only EP 6, 12, 24 have other sizes.
-                index = lane / size;
-            else
-                index = lane >> (__ffs(size) - 1);
-            int const begin = index * size;
-            int const last = __shfl_sync(mask, prefix, imin(begin + size - 1, 31));
-            int const before = __shfl_sync(mask, prefix, imax(begin - 1, 0));
-            group_ranks[level] = is_rank ? rank_group_mask(begin, size) : 0u;
-            group_index[level] = index;
-            group_room[level] = is_rank ? last - (begin > 0 ? before : 0) : 0;
-            level_capacity[level] = static_cast<long long>(size) * target;
-        }
-    }
-    __syncwarp();
-
-    int lane_recv = 0;
-    int lane_send = 0;
-    /* An owner freezes as soon as it cannot export again (no candidate left,
-     * or the next one has no tokens), not when it next comes up. */
-    bool lane_frozen = !(count > 0 && lane_mass > 0);
-    int broadcasts = 0;
-    /* Each level's best group, which does not depend on the owner, changes only
-     * with a broadcast.  A group is open only if every member, the owner too,
-     * has a free slot.  With no owner left, or no room on any level (every
-     * remaining owner would freeze), the plan is complete. */
-    int level_room[Depth];
-    int level_group[Depth];
-    int any_room = 0;
-    bool stale = true;
-    for (int guard = 0; guard < ep * (count + 2); ++guard)
-    {
-        bool const eligible
-            = is_rank && !lane_frozen && lane_load > target && (lane_send < helpers || broadcasts < kFastBroadcasts);
-        int owner, owner_load;
-        if constexpr (NarrowKeys)
-        {
-            unsigned const key = __reduce_max_sync(
-                mask, eligible ? ((static_cast<unsigned>(lane_load) << 5) | (31u - static_cast<unsigned>(lane))) : 0u);
-            owner = key ? 31 - static_cast<int>(key & 31u) : -1;
-            owner_load = static_cast<int>(key >> 5);
-        }
-        else
-        {
-            owner_load = __reduce_max_sync(mask, eligible ? lane_load : -1);
-            owner = owner_load < 0 ? -1 : __reduce_min_sync(mask, eligible && lane_load == owner_load ? lane : INT_MAX);
-        }
-        if (stale)
-        {
-            unsigned const full_ranks = __ballot_sync(mask, is_rank && lane_recv >= helpers);
-            any_room = 0;
-#pragma unroll
-            for (int level = 0; level < Depth; ++level)
-            {
-                int const room = group_room[level];
-                bool const valid = is_rank && room > 0 && !(full_ranks & group_ranks[level]);
-                if constexpr (NarrowKeys)
-                {
-                    unsigned const key = __reduce_max_sync(mask,
-                        valid ? ((static_cast<unsigned>(room) << 5) | (31u - static_cast<unsigned>(group_index[level])))
-                              : 0u);
-                    level_room[level] = static_cast<int>(key >> 5);
-                    level_group[level] = 31 - static_cast<int>(key & 31u);
-                }
-                else
-                {
-                    level_room[level] = __reduce_max_sync(mask, valid ? room : 0);
-                    level_group[level]
-                        = __reduce_min_sync(mask, valid && room == level_room[level] ? group_index[level] : INT_MAX)
-                        & 31;
-                }
-                any_room |= level_room[level];
-            }
-            stale = false;
-        }
-        if (owner < 0 || !any_room)
-            break;
-        int const expert = __shfl_sync(mask, lane_expert, owner);
-        int const mass = __shfl_sync(mask, lane_mass, owner);
-        int const owner_send = __shfl_sync(mask, lane_send, owner);
-        int const give = imin(owner_load - target, mass);
-        if (mass <= 0 || give <= 0)
-        {
-            lane_frozen |= lane == owner;
-            continue;
-        }
-        if (broadcasts >= plan_capacity)
-            break;
-
-        int want = 0;
-#pragma unroll
-        for (int level = 0; level < Depth; ++level)
-            want = level_capacity[level] >= mass ? level : want;
-        int a = -1, room_a = 0, group_a = 0;
-        int c = -1, group_c = 0;
-        int most = -1, room_most = 0, group_most = 0;
-#pragma unroll
-        for (int level = Depth - 1; level >= 0; --level)
-        {
-            int const room = level_room[level];
-            int const group = level_group[level];
-            bool const take_a = a < 0 && level <= want && room > 0;
-            bool const take_c = c < 0 && room >= give;
-            bool const take_most = room > 0 && (most < 0 || room > room_most);
-            room_a = take_a ? room : room_a;
-            group_a = take_a ? group : group_a;
-            a = take_a ? level : a;
-            group_c = take_c ? group : group_c;
-            c = take_c ? level : c;
-            room_most = take_most ? room : room_most;
-            group_most = take_most ? group : group_most;
-            most = take_most ? level : most;
-        }
-        bool const whole = c >= 0;
-        group_c = whole ? group_c : group_most;
-        c = whole ? c : most;
-        int pick = c >= 0 ? c : a;
-        int pick_group = c >= 0 ? group_c : group_a;
-        if (a >= 0 && whole && c < a)
-        {
-            /* Lane j: the owner's next j + 1 candidates' mass. */
-            int const next = owner_send + 1 + lane;
-            // Follow-ups among the owner's first S candidates: the ones any receiver's slots hold.
-            int const follow_count = imin(count, helpers);
-            int sum = next < follow_count ? histogram[candidates[owner * count + next]] : 0;
-#pragma unroll
-            for (int offset = 1; offset < 32; offset <<= 1)
-            {
-                int const other = __shfl_up_sync(mask, sum, offset);
-                sum += lane >= offset ? other : 0;
-            }
-            sum = next < follow_count ? sum : -1;
-            int const excess = owner_load - target;
-            int const after_a = excess - room_a;
-            int const after_c = excess - give;
-            unsigned const cover_a = __ballot_sync(mask, sum >= 0 && sum >= after_a);
-            unsigned const cover_c = __ballot_sync(mask, sum >= 0 && sum >= after_c);
-            int const follow_a = after_a <= 0 ? 0 : cover_a ? __ffs(cover_a) : -1;
-            int const follow_c = after_c <= 0 ? 0 : cover_c ? __ffs(cover_c) : -1;
-            if (follow_a >= 0 && (follow_c < 0 || group_size(a) + 2 * follow_a <= group_size(c) + 2 * follow_c))
-            {
-                pick = a;
-                pick_group = group_a;
-            }
-        }
-        if (pick < 0)
-        {
-            lane_frozen |= lane == owner;
-            continue;
-        }
-        int const size = group_size(pick);
-        int const begin = pick_group * size;
-        bool const in_group = lane >= begin && lane < begin + size;
-
-        /* Emptiest member first, the lower rank on a tie; members come in
-         * rising load, so the first one without room ends the spread. */
-        bool const member = is_rank && in_group && lane != owner;
-        int lane_quota = lane == owner ? mass : 0;
-        /* A rank pair this export closes (a member takes its last slot) strands its room, as every group
-         * of its ranks closes with it: move as much of the expert as the pair takes.  Else only the owner's
-         * excess, leaving the room to other owners. */
-        bool const closes = size == 2 && __ballot_sync(mask, is_rank && in_group && lane_recv + 1 >= helpers) != 0;
-        int const wanted = closes ? mass : give;
-        int remaining = wanted;
-        auto const take = [&](int destination, int amount)
-        {
-            lane_quota += lane == destination ? amount : lane == owner ? -amount : 0;
-            remaining -= amount;
-#pragma unroll
-            for (int level = 0; level < Depth; ++level)
-                group_room[level] -= (group_ranks[level] >> destination) & 1u ? amount : 0;
-        };
-        if (size == 2)
-        {
-            /* The same order with the pair's two loads in hand: the emptier
-             * member, the lower rank on a tie, then the other one. */
-            int const load_low = __shfl_sync(mask, lane_load, begin);
-            int const load_high = __shfl_sync(mask, lane_load, begin + 1);
-            bool const low_member = begin != owner;
-            bool const high_member = begin + 1 != owner;
-            bool const low_first = low_member && (!high_member || load_low <= load_high);
-            int const first_rank = low_first ? begin : begin + 1;
-            int const room_first = target - (low_first ? load_low : load_high);
-            if (room_first > 0)
-            {
-                take(first_rank, imin(room_first, remaining));
-                int const room_second = target - (low_first ? load_high : load_low);
-                if (remaining > 0 && low_member && high_member && room_second > 0)
-                    take(low_first ? begin + 1 : begin, imin(room_second, remaining));
-            }
-        }
-        unsigned visited = 0;
-        for (int spread = 0; size > 2 && spread < size && remaining > 0; ++spread)
-        {
-            bool const can_receive = member && !((visited >> lane) & 1u);
-            int destination, destination_load;
-            if constexpr (NarrowKeys)
-            {
-                unsigned const key = __reduce_min_sync(mask,
-                    can_receive ? ((static_cast<unsigned>(lane_load) << 5) | static_cast<unsigned>(lane))
-                                : 0xffffffffu);
-                if (key == 0xffffffffu)
-                    break;
-                destination = static_cast<int>(key & 31u);
-                destination_load = static_cast<int>(key >> 5);
-            }
-            else
-            {
-                destination_load = __reduce_min_sync(mask, can_receive ? lane_load : INT_MAX);
-                destination = __reduce_min_sync(mask, can_receive && lane_load == destination_load ? lane : INT_MAX);
-                if (destination == INT_MAX)
-                    break;
-            }
-            visited |= 1u << destination;
-            int const room = target - destination_load;
-            if (room <= 0)
-                break;
-            take(destination, imin(room, remaining));
-        }
-        int const moved = wanted - remaining;
-        if (moved <= 0)
-        {
-            lane_frozen |= lane == owner;
-            continue;
-        }
-        {
-            // An owner left below target has room for other owners' exports.
-            int const slack = imax(0, target - (owner_load - moved));
-#pragma unroll
-            for (int level = 0; level < Depth; ++level)
-                group_room[level] += (group_ranks[level] >> owner) & 1u ? slack : 0;
-        }
-
-        int const b = broadcasts++;
-        if (lane == 0)
-        {
-            p_expert[b] = expert;
-            p_level[b] = pick;
-            p_begin[b] = begin;
-            p_size[b] = size;
-            p_owner[b] = owner;
-        }
-        if (dense) // Warp-uniform.
-        {
-            if (is_rank)
-                p_rows[b * ep + lane] = lane_quota;
-        }
-        else
-        {
-            entries = append_compact_receivers(p_start, p_entries, b, entries, owner, is_rank, lane, lane_quota);
-        }
-        lane_recv += is_rank && in_group ? 1 : 0;
-        stale = true;
-        /* Branch-free: the owner sheds what moved and steps to its next
-         * candidate, a receiver gains its tokens. */
-        bool const is_owner = lane == owner;
-        lane_load += is_owner ? -moved : imax(lane_quota, 0);
-        lane_send += is_owner ? 1 : 0;
-        int next_expert = 0, next_mass = 0;
-#pragma unroll
-        for (int k = 1; k < kHeldCandidates; ++k)
-        {
-            next_expert = lane_send == k ? held_expert[k] : next_expert;
-            next_mass = lane_send == k ? held_mass[k] : next_mass;
-        }
-        if (is_owner && lane_send >= kHeldCandidates && lane_send < count)
-        {
-            next_expert = candidates[lane * count + lane_send];
-            next_mass = histogram[next_expert];
-        }
-        lane_expert = is_owner ? next_expert : lane_expert;
-        lane_mass = is_owner ? next_mass : lane_mass;
-        lane_frozen = is_owner ? next_mass <= 0 : lane_frozen;
-    }
-    *max_load = __reduce_max_sync(mask, is_rank ? lane_load : 0);
-    return broadcasts;
-}
-
-/* plan_halo_q_impl's plans with 5-bit-index keys and at most kHeldCandidates
- * candidates per owner.  Lane j also holds the j-th group of the levels in
+ * highest rank load left.  Keys pack a load or room with a 5-bit index
+ * (kNarrowKeyMaxTotal).  Lane j also holds the j-th group of the levels in
  * order (at most 31 groups, EP32: 1 + 2 + 4 + 8 + 16), so each step's owner and
  * best groups come from independent reductions.  kEp, kS > 0: the shape at
  * compile time (EP = 2^Depth, S slots, experts >= EP * S).  With direct_plan
@@ -1174,8 +840,8 @@ __device__ __forceinline__ int plan_halo_q_group_lanes(int const* histogram, int
 
     /* The lane's group: level (-1: none), index within the level, ranks and
      * room (the members' slack max(0, target - load)); per level, the mass
-     * its groups hold at target load (below 2^32: at most 32 ranks, and with
-     * narrow keys the target is at most the total, below 2^26). */
+     * its groups hold at target load (below 2^32: at most 32 ranks, and the
+     * target is at most the total, below 2^26). */
     int g_level = -1;
     int g_index = 0;
     int g_begin = 0;
@@ -1248,7 +914,7 @@ __device__ __forceinline__ int plan_halo_q_group_lanes(int const* histogram, int
             for (int h = 1; h < kHeld; ++h)
                 next = index == h ? held_mass[h] : next;
             sum += next;
-            // Follow-ups among the first S candidates only, as plan_halo_q_impl.
+            // Follow-ups among the first S candidates only: the ones any receiver's slots hold.
             follow[k - 1] = index < imin(count, helpers) ? sum : -1;
         }
     };
@@ -1362,7 +1028,8 @@ __device__ __forceinline__ int plan_halo_q_group_lanes(int const* histogram, int
         unsigned const second_key = __reduce_min_sync(mask, in_pick && lane_key != first_key ? lane_key : kNoKey);
         int const first_rank = static_cast<int>(first_key & 31u);
         int const first_room = first_key == kNoKey ? 0 : target - static_cast<int>(first_key >> 5);
-        // A pair this export closes takes as much of the expert as fits (see plan_halo_q_impl).
+        // A pair this export closes (a member takes its last slot) strands its room, as every group of its
+        // ranks closes with it: it takes as much of the expert as fits.  Else only the owner's excess moves.
         bool const closes = size == 2 && __ballot_sync(mask, in_pick && lane_recv + 1 >= helpers) != 0;
         int const wanted = closes ? mass : give;
         int const first_amount = first_room > 0 ? imin(first_room, wanted) : 0;
@@ -1500,25 +1167,13 @@ __device__ int plan_halo_q(int const* histogram, int const* load, int const* can
 #pragma unroll
     for (int k = 0; k < kHeldCandidates; ++k)
         held_expert[k] = held_mass[k] = 0;
-    if (count <= kHeldCandidates)
-    {
 #pragma unroll
-        for (int k = 0; k < kHeldCandidates; ++k)
-        {
-            held_expert[k] = lane < ep && k < count ? candidates[lane * count + k] : 0;
-            held_mass[k] = lane < ep && k < count ? histogram[held_expert[k]] : 0;
-            held += held_mass[k];
-            held_s += k < helpers ? held_mass[k] : 0;
-        }
-    }
-    else
+    for (int k = 0; k < kHeldCandidates; ++k)
     {
-        for (int k = 0; lane < ep && k < count; ++k)
-        {
-            int const mass = histogram[candidates[lane * count + k]];
-            held += mass;
-            held_s += k < helpers ? mass : 0;
-        }
+        held_expert[k] = lane < ep && k < count ? candidates[lane * count + k] : 0;
+        held_mass[k] = lane < ep && k < count ? histogram[held_expert[k]] : 0;
+        held += held_mass[k];
+        held_s += k < helpers ? held_mass[k] : 0;
     }
     /* The load an owner cannot shed bounds the target from below.  With its first S exports, which the slots of
      * any receiver hold, that floor is within reach; with its whole export budget it is lower but the receivers'
@@ -1553,8 +1208,7 @@ __device__ int plan_halo_q(int const* histogram, int const* load, int const* can
     int* out = scratch + warp * (kDense4 ? dense_ints : planner_warp_ints(ep, experts, helpers));
     bool dense = kEp > 0 ? kDense4 : planner_dense(ep, experts, helpers);
     int layout = dense ? kLayoutDense : kLayoutCompact;
-    if (!dense && total <= kNarrowKeyMaxTotal && count <= kHeldCandidates
-        && (targets - 1) * dense_ints <= kPlannerScratchInts)
+    if (!dense && total <= kNarrowKeyMaxTotal && (targets - 1) * dense_ints <= kPlannerScratchInts)
     {
         dense = true;
         layout = kLayoutSpare;
@@ -1563,56 +1217,43 @@ __device__ int plan_halo_q(int const* histogram, int const* load, int const* can
     int max_load = 0;
     int broadcasts = 0;
     bool direct = false;
-    auto const place = [&](auto narrow, auto depth)
+    auto const place = [&](auto depth)
     {
-        if constexpr (decltype(narrow)::value)
-        {
-            if (count <= kHeldCandidates)
-            {
-                constexpr int kDepth = decltype(depth)::value;
-                direct = warp == 0;
-                int* const direct_plan = direct ? plan : nullptr;
-                int* const direct_quota = direct ? quota : nullptr;
-                if constexpr (kEp > 0)
-                    broadcasts = plan_halo_q_group_lanes<kDepth, kEp, kS>(histogram, lane_load, target, candidates, out,
-                        ep, experts, helpers, dense, &max_load, direct_plan, direct_quota, held_expert, held_mass);
-                else if (ep == (1 << kDepth) && experts >= ep * helpers && helpers == 2)
-                    broadcasts = plan_halo_q_group_lanes<kDepth, (1 << kDepth), 2>(histogram, lane_load, target,
-                        candidates, out, ep, experts, helpers, dense, &max_load, direct_plan, direct_quota, held_expert,
-                        held_mass);
-                else if (ep == (1 << kDepth) && experts >= ep * helpers && helpers == 3)
-                    broadcasts = plan_halo_q_group_lanes<kDepth, (1 << kDepth), 3>(histogram, lane_load, target,
-                        candidates, out, ep, experts, helpers, dense, &max_load, direct_plan, direct_quota, held_expert,
-                        held_mass);
-                else
-                    broadcasts = plan_halo_q_group_lanes<kDepth>(histogram, lane_load, target, candidates, out, ep,
-                        experts, helpers, dense, &max_load, direct_plan, direct_quota, held_expert, held_mass);
-                return;
-            }
-        }
-        broadcasts = plan_halo_q_impl<decltype(narrow)::value, decltype(depth)::value>(
-            histogram, lane_load, target, candidates, out, ep, experts, helpers, dense, &max_load);
-    };
-    auto const by_depth = [&](auto narrow)
-    {
+        constexpr int kDepth = decltype(depth)::value;
+        direct = warp == 0;
+        int* const direct_plan = direct ? plan : nullptr;
+        int* const direct_quota = direct ? quota : nullptr;
         if constexpr (kEp > 0)
-            place(narrow, std::integral_constant<int, kShapeDepth>{});
+            broadcasts = plan_halo_q_group_lanes<kDepth, kEp, kS>(histogram, lane_load, target, candidates, out, ep,
+                experts, helpers, dense, &max_load, direct_plan, direct_quota, held_expert, held_mass);
+        else if (ep == (1 << kDepth) && experts >= ep * helpers && helpers == 2)
+            broadcasts = plan_halo_q_group_lanes<kDepth, (1 << kDepth), 2>(histogram, lane_load, target, candidates,
+                out, ep, experts, helpers, dense, &max_load, direct_plan, direct_quota, held_expert, held_mass);
+        else if (ep == (1 << kDepth) && experts >= ep * helpers && helpers == 3)
+            broadcasts = plan_halo_q_group_lanes<kDepth, (1 << kDepth), 3>(histogram, lane_load, target, candidates,
+                out, ep, experts, helpers, dense, &max_load, direct_plan, direct_quota, held_expert, held_mass);
         else
-        {
-            switch (planner_depth(ep))
-            {
-            case 1: place(narrow, std::integral_constant<int, 1>{}); break;
-            case 2: place(narrow, std::integral_constant<int, 2>{}); break;
-            case 3: place(narrow, std::integral_constant<int, 3>{}); break;
-            case 4: place(narrow, std::integral_constant<int, 4>{}); break;
-            default: place(narrow, std::integral_constant<int, kMaxLevels>{}); break;
-            }
-        }
+            broadcasts = plan_halo_q_group_lanes<kDepth>(histogram, lane_load, target, candidates, out, ep, experts,
+                helpers, dense, &max_load, direct_plan, direct_quota, held_expert, held_mass);
     };
-    if (total <= kNarrowKeyMaxTotal)
-        by_depth(std::true_type{});
+    if (total > kNarrowKeyMaxTotal)
+    {
+        // The keys cannot hold this total: no plan, and the layer runs this forward on its home slots.
+        max_load = __reduce_max_sync(0xffffffffu, lane_load);
+    }
+    else if constexpr (kEp > 0)
+        place(std::integral_constant<int, kShapeDepth>{});
     else
-        by_depth(std::false_type{});
+    {
+        switch (planner_depth(ep))
+        {
+        case 1: place(std::integral_constant<int, 1>{}); break;
+        case 2: place(std::integral_constant<int, 2>{}); break;
+        case 3: place(std::integral_constant<int, 3>{}); break;
+        case 4: place(std::integral_constant<int, 4>{}); break;
+        default: place(std::integral_constant<int, kMaxLevels>{}); break;
+        }
+    }
     if (lane == 0)
     {
         // Keep a plan within 5% of the mean. The wider target only competes when the original targets miss that bound.

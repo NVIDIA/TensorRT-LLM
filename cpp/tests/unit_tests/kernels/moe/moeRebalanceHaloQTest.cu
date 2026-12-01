@@ -353,16 +353,24 @@ TEST_P(HaloQPlannerTest, PlanInvariantsAndGolden)
     }
 
     int const broadcasts = plan[1];
-    ASSERT_GT(broadcasts, 0);
     ASSERT_LE(broadcasts, capacity);
     for (int word : status)
     {
         EXPECT_EQ(word, 0) << "helper coloring failed";
     }
+    if (c.scale > 1)
+    {
+        // The placement's keys do not hold a total above kNarrowKeyMaxTotal: the layer gets no plan and runs this
+        // forward on its home slots.
+        EXPECT_GT(std::accumulate(counts.begin(), counts.end(), int64_t{0}), kNarrowKeyMaxTotal);
+        EXPECT_EQ(broadcasts, 0);
+        return;
+    }
+    ASSERT_GT(broadcasts, 0);
 
     // Levels: the multicast ladder ep >> level, then, for EP >= 4, aligned rank pairs.  A rank sends at most
-    // candidate_count() experts (max(S, kHeldCandidates) within min(4 * S, home, 32)); a multicast group may include
-    // its owner or not.
+    // candidate_count() experts (kHeldCandidates within min(4 * S, home, 32)); a multicast group may include its
+    // owner or not.
     int const depth = planner_depth(ep);
     int const pairLevel = pair_level_of(ep);
     std::vector<int64_t> mass(experts, 0), resident(ep, 0), loadPre(ep, 0), loadPost(ep, 0);
@@ -422,10 +430,6 @@ TEST_P(HaloQPlannerTest, PlanInvariantsAndGolden)
     {
         EXPECT_EQ(*std::max_element(loadPost.begin(), loadPost.end()), *c.expectedPeak);
     }
-    // Placement plans a total above kNarrowKeyMaxTotal with wide keys.
-    int64_t const total = std::accumulate(mass.begin(), mass.end(), int64_t{0});
-    EXPECT_EQ(total > kNarrowKeyMaxTotal, c.scale > 1) << "total " << total;
-
     // The repair only moves quota toward the rank that routed the tokens, so it never lowers the locality, and it
     // raises the locality exactly when the placement leaves it a move.
     int64_t const localityPre = locality(plan, pre, counts, ep, experts);
@@ -509,10 +513,9 @@ TEST_P(HaloQPlannerTest, PlanInvariantsAndGolden)
 // kHeldCandidates experts (not EP32 with 96 experts). EP32 S2 uses four dense plans, EP32 S3 writes one plan
 // directly and three in scratch, and the smaller cases fit five dense plans. EP2 (no pair level), EP4, EP8 S6 and
 // S16, EP12 and EP24 (not powers of two; EP24 has groups of 24, 12, 6 and pairs) take place_halo_q's runtime-shape
-// path with dense plans. EP32 S40 uses two compact plans. More than kHeldCandidates candidates per owner (EP8 S16,
-// EP32 S40) plan with plan_halo_q_impl and narrow keys, a total above kNarrowKeyMaxTotal (EP12 at 128 times the
-// counts) with plan_halo_q_impl and wide keys, and the other cases with plan_halo_q_group_lanes, which on the
-// runtime-shape path still has the shape at compile time for EP2 S2, EP4 S3 and EP32 S3 with 96 experts. EP <= 8
+// path with dense plans. EP32 S40 uses two compact plans. An owner exports at most kHeldCandidates experts, also
+// with more helper slots (EP8 S16, EP32 S40). plan_halo_q_group_lanes on the runtime-shape path still has the
+// shape at compile time for EP2 S2, EP4 S3 and EP32 S3 with 96 experts. EP <= 8
 // prepares in registers (homes up to 64 experts), except EP2 and EP4 with 384 experts and EP8 with 896 (192-, 96-
 // and 112-expert homes, a warp per owner). Up to 32 broadcasts take the scheduled pair repair and warp coloring; EP8
 // S6 hot-half runs it for EP <= 8 with 12 broadcasts. EP32 S40 takes the generic repair and serial coloring. The
@@ -528,7 +531,7 @@ std::vector<Case> allCases()
         Case{"ep8_e384_s16", 8, 384, 16, false, 5, 0xf46a992ac17e401eULL, true},
         Case{"ep8_e896_s2", 8, 896, 2, false, 5, 0x6184b9d8f5ea6cb3ULL, true},
         Case{"ep12_e384_s3", 12, 384, 3, false, 7, 0x8b0c8bfbd05e3bdaULL, true},
-        Case{"ep12_e384_s3_wide", 12, 384, 3, false, 7, 0x2e91f9e962ab3559ULL, true, nullptr, std::nullopt, 128},
+        Case{"ep12_e384_s3_over_total", 12, 384, 3, false, 0, 0, false, nullptr, std::nullopt, 128},
         Case{"ep16_e384_s2", 16, 384, 2, false, 5, 0x1e7d12971a4cedf1ULL, true},
         Case{"ep16_e384_s2_standard_l7", 16, 384, 2, false, 7, 0x35f02f784c11ed24ULL, true, makeStandardL7Counts,
             49'152},
