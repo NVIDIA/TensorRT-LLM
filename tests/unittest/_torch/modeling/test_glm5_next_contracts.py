@@ -321,10 +321,10 @@ def test_text_processing_prefix_token_cache():
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "overrides,image_rescale,video_rescale,sample_frames",
+    "overrides,image_rescale,video_rescale",
     [
-        ({}, True, False, False),
-        ({"do_rescale": True, "do_sample_frames": True}, True, True, True),
+        ({}, True, False),
+        ({"do_rescale": True, "do_sample_frames": True}, True, True),
         (
             {
                 "images_kwargs": {"do_rescale": False},
@@ -332,12 +332,11 @@ def test_text_processing_prefix_token_cache():
             },
             False,
             True,
-            True,
         ),
     ],
     ids=["defaults", "flat-overrides", "modality-overrides"],
 )
-def test_mixed_processor_kwargs(overrides, image_rescale, video_rescale, sample_frames):
+def test_mixed_processor_kwargs(overrides: dict, image_rescale: bool, video_rescale: bool) -> None:
     from PIL import Image
 
     from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
@@ -351,12 +350,13 @@ def test_mixed_processor_kwargs(overrides, image_rescale, video_rescale, sample_
         return_value={"input_ids": torch.tensor([[1, 2]])},
     )
     original = deepcopy(overrides)
+    source = {"total_num_frames": 120, "fps": 30.0, "frames_indices": [0, 90]}
     processor.call_with_text_prompt(
         {
             "prompt": "<|image|><|video|>",
             "multi_modal_data": {
                 "image": [Image.new("RGB", (28, 28))],
-                "video": [VideoData(frames=[torch.zeros(3, 28, 28)] * 2, metadata={})],
+                "video": [VideoData(frames=[torch.zeros(3, 28, 28)] * 2, metadata=source)],
             },
             "mm_processor_kwargs": overrides,
         },
@@ -365,10 +365,9 @@ def test_mixed_processor_kwargs(overrides, image_rescale, video_rescale, sample_
     kwargs = processor._processor.call_args.kwargs
     assert kwargs["images_kwargs"].get("do_rescale", kwargs.get("do_rescale")) == image_rescale
     assert kwargs["videos_kwargs"].get("do_rescale", kwargs.get("do_rescale")) == video_rescale
-    assert (
-        kwargs["videos_kwargs"].get("do_sample_frames", kwargs.get("do_sample_frames"))
-        == sample_frames
-    )
+    assert kwargs["videos_kwargs"]["do_sample_frames"] is False
+    metadata = kwargs["videos_kwargs"]["video_metadata"][0]
+    assert all(metadata[key] == value for key, value in source.items())
     assert overrides == original
     assert kwargs["images_kwargs"] is not overrides.get("images_kwargs")
     assert kwargs["videos_kwargs"] is not overrides.get("videos_kwargs")
@@ -401,6 +400,42 @@ def glm_processor():
         tokenizer=tokenizer,
     )
     return processor
+
+
+@pytest.mark.cpu_only
+def test_video_selection_uses_source_clock() -> None:
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+    from tensorrt_llm.inputs.video import prepare_video_inputs
+
+    # HF samples at 2 FPS and repeats the final source frame to complete an odd pair.
+    select = Glm5NextInputProcessor.select_video_frames
+    component = SimpleNamespace(fps=2.0, max_duration=0, max_frames=2048)
+    assert select(component, {}, 45, 10.0, 10) == [
+        0,
+        4,
+        8,
+        13,
+        17,
+        21,
+        26,
+        30,
+        35,
+        35,
+    ]
+    # The declared source count may far exceed the decode budget.
+    assert select(component, {}, 3_000_000_001, 30.0, 4) == [
+        0,
+        1_000_000_000,
+        2_000_000_000,
+        3_000_000_000,
+    ]
+    # GLM samples by FPS within the media I/O cap, even with a processor num_frames option.
+    assert select(component, {"num_frames": 2}, 120, 10.0, 2) == [0, 119]
+    # Without an explicit duration, HF infers a whole-second span from the last timestamp.
+    clip = VideoData([torch.zeros(3, 1, 1)] * 44, {"fps": 10.0})
+    _, options = prepare_video_inputs([clip], {"do_sample_frames": True}, component, select)
+    assert options["video_metadata"][0]["frames_indices"] == [0, 4, 8, 13, 17, 22, 26, 31, 35, 40]
 
 
 @pytest.mark.cpu_only

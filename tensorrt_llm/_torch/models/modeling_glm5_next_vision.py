@@ -26,6 +26,7 @@ version is documented in the deployment guide.
 
 import copy
 import re
+from bisect import bisect_left
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -51,6 +52,7 @@ from ...inputs.multimodal import (
     MultimodalParams,
 )
 from ...inputs.registry import BaseMultimodalDummyInputsBuilder, BaseMultimodalInputProcessor
+from ...inputs.video import prepare_video_inputs
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ..attention.attention import Attention
@@ -853,6 +855,53 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
     def spatial_merge_unit(self) -> int:
         return self._merge_size**2
 
+    @staticmethod
+    def select_video_frames(
+        video_processor: Any,
+        options: dict,
+        total_num_frames: int,
+        source_fps: float | None,
+        frame_budget: int,
+    ) -> list[int]:
+        if source_fps is None:
+            raise ValueError("GLM video sampling requires source fps or duration in video_metadata")
+        source = options.get("video_metadata")
+        if source is None:
+            duration = total_num_frames / source_fps
+        else:
+            duration = source.get("duration") or round((total_num_frames - 1) / source_fps) + 1
+        target_fps = options.get("fps") or video_processor.fps
+        max_duration = video_processor.max_duration
+        sample_duration = min(duration, max_duration) if max_duration > 0 else duration
+        max_frames = options.get("max_frames") or video_processor.max_frames
+        count = int(min(frame_budget, max_frames, sample_duration * target_fps))
+        if count < 1:
+            return [0]
+
+        # Find the first source frame at each target time. HF stops at the last whole
+        # second, then redistributes excess candidates uniformly across the source.
+        source_frames = range(total_num_frames)
+        frame_period = 1 / source_fps
+        sample_period = 1 / target_fps
+        end_second = int(duration)
+        target_time = 0.0
+        index = 0
+        indices = []
+        while index < total_num_frames:
+            indices.append(index)
+            target_time += sample_period
+            if len(indices) > count or target_time >= end_second:
+                break
+            index = bisect_left(
+                source_frames, target_time, lo=index + 1, key=lambda i: i * frame_period
+            )
+        if len(indices) != count:
+            end = total_num_frames - 1 if len(indices) > count else indices[-1]
+            indices = list(dict.fromkeys(np.linspace(0, end, count, dtype=int).tolist()))
+        if len(indices) % 2 and len(indices) < frame_budget:
+            indices.append(indices[-1])
+        return indices
+
     def get_num_tokens_per_video(
         self,
         *,
@@ -872,7 +921,7 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         """
         if video_grid_thw is None:
             meta = dict(video_metadata or {})
-            meta["total_num_frames"] = len(video)
+            meta.setdefault("total_num_frames", len(video))
             video_grid_thw = self.processor.video_processor(
                 videos=[video], video_metadata=[meta], do_sample_frames=False, return_tensors="pt"
             )["video_grid_thw"]
@@ -979,24 +1028,21 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         if images and "do_rescale" not in mm_processor_kwargs:
             images_kwargs.setdefault("do_rescale", not isinstance(images[0], torch.Tensor))
         videos = None
-        video_metadata = None
-        if video_datas:
-            videos = [video_data.frames for video_data in video_datas]
-            if "do_rescale" not in mm_processor_kwargs:
-                videos_kwargs.setdefault("do_rescale", not isinstance(videos[0][0], torch.Tensor))
-            # Frames are already sampled by the media loader; the processor
-            # only needs fps / frame indices to lay out the per-frame
-            # timestamps (``VideoMetadata.timestamps``).
-            video_metadata = []
-            for video_data in video_datas:
-                meta = dict(video_data.metadata or {})
-                meta["total_num_frames"] = len(video_data.frames)
-                video_metadata.append(meta)
-            if "do_sample_frames" not in mm_processor_kwargs:
-                videos_kwargs.setdefault("do_sample_frames", False)
-
         mm_processor_kwargs["images_kwargs"] = images_kwargs
         mm_processor_kwargs["videos_kwargs"] = videos_kwargs
+        if video_datas:
+            if "do_sample_frames" not in mm_processor_kwargs:
+                videos_kwargs.setdefault("do_sample_frames", False)
+            videos, mm_processor_kwargs = prepare_video_inputs(
+                video_datas,
+                mm_processor_kwargs,
+                self.processor.video_processor,
+                self.select_video_frames,
+            )
+            if "do_rescale" not in mm_processor_kwargs:
+                mm_processor_kwargs["videos_kwargs"].setdefault(
+                    "do_rescale", not isinstance(videos[0][0], torch.Tensor)
+                )
 
         # Fail closed before any pixel work: a placeholder / item count
         # mismatch must surface as a ValueError (an HTTP error at the serving
@@ -1017,7 +1063,6 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             text=[text_prompt],
             images=images,
             videos=videos,
-            video_metadata=video_metadata,
             return_tensors="pt",
             **mm_processor_kwargs,
         )

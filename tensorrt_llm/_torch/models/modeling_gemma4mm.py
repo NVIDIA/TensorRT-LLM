@@ -53,6 +53,7 @@ from ...inputs.multimodal import (
     MultimodalParams,
     validate_multimodal_output_lengths,
 )
+from ...inputs.video import prepare_video_inputs
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ..modules.linear import Linear
@@ -419,6 +420,28 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
         n_samples = len(normalized[0])
         return self.get_num_multimodal_tokens(audio_lengths=[n_samples])["num_audio_tokens"][0]
 
+    @staticmethod
+    def select_video_frames(
+        video_processor: Any,
+        options: dict,
+        total_num_frames: int,
+        source_fps: float,
+        frame_budget: int,
+    ) -> list[int]:
+        from transformers.video_utils import VideoMetadata
+
+        num_frames = options.get("num_frames")
+        target_fps = options.get("fps")
+        if num_frames is None and target_fps is None:
+            num_frames = video_processor.num_frames
+            target_fps = video_processor.fps
+        if num_frames is None and target_fps is not None:
+            num_frames = max(1, int(total_num_frames / source_fps * target_fps))
+        count = min(num_frames or frame_budget, frame_budget)
+        source = VideoMetadata(total_num_frames=total_num_frames, fps=source_fps)
+        # The half-open uniform sampler can produce an extra floating-point endpoint.
+        return video_processor.sample_frames(source, num_frames=count)[:count].tolist()
+
     def get_num_tokens_per_video(self, *, video, **kwargs) -> int:
         # Gemma4 uses different token geometry for images and video frames, so the base class's
         # image-based fallback overestimates video tokens.
@@ -776,11 +799,11 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
         ):
             import re
 
+            decoded, prepared = prepare_video_inputs(
+                videos, inputs.get("mm_processor_kwargs") or {}
+            )
             norm_videos = []
-            for v in videos:
-                frames = getattr(v, "frames", None)
-                if frames is None:
-                    frames = v
+            for frames in decoded:
                 if len(frames) == 0:
                     raise ValueError("Got an empty frame list for a Gemma4 video input.")
                 if isinstance(frames[0], torch.Tensor):
@@ -789,8 +812,7 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
                     frames = [to_pil_image(f.cpu()) for f in frames]
                 norm_videos.append(list(frames))
 
-            # VideoMediaIO already sampled these decoded frames. Keep the HF processor from
-            # sampling them again; callers should control sampling with `media_io_kwargs`.
+            metadata = prepared.get("videos_kwargs", prepared)["video_metadata"]
             video_kwargs = {}
             if device_normalize:
                 normalization = self._get_vision_normalization(
@@ -799,28 +821,33 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
                 if normalization is not None:
                     vision_normalizations["video"] = normalization
                     video_kwargs = {"do_rescale": False, "do_normalize": False}
-            video_out = self._processor.video_processor(
-                videos=norm_videos,
-                do_sample_frames=False,
-                return_metadata=True,
-                **video_kwargs,
-            )
-            pixel_values_videos = video_out.get("pixel_values_videos")
-            video_position_ids = video_out.get("video_position_ids")
-            num_soft_tokens = video_out.get("num_soft_tokens_per_video", [])
-            video_metadata = video_out.get("video_metadata", [])
-
             video_token = getattr(self._processor, "video_token", "<|video|>")
             boi_token = getattr(self._processor, "boi_token", "<start_of_image>")
             eoi_token = getattr(self._processor, "eoi_token", "<end_of_image>")
             replacements = []
-            for metadata, n_tokens in zip(video_metadata, num_soft_tokens):
-                fps = metadata.fps if metadata.fps is not None else 24
-                metadata.fps = fps
-                ts_strs = [f"{int(s // 60):02d}:{int(s % 60):02d}" for s in metadata.timestamps]
+            pixels, positions = [], []
+            # HF stacks videos on a rectangular frame axis. A short or truncated clip can
+            # deliver fewer frames than its neighbors.
+            for frames, record in zip(norm_videos, metadata):
+                video_out = self._video_processor(
+                    videos=[frames],
+                    video_metadata=[record],
+                    do_sample_frames=False,
+                    return_metadata=True,
+                    **video_kwargs,
+                )
+                pixels.append(video_out["pixel_values_videos"][0])
+                positions.append(video_out["video_position_ids"][0])
+                n_tokens = video_out["num_soft_tokens_per_video"][0]
+                source = video_out["video_metadata"][0]
+                if source.fps is None:
+                    source.fps = 24
+                ts_strs = [f"{int(s // 60):02d}:{int(s % 60):02d}" for s in source.timestamps]
                 replacements.append(
                     " ".join(f"{t} {boi_token}{video_token * n_tokens}{eoi_token}" for t in ts_strs)
                 )
+            pixel_values_videos = pixels[0] if len(pixels) == 1 else torch.cat(pixels)
+            video_position_ids = positions[0] if len(positions) == 1 else torch.cat(positions)
             replacements_iter = iter(replacements)
             text_prompt = re.sub(
                 re.escape(video_token),
@@ -953,21 +980,9 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
                 audio_data["audio_features_mask"] = input_features_mask
             mm_inner["audio"] = audio_data
         if pixel_values_videos is not None:
-            # Reshape (B, num_frames, num_patches, C) -> per-frame
-            # (num_frames, num_patches, C) so each video frame is fed to the
-            # vision tower as if it were a separate image.  ``video_position_ids``
-            # carries the (y, x) patch coordinates per frame, identical layout
-            # to image_position_ids per image.
-            v = pixel_values_videos
             vp = video_position_ids
-            # Frames per video, so encoder item scheduling can slice whole videos
-            # out of the flattened frames.
-            num_frames = [v.shape[1]] * v.shape[0] if v.dim() == 4 else [v.shape[0]]
-            if v.dim() == 4:  # (B, F, P, C) — flatten to (B*F, P, C)
-                v = v.reshape(-1, v.shape[-2], v.shape[-1])
-            if vp is not None and vp.dim() == 4:
-                vp = vp.reshape(-1, vp.shape[-2], vp.shape[-1])
-            video_data: Dict = {"pixel_values": v, "num_frames": num_frames}
+            num_frames = [len(getattr(v, "frames", v)) for v in inputs["multi_modal_data"]["video"]]
+            video_data: Dict = {"pixel_values": pixel_values_videos, "num_frames": num_frames}
             if "video" in vision_normalizations:
                 video_data["vision_normalization"] = vision_normalizations["video"]
             if vp is not None:
