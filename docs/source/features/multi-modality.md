@@ -17,6 +17,28 @@ Multimodal LLMs typically handle non-text inputs by combining a multimodal encod
 * **Multimodal Encoder**: Encodes the processed input into embeddings that are aligned with the LLM’s embedding space.
 * **Integration with LLM Decoder**: Fuses multimodal embeddings with text embeddings as the input to the LLM decoder.
 
+## Mixing image and video representations
+
+With the fast Qwen-VL image processor, one request can combine encoded images, PIL images,
+NumPy arrays, and tensors. Each image keeps its own resize and rescale behavior and cache
+identity. For a floating NumPy image whose pixel values are in the byte range but all fall
+within `[0, 1]`, set `mm_processor_kwargs={"images_kwargs": {"do_rescale": True}}`.
+
+Other processors can impose additional constraints on a request:
+
+* The native Gemma 3, Gemma 4, and Llama 4 fast image processors can disable grouping for
+  images with a common rescale convention. Keep tensors in a separate request from
+  PIL images or arrays when their scale differs. Llama 4 also requires one Python
+  representation for all images.
+* Use one pixel representation per modality for batch-padded image processors such as
+  Pixtral and LLaVA-NeXT, and for checkpoint-specific or custom preprocessing such as
+  MiniMax-M3, Kimi, Nemotron-H, and Cosmos3-Edge. Their wrappers can pad, tile, or
+  convert the images before producing model inputs. Pixtral's batch padding in
+  Transformers 5.5.4 requires shape grouping.
+* Use one representation for the videos in a request. The pinned Transformers 5.5.4
+  video processors for Qwen-VL and Gemma 4 have no `disable_grouping` option.
+  Sampling controls and caller-specified rescaling apply to the modality as a whole.
+
 ## Optimizations
 
 TensorRT LLM incorporates some key optimizations to enhance the performance of multimodal inference:

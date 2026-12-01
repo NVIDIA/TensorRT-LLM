@@ -6,6 +6,7 @@ import os
 import re
 import sys
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import List, Optional
@@ -1528,6 +1529,62 @@ def _make_qwen_media_processor(model):
     processor, _ = _make_qwen_vl_embedding_processor(model, [])
     processor._processor = hf
     return processor
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("model", ["qwen2.5", "qwen3"])
+def test_qwen_mixed_image_patches_and_keys_are_item_independent(model: str) -> None:
+    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+
+    processor = _make_qwen_media_processor(model)
+    hf = processor.processor
+    for field, token in (
+        ("image_token_id", "<|image_pad|>"),
+        ("video_token_id", "<|video_pad|>"),
+        ("vision_start_token_id", "<|vision_start|>"),
+        ("vision_end_token_id", "<|vision_end|>"),
+    ):
+        setattr(processor.config, field, hf.tokenizer.convert_tokens_to_ids(token))
+    process = create_input_processor_with_hash(processor)
+    rng = np.random.default_rng(3352)
+    encoded = BytesIO()
+    Image.fromarray(rng.integers(256, size=(229, 211, 3), dtype=np.uint8)).save(encoded, "PNG")
+    image = encoded.getvalue()
+
+    def items(images: list, options: dict) -> list:
+        prompt = "<|vision_start|><|image_pad|><|vision_end|>" * len(images)
+        _, extra = process(
+            {
+                "prompt": prompt,
+                "multi_modal_data": {"image": images},
+                "mm_processor_kwargs": options,
+            },
+            SamplingParams(),
+        )
+        features = extra["multimodal_data"]["image"]
+        lengths = features["image_grid_thw"].prod(dim=1).tolist()
+        return list(
+            zip(
+                features["pixel_values"].split(lengths),
+                extra["multimodal_input"].multimodal_hashes,
+                strict=True,
+            )
+        )
+
+    for options in ({}, {"images_kwargs": {"do_rescale": True, "disable_grouping": False}}):
+        (image_result,) = items([image], options)
+        for height in (229, 230):
+            sibling = rng.random((height, 211, 3), dtype=np.float32)
+            (float_result,) = items([sibling], options)
+            for batch, expected in (
+                ([image, sibling], [image_result, float_result]),
+                ([sibling, image], [float_result, image_result]),
+            ):
+                for (pixels, key), (solo_pixels, solo_key) in zip(
+                    items(batch, options), expected, strict=True
+                ):
+                    assert torch.equal(pixels, solo_pixels)
+                    assert key == solo_key
 
 
 @pytest.mark.cpu_only

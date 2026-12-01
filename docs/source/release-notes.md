@@ -37,8 +37,8 @@ All published functionality in the Release Notes has been fully tested and verif
   Remove `format` and `device` from the server's `--media_io_kwargs`, request `media_io_kwargs`, and custom input processors' `get_preferred_media_io_kwargs()`.
   Setting either key prevents server startup or rejects the request. Video sampling options such as `fps` and `num_frames` keep their existing precedence.
   Offline Python callers can still pass `format="pt"` to the image and video loaders or `image_data_format="pt"` to `default_multimodal_input_loader` to decode to tensors.
-  Across offline requests that share an encoder cache, decode the same clip in one format or supply distinct `multi_modal_uuids` for each format.
-  For each modality in one request, pass either float inputs or decoded PIL/uint8 inputs. Mixing them raises a `ValueError`.
+  Offline requests can reuse a `multi_modal_uuids` value across formats. The cache key also includes the submitted video content and its processing settings.
+  The fast Qwen-VL image processor accepts float and decoded PIL/uint8 inputs together. Other image and video processors have [representation-specific limits](features/multi-modality.md#mixing-image-and-video-representations).
   For Qwen, if every byte-scale floating NumPy input for a modality falls within `[0, 1]`, set `do_rescale=True` in that modality’s `images_kwargs` or `videos_kwargs` inside `mm_processor_kwargs`.
 - <span style="color: red">**[BREAKING CHANGE] Unified multimodal processor metadata.**</span>
   Multimodal processor extensions now use `get_mm_item_metadata()` and

@@ -33,7 +33,6 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalItemMetadata,
     MultimodalParams,
     MultimodalRuntimeData,
-    _find_mm_item_spans,
 )
 from tensorrt_llm.inputs.multimodal_data import AudioData, VideoData
 
@@ -793,7 +792,7 @@ def _expanded_video_layout(proc, frames, metadata=None, audio=None):
     ids, _ = proc._expand_video_placeholders_in_token_ids(
         [proc.video_context_token_id], [], {"video": [video]}
     )
-    refs, layout = _find_mm_item_spans(ids, [("video", 0)], None, processor=proc)
+    refs, layout = proc.find_mm_item_positions(ids, [("video", 0)], None)
     assert refs == (("video", 0),)
     return layout
 
@@ -2160,7 +2159,7 @@ class TestMultiTokenWrappersConsistency:
         features = 64
         length = features + len(proc._img_start_token_ids) + len(proc._img_end_token_ids)
         expanded = proc._expand_image_placeholders_in_token_ids(prompt, [length])
-        _, layout = _find_mm_item_spans(expanded, [("image", 0)], None, processor=proc)
+        _, layout = proc.find_mm_item_positions(expanded, [("image", 0)], None)
         assert layout.multimodal_run_positions == [2]
         assert layout.multimodal_run_lengths == [length]
         assert layout.multimodal_embedding_lengths == [features]

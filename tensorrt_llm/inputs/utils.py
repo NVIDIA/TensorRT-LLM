@@ -31,21 +31,12 @@ from tensorrt_llm.inputs.chat_template_guard import \
 from tensorrt_llm.inputs.content_format import (ContentFormat,
                                                 detect_content_format)
 from tensorrt_llm.inputs.data import prompt_inputs
-from tensorrt_llm.inputs.media_io import (_INPUT_MEDIA_IO, BaseMediaIO,
-                                          VideoMediaIO,
-                                          _decode_base64_with_limit,
-                                          _load_and_convert_image,
-                                          _normalize_file_uri,
-                                          _safe_aiohttp_get, _safe_request_get)
-from tensorrt_llm.inputs.media_io import \
-    convert_image_mode as convert_image_mode
 from tensorrt_llm.inputs.multimodal import (MultimodalServerConfig,
                                             _encoded_media_bytes)
 from tensorrt_llm.inputs.multimodal_data import \
     BaseModalityData as BaseModalityData
 from tensorrt_llm.inputs.multimodal_data import VideoData as VideoData
-from tensorrt_llm.inputs.multimodal_data import (_DecodedMedia,
-                                                 _DecodedMediaItems)
+from tensorrt_llm.inputs.multimodal_data import _DecodedMedia
 from tensorrt_llm.inputs.registry import (MULTIMODAL_PLACEHOLDER_REGISTRY,
                                           MultimodalPlaceholderPlacement)
 from tensorrt_llm.llmapi.llm_utils import ModelLoader
@@ -54,6 +45,13 @@ from tensorrt_llm.tokenizer import TokenizerBase, TransformersTokenizer
 from tensorrt_llm.tokenizer.deepseek_v4 import DeepseekV4Tokenizer
 from tensorrt_llm.tokenizer.deepseek_v32 import DeepseekV32Tokenizer
 from tensorrt_llm.tokenizer.deepseek_v41 import DeepseekV41Tokenizer
+
+from .media_io import (MEDIA_IO_REGISTRY, BaseMediaIO, VideoMediaIO,
+                       _decode_base64_with_limit, _load_and_convert_image,
+                       _normalize_file_uri, _safe_aiohttp_get,
+                       _safe_read_local_file, _safe_request_get)
+from .media_io import convert_image_mode as convert_image_mode
+from .media_io import is_local_media_url
 
 logger = logging.get_logger(__name__)
 
@@ -658,15 +656,12 @@ def load_video(video: str,
                format: str = "np",
                device: str = "cpu",
                extract_audio: bool = False) -> VideoData:
-    """Load video frames with the shared source-byte cache identity.
+    """Load video frames and record the digest of the encoded source.
 
     Encoded video inputs share the serving loader's size limit. Local files
     are read fully into memory during decoding. Local-file I/O failures raise
     ValueError, with the original OSError as their cause.
     """
-    # Decode through `VideoMediaIO`, the loader `trtllm-serve` uses, so the
-    # same video gets the same source-byte anchor (`raw_bytes_hash`) and
-    # therefore the same multimodal hash offline and in serving.
     video_io = VideoMediaIO(num_frames=num_frames,
                             fps=fps,
                             format=format,
@@ -702,7 +697,6 @@ async def async_load_video(video: str,
     assert format in ("pt", "np",
                       "pil"), "format must be one of 'pt', 'np', 'pil'"
 
-    # See `load_video`: share the serving decode path so hashes agree.
     video_io = VideoMediaIO(num_frames=num_frames,
                             fps=fps,
                             format=format,
@@ -1657,17 +1651,25 @@ async def async_build_multimodal_prompt(
         A `TextPrompt` carrying `multi_modal_data`, ready for
         `LLM.generate_async`.
     """
-    media_io_cls = _INPUT_MEDIA_IO.get(modality)
+    media_io_cls = MEDIA_IO_REGISTRY.get(modality)
     if media_io_cls is None:
         raise ValueError(f"Unsupported modality {modality!r}. "
-                         f"Registered modalities: {list(_INPUT_MEDIA_IO)}")
+                         f"Registered modalities: {list(MEDIA_IO_REGISTRY)}")
     media_io = media_io_cls.create((media_io_kwargs or {}).get(modality), None)
+
+    def load_local_item(item: str):
+        # Use the same byte decoder for local and remote image/audio sources.
+        return media_io.load_bytes(_safe_read_local_file(item))
 
     mm_data_tracker = MultimodalDataTracker(model_type)
     content_parts: List[Union[str, Dict[str, Any]]] = []
     for index, item in enumerate(media):
         # `add_data` takes the un-awaited fetch; they run concurrently below.
-        mm_data_tracker.add_data(modality, media_io.async_load(item))
+        if modality in ("image", "audio") and is_local_media_url(item):
+            pending = media_io._run_in_executor(load_local_item, item)
+        else:
+            pending = media_io.async_load(item)
+        mm_data_tracker.add_data(modality, pending)
         content_parts.append({"type": modality, "media_index": index})
     content_parts.append(prompt)
 
@@ -1693,8 +1695,7 @@ async def async_build_multimodal_prompt(
 
     inputs = prompt_inputs(rendered)
     if mm_data:
-        inputs["multi_modal_data"] = await asyncio.to_thread(
-            _DecodedMediaItems.expose, mm_data)
+        inputs["multi_modal_data"] = mm_data
         inputs["chat_template_applied"] = True
         item_order = mm_data_tracker.item_order()
         if item_order:
@@ -1732,8 +1733,6 @@ def default_multimodal_input_loader(
             location = str(item)
             parsed = urlparse(location)
             if parsed.scheme in ("", "file"):
-                from tensorrt_llm.inputs.media_io import _safe_read_local_file
-
                 source = _safe_read_local_file(location)
             elif parsed.scheme == "data" and kind == "image":
                 spec, payload = parsed.path.split(",", 1)
@@ -1744,9 +1743,8 @@ def default_multimodal_input_loader(
             else:
                 source = _encoded_media_bytes(location, kind)
         if kind == "audio":
-            return _DecodedMedia.from_bytes(soundfile.read(BytesIO(source)),
-                                            source)
-        loader = _INPUT_MEDIA_IO["image"].create(
+            return soundfile.read(BytesIO(source))
+        loader = MEDIA_IO_REGISTRY["image"].create(
             {
                 "device": device,
                 **format_kwargs
@@ -1950,8 +1948,7 @@ def default_multimodal_input_loader(
                 if native_mm_data is None:
                     native_mm_data, _ = mm_data_tracker.retrieve_all_sync()
                 if native_mm_data is not None:
-                    input["multi_modal_data"] = _DecodedMediaItems.expose(
-                        native_mm_data)
+                    input["multi_modal_data"] = native_mm_data
             item_order = mm_data_tracker.item_order()
             if item_order:
                 input["mm_item_order"] = item_order

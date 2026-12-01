@@ -12,7 +12,6 @@ Processor registration and encoder execution live outside this module.
 from collections.abc import Mapping as _Mapping
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from functools import partial
 from itertools import accumulate
 from operator import itemgetter
 from pathlib import Path
@@ -22,31 +21,15 @@ from urllib.parse import urlparse
 
 import numpy as np
 import torch
-from blake3 import blake3
 
 from tensorrt_llm._utils import maybe_pin_memory
 from tensorrt_llm.logger import logger
 
-from .multimodal_data import MEDIA_MODALITIES, BaseModalityData
+from .multimodal_data import MEDIA_MODALITIES, MultimodalHasher
 from .multimodal_data import VideoData as VideoData  # noqa: F401
-from .multimodal_data import (_DecodedMedia, _DecodedMediaItems,
-                              _hash_serialized_item)
 
-# Default hasher
-default_hasher = blake3
-# Attached embeddings are MiB-sized, so each one is hashed on its own pool of a
-# few threads. A fixed thread count builds the pool per hasher; BLAKE3's AUTO
-# mode would share one global pool, which hangs a child forked after it started.
-# The digest does not depend on the thread count.
-_ATTACHED_EMBEDDING_HASH_THREADS = 4
-attached_embedding_hasher = partial(
-    blake3, max_threads=_ATTACHED_EMBEDDING_HASH_THREADS)
 _INT32_MAX = 2**31 - 1
 MULTIMODAL_ENCODER_ITEM_METADATA_KEY = "multimodal_encoder_item_metadata"
-
-# Versioned tag prefixed to every content hash so the canonical, self-describing
-# serialization scheme can evolve without silently reusing stale cache keys.
-_HASH_SCHEME_TAG = b"trtllm.mm.hash.v1"
 
 
 class MultimodalItemPartition(NamedTuple):
@@ -1440,113 +1423,8 @@ def _encoded_media_bytes(item: str | bytes | Path, modality: str) -> bytes:
     raise ValueError(f"Unsupported media URL scheme: {parsed.scheme!r}")
 
 
-class MMHashResult(NamedTuple):
-    """Parallel per-modality dicts of content hashes and their UUIDs.
-
-    Both dicts are indexed first by modality name (`"image"`, `"video"`,
-    ...) then by within-modality item position, so `hashes[m][i]` and
-    `uuids[m][i]` describe the same item.
-    """
-
-    hashes: Dict[str, List[str]]
-    """Modality -> list of BLAKE3 hex digests (64 chars each)."""
-
-    uuids: Optional[Dict[str, List[Optional[str]]]]
-    """Modality -> list of original UUID strings. `None` entries mark
-    items that fell back to content-only hashing. The whole dict is
-    `None` when the caller supplied no UUIDs at all."""
-
-
-def apply_mm_hashes(
-    mm_data: Dict[str, Any],
-    mm_uuids: Optional[Dict[str, List[Optional[str]]]] = None,
-    hash_lib=default_hasher,
-    *,
-    settings_digest: bytes | dict[tuple[str, int], bytes]
-    | None = None
-) -> "MMHashResult":
-    """Hash each item in its processing context and retain original event UUIDs.
-
-    Each digest includes the encoded source or typed content and any caller
-    UUID. A processing scope may be common to all items or indexed by
-    (modality, local index) for item-specific processor settings.
-    """
-    mm_items = {
-        modality: (items.with_sources() if isinstance(items, _DecodedMediaItems)
-                   else items if isinstance(items, list) else [items])
-        for modality, items in mm_data.items()
-    }
-
-    mm_hashes: Dict[str, List[str]] = {}
-    mm_uuids_by_key: Dict[str, List[Optional[str]]] = {}
-
-    for modality, items in mm_items.items():
-        modality_uuids = None
-        if mm_uuids is not None and modality in mm_uuids:
-            modality_uuids = mm_uuids[modality]
-            if not isinstance(modality_uuids, list):
-                modality_uuids = [modality_uuids]
-            if len(modality_uuids) != len(items):
-                raise ValueError(
-                    f"UUID list length ({len(modality_uuids)}) doesn't match "
-                    f"data items length ({len(items)}) for modality '{modality}'"
-                )
-
-        hashes: List[str] = []
-        uuids: List[Optional[str]] = []
-        for i, item in enumerate(items):
-            uuid = modality_uuids[i] if modality_uuids else None
-            hasher = hash_lib()
-            if settings_digest is not None:
-                hasher.update(b"<settings>")
-                scope = (settings_digest[modality, i] if isinstance(
-                    settings_digest, dict) else settings_digest)
-                _hash_serialized_item(hasher, scope)
-                _hash_serialized_item(hasher, modality)
-            if isinstance(item, _DecodedMedia):
-                hasher.update(b"<decoder>")
-                _hash_serialized_item(hasher, item.decoder_settings)
-                item = item.source_digest
-            if uuid is not None:
-                hasher.update(b"<uuid>")
-                hasher.update(uuid.encode("utf-8"))
-                hasher.update(b"</uuid><content>")
-            hasher.update(_HASH_SCHEME_TAG)
-            if isinstance(item, BaseModalityData):
-                item.update_hash(hasher)
-            else:
-                if isinstance(item, (str, Path)):
-                    item = _encoded_media_bytes(item, modality)
-                _hash_serialized_item(hasher, item)
-            if uuid is not None:
-                hasher.update(b"</content>")
-            hashes.append(hasher.hexdigest())
-            uuids.append(uuid)  # `None` when the caller didn't supply one
-
-        mm_hashes[modality] = hashes
-        mm_uuids_by_key[modality] = uuids
-
-    return MMHashResult(
-        hashes=mm_hashes,
-        uuids=mm_uuids_by_key if mm_uuids is not None else None,
-    )
-
-
-def hexdigest_to_int32(hex_digest: str) -> List[int]:
-    """Convert a 256-bit hexadecimal digest to 8 int32 values."""
-    if len(hex_digest) != 64:
-        raise ValueError(
-            f"Expected 64 character hexadecimal string, got {len(hex_digest)}")
-
-    result = []
-    for i in range(0, 64, 8):
-        hex_chunk = hex_digest[i:i + 8]
-        value = int(hex_chunk, 16)
-        if value > 0x7FFFFFFF:  # Check if the highest bit is set (value > 2^31-1)
-            value = value - 0x100000000  # Convert to signed by subtracting 2^32
-        result.append(value)
-    return result
-
+# NVIDIA Dynamo imports this entry point directly.
+apply_mm_hashes = MultimodalHasher.apply_mm_hashes
 
 # Keys in py_multimodal_data that carry metadata (not vision/audio content).
 # If py_multimodal_data has ONLY these keys, the request has no real MM
@@ -1698,201 +1576,6 @@ def _compute_mm_masks(
 
     mm_mask = embed_mask if special_mask is None else embed_mask | special_mask
     return mm_mask, embed_mask, special_mask
-
-
-def _find_mm_item_spans(
-    prompt_token_ids: torch.Tensor | Sequence[int],
-    item_refs: Sequence[tuple[str, int]],
-    item_metadata: MultimodalItemMetadata | None,
-    *,
-    processor: Any,
-    ordered: bool = True,
-    embeddings_only: bool = False,
-    item_run_cu_offsets: Sequence[int] | None = None,
-) -> tuple[tuple[tuple[str, int], ...], MultimodalInputLayout] | None:
-    """Map every media slot to one item or return None for ambiguous ownership.
-
-    Distinct modality markers determine the order across modalities. For
-    shared markers the caller supplies that order. Output lengths constrain
-    boundaries when one item spans multiple runs or two items are adjacent.
-    """
-    if not item_refs or len(set(item_refs)) != len(item_refs):
-        return None
-    ids = _as_cpu_tensor(prompt_token_ids)
-    tokens = processor.get_mm_token_ids()
-    vocab_size = processor.get_vocab_size()
-    if tokens is None and vocab_size is None:
-        return None
-    mm, embed, special = _compute_mm_masks(ids, vocab_size, tokens,
-                                           processor.get_mm_special_token_ids())
-    if embeddings_only:
-        mm, special = embed, None
-    positions = torch.where(mm)[0]
-    if not positions.numel():
-        return None
-
-    # Distinct tokens identify modalities even when the caller grouped the
-    # media. Shared tokens need the producer's prompt order.
-    modalities = {modality for modality, _ in item_refs}
-    config = getattr(processor, "config", None)
-    token_groups = {
-        modality:
-        getattr(config, f"{modality}_token_id",
-                getattr(config, f"{modality}_token_index", None))
-        for modality in modalities
-    }
-    # Configured markers may expand to different (out-of-vocab) IDs.
-    declared = set(tokens.tolist()) if tokens is not None else set()
-    distinguishable = all(token in declared for token in token_groups.values())
-    if distinguishable:
-        owned_ids = ids.new_tensor(list(token_groups.values()))
-        if torch.any(embed & ~torch.isin(ids, owned_ids)):
-            return None
-    declared_groups = token_groups.copy()
-    if not distinguishable or torch.any(
-            mm & ~embed) or item_run_cu_offsets is not None:
-        if len(modalities) > 1 and not ordered:
-            return None
-        token_groups = dict.fromkeys(modalities)
-    groups = {}
-    for ref in item_refs:
-        groups.setdefault(token_groups[ref[0]], []).append(ref)
-
-    expected = {}
-    if item_metadata is not None and item_metadata.output_embedding_lengths is not None:
-        if set(item_metadata.item_refs) != set(item_refs):
-            return None
-        expected = dict(
-            zip(item_metadata.item_refs,
-                item_metadata.output_embedding_lengths))
-
-    items = []
-    for token, refs in groups.items():
-        if not ordered and len({ref[0] for ref in refs}) > 1:
-            return None
-        group_pos = positions if token is None else positions[ids[positions] ==
-                                                              token]
-        if not group_pos.numel():
-            return None
-        cuts = []
-        if item_run_cu_offsets is not None:
-            # A run containing only framing has no embedding slot to identify
-            # its owner. The producer can state how many runs each item emitted.
-            gaps = torch.where(group_pos.diff() != 1)[0] + 1
-            offsets = item_run_cu_offsets
-            if (len(offsets) != len(refs) + 1 or offsets[0] != 0
-                    or offsets[-1] != gaps.numel() + 1
-                    or any(a >= b for a, b in zip(offsets, offsets[1:]))):
-                return None
-            cuts = [int(gaps[n - 1]) for n in offsets[1:-1]]
-        elif len(refs) > 1:
-            if expected:
-                counts = [expected[ref] for ref in refs]
-            elif group_pos.numel() == len(refs):
-                counts = [1] * len(refs)
-            else:
-                # An item may span several runs while its neighbor is adjacent.
-                # Separators alone cannot prove which item owns each token.
-                return None
-            indices = torch.where(embed[group_pos])[0]
-            if sum(counts) != indices.numel() or min(counts) <= 0:
-                return None
-            ends = list(accumulate(counts))
-            checked_closing = False
-            for count in ends[:-1]:
-                left, right = int(indices[count - 1]), int(indices[count])
-                cut = right
-                if right > left + 1:
-                    # Framing tokens between embedding slots belong to the
-                    # occurrences on either side of the intervening text.
-                    gaps = torch.where(group_pos[left:right + 1].diff() != 1)[0]
-                    if gaps.numel() == 1:
-                        cut = left + int(gaps[0]) + 1
-                    elif not gaps.numel() and (len(modalities) == 1
-                                               or distinguishable):
-                        opening = ids[group_pos[:indices[0]]]
-                        closing = ids[group_pos[indices[-1] + 1:]]
-                        boundary = ids[group_pos[left + 1:right]]
-                        if torch.isin(opening, closing).any():
-                            return None
-                        if not torch.equal(boundary,
-                                           torch.cat((closing, opening))):
-                            if len(modalities) > 1:
-                                return None
-                            # An optional patch block can change the next item's opening.
-                            # Accept a common terminator only if every item ends with it
-                            # immediately after its final embedding and it occurs nowhere else.
-                            width = closing.numel()
-                            next_opening = boundary[width:]
-                            if (not width or not opening.numel()
-                                    or not next_opening.numel()
-                                    or torch.isin(next_opening, closing).any()):
-                                return None
-                            if not checked_closing:
-                                close_starts = indices[indices.new_tensor(ends)
-                                                       - 1] + 1
-                                owned = ids[group_pos]
-                                if not torch.equal(
-                                        torch.where(owned == closing[0])[0],
-                                        close_starts):
-                                    return None
-                                if not torch.all(
-                                        group_pos[close_starts + width - 1] -
-                                        group_pos[close_starts - 1] == width):
-                                    return None
-                                if any(not torch.equal(owned[s:s +
-                                                             width], closing)
-                                       for s in close_starts.tolist()):
-                                    return None
-                                checked_closing = True
-                        cut = left + 1 + closing.numel()
-                    else:
-                        return None
-                cuts.append(cut)
-        chunks = group_pos.tensor_split(cuts)
-        for ref, chunk in zip(refs, chunks):
-            embedding_tokens = ids[chunk[embed[chunk]]]
-            if distinguishable and torch.any(
-                    embedding_tokens != declared_groups[ref[0]]):
-                return None
-            embedding_length = embedding_tokens.numel()
-            if not embedding_length or expected.get(
-                    ref, embedding_length) != embedding_length:
-                return None
-            items.append((int(chunk[0]), ref, chunk, embedding_length))
-
-    items.sort(key=itemgetter(0))
-    refs = tuple(ref for _, ref, _, _ in items)
-    if ordered and refs != tuple(item_refs):
-        return None
-    offsets = [0]
-    starts = []
-    lengths = []
-    last = -1
-    for start, _, chunk, _ in items:
-        if start <= last:
-            return None
-        cuts = torch.where(chunk.diff() != 1)[0] + 1
-        run_starts = torch.cat((chunk.new_zeros(1), cuts))
-        starts.extend(chunk[run_starts].tolist())
-        lengths.extend(
-            torch.diff(run_starts,
-                       append=chunk.new_tensor([len(chunk)])).tolist())
-        offsets.append(len(starts))
-        last = int(chunk[-1])
-    return refs, MultimodalInputLayout(
-        prompt_token_ids=ids.tolist(),
-        multimodal_positions=[starts[i] for i in offsets[:-1]],
-        multimodal_lengths=[
-            sum(lengths[a:b]) for a, b in zip(offsets, offsets[1:])
-        ],
-        multimodal_embedding_lengths=[count for _, _, _, count in items],
-        multimodal_item_run_cu_offsets=offsets,
-        multimodal_run_positions=starts,
-        multimodal_run_lengths=lengths,
-        special_token_offsets=(torch.where(special[positions])[0].tolist()
-                               if special is not None else None),
-    )
 
 
 def validate_mm_inputs(prompt_token_ids: Union[torch.Tensor, List[int],
