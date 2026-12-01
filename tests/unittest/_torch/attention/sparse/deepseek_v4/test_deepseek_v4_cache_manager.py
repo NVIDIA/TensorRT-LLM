@@ -2341,6 +2341,48 @@ def test_mtp_offload_disagg_request_stays_within_the_in_flight_bound(
 
 
 @pytest.mark.parametrize("disable_overlap_scheduler", [True, False])
+@pytest.mark.parametrize("prompt_len", [120, 124, 127])
+def test_mtp_offload_admission_reserves_every_page_the_last_step_reaches(
+    disable_overlap_scheduler: bool, prompt_len: int
+) -> None:
+    # With no tier below the GPU, admission reserves a request's host history to its end.
+    # The context worker produced the first of two output tokens, so the first decode step
+    # is also the last. It reserves its 1 + D input tokens on top of the D - 1 extra KV
+    # positions, and with the overlap scheduler the next step's tokens as well, before
+    # either settles. For some of these prompts that crosses a page boundary the last
+    # token and its extra positions do not.
+    draft_len = 3
+    manager = _mtp_offload_manager(draft_len, disable_overlap_scheduler=disable_overlap_scheduler)
+    request = LlmRequest(
+        request_id=0,
+        max_new_tokens=2,
+        input_tokens=list(range(prompt_len)),
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
+    )
+    request.state = LlmRequestState.DISAGG_GENERATION_INIT
+    request.py_draft_tokens = [0] * draft_len
+    admitted = False
+    try:
+        reservations = manager._host_history_reservations
+        assert reservations is not None
+        assert manager.prepare_disagg_gen_init(request)
+        admitted = True
+        reserved_tokens = reservations.reserved_blocks * manager.tokens_per_block
+        cache = manager.kv_cache_map[request.py_request_id]
+
+        request.state = LlmRequestState.GENERATION_IN_PROGRESS
+        assert manager.try_allocate_generation(request)
+        if not disable_overlap_scheduler:
+            assert manager.try_allocate_generation(request)
+        assert cache.capacity <= reserved_tokens
+    finally:
+        if admitted:
+            manager.free_resources(request)
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("disable_overlap_scheduler", [True, False])
 def test_mtp_offload_attention_dp_dummy_keeps_its_reserved_step(
     disable_overlap_scheduler: bool,
 ) -> None:

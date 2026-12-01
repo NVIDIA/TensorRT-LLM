@@ -1068,7 +1068,7 @@ def solve_sparse_offload_capacity(
 
 
 class HostHistoryReservations:
-    """Host history pages reserved for admitted requests through their last token.
+    """Host history pages reserved for admitted requests through their last decoding step.
 
     Used only when no cache level lies below the hot one. A suspended request's
     history then has nowhere to move, so suspension frees no slots, and a

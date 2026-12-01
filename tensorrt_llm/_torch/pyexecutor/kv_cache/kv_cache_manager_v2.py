@@ -2518,9 +2518,12 @@ class KVCacheManagerV2(BaseResourceManager):
     # A subclass whose sparse backend reads several query tokens per request
     # sets this to accept a fixed-length speculative decoding config.
     _sparse_offload_allows_speculation: bool = False
-    # Host history pages admitted requests hold through their last token; None
+    # Host history pages admitted requests hold through their last decoding step; None
     # unless offload runs with no host or disk level below the hot one.
     _host_history_reservations: Optional[HostHistoryReservations] = None
+    # The most a sparse cache's capacity may lead its history: one token, unless
+    # speculative decoding widens each step.
+    _sparse_max_in_flight_tokens: int = 1
     # Whether the configured tiers have a level below the GPU, and whether all of them are remote levels, which retire
     # at run time when a transfer or their donor fails (see can_evict).
     _can_evict: bool = False
@@ -7639,8 +7642,8 @@ class KVCacheManagerV2(BaseResourceManager):
         on resize failure).
 
         With sparse KV cache offload and no cache tier below the GPU, the
-        request is admitted only if the host history pool holds its history
-        through its last output token, since no running request could give up
+        request is admitted only if the host history pool holds every page its
+        last decoding step reaches, since no running request could give up
         host pages. With a tier below, it is admitted like any other, and the
         scheduler suspends a request when history slots run short. A request
         larger than the pool is rejected when it arrives either way; see
@@ -7663,10 +7666,21 @@ class KVCacheManagerV2(BaseResourceManager):
         reservations.reserve(req.py_request_id, num_blocks)
         return True
 
+    def _host_history_lead(self) -> int:
+        """Return how far past its prompt and max_tokens a request's history can reach.
+
+        Its allocation reaches the extra KV positions past its last token. Its last decoding
+        step can reach further: that step starts with at least one token left to generate,
+        so at a history of at most ``prompt + max_tokens - 2``, and its capacity may run up
+        to ``sparse_max_in_flight_tokens`` past history, which speculative decoding widens
+        to cover the step's drafts and, with the overlap scheduler, the next step.
+        """
+        return max(self._kv_alloc_extra_tokens, self._sparse_max_in_flight_tokens - 2)
+
     def _get_host_history_blocks(self, req: LlmRequest) -> int:
-        """Return the host history pages ``req`` reaches by its last output token."""
+        """Return the host history pages ``req`` reaches by its last decoding step."""
         return ceil_div(
-            req.prompt_len + max(0, req.max_new_tokens) + self._kv_alloc_extra_tokens,
+            req.prompt_len + max(0, req.max_new_tokens) + self._host_history_lead(),
             self.tokens_per_block,
         )
 
@@ -9334,10 +9348,11 @@ class KVCacheManagerV2(BaseResourceManager):
         Requests of up to ``max_seq_len`` tokens reach the executor, which
         rejects on arrival those whose history does not fit.
         """
-        needed_blocks = ceil_div(max_seq_len + self._kv_alloc_extra_tokens, self.tokens_per_block)
+        lead = self._host_history_lead()
+        needed_blocks = ceil_div(max_seq_len + lead, self.tokens_per_block)
         if capacity_blocks >= needed_blocks:
             return
-        max_request_tokens = capacity_blocks * self.tokens_per_block - self._kv_alloc_extra_tokens
+        max_request_tokens = capacity_blocks * self.tokens_per_block - lead
         logger.warning(
             f"Sparse KV cache offload rejects requests whose prompt and max_tokens exceed "
             f"{max_request_tokens} tokens: the smallest host history pool has room for "
@@ -10618,8 +10633,8 @@ class KVCacheManagerV2(BaseResourceManager):
     def get_request_kv_block_budget(self, request: LlmRequest) -> Optional[Tuple[int, int]]:
         """Return the host history pages ``request`` needs and the most it can be given.
 
-        With sparse KV cache offload, a request must hold its history through
-        its last output token in the history pool when it runs alone. One that
+        With sparse KV cache offload, a request must hold every history page its
+        last decoding step reaches in the history pool when it runs alone. One that
         needs more pages than the smallest rank's pool holds would wait forever,
         so the executor rejects it when it arrives. Returns ``None`` without
         offload.

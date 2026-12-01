@@ -6562,6 +6562,37 @@ def test_gen_init_reserves_host_history_to_completion() -> None:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("prompt_len", "num_extra_kv_tokens", "max_in_flight_tokens", "blocks"),
+    [
+        # Without speculation a step takes one token: 124 prompt and 2 output tokens.
+        (124, 0, 1, 1),
+        # MTP3. The last step starts at history 124 with a token still to generate and
+        # reserves 2D = 6 past it, to 130, beyond the 128 its last token and the drafter's
+        # two extra KV positions reach.
+        (124, 2, 6, 2),
+        (120, 2, 6, 1),
+        # With the overlap scheduler the next step's 1 + D tokens follow before this one
+        # settles: from history 120 to 130.
+        (120, 2, 10, 2),
+    ],
+)
+def test_gen_init_reserves_the_pages_its_last_step_reaches(
+    prompt_len: int, num_extra_kv_tokens: int, max_in_flight_tokens: int, blocks: int
+) -> None:
+    manager = _gen_init_manager(host_capacity_blocks=10)
+    manager.num_extra_kv_tokens = num_extra_kv_tokens
+    manager._sparse_max_in_flight_tokens = max_in_flight_tokens
+    manager._host_history_capacity_blocks = 10
+    request = _gen_init_request(1, prompt_len, 2)
+
+    assert manager.get_request_kv_block_budget(request) == (blocks, 10)
+    with patch.object(KVCacheManagerV2, "_prepare_disagg_gen_init_cache", return_value=True):
+        assert manager.prepare_disagg_gen_init(request)
+    assert manager._host_history_reservations.reserved_blocks == blocks
+
+
+@pytest.mark.cpu_only
 def test_gen_init_without_sparse_offload_reserves_nothing() -> None:
     manager = _gen_init_manager(host_capacity_blocks=None)
 
