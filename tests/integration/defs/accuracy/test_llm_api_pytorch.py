@@ -2302,7 +2302,11 @@ class TestDeepSeekV41(LlmapiAccuracyTestHarness):
                      True,
                      "-NVFP4",
                      id="nvfp4-dp8",
-                     marks=pytest.mark.skip_less_mpi_world_size(8)),
+                     marks=[
+                         pytest.mark.skip_less_mpi_world_size(8),
+                         pytest.mark.skip_device_not_contain(["GB200", "GB300"
+                                                              ]),
+                     ]),
         pytest.param(4,
                      True,
                      "-1017-NVFP4",
