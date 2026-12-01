@@ -214,6 +214,8 @@ package_data += [
     'grpc/openengine/_generated/*.pyi',
     'grpc/openengine/proto/manifest.json',
     'grpc/openengine/proto/openengine/v1/*.proto',
+    '_torch/visual_gen/modeling_v2/models/minimax_h3/minimax_h3_fp8__sm_107__u1/kernels/*.cpp',
+    '_torch/visual_gen/modeling_v2/models/minimax_h3/minimax_h3_fp8__sm_107__u1/kernels/*.cu',
 ]
 
 # MSA packages staged under 3rdparty/ by scripts/build_wheel.py from the msa_vllm
@@ -323,6 +325,11 @@ def should_skip_precompiled_package_data(filename: str) -> bool:
     remain authoritative.
     """
     filename = filename.replace("\\", "/")
+    if filename.startswith(
+        ("tensorrt_llm/_torch/visual_gen/modeling_v2/models/",
+         "tensorrt_llm/_torch/visual_gen/models/")) and filename.endswith(
+             (".cu", ".cpp")):
+        return True
     prefix = "tensorrt_llm/libs/"
     if filename.startswith(prefix) and is_visual_gen_native_artifact(
             filename[len(prefix):]):
