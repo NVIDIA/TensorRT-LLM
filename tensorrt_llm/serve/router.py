@@ -62,6 +62,7 @@ COORDINATOR_FINISH_BATCH_SIZE = 64
 COORDINATOR_FINISH_QUEUE_SIZE = 4096
 COORDINATOR_FINISH_DRAIN_TIMEOUT_S = 5.0
 _MAX_METADATA_HEALTH_PROBES = 16
+_CONTEXT_CAPABILITY_PROBE_TIMEOUT_S = 5.0
 _REGISTRY_IO_ERRORS = (OSError, grpc.RpcError, etcd3.Etcd3Exception)
 # Coalesce completed capability probes without waiting for a cold peer.
 _METADATA_ADMISSION_BATCH_WINDOW_S = 0.05
@@ -563,7 +564,8 @@ class Router(ABC):
     def _ensure_url(server: str) -> str:
         return server if server.startswith("http") else f"http://{server}"
 
-    async def _fetch_server_info(self, server: str, timeout: float) -> dict:
+    async def _fetch_server_info(self, server: str,
+                                 timeout: Optional[float]) -> dict:
         try:
             url = self._ensure_url(server)
             headers = None
@@ -571,6 +573,9 @@ class Router(ABC):
                 if not self._context_auth_key:
                     raise ContextCancellationCapabilityError(
                         "Missing CTX probe authentication key")
+                if timeout is None:
+                    # A stalled worker must release its admission probe slot.
+                    timeout = _CONTEXT_CAPABILITY_PROBE_TIMEOUT_S
                 headers = build_context_probe_headers(self._context_auth_key)
                 request = self.session.get(f"{url}/server_info",
                                            headers=headers,
@@ -2049,13 +2054,34 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
         del req_id
         # Standalone (in-process) entry point = routing_key(tokenize+hash) then
         # the shared _route core -- the SAME core the coordinator path uses.
-        key = await asyncio.to_thread(self._routing_key_sync, request)
+        algos = None
+        if self._require_context_cancellation:
+            # Membership can change while the encoder runs on a worker thread.
+            algos = {
+                self._get_server_hash_algo(s)
+                for s in self._placement_servers()
+            }
+        key = await asyncio.to_thread(self._routing_key_sync, request, algos)
         server, info, _handle = await self._route(key,
                                                   exclude_server=exclude_server,
                                                   request=request)
         return server, info
 
-    def _routing_key_sync(self, request: OpenAIRequest) -> dict:
+    def _placement_servers(self) -> list[str]:
+        """Return published workers; protected CTX needs a current admission."""
+        if not self._require_context_cancellation:
+            return self._servers
+        admitted = [
+            s for s in self._servers if s in self._prepared_ready_servers
+        ]
+        if not admitted:
+            raise ServerPreparationPending(
+                "No admitted CTX worker is available")
+        return admitted
+
+    def _routing_key_sync(self,
+                          request: OpenAIRequest,
+                          algos: set[str] | None = None) -> dict:
         """Build the coordinator routing key.
 
         Tokenization and per-algorithm block hashing are CPU-bound and run in a
@@ -2063,11 +2089,12 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
         """
         cache_salt = self._get_request_cache_salt(request)
         # Hash for every algo any server might use (usually one).
-        algos = ({self._routing_hash_algo}
-                 if self._routing_hash_algo is not None else {
-                     self._get_server_hash_algo(s)
-                     for s in self._server_state.keys()
-                 })
+        if algos is None:
+            algos = ({self._routing_hash_algo}
+                     if self._routing_hash_algo is not None else {
+                         self._get_server_hash_algo(s)
+                         for s in self._server_state.keys()
+                     })
         if not algos:
             raise RuntimeError(
                 "KV-cache routing-key encoder has no hash algorithm; "
@@ -2096,10 +2123,11 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
         conv_key = (key or {}).get("conv_key")
         num_tokens = (key or {}).get("num_tokens", 0)
         async with self._lock:
+            placement_servers = self._placement_servers()
             server_states = {
                 server: state
                 for server, state in self._server_state.items()
-                if server in self._servers and server != exclude_server
+                if server in placement_servers and server != exclude_server
             }
         servers = list(server_states)
         if not servers:
@@ -2154,6 +2182,9 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
         key = id(request) if req_id is None else req_id
         async with self._lock:
             if self._server_state.get(server) is not server_states[server]:
+                if self._require_context_cancellation:
+                    raise ServerPreparationPending(
+                        "Selected CTX admission is no longer available")
                 raise ValueError(
                     f"Selected server {server} is no longer available")
             await server_states[server].increment_load(request)
