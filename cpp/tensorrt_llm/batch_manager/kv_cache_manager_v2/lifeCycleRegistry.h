@@ -173,7 +173,6 @@ inline HalfOpenRange<BlockOrdinal> getStaleRange(LifeCycle const& lc, int histor
 //   stale_at_capacity: blocks out-of-window when all capacity tokens become history.
 //   input_blocks: [divUp(historyLength, tpb), divUp(capacity, tpb)) — new blocks
 //     for the current chunk.
-// Mirrors _life_cycle_registry.py::compute_scratch_range().
 inline HalfOpenRange<BlockOrdinal> computeScratchRange(
     LifeCycle const& lc, int historyLength, int capacity, int tokensPerBlock, int maxRewindLen)
 {
@@ -205,7 +204,6 @@ using LayerGroupId = LifeCycleId;
 
 // ---------------------------------------------------------------------------
 // LifeCycleRegistry — deduplicates LifeCycle objects and assigns integer ids.
-// Mirrors _life_cycle_registry.py::LifeCycleRegistry.
 //
 // Ids follow registration order: the layers' buffers first, in layer and buffer order,
 // then one lifecycle per region in declaration order. Declaring a region therefore

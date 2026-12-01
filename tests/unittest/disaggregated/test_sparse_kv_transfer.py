@@ -106,6 +106,7 @@ def _manager(offload: bool) -> Mock:
         spec=KVCacheManagerV2,
         dkv=None,
         independent_draft_layer_ids=frozenset(),
+        layer_group_window_size=lambda group: impl.get_group_life_cycle(group).window_size,
         get_disagg_pool_view_partition=None,
         get_disagg_ignored_roles=lambda: frozenset(),
         impl=impl,
