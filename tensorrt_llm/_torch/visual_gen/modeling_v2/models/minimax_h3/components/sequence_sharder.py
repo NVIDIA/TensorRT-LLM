@@ -114,7 +114,7 @@ def shard_refiner_inputs(
         if not supports_key_padding_mask:
             raise NotImplementedError(
                 "Padded token-refiner sequences require key_padding_mask support; "
-                "use VANILLA, FA4, TRTLLM or FLASHINFER."
+                "use VANILLA, FA4, TRTLLM, FLASHINFER or CUDNN."
             )
         if backend != "TRTLLM":
             # Attention caches use the mask version to detect changes.
@@ -166,11 +166,11 @@ def shard_dit_inputs(
                 "Padded packed sequences (negative token_tags) need an attention "
                 "backend that honours key_padding_mask; the "
                 f"{backend} backend cannot express it. Use "
-                "VANILLA, FA4, TRTLLM or FLASHINFER."
+                "VANILLA, FA4, TRTLLM, FLASHINFER or CUDNN."
             )
-        # FA4 seqused_k and TRTLLM prefix trimming require trailing padding.
-        # Ulysses appends padding in this layout.
-        if backend in ("FA4", "TRTLLM") and bool(
+        # FA4 seqused_k, TRTLLM prefix trimming and the cuDNN prefix run require trailing
+        # padding. Ulysses appends padding in this layout.
+        if backend in ("FA4", "TRTLLM", "CUDNN") and bool(
             ((token_tags_for_mask[:-1] < 0) & (token_tags_for_mask[1:] >= 0)).any()
         ):
             raise NotImplementedError(

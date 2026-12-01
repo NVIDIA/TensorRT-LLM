@@ -58,6 +58,30 @@ def _dense_attention_model_config(model_config: DiffusionModelConfig) -> Diffusi
     return dense_config
 
 
+def _unquantized_attention_model_config(model_config: DiffusionModelConfig) -> DiffusionModelConfig:
+    """Return a shallow config copy whose attention runs on unquantized operands: no
+    ``quant_attention_config`` and no sparse attention; the backend stays the pipeline's."""
+
+    unquantized = model_config.model_copy(deep=False)
+    unquantized.attention = model_config.attention.model_copy(
+        update={"quant_attention_config": None, "sparse_attention_config": None}
+    )
+    return unquantized
+
+
+# Compute capabilities on which FA4's 2-CTA forward kernel is the faster BF16 attention for
+# H3's shapes (56 heads x 128, 19k to 104k packed tokens): SM 103 and SM 107.
+# On SM 100 the process default stays, where the same kernel regresses long sequences.
+FA4_2CTA_CAPABILITIES = frozenset({(10, 3), (10, 7)})
+
+
+def fa4_use_2cta_default(attn_backend: str) -> Optional[bool]:
+    """Return the H3 default for FA4's 2-CTA kernel on the current device."""
+    if attn_backend.upper() != "FA4" or not torch.cuda.is_available():
+        return None
+    return True if torch.cuda.get_device_capability() in FA4_2CTA_CAPABILITIES else None
+
+
 class MiniMaxH3RotaryPosEmbed(nn.Module):
     """Three-axis RoPE over packed ``(time, height, width)`` coordinates."""
 
@@ -94,6 +118,8 @@ class MiniMaxH3Attention(nn.Module):
         model_config: DiffusionModelConfig,
         layer_idx: int,
         module_name: str,
+        fa4_use_2cta: Optional[bool] = None,
+        backend_kwargs: Optional[dict] = None,
     ) -> None:
         super().__init__()
         self.head_dim = attention_head_dim
@@ -172,12 +198,16 @@ class MiniMaxH3Attention(nn.Module):
             ]
         )
         dense = _dense_attention_model_config(model_config)
+        extra_backend_kwargs = dict(backend_kwargs or {})
+        if fa4_use_2cta is not None and dense.attention.backend.upper() == "FA4":
+            extra_backend_kwargs["use_2cta"] = fa4_use_2cta
         inner = create_h3_attention(
             dense,
             num_heads=self.local_num_attention_heads // u,
             head_dim=attention_head_dim,
             layer_idx=layer_idx,
             module_name=module_name,
+            backend_kwargs=extra_backend_kwargs or None,
         )
         self.attn = wrap_parallel_attention(
             inner, visual_gen_mapping=vgm, async_ulysses=self.use_async_ulysses, config=model_config

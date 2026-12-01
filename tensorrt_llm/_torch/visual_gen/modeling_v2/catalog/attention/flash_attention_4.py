@@ -1,7 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import os
+from collections.abc import Iterator
 
 import torch
 
@@ -48,6 +50,8 @@ def _install_flash_attn_tile_scheduler_compatibility() -> None:
 
 
 # FA4 reads this setting when its CuTe interface is first imported.
+# An explicit FA_DISABLE_2CTA in the environment overrides per-call use_2cta requests.
+_FA_DISABLE_2CTA_FROM_ENV = "FA_DISABLE_2CTA" in os.environ
 os.environ.setdefault("FA_DISABLE_2CTA", "1")
 _flash_attn_fwd_import_error = None
 try:
@@ -58,29 +62,51 @@ except (AttributeError, ImportError, OSError) as e:
     _flash_attn_fwd_import_error = e
 
 
+def fa4_2cta_requestable() -> bool:
+    """Whether a per-call ``use_2cta`` request takes effect in this process."""
+    return _flash_attn_fwd is not None and not _FA_DISABLE_2CTA_FROM_ENV
+
+
+@contextlib.contextmanager
+def _fa4_2cta_request(use_2cta: bool | None) -> Iterator[None]:
+    """Temporarily steer FA4's 2-CTA kernel choice for the enclosed forward."""
+    if use_2cta is None or not fa4_2cta_requestable():
+        yield
+        return
+    from flash_attn.cute import utils as fa4_utils
+
+    previous = fa4_utils._fa_disable_2cta_enabled
+    fa4_utils._fa_disable_2cta_enabled = not use_2cta
+    try:
+        yield
+    finally:
+        fa4_utils._fa_disable_2cta_enabled = previous
+
+
 @torch.compiler.disable
-def _run_fa4(q, k, v, softmax_scale, causal, seqused_k):
+def _run_fa4(q, k, v, softmax_scale, causal, seqused_k, use_2cta=None):
     if _flash_attn_fwd is None:
         raise ImportError(
             f"FlashAttention 4 is not available. Import error: {_flash_attn_fwd_import_error}"
         ) from _flash_attn_fwd_import_error
-    output, lse, *_ = _flash_attn_fwd(
-        q,
-        k,
-        v,
-        seqused_k=seqused_k,
-        softmax_scale=softmax_scale,
-        causal=causal,
-        window_size_left=None,
-        window_size_right=None,
-        learnable_sink=None,
-        softcap=0.0,
-        pack_gqa=None,
-        mask_mod=None,
-        block_sparse_tensors=None,
-        return_lse=True,
-        num_splits=0,
-    )
+    with _fa4_2cta_request(use_2cta):
+        output, lse, *_ = _flash_attn_fwd(
+            q,
+            k,
+            v,
+            seqused_k=seqused_k,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            window_size_left=None,
+            window_size_right=None,
+            learnable_sink=None,
+            softcap=0.0,
+            pack_gqa=None,
+            mask_mod=None,
+            block_sparse_tensors=None,
+            return_lse=True,
+            num_splits=0,
+        )
     return output, lse
 
 
@@ -127,6 +153,7 @@ class FlashAttention4(OpWrapper):
         softmax_scale: float,
         causal: bool = False,
         seqused_k: torch.Tensor | None = None,
+        use_2cta: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if (
             q.dtype not in (torch.float16, torch.bfloat16)
@@ -134,7 +161,7 @@ class FlashAttention4(OpWrapper):
             or q.dtype != v.dtype
         ):
             raise ValueError("FA4 requires matching FP16 or BF16 Q/K/V tensors.")
-        return _run_fa4(q, k, v, softmax_scale, causal, seqused_k)
+        return _run_fa4(q, k, v, softmax_scale, causal, seqused_k, use_2cta=use_2cta)
 
     def reference(
         self,
@@ -145,7 +172,9 @@ class FlashAttention4(OpWrapper):
         softmax_scale: float,
         causal: bool = False,
         seqused_k: torch.Tensor | None = None,
+        use_2cta: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        del use_2cta
         queries_per_kv = q.size(2) // k.size(2)
         qh = q.transpose(1, 2).double()
         kh = k.transpose(1, 2).double().repeat_interleave(queries_per_kv, dim=1)
@@ -170,7 +199,9 @@ class FlashAttention4(OpWrapper):
         softmax_scale: float,
         causal: bool = False,
         seqused_k: torch.Tensor | None = None,
+        use_2cta: bool | None = None,
     ) -> None:
+        del use_2cta
         assert q.device == k.device == v.device
         if seqused_k is not None:
             assert seqused_k.device == q.device

@@ -15,7 +15,7 @@ from tensorrt_llm._torch.cute_dsl_utils import (
 from tensorrt_llm._torch.distributed import AllReduce
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
 from tensorrt_llm._torch.modules.low_m_gemm import low_m_gemm_dispatcher, low_m_gemm_takes_rows
-from tensorrt_llm._torch.utils import get_model_extra_attrs
+from tensorrt_llm._torch.utils import Fp4QuantizedTensor, get_model_extra_attrs
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.quantization.fp8_block_weight_layout import (
     fp8_block_weight_layout,
 )
@@ -196,6 +196,7 @@ class Linear(nn.Module):
         self.packed_sm100 = torch.cuda.is_available() and is_sm_100f()
         self.packed_sm120 = sm in (120, 121)
         self.fp8_low_m_limit = 0
+        self._fp8_override = None
         self._weights_created = False
         self._weights_transformed = False
         if not skip_create_weights_in_init:
@@ -221,15 +222,37 @@ class Linear(nn.Module):
     def has_nvfp4(self):
         return self.quant_algo == QuantAlgo.NVFP4
 
+    def set_quant_config(self, target: QuantConfig) -> None:
+        current = self.quant_config
+        if current is not None and (current.quant_algo, current.group_size) == (
+            target.quant_algo,
+            target.group_size,
+        ):
+            return
+        self.quant_config = target
+        self.use_fused_gemm_allreduce = bool(
+            self.all_reduce is not None
+            and self.has_nvfp4
+            and not mpi_disabled()
+            and self.dtype in (torch.bfloat16, torch.float16)
+            and self.in_features % 128 == 0
+            and self.out_features % 64 == 0
+            and os.getenv("TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED", "0") == "1"
+            and get_sm_version() >= 100
+            and ipc_nvls_supported()
+        )
+        if self._weights_created:
+            self._parameters.clear()
+            self._buffers.clear()
+            self._weights_created = False
+            self.create_weights()
+
     def disable_quantization(self):
         if self.quant_config is None:
             return
-        self.quant_config = QuantConfig(kv_cache_quant_algo=self.quant_config.kv_cache_quant_algo)
-        self.use_fused_gemm_allreduce = False
-        if self._weights_created:
-            self._parameters.clear()
-            self._weights_created = False
-            self.create_weights()
+        self.set_quant_config(
+            QuantConfig(kv_cache_quant_algo=self.quant_config.kv_cache_quant_algo)
+        )
 
     def create_weights(self):
         if self._weights_created:
@@ -333,6 +356,8 @@ class Linear(nn.Module):
         return None
 
     def _fp8(self, x, bias):
+        if self._fp8_override is not None:
+            return self._fp8_override(self, x, bias)
         orig = x.shape
         if (
             self.input_scale is not None
@@ -376,12 +401,40 @@ class Linear(nn.Module):
         return output + bias if bias is not None else output
 
     def _nvfp4(self, x, bias):
-        orig = x.shape
-        x = x.reshape(-1, orig[-1])
-        amax = x.abs().amax().float()
-        scale = (448.0 * 6.0) / amax
-        alpha = (amax / (448.0 * 6.0)) * self.weight_scale_2
-        q, sf = tunable_fp4_quantize(x, scale, 16)
+        if isinstance(x, Fp4QuantizedTensor):
+            if x.reciprocal_scale is not None:
+                alpha = x.reciprocal_scale * self.weight_scale_2
+            else:
+                if self.force_dynamic_quantization:
+                    raise RuntimeError(
+                        "Received pre-quantized FP4 input for a layer that must quantize "
+                        "activations dynamically."
+                    )
+                alpha = self.alpha
+            orig = x.fp4_tensor.shape
+            q = x.fp4_tensor.reshape(-1, orig[-1])
+            sf = x.scaling_factor
+        elif isinstance(x, tuple):
+            if self.force_dynamic_quantization:
+                raise RuntimeError(
+                    "Received pre-quantized FP4 tuple input for a layer that must quantize "
+                    "activations dynamically."
+                )
+            orig = x[0].shape
+            q = x[0].reshape(-1, orig[-1])
+            sf = x[1]
+            alpha = self.alpha
+        else:
+            orig = x.shape
+            x = x.reshape(-1, orig[-1])
+            if self.input_scale is None or self.force_dynamic_quantization:
+                amax = x.abs().amax().float()
+                scale = (448.0 * 6.0) / amax
+                alpha = (amax / (448.0 * 6.0)) * self.weight_scale_2
+            else:
+                scale = self.input_scale
+                alpha = self.alpha
+            q, sf = tunable_fp4_quantize(x, scale, 16)
         if self.use_fused_gemm_allreduce:
             output = nvfp4_gemm_allreduce(
                 q,
