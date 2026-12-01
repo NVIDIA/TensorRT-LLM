@@ -40,6 +40,10 @@ _INSTANCE_WIDTH = 256
 _BIT_PLANES = {1: (1, 0), 2: (2, 0), 3: (2, 1), 4: (4, 0)}
 _LUT_STRIDE = 16  # fp32 entries per codebook in the kernels' centroid table (LUT_STRIDE)
 _MODES = {"mse": 0, "fractional": 1}
+# Fractional bits b + 0.5 give 1 / _HIGH_FRACTION of the channels b + 1 bits and the rest b bits, as
+# the paper's KV cache experiments do (TurboQuant, Sec. 4.3: 32 of 128 channels): with one BF16
+# scale per group, a 128-value vector takes (32 (b + 1) + 96 b + 2 * 16) / 128 = b + 0.5 bits.
+_HIGH_FRACTION = 4
 # Rows (tokens) of every KV head that vote on its fractional-bit channel split before the split is
 # kept: the first encode calls add the energies of up to this many rows, and the split follows the
 # sums; later calls encode with it unchanged, so a decoded Page encodes to the same codes again.
@@ -107,7 +111,9 @@ class _TurboQuantGeometry:
     def groups(self) -> tuple[tuple[int, int], ...]:
         """(width, bits) of every coded group of a row, in coordinate order."""
         if self.mode == "fractional":
-            return tuple((self.width // 2, bits) for bits in self.group_bits)
+            # The high-bit group (a quarter of the channels), then the other (see _HIGH_FRACTION).
+            high = self.width // _HIGH_FRACTION
+            return ((high, self.group_bits[0]), (self.width - high, self.group_bits[1]))
         # One set of bit planes; blocked instances own consecutive chunks of it.
         return ((self.width, self.group_bits[0]),)
 
@@ -161,22 +167,22 @@ class _TurboQuantGeometry:
         chunk = min(min(width & -width for width in self.instances), 128)
         pages_per_tile, rows_pad = 1, self.rows
         launch: dict[str, int] = {}
-        group_pieces: tuple[int, ...] = ()
+        group_pieces: tuple[tuple[int, ...], ...] = ((), ())
         if self.mode == "fractional":
-            # One program per KV head of a Page: the head's tokens vote on the channel split, then
-            # its rows are coded at most 32 at a time (a power of two dividing the head), so any
-            # number of tokens per Page fits. Each group is coded over its channels, G = width / 2
-            # values loaded as power-of-two pieces, one group at a time.
+            # One program per KV head of a Page: its rows are coded at most 32 at a time (a power
+            # of two dividing the head), so any number of tokens per Page fits. Each group is coded
+            # over its channels (a quarter of them, then the rest), loaded as power-of-two pieces,
+            # one group at a time.
             tile_rows = self.tokens_per_page
             sub_rows = min(self.tokens_per_page & -self.tokens_per_page, 32)
             block_m = max(16, sub_rows)
             # Codes are rotated and stored in chunks of C coordinates, small enough for 32-row
             # tiles to keep their operands in registers (measured on GB300).
             chunk = min(chunk, 64 if self.width >= 512 else 32)
-            group_pieces = _power_of_two_pieces(self.width // 2)
-            # Measured on GB300: few warps per head, so that the vote's reductions stay within a
-            # few warps and many heads share an SM. Decoding rows wider than 448 takes four: with
-            # fewer, ptxas 13.x (with Triton's --regAllocOptLevel=2) falls back to 32 registers.
+            group_pieces = tuple(_power_of_two_pieces(width) for width, _ in self.groups)
+            # Measured on GB300: few warps per head, so that many heads share an SM. Decoding rows
+            # wider than 448 takes four: with fewer, ptxas 13.x (with Triton's
+            # --regAllocOptLevel=2) falls back to 32 registers.
             if encode:
                 warps = 1 if self.width <= 64 else 2
             else:
@@ -234,7 +240,9 @@ class _TurboQuantGeometry:
             P1=pieces[1] if len(pieces) > 1 else 0,
             P2=pieces[2] if len(pieces) > 2 else 0,
             P3=pieces[3] if len(pieces) > 3 else 0,
-            **{f"Q{i}": (group_pieces[i] if i < len(group_pieces) else 0) for i in range(4)},
+            # Pieces of the high-bit group (Q) and of the other (R), fractional bits only.
+            **{f"Q{i}": (group_pieces[0][i] if i < len(group_pieces[0]) else 0) for i in range(4)},
+            **{f"R{i}": (group_pieces[1][i] if i < len(group_pieces[1]) else 0) for i in range(4)},
             C=chunk,
             ROWS=self.rows,
             BLOCK_M=block_m,
@@ -368,7 +376,8 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
         bits = float(config.turboquant_bits)
         self._seed = int(config.turboquant_seed)
         if bits != int(bits):
-            # Outlier channels get the next bit width up, regular channels the one below.
+            # The quarter of the channels with the largest energy gets the next bit width up, the
+            # rest the one below (see _HIGH_FRACTION).
             self._mode = "fractional"
             self._group_bits = (math.ceil(bits), math.floor(bits))
         else:
@@ -463,7 +472,8 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
         )
 
     def _check_quantized_width(self, width: int, layer_id: int, role: str) -> None:
-        unit = 32 if self._mode == "fractional" else 16
+        # Fractional bits code a quarter of the channels and the rest as groups of 16-value pieces.
+        unit = 16 * _HIGH_FRACTION if self._mode == "fractional" else 16
         if width <= 0 or width % unit:
             raise ValueError(
                 f"TurboQuant cold pages ({self._mode}) need a quantized width divisible by {unit}; "
@@ -481,10 +491,14 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
                 f"{_INSTANCE_WIDTH}-value instances plus a power-of-two rest; layer {layer_id} "
                 f"{role} has {width} quantized elements"
             )
-        if len(_power_of_two_pieces(width // 16)) > _MAX_PIECES:
+        widths = (width,)
+        if self._mode == "fractional":
+            widths += (width // _HIGH_FRACTION, width - width // _HIGH_FRACTION)
+        if any(len(_power_of_two_pieces(w // 16)) > _MAX_PIECES for w in widths):
             raise NotImplementedError(
-                f"TurboQuant cold pages split each vector into at most {_MAX_PIECES} power-of-two "
-                f"pieces; layer {layer_id} {role} has {width} quantized elements"
+                f"TurboQuant cold pages split each vector (and each fractional-bit group) into at "
+                f"most {_MAX_PIECES} power-of-two pieces; layer {layer_id} {role} has {width} "
+                "quantized elements"
             )
 
     def _build_deepseek_v4_layer_layouts(
@@ -661,9 +675,9 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
         if geometry.mode == "fractional":
             heads = geometry.rows // geometry.tokens_per_page
             mask_bytes = geometry.width // 8
-            # Until rows vote, the high-bit group is the lower half of the channels.
+            # Until rows vote, the high-bit group is the lowest-numbered quarter of the channels.
             split = torch.zeros(len(entries), heads, mask_bytes, dtype=torch.uint8, device=device)
-            split[..., : mask_bytes // 2] = 0xFF
+            split[..., : mask_bytes // _HIGH_FRACTION] = 0xFF
             energy = torch.zeros(
                 len(entries), heads, geometry.width, dtype=torch.float32, device=device
             )
@@ -711,6 +725,7 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
                     name: encode_constants[name]
                     for name in ("ELEM", "N", "STRIDE", "QS", "P0", "P1", "P2", "P3", "TILE_ROWS")
                 },
+                K=geometry.groups[0][0],
                 num_warps=encode_constants["num_warps"],
             )
             kernels_to_load.append(launch.split_kernel)

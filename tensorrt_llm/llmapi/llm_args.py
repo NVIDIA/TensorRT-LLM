@@ -6107,8 +6107,11 @@ class ColdPageQuantizationCompressionConfig(KvCacheCompressionConfig):
         status="prototype",
         json_schema_extra={"enum": list(_TURBOQUANT_BITS)},
         description=
-        "TurboQuant average bits per quantized value (codebook indices), "
-        "excluding per-vector scales: one of 2, 2.5, 3, 3.5, or 4. TurboQuant "
+        "TurboQuant bits per quantized value: one of 2, 2.5, 3, 3.5, or 4. "
+        "2, 3, and 4 are codebook bits per value, plus one BF16 scale per vector. "
+        "2.5 and 3.5 follow the paper: a quarter of the channels, those with the "
+        "largest energy, take one bit more than the rest, so that with two BF16 "
+        "scales a 128-value vector takes 2.5 or 3.5 bits per value. TurboQuant "
         "minimizes the reconstruction error (the paper's TurboQuant-mse).")
     turboquant_seed: NonNegativeInt = Field(
         default=5,

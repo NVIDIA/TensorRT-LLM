@@ -389,8 +389,8 @@ holds these regions, each padded to 16 bytes:
 Rows whose width is not a power of two (448 = 256 + 128 + 64) are loaded as
 power-of-two pieces and rotated by one full `N x N` matrix: one TurboQuant
 instance per vector. Rows wider than 512 (the 576-value MLA latent) hold
-several instances (256 + 256 + 64; fractional bits keep their two halves,
-288 + 288, as the instances), because decoding
+several instances (256 + 256 + 64; fractional bits keep their two groups,
+144 + 432, as the instances), because decoding
 accumulates every output value of an instance in tensor memory (512 fp32
 columns, shared with the staged operand); each instance decodes in its own
 launch over its own chunks of the code planes. A single 512-value instance
@@ -402,10 +402,10 @@ Fractional bit widths run one program per KV head of a Page, and every KV head
 of a buffer keeps one channel split. A separate kernel (`_tq_split_kernel`, one
 program per buffer and KV head) runs before the first encodes: it adds the
 energy of every channel over the head's rows (rows holding a NaN or an Inf do
-not vote) to the head's running sums, finds the median channel energy of the
-sums, four bits of its float bit pattern at a time, and makes the channels above
-four times the median, and then the lowest-numbered others, the high-bit group
-of `N / 2` channels. The provider keeps the sums and the split with each
+not vote) to the head's running sums, finds the `N / 4`-th largest channel
+energy of the sums, four bits of its float bit pattern at a time, and makes the
+`N / 4` channels with the largest energy (ties going to the lowest-numbered) the
+high-bit group, as in the paper's KV cache experiments (32 of 128 channels). The provider keeps the sums and the split with each
 lifecycle's launch and stops voting once 1024 rows of every head have voted;
 every encode copies the head's split into the Page's channel mask, from which
 decoding reads it. Choosing the split again from every Page instead moved

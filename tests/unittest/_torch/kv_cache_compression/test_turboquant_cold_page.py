@@ -373,27 +373,30 @@ def test_fractional_split_follows_the_first_1024_rows_of_each_head(bits):
     for value in codec.hot.values():
         value.copy_(_vectors("gaussian", value.shape, generator))
         value[:32, :, :, 70] *= 25.0  # an outlier channel in slots 0..31
-        value[32:, :, :, 100] *= 25.0  # another one in slots 32..47
+        value[:32, :, :, 100] *= 0.1  # a quiet channel there, never among the largest quarter
+        value[32:, :, :, 100] *= 250.0  # which is the outlier of slots 32..47
 
     def high(channel):  # whether the channel is in the high-bit group, per buffer and head
         return ((launch.split[..., channel // 8] >> (channel % 8)) & 1).bool()
 
-    # Before any vote, the high-bit group is the lower half of the channels.
+    # Before any vote, the high-bit group is the lowest-numbered quarter of the channels.
     assert high(0).all() and not high(70).any() and not high(100).any()
     codec.encode(range(16), range(16))
     assert launch.split_rows == 512 and high(70).all()
+    voting = launch.split.clone()  # the split of the Pages encoded while the head still votes
     codec.encode(range(16, 32), range(16, 32))
     assert launch.split_rows == 1024
     kept = (launch.split.clone(), launch.energy.clone())
     codec.encode(range(32, 48), range(32, 48))
     assert torch.equal(launch.split, kept[0]) and torch.equal(launch.energy, kept[1])
     assert high(70).all() and not high(100).any()
-    # Every Page stores the split of each head for its decoder.
+    # Every Page stores the split its head had when the Page was encoded, for its decoder.
     width, mask = 128, launch.encode_constants["OFF_MASK"]
     cold = codec.cold[: 48 * codec.cold_page_bytes].view(48, codec.cold_page_bytes)
     for buffer, offset in enumerate(launch.table[:, 2].tolist()):
         stored = cold[:, offset + mask : offset + mask + 2 * width // 8].view(48, 2, width // 8)
-        assert torch.equal(stored, launch.split[buffer].cpu().expand(48, -1, -1)), buffer
+        assert torch.equal(stored[:16], voting[buffer].cpu().expand(16, -1, -1)), buffer
+        assert torch.equal(stored[16:], launch.split[buffer].cpu().expand(32, -1, -1)), buffer
     # The later Pages are still decoded well with the kept split.
     values = {key: value[32:48].clone() for key, value in codec.hot.items()}
     codec.decode(range(16), range(32, 48))  # slots 0..15 take Pages 32..47
@@ -404,7 +407,8 @@ def test_fractional_split_follows_the_first_1024_rows_of_each_head(bits):
 @requires_cuda
 @pytest.mark.parametrize(
     "bits,code_bits",
-    ((2, 2), (3, 3), (4, 4), (2.5, 2.5), (3.5, 3.5)),
+    # Fractional bits b + 0.5 code a quarter of the values with b + 1 bits and the rest with b.
+    ((2, 2), (3, 3), (4, 4), (2.5, 2.25), (3.5, 3.25)),
 )
 def test_cold_page_bytes_stay_within_the_bit_budget(bits, code_bits):
     codec = _kv_codec(_provider(bits), heads=8, layers=2)
@@ -463,11 +467,12 @@ def test_mla_latent_with_a_lossless_auxiliary_buffer(bits, tokens):
 
 @requires_cuda
 @pytest.mark.parametrize("tokens", (16, 64, 256))
-@pytest.mark.parametrize("width", (96, 512, 576))
+@pytest.mark.parametrize("width", (64, 512, 576))
 def test_fractional_heads_of_every_page_size(width, tokens):
     """Each KV head votes on its channel split over all of its tokens in the encoded Pages, and is
-    then coded in parts of at most 32 rows (two heads per Page here). The split takes exactly half
-    of the channels; 96 = 64 + 32 channels holds the smallest piece the codec loads."""
+    then coded in parts of at most 32 rows (two heads per Page here). The high-bit group takes
+    exactly a quarter of the channels; 64 = 16 + 48 channels holds the smallest piece the codec
+    loads."""
 
     codec = _Codec(
         _provider(3.5), {0: {"key": (2, tokens, width)}}, num_kv_heads=(2,), head_dim=(width,)
@@ -485,7 +490,7 @@ def test_fractional_heads_of_every_page_size(width, tokens):
     start = geometry.regions()["mask"]
     masks = codec.cold.view(-1, codec.cold_page_bytes)[:4, start : start + 2 * width // 8]
     bits = (masks[..., None] >> torch.arange(8)) & 1
-    assert torch.all(bits.view(4, 2, width).sum(-1) == width // 2)
+    assert torch.all(bits.view(4, 2, width).sum(-1) == width // 4)
     # The large channels of every vector (3 and width / 2 + 7) are high-bit channels.
     assert torch.all(bits.view(4, 2, width)[..., [3, width // 2 + 7]] == 1)
 
