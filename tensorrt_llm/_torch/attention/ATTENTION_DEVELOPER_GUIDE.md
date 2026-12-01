@@ -689,12 +689,12 @@ A phased generation library may serve the generation rows of a mixed batch
 while a phased library that supports the whole batch (a native library such
 as `trtllm_gen`) serves its context phase. The generation library opts in with
 `pairs_with_whole_batch_context`; the manager then pairs the two in a
-`CombinedFmha`, and each step `serves_mixed_generation_rows(metadata)` decides
-whether the generation library takes that step's (uniform) generation rows or
-the whole-batch library serves the whole batch. When the context phase goes to a
-library that serves only that phase (`fmha_v2` on SM90), the first other library
-serving the generation phase becomes the `CombinedFmha` generation fallback and
-takes the generation rows the opted-in library declines. A library that serves only
+`CombinedFmha`. In a batch with both phases, the manager selects such a library
+for the generation phase only on the steps `serves_mixed_generation_rows(metadata)`
+accepts, and keys its selection cache on that choice. On other steps a library
+that supports the whole batch, or another library serving the generation phase,
+takes the generation rows; the paired library keeps them only when none does. A
+library that serves only
 generation rows with the same number of query tokens sets
 `requires_uniform_generation_rows`; the manager then keys selection on
 `generation_rows_uniform`.

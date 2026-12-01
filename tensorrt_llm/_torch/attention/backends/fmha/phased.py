@@ -166,8 +166,8 @@ class PhasedFmha(Fmha):
 
     def serves_mixed_generation_rows(self, metadata: "TrtllmAttentionMetadata") -> bool:
         """Per-step choice of a library paired with a whole-batch context library: whether it
-        should serve this mixed batch's generation rows (else the whole-batch library serves
-        the whole batch). Host-side only; called on every layer of a mixed step."""
+        should serve this mixed batch's generation rows. FmhaManager selects and keys its cache
+        on it; host-side only, called on every layer of a mixed step."""
         return True
 
     def __init__(self, attn: "TrtllmAttention"):
