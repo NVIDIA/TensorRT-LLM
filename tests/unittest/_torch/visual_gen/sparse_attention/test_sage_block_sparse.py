@@ -185,6 +185,7 @@ def _assert_sparse_sage_active(
     wrappers = _sparse_wrappers(backend)
     assert wrappers, "Sage silently bypassed the PrimTS block-sparse FMHA"
     quant_config = backend.quant_attention_config
+    assert isinstance(quant_config, SageQuantAttentionConfig)
     qk_dtype = torch.int8 if quant_config.qk_dtype == "int8" else torch.float8_e4m3fn
     for wrapper in wrappers:
         state = wrapper._plan_state

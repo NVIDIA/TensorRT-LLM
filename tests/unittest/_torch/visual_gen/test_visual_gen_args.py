@@ -593,7 +593,7 @@ class TestAttentionConfigQuantValidation:
             ),
         )
 
-        assert attention.quant_attention_config is not None
+        assert isinstance(attention.quant_attention_config, QuantAttentionConfig)
         assert attention.quant_attention_config.v_scale_granularity == v_scale_granularity
 
     @pytest.mark.parametrize("v_scale_granularity", ["per_tensor", "per_channel"])
@@ -607,7 +607,7 @@ class TestAttentionConfigQuantValidation:
             ),
         )
 
-        assert attention.quant_attention_config is not None
+        assert isinstance(attention.quant_attention_config, QuantAttentionConfig)
         assert attention.quant_attention_config.v_scale_granularity == v_scale_granularity
 
     @pytest.mark.parametrize(

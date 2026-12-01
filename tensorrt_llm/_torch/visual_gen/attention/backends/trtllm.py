@@ -516,6 +516,7 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         """
         del timestep
         quant_cfg = self.quant_attention_config
+        assert isinstance(quant_cfg, VCQuantAttentionConfig)
         denoise_step = mode = None
         preprocessor = self._vc_preprocessor
         if preprocessor is not None:
