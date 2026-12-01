@@ -49,12 +49,9 @@ class TestResourceGovernor:
     def _governor(self, tokenizer, chat_template=None):
         from tensorrt_llm.serve.resource_governor import ResourceGovernor
 
-        governor = object.__new__(ResourceGovernor)
-        governor.tokenizer = tokenizer
-        governor.model_config = SimpleNamespace(model_type=MODEL_TYPE)
-        governor.processor = None
-        governor.chat_template = chat_template
-        return governor
+        return ResourceGovernor(
+            None, tokenizer, SimpleNamespace(model_type=MODEL_TYPE), chat_template=chat_template
+        )
 
     async def _convert(self, governor, **overrides):
         kwargs = {

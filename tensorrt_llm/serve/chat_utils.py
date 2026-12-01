@@ -300,7 +300,7 @@ def parse_chat_message_content_part(
         str_content = cast(str, content)
         video_io = _make_media_io("video",
                                   mm_data_tracker._multimodal_server_config,
-                                  mm_data_tracker.request_media_io_kwargs)
+                                  mm_data_tracker.video_media_io_kwargs)
         return MultimodalData(modality="video",
                               data=_load_request_media(video_io, str_content),
                               is_embedding=False)
@@ -622,6 +622,8 @@ def parse_chat_messages_coroutines(
     model_type_override: Optional[str] = None,
     resolve_media: bool = True,
     prompt_embeds_parts: Optional[list[ChatPromptEmbedsPart]] = None,
+    processor: Any = None,
+    mm_processor_kwargs: Optional[dict[str, Any]] = None,
 ) -> Tuple[List[ConversationMessage], Coroutine[Any, Any, tuple[Optional[Dict[
         str, List[Any]]], Optional[Dict[str, List[Any]]]]], list[dict[str,
                                                                       int]]]:
@@ -662,7 +664,9 @@ def parse_chat_messages_coroutines(
         model_type,
         multimodal_server_config,
         request_media_io_kwargs=request_media_io_kwargs,
-        charge_embeddings=resolve_media)
+        charge_embeddings=resolve_media,
+        processor=processor if resolve_media else None,
+        mm_processor_kwargs=mm_processor_kwargs)
 
     # Determine content format to decide placeholder strategy.
     #

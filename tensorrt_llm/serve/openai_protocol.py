@@ -1509,13 +1509,15 @@ class ChatCompletionRequest(OpenAIBaseModel):
             "Per-request override for the server's `--media_io_kwargs`. "
             "Shape: `{modality: {kwarg: value}}` with modality in "
             "{\"image\", \"video\", \"audio\"}; unknown modality keys are "
-            "rejected. The keys `format` and `device` are unsupported. "
+            "rejected. The loader manages `format`, `device`, "
+            "`select_video_frames`, and `decoded_memory_reserver` internally. "
             "Per modality, request kwargs are shallow-merged "
             "onto the server defaults (request wins per key). For "
             "`video`, overriding only one of `fps`/`num_frames` drops "
             "the other from the server default so the loader's built-in "
-            "is used. "
-            "Example: `{\"video\": {\"num_frames\": 32}}`."),
+            "is used. The video frame count and rate cap the number decoded. "
+            "A model's sampling rule may choose fewer frames. For example, "
+            "`{\"video\": {\"num_frames\": 32}}` allows up to 32 frames."),
     )
 
     disaggregated_params: Optional[DisaggregatedParams] = Field(
@@ -1548,8 +1550,12 @@ class ChatCompletionRequest(OpenAIBaseModel):
 
     mm_processor_kwargs: Optional[Dict[str, Any]] = Field(
         default=None,
-        description=
-        "Per-request kwargs forwarded to the multimodal HF processor (e.g. num_frames for video models).",
+        description=(
+            "Per-request multimodal processor options. For models with a video "
+            "frame selector, use a positive `fps` or `num_frames` as the "
+            "sampling target supported by the model. Supply each option either "
+            "directly or in `videos_kwargs`. Already sampled videos keep the "
+            "delivered frames and their source times."),
     )
 
     # doc: end-chat-completion-extra-params
