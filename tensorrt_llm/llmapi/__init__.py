@@ -1,17 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from tensorrt_llm.checkpoint_format import CheckpointFormat
+
 from .._torch.async_llm import AsyncLLM
 from ..conversation_params import ConversationParams
 from ..disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 from ..executor import CompletionOutput, LoRARequest, RequestError
+from ..kv_hints import KvHintAction, KvHintsEnvelope, KvHintsInput
 from ..sampling_params import GuidedDecodingParams, SamplingParams
 from ..scheduling_params import SchedulingParams
 from .llm import LLM, RequestOutput
 # yapf: disable
-from .llm_args import (AttentionDpConfig, AutoDecodingConfig, BatchingType,
-                       BlockReuseConfig, CacheTransceiverConfig, CalibConfig,
-                       CapacitySchedulerPolicy,
+from .llm_args import (AttentionDpConfig, AutoDecodingConfig,
+                       AutoTunerNvMMHConfig, BlockReuseConfig,
+                       CacheTransceiverConfig, CalibConfig,
+                       CapacitySchedulerPolicy, CheckpointIOPolicy,
                        ColdPageQuantizationCompressionConfig,
                        ContextChunkingPolicy, CudaGraphConfig,
                        DecodeCudaGraphConfig, DeepSeekSparseAttentionConfig,
@@ -19,19 +23,19 @@ from .llm_args import (AttentionDpConfig, AutoDecodingConfig, BatchingType,
                        DraftTargetDecodingConfig, DSparkDecodingConfig,
                        DynamicBatchConfig, Eagle3DecodingConfig,
                        EagleDecodingConfig, EncodeCudaGraphConfig,
-                       EncodeExtraInputSpec, ExecutorMemoryType,
-                       ExtendedRuntimePerfKnobConfig, KvCacheConfig,
-                       KVEventsConfig, LlmArgs, MambaStateConfig,
-                       MiniMaxM3SparseAttentionConfig, MoeConfig,
-                       MTPDecodingConfig, MultimodalConfig, NGramDecodingConfig,
-                       PARDDecodingConfig, PrefillCudaGraphBackend,
-                       PrometheusMetricsConfig, QSASparseAttentionConfig,
+                       EncodeExtraInputSpec, ExecutorMemoryType, KvCacheConfig,
+                       KVEventsConfig, LlmArgs, LoraConfig, MambaStateConfig,
+                       MemoryMonitorConfig, MiniMaxM3SparseAttentionConfig,
+                       MoeConfig, MTPDecodingConfig, MultimodalConfig,
+                       NGramDecodingConfig, PARDDecodingConfig,
+                       PrefillCudaGraphBackend, PrometheusMetricsConfig,
+                       PromptTokenCacheConfig, QSASparseAttentionConfig,
                        ReorderRequestPolicyConfig, RocketSparseAttentionConfig,
                        RuntimeMemoryStatus, SADecodingConfig, SAEnhancerConfig,
                        SaveHiddenStatesDecodingConfig, SchedulerConfig,
                        SkipSoftmaxAttentionConfig, SleepConfig,
-                       TorchCompileConfig, TorchLlmArgs,
-                       TriAttentionKvCacheCompressionConfig,
+                       SparseKvCacheOffloadConfig, TorchCompileConfig,
+                       TorchLlmArgs, TriAttentionKvCacheCompressionConfig,
                        UserProvidedDecodingConfig)
 from .llm_utils import KvCacheRetentionConfig, QuantAlgo, QuantConfig
 from .mm_encoder import MultimodalEncoder
@@ -45,11 +49,15 @@ __all__ = [
     'ExecutorMemoryType',
     'RuntimeMemoryStatus',
     'SleepConfig',
+    'MemoryMonitorConfig',
     'MultimodalEncoder',
     'CompletionOutput',
     'RequestOutput',
     'GuidedDecodingParams',
     'SamplingParams',
+    'KvHintAction',
+    'KvHintsEnvelope',
+    'KvHintsInput',
     'DisaggregatedParams',
     'ConversationParams',
     'DisaggScheduleStyle',
@@ -68,13 +76,13 @@ __all__ = [
     'MTPDecodingConfig',
     'SchedulerConfig',
     'CapacitySchedulerPolicy',
+    'CheckpointIOPolicy',
+    'CheckpointFormat',
     'QuantConfig',
     'QuantAlgo',
     'CalibConfig',
     'RequestError',
     'MpiCommSession',
-    'ExtendedRuntimePerfKnobConfig',
-    'BatchingType',
     'ContextChunkingPolicy',
     'DynamicBatchConfig',
     'CacheTransceiverConfig',
@@ -90,7 +98,9 @@ __all__ = [
     'LlmArgs',
     'TorchLlmArgs',
     'AutoDecodingConfig',
+    'AutoTunerNvMMHConfig',
     'AttentionDpConfig',
+    'LoraConfig',
     'LoRARequest',
     'SaveHiddenStatesDecodingConfig',
     'RocketSparseAttentionConfig',
@@ -99,11 +109,13 @@ __all__ = [
     'DeepSeekSparseAttentionConfig',
     'DeepSeekV4SparseAttentionConfig',
     'MiniMaxM3SparseAttentionConfig',
+    'SparseKvCacheOffloadConfig',
     'SchedulingParams',
     'SkipSoftmaxAttentionConfig',
     'ColdPageQuantizationCompressionConfig',
     'TriAttentionKvCacheCompressionConfig',
     'PrometheusMetricsConfig',
+    'PromptTokenCacheConfig',
     'PrefillCudaGraphBackend',
     'ThinkingBudgetLogitsProcessor',
     'add_thinking_budget_logits_processor',

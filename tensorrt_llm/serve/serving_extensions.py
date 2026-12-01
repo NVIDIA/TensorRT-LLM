@@ -37,10 +37,17 @@ import importlib
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Literal, Optional
 
 if TYPE_CHECKING:
+    from xgrammar.structural_tag import StructuralTag
+
     from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest
+    from tensorrt_llm.serve.tool_parser.base_tool_parser import BaseToolParser
 
 
-RequiredToolChoiceMode = Literal["template", "grammar"]
+# "template": the chat template asks for a tool call; "grammar": a mandatory
+# tool-call grammar enforces it; "prefer_grammar": the grammar when the request
+# can carry one (xgrammar, request-level tools, a rendered chat prompt),
+# otherwise the template.
+RequiredToolChoiceMode = Literal["template", "grammar", "prefer_grammar"]
 
 
 class OutputMode(enum.Enum):
@@ -62,6 +69,14 @@ class ServingExtension:
     # Part of the rendering fingerprint: bump it when a revision of the extension changes
     # the prompt it renders, so prepared requests from the older revision are refused.
     render_version: int = 1
+
+    # The tokenizer EOS is protocol framing when the chat renderer keeps special tokens.
+    omit_chat_eos: bool = False
+
+    # Chat-message parsing: keep an assistant tool call's arguments string verbatim when it is
+    # not valid JSON, and keep the ``tools`` a system message declares.
+    lenient_tool_call_arguments: bool = False
+    keeps_message_tools: bool = False
 
     def render_prompt(
         self, request: "ChatCompletionRequest", res: Any = None
@@ -94,8 +109,25 @@ class ServingExtension:
         """Tool declarations carried on messages rather than on the request."""
         return []
 
-    def prompt_tokens_excluded_from_usage(self, request: "ChatCompletionRequest") -> int:
-        """Number of trailing rendered prompt tokens not reported as prompt usage."""
+    def prompt_tokens_excluded_from_usage(
+        self,
+        *,
+        add_generation_prompt: bool,
+        pre_tokenized: bool,
+        request_chat_template: Optional[str],
+    ) -> int:
+        """Number of trailing rendered prompt tokens not reported as prompt usage.
+
+        Routes ask through ``RenderResources.prompt_tokens_excluded_from_usage``,
+        which answers zero without asking when the server has a ``--chat_template``.
+
+        Args:
+            add_generation_prompt: Whether the prompt ends in the template's
+                generation prompt.
+            pre_tokenized: Whether the client supplied the prompt token ids, so
+                that no prompt is rendered.
+            request_chat_template: The request-level chat template, if any.
+        """
         return 0
 
     def apply_chat_extensions(self, request) -> None:
@@ -109,6 +141,23 @@ class ServingExtension:
     def required_tool_choice_mode(self) -> Optional[RequiredToolChoiceMode]:
         """Return the required-tool policy; boolean permission selects template enforcement."""
         return "template" if self.allows_required_tool_choice() else None
+
+    def build_required_structural_tag(
+        self, parser: "BaseToolParser", tools: List[Any], *, thinking: bool
+    ) -> Optional["StructuralTag"]:
+        """Grammar that forces a tool call for ``tool_choice="required"``; the tool parser's by default."""
+        return parser.build_required_structural_tag(tools, thinking=thinking)
+
+    def normalize_reasoning_effort(self, effort: str) -> Optional[str]:
+        """Map a protocol-level effort onto what this model's template accepts.
+
+        Applied to efforts the serve itself derives from API fields (a
+        top-level `reasoning_effort`, Anthropic `output_config.effort`,
+        Responses `reasoning.effort`), never to a `chat_template_kwargs`
+        value the client wrote. Returning `None` drops the kwarg so the
+        template default applies. The default forwards the value unchanged.
+        """
+        return effort
 
     def structured_output_format(
         self, content: Dict[str, Any], chat_template_kwargs: Optional[Dict[str, Any]]
@@ -187,6 +236,13 @@ def apply_model_chat_extensions(request, model_type: Optional[str]) -> None:
     extension = _BY_MODEL_TYPE.get(model_type) if model_type else None
     if extension is not None:
         extension.apply_chat_extensions(request)
+
+
+def normalize_reasoning_effort(effort: str, model_type: Optional[str]) -> Optional[str]:
+    """Run the effort normalizer registered for `model_type`; identity if none."""
+    _load_builtin_extensions()
+    extension = _BY_MODEL_TYPE.get(model_type) if model_type else None
+    return effort if extension is None else extension.normalize_reasoning_effort(effort)
 
 
 def structured_output_format_for(

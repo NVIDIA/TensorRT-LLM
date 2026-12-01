@@ -24,6 +24,7 @@
 #include "tensorrt_llm/runtime/iTensor.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
@@ -110,10 +111,8 @@ public:
     using TimePoint = std::chrono::time_point<std::chrono::steady_clock>;
     using Duration = std::chrono::time_point<std::chrono::steady_clock>::duration;
 
-    GenericLlmRequest(RequestIdType requestId, SizeType32 maxNewTokens, std::shared_ptr<VecTokens> const& inputTokens,
+    GenericLlmRequest(RequestIdType requestId, SizeType32 maxNewTokens, std::shared_ptr<VecTokens> inputTokens,
         executor::SamplingConfig const& samplingConfig, bool isStreaming,
-        std::optional<TensorPtr> promptEmbeddingTable = std::nullopt,
-        std::optional<SizeType32> promptVocabSize = std::nullopt,
         std::optional<std::shared_ptr<std::vector<std::vector<SizeType32>>>> multimodalHashes = std::nullopt,
         std::optional<std::shared_ptr<std::vector<SizeType32>>> multimodalPositions = std::nullopt,
         std::optional<std::shared_ptr<std::vector<SizeType32>>> multimodalLengths = std::nullopt,
@@ -136,7 +135,7 @@ public:
         std::optional<std::shared_ptr<std::vector<SizeType32>>> multimodalItemRunCuOffsets = std::nullopt,
         std::optional<std::shared_ptr<std::vector<SizeType32>>> multimodalRunPositions = std::nullopt,
         std::optional<std::shared_ptr<std::vector<SizeType32>>> multimodalRunLengths = std::nullopt,
-        std::optional<std::string> cacheSalt = std::nullopt)
+        std::optional<std::string> cacheSalt = std::nullopt, bool trackUniqueTokens = true)
         : mRequestId(requestId)
         , mPromptLen(inputTokens->size())
         , mMaxNewTokens(maxNewTokens)
@@ -144,8 +143,6 @@ public:
         , mIsStreaming(isStreaming)
         , mOrigPromptLen(mPromptLen)
         , mMaxSentTokenLen(mPromptLen)
-        , mPromptEmbeddingTable(std::move(promptEmbeddingTable))
-        , mPromptVocabSize(promptVocabSize)
         , mMultimodalHashes(std::move(multimodalHashes))
         , mMultimodalPositions(std::move(multimodalPositions))
         , mMultimodalLengths(std::move(multimodalLengths))
@@ -172,6 +169,7 @@ public:
         , mReturnPerfMetrics(returnPerfMetrics)
         , mCacheSalt(std::move(cacheSalt))
         , mAgentHierarchy(std::move(agent_hierarchy))
+        , mTrackUniqueTokens(trackUniqueTokens)
     {
         TLLM_CHECK_WITH_INFO(!encoderInputLength.has_value() || encoderInputLength.value() >= 0,
             "Encoder input length must be nonnegative.");
@@ -183,13 +181,19 @@ public:
         }
 
         adoptContextPhaseDraftTokens();
-        initialize(*inputTokens, arrivalTime);
+        // A prompt nothing else holds becomes the tokens of the first beam without a copy.
+        if (inputTokens.use_count() == 1)
+        {
+            initialize(std::move(*inputTokens), arrivalTime);
+        }
+        else
+        {
+            initialize(*inputTokens, arrivalTime);
+        }
     }
 
     GenericLlmRequest(RequestIdType requestId, SizeType32 maxNewTokens, VecTokens const& inputTokens,
         executor::SamplingConfig const& samplingConfig, bool isStreaming,
-        std::optional<TensorPtr> promptEmbeddingTable = std::nullopt,
-        std::optional<SizeType32> promptVocabSize = std::nullopt,
         std::optional<LoraTaskIdType> loraTaskId = std::nullopt, std::optional<TensorPtr> loraWeights = std::nullopt,
         std::optional<TensorPtr> loraConfig = std::nullopt, std::optional<VecTokens> draftTokens = std::nullopt,
         bool excludeInputFromOutput = false, std::optional<VecTokens> encoderInputTokens = std::nullopt,
@@ -203,8 +207,6 @@ public:
         , mIsStreaming(isStreaming)
         , mOrigPromptLen(mPromptLen)
         , mMaxSentTokenLen(mPromptLen)
-        , mPromptEmbeddingTable(std::move(promptEmbeddingTable))
-        , mPromptVocabSize(promptVocabSize)
         , mLoraTaskId(loraTaskId)
         , mLoraWeights(std::move(loraWeights))
         , mLoraConfig(std::move(loraConfig))
@@ -271,21 +273,6 @@ public:
             }
         }
 
-        auto pTuningConfig = req.getPromptTuningConfig();
-        if (pTuningConfig)
-        {
-            mPromptEmbeddingTable = tensorrt_llm::runtime::ITensor::view(
-                executor::detail::toITensor(pTuningConfig.value().getEmbeddingTable()));
-            TLLM_CHECK(mPromptEmbeddingTable.value()->getShape().nbDims == 2);
-            mPromptVocabSize = mPromptEmbeddingTable.value()->getShape().d[0];
-            mPromptEmbeddingTable.value()->unsqueeze(0);
-
-            if (pTuningConfig->getInputTokenExtraIds())
-            {
-                mInputTokenExtraIds
-                    = std::make_shared<VecTokenExtraIds>(pTuningConfig->getInputTokenExtraIds().value());
-            }
-        }
         auto multimodalInput = req.getMultimodalInput();
         if (multimodalInput)
         {
@@ -489,6 +476,7 @@ public:
     /// @return A vector of UniqueTokens for this beam index, includes the prompt
     [[nodiscard]] VecUniqueTokens const& getUniqueTokens(SizeType32 beam) const
     {
+        TLLM_CHECK_WITH_INFO(mTrackUniqueTokens, "Request %lu was created without unique tokens.", mRequestId);
         return mUniqueTokens.at(beam);
     }
 
@@ -496,7 +484,14 @@ public:
     /// @return A vector of vector of UniqueTokens.
     [[nodiscard]] BeamUniqueTokens const& getUniqueTokens() const
     {
+        TLLM_CHECK_WITH_INFO(mTrackUniqueTokens, "Request %lu was created without unique tokens.", mRequestId);
         return mUniqueTokens;
+    }
+
+    /// @brief Whether the request keeps the (token, extra id) sequence that block reuse keys on.
+    [[nodiscard]] bool tracksUniqueTokens() const noexcept
+    {
+        return mTrackUniqueTokens;
     }
 
     /// @brief Get all extra input token ids
@@ -614,8 +609,11 @@ public:
     {
         mLastTokens[beam] = token;
         mTokens.at(beam).push_back(token);
-        // New token's extra id is 0
-        mUniqueTokens.at(beam).push_back({token, 0});
+        if (mTrackUniqueTokens)
+        {
+            // New token's extra id is 0
+            mUniqueTokens.at(beam).push_back({token, 0});
+        }
         return getNumTokens(beam);
     }
 
@@ -630,8 +628,11 @@ public:
         {
             auto const outputId = beamTokens[beam];
             mTokens.at(beam).push_back(outputId);
-            // New token's extra id is 0
-            mUniqueTokens.at(beam).push_back({outputId, 0});
+            if (mTrackUniqueTokens)
+            {
+                // New token's extra id is 0
+                mUniqueTokens.at(beam).push_back({outputId, 0});
+            }
         }
     }
 
@@ -657,6 +658,10 @@ public:
             auto& beamTokens = mTokens[beamId];
             beamTokens.resize(mPromptLen);
             beamTokens.insert(beamTokens.end(), generatedBeamTokens[beamId].begin(), generatedBeamTokens[beamId].end());
+            if (!mTrackUniqueTokens)
+            {
+                continue;
+            }
             auto& beamUniqueTokens = mUniqueTokens[beamId];
             beamUniqueTokens.resize(mPromptLen);
             for (auto const token : generatedBeamTokens[beamId])
@@ -715,8 +720,10 @@ public:
             {
                 auto& beamTokens = mTokens.at(beam);
                 beamTokens.resize(mPromptLen);
-                auto& beamUniqueTokens = mUniqueTokens.at(beam);
-                beamUniqueTokens.resize(mPromptLen);
+                if (mTrackUniqueTokens)
+                {
+                    mUniqueTokens.at(beam).resize(mPromptLen);
+                }
             }
         }
         else
@@ -726,8 +733,10 @@ public:
             {
                 auto& beamTokens = mTokens.at(beam);
                 beamTokens.resize(newPromptLen);
-                auto& beamUniqueTokens = mUniqueTokens.at(beam);
-                beamUniqueTokens.resize(newPromptLen);
+                if (mTrackUniqueTokens)
+                {
+                    mUniqueTokens.at(beam).resize(newPromptLen);
+                }
             }
             mMaxNewTokens -= (newPromptLen - mPromptLen);
             mPromptLen = newPromptLen;
@@ -774,21 +783,6 @@ public:
     void setMaxSentTokenLen(SizeType32 maxSentLength)
     {
         mMaxSentTokenLen = maxSentLength;
-    }
-
-    [[nodiscard]] std::optional<TensorPtr> getPromptEmbeddingTable() const
-    {
-        return mPromptEmbeddingTable;
-    }
-
-    [[nodiscard]] std::optional<TensorPtr>& getPromptEmbeddingTableMutable()
-    {
-        return mPromptEmbeddingTable;
-    }
-
-    [[nodiscard]] std::optional<SizeType32> getPromptVocabSize() const
-    {
-        return mPromptVocabSize;
     }
 
     [[nodiscard]] std::optional<std::shared_ptr<std::vector<std::vector<SizeType32>>>> getMultimodalHashes() const
@@ -844,11 +838,6 @@ public:
     void setLoraWeights(TensorPtr weights)
     {
         mLoraWeights = weights;
-    }
-
-    void setPromptVocabSize(SizeType32 size)
-    {
-        mPromptVocabSize = size;
     }
 
     void clearLoraWeights()
@@ -1331,6 +1320,36 @@ public:
         return mPerfMetrics.timingMetrics.kvCacheTransferEnd;
     }
 
+    void setKvCacheTransferTimedOut() noexcept
+    {
+        mKvCacheTransferTimedOut = true;
+    }
+
+    [[nodiscard]] bool getKvCacheTransferTimedOut() const noexcept
+    {
+        return mKvCacheTransferTimedOut;
+    }
+
+    void markKvCacheTransferCancelled() noexcept
+    {
+        mKvCacheTransferCancelled = true;
+    }
+
+    [[nodiscard]] bool getKvCacheTransferCancelled() const noexcept
+    {
+        return mKvCacheTransferCancelled;
+    }
+
+    void markKvCacheTransferFailed() noexcept
+    {
+        mKvCacheTransferFailed = true;
+    }
+
+    [[nodiscard]] bool getKvCacheTransferFailed() const noexcept
+    {
+        return mKvCacheTransferFailed;
+    }
+
     [[nodiscard]] double getKvCacheTransferTimeMS() const
     {
         // get max with 0 in case this function is called while end time is not recorded
@@ -1342,17 +1361,32 @@ public:
 
     void updateKvCacheSize(size_t targetBufferSize) const
     {
-        mPerfMetrics.timingMetrics.kvCacheSize += targetBufferSize;
+        std::atomic_ref(mPerfMetrics.timingMetrics.kvCacheSize).fetch_add(targetBufferSize, std::memory_order_relaxed);
     }
 
     void setKvCacheSize(size_t targetBufferSize) const
     {
-        mPerfMetrics.timingMetrics.kvCacheSize = targetBufferSize;
+        std::atomic_ref(mPerfMetrics.timingMetrics.kvCacheSize).store(targetBufferSize, std::memory_order_relaxed);
     }
 
     [[nodiscard]] size_t getKvCacheSize() const
     {
-        return mPerfMetrics.timingMetrics.kvCacheSize;
+        return std::atomic_ref(mPerfMetrics.timingMetrics.kvCacheSize).load(std::memory_order_relaxed);
+    }
+
+    void setKvCacheTransferLocalDuration(double seconds) const
+    {
+        mPerfMetrics.timingMetrics.kvCacheTransferLocalDuration = seconds;
+    }
+
+    void setKvCacheTransferLocalSize(size_t bytes) const
+    {
+        mPerfMetrics.timingMetrics.kvCacheTransferLocalSize = bytes;
+    }
+
+    [[nodiscard]] size_t getKvCacheTransferLocalSize() const
+    {
+        return mPerfMetrics.timingMetrics.kvCacheTransferLocalSize.value_or(0);
     }
 
     void updateAllocTotalBlocksPerRequest(SizeType32 allocTotalBlocksPerRequest)
@@ -1487,6 +1521,13 @@ public:
         return maybeToGlobalSteadyClock(std::chrono::steady_clock::now());
     }
 
+    //! Capacity of a beam's token vector: room for the generated tokens, up to what the first one would allocate
+    //! anyway, keeps that token from copying the prompt.
+    [[nodiscard]] static std::size_t beamTokensCapacity(std::size_t promptLen, SizeType32 maxNewTokens)
+    {
+        return promptLen + std::min(promptLen, static_cast<std::size_t>(std::max<SizeType32>(maxNewTokens, 0)));
+    }
+
     [[nodiscard]] std::optional<std::vector<std::tuple<std::string, int>>> const& getAgentHierarchy() const
     {
         return mAgentHierarchy;
@@ -1534,8 +1575,6 @@ protected:
 
     SizeType32 mMaxSentTokenLen;
 
-    std::optional<TensorPtr> mPromptEmbeddingTable{std::nullopt};
-    std::optional<SizeType32> mPromptVocabSize{std::nullopt};
     std::optional<std::shared_ptr<std::vector<std::vector<SizeType32>>>> mMultimodalHashes{std::nullopt};
     std::optional<std::shared_ptr<std::vector<SizeType32>>> mMultimodalPositions{std::nullopt};
     std::optional<std::shared_ptr<std::vector<SizeType32>>> mMultimodalLengths{std::nullopt};
@@ -1606,6 +1645,9 @@ protected:
     // Performance metrics. Should be updatable even from a const LlmRequest reference.
     bool mReturnPerfMetrics{false};
     mutable executor::RequestPerfMetrics mPerfMetrics;
+    bool mKvCacheTransferTimedOut{false};
+    bool mKvCacheTransferCancelled{false};
+    bool mKvCacheTransferFailed{false};
 
     // Timepoint at which the request started. Used for tracking the timeout
     std::chrono::steady_clock::time_point mStartTime;
@@ -1619,36 +1661,13 @@ protected:
 
     std::optional<std::vector<std::tuple<std::string, int>>> mAgentHierarchy{std::nullopt};
 
+    // False only when no reader needs mUniqueTokens: block reuse, V1 cache managers and a transceiver that keys
+    // transfers on them all do (see PyExecutor.track_unique_tokens).
+    bool mTrackUniqueTokens{true};
+
 private:
-    void adoptContextPhaseDraftTokens()
+    void initializeUniqueTokens(VecTokens const& inputTokens)
     {
-        if (hasDraftTokens() || !mContextPhaseParams.has_value())
-        {
-            return;
-        }
-
-        auto const& draftTokens = mContextPhaseParams.value().getDraftTokens();
-        if (draftTokens.has_value() && !draftTokens->empty())
-        {
-            mDraftTokens = std::make_shared<VecTokens>(*draftTokens);
-        }
-    }
-
-    void initialize(VecTokens const& inputTokens, std::optional<TimePoint> arrivalTime = std::nullopt)
-    {
-        if (mLlmRequestType == LlmRequestType::LLMREQUEST_TYPE_GENERATION_ONLY)
-        {
-            mState = LlmRequestState::kDISAGG_GENERATION_INIT;
-        }
-
-        // Scatter the input tokens to other beam
-        mTokens = BeamTokens(mSamplingConfig.getBeamWidth(), inputTokens);
-        // A request may legitimately have no input tokens on this rank (e.g. an "empty" Helix CP rank that owns zero KV
-        // blocks for the sequence). Guard against calling .back() on an empty vector (undefined behavior).
-        mLastTokens = inputTokens.empty() ? VecTokens(mSamplingConfig.getBeamWidth())
-                                          : VecTokens(mSamplingConfig.getBeamWidth(), inputTokens.back());
-
-        // Init mUniqueTokens
         VecUniqueTokens uniqueTokens{inputTokens.size()};
         if (mInputTokenExtraIds.has_value() && mInputTokenExtraIds.value())
         {
@@ -1672,6 +1691,70 @@ private:
                 });
         }
         mUniqueTokens = BeamUniqueTokens(mSamplingConfig.getBeamWidth(), uniqueTokens);
+    }
+
+    void adoptContextPhaseDraftTokens()
+    {
+        if (hasDraftTokens() || !mContextPhaseParams.has_value())
+        {
+            return;
+        }
+
+        auto const& draftTokens = mContextPhaseParams.value().getDraftTokens();
+        if (draftTokens.has_value() && !draftTokens->empty())
+        {
+            mDraftTokens = std::make_shared<VecTokens>(*draftTokens);
+        }
+    }
+
+    void initialize(VecTokens const& inputTokens, std::optional<TimePoint> arrivalTime = std::nullopt)
+    {
+        // Scatter the input tokens to other beam.
+        mTokens = BeamTokens(mSamplingConfig.getBeamWidth());
+        for (auto& beamTokens : mTokens)
+        {
+            beamTokens.reserve(beamTokensCapacity(inputTokens.size(), mMaxNewTokens));
+            beamTokens.assign(inputTokens.cbegin(), inputTokens.cend());
+        }
+        initializeFromTokens(arrivalTime);
+    }
+
+    //! A single beam takes the input tokens over; with more beams each gets a copy.
+    void initialize(VecTokens&& inputTokens, std::optional<TimePoint> arrivalTime = std::nullopt)
+    {
+        if (mSamplingConfig.getBeamWidth() != 1)
+        {
+            initialize(std::as_const(inputTokens), arrivalTime);
+            return;
+        }
+        mTokens = BeamTokens(1);
+        mTokens.front() = std::move(inputTokens);
+        mTokens.front().reserve(beamTokensCapacity(mTokens.front().size(), mMaxNewTokens));
+        initializeFromTokens(arrivalTime);
+    }
+
+    //! The rest of initialize, once every beam holds the input tokens.
+    void initializeFromTokens(std::optional<TimePoint> arrivalTime)
+    {
+        if (mLlmRequestType == LlmRequestType::LLMREQUEST_TYPE_GENERATION_ONLY)
+        {
+            mState = LlmRequestState::kDISAGG_GENERATION_INIT;
+        }
+
+        auto const& inputTokens = mTokens.front();
+        // A request may legitimately have no input tokens on this rank (e.g. an "empty" Helix CP rank that owns zero KV
+        // blocks for the sequence). Guard against calling .back() on an empty vector (undefined behavior).
+        mLastTokens = inputTokens.empty() ? VecTokens(mSamplingConfig.getBeamWidth())
+                                          : VecTokens(mSamplingConfig.getBeamWidth(), inputTokens.back());
+
+        if (mTrackUniqueTokens)
+        {
+            initializeUniqueTokens(inputTokens);
+        }
+        else
+        {
+            mUniqueTokens = BeamUniqueTokens(mSamplingConfig.getBeamWidth());
+        }
 
         // Init mEncoderUniqueTokens
         // TODO: use real extra id instead of default zero value
@@ -1684,16 +1767,6 @@ private:
                     return UniqueToken{encoderToken, 0};
                 });
             mEncoderUniqueTokens = encoderUniqueTokens;
-        }
-
-        if ((mPromptEmbeddingTable.has_value() && !mPromptVocabSize.has_value())
-            || (!mPromptEmbeddingTable.has_value() && mPromptVocabSize.has_value()))
-        {
-            std::string errStr
-                = "Prompt embedding table and prompt vocab size tensors must both be provided for requests with "
-                  "prompt "
-                  "tuning enabled.";
-            TLLM_THROW(errStr);
         }
 
         if (!isChild())
@@ -1742,8 +1815,6 @@ public:
 
     LlmRequest(RequestIdType requestId, SizeType32 maxNewTokens, std::vector<TokenIdType> inputTokens,
         executor::SamplingConfig const& samplingConfig, bool isStreaming,
-        std::optional<TensorPtr> promptEmbeddingTable = std::nullopt,
-        std::optional<SizeType32> promptVocabSize = std::nullopt,
         std::optional<std::vector<std::vector<SizeType32>>> multimodalHashes = std::nullopt,
         std::optional<std::vector<SizeType32>> multimodalPositions = std::nullopt,
         std::optional<std::vector<SizeType32>> multimodalLengths = std::nullopt,
@@ -1764,9 +1835,9 @@ public:
         std::optional<std::vector<SizeType32>> multimodalItemRunCuOffsets = std::nullopt,
         std::optional<std::vector<SizeType32>> multimodalRunPositions = std::nullopt,
         std::optional<std::vector<SizeType32>> multimodalRunLengths = std::nullopt,
-        std::optional<std::string> cacheSalt = std::nullopt)
+        std::optional<std::string> cacheSalt = std::nullopt, bool trackUniqueTokens = true)
         : Base(requestId, maxNewTokens, std::make_shared<std::vector<TokenIdType>>(std::move(inputTokens)),
-            samplingConfig, isStreaming, std::move(promptEmbeddingTable), promptVocabSize,
+            samplingConfig, isStreaming,
             multimodalHashes.has_value()
                 ? std::make_shared<std::vector<std::vector<SizeType32>>>(std::move(multimodalHashes.value()))
                 : std::optional<std::shared_ptr<std::vector<std::vector<SizeType32>>>>(std::nullopt),
@@ -1798,7 +1869,7 @@ public:
             multimodalRunLengths.has_value()
                 ? std::make_shared<std::vector<SizeType32>>(std::move(multimodalRunLengths.value()))
                 : std::optional<std::shared_ptr<std::vector<SizeType32>>>(std::nullopt),
-            std::move(cacheSalt))
+            std::move(cacheSalt), trackUniqueTokens)
     {
     }
 

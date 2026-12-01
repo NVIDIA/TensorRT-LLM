@@ -13,23 +13,33 @@
 # limitations under the License.
 
 import asyncio
+import json
 import os
+import re
+import time
 from typing import Callable, Optional
 
 from fastapi import HTTPException
 
 from tensorrt_llm._utils import get_global_steady_clock_now_in_seconds
-from tensorrt_llm.llmapi.disagg_utils import ConditionalDisaggConfig, DisaggServerConfig, ServerRole
+from tensorrt_llm.llmapi.disagg_utils import (
+    ConditionalDisaggConfig,
+    DisaggServerConfig,
+    ServerRole,
+    check_output_length_prediction_schedule,
+)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.anthropic_protocol import (
     AnthropicCountTokensRequest,
     AnthropicCountTokensResponse,
 )
-from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinator
+from tensorrt_llm.serve.disagg_coordinator import CoordinatorClient, DisaggCoordinator
 from tensorrt_llm.serve.openai_client import OpenAIClient
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
+    ChatCompletionResponse,
     CompletionRequest,
+    CompletionResponse,
     DisaggregatedParams,
     DisaggScheduleStyle,
     ModelList,
@@ -41,6 +51,7 @@ from tensorrt_llm.serve.openai_protocol import (
     UsageInfo,
 )
 from tensorrt_llm.serve.openai_service import OpenAIService
+from tensorrt_llm.serve.output_length_predictor import RECORD_FLUSH_S, OutputLengthPriority
 from tensorrt_llm.serve.responses_utils import (
     ResponseHooks,
     UCompletionResponseOrGenerator,
@@ -52,6 +63,18 @@ from tensorrt_llm.serve.router import CoordinatorDelegatingRouter, KvCacheAwareR
 # Finish reasons for which a GEN handoff is still pending; any other reason means
 # the CTX request already completed and the disagg KV-cache handoff was never set up.
 _GEN_PENDING_FINISH_REASONS = ("length", "not_finished")
+
+
+def _declares_message_tools(message) -> bool:
+    """Whether a chat message declares message-level tools.
+
+    Message-level tools ride on a system message's ``tools`` key, as
+    ``ChatCompletionRequest``'s tool_choice check and the serving extensions
+    that support them read them.
+    """
+    return (
+        isinstance(message, dict) and message.get("role") == "system" and bool(message.get("tools"))
+    )
 
 
 def _ctx_handoff_slots(response: UCompletionResponse) -> list:
@@ -95,6 +118,57 @@ def _drop_ctx_handoff(response: UCompletionResponse) -> None:
         response.finish_reason = None
 
 
+class _SseErrorObserver:
+    """Observe worker error events without changing the forwarded SSE bytes."""
+
+    _EVENT_END = re.compile(rb"\r?\n\r?\n")
+
+    def __init__(self, *, responses_api: bool = False) -> None:
+        """Retain only the incomplete event between network chunks."""
+        self._pending = bytearray()
+        self._scan_from = 0
+        self._responses_api = responses_api
+
+    def feed(self, chunk: str | bytes) -> bool:
+        """Report a complete top-level error event in LF/CRLF worker SSE.
+
+        Args:
+            chunk: Original stream data, possibly splitting an event or UTF-8 character.
+
+        Returns:
+            Whether a complete event contains the worker's JSON error envelope.
+        """
+        self._pending.extend(chunk.encode("utf-8") if isinstance(chunk, str) else chunk)
+        event_start = 0
+        scan_from = self._scan_from
+        found_error = False
+        while match := self._EVENT_END.search(self._pending, scan_from):
+            event = self._pending[event_start : match.start()]
+            event_start = scan_from = match.end()
+            data = b"\n".join(
+                line[5:].removeprefix(b" ")
+                for line in event.splitlines()
+                if line.startswith(b"data:")
+            )
+            try:
+                payload = json.loads(data)
+            except ValueError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            found_error = isinstance(payload.get("error"), dict) or (
+                self._responses_api and payload.get("type") in ("error", "response.failed")
+            )
+            if found_error:
+                break
+        # Compact once per feed, not once per event in a coalesced chunk.
+        del self._pending[:event_start]
+        # An early error leaves the tail unscanned. Otherwise only a split
+        # delimiter needs revisiting; CRLF/CRLF has at most three prior bytes.
+        self._scan_from = 0 if found_error else max(0, len(self._pending) - 3)
+        return found_error
+
+
 class OpenAIDisaggregatedService(OpenAIService):
     def __init__(
         self,
@@ -103,6 +177,8 @@ class OpenAIDisaggregatedService(OpenAIService):
         client_factory: Callable[[Router, ServerRole], OpenAIClient],
         req_timeout_secs: int = 180,
     ):
+        # schedule_style may have been overridden (CLI -s, TLLM_DISAGG_SCHEDULE_STYLE) after parsing.
+        check_output_length_prediction_schedule(config)
         self._config = config
         # The service drives the coordinator's ctx/gen routers uniformly, so serving
         # is identical whether the router is the real one (single-process) or a
@@ -117,6 +193,22 @@ class OpenAIDisaggregatedService(OpenAIService):
         # Opt-in: ask context workers to return prompt_token_ids as base64 int32.
         self._tokids_ctxbytes = config.gen_tokids_ctxbytes
         self._subagent_affinity_scope = config.subagent_affinity_scope
+        # Generation priority from the predicted output length (output_length_prediction).
+        self._output_length_priority: Optional[OutputLengthPriority] = None
+        if config.output_length_prediction is not None:
+            # A fleet worker whose generation placement goes through the coordinator gets the
+            # prediction from /select, and reports replies in batches.
+            remote = isinstance(coordinator, CoordinatorClient)
+            self._output_length_priority = OutputLengthPriority(
+                coordinator,
+                config.output_length_prediction.predictor,
+                via_select=remote and coordinator.enable_output_length_prediction_in_select(),
+                record_flush_s=RECORD_FLUSH_S if remote else 0.0,
+            )
+            # Requests without a priority field (/v1/responses) are not predicted: a pooled
+            # generation router seats them at the prior's priority.
+            self._gen_router.set_unpredicted_priority(self._output_length_priority.prior_priority)
+            logger.info(self._output_length_priority.startup_line())
 
         self._ctx_client = None
         self._gen_client = None
@@ -246,75 +338,150 @@ class OpenAIDisaggregatedService(OpenAIService):
         if hooks:
             hooks.on_disagg_request_id(disagg_request_id)
         # reserve a gen_server if conditional disagg is needed
+        gen_placement_started_at = time.monotonic()
         gen_server, need_ctx = await self._check_conditional_disagg(request, disagg_request_id)
         # Context retries may replace disagg_request_id for the KV-transfer
         # handshake. Keep the ID used to reserve the generation server separate
         # so its coordinator-side load is released under the original key.
         gen_reservation_id = disagg_request_id if gen_server else None
-        benchmark_gen_only = await self._check_gen_only_disagg(request)
-        need_ctx = need_ctx and not benchmark_gen_only
-        ctx_response = None
-        gen_req = request
-        if need_ctx:
-            try:
-                # Mark ctx-dispatch start: arrival->here is the pre-ctx wait in the
-                # orchestrator/fleet (accept queue + event loop + pipeline).
-                if hooks:
-                    hooks.on_ctx_dispatch(request)
-                ctx_req = self._get_ctx_request(request, disagg_request_id)
-                # ctx generator is empty
-                ctx_server, _ = await self._ctx_router.get_next_server(
-                    ctx_req, exclude_server=gen_server, req_id=disagg_request_id
-                )
-                ctx_response = await self._ctx_client.send_request(
-                    ctx_req, server=ctx_server, hooks=hooks, req_id=disagg_request_id
-                )
-                await self._verify_ctx_response(ctx_response)
-                ctx_response_disagg_params = _ctx_handoff_slots(ctx_response)[
-                    0
-                ].disaggregated_params
-                if ctx_response_disagg_params.disagg_request_id is not None:
-                    disagg_request_id = ctx_response_disagg_params.disagg_request_id
+        gen_reservation_owned = bool(gen_server)
+        gen_renew_task = (
+            self._gen_client.start_reservation_renewal(
+                request, gen_reservation_id, started_at=gen_placement_started_at
+            )
+            if gen_server and gen_reservation_id is not None
+            else None
+        )
+        try:
+            benchmark_gen_only = await self._check_gen_only_disagg(request)
+            need_ctx = need_ctx and not benchmark_gen_only
+            ctx_response = None
+            gen_req = request
+            length_ticket = None
+            if need_ctx:
+                try:
+                    # Mark ctx-dispatch start: arrival->here is the pre-ctx wait in the
+                    # orchestrator/fleet (accept queue + event loop + pipeline).
                     if hooks:
-                        hooks.on_disagg_request_id(disagg_request_id)
-                gen_req = self._get_gen_request(request, ctx_response, disagg_request_id)
-            except Exception:
-                if gen_server:
+                        hooks.on_ctx_dispatch(request)
+                    ctx_req = self._get_ctx_request(request, disagg_request_id)
+                    # ctx generator is empty
+                    ctx_server, _ = await self._ctx_router.get_next_server(
+                        ctx_req, exclude_server=gen_server, req_id=disagg_request_id
+                    )
+                    ctx_response = await self._ctx_client.send_request(
+                        ctx_req, server=ctx_server, hooks=hooks, req_id=disagg_request_id
+                    )
+                    await self._verify_ctx_response(ctx_response)
+                    ctx_response_disagg_params = _ctx_handoff_slots(ctx_response)[
+                        0
+                    ].disaggregated_params
+                    if ctx_response_disagg_params.disagg_request_id is not None:
+                        disagg_request_id = ctx_response_disagg_params.disagg_request_id
+                        if hooks:
+                            hooks.on_disagg_request_id(disagg_request_id)
+                    gen_req = self._get_gen_request(request, ctx_response, disagg_request_id)
+                    if self._output_length_priority is not None:
+                        # Before the generation placement, which orders by the priority it sets
+                        # (or, in a fleet, predicts it in the same /select).
+                        length_ticket = await self._output_length_priority.assign(
+                            gen_req, placed_later=not gen_server
+                        )
+                except BaseException:
+                    if gen_reservation_owned:
+                        gen_reservation_owned = False
+                        try:
+                            await self._gen_client.stop_reservation_renewal(
+                                gen_reservation_id, gen_renew_task
+                            )
+                        finally:
+                            await self._gen_router.finish_request(
+                                request, success=False, req_id=gen_reservation_id
+                            )
+                        gen_renew_task = None
+                    raise
+            else:
+                # When need_ctx=False the gen server handles full generation and
+                # must not see client-supplied disaggregated handoff params. The
+                # benchmark-only path above is the only trusted source here.
+                if not benchmark_gen_only:
+                    gen_req = request.model_copy(update={"disaggregated_params": None})
+                if self._output_length_priority is not None:
+                    # No context phase, so no prompt length to predict from; a priority the
+                    # client sent must not go ahead of the predicted ones.
+                    self._output_length_priority.assign_prior(gen_req)
+            self._strip_gen_subagent_affinity(gen_req)
+            if ctx_response is None or self._need_gen(ctx_response):
+                try:
+                    if not gen_server:
+                        if ctx_response is not None:
+                            # A pooled generation router ages the request from its arrival and
+                            # bounds its wait by the context servers' KV transfer timeout, which
+                            # runs from here. Stamped again below to include this wait.
+                            self._stamp_orig_elapsed(gen_req, arrival_time)
+                        gen_placement_started_at = time.monotonic()
+                        gen_server, gen_route_info = await self._gen_router.get_next_server(
+                            gen_req, exclude_server=ctx_server, req_id=disagg_request_id
+                        )
+                        gen_reservation_id = disagg_request_id
+                        gen_reservation_owned = True
+                        if gen_req.stream:
+                            gen_renew_task = self._gen_client.start_reservation_renewal(
+                                gen_req, gen_reservation_id, started_at=gen_placement_started_at
+                            )
+                        if length_ticket is not None:
+                            self._output_length_priority.placed(
+                                length_ticket, gen_req, gen_route_info
+                            )
+                    self._stamp_orig_elapsed(gen_req, arrival_time)
+                    # Hand reservation and renewal ownership to _gen_client.send_request.
+                    gen_reservation_owned = False
+                    gen_renew_task = None
+                    gen_response = await self._gen_client.send_request(
+                        gen_req, server=gen_server, hooks=hooks, req_id=gen_reservation_id
+                    )
+                except BaseException:
+                    if length_ticket is not None:
+                        # No reply will come: the coordinator drops the request's prediction row.
+                        self._output_length_priority.abandon(length_ticket)
+                    raise
+                if length_ticket is not None:
+                    gen_response = self._output_length_priority.track(gen_response, length_ticket)
+                return gen_response
+            else:
+                if length_ticket is not None:
+                    self._output_length_priority.track(ctx_response, length_ticket)
+                if gen_reservation_owned:
+                    gen_reservation_owned = False
+                    try:
+                        await self._gen_client.stop_reservation_renewal(
+                            gen_reservation_id, gen_renew_task
+                        )
+                    finally:
+                        await self._gen_router.finish_request(request, req_id=gen_reservation_id)
+                    gen_renew_task = None
+                if hooks:
+                    hooks.on_resp_done("", request, ctx_response)
+                if request.stream:
+                    # ctx client will never return a generator when streaming is requested
+                    # make up for this by returning a done generator
+                    if isinstance(ctx_response, ResponsesResponse):
+                        # Responses has no "[DONE]"; replay the finished response.
+                        return responses_done_generator(ctx_response)
+                    return done_generator()
+                return ctx_response
+        except BaseException:
+            if gen_reservation_owned:
+                gen_reservation_owned = False
+                try:
+                    await self._gen_client.stop_reservation_renewal(
+                        gen_reservation_id, gen_renew_task
+                    )
+                finally:
                     await self._gen_router.finish_request(
                         request, success=False, req_id=gen_reservation_id
                     )
-                raise
-        else:
-            # When need_ctx=False the gen server handles full generation and
-            # must not see client-supplied disaggregated handoff params. The
-            # benchmark-only path above is the only trusted source here.
-            if not benchmark_gen_only:
-                gen_req = request.model_copy(update={"disaggregated_params": None})
-        self._strip_gen_subagent_affinity(gen_req)
-        if ctx_response is None or self._need_gen(ctx_response):
-            if not gen_server:
-                gen_server, _ = await self._gen_router.get_next_server(
-                    gen_req, exclude_server=ctx_server, req_id=disagg_request_id
-                )
-                gen_reservation_id = disagg_request_id
-            self._stamp_orig_elapsed(gen_req, arrival_time)
-            gen_response = await self._gen_client.send_request(
-                gen_req, server=gen_server, hooks=hooks, req_id=gen_reservation_id
-            )
-            return gen_response
-        else:
-            if gen_server:
-                await self._gen_router.finish_request(request, req_id=gen_reservation_id)
-            if hooks:
-                hooks.on_resp_done("", request, ctx_response)
-            if request.stream:
-                # ctx client will never return a generator when streaming is requested
-                # make up for this by returning a done generator
-                if isinstance(ctx_response, ResponsesResponse):
-                    # Responses has no "[DONE]"; replay the finished response.
-                    return responses_done_generator(ctx_response)
-                return done_generator()
-            return ctx_response
+            raise
 
     @staticmethod
     def _get_arrival_time(hooks: Optional[ResponseHooks]) -> float:
@@ -394,7 +561,10 @@ class OpenAIDisaggregatedService(OpenAIService):
                 # Opt-in: drop conversation history so the gen worker doesn't
                 # re-parse the full conversation JSON (dominates its GIL at high
                 # concurrency). It uses prompt_token_ids and only reads the last
-                # message; tools are preserved. Config-gated because it's unsafe
+                # message and the tools. Request-level tools are preserved, and
+                # so are the system messages that declare message-level tools:
+                # the gen worker parses those tools' calls and checks
+                # tool_choice against them. Config-gated because it's unsafe
                 # for harmony/multimodal workers (model type is fixed per deploy).
                 if (
                     self._strip_gen_message_history
@@ -402,7 +572,11 @@ class OpenAIDisaggregatedService(OpenAIService):
                     and request.messages
                     and len(request.messages) > 1
                 ):
-                    request.messages = request.messages[-1:]
+                    request.messages = [
+                        message
+                        for message in request.messages[:-1]
+                        if _declares_message_tools(message)
+                    ] + request.messages[-1:]
         else:
             # no ctx response, it's either a generation-only request or a generation-first disagg request
             request.disaggregated_params = DisaggregatedParams(
@@ -536,7 +710,7 @@ class OpenAIDisaggregatedService(OpenAIService):
 
     async def _send_disagg_request_gen_first(
         self, request: UCompletionRequest, hooks: Optional[ResponseHooks] = None
-    ) -> UCompletionResponse:
+    ) -> UCompletionResponseOrGenerator:
         if hooks:
             hooks.on_req_begin(request)
         # empty server means client decides which server to use
@@ -566,7 +740,12 @@ class OpenAIDisaggregatedService(OpenAIService):
         self._strip_gen_subagent_affinity(gen_req)
         # No orig_elapsed_s before the context phase: GEN admission keeps it FCFS.
 
-        if request.stream and need_ctx:
+        if not need_ctx:
+            return await self._gen_client.send_request(
+                gen_req, server=gen_server, hooks=hooks, req_id=disagg_request_id
+            )
+
+        if request.stream:
             # For streaming gen_first requests, the gen client returns a lazy
             # async generator whose HTTP POST only fires when iterated. The ctx
             # server blocks waiting for the gen server's rx session (gen_first
@@ -576,45 +755,77 @@ class OpenAIDisaggregatedService(OpenAIService):
             #
             # Fix: eagerly start consuming the gen generator in a background
             # task so the HTTP POST fires, then pipe chunks through a queue.
-            gen_response = await self._gen_client.send_request(
-                gen_req, server=gen_server, hooks=hooks, req_id=disagg_request_id
-            )
+            try:
+                gen_response = await self._gen_client.send_request(
+                    gen_req, server=gen_server, hooks=hooks, req_id=disagg_request_id
+                )
+            except (Exception, asyncio.CancelledError):
+                # No context task owns the context reservation yet (e.g. a pooled
+                # generation router found no seat): release it here.
+                await self._ctx_router.finish_request(
+                    request, success=False, req_id=disagg_request_id
+                )
+                raise
 
             queue: asyncio.Queue = asyncio.Queue()
+            gen_error: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            error_observer = _SseErrorObserver(responses_api=isinstance(request, ResponsesRequest))
 
             async def _consume_gen():
                 try:
                     async for chunk in gen_response:
                         await queue.put(chunk)
-                except Exception as e:
-                    await queue.put(e)
-                await queue.put(None)  # sentinel
+                        if not gen_error.done() and error_observer.feed(chunk):
+                            gen_error.set_result(None)
+                finally:
+                    queue.put_nowait(None)  # sentinel; the task retains any error
 
             consume_task: asyncio.Task = asyncio.create_task(_consume_gen())
-
-            async def _close_gen_response() -> None:
-                if not consume_task.done():
-                    consume_task.cancel()
-                try:
-                    await consume_task
-                except asyncio.CancelledError:
-                    pass
-                finally:
-                    # Cancellation can occur before _consume_gen ever starts,
-                    # so waiting for its task does not necessarily close GEN.
-                    await gen_response.aclose()
-
-            # Now send ctx request — gen server has received its request
-            try:
-                await self._ctx_client.send_request(
+            ctx_task = asyncio.create_task(
+                self._ctx_client.send_request(
                     ctx_req,
                     server=ctx_server,
                     hooks=hooks,
                     req_id=disagg_request_id,
                 )
+            )
+            tasks = (ctx_task, consume_task)
+
+            async def _close_gen_response() -> None:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                try:
+                    # Drain without replacing the error that triggered cleanup.
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                finally:
+                    # Cancellation can occur before _consume_gen ever starts,
+                    # so waiting for its task does not necessarily close GEN.
+                    await gen_response.aclose()
+
+            try:
+                completed, _ = await asyncio.wait(
+                    (*tasks, gen_error), return_when=asyncio.FIRST_COMPLETED
+                )
+                if ctx_task in completed:
+                    ctx_task.result()
+                if consume_task in completed:
+                    consume_task.result()
+                if gen_error.done() and not ctx_task.done():
+                    # In-band failure closes CTX, but the original GEN error
+                    # stream still belongs to the caller, including its [DONE].
+                    ctx_task.cancel()
+                    await asyncio.gather(ctx_task, return_exceptions=True)
+                    if not ctx_task.cancelled():
+                        ctx_task.result()
+                else:
+                    # Normal GEN completion does not replace the CTX result.
+                    await ctx_task
             except (Exception, asyncio.CancelledError):
                 await _close_gen_response()
                 raise
+            finally:
+                gen_error.cancel()
 
             async def _yield_from_queue():
                 try:
@@ -623,9 +834,8 @@ class OpenAIDisaggregatedService(OpenAIService):
                     while True:
                         item = await queue.get()
                         if item is None:
+                            await consume_task
                             break
-                        if isinstance(item, Exception):
-                            raise item
                         yield item
                 finally:
                     await _close_gen_response()
@@ -634,29 +844,52 @@ class OpenAIDisaggregatedService(OpenAIService):
             await response.__anext__()
             return response
         else:
-            # Non-streaming or no ctx needed: both HTTP POSTs fire eagerly
-            # through generator consumption, so asyncio.gather works fine.
-            tasks = []
-            if need_ctx:
-                tasks.append(
-                    asyncio.create_task(
-                        self._ctx_client.send_request(
-                            ctx_req,
-                            server=ctx_server,
-                            hooks=hooks,
-                            req_id=disagg_request_id,
-                        )
-                    )
-                )
-            tasks.append(
-                asyncio.create_task(
-                    self._gen_client.send_request(
-                        gen_req,
-                        server=gen_server,
-                        hooks=hooks,
-                        req_id=disagg_request_id,
-                    )
+            ctx_task = asyncio.create_task(
+                self._ctx_client.send_request(
+                    ctx_req, server=ctx_server, hooks=hooks, req_id=disagg_request_id
                 )
             )
-            responses = await asyncio.gather(*tasks)
-            return responses[-1]
+            gen_task = asyncio.create_task(
+                self._gen_client.send_request(
+                    gen_req, server=gen_server, hooks=hooks, req_id=disagg_request_id
+                )
+            )
+            tasks = (ctx_task, gen_task)
+            try:
+                completed, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                if gen_task in completed and ctx_task not in completed:
+                    # Preserve prompt GEN failure reporting while CTX is still waiting.
+                    gen_task.result()
+                try:
+                    # Keep caller cancellation distinct from a CTX cleanup error.
+                    # The outer finally still cancels and drains pending work.
+                    await asyncio.shield(ctx_task)
+                except Exception as ctx_error:
+                    if (
+                        not gen_task.done()
+                        or gen_task.cancelled()
+                        or gen_task.exception() is not None
+                    ):
+                        raise
+                    gen_response = gen_task.result()
+                    if not isinstance(
+                        gen_response,
+                        (CompletionResponse, ChatCompletionResponse, ResponsesResponse),
+                    ):
+                        raise
+                    # Keep the completed response and its original finish reason;
+                    # HTTP outcome handling does not settle physical KV ownership.
+                    logger.warning(
+                        "CTX request %s failed after GEN returned a complete response: %s",
+                        disagg_request_id,
+                        ctx_error,
+                    )
+                    return gen_response
+                return await gen_task
+            finally:
+                # Closing the HTTP leg requests worker cancellation. It does not
+                # authorize reuse of KV memory still owned by a physical transfer.
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)

@@ -35,10 +35,10 @@ from tensorrt_llm._torch.attention.backends.interface import (
 from tensorrt_llm.functional import AttentionMaskType
 from tensorrt_llm.logger import logger
 
-from .combined import CombinedFmha
-from .interface import Fmha, FmhaPhase
+from .combined import CombinedFmha, generation_rows_uniform
+from .interface import Fmha, FmhaPhase, FmhaPrewarmConfig
 from .phased import PhasedFmha
-from .registry import get_enabled_fmha_lib_classes
+from .registry import get_enabled_fmha_lib_classes, step_planning_fmha_lib_classes
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import (
@@ -132,13 +132,23 @@ class _FmhaCacheKey(NamedTuple):
     context_batch_size: int
     generation_batch_size: int
     generation_seq_len_q: int
+    # Whether every generation row carries generation_seq_len_q tokens: a row without drafts can
+    # sit next to 1 + K rows, and libraries that slice the tokens into equal rows decline that.
+    generation_rows_uniform: bool
     attention_mask_type: AttentionMaskType
+    has_variable_window: bool
     use_spec_decoding: bool
     has_block_sparse_inputs: bool
+    has_skip_softmax: bool
     # LoRA can change the effective output from packed NVFP4 to unpacked BF16
     # without changing the request shape. Keep those selection regimes apart.
     output_dtype: torch.dtype | None
     output_sf_dtype: torch.dtype | None
+    # The query is the raw projection of a deferred prologue (Fmha.supports_deferred_prologue).
+    deferred_prologue: bool
+    # Per-step plan state of the libraries that plan steps (Fmha.selection_cache_key):
+    # such a library supports a batch only as its plan says.
+    library_plans: tuple
 
 
 _FmhaCacheInputs = dict[str, str]
@@ -298,6 +308,37 @@ def _describe_fmha_cache_value(fmha: Fmha | None) -> str:
     return type(fmha).__name__
 
 
+def generation_selection_cell(
+    q: torch.Tensor,
+    metadata: TrtllmAttentionMetadata,
+    forward_args: AttentionForwardArgs,
+) -> tuple[int, int]:
+    """(generation requests, generation q_len) of a request at the upper bound of its selection-cache cell.
+
+    A library whose support is monotone in these sizes evaluates it here, so the result holds for every request
+    sharing the cell (see ``Fmha.is_supported``).
+    """
+    num_generations = metadata.num_generations
+    if num_generations <= 0:
+        return 0, 0
+    num_tokens = q.shape[0]
+    if forward_args.attention_input_type == AttentionInputType.mixed:
+        num_tokens -= metadata.num_ctx_tokens
+    return generation_cell_bound(num_generations, num_tokens // num_generations)
+
+
+def generation_cell_bound(num_generations: int, q_len: int) -> tuple[int, int]:
+    """(generation requests, q_len) at the upper bound of their selection-cache cell (``generation_selection_cell``):
+    a decision made for the call's own sizes must evaluate a library's support here to agree with its selection."""
+    return (
+        max(
+            num_generations,
+            _normalize_fmha_cache_grid_value(num_generations, _FMHA_CACHE_BATCH_SIZE_GRID),
+        ),
+        max(q_len, _normalize_fmha_cache_grid_value(q_len, _FMHA_CACHE_SEQ_LEN_Q_GRID)),
+    )
+
+
 class FmhaManager:
     """Own the FMHA libraries, dispatch policy, and selection cache for one attention layer."""
 
@@ -308,10 +349,43 @@ class FmhaManager:
         # normal forwarding never pays for an environment lookup.
         self._cache_sanity_check_enabled = _is_fmha_cache_sanity_check_enabled()
         self.fmha_libs: list[Fmha] = []
-        for fmha_cls in get_enabled_fmha_lib_classes():
+        for fmha_cls in (
+            *getattr(attn, "prepended_fmha_lib_classes", ()),
+            *get_enabled_fmha_lib_classes(),
+        ):
             if fmha_cls.is_available(attn):
                 self.fmha_libs.append(fmha_cls(attn))
+        # Libraries of this layer that prepare() plans every step (Fmha.plan_step): their
+        # support follows that plan.
+        available = {type(fmha) for fmha in self.fmha_libs}
+        self._planning_libs = tuple(
+            fmha_cls for fmha_cls in step_planning_fmha_lib_classes() if fmha_cls in available
+        )
         self._layer_idx = getattr(attn, "layer_idx", None)
+        # Only a library that serves uniform generation rows alone makes the key check them.
+        self._keys_rows_uniform = any(
+            getattr(fmha, "requires_uniform_generation_rows", False) for fmha in self.fmha_libs
+        )
+
+    def prewarm(self, config: FmhaPrewarmConfig, attempted: set[type[Fmha]]) -> None:
+        """Try each eligible library once across all local attention layers."""
+        for fmha in self.fmha_libs:
+            fmha_cls = type(fmha)
+            if fmha_cls in attempted:
+                continue
+            try:
+                if not fmha.can_prewarm(config):
+                    continue
+                attempted.add(fmha_cls)
+                fmha.prewarm()
+            except Exception as e:
+                # Optional JIT initialization must not fail startup. An actual
+                # forward retries the build if it selects this library.
+                attempted.add(fmha_cls)
+                logger.warning(
+                    f"{fmha_cls.__name__} prewarm failed; retrying lazily on first use. "
+                    f"{type(e).__name__}: {e}"
+                )
 
     def _announce(self, fmha: Fmha, cache_key: _FmhaCacheKey) -> None:
         # One line per library per layer is enough to tell which kernel
@@ -340,8 +414,10 @@ class FmhaManager:
         Batch size and generation Q length use ceiling grid buckets based on
         TRTLLM-Gen JIT warmup candidates. Each candidate and its predecessor
         are separate grid points so a support boundary at the candidate cannot
-        alias with the interval below it. Generation Q lengths are uniform in
-        the executor, including padded speculative-decoding batches.
+        alias with the interval below it. The executor pads linear
+        speculative-decoding rows to a uniform Q length, but a row without
+        drafts keeps one token, so with a library that serves only uniform
+        rows the key also records whether the generation rows are uniform.
 
         The batch fields describe the complete source scheduler batch, even
         when ``q`` contains only one compacted phase. Ordinary attention
@@ -372,25 +448,39 @@ class FmhaManager:
             metadata.num_generations, _FMHA_CACHE_BATCH_SIZE_GRID
         )
         generation_seq_len_q = 0
+        rows_uniform = True
         if attention_input_type != AttentionInputType.context_only and metadata.num_generations > 0:
             generation_num_tokens = q.shape[0]
             if attention_input_type == AttentionInputType.mixed:
                 generation_num_tokens -= metadata.num_ctx_tokens
+            if self._keys_rows_uniform:
+                rows_uniform = generation_rows_uniform(q, metadata, generation_num_tokens)
             generation_seq_len_q = generation_num_tokens // metadata.num_generations
             generation_seq_len_q = _normalize_fmha_cache_grid_value(
                 generation_seq_len_q, _FMHA_CACHE_SEQ_LEN_Q_GRID
             )
 
-        block_sparse_inputs = forward_args.sparse_runtime_params.block_sparse_inputs
+        sparse = forward_args.sparse_runtime_params
         return _FmhaCacheKey(
             context_batch_size=context_batch_size,
             generation_batch_size=generation_batch_size,
             generation_seq_len_q=generation_seq_len_q,
+            generation_rows_uniform=rows_uniform,
             attention_mask_type=attention_mask_type,
+            has_variable_window=forward_args.variable_window_token_starts is not None,
             use_spec_decoding=metadata.use_spec_decoding,
-            has_block_sparse_inputs=block_sparse_inputs is not None,
+            has_block_sparse_inputs=sparse.block_sparse_inputs is not None,
+            has_skip_softmax=bool(
+                sparse.threshold_scale_factor_prefill or sparse.threshold_scale_factor_decode
+            ),
             output_dtype=output_dtype,
             output_sf_dtype=output_sf_dtype,
+            deferred_prologue=(
+                forward_args.kv_append is not None and forward_args.kv_append.fold is not None
+            ),
+            library_plans=tuple(
+                fmha_cls.selection_cache_key(metadata) for fmha_cls in self._planning_libs
+            ),
         )
 
     def select(
@@ -474,6 +564,20 @@ class FmhaManager:
         generation_fmha = None
         for fmha in self.fmha_libs:
             if fmha.is_supported(q, k, v, metadata, forward_args):
+                # A higher-priority phased library that opted in already took the
+                # generation rows of this mixed batch: let this library serve only the
+                # context requests rather than the whole batch.
+                if (
+                    context_fmha is None
+                    and generation_fmha is not None
+                    and generation_fmha.pairs_with_whole_batch_context
+                    and forward_args.attention_input_type == AttentionInputType.mixed
+                    and generation_fmha is not fmha
+                    and self._serves_context_phase(fmha, q, k, v, metadata, forward_args)
+                ):
+                    combined_fmha = CombinedFmha(attn)
+                    combined_fmha.set_fmha_impls(fmha, generation_fmha, whole_batch_context=True)
+                    return combined_fmha
                 return fmha
 
             if not isinstance(fmha, PhasedFmha):
@@ -516,6 +620,20 @@ class FmhaManager:
             return combined_fmha
         return None
 
+    @staticmethod
+    def _serves_context_phase(
+        fmha: Fmha,
+        q: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
+        metadata: TrtllmAttentionMetadata,
+        forward_args: AttentionForwardArgs,
+    ) -> bool:
+        """Whether ``fmha``, which supports a whole mixed batch, can serve its context phase alone."""
+        return isinstance(fmha, PhasedFmha) and fmha.is_supported(
+            q, k, v, metadata, forward_args, phase=FmhaPhase.CONTEXT
+        )
+
     def _select_mla(
         self,
         q: torch.Tensor,
@@ -548,4 +666,4 @@ class FmhaManager:
         return None
 
 
-__all__ = ["FmhaManager"]
+__all__ = ["FmhaManager", "generation_selection_cell"]

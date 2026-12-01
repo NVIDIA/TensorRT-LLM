@@ -12,7 +12,7 @@ import nvtx
 import torch
 import yaml
 
-from tensorrt_llm._torch.autotuner import AutoTuner, autotune
+from tensorrt_llm._torch.autotuner import AutoTuner, NvMMHConfig, autotune
 from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
 from tensorrt_llm._torch.nccl_window_graph import (
     nccl_window_graph_capture,
@@ -77,6 +77,14 @@ parser.add_argument("--moe-backend", type=str)
 parser.add_argument("--moe-backend-for-prefill", type=str)
 parser.add_argument("--moe-max-num-tokens", type=int)
 parser.add_argument(
+    "--moe-load-balancer",
+    type=str,
+    help="MoeConfig.load_balancer: a YAML file path, or a mapping when set in the config"
+    " file, e.g. {mode: per_layer_dynamic, num_slots: 408}. Supports per_layer_dynamic"
+    " without CUDA graphs, and static standard EPLB (layer_updates_per_iter 0)."
+    " Default: no load balancer.",
+)
+parser.add_argument(
     "--spec-max-draft-len",
     type=int,
     help="Draft tokens per generation step. Required by models whose multi-token verify"
@@ -97,6 +105,19 @@ group = parser.add_mutually_exclusive_group()
 group.add_argument("--enable-autotuner", action="store_true", dest="enable_autotuner")
 group.add_argument("--no-enable-autotuner", action="store_false", dest="enable_autotuner")
 parser.set_defaults(enable_autotuner=None)
+group = parser.add_mutually_exclusive_group()
+group.add_argument(
+    "--enable-autotuner-nvmmh",
+    action="store_true",
+    dest="enable_autotuner_nvmmh",
+    help="Use nvMatmulHeuristics to prune CuTe DSL GEMM/BMM tactics (requires autotuner enabled)",
+)
+group.add_argument(
+    "--no-enable-autotuner-nvmmh",
+    action="store_false",
+    dest="enable_autotuner_nvmmh",
+)
+parser.set_defaults(enable_autotuner_nvmmh=None)
 group = parser.add_mutually_exclusive_group()
 group.add_argument("--use-cuda-graph", action="store_true", dest="use_cuda_graph")
 group.add_argument("--no-use-cuda-graph", action="store_false", dest="use_cuda_graph")
@@ -168,15 +189,26 @@ if args.load_format is None:
 if args.max_num_tokens is None:
     args.max_num_tokens = args.max_batch_size * max(args.seq_len_q_list)
 if args.moe_backend_for_prefill is None:
-    args.moe_backend_for_prefill = "CUTLASS"
+    # Prefill only fills the KV cache for the GEN measurement, so it just needs a backend
+    # that can serve this checkpoint on this GPU, which AUTO resolves.
+    args.moe_backend_for_prefill = "AUTO"
 if args.use_low_precision_moe_combine is None:
     args.use_low_precision_moe_combine = False
 if args.enable_autotuner is None:
     args.enable_autotuner = True
+if args.enable_autotuner_nvmmh is None:
+    args.enable_autotuner_nvmmh = False
+if args.enable_autotuner_nvmmh and not args.enable_autotuner:
+    parser.error("enable_autotuner_nvmmh requires autotuner to be enabled")
 if args.use_cuda_graph is None:
     args.use_cuda_graph = False
 if (args.replay_start_iter is None) != (args.replay_stop_iter is None):
     parser.error("Both --replay-start-iter and --replay-stop-iter must be provided or none")
+if args.replay_file_path and os.environ.get("ENABLE_PERFECT_ROUTER") == "expert_ids":
+    parser.error(
+        "--replay-file-path replays the recorded expert IDs over the ones that"
+        " ENABLE_PERFECT_ROUTER=expert_ids substitutes; run the perfect-router arm without it"
+    )
 if args.replay_verify_metadata is None:
     args.replay_verify_metadata = True
 if args.spec_max_draft_len is not None:
@@ -250,6 +282,7 @@ runner = Runner(
     use_cuda_graph=args.use_cuda_graph,
     spec_config=spec_config,
     vision_config=args.vision_config,
+    moe_load_balancer=args.moe_load_balancer,
 )
 logger.info("Layer-wise benchmarks: Create runner  ... Done")
 
@@ -325,21 +358,38 @@ else:
 calibrator.maybe_wrap_model(runner.model)
 
 # Autotune
-run_pack = runner.create_run_pack(
-    args.run_type,
-    batch_size=max(args.batch_size_list),
-    request_id_begin=0,
-    seq_len_q=max(args.seq_len_q_list),
-    seq_len_kv_cache=args.seq_len_kv_cache_list[0],
-    kv_cache_manager=kv_cache_manager,
-    attn_workspace=attn_workspace,
-)
 if args.enable_autotuner:
     cache_path = os.getenv("TLLM_AUTOTUNER_CACHE_PATH") or None
+    AutoTuner.get().nvmmh_config = NvMMHConfig() if args.enable_autotuner_nvmmh else None
+    logger.info(f"Layer-wise benchmarks: Autotuner nvmmh_config={AutoTuner.get().nvmmh_config}")
     AutoTuner.get().setup_distributed_state(mapping)
-    with autotune(cache_path=cache_path):
-        run_pack()
+    # Profile only the buckets the benchmarked shapes map to, not every token-count bucket up
+    # to them as a serving warmup does: those are the buckets the runs below look up, and the
+    # rest of the sweep would only cover shapes this run never executes.
+    with autotune(cache_path=cache_path, skip_dynamic_tuning_buckets=True):
+        for batch_size, seq_len_q, seq_len_kv_cache in itertools.product(
+            args.batch_size_list, args.seq_len_q_list, args.seq_len_kv_cache_list
+        ):
+            run_pack = runner.create_run_pack(
+                args.run_type,
+                batch_size=batch_size,
+                request_id_begin=0,
+                seq_len_q=seq_len_q,
+                seq_len_kv_cache=seq_len_kv_cache,
+                kv_cache_manager=kv_cache_manager,
+                attn_workspace=attn_workspace,
+            )
+            run_pack()
 else:
+    run_pack = runner.create_run_pack(
+        args.run_type,
+        batch_size=max(args.batch_size_list),
+        request_id_begin=0,
+        seq_len_q=max(args.seq_len_q_list),
+        seq_len_kv_cache=args.seq_len_kv_cache_list[0],
+        kv_cache_manager=kv_cache_manager,
+        attn_workspace=attn_workspace,
+    )
     run_pack()
 
 # Prefill KV cache
@@ -418,10 +468,15 @@ for batch_size, seq_len_q, seq_len_kv_cache, balance_ratio in [
     with runner.replace_routing_method_ctx(
         balance_method=BalanceMethod[args.balance_method], balance_ratio=balance_ratio
     ):
-        capture_stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(capture_stream):
+        if args.use_cuda_graph:
+            capture_stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(capture_stream):
+                run_pack(check=True)
+            torch.cuda.current_stream().wait_stream(capture_stream)
+        else:
+            # Eager runs warm up on the stream they are timed on: per-layer
+            # dynamic EPLB binds its submission stream on first use.
             run_pack(check=True)
-        torch.cuda.current_stream().wait_stream(capture_stream)
 torch.cuda.synchronize()
 logger.info("Layer-wise benchmarks: Warmup  ... Done")
 
@@ -507,3 +562,4 @@ for batch_size, seq_len_q, seq_len_kv_cache, balance_ratio in itertools.product(
         f"  (us)"
     )
 torch.cuda.cudart().cudaProfilerStop()
+runner.shutdown_moe_load_balancer()

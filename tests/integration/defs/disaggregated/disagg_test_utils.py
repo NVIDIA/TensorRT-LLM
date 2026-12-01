@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -31,6 +31,8 @@ import pytest
 import requests
 import yaml
 from defs.common import get_free_port_in_ci as get_free_port
+from defs.common import single_host_ucx_env
+from defs.conftest import is_sm_100f
 
 from tensorrt_llm.logger import logger
 
@@ -39,6 +41,47 @@ HEARTBEAT_INTERVAL = 1
 INACTIVE_TIMEOUT = 2
 # Check cluster status with a larger interval than inactive timeout to avoid flaky tests
 CHECK_STATUS_INTERVAL = 3
+
+# Readiness budgets for a disaggregated cluster when the caller passes none.
+# Pipeline parallelism on the SM100 family (SM100/SM103/SM107) enables the
+# CuTe DSL BF16 GEMM/BMM (see TorchLlmArgs.validate_cute_dsl_bf16), whose
+# autotuning JIT-compiles kernels on every rank. With cold caches, readiness of
+# the Qwen3-0.6B PP configurations then takes 350-650s on 4-8 Blackwell or
+# Rubin GPUs. Other GPUs keep the default, so a PP cluster that never comes up
+# there still fails after 300s.
+DEFAULT_SERVER_START_TIMEOUT = 300
+PP_DISAGG_SERVER_START_TIMEOUT = 900
+
+
+def _uses_pipeline_parallelism(config: dict) -> bool:
+    """Whether the context or generation workers of a disagg config run with PP > 1.
+
+    A server section without its own ``pipeline_parallel_size`` inherits the
+    top-level value, as in ``build_worker_config``.
+    """
+    top_level_pp = config.get("pipeline_parallel_size", 1)
+    return any(
+        (config.get(servers) or {}).get("pipeline_parallel_size", top_level_pp) > 1
+        for servers in ("context_servers", "generation_servers")
+    )
+
+
+def resolve_server_start_timeout(
+    config: dict, server_start_timeout: int | None, sm_version: int | None = None
+) -> int:
+    """Return the readiness budget for a disagg config.
+
+    An explicit ``server_start_timeout`` wins. Otherwise a config whose context
+    or generation workers use pipeline parallelism gets
+    ``PP_DISAGG_SERVER_START_TIMEOUT`` on an SM100-family GPU, and every other
+    case gets ``DEFAULT_SERVER_START_TIMEOUT``. ``sm_version`` defaults to the
+    local GPU's.
+    """
+    if server_start_timeout is not None:
+        return server_start_timeout
+    if _uses_pipeline_parallelism(config) and is_sm_100f(sm_version):
+        return PP_DISAGG_SERVER_START_TIMEOUT
+    return DEFAULT_SERVER_START_TIMEOUT
 
 
 class ProcessWrapper:
@@ -105,7 +148,8 @@ def _run_worker(
         work_dir: Working directory for config files
         device: CUDA device ID (-1 for default)
         save_log: Whether to save logs to file
-        env: Environment variables for the subprocess
+        env: Environment variables for the subprocess. single_host_ucx_env()
+            replaces its UCX_TLS and UCX_NET_DEVICES.
         worker_index: Index used for log/config filenames (avoids collisions when
             multiple workers share port=0)
 
@@ -140,6 +184,9 @@ def _run_worker(
         # (nvbugs/6888251). Tests only need the tier to exist, so use 4 KiB
         # pages unless the caller asks for THP.
         env.setdefault("TLLM_KV_CACHE_MANAGER_V2_THP", "0")
+        # Every worker started here serves on localhost, so its UCX peers all
+        # run on this host.
+        env.update(single_host_ucx_env())
         log_file = None
         log_path = None
         # WAR for QA env (pytest --capture=tee-sys): sys.stdout/sys.stderr lack
@@ -216,7 +263,9 @@ def run_gen_worker(
     )
 
 
-def run_disagg_server(disagg_cluster_config, work_dir, port=0, save_log=False, env=None, cwd=None):
+def run_disagg_server(
+    disagg_cluster_config, work_dir, port=0, save_log=False, env=None, cwd=None, report_addr=None
+):
     """Launch the disaggregated server.
 
     Args:
@@ -225,6 +274,8 @@ def run_disagg_server(disagg_cluster_config, work_dir, port=0, save_log=False, e
         port: Port number
         save_log: Whether to save logs to file
         env: Environment variables for the subprocess
+        report_addr: If set, passed as --report_addr: the server writes the
+            host:port it bound to this file (read it with wait_for_reported_addr)
 
     Returns:
         ProcessWrapper: Wrapped subprocess
@@ -234,6 +285,8 @@ def run_disagg_server(disagg_cluster_config, work_dir, port=0, save_log=False, e
     with open(disagg_server_config_path, "w+") as f:
         yaml.dump(disagg_cluster_config, f)
     cmds = ["trtllm-serve", "disaggregated", "-c", disagg_server_config_path]
+    if report_addr:
+        cmds += ["--report_addr", report_addr]
     log_file = None
     log_path = None
     # See WAR rationale in _run_worker above (nvbugs/5821433).
@@ -285,7 +338,7 @@ async def _wait_for_disagg_server_status(port, ready, min_ctx_workers=-1, min_ge
         return False
 
 
-async def wait_for_disagg_server_ready(port, timeout=300):
+async def wait_for_disagg_server_ready(port, timeout=DEFAULT_SERVER_START_TIMEOUT):
     """Wait for disagg server to be ready."""
 
     @periodic_check(timeout=timeout, interval=3)
@@ -474,6 +527,106 @@ def router(request):
     return request.param
 
 
+ETCD_START_ATTEMPTS = 3
+ETCD_READY_TIMEOUT_S = 30
+ETCD_STOP_TIMEOUT_S = 10
+
+
+def _stop_etcd(proc: subprocess.Popen, data_dir: str) -> None:
+    try:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=ETCD_STOP_TIMEOUT_S)
+    finally:
+        shutil.rmtree(data_dir, ignore_errors=True)
+
+
+def _wait_for_etcd_ready(proc: subprocess.Popen, client_url: str, peer_url: str) -> bool:
+    deadline = time.monotonic() + ETCD_READY_TIMEOUT_S
+    with requests.Session() as session:
+        # Avoid proxies and redirects so health reflects the local etcd endpoint.
+        session.trust_env = False
+        while True:
+            if proc.poll() is not None:
+                return False
+            try:
+                response = session.get(
+                    f"{client_url}/health",
+                    timeout=min(1.0, max(0.1, deadline - time.monotonic())),
+                    allow_redirects=False,
+                )
+                if response.status_code == 200:
+                    members_response = session.post(
+                        f"{client_url}/v3/cluster/member/list",
+                        json={},
+                        timeout=min(1.0, max(0.1, deadline - time.monotonic())),
+                        allow_redirects=False,
+                    )
+                    if members_response.status_code == 200:
+                        members = members_response.json().get("members", [])
+                        if any(peer_url in member.get("peerURLs", []) for member in members):
+                            return proc.poll() is None
+            except requests.RequestException:
+                pass
+            if time.monotonic() >= deadline:
+                if proc.poll() is not None:
+                    return False
+                raise TimeoutError(
+                    f"Timed out after {ETCD_READY_TIMEOUT_S}s waiting for etcd to become healthy"
+                )
+            time.sleep(0.1)
+
+
+def _start_etcd(work_dir: str) -> tuple[subprocess.Popen, str, str]:
+    """Start healthy etcd, retrying bind-race exits with fresh ports and data.
+
+    Port selection releases each probe socket before etcd can bind it, so another
+    process can claim the selected port and make etcd exit during startup.
+    """
+    attempt = 0
+    while True:
+        attempt += 1
+        data_dir = f"{work_dir}/disagg_test-etcd-{uuid.uuid4()}"
+        client_port = get_free_port()
+        peer_port = get_free_port()
+        client_url = f"http://127.0.0.1:{client_port}"
+        peer_url = f"http://127.0.0.1:{peer_port}"
+        proc = subprocess.Popen(
+            [
+                "etcd",
+                "--data-dir",
+                data_dir,
+                "--listen-client-urls",
+                client_url,
+                "--advertise-client-urls",
+                client_url,
+                "--listen-peer-urls",
+                peer_url,
+                "--initial-advertise-peer-urls",
+                peer_url,
+                "--initial-cluster",
+                f"default={peer_url}",
+            ]
+        )
+        try:
+            ready = _wait_for_etcd_ready(proc, client_url, peer_url)
+        except BaseException:
+            _stop_etcd(proc, data_dir)
+            raise
+        if ready:
+            return proc, f"etcd://127.0.0.1:{client_port}", data_dir
+        exit_code = proc.returncode
+        _stop_etcd(proc, data_dir)
+        if attempt < ETCD_START_ATTEMPTS:
+            logger.warning(
+                f"etcd exited before becoming healthy on client={client_port} "
+                f"peer={peer_port} (attempt {attempt}/{ETCD_START_ATTEMPTS}); "
+                "retrying with fresh ports."
+            )
+            continue
+        raise RuntimeError(f"etcd exited during startup with code {exit_code}")
+
+
 @pytest.fixture
 def service_discovery(request, disagg_port, work_dir):
     """Setup service discovery (etcd or http).
@@ -485,15 +638,11 @@ def service_discovery(request, disagg_port, work_dir):
         tuple: (process or None, uri string)
     """
     if request.param == "etcd":
-        data_dir = f"{work_dir}/disagg_test-etcd-{uuid.uuid4()}"
-        etcd = subprocess.Popen(["etcd", "--data-dir", data_dir])
-        yield etcd, "etcd://localhost:2379"
+        etcd, uri, data_dir = _start_etcd(work_dir)
         try:
-            etcd.kill()
-            etcd.wait(timeout=10)
-            shutil.rmtree(data_dir)
-        except Exception:
-            print(f"Failed to kill etcd: {traceback.format_exc()}")
+            yield etcd, uri
+        finally:
+            _stop_etcd(etcd, data_dir)
     else:
         yield None, f"http://localhost:{disagg_port}"
 
