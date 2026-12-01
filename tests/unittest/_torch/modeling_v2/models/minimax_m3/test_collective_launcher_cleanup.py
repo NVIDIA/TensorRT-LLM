@@ -3,6 +3,7 @@
 """Exercise real launcher worker ownership without requiring CUDA collective work."""
 
 import ast
+import errno
 import os
 import signal
 import socket
@@ -82,9 +83,10 @@ def test_launcher_reaps_workers_on_exception(monkeypatch, path, failure):
     def spawn(command, **kwargs):
         env = kwargs["env"]
         assert env["TORCHELASTIC_USE_AGENT_STORE"] == "True"
-        # The launcher's store must still hold the port while the ranks start.
-        with socket.socket() as probe, pytest.raises(OSError):
-            probe.bind(("127.0.0.1", int(env["MASTER_PORT"])))
+        # The launcher's store must still hold the endpoint it hands the ranks.
+        with socket.socket() as probe, pytest.raises(OSError) as bound:
+            probe.bind((env["MASTER_ADDR"], int(env["MASTER_PORT"])))
+        assert bound.value.errno == errno.EADDRINUSE
         if failure == "partial_spawn" and children:
             raise OSError("controlled partial launch failure")
         child = real_popen([sys.executable, "-c", "import time; time.sleep(60)"], **kwargs)
