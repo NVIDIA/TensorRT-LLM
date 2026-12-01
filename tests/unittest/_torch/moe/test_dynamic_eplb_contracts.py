@@ -2226,6 +2226,11 @@ def _autotune_helpers(torch):
         "_sm107_default_combine_dedup",
         "_with_combine_dedup",
         "_sm107_tactic_bucket",
+        "_sm107_glm52_problem_key",
+        "_sm107_dsv41_flash_problem_key",
+        "_sm107_kimi_k3_problem_key",
+        "_sm107_decode_tactic",
+        "_sm107_genphase_shape_tactic",
         "default_megamoe_tactic",
     }
     constants = {
@@ -2260,7 +2265,10 @@ def _autotune_helpers(torch):
         "_SM103_DSV41_FLASH_DEFAULT_TACTICS",
         "_SM103_DSV41_FLASH_GROUPED_MAX_ROWS_PER_EXPERT",
         "_SM103_DSV41_FLASH_SMALL_RUNG_TACTICS",
-        "_SM107_KIMI_K3_GENPHASE_TACTICS",
+        "_SM107_N128_LEAD27",
+        "_SM107_N128_LEAD14",
+        "_SM107_N256_LEAD14",
+        "_SM107_GENPHASE_SHAPE_TACTICS",
         "_SM107_GENPHASE_TACTICS",
         "_SM107_GENPHASE_MAX_TOKENS_PER_RANK",
         "_WEIGHT_EVICT_FIRST_MAX_ROWS_PER_EXPERT",
