@@ -227,11 +227,20 @@ class TestAgentDonorPlacement(unittest.TestCase):
         setattr(binding, "MemoryType", types.SimpleNamespace(DRAM="DRAM"))
 
         size = 2 << 20
-        for resolved_node in (1, None):
+        cases = (
+            (1, None, ("bind", 1)),
+            (None, 1, ("prefer", 1)),
+            (None, None, None),
+        )
+        for explicit_numa, resolved_node, expected_policy in cases:
             calls = []
 
             def record_bind(address, nbytes, node):
                 calls.append(("bind", address, nbytes, node))
+                return True
+
+            def record_prefer(address, nbytes, node):
+                calls.append(("prefer", address, nbytes, node))
                 return True
 
             def record_populate(_region, address, nbytes):
@@ -239,7 +248,7 @@ class TestAgentDonorPlacement(unittest.TestCase):
 
             transport = remote_donor.AgentDonorTransport()
             donor = remote_donor.RemoteMemDonor(
-                directory, size, transport, chunk_bytes=size, device=2
+                directory, size, transport, chunk_bytes=size, numa_node=explicit_numa, device=2
             )
             with (
                 mock.patch.dict(sys.modules, {binding.__name__: binding}),
@@ -248,6 +257,7 @@ class TestAgentDonorPlacement(unittest.TestCase):
                     remote_donor, "_resolve_donor_numa_node", return_value=resolved_node
                 ),
                 mock.patch.object(remote_donor, "bind_to_numa_node", side_effect=record_bind),
+                mock.patch.object(remote_donor, "_prefer_numa_node", side_effect=record_prefer),
                 mock.patch.object(remote_donor, "populate", side_effect=record_populate),
             ):
                 donor.start()
@@ -255,9 +265,28 @@ class TestAgentDonorPlacement(unittest.TestCase):
                 donor.close()
 
             expected = [("populate", mapped_address, size)]
-            if resolved_node is not None:
-                expected.insert(0, ("bind", mapped_address, size, resolved_node))
+            if expected_policy is not None:
+                op, node = expected_policy
+                expected.insert(0, (op, mapped_address, size, node))
             self.assertEqual(calls, expected)
+
+        self.assertFalse(remote_donor._prefer_numa_node(0, size, -1))
+        mbind_calls = []
+
+        def fake_mbind(addr, nbytes, mode, mask, maxnode, flags):
+            mbind_calls.append(
+                (addr.value, nbytes.value, mode.value, mask[0], maxnode.value, flags.value)
+            )
+            return 0
+
+        fake_libnuma = types.SimpleNamespace(numa_available=lambda: 0, mbind=fake_mbind)
+        with mock.patch.object(remote_donor.ctypes, "CDLL", return_value=fake_libnuma):
+            self.assertTrue(remote_donor._prefer_numa_node(0x1000, size, 1))
+        bits_per_long = ctypes.sizeof(ctypes.c_ulong) * 8
+        self.assertEqual(
+            mbind_calls,
+            [(0x1000, size, remote_donor._MPOL_PREFERRED, 1 << 1, bits_per_long + 1, 0)],
+        )
 
 
 if __name__ == "__main__":
