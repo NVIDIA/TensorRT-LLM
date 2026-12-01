@@ -651,6 +651,48 @@ def _make_nixl_agent(name: str, backend_params: dict) -> "NixlTransferAgent":
     return NixlTransferAgent(config)
 
 
+# Linux <linux/mempolicy.h> policy mode (architecture-independent UAPI).
+_MPOL_PREFERRED = 1
+
+
+def _prefer_numa_node(address: int, nbytes: int, node: int) -> bool:
+    """Prefer NUMA node `node` for [address, address + nbytes) with ``MPOL_PREFERRED`` so pages
+    land on the GPU's local node when it has room and spill to other nodes instead of failing on
+    OOM."""
+    if node < 0:
+        return False
+    try:
+        libnuma = ctypes.CDLL("libnuma.so.1", use_errno=True)
+    except OSError:
+        return False
+    if libnuma.numa_available() < 0:
+        return False
+    bits_per_long = ctypes.sizeof(ctypes.c_ulong) * 8
+    n_words = node // bits_per_long + 1
+    mask = (ctypes.c_ulong * n_words)()
+    mask[node // bits_per_long] = 1 << (node % bits_per_long)
+    libnuma.mbind.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.c_ulong,
+        ctypes.c_uint,
+    ]
+    libnuma.mbind.restype = ctypes.c_long
+    return (
+        libnuma.mbind(
+            ctypes.c_void_p(address),
+            ctypes.c_ulong(nbytes),
+            ctypes.c_int(_MPOL_PREFERRED),
+            mask,
+            ctypes.c_ulong(n_words * bits_per_long + 1),
+            ctypes.c_uint(0),
+        )
+        == 0
+    )
+
+
 def _resolve_donor_numa_node(donor: "RemoteMemDonor") -> Optional[int]:
     """Target host NUMA node for an agent donation: explicit ``donor.numa_node`` when set,
     otherwise the host NUMA node closest to ``donor.device`` on multi-NUMA hosts (``None`` on
@@ -691,8 +733,8 @@ class AgentDonorTransport(DonorTransport):
     """Anonymous memory registered with the donor's own transfer agent, through the ``BaseTransferAgent`` interface
     only (``make_agent``, default a NIXL agent); ``donor.<name>.desc`` holds the agent's ``AgentDesc``.
     ``ucx_devices`` (``{GPU}`` and ``{SIBLING_GPU}`` resolved at start) selects the agent's UCX devices. On
-    multi-NUMA hosts, memory is bound to ``donor.numa_node`` or automatically to the GPU's host NUMA node before
-    fault-in."""
+    multi-NUMA hosts, memory is strictly bound to an explicit ``donor.numa_node`` or automatically placed with
+    ``MPOL_PREFERRED`` on the GPU's host NUMA node before fault-in."""
 
     kind = "nixl"
     ucx_devices: Optional[str] = None
@@ -747,13 +789,22 @@ class AgentDonorTransport(DonorTransport):
             self._map.madvise(MADV_HUGEPAGE)
         except OSError:
             pass
-        target_numa = _resolve_donor_numa_node(donor)
         bound_numa: Optional[int] = None
-        if target_numa is not None:
-            if bind_to_numa_node(self._address, donor.nbytes, target_numa):
-                bound_numa = target_numa
+        if donor.numa_node is not None:
+            if bind_to_numa_node(self._address, donor.nbytes, donor.numa_node):
+                bound_numa = donor.numa_node
             else:
                 _log(f"libnuma unavailable; {donor.name} relies on first touch for NUMA placement")
+        else:
+            target_numa = _resolve_donor_numa_node(donor)
+            if target_numa is not None:
+                if _prefer_numa_node(self._address, donor.nbytes, target_numa):
+                    bound_numa = target_numa
+                else:
+                    _log(
+                        f"NUMA preference unavailable for node {target_numa}; "
+                        f"{donor.name} relies on first touch for NUMA placement"
+                    )
         # Fault every page in now: registration does not pin memory where the NIC pages on demand, and a resident
         # donation fails here rather than mid-run and never makes a remote write wait on a page fault.
         populate(self._map, self._address, donor.nbytes)
