@@ -21,48 +21,7 @@ set(CMAKE_CUDA_RESOLVE_DEVICE_SYMBOLS ON)
 # Common CUDA architectures for FP8/FP16/BF16 GEMM kernels
 set(CUTLASS_COMMON_ARCHS 89 90 100f 120f)
 
-# The Python executable will only be defined if building with Torch support. If
-# not, we need to find it here.
-if(NOT Python3_EXECUTABLE)
-  find_package(
-    Python3
-    COMPONENTS Interpreter
-    REQUIRED)
-endif()
-
-set(cutlass_source_dir ${CMAKE_BINARY_DIR}/_deps/cutlass-src)
-execute_process(
-  WORKING_DIRECTORY ${cutlass_source_dir}/python/
-  COMMAND ${Python3_EXECUTABLE} setup_library.py develop --user
-  RESULT_VARIABLE _CUTLASS_LIBRARY_SUCCESS)
-
-if(NOT _CUTLASS_LIBRARY_SUCCESS EQUAL 0)
-  message(
-    FATAL_ERROR
-      "Failed to set up the CUTLASS library in ${cutlass_source_dir} due to"
-      " ${_CUTLASS_LIBRARY_SUCCESS}.")
-endif()
-
-set(GENERATE_KERNELS_SCRIPT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/python)
-set_directory_properties(
-  PROPERTIES CMAKE_CONFIGURE_DEPENDS
-             ${GENERATE_KERNELS_SCRIPT_DIR}/generate_kernels.py)
-
-set(INSTANTIATION_GENERATION_DIR
-    ${CMAKE_CURRENT_BINARY_DIR}/cutlass_instantiations)
-
-execute_process(
-  WORKING_DIRECTORY ${GENERATE_KERNELS_SCRIPT_DIR}
-  COMMAND ${Python3_EXECUTABLE} generate_kernels.py -a
-          "${CMAKE_CUDA_ARCHITECTURES_ORIG}" -o ${INSTANTIATION_GENERATION_DIR}
-  RESULT_VARIABLE _KERNEL_GEN_SUCCESS)
-
-if(NOT _KERNEL_GEN_SUCCESS EQUAL 0)
-  message(
-    FATAL_ERROR
-      "Failed to generate internal CUTLASS kernel instantiations due to ${_KERNEL_GEN_SUCCESS}."
-  )
-endif()
+include(${CMAKE_CURRENT_SOURCE_DIR}/cutlass_kernel_generation.cmake)
 
 function(process_target target_name enable_hopper enable_blackwell)
 
