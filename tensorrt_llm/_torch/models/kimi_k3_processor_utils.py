@@ -201,6 +201,9 @@ class KimiK3TokenIdExpansionMixin:
 
     supports_token_id_mm_expansion: ClassVar[bool] = True
     _kimi_model_name: ClassVar[str] = "Kimi K3"
+    _config: Any
+    _processor: Any
+    _media_placeholder_token_id: int
 
     def get_alternative_placeholder_token_ids(self, modality: str) -> Tuple[Tuple[int, ...], ...]:
         """Accept canonical single-token ``<|media_pad|>`` placeholders on tokenized image prompts."""
