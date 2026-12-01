@@ -54,7 +54,8 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.memory_buffer_utils import get_memory_buffers
 
-from . import m3_attn_lc8, m3_prequant
+from ...kernels.gemm import m3_prequant
+from . import m3_attn_lc8
 
 # One sparse block is exactly one KV page.
 SPARSE_BLOCK_SIZE = 128  # capacity: fixed: the MSA block size of the checkpoint

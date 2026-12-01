@@ -245,23 +245,17 @@ from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
+from ..kernels.spec import m3_fc_wait
+from ..kernels.spec import m3_spec_tail_sm107 as m3_spec_tail
+from ..ops.attention.m3_draft_attention_sm107 import m3_draft_attention
 from . import weights as _weights
 from .ops import m3_draft_step as m3_draft_step_kernel
-from .ops import (
-    m3_drafter_attn,
-    m3_fc_wait,
-    m3_fold_tail,
-    m3_mc_allreduce,
-    m3_prequant,
-    m3_report,
-    m3_spec_tail,
-)
+from .ops import m3_drafter_attn, m3_fold_tail, m3_mc_allreduce, m3_prequant, m3_report
 from .ops import m3_fullctx_decode as m3_fullctx_decode_kernel
 from .ops import m3_index_score as _index_score_kernel
 from .ops import m3_sampled_accept as m3_sampled_accept_kernel
 from .ops import m3_shard_accept as m3_shard_accept_kernel
 from .ops import triton_sparse_decode as _sparse_decode_kernel
-from .ops.attention.m3_draft_attention import m3_draft_attention
 from .ops.attention.m3_fullctx_decode import m3_fullctx_decode
 from .ops.attention.m3_index_score import m3_index_score
 from .ops.attention.m3_msa_attention import m3_msa_attention

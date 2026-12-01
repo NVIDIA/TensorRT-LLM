@@ -161,6 +161,8 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 
 from .. import cute_aot, m31_capture_fork, runtime_hooks_compat
 from ..kernels import m3_spec_tail
+from ..kernels.gemm import m3_prequant
+from ..kernels.spec import m3_fc_wait
 from ..msa import engine as _msa_engine
 from ..ops import gqamix_sparse_decode as _gqamix_kernel
 from ..ops import m3_fsel_topk as _fsel
@@ -186,14 +188,7 @@ from ..ops.spec.m31_chunk_norm import m3_chunk_norm
 from . import dspark as _dspark
 from . import weights as _weights
 from .kernels import m3_draft_step as m3_draft_step_kernel
-from .kernels import (
-    m3_drafter_attn,
-    m3_fc_wait,
-    m3_fold_tail,
-    m3_mc_allreduce,
-    m3_prequant,
-    m3_report,
-)
+from .kernels import m3_drafter_attn, m3_fold_tail, m3_mc_allreduce, m3_report
 from .kernels import m3_fullctx_decode as m3_fullctx_decode_kernel
 from .kernels import m3_index_score as _index_score_kernel
 from .kernels import m3_sampled_accept as m3_sampled_accept_kernel

@@ -179,8 +179,11 @@ from ..kernels import m3_index_score_t2sc as _index_score_t2sc_kernel
 from ..kernels import m3_nnt_fold, m3_spec_tail
 from ..kernels import m3_select_long_dsl as _select_long_dsl_kernel
 from ..kernels import msa_kv_update as _msa_kv_update_kernel
+from ..kernels.gemm import m3_prequant
+from ..kernels.gemm import m31_target_head as m3_target_head_kernel
 from ..kernels.m3ll import die_local as _die_local
 from ..kernels.m3ll import tp4_moe_engine as _wc_moe_engine
+from ..kernels.moe.m3_moe_finalize import m3_moe_finalize
 from ..msa import engine as _msa_engine
 from ..ops import gqamix_sparse_decode as _gqamix_kernel
 from ..ops import gumbel_draft as _gumbel
@@ -204,6 +207,8 @@ from ..ops.embedding.m31_embedding import m3_embedding
 from ..ops.gemm.m3_draft_lowm import ROWS as DRAFT_LOWM_TACTIC_ROWS
 from ..ops.gemm.m3_draft_lowm import m3_draft_lowm
 from ..ops.gemm.m3_fp32_linear import m3_fp32_linear
+from ..ops.gemm.m3_mxfp8_pinned_gemm import m3_mxfp8_pinned_gemm
+from ..ops.gemm.m3_mxfp8_pinned_quantize import m3_mxfp8_pinned_quantize
 from ..ops.gemm.m3_target_head import MAX_ROWS as TARGET_HEAD_KERNEL_MAX_ROWS
 from ..ops.gemm.m3_target_head import m3_target_head
 from ..ops.gemm.m31_bf16_linear import m3_bf16_linear
@@ -226,14 +231,13 @@ from . import weights as _weights
 from .gen_glue import glue_disabled
 from .gen_glue import log_engagement as _gen_glue_log
 from .kernels import lc2_mixed as _lc2_mixed
-from .kernels import m3_attn_lc, m3_mc_allreduce, m3_prequant, m3_report
+from .kernels import m3_attn_lc, m3_mc_allreduce, m3_report
 from .kernels import m3_draft_lowm as _draft_lowm_kernel
 from .kernels import m3_draft_step as m3_draft_step_kernel
 from .kernels import m3_drafter_attn as _drafter_attn_kernel
 from .kernels import m3_fullctx_decode as _fullctx_decode_kernel
 from .kernels import m3_sampled_accept as m3_sampled_accept_kernel
 from .kernels import m3_shard_accept as m3_shard_accept_kernel
-from .kernels import m3_target_head as m3_target_head_kernel
 from .kernels import m3_tokmap_guard as _tokmap_guard
 from .kernels import m31_route_ids16 as _route_ids16_kernel
 from .kernels import triton_sparse_decode as _sparse_decode_kernel
@@ -241,7 +245,6 @@ from .kernels.long_select import long_select_blocks
 from .kernels.m3_moe.op import INTER as _MOE_INTER
 from .kernels.m3_moe.op import M3MoeState, ar_push_desc, shared_ctas_for
 from .kernels.m3_moe.op16 import M3Moe16State
-from .kernels.m3_moe_finalize import m3_moe_finalize
 from .kernels.m3_nvfp4_index_decode import Nvfp4IndexDecodeScorer
 from .kernels.mx_gemv import op as mx_gemv
 from .kernels.triton_sparse_decode import MERGE_MXFP8, MERGE_MXFP8_MIN_TOKENS
@@ -269,8 +272,6 @@ from .ops.gemm.m3_mx_gemv import (
 )
 from .ops.gemm.m3_mx_gemv_bf16 import m3_mx_gemv_bf16
 from .ops.gemm.m3_mxfp8_cublaslt import m3_mxfp8_cublaslt
-from .ops.gemm.m3_mxfp8_pinned_gemm import m3_mxfp8_pinned_gemm
-from .ops.gemm.m3_mxfp8_pinned_quantize import m3_mxfp8_pinned_quantize
 from .ops.moe import m31_s1b_fold
 from .ops.moe.m3_moe_tactic_pin import run_pinned as _run_pinned_moe
 from .ops.norm.m3_embedding_firstnorm import DecodeEmbedding, m3_embedding_firstnorm

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test for the m3_router_gemv entry of the MiniMax-M3 tp8 target."""
+"""GPU test for the m3_router_gemv entry (ops/moe/m3_router_gemv_sm103.py) of the MiniMax-M3 tp8 target."""
 
 import pytest
 import torch

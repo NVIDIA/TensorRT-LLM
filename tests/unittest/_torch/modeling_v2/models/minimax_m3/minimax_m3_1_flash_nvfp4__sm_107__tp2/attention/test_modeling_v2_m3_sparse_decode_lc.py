@@ -504,9 +504,9 @@ def test_n1_pdl_stress_and_graph_replay() -> None:
 
 
 def _kernels():
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.gemm import m3_prequant
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp2.kernels import (  # noqa: E501
         m3_attn_lc,
-        m3_prequant,
         m3_report,
         triton_sparse_decode,
     )

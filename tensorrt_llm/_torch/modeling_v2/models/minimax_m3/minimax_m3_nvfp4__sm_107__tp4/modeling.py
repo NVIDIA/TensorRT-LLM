@@ -228,6 +228,9 @@ from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
+from ..kernels.gemm import m3_target_head_sm107 as m3_target_head_kernel
+from ..ops.attention.m3_dense_qk_norm_rope_fp8 import m3_dense_qk_norm_rope_fp8
+from ..ops.gemm.m3_mxfp8_pinned_quantize import m3_mxfp8_pinned_quantize
 from . import weights as _weights
 from .ops import m3_attn_lc, m3_fold_tail, m3_mc_allreduce, m3_prequant, m3_report, m3_spec_tail
 from .ops import m3_draft_lowm as _draft_lowm_kernel
@@ -239,9 +242,7 @@ from .ops import m3_index_score_t2sc as _index_score_t2sc_kernel
 from .ops import m3_sampled_accept as m3_sampled_accept_kernel
 from .ops import m3_select_long_dsl as _select_long_dsl_kernel
 from .ops import m3_shard_accept as m3_shard_accept_kernel
-from .ops import m3_target_head as m3_target_head_kernel
 from .ops import m3_tokmap_guard as _tokmap_guard
-from .ops.attention.m3_dense_qk_norm_rope_fp8 import m3_dense_qk_norm_rope_fp8
 from .ops.attention.m3_draft_attention import m3_draft_attention
 from .ops.attention.m3_fullctx_decode import m3_fullctx_decode
 from .ops.attention.m3_index_score import SPLIT_K as INDEX_SCORE_SPLIT_K
@@ -268,7 +269,6 @@ from .ops.gemm.m3_mx_gemv import (
 )
 from .ops.gemm.m3_mx_gemv_bf16 import m3_mx_gemv_bf16
 from .ops.gemm.m3_mxfp8_pinned_gemm import m3_mxfp8_pinned_gemm
-from .ops.gemm.m3_mxfp8_pinned_quantize import m3_mxfp8_pinned_quantize
 from .ops.long_select import long_select_blocks
 from .ops.moe.m3_moe16_engine import M3Moe16State, m3_moe16_engine
 from .ops.moe.m3_moe_engine import M3MoeState, ar_push_desc, m3_moe_engine

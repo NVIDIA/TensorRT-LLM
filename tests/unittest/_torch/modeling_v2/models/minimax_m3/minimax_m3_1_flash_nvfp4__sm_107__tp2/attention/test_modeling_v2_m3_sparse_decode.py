@@ -21,9 +21,9 @@ import torch
 from tensorrt_llm._torch.modeling_v2._native import NoTarget
 
 try:
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.gemm import m3_prequant
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp2.kernels import (  # noqa: E501
         m3_attn_lc,
-        m3_prequant,
         m3_report,
     )
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp2.kernels import (  # noqa: E501

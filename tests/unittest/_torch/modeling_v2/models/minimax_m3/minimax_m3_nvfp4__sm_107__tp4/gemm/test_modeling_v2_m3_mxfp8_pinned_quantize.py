@@ -13,7 +13,7 @@ from tensorrt_llm._torch.custom_ops.torch_custom_ops import MXFP8QuantizeRunner
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4 import (  # noqa: E501
     modeling,
 )
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.ops.gemm.m3_mxfp8_pinned_quantize import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.gemm.m3_mxfp8_pinned_quantize import (
     m3_mxfp8_pinned_quantize as op,
 )
 

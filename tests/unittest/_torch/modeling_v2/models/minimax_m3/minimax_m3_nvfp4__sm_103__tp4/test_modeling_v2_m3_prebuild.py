@@ -14,11 +14,11 @@ import pytest
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers the trtllm ops
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.attention import (
+    m3_index_score_sm103 as index_score_kernel,
+)
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp4 import (  # noqa: E501
     modeling,
-)
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp4.ops import (  # noqa: E501
-    m3_index_score as index_score_kernel,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp4.ops.attention.m3_index_score import (  # noqa: E501
     m3_index_score,

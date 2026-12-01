@@ -13,7 +13,7 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.embedding.decode_embe
     embedding_firstnorm_reference as _embedding_reference,
 )
 
-from ..embedding_firstnorm.op import DecodeEmbedding, m3_embed_norm
+from ....kernels.embedding_firstnorm.op_sm107 import DecodeEmbedding, m3_embed_norm
 
 __all__ = ["DecodeEmbedding", "m3_embedding_firstnorm"]
 

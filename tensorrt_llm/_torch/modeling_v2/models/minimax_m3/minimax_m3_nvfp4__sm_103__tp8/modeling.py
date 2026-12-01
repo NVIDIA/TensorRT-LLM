@@ -143,17 +143,35 @@ from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
+from ..kernels.attention import m3_index_score_sm103 as _index_score_kernel
+from ..kernels.attention import msa_kv_update_sm103 as _msa_kv_update_kernel
+from ..kernels.attention.long_select_sm103 import long_select_blocks
+from ..kernels.gemm import m3_prequant
+from ..kernels.moe.m3_router_gemv_sm103 import m3_router_gemv as _router_gemv
+from ..kernels.moe.m3_router_gemv_sm103 import m3_router_gemv_fp4 as _router_gemv_fp4
+from ..kernels.moe.m3_router_gemv_sm103 import m3_router_tc as _router_tc
+from ..kernels.spec import m3_spec_tail_sm103 as m3_spec_tail
+from ..ops.attention.m3_draft_attention_sm103 import m3_draft_attention
+from ..ops.attention.m3_fp8_indexer_qk_norm_rope_sm103 import m3_fp8_indexer_qk_norm_rope
+from ..ops.attention.m3_qkv_insert_sm103 import m3_qkv_insert
+from ..ops.attention.m3_select_blocks_sm103 import m3_select_blocks
+from ..ops.attention.m3_select_long_sm103 import MAX_BLOCKS as SELECT_LONG_MAX_BLOCKS
+from ..ops.attention.m3_select_long_sm103 import m3_select_long
+from ..ops.embedding.m3_embedding_sm103 import m3_embedding
+from ..ops.gemm.m3_fp32_linear_sm103 import m3_fp32_linear
+from ..ops.moe.m3_router_gemv_fp4_sm103 import m3_router_gemv_fp4
+from ..ops.moe.m3_router_gemv_sm103 import m3_router_gemv
+from ..ops.moe.m3_router_tc_sm103 import m3_router_tc
+from ..ops.norm.m3_embedding_firstnorm_sm103 import DecodeEmbedding, m3_embedding_firstnorm
+from ..ops.spec.m3_draft_input_sm103 import m3_draft_input
+from ..ops.spec.m3_force_vec_sm103 import m3_force_vec
 from . import weights as _weights
 from .ops import m3_draft_step as m3_draft_step_kernel
 from .ops import m3_fused_score_select as _fused_score_select_kernel
-from .ops import m3_index_score as _index_score_kernel
-from .ops import m3_mc_allreduce, m3_prequant, m3_spec_tail
+from .ops import m3_mc_allreduce
 from .ops import m3_sampled_accept as m3_sampled_accept_kernel
 from .ops import m3_shard_accept as m3_shard_accept_kernel
-from .ops import msa_kv_update as _msa_kv_update_kernel
 from .ops.activation.m3_silu_and_mul import m3_silu_and_mul
-from .ops.attention.m3_draft_attention import m3_draft_attention
-from .ops.attention.m3_fp8_indexer_qk_norm_rope import m3_fp8_indexer_qk_norm_rope
 from .ops.attention.m3_fused_score_select import (
     MAX_REQUESTS as FUSED_SCORE_SELECT_KERNEL_MAX_REQUESTS,
 )
@@ -163,38 +181,22 @@ from .ops.attention.m3_index_score import m3_index_score
 from .ops.attention.m3_msa_attention import m3_msa_attention
 from .ops.attention.m3_producer import m3_producer
 from .ops.attention.m3_qk_norm_rope_fp8 import m3_qk_norm_rope_fp8
-from .ops.attention.m3_qkv_insert import m3_qkv_insert
-from .ops.attention.m3_select_blocks import m3_select_blocks
-from .ops.attention.m3_select_long import MAX_BLOCKS as SELECT_LONG_MAX_BLOCKS
-from .ops.attention.m3_select_long import m3_select_long
 from .ops.attention.m3_sparse_decode import m3_sparse_decode
 from .ops.attention.m3_sparse_decode_lc8 import m3_sparse_decode_lc8
 from .ops.comm.m3_allreduce import m3_allreduce
 from .ops.comm.m3_mc_allreduce_norm import m3_mc_allreduce_norm
 from .ops.comm.m3_mc_finalize_allreduce_norm import m3_mc_finalize_allreduce_norm
-from .ops.embedding.m3_embedding import m3_embedding
 from .ops.gemm.m3_bf16_linear import m3_bf16_linear
 from .ops.gemm.m3_draft_lowm import TACTICS as DRAFT_LOWM_TACTICS
 from .ops.gemm.m3_draft_lowm import m3_draft_lowm, tactic_for
-from .ops.gemm.m3_fp32_linear import m3_fp32_linear
 from .ops.gemm.m3_mx_gemv import DENSE_DOWN, DENSE_GATE_UP, O_PROJ, QKV, QKV_SPARSE, m3_mx_gemv
 from .ops.gemm.m3_mx_gemv_bf16 import m3_mx_gemv_bf16
 from .ops.gemm.m3_mxfp8_gemm import m3_mxfp8_gemm
 from .ops.gemm.m3_mxfp8_linear import m3_mxfp8_linear
-from .ops.long_select import long_select_blocks
-from .ops.m3_router_gemv import m3_router_gemv as _router_gemv
-from .ops.m3_router_gemv import m3_router_gemv_fp4 as _router_gemv_fp4
-from .ops.m3_router_gemv import m3_router_tc as _router_tc
 from .ops.moe.m3_moe_engine import M3MoeState, ar_push_desc, m3_moe_engine
-from .ops.moe.m3_router_gemv import m3_router_gemv
-from .ops.moe.m3_router_gemv_fp4 import m3_router_gemv_fp4
-from .ops.moe.m3_router_tc import m3_router_tc
 from .ops.mx_gemv import op as mx_gemv
-from .ops.norm.m3_embedding_firstnorm import DecodeEmbedding, m3_embedding_firstnorm
-from .ops.spec.m3_draft_input import m3_draft_input
 from .ops.spec.m3_draft_step import MAX_TOKENS as DRAFT_STEP_KERNEL_MAX_TOKENS
 from .ops.spec.m3_draft_step import m3_draft_step
-from .ops.spec.m3_force_vec import m3_force_vec
 from .ops.spec.m3_shard_accept import m3_shard_accept
 
 _SM = (10, 3)

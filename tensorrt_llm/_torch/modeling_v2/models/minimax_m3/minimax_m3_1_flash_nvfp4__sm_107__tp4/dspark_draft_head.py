@@ -231,7 +231,7 @@ def _cute_dsl_quantizer() -> Callable[[torch.Tensor], Tuple[torch.Tensor, torch.
     128x4-swizzled scales equal ``torch.ops.trtllm.mxfp8_quantize(x, True)``'s)."""
     from tensorrt_llm._torch.custom_ops.torch_custom_ops import MXFP8QuantizeRunner
 
-    from .ops.gemm.m3_mxfp8_pinned_quantize import m3_mxfp8_pinned_quantize
+    from ..ops.gemm.m3_mxfp8_pinned_quantize import m3_mxfp8_pinned_quantize
 
     tactic = MXFP8QuantizeRunner.CUTE_DSL
     return lambda x: m3_mxfp8_pinned_quantize(x, tactic)

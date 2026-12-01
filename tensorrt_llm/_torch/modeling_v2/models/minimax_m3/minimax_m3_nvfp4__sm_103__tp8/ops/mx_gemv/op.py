@@ -166,7 +166,7 @@ def _resolve(
     while ring > 2 and _smem_bytes(ring, tiles, split, mma_n) > _SMEM_LIMIT:
         ring -= 1
     if a_tmem:
-        from .m3_mx_gemv_kernel import tmem_cols
+        from ....kernels.gemm.m3_mx_gemv_kernel_sm103 import tmem_cols
 
         if tmem_cols(ring, nacc, True, tiles, mma_n) > 512:
             a_tmem = False
@@ -205,7 +205,7 @@ def _compile(key: tuple, args: tuple, m: int, runtime_ar: tuple, stream, extra: 
     """cute.compile the kernel of ``key`` (see ``_resolve``) on these argument views; cached."""
     import cutlass.cute as cute
 
-    from . import m3_mx_gemv_kernel as kernel
+    from ....kernels.gemm import m3_mx_gemv_kernel_sm103 as kernel
 
     (
         n,

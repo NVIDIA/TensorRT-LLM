@@ -700,9 +700,7 @@ def test_two_launches_per_domain_are_the_one_launch_pass(cell) -> None:
     """A pass split into two launches (tiles [0, split) and [split, n), one per locality domain stream, the exchange
     and bookkeeping by the last of both launches' CTAs) writes exactly what the one-launch pass writes: tokens,
     winning keys, draft columns, next positions, KV and sequence lengths, and re-arms the counters and keys."""
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops.m3_locality import (  # noqa: E501
-        LocalityMap,
-    )
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.gemm.m3_locality import LocalityMap
 
     one = _case(cell.spec, seed_of(cell.why))
     two = _case(cell.spec, seed_of(cell.why))
@@ -758,9 +756,7 @@ def test_equal_chunk_split_is_the_whole_tile_pass(cell, launches) -> None:
     bnd: the same tokens, winning global ids, draft columns, positions and lengths as whole tiles per CTA (the logits
     differ at most by the order of fp32 additions: their BF16 keys by at most one ulp), and bnd / bnd_cnt are left
     zero for the next call, over one launch and over the two per-domain launches."""
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops.m3_locality import (  # noqa: E501
-        LocalityMap,
-    )
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.gemm.m3_locality import LocalityMap
 
     whole = _case(cell.spec, seed_of(cell.why))
     eq = _case(cell.spec, seed_of(cell.why))

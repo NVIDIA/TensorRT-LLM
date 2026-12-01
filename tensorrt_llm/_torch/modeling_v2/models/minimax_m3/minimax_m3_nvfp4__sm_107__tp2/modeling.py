@@ -251,22 +251,17 @@ from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
+from ..kernels.moe.m3_moe_finalize import m3_moe_finalize
+from ..kernels.spec import m3_spec_tail_sm107 as m3_spec_tail
+from ..ops.attention.m3_draft_attention_sm107 import m3_draft_attention
 from . import weights as _weights
 from .ops import m3_draft_step as m3_draft_step_kernel
-from .ops import (
-    m3_drafter_attn,
-    m3_fold_tail,
-    m3_mc_allreduce,
-    m3_prequant,
-    m3_report,
-    m3_spec_tail,
-)
+from .ops import m3_drafter_attn, m3_fold_tail, m3_mc_allreduce, m3_prequant, m3_report
 from .ops import m3_fullctx_decode as m3_fullctx_decode_kernel
 from .ops import m3_index_score as _index_score_kernel
 from .ops import m3_sampled_accept as m3_sampled_accept_kernel
 from .ops import m3_shard_accept as m3_shard_accept_kernel
 from .ops import triton_sparse_decode as _sparse_decode_kernel
-from .ops.attention.m3_draft_attention import m3_draft_attention
 from .ops.attention.m3_fullctx_decode import m3_fullctx_decode
 from .ops.attention.m3_index_score import m3_index_score
 from .ops.attention.m3_msa_attention import m3_msa_attention
@@ -294,7 +289,6 @@ from .ops.gemm.m3_mx_gemv import (
 from .ops.gemm.m3_mx_gemv_bf16 import m3_mx_gemv_bf16
 from .ops.gemm.m3_ugpu_head import m3_ugpu_head
 from .ops.long_select import long_select_blocks
-from .ops.m3_moe_finalize import m3_moe_finalize
 from .ops.moe.m3_moe_engine import M3MoeState, ar_push_desc, m3_moe_engine
 from .ops.mx_gemv import op as mx_gemv
 from .ops.norm.m3_embedding_firstnorm import DecodeEmbedding, m3_embedding_firstnorm
