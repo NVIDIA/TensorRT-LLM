@@ -175,6 +175,25 @@ class DecisionContracts:
         check_openai_sdk(server)
         check_typesafe_sdk(server)
 
+    def test_wide_openai_choice(self, server):
+        values = [str(i) for i in range(255)]
+        response = server.read(
+            "decisions",
+            {
+                "input": "The record says 42.",
+                "questions": [
+                    {
+                        "type": "choice",
+                        "instructions": "Which number is in the record?",
+                        "choices": [{"value": value} for value in values],
+                    }
+                ],
+            },
+        )
+        answer = response["answers"][0]
+        assert [p["value"] for p in answer["probabilities"]] == values
+        check_distribution([p["probability"] for p in answer["probabilities"]])
+
 
 class TestQwenDecisions(DecisionContracts):
     checkpoint = "Qwen/Qwen3.5-35B-A3B"
@@ -255,25 +274,6 @@ class TestPplxDecisions(DecisionContracts):
         assert choice["name"] == "action" and choice["choice"] == "refund"
         check_distribution([row["probability"] for row in choice["probabilities"]])
         assert raw["usage"]["output_tokens"] == 0
-
-    def test_wide_openai_choice(self, server):
-        values = [str(i) for i in range(255)]
-        response = server.read(
-            "decisions",
-            {
-                "input": "The record says 42.",
-                "questions": [
-                    {
-                        "type": "choice",
-                        "instructions": "Which number is in the record?",
-                        "choices": [{"value": value} for value in values],
-                    }
-                ],
-            },
-        )
-        answer = response["answers"][0]
-        assert [p["value"] for p in answer["probabilities"]] == values
-        check_distribution([p["probability"] for p in answer["probabilities"]])
 
     def test_published_text_readout(self, server):
         # SGLang's PPLX-Decider-v1.1-27B cookbook, section "Text Decisions" (GB300/BF16).

@@ -20,12 +20,16 @@ class _Model(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
-class _NoulCriteria(_Model):
+class _RequestModel(_Model):
+    model_config = ConfigDict(extra="ignore")
+
+
+class _NoulCriteria(_RequestModel):
     true: Text | None = None
     false: Text | None = None
 
 
-class _SystemQuestion(_Model):
+class _SystemQuestion(_RequestModel):
     instructions: Text | None = None
 
 
@@ -49,8 +53,7 @@ SystemQuestion = Annotated[
 ]
 
 
-class SystemOneRequest(_Model):
-    model_config = ConfigDict(extra="ignore")
+class SystemOneRequest(_RequestModel):
     model: str
     state: Text
     questions: dict[str, SystemQuestion] = Field(min_length=1)

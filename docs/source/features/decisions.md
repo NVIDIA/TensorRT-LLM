@@ -36,7 +36,7 @@ Read the winning label from `answers.event.choice` and its distribution from `an
 
 ## OpenAI Decisions
 
-`POST /v1/decisions` accepts 1–64 questions with text instructions. User messages can contain strings or `input_text` parts. Answers retain repeated or omitted names. Success and error responses carry a server-generated `x-request-id`. Each entry in `probabilities` includes the original string or boolean value for a choice, or the level index and label for a score. [OpenAI API reference for creating a decision](https://developers.openai.com/api/reference/resources/decisions/methods/create)
+`POST /v1/decisions` accepts 1–400 questions. Each question's `instructions` can be a string or a nonempty array of `input_text` parts. The shared `input` can be a string or an ordered array of user messages with text content. Answers retain repeated or omitted names. Success and error responses carry a server-generated `x-request-id`. Each entry in `probabilities` includes the original string or boolean value for a choice, or the level index and label for a score. [OpenAI API reference for creating a decision](https://developers.openai.com/api/reference/resources/decisions/methods/create)
 
 Replace `MODEL_ID` with the ID served by your instance. If you need to look it up, `GET /v1/models` returns it in `data[0].id`. An unknown ID returns HTTP 404.
 
@@ -56,6 +56,6 @@ The probability is in `answers[0].probability`. OpenAI Python SDK 3.26.0 and lat
 
 Qwen3.5-35B-A3B runs with `trtllm-serve serve MODEL`. The service reads the next-token logits for the specified answer labels. PPLX-Decider v1.1-27B runs on one GPU with `trtllm-serve embeddings MODEL`. Its trained prompt, ordered answer codes, last-position classification head and checkpoint temperature determine each distribution. Both services enforce the configured model context length. Each question is submitted as soon as its input is ready. The backend batches reads across requests, and the service returns answers in request order.
 
-System One accepts 1–255 choices. On Qwen, each answer label must encode as a distinct single token. OpenAI Decisions accepts 2–26 choices on Qwen and 2–255 on PPLX. The text profile excludes media, `box`, `input_json`, tool histories, per-question refusal and explicit cache controls.
+System One accepts 1–255 choices and OpenAI Decisions accepts 2–255. For generation models, each answer label must encode as a distinct single token at the answer position. The text profile excludes media, `box`, `input_json`, tool histories, per-question refusal and explicit cache controls. The optional cache key, options and input-text breakpoint can be omitted or set to JSON `null`.
 
 Usage sums the prompt and output tokens consumed by each question. PPLX reads consume zero output tokens. OpenAI `cached_tokens` sums generation executor hits, and `cache_write_tokens` is zero because the executor does not report prefix writes. For OpenAI choice and score answers, `confidence` is the winning candidate's probability. On a generation model, it is additionally weighted by the total vocabulary probability assigned to the candidates.
