@@ -1747,7 +1747,6 @@ class Qwen3VLModelBase(MultimodalModelMixin, PreTrainedModel):
         self._supports_flash_attn = True
         super().__init__(config)
         if not disable_fuse_rope:
-            self.uses_mrope_deltas = True
             self.init_mrope_embedding(model_config)
             rotary_dim = self.rotary_emb.rotary_cos_sin.shape[-1]
             # Zero-filled so that every rank and role starts from identical

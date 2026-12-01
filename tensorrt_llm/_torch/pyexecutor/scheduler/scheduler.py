@@ -1440,7 +1440,11 @@ class MultimodalEagerEncoderScheduler(MultimodalScheduler):
 
 
 def get_llm_scheduler(scheduler: RequestScheduler) -> RequestScheduler:
-    """Return the scheduler that owns LLM admission hooks and token limits."""
+    """Unwrap the LLM scheduler for concrete type checks and V2-only members.
+
+    Call RequestScheduler hooks on the configured scheduler. A multimodal
+    wrapper forwards those hooks and keeps its own encoder scheduling limits.
+    """
     while isinstance(scheduler, MultimodalScheduler):
         scheduler = scheduler.scheduler
     return scheduler

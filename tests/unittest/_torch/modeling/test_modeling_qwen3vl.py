@@ -596,12 +596,19 @@ def _mrope_engine_on_cpu(
     )
     monkeypatch.setattr(model_engine, "init_process_setup", lambda *args: None)
     monkeypatch.setattr(model_engine, "create_input_processor", lambda *args, **kwargs: None)
-    for stage in ("_compile_model", "_init_execution_services"):
-        monkeypatch.setattr(model_engine.ModelEngine, stage, lambda *args: None)
+    # Keep the engine-to-runner handoff while skipping the runner's CUDA allocations.
+    runner = MagicMock()
+    monkeypatch.setattr(
+        model_engine.ModelEngine,
+        "_initialize_runner",
+        lambda engine, _: engine._initialize_decoder_runner(runner),
+    )
     model = _cpu_mrope_model(monkeypatch, owner)
-    return model_engine.ModelEngine(
+    engine = model_engine.ModelEngine(
         model_path="dummy", llm_args=args, mapping=model.model_config.mapping, model=model
     )
+    assert runner.call_args.kwargs["mrope_deltas"] is engine.mrope_deltas is model._mrope_deltas
+    return engine
 
 
 @pytest.mark.cpu_only

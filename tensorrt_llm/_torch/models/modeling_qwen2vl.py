@@ -2802,7 +2802,6 @@ class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
         if model_config.attn_backend != 'TRTLLM':
             raise ValueError("Qwen2/2.5-VL only supports TRTLLM backend now")
         if not disable_fuse_rope:
-            self.uses_mrope_deltas = True
             self.init_mrope_embedding(model_config)
             rotary_dim = self.rotary_emb.rotary_cos_sin.shape[-1]
             self.register_buffer(

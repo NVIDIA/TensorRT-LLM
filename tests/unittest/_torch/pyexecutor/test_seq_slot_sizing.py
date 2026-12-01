@@ -52,8 +52,10 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from _torch.pyexecutor.engine_test_utils import DummyModel
 from test_common.interface_checks import verify_instance
 
+from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
 from tensorrt_llm._torch.pyexecutor import _util as util_module
 from tensorrt_llm._torch.pyexecutor import seq_slot_manager as seq_slot_manager_module
 from tensorrt_llm._torch.pyexecutor._util import (
@@ -245,15 +247,11 @@ def test_hybrid_gen_preemption_reserves_only_paused_seats(gen_engine: SimpleName
 def test_injected_model_and_drafter_cover_the_executor_slots(
     gen_engine: SimpleNamespace, target_uses_deltas: bool
 ) -> None:
-    class Model(torch.nn.Module):
-        uses_mrope_deltas = True
+    class Model(MultimodalModelMixin, DummyModel):
+        pass
 
-        def bind_mrope_deltas(self, deltas: torch.Tensor) -> None:
-            self.deltas = deltas
-
-    model = Model() if target_uses_deltas else torch.nn.Module()
-    model.model_config = SimpleNamespace(pretrained_config=SimpleNamespace())
-    draft_model = Model()
+    model = Model(torch.float16, rope_scaling={"type": "mrope"} if target_uses_deltas else None)
+    draft_model = Model(torch.float16, rope_scaling={"type": "mrope"})
     model.draft_model = draft_model
     ModelEngine._load_model(
         gen_engine,
@@ -270,16 +268,14 @@ def test_injected_model_and_drafter_cover_the_executor_slots(
         ModelEngine._init_seq_slots(gen_engine)
 
     cache = gen_engine.mrope_deltas
-    assert draft_model.deltas is cache
-    assert use_mrope(model) is target_uses_deltas
-    if isinstance(model, Model):
-        assert model.deltas is cache
-    else:
-        assert not hasattr(model, "deltas")
+    assert use_mrope(model) is model.uses_mrope_deltas is target_uses_deltas
+    assert draft_model.uses_mrope_deltas
     assert gen_engine.max_num_seq_slots == 19
-    assert cache.shape == (20,) and cache.dtype == torch.int32
-    cache[:-1].fill_(7)
-    assert cache[-1].item() == 0
+    if not target_uses_deltas:
+        assert cache is model._mrope_deltas is draft_model._mrope_deltas is None
+        return
+    assert model._mrope_deltas is draft_model._mrope_deltas is cache
+    assert cache is not None and cache.shape == (20,) and cache.dtype == torch.int32
 
 
 @pytest.mark.parametrize("max_beam_width", [1, 2, 4])
