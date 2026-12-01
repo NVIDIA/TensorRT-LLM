@@ -24,11 +24,11 @@ target_sources(th_common_visual_gen PRIVATE fp8AttentionOp.cpp
 # kernels, so it exists only in builds that include the sm_120 family
 # (contextFusedMultiHeadAttention/CMakeLists.txt sets the property). Without it
 # the binding registers its schemas and raises when called, instead of failing
-# to link.
+# to link. (A source-file property would not reach th_common_visual_gen, which
+# is created in thop/: source properties apply to targets of the directory that
+# sets them.)
 get_property(VG_FP8_FMHA_SM120 GLOBAL PROPERTY TLLM_VG_FP8_FMHA_SM120)
 if(VG_FP8_FMHA_SM120)
-  set_property(
-    SOURCE fp8AttentionOp.cpp
-    APPEND
-    PROPERTY COMPILE_DEFINITIONS TLLM_VG_FP8_FMHA_SM120=1)
+  target_compile_definitions(th_common_visual_gen
+                             PRIVATE TLLM_VG_FP8_FMHA_SM120=1)
 endif()
