@@ -49,8 +49,7 @@ argument that enables it, or not at all.
 ## Feature list
 
 Status: **in code** features exist in `_features.py`; **planned** ones are
-proposed and not implemented yet; **to verify** ones need a look at the targets
-before they are classified.
+proposed and not implemented yet.
 
 ### Basic features
 
