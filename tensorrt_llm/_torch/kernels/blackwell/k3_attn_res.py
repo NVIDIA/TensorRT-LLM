@@ -101,6 +101,19 @@ _USE_PDL = os.environ.get("TRTLLM_ENABLE_PDL", "1") == "1"
 #: The row limit: with more rows the grid has more CTAs, and a dependent GEMM resident beside it
 #: early takes SM slots its CTAs still need. The release point does not change any result.
 _EARLY_TRIGGER_MAX_M = 0
+#: Entry release row limit of the ``early_poll`` kernel (0: never; TRTLLM_K3_ATTN_RES_ENTRY_RELEASE_MAX_M):
+#: calls of at most that many rows release the dependent grid as soon as this grid is resident instead of
+#: after its last store, so the next kernel (the MoE front) streams its weights while this one polls the
+#: pushed all-reduce. The release point does not change any result, under two conditions on the graph:
+#:   * The dependents wait for this whole grid before they read its outputs, and before their wait they read
+#:     only what the list under _EARLY_TRIGGER_MAX_M names (weights and their scales, routing metadata, the
+#:     KDA state). The producer of the pushed all-reduce, the only upstream grid that may still run, triggers
+#:     after its own wait.
+#:   * The release now precedes this kernel's re-arm of the previous Lamport buffer and its advance of the
+#:     workspace's rotation state, so a dependent must not read that state before its own wait on this grid.
+#:     Today a push producer, which waits first, sits between this kernel and every other reader of the state
+#:     (the next early-poll mix or a finish kernel).
+_ENTRY_RELEASE_MAX_M = int(os.environ.get("TRTLLM_K3_ATTN_RES_ENTRY_RELEASE_MAX_M", "0"))
 
 _THREADS = 256
 _WARPS = _THREADS // 32
@@ -1110,6 +1123,7 @@ class K3AttnResFastKernel:
         early_poll: bool = False,
         mailbox: bool = False,
         early_trigger: bool = False,
+        entry_release: bool = False,
     ):
         if not MIN_CANDIDATES <= num_candidates <= MAX_CANDIDATES:
             raise ValueError(f"num_candidates={num_candidates} not in [2, 12]")
@@ -1148,6 +1162,8 @@ class K3AttnResFastKernel:
         self.early_poll = early_poll and use_pdl
         # Release the dependent grid right after the wait (early trigger, _EARLY_TRIGGER_MAX_M).
         self.early_trigger = early_trigger and use_pdl
+        # Release the dependent grid at entry (with early_poll only, _ENTRY_RELEASE_MAX_M).
+        self.entry_release = entry_release and self.early_poll
         self.n = num_candidates
         self.k = num_candidates - 1
         self.c = cluster
@@ -1256,6 +1272,9 @@ class K3AttnResFastKernel:
         outsq_smem = storage.outsq.data_ptr().toint()
         mbar_smem = storage.mbar.data_ptr().toint()
 
+        if cutlass.const_expr(self.entry_release):
+            # The dependents read only weights before their own wait on this grid.
+            _griddepcontrol_launch_dependents()
         token = bidx // c
         rank = bidx - token * c
         if cutlass.const_expr(self.finish_two_shot):
@@ -1540,7 +1559,7 @@ class K3AttnResFastKernel:
         if cutlass.const_expr(self.early_poll):
             # Every store of this grid follows the wait: its output buffers may reuse memory that
             # the producer, or a grid between it and this one, still reads. The dependents are
-            # released after the stores (below).
+            # released after the stores (below) unless they were released at entry.
             _griddepcontrol_wait()
             _stg_v4_if(valid, upd_addr + row + col, upd_words)
         _stg_v4_if(valid, out_addr + row + col, words)
@@ -1560,8 +1579,11 @@ class K3AttnResFastKernel:
                     0,
                 )
 
-        # Release at the end unless released after the wait (early_trigger, not with early_poll).
-        if cutlass.const_expr(self.use_pdl and (self.early_poll or not self.early_trigger)):
+        # Release at the end unless released at entry (entry_release) or after the wait (early_trigger, not
+        # with early_poll).
+        if cutlass.const_expr(
+            self.use_pdl and not self.entry_release and (self.early_poll or not self.early_trigger)
+        ):
             _bar_sync(4, self.threads)
             _griddepcontrol_launch_dependents()
 
@@ -1643,6 +1665,7 @@ def _compiled(
     early_poll: bool = False,
     mailbox: bool = False,
     early_trigger: bool = False,
+    entry_release: bool = False,
 ):
     if exact:
         kernel = K3AttnResKernel(num_candidates, add_mode, use_pdl, cluster, early_trigger)
@@ -1660,6 +1683,7 @@ def _compiled(
             early_poll,
             mailbox,
             early_trigger,
+            entry_release,
         )
     addr = Int64(1 << 20)
     return cute.compile(
@@ -1780,7 +1804,8 @@ def run_k3_attn_res(
             atomic: every producer CTA that pushed those slots has read the state) and computes
             the mix and the norm; then it waits for the previous grid, stores its outputs (which
             may reuse memory that grids still running read) and the last CTA advances the state;
-            it releases its dependents after its stores.
+            it releases its dependents after its stores, or at entry for calls of up to
+            ``_ENTRY_RELEASE_MAX_M`` rows.
             This is the post-projection half of a collective "sandwich" as two PDL grids: the
             producer (the push GEMM) releases this grid after its own wait, every rank's slots
             are polled while the producer runs, and the kernel boundary leaves the critical path.
@@ -1843,6 +1868,7 @@ def run_k3_attn_res(
         early_poll and use_pdl,
         mailbox,
         use_pdl and layer.shape[0] <= _EARLY_TRIGGER_MAX_M,
+        early_poll and use_pdl and layer.shape[0] <= _ENTRY_RELEASE_MAX_M,
     )
     if lamport:
         add_addr, add2_addr = lamport_addend
