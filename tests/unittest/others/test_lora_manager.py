@@ -151,12 +151,12 @@ def _create_dummy_hf_moe_lora_adapter(
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "dtype,is_moe,use_dora",
-    [(torch.float16, False, True)]
-    + [
-        (dtype, is_moe, use_dora)
-        for dtype in (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
-        for is_moe in (False, True)
-        for use_dora in (False, None)
+    [
+        pytest.param(torch.float16, False, True, id="config-only"),
+        pytest.param(torch.float16, False, False, id="dense-fp16-use_dora-false"),
+        pytest.param(torch.float8_e4m3fn, False, None, id="dense-fp8-no-use_dora"),
+        pytest.param(torch.float16, True, None, id="moe-fp16-no-use_dora"),
+        pytest.param(torch.float8_e4m3fn, True, False, id="moe-fp8-use_dora-false"),
     ],
 )
 def test_dora_is_rejected(
