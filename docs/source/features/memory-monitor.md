@@ -76,9 +76,9 @@ which memory ran out -- CUDA's generic `out of memory`, NCCL's
 `unhandled cuda error`, the KV cache manager's `CuOOMError` -- counts as one
 only when the device is nearly full.
 
-In the default mode a captured OOM report has the component rows, but no breakdown by startup step
-and no comparison with warmup: both need startup to be recorded, which only
-the full mode does. With `TLLM_MEM_MONITOR=1` each worker process also
+In the default `oom` mode, a captured OOM report shows GPU memory usage by
+component. Full mode also records startup, so it can break down usage by
+startup step and compare it with warmup. With `TLLM_MEM_MONITOR=1` each worker process also
 reports:
 
 * once startup has finished, including warmup and CUDA graph capture;
@@ -126,8 +126,9 @@ then only logged. Use a directory of your own, for example
 
 ### Hooks installed by the monitor
 
-The default `oom` mode attaches only the PyTorch OOM observer when snapshots are enabled. In full mode, arming
-the monitor installs three hooks:
+When snapshots are enabled in the default `oom` mode, the PyTorch OOM observer
+is the only hook the monitor attaches. In full mode, arming the monitor
+installs three hooks:
 
 * a `threading.excepthook` that reports a thread dying of an out-of-memory
   error and then calls the previously installed hook;
@@ -398,9 +399,10 @@ data unavailable. It does not substitute later component readings.
 
 ## Cost
 
-In the default `oom` mode the allocator observer runs only when a PyTorch allocation fails. When startup completes, the process's memory pools are classified
-once, which walks the Python heap (about 100 ms per million objects), so
-that a later report does not have to. With `TLLM_MEM_MONITOR=1`, allocation
+In the default `oom` mode, only a failed PyTorch allocation triggers the OOM
+observer. At the end of startup, the monitor classifies the process's memory
+pools once. This walks the Python heap (about 100 ms per million objects)
+so later reports can reuse the classification. With `TLLM_MEM_MONITOR=1`, allocation
 history is recorded during startup only. Neither mode adds work to the
 executor loop. Building one report took 10 to 32 ms on H100 serving
 Llama-3.1-8B at TP=2; `LLM.get_memory_report()` in full mode took 113 to
