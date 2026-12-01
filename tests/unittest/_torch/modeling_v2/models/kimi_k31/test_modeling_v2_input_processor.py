@@ -405,3 +405,33 @@ def test_tokenized_media_pad_fallback_and_error_paths():
     ]:
         with pytest.raises(ValueError, match=match):
             proc({"prompt_token_ids": tok.encode(bad_prompt, True), "multi_modal_data": mm}, None)
+
+
+def test_tokenized_media_pad_with_transformers_tokenizer_wrapper():
+    from tensorrt_llm.llmapi.tokenizer import TransformersTokenizer
+
+    proc, inner_tok = _fake_kimi_processor(K31InputProcessor, include_sep=True)
+    wrapped_tok = TransformersTokenizer(inner_tok)
+    proc._tokenizer = wrapped_tok
+    imgs = [Image.new("RGB", (28, 28)), Image.new("RGB", (56, 28))]
+    expected_ids, _ = proc(
+        {
+            "prompt": "<|kimi_image_placeholder|><|kimi_image_placeholder|>Done",
+            "multi_modal_data": {"image": imgs},
+        },
+        None,
+    )
+    for prompt in (
+        "<|media_pad|><|media_pad|>Done",
+        "<|kimi_image_placeholder|><|kimi_image_placeholder|>Done",
+    ):
+        ids, extra = proc(
+            {
+                "prompt_token_ids": wrapped_tok.encode(prompt, True),
+                "multi_modal_data": {"image": imgs},
+            },
+            None,
+        )
+        assert ids == expected_ids
+        assert extra is not None
+        assert tuple(extra["multimodal_data"]["image"]["image_grid_thw"].shape) == (2, 3)

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from typing import Any, ClassVar, Dict, List, Optional, Tuple, Union
 
 import torch
@@ -104,15 +105,17 @@ def _select_sentinel(
     except (AttributeError, TypeError):
         empty_ids = set()
     vocab: set[str] = set()
-    for tok in (tokenizer, inner):
+    for tok in (inner, tokenizer) if inner is not tokenizer else (tokenizer,):
         if callable(get_added := getattr(tok, "get_added_vocab", None)):
             try:
-                vocab.update((get_added() or {}).keys())
+                added = get_added()
             except (AttributeError, NotImplementedError):
-                pass
-        vocab.update(
-            t for t in (getattr(tok, "all_special_tokens", None) or ()) if isinstance(t, str)
-        )
+                added = None
+            if isinstance(added, Mapping):
+                vocab.update(k for k in added if isinstance(k, str))
+        raw_specials = getattr(tok, "all_special_tokens", None)
+        if isinstance(raw_specials, Iterable) and not isinstance(raw_specials, (str, bytes)):
+            vocab.update(t for t in raw_specials if isinstance(t, str))
 
     ordered = [t for t in _PREFERRED_SENTINEL_TOKENS if t in vocab] + sorted(
         vocab - set(_PREFERRED_SENTINEL_TOKENS)
