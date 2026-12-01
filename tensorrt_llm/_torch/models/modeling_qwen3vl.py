@@ -44,7 +44,6 @@ from ...inputs.multimodal import (
     MultimodalItemMetadata,
     MultimodalItemPartition,
     MultimodalParams,
-    _find_mm_item_spans,
 )
 from ...logger import logger
 from ..attention.backends import AttentionMetadata
@@ -505,8 +504,8 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
                 ],
             )
 
-        spans = _find_mm_item_spans(
-            prompt_token_ids, item_metadata.item_refs, item_metadata, processor=self
+        spans = self.find_mm_item_positions(
+            prompt_token_ids, item_metadata.item_refs, item_metadata
         )
         if spans is None:
             raise ValueError("Encoder prompt embedding slots do not match embedding lengths")

@@ -42,11 +42,16 @@ import numpy as np
 import requests
 import soundfile
 import torch
-from blake3 import blake3
 from packaging.version import Version
 from PIL import Image
 
-from tensorrt_llm.inputs.multimodal_data import AudioData, MediaModality, VideoData, _DecodedMedia
+from tensorrt_llm.inputs.multimodal_data import (
+    AudioData,
+    MediaModality,
+    MultimodalHasher,
+    VideoData,
+    _DecodedMedia,
+)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.metrics.perf_utils import (
     _record_input_processing,
@@ -1801,7 +1806,7 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
         # is unlinked on context exit; the inode survives until cv2 closes
         # its own fd (Linux semantics), so the decode inside the `with`
         # block reads safely.
-        raw_bytes_hash = blake3(data).hexdigest()
+        raw_bytes_hash = MultimodalHasher.source_digest(data).hex()
         cv2_backend = _select_cv2_stream_buffered_backend()
         if cv2_backend is not None:
             return _load_video_by_cv2(
@@ -1841,7 +1846,7 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
 class _InputMediaIO(BaseMediaIO[_DecodedMedia]):
     """Decode a request item and retain the bytes' identity on the same worker."""
 
-    _decoder_type: ClassVar[type[ImageMediaIO | AudioMediaIO]]
+    _decoder_type: ClassVar[type[ImageMediaIO | AudioMediaIO | VideoMediaIO]]
 
     def __init__(self, **kwargs) -> None:
         self.decoder = self._decoder_type(**kwargs)
@@ -1866,6 +1871,21 @@ class _InputImageMediaIO(_InputMediaIO):
     _data_uri_mime_prefix = ImageMediaIO._data_uri_mime_prefix
 
 
+class _InputVideoMediaIO(_InputMediaIO):
+    _decoder_type = VideoMediaIO
+    _modality = VideoMediaIO._modality
+    _data_uri_mime_prefix = VideoMediaIO._data_uri_mime_prefix
+    merge_kwargs = VideoMediaIO.merge_kwargs
+
+    def load_bytes(self, data: bytes) -> _DecodedMedia:
+        video = self.decoder.load_bytes(data)
+        assert isinstance(video, VideoData) and video.raw_bytes_hash is not None
+        return _DecodedMedia(video, bytes.fromhex(video.raw_bytes_hash), ())
+
+    def load_file(self, url: str) -> _DecodedMedia:
+        return self.load_bytes(_safe_read_local_file(url, max_bytes=_MAX_RESPONSE_BYTES))
+
+
 class _InputAudioMediaIO(_InputMediaIO):
     _decoder_type = AudioMediaIO
     _modality = AudioMediaIO._modality
@@ -1881,5 +1901,5 @@ MEDIA_IO_REGISTRY: Mapping[MediaModality, Type[BaseMediaIO]] = MappingProxyType(
 )
 
 _INPUT_MEDIA_IO = MappingProxyType(
-    {**MEDIA_IO_REGISTRY, "image": _InputImageMediaIO, "audio": _InputAudioMediaIO}
+    {"image": _InputImageMediaIO, "video": _InputVideoMediaIO, "audio": _InputAudioMediaIO}
 )

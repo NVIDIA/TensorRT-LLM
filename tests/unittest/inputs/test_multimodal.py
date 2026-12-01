@@ -2,6 +2,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Tests for MultimodalRuntimeData cumsum math and the flat-mask producer."""
 
+import asyncio
 from types import SimpleNamespace
 from typing import get_args
 
@@ -19,19 +20,16 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalItemPartition,
     MultimodalParams,
     MultimodalRuntimeData,
-    _find_mm_item_spans,
-    apply_mm_hashes,
-    hexdigest_to_int32,
     select_multimodal_fields,
 )
 from tensorrt_llm.inputs.multimodal_data import (
     MEDIA_MODALITIES,
     AudioData,
+    MultimodalHasher,
     VideoData,
-    serialize_item,
 )
 from tensorrt_llm.inputs.registry import (
-    _processor_fingerprint,
+    BaseMultimodalInputProcessor,
     create_input_processor_with_hash,
     maybe_compute_mm_embed_cumsum,
 )
@@ -171,6 +169,8 @@ def test_media_modalities_match_io_and_validation_contract() -> None:
 
 
 class _ItemMetadataFakeProcessor:
+    find_mm_item_positions = BaseMultimodalInputProcessor.find_mm_item_positions
+
     def __init__(self, existing_embedding_lengths):
         self.existing_embedding_lengths = existing_embedding_lengths
 
@@ -202,6 +202,39 @@ class _ItemMetadataFakeProcessor:
 
     def get_mm_special_token_ids(self):
         return None
+
+
+@pytest.mark.parametrize("async_builder", [False, True])
+def test_prompt_builder_hashes_current_image_once(tmp_path, mocker, async_builder):
+    from tensorrt_llm.inputs.utils import (
+        async_build_multimodal_prompt,
+        default_multimodal_input_loader,
+    )
+
+    path = tmp_path / "image.png"
+    Image.new("RGB", (3, 2), (11, 22, 33)).save(path)
+    pixels = mocker.spy(Image.Image, "tobytes")
+    common = dict(tokenizer=None, model_type="llava_llama", media=[str(path)])
+    if async_builder:
+        request = asyncio.run(
+            async_build_multimodal_prompt(**common, processor=None, prompt="describe")
+        )
+    else:
+        (request,) = default_multimodal_input_loader(
+            **common, model_dir="", modality="image", prompts=["describe"]
+        )
+    pixels.assert_not_called()
+    process = create_input_processor_with_hash(_ItemMetadataFakeProcessor([2]))
+    image = request["multi_modal_data"]["image"][0]
+    _, first = process(request, None)
+    pixels.assert_called_once_with(image)
+    image.putpixel((0, 0), (11, 22, 99))
+    pixels.reset_mock()
+    _, second = process(request, None)
+    pixels.assert_called_once_with(image)
+    assert (
+        first["multimodal_input"].multimodal_hashes != second["multimodal_input"].multimodal_hashes
+    )
 
 
 def test_mm_item_metadata_is_materialized_when_embedding_lengths_match():
@@ -412,8 +445,6 @@ def test_item_metadata_roundtrips_with_shared_tensor_handles() -> None:
 
 @pytest.mark.parametrize("precomputed", [False, True])
 def test_generic_metadata_keeps_mixed_order_without_encoder_costs(precomputed) -> None:
-    from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
-
     class Processor(_ItemMetadataFakeProcessor):
         get_mm_item_metadata = BaseMultimodalInputProcessor.get_mm_item_metadata
 
@@ -483,7 +514,7 @@ def test_existing_mm_cumsum_preserves_storage_and_backfills_block_alignment(
 def test_tokenized_multimodal_builds_metadata_from_final_embedding_slots():
     """Final expanded prompt layout wins over dummy-placeholder metadata."""
 
-    class FakeProcessor:
+    class FakeProcessor(_KwargsHashFakeProcessor):
         def get_text_with_mm_placeholders(self, mm_counts):
             assert mm_counts == {"image": 1}
             return "<image>"
@@ -530,7 +561,9 @@ def test_tokenized_multimodal_builds_metadata_from_final_embedding_slots():
     ].output_embedding_lengths == (3,)
 
 
-class _KwargsHashFakeProcessor:
+class _KwargsHashFakeProcessor(SimpleNamespace):
+    find_mm_item_positions = BaseMultimodalInputProcessor.find_mm_item_positions
+
     def __call__(self, inputs, sampling_params):
         return [10, 101, 102, 20], {"multimodal_data": {}}
 
@@ -569,7 +602,9 @@ class _KwargsHashFakeProcessor:
         ),
     ],
 )
-def test_reject_mixed_media_representations(modality, caller, decoded, kinds, reverse) -> None:
+def test_processor_without_independent_preprocessing_rejects_mixed_media(
+    modality, caller, decoded, kinds, reverse
+) -> None:
     wrapped = create_input_processor_with_hash(_KwargsHashFakeProcessor())
     items = [decoded, caller] if reverse else [caller, decoded]
 
@@ -581,18 +616,20 @@ def test_reject_mixed_media_representations(modality, caller, decoded, kinds, re
 
 
 def _expected_item_hashes(processor, inputs, modalities):
-    scope = blake3(_processor_fingerprint(processor) + serialize_item({})).digest()
+    scope = blake3(
+        MultimodalHasher.processor_fingerprint(processor) + MultimodalHasher.serialize_item({})
+    ).digest()
     # The fixtures use decoded uint8 NumPy images and video frames, with
     # host normalization and no target geometry supplied by the processor.
     visual_scope = blake3(
-        scope + serialize_item((("np", "|u1"), ("raw", "raw"), False, {}))
+        scope + MultimodalHasher.serialize_item((("np", "|u1"), ("raw", "raw"), False, {}))
     ).digest()
-    hashes = apply_mm_hashes(
+    hashes = MultimodalHasher.apply_mm_hashes(
         inputs["multi_modal_data"],
         inputs.get("multi_modal_uuids"),
         settings_digest={(m, 0): scope if m == "audio" else visual_scope for m in modalities},
     ).hashes
-    return [hexdigest_to_int32(hashes[m][0]) for m in modalities]
+    return [MultimodalHasher.hexdigest_to_int32(hashes[m][0]) for m in modalities]
 
 
 def test_mixed_hashing_uses_processor_metadata_without_frontend_order() -> None:
@@ -900,25 +937,23 @@ def test_processor_fingerprint_keeps_its_checkpoint_snapshot(tmp_path):
     config = tmp_path / "preprocessor_config.json"
     config.write_text('{"do_normalize":true}')
     original = processor()
-    first = _processor_fingerprint(original)
-    assert _processor_fingerprint(processor()) == first
+    first = MultimodalHasher.processor_fingerprint(original)
+    assert MultimodalHasher.processor_fingerprint(processor()) == first
     config.write_text('{"do_normalize":false}')
-    assert _processor_fingerprint(original) == first
-    assert _processor_fingerprint(processor()) != first
+    assert MultimodalHasher.processor_fingerprint(original) == first
+    assert MultimodalHasher.processor_fingerprint(processor()) != first
 
 
 def test_multimodal_embedding_lengths_exclude_special_tokens():
     """Embedding lengths omit multimodal wrapper tokens used only in prompts."""
     refs = [("image", 0), ("image", 1)]
     metadata = MultimodalItemMetadata(refs, output_embedding_lengths=[3, 3])
-    processor = SimpleNamespace(
+    processor = _KwargsHashFakeProcessor(
         get_vocab_size=lambda: 10,
         get_mm_token_ids=lambda: torch.tensor([7]),
         get_mm_special_token_ids=lambda: torch.tensor([8]),
     )
-    _, layout = _find_mm_item_spans(
-        [0, 8, 7, 7, 8, 7, 0, 7, 8, 7, 7], refs, metadata, processor=processor
-    )
+    _, layout = processor.find_mm_item_positions([0, 8, 7, 7, 8, 7, 0, 7, 8, 7, 7], refs, metadata)
     assert layout.multimodal_embedding_lengths == [3, 3]
     assert layout.multimodal_lengths == [5, 4]
 
@@ -927,12 +962,12 @@ def test_multimodal_embedding_lengths_exclude_special_tokens():
 def test_adjacent_item_framing(boundary):
     refs = [("image", 0), ("image", 1)]
     metadata = MultimodalItemMetadata(refs, output_embedding_lengths=[1, 2])
-    processor = SimpleNamespace(
+    processor = _KwargsHashFakeProcessor(
         get_vocab_size=lambda: 10,
         get_mm_token_ids=lambda: torch.tensor([7]),
         get_mm_special_token_ids=lambda: torch.tensor([8, 9, 10]),
     )
-    spans = _find_mm_item_spans([8, 7, *boundary, 7, 7, 9], refs, metadata, processor=processor)
+    spans = processor.find_mm_item_positions([8, 7, *boundary, 7, 7, 9], refs, metadata)
     if boundary in ([9, 8], [9, 10]):
         assert spans[1].multimodal_positions == [0, 3]
         assert spans[1].multimodal_lengths == [3, 4]
@@ -943,15 +978,13 @@ def test_adjacent_item_framing(boundary):
 def test_adjacent_modalities_share_framing_after_fragmented_video():
     refs = [("video", 0), ("image", 0)]
     metadata = MultimodalItemMetadata(refs, output_embedding_lengths=[2, 1])
-    processor = SimpleNamespace(
+    processor = _KwargsHashFakeProcessor(
         config=SimpleNamespace(video_token_id=7, image_token_id=6),
         get_vocab_size=lambda: 10,
         get_mm_token_ids=lambda: torch.tensor([6, 7]),
         get_mm_special_token_ids=lambda: torch.tensor([8, 9]),
     )
-    _, layout = _find_mm_item_spans(
-        [8, 7, 9, 0, 8, 7, 9, 8, 6, 9], refs, metadata, processor=processor
-    )
+    _, layout = processor.find_mm_item_positions([8, 7, 9, 0, 8, 7, 9, 8, 6, 9], refs, metadata)
     assert layout.multimodal_item_run_cu_offsets == [0, 2, 3]
     assert layout.multimodal_run_positions == [0, 4, 7]
     assert layout.multimodal_run_lengths == [3, 3, 3]
@@ -968,13 +1001,13 @@ def test_adjacent_modalities_share_framing_after_fragmented_video():
 )
 def test_variable_opening_requires_a_unique_contiguous_terminator(last_item, lengths):
     refs = [("image", 0), ("image", 1)]
-    processor = SimpleNamespace(
+    processor = _KwargsHashFakeProcessor(
         get_vocab_size=lambda: 12,
         get_mm_token_ids=lambda: torch.tensor([7]),
         get_mm_special_token_ids=lambda: torch.tensor([8, 9, 10, 11]),
     )
     metadata = MultimodalItemMetadata(refs, output_embedding_lengths=[1, 2])
-    spans = _find_mm_item_spans([8, 7, 9, 11, *last_item], refs, metadata, processor=processor)
+    spans = processor.find_mm_item_positions([8, 7, 9, 11, *last_item], refs, metadata)
     assert (spans[1].multimodal_lengths if spans else None) == lengths
 
 
@@ -1028,7 +1061,7 @@ def test_variable_opening_requires_a_unique_contiguous_terminator(last_item, len
     ],
 )
 def test_item_spans_from_expanded_prompt(ids, refs, counts, shared, ordered, expected):
-    processor = SimpleNamespace(
+    processor = _KwargsHashFakeProcessor(
         config=SimpleNamespace(
             image_token_id=7, video_token_id=7 if shared else 8, audio_token_id=9
         ),
@@ -1037,7 +1070,7 @@ def test_item_spans_from_expanded_prompt(ids, refs, counts, shared, ordered, exp
         get_mm_special_token_ids=lambda: None,
     )
     metadata = MultimodalItemMetadata(refs, output_embedding_lengths=counts)
-    result = _find_mm_item_spans(ids, refs, metadata, processor=processor, ordered=ordered)
+    result = processor.find_mm_item_positions(ids, refs, metadata, ordered=ordered)
     if expected is None:
         assert result is None
         return

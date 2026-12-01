@@ -13,8 +13,7 @@ from tensorrt_llm._torch.models.modeling_multimodal_utils import (
     get_multimodal_embeddings)
 from tensorrt_llm.inputs.multimodal import (MultimodalItemMetadata,
                                             MultimodalParams,
-                                            MultimodalRuntimeData,
-                                            _find_mm_item_spans)
+                                            MultimodalRuntimeData)
 from tensorrt_llm.inputs.registry import (BaseMultimodalInputProcessor,
                                           maybe_compute_mm_embed_cumsum)
 
@@ -816,7 +815,7 @@ def _find_mm_token_start_positions(input_ids,
     refs = [("image", i) for i in range(len(num_mm_tokens))]
     metadata = MultimodalItemMetadata(refs,
                                       output_embedding_lengths=num_mm_tokens)
-    spans = _find_mm_item_spans(input_ids, refs, metadata, processor=processor)
+    spans = processor.find_mm_item_positions(input_ids, refs, metadata)
     if spans is None:
         return [], []
     return spans[1].multimodal_positions, spans[1].special_token_offsets or []

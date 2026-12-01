@@ -337,7 +337,9 @@ This isolation is enforced entirely by the block-key hash: the salt is mixed int
 
 ### Multimodal UUID Support for Cache Identification
 
-The KV cache and encoder cache use the same identity for each media item. For encoded media, preprocessing hashes the bytes used by the decoder. Sending the same file by path or inline with the same decoder and processor settings produces the same identity. Re-encoding a file changes its identity even when the pixels or samples are identical. For an image, waveform or tensor supplied already decoded, preprocessing hashes its content.
+The KV cache and encoder cache use the same identity for each media item. When the server loads an encoded file, it hashes the bytes used by the decoder. Sending the same file by path or inline with the same decoder and processor settings produces the same identity. Re-encoding the file changes this identity even when the pixels or samples are identical.
+
+For decoded media supplied by the caller, preprocessing hashes the image, audio samples or video frames at submission. This includes mutable media returned by the Python prompt builders. Editing the pixels or frames before submitting the prompt changes the item digest.
 
 You can optionally supply a UUID string for each item through `multi_modal_uuids`. Both caches compute the item digest from its content, its processing settings and any UUID you supply. For attached embeddings, the content includes the tensor bytes and item metadata such as an image grid.
 

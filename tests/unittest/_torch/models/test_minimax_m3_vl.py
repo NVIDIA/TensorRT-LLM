@@ -2437,7 +2437,7 @@ def test_fast_path_expand_timed_video_writes_timestamps():
     text outside the multimodal mask, so each video still counts 8 tokens and
     the timed one splits into one run per bracket.
     """
-    from tensorrt_llm.inputs.multimodal import MultimodalItemMetadata, _find_mm_item_spans
+    from tensorrt_llm.inputs.multimodal import MultimodalItemMetadata
 
     proc = _make_minimax_m3_vl_fast_path_processor()
     proc._tokenizer = _CharTokenizer()
@@ -2466,7 +2466,7 @@ def test_fast_path_expand_timed_video_writes_timestamps():
     ]
     refs = [("video", 0), ("video", 1)]
     metadata = MultimodalItemMetadata(refs, output_embedding_lengths=[4, 4])
-    _, layout = _find_mm_item_spans(expanded, refs, metadata, processor=proc)
+    _, layout = proc.find_mm_item_positions(expanded, refs, metadata)
     assert layout.multimodal_item_run_cu_offsets == [0, 2, 3]
     assert layout.multimodal_run_lengths == [4, 4, 8]
 

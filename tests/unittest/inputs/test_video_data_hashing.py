@@ -1,28 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Regression tests for `VideoData.update_hash`.
-
-Cover both branches:
-  * `raw_bytes_hash` set  -> source-anchor path (must not walk frames)
-  * `raw_bytes_hash` None -> frame-walk fallback (must include every frame)
-
-Plus sampling-metadata and audio contributions to cache identity.
-"""
+"""Hash private loader records by source and public videos by their current frames."""
 
 import pytest
 import torch
 from blake3 import blake3
 
-from tensorrt_llm.inputs import multimodal_data as md
-from tensorrt_llm.inputs.multimodal_data import AudioData, VideoData
+from tensorrt_llm.inputs.multimodal_data import (
+    AudioData,
+    MultimodalHasher,
+    VideoData,
+    _DecodedMedia,
+)
 
 pytestmark = pytest.mark.cpu_only
 
 
 def _hex(video: VideoData) -> str:
-    h = blake3()
-    video.update_hash(h)
-    return h.hexdigest()
+    item = video
+    if video.raw_bytes_hash is not None:
+        item = _DecodedMedia(video, bytes.fromhex(video.raw_bytes_hash), ())
+    return MultimodalHasher.apply_mm_hashes({"video": [item]}).hashes["video"][0]
 
 
 def _make_video(raw_bytes_hash=None, audio=None, frames=None, meta=None):
@@ -37,19 +35,19 @@ def _make_video(raw_bytes_hash=None, audio=None, frames=None, meta=None):
 
 
 def _tensor_serialize_calls(spy) -> int:
-    return sum(1 for call in spy.call_args_list if isinstance(call.args[1], torch.Tensor))
+    return sum(1 for call in spy.call_args_list if isinstance(call.args[0], torch.Tensor))
 
 
 def test_source_anchor_skips_frame_walk(mocker):
     """When `raw_bytes_hash` is set the frames must not be serialized."""
-    spy = mocker.spy(md, "_hash_serialized_item")
+    spy = mocker.spy(MultimodalHasher, "_iter_serialized_item")
     _hex(_make_video(raw_bytes_hash="a" * 64))
     assert _tensor_serialize_calls(spy) == 0
 
 
 def test_frame_walk_fallback_serializes_every_frame(mocker):
     """When `raw_bytes_hash` is None the fallback hashes each frame."""
-    spy = mocker.spy(md, "_hash_serialized_item")
+    spy = mocker.spy(MultimodalHasher, "_iter_serialized_item")
     _hex(_make_video(raw_bytes_hash=None))
     assert _tensor_serialize_calls(spy) == 3
 
@@ -67,6 +65,11 @@ def test_source_anchor_hash_stable_across_frame_content():
         raw_bytes_hash="deadbeef" * 8, frames=[torch.ones((3, 4, 4)) for _ in range(2)]
     )
     assert _hex(v1) == _hex(v2)
+    # A caller holding either decoded video can edit its frames.
+    first, second = blake3(), blake3()
+    v1.update_hash(first)
+    v2.update_hash(second)
+    assert first.hexdigest() != second.hexdigest()
 
 
 def test_metadata_change_alters_hash():
