@@ -25,8 +25,10 @@ by directory the same way ``test_test_to_stage_mapping.py`` imports from
 
 import faulthandler
 import os
+import sys
 import time
 import xml.etree.ElementTree as ET
+from io import StringIO
 from pathlib import Path
 from typing import Callable
 
@@ -201,18 +203,23 @@ def test_hang_watchdog_arms_when_sidecar_cannot_open(
 
 
 def test_hang_dump_to_stderr_without_fileno(
-    make_reporter: ReporterFactory, capsys: pytest.CaptureFixture[str]
+    make_reporter: ReporterFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # capsys swaps sys.stderr for an in-memory stream that faulthandler cannot use.
     reporter = make_reporter(hang_dump_fraction=0.1)
     assert reporter._hang_file is not None
     reporter._hang_file.close()
-    reporter.pytest_runtest_setup(_Item(timeout_opt=2.0))
-    timer = reporter._hang_timer
-    assert timer is not None
-    timer.join(_POLL_TIMEOUT)
-    assert not timer.is_alive()
-    stderr = capsys.readouterr().err
+
+    # Use a stream without fileno support alongside the suite's autouse capfd fixture.
+    stderr_stream = StringIO()
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stderr", stderr_stream)
+        reporter.pytest_runtest_setup(_Item(timeout_opt=2.0))
+        timer = reporter._hang_timer
+        assert timer is not None
+        timer.join(_POLL_TIMEOUT)
+        assert not timer.is_alive()
+
+    stderr = stderr_stream.getvalue()
     assert "hang watchdog fired for pkg/test_x.py::test_y" in stderr
     # The test thread is distinct from the watchdog running the no-fileno fallback.
     assert "test_hang_dump_to_stderr_without_fileno" in stderr
