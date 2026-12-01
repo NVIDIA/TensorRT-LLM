@@ -367,6 +367,14 @@ def test_drafter_contract_refuses_a_mismatch(config, layers, reason):
         _check_drafter_config()(config, _TARGET_CONFIG, layers)
 
 
+@pytest.mark.parametrize("cap", [0, -1, "30", True, float("inf"), float("nan")])
+def test_beam_drafter_requires_a_finite_positive_softcap(cap):
+    with pytest.raises(ValueError, match="final_logit_softcapping"):
+        _check_drafter_config()(
+            drafter_config(final_logit_softcapping=cap), _TARGET_CONFIG, [4, 16, 28, 40, 46]
+        )
+
+
 def test_drafter_contract_refuses_another_vocabulary_or_width():
     with pytest.raises(ValueError, match="draft_vocab_size 32000"):
         _check_drafter_config()(

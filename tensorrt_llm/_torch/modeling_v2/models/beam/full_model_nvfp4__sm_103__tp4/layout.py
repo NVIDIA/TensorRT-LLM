@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import os
 from collections import OrderedDict
 from collections.abc import Sequence
@@ -381,8 +382,9 @@ def check_drafter_config(
     for key in ("conv_kernel_size", "conv_group_size", "selector_rank", "selector_top_k"):
         if not int(dflash.get(key, 0) or 0) > 0:
             problems.append(f"dflash_config.{key} is missing")
-    if dflash.get("final_logit_softcapping") is None:
-        problems.append("dflash_config.final_logit_softcapping is missing")
+    cap = dflash.get("final_logit_softcapping")
+    if isinstance(cap, bool) or not isinstance(cap, (int, float)) or not (0 < cap < math.inf):
+        problems.append("dflash_config.final_logit_softcapping must be a finite positive number")
     if problems:
         raise ValueError(
             "the drafter is not a DFlash 2 drafter of this target: " + "; ".join(problems)

@@ -17,10 +17,8 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ...functional import AllReduceFusionOp, AllReduceParams, RotaryScalingType
-from ..attention.backends import AttentionMetadata
 from ..attention.rotary_embedding import RotaryEmbedding
 from ..kv_cache_scales import fp8_kv_scale_pairs
-from ..modules.logits_processor import LogitsProcessor
 
 try:
     from ..custom_ops import flashinfer_apply_rope_with_cos_sin_cache_inplace as _flashinfer_rope
@@ -351,46 +349,6 @@ def dflash2_walk_candidate_paths(
         realized[:, step] = scores
         predecessor = scores.argmax(-1).view(batch, 1, 1)
     return realized
-
-
-def dflash_final_logit_softcap(pretrained_config: PretrainedConfig) -> Optional[float]:
-    """The drafter checkpoint's ``dflash_config.final_logit_softcapping``, or None if absent."""
-    dflash_config = getattr(pretrained_config, "dflash_config", None) or {}
-    cap = dflash_config.get("final_logit_softcapping")
-    if cap is None:
-        return None
-    if isinstance(cap, bool) or not isinstance(cap, (int, float)) or not cap > 0:
-        raise ValueError(
-            f"dflash_config.final_logit_softcapping must be a positive number, got {cap!r}"
-        )
-    return float(cap)
-
-
-class DFlashSoftcapLogitsProcessor(LogitsProcessor):
-    """Draft logits of a drafter whose checkpoint declares ``final_logit_softcapping``.
-
-    The native processor's projection through the draft head and its FP32 widening, then
-    ``cap * tanh(logits / cap)`` exactly once. The DFlash worker calls the drafter's
-    ``logits_processor`` before its global candidate merge, so with a vocabulary-sharded head
-    each TP rank caps its own shard; the candidate selector's unary scores are those capped
-    values, and nothing caps again after selection.
-    """
-
-    def __init__(self, cap: float) -> None:
-        super().__init__()
-        if isinstance(cap, bool) or not isinstance(cap, (int, float)) or not cap > 0:
-            raise ValueError(f"the draft logit softcap must be a positive number, got {cap!r}")
-        self.cap = float(cap)
-
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        lm_head: nn.Module,
-        attn_metadata: AttentionMetadata | None,
-        return_context_logits: bool = False,
-    ) -> torch.Tensor:
-        logits = super().forward(hidden_states, lm_head, attn_metadata, return_context_logits)
-        return self.cap * torch.tanh(logits / self.cap)
 
 
 class DFlashWindowGather(NamedTuple):

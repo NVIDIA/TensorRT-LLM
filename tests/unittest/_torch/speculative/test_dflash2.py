@@ -5,7 +5,7 @@
 Generated inputs, one CUDA device, no model files. The pieces are the native ones the target
 reuses -- the DFlash worker's greedy verifier and candidate merge, the DFlash 2 selector, the
 one-model speculative sampler, the DFlash capture buffer -- plus the drafter's logit softcap
-the target installs (``DFlashSoftcapLogitsProcessor``). What is checked:
+the worker applies before candidate selection. What is checked:
 
 * the drafter's unary logits are ``cap * tanh(raw / cap)`` exactly once, and the candidate
   path the selector picks discriminates an omitted and a doubled cap (two cases whose
@@ -32,14 +32,17 @@ from tensorrt_llm._torch.distributed import ops as dist_ops
 from tensorrt_llm._torch.models.modeling_dflash import (
     DFlash2CandidateSelector,
     DFlashForCausalLM,
-    DFlashSoftcapLogitsProcessor,
-    dflash_final_logit_softcap,
+    resolve_draft_logit_transform,
 )
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
 from tensorrt_llm._torch.pyexecutor.sampler import TorchSampler
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
-from tensorrt_llm._torch.speculative.dflash import DFlashSpecMetadata, DFlashWorker
+from tensorrt_llm._torch.speculative.dflash import (
+    DFlashSpecMetadata,
+    DFlashWorker,
+    check_draft_logits_processor,
+)
 from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm._torch.speculative.spec_sampler_base import SpecSampler
 from tensorrt_llm.bindings.executor import FinishReason
@@ -75,29 +78,25 @@ def _spec_metadata(num_requests: int = 8) -> DFlashSpecMetadata:
 # ---------------------------------------------------------------------------------------------
 
 
+def _drafter_with_softcap():
+    multiplier, cap = resolve_draft_logit_transform({"final_logit_softcapping": CAP})
+    return types.SimpleNamespace(
+        logits_processor=LogitsProcessor(), logit_multiplier=multiplier, logit_softcap=cap
+    )
+
+
 @torch.no_grad()
-def test_softcap_processor_caps_the_head_output_once():
+def test_worker_caps_the_draft_head_output_once():
+    drafter = _drafter_with_softcap()
+    check_draft_logits_processor(drafter)
     head = torch.nn.Linear(16, 24, bias=False, device="cuda", dtype=torch.bfloat16)
     hidden = 8 * torch.randn(5, 16, device="cuda", dtype=torch.bfloat16)
     raw = head(hidden).float()
-    capped = DFlashSoftcapLogitsProcessor(CAP)(hidden, head, None, True)
+    logits = drafter.logits_processor(hidden, head, None, True)
+    assert torch.equal(logits, raw)
+    capped = DFlashForCausalLM.apply_draft_logit_transform(drafter, logits)
     assert capped.dtype == torch.float32
     assert torch.equal(capped, CAP * torch.tanh(raw / CAP))
-    assert float(capped.abs().max()) < CAP
-    assert torch.equal(LogitsProcessor()(hidden, head, None, True), raw)
-
-
-def test_softcap_value_comes_from_the_drafter_config():
-    config = types.SimpleNamespace(dflash_config={"final_logit_softcapping": 30})
-    assert dflash_final_logit_softcap(config) == 30.0
-    assert dflash_final_logit_softcap(types.SimpleNamespace(dflash_config={})) is None
-    for bad in (0, -1.0, "30", True):
-        with pytest.raises(ValueError):
-            dflash_final_logit_softcap(
-                types.SimpleNamespace(dflash_config={"final_logit_softcapping": bad})
-            )
-    with pytest.raises(ValueError):
-        DFlashSoftcapLogitsProcessor(0.0)
 
 
 VOCAB, SHARDS = 32, 4
@@ -125,14 +124,14 @@ class _ShardHead(torch.nn.Module):
         self.raw = raw[..., rank * SHARD : (rank + 1) * SHARD]
 
     def forward(self, hidden):
-        return self.raw.expand(hidden.shape[0], SHARD)
+        return self.raw.expand(hidden.shape[0], SHARD).clone()
 
 
-def _selected_token(processor_layers: int, bonus: float, monkeypatch) -> int:
+def _selected_token(cap_applications: int, bonus: float, monkeypatch) -> int:
     """The draft token the native path picks for one block position, emulating four TP ranks.
 
-    Each rank applies the draft logits processor ``processor_layers`` times (0 = the uncapped
-    native processor, 1 = the target's capped one, 2 = a doubled cap) to its vocabulary shard;
+    Each rank projects its vocabulary shard, then applies the checkpoint transform
+    ``cap_applications`` times (0 and 2 are fault controls, 1 is the worker path);
     the worker's global top-k merges the shards through an all-gather of every rank's
     (id, value) pairs; the selector scores the merged candidates after the anchor; the worker's
     greedy draft sampler reads the result.
@@ -143,13 +142,12 @@ def _selected_token(processor_layers: int, bonus: float, monkeypatch) -> int:
     hidden[0, 0] = 1.0
     spec = types.SimpleNamespace(draft_vocab_size=VOCAB, vocab_size=VOCAB)
 
+    drafter = _drafter_with_softcap()
+
     def shard_logits(rank):
-        processor = (
-            LogitsProcessor() if processor_layers == 0 else DFlashSoftcapLogitsProcessor(CAP)
-        )
-        logits = processor(hidden, _ShardHead(raw, rank), None, True)
-        if processor_layers == 2:
-            logits = CAP * torch.tanh(logits / CAP)
+        logits = drafter.logits_processor(hidden, _ShardHead(raw, rank), None, True)
+        for _ in range(cap_applications):
+            logits = DFlashForCausalLM.apply_draft_logit_transform(drafter, logits)
         return logits.view(1, 1, SHARD)
 
     gathered = []

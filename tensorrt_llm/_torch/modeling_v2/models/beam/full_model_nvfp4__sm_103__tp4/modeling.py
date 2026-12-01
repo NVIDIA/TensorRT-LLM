@@ -35,8 +35,8 @@ target and draft layers, with one page table per request). Every step is then a
 block outputs of the drafter's capture layers copied into the step's DFlash capture buffer and
 the FP32 softcapped logits of the verification rows (each context's last row, every generation
 row) handed to the worker, which accepts the proposals equal to the target's argmax, drafts the
-next block and returns the native result dictionary. The drafter's logits processor is the
-checkpoint's ``final_logit_softcapping``, applied once (``DFlashSoftcapLogitsProcessor``); its
+next block and returns the native result dictionary. The worker applies the drafter checkpoint's
+``final_logit_softcapping`` once to the plain head output before candidate selection. Its
 embedding and vocabulary-parallel head are views of the target's own TP vocabulary slices.
 """
 
@@ -335,15 +335,12 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
 
     def _build_dflash(self, model_config: ModelConfig, checkpoint_config: dict) -> None:
         """Compose the native DFlash drafter, worker and draft-cache choice on this target."""
-        from tensorrt_llm._torch.models.modeling_dflash import (
-            DFlashSoftcapLogitsProcessor,
-            dflash_final_logit_softcap,
-        )
         from tensorrt_llm._torch.models.modeling_speculative import (
             _set_draft_kv_cache_quant_algo,
             external_drafter_config_kwargs,
             get_draft_model,
         )
+        from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
         from tensorrt_llm._torch.speculative import (
             get_num_extra_kv_tokens,
             get_spec_worker,
@@ -380,9 +377,7 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
         # (TRTLLM draft attention).
         self.use_separate_draft_kv_cache = should_use_separate_draft_kv_cache(spec_config)
         self.draft_model = get_draft_model(model_config, self.draft_config, None, self)
-        self.draft_model.logits_processor = DFlashSoftcapLogitsProcessor(
-            dflash_final_logit_softcap(self.draft_config.pretrained_config)
-        )
+        self.draft_model.logits_processor = LogitsProcessor()
         if self.kv_cache_quant_algo == QuantAlgo.FP8:
             reason = self.draft_model.fp8_kv_cache_unsupported_reason()
             if reason is not None:
