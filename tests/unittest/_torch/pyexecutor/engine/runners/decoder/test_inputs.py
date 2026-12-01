@@ -1944,6 +1944,31 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
                 else:
                     self.assertIs(multimodal_data, request.py_multimodal_data)
 
+    def test_compiled_mixin_model_slices_attached_embedding(self) -> None:
+        """Whole-model torch.compile keeps a mixin model's attachment slicing."""
+
+        class MixinModel(MultimodalModelMixin, DummyModel):
+            pass
+
+        model = torch.compile(MixinModel(torch.float16), backend="eager")
+        (preparer, _) = self.enterContext(input_preparer_and_kv_cache(model=model))
+        preparer._mm_item_scheduler = None
+        attachment = torch.arange(6, dtype=torch.float16).reshape(3, 2)
+        request = _create_request_with_tokens([11, 22, 33, 44], 1)
+        request.py_multimodal_data = {
+            "multimodal_embedding": attachment,
+            "multimodal_embed_mask_cumsum": torch.tensor([0, 1, 2, 3]),
+        }
+        runtime = MultimodalRuntimeData(
+            embed_mask_cumsum=request.py_multimodal_data["multimodal_embed_mask_cumsum"],
+            past_seen_token_num=2,
+            chunk_end_pos=4,
+        )
+
+        multimodal_data = preparer._build_multimodal_data_for_llm(request, runtime)
+
+        torch.testing.assert_close(multimodal_data["multimodal_embedding"], attachment[1:3])
+
     def _check_chunk_embedding_is_not_retained(self, attached: bool) -> None:
         (preparer, kv_cache_manager) = self.enterContext(input_preparer_and_kv_cache())
         preparer.model.config.vocab_size = 100

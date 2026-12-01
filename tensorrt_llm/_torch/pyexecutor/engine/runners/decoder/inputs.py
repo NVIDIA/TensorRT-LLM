@@ -446,8 +446,10 @@ class DecoderInputPreparer:
         self._mm_item_scheduler = mm_item_scheduler
         # Mixin models gather attached embeddings chunk-aware, so they can
         # take a forward's rows unless they opt out; other models read the
-        # attachment whole.
-        self._slices_attached_embeddings = isinstance(model, MultimodalModelMixin)
+        # attachment whole. Whole-model torch.compile wraps the model first.
+        self._slices_attached_embeddings = isinstance(
+            getattr(model, "_orig_mod", model), MultimodalModelMixin
+        )
         self._config = config
         self.mapping = mapping
         self.dist = dist
