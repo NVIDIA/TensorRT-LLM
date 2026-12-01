@@ -136,9 +136,9 @@ void StreamingEventSink::addStoredBlock(Block const& block)
 {
     std::lock_guard<std::mutex> lock(mMutex);
     addStoredBlockUnlocked(block);
-    // A block announced with snapshots already attached (an orphan re-attached after its
-    // snapshot was taken, or a block whose snapshot survived a target-page eviction) carries
-    // its checkpoints in the same announcement.
+    // A block announced with snapshots already attached (a partial final block, an orphan
+    // re-attached after its snapshot was taken, or a block whose snapshot survived a target-page
+    // eviction) carries its checkpoints in the same announcement, or counts them as suppressed.
     addResidentCheckpointsUnlocked(block);
 }
 
@@ -212,6 +212,7 @@ void StreamingEventSink::addAllBlocksCleared()
     // events in order and discard all residency remembered before the reset.
     mPendingEvents.emplace_back(StreamingAllBlocksClearedData{});
     mStoredBlocks.clear();
+    mSuppressedCheckpoints.clear();
 }
 
 void StreamingEventSink::addCacheLevelUpdated(Digest const&, CacheLevel, CacheLevel, LifeCycleId)
@@ -311,13 +312,6 @@ void StreamingEventSink::addResidentCheckpointsUnlocked(Block const& block)
 
 void StreamingEventSink::addRecurrentCheckpointUnlocked(Block const& block, LifeCycleId lifeCycle)
 {
-    // The checkpoint is keyed by the attention block's hash, so the block must already be
-    // published; a partial block or an unpublished parent chain publishes no checkpoint either.
-    auto const stored = mStoredBlocks.find(block.key);
-    if (stored == mStoredBlocks.end())
-    {
-        return;
-    }
     if (lifeCycle >= block.storage.size())
     {
         return;
@@ -327,14 +321,29 @@ void StreamingEventSink::addRecurrentCheckpointUnlocked(Block const& block, Life
     {
         return;
     }
-    // A snapshot taken inside the block (unaligned snapshot point) is a valid resume point only
-    // at that token depth, which the wire format cannot express: publish full-block snapshots only.
+    int const groupIdx = lifeCycle.value();
+    // A snapshot taken inside the block (unaligned snapshot point, prompt end on a partial block)
+    // is a valid resume point only at that token depth, which the wire format cannot express:
+    // publish full-block snapshots only. Each snapshot that coverage keeps unpublished is counted
+    // once, whether or not its block was published, so the statistic matches the startup warning.
     if (!block.isFull() || page->numTokensInBlock < static_cast<int>(block.tokens.size()))
     {
-        ++mStats.recurrentCheckpointsSuppressed;
+        auto& counted = mSuppressedCheckpoints[block.key];
+        if (std::find(counted.begin(), counted.end(), groupIdx) == counted.end())
+        {
+            counted.push_back(groupIdx);
+            ++mStats.recurrentCheckpointsSuppressed;
+        }
         return;
     }
-    int const groupIdx = lifeCycle.value();
+    // The checkpoint is keyed by the attention block's hash, so the block must already be
+    // published, and so must its attention parent: a checkpoint with no parent reads as a root
+    // block to consumers, as it does for the attention path.
+    auto const stored = mStoredBlocks.find(block.key);
+    if (stored == mStoredBlocks.end())
+    {
+        return;
+    }
     auto& groups = stored->second.publishedCheckpointGroups;
     if (std::find(groups.begin(), groups.end(), groupIdx) != groups.end())
     {
@@ -345,10 +354,11 @@ void StreamingEventSink::addRecurrentCheckpointUnlocked(Block const& block, Life
     {
         auto const& parent = *static_cast<Block const*>(block.prev);
         auto const storedParent = mStoredBlocks.find(parent.key);
-        if (storedParent != mStoredBlocks.end())
+        if (storedParent == mStoredBlocks.end())
         {
-            parentHash = storedParent->second.blockHash;
+            return;
         }
+        parentHash = storedParent->second.blockHash;
     }
     if (!reserveEntryUnlocked())
     {
@@ -376,6 +386,7 @@ void StreamingEventSink::addRecurrentCheckpointUnlocked(Block const& block, Life
 
 void StreamingEventSink::addRemovedBlockUnlocked(Digest const& blockKey)
 {
+    mSuppressedCheckpoints.erase(blockKey);
     auto const stored = mStoredBlocks.find(blockKey);
     if (stored == mStoredBlocks.end())
     {

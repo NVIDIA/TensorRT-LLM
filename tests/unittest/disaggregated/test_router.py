@@ -751,6 +751,16 @@ async def test_kv_cache_aware_server_state_ignores_recurrent_checkpoint_events(
             "block_hash": "H"
         }],
     }
+    # A recurrent-only store on an empty state must not make H matchable.
+    state.update_with_events([{
+        "event_id": 0,
+        "hash_algo": KV_CACHE_HASH_ALGO_V2,
+        "layer_group_id": 1,
+        "layer_group_kind": "mamba",
+        "data": stored,
+    }])
+    assert await state.matched_tokens([["H"]],
+                                      hash_algo=KV_CACHE_HASH_ALGO_V2) == 0
     state.update_with_events([
         {
             "event_id": 0,

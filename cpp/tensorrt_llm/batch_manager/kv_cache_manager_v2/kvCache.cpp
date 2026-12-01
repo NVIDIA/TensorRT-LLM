@@ -1651,11 +1651,16 @@ void KvCache::_snapshotPartialBlockToTree(BlockOrdinal ordinal, bool commitSsm, 
     if (commitSsm)
     {
         // A snapshot on a partial block is a resume point only at that token depth, which the
-        // stored-event payload (the block's whole token list) cannot express, so it is never
-        // announced as a checkpoint; the sinks also drop it themselves.
+        // stored-event payload (the block's whole token list) cannot express, so no sink publishes
+        // it. It is still reported to a sink that opted in, which counts it as suppressed.
+        bool const reportSsm = treeBlock->eventSink && treeBlock->eventSink->publishesRecurrentCheckpoints();
         for (auto lcId : mManager->lifeCycles().ssmLifeCycleIds())
         {
-            _snapshotSsmToTreeBlock(treeBlock, lcId, start + numTokens, /*move=*/false, ssmFromPending);
+            if (_snapshotSsmToTreeBlock(treeBlock, lcId, start + numTokens, /*move=*/false, ssmFromPending)
+                && reportSsm)
+            {
+                attachedLcs.push_back(lcId);
+            }
         }
     }
     if (treeBlock->eventSink)

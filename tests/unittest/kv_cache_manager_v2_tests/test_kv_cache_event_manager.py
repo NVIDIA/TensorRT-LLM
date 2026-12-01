@@ -405,7 +405,13 @@ def test_native_streaming_sink_tags_recurrent_checkpoints(
         _add_streaming_stored_block(event_sink, partial)  # partial block: nothing published
         assert manager.stored_blocks == 3
         assert manager.recurrent_checkpoints_stored == 1
-        assert manager.recurrent_checkpoints_suppressed == 1
+        # Both the short snapshot on the full block and the snapshot on the partial block are
+        # suppressed, each counted once; re-announcing them does not count them again.
+        assert manager.recurrent_checkpoints_suppressed == 2
+        _add_streaming_stored_block(event_sink, short_snapshot)
+        _add_streaming_stored_life_cycle(event_sink, short_snapshot, 1)
+        _add_streaming_stored_block(event_sink, partial)
+        assert manager.recurrent_checkpoints_suppressed == 2
         assert manager.non_target_life_cycles_ignored == 0
         manager.flush_iteration_events()
 
@@ -460,6 +466,22 @@ def test_native_streaming_sink_tags_recurrent_checkpoints(
         assert manager.recurrent_checkpoints_stored == 3
         assert manager.recurrent_checkpoints_removed == 2
         assert manager.removed_blocks == 1
+
+        # A checkpoint whose attention parent is no longer published is not published either
+        # (it would read as a root block): withdraw the parent's target page, withdraw and
+        # re-announce the child's snapshot, expect only the parent's attention removal.
+        _add_streaming_removed_life_cycle(event_sink, first, 0)
+        _add_streaming_removed_life_cycle(event_sink, second, 1)
+        _add_streaming_stored_life_cycle(event_sink, second, 1)
+        manager.flush_iteration_events()
+        events = published[-1].events
+        assert [type(e).__name__ for e in events] == ["BlockRemoved", "BlockRemoved"]
+        assert [e.group_idx for e in events] == [None, 1]
+        assert events[0].block_hashes == [first_hash]
+        assert events[1].block_hashes == [second_hash]
+        assert manager.recurrent_checkpoints_stored == 3
+        assert manager.recurrent_checkpoints_removed == 3
+        assert manager.removed_blocks == 2
     finally:
         manager.shutdown()
 

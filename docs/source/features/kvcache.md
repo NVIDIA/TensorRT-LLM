@@ -708,7 +708,9 @@ never advertised as recurrent groups.
 On the buffered path the same option adds `stored`/`removed` events for the recurrent layer
 groups (full-block snapshots only); every buffered event carries `layer_group_kind` (`attention`,
 `sliding_window` or `mamba`) so consumers can filter by it, as trtllm-serve's KV-cache-aware
-router does. Without the option the buffered stream is unchanged.
+router does. With the option off the recurrent events stay disabled and the set of events is as
+before, but the `layer_group_kind` field is present on every buffered event regardless, so a
+client that rejects unknown fields must accept it after an upgrade.
 
 **Limitations.** Pipeline and context parallelism are unsupported. Buffered polling returns
 no events while streaming is enabled. Draft models and KV-cache-size estimation do not publish

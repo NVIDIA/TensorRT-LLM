@@ -76,8 +76,9 @@ struct StreamingEventStats
     //! Recurrent-state checkpoints announced and withdrawn, when checkpoint publishing is on.
     int64_t recurrentCheckpointsStored = 0;
     int64_t recurrentCheckpointsRemoved = 0;
-    //! Snapshots that cover only part of their block (unaligned snapshot points) and were
-    //! therefore not published as checkpoints.
+    //! Snapshots that cover only part of their block (unaligned snapshot points, prompt ends on
+    //! a partial block) and were therefore not published as checkpoints; each snapshot counts
+    //! once, whether or not its block was published.
     int64_t recurrentCheckpointsSuppressed = 0;
 };
 
@@ -144,6 +145,8 @@ private:
     bool mPublishRecurrentCheckpoints = false;
     int mPendingEntries = 0;
     std::unordered_map<Digest, StoredBlock> mStoredBlocks;
+    //! Recurrent life cycle ids already counted as suppressed per block key.
+    std::unordered_map<Digest, std::vector<int>> mSuppressedCheckpoints;
     std::vector<StreamingEventData> mPendingEvents;
     StreamingEventStats mStats;
     mutable std::mutex mMutex;
