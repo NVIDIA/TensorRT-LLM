@@ -228,7 +228,7 @@ def render_summary(
     device = frame.device
 
     if headline:
-        out.append(f"  {headline}")
+        out.extend(f"  {line}" for line in headline.splitlines())
 
     bound = (
         f" (upper bound: {frame.device.process_missing_reason})"
