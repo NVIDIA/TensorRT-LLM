@@ -159,17 +159,19 @@ explicitly; the field's default keeps `MAX_UTILIZATION`.
 With `GUARANTEED_NO_EVICT`, a request is admitted only while every admitted
 request can still finish on the GPU: its prompt, its output up to
 `max_new_tokens`, and speculative padding. Admitted requests are then never
-suspended or preempted for pages. A request that does not fit waits, and newer
-requests wait behind it; a request that can never fit is rejected. No automatic
-host tier is provisioned.
+suspended or preempted for pages. A request that does not fit waits, and
+requests that arrived after it wait behind it, whatever the
+`context_scheduling_policy`; a request that can never fit is rejected. Cache
+tiers below GPU still take reusable pages of finished requests.
 
 The V2 scheduler logs a warning and runs `MAX_UTILIZATION` instead when the
 deployment has any of the following:
 
 * `max_beam_width` above 1, or pipeline parallelism.
-* Sliding-window or recurrent (Mamba) layers.
+* Windowed layers, including the windowed pools of mixed-precision KV and some
+  sparse attention layouts, or recurrent (Mamba) layers.
 * A separate draft KV cache or a cross-attention KV cache.
-* A cache tier below GPU (`host_cache_size` above 0, or a disk or remote level).
+* `enable_kv_pool_rebalance`.
 
 ### Mixed-Precision KV Cache (Prototype)
 

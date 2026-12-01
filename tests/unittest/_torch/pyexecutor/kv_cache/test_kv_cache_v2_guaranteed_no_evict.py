@@ -63,21 +63,72 @@ def test_only_an_explicit_policy_is_honoured(
     assert _honours_guaranteed_no_evict(scheduler_config) is honoured
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "explicit, separate_draft, encoder_decoder, hybrid, expected",
+    [
+        (False, False, False, False, False),
+        (True, False, False, False, True),
+        (True, True, False, False, False),
+        (True, False, True, False, False),
+        (True, False, False, True, False),
+    ],
+    ids=["default", "explicit", "separate_draft", "encoder_decoder", "recurrent"],
+)
+def test_the_target_manager_gets_the_policy_only_where_it_holds(
+    monkeypatch: pytest.MonkeyPatch,
+    explicit: bool,
+    separate_draft: bool,
+    encoder_decoder: bool,
+    hybrid: bool,
+    expected: bool,
+) -> None:
+    """Pools the ledger does not reserve, and recurrent state, keep MAX_UTILIZATION."""
+    from tensorrt_llm._torch.pyexecutor import _util
+
+    monkeypatch.setattr(_util, "is_hybrid_linear", lambda config: hybrid)
+    creator = object.__new__(_util.KvCacheCreator)
+    creator._llm_args = SimpleNamespace(
+        scheduler_config=SchedulerConfig(
+            capacity_scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT
+        )
+        if explicit
+        else SchedulerConfig()
+    )
+    creator._should_create_separate_draft_kv_cache = lambda: separate_draft
+    creator._is_encoder_decoder = lambda: encoder_decoder
+    creator._model_engine = SimpleNamespace(
+        model=SimpleNamespace(model_config=SimpleNamespace(pretrained_config=None))
+    )
+
+    assert creator._target_guarantees_no_evict() is expected
+
+
+def _attention_layer(sliding_window_size: int | None = None) -> AttentionLayerConfig:
+    return AttentionLayerConfig(
+        layer_id=0,
+        buffers=[BufferConfig(role="key", size=256)],
+        sliding_window_size=sliding_window_size,
+    )
+
+
+def _layers(*layers: object) -> SimpleNamespace:
+    return SimpleNamespace(layers=list(layers))
+
+
 def _blocker_manager(**overrides: object) -> KVCacheManagerV2:
     manager = object.__new__(KVCacheManagerV2)
     fields = dict(
         _guaranteed_no_evict=True,
         _can_evict=False,
         _only_remote_below_gpu=False,
+        _kv_pool_rebalance=False,
         is_draft=False,
         is_estimating_kv_cache=False,
         max_beam_width=1,
         mapping=SimpleNamespace(pp_size=1),
         max_seq_len=64,
-        max_attention_window_vec=[None],
-        kv_cache_manager_py_config=SimpleNamespace(
-            layers=[AttentionLayerConfig(layer_id=0, buffers=[BufferConfig(role="key", size=256)])]
-        ),
+        kv_cache_manager_py_config=_layers(_attention_layer()),
     )
     fields.update(overrides)
     for name, value in fields.items():
@@ -85,38 +136,39 @@ def _blocker_manager(**overrides: object) -> KVCacheManagerV2:
     return manager
 
 
-_RECURRENT_LAYERS = SimpleNamespace(
-    layers=[SsmLayerConfig(layer_id=1, buffers=[BufferConfig(role="ssm_state", size=256)])]
-)
-
-
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "overrides, applies",
     [
         ({}, True),
+        # Finished requests' reusable pages may still move to a lower tier.
+        (dict(_can_evict=True), True),
         # A window that covers max_seq_len behaves as full attention.
-        (dict(max_attention_window_vec=[64]), True),
-        (dict(max_attention_window_vec=[16]), False),
+        (dict(kv_cache_manager_py_config=_layers(_attention_layer(64))), True),
+        # Also catches the windowed lifecycles a manager adds of its own.
+        (dict(kv_cache_manager_py_config=_layers(_attention_layer(), _attention_layer(16))), False),
+        (
+            dict(
+                kv_cache_manager_py_config=_layers(
+                    SsmLayerConfig(layer_id=1, buffers=[BufferConfig(role="ssm_state", size=256)])
+                )
+            ),
+            False,
+        ),
         (dict(max_beam_width=2), False),
         (dict(mapping=SimpleNamespace(pp_size=2)), False),
+        (dict(_kv_pool_rebalance=True), False),
     ],
-    ids=["full_attention", "window_covers_max_seq_len", "sliding_window", "beam", "pp"],
-)
-def test_completion_layout_blocker(overrides: dict, applies: bool) -> None:
-    """Checked before the tiers are sized, so a fallback keeps its host tier."""
-    assert (_blocker_manager(**overrides)._completion_layout_blocker() is None) is applies
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "overrides, applies",
-    [
-        ({}, True),
-        (dict(_can_evict=True), False),
-        (dict(kv_cache_manager_py_config=_RECURRENT_LAYERS), False),
+    ids=[
+        "full_attention",
+        "lower_cache_tier",
+        "window_covers_max_seq_len",
+        "windowed_lifecycle",
+        "recurrent_layer",
+        "beam",
+        "pp",
+        "pool_rebalance",
     ],
-    ids=["full_attention", "lower_cache_tier", "recurrent_layer"],
 )
 def test_completion_reservation_blocker(overrides: dict, applies: bool) -> None:
     assert (_blocker_manager(**overrides)._completion_reservation_blocker() is None) is applies
@@ -170,17 +222,17 @@ def test_completion_reservation_counts_unallocated_pages_in_every_pool(
 def test_generation_limit_counts_pool_variants_and_speculative_padding(
     enable_block_reuse: bool, ledger_tokens_per_block: int, expected_blocks: int
 ) -> None:
-    manager = object.__new__(KVCacheManagerV2)
-    manager._reserves_completion = True
-    manager._completion_capacity = None
+    manager = _context_reservation_manager(available=0)
     manager._ledger_tokens_per_block = ledger_tokens_per_block
-    manager.max_seq_len = 32
+    manager._engine_max_seq_len = 32
     manager._generation_kv_capacity_headroom = 7  # 1 extra KV + 5 draft + 1 base token
+    manager.num_extra_kv_tokens = 1
+    manager._disable_overlap_scheduler = True
     manager.enable_block_reuse = enable_block_reuse
-    request = Mock(max_new_tokens=20)
+    request = _first_chunk(prompt_len=24, max_new_tokens=20, is_context_only_request=False)
 
-    # Clamp to the model sequence length, then add the maximum generation lead: 32 + 7 tokens.
-    limit = manager._completion_limit(manager._generation_completion_end(request, 24))
+    # Clamp to the engine's sequence limit, then add one generation step of lead: 32 + 7 tokens.
+    limit = manager._completion_limit(request)
     assert limit == expected_blocks + int(enable_block_reuse)
 
     manager._completion_limits = {}
@@ -217,17 +269,16 @@ def _context_reservation_manager(available: int) -> KVCacheManagerV2:
     manager._completion_dummy_ids = set()
     manager._ledger_tokens_per_block = 4
     manager.num_extra_kv_tokens = 0
+    manager._shared_draft_block_width = 0
     manager._has_cp_helix = False
-    manager.max_seq_len = 64
+    manager._engine_max_seq_len = 64
     manager._generation_kv_capacity_headroom = 1
     manager.enable_block_reuse = False
-    manager.is_draft = False
     manager._completion_limits = {}
     manager._completion_dummy_limits = {}
     manager._completion_pool_counts = {0: 1}
     manager.kv_cache_map = {7: Mock(num_blocks=0)}
     manager._get_storage_statistics = Mock(return_value=[SimpleNamespace(available=available)])
-    manager.kv_connector_manager = None
     return manager
 
 
@@ -246,6 +297,7 @@ def _first_chunk(**overrides: object) -> SimpleNamespace:
     )
     fields.update(overrides)
     fields.setdefault("request_id", fields["py_request_id"])
+    fields.setdefault("py_arrival_seq", fields["py_request_id"])
     return SimpleNamespace(**fields)
 
 
@@ -290,14 +342,56 @@ def test_helix_context_reservation_sizes_off_the_full_prompt(
 
 
 @pytest.mark.cpu_only
-def test_completion_bound_covers_a_prompt_longer_than_max_seq_len() -> None:
-    """A lowered max_seq_len caps the output, never the prompt the cache must still hold."""
+@pytest.mark.parametrize(
+    "engine_max_seq_len, prompt_len, max_new_tokens, expected",
+    [
+        # The engine limit caps the output, never the prompt: 40 + 1 tokens.
+        (32, 40, 8, 11),
+        # A max_seq_len lowered to fit the pool does not cap it: 16 + 32 + 1 tokens.
+        (64, 16, 32, 13),
+    ],
+    ids=["prompt_past_the_limit", "lowered_max_seq_len"],
+)
+def test_completion_end_follows_the_engine_sequence_limit(
+    engine_max_seq_len: int, prompt_len: int, max_new_tokens: int, expected: int
+) -> None:
     manager = _context_reservation_manager(available=100)
-    manager.max_seq_len = 32
-    request = _first_chunk(prompt_len=40, max_new_tokens=8, is_context_only_request=False)
+    manager._engine_max_seq_len = engine_max_seq_len
+    manager.max_seq_len = 16
+    request = _first_chunk(
+        prompt_len=prompt_len, max_new_tokens=max_new_tokens, is_context_only_request=False
+    )
 
-    # 40 prompt tokens + 1 lead; capping at max_seq_len would count only 9 blocks.
-    assert manager._completion_blocks_required(request) == 11
+    assert manager._completion_blocks_required(request) == expected
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "overlap, generation_only, expected_lead",
+    [
+        (False, False, 7),
+        # The next step is allocated before this one's drafts are rewound.
+        (True, False, 7 + 6),
+        # Disaggregated admission adds placeholder drafts for the whole request.
+        (False, True, 7 + 5),
+    ],
+    ids=["no_overlap", "overlap", "generation_only"],
+)
+def test_speculative_lead_covers_what_the_allocator_reaches(
+    overlap: bool, generation_only: bool, expected_lead: int
+) -> None:
+    manager = _context_reservation_manager(available=100)
+    manager._generation_kv_capacity_headroom = 7  # 1 extra KV + 5 draft + 1 base token
+    manager.num_extra_kv_tokens = 1
+    manager.max_total_draft_tokens = 5
+    manager._disable_overlap_scheduler = not overlap
+    request = _first_chunk(
+        is_context_only_request=False, is_generation_only_request=generation_only
+    )
+
+    assert manager._completion_lead(request) == expected_lead
+    # A context-only request never decodes, so it keeps one step of lead.
+    assert manager._completion_lead(_first_chunk()) == 7
 
 
 @pytest.mark.cpu_only
@@ -306,6 +400,8 @@ def test_a_request_whose_speculative_headroom_cannot_fit_is_rejected() -> None:
     manager = _context_reservation_manager(available=100)
     manager._completion_capacity = 4
     manager._generation_kv_capacity_headroom = 6  # 1 extra KV token + 5 draft tokens
+    manager.num_extra_kv_tokens = 1
+    manager._disable_overlap_scheduler = True
     request = _first_chunk(prompt_len=10, max_new_tokens=3, is_context_only_request=False)
 
     # 10 + 3 + 6 tokens need five 4-token blocks; four are idle.
@@ -314,24 +410,57 @@ def test_a_request_whose_speculative_headroom_cannot_fit_is_rejected() -> None:
 
 
 @pytest.mark.cpu_only
-def test_deferred_request_blocks_newcomers_but_not_admitted_work() -> None:
+def test_a_waiting_request_holds_back_only_later_arrivals() -> None:
     manager = _context_reservation_manager(available=4)
-    waiting = _first_chunk()
+    waiting = _first_chunk(py_request_id=7)
     later = _first_chunk(py_request_id=8, prompt_len=4)
     assert not manager.reserve_context_completion(waiting)
     assert manager._completion_limits == {}
     manager._get_storage_statistics.reset_mock()
-    # A later newcomer waits behind the deferred request without being checked.
+    # A later arrival waits behind it without being checked.
     assert not manager.reserve_context_completion(later)
     manager._get_storage_statistics.assert_not_called()
     # Admitted work keeps running.
     manager._completion_limits[9] = 3
     assert not manager.completion_admission_blocked(_first_chunk(py_request_id=9))
-    manager.begin_completion_admission([waiting, later])
-    assert manager.completion_admission_blocked(later)
-    # The gate opens once the waiting request leaves.
-    manager.begin_completion_admission([later])
+    # Freeing the waiting request opens the gate.
+    manager._release_completion_waiter(waiting)
     assert not manager.completion_admission_blocked(later)
+
+
+@pytest.mark.cpu_only
+def test_an_older_request_skipped_once_is_admitted_before_a_newer_waiter() -> None:
+    """The gate follows arrival order, so a pass that skipped an older request cannot starve it."""
+    manager = _context_reservation_manager(available=4)
+    older = _first_chunk(py_request_id=1)
+    newer = _first_chunk(py_request_id=2)
+    manager.kv_cache_map = {1: Mock(num_blocks=0), 2: Mock(num_blocks=0)}
+    # A pass that never reached the older request leaves the newer one waiting.
+    assert not manager.reserve_context_completion(newer)
+    assert not manager.completion_admission_blocked(older)
+    # The older request takes over the gate once it fails as well.
+    assert not manager.reserve_context_completion(older)
+    assert manager.completion_admission_blocked(newer)
+    manager._get_storage_statistics.return_value = [SimpleNamespace(available=5)]
+    assert manager.reserve_context_completion(older)
+    assert manager._completion_limits == {1: 5}
+
+
+@pytest.mark.cpu_only
+def test_a_held_back_generation_request_gives_back_its_cache() -> None:
+    """Its matched prefix would otherwise pin pages the waiting request needs."""
+    manager = _context_reservation_manager(available=4)
+    manager._completion_waiter, manager._completion_waiter_seq = 1, 1
+    manager.free_resources = Mock()
+    request = _first_chunk(
+        py_request_id=7,
+        is_first_context_chunk=False,
+        is_disagg_generation_init_state=True,
+        is_context_only_request=False,
+    )
+
+    assert not manager.prepare_disagg_gen_init(request)
+    manager.free_resources.assert_called_once_with(request)
 
 
 @pytest.mark.cpu_only
@@ -353,7 +482,7 @@ def test_admission_rejects_a_request_whose_capacity_shrank_after_arrival() -> No
     # Padding allocations grow after arrival and take half the idle capacity.
     manager.kv_cache_map[99] = Mock(num_blocks=2)
     manager._completion_dummy_ids = {99}
-    with pytest.raises(CompletionCapacityError, match="after padding allocations"):
+    with pytest.raises(CompletionCapacityError, match="are idle"):
         manager.reserve_context_completion(request)
     # A request that can never fit does not hold newcomers back.
     assert manager._completion_limits == {}
@@ -428,37 +557,34 @@ def _request(request_id: int, prompt: int, output: int, state: LlmRequestState) 
     return request
 
 
-def test_unsupported_layout_keeps_the_automatic_host_tier() -> None:
-    """A windowed layout falls back to MAX_UTILIZATION, which needs the tier to spill to."""
-    if not torch.cuda.is_available():
-        pytest.skip("requires CUDA")
-    manager = _real_manager(KvCacheConfig(**_SMALL_POOL, max_attention_window=[16]))
-    try:
-        assert not manager.reserves_completion
-        assert manager.can_evict
-    finally:
-        manager.shutdown()
-
-
 @pytest.mark.parametrize(
-    "policy, host_cache_size, reserves, has_lower_tier",
+    "policy, host_cache_size, max_attention_window, reserves, has_lower_tier",
     [
-        # The automatic host tier only serves MAX_UTILIZATION, so the policy drops it.
-        (True, None, True, False),
-        (True, 0, True, False),
-        # An explicit host tier keeps MAX_UTILIZATION.
-        (True, 1 << 20, False, True),
-        (False, None, False, True),
+        # The policy keeps the automatic host tier, where reusable pages can go.
+        (True, None, None, True, True),
+        (True, 0, None, True, False),
+        (True, 1 << 20, None, True, True),
+        # A windowed layout falls back to MAX_UTILIZATION.
+        (True, None, [16], False, True),
+        (False, None, None, False, True),
     ],
-    ids=["policy", "policy_no_host_tier", "policy_explicit_host_tier", "max_utilization"],
+    ids=["policy", "no_host_tier", "explicit_host_tier", "windowed_fallback", "max_utilization"],
 )
-def test_policy_replaces_the_automatic_host_tier(
-    policy: bool, host_cache_size: int | None, reserves: bool, has_lower_tier: bool
+def test_policy_keeps_the_host_tier(
+    policy: bool,
+    host_cache_size: int | None,
+    max_attention_window: list[int] | None,
+    reserves: bool,
+    has_lower_tier: bool,
 ) -> None:
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
     manager = _real_manager(
-        KvCacheConfig(**_SMALL_POOL, host_cache_size=host_cache_size),
+        KvCacheConfig(
+            **_SMALL_POOL,
+            host_cache_size=host_cache_size,
+            max_attention_window=max_attention_window,
+        ),
         guaranteed_no_evict=policy,
     )
     try:
@@ -491,11 +617,10 @@ def test_aggregated_admission_waits_instead_of_evicting() -> None:
         assert not manager.reserve_context_completion(short)
         assert set(manager._completion_limits) == {1}
 
-        manager.free_resources(first)
-        manager.begin_completion_admission([second, short])
-        assert manager.reserve_context_completion(second)
+        # Cancelling the waiting request opens the gate for the later one.
+        manager.free_resources(second)
         assert manager.reserve_context_completion(short)
-        for request in (second, short):
+        for request in (first, short):
             manager.free_resources(request)
         assert not manager._completion_limits
     finally:

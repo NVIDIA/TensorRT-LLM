@@ -2410,6 +2410,9 @@ class KVCacheManagerV2(BaseResourceManager):
     _reserves_completion: bool = False
     _completion_capacity: int | None = None
     _completion_waiter: int | None = None
+    _completion_waiter_seq: int | None = None
+    _disable_overlap_scheduler: bool = False
+    max_total_draft_tokens: int = 0
     # True on hybrid Mamba/GDN managers; __init__ then coerces a positive
     # recompute tail to a full re-prefill.
     _has_recurrent_state: bool = False
@@ -2863,6 +2866,8 @@ class KVCacheManagerV2(BaseResourceManager):
                         "rank. Unset kv_connector_config."
                     )
         self.max_seq_len = max_seq_len
+        # The sampler's limit; `max_seq_len` can later be lowered to fit the pool.
+        self._engine_max_seq_len = max_seq_len
         self.max_batch_size = max_batch_size
         self.max_cuda_graph_batch_size = max_cuda_graph_batch_size
         self.max_num_tokens = max_num_tokens
@@ -3265,15 +3270,6 @@ class KVCacheManagerV2(BaseResourceManager):
         # A capacity-only connector registers nothing for migration to
         # invalidate, so it keeps the tier the scheduler spills to. The
         # rejection of non-GPU tiers in `PyExecutor` exempts it to match.
-        if self._guaranteed_no_evict:
-            layout_blocker = self._completion_layout_blocker()
-            if layout_blocker is not None:
-                if not self.is_draft and not self.is_estimating_kv_cache:
-                    logger.warning(
-                        f"GUARANTEED_NO_EVICT is not supported here ({layout_blocker}); "
-                        "KV cache manager v2 schedules with MAX_UTILIZATION instead."
-                    )
-                self._guaranteed_no_evict = False
         connector_registers_pages = (
             kv_connector_manager is not None and not kv_connector_manager.capacity_only
         )
@@ -3292,13 +3288,6 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         elif kv_cache_config.host_cache_size is not None and kv_cache_config.host_cache_size >= 0:
             host_quota = kv_cache_config.host_cache_size
-        elif self._guaranteed_no_evict:
-            # The automatic tier only gives MAX_UTILIZATION somewhere to spill to.
-            host_quota = 0
-            logger.info(
-                "KV cache manager v2 automatic host tier disabled: GUARANTEED_NO_EVICT "
-                "admits only requests whose completion fits on the GPU."
-            )
         elif _skips_auto_host_tier(self._has_cp_helix, is_disagg, spec_config):
             host_quota = 0
             logger.info(
@@ -3587,11 +3576,12 @@ class KVCacheManagerV2(BaseResourceManager):
         self._completion_dummy_ids: set[int] = set()
         # Ledger blocks a padding cache reaches in the forward it pads.
         self._completion_dummy_limits: dict[int, int] = {}
+        self._kv_pool_rebalance = bool(kv_cache_config.enable_kv_pool_rebalance)
         blocker = self._completion_reservation_blocker()
         self._reserves_completion = blocker is None
         if self._reserves_completion:
             self._completion_pool_counts = self._gpu_slots_per_block()
-        elif self._guaranteed_no_evict:
+        elif self._guaranteed_no_evict and not self.is_draft and not self.is_estimating_kv_cache:
             logger.warning(
                 f"GUARANTEED_NO_EVICT is not supported here ({blocker}); "
                 "KV cache manager v2 schedules with MAX_UTILIZATION instead."
@@ -7807,12 +7797,10 @@ class KVCacheManagerV2(BaseResourceManager):
             counts[int(pool_id)] += 1
         return dict(counts)
 
-    def _completion_layout_blocker(self) -> str | None:
-        """Why this layout cannot reserve completion capacity, or None.
-
-        Checked before the cache tiers are sized, so a fallback to
-        MAX_UTILIZATION keeps the automatic host tier it spills to.
-        """
+    def _completion_reservation_blocker(self) -> str | None:
+        """Why this cache cannot reserve completion capacity, or None when it can."""
+        if not self._guaranteed_no_evict:
+            return "the scheduler does not run GUARANTEED_NO_EVICT"
         if self.is_draft:
             return "only the target cache reserves completion capacity"
         if self.is_estimating_kv_cache:
@@ -7821,36 +7809,21 @@ class KVCacheManagerV2(BaseResourceManager):
             return "requires max_beam_width=1"
         if self.mapping.pp_size != 1:
             return "requires pipeline parallelism size 1"
-        if any(
-            window is not None and window < self.max_seq_len
-            for window in self.max_attention_window_vec
-        ):
-            return "windowed layers are unsupported"
+        if self._kv_pool_rebalance:
+            return "KV pool rebalancing resizes the pools the ledger is sized from"
+        for layer in self.kv_cache_manager_py_config.layers:
+            if not isinstance(layer, AttentionLayerConfig):
+                return "recurrent layers are unsupported"
+            # Covers the windowed lifecycles a manager adds of its own as well.
+            if (
+                layer.sliding_window_size is not None
+                and layer.sliding_window_size < self.max_seq_len
+            ):
+                return "windowed layers are unsupported"
         return None
-
-    def _completion_reservation_blocker(self) -> str | None:
-        """Why the built cache cannot reserve completion capacity, or None."""
-        if not self._guaranteed_no_evict:
-            return "the scheduler does not run GUARANTEED_NO_EVICT"
-        if self.can_evict:
-            return "a cache tier below GPU is configured; set host_cache_size=0 and disable lower tiers"
-        if any(
-            not isinstance(layer, AttentionLayerConfig)
-            for layer in self.kv_cache_manager_py_config.layers
-        ):
-            return "recurrent layers are unsupported"
-        return None
-
-    def begin_completion_admission(self, active_requests: list[LlmRequest]) -> None:
-        """Release the fairness gate when its waiting request left the scheduler."""
-        if self._completion_waiter is not None and not any(
-            req.py_request_id == self._completion_waiter and not req.is_finished
-            for req in active_requests
-        ):
-            self._completion_waiter = None
 
     def completion_admission_blocked(self, req: LlmRequest) -> bool:
-        """Keep later newcomers behind a deferred request; admitted work still runs."""
+        """Hold back a newcomer that arrived after the waiting request; admitted work still runs."""
         return (
             self._reserves_completion
             and self._completion_waiter is not None
@@ -7858,13 +7831,25 @@ class KVCacheManagerV2(BaseResourceManager):
             and req.py_request_id not in self._completion_limits
             and (req.is_first_context_chunk or req.is_disagg_generation_init_state)
             and not req.is_dummy
+            and req.py_arrival_seq > self._completion_waiter_seq
         )
+
+    def _wait_for_completion_headroom(self, req: LlmRequest) -> None:
+        """Make `req` the waiter unless an older request already holds the gate."""
+        if self._completion_waiter is None or req.py_arrival_seq < self._completion_waiter_seq:
+            self._completion_waiter = req.py_request_id
+            self._completion_waiter_seq = req.py_arrival_seq
+
+    def _release_completion_waiter(self, req: LlmRequest) -> None:
+        if self._completion_waiter == req.py_request_id:
+            self._completion_waiter = None
+            self._completion_waiter_seq = None
 
     def reserve_context_completion(self, req: LlmRequest) -> bool:
         """Bound a first context chunk's completion before allocating its pages.
 
         A context-only request reserves its prompt; any other also reserves its
-        output growth. A failed reservation holds later newcomers behind this
+        output growth. A failed reservation holds later arrivals behind this
         request while admitted work continues and releases capacity.
 
         Raises:
@@ -7877,19 +7862,12 @@ class KVCacheManagerV2(BaseResourceManager):
         if self.completion_admission_blocked(req):
             return False
         self.validate_completion_capacity(req)
-        prompt_len = self._completion_prompt_len(req)
-        end = (
-            self._context_only_completion_end(prompt_len)
-            if req.is_context_only_request
-            else self._generation_completion_end(req, prompt_len)
-        )
-        limit = self._completion_limit(end)
+        limit = self._completion_limit(req)
         if not self._can_reserve_completion(req.py_request_id, limit):
-            self._completion_waiter = req.py_request_id
+            self._wait_for_completion_headroom(req)
             return False
         self._completion_limits[req.py_request_id] = limit
-        if self._completion_waiter == req.py_request_id:
-            self._completion_waiter = None
+        self._release_completion_waiter(req)
         return True
 
     def _release_unconsumed_context_reservation(self, req: LlmRequest) -> None:
@@ -7902,17 +7880,38 @@ class KVCacheManagerV2(BaseResourceManager):
         ):
             del self._completion_limits[req.py_request_id]
 
-    def _generation_completion_end(self, req: LlmRequest, prompt_len: int) -> int:
-        """Tokens a decoding request reaches: capped at `max_seq_len`, never below its prompt."""
-        return max(prompt_len, min(self.max_seq_len, prompt_len + req.max_new_tokens))
+    def _completion_end(self, req: LlmRequest) -> int:
+        """Tokens `req` allocates to complete.
 
-    def _context_only_completion_end(self, prompt_len: int) -> int:
-        """Tokens a context-only request allocates: its prompt plus the speculative padding."""
-        return prompt_len + self._kv_alloc_extra_tokens
+        A context-only request allocates its prompt plus the speculative padding.
+        A decoding request reaches its output, capped at the engine's sequence
+        limit but never below its prompt.
+        """
+        prompt_len = self._completion_prompt_len(req)
+        if req.is_context_only_request:
+            return prompt_len + self._kv_alloc_extra_tokens
+        return max(prompt_len, min(self._engine_max_seq_len, prompt_len + req.max_new_tokens))
 
     def _completion_prompt_len(self, req: LlmRequest) -> int:
         """Prompt tokens a completion bound covers; the full prompt under helix CP."""
         return req.total_input_len_cp if self._has_cp_helix else req.prompt_len
+
+    def _completion_lead(self, req: LlmRequest) -> int:
+        """Tokens past the completion end that the allocator can still reach.
+
+        One generation step of lead always. With one-model speculative decoding,
+        the overlap scheduler allocates the next step before this one's drafts
+        are rewound, and a generation-only request carries placeholder drafts
+        from disaggregated admission.
+        """
+        lead = self._generation_kv_capacity_headroom
+        tokens_per_step = self._generation_kv_capacity_headroom - self._kv_alloc_extra_tokens
+        if tokens_per_step > 1 and not req.is_context_only_request:
+            if not self._disable_overlap_scheduler:
+                lead += tokens_per_step
+            if req.is_generation_only_request:
+                lead += self.max_total_draft_tokens
+        return lead
 
     def completion_capacity(self) -> int | None:
         """Idle ledger capacity, excluding live padding caches.
@@ -7932,19 +7931,11 @@ class KVCacheManagerV2(BaseResourceManager):
         )
         return max(0, self._completion_capacity - dummy_blocks)
 
-    def _completion_blocks(self, end: int) -> int:
-        """Ledger blocks to reach `end`, plus the maximum generation lead."""
-        return ceil_div(end + self._generation_kv_capacity_headroom, self._ledger_tokens_per_block)
-
     def _completion_blocks_required(self, req: LlmRequest) -> int:
-        """Ledger blocks `req` needs to complete, generation lead included."""
-        prompt_len = self._completion_prompt_len(req)
-        end = (
-            self._context_only_completion_end(prompt_len)
-            if req.is_context_only_request
-            else self._generation_completion_end(req, prompt_len)
+        """Ledger blocks `req` needs to complete, its lead included."""
+        return ceil_div(
+            self._completion_end(req) + self._completion_lead(req), self._ledger_tokens_per_block
         )
-        return self._completion_blocks(end)
 
     def validate_completion_capacity(self, req: LlmRequest) -> None:
         """Reject a request whose completion can never fit.
@@ -7963,14 +7954,15 @@ class KVCacheManagerV2(BaseResourceManager):
         required = self._completion_blocks_required(req)
         if required > capacity:
             raise CompletionCapacityError(
-                f"Request {req.request_id} requires {required} completion blocks, "
-                f"but only {capacity} fit after padding allocations; "
+                f"Request {req.request_id} needs {required} KV cache blocks to complete "
+                f"(prompt_len={self._completion_prompt_len(req)}, "
+                f"max_new_tokens={req.max_new_tokens}), but at most {capacity} are idle; "
                 "reduce the prompt or output length, or increase the KV cache capacity"
             )
 
-    def _completion_limit(self, end: int) -> int:
-        """Blocks to reach `end` plus a private copy of a shared tail page, capped at idle capacity."""
-        bound = self._completion_blocks(end) + int(self.enable_block_reuse)
+    def _completion_limit(self, req: LlmRequest) -> int:
+        """Blocks `req` needs plus a private copy of a shared tail page, capped at idle capacity."""
+        bound = self._completion_blocks_required(req) + int(self.enable_block_reuse)
         idle_capacity = self.completion_capacity()
         return min(bound, idle_capacity) if idle_capacity is not None else bound
 
@@ -8011,14 +8003,15 @@ class KVCacheManagerV2(BaseResourceManager):
     def _reserve_padding_forward(self, req: LlmRequest, kv_cache: _KVCache, is_gen: bool) -> bool:
         """Bound a padding cache's forward so it leaves admitted bounds whole.
 
-        Its pages, plus the generation step the scheduler adds to a generation
-        padding request, must fit beside the unallocated part of every bound.
+        Its pages must fit beside the unallocated part of every bound, plus the
+        generation step the scheduler adds to a generation padding request while
+        any bound is admitted.
 
         Returns:
             False when it does not fit; the caller releases the padding cache.
         """
         limit = kv_cache.num_blocks
-        if is_gen:
+        if is_gen and self._completion_limits:
             step_capacity = kv_cache.capacity + 1 + self._generation_draft_slots(req)
             limit = max(limit, ceil_div(step_capacity, self._ledger_tokens_per_block))
         self._completion_dummy_limits[req.py_request_id] = limit
@@ -8041,6 +8034,9 @@ class KVCacheManagerV2(BaseResourceManager):
         ``get_request_kv_block_budget``.
         """
         if self.completion_admission_blocked(req):
+            if req.py_request_id in self.kv_cache_map:
+                # Its prefix match would pin pages the waiter needs.
+                self.free_resources(req)
             return False
         reservations = self._host_history_reservations
         if reservations is None:
@@ -8098,12 +8094,11 @@ class KVCacheManagerV2(BaseResourceManager):
         prompt_len = self._completion_prompt_len(req)
         limit = None
         if self._reserves_completion:
-            limit = self._completion_limit(self._generation_completion_end(req, prompt_len))
+            limit = self._completion_limit(req)
             if not self._can_reserve_completion(req.py_request_id, limit):
-                # No transfer has started. Release a newly matched prefix too:
-                # suspension cannot reclaim uncommitted KV without a lower tier.
+                # No transfer has started; release a newly matched prefix too.
                 self.free_resources(req)
-                self._completion_waiter = req.py_request_id
+                self._wait_for_completion_headroom(req)
                 return False
         target = prompt_len + get_draft_token_length(req) + self._kv_alloc_extra_tokens
         capacity = max(kv_cache.capacity, target)
@@ -8119,8 +8114,7 @@ class KVCacheManagerV2(BaseResourceManager):
         req.py_ctx_pre_resize_cap = pre_cap if capacity > pre_cap else None
         if limit is not None:
             self._completion_limits[req.py_request_id] = limit
-            if self._completion_waiter == req.py_request_id:
-                self._completion_waiter = None
+            self._release_completion_waiter(req)
         # RDMA cannot observe cache-stream ordering. Capture readiness here so
         # receive publication waits for admission's copies and recycled-slot
         # dependencies without waiting for later execution-stream work.
@@ -10611,6 +10605,7 @@ class KVCacheManagerV2(BaseResourceManager):
             self._completion_limits.pop(request.py_request_id, None)
             self._completion_dummy_ids.discard(request.py_request_id)
             self._completion_dummy_limits.pop(request.py_request_id, None)
+            self._release_completion_waiter(request)
         if self.kv_connector_manager is not None and not self.is_draft:
             self.kv_connector_manager.release_unstarted_prefix_loads(request)
             if self.kv_connector_manager.has_pending_load(request):
@@ -11069,6 +11064,7 @@ class KVCacheManagerV2(BaseResourceManager):
             self._completion_dummy_ids.clear()
             self._completion_dummy_limits.clear()
             self._completion_waiter = None
+            self._completion_waiter_seq = None
         self._disagg_receive_ready.clear()
         self._on_allocation_stream.clear()
         self._allocation_ready.clear()

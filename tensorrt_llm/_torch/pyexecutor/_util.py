@@ -2824,7 +2824,10 @@ class KvCacheCreator:
             layer_specs=draft_specs or unified_layer_specs,
             shared_draft_block_width=shared_draft_block_width,
             remote_donor=remote_donor,
-            guaranteed_no_evict=self._target_guarantees_no_evict(),
+            guaranteed_no_evict=(issubclass(kv_cache_manager_cls,
+                                            KVCacheManagerV2)
+                                 and not estimating_kv_cache
+                                 and self._target_guarantees_no_evict()),
             **self._unified_draft_cache_kwargs,
         )
 

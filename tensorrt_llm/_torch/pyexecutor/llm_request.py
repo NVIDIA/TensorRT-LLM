@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Python extensions for executor requests."""
 
+import itertools
 from copy import copy, deepcopy
 from dataclasses import dataclass, field
 from typing import (TYPE_CHECKING, Any, Dict, Iterable, List, Literal, Optional,
@@ -967,6 +968,10 @@ class LlmResponse:
                 py_result._context_logits = None
 
 
+# Creation order of requests, which is the order they arrive in.
+_ARRIVAL_SEQ = itertools.count()
+
+
 class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
     """LlmRequest wraps `bindings.internal.batch_manager.LlmRequest`
     but detour some features to Python implementation"""
@@ -1081,6 +1086,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.py_return_encoder_output = return_encoder_output
         self.py_client_id = client_id
         self.py_request_id = self.request_id
+        self.py_arrival_seq = next(_ARRIVAL_SEQ)
         self.py_llm_request_type = self.llm_request_type
         self.py_min_length = self.sampling_config.min_tokens
         # Whether the sampler's in-graph fast tier can sample this request;

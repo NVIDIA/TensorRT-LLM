@@ -475,8 +475,18 @@ class ReportUtility:
                                    else kv_cache_config.get(
                                        "use_kv_cache_manager_v2",
                                        KvCacheConfig().use_kv_cache_manager_v2))
-        # An unset policy runs as MAX_UTILIZATION on V2 and as the default on V1.
+        # A policy set on the command line or in the scheduler config runs as
+        # given; an unset one runs as MAX_UTILIZATION on V2 and the default on V1.
         scheduling_policy = self.rt_cfg.settings_config.scheduler_policy
+        scheduler_config = self.kwargs.get("scheduler_config")
+        if scheduling_policy is None and isinstance(scheduler_config,
+                                                    SchedulerConfig):
+            if "capacity_scheduler_policy" in scheduler_config.model_fields_set:
+                scheduling_policy = scheduler_config.capacity_scheduler_policy
+        elif scheduling_policy is None and isinstance(scheduler_config, dict):
+            if "capacity_scheduler_policy" in scheduler_config:
+                scheduling_policy = CapacitySchedulerPolicy(
+                    scheduler_config["capacity_scheduler_policy"])
         if scheduling_policy is None:
             scheduling_policy = (CapacitySchedulerPolicy.MAX_UTILIZATION
                                  if use_kv_cache_manager_v2 is True else

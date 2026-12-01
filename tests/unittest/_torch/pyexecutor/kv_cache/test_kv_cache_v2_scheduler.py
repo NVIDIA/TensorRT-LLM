@@ -806,13 +806,38 @@ class TestGuaranteedNoEvict:
         assert ids(out.context_requests) == [1]
         assert [(req, msg) for req, msg in sched.take_lost_kv_requests()] == [(doomed, "too long")]
 
+    def test_a_generation_init_request_that_can_never_fit_fails_alone(self):
+        from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+            CompletionCapacityError,
+        )
+
+        doomed, fits = make_disagg_request(0), make_disagg_request(1)
+
+        def prepare(req):
+            if req is doomed:
+                raise CompletionCapacityError("too long")
+            return True
+
+        mgr = make_kv_cache_manager(prepare_disagg_gen_init_fn=prepare)
+        mgr.reserves_completion = True
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=1000,
+            enable_recompute_pause=False,
+            scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT,
+        )
+
+        out = sched.schedule_request([doomed, fits], set())
+
+        assert ids(out.fitting_disagg_gen_init_requests) == [1]
+        assert [(req, msg) for req, msg in sched.take_lost_kv_requests()] == [(doomed, "too long")]
+
     def test_max_utilization_never_consults_the_ledger(self):
         mgr, sched = self.make(policy=CapacitySchedulerPolicy.MAX_UTILIZATION)
 
         out = sched.schedule_request([make_ctx_request(0, 64)], set())
 
         assert ids(out.context_requests) == [0]
-        mgr.begin_completion_admission.assert_not_called()
         mgr.completion_admission_blocked.assert_not_called()
         mgr.reserve_context_completion.assert_not_called()
 

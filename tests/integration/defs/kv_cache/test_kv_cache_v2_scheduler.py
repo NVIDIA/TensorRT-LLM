@@ -362,6 +362,45 @@ class TestKVCacheV2Llama:
                 assert_outputs_match=False,
             )
 
+    # GUARANTEED_NO_EVICT — V2 matches V1 under tight memory, and a request that
+    # can never fit fails alone.
+    def test_guaranteed_no_evict(self):
+        policy = SchedulerConfig(capacity_scheduler_policy="GUARANTEED_NO_EVICT")
+        llm_kwargs = dict(
+            max_batch_size=_EVICT_MAX_BATCH_SIZE,
+            max_seq_len=_EVICT_MAX_SEQ_LEN,
+            max_num_tokens=2048,
+        )
+        _run_v1_v2_compare(
+            self.MODEL_PATH,
+            EVICTION_PROMPTS_SHORT,
+            SamplingParams(max_tokens=64, temperature=0.0),
+            kv_extra=dict(max_tokens=_EVICT_MAX_TOKENS, enable_block_reuse=False),
+            v2_scheduler_config=policy,
+            **llm_kwargs,
+        )
+
+        # A pool smaller than max_seq_len: a request that could reach it never fits.
+        kv_cache_config = KvCacheConfig(
+            use_kv_cache_manager_v2=True, max_tokens=1024, enable_block_reuse=False
+        )
+        with LLM(
+            self.MODEL_PATH,
+            kv_cache_config=kv_cache_config,
+            scheduler_config=policy,
+            cuda_graph_config=None,
+            **llm_kwargs,
+        ) as llm:
+            with pytest.raises(Exception, match="blocks to complete"):
+                llm.generate(
+                    [SHORT_PROMPTS[0]],
+                    sampling_params=SamplingParams(max_tokens=_EVICT_MAX_SEQ_LEN, temperature=0.0),
+                )
+            outputs = llm.generate(
+                [SHORT_PROMPTS[0]], sampling_params=SamplingParams(max_tokens=16, temperature=0.0)
+            )
+            _assert_all_completed(outputs, expected_count=1)
+
     # Batch size limited — V2 matches V1
     def test_batch_size_limited(self):
         self._compare(
