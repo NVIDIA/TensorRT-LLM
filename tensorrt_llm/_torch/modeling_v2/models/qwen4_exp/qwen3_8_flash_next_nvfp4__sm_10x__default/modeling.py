@@ -1510,6 +1510,14 @@ _DP_MOE_LOWM_FC2_ROWS = (64, 256)  # capacity: fixed: dispatch thresholds
 #: - `head` (class S, as the head shard itself): the sharded verify head (`DP_HEAD_SHARD_ENV`) to
 #:   `_DP_HICAP_HEAD_VERIFY` requests a rank (the full-vocabulary head and the stock sampler
 #:   past 32 today).
+#: GB300 dep4 at 48 requests a rank (192 rows a rank, CUDA graph [48], forced acceptance 1.32),
+#: `fin,head` against unset, device step 12.45-12.47 ms: -0.325 / -0.323 ms (two pairs, each
+#: against the mean of the unset runs before and after it). Kernel time a step (each kernel's own
+#: duration, overlap counted in full): the runner's finalize 0.34 -> 0.03 ms (51 -> 4 launches),
+#: the reduce-scatter at one CTA a row 0.52 -> 0.67; the verify head and its sampler -0.14 net
+#: (the full-vocabulary GEMM 0.22 and two sampler kernels 0.12 go, the sliced GEMM 0.14 and its
+#: slice / gather / select kernels 0.07 come). The hc site after the reduce-scatter starts 3 us
+#: earlier into its tail (PDL) and so runs 0.15 ms a step longer while it waits, at no step cost.
 #: Read once, when the target is built.
 DP_HICAP_ENV = "TRTLLM_QWEN4_EXP_DP_HICAP"
 _DP_HICAP_PARTS = ("route", "fin", "head")
@@ -4145,8 +4153,8 @@ def _dp_rs_inject_build(core, device) -> "_DpRsInject | None":
 
     def fin_at(r: int) -> bool:
         # The route front serves the gathered rows and the finalize grid is one resident wave
-        # (`fin_resident`: dep8 up to 152 rows a rank, dep4 up to 152; the measured
-        # dep4 caps 160..208 keep the runner's finalize, as they ran).
+        # (`fin_resident`: dep8 up to 152 rows a rank, dep4 up to 152 unless `DP_HICAP_ENV`'s
+        # `fin` caps the layouts at one wave; unset, dep4 caps 160..208 keep the runner's finalize).
         return (
             fin
             and trip.world * r in st.tactics
