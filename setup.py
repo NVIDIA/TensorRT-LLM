@@ -430,6 +430,22 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
 
     from setuptools.errors import SetupError
 
+    def matches_package_data(path: str) -> bool:
+        """Return whether ``path`` is selected by ``package_data``.
+
+        setuptools globs package_data recursively, so '**/' may match no
+        directory there: 'libs/ucx/**/*' also selects files directly in
+        libs/ucx. Each pattern is therefore also tried with '**/' removed.
+        fnmatch's '*' still matches '/', so patterns such as 'deep_gemm/*.py'
+        keep selecting nested files.
+        """
+        for filename_pattern in package_data:
+            pattern = f"tensorrt_llm/{filename_pattern}"
+            if fnmatch.fnmatchcase(path, pattern) or fnmatch.fnmatchcase(
+                    path, pattern.replace("**/", "")):
+                return True
+        return False
+
     # The packages of MSA_VLLM_PACKAGES, listed here so this function stays
     # self-contained (tests run it outside this module).
     msa_vllm_packages = ("fmha_sm100_q8kv8", "fmha_sm100_prefill_bf16x")
@@ -491,12 +507,7 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
                     if not any(dst_file.startswith(d) for d in allowed_dirs):
                         continue
 
-                # Check if file matches any pattern using fnmatch (same as wheel extraction)
-                for filename_pattern in package_data:
-                    if fnmatch.fnmatchcase(rel_path,
-                                           f"tensorrt_llm/{filename_pattern}"):
-                        break
-                else:
+                if not matches_package_data(rel_path):
                     continue
 
                 dst_dir = os.path.dirname(dst_file)
@@ -701,11 +712,7 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
                 if not any(file.filename.startswith(d) for d in allowed_dirs):
                     continue
 
-            for filename_pattern in package_data:
-                if fnmatch.fnmatchcase(file.filename,
-                                       f"tensorrt_llm/{filename_pattern}"):
-                    break
-            else:
+            if not matches_package_data(file.filename):
                 continue
             print(
                 f"Extracting and including {file.filename} from precompiled wheel."
