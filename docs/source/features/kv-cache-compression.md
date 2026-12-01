@@ -339,18 +339,19 @@ reconstruction error. The paper's TurboQuant-prod (Algorithm 2), which spends
 one bit on a Quantized Johnson-Lindenstrauss (QJL) sign of the residual to make
 inner products unbiased, is not offered: KVCacheManagerV2 re-encodes a Page each
 time it offloads the Page again after an onboard, and the QJL error of `prod`
-compounds over these round trips, whereas the error of `mse` stays the same
-(integer bits) or settles after a few round trips (fractional bits).
+compounds over these round trips, whereas the error of `mse` stays the same.
 
 Fractional widths (2.5 and 3.5 bits) treat outlier channels
-separately, as the paper does. For each group of vectors that share a page,
-layer, buffer, and KV head, the codec computes the energy of every channel in
-that page while encoding, without any calibration. The channels whose energy
-exceeds four times the median channel energy are outliers; they and then the
-lowest-numbered other channels, up to half of the channels, use
+separately, as the paper does. For each layer, buffer, and KV head, the codec
+sums the energy of every channel over the first 1024 tokens it encodes, without
+any offline calibration, and then keeps the split it chose. The channels whose
+energy exceeds four times the median channel energy are outliers; they and then
+the lowest-numbered other channels, up to half of the channels, use
 `turboquant_bits + 0.5` bits, and the other half uses `turboquant_bits - 0.5`
-bits, each half with its own rotation, codebook, and scales; a channel mask per
-group records the split. The default, 3.5 bits, is the setting at which the
+bits, each half with its own rotation, codebook, and scales; every page stores
+the split of each KV head as a channel mask. Because the split stays the same,
+a page that is decoded and encoded again gets the same codes, so pages that
+migrate repeatedly do not accumulate error. The default, 3.5 bits, is the setting at which the
 paper reports quality neutrality for the KV cache.
 
 The rotations depend only on `turboquant_seed` and the vector
@@ -448,7 +449,7 @@ With integer bit widths, encode and decode are bound by the host link for
 conventional K/V Pages, so they take about the NVFP4 time scaled by the cold-page size. MLA
 latents and DeepSeek-V4 CSA rows need more decode work; with a fast host link (about 200 GB/s)
 their decode takes about 1.1-1.25x the NVFP4 time. Fractional bit widths, including the default,
-code every KV head of a Page on its own after its vote on the channel split: on GB300 they take
+code every KV head of a Page on its own: on GB300 they take
 about 1-1.8x the NVFP4 time for conventional K/V and DeepSeek-V4 CSA Pages, and about 3.2-3.6x for
 MLA latents with a fast host link.
 

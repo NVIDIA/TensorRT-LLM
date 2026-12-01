@@ -172,6 +172,9 @@ def _vectors(kind, shape, generator):
         gaussian[..., 3] *= 25.0
         gaussian[..., dim // 2 + 7] *= 10.0
         return gaussian
+    if kind == "threshold_channels":  # energies at the fractional-bit outlier margin (4x)
+        gaussian[..., ::9] *= 2.0
+        return gaussian
     if kind == "sparse":  # four non-zeros per vector at random positions
         keep = torch.rand(shape, generator=generator, device="cuda").argsort(-1) < 4
         return gaussian * keep
@@ -318,36 +321,84 @@ def test_fractional_bits_lie_between_their_integer_neighbours(bits, kind):
         (3, "fp16", 1e-3),
         (2, "bf16", 1e-3),
         pytest.param(4, "fp8", 2e-2, marks=requires_fp8),
-        (3.5, "bf16", 0.1),
-        (2.5, "bf16", 0.1),
+        (3.5, "bf16", 1e-3),
+        (2.5, "fp16", 1e-3),
+        pytest.param(3.5, "fp8", 2e-2, marks=requires_fp8),
     ),
 )
-def test_repeated_round_trips_settle(bits, runtime, limit):
+@pytest.mark.parametrize("kind", ("outlier_channels", "threshold_channels"))
+def test_repeated_round_trips_settle(bits, runtime, limit, kind):
     """Re-encoding a decoded Page (an onboarded Page offloaded again) settles without compounding.
 
     After a few round trips the cold bytes repeat with period 1 or 2: most vectors reproduce their
-    codes and a few alternate between two codes; fractional bits may first move channels between
-    their two groups. On GB300 every setting here settled within 14 round trips.
+    codes and a few alternate between two codes. Fractional bits code every Page of a KV head with
+    the channel split its first 1024 rows chose (here, those of the first encode), so they settle
+    like integer bits. ``threshold_channels`` puts channels at the outlier margin, where choosing
+    the split again from each decoded Page moved channels between the two groups on every trip.
     """
 
     trips = 32
-    codec = _kv_codec(_provider(bits), runtime=runtime)
+    pages = 32  # of 2 KV heads x 32 tokens: the first encode brings 1024 rows of every head
+    codec = _kv_codec(_provider(bits), runtime=runtime, slots=2 * pages)
     generator = torch.Generator(device="cuda").manual_seed(4)
-    values = {key: _vectors("outlier_channels", (4, 2, 32, 128), generator) for key in codec.hot}
+    values = {key: _vectors(kind, (pages, 2, 32, 128), generator) for key in codec.hot}
     for key, value in values.items():
-        codec.hot[key][:4] = value.to(codec.dtype)
+        codec.hot[key][:pages] = value.to(codec.dtype)
+    # Cold pages and hot slots 0..pages-1 hold the originals; slots pages.. take the decoded values.
+    originals, decoded = list(range(pages)), list(range(pages, 2 * pages))
     errors, colds = [], []
     for trip in range(trips):
-        codec.encode([0, 1, 2, 3], [0, 1, 2, 3] if trip == 0 else [4, 5, 6, 7])
-        codec.decode([4, 5, 6, 7], [0, 1, 2, 3])
-        colds.append(codec.cold[: 4 * codec.cold_page_bytes].clone())
-        errors.append(sum(_nmse(v.to(codec.dtype), codec.hot[k][4:]) for k, v in values.items()))
+        codec.encode(originals, originals if trip == 0 else decoded)
+        codec.decode(decoded, originals)
+        colds.append(codec.cold[: pages * codec.cold_page_bytes].clone())
+        errors.append(
+            sum(_nmse(v.to(codec.dtype), codec.hot[k][pages:]) for k, v in values.items())
+        )
     # A NaN would slip through max() below, and inf <= inf holds.
     assert all(math.isfinite(error) for error in errors), errors
     assert max(errors) <= errors[0] * (1 + limit), errors
     assert all(torch.equal(colds[trip], colds[trip - 2]) for trip in range(trips - 8, trips)), [
         trip for trip in range(2, trips) if not torch.equal(colds[trip], colds[trip - 2])
     ]
+
+
+@requires_cuda
+@pytest.mark.parametrize("bits", (2.5, 3.5))
+def test_fractional_split_follows_the_first_1024_rows_of_each_head(bits):
+    """The first rows of each KV head vote on its channel split; after 1024 the split is kept."""
+
+    codec = _kv_codec(_provider(bits), layers=1, slots=48)  # Pages of 2 KV heads x 32 tokens
+    (launch,) = codec.state.lifecycle_metadata[0].launches
+    generator = torch.Generator(device="cuda").manual_seed(15)
+    for value in codec.hot.values():
+        value.copy_(_vectors("gaussian", value.shape, generator))
+        value[:32, :, :, 70] *= 25.0  # an outlier channel in slots 0..31
+        value[32:, :, :, 100] *= 25.0  # another one in slots 32..47
+
+    def high(channel):  # whether the channel is in the high-bit group, per buffer and head
+        return ((launch.split[..., channel // 8] >> (channel % 8)) & 1).bool()
+
+    # Before any vote, the high-bit group is the lower half of the channels.
+    assert high(0).all() and not high(70).any() and not high(100).any()
+    codec.encode(range(16), range(16))
+    assert launch.split_rows == 512 and high(70).all()
+    codec.encode(range(16, 32), range(16, 32))
+    assert launch.split_rows == 1024
+    kept = (launch.split.clone(), launch.energy.clone())
+    codec.encode(range(32, 48), range(32, 48))
+    assert torch.equal(launch.split, kept[0]) and torch.equal(launch.energy, kept[1])
+    assert high(70).all() and not high(100).any()
+    # Every Page stores the split of each head for its decoder.
+    width, mask = 128, launch.encode_constants["OFF_MASK"]
+    cold = codec.cold[: 48 * codec.cold_page_bytes].view(48, codec.cold_page_bytes)
+    for buffer, offset in enumerate(launch.table[:, 2].tolist()):
+        stored = cold[:, offset + mask : offset + mask + 2 * width // 8].view(48, 2, width // 8)
+        assert torch.equal(stored, launch.split[buffer].cpu().expand(48, -1, -1)), buffer
+    # The later Pages are still decoded well with the kept split.
+    values = {key: value[32:48].clone() for key, value in codec.hot.items()}
+    codec.decode(range(16), range(32, 48))  # slots 0..15 take Pages 32..47
+    for key, value in values.items():
+        assert _nmse(value, codec.hot[key][:16]) < 1.15 * PAPER_MSE[math.floor(bits)], key
 
 
 @requires_cuda
@@ -414,9 +465,9 @@ def test_mla_latent_with_a_lossless_auxiliary_buffer(bits, tokens):
 @pytest.mark.parametrize("tokens", (16, 64, 256))
 @pytest.mark.parametrize("width", (96, 512, 576))
 def test_fractional_heads_of_every_page_size(width, tokens):
-    """Each KV head votes on its channel split over all of its tokens, and is then coded in parts
-    of at most 32 rows (two heads per Page here). The split takes exactly half of the channels;
-    96 = 64 + 32 channels holds the smallest piece the codec loads."""
+    """Each KV head votes on its channel split over all of its tokens in the encoded Pages, and is
+    then coded in parts of at most 32 rows (two heads per Page here). The split takes exactly half
+    of the channels; 96 = 64 + 32 channels holds the smallest piece the codec loads."""
 
     codec = _Codec(
         _provider(3.5), {0: {"key": (2, tokens, width)}}, num_kv_heads=(2,), head_dim=(width,)

@@ -398,18 +398,24 @@ accumulates its output columns in two halves of 256 on SM100-family GPUs, so tha
 128-row tiles fit tensor memory; its codes are read once, kept in registers as
 32-bit words, and unpacked again for the second half.
 
-Fractional bit widths run one program per KV head of a Page. The head's tokens
-first vote: from the energy of every channel over the head's rows (rows holding
-a NaN or an Inf do not vote), the kernel finds the median channel energy, four
-bits of its float bit pattern at a time; the channels above four times the
-median, and then the lowest-numbered others, form the high-bit group of `N / 2`
-channels, which the head's channel mask records. Each group is then one
+Fractional bit widths run one program per KV head of a Page, and every KV head
+of a buffer keeps one channel split. A separate kernel (`_tq_split_kernel`, one
+program per buffer and KV head) runs before the first encodes: it adds the
+energy of every channel over the head's rows (rows holding a NaN or an Inf do
+not vote) to the head's running sums, finds the median channel energy of the
+sums, four bits of its float bit pattern at a time, and makes the channels above
+four times the median, and then the lowest-numbered others, the high-bit group
+of `N / 2` channels. The provider keeps the sums and the split with each
+lifecycle's launch and stops voting once 1024 rows of every head have voted;
+every encode copies the head's split into the Page's channel mask, from which
+decoding reads it. Choosing the split again from every Page instead moved
+channels near the margin between the groups each time a decoded Page was
+encoded again, so the error grew with every offload. Each group is then one
 TurboQuant instance over its channels in channel order: the kernels load a
 group's channels by index (and decoding stores them by index), so both groups
 use fixed rotations, the diagonal blocks of one block-diagonal matrix. The rows
 are coded 32 at a time, whatever the number of tokens per Page, by programs of
-one to four warps: the vote's reductions stay within few warps, and many heads
-share an SM. The codes of a group are rotated and stored in chunks of 32
+one to four warps, so that many heads share an SM. The codes of a group are rotated and stored in chunks of 32
 coordinates (64 for rows of 512 values or more), so that the operands of these
 small tiles fit in registers; with fewer warps, ptxas 13.x falls back to 32
 registers for rows wider than 448, which decode with four.

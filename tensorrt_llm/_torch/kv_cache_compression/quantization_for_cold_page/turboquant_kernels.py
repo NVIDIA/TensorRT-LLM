@@ -22,7 +22,10 @@ to 16 bytes; ``R`` rows, ``G`` coordinates per group, chunks of ``C`` coordinate
 
 With fractional bits, each of the two groups is a TurboQuant instance of ``G = N / 2``
 coordinates: its channels in channel order. The kernels load and store a group's channels by
-index, so both groups use fixed rotations, the diagonal blocks of one block-diagonal matrix.
+index, so both groups use fixed rotations, the diagonal blocks of one block-diagonal matrix. Which
+channels form the high-bit group is decided once per KV head of a buffer (``_tq_split_kernel``)
+and kept, so that a decoded Page encodes to the same codes again; each Page still stores the mask,
+so decoding needs nothing but the Page.
 """
 
 import triton
@@ -277,9 +280,10 @@ def _select_outliers(
     """Choose the ``G`` channels of the high-bit group from the channel energies.
 
     Channels whose energy exceeds ``OUTLIER_RATIO`` times the median channel energy are
-    outliers; the remaining places go to the lowest-numbered other channels. A small
-    perturbation (such as the error of a previous round trip) rarely moves a channel across that
-    margin, so re-encoding a decoded Page usually selects the same channels again.
+    outliers; the remaining places go to the lowest-numbered other channels. The error of a round
+    trip does move channels across that margin (on real K, the outliers of one head number 11 to
+    29 from Page to Page), so the split is chosen once per KV head (``_tq_split_kernel``) and not
+    from each Page that is encoded.
     ``e*`` hold the non-negative float energies as uint32 bit patterns, which order like the
     floats; the median (the G-th largest energy) is found four bits at a time, without sorting.
     """
@@ -331,18 +335,19 @@ def _store_mask(mask_ptr, high, START: tl.constexpr, P: tl.constexpr):
 
 
 @triton.jit
-def _mask_words(high, P: tl.constexpr):
-    """``P`` channel flags as ``P / 16`` 16-bit words (uint32): channel ``16 w + i`` in bit ``i``."""
-    bits = tl.reshape(high.to(tl.uint32), (P // 16, 16))
-    return tl.sum(bits << tl.arange(0, 16).to(tl.uint32)[None, :], axis=1)
-
-
-@triton.jit
 def _load_mask_words(mask_ptr, START: tl.constexpr, P: tl.constexpr):
-    """The stored mask of channels ``START..START+P-1`` as ``_mask_words`` gives it."""
+    """The stored mask of channels ``START..START+P-1`` as ``P / 16`` 16-bit words (uint32):
+    channel ``START + 16 w + i`` in bit ``i`` of word ``w``."""
     packed = tl.load(mask_ptr + START // 8 + tl.arange(0, P // 8)).to(tl.uint32)
     pairs = tl.reshape(packed, (P // 16, 2))
     return tl.sum(pairs << (8 * tl.arange(0, 2)).to(tl.uint32)[None, :], axis=1)
+
+
+@triton.jit
+def _copy_mask(src_ptr, dst_ptr, START: tl.constexpr, P: tl.constexpr):
+    """Copy the stored mask of channels ``START..START+P-1``."""
+    offsets = START // 8 + tl.arange(0, P // 8)
+    tl.store(dst_ptr + offsets, tl.load(src_ptr + offsets))
 
 
 @triton.jit
@@ -702,6 +707,123 @@ def _channel_energy(row_ptr, voters, prescale, START: tl.constexpr, P: tl.conste
 
 
 @triton.jit
+def _head_energies(
+    hot,
+    first_row,
+    e0,
+    e1,
+    e2,
+    e3,
+    STRIDE: tl.constexpr,
+    QS: tl.constexpr,
+    P0: tl.constexpr,
+    P1: tl.constexpr,
+    P2: tl.constexpr,
+    P3: tl.constexpr,
+    TILE_ROWS: tl.constexpr,
+):
+    """Add the energy of every channel over one KV head's rows of a Page to ``e0..e3``.
+
+    The rows are read VOTE at a time to keep few values in registers. Rows holding any NaN or Inf
+    (garbage tokens of a partial Page) do not vote.
+    """
+    VOTE: tl.constexpr = 8
+    vote_lane = tl.arange(0, VOTE)
+    for part in range((TILE_ROWS + VOTE - 1) // VOTE):
+        in_head = part * VOTE + vote_lane < TILE_ROWS
+        rows = first_row + part * VOTE + vote_lane
+        row_ptr = hot + rows.to(tl.int64) * STRIDE + QS
+        prescale, finite = _row_prescale(row_ptr, in_head, P0, P1, P2, P3)
+        voters = in_head & finite
+        e0 += _channel_energy(row_ptr, voters, prescale, 0, P0)
+        if P1 > 0:
+            e1 += _channel_energy(row_ptr, voters, prescale, P0, P1)
+        if P2 > 0:
+            e2 += _channel_energy(row_ptr, voters, prescale, P0 + P1, P2)
+        if P3 > 0:
+            e3 += _channel_energy(row_ptr, voters, prescale, P0 + P1 + P2, P3)
+    return e0, e1, e2, e3
+
+
+@triton.jit
+def _load_energies(ptr, START: tl.constexpr, P: tl.constexpr):
+    """The energy sums of channels ``START..START+P-1``; a 16-wide placeholder for an absent piece."""
+    e = tl.zeros([P if P > 0 else 16], tl.float32)
+    if P > 0:
+        e = tl.load(ptr + START + tl.arange(0, P))
+    return e
+
+
+@triton.jit
+def _store_energies(ptr, e, START: tl.constexpr, P: tl.constexpr):
+    if P > 0:
+        tl.store(ptr + START + tl.arange(0, P), e)
+
+
+@triton.jit(do_not_specialize=["page_ptr", "num_pages"])
+def _tq_split_kernel(
+    page_ptr,
+    num_pages,
+    hot_ptr,
+    table_ptr,
+    energy_ptr,
+    split_ptr,
+    ELEM: tl.constexpr,
+    N: tl.constexpr,
+    STRIDE: tl.constexpr,
+    QS: tl.constexpr,
+    P0: tl.constexpr,
+    P1: tl.constexpr,
+    P2: tl.constexpr,
+    P3: tl.constexpr,
+    TILE_ROWS: tl.constexpr,
+):
+    """Vote on the fractional-bit channel split of one KV head of one buffer (one program each).
+
+    The head's rows in the first ``num_pages`` Pages of the call add their channel energies to the
+    head's running sums (``energy_ptr``, ``N`` fp32 per head), and the split chosen from the sums
+    (``_select_outliers``) replaces the head's mask (``split_ptr``, ``N / 8`` bytes per head),
+    from which ``_encode_fractional`` codes. The provider stops calling this kernel once enough
+    rows have voted, so from then on every encode of the head uses the same split: re-encoding a
+    decoded Page reproduces its codes instead of choosing again from the decoded values.
+    """
+    G: tl.constexpr = N // 2
+    buffer = tl.program_id(0)
+    head = tl.program_id(1)
+    state = (buffer * tl.num_programs(1) + head).to(tl.int64)
+    hot_offset = tl.load(table_ptr + 3 * buffer)
+    slot_elements = tl.load(table_ptr + 3 * buffer + 1)
+    ALIGN: tl.constexpr = 16 if ELEM == tl.float8e4nv else 8
+    energy = energy_ptr + state * N
+    e0 = _load_energies(energy, 0, P0)
+    e1 = _load_energies(energy, P0, P1)
+    e2 = _load_energies(energy, P0 + P1, P2)
+    e3 = _load_energies(energy, P0 + P1 + P2, P3)
+    for page in range(num_pages):
+        # Page-index pairs (dst, src) live in device memory; the hot slot is the source.
+        src = tl.load(page_ptr + 2 * page + 1).to(tl.int64)
+        hot = hot_ptr + tl.multiple_of(hot_offset + src * slot_elements, ALIGN)
+        e0, e1, e2, e3 = _head_energies(
+            hot, head * TILE_ROWS, e0, e1, e2, e3, STRIDE, QS, P0, P1, P2, P3, TILE_ROWS
+        )
+    _store_energies(energy, e0, 0, P0)
+    _store_energies(energy, e1, P0, P1)
+    _store_energies(energy, e2, P0 + P1, P2)
+    _store_energies(energy, e3, P0 + P1 + P2, P3)
+    o0, o1, o2, o3 = _select_outliers(
+        _energy_bits(e0), _energy_bits(e1), _energy_bits(e2), _energy_bits(e3), P0, P1, P2, P3, G
+    )
+    mask_ptr = split_ptr + state * (N // 8)
+    _store_mask(mask_ptr, o0, 0, P0)
+    if P1 > 0:
+        _store_mask(mask_ptr, o1, P0, P1)
+    if P2 > 0:
+        _store_mask(mask_ptr, o2, P0 + P1, P2)
+    if P3 > 0:
+        _store_mask(mask_ptr, o3, P0 + P1 + P2, P3)
+
+
+@triton.jit
 def _encode_group(
     cold,
     w_ptr,
@@ -789,6 +911,7 @@ def _encode_fractional(
     table_ptr,
     w_ptr,
     lut_ptr,
+    split_ptr,
     ELEM: tl.constexpr,
     N: tl.constexpr,
     STRIDE: tl.constexpr,
@@ -826,9 +949,9 @@ def _encode_fractional(
 ):
     """Encode one KV head (``TILE_ROWS`` rows) of one buffer of one Page with fractional bits.
 
-    The head's rows vote on the split of the channels into the high-bit group and the other (see
-    ``_select_outliers``); then each group of every row is encoded as one TurboQuant instance,
-    ``SUB_ROWS`` rows at a time.
+    The split of the channels into the high-bit group and the other is the head's split in
+    ``split_ptr`` (see ``_tq_split_kernel``), stored with the Page for decoding; then each group of
+    every row is encoded as one TurboQuant instance, ``SUB_ROWS`` rows at a time.
     """
     G: tl.constexpr = N // 2
     PARTS: tl.constexpr = TILE_ROWS // SUB_ROWS
@@ -849,46 +972,23 @@ def _encode_fractional(
     cold = cold_ptr + tl.multiple_of(dst * cold_page_bytes + cold_offset, 16)
     first_row = head * TILE_ROWS
 
-    # The vote: the energy of every channel over the head's rows, VOTE rows at a time to keep few
-    # values in registers. Rows holding any NaN or Inf (garbage tokens of a partial Page) do not
-    # vote.
-    VOTE: tl.constexpr = 8
-    e0 = tl.zeros([P0], tl.float32)
-    e1 = tl.zeros([P1 if P1 > 0 else 16], tl.float32)
-    e2 = tl.zeros([P2 if P2 > 0 else 16], tl.float32)
-    e3 = tl.zeros([P3 if P3 > 0 else 16], tl.float32)
-    vote_lane = tl.arange(0, VOTE)
-    for part in range((TILE_ROWS + VOTE - 1) // VOTE):
-        in_head = part * VOTE + vote_lane < TILE_ROWS
-        rows = first_row + part * VOTE + vote_lane
-        row_ptr = hot + rows.to(tl.int64) * STRIDE + QS
-        prescale, finite = _row_prescale(row_ptr, in_head, P0, P1, P2, P3)
-        voters = in_head & finite
-        e0 += _channel_energy(row_ptr, voters, prescale, 0, P0)
-        if P1 > 0:
-            e1 += _channel_energy(row_ptr, voters, prescale, P0, P1)
-        if P2 > 0:
-            e2 += _channel_energy(row_ptr, voters, prescale, P0 + P1, P2)
-        if P3 > 0:
-            e3 += _channel_energy(row_ptr, voters, prescale, P0 + P1 + P2, P3)
-    o0, o1, o2, o3 = _select_outliers(
-        _energy_bits(e0), _energy_bits(e1), _energy_bits(e2), _energy_bits(e3), P0, P1, P2, P3, G
-    )
+    # The head's split (grid: Pages, buffers, KV heads), copied into the Page for the decoder.
+    split = split_ptr + (buffer * tl.num_programs(2) + head).to(tl.int64) * (N // 8)
     mask_ptr = cold + OFF_MASK + head * (N // 8)
-    _store_mask(mask_ptr, o0, 0, P0)
-    w0 = _mask_words(o0, P0)
+    _copy_mask(split, mask_ptr, 0, P0)
+    w0 = _load_mask_words(split, 0, P0)
     w1 = w0
     w2 = w0
     w3 = w0
     if P1 > 0:
-        _store_mask(mask_ptr, o1, P0, P1)
-        w1 = _mask_words(o1, P1)
+        _copy_mask(split, mask_ptr, P0, P1)
+        w1 = _load_mask_words(split, P0, P1)
     if P2 > 0:
-        _store_mask(mask_ptr, o2, P0 + P1, P2)
-        w2 = _mask_words(o2, P2)
+        _copy_mask(split, mask_ptr, P0 + P1, P2)
+        w2 = _load_mask_words(split, P0 + P1, P2)
     if P3 > 0:
-        _store_mask(mask_ptr, o3, P0 + P1 + P2, P3)
-        w3 = _mask_words(o3, P3)
+        _copy_mask(split, mask_ptr, P0 + P1 + P2, P3)
+        w3 = _load_mask_words(split, P0 + P1 + P2, P3)
     h0, h1, h2, h3 = _group_channel_pieces(w0, w1, w2, w3, True, P0, P1, P2, P3, Q0, Q1, Q2, Q3)
     l0, l1, l2, l3 = _group_channel_pieces(w0, w1, w2, w3, False, P0, P1, P2, P3, Q0, Q1, Q2, Q3)
 
@@ -1258,6 +1358,7 @@ def _tq_encode_kernel(
     table_ptr,
     w_ptr,
     lut_ptr,
+    split_ptr,
     ELEM: tl.constexpr,
     N: tl.constexpr,
     STRIDE: tl.constexpr,
@@ -1298,7 +1399,8 @@ def _tq_encode_kernel(
     Q3: tl.constexpr,
     SUB_ROWS: tl.constexpr,
 ):
-    # Fractional bits (MODE 1): one program per KV head of a Page (see _encode_fractional).
+    # Fractional bits (MODE 1): one program per KV head of a Page (see _encode_fractional). Other
+    # modes ignore split_ptr.
     if MODE == 1:
         _encode_fractional(
             page_ptr,
@@ -1308,6 +1410,7 @@ def _tq_encode_kernel(
             table_ptr,
             w_ptr,
             lut_ptr,
+            split_ptr,
             ELEM,
             N,
             STRIDE,

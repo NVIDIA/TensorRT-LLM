@@ -50,8 +50,8 @@ The paper's TurboQuant-prod (Algorithm 2), which spends one bit on a QJL sign
 of the residual so that inner products with decoded keys are unbiased, is not
 offered. KVCacheManagerV2 re-encodes a Page each time it offloads the Page
 again after an onboard, and the QJL error of `prod` compounds over these round
-trips, whereas the error of TurboQuant-mse stays the same or settles after a few
-round trips (see [Reconstruction Quality](#reconstruction-quality)).
+trips, whereas the error of TurboQuant-mse stays the same (see
+[Reconstruction Quality](#reconstruction-quality)).
 
 Each cold Page is one compact storage blob. For conventional MHA, MQA, and GQA,
 the K and V buffers are encoded; for key-only MLA, the latent Attention key is
@@ -432,8 +432,8 @@ their RoPE as two FP4 components, which makes its encode slow, so `dsv4-csa-skip
 compares like with like. Small calls are bound by fixed costs, such as the one decode launch per
 instance of a 576-value latent.
 
-Fractional bit widths, including the default 3.5 bits, take longer: every KV head of a Page first
-votes on its channel split and is then coded on its own, 32 rows at a time, whereas integer bit
+Fractional bit widths, including the default 3.5 bits, take longer: every KV head of a Page is
+coded on its own, 32 rows at a time, whereas integer bit
 widths code larger tiles across heads and Pages. On the faster link MLA latents take 3.3-3.6x the
 NVFP4 time to encode and about 3.2x to decode, Llama-3.1-8B K/V Pages 1.8x to encode and about the
 NVFP4 time to decode, and DeepSeek-V4 CSA rows about the NVFP4 time to encode and 1.5x to decode;
