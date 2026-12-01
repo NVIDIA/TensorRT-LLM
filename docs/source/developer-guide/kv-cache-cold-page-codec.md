@@ -150,9 +150,9 @@ computes these weights by lifecycle. Hot initialization sums the lifecycle byte 
 group. Cold initialization first converts each hot byte weight to its implied slot-count weight, then converts that
 weight to cold bytes using the lifecycle's cold-page size and sums it into the cold pool group. This preserves
 layer-group slot-count proportions when hot and cold representations use different page sizes or pool-group mappings.
-Runtime sampling remains level-specific and byte-based. The low-level `initial_pool_ratio` and the higher-level
-`KvCacheConfig.pool_ratio` therefore contain exactly one hot-tier byte ratio per layer group in layer-group ID order,
-not one per hot pool group.
+Runtime sampling is level-specific and byte-based. Native `initial_pool_ratio` takes one hot-tier byte ratio per
+layer group in layer-group ID order. The Kimi K3 manager translates both the hot and explicit remote lists from
+model-layer order to native IDs. See [KV cache sizing](../features/kvcache.md).
 Hot-level constraints remain feasibility floors and may clamp the resulting hot allocation; they are not projected into
 cold storage. Cold pool groups use only the structural minimum needed by their allocators.
 

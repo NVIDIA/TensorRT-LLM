@@ -261,6 +261,7 @@ def _sink_only_manager(
             buffer_grouping=[[] for _ in life_cycles],
             get_group_life_cycle=life_cycles.__getitem__,
         ),
+        group_life_cycles=tuple(life_cycles),
         _layer_group_life_cycles=None,
     )
     manager._life_cycle_by_layer_group = MethodType(

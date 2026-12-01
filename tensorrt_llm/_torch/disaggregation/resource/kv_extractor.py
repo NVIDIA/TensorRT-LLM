@@ -49,7 +49,6 @@ from tensorrt_llm._torch.disaggregation.resource.utils import (
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
-    AttnLifeCycle,
     CacheTier,
     DataRole,
     SlotDescVariant,
@@ -471,12 +470,6 @@ def _build_page_table_v2(manager: KVCacheManagerV2) -> KVCachePageTable:
         if not isinstance(layout, RoleLayout):
             raise ValueError(f"Invalid disaggregation role layout {layout!r} for role {role!s}")
 
-    def _window_size_for_group(layer_group_id: int) -> Optional[int]:
-        # The window is part of the group's life cycle, whether a layer config
-        # or a region declares it.
-        life_cycle = manager.impl.get_group_life_cycle(layer_group_id)
-        return life_cycle.window_size if isinstance(life_cycle, AttnLifeCycle) else None
-
     virtual_layer_mapping = getattr(manager, "_layer_attn_to_layer_id", None)
     model_layer_by_internal_id: dict[int, int] = {}
     if virtual_layer_mapping is not None:
@@ -610,7 +603,7 @@ def _build_page_table_v2(manager: KVCacheManagerV2) -> KVCachePageTable:
                     local_layers=local_layers,
                     pool_views=pool_views,
                     kv_head_num_per_rank=int(manager.num_kv_heads_per_layer[first_layer_id]),
-                    sliding_window_size=_window_size_for_group(layer_group_id),
+                    sliding_window_size=manager.layer_group_window_size(layer_group_id),
                     cp_as_tp=True,
                     total_kv_head_num=index(draft.num_kv_heads),
                     draft_window_size=index(draft.window_size),
@@ -685,7 +678,7 @@ def _build_page_table_v2(manager: KVCacheManagerV2) -> KVCachePageTable:
             num_kv_heads = next(
                 (view.num_kv_heads for view in pool_views if view.num_kv_heads is not None), 0
             )
-            sliding_window_size = _window_size_for_group(layer_group_id)
+            sliding_window_size = manager.layer_group_window_size(layer_group_id)
 
             layer_groups_by_id[layer_group_id] = AttentionLayerGroup(
                 pool_group_idx=storage_pg_to_list_idx[storage_pg_idx],
