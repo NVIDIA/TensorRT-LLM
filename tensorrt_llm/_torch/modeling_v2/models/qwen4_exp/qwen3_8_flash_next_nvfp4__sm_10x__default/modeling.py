@@ -922,7 +922,9 @@ _PLE_CLAMP_MIN = 1e-6
 #: split-K (+ its reduce) + `qwen4_exp_hc_lowrank_act`: the entry's MAX_ROWS (two 128-row
 #: MMA tiles). Every decode batch and MTP verify step a member captures is inside it
 #: (the HC is replicated, so the rows are this rank's tokens); larger steps keep cuBLAS.
-_HC_TC_FIRST_MAX_ROWS = _HC_TC_FIRST_ROWS
+DP_WIDE384_ENV = "TRTLLM_QWEN4_EXP_DP_WIDE384"
+_DP_WIDE384_ON = os.environ.get(DP_WIDE384_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+_HC_TC_FIRST_MAX_ROWS = _HC_TC_FIRST_ROWS if _DP_WIDE384_ON else min(256, _HC_TC_FIRST_ROWS)
 #: At one rank (`hc_fast_sites`), decode rows up to which a hyper-connection site runs as
 #: `qwen4_exp_hc_decode_first_cute` + `qwen4_exp_hc_decode_mix_cute` (or its NVFP4 variant at an
 #: MoE site): two GEMV launches, which win at one row and lose from two (GB300 micro-bench). From
@@ -2619,7 +2621,7 @@ def _gdn_replay_map_on(core, cm, device, ring: bool) -> bool:
 DP_GDN_CONV_LEAN_ENV = "TRTLLM_QWEN4_EXP_DP_GDN_CONV_LEAN"
 #: Rows a rank at which a generation-only verify step runs lean: the input projection's
 #: `mid_rows_mm` rows (`DP_LOWROWS_ENV` lowers the floor).
-_GDN_LEAN_ROWS = (17, 256)  # capacity: fixed: dispatch thresholds
+_GDN_LEAN_ROWS = (17, 384 if _DP_WIDE384_ON else 256)  # capacity: fixed: dispatch thresholds
 #: The attribute marking a `GDNReplayState` whose promotion a core wrapped (binds repeat; a
 #: state is wrapped once).
 _GDN_LEAN_WRAPPED = "_qwen4_exp_gdn_lean_core"
@@ -13788,7 +13790,7 @@ DP_HEAD_SHARD_ENV = "TRTLLM_QWEN4_EXP_DP_HEAD_SHARD"
 #: rank instead of 1/4, as measured).
 DP_HEAD_SHARD_GROUP_ENV = "TRTLLM_QWEN4_EXP_DP_HEAD_SHARD_GROUP"
 #: Requests a rank each head was measured to serve (the verify head with 4 rows a request).
-_DP_HEAD_SHARD_REQUESTS = {"verify": (1, 32), "draft": (1, 64)}  # capacity: fixed: dispatch
+_DP_HEAD_SHARD_REQUESTS = {"verify": (1, 96 if _DP_WIDE384_ON else 32), "draft": (1, 96 if _DP_WIDE384_ON else 64)}  # capacity: fixed: dispatch
 
 
 def _dp_head_shard_heads() -> frozenset:

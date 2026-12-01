@@ -72,7 +72,7 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
 
 #: Largest row count this entry is certified for: two 128-row MMA tiles.
-MAX_ROWS = 256
+MAX_ROWS = 384
 
 #: Programmatic dependent launch (sm_90+), off with TRTLLM_ENABLE_PDL=0. Without it
 #: the grid-dependency wait and the dependents trigger are no-ops.
@@ -1330,7 +1330,7 @@ def precompile_rowsn(k, rank, hc_count, device, bns, injects=(True,)) -> None:
 #: M tile (<= 128 rows) runs 16-way (7 x 16 = 112 CTAs); two M tiles run 8-way, so
 #: the grid (7 x 8 x 2 = 112 CTAs) stays one wave of one CTA an SM. Up to 4 rows the
 #: split is 10-way (7 x 10 = 70 CTAs).
-_TILES = ((4, (48, 10)), (128, (48, 16)), (MAX_ROWS, (48, 8)))
+_TILES = ((4, (48, 10)), (128, (48, 16)), (256, (48, 8)), (MAX_ROWS, (48, 5)))
 #: Every K split `_TILES` uses (16, 10, 8) divides K into 64-wide tiles per CTA when K
 #: does by this.
 _K_ALIGN = 64 * 80
