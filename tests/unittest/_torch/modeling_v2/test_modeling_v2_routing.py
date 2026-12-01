@@ -1297,7 +1297,13 @@ def test_a_refusal_at_construction_falls_back_unless_required(monkeypatch, mode)
 
     monkeypatch.setattr(modeling_auto, "get_registered_model_class", lambda arch: _BuiltIn)
     monkeypatch.setitem(_RESOLVED_MODES, _RefusingTarget, ModelingV2Mode(mode))
-    config = replace(_model_config(_gpt_oss_config()), modeling_v2_target=_RefusingTarget)
+    # The target only implements the text backbone of this multimodal checkpoint.
+    monkeypatch.delenv("TLLM_MULTIMODAL_DISAGGREGATED", raising=False)
+    config = replace(
+        _model_config(_qwen4_exp_config()),
+        modeling_v2_target=_RefusingTarget,
+        has_local_mm_encoder=False,
+    )
     config.extra_attrs["nvfp4_gemm_allowed_backends"] = ["cutlass"]
     if mode == "require":
         with pytest.raises(NoTarget, match="not the one the target is written for"):
@@ -1306,6 +1312,7 @@ def test_a_refusal_at_construction_falls_back_unless_required(monkeypatch, mode)
     model = AutoModelForCausalLM.from_config(config)
     assert isinstance(model, _BuiltIn)
     assert model.config.modeling_v2_target is None
+    assert model.config.has_local_mm_encoder
     # The loader's settings reach the built-in model.
     assert model.config.extra_attrs["nvfp4_gemm_allowed_backends"] == ["cutlass"]
 
@@ -1650,6 +1657,7 @@ def _m3_resolve_config(sparse, kv_checkpoint, tp=4, layout=None):
     pretrained = PretrainedConfig(
         architectures=["MiniMaxM3SparseForConditionalGeneration"],
         text_config=_m3_text_config(**(layout or {})),
+        vision_config={},
     )
     return ModelConfig(
         pretrained_config=pretrained,
@@ -1693,8 +1701,10 @@ def test_minimax_m3_pr_runtime_resolves_to_the_target(monkeypatch, mode, tp):
 
     monkeypatch.setattr(routing, "_quant_algo", lambda cfg: QuantAlgo.MIXED_PRECISION)
     config = _m3_resolve_config(_m3_sparse(), None, tp)
+    assert config.has_local_mm_encoder
     target = modeling_v2_resolve(config, _m3_llm_args(mode, "nvfp4"))
     assert target.__name__ == f"ModelingV2MiniMaxM3Nvfp4Sm103Tp{tp}"
+    assert not config.has_local_mm_encoder
 
 
 @pytest.mark.usefixtures("_minimax_m3_sm")

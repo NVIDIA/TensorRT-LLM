@@ -132,7 +132,7 @@ For a concrete reference, check out `tensorrt_llm/_torch/models/modeling_llama.p
 #### Multimodal Models
 
 For a Modeling V2 vision-language target, subclass `MultimodalModelForCausalLM`
-and name the concrete class `ModelingV2<Target>ForConditionalGeneration`.
+and name the concrete class `<Target>ForConditionalGenerationV2`.
 Set `llm_class` to the decoder and declare each tower in the `mm_encoder_specs`
 dictionary with its checkpoint prefix and supported modalities. See the
 [modeling guide](source:tensorrt_llm/_torch/modeling_v2/README.md#multimodal-targets)

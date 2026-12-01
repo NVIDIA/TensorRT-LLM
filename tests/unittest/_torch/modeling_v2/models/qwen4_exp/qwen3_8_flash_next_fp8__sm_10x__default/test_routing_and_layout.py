@@ -85,11 +85,11 @@ _DUMMY_MODEL = "/tmp/dummy_model"
 _ARCH = "Qwen4ExpForConditionalGeneration"
 _TARGET = (
     "models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.modeling."
-    "ModelingV2Qwen38FlashNextFp8Sm10xDefaultForConditionalGeneration"
+    "Qwen38FlashNextFp8Sm10xDefaultForConditionalGenerationV2"
 )
 _NVFP4_DEFAULT_TARGET = (
     "models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default.modeling."
-    "ModelingV2Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGeneration"
+    "Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGenerationV2"
 )
 
 # The quantization the engine resolves for the FP8 (128x128 blocks) and the NVFP4 exports.

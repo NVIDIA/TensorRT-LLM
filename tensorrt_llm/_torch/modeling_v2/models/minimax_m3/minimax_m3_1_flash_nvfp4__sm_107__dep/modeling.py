@@ -304,15 +304,6 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
 
     runtime_hooks = dep_runtime_hooks()
 
-    @property
-    def mm_encoder(self) -> torch.nn.Module | None:
-        return self.vision_tower
-
-    @mm_encoder.setter
-    def mm_encoder(self, value: None) -> None:
-        if value is not None or getattr(self, "vision_tower", None) is not None:
-            raise AttributeError("mm_encoder can be set to None only without a vision tower")
-
     def __init__(self, model_config: "ModelConfig[PretrainedConfig]"):
         assert torch.cuda.get_device_capability() == _SM, (
             f"this target is built for sm_{_SM[0]}{_SM[1]}, the device is sm_"

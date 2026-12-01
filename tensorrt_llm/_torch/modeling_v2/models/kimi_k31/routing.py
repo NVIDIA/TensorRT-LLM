@@ -1562,6 +1562,7 @@ def route(
         return ModelingV2KimiK31ProNvfp4Sm107Dep16
     if nvfp4 == "helix8":
         from .kimi_k31_pro_nvfp4__sm_107__helix8.modeling import ModelingV2KimiK31ProNvfp4Sm107Helix8
+        model_config.has_local_mm_encoder = False
         return ModelingV2KimiK31ProNvfp4Sm107Helix8
     if nvfp4 == "tep8":
         from .kimi_k31_pro_nvfp4__sm_107__tep8.modeling import ModelingV2KimiK31ProNvfp4Sm107Tep8

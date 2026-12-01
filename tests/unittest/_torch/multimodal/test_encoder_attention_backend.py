@@ -351,13 +351,13 @@ def test_loader_defers_backend_validation_for_routed_architecture() -> None:
 
 def test_disabled_composite_rejects_unknown_encoder_name() -> None:
     from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default.modeling import (
-        ModelingV2Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGeneration,
+        Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGenerationV2,
     )
     from tensorrt_llm._torch.models.modeling_auto import AutoModelForCausalLM
 
     config = ModelConfig(
         disable_mm_encoder=True,
-        modeling_v2_target=ModelingV2Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGeneration,
+        modeling_v2_target=Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGenerationV2,
         multimodal_config=MultimodalConfig(encoder_attention_backend={"vision": "VANILLA"}),
     )
     AutoModelForCausalLM._validate_encoder_attention_backend(config)

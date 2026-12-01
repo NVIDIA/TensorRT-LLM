@@ -442,7 +442,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from .. import ple_host_table as _ple_host
-from .._vision import QwenMultimodalModel, QwenTokenEmbedding, _check_vision_deployment
+from .._vision import QwenMultimodalModel, QwenTokenEmbedding, check_vision_deployment
 from . import pool as _pool
 from . import vision as _vision
 from . import weights as _weights
@@ -7044,7 +7044,7 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
                 f"{MOE_COMM_METHOD_ENV}={comm_method} at {layout}: the target runs the "
                 "attention-DP MoE round trip as ALLGATHER (the default)"
             )
-        _check_vision_deployment(model_config, llm_args)
+        check_vision_deployment(model_config, llm_args)
         if spec is None:
             return
         if not is_gdn_replay_enabled():
@@ -7274,7 +7274,7 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
             )
 
 
-class ModelingV2Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGeneration(QwenMultimodalModel):
+class Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGenerationV2(QwenMultimodalModel):
     llm_class = ModelingV2Qwen38FlashNextNvfp4Sm10xDefault
     # Replicated on every rank, at the activation dtype.
     mm_encoder_specs = {

@@ -124,10 +124,20 @@ def keeps_text_prefill_body(model: nn.Module, disable_mm_encoder: bool) -> bool:
     ``MultimodalModelMixin.prepare_breakable_cuda_graph_inputs``. The engine's startup check
     and the decoder runner both decide with this, so they pick the same body.
     """
-    return isinstance(model, DecoderModelForCausalLM) or (
-        disable_mm_encoder
-        and isinstance(getattr(model, "llm", None), DecoderModelForCausalLM)
-        and getattr(model, "mm_encoder", None) is None
+    if isinstance(model, DecoderModelForCausalLM):
+        return True
+    decoder = getattr(model, "llm", None)
+    if not disable_mm_encoder or not isinstance(decoder, DecoderModelForCausalLM):
+        return False
+    config = getattr(model, "model_config", None)
+    if config is not None and getattr(config, "modeling_v2_target", None) is not None:
+        return not config.has_local_mm_encoder
+    # Some built-in wrappers still run media projections with disable_mm_encoder.
+    # A decoder and its positional helper can replay IDs without staging embeddings.
+    from tensorrt_llm._torch.attention.rotary_embedding import MRotaryEmbedding
+
+    return all(
+        child is decoder or isinstance(child, MRotaryEmbedding) for child in model.children()
     )
 
 
@@ -172,7 +182,8 @@ def _validate_multimodal_input(
 ) -> None:
     """Check media and embedding payloads for the Modeling V2 model serving the request."""
     model = getattr(model, "_orig_mod", model)
-    if getattr(getattr(model, "model_config", None), "modeling_v2_target", None) is None:
+    config = getattr(model, "model_config", None)
+    if config is None or getattr(config, "modeling_v2_target", None) is None:
         return
 
     has_media = not is_generation_only_request and mm_utils.has_multimodal_input(
@@ -182,7 +193,7 @@ def _validate_multimodal_input(
     if not (has_media or has_embeds):
         return
 
-    has_encoder = getattr(model, "mm_encoder", None) is not None
+    has_encoder = config.has_local_mm_encoder
     if has_media and not has_encoder:
         media = [modality for modality in MEDIA_MODALITIES if mm_data.get(modality) is not None]
         raise ValueError(
@@ -227,10 +238,13 @@ def mm_item_scheduling_enabled(llm_args: TorchLlmArgs, model: nn.Module) -> bool
         else MultimodalEncoderSchedulingPolicy.DEFAULT
     )
     enabled = (
-        not llm_args.disable_mm_encoder
+        getattr(
+            getattr(model, "model_config", None),
+            "has_local_mm_encoder",
+            not llm_args.disable_mm_encoder,
+        )
         and isinstance(model, MultimodalModelMixin)
         and model.supports_mm_encoder_item_scheduling
-        and getattr(model, "mm_encoder", model) is not None
         and policy != MultimodalEncoderSchedulingPolicy.DISABLED
     )
     if (
@@ -298,7 +312,13 @@ def setup_mm_encoder_cuda_graphs(
 
 def _set_mm_encoder_capacity(model: nn.Module, max_num_tokens: int, batch_size: int) -> None:
     # A local encoder may own a separate model config from its wrapper.
-    for owner in (model, getattr(model, "mm_encoder", None)):
+    towers = getattr(model, "mm_encoders", None)
+    if isinstance(towers, nn.ModuleDict):
+        encoders = towers.values()
+    else:
+        encoders = [m for m in model.children() if isinstance(m, MultimodalEncoderMixin)]
+        encoders.append(getattr(model, "mm_encoder", None))
+    for owner in (model, *encoders):
         attrs = getattr(getattr(owner, "model_config", None), "extra_attrs", None)
         if attrs is not None:
             attrs.update(encoder_max_num_tokens=max_num_tokens, encoder_batch_size=batch_size)

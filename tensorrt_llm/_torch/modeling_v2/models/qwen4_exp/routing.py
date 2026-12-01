@@ -99,15 +99,15 @@ def route(
     if fp8:
         from .qwen3_8_flash_next_fp8__sm_10x__default.modeling import (
             ModelingV2Qwen38FlashNextFp8Sm10xDefault,
-            ModelingV2Qwen38FlashNextFp8Sm10xDefaultForConditionalGeneration,
+            Qwen38FlashNextFp8Sm10xDefaultForConditionalGenerationV2,
         )
 
         ModelingV2Qwen38FlashNextFp8Sm10xDefault.check_deployment(model_config, llm_args, member)
-        return ModelingV2Qwen38FlashNextFp8Sm10xDefaultForConditionalGeneration
+        return Qwen38FlashNextFp8Sm10xDefaultForConditionalGenerationV2
     from .qwen3_8_flash_next_nvfp4__sm_10x__default.modeling import (
         ModelingV2Qwen38FlashNextNvfp4Sm10xDefault,
-        ModelingV2Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGeneration,
+        Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGenerationV2,
     )
 
     ModelingV2Qwen38FlashNextNvfp4Sm10xDefault.check_deployment(model_config, llm_args, member)
-    return ModelingV2Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGeneration
+    return Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGenerationV2
