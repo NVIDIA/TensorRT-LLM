@@ -102,6 +102,8 @@ All published functionality in the Release Notes has been fully tested and verif
 
 ### Fixed Issues
 
+- Qwen-VL, Gemma 4, and GLM5-Next now select video frames within the media I/O cap and preserve their source times through preprocessing. Qwen2-VL and Qwen2.5-VL checkpoints with frame sampling disabled keep the existing uniform selection by default.
+
 ### Known Issues
 
 ## TensorRT-LLM Release 1.3

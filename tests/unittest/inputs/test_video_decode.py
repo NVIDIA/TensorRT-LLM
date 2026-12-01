@@ -9,6 +9,7 @@ import asyncio
 import base64
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -89,6 +90,28 @@ def test_offline_video_default_and_explicit_tensor(sample_video_path: str) -> No
     assert isinstance(default.frames, np.ndarray) and default.frames.shape == (2, 64, 64, 3)
     assert default.frames.dtype == np.uint8
     assert isinstance(explicit.frames[0], torch.Tensor) and explicit.frames[0].shape == (3, 64, 64)
+
+
+def test_chat_video_url_applies_processor_sampling_before_decode(sample_video_path: str) -> None:
+    from transformers import AutoConfig
+    from transformers.models.gemma4.video_processing_gemma4 import Gemma4VideoProcessor
+
+    from tensorrt_llm._torch.models.modeling_gemma4mm import Gemma4InputProcessor
+    from tensorrt_llm.serve.chat_utils import parse_chat_messages_coroutines
+
+    processor = object.__new__(Gemma4InputProcessor)
+    processor._processor = SimpleNamespace(video_processor=Gemma4VideoProcessor())
+    encoded = base64.b64encode(Path(sample_video_path).read_bytes()).decode("ascii")
+    part = {"type": "video_url", "video_url": {"url": f"data:video/mp4;base64,{encoded}"}}
+    _, media, _, _ = parse_chat_messages_coroutines(
+        [{"role": "user", "content": [part]}],
+        model_config=AutoConfig.for_model("gemma4"),
+        processor=processor,
+        mm_processor_kwargs={"videos_kwargs": {"num_frames": 4}},
+    )
+    mm_data, _ = asyncio.run(media)
+    assert mm_data is not None
+    assert mm_data["video"][0].metadata["frames_indices"] == [0, 5, 10, 15]
 
 
 def test_pt_format_returns_list_of_chw_tensors(sample_video_path: str) -> None:
