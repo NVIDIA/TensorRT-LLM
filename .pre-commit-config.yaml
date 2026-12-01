@@ -1604,7 +1604,7 @@ repos:
         language: script
         pass_filenames: false
     -   id: validate-l0-test-db
-        name: Verify the l0 test-db diff for l0 test entry liveness, and duplicate or contained entries
+        name: Verify the l0 test-db diff for l0 test entry liveness, and duplicate entries
         entry: ./scripts/check_l0_test_db.py --liveness --duplicates
         language: script
         pass_filenames: false
