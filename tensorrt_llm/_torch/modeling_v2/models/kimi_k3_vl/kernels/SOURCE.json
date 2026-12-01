@@ -274,9 +274,10 @@
    "source": "NVIDIA implementation developed for the vLLM Kimi K3 Rubin decode backend",
    "source_sha256": "b4455dc9bb543dbdfb0dd6bd73e345681aaf733cce707fd966e0f52c6a2efae9",
    "import_edits": 1,
-   "sha256": "799fa81df9f404d1fdae9f87e57f994439e23ba275600fa07d2be11901ad5f06",
+   "sha256": "e76712c2797ac64c3749393819f69b7fb418ec7276f1afa24eeabdfd865976ca",
    "local_edits": [
-    "Reuse the family cluster wait and TMEM synchronization helpers."
+    "Reuse the family cluster wait and TMEM synchronization helpers.",
+    "Drop pinned FlashInfer release string from file header comments."
    ]
   },
   "kernels/k3r_gemm/ull/splitk_situ.py": {

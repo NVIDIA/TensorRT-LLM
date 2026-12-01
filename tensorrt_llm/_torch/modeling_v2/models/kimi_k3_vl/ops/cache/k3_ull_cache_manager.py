@@ -102,7 +102,6 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
     # kda_context_only with it, so the estimate below and the manager agree by construction.
     _is_disagg_context_server,
 )
-from tensorrt_llm._torch.modules.kimi_kda.replay_region import ReplayLayout
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     MambaRole,
     MambaStateLayout,
@@ -134,6 +133,8 @@ if sys.version_info[:2] >= (3, 12):
     from typing import override
 else:
     from typing_extensions import override
+
+ReplayLayout = dict[DataRole, tuple[torch.dtype, list[int]]]
 
 # The runtime's per-slot accepted-draft count role (``KDAReplayState.prev_num_accepted_tokens``).
 _COUNT_ROLE = "prev_num_accepted_tokens"

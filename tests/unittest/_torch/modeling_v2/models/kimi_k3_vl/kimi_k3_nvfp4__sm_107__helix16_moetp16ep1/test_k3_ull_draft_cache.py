@@ -13,7 +13,7 @@ import pytest
 import torch
 import yaml
 
-from tensorrt_llm._torch.attention.backends.fp4_mla.cache_manager import Fp4MlaV2CacheLayoutPolicy
+from tensorrt_llm._torch.attention.backends.fp4_mla.cache_layout import Fp4MlaCacheLayout
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.dspark import drafter as family_drafter
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.dspark import primitives as family_primitives
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kimi_k3_nvfp4__sm_107__helix16_moetp16ep1 import (  # noqa: E501
@@ -98,18 +98,18 @@ def test_draft_layer_transfer_ids() -> None:
     # The drafter's layers follow the target's 93 in the manager; each maps to 2 * global id,
     # clear of the target's latent (2 * L) and HP-ring (2 * L + 1) IDs.
     draft_local = range(TARGET_LAYERS, TARGET_LAYERS + DRAFT_LAYERS)
-    manager = NS(
-        pp_layers=list(range(TARGET_LAYERS + DRAFT_LAYERS)),
-        _appended_draft_layer_specs={i: _draft_spec(i) for i in draft_local},
+    layout = NS(
+        _manager=NS(
+            pp_layers=list(range(TARGET_LAYERS + DRAFT_LAYERS)),
+            _appended_draft_layer_specs={i: _draft_spec(i) for i in draft_local},
+        ),
         _cache_manager_layer_ids=[],
         _fp4_mla_compact_to_local=[],
         _fp8_mla_manager_layer_ids=[],
         _hp_manager_layer_ids=[],
     )
 
-    ids = [
-        Fp4MlaV2CacheLayoutPolicy._fp4_mla_disagg_global_layer_id(manager, i) for i in draft_local
-    ]
+    ids = [Fp4MlaCacheLayout._fp4_mla_disagg_global_layer_id(layout, i) for i in draft_local]
 
     assert ids == [186, 188, 190, 192, 194]
 
