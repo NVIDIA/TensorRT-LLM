@@ -1,0 +1,11 @@
+DraftTargetDecodingConfig
+=========================
+
+.. autoclass:: tensorrt_llm.llmapi.DraftTargetDecodingConfig
+    :members:
+    :undoc-members:
+    :show-inheritance:
+    :special-members: __init__
+    :member-order: groupwise
+    :inherited-members:
+    :exclude-members: Config,model_post_init,model_dump,dict,model_json_schema,model_validate_strings,model_rebuild,model_fields,model_parametrized_name,schema_json,parse_file,model_copy,model_validate_json,schema,model_dump_json,model_validate,json,construct,model_construct,from_orm,model_extra,validate,update_forward_refs,model_computed_fields,parse_obj,parse_raw,copy,model_fields_set,model_config
