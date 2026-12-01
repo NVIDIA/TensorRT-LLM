@@ -59,7 +59,7 @@ before they are classified.
 | `DecodeCudaGraph` | `cuda_graph_config` | in code | none. Serving it includes running the dummy rows that `cuda_graph_config.enable_padding` adds to a batch; a `PrefillTarget` serves it without doing anything, since the graph captures only steps without context rows. |
 | `ChunkedPrefill` | `enable_chunked_prefill` | in code | none |
 | `OverlapScheduler` | `disable_overlap_scheduler=False` | in code | none (GLM-5.2 sm103 tp8 fast paths fall back without it) |
-| `KvCacheBlockReuse` | `kv_cache_config.enable_block_reuse` | in code | Kimi K3 tp16 (both): asserted off at the first forward; should declare `unsupported` |
+| `KvCacheBlockReuse` | `kv_cache_config.enable_block_reuse` | in code | Kimi K3 MXFP4 sm100 tp16 (both) declare `unsupported`; the Kimi K3 NVFP4 sm107 targets serve it. |
 
 ### Advanced functional features
 

@@ -95,7 +95,7 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
+from tensorrt_llm._torch.modeling_v2._features import KvCacheBlockReuse, PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import (
     ANY_MOE_IMPL,
     NoTarget,
@@ -986,6 +986,7 @@ def _breakable_prefill_cuda_graph(feature: PrefillCudaGraph) -> bool:
     return feature.backend == PrefillCudaGraphBackend.BREAKABLE
 
 
+@KvCacheBlockReuse.unsupported()
 @PrefillCudaGraph.supported(when=_breakable_prefill_cuda_graph)
 class ModelingV2KimiK3Mxfp4Sm100Tp16Moetp4ep4(
     DecoderModelForCausalLM[KimiLinearModel, PretrainedConfig]
