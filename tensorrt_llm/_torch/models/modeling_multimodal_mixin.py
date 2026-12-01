@@ -932,6 +932,15 @@ class MultimodalModelMixin:
 
     dtype: torch.dtype
 
+    uses_mrope_deltas: bool = False
+    """Whether this model reads or writes per-slot deltas for fused M-RoPE."""
+
+    _mrope_deltas: torch.Tensor | None = None
+
+    def bind_mrope_deltas(self, deltas: torch.Tensor) -> None:
+        """Borrow the engine's int32 delta per sequence slot and trailing zero for padding."""
+        self._mrope_deltas = deltas
+
     supports_vision_gpu_normalize: ClassVar[bool] = False
     """Whether the model accepts processor-described raw vision pixels."""
 

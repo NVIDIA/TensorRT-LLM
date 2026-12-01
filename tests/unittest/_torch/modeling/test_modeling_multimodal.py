@@ -37,6 +37,7 @@ from tensorrt_llm._torch.pyexecutor.config_utils import (
     is_qwen3_hybrid,
 )
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
+from tensorrt_llm._torch.pyexecutor.engine import multimodal
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import (
     resolve_mamba_metadata_cls,
 )
@@ -298,6 +299,8 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
         )
         model_class = self.get_trtllm_model_class()
         model = model_class(model_config, **kwargs).to("cuda")
+        slots = max(self.get_kv_cache_config(s)["batch_size"] for s in self.get_scenarios())
+        multimodal.bind_mrope_delta_cache(model, slots)
 
         if load_weights:
             weight_mapper_class = self.get_weight_mapper_class()
