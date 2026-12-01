@@ -827,6 +827,13 @@ def test_two_rank_collective_p2p_profiler_smoke(monkeypatch: pytest.MonkeyPatch)
     module = Path(__file__).resolve()
     monkeypatch.setenv("PYTHONPATH", str(module.parents[2]), prepend=os.pathsep)
     monkeypatch.setenv("TLLM_PROFILE_CUSTOM_REGIONS", "mpi")
+    # The child MPI job needs its own rank identity even when pytest runs under Slurm.
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("SLURM_", "OMPI_COMM_", "PMIX_", "PMI_"))
+        and key != "TLLM_DISABLE_MPI"
+    }
     subprocess.run(
         [
             "mpirun",
@@ -834,6 +841,8 @@ def test_two_rank_collective_p2p_profiler_smoke(monkeypatch: pytest.MonkeyPatch)
             "--host",
             "localhost",
             "--oversubscribe",
+            "--bind-to",
+            "none",
             "--timeout",
             "300",
             "-n",
@@ -843,6 +852,7 @@ def test_two_rank_collective_p2p_profiler_smoke(monkeypatch: pytest.MonkeyPatch)
             "mpi4py",
             str(module),
         ],
+        env=env,
         check=True,
         timeout=330,
     )
