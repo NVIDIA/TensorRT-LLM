@@ -1893,8 +1893,42 @@ def test_block_hash_trie_matches_within_edges_and_across_forks():
     trie.remove("stop", stop)
     assert trie.find_longest_prefix_match(right) == ("left", 3)
     assert trie.session_count([1, 2, 3, 4, 5]) == 1
+    edge, = trie._root.children.values()
+    assert edge.edge == left
+    assert not edge.children
     trie.remove("left", left)
     assert trie.find_longest_prefix_match(left) == (None, 0)
+    assert not trie._root.children
+
+
+def test_block_hash_trie_matches_session_scan():
+    rng = random.Random(42)
+    trie = _BlockHashTrie()
+    sessions = {}
+    for step in range(100):
+        if sessions and rng.random() < 0.45:
+            sid = rng.choice(list(sessions))
+            trie.remove(sid, sessions.pop(sid))
+        else:
+            sid = str(step)
+            path = rng.choices(range(3), k=rng.randint(1, 6))
+            sessions[sid] = path
+            trie.insert(sid, path)
+
+        query = rng.choices(range(3), k=rng.randint(1, 6))
+        assert trie.session_count(query) == sum(path[:len(query)] == query
+                                                for path in sessions.values())
+        for valid in (None, lambda sid: int(sid) % 2 == 0):
+            depths = {
+                sid: _common_prefix_len(query, path)
+                for sid, path in sessions.items() if valid is None or valid(sid)
+            }
+            match, depth = trie.find_longest_prefix_match(query, valid)
+            assert depth == max(depths.values(), default=0)
+            if depth:
+                assert depths[match] == depth
+            else:
+                assert match is None
 
 
 def test_block_hash_trie_sessions_with_identical_hashes():
@@ -2380,6 +2414,23 @@ async def test_conversation_router_content_memory_is_bounded(monkeypatch):
     assert "conv-1" not in router._conv_content
     assert (len(router._conv_content_trie._root.children) == len(
         router._conv_content))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hashes", [[1, None], "123"])
+async def test_conversation_router_by_key_rejects_invalid_hashes(hashes):
+    router = ConversationRouter(server_role=None,
+                                servers=["server1"],
+                                **_NEW_CONV_ARGS)
+    key = {"conversation_id": "known", "block_hashes": [1, 2, 3]}
+    await router.get_next_server_by_key(key, req_id=1)
+    other = {"conversation_id": "other", "block_hashes": hashes}
+    with pytest.raises(ValueError, match="block_hashes"):
+        await router.get_next_server_by_key(other, req_id=2)
+    assert "other" not in router._session_table
+    assert 2 not in router._coord_pending
+    trie = router._conv_content_trie
+    assert trie.find_longest_prefix_match(key["block_hashes"]) == ("known", 3)
 
 
 @pytest.mark.asyncio
