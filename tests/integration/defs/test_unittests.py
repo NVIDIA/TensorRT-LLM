@@ -37,6 +37,8 @@ def merge_report(base_file, extra_file, output_file, is_retry=False):
 
     base_suite = base.getroot().find('testsuite')
     extra_suite = extra.getroot().find('testsuite')
+    if base_suite is None or extra_suite is None:
+        raise ValueError("Both JUnit reports must contain a testsuite")
 
     def merge_attr(name, type_=int):
         base_suite.attrib[name] = str(

@@ -30,19 +30,20 @@ import time
 import xml.etree.ElementTree as ET
 from contextlib import nullcontext
 from datetime import datetime
-from typing import Optional, TextIO
+from typing import TYPE_CHECKING, Optional, TextIO
 
 import pytest
+
+if TYPE_CHECKING:
+    from _pytest.reports import TestReport
 
 try:
     from _pytest.config import Config
     from _pytest.junitxml import LogXML
     from _pytest.nodes import Item
-    from _pytest.reports import TestReport
 except ImportError:
     # Fallback for different pytest versions
     Config = None  # type: ignore
-    TestReport = None  # type: ignore
     LogXML = None  # type: ignore
     Item = None  # type: ignore
 
@@ -351,7 +352,7 @@ class PeriodicJUnitXML:
                 f"Error writing unfinished test {nodeid} to {unfinished_test_path}: {e}"
             )
 
-    def pytest_runtest_logreport(self, report: TestReport):
+    def pytest_runtest_logreport(self, report: "TestReport") -> None:
         """Handle test reports and trigger periodic saving."""
         # The teardown report lands after every fixture finalizer, so the item is
         # genuinely done. Disarm first: otherwise the timer stays armed until the
