@@ -293,20 +293,11 @@ add_tllm_gtest(
   tllm::runtime_buffers
   LABELS
   "unit;kernels;attention-mask;gpu")
-add_tllm_gtest(
-  fmhaDsv4EpilogueFusionTest
-  OWNER
-  kernel
-  SOURCES
-  fmhaDsv4EpilogueFusionTest.cpp
-  LINK_LIBRARIES
-  tllm::kernel_trtllm_gen_fmha
-  tllm::runtime_buffers
-  LABELS
-  "unit;kernels;fmha;gpu")
 set(fmha_test_sources ../../../tensorrt_llm/kernels/fmhaDispatcher.cpp)
 set(fmha_test_libraries context_attention_src trtllm_gen_fmha ${CUDA_DRV_LIB}
                         tllm::common_environment tllm::common_logging)
+set(fmha_runner_test_libraries tllm::kernel_trtllm_gen_fmha
+                               tllm::runtime_buffers)
 if(TRTLLM_BUILD_CPP_TEST_BUNDLE)
   add_library(tllm_test_fmha SHARED EXCLUDE_FROM_ALL ${fmha_test_sources})
   target_compile_features(tllm_test_fmha PRIVATE cxx_std_20)
@@ -316,7 +307,18 @@ if(TRTLLM_BUILD_CPP_TEST_BUNDLE)
     PUBLIC trtllm_gen_fmha_interface CUDA::cudart)
   set(fmha_test_sources)
   set(fmha_test_libraries tllm_test_fmha)
+  set(fmha_runner_test_libraries tllm_test_fmha)
 endif()
+add_tllm_gtest(
+  fmhaDsv4EpilogueFusionTest
+  OWNER
+  kernel
+  SOURCES
+  fmhaDsv4EpilogueFusionTest.cpp
+  LINK_LIBRARIES
+  ${fmha_runner_test_libraries}
+  LABELS
+  "unit;kernels;fmha;gpu")
 add_tllm_gtest(
   fmhaHead104Test
   OWNER

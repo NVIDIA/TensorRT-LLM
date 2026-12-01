@@ -730,6 +730,8 @@ def runLLMBuild(
     if (buildFlags[CPP_TEST_BUNDLE]) {
         def cppTestTarName = "cpp-tests-${tarName}"
         sh "cmake --install ${LLM_ROOT}/cpp/build --component cpp_test_bundle --prefix '${pwd()}/cpp-test-bundle/cpp/build'"
+        // Fails when files of the bundle hold the same embedded kernels more than once.
+        sh "python3 ${LLM_ROOT}/jenkins/scripts/check_cpp_test_bundle.py cpp-test-bundle/cpp/build"
         if (is_linux_x86_64) {
             sh "tar --use-compress-program='pigz -k' -cf '${cppTestTarName}' -C cpp-test-bundle cpp"
         } else {

@@ -63,3 +63,14 @@ Include `gpu` in `LABELS` when the test requires a GPU.
   `configure_only=True` plus building only its bounded target(s). Preserve
   bundle reuse and these bounded fallback targets; extend build-stage packaging
   instead of adding new test-node build paths.
+- In a bundle build, tests that need the trtllm-gen FMHA kernels link the
+  shared `tllm_test_fmha` library defined in
+  [`unit_tests/kernels/CMakeLists.txt`](unit_tests/kernels/CMakeLists.txt), so
+  the archive carries those kernels once. Give a new packaged test with that
+  need the same link libraries; in other builds it links the kernel libraries
+  directly. Before a second packaged test links another family of embedded
+  kernels, add a shared test library for that family in the same way. The
+  build stage runs
+  [`check_cpp_test_bundle.py`](../../jenkins/scripts/check_cpp_test_bundle.py)
+  on the installed bundle and fails when embedded kernels are packaged more
+  than once.
