@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import functools
 import json
 import struct
 import types
@@ -435,10 +436,13 @@ def test_deepseek_v4_mxfp4_experts_take_the_nvfp4_plus_override(
         assert experts.group_size == 32
 
 
-def _mtp_one_model_spec_config(num_nextn_predict_layers: int) -> types.SimpleNamespace:
+def _mtp_one_model_spec_config(
+    num_nextn_predict_layers: int, **moe_selection: str
+) -> types.SimpleNamespace:
     return types.SimpleNamespace(
         spec_dec_mode=types.SimpleNamespace(is_mtp_one_model=lambda: True),
         num_nextn_predict_layers=num_nextn_predict_layers,
+        **moe_selection,
     )
 
 
@@ -652,22 +656,15 @@ def test_a_tactic_spanning_families_for_the_checkpoint_fails_at_load(tmp_path, m
         _load_with_tactic(tmp_path, monkeypatch, "fp8_block_scales", "FP8_BLOCK_SCALES")
 
 
-@pytest.mark.parametrize("tactic", ["mega_moe", "trtllm.mega_moe"])
-def test_a_tactic_settles_the_target_backend_without_its_mtp_layers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tactic: str
-) -> None:
-    """Regression: a target's moe_config.tactic reached the MTP block's experts, so loading raised.
-
-    ``trtllm.mega_moe`` names no MXFP4 format for the MTP block; ``mega_moe`` spans two backend
-    families once the MTP layers count. The MTP layers select their own implementations (AUTO).
-    """
+def _load_deepseek_v41_with_an_mxfp4_mtp_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **kwargs
+) -> tuple[ModelConfig, QuantConfig]:
+    """Load, on SM100, an NVFP4 DeepSeek-V4.1 checkpoint whose MTP block stores MXFP4 experts, with
+    one MTP layer; return the config and the quant config of the MTP layer's experts."""
     from tensorrt_llm._torch import model_config as model_config_module
     from tensorrt_llm._torch.configs.deepseek_v41 import DeepseekV41Config
-    from tensorrt_llm._torch.moe.fused_moe.mega_moe import TrtllmCutedslMegaMoeNvfp4Impl
-    from tensorrt_llm._torch.moe.fused_moe.moe_resolution import backend_family_of, mxfp4_quant_algo
 
     monkeypatch.setattr(model_config_module, "get_sm_version", lambda: 100)
-    monkeypatch.delenv("OVERRIDE_QUANT_ALGO", raising=False)
     inline = {
         "producer": {"name": "modelopt"},
         "quant_algo": "MIXED_PRECISION",
@@ -688,15 +685,104 @@ def test_a_tactic_settles_the_target_backend_without_its_mtp_layers(
     )
     _write_routed_expert_blocks(tmp_path, {"layers.0": "U8", "mtp.0": "I8"}, [2304, 2560])
 
-    model_config = ModelConfig.from_pretrained(
-        str(tmp_path), moe_tactic=tactic, spec_config=_mtp_one_model_spec_config(1)
+    kwargs.setdefault("spec_config", _mtp_one_model_spec_config(1))
+    model_config = ModelConfig.from_pretrained(str(tmp_path), **kwargs)
+    experts = model_config.quant_config_dict
+    assert experts["model.layers.0.mlp.experts"].quant_algo == QuantAlgo.NVFP4
+    return model_config, experts[f"model.layers.{pretrained.num_hidden_layers}.mlp.experts"]
+
+
+@pytest.mark.parametrize("tactic", ["mega_moe", "trtllm.mega_moe"])
+def test_a_tactic_settles_the_target_backend_without_its_mtp_layers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tactic: str
+) -> None:
+    """Regression: a target's moe_config.tactic reached the MTP block's experts, so loading raised.
+
+    ``trtllm.mega_moe`` names no MXFP4 format for the MTP block; ``mega_moe`` spans two backend
+    families once the MTP layers count. The MTP layers select their own implementations (AUTO).
+    """
+    from tensorrt_llm._torch.moe.fused_moe.mega_moe import TrtllmCutedslMegaMoeNvfp4Impl
+    from tensorrt_llm._torch.moe.fused_moe.moe_resolution import backend_family_of, mxfp4_quant_algo
+
+    monkeypatch.delenv("OVERRIDE_QUANT_ALGO", raising=False)
+    model_config, mtp = _load_deepseek_v41_with_an_mxfp4_mtp_block(
+        tmp_path, monkeypatch, moe_tactic=tactic
     )
 
     assert model_config.moe_backend == backend_family_of(TrtllmCutedslMegaMoeNvfp4Impl)
-    experts = model_config.quant_config_dict
-    assert experts["model.layers.0.mlp.experts"].quant_algo == QuantAlgo.NVFP4
-    mtp = experts[f"model.layers.{pretrained.num_hidden_layers}.mlp.experts"]
     assert (mtp.quant_algo, mtp.group_size) == (mxfp4_quant_algo(None, 100), 32)
+
+
+def test_the_mtp_block_takes_the_format_of_a_speculative_tactic_next_to_a_target_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: with a target selecting by moe_config.backend, the MTP block's MXFP4 format
+    followed that backend while its layers run ``speculative_config.moe_tactic``."""
+    monkeypatch.delenv("OVERRIDE_QUANT_ALGO", raising=False)
+    model_config, mtp = _load_deepseek_v41_with_an_mxfp4_mtp_block(
+        tmp_path,
+        monkeypatch,
+        moe_backend="CUTLASS",
+        spec_config=_mtp_one_model_spec_config(1, moe_tactic="cutlass.w4a8_mxfp4_fp8"),
+    )
+
+    assert model_config.moe_backend == "CUTLASS"
+    assert (mtp.quant_algo, mtp.group_size) == (QuantAlgo.W4A8_MXFP4_FP8, 32)
+
+
+@pytest.mark.parametrize(
+    "target, spec_selection, per_layer_dynamic, error",
+    [
+        # AUTO MTP layers next to a pinned target run MEGAMOE_CUTEDSL under per-layer dynamic
+        # EPLB, and plain AUTO without it. The error names the setting that chose the backend.
+        (
+            {"moe_tactic": "trtllm.mega_moe"},
+            {},
+            True,
+            "but speculative_config.moe_backend is AUTO, which moe_config.load_balancer "
+            "(per-layer dynamic EPLB) resolves to MEGAMOE_CUTEDSL.",
+        ),
+        ({"moe_tactic": "trtllm.mega_moe"}, {}, False, None),
+        # MTP layers pinned next to a target selecting by backend run their own tactic.
+        (
+            {"moe_backend": "CUTEDSL"},
+            {"moe_tactic": "cutlass.w4a8_mxfp4_fp8"},
+            False,
+            "but the speculative_config.moe_tactic *.cutlass.*.w4a8_mxfp4_fp8 names no NVFP4_PLUS",
+        ),
+    ],
+    ids=["auto_under_per_layer_dynamic", "auto", "speculative_tactic"],
+)
+def test_the_mtp_block_checks_nvfp4_plus_against_the_mtp_layers_selection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target: dict[str, str],
+    spec_selection: dict[str, str],
+    per_layer_dynamic: bool,
+    error: str | None,
+) -> None:
+    """Regression: the MTP block's MXFP4 format was checked against a selection other than the one
+    its layers are built with, so OVERRIDE_QUANT_ALGO=NVFP4_PLUS failed only once they were built."""
+    from tensorrt_llm.llmapi.llm_args import MoePerLayerDynamicLoadBalancerConfig
+
+    monkeypatch.setenv("OVERRIDE_QUANT_ALGO", "NVFP4_PLUS")
+    load = functools.partial(
+        _load_deepseek_v41_with_an_mxfp4_mtp_block,
+        tmp_path,
+        monkeypatch,
+        spec_config=_mtp_one_model_spec_config(1, **spec_selection),
+        moe_load_balancer=(
+            MoePerLayerDynamicLoadBalancerConfig(num_slots=72) if per_layer_dynamic else None
+        ),
+        **target,
+    )
+    if error is not None:
+        with pytest.raises(ValueError, match="OVERRIDE_QUANT_ALGO=NVFP4_PLUS") as raised:
+            load()
+        assert error in str(raised.value)
+        return
+    _, mtp = load()
+    assert (mtp.quant_algo, mtp.group_size) == (QuantAlgo.NVFP4_PLUS, 32)
 
 
 _FP8_BLOCK = QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES)
