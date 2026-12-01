@@ -17,8 +17,6 @@
 
 import enum
 import importlib
-import threading
-import traceback
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -66,9 +64,8 @@ N = TypeVar("N", bound=Type[nn.Module])
 
 ExtraProcessedInputs = Dict[str, Any]
 
-# Serializes the first-time hashing probes, which run on preprocessing thread
-# pools and share an input processor's multimodal_hashing_supported latch.
-_HASHING_PROBE_LOCK = threading.Lock()
+_MISSING_MROPE_POSITION_CHECK = (
+    "An mRoPE input processor must implement check_mrope_positions")
 
 
 def _hash_mm_processor_kwargs(mm_processor_kwargs: Dict[str, Any],
@@ -277,6 +274,15 @@ class BaseMultimodalInputProcessor(ABC):
         """Restore metadata, validating positions through max_length tokens if set."""
         raise ValueError(
             "This processor does not support prepared decode inputs")
+
+    def check_mrope_positions(self,
+                              positions: np.ndarray,
+                              delta: int,
+                              prompt_length: int,
+                              max_length: Optional[int] = None) -> None:
+        """Validate the model's rotary-table bounds for a handed-off prompt."""
+        if self.uses_mrope:
+            raise ValueError(_MISSING_MROPE_POSITION_CHECK)
 
     def get_preferred_media_io_kwargs(self) -> dict[str, dict[str, Any]]:
         """Return sampling defaults, below server and per-request overrides."""
@@ -1710,10 +1716,7 @@ def create_input_processor_with_hash(
                              or {}).get("multimodal_data"),
         )
         # Raise (rather than returning ([], None)) so process_prompt_maybe_hash
-        # treats this as a failed hashing attempt: it falls back to the basic
-        # input processor and caches multimodal_hashing_supported=False instead
-        # of marking hashing as supported and forwarding an empty prompt
-        # downstream.
+        # treats this as a failed hashing attempt and tries basic preparation.
         if not num_mm_tokens_by_key:
             raise ValueError(
                 "multimodal hashing could not determine multimodal token "
@@ -1810,11 +1813,26 @@ def create_input_processor_with_hash(
                 item_run_cu_offsets, run_positions, run_lengths)
         return prompt_token_ids, extra_processed_inputs
 
+    def can_count_tokens(modality: str) -> bool:
+        name = f"get_num_tokens_per_{modality}"
+        count = getattr(input_processor, name, None)
+        if not callable(count):
+            return False
+        if getattr(count, "__func__",
+                   count) is not getattr(BaseMultimodalInputProcessor, name,
+                                         None):
+            return True
+        # The base image/video counters delegate to the upstream processor.
+        # Its video fallback can also count frames with an overridden image hook.
+        return (callable(
+            getattr(input_processor.processor, "_get_num_multimodal_tokens",
+                    None)) or type(input_processor).get_num_multimodal_tokens
+                is not BaseMultimodalInputProcessor.get_num_multimodal_tokens
+                or (modality == "video" and can_count_tokens("image")))
+
     def process_prompt_maybe_hash(
         inputs: TextPrompt, sampling_params: SamplingParams
     ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
-        try_multimodal_hashing = False  # only used for first time
-        use_multimodal_hashing = False  # used for subsequent calls
         mm_data = inputs.get("multi_modal_data", {})
         for modality in ("image", "video"):
             items = mm_data.get(modality)
@@ -1827,54 +1845,25 @@ def create_input_processor_with_hash(
             m for m, d in mm_data.items()
             if d is not None and not (isinstance(d, (list, tuple)) and not d)
         ]
-        if modalities and all(m in MEDIA_MODALITIES for m in modalities):
-            if input_processor.multimodal_hashing_supported is not None:
-                use_multimodal_hashing = input_processor.multimodal_hashing_supported
+        supported = getattr(input_processor, "multimodal_hashing_supported",
+                            None)
+        if (supported is not False and modalities
+                and all(m in MEDIA_MODALITIES and can_count_tokens(m)
+                        for m in modalities)):
+            try:
+                result = multimodal_hashing_process(inputs, sampling_params)
+            except Exception as error:
+                if supported:
+                    raise
+                # A single prompt cannot establish a processor-wide opt-out.
+                logger.warning(
+                    f"Multimodal hashing failed: {error}. Falling back to basic input processor."
+                )
             else:
-                # First-time probe: attempt hashing and latch the result on
-                # the input processor.
-                try_multimodal_hashing = True
-
-        if try_multimodal_hashing or use_multimodal_hashing:
-            try:
-                prompt_token_ids, extra_processed_inputs = multimodal_hashing_process(
-                    inputs, sampling_params)
-                if try_multimodal_hashing:
-                    # if trying for first time, set the flag to True
-                    with _HASHING_PROBE_LOCK:
-                        input_processor.multimodal_hashing_supported = True
-            except Exception as e:
-                logger.warning(f"Multimodal hashing failed: {e}.")
-                if try_multimodal_hashing:
-                    # If trying for the first time, fall back to the basic
-                    # input processor. Latch hashing off only when that
-                    # succeeds: a request both reject says nothing about
-                    # hashing support.
-                    logger.warning("Falling back to basic input processor.")
-                    try:
-                        prompt_token_ids, extra_processed_inputs = input_processor(
-                            inputs, sampling_params)
-                    except Exception as e2:
-                        logger.warning(f"Basic input processor failed: {e}.")
-                        logger.debug(traceback.format_exc())
-                        raise e2
-                    # A concurrent probe that succeeded meanwhile showed
-                    # hashing works; its True stands.
-                    with _HASHING_PROBE_LOCK:
-                        if input_processor.multimodal_hashing_supported is None:
-                            input_processor.multimodal_hashing_supported = False
-                else:
-                    raise e
-        else:
-            try:
-                prompt_token_ids, extra_processed_inputs = input_processor(
-                    inputs, sampling_params)
-            except Exception as e:
-                logger.warning(f"Basic input processor failed: {e}.")
-                logger.debug(traceback.format_exc())
-                raise e
-
-        return prompt_token_ids, extra_processed_inputs
+                if supported is None:
+                    input_processor.multimodal_hashing_supported = True
+                return result
+        return input_processor(inputs, sampling_params)
 
     def input_processor_wrapper(
         inputs: TextPrompt, sampling_params: SamplingParams

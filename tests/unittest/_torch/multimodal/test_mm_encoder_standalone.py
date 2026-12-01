@@ -1507,11 +1507,18 @@ def test_pd_disagg_multimodal_with_block_reuse():
         assert len(decode_outputs2[0].outputs) > 0
 
         time.sleep(0.5)
-        events = llm_prefill.get_kv_cache_events(50)
-        stored = [
-            e for e in events if e and e.get("data", {}).get("type") == "stored"
-        ]
-        assert len(stored) > 0
+        expected = _expected_mm_event_hashes(inputs[0],
+                                             use_kv_cache_manager_v2=True)
+        for worker in (llm_prefill, llm_decode):
+            events = worker.get_kv_cache_events(50)
+            hashes = {
+                key["hash"]
+                for event in events
+                if event and event["data"]["type"] == "stored"
+                for block in event["data"]["blocks"]
+                for key in block.get("mm_keys", [])
+            }
+            assert hashes == expected
 
 
 @pytest.mark.parametrize(

@@ -3027,6 +3027,7 @@ class OpenAIServer(_VideoRoutesMixin):
             rendered_prompt = None
             if request.prompt_token_ids is not None:
                 prompt = request.prompt_token_ids
+                mm_data, mm_embeddings = await mm_coroutines
             else:
                 # Render (and append the forced named-tool prefix, see
                 # ``_build_forced_tool_call_decoding``) while the media loads,
@@ -3091,8 +3092,14 @@ class OpenAIServer(_VideoRoutesMixin):
                     prompt_embeds_rows = None
             prompt = prompt_inputs(prompt)
 
-            if request.prompt_token_ids is not None:
-                mm_data, mm_embeddings = await mm_coroutines
+            if (disaggregated_params is not None
+                    and disaggregated_params.request_type == "generation_only"
+                    and resolve_media and not mm_item_order and not mm_data
+                    and not mm_embeddings
+                    and disaggregated_params.multimodal_positions is None):
+                # This worker rendered the original text without any media parts.
+                disaggregated_params.multimodal_positions = []
+                disaggregated_params.multimodal_lengths = []
             if mm_data:
                 self._attach_multimodal_data(prompt, request, mm_data,
                                              mm_item_order)

@@ -36,10 +36,10 @@ from transformers import PreTrainedTokenizerBase
 
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.checkpoint_format import CheckpointFormat
-from tensorrt_llm.inputs.multimodal import (MultimodalInput, MultimodalParams,
-                                            _compute_mm_masks)
+from tensorrt_llm.inputs.multimodal import MultimodalParams, _compute_mm_masks
 from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
-from tensorrt_llm.inputs.registry import (BaseMultimodalInputProcessor,
+from tensorrt_llm.inputs.registry import (_MISSING_MROPE_POSITION_CHECK,
+                                          BaseMultimodalInputProcessor,
                                           InputProcessor)
 from tensorrt_llm.kv_hints import KvHintsInput
 from tensorrt_llm.llmapi import tracing
@@ -355,20 +355,23 @@ def _check_mrope_bytes_handle(name: str, handle: Dict[str, Any],
     from tensorrt_llm._torch.shared_tensor.shared_tensor import (
         DTYPE_MAPPING, _SharedTensorRebuildMethodRegistry)
 
-    if (not handle or handle.get("method_key")
-            != _SharedTensorRebuildMethodRegistry.REBUILD_BYTES
-            or not {"tensor_size", "dtype", "data"}.issubset(handle)):
-        raise ValueError(
-            "Generation-only multimodal input requires portable "
-            "mRoPE position IDs and deltas from the context worker")
-    shape = list(handle["tensor_size"])
-    if (shape != [3, 1, prompt_len] if name == "mrope_position_ids_handle" else
-            any(size != 1 for size in shape)):
+    if handle.get(
+            "method_key") != _SharedTensorRebuildMethodRegistry.REBUILD_BYTES:
+        raise ValueError(f"{name} has method_key {handle.get('method_key')!r}; "
+                         "the context worker must send portable REBUILD_BYTES")
+    missing = {"tensor_size", "dtype", "data"} - handle.keys()
+    if missing:
+        raise ValueError(f"{name} lacks required fields {sorted(missing)}")
+    shape = handle["tensor_size"]
+    expected = [3, 1, prompt_len
+                ] if name == "mrope_position_ids_handle" else [1, 1]
+    if not isinstance(shape, (list, tuple)) or list(shape) != expected:
         raise ValueError(f"{name} shape {shape} does not match the prompt of "
                          f"{prompt_len} tokens")
     dtype = DTYPE_MAPPING.get(handle["dtype"])
-    if dtype is None or dtype.is_floating_point or dtype == torch.bool:
-        raise ValueError(f"{name} must hold integers, got {handle['dtype']}")
+    if dtype is None or dtype not in (torch.int32, torch.int64):
+        raise ValueError(
+            f"{name} must hold int32 or int64 integers, got {handle['dtype']}")
     num_bytes = math.prod(shape) * dtype.itemsize
     data = handle["data"]
     raw = None
@@ -382,6 +385,14 @@ def _check_mrope_bytes_handle(name: str, handle: Dict[str, Any],
         raise ValueError(f"{name} data must be base64 of {num_bytes} bytes")
     return np.frombuffer(raw,
                          dtype=str(dtype).removeprefix("torch.")).reshape(shape)
+
+
+def _decode_max_length(prompt_len: int, max_tokens: Optional[int],
+                       max_seq_len: Optional[int]) -> Optional[int]:
+    if max_tokens is None:
+        return max_seq_len
+    requested = prompt_len + max_tokens
+    return min(max_seq_len, requested) if max_seq_len else requested
 
 
 TORCH_LLM_DOCSTRING = TORCH_LLMARGS_EXPLICIT_DOCSTRING + """
@@ -1109,6 +1120,9 @@ class BaseLLM:
             multimodal_params = inputs.multimodal_params
             if multimodal_params is not None:
                 self._validate_prepared_media(multimodal_params)
+                if is_gen_only and multimodal_params.multimodal_input is not None:
+                    multimodal_params.multimodal_input.validate_for_prompt(
+                        len(prompt_token_ids))
             preprocessed_encoder_input_token_ids = inputs.encoder_input_token_ids
             if preprocessed_encoder_input_token_ids is not None:
                 preprocessed_encoder_input_token_ids = self._normalize_token_ids(
@@ -1126,11 +1140,38 @@ class BaseLLM:
                  sampling_params,
                  disaggregated_params,
              )
+        if (disaggregated_params is not None and is_ctx_only
+                and multimodal_params is None
+                and disaggregated_params.multimodal_positions is None and
+                isinstance(self.input_processor, BaseMultimodalInputProcessor)):
+            # An empty span list distinguishes literal placeholder text from
+            # expanded media on a generation worker with no original input.
+            disaggregated_params = replace(disaggregated_params,
+                                           multimodal_positions=[],
+                                           multimodal_lengths=[])
         if is_gen_only:
-            # Raw and prepared inputs alike.
+            assert disaggregated_params is not None
+            raw_text = isinstance(
+                inputs,
+                str) or (isinstance(inputs, dict) and "prompt" in inputs
+                         and "prompt_token_ids" not in inputs
+                         and inputs.get("multi_modal_data") is None
+                         and inputs.get("multi_modal_embeddings") is None)
             self._check_generation_only_inputs(prompt_token_ids,
                                                multimodal_params,
-                                               disaggregated_params)
+                                               disaggregated_params,
+                                               raw_text=raw_text)
+
+            if (disaggregated_params.multimodal_input is not None or
+                    disaggregated_params.mrope_position_ids_handle is not None):
+                # Postprocess workers send these parameters with every streamed chunk.
+                # The executor already receives the restored state in multimodal_params.
+                disaggregated_params = replace(
+                    disaggregated_params,
+                    multimodal_input=None,
+                    mrope_position_ids_handle=None,
+                    mrope_position_deltas_handle=None,
+                    multimodal_input_layout=None)
 
         if prompt_embeds is not None:
             if multimodal_params is not None:
@@ -1293,37 +1334,35 @@ class BaseLLM:
         any prompt, and an input processor that knows its rotary table checks
         the positions, so a bad value fails the request before the GPU.
         """
-        from tensorrt_llm._torch.shared_tensor import \
-            _SharedTensorRebuildMethodRegistry
-
         names = ("mrope_position_ids_handle", "mrope_position_deltas_handle")
         handles = [getattr(disaggregated_params, name) for name in names]
-        if (handles[0] is None) != (handles[1] is None):
-            raise ValueError(
-                "Generation-only multimodal input requires portable "
-                "mRoPE position IDs and deltas from the context worker")
-        values = [
+        if all(handle is None for handle in handles):
+            return
+        for name, handle in zip(names, handles):
+            if handle is None:
+                raise ValueError(
+                    "Generation-only multimodal input requires portable "
+                    f"mRoPE position IDs and deltas; {name} is missing")
+        ids, delta = [
             _check_mrope_bytes_handle(name, handle, prompt_len)
             for name, handle in zip(names, handles)
-            if (handle or {}).get("method_key") == (
-                _SharedTensorRebuildMethodRegistry.REBUILD_BYTES)
         ]
         check_positions = getattr(self.input_processor, "check_mrope_positions",
                                   None)
-        if len(values) == 2 and callable(check_positions):
-            # The same decode budget as the gRPC prepared-decode path.
-            max_length = getattr(self.args, "max_seq_len", None)
-            if max_tokens is not None:
-                requested = prompt_len + max_tokens
-                max_length = min(max_length,
-                                 requested) if max_length else requested
-            check_positions(values[0], int(values[1].reshape(-1)[0]),
-                            prompt_len, max_length)
+        if callable(check_positions):
+            max_length = _decode_max_length(
+                prompt_len, max_tokens, getattr(self.args, "max_seq_len", None))
+            check_positions(ids, int(delta.item()), prompt_len, max_length)
+        elif getattr(self.input_processor, "uses_mrope", False):
+            raise ValueError(_MISSING_MROPE_POSITION_CHECK)
 
     def _check_generation_only_inputs(
-            self, prompt_token_ids: List[int],
+            self,
+            prompt_token_ids: List[int],
             multimodal_params: Optional[MultimodalParams],
-            disaggregated_params: DisaggregatedParams) -> None:
+            disaggregated_params: DisaggregatedParams,
+            *,
+            raw_text: bool = False) -> None:
         """Check that a generation-only request carries the state it needs.
 
         The state comes from the context worker's handles or from prepared
@@ -1346,8 +1385,8 @@ class BaseLLM:
             for handle in handles) and all(
                 mrope_config.get(name) is not None
                 for name in ("mrope_position_ids", "mrope_position_deltas"))
-        needs_mrope = (any(handle is not None for handle in handles)
-                       or bool(mrope_config)
+        has_handles = any(handle is not None for handle in handles)
+        needs_mrope = (has_handles or bool(mrope_config)
                        or getattr(self.input_processor, "uses_mrope", False))
         # The configured value: the worker does not report back when it
         # turns reuse off on its own (model defaults).
@@ -1358,24 +1397,39 @@ class BaseLLM:
         if (has_mrope or not needs_mrope) and not needs_identity:
             return
 
-        get_mm_token_ids = getattr(self.input_processor, "get_mm_token_ids",
-                                   None)
-        get_vocab_size = getattr(self.input_processor, "get_vocab_size", None)
-        mm_token_ids = get_mm_token_ids() if callable(
-            get_mm_token_ids) else None
-        vocab_size = (get_vocab_size() if mm_token_ids is None
-                      and callable(get_vocab_size) else None)
-        has_mm_tokens = False
-        if mm_token_ids is not None or vocab_size is not None:
-            # Same media token rule as the prefill path.
-            mm_mask, _, _ = _compute_mm_masks(
-                torch.tensor(prompt_token_ids, dtype=torch.long), vocab_size,
-                mm_token_ids, None)
-            has_mm_tokens = bool(mm_mask.any())
-
-        if not has_mm_tokens:
+        has_media = bool(multimodal_params is not None or has_handles
+                         or disaggregated_params.multimodal_input is not None
+                         or disaggregated_params.multimodal_positions)
+        if not has_media:
+            if raw_text or disaggregated_params.multimodal_positions == []:
+                return
+            # Older context workers and token-only callers can omit the spans.
+            get_mm_token_ids = getattr(self.input_processor, "get_mm_token_ids",
+                                       None)
+            mm_ids = get_mm_token_ids() if callable(get_mm_token_ids) else None
+            get_vocab_size = getattr(self.input_processor, "get_vocab_size",
+                                     None)
+            vocab_size = get_vocab_size(
+            ) if mm_ids is None and callable(get_vocab_size) else None
+            if mm_ids is None and vocab_size is None:
+                return
+            if isinstance(prompt_token_ids, (list, tuple)):
+                has_media = (
+                    not set(mm_ids.tolist()).isdisjoint(prompt_token_ids)
+                    if mm_ids is not None else max(prompt_token_ids,
+                                                   default=-1) >= vocab_size)
+            else:
+                mask, _, _ = _compute_mm_masks(
+                    torch.as_tensor(prompt_token_ids), vocab_size, mm_ids, None)
+                has_media = bool(mask.any())
+        if not has_media:
             return
         if needs_mrope and not has_mrope:
+            if has_handles and not mrope_config:
+                raise ValueError(
+                    "For prepared generation-only inputs, pass disaggregated_params "
+                    "to LLM.preprocess() to restore the context worker's mRoPE state"
+                )
             raise ValueError(
                 "Generation-only multimodal input requires portable "
                 "mRoPE position IDs and deltas from the context worker")
@@ -1440,8 +1494,6 @@ class BaseLLM:
         # no prompt) is handled inside BaseMultimodalInputProcessor.__call__
         # and BaseMultimodalInputProcessor.attach_multimodal_embeddings, gated
         # on the `supports_token_id_mm_expansion` class flag.
-
-        from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 
         is_gen_only = (disaggregated_params is not None and
                        disaggregated_params.request_type == "generation_only")
@@ -1530,8 +1582,7 @@ class BaseLLM:
             multimodal_input = None
             if (is_gen_only and disaggregated_params is not None
                     and disaggregated_params.multimodal_input is not None):
-                multimodal_input = MultimodalInput(
-                    **disaggregated_params.multimodal_input)
+                multimodal_input = disaggregated_params.multimodal_input
                 multimodal_input.validate_for_prompt(len(prompt_token_ids))
             if multimodal_data or multimodal_input is not None:
                 multimodal_params = MultimodalParams(
@@ -1585,22 +1636,6 @@ class BaseLLM:
                 if not multimodal_params.has_content():
                     multimodal_params = None
                 else:
-                    if (disaggregated_params is not None
-                            and multimodal_params.multimodal_data is not None):
-                        mrope_config = multimodal_params.multimodal_data.get(
-                            "mrope_config", {})
-                        mrope_position_ids = mrope_config.get(
-                            "mrope_position_ids")
-                        mrope_position_deltas = mrope_config.get(
-                            "mrope_position_deltas")
-                        if (mrope_position_ids is not None
-                                and mrope_position_deltas is not None):
-                            disaggregated_params.mrope_position_ids_handle = (
-                                SharedTensorContainer.from_tensor_bytes(
-                                    mrope_position_ids).dump_to_dict())
-                            disaggregated_params.mrope_position_deltas_handle = (
-                                SharedTensorContainer.from_tensor_bytes(
-                                    mrope_position_deltas).dump_to_dict())
                     multimodal_params.to_handle("multimodal_data")
         else:
             raise TypeError(

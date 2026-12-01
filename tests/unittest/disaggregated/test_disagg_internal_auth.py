@@ -26,6 +26,7 @@ from tensorrt_llm.serve.conversation_id import SUBAGENT_AFFINITY_HEADER
 from tensorrt_llm.serve.disagg_auth import (
     INTERNAL_DISAGG_AUTH_HEADER,
     SUBAGENT_AFFINITY_AUTH_HEADER,
+    _auth_payload,
     build_internal_disagg_auth_headers,
     build_subagent_affinity_headers,
     get_internal_disagg_auth_fields,
@@ -208,13 +209,29 @@ def test_multimodal_handoff_is_signed():
         validate_internal_disagg_request("secret", wire_request, {})
     assert wire_request.disaggregated_params is not None
     assert wire_request.disaggregated_params.multimodal_input is not None
+    handle = wire_request.disaggregated_params.mrope_position_deltas_handle
+    assert handle is not None
+    assert handle.data.encode() not in _auth_payload(wire_request)
+    for key, value in (("data", "AAAAAA=="), ("tensor_size", [1]), ("dtype", "torch.int64")):
+        original = getattr(handle, key)
+        setattr(handle, key, value)
+        with pytest.raises(ValueError, match="Invalid internal"):
+            validate_internal_disagg_request("secret", wire_request, headers)
+        setattr(handle, key, original)
     wire_request.disaggregated_params.multimodal_input.multimodal_hashes[0][0] = 2
     with pytest.raises(ValueError, match="Invalid internal"):
         validate_internal_disagg_request("secret", wire_request, headers)
 
 
-def test_requests_without_multimodal_handoff_keep_their_signature():
-    request = _make_request(encoded_opaque_state="b3BhcXVl")
+@pytest.mark.parametrize("spans", [None, []], ids=["unmarked", "text-marker"])
+def test_requests_without_multimodal_handoff_keep_their_signature(spans):
+    request = _make_request()
+    assert request.disaggregated_params is not None
+    request.disaggregated_params.multimodal_positions = spans
+    request.disaggregated_params.multimodal_lengths = spans
+    assert build_internal_disagg_auth_headers("secret", request) == {}
+
+    request.disaggregated_params.encoded_opaque_state = "b3BhcXVl"
     legacy_payload = b'{"ctx_info_endpoint":null,"encoded_opaque_state":"b3BhcXVl"}'
     signature = hmac.new(b"secret", legacy_payload, hashlib.sha256).hexdigest()
 

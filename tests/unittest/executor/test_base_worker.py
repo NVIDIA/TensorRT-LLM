@@ -1209,6 +1209,89 @@ def test_failed_enqueue_preserves_media_ownership(
 
 
 @pytest.mark.cpu_only
+def test_generation_mrope_uses_resolved_worker_budget():
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.inputs.multimodal import MultimodalParams
+
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    config = SimpleNamespace(max_position_embeddings=16)
+    model = SimpleNamespace(model_config=SimpleNamespace(
+        pretrained_config=config))
+    worker.engine = SimpleNamespace(is_generation_model=True,
+                                    kv_cache_transceiver=object(),
+                                    model_engine=SimpleNamespace(
+                                        model=model, max_total_draft_tokens=0),
+                                    enqueue_request=Mock(return_value=42))
+    params = MultimodalParams(
+        multimodal_data={
+            "mrope_config": {
+                "mrope_position_deltas": torch.tensor([[-1]], dtype=torch.int32)
+            }
+        })
+
+    def make_request() -> GenerationRequest:
+        return GenerationRequest(prompt_token_ids=[1, 91, 91, 2],
+                                 sampling_params=SamplingParams(max_tokens=32),
+                                 disaggregated_params=DisaggregatedParams(
+                                     request_type="generation_only",
+                                     disagg_request_id=1),
+                                 multimodal_params=params).set_id(1)
+
+    # Default worker limit, followed by a worker allowing a longer sequence.
+    worker.max_seq_len = 16
+    assert worker._enqueue_request(make_request()) == 42
+    worker.max_seq_len = 32
+    with pytest.raises(RequestError, match="mRoPE decode positions exceed"):
+        worker._enqueue_request(make_request())
+    # The final sampled token is never forwarded. One extra draft verifies
+    # the last valid rotary position; the next extra draft would pass it.
+    worker.max_seq_len = 16
+    worker.engine.model_engine.max_total_draft_tokens = 2
+    assert worker._enqueue_request(make_request()) == 42
+    worker.engine.model_engine.max_total_draft_tokens = 3
+    with pytest.raises(RequestError, match="mRoPE decode positions exceed"):
+        worker._enqueue_request(make_request())
+    # Prepared local state must fit the same lower bound as a wire handoff.
+    params.multimodal_data["mrope_config"]["mrope_position_deltas"].fill_(-5)
+    with pytest.raises(RequestError, match="mRoPE decode positions exceed"):
+        worker._enqueue_request(make_request())
+    params.multimodal_data["mrope_config"][
+        "mrope_position_deltas"] = torch.tensor([[0.5]])
+    with pytest.raises(RequestError, match="integer position delta"):
+        worker._enqueue_request(make_request())
+    assert worker.engine.enqueue_request.call_count == 2
+
+
+@pytest.mark.cpu_only
+def test_identity_only_handoff_has_no_python_multimodal_payload():
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.inputs.multimodal import MultimodalInput, MultimodalParams
+
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    worker.max_seq_len = 20
+    worker.engine = SimpleNamespace(is_generation_model=True,
+                                    kv_cache_transceiver=object(),
+                                    enqueue_request=Mock(return_value=42))
+    identity = MultimodalInput.from_components([[3] * 8], [1], [1])
+    request = GenerationRequest(
+        prompt_token_ids=[1, 91, 2],
+        sampling_params=SamplingParams(max_tokens=4),
+        disaggregated_params=DisaggregatedParams(request_type="generation_only",
+                                                 disagg_request_id=1,
+                                                 first_gen_tokens=[5]),
+        multimodal_params=MultimodalParams(multimodal_input=identity),
+    ).set_id(1)
+    worker._enqueue_request(request)
+    envelope = worker.engine.enqueue_request.call_args.args[0]
+    assert envelope.multimodal_input.multimodal_hashes == identity.multimodal_hashes
+    assert envelope.py_multimodal_data is None
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("ignore_eos", [False, True])
 @pytest.mark.parametrize("simple", [False, True])
 def test_worker_enqueues_serializable_python_input_envelope(
