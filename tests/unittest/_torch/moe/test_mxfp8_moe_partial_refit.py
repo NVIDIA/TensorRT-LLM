@@ -506,4 +506,4 @@ def test_mxfp8_cutedsl_pre_reload_resets_interleave_state_of_rebuilt_fc1(
     MXFP8CuteDslFusedMoEMethod.__new__(MXFP8CuteDslFusedMoEMethod).pre_reload_weights(module)
 
     slots = module._cute_dsl_mxfp8_w3_w1_scale_interleaved
-    assert (not slots) is cleared, slots
+    assert slots == (set() if cleared else {0, 1, 2}), slots
