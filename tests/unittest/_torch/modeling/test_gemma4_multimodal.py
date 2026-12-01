@@ -425,6 +425,36 @@ def _processed_video_data(video_processor):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("video_class", [Gemma4VideoProcessor, Gemma4UnifiedVideoProcessor])
+def test_gemma4_video_prompt_uses_source_times(
+    video_class: type[Gemma4VideoProcessor] | type[Gemma4UnifiedVideoProcessor],
+) -> None:
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+
+    processor = _make_normalization_processor(None)
+    processor._processor = SimpleNamespace(video_processor=video_class(do_resize=False))
+    processor._tokenizer = mock.Mock(wraps=processor._tokenizer)
+    # At a four-frame budget, the uniform half-open sample ends at 75% of the source.
+    indices = processor.select_video_frames(processor._video_processor, {}, 120, 10.0, 4)
+    assert indices == [0, 30, 60, 90]
+    fps_component = video_class(num_frames=None, fps=1)
+    assert processor.select_video_frames(fps_component, {}, 240, 30.0, 10) == list(
+        range(0, 240, 30)
+    )
+    frames = [Image.new("RGB", (96, 48))] * len(indices)
+    video = VideoData(frames, {"fps": 10.0, "total_num_frames": 120, "frames_indices": indices})
+    processor.call_with_text_prompt(
+        {"prompt": "<|video|>", "multi_modal_data": {"video": [video]}}, None
+    )
+    assert processor._tokenizer.call_args.args[0].split()[::2] == [
+        "00:00",
+        "00:03",
+        "00:06",
+        "00:09",
+    ]
+
+
+@pytest.mark.cpu_only
 def test_gemma4_video_requires_frame_counts():
     data = _processed_video_data(Gemma4VideoProcessor(max_soft_tokens=70, do_resize=False))
     _with_item_metadata(data, _make_item_input_processor())
@@ -433,6 +463,20 @@ def test_gemma4_video_requires_frame_counts():
     assert data["video"].pop("num_frames") == [2]
     with pytest.raises(ValueError, match="num_frames"):
         model.validate_multimodal_request_data(data)
+
+
+@pytest.mark.cpu_only
+def test_gemma4_videos_keep_their_delivered_frame_counts() -> None:
+    processor = _make_normalization_processor(None)
+    processor._processor = SimpleNamespace(video_processor=Gemma4VideoProcessor(do_resize=False))
+    frame = Image.new("RGB", (96, 48))
+    videos = [[frame] * 4, [frame] * 2]
+    _, output = processor.call_with_text_prompt(
+        {"prompt": "<|video|> and <|video|>", "multi_modal_data": {"video": videos}}, None
+    )
+    video = output["multimodal_data"]["video"]
+    assert video["num_frames"] == [4, 2]
+    assert len(video["pixel_values"]) == len(video["image_position_ids"]) == 6
 
 
 @pytest.mark.cpu_only
