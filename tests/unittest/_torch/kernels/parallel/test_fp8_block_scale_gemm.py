@@ -148,10 +148,11 @@ def _assert_fp8_close(output: torch.Tensor,
         y = y.reshape(*batch_shape, y.shape[-2] // tile, tile,
                       y.shape[-1] // tile, tile)
         reduce_dims = (-3, -1)
-        denom = (x.square().sum(dim=reduce_dims, dtype=torch.float64) +
-                 y.square().sum(dim=reduce_dims, dtype=torch.float64))
-        numer = 2.0 * (x * y).sum(dim=reduce_dims, dtype=torch.float64)
-        tile_diff = torch.where(denom > 0, 1.0 - numer / denom.clamp(min=1e-30),
+        denominator = (x.square().sum(dim=reduce_dims, dtype=torch.float64) +
+                       y.square().sum(dim=reduce_dims, dtype=torch.float64))
+        numerator = 2.0 * (x * y).sum(dim=reduce_dims, dtype=torch.float64)
+        tile_diff = torch.where(denominator > 0,
+                                1.0 - numerator / denominator.clamp(min=1e-30),
                                 0.0)
         tile_max_diff = max(5e-3, 2.0 * max_diff)
         max_tile = tile_diff.max().item()
