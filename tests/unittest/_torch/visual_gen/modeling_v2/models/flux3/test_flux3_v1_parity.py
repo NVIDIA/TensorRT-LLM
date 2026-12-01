@@ -68,6 +68,7 @@ def _selves(vae):
     """V1's self with the Diffusers-surface VAE; V2's with it behind the FLUX 3 VAE interface
     (``build_flux3_vae``) the target uses."""
     one = SimpleNamespace(vae=vae, device=DEVICE, dtype=torch.bfloat16)
+    one.vae_runner = Flux3VAE(vae)  # V1's fp32 VAE mode
     two = SimpleNamespace(vae=Flux3VAE(vae), device=DEVICE)
     one.transformer = SimpleNamespace(content_channels={"image": 128})
     two.transformer = SimpleNamespace(in_channels={"image": 128})

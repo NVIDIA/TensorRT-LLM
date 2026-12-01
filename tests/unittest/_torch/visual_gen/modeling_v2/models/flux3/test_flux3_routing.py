@@ -310,13 +310,32 @@ def test_registry_routes_klein_through_the_router() -> None:
     assert PIPELINE_REGISTRY["Flux3ModularPipeline"].router is None
 
 
-def test_args_offer_the_v2_only_recipe_only_with_the_opt_in(monkeypatch) -> None:
-    from tensorrt_llm.visual_gen.args import FLUX3_MODELING_V2_ENV_VAR, AttentionConfig
+@pytest.mark.parametrize(
+    "opt_in,sm,accepted",
+    [(None, 120, False), ("0", 120, False), ("auto", 120, True), ("require", 120, True),
+     ("auto", 100, False), ("auto", 90, False)],
+)  # fmt: skip
+def test_args_offer_the_v2_only_recipe_only_with_the_opt_in_on_sm120(
+    monkeypatch, opt_in, sm, accepted
+) -> None:
+    """Finding 3, first half: VisualGenArgs accepts FLASHINFER (fp8, fp8, (0, 0, 0)) only with the
+    opt-in on SM120 and rejects it otherwise (the router's claim decides the rest, see
+    test_auto_with_the_v2_only_recipe_never_builds_v1)."""
+    from tensorrt_llm.visual_gen import args as vg_args
 
-    assert FLUX3_MODELING_V2_ENV_VAR == routing.ENV_VAR
+    assert vg_args.FLUX3_MODELING_V2_ENV_VAR == routing.ENV_VAR
+    monkeypatch.setattr(vg_args, "get_sm_version", lambda: sm)
+    if opt_in is None:
+        monkeypatch.delenv(routing.ENV_VAR, raising=False)
+    else:
+        monkeypatch.setenv(routing.ENV_VAR, opt_in)
     recipe = {"qk_dtype": "fp8", "v_dtype": "fp8"}
-    monkeypatch.delenv(routing.ENV_VAR, raising=False)
-    with pytest.raises(ValueError, match=routing.ENV_VAR):
-        AttentionConfig(backend="FLASHINFER", quant_attention_config=recipe)
-    monkeypatch.setenv(routing.ENV_VAR, "auto")
-    AttentionConfig(backend="FLASHINFER", quant_attention_config=recipe)
+    if accepted:
+        vg_args.AttentionConfig(backend="FLASHINFER", quant_attention_config=recipe)
+    else:
+        with pytest.raises(ValueError, match="FLUX.3 Modeling V2"):
+            vg_args.AttentionConfig(backend="FLASHINFER", quant_attention_config=recipe)
+    # The PR's own FLASHINFER recipes are unaffected either way.
+    vg_args.AttentionConfig(
+        backend="FLASHINFER", quant_attention_config={"qk_dtype": "nvfp4", "v_dtype": "nvfp4"}
+    )

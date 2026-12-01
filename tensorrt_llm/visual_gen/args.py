@@ -607,11 +607,13 @@ class AttentionConfig(StrictBaseModel):
                     f"unquantized attention."
                 )
         elif self.backend == "FLASHINFER":
-            # Per-tensor FP8 Q/K/V runs only on the FLUX.3 Modeling V2 target, so it is offered
-            # only while its opt-in is set; the FLUX.3 router then rejects a deployment the
-            # target declines instead of building a V1 pipeline that cannot run it.
+            # Per-tensor FP8 Q/K/V runs only on the FLUX.3 Modeling V2 target (SM120), so it is
+            # offered only while its opt-in is set on an SM120 device. Whether the target claims
+            # the deployment is the router's decision, made after this validation: it rejects a
+            # deployment the target declines with this recipe instead of building a V1 pipeline
+            # that cannot run it.
             recipes = FLASHINFER_RECIPES
-            if _flux3_modeling_v2_opted_in():
+            if _flux3_modeling_v2_opted_in() and get_sm_version() == 120:
                 recipes = recipes | {("fp8", "fp8", "per_tensor")}
             if recipe not in recipes:
                 raise ValueError(
@@ -619,7 +621,7 @@ class AttentionConfig(StrictBaseModel):
                     f"for backend='FLASHINFER'. Supported recipes "
                     f"(qk_dtype, v_dtype, v_scale_granularity): "
                     f"{sorted(recipes)}. ('fp8', 'fp8', 'per_tensor') is the FLUX.3 Modeling V2 "
-                    f"target's; set {FLUX3_MODELING_V2_ENV_VAR}=1 to use it."
+                    f"target's (SM120); set {FLUX3_MODELING_V2_ENV_VAR}=1 to use it."
                 )
         else:
             raise ValueError(
