@@ -448,21 +448,31 @@ def test_replay_selective_state_update(
         old_dt[slot, buf, :, :step1_T] = dt1[batch_idx].T  # (step1_T, nheads) → (nheads, step1_T)
         old_dA_cumsum[slot, buf, :, :step1_T] = dA_cumsum1[batch_idx].T
 
-    # Main loop: test each k (number of old tokens replayed).
-    #   write_checkpoint=False (nowrite): k ∈ [0, max_window-T] — new tokens
-    #     append at [k, k+T) of the active buffer; need k+T ≤ max_window.
-    #   write_checkpoint=True  (write):   k ∈ [max_window-T+1, max_window] —
-    #     new tokens land in the staging buffer at [0, T); k > max_window-T
-    #     captures the overflow case that triggers a checkpoint write in production.
-    # Combined sweep covers the full k ∈ [0, max_window] with the
-    # appropriate boundary handling per mode.
+    # New tokens fit in the active buffer when k + T <= max_window.
+    last_no_write = max_window - T
     if write_checkpoint:
-        k_lo = max(0, max_window - T + 1)
-        k_hi = max_window + 1  # exclusive
+        valid_lengths = range(last_no_write + 1, max_window + 1)
     else:
-        k_lo = 0
-        k_hi = max_window - T + 1  # exclusive
-    for k in range(k_lo, k_hi):
+        valid_lengths = range(last_no_write + 1)
+
+    # k is runtime data. Sweep it exhaustively for native and quantized state in the TP8 geometry.
+    if ngroups == 1 and state_dtype in (torch.bfloat16, torch.int8):
+        replay_lengths = valid_lengths
+    else:
+        probes = {
+            0,
+            1,
+            T,
+            valid_lengths[len(valid_lengths) // 2],
+            last_no_write - 1,
+            last_no_write,
+            last_no_write + 1,
+            max_window - 1,  # Leave one history lane masked.
+            max_window,
+        }
+        replay_lengths = sorted(probes.intersection(valid_lengths))
+
+    for k in replay_lengths:
         torch.manual_seed(k + 100)
 
         x2 = torch.randn(batch, T, nheads, head_dim, device=device, dtype=dtype)
