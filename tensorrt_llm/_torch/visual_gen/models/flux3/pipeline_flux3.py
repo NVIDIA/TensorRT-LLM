@@ -1001,6 +1001,14 @@ class Flux3Pipeline(BasePipeline):
         return (image.permute(0, 2, 3, 1) * 255).round().to(torch.uint8)
 
 
+def _route_klein(config, checkpoint_dir: str):
+    """Klein's family router: the Modeling V2 target where TLLM_VISUALGEN_MODELING2_FLUX3 opts in
+    and the target claims the deployment, else this pipeline (see modeling_v2/models/flux3)."""
+    from ...modeling_v2.models.flux3.routing import route
+
+    return route(config, checkpoint_dir)
+
+
 @register_pipeline(
     "Flux3DistilledModularPipeline",
     hf_ids=["black-forest-labs/flux-3-image-klein"],
@@ -1008,6 +1016,7 @@ class Flux3Pipeline(BasePipeline):
     download_patterns=_DOWNLOAD_PATTERNS,
     doc="Black Forest Labs FLUX 3 Klein, step-distilled (text-to-image and reference-image "
     "generation).",
+    router=_route_klein,
 )
 class Flux3DistilledPipeline(Flux3Pipeline):
     """FLUX 3 Klein: a step-distilled flow map, sampled without classifier-free guidance."""
