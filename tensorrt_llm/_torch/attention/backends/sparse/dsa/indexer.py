@@ -229,6 +229,24 @@ def _pick_dsl_split(
     return 1, -(-next_n // num_atoms), num_atoms
 
 
+def _helix_context_index_keys(
+    metadata: "DSAtrtllmAttentionMetadata",
+    k_fp8: torch.Tensor,
+    k_scale: torch.Tensor,
+    num_ctx_tokens: int,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """The context rows' indexer keys under Helix CP, whose cache keeps only this rank's keys.
+
+    These are this pass's keys, every context token's when no context request
+    has cached tokens. None outside Helix.
+    """
+    if not (getattr(metadata, "enable_helix", False) and metadata.mapping.cp_size > 1):
+        return None
+    if metadata.num_ctx_kv_tokens != num_ctx_tokens:
+        raise NotImplementedError("Helix DSA prefill of cached tokens needs their gathered keys")
+    return k_fp8, k_scale
+
+
 def _compute_slot_mappings(
     global_positions: torch.Tensor,
     block_offsets: torch.Tensor,
@@ -2100,6 +2118,9 @@ class Indexer(nn.Module):
                 # same in both modes because FP4 packs four UE8M0 exponents
                 # into one int32 to match FP8's float32 scale width.
                 gather_head_dim = self.head_dim // 2 if self.use_fp4 else self.head_dim
+                # Under Helix the cache keeps only this rank's keys, so the
+                # chunks read the context keys of _helix_context_index_keys.
+                helix_keys = _helix_context_index_keys(metadata, k_fp8, k_scale, num_ctx_tokens)
 
                 for chunk in metadata.indexer_prefill_chunks:
                     # Skip chunks with no compressed KV tokens (e.g., warmup
@@ -2108,14 +2129,18 @@ class Indexer(nn.Module):
                         topk_indices_buffer[chunk.token_start : chunk.token_end, :].fill_(-1)
                         continue
                     num_k_tokens = chunk.k_token_end - chunk.k_token_start
-                    chunk_k_fp8, chunk_k_scale = torch.ops.trtllm.indexer_k_cache_gather_op(
-                        k_cache_4d,
-                        metadata.slot_mapping_fp8_fullkv,
-                        metadata.slot_mapping_scale_fullkv,
-                        chunk.k_token_start,
-                        num_k_tokens,
-                        gather_head_dim,
-                    )
+                    if helix_keys is not None:
+                        k_rows = slice(chunk.k_token_start, chunk.k_token_end)
+                        chunk_k_fp8, chunk_k_scale = helix_keys[0][k_rows], helix_keys[1][k_rows]
+                    else:
+                        chunk_k_fp8, chunk_k_scale = torch.ops.trtllm.indexer_k_cache_gather_op(
+                            k_cache_4d,
+                            metadata.slot_mapping_fp8_fullkv,
+                            metadata.slot_mapping_scale_fullkv,
+                            chunk.k_token_start,
+                            num_k_tokens,
+                            gather_head_dim,
+                        )
 
                     chunk_num_token = chunk.token_end - chunk.token_start
                     if batch_q_split is None:
@@ -2200,12 +2225,15 @@ class Indexer(nn.Module):
                 num_ctx_kv_tokens = metadata.num_ctx_kv_tokens
                 cu_seqlen_ks = metadata.cu_seqlen_ks[:num_ctx_tokens]
                 cu_seqlen_ke = metadata.cu_seqlen_ke[:num_ctx_tokens]
+                ctx_k_fp8, ctx_k_scale = _helix_context_index_keys(
+                    metadata, k_fp8, k_scale, num_ctx_tokens
+                ) or (k_fp8, k_scale)
 
                 ctx_q_scale = q_scale[:num_ctx_tokens, ...] if self.use_fp4 else None
                 self.forward_prepared(
                     q_fp8[:num_ctx_tokens, ...],
-                    k_fp8[:num_ctx_kv_tokens, ...],
-                    k_scale[:num_ctx_kv_tokens, ...],
+                    ctx_k_fp8[:num_ctx_kv_tokens, ...],
+                    ctx_k_scale[:num_ctx_kv_tokens, ...],
                     weights[:num_ctx_tokens, ...],
                     cu_seqlen_ks,
                     cu_seqlen_ke,

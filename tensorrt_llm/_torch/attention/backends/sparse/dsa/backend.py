@@ -616,9 +616,14 @@ class DSATrtllmAttention(TrtllmAttention):
         latent_cache: torch.Tensor,
         metadata: DSAtrtllmAttentionMetadata,
         is_generation: bool = False,
+        num_heads: Optional[int] = None,
         **kwargs,
     ) -> None:
-        """Apply RoPE, append latent cache to paged KV, and assign query for MLA."""
+        """Apply RoPE, append latent cache to paged KV, and assign query for MLA.
+
+        ``num_heads`` is the head count of ``q`` when it differs from the
+        backend's (a backend built with padded query heads).
+        """
         if is_generation:
             cached_token_indptr = metadata.gen_cached_token_indptr
             kv_indptr = metadata.gen_kv_indptr
@@ -644,7 +649,7 @@ class DSATrtllmAttention(TrtllmAttention):
             kv_indptr,
             max_seq_len,
             self.rotary_cos_sin,
-            self.num_heads,
+            self.num_heads if num_heads is None else num_heads,
             self.mla_params.qk_nope_head_dim,
             self.mla_params.qk_rope_head_dim,
             self.mla_params.kv_lora_rank,

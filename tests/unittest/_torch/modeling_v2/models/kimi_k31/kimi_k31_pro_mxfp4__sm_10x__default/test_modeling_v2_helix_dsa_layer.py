@@ -1,19 +1,32 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Owner-only cache writes of the general target's Kimi K3.1 DSA MLA layer under Helix CP.
+"""The general target's Kimi K3.1 DSA MLA layer under Helix CP, checked against the same layer on one GPU.
 
-Under Helix every rank receives a context batch's tokens, but each token's latent KV and indexer key are stored only
-on the rank that owns the token's KV page (page ``b`` on rank ``b % cp_size``). The layer's attention backend appends
-a context batch's latent KV and its indexer writes the keys, with the slot mappings the host builds in ``prepare``
-(``writes-host``) or the device rebuilds in ``on_update_kv_lens`` (``writes-device``). Each rank must store exactly the
-tokens it owns, at their rank-local slots, and leave the rest of the request's pages untouched.
+Every rank first runs the layer (``K31MLARuntime``) without CP as the reference: one prefill of prompts longer than
+the indexer's Top-K (so the indexer runs and selects), then a few decode steps. The Helix layer then serves the same
+requests:
 
-The layer is one MLA layer at reduced widths (32 heads, hidden 256) with K3.1's latent, head and indexer shapes.
+* ``handoff``: Helix decode starts from the reference's prefill pages, each rank holding only the pages it owns, as
+  after a disaggregated KV transfer.
+* ``prefill``: the Helix layer also runs the prefill. Each rank must store only its own pages of the latent KV and of
+  the indexer keys.
+* ``mixed``: as in aggregated serving, the last prompt's prefill shares a step with the first decode tokens of the
+  others.
+
+Each compares the layer outputs and the pages each rank stores. The layer is one MLA layer at reduced widths (32
+heads, hidden 256) with K3.1's latent, head and indexer shapes and seeded weights.
+
+``writes-host`` and ``writes-device`` check the owner-only cache writes on their own: the layer's attention backend
+appends a context batch's latent KV and its indexer writes the keys, with the slot mappings the host builds in
+``prepare`` or the device rebuilds in ``on_update_kv_lens``. Each rank must store exactly the tokens it owns, at their
+rank-local slots, and leave the rest of the request's pages untouched.
 """
 
 import copy
 import sys
 import traceback
+import weakref
+import zlib
 from dataclasses import dataclass
 
 import pytest
@@ -27,8 +40,8 @@ from tensorrt_llm._torch.configs.kimi_linear import KimiLinearConfig
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.pyexecutor.engine.metadata import build_attention_metadata
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
-from tensorrt_llm._torch.utils import AuxStreamType
-from tensorrt_llm._utils import str_dtype_to_binding, torch_dtype_to_str
+from tensorrt_llm._torch.utils import AuxStreamType, model_extra_attrs
+from tensorrt_llm._utils import mpi_allgather, str_dtype_to_binding, torch_dtype_to_str
 from tensorrt_llm.functional import AllReduceStrategy
 from tensorrt_llm.llmapi.llm_args import DeepSeekSparseAttentionConfig, KvCacheConfig
 from tensorrt_llm.mapping import CpType, Mapping
@@ -51,11 +64,13 @@ _SENTINEL = 0xA5
 @dataclass(frozen=True)
 class _Scenario:
     cp_size: int = 1
-    # "writes-host" or "writes-device"; see the module docstring.
-    mode: str = "writes-host"
+    # "reference" (one GPU only), "handoff", "prefill" or "mixed"; see the module docstring.
+    mode: str = "reference"
     fp8_kv: bool = False
-    # Global prompt lengths; pages end inside and at the end of a request.
+    # Global prompt lengths. One is shorter than the Top-K; the batch's longest prompt is above it, so the indexer
+    # is not skipped for the batch.
     lengths: tuple = (300, 2113, 3071)
+    decode_steps: int = 3
 
 
 def _sparse_config(index_topk: int = _TOPK) -> DeepSeekSparseAttentionConfig:
@@ -121,6 +136,19 @@ class _OneLayerModel(nn.Module):
         self._repurposed_tp_mapping = repurposed
 
 
+def _seeded(key: str, shape, dtype: torch.dtype) -> torch.Tensor:
+    """A seeded checkpoint tensor. Matrices get 1/sqrt(fan-in) scale; norm weights stay near 1."""
+    generator = torch.Generator().manual_seed(zlib.crc32(key.encode()))
+    value = torch.randn(shape, generator=generator)
+    if key.endswith("norm.weight"):
+        value = 1 + 0.1 * value
+    elif key.endswith("norm.bias"):
+        value = 0.1 * value
+    else:
+        value = value / shape[-1] ** 0.5
+    return value.to(dtype)
+
+
 def _build(index_topk, mapping, fp8_kv):
     """The target's MLA layer (``K31MLARuntime``) on ``mapping``, its model config and its loader view."""
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_10x__default import (
@@ -163,6 +191,44 @@ def _build(index_topk, mapping, fp8_kv):
     runtime.eval()
     assert runtime.mixer.mqa.indexer is not None, "the layer has no DSA indexer"
     return model_config, runtime, _OneLayerModel(runtime, model_config, repurposed)
+
+
+def _checkpoint(config: KimiLinearConfig) -> dict:
+    """Seeded checkpoint tensors of the MLA layer at the checkpoint's names and full shapes."""
+    heads, hidden = config.num_attention_heads, config.hidden_size
+    nope, rope, v_head = config.qk_nope_head_dim, config.qk_rope_head_dim, config.v_head_dim
+    q_lora, kv_lora = config.q_lora_rank, config.kv_lora_rank
+    shapes = {
+        "q_a_proj.weight": (q_lora, hidden),
+        "q_a_layernorm.weight": (q_lora,),
+        "q_b_proj.weight": (heads * (nope + rope), q_lora),
+        "kv_a_proj_with_mqa.weight": (kv_lora + rope, hidden),
+        "kv_a_layernorm.weight": (kv_lora,),
+        "kv_b_proj.weight": (heads * (nope + v_head), kv_lora),
+        "g_proj.weight": (heads * v_head, hidden),
+        "o_proj.weight": (hidden, heads * v_head),
+        "indexer.wq_b.weight": (_INDEX_HEADS * _INDEX_DIM, q_lora),
+        "indexer.wk.weight": (_INDEX_DIM, hidden),
+        "indexer.k_norm.weight": (_INDEX_DIM,),
+        "indexer.k_norm.bias": (_INDEX_DIM,),
+        "indexer.weights_proj.weight": (_INDEX_HEADS, hidden),
+    }
+    prefix = "model.layers.0.self_attn."
+    return {
+        prefix + name: _seeded(prefix + name, shape, torch.bfloat16)
+        for name, shape in shapes.items()
+    }
+
+
+def _load(model: _OneLayerModel, weights: dict) -> None:
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_10x__default import (
+        weights as target_weights,
+    )
+
+    target_weights.load_text_model(model, weights)
+    for module in model.model.layers[0].self_attn.modules():
+        if callable(getattr(module, "post_load_weights", None)):
+            module.post_load_weights()
 
 
 def _backend(mapping):
@@ -279,6 +345,20 @@ def _metadata(
     return metadata
 
 
+def _pages(manager, metadata, page_counts):
+    """Copies of each request's first ``page_counts`` latent-KV and indexer-key pages."""
+    latent = manager.get_buffers(0)
+    index_keys = manager.get_indexer_k_cache_buffers(0)
+    result = []
+    for request, count in enumerate(page_counts):
+        blocks = metadata.kv_cache_block_offsets[0, request, 0, :count].long()
+        index_pages = metadata.host_indexer_k_cache_block_offsets[request, :count].long()
+        result.append(
+            (latent[blocks].clone(), index_keys[index_pages.to(index_keys.device)].clone())
+        )
+    return result
+
+
 def _helix_mapping(cp_size, rank):
     return Mapping(
         world_size=cp_size,
@@ -299,11 +379,122 @@ def _owned_pages(length, cp_size, cp_rank):
     return [page for page in range(_num_pages(length)) if page % cp_size == cp_rank]
 
 
+def _owned_tokens(length, cp_size, cp_rank):
+    return sum(min(_PAGE, length - page * _PAGE) for page in _owned_pages(length, cp_size, cp_rank))
+
+
+def _on_all_ranks(check, *args, **kwargs):
+    """Run ``check`` on this rank and agree on the result: every rank raises if the check fails on any rank, so no
+    rank is left blocked in the next step's collectives."""
+    try:
+        check(*args, **kwargs)
+        error = None
+    except AssertionError as failure:
+        error = f"rank {tensorrt_llm.mpi_rank()}: {failure}"
+    errors = [error for error in mpi_allgather(error) if error is not None]
+    if errors:
+        raise AssertionError("\n".join(errors))
+
+
+def _relative_l2(actual, expected):
+    return (
+        torch.linalg.vector_norm(actual.float() - expected.float())
+        / torch.linalg.vector_norm(expected.float()).clamp_min(1e-8)
+    ).item()
+
+
+def _check_outputs(actual, expected, fp8_kv, what):
+    actual, expected = actual.float(), expected.float()
+    assert torch.isfinite(actual).all(), f"{what}: non-finite output"
+    relative_l2 = _relative_l2(actual, expected)
+    # Helix splits each decode row's softmax and V sums over the ranks, and its prefill runs FlashMLA where the
+    # one-GPU layer runs TRTLLM-Gen. With an FP8 KV cache the attention also rounds differently per rank; FP8 KV
+    # itself moves the output several percent from BF16 KV.
+    limit, atol, rtol = (0.05, 0.1, 0.1) if fp8_kv else (0.02, 0.02, 0.05)
+    assert relative_l2 < limit, f"{what}: relative L2 error {relative_l2}"
+    torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol, msg=what)
+
+
+def _dequantized_index_keys(page: torch.Tensor, valid: int):
+    """The first ``valid`` keys of one indexer K-cache page ``[FP8 keys x 64 | FP32 scales x 64]``, dequantized, and
+    their scales."""
+    page = page.reshape(-1)
+    keys = page[: valid * _INDEX_DIM].view(torch.float8_e4m3fn).float().view(valid, _INDEX_DIM)
+    scales = page[_PAGE * _INDEX_DIM : _PAGE * _INDEX_DIM + valid * 4].view(torch.float32)
+    return keys * scales[:, None], scales
+
+
+def _check_pages(actual_pages, expected_pages, lengths, cp_size, cp_rank, what):
+    """Each owned page holds the reference page's tokens: the latent KV byte for byte, the indexer keys within one
+    FP8 step."""
+    for request, length in enumerate(lengths):
+        latent, index_keys = actual_pages[request]
+        ref_latent, ref_index_keys = expected_pages[request]
+        for local, page in enumerate(_owned_pages(length, cp_size, cp_rank)):
+            valid = min(_PAGE, length - page * _PAGE)
+            got = latent[local].reshape(_PAGE, -1)[:valid].view(torch.uint8)
+            want = ref_latent[page].reshape(_PAGE, -1)[:valid].view(torch.uint8)
+            assert torch.equal(got, want), (
+                f"{what}: request {request} page {page}: latent KV differs in "
+                f"{(got != want).any(dim=1).sum().item()} of {valid} tokens"
+            )
+            # The one-GPU layer projects the indexer keys with the family's DSA ops, the Helix layer with the
+            # engine indexer's: a key value at an FP8 rounding boundary can round one FP8 step apart (3 of 344,064
+            # values on CP2). A key in the wrong slot differs in most of its 128 values by far more.
+            got_keys, _ = _dequantized_index_keys(index_keys[local], valid)
+            want_keys, want_scales = _dequantized_index_keys(ref_index_keys[page], valid)
+            torch.testing.assert_close(
+                got_keys,
+                want_keys,
+                rtol=0.125,
+                # One step of the smallest FP8 E4M3 values (2**-9) at the page's largest scale.
+                atol=float(want_scales.max()) * 2**-9,
+                msg=lambda message: f"{what}: request {request} page {page}: indexer keys: {message}",
+            )
+
+
+def _run_one_gpu(index_topk, fp8_kv, weights, hidden, lengths, steps):
+    """Prefill then decode on one GPU without CP.
+
+    Returns the prefill output, each decode step's output, and the request pages after the prefill and after the last
+    decode step.
+    """
+    batch = len(lengths)
+    single = Mapping(world_size=1, rank=0, tp_size=1)
+    model_config, runtime, model = _build(index_topk, single, fp8_kv)
+    _load(model, weights)
+    cache = _make_cache(model_config, single, lengths, steps + 1, fp8_kv)
+    attrs = {"mla_layers": {runtime.mixer.layer_idx_str: weakref.ref(runtime.mixer)}}
+    try:
+        metadata = _metadata(model_config, cache, single, lengths, [0] * batch, batch, lengths)
+        attrs["attention_metadata"] = weakref.ref(metadata)
+        prefill_input = torch.cat([h[:length] for h, length in zip(hidden, lengths)])
+        with model_extra_attrs(attrs):
+            prefill = runtime(prefill_input, metadata).clone()
+        assert torch.isfinite(prefill.float()).all()
+        prefill_pages = _pages(cache, metadata, [_num_pages(g) for g in lengths])
+        decode = []
+        current = list(lengths)
+        for _ in range(steps):
+            metadata = _metadata(model_config, cache, single, [1] * batch, current, 0, lengths)
+            attrs["attention_metadata"] = weakref.ref(metadata)
+            inputs = torch.stack([h[length] for h, length in zip(hidden, current)])
+            with model_extra_attrs(attrs):
+                decode.append(runtime(inputs, metadata).clone())
+            current = [length + 1 for length in current]
+        final_pages = _pages(cache, metadata, [_num_pages(g) for g in current])
+    finally:
+        cache.shutdown()
+    return prefill, decode, prefill_pages, final_pages
+
+
 def _check_dsa_layer(scenario: _Scenario) -> dict:
     """One rank's half of a scenario; runs inside an MPI pool worker, whose traceback the pool drops, so a failure
     carries it in its message."""
     try:
-        return _check_owner_writes_on_rank(scenario)
+        if scenario.mode.startswith("writes"):
+            return _check_owner_writes_on_rank(scenario)
+        return _check_dsa_layer_on_rank(scenario)
     except Exception as error:
         raise AssertionError(f"rank {tensorrt_llm.mpi_rank()}: {traceback.format_exc()}") from error
 
@@ -395,6 +586,170 @@ def _check_owner_writes_on_rank(scenario: _Scenario) -> dict:
     return dict(rank=rank)
 
 
+@torch.no_grad()
+def _check_dsa_layer_on_rank(scenario: _Scenario) -> dict:
+    rank = tensorrt_llm.mpi_rank()
+    torch.cuda.set_device(rank)
+    lengths = list(scenario.lengths)
+    batch, steps = len(lengths), scenario.decode_steps
+    # Seeded checkpoint weights, the same on every rank.
+    weights = _checkpoint(_config())
+    generator = torch.Generator(device="cuda").manual_seed(1234)
+    hidden = [
+        torch.randn(
+            length + steps, _HIDDEN, dtype=torch.bfloat16, device="cuda", generator=generator
+        )
+        for length in lengths
+    ]
+
+    # Reference: the same layer on one GPU.
+    ref_prefill, ref_decode, ref_prefill_pages, ref_final_pages = _run_one_gpu(
+        _TOPK, scenario.fp8_kv, weights, hidden, lengths, steps
+    )
+    if scenario.mode == "reference":
+        # Guard against a vacuous pass: the Top-K must change what the long requests attend to. A Top-K above every
+        # length keeps all keys, which leaves a request no longer than _TOPK unchanged and moves the longer ones.
+        _, all_keys_decode, _, _ = _run_one_gpu(
+            4 * _TOPK, scenario.fp8_kv, weights, hidden, lengths, steps
+        )
+        for request, length in enumerate(lengths):
+            difference = _relative_l2(ref_decode[0][request], all_keys_decode[0][request])
+            if length <= _TOPK:
+                assert difference < 1e-3, f"{length} tokens: Top-K changed a short request"
+            else:
+                assert difference > 0.05, f"{length} tokens: the Top-K selected every key"
+        return dict(rank=rank)
+
+    cp_size = scenario.cp_size
+    cp_rank = rank
+    mapping = _helix_mapping(cp_size, rank)
+    helix_config, runtime, model = _build(_TOPK, mapping, scenario.fp8_kv)
+    _load(model, weights)
+    cache = _make_cache(helix_config, mapping, lengths, steps + 1, scenario.fp8_kv)
+    attrs = {"mla_layers": {runtime.mixer.layer_idx_str: weakref.ref(runtime.mixer)}}
+
+    def owned_page_counts(current):
+        return [len(_owned_pages(length, cp_size, cp_rank)) for length in current]
+
+    # Reference rows of each request's prefill.
+    starts = [sum(lengths[:request]) for request in range(batch)]
+    ref_prefill_rows = [ref_prefill[s : s + n] for s, n in zip(starts, lengths)]
+    current = [0] * batch  # tokens of each request in the Helix cache so far
+
+    def run_step(contexts, generations, what, chunk_ends=None):
+        """One Helix step: prefill ``contexts`` from their cached length up to ``chunk_ends`` (default: the whole
+        prompt) and decode one token of ``generations``."""
+        ends = [lengths[r] for r in contexts] if chunk_ends is None else list(chunk_ends)
+        request_ids = list(contexts) + list(generations)
+        gen_positions = [current[r] for r in generations]
+        metadata = _metadata(
+            helix_config,
+            cache,
+            mapping,
+            [end - current[r] for r, end in zip(contexts, ends)] + [1] * len(generations),
+            # A context request's cached tokens are counted globally.
+            [current[r] for r in contexts]
+            + [_owned_tokens(g, cp_size, cp_rank) for g in gen_positions],
+            len(contexts),
+            [lengths[r] for r in request_ids],
+            # The Helix buffers describe the generation rows only.
+            helix_positions=gen_positions,
+            helix_inactive=[(g // _PAGE) % cp_size != cp_rank for g in gen_positions],
+            request_ids=request_ids,
+        )
+        attrs["attention_metadata"] = weakref.ref(metadata)
+        inputs = [hidden[r][current[r] : end] for r, end in zip(contexts, ends)]
+        inputs += [hidden[r][current[r] : current[r] + 1] for r in generations]
+        expected = [ref_prefill_rows[r][current[r] : end] for r, end in zip(contexts, ends)]
+        expected += [ref_decode[current[r] - lengths[r]][r : r + 1] for r in generations]
+        with model_extra_attrs(attrs):
+            out = runtime(torch.cat(inputs), metadata)
+        _on_all_ranks(
+            _check_outputs,
+            out,
+            torch.cat(expected),
+            scenario.fp8_kv,
+            f"CP{cp_size} rank {rank} {what}",
+        )
+        for r, end in zip(contexts, ends):
+            current[r] = end
+        for r in generations:
+            current[r] += 1
+        return metadata
+
+    everyone = list(range(batch))
+    try:
+        latent = cache.get_buffers(0)
+        index_keys = cache.get_indexer_k_cache_buffers(0)
+        latent.view(torch.uint8).fill_(_SENTINEL)
+        index_keys.view(torch.uint8).fill_(_SENTINEL)
+        decode_steps = steps
+        if scenario.mode == "handoff":
+            # Place the reference's prefill pages on their owner ranks.
+            current[:] = lengths
+            metadata = _metadata(
+                helix_config,
+                cache,
+                mapping,
+                [1] * batch,
+                [_owned_tokens(g, cp_size, cp_rank) for g in lengths],
+                0,
+                lengths,
+                helix_positions=list(lengths),
+                helix_inactive=[(g // _PAGE) % cp_size != cp_rank for g in lengths],
+            )
+            for request, length in enumerate(lengths):
+                ref_latent, ref_index_keys = ref_prefill_pages[request]
+                for local, page in enumerate(_owned_pages(length, cp_size, cp_rank)):
+                    block = metadata.kv_cache_block_offsets[0, request, 0, local].long()
+                    index_page = metadata.host_indexer_k_cache_block_offsets[request, local].long()
+                    latent[block].copy_(ref_latent[page])
+                    index_keys[index_page.item()].copy_(ref_index_keys[page])
+        elif scenario.mode == "prefill":
+            metadata = run_step(everyone, [], "prefill")
+            # The prefill must keep exactly the owned tokens' latent KV and indexer keys.
+            pages = _pages(cache, metadata, owned_page_counts(lengths))
+            _on_all_ranks(
+                _check_pages,
+                pages,
+                ref_prefill_pages,
+                lengths,
+                cp_size,
+                cp_rank,
+                f"CP{cp_size} rank {rank} prefill pages",
+            )
+        else:
+            # Aggregated serving: the last prompt's prefill shares a step with the first decode tokens of the others.
+            run_step(everyone[:-1], [], "prefill")
+            run_step(everyone[-1:], everyone[:-1], "mixed prefill + decode")
+            decode_steps -= 1
+
+        for step in range(decode_steps):
+            metadata = run_step([], everyone, f"{scenario.mode} decode {step}")
+        pages = _pages(cache, metadata, owned_page_counts(current))
+        _on_all_ranks(
+            _check_pages,
+            pages,
+            ref_final_pages,
+            current,
+            cp_size,
+            cp_rank,
+            f"CP{cp_size} rank {rank} {scenario.mode} pages after decode",
+        )
+    finally:
+        cache.shutdown()
+    return dict(rank=rank)
+
+
+@pytest.mark.threadleak(enabled=False)
+@on_sm(103)
+@pytest.mark.parametrize("mpi_pool_executor", [1], indirect=True)
+@pytest.mark.parametrize("fp8_kv", [False, True], ids=["bf16-kv", "fp8-kv"])
+def test_dsa_layer_reference(mpi_pool_executor, fp8_kv):
+    """The one-GPU reference runs, and its Top-K changes what the long requests attend to."""
+    run_per_rank(mpi_pool_executor, _check_dsa_layer, _Scenario(fp8_kv=fp8_kv), world=1)
+
+
 def _check_helix(executor, cp_size, mode, fp8_kv):
     scenario = _Scenario(cp_size=cp_size, mode=mode, fp8_kv=fp8_kv)
     try:
@@ -407,6 +762,7 @@ def _check_helix(executor, cp_size, mode, fp8_kv):
         raise
 
 
+_MODES = ["handoff", "prefill", "mixed"]
 _WRITES = ["writes-host", "writes-device"]
 
 
@@ -427,4 +783,24 @@ def test_dsa_helix_owner_writes_cp2(mpi_pool_executor, mode, fp8_kv):
 @pytest.mark.parametrize("fp8_kv", [False, True], ids=["bf16-kv", "fp8-kv"])
 @pytest.mark.parametrize("mode", _WRITES)
 def test_dsa_helix_owner_writes_cp4(mpi_pool_executor, mode, fp8_kv):
+    _check_helix(mpi_pool_executor, 4, mode, fp8_kv)
+
+
+@pytest.mark.gpu2
+@pytest.mark.threadleak(enabled=False)
+@on_sm(103, gpus=2)
+@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
+@pytest.mark.parametrize("fp8_kv", [False, True], ids=["bf16-kv", "fp8-kv"])
+@pytest.mark.parametrize("mode", _MODES)
+def test_dsa_helix_layer_cp2(mpi_pool_executor, mode, fp8_kv):
+    _check_helix(mpi_pool_executor, 2, mode, fp8_kv)
+
+
+@pytest.mark.gpu4
+@pytest.mark.threadleak(enabled=False)
+@on_sm(103, gpus=4)
+@pytest.mark.parametrize("mpi_pool_executor", [4], indirect=True)
+@pytest.mark.parametrize("fp8_kv", [False, True], ids=["bf16-kv", "fp8-kv"])
+@pytest.mark.parametrize("mode", _MODES)
+def test_dsa_helix_layer_cp4(mpi_pool_executor, mode, fp8_kv):
     _check_helix(mpi_pool_executor, 4, mode, fp8_kv)
