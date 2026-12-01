@@ -54,6 +54,8 @@ class DirectStage:
 class RubinMegaMoE(MegaMoECuteDsl):
     # Launches and sizes its kernels itself, without the localized weight layout.
     _supports_ugpu_localization = False
+    # Its generation-phase kernel takes only the BF16 combine.
+    _honors_low_precision_combine = False
 
     def __init__(self, **kwargs):
         self._direct_stage_enabled = True
@@ -283,7 +285,7 @@ class RubinMegaMoE(MegaMoECuteDsl):
             apply_topk_in_fc1=bool(self.apply_topk_in_fc1),
             gate_up_clamp=self.act_clamp,
             in_kernel_fc2_reduce=in_kernel,
-            combine_format=self.combine_format,
+            combine_format=self._combine_format_for(bucket),
             defer_topk_reduce=deferred,
         )
         runner = get_rubin_runner(**runner_args)

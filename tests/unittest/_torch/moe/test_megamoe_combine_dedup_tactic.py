@@ -153,14 +153,17 @@ def test_shape_defaults_and_autotune_space_never_select_dedup(op: types.ModuleTy
             )
             assert len(tactic) == 13 and tactic[11] is False
     assert all(op._unpack_tactic(t)[11] is False for t in op._SM107_GENPHASE_TACTICS.values())
-    # The curated enumeration (quantized combines, in-kernel FC2 reduce) never proposes dedup.
+    # The curated enumeration (quantized combines, in-kernel FC2 reduce) never proposes dedup or
+    # two epilogue warpgroups.
     for sm_version in (100, 107):
         for tokens in (64, 4096, 16384):
             for load_balance in (False, True):
                 candidates = op.enumerate_megamoe_candidate_tactics(
                     tokens, sm_version, load_balance=load_balance
                 )
-                assert candidates and all(len(t) == 13 and t[11] is False for t in candidates)
+                assert candidates and all(
+                    len(t) == 13 and t[11] is False and t[12] == 1 for t in candidates
+                )
 
 
 def _dsv4_pro_key(op: types.ModuleType, world: int, experts: int, tokens: int) -> tuple:
@@ -226,6 +229,22 @@ def test_default_keeps_dedup_off_outside_the_rule(
         key = list(_dsv4_pro_key(op, world, experts, tokens))
         key[index] = value
         assert op._default_megamoe_tactic_for_key(tuple(key), num_tokens=tokens)[11] is False
+
+
+def test_quantized_combine_defaults_to_the_fixed_non_dedup_tactic(op: types.ModuleType) -> None:
+    # An MXFP8 combine on DSv4-Pro (any rung under MEGAMOE_COMBINE_FORMAT, rungs from 4096 under
+    # use_low_precision_moe_combine): no rule, shortlist or BF16-only kernel option applies, so every
+    # SM107 rung takes the fixed non-bulk tactic and tunes the curated enumeration.
+    fixed = op._unpack_tactic(op._MEGAMOE_NONBULK_STANDALONE_TACTIC)
+    for world, experts in ((4, 96), (8, 48)):
+        for tokens in (32, 128, 1024, 2048, 8192, 16384, 32768):
+            key = list(_dsv4_pro_key(op, world, experts, tokens))
+            key[14] = "32e4m3xe8m0"
+            key = tuple(key)
+            tactic = op._default_megamoe_tactic_for_key(key, num_tokens=tokens)
+            assert tactic == fixed and tactic[11] is False and tactic[12] == 1
+            assert not op._sm107_combine_dedup_allowed(key)
+            assert op._megamoe_tuned_members(key) == ()
 
 
 def test_query_sizes_the_provider_for_dedup_and_its_base(
