@@ -202,8 +202,8 @@ example that uses no Modeling V1 model code.
    (from `tensorrt_llm._torch.modeling_v2`). Deployments then use
    it only when they set `modeling_v2` to `auto` or `require` explicitly.
    A ModelCore with MoE layers also declares the MoE tactics it honors, and a
-   ModelCore that implements expert load balancing lists its modes in
-   `EPLB_MODES`. See [Routing](#routing).
+   ModelCore that implements expert load balancing declares its modes with
+   `@MoeLoadBalancer.supported`. See [Routing](#routing).
 4. Use catalog operations where they fit. Add new operations as `OpWrapper`s
    with tests. See [Writing operations](#writing-operations).
 5. For C++/CUDA code, follow the [native code guide](../../../cpp/tensorrt_llm/modeling_v2/README.md).
@@ -263,11 +263,12 @@ runs EPLB (`moe_config.load_balancer` is set, the architecture is in
 `moe_model_arch_list` and the experts are split over more than one EP rank),
 the loader creates the load balancer whichever class it builds, but only a
 ModelCore that registers its MoE layers with it balances anything. After `route`
-returns a ModelCore, the resolver compares the deployment's EPLB mode (`static`,
-`online` or `per_layer_dynamic`) with the ModelCore class's `EPLB_MODES` and
-treats a ModelCore that does not list it as `NoTarget`: `auto` keeps Modeling V1
-for that deployment and `require` raises with the reason. `EPLB_MODES` is empty
-unless the ModelCore sets it.
+returns a ModelCore, the resolver checks the deployment's EPLB mode (`static`,
+`online` or `per_layer_dynamic`) as the advanced functional feature
+`MoeLoadBalancer` (see [Engine features](FEATURES.md)): a ModelCore class that
+does not declare the mode with `@MoeLoadBalancer.supported(when=...)` is
+`NoTarget`, so `auto` keeps Modeling V1 for that deployment and `require` raises
+with the reason. A ModelCore declares no mode unless it says so.
 
 `route` reads no MoE tactic (`moe_config.tactic`, `speculative_config.moe_tactic`),
 so a ModelCore with MoE layers declares the MoE implementation ids it runs.
@@ -443,7 +444,7 @@ MoE layers into it:
 |---|---|
 | Model loader | Creates the balancer around the model when the deployment runs EPLB (`moe_load_balancer_mode`), and registers weight slots and finalizes it after the weights load. |
 | Executor | Wraps every forward in a balancer iteration, turns statistics and updates off during warmup, and shuts the balancer down. |
-| Resolver | Builds a ModelCore for an EPLB deployment only if the ModelCore class lists the deployment's mode in `EPLB_MODES` (see [Routing](#routing)). |
+| Resolver | Builds a ModelCore for an EPLB deployment only if the ModelCore class declares the deployment's mode with `@MoeLoadBalancer.supported` (see [Routing](#routing)). |
 | Target | Registers its MoE layers, loads its experts by slot, routes expert ids to slot ids, and declines in `route` the layouts it has not measured EPLB at. |
 
 A ModelCore reaches the balancer only through
@@ -484,8 +485,9 @@ the example.
    EPLB's plan is None; the routing is a context so that a mode that places
    replicas per call can keep its plan until the kernels are enqueued.
 
-Then list the mode in the ModelCore class, `EPLB_MODES = frozenset({"static"})`,
-and gate the layouts in `route` on `moe_eplb_mode(model_config)`.
+Then declare the mode on the ModelCore class,
+`@MoeLoadBalancer.supported(when=lambda feature: feature.mode == "static")`, and
+gate the layouts in `route` on `moe_eplb_mode(model_config)`.
 
 ### Testing EPLB
 

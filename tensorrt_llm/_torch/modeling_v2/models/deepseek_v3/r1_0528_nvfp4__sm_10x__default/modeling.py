@@ -48,6 +48,7 @@ from transformers import PretrainedConfig
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer
 from tensorrt_llm._torch.modeling_v2._router_index import (
     disable_v2_by_default,
     step_contract_enabled,
@@ -1932,14 +1933,17 @@ class DraftModel:
         return self.core.w["embed"]
 
 
+def _static_eplb(feature: MoeLoadBalancer) -> bool:
+    """Static EPLB: the core registers its MoE layers with the engine's load balancer, loads its
+    experts by slot and routes expert ids to slots (`catalog/moe/eplb.py`)."""
+    return feature.mode == "static"
+
+
 @disable_v2_by_default
+@MoeLoadBalancer.supported(when=_static_eplb)
 class ModelingV2DeepseekR10528Nvfp4Sm10xDefault(
     DecoderModelForCausalLM[DeepseekV3DefaultModelingV2, PretrainedConfig]
 ):
-    #: Static EPLB: the core registers its MoE layers with the engine's load balancer, loads
-    #: its experts by slot and routes expert ids to slots (`catalog/moe/eplb.py`).
-    EPLB_MODES = frozenset({"static"})
-
     def __init__(self, model_config: ModelConfig):
         cfg = model_config.pretrained_config
         super().__init__(
