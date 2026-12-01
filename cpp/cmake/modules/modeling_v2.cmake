@@ -56,7 +56,7 @@ SOURCES   Paths or globs relative to the unit's csrc/ directory: the
           set_source_files_properties (e.g. COMPILE_OPTIONS) apply to shared
           and target sources alike.
 DEPS      From a closed list: cublas, cublaslt, cuda_driver, flashmla,
-          internal_cutlass, nccl, trtllm_gen_fmha_interface. On aarch64
+          internal_cutlass, kernel_communication, nccl, trtllm_gen_fmha_interface. On aarch64
           builds with Clang, flashmla makes nvcc use GCC as the host compiler:
           for the family's targets when a target declares it, for every
           family's shared code when shared code does (see
@@ -78,6 +78,7 @@ set(_MODELING_V2_KNOWN_DEPS
     cuda_driver
     flashmla
     internal_cutlass
+    kernel_communication
     nccl
     trtllm_gen_fmha_interface)
 set(_MODELING_V2_KNOWN_REQUIRES MULTI_DEVICE NVSHMEM)
@@ -329,6 +330,8 @@ function(_modeling_v2_apply_compile_deps object_lib)
                               "${flashmla_SOURCE_DIR}/csrc/kerutils/include")
     elseif(dep STREQUAL "trtllm_gen_fmha_interface")
       target_link_libraries(${object_lib} PRIVATE trtllm_gen_fmha_interface)
+    elseif(dep STREQUAL "kernel_communication")
+      target_link_libraries(${object_lib} PRIVATE tllm::kernel_communication)
     elseif(dep STREQUAL "nccl" AND ENABLE_MULTI_DEVICE)
       target_include_directories(${object_lib} PRIVATE ${MPI_C_INCLUDE_DIRS})
     endif()
@@ -374,6 +377,8 @@ function(_modeling_v2_link_libraries out)
       list(APPEND libraries ${CUBLASLT_LIB})
     elseif(dep STREQUAL "cuda_driver")
       list(APPEND libraries ${CUDA_DRV_LIB})
+    elseif(dep STREQUAL "kernel_communication")
+      list(APPEND libraries tllm::kernel_communication)
     elseif(dep STREQUAL "nccl" AND ENABLE_MULTI_DEVICE)
       list(APPEND libraries ${NCCL_LIB} ${MPI_C_LIBRARIES})
     endif()
