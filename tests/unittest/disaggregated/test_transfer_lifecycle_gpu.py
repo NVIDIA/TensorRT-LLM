@@ -73,9 +73,12 @@ _CONTEXT_FIRST_CASES = (
     "source_fatal",
     "destination_fatal",
 )
+_FATAL_ROLES = {"source_fatal": "ctx", "destination_fatal": "gen"}
+_EXPIRY_CASES = frozenset(("timeout_late_aux", *_FATAL_ROLES))
 _PHASE_TIMEOUT_S = 30.0
 _TIMEOUT_S = 4 * _PHASE_TIMEOUT_S
 _EXPIRY_TIMEOUT_S = 30.0
+_SURVIVOR_TIMEOUT_S = 3 * _TIMEOUT_S
 _WORKER_TIMEOUT_S = 600.0
 
 
@@ -86,9 +89,9 @@ def _case_timeout_s(case: str) -> float:
         case: GPU lifecycle case shared by both endpoint worlds.
 
     Returns:
-        Request/grace duration, independent of observer and startup wait limits.
+        Request/grace duration for the target (both endpoints in nonfatal cases).
     """
-    if case in ("timeout_late_aux", "source_fatal", "destination_fatal"):
+    if case in _EXPIRY_CASES:
         return _EXPIRY_TIMEOUT_S
     return _TIMEOUT_S
 
@@ -103,29 +106,37 @@ def _endpoint_timeout_s(case: str, role: str) -> float:
     Returns:
         Real request/grace duration for this endpoint.
     """
-    timeout = _case_timeout_s(case)
-    fatal_role = "ctx" if case == "source_fatal" else "gen"
-    return 3 * timeout if case.endswith("fatal") and role != fatal_role else timeout
+    fatal_role = _FATAL_ROLES.get(case)
+    if fatal_role is not None and role != fatal_role:
+        return _SURVIVOR_TIMEOUT_S
+    return _case_timeout_s(case)
 
 
-def _assert_transition_budget(case: str, clocks: list[dict[str, float]]) -> None:
+def _assert_transition_budget(
+    case: str, clocks: list[dict[str, float]], *, context_first: bool = False
+) -> None:
     """Require clock-relative margins before releasing a real transfer transition.
 
     Args:
         case: Cancellation, request-timeout, or fatal-expiry case.
         clocks: Every active endpoint's measured request deadline and timeout.
+        context_first: Whether the measured profile uses two active TP ranks per endpoint.
 
     Raises:
-        AssertionError: Preparation or clock skew leaves insufficient grace.
+        AssertionError: Too little time remains before the first request deadline,
+            or too little grace remains after the last request deadline.
     """
-    margin = _case_timeout_s(case) / 4
-    assert min(clock["request_deadline"] for clock in clocks) - time.monotonic() > 2 * margin, (
-        clocks
-    )
+    reserve_s = _case_timeout_s(case) / 2
+    prep_slack_s = min(clock["request_deadline"] for clock in clocks) - time.monotonic()
+    profile = "context_first" if context_first else "generation_first"
+    print(f"transition: {profile=} {case=} {prep_slack_s=:.3f} {reserve_s=:.1f}", flush=True)
+    assert prep_slack_s > reserve_s, (case, profile, prep_slack_s, reserve_s, clocks)
     if case == "timeout_late_aux":
-        assert max(clock["request_deadline"] for clock in clocks) + 2 * margin < min(
+        settlement_window_s = min(
             clock["request_deadline"] + clock["timeout"] for clock in clocks
-        ), clocks
+        ) - max(clock["request_deadline"] for clock in clocks)
+        print(f"timeout settlement: {profile=} {case=} {settlement_window_s=:.3f}", flush=True)
+        assert settlement_window_s > reserve_s, (settlement_window_s, reserve_s, clocks)
 
 
 def _wait(
@@ -171,6 +182,17 @@ def _record(directory: Path, name: str, **fields: object) -> None:
     temporary.replace(target)
 
 
+def _log_tail(path: Path) -> str:
+    """Read at most the final 8192 bytes of a worker log for failure diagnostics."""
+    try:
+        with path.open("rb") as log:
+            log.seek(0, os.SEEK_END)
+            log.seek(max(0, log.tell() - 8192))
+            return log.read(8192).decode(errors="replace")
+    except OSError as error:
+        return f"Log unavailable: {error}"
+
+
 def _report_startup_failure(
     jobs: dict[str, subprocess.Popen], directory: Path, context_first: bool = False
 ) -> None:
@@ -192,13 +214,7 @@ def _report_startup_failure(
         ]
         missing = [name for name in expected if not (directory / f"{name}.json").exists()]
         print(f"Startup failure: {role} launcher_exit={job.poll()}, missing={missing}")
-        try:
-            with (directory / f"{role}.log").open("rb") as log:
-                log.seek(0, os.SEEK_END)
-                log.seek(max(0, log.tell() - 8192))
-                tail = log.read(8192).decode(errors="replace")
-        except OSError as error:
-            tail = f"Log unavailable: {error}"
+        tail = _log_tail(directory / f"{role}.log")
         print(f"{role} log tail (at most 8192 bytes):\n{tail}")
 
 
@@ -760,7 +776,12 @@ def _worker(args: argparse.Namespace) -> None:
             assert request.context_phase_params.req_id == args.unique_id
             _record(directory, "ctx.published")
         assert session._enforce_physical_ownership and session._retirement is not None
-        assert session._retirement.timeout_s == timeout
+        assert session._retirement.timeout_s == timeout, (
+            case,
+            role,
+            session._retirement.timeout_s,
+            timeout,
+        )
         assert session._need_aux == (not context_first)
         _exercise_live_session(
             args,
@@ -851,6 +872,7 @@ def _exercise_live_session(
 
     role, case = args.role, args.case
     case_timeout = _case_timeout_s(case)
+    fatal_role = _FATAL_ROLES.get(case)
     context_first = args.context_first
     peer_rank = transceiver._mapping.rank if context_first else 0
     kv_masked = context_first or case == "cancel_late_kv"
@@ -898,8 +920,7 @@ def _exercise_live_session(
             event: Watchdog decision already committed independently of polling.
         """
         retained()
-        assert case.endswith("fatal")
-        assert role == ("ctx" if case == "source_fatal" else "gen")
+        assert role == fatal_role, (case, role, fatal_role)
         assert session.status == SessionStatus.ERROR
         assert worker._retirement_watchdog.fatal is event
         assert event.direction == ("send" if role == "ctx" else "receive")
@@ -952,7 +973,7 @@ def _exercise_live_session(
             lambda: (directory / "transition.json").exists(), "both endpoints ready for transition"
         )
         if case.startswith("cancel_"):
-            assert retirement._request_deadline - time.monotonic() > case_timeout / 4
+            assert retirement._request_deadline - time.monotonic() > _PHASE_TIMEOUT_S
             if role == "gen" and peer_first:
                 _wait(lambda: session.cancelled_by_peer, "GEN received CTX cancellation")
             elif role == "ctx" and not peer_first:
@@ -1050,13 +1071,12 @@ def _exercise_live_session(
                 "actual IN_DOUBT report reaches receiver",
             )
         retained()
-        if case.endswith("fatal"):
+        if fatal_role is not None:
             assert retirement._drain_started is not None
             assert retirement._reason != "transfer timeout", retirement._reason
         _record(directory, f"{role}.in_doubt", logical=session.status.name)
 
-        if case.endswith("fatal"):
-            fatal_role = "ctx" if case == "source_fatal" else "gen"
+        if fatal_role is not None:
             if role != fatal_role:
                 _wait(
                     lambda: any(
@@ -1238,6 +1258,7 @@ def _run_transfer_lifecycle_gpu(case: str, tmp_path: Path, context_first: bool) 
     else:
         environment.pop("TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT", None)
     evidence_dirs = _evidence_directories(tmp_path, context_first)
+    fatal_role = _FATAL_ROLES.get(case)
     for directory in evidence_dirs:
         directory.mkdir(exist_ok=True)
 
@@ -1324,7 +1345,7 @@ def _run_transfer_lifecycle_gpu(case: str, tmp_path: Path, context_first: bool) 
                     for directory in evidence_dirs
                     for role in jobs
                 ]
-                _assert_transition_budget(case, clocks)
+                _assert_transition_budget(case, clocks, context_first=context_first)
                 release_gate("transition")
                 _wait(
                     lambda: all_recorded("retained"),
@@ -1336,10 +1357,16 @@ def _run_transfer_lifecycle_gpu(case: str, tmp_path: Path, context_first: bool) 
                     lambda: all_recorded("in_doubt"),
                     "both endpoints retain explicit IN_DOUBT ownership",
                 )
-                if not case.endswith("fatal"):
+                if fatal_role is None:
+                    if case == "timeout_late_aux":
+                        # This case starts each grace period at that endpoint's request deadline.
+                        gate_slack_s = (
+                            min(clock["request_deadline"] + clock["timeout"] for clock in clocks)
+                            - time.monotonic()
+                        )
+                        print(f"allow_done: {case=} {gate_slack_s=:.3f}", flush=True)
                     release_gate("allow_done")
-            if case.endswith("fatal"):
-                fatal_role = "ctx" if case == "source_fatal" else "gen"
+            if fatal_role is not None:
                 survivor = "gen" if fatal_role == "ctx" else "ctx"
                 _wait(
                     lambda: any(
@@ -1359,8 +1386,10 @@ def _run_transfer_lifecycle_gpu(case: str, tmp_path: Path, context_first: bool) 
                     "independent peer survives",
                 )
                 _wait_for_rank_exit(tmp_path, fatal_role)
-                assert jobs[survivor].poll() is None, (
-                    "independent peer exited before target exit observation completed"
+                survivor_rc = jobs[survivor].poll()
+                assert survivor_rc is None, (
+                    "independent peer exited before target exit observation completed: "
+                    f"{survivor} exit={survivor_rc}\n{_log_tail(tmp_path / f'{survivor}.log')}"
                 )
             else:
                 for role, job in jobs.items():

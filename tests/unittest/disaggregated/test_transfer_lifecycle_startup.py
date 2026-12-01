@@ -13,36 +13,42 @@ import test_transfer_lifecycle_gpu as qualification
 
 pytestmark = pytest.mark.cpu_only
 
+_EXPECTED_ENDPOINT_CLOCKS = {
+    "baseline": (120.0, 120.0),
+    "cancel_before_publication": (120.0, 120.0),
+    "cancel_late_aux": (120.0, 120.0),
+    "cancel_late_kv": (120.0, 120.0),
+    "cancel_peer_first": (120.0, 120.0),
+    "timeout_late_aux": (30.0, 30.0),
+    "source_fatal": (30.0, 360.0),
+    "destination_fatal": (360.0, 30.0),
+}
 
-@pytest.mark.parametrize(
-    ("case", "ctx_timeout", "gen_timeout"),
-    [
-        ("baseline", 120.0, 120.0),
-        ("cancel_before_publication", 120.0, 120.0),
-        ("cancel_late_aux", 120.0, 120.0),
-        ("cancel_late_kv", 120.0, 120.0),
-        ("timeout_late_aux", 30.0, 30.0),
-        ("source_fatal", 30.0, 90.0),
-        ("destination_fatal", 90.0, 30.0),
-    ],
-)
-def test_only_expiry_cases_use_short_clocks(
-    case: str, ctx_timeout: float, gen_timeout: float
-) -> None:
+
+def test_every_gpu_case_has_an_explicit_clock_expectation() -> None:
+    """Require an expected CTX/GEN clock pair for every GPU scenario."""
+    assert set(_EXPECTED_ENDPOINT_CLOCKS) == set(qualification._CASES)
+    assert set(qualification._CONTEXT_FIRST_CASES) <= set(_EXPECTED_ENDPOINT_CLOCKS)
+
+
+@pytest.mark.parametrize("case", _EXPECTED_ENDPOINT_CLOCKS)
+def test_only_expiry_cases_use_short_clocks(case: str) -> None:
     """Short real clocks preserve cancellation margins and fatal-peer isolation.
 
     Args:
         case: Distinct lifecycle path selected by the GPU supervisor.
-        ctx_timeout: Expected CTX request/grace duration in seconds.
-        gen_timeout: Expected GEN request/grace duration in seconds.
     """
+    ctx_timeout, gen_timeout = _EXPECTED_ENDPOINT_CLOCKS[case]
     assert qualification._case_timeout_s(case) == min(ctx_timeout, gen_timeout)
     assert qualification._endpoint_timeout_s(case, "ctx") == ctx_timeout
     assert qualification._endpoint_timeout_s(case, "gen") == gen_timeout
+    if ctx_timeout != gen_timeout:
+        # Allow time for target launcher exit, the survivor marker, and target rank exit.
+        assert max(ctx_timeout, gen_timeout) - min(ctx_timeout, gen_timeout) > 15.0 + 30.0 + 15.0
 
 
-def test_short_clocks_do_not_reduce_protective_wait_limits() -> None:
-    """Expiry acceleration must not shorten startup, observation or outer rescue."""
+def test_phase_baseline_startup_and_pytest_timeout_values() -> None:
+    """Pin the harness timeout constants and both profiles' outer pytest limits."""
     assert qualification._PHASE_TIMEOUT_S == 30.0
     assert qualification._TIMEOUT_S == 120.0
     assert qualification._WORKER_TIMEOUT_S == 600.0
@@ -79,10 +85,11 @@ def test_transition_requires_strict_preparation_margin(
         case: Lifecycle path selecting the real transfer clock.
         offset: Seconds above or below the strict preparation boundary.
     """
-    timeout = 120.0 if case == "cancel_late_kv" else 30.0
-    clocks = [{"request_deadline": clock[0] + timeout / 2 + offset, "timeout": timeout}] * 2
-    if case == "source_fatal":
-        clocks[1] = {"request_deadline": clock[0] + 75.0, "timeout": 90.0}
+    timeouts = [qualification._endpoint_timeout_s(case, role) for role in ("ctx", "gen")]
+    exposed_at = clock[0] - min(timeouts) / 2 + offset
+    clocks = [
+        {"request_deadline": exposed_at + timeout, "timeout": timeout} for timeout in timeouts
+    ]
     if offset > 0:
         qualification._assert_transition_budget(case, clocks)
     else:
@@ -99,13 +106,13 @@ def test_both_request_timeouts_precede_earliest_fatal(
     skew_limit: float,
     offset: float,
 ) -> None:
-    """Keep timeout ordering strict with both accelerated and original clocks.
+    """Keep timeout ordering strict for 30-second and 120-second clocks.
 
     Args:
         clock: Controlled supervisor monotonic clock.
         monkeypatch: Scope the fixture's expiry-clock calibration.
         timeout: Real request/grace duration in seconds.
-        skew_limit: Largest excluded difference between endpoint deadlines.
+        skew_limit: Exclusive upper bound on the difference between endpoint deadlines.
         offset: Seconds above or below the strict skew boundary.
     """
     monkeypatch.setattr(qualification, "_EXPIRY_TIMEOUT_S", timeout)
@@ -167,6 +174,17 @@ def test_readiness_after_poll_sleep_cannot_bypass_deadline(clock: list[float]) -
         )
 
 
+@pytest.fixture
+def four_gpu_mpi_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Expose the supervisor's native platform prerequisites without launching ranks."""
+    monkeypatch.setitem(
+        sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(device_count=lambda: 4))
+    )
+    monkeypatch.setattr(qualification.sys, "platform", "linux")
+    monkeypatch.setattr(qualification.shutil, "which", lambda name: "/test/mpirun")
+
+
+@pytest.mark.usefixtures("four_gpu_mpi_environment")
 @pytest.mark.parametrize("survivor_exits", [False, True], ids=["alive", "exits_during_observation"])
 def test_survivor_must_remain_alive_until_target_exit_is_observed(
     clock: list[float],
@@ -182,11 +200,6 @@ def test_survivor_must_remain_alive_until_target_exit_is_observed(
         monkeypatch: Replace inaccessible runtime and process boundaries.
         survivor_exits: Whether the independent peer dies during target observation.
     """
-    monkeypatch.setitem(
-        sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(device_count=lambda: 4))
-    )
-    monkeypatch.setattr(qualification.sys, "platform", "linux")
-    monkeypatch.setattr(qualification.shutil, "which", lambda name: "/test/mpirun")
     jobs = {role: Mock(returncode=None) for role in ("ctx", "gen")}
     for role, job in jobs.items():
         job.poll.side_effect = lambda job=job: job.returncode
@@ -241,6 +254,7 @@ def test_survivor_must_remain_alive_until_target_exit_is_observed(
         assert jobs["gen"].returncode is None
         clock[0] += 15.0
         if survivor_exits:
+            (directory / "gen.log").write_text("discarded prefix\n" + "x" * 9000 + "\ngen exited\n")
             jobs["gen"].returncode = 1
 
     observer = Mock(side_effect=observe_target_exit)
@@ -253,8 +267,10 @@ def test_survivor_must_remain_alive_until_target_exit_is_observed(
             with pytest.raises(
                 AssertionError,
                 match="independent peer exited before target exit observation completed",
-            ):
+            ) as failure:
                 qualification._run_transfer_lifecycle_gpu("source_fatal", tmp_path, False)
+            assert "gen exited" in str(failure.value)
+            assert "discarded prefix" not in str(failure.value)
         else:
             qualification._run_transfer_lifecycle_gpu("source_fatal", tmp_path, False)
     finally:
@@ -262,6 +278,7 @@ def test_survivor_must_remain_alive_until_target_exit_is_observed(
         cleanup.assert_called_once_with(jobs, tmp_path)
 
 
+@pytest.mark.usefixtures("four_gpu_mpi_environment")
 def test_supervisor_propagates_one_startup_deadline(
     clock: list[float],
     tmp_path: Path,
@@ -270,11 +287,6 @@ def test_supervisor_propagates_one_startup_deadline(
 ) -> None:
     """Both worlds and supervisor gates share a deadline set before launch."""
     expected_deadline = clock[0] + qualification._WORKER_TIMEOUT_S
-    monkeypatch.setitem(
-        sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(device_count=lambda: 4))
-    )
-    monkeypatch.setattr(qualification.sys, "platform", "linux")
-    monkeypatch.setattr(qualification.shutil, "which", lambda name: "/test/mpirun")
 
     def launch(command: list[str], **kwargs: object) -> Mock:
         assert float(command[command.index("--startup-deadline") + 1]) == expected_deadline

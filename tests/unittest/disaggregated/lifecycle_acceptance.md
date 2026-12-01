@@ -181,8 +181,8 @@ bridge with real GPU allocations, the C++ NIXL agent, and separate MPI CTX/GEN
 worlds. The generation-first profile has an active attention-DP rank and an idle
 peer in each world; the context-first BF16 profile has two active TP ranks per
 world. The generation-first tests use generic `KVCacheManagerV2`
-NVFP4/`SELFKONLY` allocations with explicit key and
-block-scale coverage and real KV/AUX transfers, without loading a model or
+NVFP4/`SELFKONLY` allocations with explicit key and block-scale coverage
+and real KV/AUX transfers, without loading a model or
 introducing production fault-injection hooks. This deliberately excludes the
 dense FP4 MLA manager's high-precision tail, local-only V-scale/packed-V roles,
 and replicated-role mapping, which are not qualified here under the bridge;
@@ -199,11 +199,25 @@ The protected slot must stay unavailable until retirement and then be reused
 with unchanged sentinels after duplicate reports. Readiness gates establish
 native DONE and allocation pressure before cancellation or timeout. Cases that
 exercise request timeout or fatal grace expiry use real 30-second clocks;
-baseline and cancellation cases retain 120-second clocks. Fatal cases give the
-independent surviving endpoint three times the target's timeout. These clocks
-are never reset by the fixture. Clock-relative preparation and settlement margins
-remain separate from the 30-second observation waits, 600-second shared startup
-deadline, and 1080-second outer pytest timeout.
+baseline and cancellation cases use 120-second clocks. In fatal cases the
+target uses 30 seconds and the independent peer uses 360 seconds. The
+supervisor stops the peer after observing the target's exit; it does not wait
+for the peer's clock to expire. The fixture never resets these clocks.
+The supervisor requires more than half the case clock to remain after
+preparation. For late AUX after timeout it also checks the window between
+the last request deadline and the earliest grace expiry. These margins are
+separate from the observation limits: ordinary phase waits are 30 seconds,
+and waits spanning expiry are 150–180 seconds, based on the 120-second
+observation budget. The shared startup deadline is 600 seconds and the
+outer pytest timeout is 1080 seconds.
+
+For calibration, compare the same 11 case durations on four B200s. The
+supervisor logs `prep_slack_s` (seconds until the earliest request deadline)
+and `reserve_s` at the transition. For late AUX after timeout it also logs
+`settlement_window_s` (time from the last request deadline to the earliest
+grace expiry) and `gate_slack_s` (time still left before that expiry when
+the supervisor releases completion evidence). A passing case alone does not
+tell how close it came to its deadline.
 
 The fault control masks completion evidence **after the real backend reports
 DONE**. This deterministically tests the software's behavior while completion is
@@ -213,17 +227,17 @@ the grace period expires. It does not simulate a still-active DMA, nor qualify
 abort/release semantics. A fatal test must establish its fault preconditions and
 retention assertions before process death; an arbitrary MPI failure is not a pass.
 The fatal-world exit check observes both recorded PID/create-time identities
-before cleanup, with a bounded wait and state diagnostics. The independent peer
-job must still be running after that observation completes and before test cleanup.
-Absent, exited/zombie, or reused identities mean the original process no longer
-executes; a live or
-unobservable rank fails. This process observation is not GPU/RDMA fencing proof.
+before cleanup, with a bounded wait and state diagnostics. Absent, exited/zombie,
+or reused identities mean the original target process no longer executes;
+a live or unobservable target rank fails. The independent peer job must still
+be running after that observation completes and before test cleanup.
+This process observation is not GPU/RDMA fencing proof.
 The [exit-observer tests](test_transfer_lifecycle_process_exit.py) exercise all
 nine scenarios on each rank. The [startup tests](test_transfer_lifecycle_startup.py)
-check case-specific clocks, strict transition margins, independent protective
-wait limits, and peer survival through target-exit observation. Both workers and
-the supervisor share one 600-second startup deadline
-and reject readiness observed at or after expiry; startup failures print bounded
+check case-specific clocks, strict transition margins, configured wait limits,
+and peer survival through target-exit observation. Both workers and the
+supervisor share one 600-second startup deadline and reject readiness observed
+at or after expiry; startup failures print bounded
 worker logs and missing readiness markers before cleanup.
 
 The seven generation-first cases cover normal delivery, cancellation before publication,
