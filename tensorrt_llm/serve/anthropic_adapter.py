@@ -413,7 +413,7 @@ def _convert_messages(request: AnthropicMessagesRequest) -> List[Dict[str, Any]]
                         "content": tool_result,
                     }
                 )
-            elif block_type == "thinking":
+            elif isinstance(block, AnthropicThinkingBlock):
                 if message.role != "assistant":
                     raise AnthropicRequestError(
                         "thinking content blocks are only valid in assistant messages"
