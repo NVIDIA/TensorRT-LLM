@@ -379,6 +379,10 @@ set(TLLM_FACADE_COMPONENT_TARGETS
     tllm_runtime_worker_pool
     userbuffers_src)
 
+if(BUILD_PYT)
+  list(APPEND TLLM_FACADE_COMPONENT_TARGETS tllm_common_profiler_metadata)
+endif()
+
 foreach(component ${TLLM_FACADE_COMPONENT_TARGETS} fp8_blockscale_gemm_src
                   ${INTERNAL_CUTLASS_KERNELS_TARGET})
   target_link_libraries(${SHARED_TARGET}

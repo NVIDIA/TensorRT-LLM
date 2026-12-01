@@ -167,7 +167,7 @@ if(BUILD_PYT)
     SOURCES
     profilerTest.cpp
     LINK_LIBRARIES
-    tllm::common_profiler
+    tllm::common_profiler_metadata
     LABELS
     "unit;common;host")
   target_compile_definitions(
