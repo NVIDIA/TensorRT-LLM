@@ -134,6 +134,17 @@ def throwaway_topk_supported(n_heads: int, head_dim: int) -> bool:
     return IS_CUTLASS_DSL_AVAILABLE and head_dim == _HEAD_DIM and n_heads in VALIDATED_NUM_HEADS
 
 
+def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Return True if two contiguous tensors overlap in device memory."""
+    if a.numel() == 0 or b.numel() == 0:
+        return False
+    a_lo = a.data_ptr()
+    a_hi = a_lo + a.numel() * a.element_size()
+    b_lo = b.data_ptr()
+    b_hi = b_lo + b.numel() * b.element_size()
+    return a_lo < b_hi and b_lo < a_hi
+
+
 class ThrowawayPrefillTopK:
     """Runs the fused indexer + Top-K for single-request prefill chunks.
 
@@ -213,10 +224,11 @@ class ThrowawayPrefillTopK:
         )
         if self._mxfp4:
             # Packed E2M1 bytes [N, D/2] and four UE8M0 scale bytes per key [N, 4].
+            # Zero-initialize scales so unpopulated tail keys stay within valid UE8M0 bounds.
             self._k_stage = torch.empty(
                 (self.num_keys, _HEAD_DIM // 2), dtype=torch.uint8, device=device
             )
-            self._k_scale_stage = torch.empty((self.num_keys, 4), dtype=torch.uint8, device=device)
+            self._k_scale_stage = torch.zeros((self.num_keys, 4), dtype=torch.uint8, device=device)
         else:
             self._k_stage = torch.empty(
                 (self.num_keys, _HEAD_DIM), dtype=torch.float8_e4m3fn, device=device
@@ -303,13 +315,27 @@ class ThrowawayPrefillTopK:
                 raise ValueError("MXFP4 queries require q_scale")
             q = q.view(torch.uint8)
             q_scale = q_scale.contiguous().view(torch.int32).reshape(num_q, q.shape[1])
-            self._k_stage[:num_k].copy_(k.view(torch.uint8))
-            self._k_scale_stage[:num_k].copy_(k_scale.contiguous().view(torch.uint8).reshape(-1, 4))
+            k_src = k.view(torch.uint8)
+            if k_src.data_ptr() != self._k_stage.data_ptr():
+                if _tensors_overlap(k_src, self._k_stage):
+                    k_src = k_src.clone()
+                self._k_stage[:num_k].copy_(k_src)
+            ksc_src = k_scale.contiguous().view(torch.uint8).reshape(-1, 4)
+            if ksc_src.data_ptr() != self._k_scale_stage.data_ptr():
+                if _tensors_overlap(ksc_src, self._k_scale_stage):
+                    ksc_src = ksc_src.clone()
+                self._k_scale_stage[:num_k].copy_(ksc_src)
         else:
             if q_scale is not None:
                 raise ValueError("q_scale is only used with MXFP4")
-            self._k_stage[:num_k].copy_(k)
-            self._k_scale_stage[:num_k].copy_(k_scale.reshape(-1))
+            if k.data_ptr() != self._k_stage.data_ptr():
+                k_src = k.clone() if _tensors_overlap(k, self._k_stage) else k
+                self._k_stage[:num_k].copy_(k_src)
+            ksc_src = k_scale.reshape(-1)
+            if ksc_src.data_ptr() != self._k_scale_stage.data_ptr():
+                if _tensors_overlap(ksc_src, self._k_scale_stage):
+                    ksc_src = ksc_src.clone()
+                self._k_scale_stage[:num_k].copy_(ksc_src)
 
         for begin in range(0, num_q, self.max_chunk_size):
             end = min(begin + self.max_chunk_size, num_q)
