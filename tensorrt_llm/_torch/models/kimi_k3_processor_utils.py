@@ -16,9 +16,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
-from typing import Any, ClassVar, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Optional, Tuple, Union
 
+import numpy as np
 import torch
 from PIL import Image
 
@@ -33,13 +33,19 @@ _RESERVED_MEDIA_TOKENS = frozenset(
 _PREFERRED_SENTINEL_TOKENS = ("<|sep|>", "<|end_of_msg|>", "<|open|>", "<|close|>")
 
 
-def as_pil_image(image: Union[Image.Image, torch.Tensor]) -> Image.Image:
-    """Return the PIL image the HF processor accepts; the serving media loader yields tensors."""
+def as_pil_image(image: Union[Image.Image, torch.Tensor, np.ndarray]) -> Image.Image:
+    """Return a PIL image for the HF processor; accepts PIL, torch.Tensor, or numpy ndarray."""
     if isinstance(image, torch.Tensor):
         from torchvision.transforms.functional import to_pil_image
 
         return to_pil_image(image)
+    if isinstance(image, np.ndarray):
+        return Image.fromarray(image)
     return image
+
+
+def _unwrap_tokenizer(tokenizer: Any) -> Any:
+    return tokenizer.tokenizer if isinstance(tokenizer, TransformersTokenizer) else tokenizer
 
 
 def _image_placeholder_str(config: Any) -> str:
@@ -49,84 +55,67 @@ def _image_placeholder_str(config: Any) -> str:
     )
 
 
-def _encode_plain(tokenizer: Any, text: str) -> List[int]:
-    if tokenizer is None:
-        return []
-    if hasattr(tokenizer, "encode"):
+def _added_vocab(tokenizer: Any) -> Dict[str, int]:
+    inner = _unwrap_tokenizer(tokenizer)
+    if inner is None:
+        return {}
+    get_added = getattr(inner, "get_added_vocab", None)
+    if callable(get_added):
         try:
-            return list(tokenizer.encode(text, add_special_tokens=False))
-        except TypeError:
-            return list(tokenizer.encode(text))
-    ids = tokenizer(text, add_special_tokens=False, return_tensors="pt").input_ids[0]
-    return ids.tolist() if hasattr(ids, "tolist") else list(ids)
+            raw = get_added()
+            if isinstance(raw, dict):
+                return dict(raw)
+        except (AttributeError, NotImplementedError):
+            pass
+    return {}
 
 
-def _find_placeholder_spans(
-    prompt_token_ids: List[int],
-    num_images: int,
-    pad_id: int,
-    native_ids: Tuple[int, ...],
-    image_placeholder: str,
-) -> List[Tuple[int, int]]:
-    pad_positions = [i for i, tok in enumerate(prompt_token_ids) if tok == pad_id]
-    if pad_positions:
-        if len(pad_positions) != num_images:
-            raise ValueError(
-                f"Found {len(pad_positions)} <|media_pad|> placeholder token(s) for "
-                f"{num_images} input image(s)."
-            )
-        return [(pos, pos + 1) for pos in pad_positions]
-
-    spans: List[Tuple[int, int]] = []
-    if native_ids:
-        seq_len, i, limit = len(native_ids), 0, len(prompt_token_ids) - len(native_ids)
-        while i <= limit:
-            if tuple(prompt_token_ids[i : i + seq_len]) == native_ids:
-                spans.append((i, i + seq_len))
-                i += seq_len
-            else:
-                i += 1
-    if len(spans) != num_images:
-        raise ValueError(
-            f"Found {len(spans)} image placeholder(s) for {num_images} input image(s). "
-            f"Expected {num_images} <|media_pad|> (id {pad_id}) or {image_placeholder!r} placeholder(s)."
-        )
-    return spans
+def _single_token_id(tokenizer: Any, token_str: str, added: Dict[str, int]) -> Optional[int]:
+    if token_str in added and isinstance(added[token_str], int):
+        return added[token_str]
+    inner = _unwrap_tokenizer(tokenizer)
+    if inner is None or not hasattr(inner, "encode"):
+        return None
+    try:
+        ids = list(inner.encode(token_str, add_special_tokens=False))
+    except TypeError:
+        return None
+    return ids[0] if len(ids) == 1 else None
 
 
 def _select_sentinel(
-    tokenizer: Any, image_placeholder: str, pad_id: int
+    tokenizer: Any, image_placeholder: str, pad_id: int, added: Dict[str, int]
 ) -> Optional[Tuple[str, int]]:
-    if tokenizer is None:
+    inner = _unwrap_tokenizer(tokenizer)
+    if inner is None:
         return None
-    inner = tokenizer.tokenizer if isinstance(tokenizer, TransformersTokenizer) else tokenizer
     try:
-        empty_ids = set(tokenizer.encode("", add_special_tokens=True))
+        empty_ids = set(inner.encode("", add_special_tokens=True))
     except (AttributeError, TypeError):
         empty_ids = set()
-    vocab: set[str] = set()
-    for tok in (inner, tokenizer) if inner is not tokenizer else (tokenizer,):
-        if callable(get_added := getattr(tok, "get_added_vocab", None)):
-            try:
-                added = get_added()
-            except (AttributeError, NotImplementedError):
-                added = None
-            if isinstance(added, Mapping):
-                vocab.update(k for k in added if isinstance(k, str))
-        raw_specials = getattr(tok, "all_special_tokens", None)
-        if isinstance(raw_specials, Iterable) and not isinstance(raw_specials, (str, bytes)):
-            vocab.update(t for t in raw_specials if isinstance(t, str))
 
+    raw_specials = getattr(inner, "all_special_tokens", None)
+    special_tokens = (
+        [t for t in raw_specials if isinstance(t, str)]
+        if isinstance(raw_specials, (list, tuple))
+        else []
+    )
+    vocab = set(added) | set(special_tokens)
     ordered = [t for t in _PREFERRED_SENTINEL_TOKENS if t in vocab] + sorted(
         vocab - set(_PREFERRED_SENTINEL_TOKENS)
     )
     for token_str in ordered:
         if not token_str or token_str in _RESERVED_MEDIA_TOKENS or token_str in image_placeholder:
             continue
-        single = _encode_plain(tokenizer, token_str)
-        if len(single) == 1 and single[0] != pad_id and single[0] not in empty_ids:
-            if _encode_plain(tokenizer, token_str + token_str) == [single[0], single[0]]:
-                return token_str, single[0]
+        tok_id = _single_token_id(inner, token_str, added)
+        if tok_id is None or tok_id == pad_id or tok_id in empty_ids:
+            continue
+        try:
+            doubled = list(inner.encode(token_str + token_str, add_special_tokens=False))
+        except (AttributeError, TypeError):
+            continue
+        if doubled == [tok_id, tok_id]:
+            return token_str, tok_id
     return None
 
 
@@ -138,26 +127,22 @@ def _extract_raw_image_blocks(
     pad_id: int,
 ) -> Tuple[Any, List[List[int]]]:
     num_images = len(medias)
-    if (sentinel := _select_sentinel(tokenizer, image_placeholder, pad_id)) is not None:
-        sep_str, sep_id = sentinel
-        dummy_text = sep_str + sep_str.join([image_placeholder] * num_images) + sep_str
-        processed = processor(medias=medias, text=dummy_text, return_tensors="pt")
-        raw_ids = processed["input_ids"][0].tolist()
-        seps = [i for i, tok in enumerate(raw_ids) if tok == sep_id]
-        if len(seps) == num_images + 1:
-            return processed, [raw_ids[seps[i] + 1 : seps[i + 1]] for i in range(num_images)]
+    added = _added_vocab(tokenizer)
+    begin_id = _single_token_id(tokenizer, "<|media_begin|>", added)
+    end_id = _single_token_id(tokenizer, "<|media_end|>", added)
 
-    processed = processor(medias=medias, text=image_placeholder * num_images, return_tensors="pt")
-    raw_ids = processed["input_ids"][0].tolist()
-    begin_ids = _encode_plain(tokenizer, "<|media_begin|>")
-    end_ids = _encode_plain(tokenizer, "<|media_end|>")
-    if len(begin_ids) == 1 and len(end_ids) == 1 and begin_ids[0] != end_ids[0]:
+    # Fast single-pass extraction using Kimi's <|media_begin|>...<|media_end|> framing.
+    if begin_id is not None and end_id is not None and begin_id != end_id:
+        processed = processor(
+            medias=medias, text=image_placeholder * num_images, return_tensors="pt"
+        )
+        raw_ids = processed["input_ids"][0].tolist()
         spans: List[List[int]] = []
         idx = 0
         while idx < len(raw_ids):
-            if raw_ids[idx] == begin_ids[0]:
+            if raw_ids[idx] == begin_id:
                 try:
-                    end_idx = raw_ids.index(end_ids[0], idx + 1)
+                    end_idx = raw_ids.index(end_id, idx + 1)
                 except ValueError:
                     break
                 spans.append(raw_ids[idx : end_idx + 1])
@@ -167,6 +152,15 @@ def _extract_raw_image_blocks(
         if len(spans) == num_images:
             return processed, spans
 
+    if (sentinel := _select_sentinel(tokenizer, image_placeholder, pad_id, added)) is not None:
+        sep_str, sep_id = sentinel
+        dummy_text = sep_str + sep_str.join([image_placeholder] * num_images) + sep_str
+        processed = processor(medias=medias, text=dummy_text, return_tensors="pt")
+        raw_ids = processed["input_ids"][0].tolist()
+        seps = [i for i, tok in enumerate(raw_ids) if tok == sep_id]
+        if len(seps) == num_images + 1:
+            return processed, [raw_ids[seps[i] + 1 : seps[i + 1]] for i in range(num_images)]
+
     raise ValueError(
         f"Could not extract {num_images} image token block(s) from Kimi image processor output"
     )
@@ -174,27 +168,31 @@ def _extract_raw_image_blocks(
 
 def _expand_and_splice(
     prompt_token_ids: List[int],
-    spans: List[Tuple[int, int]],
+    pad_positions: List[int],
     blocks: List[List[int]],
     tokens_per_media: List[int],
     pad_id: int,
 ) -> List[int]:
     new_ids: List[int] = []
     prev = 0
-    for idx, ((span_start, span_end), block, num_tokens) in enumerate(
-        zip(spans, blocks, tokens_per_media)
+    for idx, (pad_pos, block, num_tokens) in enumerate(
+        zip(pad_positions, blocks, tokens_per_media)
     ):
         pad_count = block.count(pad_id)
         if pad_count != 1:
             raise ValueError(
                 f"Expected exactly 1 <|media_pad|> token in processed Kimi image block {idx}, got {pad_count}"
             )
-        pos = block.index(pad_id)
-        new_ids.extend(prompt_token_ids[prev:span_start])
-        new_ids.extend(block[:pos])
-        new_ids.extend([pad_id] * num_tokens)
-        new_ids.extend(block[pos + 1 :])
-        prev = span_end
+        new_ids.extend(prompt_token_ids[prev:pad_pos])
+        # If the pad is already framed by <|media_end|>, expand it in place to avoid double-framing.
+        if block[-1] != pad_id and prompt_token_ids[pad_pos + 1 : pad_pos + 2] == [block[-1]]:
+            new_ids.extend([pad_id] * num_tokens)
+        else:
+            pos = block.index(pad_id)
+            new_ids.extend(block[:pos])
+            new_ids.extend([pad_id] * num_tokens)
+            new_ids.extend(block[pos + 1 :])
+        prev = pad_pos + 1
     new_ids.extend(prompt_token_ids[prev:])
     return new_ids
 
@@ -207,6 +205,16 @@ class KimiK3TokenIdExpansionMixin:
     _config: Any
     _processor: Any
     _media_placeholder_token_id: int
+
+    if TYPE_CHECKING:
+
+        def _detokenize_to_text_prompt(
+            self, inputs: TextPrompt, sampling_params: SamplingParams
+        ) -> TextPrompt: ...
+
+        def call_with_text_prompt(
+            self, inputs: TextPrompt, sampling_params: SamplingParams
+        ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]: ...
 
     def get_alternative_placeholder_token_ids(self, modality: str) -> Tuple[Tuple[int, ...], ...]:
         """Accept canonical single-token ``<|media_pad|>`` placeholders on tokenized image prompts."""
@@ -241,15 +249,32 @@ class KimiK3TokenIdExpansionMixin:
                 raise ValueError("Kimi media placeholder requires a corresponding image")
             return prompt_token_ids, {}
 
-        tokenizer = getattr(self, "_tokenizer", None)
+        pad_positions = [i for i, tok in enumerate(prompt_token_ids) if tok == pad_id]
         image_placeholder = _image_placeholder_str(self._config)
-        native_ids = tuple(_encode_plain(tokenizer, image_placeholder))
-        spans = _find_placeholder_spans(
-            prompt_token_ids, len(images), pad_id, native_ids, image_placeholder
-        )
+        if not pad_positions:
+            # Preserve exact text tokenization for prompts using <|kimi_image_placeholder|> text
+            # (including BPE merges across adjacent placeholders or punctuation).
+            text_inputs = self._detokenize_to_text_prompt(inputs, sampling_params)
+            if not isinstance(raw_images, (list, tuple)):
+                text_inputs["multi_modal_data"] = {**mm_data, "image": images}
+            found = text_inputs["prompt"].count(image_placeholder)
+            if found != len(images):
+                raise ValueError(
+                    f"Found {found} {image_placeholder!r} placeholder(s) for "
+                    f"{len(images)} input image(s)."
+                )
+            return self.call_with_text_prompt(text_inputs, sampling_params)
+
+        if len(pad_positions) != len(images):
+            raise ValueError(
+                f"Found {len(pad_positions)} <|media_pad|> placeholder token(s) for "
+                f"{len(images)} input image(s); prompts using <|media_pad|> (id {pad_id}) "
+                f"must use it for every image."
+            )
+
         medias = [{"type": "image", "image": as_pil_image(img)} for img in images]
         processed, blocks = _extract_raw_image_blocks(
-            self._processor, tokenizer, medias, image_placeholder, pad_id
+            self._processor, getattr(self, "_tokenizer", None), medias, image_placeholder, pad_id
         )
         grid_thws = processed.get("grid_thws", processed.get("image_grid_thw"))
         if grid_thws is None or len(grid_thws) != len(images):
@@ -270,7 +295,9 @@ class KimiK3TokenIdExpansionMixin:
             )
         )
         tokens_per_media = [(h // kh) * (w // kw) for _, h, w in grid_thws.tolist()]
-        new_ids = _expand_and_splice(prompt_token_ids, spans, blocks, tokens_per_media, pad_id)
+        new_ids = _expand_and_splice(
+            prompt_token_ids, pad_positions, blocks, tokens_per_media, pad_id
+        )
         multimodal_data: Dict[str, Any] = {}
         if (pixel_values := processed.get("pixel_values")) is not None:
             multimodal_data["image"] = {"pixel_values": pixel_values, "image_grid_thw": grid_thws}

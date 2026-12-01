@@ -2585,6 +2585,7 @@ def _make_kimi_openengine_llm(
         "<|media_end|>": 163604,
         "<|media_pad|>": 163605,
     }
+    id_to_tok = {v: k for k, v in added.items()}
 
     def encode(text: str, add_special_tokens: bool = True) -> list[int]:
         ids, idx = [], 0
@@ -2599,6 +2600,20 @@ def _make_kimi_openengine_llm(
                 ids.append(1000 + ord(text[idx]))
                 idx += 1
         return ids
+
+    def decode(token_ids: list[int], skip_special_tokens: bool = False) -> str:
+        out, i = [], 0
+        while i < len(token_ids):
+            if token_ids[i : i + len(native_ids)] == native_ids:
+                out.append("<|kimi_image_placeholder|>")
+                i += len(native_ids)
+            elif (t := id_to_tok.get(token_ids[i])) is not None:
+                out.append(t)
+                i += 1
+            else:
+                out.append(chr(token_ids[i] - 1000))
+                i += 1
+        return "".join(out)
 
     class _KimiLikeProcessor(_ImageInputProcessor):
         supports_token_id_mm_expansion = True
@@ -2631,7 +2646,10 @@ def _make_kimi_openengine_llm(
     )
     monkeypatch.setattr(MULTIMODAL_PLACEHOLDER_REGISTRY, "get_content_format", lambda *_: None)
     tok = SimpleNamespace(
-        all_special_tokens=list(added), get_added_vocab=lambda: dict(added), encode=encode
+        all_special_tokens=list(added),
+        get_added_vocab=lambda: dict(added),
+        encode=encode,
+        decode=decode,
     )
     llm = _ImageLlm(_KimiLikeProcessor(config), config)
     llm.tokenizer = tok
@@ -2749,3 +2767,27 @@ async def test_openengine_generate_accepts_kimi_media_pad_token_ids(monkeypatch)
     expanded_ids, extra = llm.generate_kwargs["inputs"]
     assert expanded_ids[0] == 10 and expanded_ids[-1] == 20
     assert expanded_ids.count(163605) == 2 and "image" in extra["multimodal_data"]
+
+    # Raw-text OpenEngine Kimi image prompt delegates back to call_with_text_prompt with original text.
+    seen_texts: list[str] = []
+    orig_text_call = processor.call_with_text_prompt
+
+    def spy_text_call(inputs, sampling_params):
+        seen_texts.append(inputs["prompt"])
+        return orig_text_call(inputs, sampling_params)
+
+    monkeypatch.setattr(processor, "call_with_text_prompt", spy_text_call)
+    raw_req = generation_pb2.GenerateRequest(
+        request_id="kimi-raw-text-e2e",
+        model="kimi-k31",
+        prompt="<|kimi_image_placeholder|>describe",
+        media=[generation_pb2.MediaItem(modality=generation_pb2.MODALITY_IMAGE, raw_bytes=b"img")],
+    )
+    raw_responses = [
+        item
+        async for item in OpenEngineInferenceServicer(llm, "kimi-k31").Generate(
+            raw_req, FakeServicerContext()
+        )
+    ]
+    assert raw_responses[-1].HasField("finished")
+    assert seen_texts == ["<|kimi_image_placeholder|>describe"]

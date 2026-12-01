@@ -767,10 +767,11 @@ class BaseMultimodalInputProcessor(ABC):
             self, modality: str) -> Tuple[Tuple[int, ...], ...]:
         """Return additional valid placeholder token-ID sequences for tokenized prompts.
 
-        Models whose tokenized prompts may carry a canonical single-token marker
-        instead of the raw-text placeholder registered in
-        ``MULTIMODAL_PLACEHOLDER_REGISTRY`` override this hook so validation
-        accepts either representation.
+        Consulted by OpenEngine placeholder validation on tokenized requests.
+        When one of the returned sequences is present in ``prompt_token_ids``,
+        it takes precedence over the raw-text placeholder registered in
+        ``MULTIMODAL_PLACEHOLDER_REGISTRY`` and must account for every item of
+        that modality.
         """
         return ()
 

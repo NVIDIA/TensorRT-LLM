@@ -700,6 +700,7 @@ def _validate_media_placeholders(
         else prepared.inputs["prompt_token_ids"]
     )
     selected_alt_sequence: dict[str, tuple[int, ...]] = {}
+    precounted_sequences: dict[tuple[int, ...], int] = {}
     if is_tokenized:
         for modality in {handler.name for _, handler in prepared.media}:
             alt_sequences = tuple(
@@ -715,6 +716,7 @@ def _validate_media_placeholders(
                 raise ValueError(f"mixed {modality} placeholder token sequences in prompt")
             if len(present_alts) == 1:
                 selected_alt_sequence[modality] = present_alts[0]
+                precounted_sequences[present_alts[0]] = alt_counts[present_alts[0]]
 
     item_counts: Counter[str] = Counter()
     expected_sequences: Counter[tuple[int, ...]] = Counter()
@@ -728,9 +730,12 @@ def _validate_media_placeholders(
                 raise ValueError(f"{handler.name} placeholder must encode to at least one token")
         expected_sequences[sequence] += 1
 
-    actual_sequences = _count_token_sequences(prompt_ids, expected_sequences)
+    missing_sequences = [seq for seq in expected_sequences if seq not in precounted_sequences]
+    actual_sequences = (
+        _count_token_sequences(prompt_ids, missing_sequences) if missing_sequences else {}
+    )
     for sequence, expected in expected_sequences.items():
-        actual = actual_sequences[sequence]
+        actual = precounted_sequences.get(sequence, actual_sequences.get(sequence, 0))
         if actual != expected:
             raise ValueError(
                 f"media placeholder count does not match media items: expected {expected}, "
