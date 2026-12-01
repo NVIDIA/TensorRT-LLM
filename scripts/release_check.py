@@ -165,6 +165,8 @@ def main():
     # Usage:
     #   All files:      python release_check.py -a
     #   Changed files:  python release_check.py --files-from changed_files.txt
+    #   Line based check: python release_check.py --diff-base BASE_COMMIT --diff-head HEAD_COMMIT
+    #   This is an add-on to any of the above, not a mode.
     parser = argparse.ArgumentParser(description="Release Check")
     parser.add_argument(
         "-a",
@@ -178,7 +180,20 @@ def main():
         help=
         "Path to a file containing the list of changed files (one per line)",
     )
+    parser.add_argument(
+        "--diff-base",
+        default=None,
+        help="PR fork point. Passed to pre-commit as --from-ref.",
+    )
+    parser.add_argument(
+        "--diff-head",
+        default=None,
+        help="PR head commit. Passed to pre-commit as --to-ref.",
+    )
+
     args = parser.parse_args()
+    if bool(args.diff_base) != bool(args.diff_head):
+        parser.error("--diff-base and --diff-head must be given together")
 
     # Build pre-commit command as a list to avoid ARG_MAX limits with many files.
     base_cmd = ["pre-commit", "run", "--show-diff-on-failure", "--verbose"]
@@ -204,6 +219,13 @@ def main():
         # Default: all files (backward compatible)
         precommit_cmd = base_cmd + ["--all-files"]
         print("=== No arguments specified, running pre-commit on ALL files ===")
+
+    if args.diff_base:
+        precommit_cmd = precommit_cmd + [
+            "--from-ref", args.diff_base, "--to-ref", args.diff_head
+        ]
+        print("=== Line based pre-commit check will run on the diff "
+              f"{args.diff_base}..{args.diff_head} ===")
 
     # Install relevant packages from requirements-dev.txt
     deps = ["pre-commit", "bandit", "pyrefly", "pytest", "tomli"]
