@@ -897,6 +897,10 @@ class LlmResult:
         self._result = result
         self._py_result = py_result
         self.is_final = is_final
+        # Whether the request ended after its context (prefill) pass.
+        self.ends_after_context = False
+        # Whether the request asked for perf metrics.
+        self.return_perf_metrics = False
         self.cached_tokens = 0
         # Cumulative (accepted, drafted) speculative-decoding draft-token
         # totals from the PyTorch executor; used to backfill
@@ -965,6 +969,14 @@ class LlmResponse:
 class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
     """LlmRequest wraps `bindings.internal.batch_manager.LlmRequest`
     but detour some features to Python implementation"""
+
+    # Read-only property exposed by the native base class.
+    if TYPE_CHECKING:
+
+        @property
+        def kv_cache_retention_config(
+                self) -> "tllm_executor.KvCacheRetentionConfig | None":
+            ...
 
     def __init__(
             self,
@@ -1231,7 +1243,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         beam_width_array asks for. The two counters are equal wherever the C++
         side reads the width -- the micro-batch scheduler runs before the
         sampler advances ``py_decoding_iter`` -- so the clamping formula still
-        agrees with llmRequest.cpp; test_vbws_cpp_formula_matches_past_array_end
+        agrees with llmRequest.cpp; test_vbws_beam_width_by_iter_follows_array
         pins that with the counters held in sync.
 
         The C++ implementation used to clamp with the global
@@ -1432,6 +1444,10 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         if getattr(self, "py_csa2_remote_tail_mode", None) == "source":
             llm_result.remote_tail_start = self.py_csa2_remote_tail_start
         llm_result.cached_tokens = self.cached_tokens
+        if is_final and not self.is_generation_only_request:
+            # A generation-only request runs no context pass here.
+            llm_result.ends_after_context = self.py_decoding_iter <= 1
+        llm_result.return_perf_metrics = self.return_perf_metrics
         return LlmResponse(
             request_id=self.py_request_id
             if not self.is_child else self.parent_request_id,
