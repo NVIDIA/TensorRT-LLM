@@ -405,11 +405,11 @@ def _qwen3_config(moe: bool):
     return Qwen3Config(architectures=["Qwen3ForCausalLM"], **kwargs)
 
 
-def _qwen3_checkpoint(config, precision: str) -> dict[str, torch.Tensor]:
+def _qwen3_checkpoint(config, precision: str, seed: int = 0) -> dict[str, torch.Tensor]:
     """The HF model's weights, experts per expert, every projection in the precision's weight
     format. The KV cache dtype is not a checkpoint property."""
     precision = precision.split("+")[0]
-    state = per_expert(hf_checkpoint(config))
+    state = per_expert(hf_checkpoint(config, seed=seed))
     if precision == "fp8_block_scales":
         return quantize_fp8_block(state, _QUANTIZED_WEIGHT)
     if precision == "nvfp4":
@@ -1018,28 +1018,44 @@ def test_mamba_derived_state_follows_each_refit_in_place():
     writes them where they already live: a CUDA graph captured them at those addresses."""
     model, mapper = _nemotron_h_model_and_mapper()
     mixer = _mamba_mixer(model)
-
-    first, second = _nemotron_h_checkpoint(seed=1), _nemotron_h_checkpoint(seed=2)
-    refit(model, mapper, buckets_by_kind(first))
-    address = mixer._A_expanded.data_ptr()
     prefix = "backbone.layers.0.mixer."
 
-    def expected_a(checkpoint):
-        a = -torch.exp(checkpoint[prefix + "A_log"].float())
-        return a.view(-1, 1, 1).expand_as(mixer._A_expanded)
+    first = _nemotron_h_checkpoint(seed=1)
+    # Each source tensor changes by a known amount, so a derived buffer that was not recomputed
+    # cannot match the second checkpoint.
+    second = dict(_nemotron_h_checkpoint(seed=2))
+    second[prefix + "A_log"] = first[prefix + "A_log"] + 0.5
+    second[prefix + "dt_bias"] = first[prefix + "dt_bias"] + 1
+    second[prefix + "D"] = first[prefix + "D"] + 1
 
-    torch.testing.assert_close(mixer._A_expanded, expected_a(first), rtol=0, atol=0)
+    def expected(checkpoint):
+        a = -torch.exp(checkpoint[prefix + "A_log"].float())
+        return {
+            "_A_expanded": a.view(-1, 1, 1).expand_as(mixer._A_expanded),
+            "_dt_bias_expanded": checkpoint[prefix + "dt_bias"]
+            .float()
+            .view(-1, 1)
+            .expand_as(mixer._dt_bias_expanded),
+            "_D_expanded": checkpoint[prefix + "D"]
+            .float()
+            .view(-1, 1)
+            .expand_as(mixer._D_expanded),
+        }
+
+    def assert_derived(checkpoint):
+        for name, value in expected(checkpoint).items():
+            torch.testing.assert_close(getattr(mixer, name), value, rtol=0, atol=0, msg=name)
+
+    refit(model, mapper, buckets_by_kind(first))
+    addresses = {name: getattr(mixer, name).data_ptr() for name in expected(first)}
+    assert_derived(first)
+    for name, value in expected(second).items():
+        assert not torch.equal(getattr(mixer, name), value), name
 
     refit(model, mapper, buckets_by_kind(second, reverse=True))
 
-    assert mixer._A_expanded.data_ptr() == address
-    torch.testing.assert_close(mixer._A_expanded, expected_a(second), rtol=0, atol=0)
-    torch.testing.assert_close(
-        mixer._D_expanded,
-        second[prefix + "D"].float().view(-1, 1).expand_as(mixer._D_expanded),
-        rtol=0,
-        atol=0,
-    )
+    assert {name: getattr(mixer, name).data_ptr() for name in addresses} == addresses
+    assert_derived(second)
 
 
 @requires_hopper
@@ -1148,17 +1164,22 @@ def test_bucketed_session_matches_single_shot_and_resets_the_cache_once(moe, pre
 @requires_hopper
 @pytest.mark.parametrize("moe, precision", CASES)
 def test_each_session_begins_and_finishes_on_its_own(moe, precision):
-    checkpoint = _qwen3_checkpoint(_qwen3_config(moe), precision)
-    expected = _reference_state(moe, precision, checkpoint)
+    config = _qwen3_config(moe)
+    first, second = _qwen3_checkpoint(config, precision, 1), _qwen3_checkpoint(config, precision, 2)
+    expected_first = _reference_state(moe, precision, first)
+    expected_second = _reference_state(moe, precision, second)
+    # A second session that loaded nothing, or the first checkpoint again, must not pass.
+    assert any(not torch.equal(t, expected_first[name]) for name, t in expected_second.items())
 
     session = _Session(moe, precision)
-    session.update(buckets_by_kind(checkpoint))
-    session.update(buckets_by_kind(checkpoint, reverse=True))
+    session.update(buckets_by_kind(first))
+    assert_same_state(session.model, expected_first, "first session")
+    session.update(buckets_by_kind(second, reverse=True))
 
     assert session.loader.begin_update_weights.call_count == 2
     assert session.loader.finalize_update_weights.call_count == 2
     assert session.engine.reset_prefix_cache.call_count == 2
-    assert_same_state(session.model, expected, "second session")
+    assert_same_state(session.model, expected_second, "second session")
 
 
 @requires_hopper

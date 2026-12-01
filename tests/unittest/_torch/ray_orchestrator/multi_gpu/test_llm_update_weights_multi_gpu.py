@@ -21,7 +21,13 @@ from utils.util import skip_pre_blackwell
 from tensorrt_llm import LLM
 from tensorrt_llm._torch.modules.mxfp8_utils import dequant_mxfp8_weight, quant_bf16_to_mxfp8
 from tensorrt_llm._torch.utils import get_device_uuid
-from tensorrt_llm.llmapi import KvCacheConfig, MoeConfig, SamplingParams, TorchCompileConfig
+from tensorrt_llm.llmapi import (
+    KvCacheConfig,
+    MambaStateConfig,
+    MoeConfig,
+    SamplingParams,
+    TorchCompileConfig,
+)
 
 # Ray-backed LLM teardown only fires from RayExecutor.shutdown(), which runs
 # after pytest-threadleak's per-test snapshot — see the matching docstring in
@@ -67,12 +73,17 @@ def _run_multi_gpu_update_weights(
     warm_before_update: bool = False,
     generate_fn: Callable = run_generate,
     threshold: float = 0.9,
+    check_prefix_cache_reset: bool = False,
 ) -> None:
     """Run the shared warm/update/finalize/reference-comparison workflow.
 
     With ``full_after_partial`` the engine is first refit in buckets and checked against the
     reference, then refit once more in one shot and checked again. Both paths are covered by one
     LLM start-up, which dominates the run time. ``partial`` is ignored in that mode.
+
+    With ``check_prefix_cache_reset`` the prompts must span a whole KV block and ``warm_before_update``
+    must be set. The warm-up prompts are sent twice, the second time to prove that the engine reuses
+    them, and after each refit a lone request must find nothing to reuse.
     """
     if prompts_texts is None:
         prompts_texts = [
@@ -96,6 +107,9 @@ def _run_multi_gpu_update_weights(
     ) as llm:
         if warm_before_update:
             llm.generate(prompts, sampling_params)
+            if check_prefix_cache_reset:
+                reused = [out.cached_tokens for out in llm.generate(prompts, sampling_params)]
+                assert all(reused), f"the warm-up prompts are not reused: {reused}"
 
         for update_in_buckets in (True, False) if full_after_partial else (partial,):
             if update_in_buckets:
@@ -113,6 +127,12 @@ def _run_multi_gpu_update_weights(
                 llm._collective_rpc("update_weights", (ipc_handles,))
 
             llm._collective_rpc("update_weights", (None,))
+            if check_prefix_cache_reset:
+                # One request: prompts that share a prefix reuse each other's fresh blocks.
+                (out,) = llm.generate(prompts[:1], sampling_params)
+                assert out.cached_tokens == 0, (
+                    f"a refit left {out.cached_tokens} cached tokens reusable"
+                )
             llm_logits, ref_logits = generate_fn(llm, hf_model, prompts, sampling_params)
             compare_logits(llm_logits, ref_logits, threshold=threshold)
 
@@ -431,6 +451,10 @@ def _qwen35_mxfp8_model_kwargs() -> dict:
     return kwargs
 
 
+# About 90 tokens, i.e. two full KV blocks of 32.
+_LONG_PREFIX = "The quick brown fox jumps over the lazy dog. " * 8
+
+
 def _run_qwen35_mxfp8_update(
     partial: bool,
     full_after_partial: bool = False,
@@ -455,6 +479,9 @@ def _run_qwen35_mxfp8_update(
                 enable_block_reuse=True,
                 free_gpu_memory_fraction=0.05,
                 mamba_ssm_cache_dtype="bfloat16",
+                # A recurrent-state snapshot at every KV block, which a request needs to reuse a
+                # prefix of a hybrid model.
+                mamba_state_config=MambaStateConfig(periodic_snapshot_interval=32),
             ),
             "model_kwargs": _qwen35_mxfp8_model_kwargs(),
             "moe_config": MoeConfig(tactic="cutlass"),
@@ -465,8 +492,13 @@ def _run_qwen35_mxfp8_update(
         partial=partial,
         full_after_partial=full_after_partial,
         weight_group=_qwen35_35b_weight_group,
-        prompts_texts=["Hello, my name is", "The future of AI is"],
+        # A shared prefix several KV blocks long: prefix reuse works on whole blocks only.
+        prompts_texts=[
+            _LONG_PREFIX + "Hello, my name is",
+            _LONG_PREFIX + "The future of AI is",
+        ],
         warm_before_update=True,
+        check_prefix_cache_reset=True,
         generate_fn=_run_generate_qwen35_35b,
         # The engine also quantizes activations to MXFP8; the BF16 reference does not.
         threshold=0.85,
@@ -482,7 +514,7 @@ def test_llm_update_weights_qwen35_35b_mxfp8_pcg():
     The routed experts are quantized to MXFP8 and the rest stays BF16. The incremental refit splits
     the GDN and MoE fusion groups across RPCs. The engine runs with torch.compile and piecewise CUDA
     graphs, so the prefill graphs captured with the dummy weights are replayed after each refit.
-    Prefix-cache reuse is on: the warm-up generate runs on dummy weights, and a refit must not leave
-    those cached KV blocks reachable.
+    Prefix-cache reuse is on: the warm-up generate runs on dummy weights, and no request after a
+    refit may reuse the KV blocks it cached.
     """
     _run_qwen35_mxfp8_update(partial=False, full_after_partial=True)
