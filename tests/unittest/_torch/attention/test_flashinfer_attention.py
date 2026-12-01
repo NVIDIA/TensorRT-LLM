@@ -1117,29 +1117,48 @@ def test_helix_v1_unmodified_warmup_window(
     not (torch.cuda.is_available()
          and flashinfer.utils.is_sm100a_supported(torch.device("cuda"))),
     reason="Requires FlashInfer TRTLLM-Gen device support")
-@pytest.mark.parametrize("windows", [(None, ), (None, 31)],
-                         ids=["single-plan", "deferred-plans"])
+@pytest.mark.parametrize("windows,allocation_fallback,separate_draft_cache", [
+    pytest.param((None, ), False, False, id="single-plan"),
+    pytest.param((None, 31), False, False, id="deferred-plans"),
+    pytest.param((None, ), True, False, id="single-plan-allocation-fallback"),
+    pytest.param(
+        (None, 31), True, False, id="deferred-plans-allocation-fallback"),
+    pytest.param((None, 31), False, True, id="separate-draft-cache"),
+])
 @torch.inference_mode()
 def test_non_vswa_trtllm_decode_graph_refresh(
-        windows: tuple[Optional[int], ...]) -> None:
+        windows: tuple[Optional[int], ...], allocation_fallback: bool,
+        separate_draft_cache: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     page_size, head_dim, num_heads = 32, 128, 4
-    manager = KVCacheManagerV2(
-        KvCacheConfig(max_tokens=512, enable_block_reuse=False),
-        tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
-        num_layers=1,
-        num_kv_heads=1,
-        head_dim=head_dim,
-        tokens_per_block=page_size,
-        max_seq_len=128,
-        max_batch_size=2,
-        mapping=Mapping(),
-        dtype=tensorrt_llm.bindings.DataType.BF16)
+
+    def create_manager() -> KVCacheManagerV2:
+        return KVCacheManagerV2(
+            KvCacheConfig(max_tokens=512, enable_block_reuse=False),
+            tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
+            num_layers=1,
+            num_kv_heads=1,
+            head_dim=head_dim,
+            tokens_per_block=page_size,
+            max_seq_len=128,
+            max_batch_size=2,
+            mapping=Mapping(),
+            dtype=tensorrt_llm.bindings.DataType.BF16)
+
+    manager = create_manager()
+    draft_manager = None
     try:
         assert manager.add_dummy_requests([0, 1], [64, 96],
                                           is_gen=True) is not None
-        page_ids = manager.get_batch_cache_indices([0, 1])
+        cache_manager = manager
+        if separate_draft_cache:
+            draft_manager = create_manager()
+            assert draft_manager.add_dummy_requests(
+                [0, 1], [64, 96], is_gen=True,
+                max_num_draft_tokens=3) is not None
+            cache_manager = draft_manager
+        page_ids = cache_manager.get_batch_cache_indices([0, 1])
         assert set(page_ids[0]).isdisjoint(page_ids[1])
-        cache = manager.get_buffers(0, kv_layout="HND")
+        cache = cache_manager.get_buffers(0, kv_layout="HND")
         assert cache is not None
         cache[:, 0].zero_()
         histories = []
@@ -1174,64 +1193,130 @@ def test_non_vswa_trtllm_decode_graph_refresh(
                             device="cuda")
         key = torch.zeros((1, head_dim), dtype=torch.bfloat16, device="cuda")
         value = torch.full_like(key, 7)
+        decode_metadata = metadata
 
         def run_attention() -> list[torch.Tensor]:
             return [
                 attention.forward(query,
                                   key,
                                   value,
-                                  metadata,
+                                  decode_metadata,
                                   forward_args=AttentionForwardArgs(
                                       attention_window_size=window))
                 for window in windows
             ]
 
+        def set_request(request_id: int, visible: int,
+                        append_value: int) -> None:
+            metadata.request_ids = [request_id]
+            metadata.kv_cache_params.num_cached_tokens_per_seq = [visible - 1]
+            value.fill_(append_value)
+            metadata.prepare()
+
+        def check_outputs(outputs: list[torch.Tensor], request_id: int,
+                          visible: int, append_value: int) -> None:
+            histories[request_id][visible - 1] = append_value
+            for window, output in zip(windows, outputs):
+                start = 0 if window is None else max(0, visible - window - 1)
+                expected = histories[request_id][start:visible].mean()
+                torch.testing.assert_close(output.float(),
+                                           expected.expand_as(output),
+                                           atol=1e-2,
+                                           rtol=1e-2)
+            page_offset, position = divmod(visible - 1, page_size)
+            appended = cache[page_ids[request_id][page_offset], 1, :, position]
+            torch.testing.assert_close(appended,
+                                       torch.full_like(appended, append_value),
+                                       atol=0,
+                                       rtol=0)
+
+        allocate_zeros = torch.zeros
+        allocation_failures = 0
+
+        def fail_full_graph_table(size: tuple[int, ...],
+                                  *,
+                                  dtype: torch.dtype | None = None,
+                                  device: str | torch.device | None = None,
+                                  pin_memory: bool = False) -> torch.Tensor:
+            nonlocal allocation_failures
+            if (size == (decode_metadata.max_num_requests,
+                         decode_metadata._max_num_blocks_per_seq)
+                    and dtype == torch.int32 and str(device) == "cuda"):
+                allocation_failures += 1
+                raise torch.OutOfMemoryError("decode table allocation failed")
+            return allocate_zeros(size,
+                                  dtype=dtype,
+                                  device=device,
+                                  pin_memory=pin_memory)
+
         with model_extra_attrs({}):
             metadata.prepare()
-            run_attention()
-            assert len(metadata._plan_params_to_wrappers) == len(windows)
+            if draft_manager is not None:
+                decode_metadata = metadata.get_draft_metadata(draft_manager)
+                assert decode_metadata.kv_cache_manager is draft_manager
+            with monkeypatch.context() as allocation_patch:
+                if allocation_fallback:
+                    allocation_patch.setattr(torch, "zeros",
+                                             fail_full_graph_table)
+                initial_outputs = run_attention()
+                check_outputs(initial_outputs, 0, 64, 7)
+                if allocation_fallback:
+                    assert allocation_failures > 0
+                    for wrappers in decode_metadata._plan_params_to_wrappers.values(
+                    ):
+                        assert wrappers.decode_block_tables is None
+                        decode = wrappers.decode_wrapper
+                        assert decode is not None
+                        assert decode._block_tables is not None
+                        assert decode._block_tables.size(1) == 2
+                    for request_id, visible, append_value in [(1, 96, 9),
+                                                              (0, 33, 11)]:
+                        set_request(request_id, visible, append_value)
+                        check_outputs(run_attention(), request_id, visible,
+                                      append_value)
+                    rejected_graph = torch.cuda.CUDAGraph()
+                    with pytest.raises(ValueError,
+                                       match=r"Cannot plan\(\).*capturing"):
+                        with torch.cuda.graph(rejected_graph):
+                            run_attention()
+            if allocation_fallback:
+                set_request(0, 64, 7)
+                check_outputs(run_attention(), 0, 64, 7)
+            assert len(decode_metadata._plan_params_to_wrappers) == len(windows)
             table_addresses = []
-            for wrappers in metadata._plan_params_to_wrappers.values():
+            for wrappers in decode_metadata._plan_params_to_wrappers.values():
                 decode = wrappers.decode_wrapper
                 assert decode is not None and decode._backend == "trtllm-gen"
                 assert decode._block_tables is not None
+                assert decode._block_tables.size(
+                    1) >= decode_metadata._max_num_blocks_per_seq
                 table_addresses.append(decode._block_tables.data_ptr())
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 outputs = run_attention()
             for request_id, visible, append_value in [(1, 96, 9), (0, 33, 11)]:
-                metadata.request_ids = [request_id]
-                metadata.kv_cache_params.num_cached_tokens_per_seq = [
-                    visible - 1
-                ]
-                value.fill_(append_value)
-                metadata.prepare()
+                set_request(request_id, visible, append_value)
                 graph.replay()
-                histories[request_id][visible - 1] = append_value
-                for window, output in zip(windows, outputs):
-                    start = 0 if window is None else max(
-                        0, visible - window - 1)
-                    expected = histories[request_id][start:visible].mean()
-                    torch.testing.assert_close(output.float(),
-                                               expected.expand_as(output),
-                                               atol=1e-2,
-                                               rtol=1e-2)
+                check_outputs(outputs, request_id, visible, append_value)
                 for table_address, wrappers in zip(
                         table_addresses,
-                        metadata._plan_params_to_wrappers.values()):
+                        decode_metadata._plan_params_to_wrappers.values()):
                     decode = wrappers.decode_wrapper
                     assert decode is not None
                     assert decode._block_tables is not None
                     assert decode._kv_lens_buffer is not None
                     assert decode._block_tables.data_ptr() == table_address
-                    pages = page_ids[request_id][:(visible + page_size - 1) //
-                                                 page_size]
+                    pages = (page_ids[request_id] if separate_draft_cache else
+                             page_ids[request_id][:(visible + page_size - 1) //
+                                                  page_size])
                     torch.testing.assert_close(
                         decode._block_tables[:, :len(pages)],
                         torch.tensor([pages], dtype=torch.int32, device="cuda"))
                     assert decode._kv_lens_buffer[:1].item() == visible
     finally:
         torch.cuda.synchronize()
+        if draft_manager is not None:
+            draft_manager.shutdown()
         manager.shutdown()
 
 

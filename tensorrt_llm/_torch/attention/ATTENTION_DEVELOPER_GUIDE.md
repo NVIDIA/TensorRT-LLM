@@ -434,6 +434,13 @@ compute LSE internally, but `softmax_stats` returns `None`. HELIX
 postprocessing selects the compact format with `softmax_stats_is_lse`
 rather than constructing synthetic max/sum pairs.
 
+Captured TRTLLM-Gen decode plans require metadata-owned, full-capacity block
+tables. If allocation falls back to FlashInfer's per-plan table, warmup can
+execute but the plan remains uncached; capture cannot proceed until the
+full-capacity table is available. Non-VSWA separate-KV draft views publish
+their final reservation tables during synchronization, with attention-visible
+lengths read from device buffers during replay.
+
 **Sparse metadata** families extend the base backend metadata with
 sparse-specific runtime state (indexer buffers, routing state, side-cache
 state).

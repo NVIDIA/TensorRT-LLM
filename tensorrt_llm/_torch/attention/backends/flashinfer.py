@@ -1840,7 +1840,8 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         Returns None when the host data (or memory for the buffer) is
         unavailable; the caller then falls back to flashinfer's own
         rebuild — itself sync-free now that the plan indptr is a host
-        tensor.
+        tensor. Such a plan remains uncached under CUDA-graph metadata:
+        warmup may retry, but capture requires the full-capacity buffer.
         """
         if plan_params.attention_mask_data is not None:
             # Masked plans are flushed every step, taking their wrappers
@@ -2289,14 +2290,14 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         # CUDA graph + trtllm-gen: update _block_tables and _kv_lens_buffer
         # so the trtllm-gen decode kernel uses current page indices.
         if (self.is_cuda_graph and self.num_generations > 0
-                and (defer_plan or self._vswa_layer_to_pool is not None
-                     or self._is_separate_kv_draft_view)):
+                and (self._vswa_layer_to_pool is not None or
+                     (defer_plan and not self._is_separate_kv_draft_view))):
             decode_blocks = num_blocks[self.num_contexts:]
             for plan_params, wrappers in self._plan_params_to_wrappers.items():
                 if plan_params.attention_mask_data is not None:
                     continue
                 decode_wrapper = wrappers.decode_wrapper
-                block_tables = getattr(decode_wrapper, '_block_tables', None)
+                block_tables = wrappers.decode_block_tables
                 if block_tables is None:
                     continue
                 host_pool_indices = self._host_pool_indices.get(
@@ -2305,7 +2306,7 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 batch_size, table_width = block_tables.shape
                 rows = min(batch_size, self.num_generations)
                 num_blocks_per_row = decode_blocks[:rows]
-                active_width = min(int(num_blocks_per_row.max()), table_width)
+                active_width = int(num_blocks_per_row.max())
                 # Include the previous live extent once when the batch or its longest sequence
                 # shrinks. The zero-filled copy below clears entries that are no longer live; the
                 # next update can shrink.
@@ -2343,12 +2344,9 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 # until profiling identifies this as a CPU bottleneck.
                 for row, num_blocks_for_row in enumerate(num_blocks_per_row):
                     num_blocks_for_row = int(num_blocks_for_row)
-                    copy_width = min(num_blocks_for_row, table_width)
-                    host_table[row, :copy_width].copy_(
+                    host_table[row, :num_blocks_for_row].copy_(
                         host_pool_indices[source_offset:source_offset +
-                                          copy_width])
-                    # Advance by the uncropped count so the next request starts at the correct
-                    # offset even if this row hit `table_width`.
+                                          num_blocks_for_row])
                     source_offset += num_blocks_for_row
                 # Keep the graph-captured device address stable and transfer only the compact
                 # rectangle prepared in pinned host memory.
@@ -2775,7 +2773,7 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 )
         decode_wrapper = wrappers.decode_wrapper
 
-        def decode_plan():
+        def decode_plan() -> bool:
             assert decode_wrapper is not None
             if (self._uses_full_generation_page_table
                     and decode_wrapper._backend != "trtllm-gen"):
@@ -2821,6 +2819,9 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 wrappers.fa2_plan_num_blocks = tuple(
                     self.num_blocks[self.num_contexts:])
             self._publish_decode_wrapper_kv_lens(decode_wrapper)
+            return (not self.is_cuda_graph
+                    or decode_wrapper._backend != "trtllm-gen"
+                    or block_tables is not None)
 
         # Must sync after append_paged_kv_cache and before plan.
         torch.cuda.current_stream().synchronize()
@@ -2829,11 +2830,12 @@ class FlashInferAttentionMetadata(AttentionMetadata):
             prefill_plan()
 
         # Generation rows that run XQA need no decode plan.
+        decode_plan_ready = True
         if (self.num_generations > 0
                 and not self.uses_xqa_target_decode(flashinfer_backend)):
-            decode_plan()
+            decode_plan_ready = decode_plan()
 
-        wrappers.is_planned = True
+        wrappers.is_planned = decode_plan_ready
 
         return plan_params
 
