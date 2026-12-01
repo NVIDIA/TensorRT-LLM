@@ -73,7 +73,7 @@ from tensorrt_llm._torch.pyexecutor._util import (
     validate_seq_slot_pool_covers_admission,
 )
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDA_GRAPH_DUMMY_REQUEST_ID
-from tensorrt_llm._torch.pyexecutor.engine.runners.common import resolve_mrope_position_deltas_cache
+from tensorrt_llm._torch.pyexecutor.engine.multimodal import use_mrope
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager, ResourceManagerType
@@ -208,7 +208,7 @@ def test_overlap_seat_pool_is_doubled_with_or_without_attention_dp(enable_attent
 
 
 @pytest.fixture
-def gen_engine(monkeypatch):
+def gen_engine(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setenv("TLLM_GEN_ADMISSION_TTFT_PERCENTILE", "90")
     return SimpleNamespace(
         mapping=Mapping(),
@@ -224,7 +224,7 @@ def gen_engine(monkeypatch):
     )
 
 
-def test_hybrid_gen_preemption_reserves_only_paused_seats(gen_engine):
+def test_hybrid_gen_preemption_reserves_only_paused_seats(gen_engine: SimpleNamespace) -> None:
     gen_engine.model = SimpleNamespace(
         model_config=SimpleNamespace(
             pretrained_config=SimpleNamespace(architectures=["Qwen3NextForCausalLM"])
@@ -238,16 +238,23 @@ def test_hybrid_gen_preemption_reserves_only_paused_seats(gen_engine):
     assert gen_engine.enable_overlap_headroom is False
     assert gen_engine.gen_preemption_headroom == 3
     assert gen_engine.max_num_seq_slots == 11
+    assert gen_engine.mrope_deltas is None
 
 
-def test_injected_model_and_drafter_cover_the_executor_slots(gen_engine):
-    model = torch.nn.Module()
+@pytest.mark.parametrize("target_uses_deltas", [False, True])
+def test_injected_model_and_drafter_cover_the_executor_slots(
+    gen_engine: SimpleNamespace, target_uses_deltas: bool
+) -> None:
+    class Model(torch.nn.Module):
+        uses_mrope_deltas = True
+
+        def bind_mrope_deltas(self, deltas: torch.Tensor) -> None:
+            self.deltas = deltas
+
+    model = Model() if target_uses_deltas else torch.nn.Module()
     model.model_config = SimpleNamespace(pretrained_config=SimpleNamespace())
-    draft_model = torch.nn.Module()
+    draft_model = Model()
     model.draft_model = draft_model
-    for owner in (model, draft_model):
-        owner.register_buffer("mrope_position_deltas_cache", torch.zeros(9), persistent=False)
-
     ModelEngine._load_model(
         gen_engine,
         model_path="",
@@ -256,35 +263,23 @@ def test_injected_model_and_drafter_cover_the_executor_slots(gen_engine):
         model_weights_memory_tag=None,
         model_weights_restore_mode=None,
     )
-    ModelEngine._init_seq_slots(gen_engine)
-    seats = gen_engine.max_num_seq_slots
-    assert seats == 19
-    for owner in (model, draft_model):
-        cache = owner.mrope_position_deltas_cache
-        assert "mrope_position_deltas_cache" not in dict(owner.named_buffers())
-        cache[:seats].fill_(7)
-        assert cache.numel() == seats + 1 and cache[seats] == 0
+    zeros = torch.zeros
+    with patch.object(
+        torch, "zeros", side_effect=lambda size, *, dtype, device: zeros(size, dtype=dtype)
+    ):
+        ModelEngine._init_seq_slots(gen_engine)
 
-
-def test_resolve_mrope_delta_cache_finds_the_model_and_draft_buffers():
-    """Padding seeds the cache on the model or its one-engine drafter."""
-    cache = object()
-
-    assert resolve_mrope_position_deltas_cache(SimpleNamespace()) is None
-    assert resolve_mrope_position_deltas_cache(None) is None
-    assert (
-        resolve_mrope_position_deltas_cache(SimpleNamespace(mrope_position_deltas_cache=cache))
-        is cache
-    )
-    assert (
-        resolve_mrope_position_deltas_cache(
-            SimpleNamespace(draft_model=SimpleNamespace(mrope_position_deltas_cache=cache))
-        )
-        is cache
-    )
-    assert (
-        resolve_mrope_position_deltas_cache(SimpleNamespace(draft_model=SimpleNamespace())) is None
-    )
+    cache = gen_engine.mrope_deltas
+    assert draft_model.deltas is cache
+    assert use_mrope(model) is target_uses_deltas
+    if isinstance(model, Model):
+        assert model.deltas is cache
+    else:
+        assert not hasattr(model, "deltas")
+    assert gen_engine.max_num_seq_slots == 19
+    assert cache.shape == (20,) and cache.dtype == torch.int32
+    cache[:-1].fill_(7)
+    assert cache[-1].item() == 0
 
 
 @pytest.mark.parametrize("max_beam_width", [1, 2, 4])

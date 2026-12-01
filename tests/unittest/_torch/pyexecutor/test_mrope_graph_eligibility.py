@@ -58,13 +58,13 @@ def _captured_runner(batch: ScheduledRequests) -> tuple[CUDAGraphRunner, tuple]:
     return runner, (metadata, None, key)
 
 
-def _preparer(model: SimpleNamespace) -> DecoderInputPreparer:
+def _preparer(mrope_deltas: torch.Tensor | None) -> DecoderInputPreparer:
     return DecoderInputPreparer(
-        buffers=None,
+        buffers=SimpleNamespace(mrope_deltas=mrope_deltas),
         config=SimpleNamespace(use_mrope=True, is_spec_decode=False, spec_config=None),
         mapping=Mapping(),
         dist=None,
-        model=model,
+        model=torch.nn.Module(),
         get_runtime_tokens_per_gen_step=None,
         iter_states={},
         lora=None,
@@ -159,7 +159,7 @@ def test_cache_seeding_enables_graph_and_tracks_slot_reassignment() -> None:
     batch = _generation_batch(direct, nested, text, dummy, unassigned)
     runner, captured = _captured_runner(batch)
     cache = torch.full((batch.batch_size + 1,), -1, dtype=torch.int32, device="cuda")
-    preparer = _preparer(SimpleNamespace(mrope_position_deltas_cache=cache))
+    preparer = _preparer(cache)
 
     assert runner.maybe_get_cuda_graph(batch, False, None) == (None, None, None)
     preparer.pad_batch_seed_mrope_delta_cache(batch)
@@ -186,7 +186,7 @@ def test_seeding_without_cache_enables_graph_and_tracks_slot_reassignment() -> N
     unassigned = _request(None, py_mrope_position_delta=torch.tensor([17]))
     batch = _generation_batch(request, text, dummy, unassigned)
     runner, captured = _captured_runner(batch)
-    preparer = _preparer(SimpleNamespace())
+    preparer = _preparer(None)
 
     assert runner.maybe_get_cuda_graph(batch, False, None) == (None, None, None)
     preparer.pad_batch_seed_mrope_delta_cache(batch)

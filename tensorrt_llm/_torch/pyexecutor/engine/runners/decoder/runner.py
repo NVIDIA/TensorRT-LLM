@@ -258,6 +258,7 @@ class DecoderRunner(ScheduledModelRunner):
         iter_states: dict[str, Any],
         metrics: dict[str, float],
         mm_item_scheduler: MultimodalItemScheduler | None = None,
+        mrope_deltas: torch.Tensor | None = None,
     ) -> None:
         self._model = model
         if config.compile_only_piecewise_graphs:
@@ -365,7 +366,9 @@ class DecoderRunner(ScheduledModelRunner):
         self._eager_workspace_reclaimer: EagerWorkspaceReclaimer | None = None
         self._moe_workspace_reclaimer: CutlassWorkspaceReclaimer | None = None
 
-        self._buffers = DecoderInputBuffers.for_config(self._config, self._use_beam_search)
+        self._buffers = DecoderInputBuffers.for_config(
+            self._config, self._use_beam_search, mrope_deltas
+        )
         # Uploads the per-step metadata between decode replays (RuntimeHooks.stage_decode_inputs).
         self._host_uploader = HostUploader() if self.runtime_hooks.stage_decode_inputs else None
         if self._config.is_spec_decode and self.runtime_hooks.spec_step_fold is not None:
