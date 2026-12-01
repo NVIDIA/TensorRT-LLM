@@ -32,6 +32,7 @@ from tensorrt_llm._torch.moe.fused_moe.activation import (
 from tensorrt_llm._torch.moe.fused_moe.communication import communication_factory
 from tensorrt_llm._torch.moe.fused_moe.communication.nccl_ep import NcclEP
 from tensorrt_llm._torch.moe.fused_moe.configurable_moe import _BACKEND_SYNC_ATTRS, ConfigurableMoE
+from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoEInputRequirement
 from tensorrt_llm._torch.moe.fused_moe.moe_scheduler import MoESchedulerKind
 from tensorrt_llm._torch.utils import ActivationType
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
@@ -188,6 +189,27 @@ def test_comm_uses_backend_override_quantization(monkeypatch: pytest.MonkeyPatch
     assert effective_config.quant_config is layer_config
     assert effective_config.mapping is model_config.mapping
     assert model_config.quant_config is global_config
+
+
+@pytest.mark.parametrize("routing_scales_dtype", [None, torch.bfloat16, torch.float32])
+def test_comm_receives_backend_routing_scales_dtype(
+    monkeypatch: pytest.MonkeyPatch, routing_scales_dtype: torch.dtype | None
+) -> None:
+    """The comm strategy learns the dtype the scheduler casts routing weights to."""
+    model_config = ModelConfig(quant_config=QuantConfig())
+    wrapper = _wrapper()
+    wrapper.model_config = model_config
+    wrapper.quant_config = model_config.quant_config
+    backend, _ = _create_backend(wrapper, model_config)
+    backend.scheduler_kind = MoESchedulerKind.EXTERNAL_COMM
+    backend.input_requirement = MoEInputRequirement(routing_scales_dtype=routing_scales_dtype)
+    wrapper.enable_dwdp = False
+    wrapper.communication_method = None
+    factory = Mock()
+    monkeypatch.setattr(communication_factory.CommunicationFactory, "create_strategy", factory)
+
+    assert wrapper._create_comm_strategy_auto() is factory.return_value
+    assert factory.call_args.kwargs["routing_scales_dtype"] == routing_scales_dtype
 
 
 def test_nccl_ep_layer_quantization_finalization(monkeypatch: pytest.MonkeyPatch) -> None:

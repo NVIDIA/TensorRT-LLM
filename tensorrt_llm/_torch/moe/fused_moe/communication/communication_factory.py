@@ -98,6 +98,7 @@ class CommunicationFactory:
         communication_method: Optional[str] = None,
         allow_alltoall: bool = True,
         layer_quant_config: Optional["QuantConfig"] = None,
+        routing_scales_dtype: Optional[torch.dtype] = None,
     ) -> Optional[Communication]:
         """
         Create the best communication method for the given configuration
@@ -128,6 +129,9 @@ class CommunicationFactory:
             allow_alltoall: Whether the backend supports all-to-all dispatch.
             layer_quant_config: The MoE layer's own quant config when it overrides the model's
                 (mixed-precision checkpoints); it decides the rows the layer dispatches.
+            routing_scales_dtype: The router-weight dtype the MoE backend declares
+                (``MoEInputRequirement.routing_scales_dtype``). Only NcclEP uses it, to
+                transport the weights without widening them; other strategies ignore it.
             # TODO: Need a way to indicate whether EPLB is enabled.
 
         Returns:
@@ -208,6 +212,7 @@ class CommunicationFactory:
                 alltoall_result_do_sum,
                 hidden_size=hidden_size,
                 layer_quant_config=layer_quant_config,
+                routing_scales_dtype=routing_scales_dtype,
             )
             logger.info(
                 f"Selected communication strategy: {strategy.__class__.__name__} "
@@ -291,6 +296,7 @@ class CommunicationFactory:
                     top_k=top_k,
                     quant_config=quant_config,
                     use_low_precision_combine=use_low_precision_combine,
+                    routing_scales_dtype=routing_scales_dtype,
                 )
                 logger.info("Selected communication strategy: NcclEP")
                 return strategy
@@ -358,12 +364,14 @@ class CommunicationFactory:
         alltoall_result_do_sum: bool,
         hidden_size: Optional[int] = None,
         layer_quant_config: Optional["QuantConfig"] = None,
+        routing_scales_dtype: Optional[torch.dtype] = None,
     ) -> Communication:
         """
         Create a specific method (for debugging/testing)
 
         ``layer_quant_config`` is the MoE layer's own quantization config when it overrides the
-        model's; the NVLinkOneSided sentinel payload format follows it.
+        model's; the NVLinkOneSided sentinel payload format follows it. ``routing_scales_dtype``
+        is the backend's declared router-weight dtype; only NcclEP uses it.
 
         Raises:
             RuntimeError: If the forced method is not supported on this platform
@@ -474,6 +482,7 @@ class CommunicationFactory:
                 top_k=top_k,
                 quant_config=quant_config,
                 use_low_precision_combine=use_low_precision_combine,
+                routing_scales_dtype=routing_scales_dtype,
             )
         elif method == "ALLGATHER":
             return AllGatherReduceScatter(mapping)

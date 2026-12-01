@@ -847,6 +847,7 @@ class ConfigurableMoE(MoE):
             communication_method=self.communication_method,
             allow_alltoall=self.backend.supports_alltoall,
             layer_quant_config=getattr(self, "_override_quant_config", None),
+            routing_scales_dtype=self.backend.input_requirement.routing_scales_dtype,
         )
 
     def routes_from_logit_partials(self, routing_aux: Optional[torch.Tensor] = None) -> bool:
