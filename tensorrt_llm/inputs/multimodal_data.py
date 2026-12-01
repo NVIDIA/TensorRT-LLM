@@ -3,6 +3,7 @@
 
 import hashlib
 import struct
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Callable, Literal, Protocol, get_args
@@ -116,13 +117,24 @@ def _array_payload(array: np.ndarray) -> _Chunk:
     return memoryview(array.reshape(-1).view(np.uint8))
 
 
-def _update_serialized_item(update: Callable[[_Chunk], None], obj: object) -> None:
+def _update_serialized_item(
+    update: Callable[[_Chunk], None], obj: object, *, video_options: bool = False
+) -> None:
     """Stream the bytes of ``serialize_item(obj)`` into ``update`` in order.
 
     Image and array payloads are passed as buffer views instead of copies.
     The concatenated chunks are identical to :func:`serialize_item`, so this
     changes only hashing cost and temporary memory, not cache identity.
     """
+    if video_options and obj is None:
+        update(_u8(0x00))
+        return
+
+    if video_options and isinstance(obj, torch.device):
+        update(_u8(0x06))
+        _update_serialized_item(update, str(obj))
+        return
+
     if isinstance(obj, str):
         payload = obj.encode("utf-8")
         update(_u8(0x01))
@@ -201,15 +213,15 @@ def _update_serialized_item(update: Callable[[_Chunk], None], obj: object) -> No
         update(_u8(0x20))
         update(_u64(len(obj)))
         for item in obj:
-            _update_serialized_item(update, item)
+            _update_serialized_item(update, item, video_options=video_options)
         return
 
-    if isinstance(obj, dict):
+    if isinstance(obj, Mapping if video_options else dict):
         update(_u8(0x22))
         update(_u64(len(obj)))
         for key in sorted(obj):
-            _update_serialized_item(update, key)
-            _update_serialized_item(update, obj[key])
+            _update_serialized_item(update, key, video_options=video_options)
+            _update_serialized_item(update, obj[key], video_options=video_options)
         return
 
     if isinstance(obj, np.generic):
@@ -217,7 +229,7 @@ def _update_serialized_item(update: Callable[[_Chunk], None], obj: object) -> No
         # equivalent Python scalar and recurse, so numpy-typed values hash
         # identically to their Python counterparts. In numpy 2.x these are not
         # subclasses of Python int/float/bool, so they bypass the checks above.
-        _update_serialized_item(update, obj.item())
+        _update_serialized_item(update, obj.item(), video_options=video_options)
         return
 
     raise ValueError(f"Unsupported object type: {type(obj)}")
@@ -276,7 +288,8 @@ class VideoData(BaseModalityData):
             - total_num_frames: Total number of frames in the video
             - fps: Original frames per second of the video
             - duration: Duration of the video in seconds
-            - frames_indices: List of indices of the sampled frames
+            - frames_indices: Source indices of the frames actually delivered
+            - video_backend: Decoder used to read the file
         audio: Structured audio payload from the video, when extracted.
         raw_bytes_hash: BLAKE3 hex digest of the source video bytes when
             available. Populated by media loaders that hold the source
@@ -300,11 +313,13 @@ class VideoData(BaseModalityData):
 
     def update_hash(self, hasher: ContentHasher) -> None:
         hasher.update(b"<video>")
-        # Sampling metadata is part of the model-visible cache identity.
-        # `frames_indices` is a deterministic function of source bytes plus
-        # media IO `num_frames`/`fps` kwargs, so per-request kwarg
-        # overrides land here implicitly.
-        meta = {k: self.metadata[k] for k in _VIDEO_HASH_METADATA_FIELDS if k in self.metadata}
+        # Use the indices actually delivered and the source clock. A missing
+        # or null field uses the same fallback in the processor.
+        meta = {
+            k: self.metadata[k]
+            for k in _VIDEO_HASH_METADATA_FIELDS
+            if self.metadata.get(k) is not None
+        }
         _hash_serialized_item(hasher, meta)
         if self.raw_bytes_hash is not None:
             # Source anchor: metadata + source digest is equivalent to
