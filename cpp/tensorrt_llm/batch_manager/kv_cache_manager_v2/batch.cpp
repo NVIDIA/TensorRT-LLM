@@ -419,6 +419,7 @@ Batch::LayoutGenerator Batch::_layoutStepScratch()
     cuCheck(cuMemsetD32Async(reinterpret_cast<CUdeviceptr>(mPeakUse.get()), 0U, numLifeCycles, cudaStream()));
 
     mCounters = base;
+    mFetchResolvedBy.assign(mCounterElements, 0);
     auto* counter = base;
     auto* cursor = base + mCounterElements;
     for (auto& [lcId, leaf] : leaves)
@@ -1705,6 +1706,7 @@ void Batch::publish()
         TLLM_CUDA_CHECK(cudaMemsetAsync(
             mCounters, 0, sizeof(int32_t) * mCounterElements, reinterpret_cast<cudaStream_t>(cudaStream())));
     }
+    std::fill(mFetchResolvedBy.begin(), mFetchResolvedBy.end(), uint8_t{0});
     mFlushCountersDirty = false;
 
     // Refusing rather than waiting, because by this point a wait would be too late to help.
@@ -2206,7 +2208,23 @@ void Batch::resolveSparseSelection(std::vector<BufferId> const& buffers, int32_t
     // Every row adds its own hits and misses as it resolves them, and raises the peak.
     resolve.hitMiss = scratch.hitMiss;
     resolve.peakUse = scratch.peakUse;
+    _clearRepeatedFetchCount(resolve.work.total, stream);
     launchSparseResolve(resolve, stream);
+}
+
+void Batch::_clearRepeatedFetchCount(int32_t* counter, CUstream stream)
+{
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    TLLM_CUDA_CHECK(cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(stream), &capture));
+    uint8_t const kind = capture == cudaStreamCaptureStatusActive ? kResolvedInCapture : kResolvedEagerly;
+    auto& resolvedBy = mFetchResolvedBy[static_cast<size_t>(counter - mCounters)];
+    if ((resolvedBy & kind) != 0)
+    {
+        // On the resolve's stream, behind the copies that read the previous resolve's list:
+        // the caller orders those before this resolve, which overwrites the list anyway.
+        cuCheck(cuMemsetD32Async(reinterpret_cast<CUdeviceptr>(counter), 0U, 1, stream));
+    }
+    resolvedBy = static_cast<uint8_t>(resolvedBy | kind);
 }
 
 void Batch::fetchResolvedPages(std::vector<BufferId> const& buffers, int32_t const* selected, int selectionWidth,

@@ -5016,6 +5016,163 @@ class TestSparseDataPath(unittest.TestCase):
                 cache.close()
             manager.shutdown()
 
+    @staticmethod
+    def _read_cell(ctypes, cudart, address: int, size: int) -> bytes:
+        got = bytearray(size)
+        sink = (ctypes.c_ubyte * size).from_buffer(got)
+        (err,) = cudart.cudaMemcpy(
+            ctypes.addressof(sink), address, size, cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost
+        )
+        assert int(err) == 0, err
+        return bytes(got)
+
+    @staticmethod
+    def _write_cell(ctypes, cudart, address: int, data: bytes) -> None:
+        source = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
+        (err,) = cudart.cudaMemcpy(
+            address,
+            ctypes.addressof(source),
+            len(data),
+            cudart.cudaMemcpyKind.cudaMemcpyHostToDevice,
+        )
+        assert int(err) == 0, err
+
+    @contextlib.contextmanager
+    def _painted_request(self, num_units: int, max_cached_units: int):
+        """One request in a one-row Batch, its ``num_units`` history pages painted apart.
+
+        Each fetch of a SELECTED-wide selection can miss as many units as the step's whole
+        miss list holds, which is one row of that width.
+        """
+        ctypes, cudart, torch = self._deps()
+        manager = self._manager(max_cached_units=max_cached_units)
+        cache = None
+        batch = None
+        try:
+            lg = manager.get_layer_group_id(0)
+            pool = int(manager.get_mem_pool_base_address(LayerId(0), "key"))
+            stride = manager.get_page_stride(LayerId(0), "key")
+            cache = manager.create_kv_cache()
+            with TemporaryCudaStream([]) as stream:
+                handle = cast(CudaStream, stream.handle)
+                batch = Batch(
+                    manager,
+                    handle,
+                    max_batch_size=1,
+                    max_blocks_per_seq=8,
+                    index_tables=manager.sparse_index_table_specs(),
+                )
+                self.assertTrue(cache.resume(handle))
+                batch.add_kv_cache(cache)
+                self.assertTrue(cache.resize(num_units * self.TPB, num_units * self.TPB))
+                pages = [int(x) for x in cache.get_base_page_indices(lg)]
+                patterns = [self._pattern(self.BUF, 7 + 4 * unit) for unit in range(num_units)]
+                for unit, pattern in enumerate(patterns):
+                    ctypes.memmove(pool + pages[unit] * stride, pattern, self.BUF)
+                arena = int(batch.get_sparse_cache_base_address(LayerId(0), "key"))
+
+                def cell(index: int) -> bytes:
+                    return self._read_cell(ctypes, cudart, arena + index * self.BUF, self.BUF)
+
+                def mark(index: int, data: bytes) -> None:
+                    self._write_cell(ctypes, cudart, arena + index * self.BUF, data)
+
+                yield torch, batch, handle, patterns, cell, mark
+                batch.flush_sparse_units([num_units * self.TPB])
+                batch.remove_kv_cache(cache)
+        finally:
+            if cache is not None:
+                cache.close()
+            manager.shutdown()
+
+    def test_a_layer_fetched_again_in_a_step_copies_only_its_own_misses(self):
+        """A layer that runs more than once in a step, as an MTP draft layer does.
+
+        Each fetch of it within one publish starts the selection's miss list over: its copy
+        writes only the units it missed, and it fills the list even after earlier fetches
+        claimed from it.
+        """
+        with self._painted_request(num_units=4, max_cached_units=4) as (
+            torch,
+            batch,
+            handle,
+            patterns,
+            cell,
+            mark,
+        ):
+            batch.publish()
+            out = torch.full((1, 1, self.SELECTED), 12345, dtype=torch.int32, device="cuda")
+
+            def fetch(*units: int) -> list[int]:
+                row = list(units) + [-1] * (self.SELECTED - len(units))
+                selected = torch.tensor([row], dtype=torch.int32, device="cuda")
+                batch.fetch_sparse_pages([BufferId(0, "key")], selected, out, handle)
+                torch.cuda.synchronize()
+                return [int(index) for index in out[0][0][: len(units)]]
+
+            (first,) = fetch(0)
+            # Only a copy that lists unit 0 again can overwrite its cell.
+            marker = self._pattern(self.BUF, 3)
+            mark(first, marker)
+            (second,) = fetch(1)
+            self.assertEqual(cell(second), patterns[1])
+            self.assertEqual(cell(first), marker, "the second fetch copied the first one's miss")
+            # Two misses fill the list, which the fetches before already claimed from.
+            third = fetch(2, 3)
+            self.assertEqual([cell(index) for index in third], patterns[2:])
+
+    def test_a_step_captured_fetching_a_layer_twice_replays_after_its_warmup(self):
+        """A captured graph that fetches one layer twice, as a captured MTP draft loop does.
+
+        Capture follows an eager warmup of the same fetches without a publish between them,
+        as CUDA graph capture does, and the replay follows a publish. Each fetch misses both
+        of its units, filling the miss list, so the second fits only if the capture recorded
+        a fresh list for it.
+        """
+        with self._painted_request(num_units=8, max_cached_units=8) as (
+            torch,
+            batch,
+            handle,
+            patterns,
+            cell,
+            _,
+        ):
+            key = [BufferId(0, "key")]
+            first = torch.tensor([[0, 1]], dtype=torch.int32, device="cuda")
+            second = torch.tensor([[2, 3]], dtype=torch.int32, device="cuda")
+            first_out = torch.full((1, 1, self.SELECTED), 12345, dtype=torch.int32, device="cuda")
+            second_out = torch.full_like(first_out, 12345)
+            capture_stream = torch.cuda.Stream()
+            batch.publish()
+            torch.cuda.synchronize()
+
+            def fetch_both() -> None:
+                current = CudaStream(torch.cuda.current_stream().cuda_stream)
+                batch.fetch_sparse_pages(key, first, first_out, current)
+                batch.fetch_sparse_pages(key, second, second_out, current)
+
+            with torch.cuda.stream(capture_stream):
+                fetch_both()
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=capture_stream):
+                fetch_both()
+            try:
+                first.copy_(torch.tensor([[4, 5]], dtype=torch.int32))
+                second.copy_(torch.tensor([[6, 7]], dtype=torch.int32))
+                torch.cuda.synchronize()
+                batch.wait_published()
+                batch.publish()
+                torch.cuda.synchronize()
+                graph.replay()
+                torch.cuda.synchronize()
+                fetched = [int(index) for index in first_out[0][0]] + [
+                    int(index) for index in second_out[0][0]
+                ]
+                self.assertEqual([cell(index) for index in fetched], patterns[4:])
+            finally:
+                del graph
+
     def test_leases_4_gib_apart_fetch_into_their_own_cells(self):
         """Two requests whose leases start 4 GiB apart in the cell arena.
 

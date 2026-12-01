@@ -544,6 +544,10 @@ public:
     //! stream gives that ordering; across streams it takes an event. A model gets it by
     //! running a group's layers together, as the SWA scratch already assumes of the
     //! currently executing layer.
+    //!
+    //! A selection may be resolved more than once in a step, as a draft layer that runs once
+    //! per draft token does. A repeat starts the selection's miss list over on `stream`, so
+    //! the same ordering covers it.
     void resolveSparseSelection(std::vector<BufferId> const& buffers, int32_t const* selected, int selectionWidth,
         std::optional<CUstream> stream = std::nullopt, int32_t const* unitMask = nullptr);
 
@@ -938,14 +942,19 @@ private:
     //!
     //! One list serves every selection of a step because each is consumed, by the copies of
     //! the layers resolving within it, before the next resolve overwrites it; the counters
-    //! are per selection because they are cleared once per publish rather than between
-    //! resolves, so a second resolve on a used counter would claim past the list.
+    //! are per selection because publish() clears them all at once rather than between
+    //! resolves. A selection resolved again in the same step clears its own first; see
+    //! _clearRepeatedFetchCount().
     [[nodiscard]] static SparseWorkList _sparseFetchWork(SparseStepScratch const& scratch, int32_t selectionSlot)
     {
         SparseWorkList work = scratch.fetchWork;
         work.total += selectionSlot;
         return work;
     }
+
+    //! Clear a fetch counter on `stream` when an earlier resolve of the same kind has raised
+    //! it since publish(), then record this resolve. See mFetchResolvedBy.
+    void _clearRepeatedFetchCount(int32_t* counter, CUstream stream);
 
     //! This life cycle's arena of GPU cells, from which a member takes its lease when it
     //! joins. Empty when the life cycle has no sparse fetch path configured.
@@ -1020,6 +1029,26 @@ private:
     //! them, so that allocation frees them.
     int32_t* mCounters = nullptr;
     size_t mCounterElements = 0;
+
+    //! The kinds of resolve recorded in mFetchResolvedBy.
+    static constexpr uint8_t kResolvedEagerly = 1;
+    static constexpr uint8_t kResolvedInCapture = 2;
+
+    //! Per counter in mCounters, the kinds of resolve that have raised it since publish()
+    //! cleared it: kResolvedEagerly, kResolvedInCapture, or both. Only fetch counters are
+    //! marked.
+    //!
+    //! A step resolves each selection once, except where a layer runs several times in it,
+    //! as an MTP draft layer does once per draft token. A resolve that follows one of its own
+    //! kind on the same selection clears the counter first, so its claims start the list
+    //! over rather than running past it, and its copy reads only its own misses. Every other
+    //! resolve relies on publish()'s clear and puts no memset ahead of its launch.
+    //!
+    //! Eager and captured resolves are kept apart because a captured graph is replayed only
+    //! after a publish. An eager warmup that ran the same layers before the capture leaves
+    //! counts that never reach a replay, so it must not make the capture's first resolve of
+    //! a selection record a clear; a second resolve within the capture must record one.
+    std::vector<uint8_t> mFetchResolvedBy;
 
     //! Per life cycle, fixed at construction. Only scratch-slot substitution can make one
     //! layer's indices differ from another's in the same life cycle, so a life cycle that

@@ -931,12 +931,12 @@ what they count; hits are their difference and are never stored.
 
 **Each row adds its own contribution, rather than anything reading a total afterwards.**
 This is the part that is easy to get wrong. The step's counters — `work.total` and anything
-beside it — are cleared once per `publish()`, not once per fetch, which is what lets one
+beside it — are cleared at `publish()`, not before every fetch, which is what lets one
 clear cover every layer without a non-kernel node between each resolve and the work before
 it. A consumer downstream that read those counters and folded them into a cumulative pair
-would therefore be correct only if every layer were fetched exactly once per publish. That
-is what a step does, but the interface permits more, and a second fetch of a layer would
-silently re-add the first one's totals. Accumulating per CTA from the values the row holds
+would therefore be correct only if every layer were fetched exactly once per publish. An MTP
+draft layer is fetched once per draft token, and a second fetch of a layer would silently
+re-add the first one's totals. Accumulating per CTA from the values the row holds
 in registers has no such precondition, costs two atomics per row, and needs no ordering
 against anything.
 
@@ -1316,8 +1316,16 @@ because a layer's copy has consumed it before the next layer's resolve overwrite
 the counter has to read zero when a resolve starts. Per-layer lists would have cost the
 layer count times the list, which is megabytes, against a counter's four bytes.
 
-A step that somehow skipped `publish()` would have its second resolve add on top of the
-first's count, and the claim's bound check would fail rather than quietly overrun the list.
+The exception is a layer that runs more than once in a step: an MTP draft layer resolves its
+selection once per draft token. `resolveSparseSelection()` therefore records, per counter,
+whether an eager resolve or a resolve under graph capture has raised it since `publish()`. A
+resolve that follows one of its own kind clears the counter first, which costs that repeat
+a memset and leaves every other resolve on the step's single clear. Without the clear, the
+repeat would claim past the end of the list once the earlier resolves filled it, and its copy
+would rewrite every cell they had listed. The two kinds are tracked apart because a graph is
+replayed only after a `publish()`: an eager warmup run before a capture leaves counts that no
+replay sees, so the capture's first resolve of a selection must not record a clear, while a
+second resolve within the capture must.
 
 Global **writes** stay below the wait in all three, even where the datum looks private. A
 block that has not yet waited may still be running beside a grid that could read what it
