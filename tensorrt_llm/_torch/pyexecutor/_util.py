@@ -1977,8 +1977,9 @@ class KvCacheCreator:
         if explicit:
             if _active_encoder_layout(model) is None:
                 return None
-        elif self._llm_args.disable_mm_encoder or getattr(
-                model, "mm_encoder", model) is None:
+        elif not getattr(getattr(model, "model_config",
+                                 None), "has_local_mm_encoder",
+                         not self._llm_args.disable_mm_encoder):
             return None
 
         input_processor = self._model_engine.input_processor

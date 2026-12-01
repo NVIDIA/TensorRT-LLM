@@ -1561,7 +1561,7 @@ def test_text_only_model_fails_only_the_media_request(
     model = cls.__new__(cls)
     torch.nn.Module.__init__(model)
     model.spec_config = None
-    model.model_config = types.SimpleNamespace(modeling_v2_target=cls)
+    model.model_config = ModelConfig(modeling_v2_target=cls, disable_mm_encoder=True)
     media, text = [_make_admission_request(i) for i in range(2)]
     media.is_generation_only_request = generation_only
     media.py_multimodal_data = payload
@@ -1586,7 +1586,7 @@ def test_text_only_model_fails_only_the_media_request(
         "kimi_k31.kimi_k31_pro_nvfp4__sm_107__helix8.modeling:ModelingV2KimiK31ProNvfp4Sm107Helix8",
         "kimi_k31.kimi_k31_pro_nvfp4__sm_107__dep16.modeling:ModelingV2KimiK31ProNvfp4Sm107Dep16",
         "qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default.modeling:"
-        "ModelingV2Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGeneration",
+        "Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGenerationV2",
     ],
     ids=["helix8", "dep16", "qwen-disabled"],
 )
@@ -1603,7 +1603,7 @@ def test_generation_only_image_request_activated_without_local_tower(target, mon
     else:
         model = cls.__new__(cls)
         torch.nn.Module.__init__(model)
-        model.model_config = types.SimpleNamespace(modeling_v2_target=cls)
+        model.model_config = ModelConfig(modeling_v2_target=cls, disable_mm_encoder=True)
         model.model = types.SimpleNamespace(_vision=None)
 
     generation, context = [_make_admission_request(i) for i in range(2)]

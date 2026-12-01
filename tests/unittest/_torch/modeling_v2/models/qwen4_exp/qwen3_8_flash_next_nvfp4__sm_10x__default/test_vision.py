@@ -37,7 +37,7 @@ from _multimodal import decoder_prompt_embeddings  # noqa: E402
 
 pytestmark = pytest.mark.cpu_only
 
-Model = M.ModelingV2Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGeneration
+Model = M.Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGenerationV2
 
 # Qwen3.8-Flash-Next's vision config.
 _VISION = dict(
@@ -158,11 +158,11 @@ def _random_grid(gen):
 
 def test_frames_are_grouped_whole_and_in_order():
     # 16-row frames, 32 rows to a call: one item's frames split across calls.
-    assert V._frame_calls([(5, 4, 4)], 32) == [[(2, 4, 4)], [(2, 4, 4)], [(1, 4, 4)]]
+    assert V.frame_calls([(5, 4, 4)], 32) == [[(2, 4, 4)], [(2, 4, 4)], [(1, 4, 4)]]
     # An item's frame boundaries stay the same regardless of its neighbors.
     grid = [(1, 8, 4), (3, 4, 4), (1, 2, 2)]
-    assert V._frame_calls(grid, 48) == [[item] for item in grid]
-    assert V._frame_calls(grid, 1 << 20) == [grid]
+    assert V.frame_calls(grid, 48) == [[item] for item in grid]
+    assert V.frame_calls(grid, 1 << 20) == [grid]
 
 
 def test_a_call_is_filled_to_the_ceiling_and_never_past_it():
@@ -170,12 +170,12 @@ def test_a_call_is_filled_to_the_ceiling_and_never_past_it():
     for _ in range(200):
         grid = _random_grid(gen)
         cap = int(torch.randint(64, 300, (1,), generator=gen))
-        calls = V._frame_calls(grid, cap)
+        calls = V.frame_calls(grid, cap)
         assert [f for call in calls for f in _frames(call)] == _frames(grid)
         sizes = [sum(t * h * w for t, h, w in call) for call in calls]
         assert all(0 < size <= cap for size in sizes)
         independent = [
-            tile for item in grid for call in V._frame_calls([item], cap) for tile in call
+            tile for item in grid for call in V.frame_calls([item], cap) for tile in call
         ]
         assert [tile for call in calls for tile in call] == independent
         # The next call's first complete tile would not have fit.
@@ -185,9 +185,9 @@ def test_a_call_is_filled_to_the_ceiling_and_never_past_it():
 
 
 def test_one_frame_past_the_ceiling_is_refused_and_one_at_it_is_not():
-    assert V._frame_calls([(2, 8, 8)], 64) == [[(1, 8, 8)], [(1, 8, 8)]]
+    assert V.frame_calls([(2, 8, 8)], 64) == [[(1, 8, 8)], [(1, 8, 8)]]
     with pytest.raises(AssertionError, match="one frame is 8x10 = 80 patch rows"):
-        V._frame_calls([(1, 4, 4), (3, 8, 10)], 64)
+        V.frame_calls([(1, 4, 4), (3, 8, 10)], 64)
 
 
 def test_the_tower_call_ceiling_is_the_vision_entries_largest_cell():
@@ -227,7 +227,7 @@ def test_the_tower_concatenates_embeddings_from_whole_frames_in_order(monkeypatc
     out = tower(_pixels(grid), torch.tensor(grid))
     patches = sum(t * h * w for t, h, w in grid)
     assert out[:, 0].tolist() == [float(4 * j) for j in range(patches // 4)]
-    assert [call[1] for call in tower.calls] == V._frame_calls(grid, 48)
+    assert [call[1] for call in tower.calls] == V.frame_calls(grid, 48)
     start = 0
     for pixel_values, call in tower.calls:
         rows = sum(t * h * w for t, h, w in call)

@@ -44,7 +44,7 @@ _DUMMY_MODEL = "/tmp/dummy_model"
 _ARCH = "Qwen4ExpForConditionalGeneration"
 _TARGET = (
     "models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default.modeling."
-    "ModelingV2Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGeneration"
+    "Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGenerationV2"
 )
 
 # The four-rank layouts, as the LLM API's parallel arguments build them. tp4 leaves the

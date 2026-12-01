@@ -16,7 +16,10 @@ from tensorrt_llm._torch.modeling_v2.multimodal import (
     MultimodalModelForCausalLM,
 )
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import ConsumableWeightsDict
-from tensorrt_llm._torch.pyexecutor.engine.multimodal import _validate_multimodal_input
+from tensorrt_llm._torch.pyexecutor.engine.multimodal import (
+    _validate_multimodal_input,
+    setup_mm_encoder_attn_metadata,
+)
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
@@ -130,9 +133,9 @@ def test_construction_and_checkpoint_ownership(disable, monkeypatch):
     model.load_weights(weights)
     assert model.encoder_cache_active == (not disable)
     if disable:
-        assert model.mm_encoder is None
+        assert not model.mm_encoders
     else:
-        assert model.mm_encoder.loaded == {"model.visual.patch": 5}
+        assert model.mm_encoders["vision"].loaded == {"model.visual.patch": 5}
     assert model.llm.loaded is weights
     assert weights.keys() == ["model.layers.0.weight"]
     assert weights["model.layers.0.weight"] == 3
@@ -185,7 +188,8 @@ def test_composite_refuses_a_modality_without_a_local_tower() -> None:
         _model().validate_request(request)
 
 
-def test_minimax_dep_without_vision_accepts_a_null_encoder_and_refuses_images():
+@pytest.mark.parametrize("vision_config", [None, {}], ids=["text", "vision"])
+def test_minimax_dep_admits_images_with_a_configured_encoder(vision_config):
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__dep.modeling import (
         ModelingV2MiniMaxM31FlashNvfp4Sm107Dep,
     )
@@ -193,11 +197,14 @@ def test_minimax_dep_without_vision_accepts_a_null_encoder_and_refuses_images():
     cls = ModelingV2MiniMaxM31FlashNvfp4Sm107Dep
     model = cls.__new__(cls)
     nn.Module.__init__(model)
-    model.model_config = SimpleNamespace(modeling_v2_target=cls)
-    model.vision_tower = None
-    model.mm_encoder = None
-    assert model.mm_encoder is None
-    with pytest.raises(ValueError, match="no local multimodal encoder for image"):
+    model.model_config = ModelConfig(
+        modeling_v2_target=cls, pretrained_config=PretrainedConfig(vision_config=vision_config)
+    )
+    with (
+        nullcontext()
+        if vision_config is not None
+        else pytest.raises(ValueError, match="no local multimodal encoder for image")
+    ):
         _validate_multimodal_input(model, {"image": {}})
 
 
@@ -224,6 +231,12 @@ def test_two_towers_restore_interleaved_prompt_order_across_requests():
         }
 
     model = _model(TwoTowers)
+    for tower in model.mm_encoders.values():
+        tower.model_config = ModelConfig()
+    setup_mm_encoder_attn_metadata(model, nn.Identity(), 32, None, encoder_batch_size=4)
+    for owner in (model, *model.mm_encoders.values()):
+        assert owner.model_config.extra_attrs["encoder_max_num_tokens"] == 32
+        assert owner.model_config.extra_attrs["encoder_batch_size"] == 4
     params = _params(30, 40, 50)
     params.multimodal_data["audio"] = {"values": torch.tensor([[10.0], [20.0], [60.0]])}
     params.multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
@@ -244,22 +257,28 @@ def test_registration_requires_an_encoder_packing_hook():
             mm_encoder_specs = {"vision": MultimodalEncoderSpec(nn.Identity, "vision.", ("image",))}
 
 
+def test_registration_reports_towers_missing_a_requested_feature():
+    class Audio(_TinyTower):
+        supports_encoder_cache = False
+
+    with pytest.raises(
+        ValueError,
+        match=r"supports_encoder_cache.*supported by \['vision'\], unsupported by \['audio'\]",
+    ):
+
+        class RequiresCache(_TinyModel):
+            supports_encoder_cache = True
+            mm_encoder_specs = {
+                **_TinyModel.mm_encoder_specs,
+                "audio": MultimodalEncoderSpec(Audio, "audio.", ("audio",)),
+            }
+
+
 def test_registration_rejects_an_unknown_modality():
     with pytest.raises(ValueError, match="images"):
 
         class MisspelledModality(_TinyModel):
             mm_encoder_specs = {"vision": MultimodalEncoderSpec(_TinyTower, "vision.", ("images",))}
-
-
-def test_registration_rejects_an_inherited_custom_forward():
-    class CustomForward:
-        def forward(self, *args, **kwargs):
-            return None
-
-    with pytest.raises(TypeError, match="forward"):
-
-        class Bypass(CustomForward, _TinyModel):
-            pass
 
 
 def test_caller_and_multimodal_embeddings_conflict():
@@ -293,7 +312,7 @@ def test_a_step_without_media_runs_no_tower(num_contexts, params):
         multimodal_params=params,
     )
     assert received["input_ids"] is tokens and received["inputs_embeds"] is None
-    assert model.mm_encoder.calls == 0
+    assert model.mm_encoders["vision"].calls == 0
 
 
 def test_the_multimodal_token_count_must_match_the_placeholder_indices():

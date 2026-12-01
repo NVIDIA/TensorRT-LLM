@@ -34,10 +34,10 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__
 
 from .._vision import (
     VISION_CALL_MAX_PATCHES,
-    _frame_attention_args,
-    _frame_calls,
-    _validate_request,
-    _VisionInputs,
+    VisionInputs,
+    frame_attention_args,
+    frame_calls,
+    validate_request,
 )
 from . import weights as _weights
 
@@ -242,7 +242,7 @@ def _rope_tables(
     return angles.cos().contiguous(), angles.sin().contiguous()
 
 
-class VisionTower(nn.Module, _VisionInputs):
+class VisionTower(nn.Module, VisionInputs):
     """A batch of images and videos through the 27-block ViT and its patch merger.
 
     Not a target: the vision-language model's encoder, run only for a context request carrying
@@ -309,7 +309,7 @@ class VisionTower(nn.Module, _VisionInputs):
             self._run(torch.zeros(rows, self.pixel_width, dtype=self.dtype, device=device), grid)
 
     def validate_request(self, request) -> None:
-        _validate_request(self, request, VISION_CALL_MAX_PATCHES)
+        validate_request(self, request, VISION_CALL_MAX_PATCHES)
 
     def forward(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
         """`pixel_values` is `[sum(t*h*w), in_channels*kt*kh*kw]`, one flat patch per row,
@@ -344,7 +344,7 @@ class VisionTower(nn.Module, _VisionInputs):
 
         outputs = []
         start = 0
-        for call in _frame_calls(grid, VISION_CALL_MAX_PATCHES):
+        for call in frame_calls(grid, VISION_CALL_MAX_PATCHES):
             rows = sum(t * h * w for t, h, w in call)
             outputs.append(self._run(pixel_values[start : start + rows], call))
             start += rows
@@ -358,7 +358,7 @@ class VisionTower(nn.Module, _VisionInputs):
 
         # ---- the frame segmentation, host-side ------------------------------
         num_patches = pixel_values.shape[0]
-        attention_args = _frame_attention_args(grid, dev)
+        attention_args = frame_attention_args(grid, dev)
         stream = torch.cuda.current_stream(dev)
         if stream not in self._workspaces:
             self._workspaces[stream] = torch.empty(0, dtype=torch.int8, device=dev)

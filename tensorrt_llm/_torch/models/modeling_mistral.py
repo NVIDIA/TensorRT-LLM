@@ -1024,10 +1024,6 @@ class Mistral3VLM(MultimodalModelMixin, PreTrainedModel):
     supports_mm_encoder_item_scheduling = True
     supports_mm_encoder_data_parallel = True
 
-    @property
-    def mm_encoder(self) -> nn.Module | None:
-        return self._vision_tower
-
     def __init__(
         self,
         model_config: ModelConfig[Mistral3Config],

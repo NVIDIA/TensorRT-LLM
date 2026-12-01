@@ -91,6 +91,7 @@ class _VisionTower(nn.Module):
 def _model(skip_mm_encoder: bool, mm_encoder=None) -> SimpleNamespace:
     return SimpleNamespace(
         _skip_mm_encoder=skip_mm_encoder,
+        model_config=SimpleNamespace(has_local_mm_encoder=not skip_mm_encoder),
         mm_encoder=mm_encoder,
         llm=SimpleNamespace(name="text model"),
     )
