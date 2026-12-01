@@ -182,7 +182,7 @@ finally:
 
 with temporary_sys_path(_TEST_DIR):
     from fake_engine import FakeEngine, Role, Step
-    from kernels import HostGate, enable_kernel_delay
+    from kv_test_kernels import HostGate, enable_kernel_delay
 
 
 # A Batch that is only inspected, never published, still has to name a stream. The null
