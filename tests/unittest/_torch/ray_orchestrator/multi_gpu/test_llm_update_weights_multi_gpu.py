@@ -28,6 +28,7 @@ from tensorrt_llm.llmapi import (
     SamplingParams,
     TorchCompileConfig,
 )
+from tensorrt_llm.llmapi.rlhf_utils import WorkerExtension
 
 # Ray-backed LLM teardown only fires from RayExecutor.shutdown(), which runs
 # after pytest-threadleak's per-test snapshot — see the matching docstring in
@@ -53,6 +54,41 @@ def release_shared_cuda_memory():
     torch.cuda.empty_cache()
 
 
+class PiecewiseReplayProbeExtension(WorkerExtension):
+    """A ``WorkerExtension`` that counts how often a piecewise CUDA graph is replayed."""
+
+    def install_piecewise_replay_probe(self) -> None:
+        counts: dict[int, int] = {}
+        replay = torch.cuda.CUDAGraph.replay
+
+        def counting_replay(graph, *args, **kwargs):
+            counts[id(graph)] = counts.get(id(graph), 0) + 1
+            return replay(graph, *args, **kwargs)
+
+        torch.cuda.CUDAGraph.replay = counting_replay
+        self._replay_counts = counts
+
+    def reset_piecewise_replays(self) -> None:
+        self._replay_counts.clear()
+
+    def piecewise_replays(self) -> int:
+        """Replays of the piecewise graphs only, not of the decode CUDA graphs."""
+        backend = self.engine.model_engine._torch_compile_backend
+        piecewise = {
+            id(entry.cuda_graph)
+            for runner in backend._piecewise_runners
+            for entry in runner.entries.values()
+            if entry.cuda_graph is not None
+        }
+        return sum(n for graph, n in self._replay_counts.items() if graph in piecewise)
+
+
+_PIECEWISE_REPLAY_PROBE_EXTENSION = (
+    "_torch.ray_orchestrator.multi_gpu.test_llm_update_weights_multi_gpu."
+    "PiecewiseReplayProbeExtension"
+)
+
+
 def _decoder_weight_group(name: str) -> str:
     """Group the same parameter across repeated decoder layers."""
     return re.sub(r"^model\.layers\.\d+\.", "", name)
@@ -74,6 +110,7 @@ def _run_multi_gpu_update_weights(
     generate_fn: Callable = run_generate,
     threshold: float = 0.9,
     check_prefix_cache_reset: bool = False,
+    check_piecewise_replay: bool = False,
 ) -> None:
     """Run the shared warm/update/finalize/reference-comparison workflow.
 
@@ -84,6 +121,9 @@ def _run_multi_gpu_update_weights(
     With ``check_prefix_cache_reset`` the prompts must span a whole KV block and ``warm_before_update``
     must be set. The warm-up prompts are sent twice, the second time to prove that the engine reuses
     them, and after each refit a lone request must find nothing to reuse.
+
+    With ``check_piecewise_replay`` the engine runs ``PiecewiseReplayProbeExtension``, and every rank
+    must replay a piecewise CUDA graph while serving the requests that follow each refit.
     """
     if prompts_texts is None:
         prompts_texts = [
@@ -99,7 +139,11 @@ def _run_multi_gpu_update_weights(
 
     with LLM(
         model=model_dir,
-        ray_worker_extension_cls="tensorrt_llm.llmapi.rlhf_utils.WorkerExtension",
+        ray_worker_extension_cls=(
+            _PIECEWISE_REPLAY_PROBE_EXTENSION
+            if check_piecewise_replay
+            else "tensorrt_llm.llmapi.rlhf_utils.WorkerExtension"
+        ),
         tensor_parallel_size=len(device_ids),
         load_format="dummy",
         pipeline_parallel_size=1,
@@ -110,6 +154,8 @@ def _run_multi_gpu_update_weights(
             if check_prefix_cache_reset:
                 reused = [out.cached_tokens for out in llm.generate(prompts, sampling_params)]
                 assert all(reused), f"the warm-up prompts are not reused: {reused}"
+        if check_piecewise_replay:
+            llm._collective_rpc("install_piecewise_replay_probe")
 
         for update_in_buckets in (True, False) if full_after_partial else (partial,):
             if update_in_buckets:
@@ -127,6 +173,8 @@ def _run_multi_gpu_update_weights(
                 llm._collective_rpc("update_weights", (ipc_handles,))
 
             llm._collective_rpc("update_weights", (None,))
+            if check_piecewise_replay:
+                llm._collective_rpc("reset_piecewise_replays")
             if check_prefix_cache_reset:
                 # One request: prompts that share a prefix reuse each other's fresh blocks.
                 (out,) = llm.generate(prompts[:1], sampling_params)
@@ -135,6 +183,11 @@ def _run_multi_gpu_update_weights(
                 )
             llm_logits, ref_logits = generate_fn(llm, hf_model, prompts, sampling_params)
             compare_logits(llm_logits, ref_logits, threshold=threshold)
+            if check_piecewise_replay:
+                replays = llm._collective_rpc("piecewise_replays")
+                assert all(n > 0 for n in replays), (
+                    f"no piecewise graph replayed after a refit: {replays}"
+                )
 
 
 _QWEN35_35B_REDUCED_LAYERS = 4
@@ -499,6 +552,7 @@ def _run_qwen35_mxfp8_update(
         ],
         warm_before_update=True,
         check_prefix_cache_reset=True,
+        check_piecewise_replay=True,
         generate_fn=_run_generate_qwen35_35b,
         # The engine also quantizes activations to MXFP8; the BF16 reference does not.
         threshold=0.85,
@@ -513,7 +567,8 @@ def test_llm_update_weights_qwen35_35b_mxfp8_pcg():
 
     The routed experts are quantized to MXFP8 and the rest stays BF16. The incremental refit splits
     the GDN and MoE fusion groups across RPCs. The engine runs with torch.compile and piecewise CUDA
-    graphs, so the prefill graphs captured with the dummy weights are replayed after each refit.
+    graphs, so the prefill graphs captured with the dummy weights are replayed after each refit; the
+    test checks on every rank that they are.
     Prefix-cache reuse is on: the warm-up generate runs on dummy weights, and no request after a
     refit may reuse the KV blocks it cached.
     """
