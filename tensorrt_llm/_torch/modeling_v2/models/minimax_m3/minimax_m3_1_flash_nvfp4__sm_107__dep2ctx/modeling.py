@@ -978,8 +978,12 @@ def _router_input_fp32(hidden_states: torch.Tensor) -> torch.Tensor:
 # for bit the path before this item.
 # The weight is split into _router_bf16_split.DEFAULT_TERMS (2) terms. The router GEMM costs one more launch than
 # F.linear and a 32 MiB cuBLAS workspace per stream (trtllm::cublas_mm, eager + capture).
-# MV2-EXCEPTION(modelcore): the target router's FP32 weight as a 2-term BF16 split on the BF16 norm instead of the
-# TF32 router on the FP32 copy (not bitwise); kept as an off-switch by the kill-switch review.
+# TRTLLM_M31_DISABLE_DEP2CTX_ROUTER_BF16S
+# Why: the target router runs as a 2-term BF16 split of its FP32 weight on the BF16 norm instead of the TF32
+# router on the FP32 copy: closer to the FP32 product, not bitwise the TF32 router.
+# Default: on.
+# Turn off when: you need the TF32 router bit for bit, or the extra 3.1 / 4.7 MB of router weight per MoE layer
+# does not fit.
 _ROUTER_BF16S = not m31_disabled("DEP2CTX_ROUTER_BF16S")
 _ROUTER_BF16S_TERMS = _router_bf16_split.DEFAULT_TERMS
 _ROUTER_BF16S_LOGGED: set = set()

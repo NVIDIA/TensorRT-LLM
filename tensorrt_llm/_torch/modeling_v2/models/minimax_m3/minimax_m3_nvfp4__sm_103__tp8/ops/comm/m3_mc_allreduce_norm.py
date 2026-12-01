@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): same code in minimax_m3_nvfp4__sm_103__tp4/ops/comm/m3_mc_allreduce_norm.py,
+# minimax_m3_nvfp4__sm_103__tp8/ops/comm/m3_mc_allreduce_norm.py; not moved to the family because the family path
+# ops/comm/m3_mc_allreduce_norm.py holds a different variant (an extra drafter argument, a different rounding point).
 """Multicast all-reduce + residual + RMSNorm (+ MXFP8 copy) of the decode layer boundary, 8 ranks."""
 
 from __future__ import annotations

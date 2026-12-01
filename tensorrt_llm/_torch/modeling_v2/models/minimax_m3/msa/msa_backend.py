@@ -32,7 +32,6 @@ load this module, so trtllm's import chain does not come back here.
 from __future__ import annotations
 
 import functools
-import os
 import sys
 from dataclasses import dataclass
 from typing import Callable, NamedTuple, Optional, Tuple
@@ -67,6 +66,7 @@ from tensorrt_llm.bindings import DataType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
+from ..m31_switches import m31_disabled
 from .kernels.msa_utils import (
     MSA_REQUIRED_HEAD_DIM,
     MSA_REQUIRED_TOPK,
@@ -86,7 +86,7 @@ from .msa_prefill import M31MsaPrefillFmha
 
 # NVFP4_STEP_CACHE (NVFP4 index-K): run_indexer builds the NVFP4 compact page tables once per step, not per
 # layer.
-_NVFP4_STEP_CACHE_OFF = os.environ.get("TRTLLM_M31_DISABLE_NVFP4_STEP_CACHE", "0") == "1"
+_NVFP4_STEP_CACHE_OFF = m31_disabled("NVFP4_STEP_CACHE")
 # MIX_NVFP4_READER (not bitwise): on a mixed step with an NVFP4 index-K cache the generation rows
 # are scored from the NVFP4 pages by the Q8KV4 decode reader (the one every pure-decode step uses: exact FP16
 # dequant) instead of the FP8 scorer on the step's gathered E4M3 copy, so only the context rows' pages are gathered

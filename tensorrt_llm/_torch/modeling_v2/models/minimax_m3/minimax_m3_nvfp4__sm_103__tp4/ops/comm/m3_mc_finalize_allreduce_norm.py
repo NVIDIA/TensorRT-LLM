@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): same code in minimax_m3_nvfp4__sm_103__tp4/ops/comm/m3_mc_finalize_allreduce_norm.py,
+# minimax_m3_nvfp4__sm_103__tp8/ops/comm/m3_mc_finalize_allreduce_norm.py; not moved to the family because it imports
+# the sibling m3_mc_allreduce_norm, which is not moved (see that file).
 """MoE finalize + multicast all-reduce + residual + RMSNorm (+ MXFP8 copy) of the decode MoE boundary, 4 ranks."""
 
 from __future__ import annotations

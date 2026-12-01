@@ -231,6 +231,7 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 from ..kernels.gemm import m3_target_head_sm107 as m3_target_head_kernel
 from ..ops.attention.m3_dense_qk_norm_rope_fp8 import m3_dense_qk_norm_rope_fp8
 from ..ops.gemm.m3_mxfp8_pinned_quantize import m3_mxfp8_pinned_quantize
+from ..ops.spec.m3_step_prologue import m3_step_prologue
 from . import weights as _weights
 from .ops import m3_attn_lc, m3_fold_tail, m3_mc_allreduce, m3_prequant, m3_report, m3_spec_tail
 from .ops import m3_draft_lowm as _draft_lowm_kernel
@@ -280,7 +281,6 @@ from .ops.spec.m3_draft_step import m3_draft_step
 from .ops.spec.m3_force_vec_req import m3_force_vec_req
 from .ops.spec.m3_shard_accept import m3_shard_accept
 from .ops.spec.m3_spec_offsets import m3_spec_offsets
-from .ops.spec.m3_step_prologue import m3_step_prologue
 from .ops.triton_sparse_decode import MERGE_MXFP8, MERGE_MXFP8_MIN_TOKENS
 
 _SM = (10, 7)  # capacity: fixed: the device capability, not a size

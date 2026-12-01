@@ -1,5 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): same code in minimax_m3_1_flash_nvfp4__sm_107__tp2/kernels/m3_tokmap_guard.py,
+# minimax_m3_1_flash_nvfp4__sm_107__tp4/kernels/m3_tokmap_guard.py,
+# minimax_m3_1_flash_nvfp4__sm_107__tp8/kernels/m3_tokmap_guard.py; not moved to the family because it holds this
+# ModelCore's token-map state at module level (_original, _maps, _offsets, _max_rows, _on_taken, _on_missed).
 """The token map of ``thop.trtllm_gen_generation_preprocess`` for one request with several tokens.
 
 For multi-token generation the op's QKV preprocessing places every row by the workspace token map (``tokensInfo``,

@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): same code in minimax_m3_1_flash_nvfp4__sm_107__tp2/kernels/m3_fullctx_decode.py,
+# minimax_m3_1_flash_nvfp4__sm_107__tp4/kernels/m3_fullctx_decode.py; not moved to the family because it holds a
+# per-ModelCore plan cache at module level (_plans).
 """MiniMax-M3 full-context FP8 decode attention on Rubin: ``fullctx_decode``.
 
 The dense layers (0-2) attend every token of their FP8 E4M3 (unscaled) paged KV cache. On SM 10.7 the stock call

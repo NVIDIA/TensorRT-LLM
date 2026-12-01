@@ -961,8 +961,12 @@ DENSE_PUSH = RowRange(
 # ROUTER_TF32_48_ROWS (switch TRTLLM_M31_DISABLE_ROUTER_TF32_48_ROWS): up to the op's certified 48 rows (3 or 4
 # requests at draft length 7: 24 / 32 rows, and 33..48 rows where a step runs at them), instead of the TF32 split-K
 # cuBLAS router the fp32 path runs under TORCH_ALLOW_TF32_CUBLAS_OVERRIDE.
-# MV2-EXCEPTION(modelcore): the target router of 17..48-row steps runs on TF32 tensor cores instead of fp32 (a
-# precision change of the target); kept as an off-switch by the kill-switch review.
+# TRTLLM_M31_DISABLE_ROUTER_TF32_48_ROWS
+# Why: the target router of 17..48-row steps runs on TF32 tensor cores instead of fp32 (not bitwise), saving
+# about 0.1 ms per step at 24 / 32 rows.
+# Default: on.
+# Turn off when: you need the fp32 router bit for bit at 17..48 rows, e.g. to triage an accuracy or
+# acceptance-length difference at those rows.
 ROUTER48 = not m31_disabled("ROUTER_TF32_48_ROWS")
 ROUTER_TC_GEN_MIN_ROWS = 9  # capacity: fixed: past the MoE engine's 8 rows
 ROUTER_TC_GEN_MAX_ROWS = 48 if ROUTER48 else 16  # capacity: fixed: the op's certified rows

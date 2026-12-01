@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): same code in minimax_m3_1_flash_nvfp4__sm_107__tp8/ops/spec/m3_step_prologue.py,
+# minimax_m3_nvfp4__sm_107__tp8/ops/spec/m3_step_prologue.py; not moved to the family because the family path
+# ops/spec/m3_step_prologue.py holds the TP4 variant; these call the TP8 kernel.
 """The decode graph's step-input prologue in one launch (this target's ``RuntimeHooks.pack_prologue_op``)."""
 
 from __future__ import annotations

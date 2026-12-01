@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): same code in minimax_m3_nvfp4__sm_103__tp4/ops/m3_mc_allreduce.py,
+# minimax_m3_nvfp4__sm_103__tp8/ops/m3_mc_allreduce.py; not moved to the family because it imports this ModelCore's
+# ops/comm all-reduce-norm ops (not moved) and holds per-ModelCore module state (_WORKSPACE, _AGREE_COMMS).
 """Low-latency TP all-reduce + residual + RMSNorm for decode (M <= 8 tokens) over a multicast mapping.
 
     partial = bf16(x + x2)                           (optional second input, e.g. shared + routed experts)

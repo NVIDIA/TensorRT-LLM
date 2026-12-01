@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): same code in minimax_m3_1_flash_nvfp4__sm_107__tp2/kernels/m3_draft_step.py,
+# minimax_m3_1_flash_nvfp4__sm_107__tp4/kernels/m3_draft_step.py; not moved to the family because it imports the
+# sibling m3_report, which differs between these ModelCores, and holds module state (_WS, _NUM_SMS).
 """Fused greedy Eagle3 draft pass for the MiniMax-M3 drafter's vocab-sharded BF16 head (TP decode, <= 8 requests).
 
 One kernel replaces a draft pass's head and the draft loop's per-pass bookkeeping, at the in-tree precision:

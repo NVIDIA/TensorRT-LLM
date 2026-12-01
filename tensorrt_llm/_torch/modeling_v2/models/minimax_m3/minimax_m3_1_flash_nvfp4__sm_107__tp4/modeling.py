@@ -617,9 +617,12 @@ QKV_FRONT_SPLIT = 8  # capacity: fixed: the split bitwise to m3_mx_gemv's (8, 8)
 # and 48 shared CTAs are NOT taken (they change summation orders; see tp4_moe_engine). Built at prebuild and agreed
 # across the TP group, else m3_moe. B2LAG (FC2 six groups behind FC1 on the 8-deep fc1_done ring, two FC2 B buffers;
 # scheduling only) and the early trigger are on.
-# MV2-EXCEPTION(modelcore): TRTLLM_M31_DISABLE_TP4_WHOLECHAIN=1 turns off the whole TP4 whole-chain port (this
-# reference MoE engine and the TP4WC_HOIST block below, which carries not-bitwise numerics: per-token NVFP4 FC1
-# activation scale, folded router weights), back to m3_moe; kept as an off-switch by the kill-switch review.
+# TRTLLM_M31_DISABLE_TP4_WHOLECHAIN
+# Why: the TP4 whole-chain port (the reference MoE engine and the TP4WC_HOIST block below) is the faster c1 K7
+# decode; the hoist is not bitwise (per-token NVFP4 FC1 activation scale, folded router weights).
+# Default: on.
+# Turn off when: the whole-chain MoE engine or the hoist fails, traps or hangs on a deployment, or you need the
+# m3_moe path for comparison.
 TP4_WHOLECHAIN = not m31_disabled("TP4_WHOLECHAIN")
 TP4_MOE_ENGINE = TP4_WHOLECHAIN
 TP4_MOE_ENGINE_PATH = "m31_tp4_moe_engine"
@@ -637,9 +640,12 @@ TP4_MOE_ENGINE_ROWS = frozenset({8})  # capacity: fixed: the served c1 K7 decode
 # poll deadline (the reference block's 2 s globaltimer trap) is TP4WC_HOIST_HANG_CAP_NS (2^30 x 200 ns, about
 # 215 s: under the executor HangDetector's 300 s, so a rank stuck in the post traps with the hoist's own report before
 # the HangDetector kills the job without naming the kernel).
-# MV2-EXCEPTION(modelcore): TRTLLM_M31_DISABLE_TP4WC_HOIST=1 (or TP4_WHOLECHAIN above) restores the TP4_MOE_ENGINE /
-# m3_moe path (static 1.0 FC1 activation scale, unfolded router weights) in place of the AL-gated, not-bitwise hoisted
-# MoE-boundary block; kept as an off-switch by the kill-switch review.
+# TRTLLM_M31_DISABLE_TP4WC_HOIST
+# Why: the hoisted MoE-boundary block saves 8.19 us per MoE layer at the served 8-row decode; AL-gated, not bitwise
+# (per-token FC1 activation scale, folded router weights). Off (or TP4_WHOLECHAIN off) restores the
+# TP4_MOE_ENGINE / m3_moe path.
+# Default: on.
+# Turn off when: acceptance length or accuracy at the 8-row decode looks off, or the post traps on its hang cap.
 TP4WC_HOIST = TP4_WHOLECHAIN and not m31_disabled("TP4WC_HOIST")
 TP4WC_HOIST_PATH = "m31_tp4wc_hoist"
 TP4WC_HOIST_ROWS = 8  # capacity: fixed: the reference block's built rows (bucket 8)

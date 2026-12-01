@@ -1,5 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): same code in minimax_m3_1_flash_nvfp4__sm_107__tp2/kernels/m3_draft_lowm.py,
+# minimax_m3_1_flash_nvfp4__sm_107__tp4/kernels/m3_draft_lowm.py; not moved to the family because it imports the
+# siblings m3_mc_allreduce and m3_report, which differ between these ModelCores, and holds module state (_BUILT,
+# _ENGAGED, _PUSH_ARM).
 """The Eagle3 drafter's BF16 linears on FlashInfer's fixed-tactic low-M kernels (``DRAFT_LOWM``).
 
 The drafter's bias-free BF16 projections (qkv, o_proj, gate_up, down, the fc; not the head) call ``draft_linear``

@@ -15,6 +15,10 @@
  * limitations under the License.
  */
 
+// MV2-EXCEPTION(kernel): same code in csrc/m31/draftProb1Tp4/dspark_rng.h and csrc/m31/draftProb1Tp8/dspark_rng.h;
+// kept as two files because each draftProb1 kernel directory holds the peer extension's headers verbatim and
+// self-contained.
+
 // The image's (vLLM fe1d68261) sampling arithmetic as host+device functions, op for op.
 // Device: the PTX ops Triton 3.8 emits for gumbel.py / rejection_sampler_utils.py (tools/stock_ptx.py); host: the
 // same IEEE ops emulated (fma/add with FTZ and RZ), so the CPU emulator and the CUDA kernels run one source.

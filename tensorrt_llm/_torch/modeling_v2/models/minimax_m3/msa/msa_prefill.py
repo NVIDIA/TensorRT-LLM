@@ -558,11 +558,11 @@ def _tp2ctx_bf16x_run():
     Armed by a model opt-in; TRTLLM_M31_DISABLE_TP2CTX_BF16X=1 (read per call) keeps the CuTe-DSL forward. The probe
     is cached.
     """
-    import os
+    from ..m31_switches import m31_disabled
 
     if not _PREFILL_FORK_ARMED:
         return None, "not_armed"
-    if os.environ.get("TRTLLM_M31_DISABLE_TP2CTX_BF16X", "0") == "1":
+    if m31_disabled("TP2CTX_BF16X"):
         return None, "disabled_by_env"
     if "run" not in _TP2CTX_BF16X_STATE:
         run, reason = None, None
@@ -667,9 +667,9 @@ def _prefill_split_workspace(device: torch.device):
     and sizes the KV cache around it. TRTLLM_M31_DISABLE_PREFILL_SPLIT_WORKSPACE=1 (read per call) keeps the per-call
     partials.
     """
-    import os
+    from ..m31_switches import m31_disabled
 
-    if os.environ.get("TRTLLM_M31_DISABLE_PREFILL_SPLIT_WORKSPACE", "0") == "1":
+    if m31_disabled("PREFILL_SPLIT_WORKSPACE"):
         return None
     # Growing the workspace synchronizes the device.
     if torch.cuda.is_current_stream_capturing():

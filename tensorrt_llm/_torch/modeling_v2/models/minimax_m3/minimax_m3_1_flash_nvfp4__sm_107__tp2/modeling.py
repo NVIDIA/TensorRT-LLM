@@ -1225,8 +1225,12 @@ ROUTER_TC_GEN_MIN_ROWS = 9  # capacity: fixed: past the MoE engine's 8 rows
 # ROUTER48 (ported from the sm_107 TP8 target; switch TRTLLM_M31_DISABLE_ROUTER_TF32_48_ROWS): the TF32 tensor-core
 # router up to the op's certified 48 rows (K7 c3 / c4: 24 / 32 rows). The router weights are replicated, so
 # the op's cells are TP-independent; a microbench measured -116 / -103 us per step at 24 / 32 rows (TP8).
-# MV2-EXCEPTION(modelcore): the target router at 9..48 rows on TF32 tensor cores instead of fp32 (not bitwise);
-# kept as an off-switch by the kill-switch review.
+# TRTLLM_M31_DISABLE_ROUTER_TF32_48_ROWS
+# Why: the target router at 9..48 rows runs on TF32 tensor cores instead of fp32 (not bitwise); -116 / -103 us
+# per step at 24 / 32 rows.
+# Default: on.
+# Turn off when: you need the fp32 router bit for bit at 17..48 rows, e.g. to triage an accuracy or
+# acceptance-length difference at those rows.
 ROUTER48 = not m31_disabled("ROUTER_TF32_48_ROWS")
 ROUTER_TC_GEN_MAX_ROWS = 48 if ROUTER48 else 16  # capacity: fixed: the op's certified rows
 # S1B_FOLD (ops/moe/m31_s1b_fold.py): generation steps above the TC router's rows route from top-k ids (bmm over

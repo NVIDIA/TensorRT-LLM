@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): same code in minimax_m3_nvfp4__sm_103__tp4/ops/m3_shard_accept.py,
+# minimax_m3_nvfp4__sm_103__tp8/ops/m3_shard_accept.py; not moved to the family because it imports this ModelCore's
+# ops/spec/m3_shard_accept, which differs between these ModelCores, and holds module state (_WS, _NUM_SMS).
 """Fused greedy Eagle3 verification for the MiniMax-M3 target head (vocab-sharded TP head, verify rows <= 48).
 
 Replaces the all-gather of the target logits, the argmax and the strict-acceptance ops of a greedy verify step with

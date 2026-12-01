@@ -1,5 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): same code in minimax_m3_nvfp4__sm_103__tp4/ops/m3_sampled_accept.py,
+# minimax_m3_nvfp4__sm_103__tp8/ops/m3_sampled_accept.py; not moved to the family because it imports this ModelCore's
+# ops/spec/m3_sampled_accept and m3_sampled_accept_ws_words, which differ between these ModelCores, and holds module
+# state (_WS).
 """Fused sampled verification for the MiniMax-M3 Eagle3 target head (TP-sharded vocabulary, decode rows <= 48).
 
 Replaces, per decode step, the full-vocabulary all-gather of the target logits, the fused sampling kernel and the

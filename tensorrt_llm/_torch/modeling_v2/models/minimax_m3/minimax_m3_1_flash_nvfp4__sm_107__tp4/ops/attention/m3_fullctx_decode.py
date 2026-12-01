@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): same code in minimax_m3_1_flash_nvfp4__sm_107__tp2/ops/attention/m3_fullctx_decode.py,
+# minimax_m3_1_flash_nvfp4__sm_107__tp4/ops/attention/m3_fullctx_decode.py; not moved to the family because it wraps
+# this ModelCore's kernels/m3_fullctx_decode, which keeps a per-ModelCore plan cache (not moved).
 """The dense layers' full-context decode attention at TP4 on SM107 (``kernels/m3_fullctx_decode``): PrimTS split-KV
 decode at the recipe ``modeling.FULLCTX_DECODE_RECIPES`` pins per (query rows per request, requests)."""
 
