@@ -1891,6 +1891,7 @@ def test_kimi_k3_renders_a_developer_message_as_system():
     res = resources(make_tokenizer(name=KIMI_K3), model_type="kimi_k3")
 
     text = render_chat(request, res, tokenize=False).text
+    assert text is not None
 
     system = '<|open|>message role="system"<|sep|>'
     assert system + INSTRUCTIONS in text
