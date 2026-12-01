@@ -395,6 +395,7 @@ def test_fetch_delivers_pause_and_resume_to_wrapped_scheduler() -> None:
     p = policy()
     active = running(p, n=1, start_id=7)
     inner = Mock(spec=["set_gen_paused_ids"])
+    broadcaster = SimpleNamespace(rank0_now=100.0)
     executor = make_partial_executor(
         scheduler=MultimodalScheduler(
             inner,
@@ -407,7 +408,7 @@ def test_fetch_delivers_pause_and_resume_to_wrapped_scheduler() -> None:
         ),
         _gen_preemption=p,
         max_num_active_requests=1,
-        request_broadcaster=SimpleNamespace(rank0_now=100.0),
+        request_broadcaster=broadcaster,
         dist=SimpleNamespace(rank=0, cp_rank=0, cp_size=1, cp_config={}),
         adp_router=SimpleNamespace(exclude_retiring_requests=False),
         _kv_load_tracker=Mock(enabled=False),
@@ -421,7 +422,7 @@ def test_fetch_delivers_pause_and_resume_to_wrapped_scheduler() -> None:
     )
 
     executor._fetch_new_requests(queue([(1.0, 9.2)]), active)
-    executor.request_broadcaster.rank0_now = 100.1
+    broadcaster.rank0_now = 100.1
     executor._fetch_new_requests(queue(), active)
     assert inner.set_gen_paused_ids.call_args_list == [call({7}, set()), call(set(), {7})]
 
