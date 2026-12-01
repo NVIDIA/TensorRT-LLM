@@ -19,37 +19,38 @@ Multimodal LLMs typically handle non-text inputs by combining a multimodal encod
 
 ## Mixing image and video representations
 
-The fast Qwen-VL image processor accepts encoded images, PIL images, NumPy arrays,
-and tensors in the same request. It chooses rescaling for each image and disables
-shape grouping when representations differ, including when the caller requests
-grouping. To interpret a floating NumPy image whose values all fall within
-`[0, 1]` as byte-scale pixels, set
-`mm_processor_kwargs={"images_kwargs": {"do_rescale": True}}`.
+Use a common scale for images and video frames in a request. PIL images,
+NumPy `uint8` arrays, and PyTorch `uint8` tensors can be combined, including
+the default combination of PIL images and NumPy video frames. Combining any
+of these with floating-point images or frames raises `ValueError` with KV
+block reuse enabled or disabled. Individual models still determine which
+containers and channel layouts they accept.
 
-With KV block reuse enabled, the processor must declare that it preserves
-each image's standalone preprocessing for the submitted mix. Otherwise, use a
-single representation or set `enable_block_reuse=False` to use the model's
-ordinary preprocessing. The same check applies when images and video frames
-use different representations. Standard PIL images and PIL decoder subclasses
-count as one representation.
+The Qwen-VL fast image processor chooses rescaling per image by default. Set
+`mm_processor_kwargs={"images_kwargs": {"do_rescale": True}}` for a floating
+NumPy image whose values fit in `[0, 1]` but represent byte-scale pixels. For
+video, Qwen-VL can choose a single rescale setting for multiple clips. The
+item digest includes the resolved setting, so a clip processed at a different
+scale gets a different cache key.
 
-* Native Gemma 3 and Gemma 4 fast image processors support mixes with a common
-  rescale convention, as do Gemma 4 Unified and Cosmos3-Edge. Llama 4 also requires a common Python representation. Use PIL for byte images
-  and normalized floating-point values for arrays or tensors.
-  Checkpoint-specific replacements can have different requirements.
-* DeepSeek V4.1, Kimi, MuseSpark, Step-3.7, VILA and the native Mistral
-  processor prepare images individually. Each accepts its usual input types.
-  LLaVA-NeXT and MiniCPM-V 4.6 group patches within one image and require a
-  common rescale convention. HyperCLOVAX requires a common channel layout,
-  and Phi-4 requires all PIL images or all tensors.
-* Fixed-tiling Nemotron-H accepts PIL images and uint8, float16, bfloat16 or
-  float32 tensors. Its dynamic tiler shares a token budget across images.
-  Use consistent representations for that path, the Hugging Face Pixtral
-  processor for Mistral 3 and Mistral Large 3, GLM5-Next and MiniMax-M3.
-* Use one representation for video frames. The Qwen-VL and Gemma 4 video
-  processors in Transformers 5.5.4 apply sampling and explicit rescaling to
-  the modality as a whole. Submit clips separately when they require different
-  sampling decisions.
+Some processors infer channel order or input scale from the first image or
+clip. For example, a 3 × 3 RGB video can be read as either channel-first or
+channel-last. When containers or channel conventions differ within a modality,
+the digest includes the first convention and the conventions present. In
+these batches an item can receive a new key even when its pixels match its
+standalone output.
+
+Qwen3-VL and Cosmos3 can also change which frames they select when another
+clip is present. Temporal padding can give both selections the same grid and
+cache key. For clips already sampled by the caller, set
+`mm_processor_kwargs={"do_sample_frames": False}` or submit them separately.
+The loader change proposed in [#22831](https://github.com/NVIDIA/TensorRT-LLM/pull/22831)
+removes this Qwen3-VL case by selecting frames per video and passing them to
+the processor without a second sampling pass.
+
+Nemotron-H dynamic tiling divides the available token budget among the
+images. Adding an image can change another image's target size. The cache
+key includes the chosen size.
 
 The Python API decodes raw image locators with the server image loader. For
 RGB output it preserves the stored orientation and composites transparency
