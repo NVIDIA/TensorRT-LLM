@@ -6682,26 +6682,26 @@ def test_moe_backend(
         )
         with torch.inference_mode(), autotune(cache_path=cache_path):
             _ = run_moe()
-        if enable_locality_domains and quant_algo == QuantAlgo.MXFP8:
-            # A split layer always runs the locality-domain op, so only its
-            # outer key and the concurrent shard tuning are profiled, under one
-            # key each whatever the input dtype.
-            expected_tuning_ops = (
-                "CuteDslFusedMoE::run_moe_mxfp8::locality_domain",
-                "trtllm::cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin"
-                "::locality_domain::locality_domain_concurrent",
-            )
-        elif enable_locality_domains:
-            quant_name = "nvfp4" if quant_algo == QuantAlgo.NVFP4 else "bf16"
-            expected_tuning_ops = (
-                f"CuteDslFusedMoE::run_moe_{quant_name}::locality_domain_end_to_end",
-                f"trtllm::cute_dsl_{quant_name}_gather_grouped_gemm_"
-                f"{'act_fusion' if quant_algo == QuantAlgo.NVFP4 else 'swiglu'}"
-                "_rubin::locality_domain_concurrent",
-                f"trtllm::cute_dsl_{quant_name}_grouped_gemm_finalize_"
-                "inplace_rubin::locality_domain_concurrent",
-            )
         if enable_locality_domains:
+            if quant_algo == QuantAlgo.MXFP8:
+                # A split layer always runs the locality-domain op, so only its
+                # outer key and the concurrent shard tuning are profiled, under
+                # one key each whatever the input dtype.
+                expected_tuning_ops = (
+                    "CuteDslFusedMoE::run_moe_mxfp8::locality_domain",
+                    "trtllm::cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin"
+                    "::locality_domain::locality_domain_concurrent",
+                )
+            else:
+                quant_name = "nvfp4" if quant_algo == QuantAlgo.NVFP4 else "bf16"
+                expected_tuning_ops = (
+                    f"CuteDslFusedMoE::run_moe_{quant_name}::locality_domain_end_to_end",
+                    f"trtllm::cute_dsl_{quant_name}_gather_grouped_gemm_"
+                    f"{'act_fusion' if quant_algo == QuantAlgo.NVFP4 else 'swiglu'}"
+                    "_rubin::locality_domain_concurrent",
+                    f"trtllm::cute_dsl_{quant_name}_grouped_gemm_finalize_"
+                    "inplace_rubin::locality_domain_concurrent",
+                )
             for op_name in expected_tuning_ops:
                 assert autotuner.stats.tuned_op_profiled_configs.get(op_name, 0) > 0
                 assert not autotuner.stats.failed_profiling_count.get(op_name, set())
