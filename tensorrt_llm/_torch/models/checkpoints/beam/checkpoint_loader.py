@@ -4,9 +4,8 @@
 
 `BeamNvfp4CheckpointLoader` reaches the native `ModelLoader` in one of two ways: the
 `checkpoint_format` name `beam_nvfp4` (registered in `_torch/models/checkpoints/beam`),
-from which every rank builds one with the HF weight and configuration loaders
-(`from_environment`), or an instance
-passed as the LLM API's per-instance `checkpoint_loader`. The native loader constructs the
+from which each rank builds one with the HF loaders, or an instance passed through the
+LLM API's `checkpoint_loader`. The native loader constructs the
 target, materializes it on the rank's device and then calls `load_weights(checkpoint_dir,
 mapping, model=...)`; this loader hands the directory to the target's `load_checkpoint`,
 which streams bounded tiles straight into the target's own rank-local storage (packed E2M1
@@ -18,11 +17,10 @@ checkpoint loader's own behavior.
 
 The checkpoint holds no FP8 KV-cache scales. An explicitly constructed loader takes the table
 as its `kv_cache_scales` argument (`read_kv_cache_scales`) and never reads the environment;
-the loader the format name selects reads the JSON file named by `TRTLLM_MODELING_V2_KV_CACHE_SCALES`
-once, when it is built (an experimental, process-scoped setting that the MPI session forwards to
-every rank). Before the target load every rank checks that all ranks hold the same table and
-that it matches the KV cache the engine selected: required with an FP8 cache, refused with a
-BF16 one.
+the registered loader reads the configured scale file or its process override,
+`TRTLLM_MODELING_V2_KV_CACHE_SCALES`, when it is built. Before the target load, each rank checks that all ranks
+hold the same table and that it matches the selected KV cache. An FP8 cache requires the
+table and a BF16 cache rejects it.
 
 With a DFlash drafter the native loader then reads the drafter checkpoint
 (`speculative_model`) through the same loader, without a model: that second load is the HF
@@ -127,17 +125,21 @@ def read_kv_cache_scales(path: str) -> dict:
 
 
 def kv_cache_scales_from_environment() -> Optional[dict]:
-    """The validated table named by `TRTLLM_MODELING_V2_KV_CACHE_SCALES`; None when unset.
+    """Read the process override, if present."""
+    return resolve_kv_cache_scales(None)
 
-    An unreadable or malformed file raises ValueError naming the setting.
-    """
-    path = os.environ.get(KV_CACHE_SCALES_ENV, "")
+
+def resolve_kv_cache_scales(configured_path: Optional[str]) -> Optional[dict]:
+    """Read the process override when supplied, otherwise the configured Beam scale file."""
+    override = os.environ.get(KV_CACHE_SCALES_ENV)
+    path = override or configured_path
     if not path:
         return None
     try:
         return read_kv_cache_scales(path)
     except (OSError, ValueError) as e:
-        raise ValueError(f"{KV_CACHE_SCALES_ENV}={path!r}: {e}") from e
+        setting = KV_CACHE_SCALES_ENV if override else "beam_kv_cache_scale_file"
+        raise ValueError(f"{setting}={path!r}: {e}") from e
 
 
 def _table_identity(table: Optional[dict]) -> Optional[tuple]:
@@ -155,9 +157,9 @@ class BeamNvfp4CheckpointLoader(HfCheckpointLoader):
     """Preload the Beam NVFP4 full-model target; read a drafter's weights after it.
 
     `kv_cache_scales` (`read_kv_cache_scales`) is the FP8 KV cache's scale table, handed to
-    the target's `load_checkpoint` on every rank; None for a BF16 KV cache. The loader
-    `checkpoint_format` selects is `from_environment`. `weight_loader`, `weight_mapper`
-    and `config_loader` are the native factory's HF loaders (defaults when omitted).
+    the target's `load_checkpoint` on every rank; None for a BF16 KV cache. The registered
+    factory resolves the configured file and optional environment override. `weight_loader`,
+    `weight_mapper` and `config_loader` are the native factory's HF loaders.
     """
 
     def __init__(
@@ -183,7 +185,7 @@ class BeamNvfp4CheckpointLoader(HfCheckpointLoader):
         weight_mapper: Optional[BaseWeightMapper] = None,
         config_loader: Optional[BaseConfigLoader] = None,
     ) -> "BeamNvfp4CheckpointLoader":
-        """The loader of `checkpoint_format: beam_nvfp4`: its table is read here, once."""
+        """Build an explicit loader from the process override."""
         return cls(
             kv_cache_scales_from_environment(),
             weight_loader=weight_loader,
@@ -234,7 +236,7 @@ class BeamNvfp4CheckpointLoader(HfCheckpointLoader):
         if fp8 and table is None:
             raise ValueError(
                 "kv_cache_config.dtype 'fp8' needs the FP8 KV-cache scale table of the target "
-                "and the drafter (the checkpoint holds none): set "
+                "and the drafter (the checkpoint holds none): configure beam_kv_cache_scale_file, set "
                 f"{KV_CACHE_SCALES_ENV}=<scale table JSON> for the server process, or pass "
                 "BeamNvfp4CheckpointLoader(kv_cache_scales=read_kv_cache_scales(path))"
             )
@@ -271,20 +273,24 @@ class BeamNvfp4CheckpointLoader(HfCheckpointLoader):
 @register_checkpoint_loader(BEAM_NVFP4_CHECKPOINT_FORMAT)
 def beam_nvfp4_checkpoint_loader(
     *,
+    beam_kv_cache_scale_file: Optional[str] = None,
     weight_loader: Optional[BaseWeightLoader] = None,
     weight_mapper: Optional[BaseWeightMapper] = None,
     config_loader: Optional[BaseConfigLoader] = None,
 ) -> BeamNvfp4CheckpointLoader:
-    """The Beam NVFP4 target's loader with the scale table of its environment setting."""
-    loader = BeamNvfp4CheckpointLoader.from_environment(
-        weight_loader=weight_loader, weight_mapper=weight_mapper, config_loader=config_loader
+    """Build the registered Beam loader with its validated scale table."""
+    loader = BeamNvfp4CheckpointLoader(
+        resolve_kv_cache_scales(beam_kv_cache_scale_file),
+        weight_loader=weight_loader,
+        weight_mapper=weight_mapper,
+        config_loader=config_loader,
     )
     table = loader.kv_cache_scales
     logger.info(
         f"checkpoint_format {BEAM_NVFP4_CHECKPOINT_FORMAT}: {type(loader).__name__}, KV-cache "
         "scale table "
         + (
-            f"{table['source']} sha256 {table['sha256']} ({KV_CACHE_SCALES_ENV})"
+            f"{table['source']} sha256 {table['sha256']}"
             if table is not None
             else f"none ({KV_CACHE_SCALES_ENV} unset)"
         )

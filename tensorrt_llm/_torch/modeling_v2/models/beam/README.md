@@ -42,11 +42,10 @@ caches, aggregated (`beam-nvfp4-dflash2-fp8kv-aggregated.yaml`) or disaggregated
 [deployment guide](../../../../../docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md)
 gives their inputs, limits, launch, request, verification and shutdown steps, and
 the equivalent `LLM()` example. Aggregated, after replacing `<DRAFTER_CHECKPOINT>`
-in a copy of the recipe:
+in a copy of the recipe and placing the bundled JSON beside it:
 
 ```bash
 export TRTLLM_SKIP_KV_CACHE_ESTIMATION=1
-export TRTLLM_MODELING_V2_KV_CACHE_SCALES="$PWD/examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json"
 trtllm-serve /path/to/checkpoint \
   --config beam-nvfp4-dflash2-fp8kv-aggregated.yaml \
   --chat_template /path/to/checkpoint/chat_template.jinja \
@@ -76,7 +75,7 @@ The recipes reach this target through TensorRT LLM's shared registries:
 - `checkpoint_format: beam_nvfp4` is registered in
   `tensorrt_llm/_torch/models/checkpoints/beam/checkpoint_loader.py`, alongside the HF
   weight and configuration loaders. The Beam checkpoint loader reads the FP8 scale
-  table named by `TRTLLM_MODELING_V2_KV_CACHE_SCALES`.
+  table selected by `beam_kv_cache_scale_file` in the recipe.
 - The standard tokenizer loader recognizes Beam through the shared config and tokenizer
   registries and loads the checkpoint's `tokenizer.json`.
 - `reasoning_parser: beam_harmony_text` is the channel parser in
@@ -95,9 +94,9 @@ Configured sequence capacity does not establish accuracy at the maximum sequence
 length. Shared KV capacity must cover concurrently active requests; do not infer
 capacity from batch size alone.
 
-For ordinary decoding with the default BF16 KV cache, start from the aggregated
-recipe without `speculative_config`, with `kv_cache_config.dtype: auto`, and leave
-`TRTLLM_MODELING_V2_KV_CACHE_SCALES` unset: a BF16 cache takes no scale table. The
+For ordinary decoding with the default BF16 KV cache, use the curated
+`beam-nvfp4-bf16kv-baseline.yaml` recipe and leave the scale override unset.
+That recipe omits both `speculative_config` and `beam_kv_cache_scale_file`. The
 GSM8K evaluation below used that configuration with `max_batch_size: 128` and
 `kv_cache_config.max_tokens: 1048576`, with workload-specific memory budgeting.
 `enable_iter_perf_stats: true` enables native iteration statistics.
@@ -128,8 +127,9 @@ timing measurements are not a production throughput claim.
 
 `kv_cache_config.dtype: fp8` stores both target and drafter KV caches in FP8 E4M3;
 ordinary decoding also supports it. The per-layer scales come from the JSON table
-named by `TRTLLM_MODELING_V2_KV_CACHE_SCALES` (or a checkpoint loader instance
-built with `kv_cache_scales`). BF16 remains the default. Cache precision does not
+named by `beam_kv_cache_scale_file` relative to the serving YAML. The optional
+`TRTLLM_MODELING_V2_KV_CACHE_SCALES` environment variable overrides that file. An explicitly
+constructed loader accepts `kv_cache_scales` directly. BF16 remains the default. Cache precision does not
 change the NVFP4 expert weights.
 
 The scale file supplies a `target` object and, when using DFlash2, a `draft`

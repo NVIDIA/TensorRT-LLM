@@ -6,7 +6,6 @@
 # docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md
 #
 #   export TRTLLM_SKIP_KV_CACHE_ESTIMATION=1
-#   export TRTLLM_MODELING_V2_KV_CACHE_SCALES="$PWD/examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json"
 #   trtllm-serve <TARGET_CHECKPOINT> --config beam-nvfp4-dflash2-fp8kv-aggregated.yaml \
 #     --chat_template <TARGET_CHECKPOINT>/chat_template.jinja
 #
@@ -15,6 +14,7 @@
 # change it.
 modeling_v2: require
 checkpoint_format: beam_nvfp4
+beam_kv_cache_scale_file: beam-1.0-nvfp4-dflash2-kv-scales.json
 reasoning_parser: beam_harmony_text
 tensor_parallel_size: 4
 pipeline_parallel_size: 1

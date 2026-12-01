@@ -176,7 +176,7 @@ def _assert_kv_cache_block_reuse_policy(config_dict: dict) -> None:
 @pytest.mark.parametrize("config_path", ALL_CONFIGS, ids=get_config_id)
 def test_database_yaml_config_validates_against_llm_args(config_path: Path):
     config_dict = load_yaml_dict(config_path)
-    validate_torch_llm_args_config(config_dict)
+    validate_torch_llm_args_config(config_dict, config_path)
 
 
 @pytest.mark.part0

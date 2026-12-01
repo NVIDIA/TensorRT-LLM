@@ -284,6 +284,10 @@ def materialize_recipe(template: str, drafter_dir: str) -> tuple[str, dict[str, 
     kv_cache = config.get("kv_cache_config")
     if not isinstance(kv_cache, dict) or kv_cache.get("dtype") != "fp8":
         raise ValueError("the recipe must select an FP8 KV cache (kv_cache_config.dtype: fp8)")
+    # The evaluator writes its materialized YAML in a separate run directory.
+    scale_file = config.get("beam_kv_cache_scale_file")
+    if isinstance(scale_file, str) and scale_file:
+        config["beam_kv_cache_scale_file"] = str((Path(template).parent / scale_file).resolve())
     text = yaml.safe_dump(config, sort_keys=False)
     settings = {key: value for key, value in config.items() if key != "speculative_config"}
     settings["speculative_config"] = {

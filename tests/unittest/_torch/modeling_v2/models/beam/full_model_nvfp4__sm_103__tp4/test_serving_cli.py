@@ -265,6 +265,7 @@ def test_explicit_loader_instance_wins_over_the_environment(tmp_path, monkeypatc
         model="unused",
         skip_tokenizer_init=True,
         checkpoint_format=BEAM_NVFP4_CHECKPOINT_FORMAT,
+        modeling_v2="require",
         checkpoint_loader=instance,
     )
     assert args.checkpoint_loader is None and args.checkpoint_format == "beam_nvfp4"
@@ -420,6 +421,8 @@ def test_scale_settings_reach_spawned_ranks(tmp_path, monkeypatch):
 def _materialize(recipe: Path, tmp_path: Path, drafter: str) -> str:
     text = recipe.read_text()
     assert yaml.safe_load(text)["speculative_config"]["speculative_model"] == "<DRAFTER_CHECKPOINT>"
+    scale_name = yaml.safe_load(text)["beam_kv_cache_scale_file"]
+    (tmp_path / scale_name).write_bytes((recipe.parent / scale_name).read_bytes())
     path = tmp_path / recipe.name
     path.write_text(text.replace("<DRAFTER_CHECKPOINT>", drafter))
     return str(path)
@@ -541,6 +544,7 @@ def test_recipe_effective_settings_through_trtllm_serve(tmp_path, cuda_shape, mo
     kwargs = _serve_llm_kwargs(model, config)
     assert kwargs["cuda_graph_config"] is None and kwargs["enable_chunked_prefill"] is False
     args = TorchLlmArgs(**kwargs)
+    assert Path(args.beam_kv_cache_scale_file) == tmp_path / "beam-1.0-nvfp4-dflash2-kv-scales.json"
     assert isinstance(_engine_tokenizer(args), TransformersTokenizer)
     disagg = mode != "aggregated"
     assert _effective(args) == {
@@ -548,6 +552,31 @@ def test_recipe_effective_settings_through_trtllm_serve(tmp_path, cuda_shape, mo
         "spec": ("DFlashDecodingConfig", 7, drafter, "TRTLLM"),
         "transceiver": ("NIXL", "PYTHON", 60000) if disagg else None,
     }
+
+
+def test_recipe_scale_validation_and_override(tmp_path, cuda_shape, monkeypatch):
+    from tensorrt_llm._torch.pyexecutor.model_loader import construct_checkpoint_loader
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
+    config = _materialize(_RECIPES["aggregated"], tmp_path, _drafter_dir(tmp_path / "drafter"))
+    kwargs = _serve_llm_kwargs(_tokenizer_dir(tmp_path / "ckpt"), config)
+    scale_file = Path(kwargs["beam_kv_cache_scale_file"])
+    scale_file.unlink()
+    with pytest.raises(ValueError, match="beam_kv_cache_scale_file"):
+        TorchLlmArgs(**kwargs)
+    scale_file.write_text("{}")
+    with pytest.raises(ValueError, match="no 'target'"):
+        TorchLlmArgs(**kwargs)
+    _scale_file(scale_file, draft=None)
+    with pytest.raises(ValueError, match="missing 'draft'"):
+        TorchLlmArgs(**kwargs)
+    override = _scale_file(tmp_path / "override.json")
+    monkeypatch.setenv(_ENV, override)
+    args = TorchLlmArgs(**kwargs)
+    loader = construct_checkpoint_loader(
+        None, args.checkpoint_format, beam_kv_cache_scale_file=args.beam_kv_cache_scale_file
+    )
+    assert loader.kv_cache_scales["source"] == override
 
 
 def test_explicit_cli_flags_win_over_the_recipe(tmp_path, cuda_shape):
@@ -562,11 +591,12 @@ def test_explicit_cli_flags_win_over_the_recipe(tmp_path, cuda_shape):
     assert args.kv_cache_config.dtype == "fp8" and not args.enable_chunked_prefill
 
 
-def test_documented_llm_api_example_matches_the_recipe(tmp_path, cuda_shape):
+def test_documented_llm_api_example_matches_the_recipe(tmp_path, cuda_shape, monkeypatch):
     """Run the guide up to LLM construction and compare its arguments with the aggregated CLI."""
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
     guide = _REPO / "docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md"
+    monkeypatch.chdir(_REPO)
     section = guide.read_text().split("### Python LLM API\n", 1)[1]
     example = section.split("```python\n", 1)[1].split("\n```", 1)[0]
     model = _tokenizer_dir(tmp_path / "ckpt")
@@ -604,5 +634,5 @@ def test_recipes_hold_only_public_placeholders():
         config = yaml.safe_load(text)
         assert config["speculative_config"]["speculative_model"] == "<DRAFTER_CHECKPOINT>"
         assert "/" not in config["speculative_config"]["speculative_model"]
-        assert f'export {_ENV}="$PWD/{scales.as_posix()}"' in text
+        assert path.parent / config["beam_kv_cache_scale_file"] == _REPO / scales
         assert "<TARGET_CHECKPOINT>" in text

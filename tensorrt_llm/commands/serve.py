@@ -69,7 +69,8 @@ from tensorrt_llm.llmapi.llm_args import (SERVE_CLI_CONFIG_FIELDS,
                                           BaseCudaGraphConfig,
                                           CacheTransceiverConfig,
                                           KvCacheConnectorConfig, SleepConfig,
-                                          TorchLlmArgs, build_cli_config)
+                                          TorchLlmArgs, build_cli_config,
+                                          resolve_beam_scale_path)
 from tensorrt_llm.llmapi.llm_utils import update_llm_args_with_extra_dict
 from tensorrt_llm.llmapi.mpi_session import find_free_ipc_addr
 from tensorrt_llm.llmapi.reasoning_parser import (ReasoningParserFactory,
@@ -1882,6 +1883,7 @@ def serve(
         # Reapply to the effective mapping so --set remains the final source
         # even when an explicit convenience flag targets the same nested field.
         llm_args = _apply_config_overrides(llm_args, parsed_config_overrides)
+        resolve_beam_scale_path(llm_args, extra_llm_api_options)
         if enable_sleep_mode and llm_args.get("sleep_config") is None:
             llm_args = {**llm_args, "sleep_config": SleepConfig()}
 

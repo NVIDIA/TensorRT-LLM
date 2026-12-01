@@ -205,6 +205,7 @@ class BaseWorker(GenerationExecutor):
         self.checkpoint_loader = construct_checkpoint_loader(
             self.llm_args.checkpoint_loader,
             self.llm_args.checkpoint_format,
+            beam_kv_cache_scale_file=self.llm_args.beam_kv_cache_scale_file,
             mx_config=self.llm_args.mx_config,
             checkpoint_io_policy=self.llm_args.checkpoint_io_policy,
             load_format=self.llm_args.load_format,

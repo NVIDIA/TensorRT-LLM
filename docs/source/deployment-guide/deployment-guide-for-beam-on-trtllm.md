@@ -105,7 +105,9 @@ add flags such as `--enable_chunked_prefill` or `--max_batch_size` unless you in
 qualified configuration.
 
 The FP8 KV cache is an explicit opt-in. Without `kv_cache_config.dtype: fp8` the target keeps its
-default BF16 KV cache, which takes no scale table.
+default BF16 KV cache, which takes no scale table. Each FP8 recipe sets
+`beam_kv_cache_scale_file` to the bundled JSON beside the YAML. When copying a recipe,
+copy the JSON beside it or set the field to an absolute path readable by the workers.
 
 ### Environment settings
 
@@ -115,7 +117,7 @@ Export these in the shell that starts each `trtllm-serve` worker. The MPI sessio
 | Variable | Value | Purpose |
 |---|---|---|
 | `TRTLLM_SKIP_KV_CACHE_ESTIMATION` | `1` | Size the KV caches from the recipe's explicit `kv_cache_config.max_tokens` instead of an estimation pass. |
-| `TRTLLM_MODELING_V2_KV_CACHE_SCALES` | `<KV_SCALES>` | The FP8 KV-cache scale table (experimental, process-scoped: one engine configuration per server process). Every checkpoint loader a rank builds reads and validates it once. It is required with `kv_cache_config.dtype: fp8` and rejected with a BF16 KV cache; a missing or malformed file, a missing `target` or `draft` section, or ranks holding different tables stop the worker at load time with an error. |
+| `TRTLLM_MODELING_V2_KV_CACHE_SCALES` | `<KV_SCALES>` (optional) | Overrides the recipe file for this process. The worker validates the selected table during argument processing and checks that all ranks agree at model load. |
 | `TLLM_LOG_LEVEL` | `info` (optional) | Shows the rank logs used in [Verify the deployment](#verify-the-deployment). |
 
 ### Capacity and batching
@@ -161,7 +163,6 @@ directory.
 
 ```bash
 export TRTLLM_SKIP_KV_CACHE_ESTIMATION=1
-export TRTLLM_MODELING_V2_KV_CACHE_SCALES="$PWD/examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json"
 
 trtllm-serve <TARGET_CHECKPOINT> \
   --config beam-nvfp4-dflash2-fp8kv-aggregated.yaml \
@@ -232,9 +233,6 @@ splits the reply:
 import os
 
 os.environ["TRTLLM_SKIP_KV_CACHE_ESTIMATION"] = "1"
-os.environ["TRTLLM_MODELING_V2_KV_CACHE_SCALES"] = os.path.abspath(
-    "examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json"
-)
 
 from tensorrt_llm import LLM, SamplingParams
 from tensorrt_llm.llmapi import DFlashDecodingConfig, KvCacheConfig
@@ -244,6 +242,7 @@ llm = LLM(
     model="<TARGET_CHECKPOINT>",
     modeling_v2="require",
     checkpoint_format="beam_nvfp4",
+    beam_kv_cache_scale_file="examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json",
     reasoning_parser="beam_harmony_text",
     tensor_parallel_size=4,
     pipeline_parallel_size=1,
@@ -323,6 +322,7 @@ placeholders. From that directory, render private copies:
 ```bash
 python3 - <<'PYTHON'
 import os
+import shutil
 from pathlib import Path
 
 import yaml
@@ -333,6 +333,7 @@ if not key.strip():
 os.umask(0o077)
 out = Path("private")
 out.mkdir(exist_ok=False)
+shutil.copyfile("beam-1.0-nvfp4-dflash2-kv-scales.json", out / "beam-1.0-nvfp4-dflash2-kv-scales.json")
 for name in ("beam-nvfp4-dflash2-fp8kv-disagg-ctx.yaml",
              "beam-nvfp4-dflash2-fp8kv-disagg-gen.yaml", "disagg-router.yaml"):
     config = yaml.safe_load(Path(name).read_text())
@@ -341,8 +342,9 @@ for name in ("beam-nvfp4-dflash2-fp8kv-disagg-ctx.yaml",
 PYTHON
 ```
 
-Provision each private file to its serving node with owner-only access. The router signs
-handoffs with this key and the generation worker verifies them.
+Provision each worker YAML and its adjacent scale JSON to its serving node. Keep the private
+YAMLs owner-readable only. The router signs handoffs with this key and the generation worker
+verifies them.
 
 ### Launch the workers
 
@@ -351,7 +353,6 @@ On the context node, use the prepared context config:
 ```bash
 export TRTLLM_DISAGG_SHARED_DRAFT_KV=1
 export TRTLLM_SKIP_KV_CACHE_ESTIMATION=1
-export TRTLLM_MODELING_V2_KV_CACHE_SCALES="$PWD/examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json"
 
 trtllm-serve <TARGET_CHECKPOINT> \
   --config private/beam-nvfp4-dflash2-fp8kv-disagg-ctx.yaml \
@@ -366,7 +367,6 @@ On the generation node, with the disaggregated generation recipe:
 ```bash
 export TRTLLM_DISAGG_SHARED_DRAFT_KV=1
 export TRTLLM_SKIP_KV_CACHE_ESTIMATION=1
-export TRTLLM_MODELING_V2_KV_CACHE_SCALES="$PWD/examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json"
 
 trtllm-serve <TARGET_CHECKPOINT> \
   --config private/beam-nvfp4-dflash2-fp8kv-disagg-gen.yaml \
@@ -439,7 +439,7 @@ With `TLLM_LOG_LEVEL=info`, each rank of a worker logs the facts that identify t
 configuration:
 
 - `[modeling_v2] ModelingV2BeamFullModelNvfp4Sm103Tp4: 52 layers, rank <r> of 4, ... speculative decoding DFlash, KV cache FP8`
-- `checkpoint_format beam_nvfp4: BeamNvfp4CheckpointLoader, KV-cache scale table <KV_SCALES> sha256 <digest> (TRTLLM_MODELING_V2_KV_CACHE_SCALES)`
+- `checkpoint_format beam_nvfp4: BeamNvfp4CheckpointLoader, KV-cache scale table <KV_SCALES> sha256 <digest>`
 - `[modeling_v2] FP8 KV cache: {...}` with the scale table's digest and the per-layer target and draft scales
 - `DFlash: target and draft KV layers share one KV cache manager (57 layers, disagg=<False|True>)`
 
@@ -484,6 +484,8 @@ IDs only. Configure the frontend's text processing through the worker's registra
 
 Use the curated recipes as the worker's `--extra-engine-args`, with `<DRAFTER_CHECKPOINT>` replaced
 and the `reasoning_parser` line removed (reasoning parsing belongs to the frontend here).
+Set `beam_kv_cache_scale_file` to the absolute path on the worker when supplying engine
+arguments through Dynamo.
 Start from the curated engine configs so the private router key stays out of Dynamo's engine arguments. The commands
 below call the three prepared files `beam-dynamo-aggregated.yaml`, `beam-dynamo-disagg-ctx.yaml` and
 `beam-dynamo-disagg-gen.yaml`. From the repository root, export the serving environment
@@ -491,7 +493,6 @@ before starting each worker.
 
 ```bash
 export TRTLLM_SKIP_KV_CACHE_ESTIMATION=1
-export TRTLLM_MODELING_V2_KV_CACHE_SCALES="$PWD/examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json"
 ```
 
 For disaggregation, also set the UCX transports as described above.
@@ -612,7 +613,6 @@ python examples/llm-api/eval_gsm8k.py \
   --model <TARGET_CHECKPOINT> --config beam-nvfp4-dflash2-fp8kv-aggregated.yaml \
   --chat-template <TARGET_CHECKPOINT>/chat_template.jinja \
   --server-env TRTLLM_SKIP_KV_CACHE_ESTIMATION=1 \
-  --server-env TRTLLM_MODELING_V2_KV_CACHE_SCALES="$PWD/examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json" \
   --monitor-gpus 0,1,2,3 \
   --chat-template-kwargs '{"reasoning_effort":128}' \
   --dataset-dir <DATASET> --num-questions 100 --output-dir <RESULTS>
