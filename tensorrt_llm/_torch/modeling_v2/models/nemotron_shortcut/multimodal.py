@@ -40,7 +40,12 @@ class ShortcutMedia:
     def __init__(self, model_config: Any) -> None:
         super().__init__(model_config)
         media = model_config.pretrained_config.get_media_config()
-        self.vision = ShortcutVisionFrontend(model_config.copy_with(pretrained_config=media))
+        self._disable_mm_encoder = bool(getattr(model_config, "disable_mm_encoder", False))
+        self.vision = (
+            None
+            if self._disable_mm_encoder
+            else ShortcutVisionFrontend(model_config.copy_with(pretrained_config=media))
+        )
         self.dtype = self.model.w["embed"].dtype
         self._token_embeddings = _TokenEmbeddings(self.model)
         self._image_token_ids = torch.tensor([media.image_token_id], dtype=torch.int, device="cpu")
@@ -62,18 +67,22 @@ class ShortcutMedia:
         return self.dtype
 
     def encode_multimodal_inputs(self, multimodal_params: Sequence[Any]) -> list[torch.Tensor]:
+        if self.vision is None:
+            raise ValueError("Visual inputs are not supported with disable_mm_encoder=True.")
         return self.vision(multimodal_params, self.text_embedding_layer)
 
     def load_weights(self, weights: Mapping[str, Any], *args: Any, **kwargs: Any) -> None:
         super().load_weights(weights, *args, **kwargs)
-        self.vision.load_weights(weights)
+        if self.vision is not None:
+            self.vision.load_weights(weights)
 
     def cache_derived_state(self) -> None:
         super().cache_derived_state()
-        with torch.device(self.vision.w["patch"].device):
-            self.vision.rotary_table = axial_cos_sin_table(
-                self.vision.side, self.vision.head_dim, self.vision.theta
-            )
+        if self.vision is not None:
+            with torch.device(self.vision.w["patch"].device):
+                self.vision.rotary_table = axial_cos_sin_table(
+                    self.vision.side, self.vision.head_dim, self.vision.theta
+                )
 
     def forward(
         self,
@@ -88,6 +97,8 @@ class ShortcutMedia:
     ) -> Any:
         params = kwargs.pop("multimodal_params", None)
         if params:
+            if self.vision is None:
+                raise ValueError("Visual inputs are not supported with disable_mm_encoder=True.")
             prepared = self.prepare_multimodal_inputs(
                 input_ids=input_ids,
                 positions=position_ids,

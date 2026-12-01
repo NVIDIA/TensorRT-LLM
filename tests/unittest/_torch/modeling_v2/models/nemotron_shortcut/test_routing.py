@@ -189,6 +189,14 @@ def test_rejects_online_expert_placement():
     # Attention DP and single-rank execution do not run attention-TP all-reduce.
     _route(QuantAlgo.MIXED_PRECISION, 4, 2, attn_dp=True, allreduce_strategy="UB")
     _route(QuantAlgo.MIXED_PRECISION, 1, 1, allreduce_strategy="UB")
+    # Multimodal checkpoints keep the VLM class even when disable_mm_encoder=True.
+    vlm_cls = _route(
+        QuantAlgo.MIXED_PRECISION,
+        4,
+        2,
+        settings={"media_config": {"vision_config": {}, "image_token_id": 1}},
+    )
+    assert vlm_cls.__name__.endswith("ForConditionalGeneration")
 
 
 @pytest.mark.parametrize(

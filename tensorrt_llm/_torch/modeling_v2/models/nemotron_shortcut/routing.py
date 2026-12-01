@@ -188,7 +188,7 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         mapping.moe_tp_size,
         mapping.moe_ep_size,
     )
-    media = bool(getattr(cfg, "media_config", None)) and not llm_args.disable_mm_encoder
+    media = bool(getattr(cfg, "media_config", None))
     if quant is None:
         if layout not in _FOUR_RANK_LAYOUTS:
             raise NoTarget(f"Unsupported BF16 text decoder mapping: {layout}.")
@@ -233,13 +233,6 @@ def input_processor(config: Any) -> type | None:
     from .multimodal import ShortcutInputProcessor
 
     return ShortcutInputProcessor
-
-
-@input_processor_for(NemotronShortcutTextConfig.causal_lm_architecture, text_only=True)
-def text_input_processor(config: Any) -> type:
-    from .input_processor import ShortcutTextInputProcessor
-
-    return ShortcutTextInputProcessor
 
 
 @recurrent_state_specs(NemotronShortcutTextConfig.causal_lm_architecture)

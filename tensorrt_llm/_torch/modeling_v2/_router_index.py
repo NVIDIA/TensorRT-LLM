@@ -71,37 +71,33 @@ def routes(*architectures: str, has_builtin: bool = True):
     return register
 
 
-# (architecture, text_only) -> input processor selector.
-_INPUT_PROCESSORS: Dict[tuple[str, bool], Callable[..., Optional[type]]] = {}
+# architectures[0] -> input processor selector.
+_INPUT_PROCESSORS: Dict[str, Callable[..., Optional[type]]] = {}
 
 
-def input_processor_for(*architectures: str, text_only: bool = False):
+def input_processor_for(*architectures: str):
     """Declare the input processor of these ``architectures[0]`` values, which no zoo class registers.
 
     The decorated ``fn(config) -> Optional[type]`` returns the input processor class for the
     checkpoint's config, or None for the default tokenizer path. The driver process builds the
-    input processor without building the model. A family can also register a text-only selector
-    for requests that disable the multimodal encoder.
+    input processor without building the model.
     """
 
     def register(fn):
         for arch in architectures:
-            _INPUT_PROCESSORS[arch, text_only] = fn
+            _INPUT_PROCESSORS[arch] = fn
         return fn
 
     return register
 
 
-def modeling_v2_input_processor(config, *, disable_mm_encoder: bool = False) -> Optional[type]:
+def modeling_v2_input_processor(config) -> Optional[type]:
     """The input processor class the family of ``config.architectures[0]`` declares, or None."""
     architectures = getattr(config, "architectures", None) or []
     if not architectures:
         return None
     registered_routes()  # imports every family's routing module
-    arch = architectures[0]
-    fn = _INPUT_PROCESSORS.get((arch, disable_mm_encoder))
-    if fn is None and disable_mm_encoder:
-        fn = _INPUT_PROCESSORS.get((arch, False))
+    fn = _INPUT_PROCESSORS.get(architectures[0])
     return fn(config) if fn is not None else None
 
 

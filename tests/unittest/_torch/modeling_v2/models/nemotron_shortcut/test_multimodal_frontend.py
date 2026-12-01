@@ -159,6 +159,10 @@ def test_video_frame_limit(processor: ShortcutInputProcessor) -> None:
 
 
 def test_chat_placeholder_and_disabled_encoder(processor: ShortcutInputProcessor) -> None:
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.multimodal import ShortcutMedia
+
     path = Path(processor.model_path)
     config = NemotronShortcutConfig(vision_config={}, dtype="bfloat16", image_token_id=1)
     config.save_pretrained(path)
@@ -168,15 +172,39 @@ def test_chat_placeholder_and_disabled_encoder(processor: ShortcutInputProcessor
     model_type = resolve_top_level_model_type(chat_config)
     assert retrieve_multimodal_placeholder(model_type, "image", 1) == "<nemo:img>"
 
-    (path / "processor_config.json").unlink()
-    disabled = create_input_processor(str(path), processor.tokenizer, disable_mm_encoder=True)
-    process = create_input_processor_with_hash(disabled)
-    assert process({"prompt": "<end>"}, SamplingParams(add_special_tokens=False)) == ([3], None)
-    image = Image.new("RGB", (4, 4))
-    for prompt in ({"prompt": "<nemo:img>"}, {"prompt_token_ids": [1]}):
-        with pytest.raises(ValueError, match="disable_mm_encoder=True"):
-            process({**prompt, "multi_modal_data": {"image": image}}, SamplingParams())
-    assert process({"prompt_token_ids": [0], "multi_modal_data": {}}, SamplingParams()) == (
-        [0],
-        None,
+    # With disable_mm_encoder=True, ShortcutMedia skips constructing/loading the vision
+    # tower, passes text-only forwards through, and rejects visual inputs (like Kimi K3.1 / Qwen-VL).
+    class _Base:
+        def __init__(self, _model_config):
+            self.model = SimpleNamespace(
+                w={"embed": torch.zeros(4, 8, dtype=torch.bfloat16)}, hidden=8
+            )
+            self.loaded = False
+            self.cached = False
+
+        def load_weights(self, _weights, *args, **kwargs):
+            self.loaded = True
+
+        def cache_derived_state(self):
+            self.cached = True
+
+        def forward(self, attn_metadata, input_ids=None, *args, **kwargs):
+            return ("text_ok", input_ids)
+
+    class _DisabledMedia(ShortcutMedia, _Base):
+        pass
+
+    mc = SimpleNamespace(pretrained_config=chat_config, disable_mm_encoder=True)
+    model = _DisabledMedia(mc)
+    assert model.vision is None
+    model.load_weights({})
+    model.cache_derived_state()
+    assert model.loaded and model.cached
+    assert model.forward(SimpleNamespace(num_contexts=1), input_ids=torch.tensor([1])) == (
+        "text_ok",
+        torch.tensor([1]),
     )
+    with pytest.raises(ValueError, match="disable_mm_encoder=True"):
+        model.encode_multimodal_inputs([object()])
+    with pytest.raises(ValueError, match="disable_mm_encoder=True"):
+        model.forward(SimpleNamespace(num_contexts=1), multimodal_params=[object()])

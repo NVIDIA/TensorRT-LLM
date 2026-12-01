@@ -1338,7 +1338,6 @@ def create_input_processor(
     trust_remote_code: bool = True,
     enable_tokenization_cache: bool = False,
     prompt_token_cache_config: Optional["PromptTokenCacheConfig"] = None,
-    disable_mm_encoder: bool = False,
     **kwargs,
 ) -> Union[InputProcessor, BaseMultimodalInputProcessor]:
     """Create an input processor for a specific model.
@@ -1412,8 +1411,7 @@ def create_input_processor(
             from tensorrt_llm._torch.modeling_v2._router_index import \
                 modeling_v2_input_processor
             model_cls = None
-            input_processor_cls = modeling_v2_input_processor(
-                config, disable_mm_encoder=disable_mm_encoder)
+            input_processor_cls = modeling_v2_input_processor(config)
             if input_processor_cls is None:
                 logger.info("Unregistered model, using DefaultInputProcessor")
         if input_processor_cls is not None:
