@@ -198,9 +198,9 @@ spare slots; the nominal token quota is not assumed to equal physical capacity.
 The protected slot must stay unavailable until retirement and then be reused
 with unchanged sentinels after duplicate reports. Readiness gates establish
 native DONE and allocation pressure before cancellation or timeout. Cases that
-exercise request timeout or fatal grace expiry use real 30-second clocks;
+exercise request timeout or fatal grace expiry use real 60-second clocks;
 baseline and cancellation cases use 120-second clocks. In fatal cases the
-target uses 30 seconds and the independent peer uses 360 seconds. The
+target uses 60 seconds and the independent peer uses 360 seconds. The
 supervisor stops the peer after observing the target's exit; it does not wait
 for the peer's clock to expire. The fixture never resets these clocks.
 The supervisor requires more than half the case clock to remain after

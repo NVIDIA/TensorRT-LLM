@@ -19,9 +19,9 @@ _EXPECTED_ENDPOINT_CLOCKS = {
     "cancel_late_aux": (120.0, 120.0),
     "cancel_late_kv": (120.0, 120.0),
     "cancel_peer_first": (120.0, 120.0),
-    "timeout_late_aux": (30.0, 30.0),
-    "source_fatal": (30.0, 360.0),
-    "destination_fatal": (360.0, 30.0),
+    "timeout_late_aux": (60.0, 60.0),
+    "source_fatal": (60.0, 360.0),
+    "destination_fatal": (360.0, 60.0),
 }
 
 
@@ -97,7 +97,7 @@ def test_transition_requires_strict_preparation_margin(
             qualification._assert_transition_budget(case, clocks)
 
 
-@pytest.mark.parametrize(("timeout", "skew_limit"), [(30.0, 15.0), (120.0, 60.0)])
+@pytest.mark.parametrize(("timeout", "skew_limit"), [(60.0, 30.0), (120.0, 60.0)])
 @pytest.mark.parametrize("offset", [-0.001, 0.0, 0.001], ids=["below", "at", "above"])
 def test_both_request_timeouts_precede_earliest_fatal(
     clock: list[float],
@@ -106,7 +106,7 @@ def test_both_request_timeouts_precede_earliest_fatal(
     skew_limit: float,
     offset: float,
 ) -> None:
-    """Keep timeout ordering strict for 30-second and 120-second clocks.
+    """Keep timeout ordering strict for 60-second and 120-second clocks.
 
     Args:
         clock: Controlled supervisor monotonic clock.

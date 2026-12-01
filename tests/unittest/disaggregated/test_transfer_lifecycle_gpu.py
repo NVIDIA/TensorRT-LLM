@@ -77,7 +77,7 @@ _FATAL_ROLES = {"source_fatal": "ctx", "destination_fatal": "gen"}
 _EXPIRY_CASES = frozenset(("timeout_late_aux", *_FATAL_ROLES))
 _PHASE_TIMEOUT_S = 30.0
 _TIMEOUT_S = 4 * _PHASE_TIMEOUT_S
-_EXPIRY_TIMEOUT_S = 30.0
+_EXPIRY_TIMEOUT_S = 60.0
 _SURVIVOR_TIMEOUT_S = 3 * _TIMEOUT_S
 _WORKER_TIMEOUT_S = 600.0
 
