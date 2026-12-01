@@ -1296,6 +1296,7 @@ class GenerationResult(GenerationResultBase):
                 from ..inputs.multimodal import MultimodalInputLayout
 
                 lengths = mm_input.multimodal_lengths
+                assert params is not None and params.multimodal_data is not None
                 specials = params.multimodal_data.get("special_token_offsets")
                 embedding_lengths = lengths
                 if specials is not None and len(specials):

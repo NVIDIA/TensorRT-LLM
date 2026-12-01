@@ -1071,6 +1071,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         if self.py_unkeyed_generation:
             # A released V1 block can carry its salt in a cache event. Keep this
             # internal scope outside the size accepted by public request salts.
+            assert isinstance(salt, str)
             kwargs["cache_salt"] = salt.ljust(
                 GenerationRequest.MAX_CACHE_SALT_LEN + 1, ".")
         if parent_request is not None:

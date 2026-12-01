@@ -57,8 +57,9 @@ from ..executor.postprocessor_hook import (PostProcessorHook,
 from ..executor.request import DEFAULT_REQUEST_PRIORITY
 from ..executor.utils import (RequestError, create_mpi_comm_session,
                               get_spawn_proxy_process_env)
-from ..inputs import (PromptInputs, TokensPrompt, create_input_processor,
-                      maybe_compute_mm_embed_cumsum, prompt_inputs)
+from ..inputs import (InputProcessor, PromptInputs, TokensPrompt,
+                      create_input_processor, maybe_compute_mm_embed_cumsum,
+                      prompt_inputs)
 from ..inputs.registry import _create_input_processor_with_hash
 from ..logger import logger
 from ..sampling_params import LogitsProcessor, SamplingParams
@@ -378,6 +379,8 @@ class _PreparedDecode(PreprocessedInputs):
 class BaseLLM:
     """The base class for all LLM classes.
     """
+
+    input_processor: Union[InputProcessor, BaseMultimodalInputProcessor]
 
     def __init__(self,
                  model: Union[str, Path],
@@ -919,7 +922,7 @@ class BaseLLM:
          encoder_input_token_ids) = self._preprocess(inputs, sampling_params,
                                                      disaggregated_params)
 
-        if (is_gen_only
+        if (disaggregated_params is not None and is_gen_only
                 and (isinstance(cache_salt, _UnkeyedDecodeSalt)
                      or multimodal_params is not None
                      or disaggregated_params.multimodal_positions
@@ -1013,8 +1016,9 @@ class BaseLLM:
         Returns:
             `(prompt_token_ids, prompt, multimodal_params, encoder_input_token_ids)`
         """
-        prepared = inputs if isinstance(inputs, PreprocessedInputs) else None
-        if prepared is not None:
+        prepared = None
+        if isinstance(inputs, PreprocessedInputs):
+            prepared = inputs
             if prepared.multimodal_params is not None:
                 self._validate_prepared_media(prepared.multimodal_params)
             inputs = prepared.prompt_token_ids
@@ -1063,10 +1067,11 @@ class BaseLLM:
             "multi_modal_embeddings") is not None
         if is_gen_only and layout is not None and (
                 raw_media or "prompt_token_ids" not in inputs):
-            inputs = {"prompt_token_ids": layout.prompt_token_ids}
-        elif (is_gen_only and raw_media and "prompt_token_ids" in inputs
+            inputs = TokensPrompt(prompt_token_ids=layout.prompt_token_ids)
+        elif (disaggregated_params is not None and is_gen_only and raw_media
+              and "prompt_token_ids" in inputs
               and disaggregated_params.mrope_position_ids_handle is not None):
-            inputs = {"prompt_token_ids": inputs["prompt_token_ids"]}
+            inputs = TokensPrompt(prompt_token_ids=inputs["prompt_token_ids"])
 
         multimodal_params = None
         prompt = None
@@ -1080,22 +1085,24 @@ class BaseLLM:
              in prepared.multimodal_params.multimodal_data)):
             prompt_token_ids = prepared.prompt_token_ids
             multimodal_params = prepared.multimodal_params
-        elif is_mm_disagg and not is_gen_only:
+        elif disaggregated_params is not None and is_mm_disagg and not is_gen_only:
             if not getattr(self.input_processor, "support_mm_disagg", False):
                 raise ValueError(
                     "Multimodal disaggregated inference is not supported for this model"
                 )
+            build_prefill_inputs = getattr(
+                self.input_processor, "build_disagg_prefill_multimodal_inputs")
+            assert callable(build_prefill_inputs)
             mm_handles = disaggregated_params.multimodal_embedding_handles
             layout_kwargs = {}
             if disaggregated_params.multimodal_input_layout is not None:
                 layout_kwargs[
                     "encoder_inputs"] = disaggregated_params.multimodal_input_layout
-            prompt_token_ids, multimodal_params = (
-                self.input_processor.build_disagg_prefill_multimodal_inputs(
-                    inputs,
-                    mm_handles,
-                    mm_hashes=disaggregated_params.multimodal_hashes,
-                    **layout_kwargs))
+            prompt_token_ids, multimodal_params = build_prefill_inputs(
+                inputs,
+                mm_handles,
+                mm_hashes=disaggregated_params.multimodal_hashes,
+                **layout_kwargs)
             if not isinstance(multimodal_params, MultimodalParams):
                 raise TypeError(
                     "build_disagg_prefill_multimodal_inputs must return "
@@ -1206,10 +1213,11 @@ class BaseLLM:
                 not _multimodal_params_have_encoder_features(multimodal_params)
             ):
             # Only the context worker can identify the media represented by transferred KV.
+            assert multimodal_params.multimodal_data is not None
             mrope = multimodal_params.multimodal_data.get("mrope_config")
             multimodal_params = MultimodalParams(
                 multimodal_data={"mrope_config": mrope} if mrope else {})
-        if layout is not None:
+        if disaggregated_params is not None and layout is not None:
             mm_input = multimodal_params.multimodal_input if multimodal_params else None
             hashes = disaggregated_params.multimodal_hashes
             occurrence_fields = ("multimodal_positions", "multimodal_lengths",
@@ -1218,6 +1226,9 @@ class BaseLLM:
                                  "multimodal_run_lengths")
             typed_layout = None
             if prepared is not None and mm_input is not None and layout.item_types is not None:
+                assert hasattr(self.input_processor,
+                               "get_disagg_prefill_inputs")
+                assert multimodal_params is not None
                 typed_layout = self.input_processor.get_disagg_prefill_inputs(
                     prompt_token_ids, multimodal_params)
             if (prompt_token_ids != layout.prompt_token_ids
@@ -1242,11 +1253,12 @@ class BaseLLM:
                     multimodal_input=copy.deepcopy(supplied))
 
         if export_handles:
+            assert multimodal_params is not None
             # Convert to shared tensor handle to reduce IPC overhead
             multimodal_params.to_handle("multimodal_data")
-            if (disaggregated_params
-                    is not None) and ("mrope_config"
-                                      in multimodal_params.multimodal_data):
+            if (disaggregated_params is not None
+                    and multimodal_params.multimodal_data is not None
+                    and "mrope_config" in multimodal_params.multimodal_data):
                 # Propagate mRoPE handles during context-only P -> D so decode-only
                 # can rebuild mrope_config without raw multimodal inputs.
                 mrope_config = multimodal_params.multimodal_data["mrope_config"]

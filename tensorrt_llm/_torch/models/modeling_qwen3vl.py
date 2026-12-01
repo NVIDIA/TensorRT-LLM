@@ -482,16 +482,14 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
         """
         mm_data = multimodal_params.multimodal_data or {}
         item_metadata = multimodal_params.item_metadata
-        embedding_lengths = (
-            item_metadata.output_embedding_lengths if item_metadata is not None else None
-        )
-        if not embedding_lengths:
+        if item_metadata is None or not item_metadata.output_embedding_lengths:
             return None
+        embedding_lengths = item_metadata.output_embedding_lengths
         if any(length <= 0 for length in embedding_lengths):
             raise ValueError("Encoder embedding lengths must be positive")
 
         mm_input = multimodal_params.multimodal_input
-        if mm_input is not None and item_metadata is not None:
+        if mm_input is not None:
             return MultimodalInputLayout(
                 prompt_token_ids=list(prompt_token_ids),
                 multimodal_lengths=list(mm_input.multimodal_lengths),

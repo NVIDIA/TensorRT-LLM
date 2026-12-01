@@ -213,6 +213,7 @@ class BaseMultimodalInputProcessor(ABC):
     # never calls it.
     _prefix_token_cache: Optional[PrefixTokenCache] = None
     _prefix_token_cache_tokenizer: Optional[PreTrainedTokenizerBase] = None
+    _processor_fingerprint: bytes
 
     _decode_state_capture: ClassVar[ContextVar] = ContextVar(
         "multimodal_decode_state_capture", default=None)
@@ -804,10 +805,11 @@ class BaseMultimodalInputProcessor(ABC):
         # text are stale w.r.t. the real prompt and get overwritten below.
         # Keep the original IDs for processors that budget media against the
         # caller's text length.
+        get_text = getattr(self, "get_text_with_mm_placeholders")
+        assert callable(get_text)
         dummy_ids, extra_processed_inputs = self.call_with_text_prompt(
             {
-                **inputs, "prompt":
-                self.get_text_with_mm_placeholders(mm_counts)
+                **inputs, "prompt": get_text(mm_counts)
             },
             sampling_params,
         )

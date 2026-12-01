@@ -2728,10 +2728,12 @@ class OpenAIServer(_VideoRoutesMixin):
 
             # HTTP carries no producer digest. Keep this decode's blocks private.
             cache_salt = request.cache_salt
-            if (generation_only
-                    and any(msg.get("media") for msg in conversation)
-                    and self.generator.args.kv_cache_config.enable_block_reuse):
-                cache_salt = _UnkeyedDecodeSalt(uuid.uuid4().hex)
+            if generation_only and any(
+                    msg.get("media") for msg in conversation):
+                args = self.generator.args
+                assert hasattr(args, "kv_cache_config")
+                if args.kv_cache_config.enable_block_reuse:
+                    cache_salt = _UnkeyedDecodeSalt(uuid.uuid4().hex)
 
             # Decode base64 int32 prompt_token_ids relayed by the orchestrator.
             if request.prompt_token_ids is None and request.prompt_token_ids_b64:

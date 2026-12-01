@@ -2298,7 +2298,7 @@ class TestFastPathVideoWithExtractedAudio:
         audio = self._audio_data() if with_audio else None
         layout = _expanded_video_layout(proc, frames, self._video_metadata(), audio)
         audio_features = (
-            proc._audio_extractor.audio_token_count(len(audio.samples)) if with_audio else 0
+            proc._audio_extractor.audio_token_count(len(audio.samples)) if audio is not None else 0
         )
         assert layout.multimodal_embedding_lengths == [512 + audio_features]
         assert layout.multimodal_lengths == [516 + (audio_features + 2 if with_audio else 0)]
@@ -2364,7 +2364,9 @@ class TestNemotronEpdEvs:
                 expected.extend([100, 500, *([20] * count), 501])
         expected.append(102)
         assert prompt_token_ids == expected
+        assert params.item_metadata is not None
         assert params.item_metadata.output_embedding_lengths == tuple(map(sum, counts))
+        assert params.multimodal_input is not None
         assert params.multimodal_input.multimodal_lengths == [
             sum(item) + 2 * len(item) for item in counts
         ]

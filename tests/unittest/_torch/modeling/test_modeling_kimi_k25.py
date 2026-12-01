@@ -360,6 +360,7 @@ def test_kimi_video_chunk_token_budgets():
     chunks = vision.preprocess.call_args.args[0]
     assert [len(chunk["video_chunk"]) for chunk in chunks] == [4, 1, 1]
     metadata = MultimodalParams(multimodal_data=extra["multimodal_data"]).item_metadata
+    assert metadata is not None
     assert metadata.item_refs == (("video", 0), ("video", 1))
     assert metadata.output_embedding_lengths == (7, 2)
     assert ids == [99] * 9
@@ -634,7 +635,9 @@ class TestKimiK25Structure(unittest.TestCase):
         from tensorrt_llm.inputs.registry import create_input_processor_with_hash
 
         tokenizer = AutoTokenizer.from_pretrained(_KIMI_K25_MODEL_DIR, trust_remote_code=True)
+        assert tokenizer is not None
         processor = create_input_processor(_KIMI_K25_MODEL_DIR, tokenizer=tokenizer)
+        assert isinstance(processor, KimiK25InputProcessor)
         wrapped = create_input_processor_with_hash(processor)
         marker = "<|media_begin|><|media_pad|><|media_end|>"
         media = {

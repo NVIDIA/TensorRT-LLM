@@ -1234,7 +1234,7 @@ class NemotronHMultimodalInputProcessor(
         self,
         model_path: str,
         config: transformers.PretrainedConfig,
-        tokenizer: transformers.AutoTokenizer,
+        tokenizer: transformers.PreTrainedTokenizerBase | None,
         trust_remote_code: bool = True,
         **kwargs,
     ):
@@ -1409,7 +1409,7 @@ class NemotronHMultimodalInputProcessor(
         return self._config
 
     @property
-    def tokenizer(self) -> transformers.AutoTokenizer:
+    def tokenizer(self) -> transformers.PreTrainedTokenizerBase:
         return self._tokenizer
 
     @property
@@ -1965,6 +1965,7 @@ class NemotronHMultimodalInputProcessor(
         appended to `expanded` and `video_evs_expansions[i]` to `evs`.
         """
         text = self.tokenizer.decode(prompt_token_ids, skip_special_tokens=False)
+        assert isinstance(text, str)
         placeholder = self.video_context_token  # "<video>"
         segments = text.split(placeholder)
         num_placeholders = len(segments) - 1

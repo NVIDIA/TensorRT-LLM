@@ -395,13 +395,14 @@ def glm_processor():
     config.image_token_id = tokenizer.convert_tokens_to_ids("<|image|>")
     config.text_config.vocab_size = len(tokenizer)
     processor = Glm5NextInputProcessor("unused", config, tokenizer=tokenizer)
-    processor._processor = native.Glm5NextProcessor(
+    hf_processor = native.Glm5NextProcessor(
         image_processor=Glm5NextImageProcessor(do_resize=False),
         video_processor=Glm5NextVideoProcessor(do_resize=False),
         tokenizer=tokenizer,
     )
-    processor.config.image_token_id = processor.processor.image_token_id
-    processor.config.video_token_id = processor.processor.video_token_id
+    processor._processor = hf_processor
+    processor.config.image_token_id = hf_processor.image_token_id
+    processor.config.video_token_id = hf_processor.video_token_id
     processor.config.text_config.vocab_size = len(tokenizer)
     return processor
 

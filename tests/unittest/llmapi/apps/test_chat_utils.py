@@ -8,7 +8,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from tensorrt_llm.inputs import MultimodalDataTracker
-from tensorrt_llm.inputs.media_io import _INPUT_MEDIA_IO
+from tensorrt_llm.inputs.media_io import (
+    _INPUT_MEDIA_IO,
+    BaseMediaIO,
+    VideoMediaIO,
+    _InputVideoMediaIO,
+)
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.multimodal_data import _DecodedMedia
 from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
@@ -740,14 +745,20 @@ class TestParseChatMessageContentPart:
             torch.testing.assert_close(item["mm_embeddings"], embeds)
 
 
+def _video_decoder(media_io: BaseMediaIO) -> VideoMediaIO:
+    assert isinstance(media_io, _InputVideoMediaIO)
+    assert isinstance(media_io.decoder, VideoMediaIO)
+    return media_io.decoder
+
+
 class TestMakeMediaIo:
     """_make_media_io constructs correctly-configured MediaIO instances."""
 
     def test_server_only_used_when_request_absent(self):
         server = MultimodalServerConfig(media_io_kwargs={"video": {"num_frames": 8, "fps": 1}})
-        io = _make_media_io("video", server, None)
-        assert io.decoder._num_frames == 8
-        assert io.decoder._fps == 1
+        decoder = _video_decoder(_make_media_io("video", server, None))
+        assert decoder._num_frames == 8
+        assert decoder._fps == 1
 
     @pytest.mark.parametrize(
         ("flags", "key"),
@@ -771,16 +782,16 @@ class TestMakeMediaIo:
 
     def test_other_modalities_fall_back_to_server(self):
         server = MultimodalServerConfig(media_io_kwargs={"video": {"fps": 4}})
-        io = _make_media_io("video", server, {"audio": {}})
-        assert io.decoder._fps == 4
+        decoder = _video_decoder(_make_media_io("video", server, {"audio": {}}))
+        assert decoder._fps == 4
 
     def test_video_num_frames_override_drops_server_fps(self):
         """Overriding only `num_frames` drops the server's `fps` so the loader's built-in is used."""
         server = MultimodalServerConfig(media_io_kwargs={"video": {"num_frames": 8, "fps": 1}})
         request = {"video": {"num_frames": 32}}
-        io = _make_media_io("video", server, request)
-        assert io.decoder._num_frames == 32
-        assert io.decoder._fps == 30  # default, not the server's overridden value
+        decoder = _video_decoder(_make_media_io("video", server, request))
+        assert decoder._num_frames == 32
+        assert decoder._fps == 30  # default, not the server's overridden value
 
 
 class TestMediaIoKwargsLoaderForwarding:
@@ -817,8 +828,9 @@ class TestMediaIoKwargsLoaderForwarding:
             parse_chat_message_content_part(part, tracker)["data"].close()
 
         assert len(captured) == 1
-        assert captured[0].decoder._num_frames == 4
-        assert captured[0].decoder._extract_audio is True
+        decoder = _video_decoder(captured[0])
+        assert decoder._num_frames == 4
+        assert decoder._extract_audio is True
 
     @pytest.mark.asyncio
     async def test_input_audio_synthesizes_data_url(self, mm_tracker_factory):
