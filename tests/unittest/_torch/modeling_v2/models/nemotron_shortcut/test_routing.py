@@ -163,15 +163,20 @@ def test_rejects_kv_pool_rebalance():
         _route(QuantAlgo.MIXED_PRECISION, 4, 2, rebalance=True)
 
 
+def test_rejects_online_expert_placement():
+    online = MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=1)
+    with pytest.raises(NoTarget, match="layer_updates_per_iter: 0"):
+        _route(QuantAlgo.MIXED_PRECISION, 4, 2, moe_load_balancer=online)
+    static = MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=0)
+    cls = _route(QuantAlgo.MIXED_PRECISION, 4, 2, moe_load_balancer=static)
+    assert cls.EPLB_MODES == frozenset({"static"})
+
+
 @pytest.mark.parametrize(
     "overrides,match",
     [
         ({"attn_dp": True}, "attention DP over more than two ranks"),
         ({"lora_config": LoraConfig(lora_target_modules=["attn_q"])}, "LoRA"),
-        (
-            {"moe_load_balancer": MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=1)},
-            "online expert placement",
-        ),
         (
             {"moe_load_balancer": MoeLoadBalancerConfig(num_slots=18, layer_updates_per_iter=0)},
             "replicated expert placement slots",

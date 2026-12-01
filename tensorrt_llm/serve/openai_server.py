@@ -128,6 +128,7 @@ from tensorrt_llm.serve.openai_protocol import (
     ResponseFormat, ResponsesRequest, ResponsesResponse,
     RuntimeMemoryUpdateRequest, StartProfileRequest, TokenizeRequest,
     TokenizeResponse, UpdateWeightsRequest, UsageInfo, VideoGenerationRequest,
+    _response_format_to_guided_decoding_params,
     ensure_request_chat_template_allowed, to_llm_conversation_params,
     to_llm_disaggregated_params)
 from tensorrt_llm.serve.openai_video_routes import _VideoRoutesMixin
@@ -2364,6 +2365,9 @@ class OpenAIServer(_VideoRoutesMixin):
                 gather_generation_logits,
                 reasoning_parser=self.generator.args.reasoning_parser,
                 backend=self.generator.args.backend)
+            response_format_guided = (request.response_format is not None and
+                                      sampling_params.guided_decoding
+                                      is not None)
             if required_tool_grammar:
                 try:
                     _validate_required_tool_grammar_request(
@@ -2682,6 +2686,14 @@ class OpenAIServer(_VideoRoutesMixin):
                         "thinking": thinking,
                         "enable_thinking": thinking,
                     }
+                    if response_format_guided:
+                        sampling_params.guided_decoding = (
+                            _response_format_to_guided_decoding_params(
+                                request.response_format,
+                                reasoning_parser=postproc_args.reasoning_parser,
+                                chat_template_kwargs=postproc_args.
+                                chat_template_kwargs,
+                            ))
             if required_tool_grammar:
                 required_format = None
                 if thinking is not None:

@@ -61,9 +61,9 @@ def test_hot_expert_replica_uses_migrated_weight_planes(llm_venv):
 @pytest.mark.skip_less_device(4)
 @pytest.mark.parametrize(
     ("checkpoint", "online"),
-    [("bf16", False), ("mxfp8", False), ("nvfp4", False), ("nvfp4", True)],
+    [("bf16", False), ("mxfp8", False), ("nvfp4", False)],
     indirect=["checkpoint"],
-    ids=["bf16-static", "mxfp8-static", "nvfp4-static", "nvfp4-online"],
+    ids=["bf16-static", "mxfp8-static", "nvfp4-static"],
 )
 def test_expert_placement_preserves_generation(checkpoint, online, baseline_tokens):
     if not checkpoint.is_dir():

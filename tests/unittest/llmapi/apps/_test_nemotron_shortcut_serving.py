@@ -117,9 +117,11 @@ class TestServing(_StructuredOutput):
         message = choice.message
         tokens = [item.token for item in choice.logprobs.content]
         record_property("sampled_tokens", json.dumps(tokens))
-        # The generation starts inside <think>. Count sampled tokens up to the
-        # closing marker, including tokenizers that split the marker across tokens.
-        assert "".join(tokens[budget:]).startswith("</think>")
+        # The generation starts inside <think>. Under overlap scheduling,
+        # LogitsProcessor history lags by one step, so positive budgets close at
+        # `budget` or `budget + 1`.
+        allowed = (budget,) if budget == 0 else (budget, budget + 1)
+        assert any("".join(tokens[i:]).startswith("</think>") for i in allowed)
         assert "</think>" not in "".join(tokens[:budget])
         assert bool((message.reasoning_content or "").strip()) == bool(budget)
         assert "4" in message.content and "</think>" not in message.content

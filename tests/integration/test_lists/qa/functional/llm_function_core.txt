@@ -830,7 +830,6 @@ accuracy/modeling_v2/nemotron_shortcut/test_expert_placement.py::test_hot_expert
 accuracy/modeling_v2/nemotron_shortcut/test_expert_placement.py::test_expert_placement_preserves_generation[bf16-static]
 accuracy/modeling_v2/nemotron_shortcut/test_expert_placement.py::test_expert_placement_preserves_generation[mxfp8-static]
 accuracy/modeling_v2/nemotron_shortcut/test_expert_placement.py::test_expert_placement_preserves_generation[nvfp4-static]
-accuracy/modeling_v2/nemotron_shortcut/test_expert_placement.py::test_expert_placement_preserves_generation[nvfp4-online]
 accuracy/modeling_v2/nemotron_shortcut/test_batch_invariance.py::test_deterministic_batch_invariance[bf16]
 accuracy/modeling_v2/nemotron_shortcut/test_batch_invariance.py::test_deterministic_batch_invariance[mxfp8]
 accuracy/modeling_v2/nemotron_shortcut/test_batch_invariance.py::test_deterministic_batch_invariance[nvfp4]

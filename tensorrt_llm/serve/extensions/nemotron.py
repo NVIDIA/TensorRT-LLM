@@ -32,11 +32,28 @@ class NemotronServingExtension(ServingExtension):
         return "grammar"
 
     def structured_output_format(self, content: dict, chat_template_kwargs: dict | None):
-        """Place the constraint after the reasoning the chat template has opened.
+        """Place the constraint after the reasoning block for Nemotron templates.
 
-        The template already emits <think> (enabled) or <think></think> (disabled).
+        When ``enable_thinking`` is explicitly set, the rendered template has
+        already emitted ``<think>`` (True) or ``<think></think>`` (False). When
+        omitted, keep the default forced ``<think>...</think>`` wrapper until
+        the server resolves the rendered prompt.
         """
-        if not (chat_template_kwargs or {}).get("enable_thinking", True):
+        kwargs = chat_template_kwargs or {}
+        if "enable_thinking" not in kwargs or kwargs["enable_thinking"] is None:
+            return {
+                "type": "sequence",
+                "elements": [
+                    {
+                        "type": "tag",
+                        "begin": "<think>",
+                        "content": {"type": "any_text"},
+                        "end": "</think>",
+                    },
+                    content,
+                ],
+            }
+        if not kwargs["enable_thinking"]:
             return None
         return {
             "type": "sequence",

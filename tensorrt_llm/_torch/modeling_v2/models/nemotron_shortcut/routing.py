@@ -112,6 +112,15 @@ def route(model_config, llm_args, compute_capability):
         or mapping.is_multi_node()
     ):
         raise NoTarget("The text decoder requires single-node attention TP or DP with MoE TP/EP.")
+    lb = model_config.moe_load_balancer
+    if lb is not None and (
+        moe_eplb_mode(model_config) == "online"
+        or getattr(lb, "layer_updates_per_iter", 0) > 0
+    ):
+        raise NoTarget(
+            "Online expert placement is not supported for Nemotron Shortcut yet; use static "
+            "placement (moe_config.load_balancer.layer_updates_per_iter: 0)."
+        )
     if os.getenv("FORCE_DETERMINISTIC", "0") == "1":
         if mapping.enable_attention_dp and mapping.world_size > 2:
             raise NoTarget(
@@ -119,17 +128,10 @@ def route(model_config, llm_args, compute_capability):
             )
         if model_config.lora_config is not None:
             raise NoTarget("FORCE_DETERMINISTIC=1 does not support LoRA adapters.")
-        lb = model_config.moe_load_balancer
-        if lb is not None:
-            if (
-                moe_eplb_mode(model_config) == "online"
-                or getattr(lb, "layer_updates_per_iter", 0) > 0
-            ):
-                raise NoTarget("FORCE_DETERMINISTIC=1 does not support online expert placement.")
-            if lb.num_slots is not None and lb.num_slots > cfg.n_routed_experts:
-                raise NoTarget(
-                    "FORCE_DETERMINISTIC=1 does not support replicated expert placement slots."
-                )
+        if lb is not None and lb.num_slots is not None and lb.num_slots > cfg.n_routed_experts:
+            raise NoTarget(
+                "FORCE_DETERMINISTIC=1 does not support replicated expert placement slots."
+            )
     tp = 1 if mapping.enable_attention_dp else mapping.tp_size
     if (
         cfg.num_attention_heads % tp

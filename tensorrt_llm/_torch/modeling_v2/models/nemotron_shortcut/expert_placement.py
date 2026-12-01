@@ -65,8 +65,12 @@ def create_placements(model_config, kinds, moe_kinds, num_experts, topk):
         raise ValueError(
             "Shortcut expert placement requires an active expert-parallel load balancer"
         )
-    if config.mode != "standard" or config.warmup_placement is not None:
-        raise ValueError("Shortcut supports standard static or online expert placement")
+    if (
+        config.mode != "standard"
+        or config.warmup_placement is not None
+        or getattr(config, "layer_updates_per_iter", 0) > 0
+    ):
+        raise ValueError("Shortcut supports standard static expert placement")
     if config.num_slots < num_experts:
         raise ValueError("The number of physical expert slots must cover every logical expert")
     return {
