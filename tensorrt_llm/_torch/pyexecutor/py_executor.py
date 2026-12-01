@@ -11413,7 +11413,8 @@ class PyExecutor:
             """
             try:
                 self._validate_request(request)
-                if self._mm_encoder_item_scheduling_enabled:
+                if (self._mm_encoder_item_scheduling_enabled
+                        and not request.is_generation_only_request):
                     initialize_multimodal_encoder_request(
                         request,
                         max_num_tokens=self.model_engine.encoder_max_num_tokens,

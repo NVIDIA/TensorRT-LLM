@@ -298,6 +298,7 @@ def test_loader_checks_encoder_after_model_kwargs(monkeypatch, disable) -> None:
         messages = []
         monkeypatch.setattr(logger, "info", messages.append)
         config = loader._load_and_validate_config("/tmp/dummy_model", checkpoint)
+        assert config.pretrained_config is not None
         assert config.pretrained_config.vision_config is None
         assert [message for message in messages if "encoder_attention_backend" in message] == [
             "multimodal_config.encoder_attention_backend is not applied "
@@ -361,6 +362,8 @@ def test_disabled_composite_rejects_unknown_encoder_name() -> None:
         multimodal_config=MultimodalConfig(encoder_attention_backend={"vision": "VANILLA"}),
     )
     AutoModelForCausalLM._validate_encoder_attention_backend(config)
+    assert config.multimodal_config is not None
+    assert config.multimodal_config.encoder_attention_backend is not None
     config.multimodal_config.encoder_attention_backend["visoin"] = "VANILLA"
     with pytest.raises(ValueError, match="Unknown encoder 'visoin'.*vision"):
         AutoModelForCausalLM._validate_encoder_attention_backend(config)
