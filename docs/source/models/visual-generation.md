@@ -232,6 +232,7 @@ are not supported. See the
   `parallel_config.ulysses_size: 1`.
 - For VC-Attention, `vc_repair_budget: 0.005` runs faster than the default tile means at unchanged
   quality; see [VC-Attention](../features/visualgen-quantized-attention.md#vc-attention-in-the-trtllm-backend).
+  The tile means require `parallel_config.ulysses_size: 1`.
 - The checkpoints ship only `modular_model_index.json`, so `trtllm-serve` needs
   `--visual_gen_args` or `--enable_visual_gen`.
 - 16-bit grayscale PNG references without alpha are rejected; rescale them to 8 bits first.

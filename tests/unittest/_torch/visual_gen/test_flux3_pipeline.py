@@ -337,6 +337,19 @@ def test_reference_slot_accepts_at_most_ten_images():
             id="sol_ulysses2",
         ),
         pytest.param(
+            dict(
+                attention=SimpleNamespace(
+                    backend="TRTLLM",
+                    sparse_attention_config=None,
+                    quant_attention_config=SimpleNamespace(vc_attention=True, vc_repair_budget=0.0),
+                ),
+                torch_compile=SimpleNamespace(enable=False),
+                visual_gen_mapping=VisualGenMapping(world_size=2, rank=0, ulysses_size=2),
+            ),
+            "VC-Attention tile means",
+            id="vc_tile_means_ulysses2",
+        ),
+        pytest.param(
             dict(visual_gen_mapping=VisualGenMapping(world_size=2, rank=0, ring_size=2)),
             "Ring Attention or Attention2D",
             id="ring2",

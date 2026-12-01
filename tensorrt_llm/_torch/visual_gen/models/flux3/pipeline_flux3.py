@@ -412,6 +412,13 @@ class Flux3Pipeline(BasePipeline):
                 "order, which Ulysses changes; set parallel_config.ulysses_size to 1 or remove "
                 "sparse_attention_config."
             )
+        quant = config.attention.quant_attention_config
+        if seq_size > 1 and quant is not None and quant.vc_attention and not quant.vc_repair_budget:
+            raise ValueError(
+                "FLUX 3 VC-Attention tile means group the image tokens that lead each sample's "
+                "token order, which Ulysses changes; set parallel_config.ulysses_size to 1 or "
+                "quant_attention_config.vc_repair_budget above 0."
+            )
         num_heads = config.primary_pretrained_config.num_attention_heads
         # Ulysses splits attention heads, and every padded prompt window, across its ranks.
         max_size = math.gcd(TEXT_TOKEN_MULTIPLE, num_heads)
