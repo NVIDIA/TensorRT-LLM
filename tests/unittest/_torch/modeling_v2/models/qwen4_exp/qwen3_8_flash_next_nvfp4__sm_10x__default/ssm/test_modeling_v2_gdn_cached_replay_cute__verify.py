@@ -14,7 +14,9 @@ column views of an input-projection-shaped buffer, as the target hands them over
 Beyond the cells: CUDA-graph replay bitwise eager, the launch mappings bitwise each other, the
 history and its bookkeeping at replay slots of their own (a manager's KVCM pages) bitwise the
 coupled run -- through this entry and through the target's verify dispatch -- and `precompile`
-covering every verify step.
+covering every verify step. At an attention-DP rank, the commit in the replay
+(`DP_GDN_COMMIT_IN_REPLAY`) at its launch mapping against the partitioned call plus the all-layer
+commit, under CUDA-graph replay, and against the bind's compile.
 """
 
 from __future__ import annotations
@@ -889,3 +891,183 @@ def test_norm_mode_has_no_non_coherent_load(n, commit, cfg, tmp_path) -> None:
     assert ptx and sass
     assert all("ld.global.nc" not in t for t in ptx), "a non-coherent global load in the PTX"
     assert not any(re.search(r"\bLDG\b[\w.]*\.CONSTANT", t) for t in sass)
+
+
+# ── the attention-DP commit in the replay (`M.DP_GDN_COMMIT_IN_REPLAY_ENV`) ─────
+
+
+def _ikc_mapping(monkeypatch) -> dict:
+    """The committing replay's launch mapping, as the target parses the switch at its default."""
+    monkeypatch.setenv(M.DP_GDN_COMMIT_IN_REPLAY_ENV, "1")
+    monkeypatch.delenv(M.DP_GDN_COMMIT_IN_REPLAY_MAP_ENV, raising=False)
+    lo, hi, cfg = M._gdn_ikc_parse()
+    assert (lo, hi) == (CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE, 48)
+    assert cfg == dict(tpc=8, warps=4, pf=0, minb=4, early_acc=True)
+    return cfg
+
+
+@pytest.mark.parametrize("norm", [False, True], ids=["plain", "norm"])
+@pytest.mark.parametrize("n", [16, 17, 24, 28, 48])
+def test_dp_commit_in_replay_against_the_partitioned_pair(n, norm, monkeypatch) -> None:
+    """At an attention-DP rank's geometry (16 / 48 heads, 4 rows a request) and a partitioned
+    request count, one verify step as the target runs it with the switch on (work items,
+    `in_kernel_commit`, the switch's launch mapping; with `norm`, the norm mode) against the
+    default pair (the partitioned call at the target's mapping, then the manager's all-layer
+    commit) from one saved state. The output, the u / k / G history and every checkpoint the step
+    does not wrap are bitwise the pair's; the wrapping rows' checkpoints are the kernel's commit:
+    held to this entry's reference (the bf16 checkpoint band), as the pair's are, and bitwise the
+    kernel's own commit mapping's."""
+    from tensorrt_llm._torch.modules.mamba.layernorm_gated import rms_norm_gated_token_major
+
+    cfg = _ikc_mapping(monkeypatch)
+    t = 4
+    assert not norm or cr.norm_tpc_ok(n, t, True, cfg)
+    spec = _rank_spec((16, 48), path="all_layer", n=n, t=t, steps=1, layers=1, slots=2 * n + 8)
+    bench = trep._Bench(spec, 6900 + n, exact=False)
+    bench.prepare()
+    _, wrapped, _ = bench.writes()
+    assert wrapped.numel() > 0, "the step never wraps"
+    act = bench.inputs()
+    a, b = _gates(bench, act, True)
+    zn = _norm_operands(n, t, 48, 7000 + n) if norm else None
+    snap = [x.clone() for x in bench.state(0)]
+
+    def run(norm_mode, commit_pair, **over):
+        for x, y in zip(bench.state(0), snap):
+            x.copy_(y)
+        kw = dict(bench.kwargs(0, act), g=a, beta=b, launch_with_pdl=True)
+        kw.update(over)
+        # Every wrap committed: by the kernel, or by the pair's all-layer commit after it.
+        ref = op.reference(**dict(kw, in_kernel_commit=True))
+        out = op(**kw) if not norm_mode else cr.cached_replay_norm_update(norm=zn, **kw)
+        if commit_pair:
+            bench.commit()
+        torch.cuda.synchronize()
+        return [out.clone()] + [x.clone() for x in bench.state(0)], ref
+
+    pair, ref_pair = run(False, True, config=M._gdn_replay_map(n))
+    ikc = dict(in_kernel_commit=True, use_all_layer_commit=False)
+    got, ref = run(norm, False, config=cfg, **ikc)
+    own, _ = run(norm, False, config=None, **ikc)
+    if norm:
+        z3, weight, eps = zn
+        expected = rms_norm_gated_token_major(
+            torch.reshape(pair[0], [-1, 128]), z3, weight, eps, None, "sigmoid"
+        )
+        assert torch.equal(torch.reshape(got[0], [-1, 128]), expected), "the norm mode's output"
+    else:
+        assert torch.equal(got[0], pair[0]), "output"
+    for name, x, y in zip(("u", "k", "G"), got[2:], pair[2:]):
+        assert torch.equal(x, y), f"{name}: commit in the replay vs the pair at {n} requests"
+    keep = torch.ones(bench.slots, dtype=torch.bool, device=DEV)
+    keep[wrapped.long()] = False
+    assert torch.equal(got[1][keep], pair[1][keep]), "a checkpoint the step does not wrap moved"
+    assert torch.equal(got[1][keep], snap[0][keep]), "a checkpoint the step does not wrap moved"
+    trep._compare((None, *got[1:]), (None, *ref[1:]))
+    trep._compare((None, *pair[1:]), (None, *ref_pair[1:]))
+    for name, x, y in zip(("out", "state", "u", "k", "G"), got, own):
+        assert torch.equal(x, y), f"{name}: the switch's mapping vs the kernel's own at {n}"
+    rows = wrapped.long()
+    differ = (got[1][rows] != pair[1][rows]).float().mean().item()
+    print(
+        f"\n[{n} requests, {rows.numel()} wrapping] checkpoint elements != the pair: {differ:.2e}"
+    )
+
+
+@pytest.mark.parametrize("norm", [False, True], ids=["plain", "norm"])
+@pytest.mark.parametrize("n", [16, 24, 48])
+def test_dp_commit_in_replay_graph_replay_is_bitwise_eager(n, norm, monkeypatch) -> None:
+    """Two layers at the switch's launch mapping with `in_kernel_commit` (the work items built in
+    the step, no all-layer commit; with `norm`, the norm mode), captured once with PDL and
+    replayed three times on new activations with acceptance in between, bitwise against the same
+    steps run eagerly on a twin state: outputs, checkpoints, history and bookkeeping."""
+    cfg = _ikc_mapping(monkeypatch)
+    t = 4
+    spec = _rank_spec((16, 48), path="all_layer", n=n, t=t, layers=2, slots=2 * n + 8)
+    seed = 7100 + n
+    eager, graph, warm = (trep._Bench(spec, seed, exact=False) for _ in range(3))
+    acts = [warm.inputs() for _ in range(2)]
+    gates = [_gates(warm, act, True) for act in acts]
+    norms = [_norm_operands(n, t, 48, 7200 + n + i) if norm else None for i in range(2)]
+
+    def step(bb):
+        bb.prepare()
+        outs = []
+        for layer in range(2):
+            kw = bb.kwargs(layer, acts[layer])
+            kw["g"], kw["beta"] = gates[layer]
+            kw.update(
+                launch_with_pdl=True, in_kernel_commit=True, use_all_layer_commit=False, config=cfg
+            )
+            zn = norms[layer]
+            outs.append(op(**kw) if zn is None else cr.cached_replay_norm_update(norm=zn, **kw))
+        return outs
+
+    step(warm)
+    torch.cuda.synchronize()
+    captured = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(captured):
+        outs_graph = step(graph)
+    refill = torch.Generator(device=DEV).manual_seed(seed + 1)
+    wraps = 0
+    for _ in range(3):
+        for act, (a, b), zn in zip(acts, gates, norms):
+            for x in (act["packed"], a, b) + ((zn[0],) if zn is not None else ()):
+                x.copy_(torch.randn(x.shape, generator=refill, device=DEV, dtype=x.dtype))
+        wraps += eager.writes()[1].numel()
+        outs_eager = step(eager)
+        captured.replay()
+        torch.cuda.synchronize()
+        for e, g in zip(outs_eager, outs_graph):
+            assert torch.equal(e, g), "replayed output differs from eager"
+        for name in ("backing", "old_x", "old_B", "old_dt", "pnat", "buf"):
+            assert torch.equal(getattr(eager, name), getattr(graph, name)), f"{name} differs"
+        accepted = eager.draw_acceptance()
+        eager.accept(accepted)
+        graph.accept(accepted)
+    assert wraps > 0, "no step wrapped"
+
+
+def test_dp_commit_in_replay_bind_compiles_every_count(monkeypatch) -> None:
+    """`M._gdn_ikc_bind` compiles the committing replay once, at the range's low end, plain and
+    norm; a verify step at any count of the range, as the target launches it (work items of the
+    manager's width, PDL, the switch's mapping), compiles nothing more. The compile cache starts
+    empty, so kernels an earlier test compiled cannot stand in for the bind's."""
+    cfg = _ikc_mapping(monkeypatch)
+    monkeypatch.setattr(cr, "_COMPILED", {})
+    monkeypatch.setattr(M, "_GDN_REPLAY_PDL", True)
+    t, width = 4, trep.REPLAY_WORK_ITEM_WIDTH
+
+    class _State:
+        def commit_all_layers(self, attention_metadata, num_decodes):
+            raise AssertionError("not called here")
+
+    state = _State()
+    core = SimpleNamespace(
+        dp_rank=0,
+        _binds=1,
+        _gdn_step=M._GdnStep(),
+        _gdn_xsave_all=torch.zeros(1, 48, t, 1, device=DEV),
+        _gdn_wi_width=width,
+        _gdn_lean_state_ref=state,
+        num_k_heads=16,
+        num_v_heads=48,
+    )
+    M._gdn_ikc_bind(core, SimpleNamespace(replay_layer_group_id=None), state)
+    assert core._gdn_ikc == (16, 48, cfg)
+    compiled = len(cr._COMPILED)
+    assert compiled == 2
+    for n in (17, 24, 28, 48):
+        spec = _rank_spec((16, 48), path="all_layer", n=n, t=t, steps=1, layers=1, slots=2 * n + 8)
+        bench = trep._Bench(spec, 7300 + n, exact=False)
+        bench.prepare()
+        act = bench.inputs()
+        kw = bench.kwargs(0, act)
+        kw["g"], kw["beta"] = _gates(bench, act, True)
+        kw.update(
+            launch_with_pdl=True, in_kernel_commit=True, use_all_layer_commit=False, config=cfg
+        )
+        op(**kw)
+        cr.cached_replay_norm_update(norm=_norm_operands(n, t, 48, 7400 + n), **kw)
+        torch.cuda.synchronize()
+        assert len(cr._COMPILED) == compiled, f"a step of {n} requests compiled a kernel"
