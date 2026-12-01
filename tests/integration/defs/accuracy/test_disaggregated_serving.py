@@ -2951,6 +2951,10 @@ class TestGLM53FlashFP8(LlmapiAccuracyTestHarness):
                 "enable_padding": True,
                 "max_batch_size": 64,
             },
+            # Acceptance length is read back off this worker's /metrics.
+            "enable_iter_perf_stats": True,
+            "iter_stats_max_iterations": -1,
+            "max_stats_len": -1,
         }
         disaggregated_server_config = {
             "hostname": "localhost",
@@ -2962,17 +2966,25 @@ class TestGLM53FlashFP8(LlmapiAccuracyTestHarness):
                 "num_instances": 1
             },
         }
-        with launch_disaggregated_llm(disaggregated_server_config,
-                                      ctx_server_config,
-                                      gen_server_config,
-                                      self.MODEL_PATH,
-                                      max_workers=128) as llm:
+        with launch_disaggregated_llm(
+                disaggregated_server_config,
+                ctx_server_config,
+                gen_server_config,
+                self.MODEL_PATH,
+                max_workers=128,
+                assert_worker_log_contains="Using KvCacheTransceiverV2") as llm:
             # The disaggregated LLM carries bare LlmArgs; fill in the spec the
             # accuracy reference is registered under (FP8 block scales + MTP).
             llm.args.quant_config.quant_algo = QuantAlgo.FP8_BLOCK_SCALES
             llm.args.speculative_config = MTPDecodingConfig(
                 max_draft_len=speculative_config["max_draft_len"])
             run_accuracy_test(llm, self.MODEL_NAME, ["GSM8K"])
+
+            acceptance_length = compute_disagg_acceptance_length(llm.serve_url)
+            print(f"[AL] TestGLM53FlashFP8::test_tep2_dep2_mtp "
+                  f"acceptance_length = {acceptance_length:.3f}")
+            assert_acceptance_length("TestGLM53FlashFP8::test_tep2_dep2_mtp",
+                                     acceptance_length)
 
 
 @pytest.mark.timeout(DEFAULT_TEST_TIMEOUT)

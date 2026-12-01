@@ -115,7 +115,9 @@ class TestGLM53FP8(LlmapiAccuracyTestHarness):
 
         pytorch_config = dict(
             disable_overlap_scheduler=False,
-            cuda_graph_config=CudaGraphConfig(max_batch_size=128, enable_padding=True),
+            cuda_graph_config=CudaGraphConfig(
+                batch_sizes=[1, 2, 4, 8, 16, 32, 64], enable_padding=True
+            ),
             moe_config=fp8_block_scales_moe_config(),
             speculative_config=MTPDecodingConfig(moe_tactic=fp8_block_scales_moe_tactic()),
             enable_chunked_prefill=True,
@@ -129,12 +131,15 @@ class TestGLM53FP8(LlmapiAccuracyTestHarness):
             enable_attention_dp=True,
             kv_cache_config=kv_cache_config,
             max_seq_len=8192,
+            max_stats_len=-1,
+            enable_iter_perf_stats=True,
             **pytorch_config,
         ) as llm:
             assert llm.args.enable_attention_dp is True
             assert llm.args.quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
             task = GSM8K(self.MODEL_NAME)
             task.evaluate(llm)
+            assert_acceptance_length_for_llm("TestGLM53FP8::test_dep_mtp", llm)
 
 
 class TestGLM52NVFP4(LlmapiAccuracyTestHarness):
