@@ -7,6 +7,7 @@ Klein Base samples with classifier-free guidance; Klein is a step-distilled flow
 """
 
 import dataclasses
+import functools
 import math
 import os
 import time
@@ -35,6 +36,7 @@ from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, RefSlotSpec, R
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent, register_pipeline
 from tensorrt_llm._torch.visual_gen.utils import classify_worker_error, make_noise_generator
 from tensorrt_llm.logger import logger
+from tensorrt_llm.media import png_decode
 from tensorrt_llm.visual_gen.args import VCQuantAttentionConfig
 
 from .packed import pack
@@ -120,24 +122,25 @@ def load_reference_images(
 ) -> List[PIL.Image.Image]:
     """Decode references as Diffusers' load_image does: EXIF orientation applied, then RGB."""
     items = list(images) if isinstance(images, (list, tuple)) else [images]
-    decoded = []
-    for index, item in enumerate(items):
-        if not isinstance(item, (bytes, PIL.Image.Image)):
+    return [_load_reference_image(index, item) for index, item in enumerate(items)]
+
+
+def _load_reference_image(index: int, item: ReferenceInput) -> PIL.Image.Image:
+    if not isinstance(item, (bytes, PIL.Image.Image)):
+        raise ValueError(
+            "FLUX 3 reference images must be PIL images or encoded bytes; "
+            f"item {index} is {type(item).__name__}."
+        )
+    try:
+        image = PIL.Image.open(BytesIO(item)) if isinstance(item, bytes) else item
+        if image.mode in _HIGH_BIT_DEPTH_GRAY_MODES:
             raise ValueError(
-                "FLUX 3 reference images must be PIL images or encoded bytes; "
-                f"item {index} is {type(item).__name__}."
+                f"FLUX 3 reference image {index} is {image.mode} (16- or 32-bit grayscale), "
+                "which RGB conversion would clip; rescale it to 8 bits first."
             )
-        try:
-            image = PIL.Image.open(BytesIO(item)) if isinstance(item, bytes) else item
-            if image.mode in _HIGH_BIT_DEPTH_GRAY_MODES:
-                raise ValueError(
-                    f"FLUX 3 reference image {index} is {image.mode} (16- or 32-bit grayscale), "
-                    "which RGB conversion would clip; rescale it to 8 bits first."
-                )
-            decoded.append(ImageOps.exif_transpose(image).convert("RGB"))
-        except (OSError, PIL.Image.DecompressionBombError) as exc:
-            raise ValueError(f"Unable to decode FLUX 3 reference image {index}: {exc}") from exc
-    return decoded
+        return ImageOps.exif_transpose(image).convert("RGB")
+    except (OSError, PIL.Image.DecompressionBombError) as exc:
+        raise ValueError(f"Unable to decode FLUX 3 reference image {index}: {exc}") from exc
 
 
 def _single_reference_size(width: int, height: int) -> Tuple[Tuple[int, int], Tuple[int, int]]:
@@ -218,6 +221,113 @@ def preprocess_references(images: Sequence[PIL.Image.Image]) -> Flux3References:
         image, crop = _pad_single_reference(images[0])
         return Flux3References((_image_to_tensor(image),), crop)
     return Flux3References(tuple(_image_to_tensor(_crop_multi_reference(i)) for i in images))
+
+
+# GPU decode of PNG references, used only where its result is provably the PIL path's:
+# - png_decode takes only 8-bit RGB non-interlaced PNGs without EXIF or text chunks, so
+#   exif_transpose and convert("RGB") are identities, and its pixels are bitwise PIL's;
+# - only references that need no LANCZOS resize take it (a single one whose fitted size is its
+#   own size, one of several within 1 MP). Padding gathers along np.pad of the index ranges
+#   (np.pad only copies elements, so this is the same array) and the multi crop is a slice;
+# - the [-1, 1] values come from a 256-entry table computed by _image_to_tensor itself.
+# Every other reference is decoded and preprocessed by PIL.
+
+
+@functools.lru_cache(maxsize=None)
+def _pixel_value_table() -> Tensor:
+    """_image_to_tensor's float32 value of every uint8 level, [256]."""
+    levels = np.repeat(np.arange(256, dtype=np.uint8), 3).reshape(1, 256, 3)
+    return _image_to_tensor(PIL.Image.fromarray(levels))[0, 0, 0].clone()
+
+
+_DEVICE_VALUE_TABLES: Dict[torch.device, Tensor] = {}
+
+
+def _hwc_to_tensor(hwc: Tensor) -> Tensor:
+    """uint8 [H, W, 3] to _image_to_tensor's float32 [1, 3, H, W], on hwc's device."""
+    table = _DEVICE_VALUE_TABLES.get(hwc.device)
+    if table is None:
+        table = _DEVICE_VALUE_TABLES[hwc.device] = _pixel_value_table().to(hwc.device)
+    return table[hwc.long()].permute(2, 0, 1)[None].contiguous()
+
+
+def _pad_indices(size: int, before: int, after: int, mode: str, device: torch.device) -> Tensor:
+    return torch.from_numpy(np.pad(np.arange(size), (before, after), mode=mode)).to(device)
+
+
+def _pad_single_reference_hwc(hwc: Tensor) -> Tuple[Tensor, Optional[Tuple[int, int, int, int]]]:
+    """_pad_single_reference of a reference that needs no resize, on hwc's device."""
+    height, width = hwc.shape[:2]
+    _, (canvas_width, canvas_height) = _single_reference_size(width, height)
+    if (canvas_width, canvas_height) == (width, height):
+        return hwc, None
+    left, top = (canvas_width - width) // 2, (canvas_height - height) // 2
+    mode = "reflect" if min(width, height) > PATCH_SIZE else "symmetric"
+    rows = _pad_indices(height, top, canvas_height - height - top, mode, hwc.device)
+    cols = _pad_indices(width, left, canvas_width - width - left, mode, hwc.device)
+    return hwc.index_select(0, rows).index_select(1, cols), (left, top, left + width, top + height)
+
+
+def _crop_multi_reference_hwc(hwc: Tensor) -> Tensor:
+    """_crop_multi_reference of a reference within 1 MP and at least 16 x 16 (no resize)."""
+    height, width = hwc.shape[:2]
+    crop_width, crop_height = width // PATCH_SIZE * PATCH_SIZE, height // PATCH_SIZE * PATCH_SIZE
+    left, top = (width - crop_width) // 2, (height - crop_height) // 2
+    return hwc[top : top + crop_height, left : left + crop_width]
+
+
+def _decode_reference_on_device(
+    item: ReferenceInput, single: bool, device: torch.device
+) -> Optional[Tensor]:
+    """uint8 [H, W, 3] pixels of an in-scope PNG on ``device``, or None for the PIL path."""
+    if not isinstance(item, bytes):
+        return None
+    size = png_decode.png_rgb8_size(item)
+    if size is None:
+        return None
+    width, height = size
+    if single:
+        if _single_reference_size(width, height)[0] != (width, height):
+            return None
+    elif width * height > MULTI_REFERENCE_MAX_PIXELS:
+        return None
+    return png_decode.decode_png_rgb8_to_device(item, device)
+
+
+def prepare_references(
+    images: Union[ReferenceInput, Sequence[ReferenceInput]],
+    device: Optional[torch.device] = None,
+) -> Flux3References:
+    """``preprocess_references(load_reference_images(images))``, decoding PNGs on a CUDA device.
+
+    References the GPU decode takes are returned on ``device``, the others on the CPU (as
+    preprocess_references returns them); their values are the same either way.
+    """
+    items = list(images) if isinstance(images, (list, tuple)) else [images]
+    device = torch.device(device) if device is not None else None
+    if device is None or device.type != "cuda" or not 1 <= len(items) <= MAX_REFERENCES:
+        return preprocess_references(load_reference_images(items))
+    single = len(items) == 1
+    # Decode every reference first, as load_reference_images does, so errors keep their order.
+    decoded = []
+    for index, item in enumerate(items):
+        hwc = _decode_reference_on_device(item, single, device)
+        decoded.append(hwc if hwc is not None else _load_reference_image(index, item))
+    if single:
+        (image,) = decoded
+        if isinstance(image, Tensor):
+            hwc, crop = _pad_single_reference_hwc(image)
+            return Flux3References((_hwc_to_tensor(hwc),), crop)
+        image, crop = _pad_single_reference(image)
+        return Flux3References((_image_to_tensor(image),), crop)
+    return Flux3References(
+        tuple(
+            _hwc_to_tensor(_crop_multi_reference_hwc(image))
+            if isinstance(image, Tensor)
+            else _image_to_tensor(_crop_multi_reference(image))
+            for image in decoded
+        )
+    )
 
 
 # =============================================================================
@@ -664,7 +774,7 @@ class Flux3Pipeline(BasePipeline):
         if isinstance(image, Flux3References):
             references = image
         else:
-            references = preprocess_references(load_reference_images(image))
+            references = prepare_references(image, self.device)
             if height is not None or width is not None:
                 references = dataclasses.replace(references, crop=None)
         reference_height, reference_width = references.shapes[0]
