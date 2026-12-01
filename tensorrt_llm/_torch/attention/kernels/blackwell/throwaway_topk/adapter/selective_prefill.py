@@ -20,10 +20,13 @@
 # http://www.apache.org/licenses/LICENSE-2.0
 """Capacity-planned continuous K adapter for the selective kernels."""
 
+import sys
+
 import torch
 
-_MAX_POOLED_KEYS = 1024 * 1024
+_MAX_POOLED_KEYS = 2 * 1024 * 1024
 from .kernels.continuous_topk_metadata import SelectiveContinuousCapacityRefreshKernel
+from ._topk_runtime import _current_stream as _sp_current_stream
 
 from ._topk_capacity import (
     _CapacityStepInputs,
@@ -186,8 +189,10 @@ class _CapacitySelectiveTopKPlan:
         self._qwen = model_config == "Qwen3.8-Flash-Next"
         self._fast = math_mode == "relu_fast"
         self._metadata_flags = torch.empty(256, device=device, dtype=torch.int32)
+        self._batch_bad_flag = torch.zeros(1, device=device, dtype=torch.int32)
         self._metadata_compiled = None
         self._metadata_args = {}
+        self._fast_pool_cache = {}
         self._cache_protected_ranges()
 
     def _refresh_schedules(self):
@@ -330,6 +335,11 @@ class _CapacitySelectiveTopKPlan:
                 raise
             self._scale_owners[key] = self._k_scale
             self._pool_bindings[key] = (keys, ())
+            self._fast_pool_cache[(keys.data_ptr(), self._k_scale.data_ptr())] = (
+                key,
+                self._engines[key],
+                self._metadata_args[key],
+            )
             self._cache_protected_ranges()
 
     def _bind_engine(self, keys, scales):
@@ -347,6 +357,7 @@ class _CapacitySelectiveTopKPlan:
             return view.as_strided(arg.shape, arg.stride(), view.storage_offset())
 
         engine = copy.copy(self._template_engine)
+        engine._rdyn_k3_out_cache = {}
         engine.stages = []
         for name, stage in self._template_engine.stages:
             args = list(stage.arguments.args)
@@ -377,6 +388,7 @@ class _CapacitySelectiveTopKPlan:
                 raise RuntimeError("clear_pools must run outside CUDA graph capture")
             torch.cuda.synchronize(self._state.device)
             self._pool_bindings.clear()
+            self._fast_pool_cache.clear()
             self._scale_owners.clear()
             self._k_scale = None
             self._engines.clear()
@@ -439,6 +451,185 @@ class _CapacitySelectiveTopKPlan:
                     _current_stream(state.device),
                 )
             )
+
+    def plan_single_fast(self, num_q: int, kv_len: int) -> None:
+        """Fast single-request eager plan without pinned H2D or alias scans."""
+        if (
+            sys.byteorder != "little"
+            or not self._state.is_prepared
+            or num_q <= 0
+            or num_q > self._capacity.max_chunk_size
+            or kv_len < num_q
+            or kv_len >= (1 << 31)
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            dev = self._state.device
+            qo = torch.tensor([0, num_q], dtype=torch.int32, device=dev)
+            kv = torch.tensor([0, kv_len], dtype=torch.int32, device=dev)
+            return self.plan(qo, kv, num_query_rows=num_q)
+        state = self._state
+        dev = state.device
+
+        def _do_stage_single() -> None:
+            state._host_hint_validation.stage(None)
+            state.stage_step_single_fast(num_q, kv_len)
+            self._repair_error.zero_()
+            state.refresh_fast()
+
+        if torch.cuda.current_device() != dev.index:
+            with torch.cuda.device(dev):
+                _do_stage_single()
+        else:
+            _do_stage_single()
+        self._supplied_rows = num_q
+        self._step_prepared = True
+
+    def run_fast(
+        self,
+        q,
+        weights,
+        kv_fused,
+        *,
+        k_scale,
+        out=None,
+        q_scale=None,
+        num_k: int | None = None,
+    ):
+        """Fast eager layer execution for pre-bound pools and non-aliasing caller buffers."""
+        hit = self._fast_pool_cache.get((kv_fused.data_ptr(), k_scale.data_ptr()))
+        if (
+            hit is None
+            or not self._step_prepared
+            or q.shape[0] != self._supplied_rows
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return self.run(q, weights, kv_fused, k_scale=k_scale, out=out, q_scale=q_scale)
+        _, engine, meta_args = hit
+        state = self._state
+        n = q.shape[0]
+        if n <= 0:
+            return out[:0] if out is not None else self._selected[:0]
+        dev = state.device
+        self._k_scale = k_scale
+        self._engine = engine
+
+        def _exec():
+            state.q[:n].copy_(q)
+            state.weights[:n].copy_(weights)
+            if self._qkv_dtype != "fp8":
+                state.q_scale[:n].copy_(q_scale)
+            self._metadata_compiled(*meta_args, _sp_current_stream(dev))
+            if num_k is not None and hasattr(engine, "run_dynamic"):
+                result = engine.run_dynamic(n, num_k, out=out)
+                if out is not None and result is out:
+                    return out
+            else:
+                engine.run()
+            selected = self._selected[:n]
+            if out is not None and out.data_ptr() != selected.data_ptr():
+                out.copy_(selected)
+                return out
+            return selected
+
+        if torch.cuda.current_device() != dev.index:
+            with torch.cuda.device(dev):
+                return _exec()
+        return _exec()
+
+    def run_batch_fast(
+        self,
+        q,
+        weights,
+        q_scale,
+        kv_stage,
+        k_scale_stage,
+        out,
+        *,
+        qb_meta,
+        num_qblocks: int,
+        m_pad: int,
+        n_pad: int,
+        kb_meta=None,
+        num_kblocks: int = 0,
+        k_src=None,
+        ksf_src=None,
+        direct_out: bool = False,
+    ):
+        """Run a packed multi-request batch in a single dynamic K1..K4 launch."""
+        from .batched_tw_ops import (
+            fail_closed_clamp,
+            pack_k_and_validate,
+            pack_q_meta_and_validate,
+            unpad_out,
+            validate_k_only,
+        )
+
+        hit = self._fast_pool_cache.get((kv_stage.data_ptr(), k_scale_stage.data_ptr()))
+        if hit is None:
+            raise RuntimeError("prepare_pool must be called before run_batch_fast")
+        _, engine, _ = hit
+        state = self._state
+        dev = state.device
+        self._k_scale = k_scale_stage
+        self._engine = engine
+
+        if m_pad <= 0 or n_pad <= 0:
+            return out
+        n_pad_safe = min(self._num_keys, max(256, ((n_pad + 255) // 256) * 256))
+
+        def _exec() -> None:
+            self._batch_bad_flag.zero_()
+            self._repair_error.zero_()
+            pack_q_meta_and_validate(
+                q,
+                q_scale,
+                weights,
+                state.q,
+                state.q_scale,
+                state.weights,
+                self._starts,
+                self._ends,
+                self._score_ends,
+                qb_meta,
+                self._batch_bad_flag,
+                num_qblocks,
+                cr=self._capacity.compression_ratio,
+                top_k=self._top_k,
+            )
+            if kb_meta is not None:
+                pack_k_and_validate(
+                    k_src,
+                    ksf_src,
+                    kv_stage,
+                    k_scale_stage,
+                    kb_meta,
+                    self._batch_bad_flag,
+                    num_kblocks,
+                )
+            else:
+                validate_k_only(k_scale_stage, self._batch_bad_flag, n_pad)
+            fail_closed_clamp(
+                self._starts,
+                self._ends,
+                self._score_ends,
+                self._batch_bad_flag,
+                self._repair_error,
+                m_pad,
+            )
+            if direct_out:
+                result = engine.run_dynamic(m_pad, n_pad_safe, out=out)
+                if result is not out:
+                    out.copy_(self._selected[:m_pad])
+            else:
+                engine.run_dynamic(m_pad, n_pad_safe)
+                unpad_out(self._selected, out, qb_meta, num_qblocks)
+
+        if torch.cuda.current_device() != dev.index:
+            with torch.cuda.device(dev):
+                _exec()
+        else:
+            _exec()
+        return out
 
     def run(self, q, weights, kv_fused, *, k_scale, out=None, q_scale=None):
         copies = self._state._payload_copies(q, weights)

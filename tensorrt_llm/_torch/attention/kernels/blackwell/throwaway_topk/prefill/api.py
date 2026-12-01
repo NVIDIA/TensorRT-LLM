@@ -116,8 +116,8 @@ class ThrowawayTopK:
             and n <= 4 * top_k
             and n * compression_ratio <= m
         )
-        if m == 0 or not 0 < n <= 1048576:
-            raise ValueError("requires nonempty Q and 1..1M keys")
+        if m == 0 or not 0 < n <= 2097152:
+            raise ValueError("requires nonempty Q and 1..2M keys")
         if weights.shape != q.shape[:2] or weights.dtype not in (
             torch.float32,
             torch.bfloat16,
@@ -159,7 +159,7 @@ class ThrowawayTopK:
             heads == 32
             and self.qkv_dtype in ("mxfp4", "mxfp8")
             and (
-                (top_k == 512 and 32 * top_k <= n < 256 * top_k)
+                (top_k == 512 and 32 * top_k <= n <= 4096 * top_k)
                 or (top_k == 2048 and 32 * top_k <= n <= 128 * top_k)
             )
         )
@@ -961,8 +961,108 @@ class ThrowawayTopK:
             ("K4", KernelLaunch(recovery, testing.JitArguments(*recovery_args), dense))
         )
         self._owners = (tensors, gemm_inputs, filter_inputs, sample_candidates, dense)
+        self._row_align = max(8 if heads == 32 else 1, 256 // heads)
+        glm_short_margin = (
+            heads == 32
+            and top_k == 512
+            and self.qkv_dtype in ("mxfp4", "mxfp8")
+            and n < 32 * top_k
+        )
+        # Only sampler_upper_fp4 derives prepared weight/SF offsets from counts.shape[0].
+        # Other K1 kernels derive them from num_q_tokens, so K1 keeps alloc_m there.
+        self._k1_dynamic_m_safe = (
+            self.qkv_dtype in ("mxfp4", "mxfp8")
+            and not exhaustive
+            and (
+                not glm_short_margin
+                or self.qkv_dtype == "mxfp8"
+                or native_bf16
+                or native_fp16
+                or weights.dtype == torch.bfloat16
+            )
+        )
 
     def run(self):
         for _, stage in self.stages:
             stage.run()
         return self.output
+
+    def run_dynamic(
+        self,
+        m_act: int,
+        n_act: int,
+        *,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return _run_dynamic_stages(self, m_act, n_act, out=out)
+
+
+def _run_dynamic_stages(
+    engine,
+    m_act: int,
+    n_act: int,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Execute prepared K1..K4 stages with bounds-guarded dynamic (m_act, n_act) grids."""
+    meta = getattr(engine, "_rdyn_meta", None)
+    if meta is None:
+        alloc_m = int(engine.counts.shape[0])
+        alloc_n = int(engine.stages[0][1].arguments.args[-1])
+        row_align = int(getattr(engine, "_row_align", 8))
+        if alloc_m % row_align == 0:
+            m_align = row_align
+        elif alloc_m % 8 == 0:
+            m_align = 8
+        elif alloc_m % 4 == 0:
+            m_align = 4
+        else:
+            m_align = 1
+        k1_dynamic_m_safe = bool(getattr(engine, "_k1_dynamic_m_safe", False))
+        meta = (alloc_m, alloc_n, m_align, k1_dynamic_m_safe)
+        engine._rdyn_meta = meta
+    alloc_m, alloc_n, m_align, k1_dynamic_m_safe = meta
+    m_i = int(m_act)
+    if m_i <= 0:
+        return engine.output if out is None else out
+    m_safe = min(alloc_m, ((m_i + m_align - 1) // m_align) * m_align)
+    n_safe = min(alloc_n, max(256, ((int(n_act) + 255) // 256) * 256))
+    k1_m = m_safe if k1_dynamic_m_safe else alloc_m
+
+    direct_out = (
+        out is not None
+        and out.is_cuda
+        and out.is_contiguous()
+        and out.dtype == torch.int32
+        and out.shape == (m_safe, engine.top_k)
+        and (out.data_ptr() % 16 == 0)
+    )
+    if direct_out:
+        out_s = out
+    else:
+        cache = getattr(engine, "_rdyn_k3_out_cache", None)
+        if cache is None:
+            cache = {}
+            engine._rdyn_k3_out_cache = cache
+        out_s = cache.get(m_safe)
+        if out_s is None:
+            out_s = engine.output[:m_safe]
+            cache[m_safe] = out_s
+
+    for name, stage in engine.stages:
+        args = stage.arguments.args
+        kwargs = stage.arguments.kwargs
+        if name == "K1":
+            stage.compiled_fn(*args[:-2], k1_m, n_safe, **kwargs)
+        elif name == "K2":
+            stage.compiled_fn(*args[:-2], m_safe, n_safe, **kwargs)
+        elif name == "K3":
+            stage.compiled_fn(args[0], args[1], args[2], args[3], out_s, *args[5:], **kwargs)
+        elif name == "K4":
+            if direct_out:
+                stage.compiled_fn(*args[:-6], out_s, *args[-5:-2], m_safe, n_safe, **kwargs)
+            else:
+                stage.compiled_fn(*args[:-2], m_safe, n_safe, **kwargs)
+        else:
+            stage.run()
+    return out_s if direct_out else engine.output

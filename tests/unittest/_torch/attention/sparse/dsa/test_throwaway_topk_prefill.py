@@ -517,12 +517,18 @@ def test_plan_is_issued_once_per_chunk_and_reissued_when_the_chunk_changes(monke
     runner = _runner("ds_v32", 16384, qkv=qkv)
     planned = []
     real_plan = runner._wrapper.plan
+    real_plan_fast = runner._wrapper.plan_single_fast
 
     def spy(*args, **kwargs):
         planned.append(kwargs.get("num_query_rows"))
         return real_plan(*args, **kwargs)
 
+    def spy_fast(num_q, kv_len):
+        planned.append(num_q)
+        return real_plan_fast(num_q, kv_len)
+
     monkeypatch.setattr(runner._wrapper, "plan", spy)
+    monkeypatch.setattr(runner._wrapper, "plan_single_fast", spy_fast)
     runner._planned_key = None
     chunks = {"a": (256, 4096), "b": (192, 6000)}
     caches = {"a": {}, "b": {}}
@@ -694,6 +700,254 @@ def test_warmup_builds_the_kernels_before_the_first_chunk(monkeypatch, config, q
 
     monkeypatch.setattr(runner._wrapper, "prepare_pool", prepare_pool)
     _check(config, 256, 12288, qkv=qkv, seed=41, runner=runner)
+
+
+@skip_not_sm100
+def test_h32_varying_starts_and_mixed_start_pair():
+    """H32 MXFP4 varying starts within an 8-row Q-block and 2-row pair avoid K1 mbarrier
+    deadlock and select exact global indices within each row's [start, end) interval."""
+    from tensorrt_llm._torch.attention.kernels.blackwell.throwaway_topk.api import ThrowawayTopK
+
+    num_q, num_k, heads, top_k = 16, 65536, 32, 512
+    gen = torch.Generator(device="cuda").manual_seed(51)
+    q = torch.randint(
+        0, 256, (num_q, heads, HEAD_DIM // 2), dtype=torch.uint8, device="cuda", generator=gen
+    )
+    k = torch.randint(
+        0, 256, (num_k, HEAD_DIM // 2), dtype=torch.uint8, device="cuda", generator=gen
+    )
+    q_scale = (
+        torch.randint(125, 130, (num_q, heads, 4), dtype=torch.uint8, device="cuda", generator=gen)
+        .view(torch.int32)
+        .reshape(num_q, heads)
+    )
+    k_scale = torch.randint(125, 130, (num_k, 4), dtype=torch.uint8, device="cuda", generator=gen)
+    weights = torch.rand((num_q, heads), dtype=torch.float32, device="cuda", generator=gen)
+
+    # Spans cross the 64*top_k=32768 runtime_samples threshold inside the same 8-row block
+    # and differ between rows (2i, 2i+1) of each pair.
+    starts_list = [0, 36000, 12000, 36000, 35000, 0, 20000, 40000] * 2
+    starts = torch.tensor(starts_list, dtype=torch.int32, device="cuda")
+    ends = torch.full((num_q,), 65000, dtype=torch.int32, device="cuda")
+    op = ThrowawayTopK(
+        q,
+        k,
+        weights,
+        starts,
+        ends,
+        k_scale=k_scale,
+        q_scale=q_scale,
+        top_k=top_k,
+        logits_dtype=torch.float32,
+        math_mode="relu_fast",
+    )
+    out = op.run()
+    torch.cuda.synchronize()
+
+    q_dec = Indexer._decode_mxfp4(q, q_scale)
+    k_dec = Indexer._decode_mxfp4(k, k_scale)
+    cols = torch.arange(num_k, device="cuda")
+    for r in range(num_q):
+        s, e = int(starts[r].item()), int(ends[r].item())
+        sel = out[r].long()
+        assert bool(((sel >= s) & (sel < e)).all()), f"row {r}: index outside [{s}, {e})"
+        assert sel.unique().numel() == top_k, f"row {r}: duplicate indices"
+        dots = torch.einsum("hd,kd->hk", q_dec[r], k_dec)
+        scores = (dots.relu() * weights[r][:, None]).sum(0)
+        scores = scores.masked_fill((cols < s) | (cols >= e), float("-inf"))
+        kth = scores.topk(top_k).values[-1]
+        picked = scores[sel]
+        slack = SCORE_SLACK[torch.float32] * kth.abs().clamp(min=1.0)
+        assert bool((picked >= kth - slack).all()), f"row {r}: picked below k-th score"
+
+
+@skip_not_sm100
+def test_run_dynamic_boundary_shapes():
+    """run_dynamic handles m_act=0, n_act=0, unaligned M (1/3/7), n_act<256, and sub-grid sizes."""
+    from tensorrt_llm._torch.attention.kernels.blackwell.throwaway_topk.api import ThrowawayTopK
+
+    alloc_m, alloc_n, heads, top_k = 64, 65536, 32, 512
+    gen = torch.Generator(device="cuda").manual_seed(52)
+    q = torch.randint(
+        0, 256, (alloc_m, heads, HEAD_DIM // 2), dtype=torch.uint8, device="cuda", generator=gen
+    )
+    k = torch.randint(
+        0, 256, (alloc_n, HEAD_DIM // 2), dtype=torch.uint8, device="cuda", generator=gen
+    )
+    q_scale = (
+        torch.randint(
+            125, 130, (alloc_m, heads, 4), dtype=torch.uint8, device="cuda", generator=gen
+        )
+        .view(torch.int32)
+        .reshape(alloc_m, heads)
+    )
+    k_scale = torch.randint(125, 130, (alloc_n, 4), dtype=torch.uint8, device="cuda", generator=gen)
+    weights = torch.rand((alloc_m, heads), dtype=torch.float32, device="cuda", generator=gen)
+    starts = torch.zeros((alloc_m,), dtype=torch.int32, device="cuda")
+    ends = torch.full((alloc_m,), 4096, dtype=torch.int32, device="cuda")
+
+    op = ThrowawayTopK(
+        q,
+        k,
+        weights,
+        starts,
+        ends,
+        k_scale=k_scale,
+        q_scale=q_scale,
+        top_k=top_k,
+        logits_dtype=torch.float32,
+        math_mode="relu_fast",
+    )
+    # Zero-extent and sub-tile boundary calls must not crash.
+    op.run_dynamic(0, 4096)
+    op.run_dynamic(3, 0)
+    op.run_dynamic(1, 128)
+    torch.cuda.synchronize()
+
+    for m_act in (1, 3, 7, 16):
+        last_end = 2048 + m_act - 1
+        starts.fill_(last_end)
+        starts[:m_act] = 0
+        ends.fill_(last_end)
+        ends[:m_act] = torch.arange(2048, 2048 + m_act, dtype=torch.int32, device="cuda")
+        out = op.run_dynamic(m_act, 4096)[:m_act].clone()
+        torch.cuda.synchronize()
+        _assert_valid_topk(
+            out,
+            Inputs(q[:m_act], k[:4096], k_scale[:4096], weights[:m_act], q_scale[:m_act], "mxfp4"),
+            ends[:m_act],
+            top_k,
+            f"run_dynamic m_act={m_act}",
+        )
+
+
+@skip_not_sm100
+def test_run_batch_mxfp4_and_alias_guard():
+    """Batched MXFP4 H32 (cr=2) handles mixed short/long unaligned requests in both packed
+    and pre-aligned K modes, and run_chunk guards overlapping non-zero-offset K slices."""
+    heads, top_k, cr = 32, 512, 2
+    runner = ThrowawayPrefillTopK(
+        n_heads=heads,
+        index_topk=top_k,
+        compress_ratio=cr,
+        max_context_length=65536,
+        device=torch.device("cuda"),
+        qkv_dtype="mxfp4",
+    )
+    # 3 requests: short (vis <= top_k), medium unaligned (pr=5), long unaligned (pr=11)
+    req_specs = [
+        (200, 3, 256),  # qs=200, pr=3, pw=256 (vis <= 512 -> K3 short path)
+        (2048, 5, 1200),  # qs=2048, pr=5, pw=1200 (vis > 512, unaligned pr=5)
+        (8192, 11, 4200),  # qs=8192, pr=11, pw=4200 (vis > 512, unaligned pr=11)
+    ]
+    gen = torch.Generator(device="cuda").manual_seed(53)
+    total_q = sum(pr for _, pr, _ in req_specs)
+    q = torch.randint(
+        0, 256, (total_q, heads, HEAD_DIM // 2), dtype=torch.uint8, device="cuda", generator=gen
+    )
+    q_scale = (
+        torch.randint(
+            125, 130, (total_q, heads, 4), dtype=torch.uint8, device="cuda", generator=gen
+        )
+        .view(torch.int32)
+        .reshape(total_q, heads)
+    )
+    weights = torch.rand((total_q, heads), dtype=torch.float32, device="cuda", generator=gen)
+
+    # Non-prealigned packed K source
+    pieces_packed = []
+    k_parts, ks_parts = [], []
+    k_off = 0
+    for qs, pr, pw in req_specs:
+        k_parts.append(
+            torch.randint(
+                0, 256, (pw, HEAD_DIM // 2), dtype=torch.uint8, device="cuda", generator=gen
+            )
+        )
+        ks_parts.append(
+            torch.randint(125, 130, (pw, 4), dtype=torch.uint8, device="cuda", generator=gen)
+        )
+        pieces_packed.append((qs, pr, pw, k_off))
+        k_off += pw
+    k_cat = torch.cat(k_parts, dim=0)
+    ks_cat = torch.cat(ks_parts, dim=0)
+
+    out_packed = torch.full((total_q, top_k), -2, dtype=torch.int32, device="cuda")
+    assert runner.run_batch(
+        q, weights, k_cat, ks_cat, out_packed, pieces_with_koff=pieces_packed, q_scale=q_scale
+    )
+
+    # Pre-aligned K directly inside runner._k_stage
+    pieces_prealigned = []
+    stage_off = 0
+    for (qs, pr, pw), kp, ksp in zip(req_specs, k_parts, ks_parts):
+        runner._k_stage[stage_off : stage_off + pw].copy_(kp)
+        runner._k_scale_stage[stage_off : stage_off + pw].copy_(ksp)
+        pieces_prealigned.append((qs, pr, pw, stage_off))
+        stage_off += ((pw + 255) // 256) * 256
+
+    out_pre = torch.full((total_q, top_k), -2, dtype=torch.int32, device="cuda")
+    assert runner.run_batch(
+        q,
+        weights,
+        runner._k_stage,
+        runner._k_scale_stage,
+        out_pre,
+        pieces_with_koff=pieces_prealigned,
+        q_scale=q_scale,
+    )
+    torch.cuda.synchronize()
+
+    q_cursor = 0
+    for idx, ((qs, pr, pw), kp, ksp) in enumerate(zip(req_specs, k_parts, ks_parts)):
+        ends = ((qs + torch.arange(1, pr + 1, device="cuda")) // cr).clamp(max=pw)
+        req_inputs = Inputs(
+            q[q_cursor : q_cursor + pr],
+            kp,
+            ksp,
+            weights[q_cursor : q_cursor + pr],
+            q_scale[q_cursor : q_cursor + pr],
+            "mxfp4",
+        )
+        _assert_valid_topk(
+            out_packed[q_cursor : q_cursor + pr],
+            req_inputs,
+            ends,
+            top_k,
+            f"run_batch packed req={idx}",
+        )
+        _assert_valid_topk(
+            out_pre[q_cursor : q_cursor + pr],
+            req_inputs,
+            ends,
+            top_k,
+            f"run_batch prealigned req={idx}",
+        )
+        q_cursor += pr
+
+    # Overlapping non-zero-offset slice of _k_stage must not raise self-copy RuntimeError.
+    alias_k = runner._k_stage[256 : 256 + 1200]
+    alias_ks = runner._k_scale_stage[256 : 256 + 1200]
+    out_alias = torch.full((5, top_k), -2, dtype=torch.int32, device="cuda")
+    assert runner.run_chunk(
+        q[3:8],
+        weights[3:8],
+        alias_k,
+        alias_ks,
+        out_alias,
+        kv_prefix_len=2048,
+        plan_cache={},
+        q_scale=q_scale[3:8],
+    )
+    torch.cuda.synchronize()
+    ends_alias = ((2048 + torch.arange(1, 6, device="cuda")) // cr).clamp(max=1200)
+    _assert_valid_topk(
+        out_alias,
+        Inputs(q[3:8], k_parts[1], ks_parts[1], weights[3:8], q_scale[3:8], "mxfp4"),
+        ends_alias,
+        top_k,
+        "run_chunk overlapping self-copy",
+    )
 
 
 # ---------------------------------------------------------------------------------------------

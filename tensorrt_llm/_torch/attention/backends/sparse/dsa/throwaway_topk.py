@@ -164,6 +164,7 @@ class ThrowawayPrefillTopK:
         logits_dtype: Optional[torch.dtype] = None,
         qkv_dtype: str = "fp8",
         model_config: Optional[str] = None,
+        num_keys: Optional[int] = None,
     ):
         """Builds the wrapper and the K staging buffers.
 
@@ -206,6 +207,9 @@ class ThrowawayPrefillTopK:
         # plan() bounds the live part.
         alignment = _MXFP4_KEY_ALIGNMENT if self._mxfp4 else _FP8_KEY_ALIGNMENT
         self.num_keys = -(-(max_context_length // compress_ratio) // alignment) * alignment
+        if num_keys is not None:
+            aligned_cap = -(-int(num_keys) // alignment) * alignment
+            self.num_keys = max(self.num_keys, min(aligned_cap, 2097152))
         self._wrapper = FP8MQATopKWrapper(
             max_context_length=max_context_length,
             max_chunk_size=self.max_chunk_size,
@@ -242,6 +246,33 @@ class ThrowawayPrefillTopK:
         self._failed = False
         # (kv_prefix_len, rows) of the plan the wrapper currently holds, or None.
         self._planned_key: Optional[Tuple[int, int]] = None
+        # Event-guarded pinned CPU staging ring + stream-ordered GPU meta tensors.
+        # GPU qb_meta/kb_meta are allocated from PyTorch's caching allocator so in-flight
+        # kernels and plan_cache entries cannot be overwritten by ring wraparound.
+        self._ring_slots = 512
+        self._kb_ring_slots = 256
+        self._ring_idx = 0
+        self._kb_ring_idx = 0
+        self._qb_ring_cpu: Optional[list[torch.Tensor]] = None
+        self._qb_ring_ev: Optional[list[Optional[torch.cuda.Event]]] = None
+        self._kb_ring_cpu: Optional[list[torch.Tensor]] = None
+        self._kb_ring_ev: Optional[list[Optional[torch.cuda.Event]]] = None
+
+    def _ensure_meta_ring(self) -> None:
+        if self._qb_ring_cpu is not None:
+            return
+        max_qb = (self.max_chunk_size + 7) // 8
+        max_kb = (self.num_keys + 255) // 256
+        self._qb_ring_cpu = [
+            torch.empty((max_qb, 6), dtype=torch.int32, pin_memory=True)
+            for _ in range(self._ring_slots)
+        ]
+        self._qb_ring_ev = [None] * self._ring_slots
+        self._kb_ring_cpu = [
+            torch.empty((max_kb, 2), dtype=torch.int32, pin_memory=True)
+            for _ in range(self._kb_ring_slots)
+        ]
+        self._kb_ring_ev = [None] * self._kb_ring_slots
 
     @property
     def compress_ratio(self) -> int:
@@ -339,13 +370,17 @@ class ThrowawayPrefillTopK:
 
         for begin in range(0, num_q, self.max_chunk_size):
             end = min(begin + self.max_chunk_size, num_q)
+            chunk_q = end - begin
             # The plan depends only on the two prefixes, not on K, Q or the layer, and one plan
             # serves every layer that runs after it. Layers of a step repeat the same plan, so
             # only a change of (prefix, rows) -- another chunk or tile -- needs a new one.
-            plan_key = (kv_prefix_len + begin, end - begin)
+            plan_key = (kv_prefix_len + begin, chunk_q)
             if plan_key != self._planned_key:
-                qo_indptr, kv_indptr = self._plan_tensors(plan_cache, *plan_key)
-                self._wrapper.plan(qo_indptr, kv_indptr, num_query_rows=end - begin)
+                if self._pool_prepared:
+                    self._wrapper.plan_single_fast(chunk_q, kv_prefix_len + end)
+                else:
+                    qo_indptr, kv_indptr = self._plan_tensors(plan_cache, *plan_key)
+                    self._wrapper.plan(qo_indptr, kv_indptr, num_query_rows=chunk_q)
                 self._planned_key = plan_key
             if not self._pool_prepared:
                 # The first call builds the kernels and their workspace, after the KV cache has
@@ -356,14 +391,259 @@ class ThrowawayPrefillTopK:
                     self._disable(error)
                     return False
                 self._pool_prepared = True
-            self._wrapper.run(
+            self._wrapper.run_fast(
                 q[begin:end],
                 weights[begin:end],
                 self._k_stage,
                 k_scale=self._k_scale_stage,
                 out=out[begin:end],
                 q_scale=None if q_scale is None else q_scale[begin:end],
+                num_k=num_k,
             )
+        return True
+
+    def _stage_meta_to_device(
+        self,
+        rows: list[Tuple[int, ...]],
+        ring_cpu: list[torch.Tensor],
+        ring_ev: list[Optional[torch.cuda.Event]],
+        slot: int,
+        cols: int,
+    ) -> torch.Tensor:
+        import numpy as np
+
+        num_rows = len(rows)
+        ev = ring_ev[slot]
+        if ev is not None and not ev.query():
+            ev.synchronize()
+        arr = torch.from_numpy(np.asarray(rows, dtype=np.int32))
+        cpu_buf = ring_cpu[slot][:num_rows]
+        cpu_buf.copy_(arr)
+        gpu_buf = torch.empty((num_rows, cols), dtype=torch.int32, device=self._device)
+        gpu_buf.copy_(cpu_buf, non_blocking=True)
+        if ev is None:
+            ev = torch.cuda.Event()
+            ring_ev[slot] = ev
+        ev.record(torch.cuda.current_stream(self._device))
+        return gpu_buf
+
+    def _build_batch_subplans(
+        self,
+        pieces_with_koff: list[Tuple[int, int, int, int]],
+        *,
+        k_prealigned: bool,
+        lpt_sort: bool,
+    ):
+        """Partition requests into sub-batches fitting (max_chunk_size, num_keys) and
+        stage GPU qb_meta / kb_meta tables."""
+        cr = self._compress_ratio
+        max_q = (self.max_chunk_size // 8) * 8
+        max_k = self.num_keys
+
+        # Expand each piece into <= max_q slices with original q_src offset.
+        items = []
+        q_src = 0
+        for qs, pr, pw, k_off in pieces_with_koff:
+            if pr <= max_q:
+                items.append((q_src, qs, pr, pw, k_off))
+            else:
+                off = 0
+                while off < pr:
+                    take = min(max_q, pr - off)
+                    items.append((q_src + off, qs + off, take, pw, k_off))
+                    off += take
+            q_src += pr
+
+        ordered = sorted(items, key=lambda x: -x[3]) if lpt_sort else items
+        sub_batches = []
+        if k_prealigned:
+            cur = []
+            cur_q = 0
+            for it in ordered:
+                pad_pr = ((it[2] + 7) // 8) * 8
+                if cur and cur_q + pad_pr > max_q:
+                    sub_batches.append(cur)
+                    cur = []
+                    cur_q = 0
+                cur.append(it)
+                cur_q += pad_pr
+            if cur:
+                sub_batches.append(cur)
+        else:
+            cur = []
+            cur_q = 0
+            cur_k = 0
+            seen_k: Dict[Tuple[int, int], int] = {}
+            for it in ordered:
+                pad_pr = ((it[2] + 7) // 8) * 8
+                k_key = (it[4], it[3])
+                add_k = 0 if k_key in seen_k else max(256, ((it[3] + 255) // 256) * 256)
+                if cur and (cur_q + pad_pr > max_q or cur_k + add_k > max_k):
+                    sub_batches.append(cur)
+                    cur = []
+                    cur_q = 0
+                    cur_k = 0
+                    seen_k = {}
+                    add_k = max(256, ((it[3] + 255) // 256) * 256)
+                cur.append(it)
+                cur_q += pad_pr
+                if k_key not in seen_k:
+                    seen_k[k_key] = cur_k
+                    cur_k += add_k
+            if cur:
+                sub_batches.append(cur)
+
+        plans = []
+        total_q = q_src
+        self._ensure_meta_ring()
+        assert self._qb_ring_cpu is not None and self._qb_ring_ev is not None
+        assert self._kb_ring_cpu is not None and self._kb_ring_ev is not None
+        for batch in sub_batches:
+            qb_rows: list[Tuple[int, ...]] = []
+            kb_rows: list[Tuple[int, ...]] = []
+            if k_prealigned:
+                max_k_end = 0
+                for q_s, qs, pr, pw, k_off in batch:
+                    pad_pw = max(256, ((pw + 255) // 256) * 256)
+                    if k_off + pad_pw > max_k_end:
+                        max_k_end = k_off + pad_pw
+                    n_qb = (pr + 7) // 8
+                    for b in range(n_qb):
+                        vr = min(8, pr - b * 8)
+                        vis_last = min(pw, (qs + b * 8 + vr) // cr)
+                        qb_rows.append((q_s + b * 8, vr, qs + b * 8, pw, k_off, vis_last))
+                n_pad = min(max_k, max_k_end)
+                kb_meta = None
+                num_kblocks = 0
+            else:
+                k_map: Dict[Tuple[int, int], int] = {}
+                k_dst_cur = 0
+                for q_s, qs, pr, pw, k_off in batch:
+                    k_key = (k_off, pw)
+                    k_dst = k_map.get(k_key)
+                    if k_dst is None:
+                        k_dst = k_dst_cur
+                        k_map[k_key] = k_dst
+                        pad_pw = max(256, ((pw + 255) // 256) * 256)
+                        n_kb = pad_pw // 256
+                        for kb in range(n_kb):
+                            vk = min(256, max(0, pw - kb * 256))
+                            kb_rows.append((k_off + kb * 256, vk))
+                        k_dst_cur += pad_pw
+                    n_qb = (pr + 7) // 8
+                    for b in range(n_qb):
+                        vr = min(8, pr - b * 8)
+                        vis_last = min(pw, (qs + b * 8 + vr) // cr)
+                        qb_rows.append((q_s + b * 8, vr, qs + b * 8, pw, k_dst, vis_last))
+                n_pad = k_dst_cur
+                num_kblocks = len(kb_rows)
+                kslot = self._kb_ring_idx % self._kb_ring_slots
+                self._kb_ring_idx += 1
+                kb_meta = self._stage_meta_to_device(
+                    kb_rows, self._kb_ring_cpu, self._kb_ring_ev, kslot, 2
+                )
+
+            num_qblocks = len(qb_rows)
+            m_pad = num_qblocks * 8
+            slot = self._ring_idx % self._ring_slots
+            self._ring_idx += 1
+            qb_meta = self._stage_meta_to_device(
+                qb_rows, self._qb_ring_cpu, self._qb_ring_ev, slot, 6
+            )
+            # Direct copy to caller out is valid only when rows are contiguous,
+            # unpadded, and use k_dst == 0 (so global indices equal request-local indices).
+            direct_out = (
+                len(sub_batches) == 1
+                and m_pad == total_q
+                and all(
+                    qb_rows[i][0] == i * 8 and qb_rows[i][1] == 8 and qb_rows[i][4] == 0
+                    for i in range(num_qblocks)
+                )
+            )
+            plans.append((qb_meta, num_qblocks, m_pad, n_pad, kb_meta, num_kblocks, direct_out))
+        return plans
+
+    def run_batch(
+        self,
+        q: torch.Tensor,
+        weights: torch.Tensor,
+        k: torch.Tensor,
+        k_scale: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        pieces_with_koff: list[Tuple[int, int, int, int]],
+        plan_cache: Optional[dict] = None,
+        q_scale: Optional[torch.Tensor] = None,
+        lpt_sort: bool = True,
+    ) -> bool:
+        """Select Top-K indices for a packed batch of requests in a single dynamic launch."""
+        if self._failed or not self._mxfp4 or self._n_heads not in (32, 64):
+            return False
+        if not pieces_with_koff:
+            return True
+        if any(
+            max(256, ((pw + 255) // 256) * 256) > self.num_keys for _, _, pw, _ in pieces_with_koff
+        ):
+            return False
+        if not self._pool_prepared:
+            if not self.warmup():
+                return False
+        num_q = q.shape[0]
+        if q_scale is None:
+            raise ValueError("MXFP4 queries require q_scale")
+        if weights.dtype != torch.float32:
+            weights = weights.float()
+        q_u8 = q.view(torch.uint8)
+        q_sf = q_scale.contiguous().view(torch.int32).reshape(num_q, q.shape[1])
+
+        k_in_stage = (
+            k.data_ptr() == self._k_stage.data_ptr()
+            and k_scale.data_ptr() == self._k_scale_stage.data_ptr()
+        )
+        k_prealigned = k_in_stage and all(
+            (k_off % 256 == 0) and (k_off + max(256, ((pw + 255) // 256) * 256) <= self.num_keys)
+            for _, _, pw, k_off in pieces_with_koff
+        )
+        if not k_prealigned:
+            k_u8 = k.view(torch.uint8)
+            if _tensors_overlap(k_u8, self._k_stage):
+                k_u8 = k_u8.clone()
+            ksf_i32 = k_scale.contiguous().view(torch.int32).reshape(-1)
+            if _tensors_overlap(ksf_i32, self._k_scale_stage):
+                ksf_i32 = ksf_i32.clone()
+        else:
+            k_u8 = None
+            ksf_i32 = None
+
+        ckey = ("batched", tuple(pieces_with_koff), k_prealigned, lpt_sort)
+        plans = plan_cache.get(ckey) if plan_cache is not None else None
+        if plans is None:
+            plans = self._build_batch_subplans(
+                pieces_with_koff, k_prealigned=k_prealigned, lpt_sort=lpt_sort
+            )
+            if plan_cache is not None:
+                plan_cache[ckey] = plans
+
+        for qb_meta, num_qblocks, m_pad, n_pad, kb_meta, num_kblocks, direct_out in plans:
+            self._wrapper.run_batch_fast(
+                q_u8,
+                weights,
+                q_sf,
+                self._k_stage,
+                self._k_scale_stage,
+                out,
+                qb_meta=qb_meta,
+                num_qblocks=num_qblocks,
+                m_pad=m_pad,
+                n_pad=n_pad,
+                kb_meta=kb_meta,
+                num_kblocks=num_kblocks,
+                k_src=k_u8,
+                ksf_src=ksf_i32,
+                direct_out=direct_out,
+            )
+        # Invalidate single-request planned key so a subsequent run_chunk refreshes its plan.
+        self._planned_key = None
         return True
 
     def warmup(self) -> bool:
@@ -423,6 +703,8 @@ class ThrowawayPrefillTopK:
         )
         self._failed = True
         self._wrapper = self._k_stage = self._k_scale_stage = None
+        self._qb_ring_cpu = self._qb_ring_ev = None
+        self._kb_ring_cpu = self._kb_ring_ev = None
         torch.cuda.empty_cache()
 
 

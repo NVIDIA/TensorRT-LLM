@@ -128,6 +128,33 @@ class FP8MQATopKWrapper:
             q, weights, k, k_scale=k_scale, out=out, q_scale=q_scale
         )
 
+    def plan_single_fast(self, num_q: int, kv_len: int) -> None:
+        return self._capacity_plan.plan_single_fast(num_q, kv_len)
+
+    def run_fast(
+        self,
+        q: torch.Tensor,
+        weights: torch.Tensor,
+        k: torch.Tensor,
+        *,
+        k_scale: torch.Tensor,
+        out: torch.Tensor | None = None,
+        q_scale: torch.Tensor | None = None,
+        num_k: int | None = None,
+    ) -> torch.Tensor:
+        return self._capacity_plan.run_fast(
+            q,
+            weights,
+            k,
+            k_scale=k_scale,
+            out=out,
+            q_scale=q_scale,
+            num_k=num_k,
+        )
+
+    def run_batch_fast(self, *args, **kwargs) -> torch.Tensor:
+        return self._capacity_plan.run_batch_fast(*args, **kwargs)
+
     def prepare_pool(self, k, *, k_scale):
         """Prepare a K/scale binding outside caller graph capture."""
         return self._capacity_plan.prepare_pool(k, k_scale=k_scale)

@@ -42,7 +42,7 @@ class ThrowawayTopK:
         if self.qkv_dtype=='mxfp4' and k.dtype not in (torch.int8,torch.uint8):raise ValueError('MXFP4 K must contain packed bytes')
         width=64 if self.qkv_dtype=='mxfp4' else 128
         if q.ndim!=3 or q.shape[1] not in (4,32,64) or q.shape[2]!=width or k.ndim!=2 or k.shape[1]!=width:raise ValueError('requires H4/H32/H64 prefill, D128 inputs')
-        if q.shape[0]==0 or not 0<k.shape[0]<=1048576:raise ValueError('requires 1..1M K entries and nonempty Q')
+        if q.shape[0]==0 or not 0<k.shape[0]<=2097152:raise ValueError('requires 1..2M K entries and nonempty Q')
         if weights.shape!=q.shape[:2] or weights.dtype not in (torch.float32,torch.bfloat16):raise ValueError('FP32 or BF16 weights [M,H] required')
         for bounds in (starts,ends):
             if bounds.shape!=(q.shape[0],) or bounds.dtype!=torch.int32:raise ValueError('INT32 [M] bounds required')
@@ -95,3 +95,8 @@ class ThrowawayTopK:
     def run(self):
         for _,launch in self.stages:launch.run()
         return self.output
+
+    def run_dynamic(self, m_act: int, n_act: int, *, out: torch.Tensor | None = None):
+        from .prefill.api import _run_dynamic_stages
+
+        return _run_dynamic_stages(self, m_act, n_act, out=out)
