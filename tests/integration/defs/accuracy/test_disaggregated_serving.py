@@ -141,12 +141,27 @@ def _get_disagg_generation_stats(serve_url: str) -> list[dict[str, Any]]:
     return stats
 
 
-def _accepted_drafts_per_step(
-        stats: list[dict[str, Any]]) -> list[tuple[int, int]]:
-    """Return (draft tokens, accepted tokens) of every decode step that drafted."""
-    return [(spec["numDraftTokens"], spec["numAcceptedTokens"])
-            for spec in (stat.get("specDecodingStats") for stat in stats)
-            if spec and spec["numDraftTokens"] > 0]
+def _verify_steps(choice: dict[str, Any]) -> tuple[int, tuple[int, ...]] | None:
+    """Return a completion's drafted tokens and its verify steps by accepted drafts.
+
+    Entry ``j`` of the histogram counts the verify steps that accepted ``j``
+    drafts. The generation workers must set ``per_request_spec_decode_stats``;
+    a request that never drafted reports None.
+    """
+    stats = choice.get("speculative_decoding")
+    if stats is None:
+        return None
+    return stats["total_draft_tokens"], tuple(stats["acceptance_histogram"])
+
+
+def _acceptance_kinds(histogram: tuple[int, ...],
+                      max_draft_len: int) -> set[str]:
+    """Name what a request's verify steps accepted: none, some or all drafts."""
+    return {
+        "none"
+        if accepted == 0 else "all" if accepted >= max_draft_len else "some"
+        for accepted, steps in enumerate(histogram) if steps
+    }
 
 
 def compute_disagg_acceptance_length(serve_url: str) -> float:
@@ -765,9 +780,10 @@ def _test_sparse_offload_long_context(
     M3 concurrent waves wait for all KV transfers before the first decode step;
     paired runs must have identical batch schedules as well as output tokens.
 
-    With ``max_draft_len``, both workers run one-engine MTP. The serial requests
-    must then also accept the same number of draft tokens in every decode step of
-    both configurations, and reject and accept drafts in each.
+    With ``max_draft_len``, both workers run one-engine MTP. Each serial request
+    must then also report the same drafted tokens, and the same number of verify
+    steps at each accepted-draft count, in both configurations; each
+    configuration must both reject and accept drafts.
 
     Exact comparisons use eager, deterministic TP attention. CUDA graph replay
     and request remapping remain covered by the native offload component tests.
@@ -907,6 +923,10 @@ def _test_sparse_offload_long_context(
                 "decoding_type": "MTP",
                 "max_draft_len": max_draft_len,
             }
+        # Each response then carries its request's verify steps, complete when it
+        # arrives. Iteration stats are not: the step that overlaps a request's
+        # last one is reported after the response.
+        gen_server_config["per_request_spec_decode_stats"] = True
     offload_config = copy.deepcopy(gen_server_config)
     offload_config["sparse_attention_config"].update(
         enable_kv_cache_offload=True,
@@ -998,7 +1018,8 @@ def _test_sparse_offload_long_context(
                                                          is not None
                                                      })
                 choice = response.choices[0]
-                token_ids = choice.model_dump()["token_ids"]
+                completion = choice.model_dump()
+                token_ids = completion["token_ids"]
                 assert response.usage.prompt_tokens == len(prompts[index])
                 assert response.usage.completion_tokens == len(token_ids)
                 assert 0 < len(token_ids) <= limit
@@ -1030,6 +1051,8 @@ def _test_sparse_offload_long_context(
                     "correct":
                     samples[index]["answer"] is not None
                     and answer == samples[index]["answer"],
+                    "verify_steps":
+                    _verify_steps(completion),
                 }
 
             def wave(indices: list[int],
@@ -1114,7 +1137,7 @@ def _test_sparse_offload_long_context(
                 phase_start = time.monotonic()
                 if mode == "offload":
                     llm.restart_generation(offload_config)
-                normal, normal_stats = wave(document_indices, mode=mode)
+                normal, _ = wave(document_indices, mode=mode)
                 repeat_indices = document_indices if (is_m3
                                                       or block_reuse) else [0]
                 repeated, repeat_stats = wave(repeat_indices, mode=mode)
@@ -1151,11 +1174,10 @@ def _test_sparse_offload_long_context(
                             by_case[row["id"]],
                             row,
                             label=f"{mode} boundary repeat {row['id']}")
-                stress, stress_stats = wave(
-                    [0, 1],
-                    mode=mode,
-                    forced_output_lengths=[output_len, output_len],
-                    concurrent=True)
+                stress, _ = wave([0, 1],
+                                 mode=mode,
+                                 forced_output_lengths=[output_len, output_len],
+                                 concurrent=True)
                 if is_m3:
                     longest = max(document_indices,
                                   key=lambda index: len(prompts[index]))
@@ -1173,16 +1195,21 @@ def _test_sparse_offload_long_context(
                 results[
                     mode] = normal + repeated + boundary + boundary_repeated + stress
                 if max_draft_len:
-                    # One request decodes at a time in the serial waves, so their steps
-                    # line up between the two configurations.
-                    accepted_drafts[mode] = _accepted_drafts_per_step(
-                        normal_stats + repeat_stats)
-                    kinds = {
-                        "none" if accepted == 0 else
-                        "all" if accepted == drafted else "some"
-                        for drafted, accepted in accepted_drafts[mode] +
-                        _accepted_drafts_per_step(stress_stats)
-                    }
+                    # Serial requests decode alone, so batching cannot change what
+                    # they accept.
+                    accepted_drafts[mode] = [(row["id"], row["verify_steps"])
+                                             for row in normal + repeated]
+                    print(f"Verify steps {mode} (drafted, histogram): "
+                          f"{[steps for _, steps in accepted_drafts[mode]]}")
+                    missing = [
+                        row["id"] for row in normal + repeated
+                        if row["verify_steps"] is None
+                    ]
+                    assert not missing, f"{mode}: no speculative decoding stats for {missing}"
+                    kinds = set().union(*(
+                        _acceptance_kinds(row["verify_steps"][1], max_draft_len)
+                        for row in normal + repeated + stress
+                        if row["verify_steps"] is not None))
                     # Rejected drafts leave written rows that the next step rewrites.
                     assert "all" in kinds and kinds & {"none", "some"}, (
                         f"{mode}: decode steps must both reject and accept drafts, got {kinds}"
