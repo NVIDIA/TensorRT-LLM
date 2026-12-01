@@ -379,7 +379,14 @@ def _ordered_codes(q, rows, heads):
     return torch.where((b & 0x80) != 0, -mag, mag)
 
 
-def _check_out(ref, cu, rows, heads, rows_used=None, strict=True):
+def _check_out(
+    ref: tuple[torch.Tensor, torch.Tensor],
+    cu: tuple[torch.Tensor, torch.Tensor],
+    rows,
+    heads,
+    rows_used=None,
+    strict=True,
+):
     dq_r, e_r, _ = _dequant(*ref, rows, heads)
     dq_u, e_u, slots = _dequant(*cu, rows, heads)
     k_r, k_u = _ordered_codes(ref[0], rows, heads), _ordered_codes(cu[0], rows, heads)
@@ -790,7 +797,10 @@ def _engine_setup(heads, num_spec, batch, seed, num_layers=3, max_batch=None):
     from tensorrt_llm._torch.configs.kimi_linear import KimiLinearConfig
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.modules.kimi_kda import KimiKDALinearAttention
-    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KimiK3HybridCacheManager
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
+        KDAReplayLayerCache,
+        KimiK3HybridCacheManager,
+    )
     from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MTPDecodingConfig
     from tensorrt_llm.mapping import Mapping
@@ -856,7 +866,12 @@ def _engine_setup(heads, num_spec, batch, seed, num_layers=3, max_batch=None):
         bufs["g_cache"].copy_(-5.0 * torch.sigmoid(rn(replay_pool, num_spec, dim)))
         bufs["v_cache"].copy_(torch.nn.functional.silu(rn(replay_pool, num_spec, dim)))
         bufs["beta_cache"].copy_(torch.sigmoid(rn(replay_pool, num_spec, heads)))
-    counts = manager.mamba_layer_cache(0).prev_num_accepted_tokens
+    replay = manager.mamba_layer_cache(0)
+    assert isinstance(replay, KDAReplayLayerCache), (
+        "the manager keeps the fused verify's replay caches"
+    )
+    counts = replay.prev_num_accepted_tokens
+    assert counts is not None
     counts.copy_(torch.randint(0, num_spec + 1, counts.shape, generator=gen, device="cuda"))
 
     cfg = KimiLinearConfig(
