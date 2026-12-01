@@ -14,6 +14,7 @@ import tensorrt_llm.bindings
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.bindings import executor as tllm_executor
+from tensorrt_llm.executor.request import GenerationRequest
 from tensorrt_llm.executor.result import SimpleTokenLogprobs, TokenLogprobs
 from tensorrt_llm.inputs.multimodal import (_MM_METADATA_ONLY_KEYS,
                                             MultimodalEncoderRequestState,
@@ -1056,11 +1057,23 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         # when the request is next scheduled.
         self.py_mm_encoder_event: Optional[torch.cuda.Event] = None
 
+        salt = (mm_data or {}).get("_unkeyed_decode_salt")
+        self.py_unkeyed_generation = bool(
+            salt and kwargs.get("llm_request_type")
+            == LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
+            and not kwargs.get("multimodal_hashes")
+            and salt == kwargs.get("cache_salt"))
+        if self.py_unkeyed_generation:
+            # A released V1 block can carry its salt in a cache event. Keep this
+            # internal scope outside the size accepted by public request salts.
+            kwargs["cache_salt"] = salt.ljust(
+                GenerationRequest.MAX_CACHE_SALT_LEN + 1, ".")
         if parent_request is not None:
             if llm_request is not None or child_id is None:
                 raise ValueError(
                     "Child construction requires a parent and child_id only.")
             super().__init__(parent_request, child_id)
+            self.py_unkeyed_generation = parent_request.py_unkeyed_generation
         elif llm_request is not None:
             super().__init__(llm_request)
         else:
@@ -1981,14 +1994,18 @@ def _check_mm_identity(req: LlmRequest, prompt_len: int) -> None:
     hashes = req.multimodal_hashes
     if not hashes or any(len(digest) != 8 for digest in hashes):
         raise ValueError(
-            "KV block reuse requires an eight-word digest per multimodal item")
+            "KV block reuse requires an eight-word digest per multimodal item. "
+            "Check the processor's item order and token layout, or set enable_block_reuse=False."
+        )
     positions = req.multimodal_positions
     lengths = req.multimodal_lengths
     offsets = req.multimodal_item_run_cu_offsets
     starts = req.multimodal_run_positions
     sizes = req.multimodal_run_lengths
     if offsets is None or starts is None or sizes is None:
-        raise ValueError("KV block reuse requires exact multimodal token runs")
+        raise ValueError(
+            "KV block reuse requires exact multimodal token runs. Supply the processor's "
+            "item layout or set enable_block_reuse=False.")
     # The native request accepts direct binding inputs as well as processor output.
     MultimodalInput.from_components(hashes,
                                     positions,

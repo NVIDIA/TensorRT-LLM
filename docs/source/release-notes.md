@@ -32,8 +32,8 @@ All published functionality in the Release Notes has been fully tested and verif
   Setting either key prevents server startup or rejects the request. Video sampling options such as `fps` and `num_frames` keep their existing precedence.
   Offline Python callers can still pass `format="pt"` to the image and video loaders or `image_data_format="pt"` to `default_multimodal_input_loader` to decode to tensors.
   Offline requests can reuse a `multi_modal_uuids` value across formats. The cache key also includes the submitted video content and its processing settings.
-  The fast Qwen-VL image processor accepts float and decoded PIL/uint8 inputs together. Other image and video processors have [representation-specific limits](features/multi-modality.md#mixing-image-and-video-representations).
-  For Qwen, if every byte-scale floating NumPy input for a modality falls within `[0, 1]`, set `do_rescale=True` in that modality’s `images_kwargs` or `videos_kwargs` inside `mm_processor_kwargs`.
+  The fast Qwen-VL image processor accepts float and decoded PIL/uint8 inputs together. With KV block reuse enabled, a processor must support the submitted representation mix and identify every item's positions in the expanded prompt. Use a consistent representation or disable reuse for unsupported mixes. Generation workers can serve a transferred request without an item record using request-local cache isolation. See the [multimodal input guide](features/multi-modality.md#mixing-image-and-video-representations).
+  Raw Python image locators use the server loader's orientation and transparency handling. For Qwen, a floating NumPy image with values entirely within `[0, 1]` is assumed scaled. Set `images_kwargs.do_rescale=True` to interpret it as byte-scale.
 - <span style="color: red">**[BREAKING CHANGE] Unified multimodal processor metadata.**</span>
   Multimodal processor extensions now use `get_mm_item_metadata()` and
   `MultimodalItemMetadata`, replacing `get_mm_encoder_item_metadata()` and

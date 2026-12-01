@@ -949,6 +949,13 @@ def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) 
         multimodal_run_lengths=[1],
     )
     empty_image = request(16, py_multimodal_data={"image": {"pixel_values": torch.empty(0)}})
+    isolated = request(
+        17,
+        llm_request_type=generation_only,
+        cache_salt="private",
+        py_multimodal_data={"_unkeyed_decode_salt": "private"},
+    )
+    isolated.py_disaggregated_params = gen.py_disaggregated_params
     requests = [
         sparse,
         missing,
@@ -966,6 +973,7 @@ def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) 
         positions_only,
         runs_only,
         empty_image,
+        isolated,
     ]
     executor = _make_admission_executor(None, requests)
     executor.enable_kv_cache_reuse = reuse
@@ -976,7 +984,7 @@ def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) 
         for call in executor._handle_errors.call_args_list
     }
     assert [req.request_id for req in admitted] == (
-        [1, 5, 6, 8, 10, 16] if reuse else [req.request_id for req in requests]
+        [1, 5, 6, 8, 10, 16, 17] if reuse else [req.request_id for req in requests]
     ), errors
     assert list(errors) == ([2, 3, 4, 7, 9, 11, 12, 13, 14, 15] if reuse else [])
 

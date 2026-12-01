@@ -178,6 +178,9 @@ class MuseSparkInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyI
         self._audio_enabled = audio_args.get("input_mode") == "wav"
         self._audio_ids_verified = False
 
+    def supports_independent_image_processing(self, images: list) -> bool:
+        return True
+
     # -- the properties the framework instantiates this through ----------
     #
     # All five are abstract on the two base classes; leaving any of them out

@@ -272,40 +272,25 @@ def test_prepared_decode_preserves_multimodal_cache_identity_and_item_layout():
         restored.multimodal_params.release_handles()
 
     llm.args.kv_cache_config = SimpleNamespace(enable_block_reuse=True)
-    assert _prepared_decode_from_request(request, llm) is None
-    assert _prepared_decode_from_request(request, llm, preprocessed) is preprocessed
-    # A processor without portable decode state still exports its item identity.
-    _handoff(request, _decode_preparation(request, llm, {}, preprocessed))
-    assert _prepared_decode_from_request(request, llm, preprocessed) is preprocessed
-
-
-@pytest.mark.parametrize("mismatch", ["missing", "count", "position", "digest"])
-def test_prepared_media_identity_must_match_local_expansion_with_block_reuse(mismatch):
-    llm, request, capture, _ = _fixture()
-    llm.args.kv_cache_config = SimpleNamespace(enable_block_reuse=True)
-    identity = MultimodalInput.from_components([[1] * 8], [1], [2], None, [0, 2], [1, 3], [1, 1])
-    local = PreprocessedInputs(
-        prompt_token_ids=capture["prompt_token_ids"],
-        multimodal_params=MultimodalParams(multimodal_input=identity),
-    )
-    payload = json.loads(_decode_preparation(request, llm, capture, local))
-    record = payload["multimodal_input"]
-    if mismatch == "missing":
-        del payload["multimodal_input"]
-    elif mismatch == "count":
-        record.update(
-            multimodal_hashes=[[1] * 8, [2] * 8],
-            multimodal_positions=[1, 3],
-            multimodal_lengths=[1, 1],
-            multimodal_item_run_cu_offsets=[0, 1, 2],
-        )
-    elif mismatch == "position":
-        record["multimodal_run_positions"][1] = 4
-    else:
-        record["multimodal_hashes"][0][0] = 3
     _handoff(request, payload)
-    with pytest.raises(ValueError, match="media"):
-        _prepared_decode_from_request(request, llm, local)
+    restored = _prepared_decode_from_request(request, llm)
+    try:
+        assert restored.prompt_token_ids == preprocessed.prompt_token_ids
+        assert restored.multimodal_params.multimodal_input == identity
+    finally:
+        restored.multimodal_params.release_handles()
+    # An earlier context worker recorded the identity but omitted Qwen positions.
+    _handoff(request, _decode_preparation(request, llm, {}, preprocessed))
+    assert _prepared_decode_from_request(request, llm) is None
+
+
+def test_native_image_encoder_without_hf_configuration_can_export_decode_state():
+    llm, request, capture, _ = _fixture()
+    llm.input_processor._processor = SimpleNamespace(image_processor=object())
+    _handoff(request, _decode_preparation(request, llm, capture))
+    restored = _prepared_decode_from_request(request, llm)
+    assert restored.prompt_token_ids == capture["prompt_token_ids"]
+    restored.multimodal_params.release_handles()
 
 
 @pytest.mark.parametrize("field", ["hash_width", "hash_type", "run_bounds", "position_bounds"])

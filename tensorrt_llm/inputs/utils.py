@@ -39,7 +39,7 @@ from tensorrt_llm.tokenizer.deepseek_v4 import DeepseekV4Tokenizer
 from tensorrt_llm.tokenizer.deepseek_v32 import DeepseekV32Tokenizer
 from tensorrt_llm.tokenizer.deepseek_v41 import DeepseekV41Tokenizer
 
-from .media_io import (MEDIA_IO_REGISTRY, VideoMediaIO,
+from .media_io import (MEDIA_IO_REGISTRY, BaseMediaIO, VideoMediaIO,
                        _decode_base64_with_limit, _load_and_convert_image,
                        _normalize_file_uri, _safe_aiohttp_get,
                        _safe_read_local_file, _safe_request_get)
@@ -1106,6 +1106,10 @@ def apply_mm_placeholders(
         )
 
 
+def _load_local_item(media_io: BaseMediaIO, item: str) -> Any:
+    return media_io.load_bytes(_safe_read_local_file(item))
+
+
 async def async_build_multimodal_prompt(
     *,
     model_type: str,
@@ -1146,16 +1150,13 @@ async def async_build_multimodal_prompt(
                          f"Registered modalities: {list(MEDIA_IO_REGISTRY)}")
     media_io = media_io_cls.create((media_io_kwargs or {}).get(modality), None)
 
-    def load_local_item(item: str):
-        # Use the same byte decoder for local and remote image/audio sources.
-        return media_io.load_bytes(_safe_read_local_file(item))
-
     mm_data_tracker = MultimodalDataTracker(model_type)
     content_parts: List[Union[str, Dict[str, Any]]] = []
     for index, item in enumerate(media):
         # `add_data` takes the un-awaited fetch; they run concurrently below.
         if modality in ("image", "audio") and is_local_media_url(item):
-            pending = media_io._run_in_executor(load_local_item, item)
+            pending = media_io._run_in_executor(_load_local_item, media_io,
+                                                item)
         else:
             pending = media_io.async_load(item)
         mm_data_tracker.add_data(modality, pending)

@@ -1155,6 +1155,13 @@ class NemotronHMultimodalInputProcessor(
 ):
     supports_token_id_mm_expansion: ClassVar[bool] = True
 
+    def supports_independent_image_processing(self, images: list) -> bool:
+        # The fixed tiler stacks patches before float32 normalization.
+        pixel_dtypes = (torch.uint8, torch.float16, torch.bfloat16, torch.float32)
+        return self.dynamic_tiler is None and all(
+            getattr(image, "dtype", torch.float32) in pixel_dtypes for image in images
+        )
+
     @property
     def supported_modalities(self) -> frozenset[str]:
         modalities = super().supported_modalities

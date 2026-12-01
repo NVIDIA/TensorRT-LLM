@@ -3,7 +3,9 @@
 """Check streamed multimodal hashing against a contiguous reference encoding."""
 
 import hashlib
+import os
 import struct
+from functools import partial
 from io import BytesIO
 from types import SimpleNamespace
 from typing import Callable, Protocol
@@ -432,7 +434,7 @@ def test_contiguous_array_hash_stream_shares_storage():
     assert np.shares_memory(item, np.asarray(payload))
 
 
-def test_hash_pool_uses_total_payload_size(monkeypatch):
+def test_hash_pool_uses_known_payload_size(monkeypatch):
     threads = []
 
     def factory(*, max_threads: int):
@@ -440,12 +442,48 @@ def test_hash_pool_uses_total_payload_size(monkeypatch):
         return blake3(max_threads=max_threads)
 
     monkeypatch.setattr(md, "blake3", factory)
-    monkeypatch.setattr(MultimodalHasher, "_PARALLEL_HASH_BYTES", 8)
-    for payload in (b"0123456", b"01234567", b"012345678"):
-        chunks = iter((payload[:3], payload[3:8], payload[8:]))
-        digest = MultimodalHasher._hash_chunks(chunks, factory).digest()
-        assert digest == blake3(payload).digest()
-    assert threads == [1, 4, 4]
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(8)), raising=False)
+    monkeypatch.setattr(
+        MultimodalHasher,
+        "apply_mm_hashes",
+        partial(MultimodalHasher.apply_mm_hashes, hash_lib=factory),
+    )
+    processor = SimpleNamespace(_processor_fingerprint=bytes(32))
+    for count in (31, 32, 64, 128):
+        embedding = torch.zeros(count, 2048, dtype=torch.bfloat16)
+        metadata = MultimodalItemMetadata([("image", 0)], output_embedding_lengths=[count])
+        MultimodalHasher.hash_attached_embeddings(
+            processor, metadata, embedding, {"image": [embedding]}, None, {}
+        )
+
+    class Stream(md.BaseModalityData):
+        def update_hash(self, hasher):
+            # The extension may mutate or release a buffer after each update.
+            data = bytearray(1 << 20)
+            for value in range(17):
+                data[0] = value
+                hasher.update(data)
+
+    streamed = MultimodalHasher.apply_mm_hashes({"image": Stream()}).hashes["image"]
+    reference = blake3(b"trtllm.mm.hash.v1")
+    Stream().update_hash(reference)
+    assert streamed == [reference.hexdigest()]
+
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 1})
+    MultimodalHasher.apply_mm_hashes({"image": torch.zeros(1 << 20, dtype=torch.uint8)})
+    assert threads == [1, 2, 3, 4, 1, 2]
+
+
+def test_request_settings_accept_torch_device_and_dtype():
+    processor = SimpleNamespace(_processor_fingerprint=bytes(32))
+
+    def digest(device, dtype):
+        return MultimodalHasher._settings_digest(
+            processor, {"images_kwargs": {"device": device, "dtype": dtype}}
+        )
+
+    assert digest(torch.device("cpu"), torch.bfloat16) == digest("cpu", "torch.bfloat16")
+    assert digest(torch.device("cpu"), torch.float32) != digest("cpu", "torch.bfloat16")
 
 
 @pytest.mark.parametrize(

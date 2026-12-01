@@ -63,7 +63,8 @@ from tensorrt_llm.llmapi import DisaggregatedParams as LlmDisaggregatedParams
 from tensorrt_llm.llmapi import MultimodalEncoder, SchedulingParams, tracing
 from tensorrt_llm.llmapi.disagg_utils import (DisaggClusterConfig,
                                               MetadataServerConfig, ServerRole)
-from tensorrt_llm.llmapi.llm import LLM, PreprocessedInputs, RequestOutput
+from tensorrt_llm.llmapi.llm import (LLM, PreprocessedInputs, RequestOutput,
+                                     _UnkeyedDecodeSalt)
 from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
 from tensorrt_llm.llmapi.thinking_budget import \
     add_thinking_budget_logits_processor
@@ -2618,12 +2619,9 @@ class OpenAIServer(_VideoRoutesMixin):
             generation_only = (disaggregated_params is not None
                                and disaggregated_params.request_type
                                == "generation_only")
-            kv_cache_config = getattr(self.generator.args, "kv_cache_config",
-                                      None)
-            generation_reuse = generation_only and kv_cache_config is not None and kv_cache_config.enable_block_reuse
             resolve_media = not (generation_only and
-                                 (generation_reuse or request.prompt_token_ids
-                                  is not None or request.prompt_token_ids_b64))
+                                 (request.prompt_token_ids is not None
+                                  or request.prompt_token_ids_b64))
 
             try:
                 conversation, mm_coroutines, mm_placeholder_counts, mm_item_order = parse_chat_messages_coroutines(
@@ -2645,12 +2643,12 @@ class OpenAIServer(_VideoRoutesMixin):
                     resolve_media=resolve_media,
                 )
 
-            if generation_reuse and any(
-                    msg.get("media") for msg in conversation):
-                await mm_coroutines  # Discard the pending media loads.
-                raise ValueError(
-                    "Generation-only block reuse requires the context worker's "
-                    "multimodal hashes and exact item runs")
+            # HTTP carries no producer digest. Keep this decode's blocks private.
+            cache_salt = request.cache_salt
+            if (generation_only
+                    and any(msg.get("media") for msg in conversation)
+                    and self.generator.args.kv_cache_config.enable_block_reuse):
+                cache_salt = _UnkeyedDecodeSalt(uuid.uuid4().hex)
 
             # Decode base64 int32 prompt_token_ids relayed by the orchestrator.
             if request.prompt_token_ids is None and request.prompt_token_ids_b64:
@@ -2820,7 +2818,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 lora_request=request.lora_request,
                 disaggregated_params=disaggregated_params,
                 conversation_params=conversation_params,
-                cache_salt=request.cache_salt,
+                cache_salt=cache_salt,
                 kv_hints=request.kv_hints,
                 trace_headers=trace_headers,
                 scheduling_params=scheduling_params,
