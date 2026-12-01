@@ -628,12 +628,17 @@ def test_explicit_encoder_parallelism_requires_a_supported_composite(disabled):
     )
 
 
-def test_encoder_cuda_graph_requires_a_supported_tower():
-    config = _model_config()
+def test_encoder_cuda_graph_requires_a_supported_tower(monkeypatch):
     graph = {"vision": MultimodalEncoderCudaGraphConfig(max_batch_size=1)}
     mm = MultimodalConfig(encoder_cuda_graph=graph)
+    config = replace(_model_config(), multimodal_config=mm)
     _declined(config, match="encoder_cuda_graph", multimodal_config=mm)
     _claimed(replace(config, disable_mm_encoder=True), multimodal_config=mm)
+    target = modeling_v2_resolve(_model_config(), _llm_args("require"))
+    monkeypatch.setattr(
+        target.mm_encoder_specs["vision"].cls, "encoder_cuda_graph_modality", "vision"
+    )
+    _claimed(config, multimodal_config=mm)
 
 
 def test_routed_composite_rejects_encoder_prefill_disaggregation(monkeypatch):

@@ -18,7 +18,6 @@ import torch
 from torch import nn
 
 from tensorrt_llm._torch.hostfunc import drain_captured_hostfuncs
-from tensorrt_llm._torch.models import modeling_multimodal_utils as mm_utils
 from tensorrt_llm._torch.models.modeling_multimodal_encoder import MultimodalEncoderMixin
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
     MultimodalEncoderContractError,
@@ -173,42 +172,21 @@ def check_layer_registries_in_language_model(model: nn.Module, language_model: n
             )
 
 
-def _validate_multimodal_input(
-    model: nn.Module,
-    mm_data: dict,
-    input_processor: InputProcessor | None = None,
-    *,
-    is_generation_only_request: bool = False,
-) -> None:
-    """Check media and embedding payloads for the Modeling V2 model serving the request."""
+def _validate_multimodal_input(model: nn.Module, mm_data: dict) -> None:
+    """Check prefill media and embeddings against the routed Modeling V2 worker."""
     model = getattr(model, "_orig_mod", model)
     config = getattr(model, "model_config", None)
     if config is None or getattr(config, "modeling_v2_target", None) is None:
         return
 
-    has_media = not is_generation_only_request and mm_utils.has_multimodal_input(
-        mm_data, MEDIA_MODALITIES
-    )
-    has_embeds = mm_data.get("multimodal_embedding") is not None
-    if not (has_media or has_embeds):
-        return
-
-    has_encoder = config.has_local_mm_encoder
-    if has_media and not has_encoder:
+    if not config.has_local_mm_encoder:
         media = [modality for modality in MEDIA_MODALITIES if mm_data.get(modality) is not None]
-        raise ValueError(
-            f"{type(model).__name__} has no local multimodal encoder for {', '.join(media)}"
-        )
-    if has_embeds and not (
-        mm_utils._is_mm_disagg()
-        and (
-            isinstance(model, MultimodalModelMixin)
-            or has_encoder
-            or (
-                getattr(model, "supported_encoder_attention_backends", None)
-                and isinstance(input_processor, BaseMultimodalInputProcessor)
+        if media:
+            raise ValueError(
+                f"{type(model).__name__} has no local multimodal encoder for {', '.join(media)}"
             )
-        )
+    if mm_data.get("multimodal_embedding") is not None and not getattr(
+        model, "support_mm_disagg", False
     ):
         raise ValueError(
             f"{type(model).__name__} does not accept precomputed multimodal embeddings "

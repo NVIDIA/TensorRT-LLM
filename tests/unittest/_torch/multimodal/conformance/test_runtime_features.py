@@ -8,6 +8,7 @@ from dataclasses import replace
 from importlib import import_module
 from itertools import chain
 from types import SimpleNamespace
+from unittest import TestCase
 
 import pytest
 import torch
@@ -35,14 +36,14 @@ def _v2_composites():
     targets = set()
     suffix = "ForConditionalGenerationV2"
     for route in sorted(set(registered_routes().values()), key=lambda fn: fn.__module__):
-        tree = ast.parse(inspect.getsource(route))
+        tree = ast.parse(inspect.getsource(import_module(route.__module__)))
         imports = {
             alias.asname or alias.name: (node.module, alias.name)
             for node in ast.walk(tree)
             if isinstance(node, ast.ImportFrom) and node.level == 1
             for alias in node.names
         }
-        for node, directory in route_returns(tree):
+        for node, directory in route_returns(tree, function_name=route.__name__):
             assert directory and isinstance(node.value, ast.Name), (
                 f"Cannot resolve target at {route.__module__}:{node.lineno}"
             )
@@ -69,11 +70,13 @@ class _RecordingDecoder(_TinyLlm):
     def __init__(self, model_config):
         super().__init__(model_config)
         self.inputs = []
+        self.output = torch.tensor([[3.0, 7.0]])
 
     def forward(
         self, attn_metadata, input_ids=None, position_ids=None, inputs_embeds=None, *args, **kwargs
     ):
         self.inputs.append((input_ids, inputs_embeds))
+        return self.output
 
 
 class _RecordingTower(nn.Module):
@@ -139,7 +142,7 @@ def _check_media(model, request, expected, begin=0, end=len(_PROMPT)):
     # As in the executor, the views for successive chunks share the request's media data.
     view = replace(request, multimodal_runtime=MultimodalRuntimeData(begin, end, _MASK.cumsum(0)))
     mask = _MASK[begin:end]
-    model(
+    output = model(
         SimpleNamespace(num_contexts=1, num_generations=0),
         _PROMPT[begin:end],
         multimodal_params=[view],
@@ -147,23 +150,28 @@ def _check_media(model, request, expected, begin=0, end=len(_PROMPT)):
         text_token_indices=(~mask).nonzero().flatten(),
     )
     assert len(model.llm.inputs) == 1, "each step must reach the decoder once"
-    _, embeddings = model.llm.inputs.pop()
+    ids, embeddings = model.llm.inputs.pop()
     assert embeddings is not None, "decoder did not receive fused media embeddings"
+    assert ids is None
+    torch.testing.assert_close(output, model.llm.output, rtol=0, atol=0)
     torch.testing.assert_close(
         embeddings, torch.tensor(expected[begin:end], dtype=torch.float32)[:, None], rtol=0, atol=0
     )
 
 
-@pytest.mark.parametrize(
-    "target,tower_name,modality",
-    [
-        pytest.param(cls, name, modality, id=f"{cls.__name__}-{modality}")
-        for cls in _v2_composites()
-        for name, spec in cls.mm_encoder_specs.items()
-        for modality in spec.modalities
-    ],
-)
-def test_v2_runtime_features(target, tower_name, modality, monkeypatch):
+class TestV2RuntimeFeatures(TestCase):
+    def test_v2_runtime_features(self):
+        for target in _v2_composites():
+            for name, spec in target.mm_encoder_specs.items():
+                for modality in spec.modalities:
+                    with (
+                        self.subTest(target=target.__name__, modality=modality),
+                        pytest.MonkeyPatch.context() as patch,
+                    ):
+                        _check_runtime_features(target, name, modality, patch)
+
+
+def _check_runtime_features(target, tower_name, modality, monkeypatch):
     model = _recording_model(target, monkeypatch)
     tower = model.mm_encoders[tower_name]
     items = [10, 20]
@@ -172,13 +180,16 @@ def test_v2_runtime_features(target, tower_name, modality, monkeypatch):
     # The generation step still carries raw media from its original context.
     for num_contexts, params in ((1, []), (0, [request])):
         ids = torch.tensor([3])
-        model(
+        output = model(
             SimpleNamespace(num_contexts=num_contexts, num_generations=1 - num_contexts),
             ids,
             multimodal_params=params,
         )
         assert len(model.llm.inputs) == 1
-        model.llm.inputs.clear()
+        input_ids, embeddings = model.llm.inputs.pop()
+        assert embeddings is None
+        torch.testing.assert_close(input_ids, ids, rtol=0, atol=0)
+        torch.testing.assert_close(output, model.llm.output, rtol=0, atol=0)
         assert all(not spy.calls for spy in model.mm_encoders.values())
 
     # Leave persistent caching off while testing request-local reuse across chunks.

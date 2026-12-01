@@ -143,7 +143,6 @@ from __future__ import annotations
 import math
 import os
 import re
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
@@ -442,7 +441,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from .. import ple_host_table as _ple_host
-from .._vision import QwenMultimodalModel, QwenTokenEmbedding, check_vision_deployment
+from .._vision import QwenMultimodalModel, QwenTokenEmbedding
 from . import pool as _pool
 from . import vision as _vision
 from . import weights as _weights
@@ -3830,8 +3829,7 @@ class _KvRangeProbe:
 # ------------------------------------------------------------------ prefill ---
 
 
-@dataclass(slots=True)
-class _PrefillStep:
+class _PrefillStep(NamedTuple):
     """One step's host-side state, built by `PrefillTarget.prepare` and read by the forward's
     breaks. `num_tokens` is the batch's row count `n` and `physical_tokens` the `T` the
     forward runs over (`n`, or the prefill CUDA graph bucket it was padded to), and
@@ -7044,7 +7042,6 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
                 f"{MOE_COMM_METHOD_ENV}={comm_method} at {layout}: the target runs the "
                 "attention-DP MoE round trip as ALLGATHER (the default)"
             )
-        check_vision_deployment(model_config, llm_args)
         if spec is None:
             return
         if not is_gdn_replay_enabled():

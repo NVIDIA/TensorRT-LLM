@@ -70,6 +70,7 @@ from tensorrt_llm._torch.speculative.dflash import DFlashWorker as _EngineDFlash
 from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
 from tensorrt_llm._torch.speculative.vocab_parallel import VocabShardedLogits
 from tensorrt_llm.functional import RopeEmbeddingUtils
+from tensorrt_llm.inputs.multimodal import select_multimodal_inputs
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -4258,10 +4259,7 @@ class DFlashWorker(RubinDFlash2WorkerMixin, UnifiedDraftCacheWorkerMixin, _Engin
 #   worker's input;
 # * ``vision_profiling_rows``: a text-only context step of the KV-capacity estimate holds one largest
 #   image's rows, so the KV pool is sized with the tower's activations counted;
-# * ``vision_admit`` is the executor's admission check (``validate_request``): a grid the tower
-#   cannot encode, a pixel payload that is not its grids' patches, or media on a server without a
-#   tower (unless the request is generation-only: its context server encoded them) fail that
-#   request alone.
+# * ``vision_admit`` checks image grid capacity and pixel shape before context is scheduled.
 #
 # Every rank runs the whole tower over the images of its own requests, in context steps only,
 # eagerly; no generation step and no CUDA graph sees an image.
@@ -4503,11 +4501,13 @@ def image_inputs_embeds(
         NotImplementedError: If images reach a server without a tower (admission refuses first).
         ValueError: If the placeholder positions do not match the image rows.
     """
-    if not multimodal_params:
+    if not multimodal_params or num_contexts == 0:
+        return None
+    context_params = select_multimodal_inputs(multimodal_params[:num_contexts])
+    if not context_params:
         return None
     if V is None:
         raise NotImplementedError(_VISION_NO_TOWER)
-    context_params = list(multimodal_params[:num_contexts])
     rows = find_input_mm_embeds(
         get_multimodal_embeddings(
             encoder_forward_fn=lambda params: vision_forward(V, params),
@@ -4567,26 +4567,8 @@ def vision_profiling_rows(
     return rows
 
 
-def vision_admit(V: _VisionW | None, request: Any) -> None:
-    """The admission check of one request's processed media (``request.py_multimodal_data``),
-    before it is scheduled: the generic target's ``validate_image_request``.
-
-    With a tower, every grid ``(t, h, w)`` must fit the temporal rows, the 2-D rotary table, the
-    patch merge and the attention capacity (the processor's largest image), and the pixel payload
-    must be exactly its grids' patches. Without one, media is refused unless the request is
-    generation-only (its context server encoded the images and sends their KV). A refusal fails this
-    request alone; the same condition in the forward would fail the batch.
-
-    Raises:
-        ValueError: If the request carries media this server would have to encode and cannot.
-    """
-    multimodal_data = getattr(request, "py_multimodal_data", None)
-    if not multimodal_data:
-        return
-    if V is None:
-        if getattr(request, "is_generation_only_request", False):
-            return
-        raise ValueError(_VISION_NO_TOWER)
+def vision_admit(V: _VisionW, multimodal_data: dict) -> None:
+    """Check image grids and pixel shapes against the local tower's capacity."""
     image = multimodal_data.get("image")
     if not isinstance(image, dict) or image.get("image_grid_thw") is None:
         return
@@ -5070,8 +5052,8 @@ class ModelingV2KimiK31ProNvfp4Sm107Dep16(
     (``draft_model``) and the engine's worker (``spec_worker``, a submodule the loader walks),
     and its forward runs the trunk, the target logits and the worker. The multimodal surface is
     the generic target's: ``multimodal_token_ids``, ``multimodal_data_device_paths`` and the
-    request check ``validate_request``; the forward splices a context step's image rows ahead of
-    the trunk (the vision section).
+    prefill hook ``validate_multimodal_request_data``. The forward pass fuses image embeddings
+    before running the trunk.
     """
 
     # The engine hooks every Kimi K3.1 target declares (``runtime.py``), with the Rubin KDA + DSA
@@ -5148,10 +5130,10 @@ class ModelingV2KimiK31ProNvfp4Sm107Dep16(
         """The processed media the executor moves to the GPU (the images under ``image``)."""
         return list(_VISION_DEVICE_PATHS)
 
-    def validate_request(self, request: Any) -> None:
-        """Refuse, before it is scheduled, media this server would have to encode and cannot
-        (``vision_admit``): that request fails alone, where the forward would fail the batch."""
-        vision_admit(self.model._vision, request)
+    def validate_multimodal_request_data(self, mm_data: dict) -> None:
+        """Validate the image grids this worker will encode during prefill."""
+        if self.model._vision is not None:
+            vision_admit(self.model._vision, mm_data)
 
     def forward(
         self,

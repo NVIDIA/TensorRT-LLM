@@ -431,7 +431,7 @@ from tensorrt_llm._torch.speculative.vocab_parallel import VocabShardedLogits
 from tensorrt_llm._torch.utils import AuxStreamType, get_per_request_prefill_cuda_graph_flag
 from tensorrt_llm._utils import maybe_pin_memory, prefer_pinned
 from tensorrt_llm.functional import PositionEmbeddingType
-from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.multimodal import MultimodalParams, select_multimodal_inputs
 from tensorrt_llm.llmapi.llm_args import is_dflash2_checkpoint
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -8500,26 +8500,6 @@ _NO_LOCAL_TOWER = (
 )
 
 
-def validate_image_request(tower: Optional[K31VisionTower], request: Any) -> None:
-    """The admission check of one request's processed media (``request.py_multimodal_data``), before it is scheduled.
-
-    A tower refuses grids it cannot encode (``K31VisionTower.validate_multimodal_data``). Without a local tower
-    (``tower`` None) a request with media is refused, unless it is generation-only: the decode side of P/D
-    disaggregation receives the context's KV and never encodes, so it needs no tower. A refusal here fails only this
-    request; the same condition in the forward would fail the whole batch.
-
-    Raises:
-        ValueError: If the request carries media this server would have to encode and cannot.
-    """
-    multimodal_data = getattr(request, "py_multimodal_data", None)
-    if not multimodal_data:
-        return
-    if tower is not None:
-        tower.validate_multimodal_data(multimodal_data)
-    elif not getattr(request, "is_generation_only_request", False):
-        raise ValueError(_NO_LOCAL_TOWER)
-
-
 def image_embeddings(
     tower: Optional[K31VisionTower],
     multimodal_params: Sequence[MultimodalParams],
@@ -8532,11 +8512,13 @@ def image_embeddings(
         NotImplementedError: If a context step needs to encode an image without a local vision tower.
     """
     # Decode-only rows already have the image KV transferred from the context worker.
-    if num_contexts == 0 or not multimodal_params:
+    if not multimodal_params or num_contexts == 0:
+        return []
+    context_params = select_multimodal_inputs(multimodal_params[:num_contexts])
+    if not context_params:
         return []
     if tower is None:
         raise NotImplementedError(_NO_LOCAL_TOWER)
-    context_params = list(multimodal_params[:num_contexts])
     embeds = get_multimodal_embeddings(
         encoder_forward_fn=tower.forward, multimodal_params=context_params
     )
@@ -8725,11 +8707,11 @@ class K31VLWrapper(PreTrainedModel):
         """The vision tower this server encodes images with; None where it runs none."""
         return None if self._skip_mm_encoder else self.mm_encoder
 
-    def validate_request(self, request) -> None:
-        """Refuse, before the request is scheduled, media this server would have to encode and cannot
-        (``validate_image_request``): grids MoonViT cannot encode, and media without a local vision tower on a request
-        that runs its context here."""
-        validate_image_request(self._local_tower, request)
+    def validate_multimodal_request_data(self, mm_data: dict) -> None:
+        """Validate the image grids this worker will encode during prefill."""
+        tower = self._local_tower
+        if tower is not None:
+            tower.validate_multimodal_data(mm_data)
 
     def load_weights(self, weights, weight_mapper=None, **kwargs) -> None:
         """The explicit key split of ``weights.py``: text model, vision tower, unknown keys fail.

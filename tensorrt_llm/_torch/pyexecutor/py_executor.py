@@ -896,6 +896,14 @@ def _request_flag(request, name: str) -> bool:
     return bool(value)
 
 
+def _queued_mm_encoder_data(item: RequestQueueItem) -> Optional[dict]:
+    """Only a queued request that runs prefill here can use the encoder."""
+    if getattr(item.request, "request_type",
+               None) == RequestType.REQUEST_TYPE_GENERATION_ONLY:
+        return None
+    return getattr(item.request, "py_multimodal_data", None)
+
+
 def _single_rank_adp_skips_padding(executor: "PyExecutor") -> bool:
     """Whether a single-rank attention-DP group can skip ADP dummy padding.
 
@@ -7133,8 +7141,7 @@ class PyExecutor:
         Every rank sees the same new requests, so all ranks agree.
         """
         if any(
-                needs_multimodal_item_encoding(
-                    getattr(item.request, "py_multimodal_data", None))
+                needs_multimodal_item_encoding(_queued_mm_encoder_data(item))
                 for item in new_requests):
             self._mm_encoder_work_possible = True
 
@@ -10844,8 +10851,7 @@ class PyExecutor:
 
         # Perform model-specific validation, for models that define the hook.
         # An executor without a model engine has no hook to call.
-        engine = getattr(self, "model_engine", None)
-        model = getattr(engine, "model", None)
+        model = getattr(getattr(self, "model_engine", None), "model", None)
         validate = getattr(model, "validate_request", None)
         if validate is not None:
             validate(request)
@@ -10857,14 +10863,8 @@ class PyExecutor:
         # only this request; the same condition raised inside forward is
         # handled batch-wide.
         mm_data = getattr(request, 'py_multimodal_data', None)
-        if mm_data:
-            generation_only = _request_flag(request,
-                                            "is_generation_only_request")
-            _validate_multimodal_input(
-                model,
-                mm_data,
-                getattr(engine, "input_processor", None),
-                is_generation_only_request=generation_only)
+        if mm_data and not _request_flag(request, "is_generation_only_request"):
+            _validate_multimodal_input(model, mm_data)
             validate_mm = getattr(model, 'validate_multimodal_request_data',
                                   None)
             if validate_mm is not None:

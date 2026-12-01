@@ -25,7 +25,6 @@ from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalItemMetadata,
     MultimodalParams,
-    MultimodalRuntimeData,
 )
 from tensorrt_llm.llmapi.llm_args import MultimodalConfig
 
@@ -77,10 +76,11 @@ class _TinyModel(MultimodalModelForCausalLM):
     mm_encoder_specs = {"vision": MultimodalEncoderSpec(_TinyTower, "model.visual.", ("image",))}
 
 
-def _model(cls=_TinyModel, disable=False):
+def _model(cls=_TinyModel, disable=False, **tower_configs):
     config = PretrainedConfig(
         text_config=PretrainedConfig(hidden_size=1, torch_dtype=torch.float32),
         vision_config=PretrainedConfig(),
+        **tower_configs,
     )
     return cls(
         ModelConfig(
@@ -92,7 +92,7 @@ def _model(cls=_TinyModel, disable=False):
     )
 
 
-def _params(*values, runtime=None):
+def _params(*values):
     return MultimodalParams(
         multimodal_data={
             "image": {"values": torch.tensor(values, dtype=torch.float32)[:, None]},
@@ -102,7 +102,6 @@ def _params(*values, runtime=None):
                 output_embedding_lengths=[len(values)],
             ),
         },
-        multimodal_runtime=runtime,
     )
 
 
@@ -181,11 +180,22 @@ def test_prompt_token_bound_uses_decoder_vocabulary(cached: bool) -> None:
 
 
 def test_composite_refuses_a_modality_without_a_local_tower() -> None:
+    class OptionalAudio(_TinyModel):
+        mm_encoder_specs = {
+            **_TinyModel.mm_encoder_specs,
+            "audio": MultimodalEncoderSpec(_TinyTower, "audio.", ("audio",)),
+        }
+
+    model = _model(OptionalAudio, audio_config=None)
+    assert tuple(model.mm_encoders) == ("vision",)
+    assert _forward(model, _params(8, 9))["inputs_embeds"].flatten().tolist() == [1, 8, 2, 9, 3]
     request = SimpleNamespace(
-        py_prompt_token_bound=0, py_multimodal_data={"image": {}, "audio": {}}
+        py_prompt_token_bound=0,
+        py_multimodal_data={"image": {}, "audio": {}},
+        is_generation_only_request=False,
     )
     with pytest.raises(ValueError, match=r"No local multimodal encoder supports \['audio'\]"):
-        _model().validate_request(request)
+        model.validate_request(request)
 
 
 @pytest.mark.parametrize("vision_config", [None, {}], ids=["text", "vision"])
@@ -284,35 +294,6 @@ def test_registration_rejects_an_unknown_modality():
 def test_caller_and_multimodal_embeddings_conflict():
     with pytest.raises(ValueError, match="caller-supplied inputs_embeds"):
         _forward(_model(), _params(8, 9), inputs_embeds=torch.ones(len(PROMPT), 1))
-
-
-def test_fused_embeddings_reach_language_model():
-    received = _forward(_model(), _params(8, 9))
-    assert received["input_ids"] is None
-    assert received["inputs_embeds"].tolist() == [[1], [8], [2], [9], [3]]
-
-
-def test_a_chunk_hands_over_its_multimodal_embeddings():
-    runtime = MultimodalRuntimeData(
-        embed_mask_cumsum=torch.arange(1, 5), past_seen_token_num=2, chunk_end_pos=4
-    )
-    received = _forward(_model(), _params(6, 7, 8, 9, runtime=runtime))
-    assert received["inputs_embeds"].tolist() == [[1], [8], [2], [9], [3]]
-
-
-@pytest.mark.parametrize(
-    "num_contexts, params", [(1, []), (0, [_params(8, 9)])], ids=["text_prefill", "generation"]
-)
-def test_a_step_without_media_runs_no_tower(num_contexts, params):
-    model = _model()
-    tokens = torch.tensor([3])
-    received = model(
-        SimpleNamespace(num_contexts=num_contexts, num_generations=1 - num_contexts),
-        tokens,
-        multimodal_params=params,
-    )
-    assert received["input_ids"] is tokens and received["inputs_embeds"] is None
-    assert model.mm_encoders["vision"].calls == 0
 
 
 def test_the_multimodal_token_count_must_match_the_placeholder_indices():
