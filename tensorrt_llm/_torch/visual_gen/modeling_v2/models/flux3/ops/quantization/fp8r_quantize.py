@@ -2,12 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Per-token E4M3 quantize of a BF16 activation for the FP8 row-wise GEMM (attn_out's input
 in content_mode_blocks.image.0): the one-pass Triton kernel (one program per row, the row in
-registers) at every row count.
-
-The original target switched to ``trtllm::warp_fp8_per_token_quant`` below 16384 rows; that op
-and the ``min_scale`` argument of its C++ kernel do not exist on this branch (the C++ op's floor
-is fixed at 1 / (448 * 512), not this recipe's 1e-12), and the recipe is exact, so the one
-kernel serves every shape with the same bytes."""
+registers) at every row count. The recipe is exact (round-to-nearest division, 1e-12 scale
+floor), so every shape gets the bytes of ``reference``."""
 
 from __future__ import annotations
 

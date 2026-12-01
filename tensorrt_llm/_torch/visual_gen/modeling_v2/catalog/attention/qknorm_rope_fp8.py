@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Q/K RMSNorm + RoPE of the packed QKV GEMM output straight to per-tensor E4M3 Q/K/V with a
-dynamic amax: the attention prologue of ``image.0``, the FP8-rowwise mode block.
+dynamic amax: the prologue of the FP8 attention entries after a BF16 QKV projection.
 
 Two launches of one CuTe DSL kernel (``_qknorm_rope_fp8``): an amax pass that rounds every
 normed and rotated value to BF16 and folds it into per-CTA partials, then a pass that reduces the
@@ -34,7 +34,7 @@ class QknormRopeFp8(OpWrapper):
     q_factor, k_factor, v_factor, 0]`` -- the layout the FP8 attention entries read.
 
     ``q``, ``k``, ``v``: BF16 ``[M, W]`` (W = 128 H, H % 8 == 0) views sharing one row stride
-    (the target passes the three column slices of the ``[M, 3W]`` GEMM output); ``cos_sin``:
+    (for example the three column slices of a ``[M, 3W]`` GEMM output); ``cos_sin``:
     FP32 ``[P, 128]``; ``positions``: int64 ``[M]`` rows of ``cos_sin``; ``sm_scale``: the
     softmax scale.
 
@@ -48,8 +48,8 @@ class QknormRopeFp8(OpWrapper):
     ARCHS = frozenset({Arch.SM_120})
 
     CELLS: tuple[Cell, ...] = (
-        _cell("image.0 at 2048^2: M = 16384 rows of the [M, 9216] GEMM output", 16384),
-        _cell("image.0 at 1024^2: M = 4096 (fewer rows than 2 waves of the grid)", 4096),
+        _cell("M = 16384 rows of a [M, 9216] GEMM output", 16384),
+        _cell("M = 4096: fewer rows than 2 waves of the grid", 4096),
     )
 
     note = """

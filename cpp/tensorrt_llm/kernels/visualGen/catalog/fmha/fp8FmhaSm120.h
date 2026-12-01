@@ -29,7 +29,7 @@ namespace kernels
 namespace visual_gen
 {
 
-// VisualGen catalog FP8 self-attention on SM120/121 (first used by FLUX.3 klein): per-tensor E4M3
+// VisualGen catalog FP8 self-attention on SM120/121: per-tensor E4M3
 // Q/K/V [B, S, H, 128] (contiguous BSHD), non-causal, FP32 accumulation, O = softmax(scale_bmm1 * Q K^T) V *
 // scale_bmm2, where P is quantized to E4M3 with the x256 softmax quant scale. The kernel is the fmha_v2 tiled flash
 // kernel of the e4m3 / fp32 64x64 tile, head 128 (Kernel_traits_v2_q_k_v<Ada_qmma_e4m3_fp32_traits, 64, 128, 128, 64,

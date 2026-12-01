@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """FP8 self-attention whose epilogue writes the output projection's NVFP4 input
-(``torch.ops.vg_catalog.fp8_attention_nvfp4_out``): the attention of every NVFP4 block
-(image 1-4, image_cond 0-4, single 0-26).
+(``torch.ops.vg_catalog.fp8_attention_nvfp4_out``), for callers whose output projection takes
+an NVFP4 activation.
 
 The same kernel as ``fp8_attention_bf16_out``; instead of storing BF16 O, each 4-warp group
 quantizes its O tile to NVFP4 (FP4 + 128x4-swizzled E4M3 block scales) with the caller's global
@@ -42,11 +42,11 @@ class Fp8AttentionNvfp4Out(OpWrapper):
     ARCHS = frozenset({Arch.SM_120})
 
     CELLS: tuple[Cell, ...] = (
-        _cell("mode blocks at 2048^2 (image 1-4, image_cond 0-4): S = 16384, no mask", 16384),
-        _cell("t2i single blocks at 2048^2: S = 16464 = image + 80 text, masked last step", 16464),
-        _cell("i2i single blocks at 2048^2: S = 32848, 172 CTAs per head", 32848),
-        _cell("mode blocks at 1024^2: S = 4096, last CTA 2 groups", 4096),
-        _cell("single blocks at 1024^2: S = 4176, SF padding rows 4176..4223 zeroed", 4176),
+        _cell("S = 16384: no partial KV step", 16384),
+        _cell("S = 16464: a masked partial last KV step", 16464),
+        _cell("S = 32848: 172 CTAs per head", 32848),
+        _cell("S = 4096: the last CTA 2 row groups", 4096),
+        _cell("S = 4176: scale padding rows 4176..4223 zeroed", 4176),
     )
 
     note = """
