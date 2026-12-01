@@ -51,21 +51,27 @@ EXPECTED = {
         AggConfig(return_perf_metrics=True),
         [
             _ARRIVAL_WITH_CLOCK,
-            _perf(["adjusted_clock", "expose_headers", "writer"], True),
+            _perf(
+                ["adjusted_clock", "expose_headers", "input_processing_observer", "writer"], True
+            ),
         ],
     ),
     "llm_perf_metrics_output_dir_only": (
         AggConfig(perf_metrics_output_dir=True),
         [
             _ARRIVAL_WITH_CLOCK,
-            _perf(["adjusted_clock", "expose_headers", "writer"], False),
+            _perf(
+                ["adjusted_clock", "expose_headers", "input_processing_observer", "writer"], False
+            ),
         ],
     ),
     "llm_perf_metrics_enable_metrics_env": (
         AggConfig(return_perf_metrics=True, env=(("ENABLE_METRICS", "true"),)),
         [
             _ARRIVAL_WITH_CLOCK,
-            _perf(["adjusted_clock", "expose_headers", "writer"], True),
+            _perf(
+                ["adjusted_clock", "expose_headers", "input_processing_observer", "writer"], True
+            ),
             {"class": "PrometheusInstrumentatorMiddleware"},
         ],
     ),
@@ -124,7 +130,7 @@ def test_arrival_time_stays_outside_perf_metrics(name, serve_env):
 
 def test_user_middleware_is_outermost(serve_env):
     """``--middleware`` classes are applied after construction, so they end up outermost."""
-    from tensorrt_llm.commands.serve import _apply_fastapi_middlewares
+    from tensorrt_llm.serve.middleware.user_middleware import _apply_fastapi_middlewares
 
     server = serve_env.build_openai_server(AggConfig())
     _apply_fastapi_middlewares(server.app, ["test_common.serve.fakes.UserProbeMiddleware"])

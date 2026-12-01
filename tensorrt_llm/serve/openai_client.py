@@ -17,9 +17,11 @@ import asyncio
 import errno
 import json
 import os
+import time
 import traceback
 from abc import ABC, abstractmethod
-from contextlib import aclosing
+from contextlib import AbstractAsyncContextManager, aclosing
+from types import TracebackType
 from typing import (
     Any,
     AsyncGenerator,
@@ -36,7 +38,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 import msgspec
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
@@ -61,8 +63,12 @@ from tensorrt_llm.serve.openai_protocol import (
 )
 from tensorrt_llm.serve.perf_metrics import (
     _PERF_METRICS_HEADER_BUDGET_BYTES,
+    CTX_CHUNK_METRICS_HEADER,
     RETURN_METRICS_HEADER,
+    SERVER_TIMING_HEADER,
     SSE_METRICS_EVENT,
+    START_END_TIME_HEADER,
+    STEP_METRICS_HEADER,
     ClientMetricsCollector,
     adjusted_clock_from_headers,
     build_metrics_record_from_headers,
@@ -72,7 +78,7 @@ from tensorrt_llm.serve.responses_utils import (
     UCompletionResponseOrGenerator,
     get_steady_clock_now_in_seconds,
 )
-from tensorrt_llm.serve.router import Router
+from tensorrt_llm.serve.router import ReservationNotFoundError, Router
 
 # yapf: enable
 
@@ -80,6 +86,7 @@ from tensorrt_llm.serve.router import Router
 # msgpack and flagged with the X-TRTLLM-Msgpack header.
 _msgpack_encoder = msgspec.msgpack.Encoder()
 MSGPACK_HEADERS = {"Content-Type": "application/json", "X-TRTLLM-Msgpack": "1"}
+_SSE_DONE_EVENT = b"data: [DONE]\n\n"
 
 # A Responses stream opens with these events before the model emits anything.
 _RESPONSES_OPENING_EVENTS = frozenset((b"response.created", b"response.in_progress"))
@@ -140,6 +147,21 @@ _GENERATION_LEG_RETRYABLE_ERRORS = (
 _REFUSED_AFFINITY_PORT_BYPASS_SECS = 10.0
 
 
+# The disagg server is a transparent relay: worker responses come from the
+# same trusted codebase, and a deployment may attach extra top-level fields to
+# them (orchestrator-side telemetry, token transports, ...). Validate the known
+# schema but keep unknown fields -- the protocol models are extra="forbid", so
+# validating worker output with them either 500s the request or silently strips
+# whatever the deployment attached. Strictness belongs at the request boundary,
+# not on the relay of our own workers' output.
+class RelayedCompletionResponse(CompletionResponse):
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+
+class RelayedChatCompletionResponse(ChatCompletionResponse):
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+
 class OpenAIClient(ABC):
     async def send_request(
         self,
@@ -150,13 +172,13 @@ class OpenAIClient(ABC):
     ) -> UCompletionResponseOrGenerator:
         if isinstance(request, CompletionRequest):
             return await self._send_request(
-                "v1/completions", request, CompletionResponse, server, hooks, req_id
+                "v1/completions", request, RelayedCompletionResponse, server, hooks, req_id
             )
         elif isinstance(request, ChatCompletionRequest):
             return await self._send_request(
                 "v1/chat/completions",
                 request,
-                ChatCompletionResponse,
+                RelayedChatCompletionResponse,
                 server,
                 hooks,
                 req_id,
@@ -183,6 +205,25 @@ class OpenAIClient(ABC):
         The request is finished (in routers) when the generator is exhausted or there is an error.
         """
         ...
+
+    def start_reservation_renewal(
+        self,
+        request: UCompletionRequest,
+        req_id: Optional[int],
+        *,
+        started_at: Optional[float] = None,
+    ) -> Optional[asyncio.Task[None]]:
+        """Start periodic reservation renewal for an already-placed request, if supported."""
+        del request, req_id, started_at
+        return None
+
+    async def stop_reservation_renewal(
+        self,
+        req_id: Optional[int],
+        renew_task: Optional[asyncio.Task[None]] = None,
+    ) -> None:
+        """Stop periodic reservation renewal started via ``start_reservation_renewal``."""
+        del req_id, renew_task
 
     @abstractmethod
     async def check_ready(self) -> Tuple[List[str], List[str]]:
@@ -239,6 +280,127 @@ def _server_base_url(server: str) -> str:
     return f"http://{server}".rstrip("/")
 
 
+def _server_netloc(server_or_url: str) -> str:
+    """Return host:port of a router server entry or of a URL built from one."""
+    return urlsplit(_server_base_url(server_or_url)).netloc
+
+
+async def _close_entered_request(
+    request: AbstractAsyncContextManager[aiohttp.ClientResponse],
+    response: aiohttp.ClientResponse,
+) -> None:
+    """Close a response obtained right as the caller was cancelled or timed out."""
+    try:
+        await request.__aexit__(asyncio.CancelledError, asyncio.CancelledError(), None)
+    except Exception:
+        close = getattr(response, "close", None)
+        if callable(close):
+            close()
+
+
+async def _drain_task_preserving_caller_cancel(task: asyncio.Task[Any]) -> bool:
+    """Wait for ``task`` to settle even across repeated caller cancellations.
+
+    Uses ``gather(..., return_exceptions=True)`` under ``shield`` so ``task``'s own
+    ``CancelledError`` is consumed as a result rather than mistaken for caller cancellation.
+    Returns True if the caller task itself was cancelled while draining.
+    """
+    drain = asyncio.ensure_future(asyncio.gather(task, return_exceptions=True))
+    caller_cancelled = False
+    while not drain.done():
+        try:
+            await asyncio.shield(drain)
+        except asyncio.CancelledError:
+            caller_cancelled = True
+    return caller_cancelled
+
+
+async def _drain_enter_task(
+    request: AbstractAsyncContextManager[aiohttp.ClientResponse],
+    enter_task: asyncio.Task[aiohttp.ClientResponse],
+) -> None:
+    """Cancel ``enter_task`` and close any returned response even across repeated cancels."""
+    if not enter_task.done():
+        enter_task.cancel()
+    caller_cancelled = await _drain_task_preserving_caller_cancel(enter_task)
+    if not enter_task.cancelled() and enter_task.exception() is None:
+        close_task = asyncio.create_task(_close_entered_request(request, enter_task.result()))
+        if await _drain_task_preserving_caller_cancel(close_task):
+            caller_cancelled = True
+    if caller_cancelled:
+        raise asyncio.CancelledError()
+
+
+async def _enter_with_wait(
+    request: AbstractAsyncContextManager[aiohttp.ClientResponse],
+    timeout_secs: float,
+) -> aiohttp.ClientResponse:
+    """Python-3.10 fallback for bounding ``request.__aenter__()`` without swallowing cancel."""
+    enter_task = asyncio.create_task(request.__aenter__())
+    try:
+        done, _ = await asyncio.wait({enter_task}, timeout=timeout_secs)
+    except asyncio.CancelledError:
+        await _drain_enter_task(request, enter_task)
+        raise
+    if not done:
+        await _drain_enter_task(request, enter_task)
+        raise asyncio.TimeoutError()
+    return enter_task.result()
+
+
+async def _enter_with_deadline(
+    request: AbstractAsyncContextManager[aiohttp.ClientResponse],
+    timeout_secs: Optional[float],
+) -> aiohttp.ClientResponse:
+    """Enter ``request`` within ``timeout_secs`` while preserving external cancellation.
+
+    Uses ``asyncio.timeout`` directly in the caller task on Python 3.11+ (where
+    ``Task.cancelling()`` separates timeout and caller cancellation), and falls
+    back to ``asyncio.wait`` on Python 3.10 so neither headers arriving nor the
+    deadline firing in the same turn can swallow caller cancellation.
+    """
+    if timeout_secs is None:
+        return await request.__aenter__()
+    if hasattr(asyncio, "timeout"):
+        async with asyncio.timeout(timeout_secs):
+            return await request.__aenter__()
+    return await _enter_with_wait(request, timeout_secs)
+
+
+# Local module bindings for monotonic time and async sleep so unit tests can
+# inject a deterministic clock without altering the event loop's own timers.
+_monotonic = time.monotonic
+_async_sleep = asyncio.sleep
+
+
+class _ResponseStartBound:
+    """Wrap a worker request so that its response must start within a time limit.
+
+    Entering the request covers connecting, sending the request and receiving
+    the response headers, and only entering is bounded; exiting is delegated
+    unchanged.
+    """
+
+    def __init__(
+        self,
+        request: AbstractAsyncContextManager[aiohttp.ClientResponse],
+        timeout_secs: Optional[float],
+    ) -> None:
+        self._request = request
+        self._timeout_secs = timeout_secs
+
+    async def __aenter__(self) -> aiohttp.ClientResponse:
+        return await _enter_with_deadline(self._request, self._timeout_secs)
+
+    async def __aexit__(
+        self,
+        exc_type: Optional[type[BaseException]],
+        exc: Optional[BaseException],
+        tb: Optional[TracebackType],
+    ) -> Optional[bool]:
+        return await self._request.__aexit__(exc_type, exc, tb)
+
+
 class OpenAIHttpClient(OpenAIClient):
     def __init__(
         self,
@@ -257,6 +419,20 @@ class OpenAIHttpClient(OpenAIClient):
         self._router = router
         self._role = role
         self._metrics_collector = ClientMetricsCollector(role)
+        # A non-streamed response arrives whole, so timeout_secs bounds the whole
+        # request. A streamed response lasts as long as the worker keeps
+        # generating, so timeout_secs bounds its silence instead: the wait for the
+        # response to start, which includes connecting and sending the request,
+        # and every wait for data after that. A total bound would cut a long
+        # generation that is still producing tokens.
+        self._non_stream_timeout = aiohttp.ClientTimeout(total=timeout_secs)
+        # Non-positive values disable every stream bound. A negative sock_read
+        # value would otherwise schedule an immediate timeout in aiohttp.
+        stream_timeout_secs = timeout_secs if timeout_secs > 0 else None
+        self._stream_timeout = aiohttp.ClientTimeout(
+            total=None, connect=stream_timeout_secs, sock_read=stream_timeout_secs
+        )
+        self._response_start_timeout_secs = stream_timeout_secs
         self._session = session or aiohttp.ClientSession(
             connector=aiohttp.TCPConnector(
                 limit=0,
@@ -291,9 +467,14 @@ class OpenAIHttpClient(OpenAIClient):
             )
         # Affinity host:port -> steady-clock time it last refused a connection.
         self._refused_affinity_ports: dict[str, float] = {}
+        # Pre-started reservation renewal tasks keyed by req_id until adopted by send_request.
+        self._pending_renewals: dict[int, asyncio.Task[None]] = {}
+        # All live reservation renewal tasks (pending or adopted by active streams).
+        self._active_renewals: set[asyncio.Task[None]] = set()
+        self._closing = False
 
     def _url_server(self, server: str, request: UCompletionRequest) -> str:
-        """host:port to send a request routed to server to.
+        """Server entry to send a request routed to server to, with the scheme of server kept.
 
         With frontend affinity, a request carrying a conversation id goes to
         the affinity port of the frontend picked by crc32(conversation_id) % K;
@@ -308,14 +489,15 @@ class OpenAIHttpClient(OpenAIClient):
         if not conversation_id:
             return server
         num_frontends, stride = self._frontend_affinity
-        host, _, port = server.rpartition(":")
+        host, _, port = server.rstrip("/").rpartition(":")
         frontend = frontend_of_conversation(conversation_id, num_frontends)
         affinity_server = f"{host}:{int(port) + stride * (frontend + 1)}"
-        refused_at = self._refused_affinity_ports.get(affinity_server)
+        refused_key = _server_netloc(affinity_server)
+        refused_at = self._refused_affinity_ports.get(refused_key)
         if refused_at is not None:
             if get_steady_clock_now_in_seconds() - refused_at < _REFUSED_AFFINITY_PORT_BYPASS_SECS:
                 return server
-            del self._refused_affinity_ports[affinity_server]
+            del self._refused_affinity_ports[refused_key]
         return affinity_server
 
     def _get_request_headers(self, request: UCompletionRequest) -> dict[str, str]:
@@ -374,6 +556,24 @@ class OpenAIHttpClient(OpenAIClient):
                 )
             return response_type(**await response.json())
 
+    def _post(
+        self,
+        url: str,
+        data: bytes,
+        headers: dict[str, str],
+        timeout: aiohttp.ClientTimeout,
+    ) -> _ResponseStartBound:
+        """POST to a worker, failing if its response has not started within timeout_secs.
+
+        aiohttp starts its sock_read bound only once the request is fully written,
+        so for a streamed response, which has no total bound, this is the bound
+        on a worker that stops reading a large request.
+        """
+        return _ResponseStartBound(
+            self._session.post(url, data=data, headers=headers, timeout=timeout),
+            self._response_start_timeout_secs,
+        )
+
     async def _send_request(
         self,
         endpoint: str,
@@ -383,7 +583,11 @@ class OpenAIHttpClient(OpenAIClient):
         hooks: Optional[ResponseHooks] = None,
         req_id: Optional[int] = None,
     ) -> UCompletionResponseOrGenerator:
+        placement_started_at: Optional[float] = None
         if server is None:
+            if self._closing:
+                raise RuntimeError("OpenAIHttpClient is shutting down")
+            placement_started_at = _monotonic()
             if req_id is None:
                 server, _ = await self._router.get_next_server(request)
             else:
@@ -403,6 +607,13 @@ class OpenAIHttpClient(OpenAIClient):
             pinned_dp = request.disaggregated_params
             if pinned_dp is not None:
                 req_id = pinned_dp.disagg_request_id
+        if self._closing:
+            pending_renew = self._pending_renewals.pop(req_id, None) if req_id is not None else None
+            try:
+                await self._stop_reservation_renewal(pending_renew)
+            finally:
+                await self._finish_request(request, success=False, req_id=req_id)
+            raise RuntimeError("OpenAIHttpClient is shutting down")
         url_server = self._url_server(server, request)
         url = f"{_server_base_url(url_server)}/{endpoint}"
         # The routed server's shared port, used if the affinity port refuses.
@@ -414,13 +625,20 @@ class OpenAIHttpClient(OpenAIClient):
         self._metrics_collector.total_requests.inc()
         if request.stream:
             resp_generator = self._stream_with_cleanup(
-                server, url, request, hooks, req_id, fallback_url
+                server,
+                url,
+                request,
+                hooks,
+                req_id,
+                fallback_url,
+                placement_started_at=placement_started_at,
             )
             # Enter its cleanup scope before returning: aclose() on an unstarted
             # async generator would otherwise leave the router reservation live.
             await resp_generator.__anext__()
             return resp_generator
         success = False
+        renew_task = self._pending_renewals.pop(req_id, None) if req_id is not None else None
         try:
             response = None
             async with aclosing(
@@ -437,9 +655,132 @@ class OpenAIHttpClient(OpenAIClient):
             success = True
             return response
         finally:
-            if not success:
-                self._metrics_collector.error_requests.inc()
-            await self._finish_request(request, success=success, req_id=req_id)
+            try:
+                await self._stop_reservation_renewal(renew_task)
+            finally:
+                if not success:
+                    self._metrics_collector.error_requests.inc()
+                await self._finish_request(request, success=success, req_id=req_id)
+
+    def _reservation_renewal_interval_s(self) -> Optional[float]:
+        interval = getattr(self._router, "reservation_renewal_interval_s", None)
+        if isinstance(interval, (int, float)) and not isinstance(interval, bool) and interval > 0:
+            return float(interval)
+        return None
+
+    async def _renew_reservation_loop(
+        self,
+        request: UCompletionRequest,
+        req_id: Optional[int],
+        interval_s: float,
+        started_at: Optional[float] = None,
+    ) -> None:
+        lease_s = interval_s * 3.0
+        lease_anchor = _monotonic() if started_at is None else started_at
+        next_due = lease_anchor + interval_s
+        while True:
+            delay = next_due - _monotonic()
+            if delay > 0:
+                await _async_sleep(delay)
+            attempt_start = _monotonic()
+            remaining = (lease_anchor + lease_s) - attempt_start
+            attempt_timeout = (
+                min(interval_s, remaining * 0.4) if remaining > 0 else min(interval_s * 0.25, 0.5)
+            )
+            try:
+                await self._router.renew_request(request, req_id=req_id, timeout_s=attempt_timeout)
+                # Anchor the next deadline to attempt_start (at or before the
+                # coordinator reset its expiry) so a delayed /renew reply cannot
+                # push the next heartbeat past lease expiration.
+                lease_anchor = attempt_start
+                next_due = attempt_start + interval_s
+            except asyncio.CancelledError:
+                raise
+            except ReservationNotFoundError as e:
+                logger.warning(
+                    f"Stopping {self._role} reservation renewal for req_id={req_id}: {e}"
+                )
+                return
+            except Exception as e:
+                logger.warning(f"Failed to renew {self._role} reservation for req_id={req_id}: {e}")
+                now = _monotonic()
+                remaining_after = (lease_anchor + lease_s) - now
+                backoff = (
+                    min(interval_s * 0.25, remaining_after * 0.25, 0.5)
+                    if remaining_after > 0
+                    else min(interval_s * 0.25, 0.5)
+                )
+                next_due = now + backoff
+
+    def _start_reservation_renewal(
+        self,
+        request: UCompletionRequest,
+        req_id: Optional[int],
+        *,
+        started_at: Optional[float] = None,
+    ) -> Optional[asyncio.Task[None]]:
+        if self._closing:
+            return None
+        interval_s = self._reservation_renewal_interval_s()
+        if interval_s is None:
+            return None
+        task = asyncio.create_task(
+            self._renew_reservation_loop(request, req_id, interval_s, started_at=started_at)
+        )
+        self._active_renewals.add(task)
+        task.add_done_callback(self._active_renewals.discard)
+        return task
+
+    def start_reservation_renewal(
+        self,
+        request: UCompletionRequest,
+        req_id: Optional[int],
+        *,
+        started_at: Optional[float] = None,
+    ) -> Optional[asyncio.Task[None]]:
+        """Start periodic renewal for a pre-reserved request until ``send_request`` adopts it."""
+        if self._closing:
+            return None
+        if req_id is not None:
+            existing = self._pending_renewals.get(req_id)
+            if existing is not None and not existing.done():
+                return existing
+        task = self._start_reservation_renewal(request, req_id, started_at=started_at)
+        if task is not None and req_id is not None:
+            self._pending_renewals[req_id] = task
+        return task
+
+    async def stop_reservation_renewal(
+        self,
+        req_id: Optional[int],
+        renew_task: Optional[asyncio.Task[None]] = None,
+    ) -> None:
+        """Stop and drain a pre-started renewal task if ``send_request`` did not adopt it."""
+        pending = self._pending_renewals.pop(req_id, None) if req_id is not None else None
+        task = pending if pending is not None else renew_task
+        await self._stop_reservation_renewal(task)
+
+    def _take_or_start_reservation_renewal(
+        self,
+        request: UCompletionRequest,
+        req_id: Optional[int],
+        *,
+        started_at: Optional[float] = None,
+    ) -> Optional[asyncio.Task[None]]:
+        if self._closing:
+            return None
+        if req_id is not None:
+            pending = self._pending_renewals.pop(req_id, None)
+            if pending is not None and not pending.done():
+                return pending
+        return self._start_reservation_renewal(request, req_id, started_at=started_at)
+
+    @staticmethod
+    async def _stop_reservation_renewal(renew_task: Optional[asyncio.Task[None]]) -> None:
+        if renew_task is None:
+            return
+        renew_task.cancel()
+        await asyncio.gather(renew_task, return_exceptions=True)
 
     async def _stream_with_cleanup(
         self,
@@ -449,23 +790,34 @@ class OpenAIHttpClient(OpenAIClient):
         hooks: Optional[ResponseHooks] = None,
         req_id: Optional[int] = None,
         fallback_url: Optional[str] = None,
+        *,
+        placement_started_at: Optional[float] = None,
     ) -> AsyncGenerator[Any, None]:
         success = False
+        renew_task: Optional[asyncio.Task[None]] = None
         try:
+            renew_task = self._take_or_start_reservation_renewal(
+                request, req_id, started_at=placement_started_at
+            )
             # Consumed by _send_request, before the caller sees this generator.
             yield None
             async with aclosing(
                 self._post_with_retry(server, url, request, hooks, req_id, fallback_url)
             ) as response_generator:
                 async for chunk in response_generator:
+                    if chunk == _SSE_DONE_EVENT:
+                        success = True
                     yield chunk
             success = True
         finally:
-            # Own the logical request, including errors before response headers
-            # and cancellation. Individual HTTP attempts must not release it.
-            if not success:
-                self._metrics_collector.error_requests.inc()
-            await self._finish_request(request, success=success, req_id=req_id)
+            try:
+                await self._stop_reservation_renewal(renew_task)
+            finally:
+                # Own the logical request, including errors before response headers
+                # and cancellation. Individual HTTP attempts must not release it.
+                if not success:
+                    self._metrics_collector.error_requests.inc()
+                await self._finish_request(request, success=success, req_id=req_id)
 
     async def _post_with_retry(
         self,
@@ -549,10 +901,11 @@ class OpenAIHttpClient(OpenAIClient):
             try:
                 lines_yielded = 0
                 start_time = get_steady_clock_now_in_seconds()
-                async with self._session.post(
+                async with self._post(
                     url,
                     data=body,
                     headers=headers,
+                    timeout=self._stream_timeout if is_stream else self._non_stream_timeout,
                 ) as http_response:
                     response_started = True
                     response_clock = AdjustedSteadyClock()
@@ -641,13 +994,31 @@ class OpenAIHttpClient(OpenAIClient):
                         f"Context frontend affinity port of {url} refused the connection: "
                         f"{e} - sending to the shared port {fallback_url}"
                     )
-                    self._refused_affinity_ports[urlsplit(url).netloc] = (
+                    self._refused_affinity_ports[_server_netloc(url)] = (
                         get_steady_clock_now_in_seconds()
                     )
                     url, fallback_url = fallback_url, None
                     affinity_refusals = 1
                     continue
                 if streaming_status_rejected:
+                    raise
+                # A 4xx from the worker is the request's own fault (malformed
+                # body, context length exceeded, ...) and will fail the same way
+                # every time, so retrying only burns another prefill attempt.
+                # It reaches this block only because the 4xx is re-raised above
+                # as an aiohttp.ClientResponseError -- a ClientError subclass --
+                # to carry the response body up; the retry budget here is meant
+                # for transport failures, not for server-side rejections.
+                # 408 and 429 are transient, not deterministic: keep them retryable.
+                if (
+                    isinstance(e, aiohttp.ClientResponseError)
+                    and 400 <= e.status < 500
+                    and e.status not in (408, 429)
+                ):
+                    logger.error(
+                        f"Client error to {url}: {e} - not retrying, {e.status} is deterministic",
+                        traceback.format_exc(),
+                    )
                     raise
                 if lines_yielded > 0:
                     logger.error(
@@ -715,6 +1086,8 @@ class OpenAIHttpClient(OpenAIClient):
         assert "text/event-stream" in http_response.headers.get("Content-Type", ""), (
             "Response is not streaming"
         )
+        # Also read by the except block below.
+        pending = b""
         try:
             last_token_time = start_time
             chunk_count = 0
@@ -723,7 +1096,6 @@ class OpenAIHttpClient(OpenAIClient):
             awaiting_output = isinstance(request, ResponsesRequest)
             marker = f"event: {SSE_METRICS_EVENT}\n".encode()
             event_delimiter = b"\n\n"
-            pending = b""
             metrics_event = b""
             async for chunk in http_response.content.iter_any():
                 now_time = get_steady_clock_now_in_seconds()
@@ -753,47 +1125,66 @@ class OpenAIHttpClient(OpenAIClient):
                 pending += chunk
                 marker_index = pending.find(marker)
                 if marker_index >= 0:
-                    if marker_index:
-                        yield pending[:marker_index]
                     metrics_event = pending[marker_index:]
-                    pending = b""
-                    continue
+                    pending = pending[:marker_index]
                 event_end = pending.rfind(event_delimiter)
                 if event_end >= 0:
-                    emit_size = event_end + len(event_delimiter)
-                    yield pending[:emit_size]
-                    pending = pending[emit_size:]
+                    complete_end = event_end + len(event_delimiter)
+                    # Hold back [DONE]; it is forwarded after on_resp_done.
+                    ready = pending[:complete_end].removesuffix(_SSE_DONE_EVENT)
+                    if ready:
+                        yield ready
+                        pending = pending[len(ready) :]
                 await asyncio.sleep(0)
 
-            if pending:
-                yield pending
-            if hooks and metrics_event:
-                data_prefix = b"data: "
-                data_index = metrics_event.find(data_prefix)
-                if data_index >= 0:
-                    data = metrics_event[data_index + len(data_prefix) :].split(b"\n", 1)[0]
-                    try:
-                        headers = json.loads(data)
-                        metrics = build_metrics_record_from_headers(
-                            headers,
-                            _metrics_phase(self._role),
-                            adjusted_clock=response_clock,
-                        )
-                    except (TypeError, ValueError) as error:
-                        logger.warning("Ignoring malformed perf metrics event: %s", error)
-                        metrics = None
-                    if metrics:
-                        hooks.on_perf_metrics(server, _metrics_phase(self._role), metrics)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            if not pending.startswith(_SSE_DONE_EVENT):
+                logger.error(f"{self._role} client {server} error: {e}")
+                raise
+            # The upstream broke after [DONE], while its trailing metrics event was
+            # arriving. The client has every token, so end its stream normally.
+            logger.warning(f"{self._role} client {server} error after [DONE]: {e}")
+            # Forward only the held [DONE]; drop any partial metrics trailer.
+            pending = _SSE_DONE_EVENT
 
-            if hooks:
-                hooks.on_resp_done(server, request, None)
-            self._metrics_collector.complete_latency_seconds.observe(
-                get_steady_clock_now_in_seconds() - start_time
-            )
-        except aiohttp.ClientError as e:
-            # a client error is expected when the response stream is done if the connector has close=True
-            logger.error(f"{self._role} client {server} error: {e}")
-            raise
+        if hooks and metrics_event:
+            data_prefix = b"data: "
+            data_index = metrics_event.find(data_prefix)
+            if data_index >= 0:
+                data = metrics_event[data_index + len(data_prefix) :].split(b"\n", 1)[0]
+                try:
+                    headers = json.loads(data)
+                    if not isinstance(headers, dict):
+                        raise TypeError("perf metrics payload must be a JSON object")
+                    for header in (
+                        SERVER_TIMING_HEADER,
+                        START_END_TIME_HEADER,
+                        STEP_METRICS_HEADER,
+                        CTX_CHUNK_METRICS_HEADER,
+                    ):
+                        if header in headers and not isinstance(headers[header], str):
+                            raise TypeError(f"perf metrics header {header} must be a string")
+                    metrics = build_metrics_record_from_headers(
+                        headers,
+                        _metrics_phase(self._role),
+                        adjusted_clock=response_clock,
+                    )
+                except (TypeError, ValueError) as error:
+                    logger.warning("Ignoring malformed perf metrics event: %s", error)
+                    metrics = None
+                if metrics:
+                    hooks.on_perf_metrics(server, _metrics_phase(self._role), metrics)
+
+        if hooks:
+            hooks.on_resp_done(server, request, None)
+        # pending holds the held-back [DONE]. Clients disconnect at [DONE], and that
+        # cancels this generator, so forward it only after on_resp_done has recorded
+        # the request.
+        self._metrics_collector.complete_latency_seconds.observe(
+            get_steady_clock_now_in_seconds() - start_time
+        )
+        if pending:
+            yield pending
 
     async def _finish_request(
         self,
@@ -810,6 +1201,14 @@ class OpenAIHttpClient(OpenAIClient):
             )
 
     async def shutdown(self) -> None:
+        self._closing = True
+        while self._pending_renewals or self._active_renewals:
+            live_renewals = set(self._pending_renewals.values()) | set(self._active_renewals)
+            self._pending_renewals.clear()
+            for task in live_renewals:
+                task.cancel()
+            await asyncio.gather(*live_renewals, return_exceptions=True)
+            self._active_renewals.difference_update(live_renewals)
         await self._session.close()
 
     async def check_ready(self) -> Tuple[List[str], List[str]]:

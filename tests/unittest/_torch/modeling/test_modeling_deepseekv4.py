@@ -56,12 +56,14 @@ from tensorrt_llm._torch.models.modeling_deepseekv4 import (
     _resolve_enable_fused_hc,
 )
 from tensorrt_llm._torch.modules.linear import TensorParallelMode
+from tensorrt_llm._torch.moe.fused_moe.moe_resolution import moe_impl_request
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.utils import AuxStreamType, model_extra_attrs
 from tensorrt_llm.functional import AllReduceStrategy, PositionEmbeddingType, RotaryScalingType
 from tensorrt_llm.llmapi.llm_args import (
     DeepSeekV4SparseAttentionConfig,
+    DSparkDecodingConfig,
     KvCacheConfig,
     MTPDecodingConfig,
 )
@@ -822,7 +824,7 @@ def test_deepseek_v4_routed_moe_quant_config_from_mxfp4_header(tmp_path, monkeyp
     config = DeepseekV4Config(num_hidden_layers=2)
 
     layer_quant_config = ModelConfig._set_deepseek_v4_routed_moe_quant_config(
-        config, str(tmp_path), "TRTLLM", None
+        config, str(tmp_path), moe_impl_request("TRTLLM"), None
     )
 
     quant_config = layer_quant_config["model.layers.0.mlp.experts"]
@@ -856,7 +858,11 @@ def test_deepseek_v4_routed_moe_quant_config_covers_mtp_layers(tmp_path, monkeyp
         num_nextn_predict_layers = 3
 
     layer_quant_config = ModelConfig._set_deepseek_v4_routed_moe_quant_config(
-        DeepseekV4Config(num_hidden_layers=2), str(tmp_path), "TRTLLM", None, MTPConfig()
+        DeepseekV4Config(num_hidden_layers=2),
+        str(tmp_path),
+        moe_impl_request("TRTLLM"),
+        None,
+        MTPConfig(),
     )
 
     quant_algo = layer_quant_config["model.layers.0.mlp.experts"].quant_algo
@@ -1139,6 +1145,7 @@ def test_deepseek_v4_moe_allreduce_is_mnnvl_eligible(monkeypatch: pytest.MonkeyP
         moe_backend="TRTLLM",
         quant_config=QuantConfig(),
         use_cute_dsl_blockscaling_mm=False,
+        extra_attrs={},
     )
     moe = v4.DeepseekV4MoE(
         num_experts=4,
@@ -1169,7 +1176,7 @@ def test_deepseek_v4_routed_moe_quant_config_ignores_fp8_header(tmp_path):
     existing = {"existing": object()}
 
     layer_quant_config = ModelConfig._set_deepseek_v4_routed_moe_quant_config(
-        DeepseekV4Config(), str(tmp_path), "TRTLLM", existing
+        DeepseekV4Config(), str(tmp_path), moe_impl_request("TRTLLM"), existing
     )
 
     assert layer_quant_config is existing
@@ -2011,3 +2018,23 @@ def test_fused_rope_context_positions(num_heads: int, cached_offset: int) -> Non
     )
     reference = _reference(q, cos_sin, positions.long(), num_heads)
     _assert_matches(quant_q, q_pe, reference, num_heads)
+
+
+def test_deepseek_v4_declares_ragged_verification_for_the_embedded_draft(tmp_path):
+    def model_config(name: str, weight_name: str) -> ModelConfig:
+        # The DSpark config reads the draft form from the checkpoint's weight index.
+        checkpoint = tmp_path / name
+        checkpoint.mkdir()
+        (checkpoint / "config.json").write_text(json.dumps({"model_type": "deepseek_v4"}))
+        (checkpoint / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {weight_name: "model.safetensors"}})
+        )
+        return ModelConfig(
+            spec_config=DSparkDecodingConfig(max_draft_len=5, speculative_model=str(checkpoint))
+        )
+
+    embedded = model_config("embedded", "mtp.0.norm.weight")
+    standalone = model_config("standalone", "layers.0.norm.weight")
+    assert DeepseekV4ForCausalLM.supports_ragged_verification(embedded)
+    assert not DeepseekV4ForCausalLM.supports_ragged_verification(standalone)
+    assert not DeepseekV4ForCausalLM.supports_ragged_verification(ModelConfig())

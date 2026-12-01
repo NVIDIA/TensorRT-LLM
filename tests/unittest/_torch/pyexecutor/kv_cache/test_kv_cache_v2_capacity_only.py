@@ -17,6 +17,8 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState, SamplingConfig
 
+pytestmark = pytest.mark.cpu_only
+
 DataType = tensorrt_llm.bindings.DataType
 CacheType = tensorrt_llm.bindings.internal.batch_manager.CacheType
 
@@ -28,6 +30,8 @@ def _manager(
     kv_reserve_draft_tokens: int = 0,
 ) -> KVCacheManagerV2:
     manager = KVCacheManagerV2.__new__(KVCacheManagerV2)
+    manager.kv_connector_manager = None
+    manager.is_estimating_kv_cache = False
     manager.enable_block_reuse = False
     manager.block_reuse_policy = BlockReusePolicy.ALL_REUSABLE
     manager.kv_cache_type = CacheType.SELF
@@ -87,6 +91,8 @@ def test_manager_initializes_capacity_only_policy_to_false() -> None:
         pass
 
     class StopAfterPolicyConfig:
+        remote_cache_config = None
+
         @property
         def enable_swa_scratch_reuse(self):
             raise StopInitialization
@@ -209,7 +215,6 @@ def test_dynamic_tree_reserved_capacity(is_draft: bool, expected_capacity: int) 
     cache.resize.assert_called_once_with(expected_capacity, 200)
 
 
-@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("verify_len", "rewind", "accepted", "expected_capacity"),
     [(2, 1, 1, 252), (5, 2, 3, 254)],
@@ -656,7 +661,6 @@ def test_paired_prepare_skips_scheduler_grown_request() -> None:
         "confidence-estimator",
     ],
 )
-@pytest.mark.cpu_only
 def test_index_mapper_reservation_tracks_confidence_scheduling(
     spec_config: SimpleNamespace | None, estimating_kv_cache: bool, expected: int
 ) -> None:

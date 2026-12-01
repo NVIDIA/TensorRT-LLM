@@ -5,21 +5,42 @@
 import contextlib
 import math
 import os
+from collections.abc import Callable, Iterable, Sequence
+from functools import partial
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from typing import TYPE_CHECKING
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
+from test_common.interface_checks import mock_target
+from test_common.llm_request_stubs import make_llm_request_stub
+from transformers import PretrainedConfig
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import PagePriorityCallback
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import TokenIdExt
 
 from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.attention.backends.fp4_mla import (
     FP4_MLA_ATTENTION_BACKEND_ENV,
     FP4_MLA_TOKENS_PER_BLOCK,
 )
-from tensorrt_llm._torch.attention.backends.fp4_mla.cache_manager import Fp4MlaV2CacheLayoutPolicy
+from tensorrt_llm._torch.attention.backends.fp4_mla.cache_layout import Fp4MlaCacheLayout
+from tensorrt_llm._torch.attention.backends.fp4_mla.cache_manager import (
+    Fp4MlaKVCacheManagerV2,
+    Fp4MlaV2CacheLayoutPolicy,
+)
+from tensorrt_llm._torch.attention.backends.fp4_mla.config import has_fp4_mla_cache_layout
 from tensorrt_llm._torch.attention.backends.sparse.glm_kpool.cache_manager import (
     Glm5NextCacheManager,
 )
+from tensorrt_llm._torch.attention.backends.sparse.qsa.indexer import (
+    QSAIndexer,
+    QSASpeculativeRecord,
+)
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import build_page_table_from_manager
 from tensorrt_llm._torch.disaggregation.resource.page import (
     MAMBA_CONV_ROLE,
@@ -30,7 +51,10 @@ from tensorrt_llm._torch.disaggregation.resource.page import (
 )
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.kimi_k3_cache_policy import KIMI_K3_FP8_KV_LAYERS_ENV
+from tensorrt_llm._torch.model_config import KVCacheLayerSpec as ModelKVCacheLayerSpec
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modules.fla.cache_manager import (
+    GDNMtpReplayState,
     GDNReplayState,
     Qwen35HybridCacheManager,
     _use_flashinfer_ring_replay,
@@ -52,6 +76,9 @@ from tensorrt_llm._torch.modules.fla.flashinfer_cached_replay import (
     flashinfer_cached_replay_update,
     is_flashinfer_cached_replay_available,
 )
+from tensorrt_llm._torch.modules.fla.inforward_snapshot import InforwardSnapshotEntry
+from tensorrt_llm._torch.modules.fla.replay_promotion import promote_conv_and_advance_replay_triton
+from tensorrt_llm._torch.modules.fla.replay_region import GDNReplayRegion
 from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
     _KDA_BETA_CACHE_ALIGNMENT_BYTES,
     KDAIntermediateState,
@@ -71,6 +98,8 @@ from tensorrt_llm._torch.modules.mamba.cache_manager import (
 )
 from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
+from tensorrt_llm._torch.modules.mamba.replay_region import Mamba2ReplayRegion
+from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
 from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
 from tensorrt_llm._torch.pyexecutor._util import (
     KvCacheCreator,
@@ -81,15 +110,21 @@ from tensorrt_llm._torch.pyexecutor.config_utils import (
     MambaKVCacheParams,
     extract_mamba_kv_cache_params,
 )
+from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout import has_state_layers
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDA_GRAPH_DUMMY_REQUEST_ID
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    PAGE_PRIORITY_DEFAULT,
+    PAGE_PRIORITY_MIN,
     BlockReusePolicy,
+    KVCacheLayerOwner,
     KVCacheManagerV2,
     Role,
 )
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    KVCacheLayerSpec as KVCacheStorageLayerSpec,
+)
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
     CppMambaHybridCacheManager,
-    InforwardSnapshotEntry,
     MambaCacheManager,
     MambaHybridCacheManagerV2,
     MambaRole,
@@ -117,15 +152,27 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.regions import (
 from tensorrt_llm._torch.pyexecutor.llm_request import (
     ATTENTION_DP_DUMMY_REQUEST_ID,
     LlmRequest,
+    LlmRequestState,
     SamplingConfig,
 )
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
+    BaseResourceManager,
     CacheTypeCpp,
     DataType,
     KVCacheManager,
+    ResourceManager,
+    ResourceManagerType,
+    SpeculativeAcceptance,
+    SpeculativeAcceptancePhase,
     get_pp_layers,
 )
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+from tensorrt_llm._torch.speculative.eagle3 import Eagle3OneModelWorker, MTPEagleWorker
+from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
+from tensorrt_llm._torch.speculative.mtp import MTPWorker
+from tensorrt_llm._torch.speculative.mtp_dynamic_tree import MTPEagleDynamicTreeWorker
+from tensorrt_llm._torch.speculative.sa_worker import SAWorker
 from tensorrt_llm._utils import get_sm_version, torch_dtype_to_binding
 from tensorrt_llm.bindings.executor import KvCacheRetentionConfig
 from tensorrt_llm.bindings.internal.batch_manager import LinearCacheType
@@ -134,9 +181,13 @@ from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
 from tensorrt_llm.llmapi.llm_args import (
     BlockReuseConfig,
     CacheTransceiverConfig,
+    DFlashDecodingConfig,
+    Eagle3DecodingConfig,
     KvCacheConfig,
     MambaStateConfig,
     MTPDecodingConfig,
+    SADecodingConfig,
+    SkipSoftmaxAttentionConfig,
     TorchLlmArgs,
 )
 from tensorrt_llm.llmapi.llm_utils import (
@@ -147,6 +198,7 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     GPU_LEVEL,
     AttentionLayerConfig,
+    AttnLifeCycle,
     BatchDesc,
     BufferConfig,
     DataRole,
@@ -154,6 +206,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     KVCacheDesc,
     KVCacheManagerConfig,
     LayerId,
+    ReuseScope,
     SsmLayerConfig,
     _introspection,
 )
@@ -210,6 +263,12 @@ def test_cuda_graph_padding_dummy_slot_count_tracks_reachable_draft_lengths():
         draft_len_schedule={4: 4, 8: 4, 32: 2},
     )
     assert _get_num_cuda_graph_padding_dummy_slots(repeated, 64) == 3
+
+    # A ragged verification graph pads with two dummies per draft length.
+    confidence = SimpleNamespace(
+        max_draft_len=4, max_total_draft_tokens=4, enable_confidence_scheduling=True
+    )
+    assert _get_num_cuda_graph_padding_dummy_slots(confidence, 64) == 2
 
 
 def _hybrid_model_config():
@@ -571,9 +630,13 @@ def test_kimi_explicit_v2_manager_enables_owned_kda_replay_policy(
     kv_dtype: str,
 ) -> None:
     spec_config = MTPDecodingConfig(max_draft_len=3)
+
+    def _mock_kda_mtp_available() -> bool:
+        return True
+
     monkeypatch.setattr(
         "tensorrt_llm._torch.modules.kimi_kda._kda_kernels.is_kda_mtp_verify_available",
-        lambda: True,
+        _mock_kda_mtp_available,
     )
 
     _, kwargs = _capture_kimi_v2_manager_ctor(monkeypatch, spec_config, kv_dtype=kv_dtype)
@@ -584,6 +647,8 @@ def test_kimi_explicit_v2_manager_enables_owned_kda_replay_policy(
         assert kwargs["tokens_per_block"] == FP4_MLA_TOKENS_PER_BLOCK
     assert "speculative_state" not in kwargs
     mgr = object.__new__(KimiK3HybridCacheManager)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     mgr.spec_config = spec_config
     mgr._mamba_ssm_stochastic_rounding = False
     mgr._requested_num_spec = None
@@ -640,6 +705,8 @@ def test_kimi_kda_replay_respects_fused_verify_draft_limit(
 
     assert "kda_replay_num_spec" not in kwargs
     mgr = object.__new__(KimiK3HybridCacheManager)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     mgr.spec_config = spec_config
     mgr._mamba_ssm_stochastic_rounding = False
     mgr._requested_num_spec = None
@@ -743,6 +810,27 @@ def test_v2_manager_rejects_model_type_kwarg() -> None:
 
 
 @pytest.mark.parametrize(
+    "fused_verify, fp8_out, expected",
+    [(False, False, True), (True, False, True), (False, True, True), (True, True, False)],
+    ids=["plain", "fused_bf16_out", "fp8_out_unfused", "fused_fp8_out"],
+)
+def test_gdn_mtp_replay_leaves_the_fused_fp8_verify_alone(fused_verify, fp8_out, expected):
+    """GDN layers of the PyTorch mixer can use GDN MTP replay unless they verify with the fused
+    kernels into an FP8 out_proj input, which keep the cached replay history."""
+    from tensorrt_llm._torch.pyexecutor._util import _uses_gdn_mtp_replay
+
+    layers = []
+    for _ in range(2):
+        gdn = Qwen3NextGatedDeltaNet.__new__(Qwen3NextGatedDeltaNet)
+        torch.nn.Module.__init__(gdn)
+        gdn.fused_verify = fused_verify
+        gdn.norm = SimpleNamespace(fp8_scale=torch.tensor(0.5) if fp8_out else None)
+        layers.append(gdn)
+    assert _uses_gdn_mtp_replay(torch.nn.ModuleList(layers)) is expected
+    assert _uses_gdn_mtp_replay(torch.nn.ModuleList([torch.nn.Linear(2, 2)])) is False
+
+
+@pytest.mark.parametrize(
     ("use_v2", "enable_block_reuse", "expected"),
     [
         (True, False, Qwen35HybridCacheManager),
@@ -763,6 +851,55 @@ def test_hybrid_cache_manager_factory_honors_v2_setting(
     )
 
     assert get_kv_cache_manager_cls(_hybrid_model_config(), kv_cache_config) is expected
+
+
+@pytest.mark.parametrize("enable_block_reuse", [False, True])
+def test_hybrid_cache_manager_factory_rejects_confidence_scheduling_on_v1(
+    monkeypatch, enable_block_reuse
+):
+    """Only the V2 hybrid managers hold state for a ragged graph's second padding dummy."""
+    monkeypatch.delenv("TRTLLM_USE_PY_MAMBA", raising=False)
+    monkeypatch.delenv("TLLM_MAMBA_MANAGER_PREFERENCE", raising=False)
+    model_config = _kimi_model_config()
+    model_config.spec_config = SimpleNamespace(enable_confidence_scheduling=True)
+
+    with pytest.raises(ValueError, match="confidence scheduling.*use_kv_cache_manager_v2=True"):
+        get_kv_cache_manager_cls(
+            model_config,
+            KvCacheConfig(enable_block_reuse=enable_block_reuse, use_kv_cache_manager_v2=False),
+        )
+
+    v2_config = KvCacheConfig(use_kv_cache_manager_v2=True)
+    assert get_kv_cache_manager_cls(model_config, v2_config) is KimiK3HybridCacheManager
+
+
+@pytest.mark.parametrize(
+    ("use_v2", "num_mamba_layers", "variable_geometry", "expected"),
+    [
+        (True, 1, False, Qwen35HybridCacheManager),
+        (False, 1, False, CppMambaHybridCacheManager),
+        (True, 0, False, KVCacheManagerV2),
+        (False, 0, False, KVCacheManager),
+        (False, 0, True, KVCacheManagerV2),
+    ],
+)
+def test_skip_softmax_hybrid_follows_the_dense_manager_routing(
+    monkeypatch, use_v2, num_mamba_layers, variable_geometry, expected
+):
+    """Skip Softmax changes only attention kernels, not the cache manager."""
+    monkeypatch.delenv("TRTLLM_USE_PY_MAMBA", raising=False)
+    monkeypatch.delenv("TLLM_MAMBA_MANAGER_PREFERENCE", raising=False)
+    model_config = _hybrid_model_config()
+    model_config.get_num_mamba_layers = lambda: num_mamba_layers
+    if variable_geometry:
+        model_config.kv_cache_layer_specs = tuple(
+            ModelKVCacheLayerSpec(head_dim=head_dim, num_kv_heads=2, num_q_heads=8)
+            for head_dim in (256, 512)
+        )
+    model_config.sparse_attention_config = SkipSoftmaxAttentionConfig(threshold_scale_factor=1000.0)
+    kv_cache_config = KvCacheConfig(use_kv_cache_manager_v2=use_v2)
+
+    assert get_kv_cache_manager_cls(model_config, kv_cache_config) is expected
 
 
 def test_qwen3_gdn_replay_supports_cpp_and_v2_managers(monkeypatch):
@@ -800,6 +937,7 @@ def test_qwen3_gdn_replay_supports_cpp_and_v2_managers(monkeypatch):
     gdn = Qwen3NextGatedDeltaNet.__new__(Qwen3NextGatedDeltaNet)
     torch.nn.Module.__init__(gdn)
     gdn.fused_verify = True
+    gdn.norm = SimpleNamespace(fp8_scale=None)  # BF16 out_proj input
     model_engine = SimpleNamespace(
         model=torch.nn.ModuleList([gdn]),
         attn_runtime_features=SimpleNamespace(chunked_prefill=False),
@@ -867,6 +1005,8 @@ def test_qwen3_gdn_replay_supports_cpp_and_v2_managers(monkeypatch):
     assert captured_cpp["gdn_fused_verify"] is True
     assert "gdn_fused_verify" not in captured_mixed
     assert captured_v2["gdn_fused_verify"] is True
+    assert captured_v2["gdn_mtp_replay"] is True
+    assert "gdn_mtp_replay" not in captured_cpp
     assert captured_cpp["model_type"] == "qwen3_next"
     assert captured_cpp["max_num_tokens"] == 256
     assert "vocab_size" not in captured_cpp
@@ -1398,16 +1538,14 @@ def test_kimi_disagg_explicit_v1_python_nixl_routes_to_mixed_manager(
 
 def test_v2_disagg_slice_skips_state_index_on_mamba_free_pp_rank():
     manager = object.__new__(MambaHybridCacheManagerV2)
+    manager.kv_connector_manager = None
+    manager.is_estimating_kv_cache = False
     manager.local_num_mamba_layers = 0
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._kv_cache_manager = manager
     transceiver._reuse_adapter = SimpleNamespace(tokens_per_block=32)
     transceiver._page_table = SimpleNamespace(layer_groups=[])
-    request = SimpleNamespace(
-        is_generation_only_request=False,
-        prompt_len=0,
-        py_request_id=123,
-    )
+    request = _make_v2_prompt_request(123, [])
 
     chunk = transceiver._create_chunk(request)
 
@@ -1417,6 +1555,8 @@ def test_v2_disagg_slice_skips_state_index_on_mamba_free_pp_rank():
 
 def test_v2_disagg_gen_init_with_local_mamba_layers_reports_no_local_cached_tokens():
     manager = object.__new__(MambaHybridCacheManagerV2)
+    manager.kv_connector_manager = None
+    manager.is_estimating_kv_cache = False
     manager.local_num_mamba_layers = 1
     # The incoming recurrent state replaces the whole local slot, so nothing survives as a hit.
     assert manager._disagg_transfer_overwrites_whole_cached_prefix()
@@ -1424,6 +1564,8 @@ def test_v2_disagg_gen_init_with_local_mamba_layers_reports_no_local_cached_toke
 
 def test_v2_disagg_gen_init_without_local_mamba_layers_keeps_complete_blocks():
     manager = object.__new__(MambaHybridCacheManagerV2)
+    manager.kv_connector_manager = None
+    manager.is_estimating_kv_cache = False
     manager.local_num_mamba_layers = 0
     assert not manager._disagg_transfer_overwrites_whole_cached_prefix()
 
@@ -1432,6 +1574,8 @@ def test_v2_disagg_slice_reads_state_index_without_refreshing_batch_mask():
     from tensorrt_llm._torch.disaggregation.resource.page import CacheKind
 
     manager = object.__new__(MambaHybridCacheManagerV2)
+    manager.kv_connector_manager = None
+    manager.is_estimating_kv_cache = False
     manager.local_num_mamba_layers = 1
     manager._request_id_to_state_index = {123: 7}
     manager.get_state_indices = MagicMock(
@@ -1443,11 +1587,7 @@ def test_v2_disagg_slice_reads_state_index_without_refreshing_batch_mask():
     transceiver._kv_cache_manager = manager
     transceiver._reuse_adapter = SimpleNamespace(tokens_per_block=32)
     transceiver._page_table = SimpleNamespace(layer_groups=[mamba_lg])
-    request = SimpleNamespace(
-        is_generation_only_request=False,
-        prompt_len=0,
-        py_request_id=123,
-    )
+    request = _make_v2_prompt_request(123, [])
 
     chunk = transceiver._create_chunk(request)
 
@@ -1470,36 +1610,52 @@ def test_v2_disagg_slice_reads_state_index_without_refreshing_batch_mask():
     ],
 )
 def test_v2_hybrid_incompatibility_fails_without_cpp_fallback(
-    max_beam_width, has_connector, expected
-):
-    config = SimpleNamespace(
+    monkeypatch: pytest.MonkeyPatch,
+    max_beam_width: int,
+    has_connector: bool,
+    expected: str | None,
+) -> None:
+    config = PretrainedConfig(
         architectures=["Qwen3_5MoeForCausalLM"],
         num_hidden_layers=2,
         layer_types=["linear_attention", "full_attention"],
     )
-    model_config = SimpleNamespace(
+    model_config = ModelConfig(
         pretrained_config=config,
         sparse_attention_config=None,
     )
-    creator = object.__new__(KvCacheCreator)
-    creator._kv_connector_manager = object() if has_connector else None
-    creator._max_beam_width = max_beam_width
-    creator._is_disagg = False
-    creator._llm_args = SimpleNamespace(sleep_config=None)
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor._util.get_kv_cache_manager_cls",
+        lambda *args, **kwargs: MambaHybridCacheManagerV2,
+    )
+    kv_cache_config = KvCacheConfig(use_kv_cache_manager_v2=True)
+    llm_args = TorchLlmArgs(model="/tmp/dummy_model", kv_cache_config=kv_cache_config)
+
+    def make_creator() -> KvCacheCreator:
+        return KvCacheCreator(
+            model_engine=SimpleNamespace(model=SimpleNamespace(model_config=model_config)),
+            mapping=model_config.mapping,
+            net_max_seq_len=64,
+            kv_connector_manager=object() if has_connector else None,
+            max_num_tokens=64,
+            max_beam_width=max_beam_width,
+            tokens_per_block=32,
+            max_seq_len=64,
+            max_batch_size=1,
+            kv_cache_config=kv_cache_config,
+            llm_args=llm_args,
+            speculative_config=None,
+            sparse_attention_config=None,
+            profiling_stage_data=None,
+            is_disagg=False,
+        )
 
     if expected is None:
-        assert (
-            creator._validate_or_fallback_kv_cache_manager_v2(
-                MambaHybridCacheManagerV2, model_config, KvCacheConfig()
-            )
-            is MambaHybridCacheManagerV2
-        )
+        assert make_creator()._kv_cache_manager_cls is MambaHybridCacheManagerV2
         return
 
     with pytest.raises(NotImplementedError, match=expected):
-        creator._validate_or_fallback_kv_cache_manager_v2(
-            MambaHybridCacheManagerV2, model_config, KvCacheConfig()
-        )
+        make_creator()
 
 
 def _make_mgr(
@@ -1819,7 +1975,7 @@ def test_promote_mamba_state_fuses_replay_bookkeeping(
     replay_cache_buf_idx = torch.tensor([0, 1, 0, 1, 0], dtype=torch.int32, device="cuda")
     dummy_request_mask = torch.tensor([False, True], dtype=torch.bool, device="cuda")
 
-    _promote_mamba_state_triton(
+    promote_conv_and_advance_replay_triton(
         dst,
         intermediate,
         src_state_indices,
@@ -1838,6 +1994,17 @@ def test_promote_mamba_state_fuses_replay_bookkeeping(
     torch.testing.assert_close(dst[:, 3], intermediate[:, 1, expected_positions[1]])
     assert replay_pnat.tolist() == [0, 3, 0, 7, 0]
     assert replay_cache_buf_idx.tolist() == [0, 0, 0, 1, 0]
+    # The plain promotion copies the same accepted states and has no bookkeeping to advance.
+    plain_dst = torch.zeros_like(dst)
+    _promote_mamba_state_triton(
+        plain_dst,
+        intermediate,
+        src_state_indices,
+        accepted_position_source,
+        dst_state_indices,
+        position_source_is_token_count=position_source_is_token_count,
+    )
+    assert torch.equal(plain_dst, dst)
 
 
 @skip_no_cuda
@@ -1856,7 +2023,7 @@ def test_promote_mamba_state_advances_replay_rows_at_replay_slots():
 
     def promote(replay_pnat, replay_cache_buf_idx, **kwargs):
         dst = torch.zeros(2, 5, 3, dtype=torch.float32, device="cuda")
-        _promote_mamba_state_triton(
+        promote_conv_and_advance_replay_triton(
             dst,
             intermediate,
             src_state_indices,
@@ -1893,12 +2060,13 @@ def test_promote_mamba_state_advances_replay_rows_at_replay_slots():
     assert torch.equal(meta.cpu(), expected_meta)
 
 
-def test_cpp_hybrid_replay_bookkeeping_is_fused_into_conv_promotion(
-    monkeypatch,
-):
+@pytest.mark.parametrize("replay", [True, False], ids=["replay", "intermediate"])
+def test_cpp_hybrid_replay_bookkeeping_is_fused_into_conv_promotion(monkeypatch, replay):
+    """The replay path promotes the accepted conv states and advances its bookkeeping in one fused launch; the
+    intermediate path promotes the SSM and conv states with the plain promotion and no bookkeeping."""
     mgr = object.__new__(CppMambaHybridCacheManager)
     mgr.local_num_mamba_layers = 1
-    mgr._use_replay_state_update = True
+    mgr._use_replay_state_update = replay
     mgr._dummy_request_mask_buffer = DeviceCopyBuffer(torch.tensor([False, True]))
     mgr.prev_num_accepted_tokens = torch.tensor([13, 7], dtype=torch.int32)
     mgr.cache_buf_idx = torch.tensor([1, 0], dtype=torch.int32)
@@ -1907,31 +2075,53 @@ def test_cpp_hybrid_replay_bookkeeping_is_fused_into_conv_promotion(
     mgr.intermediate_state_indices = torch.arange(2, dtype=torch.int32)
     mgr.all_conv_states = torch.empty(0)
     mgr.intermediate_conv_states = torch.empty(0)
+    mgr.all_ssm_states = torch.empty(1)
+    mgr.intermediate_ssm_states = torch.empty(1)
     mgr._commit_gdn_cached_replay_history_layers = MagicMock()
 
-    promote_calls = []
+    fused_calls = []
+    plain_calls = []
+    legacy_module = "tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.legacy"
     monkeypatch.setattr(
-        "tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.legacy._promote_mamba_state_triton",
-        lambda *args, **kwargs: promote_calls.append((args, kwargs)),
+        f"{legacy_module}.promote_conv_and_advance_replay_triton",
+        lambda *args, **kwargs: fused_calls.append((args, kwargs)),
+    )
+    monkeypatch.setattr(
+        f"{legacy_module}._promote_mamba_state_triton",
+        lambda *args, **kwargs: plain_calls.append((args, kwargs)),
     )
 
     mgr._generation_state_indices = torch.arange(64, dtype=torch.int32)
     if not hasattr(mgr, "_dummy_request_mask"):
         mgr._dummy_request_mask_buffer = DeviceCopyBuffer(torch.zeros(64, dtype=torch.bool))
     mgr.update_mamba_states(
-        SimpleNamespace(num_seqs=2, num_contexts=0),
+        (SimpleNamespace(num_seqs=2, num_contexts=0)),
         torch.tensor([3, 2], dtype=torch.int32),
         state_indices=torch.tensor([0, 1], dtype=torch.int32),
     )
 
+    if not replay:
+        mgr._commit_gdn_cached_replay_history_layers.assert_not_called()
+        assert not fused_calls
+        assert len(plain_calls) == 2
+        assert plain_calls[0][0][0] is mgr.all_ssm_states
+        assert plain_calls[1][0][0] is mgr.all_conv_states
+        for _, kwargs in plain_calls:
+            assert kwargs == {"position_source_is_token_count": True}
+        return
     mgr._commit_gdn_cached_replay_history_layers.assert_called_once()
-    assert len(promote_calls) == 1
-    _, kwargs = promote_calls[0]
+    assert not plain_calls
+    assert len(fused_calls) == 1
+    args, kwargs = fused_calls[0]
+    assert args[0] is mgr.all_conv_states
+    assert kwargs["num_accepted_tokens"].tolist() == [3, 2]
     assert kwargs["replay_pnat"] is mgr.prev_num_accepted_tokens
     assert kwargs["replay_cache_buf_idx"] is mgr.cache_buf_idx
     assert kwargs["dummy_request_mask"].tolist() == [False, True]
     assert kwargs["replay_step_width"] == 4
     assert kwargs["replay_history_size"] == MIN_REPLAY_HISTORY_SIZE
+    # The replay slots are the destination state slots.
+    assert kwargs.get("replay_indices") is None
 
 
 @skip_no_cuda
@@ -2124,6 +2314,8 @@ def test_non_mtp_pytorch_prepare_and_get_state_indices_flow():
 
 def test_v2_hybrid_prepare_expect_snapshot_points():
     mgr = object.__new__(MambaHybridCacheManagerV2)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     mgr.enable_block_reuse = True
     mgr.kv_cache_config = KvCacheConfig(
         enable_block_reuse=True,
@@ -2150,6 +2342,8 @@ def test_v2_hybrid_prepare_expect_snapshot_points():
 
 def test_v2_hybrid_prepare_expect_snapshot_points_without_periodic_snapshots():
     mgr = object.__new__(MambaHybridCacheManagerV2)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     mgr.enable_block_reuse = True
     mgr.kv_cache_config = KvCacheConfig(
         enable_block_reuse=True,
@@ -2168,9 +2362,12 @@ def test_v2_hybrid_prepare_expect_snapshot_points_without_periodic_snapshots():
 
 def _fp4_mla_snapshot_manager(**state_config) -> MambaHybridCacheManagerV2:
     mgr = object.__new__(MambaHybridCacheManagerV2)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     mgr.enable_block_reuse = True
     mgr.tokens_per_block = FP4_MLA_TOKENS_PER_BLOCK
     mgr._attention_cache_layout_policy = Fp4MlaV2CacheLayoutPolicy
+    mgr.fp4_mla_layout = Fp4MlaCacheLayout(mgr)
     mgr._branch_snapshot_points = {}
     mgr.kv_cache_config = KvCacheConfig(
         enable_block_reuse=True,
@@ -2196,16 +2393,6 @@ def test_v2_hybrid_fp4_mla_snapshot_points_align_to_cache_blocks():
     assert [request.expect_snapshot_points for request in requests] == [[128, 256], []]
 
 
-def test_v2_hybrid_without_fp4_mla_keeps_unaligned_snapshot_points():
-    mgr = _fp4_mla_snapshot_manager(periodic_snapshot_interval=100)
-    mgr._attention_cache_layout_policy = None
-    request = SimpleNamespace(prompt_len=350, expect_snapshot_points=[])
-
-    mgr.prepare_expect_snapshot_points([request])
-
-    assert request.expect_snapshot_points == [100, 200, 300]
-
-
 def test_v2_hybrid_fp4_mla_branch_snapshot_point_aligns_prompt_end():
     mgr = _fp4_mla_snapshot_manager(periodic_snapshot_interval=0, enable_branch_snapshot=True)
     request = SimpleNamespace(
@@ -2220,43 +2407,6 @@ def test_v2_hybrid_fp4_mla_branch_snapshot_point_aligns_prompt_end():
     # The branch snapshot falls back to the prompt end, which FP4 MLA can
     # reuse only up to its last full block.
     assert request.expect_snapshot_points == [256]
-
-
-@pytest.mark.parametrize("fp4_mla", [False, True])
-def test_v2_hybrid_fp4_mla_advances_history_with_pending_snapshot(fp4_mla: bool):
-    mgr = object.__new__(MambaHybridCacheManagerV2)
-    mgr.enable_block_reuse = True
-    mgr.is_draft = False
-    mgr.block_reuse_policy = BlockReusePolicy.PER_REQUEST
-    mgr._attention_cache_layout_policy = Fp4MlaV2CacheLayoutPolicy if fp4_mla else None
-    mgr.conversation_manager = None
-    request = SimpleNamespace(
-        py_request_id=7,
-        is_dummy_request=False,
-        context_current_position=128,
-        context_remaining_length=172,
-        expect_snapshot_points=[256],
-        is_last_context_chunk=False,
-    )
-    # History stays at the committed end while the snapshot is pending.
-    kv_cache = SimpleNamespace(
-        is_active=True,
-        history_length=0,
-        num_committed_tokens=0,
-        resize=MagicMock(return_value=True),
-    )
-    mgr.kv_cache_map = {request.py_request_id: kv_cache}
-    batch = ScheduledRequests()
-    batch.append_context_request(request)
-
-    mgr.update_context_resources(batch)
-
-    # Only the FP4 MLA HP ring needs the completed chunk's history before
-    # the pending snapshot at 256 commits.
-    if fp4_mla:
-        kv_cache.resize.assert_called_once_with(None, 128)
-    else:
-        kv_cache.resize.assert_not_called()
 
 
 def test_mamba_snapshot_rule_count_deduplicates_and_filters_unreachable_points():
@@ -2274,6 +2424,8 @@ def test_mamba_snapshot_rule_count_deduplicates_and_filters_unreachable_points()
 
 def test_v2_hybrid_snapshot_sizing_scales_with_pp_and_explicit_rules():
     mgr = object.__new__(MambaHybridCacheManagerV2)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     mgr.max_batch_size = 4
     mgr.mapping = Mapping(world_size=2, rank=0, tp_size=1, pp_size=2)
     mgr.max_seq_len = 128
@@ -2303,6 +2455,45 @@ def test_v2_hybrid_snapshot_sizing_scales_with_pp_and_explicit_rules():
     )
     assert mgr._num_ssm_states_per_typical_request(47, periodic_config) == 1
     assert mgr._num_ssm_states_per_typical_request(48, periodic_config) == 2
+
+
+@pytest.mark.parametrize(
+    "states, num_tiers, reuse, pool_ratio, expected",
+    [
+        (None, 2, True, None, None),
+        (1, 1, True, None, None),
+        (1, 2, False, None, None),
+        (1, 2, True, None, [128]),
+        (2, 3, True, None, [64, 64]),
+        (3, 2, True, None, [43, 43, 42]),
+        # An explicit pool_ratio keeps its slot-count ratios in the cold tiers too.
+        (2, 2, True, [0.5, 0.5], None),
+    ],
+)
+def test_v2_hybrid_cold_typical_step(states, num_tiers, reuse, pool_ratio, expected) -> None:
+    """cold_tier_states_per_request sizes the cold tiers from that many states per typical request."""
+    config = KvCacheConfig(
+        max_gpu_total_bytes=32 << 20,
+        host_cache_size=0,
+        avg_seq_len=128,
+        enable_block_reuse=reuse,
+        pool_ratio=pool_ratio,
+        mamba_state_config=MambaStateConfig(
+            additional_snapshot_offsets_from_start=[32, 64],
+            additional_snapshot_offsets_from_end=[2],
+            cold_tier_states_per_request=states,
+        ),
+    )
+    mgr = object.__new__(MambaHybridCacheManagerV2)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
+    mgr.max_seq_len = 256
+    step = mgr._cold_typical_step(config, num_tiers)
+    if expected is None:
+        assert step is None
+    else:
+        assert [desc.capacity for desc in step.kv_caches] == expected
+        assert [desc.history_length for desc in step.kv_caches] == [c - 1 for c in expected]
 
 
 @pytest.mark.parametrize(
@@ -2367,6 +2558,8 @@ def test_v2_hybrid_typical_state_count(
     # The conservative estimate can exceed runtime placement for a particular
     # prompt length; expected_states includes one live state plus snapshots.
     mgr = object.__new__(MambaHybridCacheManagerV2)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     mgr.max_seq_len = 256
     assert mgr._num_ssm_states_per_typical_request(capacity, config) == expected_states
 
@@ -2622,7 +2815,7 @@ def _stub_buffer_grouping(layer_grouping, mamba_layers=(0, 2)):
 
 
 def _fp4_mla_hybrid_manager_stub(
-    manager_cls: type[MambaHybridCacheManagerV2] = MambaHybridCacheManagerV2,
+    manager_cls: type[MambaHybridCacheManagerV2] = KimiK3HybridCacheManager,
 ) -> MambaHybridCacheManagerV2:
     """A hybrid V2 manager with KDA layers 0 and 2 and MLA layers 1 and 3."""
     mgr = object.__new__(manager_cls)
@@ -2693,17 +2886,14 @@ def test_v2_hybrid_composes_fp4_mla_layout_with_ssm_layers(
     # One HP-ring virtual layer per FP4 MLA layer follows the model layers.
     assert len(config.layers) == 6
     assert all(layer.buffers[0].role == Role.MLA_HP_TAIL for layer in config.layers[4:])
-    assert mgr._cache_manager_layer_ids == [LayerId(1), LayerId(3)]
-    assert mgr._hp_manager_layer_ids == [LayerId(4), LayerId(5)]
-    assert mgr._fp4_mla_compact_layer_idx(1) == 0
-    assert mgr._fp4_mla_compact_layer_idx(3) == 1
-    assert callable(mgr.get_fp4_mla_cache_buffers)
-    assert callable(mgr.get_fp4_mla_page_table_spec)
-    assert mgr.fp4_mla_hp_pool_size == mgr._fp4_mla_hp_pool_size
+    assert mgr.fp4_mla_layout._cache_manager_layer_ids == [LayerId(1), LayerId(3)]
+    assert mgr.fp4_mla_layout._hp_manager_layer_ids == [LayerId(4), LayerId(5)]
+    assert mgr.fp4_mla_layout._fp4_mla_compact_layer_idx(1) == 0
+    assert mgr.fp4_mla_layout._fp4_mla_compact_layer_idx(3) == 1
+    assert has_fp4_mla_cache_layout(mgr)
     assert mgr.get_buffers(0) is None
     assert mgr.get_buffers(2) is None
 
-    mgr._attention_cache_layout_policy = Fp4MlaV2CacheLayoutPolicy
     mgr.impl = SimpleNamespace(buffer_grouping=_stub_buffer_grouping([[0, 2], [1, 3], [4, 5]]))
     assert mgr._get_pool_roles(0) == (MambaRole.SSM_STATE, None)
     assert mgr._get_pool_roles(2) == (Role.MLA_HP_TAIL, None)
@@ -2724,20 +2914,20 @@ def test_v2_hybrid_composes_fp8_fallback_with_fp4_mla_and_ssm_layers(
 
     config = _configure_fp4_mla_hybrid(mgr, pretrained_config)
 
-    assert mgr._cache_manager_layer_ids == [LayerId(1)]
-    assert mgr._fp8_mla_manager_layer_ids == [LayerId(3)]
-    assert mgr._hp_manager_layer_ids == [LayerId(4)]
+    assert mgr.fp4_mla_layout._cache_manager_layer_ids == [LayerId(1)]
+    assert mgr.fp4_mla_layout._fp8_mla_manager_layer_ids == [LayerId(3)]
+    assert mgr.fp4_mla_layout._hp_manager_layer_ids == [LayerId(4)]
     assert [buffer.role for buffer in config.layers[3].buffers] == [Role.KEY]
     assert config.layers[3].buffers[0].size == (
         96 * torch.float8_e4m3fn.itemsize * FP4_MLA_TOKENS_PER_BLOCK
     )
-    assert mgr.get_kv_cache_dtype(1) == DataType.NVFP4
-    assert mgr.get_kv_cache_dtype(3) == DataType.FP8
+    assert mgr.fp4_mla_layout.get_kv_cache_dtype(1) == DataType.NVFP4
+    assert mgr.fp4_mla_layout.get_kv_cache_dtype(3) == DataType.FP8
 
 
 def _fp4_mla_hybrid_with_fp8_fallback(
     monkeypatch: pytest.MonkeyPatch,
-    manager_cls: type[MambaHybridCacheManagerV2] = MambaHybridCacheManagerV2,
+    manager_cls: type[MambaHybridCacheManagerV2] = KimiK3HybridCacheManager,
 ):
     """KDA layers 0 and 2, FP4 MLA layer 1, FP8-fallback MLA layer 3."""
     monkeypatch.setenv(FP4_MLA_ATTENTION_BACKEND_ENV, "triton")
@@ -2779,6 +2969,8 @@ def test_v2_hybrid_fp4_disagg_role_mapping_covers_mla_and_ssm_roles(
 
 def test_v2_hybrid_without_fp4_mla_keeps_its_disagg_role_mapping() -> None:
     mgr = object.__new__(MambaHybridCacheManagerV2)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     mgr._use_kda_replay_update = False
     mgr.local_num_mamba_layers = 1
 
@@ -2837,24 +3029,8 @@ def test_v2_hybrid_fp4_disagg_global_layer_ids_reject_unknown_virtual_layer(
     mgr = _fp4_mla_hybrid_with_fp8_fallback(monkeypatch)
     mgr.impl = SimpleNamespace(buffer_grouping=_stub_buffer_grouping([[5]]))
 
-    with pytest.raises(ValueError, match="Unknown hybrid FP4 MLA internal layer 5"):
+    with pytest.raises(ValueError, match="Unknown hybrid attention layout layer 5"):
         mgr.get_disagg_global_layer_ids(0)
-
-
-def test_v2_hybrid_virtual_hp_layers_are_not_recurrent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    mgr = _fp4_mla_hybrid_with_fp8_fallback(monkeypatch)
-
-    # The page-table builder asks every layer of a lifecycle, including the
-    # HP-ring virtual layers past the model's own, whether it is recurrent.
-    assert [mgr._is_local_mamba_layer(layer) for layer in range(5)] == [
-        True,
-        False,
-        True,
-        False,
-        False,
-    ]
 
 
 def _build_v2_hybrid_fp4_mla(
@@ -2864,11 +3040,14 @@ def _build_v2_hybrid_fp4_mla(
     enable_block_reuse: bool = False,
     periodic_snapshot_interval: int = 0,
     additional_snapshot_offsets_from_end: tuple[int, ...] = (),
-) -> MambaHybridCacheManagerV2:
-    """A real hybrid V2 manager: KDA layer 0 and FP4 MLA layer 1."""
+    layer_specs=None,
+    pool_ratio=None,
+) -> KimiK3HybridCacheManager:
+    """A real Kimi K3 manager: KDA layer 0 and FP4 MLA layer 1, then any
+    appended draft layers."""
     monkeypatch.setenv(FP4_MLA_ATTENTION_BACKEND_ENV, "triton")
     monkeypatch.delenv(KIMI_K3_FP8_KV_LAYERS_ENV, raising=False)
-    return MambaHybridCacheManagerV2(
+    return KimiK3HybridCacheManager(
         mamba_d_state=8,
         mamba_d_conv=4,
         mamba_num_heads=4,
@@ -2883,6 +3062,7 @@ def _build_v2_hybrid_fp4_mla(
             dtype="nvfp4",
             enable_block_reuse=enable_block_reuse,
             enable_partial_reuse=False,
+            pool_ratio=pool_ratio,
             mamba_state_config=MambaStateConfig(
                 periodic_snapshot_interval=periodic_snapshot_interval,
                 additional_snapshot_offsets_from_end=list(additional_snapshot_offsets_from_end),
@@ -2903,6 +3083,7 @@ def _build_v2_hybrid_fp4_mla(
             num_hidden_layers=2, kv_lora_rank=32, qk_rope_head_dim=64
         ),
         is_disagg=is_disagg,
+        layer_specs=layer_specs,
     )
 
 
@@ -2912,7 +3093,7 @@ def test_v2_hybrid_fp4_disagg_page_table_covers_every_role(
 ) -> None:
     mgr = _build_v2_hybrid_fp4_mla(monkeypatch, is_disagg=True)
     try:
-        assert mgr._attention_cache_layout_policy is Fp4MlaV2CacheLayoutPolicy
+        assert has_fp4_mla_cache_layout(mgr)
         page_table = build_page_table_from_manager(mgr)
 
         state_groups = [lg for lg in page_table.layer_groups if isinstance(lg, MambaLayerGroup)]
@@ -2945,33 +3126,85 @@ def test_v2_hybrid_fp4_disagg_page_table_covers_every_role(
         mgr.shutdown()
 
 
+def _fp8_draft_layer_spec(global_layer_id: int) -> KVCacheStorageLayerSpec:
+    return KVCacheStorageLayerSpec(
+        global_layer_id=global_layer_id,
+        owner=KVCacheLayerOwner.DRAFT,
+        dtype=DataType.FP8,
+        num_kv_heads=1,
+        head_dim=96,
+        buffer_roles=(Role.KEY,),
+    )
+
+
+@skip_no_cuda
+def test_v2_hybrid_fp4_hosts_fp8_draft_layers_in_their_own_lifecycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mgr = _build_v2_hybrid_fp4_mla(
+        monkeypatch, is_disagg=True, layer_specs=(_fp8_draft_layer_spec(2),)
+    )
+    try:
+        assert mgr.get_draft_kv_cache_view() is mgr
+        assert mgr.draft_layer_ids == (2,)
+        assert mgr.fp4_mla_layout.get_kv_cache_dtype(2) == DataType.FP8
+        draft_pool = int(mgr.kv_cache_pool_mapping[2][0])
+        assert draft_pool not in {int(mgr.kv_cache_pool_mapping[1][0])}
+        assert mgr.fp4_mla_layout._draft_manager_layer_ids == (LayerId(2),)
+        view = mgr.get_buffers(2, kv_layout="HND")
+        assert view.dtype == torch.float8_e4m3fn
+        assert tuple(view.shape[1:]) == (1, 1, FP4_MLA_TOKENS_PER_BLOCK, 96)
+
+        page_table = build_page_table_from_manager(mgr)
+        draft_groups = [
+            lg
+            for lg in page_table.layer_groups
+            if isinstance(lg, AttentionLayerGroup)
+            and [ll.global_layer_id for ll in lg.local_layers] == [4]
+        ]
+        # FP4 MLA transfer ids: draft layer 2 travels as 2 * 2.
+        assert len(draft_groups) == 1
+        assert [view.pool_role for view in draft_groups[0].pool_views] == [
+            frozenset({str(Role.KEY)})
+        ]
+
+        # The warmup scrub reaches the draft pool as well as the target pools.
+        view.view(torch.uint8).fill_(0x3C)
+        mgr.check_invalid_values_in_kv_cache(fill_with_zero=True)
+        assert int(view.view(torch.uint8).count_nonzero()) == 0
+    finally:
+        mgr.shutdown()
+
+
 def test_v2_hybrid_fp4_mla_snapshot_realignment_logs_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import mamba_cache_manager_v2
+    from tensorrt_llm._torch.attention.backends.fp4_mla import cache_layout as fp4_mla_cache_layout
 
     messages = []
-    monkeypatch.setattr(mamba_cache_manager_v2.logger, "info", messages.append)
-    mgr = SimpleNamespace(
-        _attention_cache_layout_policy=object(),
-        tokens_per_block=FP4_MLA_TOKENS_PER_BLOCK,
-        _fp4_mla_snapshot_realignment_logged=False,
-    )
-    align = MambaHybridCacheManagerV2._align_fp4_mla_snapshot_points
+    monkeypatch.setattr(fp4_mla_cache_layout.logger, "info", messages.append)
+    mgr = _fp4_mla_snapshot_manager()
 
-    aligned = SimpleNamespace(py_request_id=1, expect_snapshot_points=[128, 256])
-    align(mgr, aligned)
+    def align(request: LlmRequest) -> None:
+        # as the hybrid manager calls its attention layout policy
+        Fp4MlaV2CacheLayoutPolicy.align_snapshot_points(mgr, request)
+
+    aligned = _make_v2_prompt_request(1, [1])
+    aligned.expect_snapshot_points = [128, 256]
+    align(aligned)
     assert aligned.expect_snapshot_points == [128, 256]
     assert messages == []
 
-    moved = SimpleNamespace(py_request_id=2, expect_snapshot_points=[100, 1000])
-    align(mgr, moved)
+    moved = _make_v2_prompt_request(2, [1])
+    moved.expect_snapshot_points = [100, 1000]
+    align(moved)
     assert moved.expect_snapshot_points == [896]
     assert len(messages) == 1
     assert "[100, 1000] -> [896]" in messages[0]
 
-    again = SimpleNamespace(py_request_id=3, expect_snapshot_points=[300])
-    align(mgr, again)
+    again = _make_v2_prompt_request(3, [1])
+    again.expect_snapshot_points = [300]
+    align(again)
     assert again.expect_snapshot_points == [256]
     assert len(messages) == 1
 
@@ -3068,21 +3301,26 @@ def test_v2_hybrid_fp4_invalid_iterator_scans_physical_pools() -> None:
     ssm = torch.empty((1, 2), dtype=torch.float32)
     conv = torch.empty((1, 2), dtype=torch.float32)
     mgr = object.__new__(MambaHybridCacheManagerV2)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     mgr._attention_cache_layout_policy = Fp4MlaV2CacheLayoutPolicy
-    mgr._iter_fp4_mla_physical_pool_views = MagicMock(return_value=iter((physical,)))
-    mgr.get_fp4_mla_hp_pool = MagicMock()
+    layout = SimpleNamespace(
+        _iter_fp4_mla_physical_pool_views=MagicMock(return_value=iter((physical,))),
+        get_fp4_mla_hp_pool=MagicMock(),
+    )
+    mgr.fp4_mla_layout = layout
     mgr._recurrent_buffers = {
         (0, MambaRole.SSM_STATE): ssm,
         (0, MambaRole.CONV_STATE): conv,
     }
 
-    views = list(MambaHybridCacheManagerV2._iter_cache_buffers_for_invalid_check(mgr))
+    views = list(MambaHybridCacheManagerV2._iter_cache_buffers_for_invalid_check((mgr)))
 
     expected = [physical, ssm, conv]
     assert [layer_id for layer_id, _ in views] == [-1, -1, -1]
     assert all(actual is wanted for (_, actual), wanted in zip(views, expected))
-    mgr._iter_fp4_mla_physical_pool_views.assert_called_once_with()
-    mgr.get_fp4_mla_hp_pool.assert_not_called()
+    layout._iter_fp4_mla_physical_pool_views.assert_called_once_with()
+    layout.get_fp4_mla_hp_pool.assert_not_called()
 
 
 def _install_default_v2_state(mgr):
@@ -3105,6 +3343,8 @@ def _replay_layout_bytes(replay_layouts):
 
 def test_v2_hybrid_typical_batch_splits_capacity_across_ssm_states_and_dummies():
     mgr = object.__new__(MambaHybridCacheManagerV2)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     mgr.kv_cache_type = CacheTypeCpp.SELF
     mgr.head_dim_per_layer = [64, 64]
     mgr.pp_layers = [0, 1]
@@ -3263,6 +3503,8 @@ def test_v2_hybrid_typical_batch_accounts_for_snapshot_retention(
 
 def test_v2_hybrid_warns_when_avg_seq_len_is_missing(monkeypatch):
     mgr = object.__new__(MambaHybridCacheManagerV2)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     mgr.max_seq_len = 4096
     warnings_seen = []
     monkeypatch.setattr(
@@ -3299,6 +3541,8 @@ def test_v2_hybrid_fallback_warns_about_snapshot_retention(monkeypatch) -> None:
 
 def test_v2_hybrid_rejects_quota_below_live_state_floor():
     mgr = object.__new__(MambaHybridCacheManagerV2)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     mgr.layer_specs = None
     mgr._generation_kv_capacity_headroom = 1
     mgr._has_cp_helix = False
@@ -3384,6 +3628,8 @@ def test_v2_hybrid_snapshot_retention_preserves_live_state_floor(
 
 def test_v2_hybrid_pure_mamba_rank_does_not_reserve_attention_page():
     mgr = object.__new__(MambaHybridCacheManagerV2)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     mgr.layer_specs = None
     mgr._generation_kv_capacity_headroom = 1
     mgr._has_cp_helix = False
@@ -3429,6 +3675,82 @@ def test_cpp_hybrid_prepare_expect_snapshot_points():
         [64, 128],
         [],
     ]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("manager_cls", "owned_flags"),
+    [
+        (Fp4MlaKVCacheManagerV2, ("fp4_mla_context_only_cache",)),
+        (MambaHybridCacheManagerV2, ()),
+        (KimiK3HybridCacheManager, ("kda_context_only", "fp4_mla_context_only_cache")),
+        (Glm5NextCacheManager, ("kda_context_only",)),
+    ],
+)
+@pytest.mark.parametrize("kda", [False, True])
+@pytest.mark.parametrize("fp4", [False, True])
+def test_context_only_capability_preserves_owner_flags(
+    manager_cls: type[KVCacheManagerV2],
+    owned_flags: tuple[str, ...],
+    kda: bool,
+    fp4: bool,
+) -> None:
+    from tensorrt_llm._torch.pyexecutor.resource_manager import is_context_only_kv_cache
+
+    mgr = object.__new__(manager_cls)
+    mgr.kda_context_only = kda
+    # The FP4 MLA flag belongs to the layout; only a manager with the layout hooks reads it.
+    mgr.fp4_mla_layout = Fp4MlaCacheLayout(mgr)
+    mgr.fp4_mla_layout.fp4_mla_context_only_cache = fp4
+    flags = {"kda_context_only": kda, "fp4_mla_context_only_cache": fp4}
+
+    assert is_context_only_kv_cache(mgr) is any(flags[flag] for flag in owned_flags)
+
+
+@pytest.mark.cpu_only
+def test_mixed_hybrid_seeds_kda_replay_caches_after_state_transfer() -> None:
+    """Neither the V1 KV base nor the resource-manager default shadows the recurrent step."""
+    mgr = object.__new__(MixedMambaHybridCacheManager)
+    mgr.seed_kda_replay_caches_for_disagg_gen = MagicMock()
+
+    mgr.on_state_transfer_complete([7])
+
+    mgr.seed_kda_replay_caches_for_disagg_gen.assert_called_once_with([7])
+
+
+@skip_no_cuda
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(lambda monkeypatch: _build_v2_mamba2_replay_manager(), id="mamba2"),
+        pytest.param(lambda monkeypatch: _build_v2_gdn_replay_manager(), id="gdn"),
+        pytest.param(
+            lambda monkeypatch: _build_v2_gdn_replay_manager(Qwen4ExpHybridCacheManager),
+            id="gdn-ple",
+        ),
+        pytest.param(
+            lambda monkeypatch: _build_kda_replay_manager(
+                model_manager_cls=KimiK3HybridCacheManager
+            ),
+            id="kda",
+        ),
+        pytest.param(
+            lambda monkeypatch: _build_kda_replay_manager(model_manager_cls=Glm5NextCacheManager),
+            id="kda-kpool",
+        ),
+        pytest.param(lambda monkeypatch: _build_v2_hybrid_fp4_mla(monkeypatch), id="kda-fp4-mla"),
+    ],
+)
+def test_v2_hybrid_layout_has_state_layers(
+    monkeypatch: pytest.MonkeyPatch,
+    build: Callable[[pytest.MonkeyPatch], KVCacheManagerV2],
+) -> None:
+    """The KV connector is rejected by this layout fact for every recurrent family."""
+    mgr = build(monkeypatch)
+    try:
+        assert has_state_layers(mgr)
+    finally:
+        mgr.shutdown()
 
 
 @pytest.mark.parametrize(
@@ -3485,25 +3807,23 @@ def test_cpp_hybrid_state_indices_skip_context_placeholders(
 
 def test_v2_block_reuse_commit_saves_ssm_snapshot_at_snapshot_point():
     mgr = object.__new__(MambaHybridCacheManagerV2)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     mgr.enable_block_reuse = True
     mgr.is_draft = False
     mgr.local_num_mamba_layers = 1
     mgr._branch_snapshot_points = {}
     mgr._branch_snapshots_taken_total = 0
-    mgr._augment_tokens_for_block_reuse = lambda tokens, request, start, end: tokens[start:end]
+    mgr._augment_tokens_for_block_reuse = lambda tokens, request, start, end: list(
+        tokens[start:end]
+    )
     mgr._mark_context_position_as_history = MagicMock()
 
     token_ids = list(range(150))
-    request = SimpleNamespace(
-        prompt_len=150,
-        context_current_position=137,
-        context_remaining_length=13,
-        expect_snapshot_points=[137],
-        is_dummy_request=False,
-        is_dummy=False,
-        py_request_id=0,
-        get_tokens_view=lambda beam_idx: token_ids,
-    )
+    request = _make_v2_prompt_request(0, token_ids)
+    request.state = LlmRequestState.CONTEXT_INIT
+    request.context_current_position = 137
+    request.expect_snapshot_points = [137]
     kv_cache = SimpleNamespace(
         num_committed_tokens=0,
         commit=MagicMock(),
@@ -3520,7 +3840,6 @@ def test_v2_block_reuse_commit_saves_ssm_snapshot_at_snapshot_point():
     # second attention/SSM snapshot beyond the configured boundary.
     kv_cache.num_committed_tokens = 137
     request.context_current_position = 150
-    request.context_remaining_length = 0
     mgr.try_commit_blocks(request, kv_cache)
 
     kv_cache.commit.assert_called_once_with(token_ids[:137])
@@ -3529,6 +3848,8 @@ def test_v2_block_reuse_commit_saves_ssm_snapshot_at_snapshot_point():
 
 def test_v2_hybrid_add_dummy_requests_forwards_encoder_output_lens(mocker):
     mgr = object.__new__(MambaHybridCacheManagerV2)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     base_add_dummy_requests = mocker.patch.object(
         KVCacheManagerV2, "add_dummy_requests", return_value=[]
     )
@@ -3615,6 +3936,8 @@ def test_expect_snapshot_points_binding_round_trip():
 def test_v2_hybrid_pool_ratio_controls_allocated_memory():
     def allocated_memory(pool_ratio):
         mgr = object.__new__(MambaHybridCacheManagerV2)
+        mgr.kv_connector_manager = None
+        mgr.is_estimating_kv_cache = False
         mgr.layer_specs = None
         mgr._generation_kv_capacity_headroom = 1
         mgr._has_cp_helix = False
@@ -3835,12 +4158,14 @@ def _build_v2_hybrid_with_mamba_layer(
     is_disagg=False,
     enable_stats=False,
     model_manager_cls=None,
-    supports_inforward_snapshot=None,
     max_util_for_resume: float | None = None,
     kv_cache_config: KvCacheConfig | None = None,
     mamba_d_state: int = 8,
     mamba_head_dim: int = 8,
     max_num_tokens: int = 8192,
+    is_draft: bool = False,
+    joint_kv_cache_reuse: bool = False,
+    cold_page_codec_provider=None,
 ) -> MambaHybridCacheManagerV2:
     """Construct a real MambaHybridCacheManagerV2."""
     # Draft layers of a combined speculative manager follow the model's layers in both masks.
@@ -3907,8 +4232,6 @@ def _build_v2_hybrid_with_mamba_layer(
                 validate_gdn_layout(self, speculative_state)
             return speculative_state
 
-    if supports_inforward_snapshot is not None:
-        ModelStateManager._supports_inforward_snapshot = supports_inforward_snapshot
     manager_cls = ModelStateManager
     return manager_cls(
         mamba_d_state=mamba_d_state,
@@ -3933,12 +4256,19 @@ def _build_v2_hybrid_with_mamba_layer(
         spec_config=spec_config,
         layer_mask=attn_mask,
         **({"pretrained_config": pretrained_config} if pretrained_config is not None else {}),
+        **(
+            {"cold_page_codec_provider": cold_page_codec_provider}
+            if cold_page_codec_provider is not None
+            else {}
+        ),
         vocab_size=1024,
         use_replay_state_update=use_replay_state_update,
         dtype=dtype,
         conv_state_layout=conv_state_layout,
         is_disagg=is_disagg,
         enable_stats=enable_stats,
+        is_draft=is_draft,
+        joint_kv_cache_reuse=joint_kv_cache_reuse,
         **(
             {"kda_draft_records": kda_draft_records}
             if issubclass(model_cls, KimiK3HybridCacheManager)
@@ -4012,7 +4342,6 @@ def _build_v2_inforward_snapshot_manager():
         block_reuse_policy="per_request",
         additional_snapshot_offsets_from_end=[2],
         conv_state_layout="q_k_v",
-        supports_inforward_snapshot=True,
     )
 
 
@@ -4024,6 +4353,34 @@ def _make_v2_prompt_request(request_id: int, tokens: list[int]) -> LlmRequest:
         sampling_config=SamplingConfig(),
         is_streaming=False,
     )
+
+
+@skip_no_cuda
+def test_v2_paired_draft_pool_publishes_its_blocks():
+    """A paired draft pool commits its context blocks, so a later request reuses them.
+
+    The draft pool holds no recurrent state, so it commits on the base class's
+    block cadence rather than at the target's snapshot points.
+    """
+    mgr = _build_v2_hybrid_with_mamba_layer(
+        num_mamba_layers=0,
+        enable_block_reuse=True,
+        is_draft=True,
+        joint_kv_cache_reuse=True,
+    )
+    prompt_len = 2 * mgr.tokens_per_block
+    request = _make_v2_prompt_request(1, list(range(prompt_len)))
+    probe = _make_v2_prompt_request(2, list(range(prompt_len + 1)))
+    try:
+        _run_v2_hybrid_context(mgr, request)
+        mgr.free_resources(request)
+
+        mgr.prepare_expect_snapshot_points([probe])
+        assert mgr.prepare_context(probe)
+        assert probe.prepopulated_prompt_len == prompt_len
+        mgr.free_resources(probe)
+    finally:
+        mgr.shutdown()
 
 
 @skip_no_cuda
@@ -4083,6 +4440,48 @@ def test_v2_inforward_snapshot_commits_point_and_restores_prompt_end_state():
 
 
 @skip_no_cuda
+@pytest.mark.parametrize("reverse", [False, True], ids=["staging order", "reversed batch"])
+def test_v2_inforward_snapshot_restores_every_planned_request_in_one_pass(reverse):
+    # Each planned request's live slot gets its own staging row back, whether the rows come in
+    # staging order (slice) or not (gather).
+    mgr = _build_v2_inforward_snapshot_manager()
+    try:
+        requests = [
+            _make_v2_prompt_request(rid, [rid * 1000 + t for t in range(66)]) for rid in (1, 2)
+        ]
+        mgr.prepare_expect_snapshot_points(requests)
+        batch = ScheduledRequests()
+        for request in requests:
+            assert mgr.prepare_context(request)
+            assert mgr.resize_context(request, num_tokens=66)
+            request.context_chunk_size = 66
+            request.py_mamba_inforward_snapshot_point = 64
+            batch.append_context_request(request)
+        mgr.prepare_resources(batch)
+        rows = {rid: entry.row for rid, entry in mgr.inforward_snapshot_plan.items()}
+        assert sorted(rows.values()) == [0, 1]
+        slots = {rid: mgr.state_index(rid) for rid in (1, 2)}
+        for layer in range(2):
+            stage_ssm, stage_conv = mgr.inforward_snapshot_stage_views(layer)
+            for rid in (1, 2):
+                mgr.get_ssm_states(layer)[slots[rid]].fill_(1.0)
+                mgr.get_conv_states(layer)[slots[rid]].fill_(1.0)
+                stage_ssm[rows[rid]].fill_(10.0 * rid + layer)
+                stage_conv[rows[rid]].fill_(10.0 * rid + layer)
+        visit = ScheduledRequests()
+        for request in reversed(requests) if reverse else requests:
+            visit.append_context_request(request)
+        mgr.finish_inforward_snapshots(visit)
+        torch.cuda.synchronize()
+        for layer in range(2):
+            for rid in (1, 2):
+                assert torch.all(mgr.get_ssm_states(layer)[slots[rid]] == 10.0 * rid + layer)
+                assert torch.all(mgr.get_conv_states(layer)[slots[rid]] == 10.0 * rid + layer)
+    finally:
+        mgr.shutdown()
+
+
+@skip_no_cuda
 def test_v2_inforward_snapshot_plan_drops_a_mark_in_a_mixed_batch():
     mgr = _build_v2_inforward_snapshot_manager()
     try:
@@ -4091,7 +4490,7 @@ def test_v2_inforward_snapshot_plan_drops_a_mark_in_a_mixed_batch():
         request.context_chunk_size = 66
         request.py_mamba_inforward_snapshot_point = 64
         batch = SimpleNamespace(context_requests=[request], generation_requests=[object()])
-        mgr._plan_inforward_snapshots(batch)
+        mgr._inforward_snapshots.plan_batch(batch)
         assert mgr.inforward_snapshot_plan == {}
         assert request.py_mamba_inforward_snapshot_point is None
     finally:
@@ -4247,16 +4646,18 @@ def test_v2_hybrid_metadata_supports_attention_only_pp_rank():
         metadata = Mamba2Metadata(max_batch_size=1, chunk_size=8)
         seq_lens = torch.tensor([8], dtype=torch.int32)
         metadata.prepare(
-            SimpleNamespace(
-                seq_lens=seq_lens,
-                seq_lens_cuda=seq_lens.cuda(),
-                num_contexts=1,
-                num_ctx_tokens=8,
-                kv_cache_manager=mgr,
-                request_ids=[123],
-                kv_cache_params=SimpleNamespace(
-                    num_cached_tokens_per_seq=torch.tensor([0], dtype=torch.int32)
-                ),
+            (
+                SimpleNamespace(
+                    seq_lens=seq_lens,
+                    seq_lens_cuda=seq_lens.cuda(),
+                    num_contexts=1,
+                    num_ctx_tokens=8,
+                    kv_cache_manager=mgr,
+                    request_ids=[123],
+                    kv_cache_params=SimpleNamespace(
+                        num_cached_tokens_per_seq=torch.tensor([0], dtype=torch.int32)
+                    ),
+                )
             )
         )
 
@@ -4423,15 +4824,41 @@ def test_v2_hybrid_debug_logs_prefix_reuse_only_on_rank_zero(
         _get_num_reusable_tokens_before_pruning=get_num_reusable_tokens_before_pruning,
         num_committed_tokens=64,
     )
-    create_kv_cache = MagicMock(return_value=kv_cache)
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._create_kv_cache"
+    )
+    def create_kv_cache(
+        self: KVCacheManagerV2,
+        request_id: int,
+        lora_task_id: int | None,
+        input_tokens: "Sequence[TokenIdExt] | None",
+        *,
+        cache_salt: str | None = None,
+        is_dummy: bool = False,
+        enable_request_stats: bool = False,
+        expected_prompt_length: int | None = None,
+        kv_cache_retention_config: KvCacheRetentionConfig | None = None,
+        custom_priority_callback: "PagePriorityCallback | None" = None,
+        locality_domain_id: int | None = None,
+        optional_reuse_max_backtrack: int = 0,
+    ) -> SimpleNamespace:
+        return kv_cache
+
     log_debug = MagicMock()
-    monkeypatch.setattr(KVCacheManagerV2, "_create_kv_cache", create_kv_cache)
+    monkeypatch.setattr(
+        KVCacheManagerV2,
+        "_create_kv_cache",
+        create_kv_cache,
+    )
     monkeypatch.setattr(
         "tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_manager_v2.logger.debug",
         log_debug,
     )
 
     mgr = object.__new__(MambaHybridCacheManagerV2)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     mgr.mapping = SimpleNamespace(rank=rank)
     mgr.local_num_mamba_layers = 1
     result = mgr._create_kv_cache(
@@ -4493,7 +4920,14 @@ def test_v2_hybrid_logs_aggregated_recurrent_cache_status_only_on_rank_zero(
             7: SimpleNamespace(stats=second_stats),
         },
     )
-    monkeypatch.setattr(KVCacheManagerV2, "get_iteration_stats", MagicMock(return_value=report))
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2.get_iteration_stats"
+    )
+    def get_iteration_stats(self: KVCacheManagerV2) -> SimpleNamespace:
+        return report
+
+    monkeypatch.setattr(KVCacheManagerV2, "get_iteration_stats", get_iteration_stats)
     log_debug = MagicMock()
     monkeypatch.setattr(
         "tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_manager_v2.logger.debug",
@@ -4501,6 +4935,8 @@ def test_v2_hybrid_logs_aggregated_recurrent_cache_status_only_on_rank_zero(
     )
 
     mgr = object.__new__(MambaHybridCacheManagerV2)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     mgr.mapping = SimpleNamespace(rank=rank)
     mgr._stats_life_cycle_metadata = MagicMock(
         return_value={
@@ -4540,7 +4976,9 @@ def test_v2_hybrid_logs_aggregated_recurrent_cache_status_only_on_rank_zero(
             "snapshot_pruned_tokens=640 page_pruned_tokens=128 "
             "branch_snapshots_taken=3 branch_snapshots_skipped=3 "
             "branch_snapshots_skipped_by_reason="
-            "{'already_reused': 1, 'no_divergence': 2}"
+            "{'already_reused': 1, 'no_divergence': 2} "
+            "inflight_prefix_deferrals=0 inflight_prefix_points_requested=0 "
+            "inflight_prefix_points_taken=0"
         )
 
 
@@ -4747,6 +5185,124 @@ def test_v2_hybrid_waiter_points_after_history_advanced_commit():
         mgr.shutdown()
 
 
+def _is_recurrent(life_cycle) -> bool:
+    return not isinstance(life_cycle, AttnLifeCycle)
+
+
+def _recurrent_state_lowest(_ordinal: int, life_cycle) -> int:
+    """Lowest eviction priority for recurrent-state pages, the default for attention pages."""
+    return PAGE_PRIORITY_MIN if _is_recurrent(life_cycle) else PAGE_PRIORITY_DEFAULT
+
+
+class _ShortPromptStateLowest(MambaHybridCacheManagerV2):
+    """Commits the recurrent-state pages of prompts shorter than 48 tokens at the lowest priority."""
+
+    def _context_priority_callback(self, req):
+        return _recurrent_state_lowest if req.prompt_len < 48 else None
+
+
+@skip_no_cuda
+def test_v2_hybrid_context_priority_callback_reaches_backend():
+    """A subclass's callback is asked for both the recurrent-state and the attention pages."""
+    calls = []
+
+    def recording_callback(ordinal, life_cycle):
+        priority = _recurrent_state_lowest(ordinal, life_cycle)
+        calls.append((_is_recurrent(life_cycle), priority))
+        return priority
+
+    class _Recording(MambaHybridCacheManagerV2):
+        def _context_priority_callback(self, req):
+            return recording_callback if req.prompt_len < 48 else None
+
+    mgr = _build_v2_hybrid_with_mamba_layer(
+        enable_block_reuse=True,
+        block_reuse_policy="per_conversation",
+        additional_snapshot_offsets_from_end=[0],
+        model_manager_cls=_Recording,
+    )
+    long = _make_v2_conversation_request(1, [1] + list(range(100, 163)), "conv-1")
+    short = _make_v2_conversation_request(2, [2] + list(range(100, 131)), "conv-2")
+    try:
+        _run_v2_hybrid_context(mgr, long)
+        mgr.free_resources(long)
+        assert calls == []
+
+        _run_v2_hybrid_context(mgr, short)
+        mgr.free_resources(short)
+        assert (True, PAGE_PRIORITY_MIN) in calls
+        assert (False, PAGE_PRIORITY_DEFAULT) in calls
+        assert set(calls) <= {(True, PAGE_PRIORITY_MIN), (False, PAGE_PRIORITY_DEFAULT)}
+    finally:
+        for request in (long, short):
+            if request.py_request_id in mgr.kv_cache_map:
+                mgr.free_resources(request)
+        mgr.shutdown()
+
+
+def _has_prompt_end_snapshot(mgr: MambaHybridCacheManagerV2, tokens: list[int]) -> bool:
+    """Whether the radix tree holds the recurrent-state snapshot at the end of ``tokens``."""
+    ssm_life_cycle = _introspection.ssm_life_cycle_id(mgr.impl)
+    num_tokens, pages = _introspection.reuse_match_pages(
+        mgr.impl, ReuseScope(lora_id=None, salt=None), tokens, ssm_life_cycle
+    )
+    last_block = (len(tokens) - 1) // mgr.tokens_per_block
+    return num_tokens >= len(tokens) and len(pages) > last_block and pages[last_block] is not None
+
+
+@skip_no_cuda
+@pytest.mark.parametrize("demote_short_prompts", [False, True])
+def test_v2_hybrid_short_prompt_snapshot_eviction_order(demote_short_prompts):
+    """Short-prompt snapshots go before older long-prompt ones once demoted; plain LRU otherwise."""
+    # Large recurrent states (4 layers of 256 heads) make the recurrent-state
+    # pool, not the attention pool, the one that evicts.
+    mgr = _build_v2_hybrid_with_mamba_layer(
+        num_mamba_layers=4,
+        mamba_num_heads=256,
+        enable_block_reuse=True,
+        block_reuse_policy="per_conversation",
+        max_num_turns=3,
+        additional_snapshot_offsets_from_end=[0],
+        model_manager_cls=_ShortPromptStateLowest if demote_short_prompts else None,
+    )
+    old_long_tokens = [1] + list(range(100, 163))
+    short_tokens = [2] + list(range(100, 131))
+    requests = [
+        _make_v2_conversation_request(1, old_long_tokens, "conv-1"),
+        _make_v2_conversation_request(2, short_tokens, "conv-2"),
+    ]
+    try:
+        for request in requests:
+            _run_v2_hybrid_context(mgr, request)
+            mgr.free_resources(request)
+        assert _has_prompt_end_snapshot(mgr, old_long_tokens)
+        assert _has_prompt_end_snapshot(mgr, short_tokens)
+
+        for request_id in range(3, 256):
+            request = _make_v2_conversation_request(
+                request_id, [request_id] + list(range(100, 163)), f"conv-{request_id}"
+            )
+            requests.append(request)
+            _run_v2_hybrid_context(mgr, request)
+            mgr.free_resources(request)
+            old_long_kept = _has_prompt_end_snapshot(mgr, old_long_tokens)
+            short_kept = _has_prompt_end_snapshot(mgr, short_tokens)
+            if not (old_long_kept and short_kept):
+                break
+        else:
+            pytest.fail("the recurrent-state pool never evicted a snapshot")
+
+        if demote_short_prompts:
+            assert old_long_kept and not short_kept
+        else:
+            assert short_kept and not old_long_kept
+    finally:
+        for request in requests:
+            if request.py_request_id in mgr.kv_cache_map:
+                mgr.free_resources(request)
+        mgr.shutdown()
+
+
 def _branch_snapshot_manager(
     enable_branch_snapshot=True,
     enable_block_reuse=True,
@@ -4757,6 +5313,8 @@ def _branch_snapshot_manager(
 ):
     """Bare V2 hybrid manager carrying only what branch snapshotting reads."""
     mgr = object.__new__(MambaHybridCacheManagerV2)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     mgr.enable_block_reuse = enable_block_reuse
     mgr.tokens_per_block = tokens_per_block
     mgr.local_num_mamba_layers = local_num_mamba_layers
@@ -4769,6 +5327,7 @@ def _branch_snapshot_manager(
         ),
     )
     mgr._branch_snapshot_points = {}
+    mgr._context_fork_hints = {}
     mgr._snapshot_pruned_tokens_total = 0
     mgr._page_pruned_tokens_total = 0
     mgr._branch_snapshots_taken_total = 0
@@ -4795,7 +5354,7 @@ def _fake_context_request(
     expect_snapshot_points=None,
     is_disagg_generation_init_state=False,
 ):
-    return SimpleNamespace(
+    return make_llm_request_stub(
         py_request_id=rid,
         prompt_len=prompt_len,
         context_current_position=context_current_position,
@@ -4858,6 +5417,44 @@ def test_branch_snapshot_skipped_when_reuse_already_reached_the_fork():
 
     assert mgr._branch_snapshot_points == {}
     assert mgr._branch_snapshots_skipped_total == {"already_reused": 1}
+
+
+def test_branch_snapshot_uses_a_paired_fork_hidden_by_the_claim():
+    """A paired claim at the last snapshot ends the lookup before the fork.
+
+    The capped lookup matched all 64 tokens it was given, which on its own
+    reads as no fork. The attention-only draft pool matched through 192, where
+    the prompt leaves the tree, so that is where a sibling can resume.
+    """
+    mgr = _branch_snapshot_manager()
+    request = _fake_context_request(prompt_len=256, context_current_position=64)
+    kv_cache = _fake_reuse_match(divergence=64, reused=64)
+
+    mgr.note_context_fork(request, 192)
+    mgr._record_branch_snapshot_point(request, kv_cache, num_lookup_tokens=64)
+
+    assert mgr._branch_snapshot_points == {1: 192}
+    assert request.expect_snapshot_points == [192, 256]
+    assert mgr._context_fork_hints == {}
+    assert mgr._branch_snapshots_skipped_total == {}
+
+
+def test_branch_snapshot_ignores_a_paired_fork_within_a_block_of_the_reuse():
+    """An append resumes from the end-offset snapshot of the turn it extends.
+
+    Its fork, where that turn's prompt ended, lies less than a block past the
+    snapshot, so a point there would add a prefill chunk for almost no reuse.
+    """
+    mgr = _branch_snapshot_manager(tokens_per_block=64)
+    request = _fake_context_request(prompt_len=512, context_current_position=392)
+    kv_cache = _fake_reuse_match(divergence=392, reused=392)
+
+    mgr.note_context_fork(request, 450)
+    mgr._record_branch_snapshot_point(request, kv_cache, num_lookup_tokens=392)
+
+    assert mgr._branch_snapshot_points == {}
+    assert mgr._context_fork_hints == {}
+    assert mgr._branch_snapshots_skipped_total == {"no_divergence": 1}
 
 
 def test_branch_snapshot_uses_cache_depth_before_request_cursor_is_rewound():
@@ -4933,10 +5530,12 @@ def test_branch_snapshot_is_inert_when_the_flag_is_off():
     request = _fake_context_request(prompt_len=256)
     kv_cache = _fake_reuse_match(divergence=192, hybrid=64, reused=64)
 
+    mgr.note_context_fork(request, 192)
     mgr._record_branch_snapshot_point(request, kv_cache, num_lookup_tokens=255)
     mgr.prepare_expect_snapshot_points([request])
 
     assert mgr._branch_snapshot_points == {}
+    assert mgr._context_fork_hints == {}
     assert mgr._branch_snapshots_taken_total == 0
     assert mgr._branch_snapshots_skipped_total == {}
     assert mgr._snapshot_pruned_tokens_total == 0
@@ -5190,6 +5789,8 @@ def test_branch_snapshot_coexists_with_per_conversation_and_zero_interval():
 
 def test_v2_hybrid_saves_conversation_plan_only_after_final_context_chunk():
     mgr = object.__new__(MambaHybridCacheManagerV2)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     mgr.enable_block_reuse = True
     mgr.is_draft = False
     mgr.local_num_mamba_layers = 1
@@ -5197,23 +5798,20 @@ def test_v2_hybrid_saves_conversation_plan_only_after_final_context_chunk():
     mgr._branch_snapshots_taken_total = 0
     mgr.block_reuse_policy = BlockReusePolicy.PER_CONVERSATION
     events = []
-    mgr._augment_tokens_for_block_reuse = lambda tokens, request, start, end: tokens[start:end]
+    mgr._augment_tokens_for_block_reuse = lambda tokens, request, start, end: list(
+        tokens[start:end]
+    )
     mgr._mark_context_position_as_history = MagicMock()
     mgr.conversation_manager = MagicMock()
     mgr.conversation_manager.save_drop_plan.side_effect = lambda request, kv_cache: events.append(
         "save"
     )
 
-    request = SimpleNamespace(
-        py_request_id=7,
-        is_dummy_request=False,
-        context_current_position=128,
-        context_remaining_length=0,
-        expect_snapshot_points=[128],
-        prompt_len=128,
-        is_last_context_chunk=True,
-        get_tokens_view=lambda beam_idx: list(range(128)),
-    )
+    request = _make_v2_prompt_request(7, list(range(128)))
+    request.state = LlmRequestState.CONTEXT_INIT
+    request.context_current_position = 128
+    request.context_chunk_size = 0
+    request.expect_snapshot_points = [128]
     kv_cache = SimpleNamespace(
         is_active=True,
         num_committed_tokens=0,
@@ -5459,11 +6057,23 @@ def test_v2_hybrid_intermediate_states_size_by_tokens_per_gen_step():
 
 
 @skip_no_cuda
-@pytest.mark.parametrize("max_tokens,byte_limit", [(512, 0), (None, 16 << 20), (512, 16 << 20)])
-def test_v2_kda_replay_policy_allocates_logical_slot_caches(max_tokens, byte_limit):
+@pytest.mark.parametrize(
+    "max_tokens,byte_limit,stochastic_rounding,expected_quota",
+    [
+        (512, 0, False, None),
+        (None, 16 << 20, False, None),
+        (512, 16 << 20, False, None),
+        # Non-multiple of the 2 MiB native granularity forces initial rounding over budget.
+        (None, 25 << 20, True, 24 << 20),
+    ],
+)
+def test_v2_kda_replay_policy_allocates_logical_slot_caches(
+    max_tokens, byte_limit, stochastic_rounding, expected_quota
+):
     spec_config = MTPDecodingConfig(max_draft_len=2)
     policy = KDAReplayState(
         num_speculative_tokens=2,
+        stochastic_rounding=stochastic_rounding,
     )
     mgr = _build_v2_hybrid_with_mamba_layer(
         max_batch_size=4,
@@ -5484,9 +6094,15 @@ def test_v2_kda_replay_policy_allocates_logical_slot_caches(max_tokens, byte_lim
         assert not hasattr(mgr, "get_replay_state_update_metadata")
 
         native_bytes = mgr.impl.get_quota(GPU_LEVEL)
-        assert mgr._get_external_cache_bytes(mgr.impl) == 0
+        external_bytes = mgr._get_external_cache_bytes(mgr.impl)
+        if stochastic_rounding:
+            assert external_bytes > 0
+        else:
+            assert external_bytes == 0
         if byte_limit:
-            assert native_bytes <= byte_limit
+            assert native_bytes + external_bytes <= byte_limit
+        if expected_quota is not None:
+            assert native_bytes == expected_quota
         assert mgr.kv_cache_manager_py_config.cache_tiers[0].quota <= native_bytes
 
         layer_cache = mgr.mamba_layer_cache(0)
@@ -5617,6 +6233,8 @@ def _v2_kda_draft_record_manager(kda_draft_records, enable_block_reuse):
     """A V2 hybrid manager stub for _build_cache_config: one KDA layer with the replay caches and one attention
     layer."""
     mgr = object.__new__(KimiK3HybridCacheManager)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     mgr.layer_specs = None
     mgr._generation_kv_capacity_headroom = 1
     mgr._has_cp_helix = False
@@ -5858,25 +6476,28 @@ def test_mamba_cache_manager_delegates_kda_replay_capability() -> None:
     assert mgr.use_kda_replay_update
 
 
+@skip_no_cuda
 def test_v2_kda_replay_policy_records_acceptance_and_skips_dummy_rows():
     mgr = object.__new__(KimiK3HybridCacheManager)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     mgr.local_num_mamba_layers = 1
     policy = KDAReplayState(
         num_speculative_tokens=2,
     )
-    policy.prev_num_accepted_tokens = torch.tensor([7, 8, 9], dtype=torch.int32)
-    policy.intermediate_indices = torch.arange(3, dtype=torch.int32)
-    mgr._dummy_request_mask_buffer = DeviceCopyBuffer(torch.tensor([False, False, True]))
+    policy.prev_num_accepted_tokens = torch.tensor([7, 8, 9], dtype=torch.int32, device="cuda")
+    policy.intermediate_indices = torch.arange(3, dtype=torch.int32, device="cuda")
+    mgr._dummy_request_mask_buffer = DeviceCopyBuffer(
+        torch.tensor([False, False, True], device="cuda")
+    )
     mgr._kda_replay = policy
     mgr._speculative_state = policy
 
-    mgr._generation_state_indices = torch.arange(64, dtype=torch.int32)
-    if not hasattr(mgr, "_dummy_request_mask"):
-        mgr._dummy_request_mask_buffer = DeviceCopyBuffer(torch.zeros(64, dtype=torch.bool))
+    mgr._generation_state_indices = torch.arange(64, dtype=torch.int32, device="cuda")
     mgr.update_mamba_states(
         SimpleNamespace(num_seqs=3, num_contexts=1),
-        torch.tensor([1, 3, 2], dtype=torch.int32),
-        state_indices=torch.tensor([0, 1, 2], dtype=torch.int32),
+        torch.tensor([1, 3, 2], dtype=torch.int32, device="cuda"),
+        state_indices=torch.tensor([0, 1, 2], dtype=torch.int32, device="cuda"),
     )
 
     assert policy.prev_num_accepted_tokens.tolist() == [7, 2, 9]
@@ -5891,6 +6512,8 @@ def test_legacy_mamba_cache_manager_delegates_kda_replay_capability() -> None:
 
 def test_v2_kda_replay_policy_resets_context_slots():
     mgr = object.__new__(KimiK3HybridCacheManager)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     policy = KDAReplayState(
         num_speculative_tokens=2,
     )
@@ -5906,8 +6529,11 @@ def test_v2_kda_replay_policy_resets_context_slots():
     assert policy.prev_num_accepted_tokens.tolist() == [5, 6, 0]
 
 
+@skip_no_cuda
 def test_v2_kda_replay_host_drafter_records_active_requests(monkeypatch):
     mgr = object.__new__(KimiK3HybridCacheManager)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     mgr.local_num_mamba_layers = 1
     mgr.spec_config = SimpleNamespace(decoding_type="NGram")
     mgr._request_id_to_state_index = {101: 1, 303: 2}
@@ -5915,12 +6541,28 @@ def test_v2_kda_replay_host_drafter_records_active_requests(monkeypatch):
     policy = KDAReplayState(
         num_speculative_tokens=2,
     )
-    policy.prev_num_accepted_tokens = torch.tensor([7, 8, 9], dtype=torch.int32)
+    policy.prev_num_accepted_tokens = torch.tensor([7, 8, 9], dtype=torch.int32, device="cuda")
     mgr._kda_replay = policy
     mgr._speculative_state = policy
     policy.acceptance_pending = {101, 202, 404}
     base_update = MagicMock()
-    monkeypatch.setattr(KVCacheManagerV2, "update_resources", base_update)
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2.update_resources"
+    )
+    def update_resources(
+        self: KVCacheManagerV2,
+        scheduled_batch: ScheduledRequests,
+        attn_metadata: "AttentionMetadata | None" = None,
+        kv_cache_dtype_byte_size: float | None = None,
+    ) -> None:
+        base_update(scheduled_batch, attn_metadata, kv_cache_dtype_byte_size)
+
+    monkeypatch.setattr(
+        KVCacheManagerV2,
+        "update_resources",
+        update_resources,
+    )
     active = SimpleNamespace(
         py_request_id=101,
         py_draft_tokens=[11, 12],
@@ -6028,6 +6670,7 @@ def _kda_replay_slot(mgr, slot):
         (KimiK3HybridCacheManager, False),
         (KimiK3HybridCacheManager, True),
         (Glm5NextCacheManager, False),
+        (Glm5NextCacheManager, True),
     ],
 )
 def test_v2_kda_replay_suspend_leaves_the_replay_state_to_the_request(manager_cls, draft_records):
@@ -6060,6 +6703,12 @@ def test_v2_kda_replay_refuses_a_suspend_before_the_host_drafter_acceptance(
     its update_resources raises. Once update_resources has recorded it, or the batch is reverted without running, the
     request suspends."""
     mgr = _v2_kda_replay_stub(manager_cls=manager_cls)
+    if recorded_by == "update_resources":
+        # update_resources records the acceptance with the CUDA kernel.
+        if not torch.cuda.is_available():
+            pytest.skip("the acceptance record needs CUDA")
+        replay = mgr._kda_replay
+        replay.prev_num_accepted_tokens = replay.prev_num_accepted_tokens.cuda()
     mgr.spec_config = SimpleNamespace(decoding_type="NGram")
     for method in ("prepare_resources", "update_resources", "revert_allocate_generation"):
         monkeypatch.setattr(KVCacheManagerV2, method, MagicMock())
@@ -6092,7 +6741,18 @@ def test_v2_kda_replay_disagg_generation_request_suspends_its_transferred_state(
     it resumes, in the slot it resumes in; a transfer completion while it is suspended seeds nothing. A seeded request
     keeps its replay state across the suspend, and the resume seeds nothing."""
     mgr = _v2_kda_replay_stub(manager_cls=manager_cls)
-    monkeypatch.setattr(KVCacheManagerV2, "prepare_resources", MagicMock())
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2.prepare_resources"
+    )
+    def prepare_resources(self: KVCacheManagerV2, scheduled_batch: ScheduledRequests) -> None:
+        pass
+
+    monkeypatch.setattr(
+        KVCacheManagerV2,
+        "prepare_resources",
+        prepare_resources,
+    )
     request = SimpleNamespace(py_request_id=1, is_dummy=False, is_disagg_generation_init_state=True)
     mgr.kv_cache_map[1] = _SlotCache(0)
     _write_kda_replay_slot(mgr, 0, accepted=0, value=5.0)
@@ -6382,8 +7042,9 @@ def test_v2_kda_replay_suspend_resume_matches_an_unsuspended_run(slot_taken):
         (KimiK3HybridCacheManager, {}),
         (KimiK3HybridCacheManager, {"kda_draft_records": True}),
         (Glm5NextCacheManager, {}),
+        (Glm5NextCacheManager, {"kda_draft_records": True}),
     ],
-    ids=["kimi_k3", "kimi_k3_draft_records", "glm5_next"],
+    ids=["kimi_k3", "kimi_k3_draft_records", "glm5_next", "glm5_next_draft_records"],
 )
 def test_v2_kda_replay_state_follows_a_suspended_request(monkeypatch, manager_cls, kwargs):
     """While a request is suspended, another cache takes its SSM slot and the runtime moves its SSM page to the host
@@ -6484,6 +7145,8 @@ def test_v2_mamba2_replay_history_uses_private_kvcm_buffers():
         assert replay_group is not None
         assert replay_group != mgr.ssm_layer_group_id
         assert isinstance(mgr._speculative_state, ReplayHistory)
+        assert isinstance(mgr._replay_region, Mamba2ReplayRegion)
+        assert mgr._replay_region.group_id == replay_group
         # One slot per living cache: 2 * max_batch_size with overlap + 1 CUDA-graph padding dummy.
         assert mgr._index_mapper_capacity == 2 * 2 + 1
         fixed_slots = math.ceil(
@@ -6503,7 +7166,7 @@ def test_v2_mamba2_replay_history_uses_private_kvcm_buffers():
         # PNAT and the active buffer share one 16-byte row per slot.
         assert layer_cache.prev_num_accepted_tokens.stride(0) == 4
         assert layer_cache.cache_buf_idx.stride(0) == 4
-        assert set(mgr._replay_layouts[0]) <= mgr.get_disagg_ignored_roles()
+        assert set(mgr._replay_region.layouts[0]) <= mgr.get_disagg_ignored_roles()
         page_table = build_page_table_from_manager(mgr)
         assert not page_table.layer_groups[replay_group].pool_views
         # The history is the replay-state region on the recurrent layers: never handed off, its own layer group, and
@@ -6517,9 +7180,9 @@ def test_v2_mamba2_replay_history_uses_private_kvcm_buffers():
         ]
         assert layout.owner(0, MambaRole.SSM_STATE) is None
         assert layout.owner(0, MambaRole.CONV_STATE) is None
-        assert layout.roles(REPLAY_STATE_REGION, 0) == tuple(mgr._replay_layouts[0])
+        assert layout.roles(REPLAY_STATE_REGION, 0) == tuple(mgr._replay_region.layouts[0])
         assert mgr.get_region_group_ids(REPLAY_STATE_REGION) == (replay_group,)
-        assert replay.bytes_per_slot() == _replay_layout_bytes(mgr._replay_layouts)
+        assert replay.bytes_per_slot() == _replay_layout_bytes(mgr._replay_region.layouts)
         assert mgr._fixed_region_quota() == fixed_slots * replay.bytes_per_slot()
         assert mgr._mamba_state_bytes_per_slot() == 2 * (mgr.ssm_bytes + mgr.conv_bytes)
         # The PRIVATE group is still listed as SSM storage, but not as recurrent cache.
@@ -6578,21 +7241,26 @@ class _ReplaySlotOverride:
 
 
 @skip_no_cuda
-def test_v2_steady_state_index_upload_tracks_private_replay_slots():
-    """A decode batch whose requests, SSM slots and dummy flags match the last upload keeps it only while their PRIVATE
-    replay slots match too: a replay page that moved without the SSM page is uploaded."""
-    mgr = _build_v2_mamba2_replay_manager()
+@pytest.mark.parametrize("family", ["mamba2", "gdn"])
+def test_v2_steady_state_index_upload_tracks_private_replay_slots(family):
+    """A decode batch whose requests, SSM slots and dummy flags match the last upload keeps the manager's state-index
+    upload, and the replay provider's own upload only while their PRIVATE replay slots match too: a replay page that
+    moved without the SSM page is uploaded."""
+    if family == "mamba2":
+        mgr, max_draft_len = _build_v2_mamba2_replay_manager(), 2
+    else:
+        mgr, max_draft_len = _build_v2_gdn_replay_manager(), 3
     mgr._skips_steady_state_index_upload = True
     try:
         (request,) = mgr.add_dummy_requests(
-            [1], token_nums=[8], is_gen=True, max_num_draft_tokens=2
+            [1], token_nums=[8], is_gen=True, max_num_draft_tokens=max_draft_len
         )
         state_slot = mgr.get_state_indices([1], [False])[0]
         replay_slot = mgr.get_replay_state_indices([1])[0]
         # A steady batch keeps the last upload.
-        mgr._host_replay_indices[0] = -7
+        mgr._replay_region._host_indices[0] = -7
         mgr._setup_state_indices([request])
-        assert mgr._host_replay_indices[0].item() == -7
+        assert mgr._replay_region._host_indices[0].item() == -7
 
         num_replay_slots = mgr._speculative_state.prev_num_accepted_tokens.shape[0]
         moved = (replay_slot + 1) % num_replay_slots
@@ -6604,33 +7272,28 @@ def test_v2_steady_state_index_upload_tracks_private_replay_slots():
             mgr.kv_cache_map[1] = kv_cache
         assert mgr.get_state_indices([1], [False]) == [state_slot]
         assert mgr.get_replay_state_indices([1]) == [moved]
-        assert mgr._host_replay_indices[0].item() == moved
+        assert mgr._replay_region._host_indices[0].item() == moved
         assert mgr.cuda_replay_state_indices[0].item() == moved
     finally:
         mgr.shutdown()
 
 
 @skip_no_cuda
-def test_v2_replay_buffers_can_share_the_recurrent_state_slot():
-    """A replay state whose kernels address its buffers by the recurrent-state slot has them declared as buffers of
-    the recurrent layer's config: they join the recurrent-state group and slot, use the state index, count in every
-    state slot, and take no fixed replay pool."""
-
-    class CoupledReplayHistory(ReplayHistory):
-        replay_shares_state_slot = True
-
-    class CoupledReplayManager(NemotronHybridCacheManager):
-        def _initialize_spec_state(self):
-            state = CoupledReplayHistory(self.spec_config.tokens_per_gen_step)
-            state.validate(self._state_layout)
-            return state
-
-    mgr = _build_v2_mamba2_replay_manager(model_manager_cls=CoupledReplayManager)
+@pytest.mark.parametrize("manager_cls", [Qwen35HybridCacheManager, Qwen4ExpHybridCacheManager])
+def test_v2_replay_buffers_can_share_the_recurrent_state_slot(monkeypatch, manager_cls):
+    """A GDN replay state whose kernels address its buffers by the recurrent-state slot has them declared by
+    GDNReplayRegion as buffers of the recurrent layer's config: they join the recurrent-state group and slot, use the
+    state index, count in every state slot, and take no fixed replay pool. The Triton history stands in for the
+    FlashInfer rings, so this runs without FlashInfer."""
+    monkeypatch.setattr(GDNReplayState, "replay_shares_state_slot", True)
+    mgr = _build_v2_gdn_replay_manager(manager_cls)
     try:
+        assert mgr._replay_region is not None and mgr._replay_region.region is None
         assert mgr.replay_layer_group_id is None
         assert not mgr.kv_cache_manager_py_config.regions
         assert mgr._fixed_region_quota() == 0
-        layout = mgr._replay_layouts[0]
+        first = mgr.mamba_pp_layers[0]
+        layout = mgr._replay_region.layouts[first]
         assert REPLAY_STATE_REGION not in mgr.region_layout
         ssm_roles = {buffer.role for buffer in mgr.kv_cache_manager_py_config.layers[0].buffers}
         for role in layout:
@@ -6640,18 +7303,18 @@ def test_v2_replay_buffers_can_share_the_recurrent_state_slot():
         # Each recurrent-state slot holds the replay buffers beside the recurrent state.
         assert mgr._mamba_state_bytes_per_slot() == mgr.local_num_mamba_layers * (
             mgr.ssm_bytes + mgr.conv_bytes
-        ) + _replay_layout_bytes(mgr._replay_layouts)
+        ) + _replay_layout_bytes(mgr._replay_region.layouts)
         state = mgr._speculative_state
         assert state.prev_num_accepted_tokens.shape[0] == mgr.all_ssm_states[0].shape[0]
         assert set(layout) <= mgr.get_disagg_ignored_roles()
         assert mgr.cuda_replay_state_indices is mgr.cuda_state_indices
 
         for slot in range(state.prev_num_accepted_tokens.shape[0]):
-            _fill_replay_slot(mgr, slot, accepted=13, active_buffer=1, value=float("nan"))
-        mgr.add_dummy_requests([5], token_nums=[8], is_gen=True, max_num_draft_tokens=2)
+            _fill_gdn_replay_slot(mgr, slot, accepted=13, active_buffer=1, value=float("nan"))
+        mgr.add_dummy_requests([5], token_nums=[8], is_gen=True, max_num_draft_tokens=3)
         replay_slot = mgr.get_replay_state_indices([5])[0]
         assert replay_slot == mgr.get_state_indices([5], [False])[0]
-        _assert_replay_slot_reset(mgr, replay_slot)
+        _assert_gdn_replay_slot_reset(mgr, replay_slot)
     finally:
         mgr.shutdown()
 
@@ -6714,6 +7377,94 @@ def test_v2_mamba2_replay_region_holds_every_living_cache(max_util_for_resume):
             assert cache.resume(mgr._stream.cuda_stream)
         stats = mgr.impl.get_storage_statistics(GPU_LEVEL)[pools[mgr.replay_layer_group_id]]
         assert stats.total - stats.free == 5
+    finally:
+        mgr.shutdown()
+
+
+@skip_no_cuda
+@pytest.mark.parametrize(
+    "manager_cls",
+    [NemotronHybridCacheManager, Qwen35HybridCacheManager, Qwen4ExpHybridCacheManager],
+)
+def test_v2_replay_estimate_reserves_the_declared_fixed_pool(monkeypatch, manager_cls):
+    """The cost estimate of the Mamba2 and GDN managers reserves exactly the bytes their replay provider's fixed pool
+    takes, and the GPU quota adds those bytes as they are beside the ratio-sized pools, which alone are scaled by
+    1 / max_util_for_resume."""
+    max_util_for_resume = 0.8
+    if manager_cls is NemotronHybridCacheManager:
+        spec_config = MTPDecodingConfig(max_draft_len=2)
+        mgr = _build_v2_mamba2_replay_manager(
+            max_batch_size=2, max_util_for_resume=max_util_for_resume
+        )
+        provider_cls = Mamba2ReplayRegion
+        family_module = "tensorrt_llm._torch.modules.mamba.cache_manager"
+    else:
+        spec_config = MTPDecodingConfig(max_draft_len=3)
+        mgr = _build_v2_gdn_replay_manager(
+            manager_cls, max_batch_size=2, max_util_for_resume=max_util_for_resume
+        )
+        provider_cls = GDNReplayRegion
+        family_module = "tensorrt_llm._torch.modules.fla.cache_manager"
+        monkeypatch.setattr(
+            f"{family_module}._flashinfer_ring_replay_reason",
+            lambda layout, spec_config, replay_enabled: (False, None),
+        )
+    try:
+        provider = mgr._replay_region
+        assert isinstance(provider, provider_cls)
+        region = mgr.region_layout.region(REPLAY_STATE_REGION)
+        fixed_bytes = region.fixed_slot_count * region.bytes_per_slot()
+        assert fixed_bytes > 0
+        assert region.bytes_per_slot() == provider.bytes_per_slot
+        assert mgr._fixed_region_quota() == fixed_bytes
+        assert (
+            provider_cls.estimate_fixed_bytes(
+                provider.bytes_per_slot,
+                mgr.mapping,
+                2,
+                max_util_for_resume,
+                spec_config=spec_config,
+            )
+            == fixed_bytes
+        )
+        # The manager's geometry: two recurrent layers of 4 heads, head_dim 8, d_state 8, one group, fp16 states.
+        params = SimpleNamespace(
+            num_heads=4,
+            head_dim=8,
+            state_size=8,
+            n_groups=1,
+            dtype=torch.float16,
+            mamba_ssm_cache_dtype=torch.float16,
+        )
+        monkeypatch.setattr(
+            f"{family_module}._get_local_mamba_cache_layout",
+            lambda *args, **kwargs: (params, mgr.local_num_mamba_layers, 1),
+        )
+        estimate = manager_cls._estimate_fixed_region_bytes(
+            None,
+            mgr.mapping,
+            max_batch_size=2,
+            kv_cache_config=mgr.kv_cache_config,
+            spec_config=spec_config,
+        )
+        assert estimate == fixed_bytes
+        ratio_sized_quota = mgr._get_quota_from_max_tokens(mgr.kv_cache_config.max_tokens)
+        assert mgr.kv_cache_manager_py_config.cache_tiers[0].quota == (
+            math.ceil(ratio_sized_quota / max_util_for_resume) + fixed_bytes
+        )
+        # A disaggregated context server keeps no replay history.
+        monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+        assert (
+            manager_cls._estimate_fixed_region_bytes(
+                None,
+                mgr.mapping,
+                max_batch_size=2,
+                kv_cache_config=mgr.kv_cache_config,
+                spec_config=spec_config,
+                is_disagg=True,
+            )
+            == 0
+        )
     finally:
         mgr.shutdown()
 
@@ -6812,7 +7563,7 @@ def _mamba2_verify_round(mgr, request_id, layer_weights, round_idx):
     depend only on the round. Returns the outputs."""
     from einops import repeat
 
-    from tensorrt_llm._torch.modules.mamba.mamba2_metadata import (
+    from tensorrt_llm._torch.modules.mamba.replay_metadata import (
         REPLAY_WORK_ITEM_WIDTH,
         _build_replay_work_items_torch,
     )
@@ -7040,6 +7791,8 @@ def test_v2_kda_draft_records_seed_disaggregated_generation_slots():
     """Without the per-draft replay caches, seeding a transferred request's slot sets its conv caches and clears its
     draft count; its drafts' records stay as they are, since with no pending drafts none of them is read."""
     mgr = object.__new__(KimiK3HybridCacheManager)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     mgr._kda_replay = KDAReplayState(2, draft_records=True)
     mgr._speculative_state = mgr._kda_replay
     mgr.local_num_mamba_layers = 2
@@ -7122,6 +7875,8 @@ def test_v2_kda_replay_seeds_bf16_conv_state_from_disagg_transfer():
     """
     torch.manual_seed(0)
     mgr = object.__new__(KimiK3HybridCacheManager)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     mgr.local_num_mamba_layers = 2
     policy = KDAReplayState(num_speculative_tokens=2)
     mgr._kda_replay = policy
@@ -7836,16 +8591,18 @@ def test_cpp_hybrid_zero_local_mamba_layers():
     metadata = Mamba2Metadata(max_batch_size=1, chunk_size=8)
     seq_lens = torch.tensor([8], dtype=torch.int32)
     metadata.prepare(
-        SimpleNamespace(
-            seq_lens=seq_lens,
-            seq_lens_cuda=seq_lens.cuda(),
-            num_contexts=1,
-            num_ctx_tokens=8,
-            kv_cache_manager=mgr,
-            request_ids=[123],
-            kv_cache_params=SimpleNamespace(
-                num_cached_tokens_per_seq=torch.tensor([0], dtype=torch.int32)
-            ),
+        (
+            SimpleNamespace(
+                seq_lens=seq_lens,
+                seq_lens_cuda=seq_lens.cuda(),
+                num_contexts=1,
+                num_ctx_tokens=8,
+                kv_cache_manager=mgr,
+                request_ids=[123],
+                kv_cache_params=SimpleNamespace(
+                    num_cached_tokens_per_seq=torch.tensor([0], dtype=torch.int32)
+                ),
+            )
         )
     )
     assert metadata.state_indices[0].item() == 0
@@ -7878,6 +8635,8 @@ def test_v2_kda_admission_slot_updates_without_sync(device):
     synchronize the stream (the previous step is still queued)."""
     num_slots, num_layers, num_spec, dim, window = 8, 2, 2, 2, 3
     mgr = object.__new__(KimiK3HybridCacheManager)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     policy = KDAReplayState(num_spec)
     mgr._kda_replay = policy
     mgr._speculative_state = policy
@@ -7907,6 +8666,7 @@ def test_v2_kda_admission_slot_updates_without_sync(device):
     policy._conv_section_dims = tuple(mgr.conv_section_dims)
     policy._committed_window = window
 
+    previous_mode = None
     if device == "cuda":
         torch.cuda.synchronize()
         previous_mode = torch.cuda.get_sync_debug_mode()
@@ -7917,7 +8677,7 @@ def test_v2_kda_admission_slot_updates_without_sync(device):
         policy.relocate_slots([1], [6])
         mgr.seed_kda_replay_caches_for_disagg_gen([10, 11])
     finally:
-        if device == "cuda":
+        if previous_mode is not None:
             torch.cuda.set_sync_debug_mode(previous_mode)
 
     # Reset 5, 1 and 3; slot 6 takes slot 1's (reset) count; seeding resets 4 and 2; 7 untouched.
@@ -8598,7 +9358,11 @@ def _kda_cache_budget(monkeypatch, available, model, mapping, **kwargs):
     from tensorrt_llm._torch.modules.kimi_kda import _kda_kernels
 
     monkeypatch.setattr(_kda_kernels, "is_kda_mtp_verify_available", lambda: available)
-    monkeypatch.setattr(_kda_kernels, "kda_mtp_max_num_spec", lambda: 7)
+
+    def _mock_max_num_spec() -> int:
+        return 7
+
+    monkeypatch.setattr(_kda_kernels, "kda_mtp_max_num_spec", _mock_max_num_spec)
     return KimiK3HybridCacheManager.get_cache_size_per_token(model, mapping, **kwargs)
 
 
@@ -8703,6 +9467,8 @@ def test_kda_cache_budget_counts_one_replay_slot_per_living_cache(
 
 def test_v2_kda_replay_seeds_disaggregated_generation_slots():
     mgr = object.__new__(KimiK3HybridCacheManager)
+    mgr.kv_connector_manager = None
+    mgr.is_estimating_kv_cache = False
     mgr._kda_replay = KDAReplayState(2)
     mgr.local_num_mamba_layers = 2
     mgr.conv_state_shape = [6, 4]
@@ -8879,6 +9645,31 @@ def _assert_gdn_replay_slot_reset(mgr, replay_slot):
 
 
 @skip_no_cuda
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (10, 12),
+    reason="Mixed-precision KV requires Blackwell",
+)
+def test_v2_gdn_replay_manager_builds_the_cold_page_window():
+    """With MTP replay each GDN layer keeps its replay history in a layer group of its own, so its
+    buffers sit in two groups. The cold-page first/last-N window of the attention layer still
+    builds, and points its blocks at the group attention runs the layer in."""
+    provider = SimpleNamespace(
+        config=SimpleNamespace(algorithm="quantization_for_cold_page"),
+        mixed_precision_high_window=(1, 33),
+        create_cold_page_codec=lambda cache_config, **kwargs: None,
+    )
+    mgr = _build_v2_gdn_replay_manager(cold_page_codec_provider=provider)
+    try:
+        assert mgr.replay_layer_group_id not in (None, mgr.ssm_layer_group_id)
+        (attention_layer,) = mgr.mixed_precision_high_layers
+        (pool_id,) = mgr.mixed_precision_high_block_deltas
+        assert pool_id == mgr._get_layer_execution_group(attention_layer)
+        assert mgr.mixed_precision_high_block_deltas[pool_id] is not None
+    finally:
+        mgr.shutdown()
+
+
+@skip_no_cuda
 @_GDN_MANAGERS
 def test_v2_gdn_replay_history_uses_private_kvcm_buffers(manager_cls):
     """Triton GDN replay history (old_x, old_B, old_dt) and its bookkeeping are the manager's replay-state region on the
@@ -8889,8 +9680,10 @@ def test_v2_gdn_replay_history_uses_private_kvcm_buffers(manager_cls):
     try:
         state = mgr._speculative_state
         assert isinstance(state, GDNReplayState) and not state.use_flashinfer_ring
+        assert isinstance(mgr._replay_region, GDNReplayRegion)
         replay_group = mgr.replay_layer_group_id
         assert replay_group is not None
+        assert mgr._replay_region.group_id == replay_group
         assert replay_group != mgr.ssm_layer_group_id
         # One slot per living cache: 2 * max_batch_size with overlap + 1 CUDA-graph padding dummy.
         assert mgr._index_mapper_capacity == 2 * 2 + 1
@@ -8906,20 +9699,22 @@ def test_v2_gdn_replay_history_uses_private_kvcm_buffers(manager_cls):
         replay_slots = state.prev_num_accepted_tokens.shape[0]
         assert replay_slots == private_stats.total
         replay = mgr.region_layout.region(REPLAY_STATE_REGION)
-        assert replay.bytes_per_slot() == _replay_layout_bytes(mgr._replay_layouts)
+        assert replay.bytes_per_slot() == _replay_layout_bytes(mgr._replay_region.layouts)
         assert mgr._fixed_region_quota() == fixed_slots * replay.bytes_per_slot()
 
         first, second = mgr.mamba_pp_layers
         history_roles = {DataRole(f"gdn_{name}") for name in _GDN_TRITON_HISTORY}
-        assert set(mgr._replay_layouts[first]) == history_roles | {DataRole("gdn_replay_meta")}
-        assert set(mgr._replay_layouts[second]) == history_roles
+        assert set(mgr._replay_region.layouts[first]) == history_roles | {
+            DataRole("gdn_replay_meta")
+        }
+        assert set(mgr._replay_region.layouts[second]) == history_roles
         assert mgr.get_region_group_ids(REPLAY_STATE_REGION) == (replay_group,)
         for layer_id in mgr.mamba_pp_layers:
             local_layer = LayerId(mgr.layer_offsets[layer_id])
             assert mgr.region_layout.roles(REPLAY_STATE_REGION, local_layer) == tuple(
-                mgr._replay_layouts[layer_id]
+                mgr._replay_region.layouts[layer_id]
             )
-            for role in mgr._replay_layouts[layer_id]:
+            for role in mgr._replay_region.layouts[layer_id]:
                 assert mgr.impl.get_buffer_group_id(local_layer, role) == replay_group
             layer_cache = mgr.mamba_layer_cache(layer_id)
             for name in _GDN_TRITON_HISTORY:
@@ -8931,7 +9726,7 @@ def test_v2_gdn_replay_history_uses_private_kvcm_buffers(manager_cls):
         assert state.cache_buf_idx.stride(0) == 4
         assert mgr.use_gdn_cached_replay_all_layer_commit
         assert not mgr.use_gdn_flashinfer_ring_replay
-        assert set(mgr._replay_layouts[first]) <= mgr.get_disagg_ignored_roles()
+        assert set(mgr._replay_region.layouts[first]) <= mgr.get_disagg_ignored_roles()
         page_table = build_page_table_from_manager(mgr)
         assert not page_table.layer_groups[replay_group].pool_views
 
@@ -8981,8 +9776,9 @@ def test_v2_gdn_private_replay_group_follows_the_layer_groups(manager_cls):
 def test_gdn_replay_cache_estimate_matches_declared_buffers(
     monkeypatch, manager_cls, flashinfer_ring
 ):
-    """The cache estimate counts the Triton history as PRIVATE bytes per living cache and the FlashInfer rings as
-    bytes of every recurrent-state slot, matching what the manager declares."""
+    """The cache estimate counts the Triton history as the fixed pool of PRIVATE replay slots GDNReplayRegion declares,
+    one per living cache with the resume headroom, and the FlashInfer rings as bytes of every recurrent-state slot,
+    matching what the manager declares."""
     from tensorrt_llm._torch.modules.fla import cache_manager as fla_cache_manager
 
     params = SimpleNamespace(
@@ -9024,19 +9820,43 @@ def test_gdn_replay_cache_estimate_matches_declared_buffers(
     declared = sum(
         dtype.itemsize * math.prod(shape)
         for layer_id in layout.mamba_pp_layers
-        for dtype, shape in state.replay_layout(layout, layer_id).values()
+        for dtype, shape in state.replay_layout(
+            (layout),
+            layer_id,
+        ).values()
     )
-    private = manager_cls._estimate_private_replay_bytes_per_slot(
-        None, mapping, spec_config=spec_config
+    kv_cache_config = KvCacheConfig(max_util_for_resume=0.8)
+    max_batch_size = 4
+
+    def fixed_bytes(**kwargs):
+        return manager_cls._estimate_fixed_region_bytes(
+            None, mapping, max_batch_size=max_batch_size, kv_cache_config=kv_cache_config, **kwargs
+        )
+
+    per_slot = fla_cache_manager.estimate_gdn_replay_bytes_per_slot(
+        None, mapping, flashinfer_ring=False, spec_config=spec_config
     )
     coupled = manager_cls._extra_state_bytes_per_rank(None, mapping, spec_config=spec_config)
-    assert (private, coupled) == ((0, declared) if flashinfer_ring else (declared, 0))
+    assert (per_slot, coupled) == ((0, declared) if flashinfer_ring else (declared, 0))
+    # The capacity of the IndexMapper: 2 * max_batch_size with overlap, plus one CUDA-graph padding dummy.
+    num_replay_slots = math.ceil((2 * max_batch_size + 1) / kv_cache_config.max_util_for_resume)
+    assert fixed_bytes(spec_config=spec_config) == (
+        0 if flashinfer_ring else num_replay_slots * declared
+    )
+    assert fixed_bytes(spec_config=spec_config) == GDNReplayRegion.estimate_fixed_bytes(
+        per_slot,
+        mapping,
+        max_batch_size,
+        kv_cache_config.max_util_for_resume,
+        spec_config=spec_config,
+    )
     # Without speculation, and on a disaggregated context server, nothing is declared.
-    assert manager_cls._estimate_private_replay_bytes_per_slot(None, mapping) == 0
+    assert fixed_bytes() == 0
     monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    assert fixed_bytes(spec_config=spec_config, is_disagg=True) == 0
     assert (
-        manager_cls._estimate_private_replay_bytes_per_slot(
-            None, mapping, spec_config=spec_config, is_disagg=True
+        fla_cache_manager.estimate_gdn_replay_bytes_per_slot(
+            None, mapping, flashinfer_ring=False, spec_config=spec_config, is_disagg=True
         )
         == 0
     )
@@ -9199,7 +10019,7 @@ def test_v2_gdn_ring_replay_buffers_share_the_recurrent_state_slot(monkeypatch, 
         assert mgr.cuda_replay_state_indices is mgr.cuda_state_indices
         first = mgr.mamba_pp_layers[0]
         ring_roles = {DataRole(f"gdn_{name}") for name in _GDN_RING_HISTORY}
-        assert set(mgr._replay_layouts[first]) == ring_roles | {DataRole("gdn_replay_meta")}
+        assert set(mgr._replay_region.layouts[first]) == ring_roles | {DataRole("gdn_replay_meta")}
         # The rings are buffers of the recurrent layers' configs, which the manager keeps out of transfers.
         assert REPLAY_STATE_REGION not in mgr.region_layout
         assert ring_roles <= mgr.get_disagg_ignored_roles()
@@ -9209,14 +10029,14 @@ def test_v2_gdn_ring_replay_buffers_share_the_recurrent_state_slot(monkeypatch, 
                 buffer.role
                 for buffer in mgr.kv_cache_manager_py_config.layers[int(local_layer)].buffers
             }
-            for role in mgr._replay_layouts[layer_id]:
+            for role in mgr._replay_region.layouts[layer_id]:
                 assert mgr.region_layout.owner(local_layer, role) is None
                 assert role in ssm_roles
                 assert mgr.impl.get_buffer_group_id(local_layer, role) == mgr.ssm_layer_group_id
         # Each recurrent-state slot holds the replay buffers beside the recurrent state.
         assert mgr._mamba_state_bytes_per_slot() == mgr.local_num_mamba_layers * (
             mgr.ssm_bytes + mgr.conv_bytes
-        ) + _replay_layout_bytes(mgr._replay_layouts)
+        ) + _replay_layout_bytes(mgr._replay_region.layouts)
         num_slots = mgr.all_ssm_states[0].shape[0]
         assert state.cache_base.shape[0] == num_slots
         assert state.cache_base.stride(0) == 4
@@ -9228,7 +10048,7 @@ def test_v2_gdn_ring_replay_buffers_share_the_recurrent_state_slot(monkeypatch, 
         assert layer_cache.u_ring.shape == (num_slots, n_heads, ring_size, head_dim)
         assert layer_cache.g_ring.shape == (num_slots, n_heads, ring_size)
         assert layer_cache.old_x is None
-        assert set(mgr._replay_layouts[first]) <= mgr.get_disagg_ignored_roles()
+        assert set(mgr._replay_region.layouts[first]) <= mgr.get_disagg_ignored_roles()
 
         for slot in range(num_slots):
             _fill_gdn_replay_slot(mgr, slot, accepted=13, active_buffer=1, value=float("nan"))
@@ -9246,7 +10066,9 @@ _skip_no_flashinfer_ring = pytest.mark.skipif(
 )
 
 
-def _v2_gdn_replay_manager_with_large_slots(manager_cls, flashinfer_ring, bf16_states=False):
+def _v2_gdn_replay_manager_with_large_slots(
+    manager_cls, flashinfer_ring, bf16_states=False, gdn_mtp_replay=False
+):
     """A real V2 GDN manager with replay at K = V = 128, 16 value and 4 key heads, on 6 layers. A recurrent-state slot
     (3 MiB with fp32 states for the Triton history, bf16 states for the fused verify kernel, 3 MiB of bf16 states plus
     the rings for FlashInfer) is larger than the 2 MiB allocation grain, so the pool holds a handful of slots, fewer
@@ -9279,6 +10101,7 @@ def _v2_gdn_replay_manager_with_large_slots(manager_cls, flashinfer_ring, bf16_s
         layer_mask=[False] * num_gdn_layers + [True],
         vocab_size=1024,
         use_replay_state_update=True,
+        gdn_mtp_replay=gdn_mtp_replay,
     )
 
 
@@ -9539,6 +10362,308 @@ def test_v2_gdn_replay_suspend_resume_matches_an_unsuspended_run(
     assert torch.equal(states, expected_states)
 
 
+_skip_no_gdn_mtp_replay = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="GDN MTP replay needs SM100/SM103",
+)
+
+
+def _gdn_mtp_replay_rows(mgr, replay_slot):
+    """One replay slot's history length and clones of its per-layer U/K/G history."""
+    state = mgr._speculative_state
+    history = [
+        state._layer_views(name)[layer][replay_slot].clone()
+        for name in ("old_x", "old_B", "old_dt")
+        for layer in range(mgr.local_num_mamba_layers)
+    ]
+    return int(state.prev_num_accepted_tokens[replay_slot]), history
+
+
+def _gdn_mtp_round(mgr, request_id, layer_params, round_idx, accepted):
+    """One verify of the request on every GDN layer through the GDN MTP replay kernel, then the
+    all-layer commit of ``accepted`` tokens. Returns the verify outputs."""
+    from tensorrt_llm._torch.custom_ops.cute_dsl_gdn_mtp_replay import gdn_mtp_replay
+    from tensorrt_llm._torch.modules.mamba.replay_metadata import (
+        REPLAY_WORK_ITEM_WIDTH,
+        snapshot_gdn_mtp_replay_work_items,
+    )
+
+    state = mgr._speculative_state
+    state_slots = torch.tensor(
+        mgr.get_state_indices([request_id], [False]), dtype=torch.int32, device="cuda"
+    )
+    replay_slots = torch.tensor(
+        mgr.get_replay_state_indices([request_id]), dtype=torch.int32, device="cuda"
+    )
+    tokens = state.replay_step_width
+    n_heads, head_dim, _ = mgr.ssm_state_shape
+    is_dummy = torch.zeros(1, dtype=torch.bool, device="cuda")
+    work_items = torch.zeros(1, REPLAY_WORK_ITEM_WIDTH, dtype=torch.int32, device="cuda")
+    snapshot_gdn_mtp_replay_work_items(
+        state_slots, replay_slots, state.prev_num_accepted_tokens, work_items
+    )
+    outputs = []
+    for layer_offset, (conv_weight, A_log, dt_bias) in enumerate(layer_params):
+        layer_cache = mgr.mamba_layer_cache(mgr.mamba_pp_layers[layer_offset])
+        channels = conv_weight.shape[0]
+        generator = torch.Generator(device="cuda").manual_seed(1000 * round_idx + layer_offset)
+        raw_x = torch.randn(1, tokens, channels, generator=generator, device="cuda").bfloat16()
+        ba = torch.randn(tokens, 2 * n_heads, generator=generator, device="cuda").bfloat16()
+        out = torch.empty(1, tokens, n_heads, head_dim, dtype=torch.bfloat16, device="cuda")
+        gdn_mtp_replay(
+            raw_x=raw_x,
+            conv_weight=conv_weight,
+            conv_state=layer_cache.conv,
+            b=ba[:, :n_heads],
+            a=ba[:, n_heads:],
+            checkpoint=layer_cache.temporal,
+            state_indices=state_slots,
+            is_dummy=is_dummy,
+            history_u=layer_cache.old_x,
+            history_k=layer_cache.old_B,
+            history_G=layer_cache.old_dt,
+            history_len=layer_cache.prev_num_accepted_tokens,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            output=out,
+            candidate_x=layer_cache.intermediate_conv_window[:1],
+            replay_indices=replay_slots,
+        )
+        outputs.append(out.clone())
+    state.update(
+        MambaAcceptanceBatch(
+            attention_metadata=SimpleNamespace(
+                mamba_metadata=SimpleNamespace(replay_work_items=work_items, replay_num_decodes=1)
+            ),
+            num_contexts=0,
+            num_generations=1,
+            num_accepted_tokens=torch.tensor([accepted], dtype=torch.int32, device="cuda"),
+            accepted_positions=torch.tensor([accepted - 1], dtype=torch.int32, device="cuda"),
+            source_state_indices=torch.zeros(1, dtype=torch.int32, device="cuda"),
+            destination_state_indices=state_slots,
+            is_dummy_request=is_dummy,
+        ),
+        replay_slots,
+    )
+    return torch.stack(outputs)
+
+
+def _run_gdn_mtp_rounds(manager_cls, accepted_per_round, suspend_after=None, slot_taken=False):
+    """GDN MTP replay rounds of one request on a V2 manager, as _run_gdn_verify_rounds. Returns
+    every round's outputs and the request's final SSM and Conv states."""
+    mgr = _v2_gdn_replay_manager_with_large_slots(
+        manager_cls, flashinfer_ring=False, bf16_states=True, gdn_mtp_replay=True
+    )
+    others = []
+    request = None
+    try:
+        assert isinstance(mgr._speculative_state, GDNMtpReplayState)
+        assert mgr.use_gdn_mtp_replay and not mgr.use_gdn_cached_replay_all_layer_commit
+        (request,) = mgr.add_dummy_requests(
+            [1], token_nums=[8], is_gen=True, max_num_draft_tokens=3
+        )
+        generator = torch.Generator(device="cuda").manual_seed(7)
+        n_heads = mgr.ssm_state_shape[0]
+        channels = mgr.all_conv_states[0].shape[1]
+        layer_params = [
+            (
+                (torch.randn(channels, 4, generator=generator, device="cuda") * 0.3).bfloat16(),
+                torch.log(torch.rand(n_heads, generator=generator, device="cuda") * 7 + 1),
+                torch.rand(n_heads, generator=generator, device="cuda") * 2 - 1,
+            )
+            for _ in mgr.all_ssm_states
+        ]
+        # The states a prefill leaves; the replay history starts empty.
+        slot = mgr.get_state_indices([1], [False])[0]
+        for ssm_states, conv_states in zip(mgr.all_ssm_states, mgr.all_conv_states):
+            ssm_states[slot] = 0.05 * torch.randn(
+                ssm_states.shape[1:], generator=generator, device="cuda"
+            )
+            conv_states[slot] = 0.3 * torch.randn(
+                conv_states.shape[1:], generator=generator, device="cuda"
+            )
+        assert (
+            int(
+                mgr._speculative_state.prev_num_accepted_tokens[
+                    mgr.get_replay_state_indices([1])[0]
+                ]
+            )
+            == 0
+        )
+
+        outputs = []
+        for round_idx, accepted in enumerate(accepted_per_round):
+            outputs.append(_gdn_mtp_round(mgr, 1, layer_params, round_idx, accepted))
+            if round_idx == suspend_after:
+                slot = mgr.get_state_indices([1], [False])[0]
+                history = _gdn_mtp_replay_rows(mgr, mgr.get_replay_state_indices([1])[0])
+                assert history[0] > 0, "suspend with accepted tokens in the history"
+                mgr.suspend_request(request)
+                if slot_taken:
+                    _take_ssm_slot(mgr, slot, others)
+                    for ssm_states, conv_states in zip(mgr.all_ssm_states, mgr.all_conv_states):
+                        ssm_states[slot] = torch.randn(
+                            ssm_states.shape[1:], generator=generator, device="cuda"
+                        )
+                        conv_states[slot] = torch.randn(
+                            conv_states.shape[1:], generator=generator, device="cuda"
+                        )
+                assert mgr.resume_request(request)
+                mgr._setup_state_indices([request], num_contexts=0)
+                if slot_taken:
+                    assert mgr.get_state_indices([1], [False])[0] != slot
+                # The PRIVATE replay page follows the request with its length and history.
+                resumed = _gdn_mtp_replay_rows(mgr, mgr.get_replay_state_indices([1])[0])
+                assert resumed[0] == history[0]
+                assert all(torch.equal(a, b) for a, b in zip(resumed[1], history[1], strict=True))
+        slot = mgr.get_state_indices([1], [False])[0]
+        states = torch.stack([ssm_states[slot] for ssm_states in mgr.all_ssm_states])
+        conv = torch.stack([conv_states[slot] for conv_states in mgr.all_conv_states])
+        torch.cuda.synchronize()
+        return outputs, states, conv
+    finally:
+        for cache in others:
+            cache.close()
+        if request is not None:
+            mgr.free_resources(request)
+        mgr.shutdown()
+
+
+@_skip_no_gdn_mtp_replay
+@pytest.mark.parametrize("slot_taken", [True, False], ids=["slot_taken", "slot_kept"])
+@pytest.mark.parametrize(
+    "manager_cls",
+    [Qwen35HybridCacheManager, Qwen4ExpHybridCacheManager],
+    ids=["qwen3_5", "qwen4_exp"],
+)
+def test_v2_gdn_mtp_replay_suspend_resume_matches_an_unsuspended_run(manager_cls, slot_taken):
+    """GDN MTP replay keeps its single-buffer history in PRIVATE pages with replay slots of their
+    own, read by the replay kernel and the all-layer commit through page-strided views. A request
+    suspended with accepted tokens in that history resumes, with or without losing its SSM slot,
+    and every later verify gives, bit for bit, the outputs and states of a run never suspended.
+    The history crosses the 16-row window, so commits fold it into the checkpoint."""
+    accepted_per_round = [2, 1, 4, 4, 3, 1, 4, 2, 3, 4]
+    expected = _run_gdn_mtp_rounds(manager_cls, accepted_per_round)
+    actual = _run_gdn_mtp_rounds(
+        manager_cls, accepted_per_round, suspend_after=3, slot_taken=slot_taken
+    )
+    for round_idx, (got, want) in enumerate(zip(actual[0], expected[0], strict=True)):
+        assert torch.equal(got, want), f"verify round {round_idx}"
+    assert torch.equal(actual[1], expected[1])
+    assert torch.equal(actual[2], expected[2])
+
+
+@skip_no_cuda
+def test_gdn_mtp_layer_addressing_falls_back_to_indirect_descriptors():
+    """Evenly spaced layer views give the all-layer commit one slot-major view;
+    separately allocated layers give per-layer (base address, slot stride) rows."""
+    from tensorrt_llm._torch.modules.fla.cache_manager import _gdn_mtp_layer_addressing
+
+    shape = (4, 2, 8, 8)
+    pool = torch.zeros(5, 3, *shape[1:], dtype=torch.bfloat16, device="cuda")
+    affine_layers = tuple(pool[:, layer] for layer in range(3))
+    view, descriptors = _gdn_mtp_layer_addressing(affine_layers, shape[1:], "SSM state")
+    assert descriptors is None
+    assert view.shape == (5, 3, *shape[1:])
+    assert view.data_ptr() == pool.data_ptr() and view.stride() == pool.stride()
+
+    # A padded slot stride that differs per layer cannot be stacked.
+    separate_layers = tuple(
+        torch.zeros(5, 2 + layer, 8, 8, dtype=torch.bfloat16, device="cuda")[:, :2]
+        for layer in range(3)
+    )
+    view, descriptors = _gdn_mtp_layer_addressing(separate_layers, shape[1:], "SSM state")
+    assert view is None
+    assert descriptors.dtype == torch.int64 and descriptors.shape == (3, 2)
+    assert descriptors.tolist() == [
+        [layer.data_ptr(), layer.stride(0)] for layer in separate_layers
+    ]
+    with pytest.raises(RuntimeError, match="dense inner dimensions"):
+        _gdn_mtp_layer_addressing((pool[:, 0, :, :, :4],), (2, 8, 4), "SSM state")
+
+
+@skip_no_cuda
+@pytest.mark.parametrize(
+    "ssm_dtype, sm, cute_dsl, head_dim, expected",
+    [
+        (torch.bfloat16, 100, True, 128, GDNMtpReplayState),
+        (torch.float32, 100, True, 128, GDNReplayState),
+        (torch.bfloat16, 90, True, 128, GDNReplayState),
+        (torch.bfloat16, 100, False, 128, GDNReplayState),
+        (torch.bfloat16, 100, True, 64, GDNReplayState),
+    ],
+    ids=["eligible", "fp32_states", "sm90", "no_cute_dsl", "head_dim64"],
+)
+def test_v2_gdn_mtp_replay_is_selected_when_supported(
+    monkeypatch, ssm_dtype, sm, cute_dsl, head_dim, expected
+):
+    """A model whose GDN layers can use GDN MTP replay gets its state when the kernels support
+    the configuration and keeps the cached replay otherwise; the GDN MTP replay history is a
+    PRIVATE region with replay slots of its own, local to the worker."""
+    import tensorrt_llm._torch.cute_dsl_utils as cute_dsl_utils
+    import tensorrt_llm._torch.modules.fla.cache_manager as gdn_cache_manager
+
+    monkeypatch.setattr(gdn_cache_manager, "get_sm_version", lambda: sm)
+    monkeypatch.setattr(cute_dsl_utils, "IS_CUTLASS_DSL_AVAILABLE", cute_dsl)
+    mgr = Qwen35HybridCacheManager(
+        mamba_d_state=head_dim,
+        mamba_d_conv=4,
+        mamba_num_heads=16,
+        mamba_n_groups=4,
+        mamba_head_dim=head_dim,
+        mamba_num_layers=2,
+        mamba_layer_mask=[True, True, False],
+        mamba_cache_dtype=torch.bfloat16,
+        mamba_ssm_cache_dtype=ssm_dtype,
+        kv_cache_config=KvCacheConfig(max_tokens=4096, enable_block_reuse=False),
+        kv_cache_type=CacheTypeCpp.SELF,
+        num_layers=1,
+        num_kv_heads=4,
+        head_dim=64,
+        tokens_per_block=32,
+        max_seq_len=128,
+        max_batch_size=2,
+        mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+        dtype=DataType.HALF,
+        spec_config=MTPDecodingConfig(max_draft_len=3),
+        layer_mask=[False, False, True],
+        vocab_size=1024,
+        use_replay_state_update=True,
+        gdn_mtp_replay=True,
+    )
+    try:
+        state = mgr._speculative_state
+        assert type(state) is expected
+        assert mgr.use_gdn_mtp_replay == (expected is GDNMtpReplayState)
+        if expected is not GDNMtpReplayState:
+            assert not state.use_flashinfer_ring
+            assert mgr.get_replay_state_update_metadata().cache_buf_idx is not None
+            return
+        assert not mgr.use_gdn_cached_replay_all_layer_commit
+        metadata = mgr.get_replay_state_update_metadata()
+        assert metadata.cache_buf_idx is None
+        assert (metadata.replay_step_width, metadata.replay_history_size) == (4, 16)
+        replay_group = mgr.replay_layer_group_id
+        assert replay_group is not None and replay_group != mgr.ssm_layer_group_id
+        layer_cache = mgr.mamba_layer_cache(mgr.mamba_pp_layers[0])
+        replay_slots = layer_cache.old_x.shape[0]
+        assert layer_cache.old_x.shape == (replay_slots, 20, 16, 128)
+        assert layer_cache.old_B.shape == (replay_slots, 20, 4, 128)
+        assert layer_cache.old_dt.shape == (replay_slots, 16, 20)
+        assert layer_cache.old_dt.dtype == torch.float32
+        assert layer_cache.intermediate_conv_window.shape == (2, 4, mgr.all_conv_states[0].shape[1])
+        assert (
+            set(mgr._replay_region.layouts[mgr.mamba_pp_layers[0]])
+            <= mgr.get_disagg_ignored_roles()
+        )
+        # A replay slot a generation request acquires for the first time is empty.
+        state.prev_num_accepted_tokens.fill_(9)
+        mgr.add_dummy_requests([5], token_nums=[8], is_gen=True, max_num_draft_tokens=3)
+        assert int(state.prev_num_accepted_tokens[mgr.get_replay_state_indices([5])[0]]) == 0
+    finally:
+        mgr.shutdown()
+
+
 @_skip_no_flashinfer_ring
 def test_v2_gdn_ring_replay_flashinfer_reads_kvcm_ring_views(monkeypatch):
     """FlashInfer's ring replay takes the manager's rings, which are block-strided views of the recurrent-state slots,
@@ -9740,5 +10865,944 @@ def test_v2_hybrid_mixed_precision_beside_private_mamba2_replay():
         for group, layer_ids in enumerate(mgr._layer_ids_by_group):
             ids.update(zip(layer_ids, _compute_global_layer_ids(mgr, group)))
         assert ids == {0: 0, 1: 2, 2: 4, 3: 5}
+    finally:
+        mgr.shutdown()
+
+
+class _DraftStarted(Exception):
+    """Raised in place of the first step of a worker's draft pass."""
+
+
+class _AttentionOnlyCache(BaseResourceManager):
+    def get_max_resource_count(self) -> int:
+        return 1
+
+    def get_needed_resource_to_completion(self, request: LlmRequest) -> int:
+        return 0
+
+
+class _RecordingCache(_AttentionOnlyCache):
+    """Logs every acceptance it is told about, beside what the test logs itself."""
+
+    def __init__(self, log: list) -> None:
+        self.log = log
+
+    def on_speculative_acceptance(
+        self, acceptance: SpeculativeAcceptance, phase: SpeculativeAcceptancePhase
+    ) -> None:
+        self.log.append((phase, acceptance))
+
+
+def _mtp_eagle_tree_worker() -> MTPEagleDynamicTreeWorker:
+    spec_config = MTPDecodingConfig(
+        max_draft_len=2, use_dynamic_tree=True, dynamic_tree_max_topK=2, max_total_draft_tokens=4
+    )
+    spec_config._max_batch_size = 4
+    worker = MTPEagleDynamicTreeWorker(spec_config)
+    worker._relocate_kv_eagerly = lambda *args: None
+    return worker
+
+
+def _dflash_worker() -> DFlashWorker:
+    worker = DFlashWorker(DFlashDecodingConfig(max_draft_len=2), Mapping())
+    worker._lazy_init_ctx_buffers = lambda *args: None
+    worker._ctx_len = worker._ctx_base_pages = torch.zeros(4, dtype=torch.long, device="cuda")
+    worker._ctx_len_host = worker._ctx_base_host = [0] * 4
+    return worker
+
+
+# How to build each worker, its verification step and the first step of its draft pass.
+_ACCEPTANCE_WORKERS = {
+    "mtp": (
+        lambda: MTPWorker(MTPDecodingConfig(max_draft_len=2, use_mtp_vanilla=True)),
+        "sample_and_accept_draft_tokens",
+        "update_mtp_hidden_states",
+    ),
+    "mtp_eagle": (
+        lambda: MTPEagleWorker(MTPDecodingConfig(max_draft_len=2)),
+        "sample_and_accept_draft_tokens",
+        "_prepare_attn_metadata_for_spec_dec",
+    ),
+    "eagle3": (
+        lambda: Eagle3OneModelWorker(
+            Eagle3DecodingConfig(max_draft_len=2, speculative_model="draft")
+        ),
+        "sample_and_accept_draft_tokens",
+        "_prepare_attn_metadata_for_spec_dec",
+    ),
+    "mtp_eagle_tree": (
+        _mtp_eagle_tree_worker,
+        "sample_and_accept_draft_tokens",
+        "_prepare_attn_metadata_for_spec_dec",
+    ),
+    "dflash": (
+        _dflash_worker,
+        "sample_and_accept_draft_tokens",
+        "_prepare_attn_metadata_for_dflash",
+    ),
+    "sa": (
+        lambda: SAWorker(SADecodingConfig(max_draft_len=2)),
+        "_sample_and_accept_draft_tokens",
+        "_generate_draft_tokens",
+    ),
+}
+_LINEAR_ACCEPTANCE_WORKERS = [kind for kind in _ACCEPTANCE_WORKERS if kind != "mtp_eagle_tree"]
+
+
+def _acceptance_worker(
+    kind: str,
+    num_accepted_tokens: torch.Tensor,
+    at_draft_start: Callable[[], None] | None = None,
+) -> SpecWorkerBase:
+    """A real worker whose verification accepts the given token counts and whose draft pass stops at its first step,
+    after at_draft_start has looked at what the worker did before it."""
+    build, verification, draft_start = _ACCEPTANCE_WORKERS[kind]
+    worker = build()
+    accepted_tokens = torch.zeros(len(num_accepted_tokens), 3, dtype=torch.int32, device="cuda")
+    setattr(worker, verification, lambda *args: (accepted_tokens, num_accepted_tokens))
+
+    def start_draft(*args: object, **kwargs: object) -> None:
+        if at_draft_start is not None:
+            at_draft_start()
+        raise _DraftStarted
+
+    setattr(worker, draft_start, start_draft)
+    return worker
+
+
+def _run_acceptance(
+    worker: SpecWorkerBase,
+    manager: BaseResourceManager | None,
+    num_seqs: int,
+    num_contexts: int,
+    state_slots: list[int] | None = None,
+    runtime_draft_len: int = 2,
+) -> dict[str, torch.Tensor]:
+    """Run the worker's forward on a batch of num_seqs requests, context requests first."""
+    mamba_metadata = None
+    if state_slots is not None:
+        mamba_metadata = SimpleNamespace(
+            state_indices=torch.tensor(state_slots, dtype=torch.int32, device="cuda")
+        )
+    attn_metadata = SimpleNamespace(
+        num_seqs=num_seqs,
+        num_contexts=num_contexts,
+        kv_cache_manager=manager,
+        mamba_metadata=mamba_metadata,
+        _seq_lens_cuda=None,
+        all_rank_num_tokens=None,
+        force_prepare_spec_dec_tree_mask=False,
+    )
+    spec_metadata = SimpleNamespace(
+        runtime_draft_len=runtime_draft_len,
+        spec_resource_manager=None,
+        is_cuda_graph=False,
+        request_ids=None,
+        batch_indices_cuda=None,
+    )
+    logits = torch.zeros(num_seqs, 8, device="cuda")
+    return worker._forward_impl(None, None, None, logits, attn_metadata, spec_metadata, None)
+
+
+_ACCEPTANCE_MANAGERS = pytest.mark.parametrize(
+    "manager_cls",
+    [NemotronHybridCacheManager, Qwen35HybridCacheManager, Qwen4ExpHybridCacheManager],
+)
+
+
+def _build_acceptance_manager(
+    manager_cls: type[MambaHybridCacheManagerV2], num_seqs: int
+) -> MambaHybridCacheManagerV2:
+    """A real V2 hybrid manager with empty state slots and a distinct verification state per request and step."""
+    mgr = _build_v2_hybrid_with_mamba_layer(
+        num_mamba_layers=2,
+        spec_config=MTPDecodingConfig(max_draft_len=4),
+        conv_state_layout="x_b_c" if manager_cls is NemotronHybridCacheManager else "q_k_v",
+        model_manager_cls=manager_cls,
+    )
+    state = mgr._speculative_state
+    for written in (state.intermediate_ssm, state.intermediate_conv):
+        written.copy_(torch.randn(written.shape, device="cuda").to(written.dtype))
+    for pool in (*mgr.all_ssm_states, *mgr.all_conv_states):
+        pool.zero_()
+    mgr._refresh_dummy_request_mask([False] * num_seqs)
+    return mgr
+
+
+def _assert_state_slots(
+    mgr: MambaHybridCacheManagerV2, kept: dict[int, tuple[int, int]], empty: Iterable[int]
+) -> None:
+    """kept maps a state slot to the (generation request, step) whose verification state it holds."""
+    state = mgr._speculative_state
+    for pools, written in (
+        (mgr.all_ssm_states, state.intermediate_ssm),
+        (mgr.all_conv_states, state.intermediate_conv),
+    ):
+        for layer, pool in enumerate(pools):
+            for slot, (request, step) in kept.items():
+                assert torch.equal(pool[slot], written[layer, request, step])
+            for slot in empty:
+                assert not pool[slot].any()
+
+
+@skip_no_cuda
+@pytest.mark.parametrize("kind", _LINEAR_ACCEPTANCE_WORKERS)
+@_ACCEPTANCE_MANAGERS
+def test_worker_acceptance_keeps_the_accepted_state_before_drafting(
+    kind: str, manager_cls: type[MambaHybridCacheManagerV2]
+) -> None:
+    """When a worker starts drafting, each generation request's state slot holds the state written for its last accepted
+    token and the context request's slot is as it was."""
+    mgr = _build_acceptance_manager(manager_cls, num_seqs=3)
+    try:
+        # A context request, then generation requests accepting one and two draft tokens.
+        accepted = torch.tensor([1, 2, 3], dtype=torch.int32, device="cuda")
+        worker = _acceptance_worker(
+            kind,
+            accepted,
+            at_draft_start=lambda: _assert_state_slots(
+                mgr, kept={1: (0, 1), 2: (1, 2)}, empty=[0, 3]
+            ),
+        )
+        with pytest.raises(_DraftStarted):
+            _run_acceptance(worker, mgr, num_seqs=3, num_contexts=1, state_slots=[3, 1, 2])
+    finally:
+        mgr.shutdown()
+
+
+@skip_no_cuda
+@_ACCEPTANCE_MANAGERS
+def test_dynamic_tree_acceptance_keeps_the_accepted_leaf_state(
+    manager_cls: type[MambaHybridCacheManagerV2],
+) -> None:
+    """A dynamic-tree step keeps the state at the deepest accepted tree node, not at the count."""
+    mgr = _build_acceptance_manager(manager_cls, num_seqs=3)
+    try:
+        # The first generation request accepts tree nodes 1 and 3, the second only the golden token.
+        accepted = torch.tensor([1, 3, 1], dtype=torch.int32, device="cuda")
+        worker = _acceptance_worker(
+            "mtp_eagle_tree",
+            accepted,
+            at_draft_start=lambda: _assert_state_slots(
+                mgr, kept={1: (0, 4), 2: (1, 0)}, empty=[0, 3]
+            ),
+        )
+        worker._accepted_draft_indices_tensor[1] = torch.tensor([1, 3], dtype=torch.int32)
+        with pytest.raises(_DraftStarted):
+            _run_acceptance(worker, mgr, num_seqs=3, num_contexts=1, state_slots=[3, 1, 2])
+    finally:
+        mgr.shutdown()
+
+
+@skip_no_cuda
+@pytest.mark.parametrize("kind", list(_ACCEPTANCE_WORKERS))
+def test_context_only_acceptance_keeps_the_state_slots(kind: str) -> None:
+    """A batch of context requests has no state to keep. Before drafting only MTPWorker raises anything, its auxiliary
+    phase, and the state slots stay empty."""
+    mgr = _build_acceptance_manager(NemotronHybridCacheManager, num_seqs=2)
+    try:
+        mgr.on_speculative_acceptance = raised = MagicMock(wraps=mgr.on_speculative_acceptance)
+        before_drafting = []
+        worker = _acceptance_worker(
+            kind,
+            torch.ones(2, dtype=torch.int32, device="cuda"),
+            at_draft_start=lambda: before_drafting.extend(
+                call.args[1] for call in raised.call_args_list
+            ),
+        )
+        with pytest.raises(_DraftStarted):
+            _run_acceptance(worker, mgr, num_seqs=2, num_contexts=2, state_slots=[3, 1])
+        assert before_drafting == (
+            [SpeculativeAcceptancePhase.AUXILIARY_STATE] if kind == "mtp" else []
+        )
+        _assert_state_slots(mgr, kept={}, empty=range(4))
+    finally:
+        mgr.shutdown()
+
+
+@skip_no_cuda
+@pytest.mark.parametrize("kind", _LINEAR_ACCEPTANCE_WORKERS)
+def test_step_without_drafting_keeps_the_state_slots(kind: str) -> None:
+    """A step whose draft length is zero samples one target token per request, drafts nothing, raises no acceptance
+    and leaves the state slots as they were."""
+    mgr = _build_acceptance_manager(NemotronHybridCacheManager, num_seqs=2)
+    try:
+        mgr.on_speculative_acceptance = raised = MagicMock(wraps=mgr.on_speculative_acceptance)
+        worker = _acceptance_worker(kind, torch.tensor([2, 3], dtype=torch.int32, device="cuda"))
+        target_tokens = torch.tensor([5, 7], dtype=torch.int32, device="cuda")
+        worker._sample_tokens_for_batch = lambda *args: target_tokens
+        result = _run_acceptance(
+            worker, mgr, num_seqs=2, num_contexts=0, state_slots=[3, 1], runtime_draft_len=0
+        )
+        assert result["new_tokens"].tolist() == [[5], [7]]
+        assert result["next_draft_tokens"].shape == (2, 0)
+        raised.assert_not_called()
+        _assert_state_slots(mgr, kept={}, empty=range(4))
+    finally:
+        mgr.shutdown()
+
+
+@skip_no_cuda
+@pytest.mark.parametrize("kind", list(_ACCEPTANCE_WORKERS))
+@pytest.mark.parametrize("manager", [None, _AttentionOnlyCache()], ids=["no_cache", "attention"])
+def test_acceptance_without_recurrent_state_goes_on_to_draft(
+    kind: str, manager: BaseResourceManager | None
+) -> None:
+    worker = _acceptance_worker(kind, torch.tensor([1, 2, 3], dtype=torch.int32, device="cuda"))
+    # Only the dynamic-tree worker resolves leaf positions, and only for a cache that keeps recurrent state.
+    worker._accepted_leaf_intermediate_positions = resolve_leaf = MagicMock()
+    with pytest.raises(_DraftStarted):
+        _run_acceptance(worker, manager, num_seqs=3, num_contexts=1)
+    resolve_leaf.assert_not_called()
+
+
+@skip_no_cuda
+@pytest.mark.parametrize(
+    "kind, phases",
+    [
+        (
+            "mtp",
+            [SpeculativeAcceptancePhase.BASE_STATE, SpeculativeAcceptancePhase.AUXILIARY_STATE],
+        ),
+        ("mtp_eagle", [SpeculativeAcceptancePhase.BASE_STATE]),
+        ("eagle3", [SpeculativeAcceptancePhase.BASE_STATE]),
+        ("mtp_eagle_tree", [SpeculativeAcceptancePhase.BASE_STATE]),
+        ("dflash", [SpeculativeAcceptancePhase.BASE_STATE]),
+        ("sa", [SpeculativeAcceptancePhase.BASE_STATE]),
+    ],
+)
+def test_worker_reports_the_acceptance_to_the_cache_before_drafting(
+    kind: str, phases: list[SpeculativeAcceptancePhase]
+) -> None:
+    """Before it drafts, a worker tells the cache the accepted counts of the whole batch and how the batch splits into
+    context and generation requests. Only MTPWorker has the auxiliary state committed that early."""
+    log, reported = [], []
+    accepted = torch.tensor([1, 2, 3], dtype=torch.int32, device="cuda")
+    worker = _acceptance_worker(kind, accepted, at_draft_start=lambda: reported.extend(log))
+    with pytest.raises(_DraftStarted):
+        _run_acceptance(worker, _RecordingCache(log), num_seqs=3, num_contexts=1)
+    assert [phase for phase, _ in reported] == phases
+    for _, acceptance in reported:
+        assert acceptance.num_accepted_tokens is accepted
+        assert (acceptance.num_contexts, acceptance.num_gens) == (1, 2)
+
+
+class _LoggedEvent(torch.cuda.Event):
+    """A CUDA event that logs when it is recorded and when a stream is made to wait for it."""
+
+    log: list
+
+    def record(self, stream: torch.cuda.Stream | None = None) -> None:
+        self.log.append("recorded")
+        super().record(stream)
+
+    def wait(self, stream: torch.cuda.Stream | None = None) -> None:
+        self.log.append("joined")
+        super().wait(stream)
+
+
+@skip_no_cuda
+def test_mtp_eagle_commits_the_base_state_on_its_stream_and_joins_it_before_the_auxiliary_state() -> (
+    None
+):
+    """In a multi-stream step, a worker with a commit stream has the base state committed on that stream, beside its
+    draft pass. The step waits for that commit before the auxiliary state and ends with the accepted state kept."""
+    mgr = _build_acceptance_manager(Qwen35HybridCacheManager, num_seqs=2)
+    try:
+        log = []
+        worker = _acceptance_worker(
+            "mtp_eagle", torch.tensor([2, 3], dtype=torch.int32, device="cuda")
+        )
+        worker._promotion_stream = torch.cuda.Stream()
+        worker._promotion_done = _LoggedEvent()
+        worker._promotion_done.log = log
+        commit = mgr.on_speculative_acceptance
+
+        def logged_commit(
+            acceptance: SpeculativeAcceptance, phase: SpeculativeAcceptancePhase
+        ) -> None:
+            log.append((phase, torch.cuda.current_stream() == worker._promotion_stream))
+            commit(acceptance, phase)
+
+        mgr.on_speculative_acceptance = logged_commit
+        # The draft pass over the target's own KV cache is one call, so the step runs to its end.
+        worker._uses_external_shared_target_kv = True
+        worker._forward_external_shared_target_kv_draft_loop = lambda **kwargs: log.append("draft")
+        worker._prepare_next_new_tokens = lambda *args: None
+        with with_multi_stream(True):
+            _run_acceptance(worker, mgr, num_seqs=2, num_contexts=0, state_slots=[3, 1])
+
+        assert log == [
+            (SpeculativeAcceptancePhase.BASE_STATE, True),
+            "recorded",
+            "draft",
+            "joined",
+            (SpeculativeAcceptancePhase.AUXILIARY_STATE, False),
+        ]
+        _assert_state_slots(mgr, kept={3: (0, 1), 1: (1, 2)}, empty=[0, 2])
+    finally:
+        mgr.shutdown()
+
+
+def _log_handler_commit(log: list) -> SimpleNamespace:
+    """A handler as models register on a worker, logging the commit it is asked for."""
+    return SimpleNamespace(commit_speculative_states=lambda *args: log.append(("handler", args)))
+
+
+@skip_no_cuda
+def test_mtp_commits_registered_handlers_then_the_cache_before_drafting() -> None:
+    log, committed = [], []
+    accepted = torch.tensor([2, 3], dtype=torch.int32, device="cuda")
+    worker = _acceptance_worker("mtp", accepted, at_draft_start=lambda: committed.extend(log))
+    worker.register_auxiliary_state_handler(_log_handler_commit(log))
+    with pytest.raises(_DraftStarted):
+        _run_acceptance(
+            worker, _RecordingCache(log), num_seqs=2, num_contexts=0, state_slots=[3, 1]
+        )
+    assert [entry[0] for entry in committed] == [
+        SpeculativeAcceptancePhase.BASE_STATE,
+        "handler",
+        SpeculativeAcceptancePhase.AUXILIARY_STATE,
+    ]
+    handler_accepted, handler_slots, handler_num_contexts = committed[1][1]
+    assert handler_accepted is accepted
+    assert handler_slots.tolist() == [3, 1] and handler_num_contexts == 0
+
+
+@skip_no_cuda
+def test_mtp_eagle_commits_registered_handlers_then_the_cache_after_drafting() -> None:
+    log = []
+    accepted = torch.tensor([2, 3], dtype=torch.int32, device="cuda")
+    worker = _acceptance_worker("mtp_eagle", accepted)
+    worker.register_auxiliary_state_handler(_log_handler_commit(log))
+    # The draft pass over the target's own KV cache is one call, so the step runs to its end.
+    worker._uses_external_shared_target_kv = True
+    worker._forward_external_shared_target_kv_draft_loop = lambda **kwargs: log.append(("draft",))
+    worker._prepare_next_new_tokens = lambda *args: None
+    _run_acceptance(worker, _RecordingCache(log), num_seqs=2, num_contexts=0, state_slots=[3, 1])
+    assert [entry[0] for entry in log] == [
+        SpeculativeAcceptancePhase.BASE_STATE,
+        "draft",
+        "handler",
+        SpeculativeAcceptancePhase.AUXILIARY_STATE,
+    ]
+
+
+def _separate_draft_cache_metadata(
+    target: BaseResourceManager, num_seqs: int, num_contexts: int
+) -> Mock:
+    """A TRTLLM metadata stand-in over the target manager that keeps the real bookkeeping of the draft-manager swap."""
+    metadata = Mock(spec=TrtllmAttentionMetadata)
+    metadata.kv_cache_manager = target
+    metadata.num_seqs, metadata.num_contexts = num_seqs, num_contexts
+    metadata._seq_lens_cuda = metadata.all_rank_num_tokens = None
+    metadata.enable_flash_mla = metadata.locality_domain_enabled = False
+    metadata.spec_decoding_packed_mask = metadata.spec_decoding_position_offsets = None
+    metadata.spec_decoding_generation_lengths = None
+    metadata.draft_kv_cache_block_offsets = torch.zeros(1, dtype=torch.int32)
+    metadata.prepare_for_draft_forward.return_value = None
+    metadata.draft_replay_swapped_attrs = {}
+    for helper in ("record_draft_swap", "swap_for_draft", "restore_draft_swaps"):
+        setattr(metadata, helper, partial(getattr(TrtllmAttentionMetadata, helper), metadata))
+    return metadata
+
+
+@skip_no_cuda
+def test_mtp_eagle_raises_both_phases_on_the_target_beside_a_separate_draft_cache() -> None:
+    """With a separate draft KV cache the draft pass runs with the draft manager swapped into the metadata. Both phases
+    reach the target manager, with the batch split of the target forward; the draft manager is told nothing."""
+    target_log, draft_log = [], []
+    target, draft = _RecordingCache(target_log), _RecordingCache(draft_log)
+    draft.host_kv_cache_block_offsets = torch.zeros(1, dtype=torch.int32)
+    accepted = torch.tensor([4, 2, 3], dtype=torch.int32, device="cuda")
+    accepted_tokens = torch.zeros(3, 3, dtype=torch.int32, device="cuda")
+    worker = MTPEagleWorker(MTPDecodingConfig(max_draft_len=2), use_separate_draft_kv_cache=True)
+    worker.sample_and_accept_draft_tokens = lambda *args: (accepted_tokens, accepted)
+    worker.prepare_1st_drafter_inputs = lambda **kwargs: {}
+    worker._prepare_next_new_tokens = lambda *args: None
+    during_draft = []
+
+    def draft_loop(
+        inputs: object,
+        attn_metadata: Mock,
+        spec_metadata: SimpleNamespace,
+        draft_model: object,
+        draft_kv_cache_manager: BaseResourceManager,
+        *args: object,
+    ) -> tuple[None, None]:
+        # The worker's draft loop without its draft forwards: the cache swap, and the rewritten batch split.
+        with worker.draft_kv_cache_context(
+            attn_metadata, draft_kv_cache_manager, enable_draft_locality_domain_forkjoin=True
+        ) as draft_metadata:
+            during_draft.append(draft_metadata.kv_cache_manager)
+            draft_metadata.num_contexts = 0
+        return None, None
+
+    worker._forward_draft_loop = draft_loop
+    attn_metadata = _separate_draft_cache_metadata(target, num_seqs=3, num_contexts=1)
+    spec_metadata = SimpleNamespace(
+        runtime_draft_len=2,
+        spec_resource_manager=None,
+        is_cuda_graph=False,
+        request_ids=None,
+        batch_indices_cuda=None,
+    )
+    resource_manager = ResourceManager(
+        {
+            ResourceManagerType.KV_CACHE_MANAGER: target,
+            ResourceManagerType.DRAFT_KV_CACHE_MANAGER: draft,
+        }
+    )
+    worker._forward_impl(
+        None,
+        torch.zeros(1, 3, dtype=torch.int32, device="cuda"),
+        None,
+        torch.zeros(3, 8, device="cuda"),
+        attn_metadata,
+        spec_metadata,
+        None,
+        resource_manager=resource_manager,
+    )
+
+    assert during_draft == [draft] and attn_metadata.kv_cache_manager is target
+    assert not draft_log
+    assert [
+        (phase, acceptance.num_contexts, acceptance.num_gens) for phase, acceptance in target_log
+    ] == [
+        (SpeculativeAcceptancePhase.BASE_STATE, 1, 2),
+        (SpeculativeAcceptancePhase.AUXILIARY_STATE, 1, 2),
+    ]
+
+
+def _build_ple_acceptance_manager(
+    spec_config: MTPDecodingConfig | Eagle3DecodingConfig,
+) -> Qwen4ExpHybridCacheManager:
+    """A real Qwen4-Exp manager of a one-model layout whose first layer keeps PLE state."""
+    return _build_v2_hybrid_with_mamba_layer(
+        num_mamba_layers=2,
+        num_draft_layers=1,
+        spec_config=spec_config,
+        conv_state_layout="q_k_v",
+        model_manager_cls=Qwen4ExpHybridCacheManager,
+        pretrained_config=SimpleNamespace(
+            ple_layer_ids=[1],
+            num_hidden_layers=3,
+            hc_count=1,
+            hidden_size=4,
+            ple_conv_kernel_size=2,
+            ngram_size=3,
+            torch_dtype=torch.float32,
+        ),
+    )
+
+
+def _stage_ple_candidates(mgr: Qwen4ExpHybridCacheManager, slots: list[int]) -> list[torch.Tensor]:
+    """Leave on the manager what the PLE layer's verification leaves: per generation request, the state after each of
+    three proposed tokens, a value of its own for each. Returns the candidates of the two PLE pools."""
+    slots = torch.tensor(slots, device="cuda")
+    record = mgr.ple_speculative_record(0)
+    staged = []
+    for pool, field in zip(mgr.ple_layer_cache(0), ("conv_states", "ngram_contexts")):
+        pool.zero_()
+        values = torch.arange(1, len(slots) * 3 + 1, device="cuda").to(pool.dtype)
+        candidates = values.view(len(slots), 3, *[1] * (pool.dim() - 1))
+        candidates = candidates.expand(-1, -1, *pool.shape[1:]).contiguous()
+        setattr(record, field, (pool, slots, candidates))
+        staged.append(candidates)
+    return staged
+
+
+def _assert_ple_slots(
+    mgr: Qwen4ExpHybridCacheManager,
+    staged: list[torch.Tensor],
+    kept: dict[int, tuple[int, int]],
+    empty: Iterable[int],
+) -> None:
+    """kept maps a state slot to the (generation request, proposed token) whose PLE state it holds."""
+    for pool, candidates in zip(mgr.ple_layer_cache(0), staged):
+        for slot, (request, token) in kept.items():
+            assert torch.equal(pool[slot], candidates[request, token])
+        for slot in empty:
+            assert not pool[slot].any()
+
+
+_PLE_SLOTS = [3, 1]
+
+
+def _ple_layer_verification(
+    mgr: Qwen4ExpHybridCacheManager,
+) -> tuple[Callable[[Qwen4ExpHybridCacheManager], None], torch.Tensor, torch.Tensor]:
+    """A model's PLE layer and the tokens and values it verifies: three tokens for each of two requests.
+
+    Returns the verification forward, which takes the pools and the record from the manager it is given, and the
+    tokens and values.
+    """
+    from tensorrt_llm._torch.models.modeling_qwen4_exp import Qwen4ExpModel
+    from tensorrt_llm._torch.modules.qwen4_exp.ple import PLEMetadata, Qwen4ExpPLE
+
+    conv_pool, context_pool = mgr.ple_layer_cache(0)
+    channels, state_len = conv_pool.shape[1:]
+    ple = object.__new__(Qwen4ExpPLE)
+    torch.nn.Module.__init__(ple)
+    ple.conv_channels, ple.short_conv_state_len = channels, state_len
+    ple.conv_state_shape, ple.ngram_context_len = (channels, state_len), context_pool.shape[1]
+    # A kernel of two taps: the state is one dilation long.
+    ple.short_conv_dilation = state_len
+    ple.conv1d = torch.nn.Conv1d(
+        channels, channels, 2, groups=channels, dilation=state_len, bias=False, device="cuda"
+    )
+    model = object.__new__(Qwen4ExpModel)
+    torch.nn.Module.__init__(model)
+
+    tokens = torch.arange(100, 106, device="cuda")
+    values = torch.randn(6, channels, device="cuda")
+    metadata = PLEMetadata.build(
+        tokens,
+        torch.tensor([3, 3], device="cuda"),
+        torch.tensor(_PLE_SLOTS, device="cuda"),
+        is_decode=False,
+        eos_token_id=0,
+        use_spec_decoding=True,
+        host_seq_lens=[3, 3],
+    )
+
+    def verify(manager: Qwen4ExpHybridCacheManager) -> None:
+        conv_state, ngram_context, record = model._resolve_ple_pools(
+            SimpleNamespace(kv_cache_manager=manager), ple, 0, 2, torch.device("cuda")
+        )
+        with torch.no_grad():
+            ple._short_conv(values, metadata, conv_state, record)
+        combined = torch.cat((ngram_context[metadata.state_indices], metadata.padded_tokens), dim=1)
+        ple._commit_ngram_context(combined, metadata, ngram_context, record)
+
+    return verify, tokens, values
+
+
+def _fill_ple_pools(mgr: Qwen4ExpHybridCacheManager) -> tuple[torch.Tensor, torch.Tensor]:
+    """Give every slot of the two PLE pools a state of its own. Returns a copy of the pools."""
+    conv_pool, context_pool = mgr.ple_layer_cache(0)
+    conv_pool.copy_(torch.randn(conv_pool.shape, device="cuda"))
+    context_pool.copy_(torch.randint(1, 100, context_pool.shape, device="cuda"))
+    return conv_pool.clone(), context_pool.clone()
+
+
+def _assert_ple_prefix_state(
+    mgr: Qwen4ExpHybridCacheManager,
+    initial: tuple[torch.Tensor, torch.Tensor],
+    tokens: torch.Tensor,
+    values: torch.Tensor,
+    accepted: list[int],
+) -> None:
+    """Each request's slot holds the PLE state after the tokens it accepted; the other slots are as they were."""
+    conv_pool, context_pool = mgr.ple_layer_cache(0)
+    initial_conv, initial_context = initial
+    state_len, context_len = conv_pool.shape[2], context_pool.shape[1]
+    for row, (slot, keep) in enumerate(zip(_PLE_SLOTS, accepted)):
+        row_tokens = slice(3 * row, 3 * row + 3)
+        conv_history = torch.cat((initial_conv[slot], values[row_tokens].T), dim=1)
+        torch.testing.assert_close(conv_pool[slot], conv_history[:, keep : keep + state_len])
+        token_history = torch.cat((initial_context[slot], tokens[row_tokens]))
+        assert torch.equal(context_pool[slot], token_history[keep : keep + context_len])
+    for slot in (0, 2):
+        assert torch.equal(conv_pool[slot], initial_conv[slot])
+        assert torch.equal(context_pool[slot], initial_context[slot])
+
+
+@skip_no_cuda
+def test_ple_layer_verification_then_mtp_acceptance_keeps_the_accepted_prefix_state() -> None:
+    """The PLE layer verifies three tokens per request on the pools the model resolves from the manager. When MTPWorker
+    starts drafting, each request's slot holds the PLE state after the tokens it accepted."""
+    mgr = _build_ple_acceptance_manager(MTPDecodingConfig(max_draft_len=2, use_mtp_vanilla=True))
+    try:
+        mgr._refresh_dummy_request_mask([False] * 2)
+        initial = _fill_ple_pools(mgr)
+        verify, tokens, values = _ple_layer_verification(mgr)
+        verify(mgr)
+
+        accepted = [2, 3]
+        worker = _acceptance_worker(
+            "mtp",
+            torch.tensor(accepted, dtype=torch.int32).cuda(),
+            at_draft_start=lambda: _assert_ple_prefix_state(mgr, initial, tokens, values, accepted),
+        )
+        with pytest.raises(_DraftStarted):
+            _run_acceptance(worker, mgr, num_seqs=2, num_contexts=0, state_slots=_PLE_SLOTS)
+    finally:
+        mgr.shutdown()
+
+
+@skip_no_cuda
+def test_acceptance_keeps_the_ple_state_on_a_rebuilt_manager() -> None:
+    """A model outlives a cache manager: one is built to size the memory and dropped. A verification after the rebuild
+    leaves its candidates with the new manager, whose acceptance keeps the accepted prefix state in its pools."""
+    spec_config = MTPDecodingConfig(max_draft_len=2, use_mtp_vanilla=True)
+    first = _build_ple_acceptance_manager(spec_config)
+    try:
+        first._refresh_dummy_request_mask([False] * 2)
+        verify, tokens, values = _ple_layer_verification(first)
+        verify(first)
+    finally:
+        first.shutdown()
+
+    second = _build_ple_acceptance_manager(spec_config)
+    try:
+        second._refresh_dummy_request_mask([False] * 2)
+        initial = _fill_ple_pools(second)
+        verify(second)
+
+        accepted = [3, 1]
+        worker = _acceptance_worker(
+            "mtp",
+            torch.tensor(accepted, dtype=torch.int32).cuda(),
+            at_draft_start=lambda: _assert_ple_prefix_state(
+                second, initial, tokens, values, accepted
+            ),
+        )
+        with pytest.raises(_DraftStarted):
+            _run_acceptance(worker, second, num_seqs=2, num_contexts=0, state_slots=_PLE_SLOTS)
+    finally:
+        second.shutdown()
+
+
+@skip_no_cuda
+def test_verification_and_acceptance_replay_in_a_cuda_graph() -> None:
+    """One CUDA graph captures a verification forward, a target layer's QSA snapshot and the acceptance after them.
+    Replayed with other accepted counts and other side-cache pages, it keeps the PLE state of the tokens accepted then
+    and restores the QSA entries of those rejected, on the pages of that replay."""
+    mgr = _build_ple_acceptance_manager(MTPDecodingConfig(max_draft_len=2, use_mtp_vanilla=True))
+    try:
+        mgr._refresh_dummy_request_mask([False] * 2)
+        initial = _fill_ple_pools(mgr)
+        verify, tokens, values = _ple_layer_verification(mgr)
+        worker = MTPWorker(MTPDecodingConfig(max_draft_len=2, use_mtp_vanilla=True))
+        attn_metadata = SimpleNamespace(kv_cache_manager=mgr)
+        accepted = torch.zeros(2, dtype=torch.int32, device="cuda")
+
+        # A target layer's indexer sees the same three tokens per request. Each request has one side-cache page.
+        indexer = object.__new__(QSAIndexer)
+        torch.nn.Module.__init__(indexer)
+        qsa_metadata = SimpleNamespace(
+            num_contexts=0,
+            num_seqs=2,
+            num_tokens=6,
+            is_cuda_graph=True,
+            seq_lens_cuda=torch.tensor([3, 3], dtype=torch.int32, device="cuda"),
+            kv_cache_manager=mgr,
+        )
+        requests = torch.arange(2, device="cuda").repeat_interleave(3)
+        within = torch.arange(3, device="cuda").repeat(2)
+        request_pages = torch.zeros(2, dtype=torch.long, device="cuda")
+        before = torch.arange(1, 25, dtype=torch.float32, device="cuda").reshape(4, 3, 1, 2)
+        index_cache = before.clone()
+        written = torch.full((6, 1, 2), -1.0, device="cuda")
+        # The layer does not own the request-wide positions.
+        no_positions = torch.empty(0, device="cuda")
+
+        def step() -> None:
+            verify(mgr)
+            pages = request_pages[requests]
+            indexer._capture_speculative_cache_state(
+                layer_idx=2,
+                request_indices=requests,
+                pages=pages,
+                within=within,
+                index_cache=index_cache,
+                position_cache=no_positions,
+                metadata=qsa_metadata,
+            )
+            index_cache[pages, within] = written
+            worker._commit_accepted_auxiliary_state(
+                SpeculativeAcceptance(attn_metadata, accepted, num_contexts=0, num_gens=2)
+            )
+
+        def start(counts: list[int], pages: list[int]) -> None:
+            for pool, state in zip(mgr.ple_layer_cache(0), initial):
+                pool.copy_(state)
+            index_cache.copy_(before)
+            accepted.copy_(torch.tensor(counts, dtype=torch.int32))
+            request_pages.copy_(torch.tensor(pages))
+
+        def assert_kept(counts: list[int], pages: list[int]) -> None:
+            _assert_ple_prefix_state(mgr, initial, tokens, values, counts)
+            expected = before.clone()
+            for count, page in zip(counts, pages):
+                expected[page, :count] = -1
+            assert torch.equal(index_cache, expected)
+
+        start([2, 3], [0, 1])
+        step()
+        assert_kept([2, 3], [0, 1])
+
+        graph = torch.cuda.CUDAGraph()
+        torch.cuda.synchronize()
+        with torch.cuda.graph(graph):
+            step()
+        for counts, pages in (([3, 1], [2, 3]), ([1, 2], [3, 0])):
+            start(counts, pages)
+            graph.replay()
+            torch.cuda.synchronize()
+            assert_kept(counts, pages)
+    finally:
+        mgr.shutdown()
+
+
+def _run_whole_step(
+    worker: SpecWorkerBase, mgr: Qwen4ExpHybridCacheManager, draft_loop: Callable[..., object]
+) -> None:
+    """Run a step of two generation requests to its end, the draft pass being one call over the target's KV cache."""
+    worker._uses_external_shared_target_kv = True
+    worker._forward_external_shared_target_kv_draft_loop = draft_loop
+    worker._prepare_next_new_tokens = lambda *args: None
+    _run_acceptance(worker, mgr, num_seqs=2, num_contexts=0, state_slots=[3, 1])
+
+
+@skip_no_cuda
+def test_mtp_eagle_acceptance_keeps_the_accepted_ple_state_after_drafting() -> None:
+    """MTPEagleWorker has the PLE state committed once its draft pass is over, not before."""
+    mgr = _build_ple_acceptance_manager(MTPDecodingConfig(max_draft_len=2))
+    try:
+        mgr._refresh_dummy_request_mask([False] * 2)
+        staged = _stage_ple_candidates(mgr, slots=[3, 1])
+        worker = _acceptance_worker("mtp_eagle", torch.tensor([2, 3], dtype=torch.int32).cuda())
+        during_draft = []
+        _run_whole_step(
+            worker,
+            mgr,
+            lambda **kwargs: during_draft.extend(pool.clone() for pool in mgr.ple_layer_cache(0)),
+        )
+        assert len(during_draft) == 2 and not any(pool.any() for pool in during_draft)
+        _assert_ple_slots(mgr, staged, kept={3: (0, 1), 1: (1, 2)}, empty=[0, 2])
+    finally:
+        mgr.shutdown()
+
+
+@skip_no_cuda
+def test_eagle3_acceptance_leaves_the_ple_state_as_verification_wrote_it() -> None:
+    """Qwen4-Exp keeps the accepted PLE state under one-model MTP only. Under Eagle3 the PLE layer has no record to
+    leave candidates on, and a step that accepts fewer tokens leaves the state after all three verified tokens."""
+    mgr = _build_ple_acceptance_manager(
+        Eagle3DecodingConfig(max_draft_len=2, speculative_model="draft")
+    )
+    try:
+        mgr._refresh_dummy_request_mask([False] * 2)
+        initial = _fill_ple_pools(mgr)
+        verify, tokens, values = _ple_layer_verification(mgr)
+        verify(mgr)
+        assert mgr.ple_speculative_record(0) is None
+        worker = _acceptance_worker("eagle3", torch.tensor([2, 1], dtype=torch.int32).cuda())
+        _run_whole_step(worker, mgr, lambda **kwargs: None)
+        _assert_ple_prefix_state(mgr, initial, tokens, values, accepted=[3, 3])
+    finally:
+        mgr.shutdown()
+
+
+@skip_no_cuda
+def test_mtp_eagle_tree_step_stages_no_ple_or_qsa_state() -> None:
+    """MTPEagleDynamicTreeWorker raises no auxiliary phase, so the manager hands the PLE layer no record and lets no
+    QSA layer take a snapshot. A step that accepts only the golden token leaves the state after all three verified
+    tokens."""
+    mgr = _build_ple_acceptance_manager(
+        MTPDecodingConfig(
+            max_draft_len=2,
+            use_dynamic_tree=True,
+            dynamic_tree_max_topK=2,
+            max_total_draft_tokens=4,
+        )
+    )
+    try:
+        mgr._refresh_dummy_request_mask([False] * 2)
+        initial = _fill_ple_pools(mgr)
+        verify, tokens, values = _ple_layer_verification(mgr)
+        verify(mgr)
+        assert mgr.ple_speculative_record(0) is None
+        assert not mgr.commits_qsa_speculative_record(2)
+        worker = _acceptance_worker("mtp_eagle_tree", torch.ones(2, dtype=torch.int32).cuda())
+        with pytest.raises(_DraftStarted):
+            _run_acceptance(worker, mgr, num_seqs=2, num_contexts=0, state_slots=_PLE_SLOTS)
+        _assert_ple_prefix_state(mgr, initial, tokens, values, accepted=[3, 3])
+    finally:
+        mgr.shutdown()
+
+
+def _hold_qsa_record(mgr: Qwen4ExpHybridCacheManager, layer_idx: int) -> torch.Tensor:
+    """Leave on the manager what a layer's QSA indexer leaves: the index entries of the first request's four
+    verification tokens as they were before the forward wrote them. Returns a view of the entries, now written."""
+    index_cache = torch.zeros(1, 4, 1, 2, device="cuda")
+    pages = torch.zeros(4, dtype=torch.long, device="cuda")
+    within = torch.arange(4, device="cuda")
+    mgr.hold_qsa_speculative_record(
+        layer_idx,
+        QSASpeculativeRecord(
+            request_indices=torch.zeros(4, dtype=torch.long, device="cuda"),
+            token_ordinals=within,
+            pages=pages,
+            within=within,
+            index_values=index_cache[pages, within].clone(),
+            index_cache=index_cache,
+        ),
+    )
+    index_cache.fill_(1)
+    return index_cache[0, :, 0, 0]
+
+
+@skip_no_cuda
+def test_mtp_acceptance_restores_the_qsa_entries_of_rejected_tokens_in_target_layers() -> None:
+    """The first request accepts two of its four verification tokens: a target layer gets the entries of the other two
+    back. The manager has only the target's layers hold a record."""
+    mgr = _build_ple_acceptance_manager(MTPDecodingConfig(max_draft_len=2, use_mtp_vanilla=True))
+    try:
+        mgr._refresh_dummy_request_mask([False] * 2)
+        _stage_ple_candidates(mgr, slots=[3, 1])
+        # The model has three layers; the layer after them is the draft's.
+        assert mgr.commits_qsa_speculative_record(2) and not mgr.commits_qsa_speculative_record(3)
+        target_entries = _hold_qsa_record(mgr, layer_idx=2)
+
+        def assert_committed() -> None:
+            assert target_entries.tolist() == [1, 1, 0, 0]
+            assert not mgr._qsa_speculative_records
+
+        worker = _acceptance_worker(
+            "mtp", torch.tensor([2, 3], dtype=torch.int32).cuda(), at_draft_start=assert_committed
+        )
+        with pytest.raises(_DraftStarted):
+            _run_acceptance(worker, mgr, num_seqs=2, num_contexts=0, state_slots=[3, 1])
+    finally:
+        mgr.shutdown()
+
+
+@skip_no_cuda
+def test_eagle3_acceptance_leaves_the_qsa_entries_as_verification_wrote_them() -> None:
+    mgr = _build_ple_acceptance_manager(
+        Eagle3DecodingConfig(max_draft_len=2, speculative_model="draft")
+    )
+    try:
+        mgr._refresh_dummy_request_mask([False] * 2)
+        assert not mgr.commits_qsa_speculative_record(2)
+        target_entries = _hold_qsa_record(mgr, layer_idx=2)
+        worker = _acceptance_worker("eagle3", torch.tensor([2, 3], dtype=torch.int32).cuda())
+        _run_whole_step(worker, mgr, lambda **kwargs: None)
+        assert target_entries.tolist() == [1, 1, 1, 1]
+    finally:
+        mgr.shutdown()
+
+
+@skip_no_cuda
+def test_acceptance_that_fails_leaves_no_qsa_record_on_the_manager() -> None:
+    """A target layer's restore raises after another layer's has finished: that layer keeps its restored entries and
+    the manager holds neither record."""
+    mgr = _build_ple_acceptance_manager(MTPDecodingConfig(max_draft_len=2, use_mtp_vanilla=True))
+    try:
+        mgr._refresh_dummy_request_mask([False] * 2)
+        _stage_ple_candidates(mgr, slots=[3, 1])
+        restored_entries = _hold_qsa_record(mgr, layer_idx=1)
+        _hold_qsa_record(mgr, layer_idx=2)
+        # One entry short of the layer's four tokens.
+        failing = mgr._qsa_speculative_records[2]
+        failing.index_values = failing.index_values[:3]
+        worker = _acceptance_worker("mtp", torch.tensor([2, 3], dtype=torch.int32).cuda())
+        with pytest.raises(RuntimeError, match="must match"):
+            _run_acceptance(worker, mgr, num_seqs=2, num_contexts=0, state_slots=[3, 1])
+        assert restored_entries.tolist() == [1, 1, 0, 0]
+        assert not mgr._qsa_speculative_records
     finally:
         mgr.shutdown()
