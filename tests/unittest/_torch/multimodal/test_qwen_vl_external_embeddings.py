@@ -12,6 +12,7 @@ import torch
 from tensorrt_llm._torch.models.modeling_qwen2vl import (
     Qwen2_5VLInputProcessorBase,
     Qwen2VLModelBase,
+    _qwen_vision_groups,
 )
 from tensorrt_llm._torch.models.modeling_qwen3vl import Qwen3VLInputProcessorBase, Qwen3VLModelBase
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestType
@@ -521,17 +522,20 @@ def test_rows_past_the_processor_rotary_table_pass_preprocessing() -> None:
 
 
 def test_embeddings_without_a_local_encoder_or_handoff_are_rejected_at_admission() -> None:
-    model = SimpleNamespace(mm_encoder=None)
+    model = object.__new__(Qwen3VLModelBase)
+    torch.nn.Module.__init__(model)
+    model.mm_encoder = None
+    embeddings = {"multimodal_embedding": [torch.ones(4, _HIDDEN)]}
     with pytest.raises(ValueError, match="disable_mm_encoder"):
-        Qwen3VLModelBase.validate_multimodal_request_data(
-            model, {"multimodal_embedding": [torch.ones(4, _HIDDEN)]}
-        )
+        model.validate_multimodal_request_data(embeddings)
     # Models that take encoder handoffs accept them; raw media is untouched.
-    Qwen3VLModelBase.validate_multimodal_request_data(
-        SimpleNamespace(mm_encoder=None, support_mm_disagg=True),
-        {"multimodal_embedding": [torch.ones(4, _HIDDEN)]},
-    )
-    Qwen3VLModelBase.validate_multimodal_request_data(model, {"image": {}})
+    model.support_mm_disagg = True
+    model.validate_multimodal_request_data(embeddings)
+    model.validate_multimodal_request_data({"image": {}})
+    # Raw media for declared encoder groups keeps the inherited length check.
+    model.mm_encoder_groups = _qwen_vision_groups(torch.cat)
+    with pytest.raises(ValueError, match="per-item output lengths"):
+        model.validate_multimodal_request_data({"image": {}})
 
 
 def test_uuids_of_absent_modalities_are_ignored() -> None:

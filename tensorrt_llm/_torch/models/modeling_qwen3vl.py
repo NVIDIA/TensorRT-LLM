@@ -1670,6 +1670,7 @@ class Qwen3VLModelBase(MultimodalModelMixin, PreTrainedModel):
         embedding-only payload as an encoder handoff and raises inside the
         forward step, which fails the whole batch.
         """
+        super().validate_multimodal_request_data(mm_data)
         if (
             mm_data.get("multimodal_embedding") is not None
             and self.mm_encoder is None
