@@ -36,6 +36,7 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <tuple>
 #include <vector>
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
@@ -205,6 +206,9 @@ public:
     //! Swap a just-allocated, unwritten `slot` of life cycle `lc` for the free id at lane position `pos`, so the
     //! block lands there. False (slot unchanged) when that id is not free.
     bool exchangeForLanePosition(LifeCycleId lc, Slot& slot, SlotCount pos);
+    //! Repack (CoReba doc 44): every lane group with wanted (id, position) pairs is re-laid out so those ids sit at
+    //! those positions; its other ids in use keep theirs where free, else take the lowest free ones. Windows stay.
+    void relayoutLanes(TypedVec<PoolGroupIndex, std::vector<std::pair<SlotCount, SlotCount>>> const& wanted);
     //! The id bound to lane position `pos` of life cycle `lc`'s lane group, or nullopt.
     [[nodiscard]] std::optional<SlotId> laneIdAt(LifeCycleId lc, SlotCount pos) const;
     // Locality domain whose memory backs a slot of this life cycle at this level; nullopt when not localized.
@@ -746,6 +750,13 @@ private:
         TypedVec<PoolGroupIndex, ScratchSlotLockList> const* scratchSlots);
     //! adjustArenaPools for lane groups (CoReba doc 44): logical windows resized through the usual relocation (which
     //! only swaps bindings, every pool being bound), then every lane re-laid out in order by one relayout plan.
+    //! Positions, relayout copies and rebinding of the changed lane groups (adjustArenaLanes steps 3-5, and
+    //! relayoutLanes); returns (bytes moved, copies, waves).
+    std::tuple<size_t, size_t, size_t> _relayoutLanes(
+        TypedVec<PoolGroupIndex, TypedVec<PoolIndex, SlotWindow>> const& oldWindows,
+        TypedVec<PoolGroupIndex, TypedVec<PoolIndex, SlotWindow>> const& newWindows,
+        TypedVec<PoolGroupIndex, std::uint8_t> const& changed,
+        TypedVec<PoolGroupIndex, std::vector<std::pair<SlotCount, SlotCount>>> const* wanted);
     void adjustArenaLanes(TypedVec<PoolGroupIndex, TypedVec<PoolIndex, SlotWindow>> const& newWindows,
         TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> const* persistentPages,
         TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> const* lockedPages,

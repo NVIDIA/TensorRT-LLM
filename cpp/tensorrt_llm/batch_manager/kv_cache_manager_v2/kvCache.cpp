@@ -437,6 +437,26 @@ std::optional<SlotCount> KvCache::wantedLanePosition(LifeCycleId lc, BlockOrdina
     return SlotCount{p.begin + rel};
 }
 
+void KvCache::collectLanePositions(std::vector<std::tuple<LifeCycleId, SlotId, SlotCount>>& out) const
+{
+    for (LifeCycleId lc{0}; lc < LifeCycleId{static_cast<int>(mLanePlacement.size())}; ++lc)
+    {
+        if (mLanePlacement[toSizeT(lc)].begin < 0)
+            continue;
+        for (BlockOrdinal ord{0}; ord < mBlocks.size(); ++ord)
+        {
+            auto const& pages = mBlocks[ord].pages;
+            if (pages.empty() || !(lc < pages[kDefaultBeamIndex].size()))
+                continue;
+            auto const page = blockPageGetPage(pages[kDefaultBeamIndex][lc]);
+            if (!page || page->cacheLevel != kHotLevel)
+                continue;
+            if (auto const want = wantedLanePosition(lc, ord))
+                out.emplace_back(lc, page->slotId(), *want);
+        }
+    }
+}
+
 int KvCache::laneViolations() const
 {
     int violations = 0;

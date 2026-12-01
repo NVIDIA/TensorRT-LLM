@@ -357,6 +357,8 @@ public:
     void setLanePlacement(LifeCycleId lc, int begin, int size, int firstOrdinal, bool ring);
     //! The position block `ord` of life cycle `lc` should have; nullopt without a placement or outside it.
     [[nodiscard]] std::optional<SlotCount> wantedLanePosition(LifeCycleId lc, BlockOrdinal ord) const;
+    //! (life cycle, hot slot id, wanted position) of every block of this cache with a lane placement.
+    void collectLanePositions(std::vector<std::tuple<LifeCycleId, SlotId, SlotCount>>& out) const;
     //! Blocks of this cache whose position differs from wantedLanePosition (the contiguity checker).
     [[nodiscard]] int laneViolations() const;
     //! Give each (ordinal, unwritten slot) of `assignment` the id at its wanted lane position: by swapping slots

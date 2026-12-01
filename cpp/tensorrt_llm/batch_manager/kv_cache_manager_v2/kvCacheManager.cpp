@@ -1871,6 +1871,21 @@ bool KvCacheManager::adjustNeedsSuspend() const
     return _adjustNeedsSuspend();
 }
 
+void KvCacheManager::repackLanes()
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    TLLM_CHECK_WITH_INFO(mStorage->arenaLanes(), "repackLanes needs lane groups (COREBA_LAYER_MAJOR=1)");
+    std::vector<std::tuple<LifeCycleId, SlotId, SlotCount>> blocks;
+    for (KvCache* kvc : mLivingKvCaches)
+        kvc->collectLanePositions(blocks);
+    TypedVec<PoolGroupIndex, std::vector<std::pair<SlotCount, SlotCount>>> wanted(
+        mStorage->numPoolGroups(kHotLevel));
+    for (auto const& [lc, slot, pos] : blocks)
+        wanted[mStorage->getPoolGroupIndex(kHotLevel, lc)].emplace_back(slot.value(), pos);
+    mStorage->relayoutLanes(wanted);
+}
+
 void KvCacheManager::adjust()
 {
     KVCM2_API_GUARD();

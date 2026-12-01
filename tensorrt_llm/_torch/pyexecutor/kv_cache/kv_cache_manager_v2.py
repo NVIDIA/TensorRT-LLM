@@ -19,6 +19,7 @@ import hashlib
 import math
 import os
 import sys
+import time
 from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
@@ -959,12 +960,11 @@ def layer_major_lane_offset(
     key = (int(layer_id), str(role))
     if key in cache:
         return cache[key]
-    if os.environ.get("COREBA_LANES_CHECK", "0") != "1":
-        # A lane binds the group's logical ids [0, n) in order to its window, so its offset is the window's start
-        # (cheap; the full binding table is only read to check, with COREBA_LANES_CHECK=1).
-        first, _ = impl.get_page_index_range(layer_id, role)
-        cache[key] = int(first)
-        return cache[key]
+    # A lane's offset is its window's start: ids reach their cells through the group's position table (step 3a),
+    # so bindings are by position and need not be in id order.
+    first, _ = impl.get_page_index_range(layer_id, role)
+    cache[key] = int(first)
+    return cache[key]
     bindings = impl.get_page_index_bindings(layer_id, role)
     if bindings is None:
         cache[key] = 0
@@ -3651,6 +3651,16 @@ class KVCacheManagerV2(BaseResourceManager):
         self._lane_group_info = None
         self._lane_extents: Dict[int, _LaneExtents] = {}
         self._lane_check = [0, 0]  # (blocks checked, violations), COREBA_LANES_CHECK=1
+        # Capacity epochs (doc 44 §3): a boundary repack every N steps, early after W blocked admission steps.
+        self._lane_epoch = int(os.environ.get("COREBA_LANES_EPOCH", "128"))
+        self._lane_early = int(os.environ.get("COREBA_LANES_EARLY", "32"))
+        self._lane_step = 0
+        self._lane_next_boundary = self._lane_epoch
+        self._lane_blocked_since: Optional[int] = None
+        self._lane_req: Dict[int, LlmRequest] = {}
+        self._lane_rings: Dict[Tuple[int, int], bool] = {}  # (group, rid) -> ring
+        self._lane_version: Optional[int] = None  # binding version after our last repack
+        self._lane_stats = {"boundaries": 0, "early": 0, "forced": 0, "repack_ms": 0.0, "blocked": 0}
         self._lane_check_reports = 0
         if self._layer_major and not bound_pool_ids(candidate):
             candidate.shutdown()
@@ -5048,31 +5058,165 @@ class KVCacheManagerV2(BaseResourceManager):
                 window = self.max_attention_window_vec[local]
                 info[group] = (last - first, window if window is not None and window < self.max_seq_len else None)
             self._lane_group_info = info
-            self._lane_extents = {g: _LaneExtents(n) for g, (n, _) in info.items()}
+            self._lane_extents = {g: _LaneExtents(n) for g, (n, _) in info.items()}  # refilled by the caller
         return self._lane_group_info
 
     def _place_lane_extents(self, req: LlmRequest, kv_cache: Any) -> bool:
         """Give a new request one extent per lane group, room for the whole request (doc 44 step 3b, v1)."""
-        T = self.tokens_per_block
         groups = self._lane_groups()
-        tokens = req.prompt_len + req.max_new_tokens
-        chunk = min(req.prompt_len, self.max_num_tokens) if getattr(self, "max_num_tokens", None) else req.prompt_len
         plan = {}
         for group, (n, window) in groups.items():
-            if window is None:
-                size, ring = -(-tokens // T) + 1, False
-            else:
-                # Live window plus a prefill chunk, as a ring: block ordinal o at begin + o % size.
-                size, ring = min(-(-tokens // T) + 1, -(-(window + chunk) // T) + 2), True
+            size, ring = self._lane_room(req, None, window)
             begin = self._lane_extents[group].find(size)
             if begin is None:
+                self._lane_stats["blocked"] += 1
+                if self._lane_blocked_since is None:
+                    self._lane_blocked_since = self._lane_step
                 return False
             plan[group] = (begin, size, ring)
         for group, (begin, size, ring) in plan.items():
             self._lane_extents[group].add(begin, size, req.py_request_id)
+            self._lane_rings[(group, req.py_request_id)] = ring
             kv_cache.set_lane_placement(group, begin, size, 0, ring)
         self._lane_owned.add(req.py_request_id)
+        self._lane_req[req.py_request_id] = req
+        self._lane_blocked_since = None
+        if self._lane_version is None:
+            # From the first placement on, any binding change that is not our repack (a ratio change) forces one.
+            self._lane_version = self.impl.get_page_index_binding_version()
         return True
+
+    def _lane_room(
+        self, req: LlmRequest, kv_cache: Any, window: Optional[int], group: Optional[int] = None
+    ) -> Tuple[int, bool]:
+        """Extent size (blocks) of a request in a lane group, with room to the next boundary (doc 44 §3.1).
+
+        Full attention: the tokens it may hold by the next boundary, an upper bound (one token per step, the whole
+        prompt at once), capped by the request's own end. Sliding window: a ring of the window plus a prefill chunk,
+        trimmed to the window once prefill is done.
+        """
+        T = self.tokens_per_block
+        steps_left = max(1, self._lane_next_boundary - self._lane_step) + 1
+        end = req.prompt_len + req.max_new_tokens
+        held = req.prompt_len if kv_cache is None else max(int(kv_cache.capacity), req.prompt_len)
+        tokens = min(end, held + steps_left)
+        used = 0 if kv_cache is None else int(kv_cache.num_blocks)
+        full = max(-(-tokens // T) + 1, used)
+        if window is None:
+            return full, False
+        prefilling = kv_cache is None or int(kv_cache.capacity) < req.prompt_len
+        chunk = min(req.prompt_len, self.max_num_tokens) if prefilling else 0
+        ring = min(full, -(-(window + chunk) // T) + 2)
+        if kv_cache is not None and group is not None:
+            # The ring must hold every block still live (pages behind the window go only when the history advances)
+            # plus the blocks it may add before the next boundary: ordinals o and o + size must never both live.
+            idx = np.asarray(kv_cache.get_base_page_indices(group))
+            live = np.flatnonzero(idx >= 0)
+            if live.size:
+                span = int(live[-1] - live[0] + 1)
+                ring = max(ring, min(full, span + -(-steps_left // T) + 1))
+        return ring, True
+
+    def _lane_snapshot(self) -> Dict[Tuple[int, int, int], torch.Tensor]:
+        """(request, group, ordinal) -> bytes of that block in one layer of the group, read at its position."""
+        torch.cuda.synchronize()
+        out = {}
+        for layer in range(self.num_local_layers):
+            group = self._get_layer_execution_group(LayerId(layer))
+            role = self._lane_page_table_roles(LayerId(layer))[0]
+            b = np.asarray(self.impl.get_page_index_bindings(LayerId(layer), role), dtype=np.int64)
+            first, _ = self.impl.get_page_index_range(LayerId(layer), role)
+            view = self.get_buffers(layer)  # indexed by position
+            for rid in self._lane_owned:
+                idx = self.kv_cache_map[rid].get_base_page_indices(group)
+                for ordinal, page in enumerate(idx):
+                    if page >= 0:
+                        out[(rid, layer, ordinal)] = view[int(b[page] - first)].clone()
+        return out
+
+    def lane_boundary_due(self) -> Optional[str]:
+        """Why a capacity boundary is due now, or None. The executor asks at the top of an iteration; when one is,
+        it drains the in-flight batch and calls run_lane_boundary (a repack moves blocks under page tables)."""
+        if not self._layer_major or self.is_draft or not self._lane_owned:
+            return None
+        return self._lane_boundary_due()
+
+    def run_lane_boundary(self, reason: str) -> None:
+        self._lane_boundary(reason)
+
+    def _lane_boundary_due(self) -> Optional[str]:
+        version = self.impl.get_page_index_binding_version()
+        if self._lane_version is not None and version != self._lane_version:
+            return "forced"  # a ratio change moved the lanes: positions no longer follow the extents
+        if self._lane_step >= self._lane_next_boundary:
+            return "scheduled"
+        if (
+            self._lane_early >= 0
+            and self._lane_blocked_since is not None
+            and self._lane_step - self._lane_blocked_since >= self._lane_early
+        ):
+            return "early"
+        return None
+
+    def _lane_boundary(self, reason: str) -> None:
+        """Capacity boundary (doc 44 §3.3): every placed request gets room to the next boundary, extents are packed
+        at the top of each lane group, and one repack puts every block at its new position."""
+        t0 = time.perf_counter()
+        self._lane_next_boundary = self._lane_step + self._lane_epoch
+        self._lane_blocked_since = None
+        # A ratio change may have resized the groups.
+        self._lane_group_info = None
+        old = self._lane_extents
+        groups = self._lane_groups()
+        for group, extents in self._lane_extents.items():
+            window = groups[group][1]
+            # Oldest first get room when space is short; keep the current address order otherwise.
+            rids = [e[2] for e in sorted(old[group].ext, key=lambda e: -e[0])]
+            sizes = {}
+            for rid in rids:
+                cache = self.kv_cache_map.get(rid)
+                if cache is None or rid not in self._lane_req:
+                    continue
+                sizes[rid] = self._lane_room(self._lane_req[rid], cache, window, group)[0]
+            short = sum(sizes.values()) - extents.n
+            if short > 0:
+                for rid in sorted(sizes, reverse=True):  # youngest (largest request id) first
+                    minimum = int(self.kv_cache_map[rid].num_blocks) + 1
+                    if window is not None:
+                        minimum = min(minimum, sizes[rid])
+                    cut = min(short, sizes[rid] - minimum)
+                    if cut > 0:
+                        sizes[rid] -= cut
+                        short -= cut
+                    if short <= 0:
+                        break
+            top = extents.n
+            for rid in rids:
+                if rid not in sizes:
+                    continue
+                begin = max(0, top - sizes[rid])
+                extents.add(begin, sizes[rid], rid)
+                ring = self._lane_rings.get((group, rid), window is not None)
+                self.kv_cache_map[rid].set_lane_placement(group, begin, sizes[rid], 0, ring)
+                top = begin
+        verify = os.environ.get("COREBA_LANES_VERIFY", "0") == "1"
+        if verify:
+            snap = self._lane_snapshot()
+        self.impl.repack_lanes()
+        self._lane_version = self.impl.get_page_index_binding_version()
+        if verify:
+            after = self._lane_snapshot()
+            bad = [k for k, v in snap.items() if k in after and not torch.equal(after[k], v)]
+            self._lane_stats.setdefault("verified", 0)
+            self._lane_stats.setdefault("mismatched", 0)
+            self._lane_stats["verified"] += len(snap)
+            self._lane_stats["mismatched"] += len(bad)
+            if bad:
+                print(f"[coreba-lanes] repack verify: {len(bad)}/{len(snap)} blocks differ, e.g. {bad[:4]}", flush=True)
+        self._lane_stats["boundaries"] += 1
+        if reason != "scheduled":
+            self._lane_stats[reason] += 1
+        self._lane_stats["repack_ms"] += (time.perf_counter() - t0) * 1000
 
     def _refresh_lane_offsets(self) -> None:
         """Rewrite the per-layer offsets after the lanes moved (binding version changed); in place, so tensors
@@ -8421,6 +8565,8 @@ class KVCacheManagerV2(BaseResourceManager):
     @nvtx_range("prepare_resources_kv_cache_manager_v2")
     def prepare_resources(self, scheduled_batch: ScheduledRequests):
         self.impl.refresh_retention()
+        if self._layer_major and not self.is_draft and self._lane_owned:
+            self._lane_step += 1
         if self.is_draft:
             # Mirror the main manager. Under one-model spec decoding the
             # scheduler may already have created the context cache.
@@ -10343,8 +10489,10 @@ class KVCacheManagerV2(BaseResourceManager):
         kv_cache = self.kv_cache_map.pop(request_id, None)
         if self._layer_major and request_id in self._lane_owned:
             self._lane_owned.discard(request_id)
-            for extents in self._lane_extents.values():
+            self._lane_req.pop(request_id, None)
+            for group, extents in self._lane_extents.items():
                 extents.free(request_id)
+                self._lane_rings.pop((group, request_id), None)
         if kv_cache is None:
             self.impl.clear_stats_excluded(request_id)
             return

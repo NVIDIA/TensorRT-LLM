@@ -436,6 +436,9 @@ public:
     //! A target adjust() could not reach is not retried until the next recompute.
     bool needAdjustment() const;
     void adjust();
+    //! Re-lay out the lane groups so every placed cache's blocks sit at their wanted positions (CoReba doc 44 boundary
+    //! repack; the caller has updated the placements). Between iterations; caches may stay active.
+    void repackLanes();
     // False when adjust() may run with ACTIVE KvCaches: with in-place relocation, or when only host arena levels
     // need adjusting (copy-based rebalancing) and no ACTIVE cache locks a page there. A host-only re-split moves
     // cached host pages only; the GPU pages ACTIVE caches hold keep their slots.

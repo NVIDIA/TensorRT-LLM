@@ -4106,6 +4106,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             },
             nb::arg("buffers"))
         .def("adjust", &kv::KvCacheManager::adjust, nb::call_guard<nb::gil_scoped_release>())
+        .def("repack_lanes", &kv::KvCacheManager::repackLanes, nb::call_guard<nb::gil_scoped_release>())
         .def(
             "raise_hot_min_slots",
             [](kv::KvCacheManager& self, kv::BatchDesc const& batch)

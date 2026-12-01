@@ -3970,54 +3970,14 @@ bool StorageManager::exchangeForLanePosition(LifeCycleId lc, Slot& slot, SlotCou
     return true;
 }
 
-void StorageManager::adjustArenaLanes(TypedVec<PoolGroupIndex, TypedVec<PoolIndex, SlotWindow>> const& newWindows,
-    TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> const* persistentPages,
-    TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> const* lockedPages,
-    TypedVec<PoolGroupIndex, ScratchSlotLockList> const* scratchSlots)
+std::tuple<size_t, size_t, size_t> StorageManager::_relayoutLanes(
+    TypedVec<PoolGroupIndex, TypedVec<PoolIndex, SlotWindow>> const& oldWindows,
+    TypedVec<PoolGroupIndex, TypedVec<PoolIndex, SlotWindow>> const& newWindows,
+    TypedVec<PoolGroupIndex, std::uint8_t> const& changed,
+    TypedVec<PoolGroupIndex, std::vector<std::pair<SlotCount, SlotCount>>> const* wanted)
 {
-    auto const start = std::chrono::steady_clock::now();
     auto& arena = static_cast<ArenaGpuCacheLevelStorage&>(*mLevels.at(kHotLevel).storage);
-    auto const oldWindows = arena.poolWindows();
     PoolGroupIndex const numPg = oldWindows.size();
-    TypedVec<PoolGroupIndex, std::uint8_t> changed(numPg, 0);
-    for (PoolGroupIndex pgIdx{0}; pgIdx < numPg; ++pgIdx)
-        changed[pgIdx] = arena.inArena(pgIdx) && newWindows[pgIdx] != oldWindows[pgIdx];
-
-    // 1. A group that shrinks gives up the blocks that will not fit.
-    TypedVec<PoolGroupIndex, SlotCount> giveUp(numPg, 0);
-    bool anyShrink = false;
-    for (PoolGroupIndex pgIdx{0}; pgIdx < numPg; ++pgIdx)
-    {
-        SlotCount const oldCount = oldWindows[pgIdx][PoolIndex{0}].size();
-        SlotCount const newCount = newWindows[pgIdx][PoolIndex{0}].size();
-        if (changed[pgIdx] && newCount < oldCount)
-        {
-            giveUp[pgIdx] = oldCount - newCount;
-            anyShrink = true;
-        }
-    }
-    if (anyShrink)
-    {
-        prepareFreeSlots(kHotLevel, giveUp);
-    }
-
-    // 2. Logical windows [0, n): a shrink relocates ids >= n' below n'. Every pool of a lane group is bound, so the
-    //    relocation swaps bindings and copies nothing; step 3 puts the data in order.
-    static std::vector<SharedPtr<Page>> const kNoPages;
-    static ScratchSlotLockList const kNoScratch;
-    for (PoolGroupIndex pgIdx{0}; pgIdx < numPg; ++pgIdx)
-    {
-        if (!changed[pgIdx])
-            continue;
-        SlotWindow const from{SlotId{0}, SlotId{oldWindows[pgIdx][PoolIndex{0}].size()}};
-        SlotWindow const to{SlotId{0}, SlotId{newWindows[pgIdx][PoolIndex{0}].size()}};
-        if (from != to)
-        {
-            moveArenaWindow(kHotLevel, pgIdx, from, to, persistentPages ? (*persistentPages)[pgIdx] : kNoPages,
-                lockedPages ? (*lockedPages)[pgIdx] : kNoPages, scratchSlots ? (*scratchSlots)[pgIdx] : kNoScratch);
-        }
-    }
-
     // 3. Positions. Every id of a lane group has a position (pool 0's binding less its window start), the same in
     //    every lane. A block in use keeps its position if it is below the new size; the others take the free
     //    positions below it, lowest first. Ids not in use take the positions left, in order.
@@ -4040,8 +4000,23 @@ void StorageManager::adjustArenaLanes(TypedVec<PoolGroupIndex, TypedVec<PoolInde
         std::vector<SlotCount> positions(slotCountToSizeT(n), -1);
         std::vector<std::uint8_t> taken(slotCountToSizeT(n), 0);
         std::vector<SlotId> displaced;
+        // Wanted positions (a repack: the blocks of placed caches) come first.
+        if (wanted != nullptr)
+        {
+            for (auto const& [id, pos] : (*wanted)[pgIdx])
+            {
+                TLLM_CHECK_WITH_INFO(id >= 0 && id < n && pos >= 0 && pos < n && !taken[static_cast<size_t>(pos)]
+                        && positions[static_cast<size_t>(id)] < 0,
+                    "relayoutLanes: wanted position %ld of id %ld is out of range or taken twice", static_cast<long>(pos),
+                    static_cast<long>(id));
+                positions[static_cast<size_t>(id)] = pos;
+                taken[static_cast<size_t>(pos)] = 1;
+            }
+        }
         for (SlotId const slot : inUse)
         {
+            if (positions[static_cast<size_t>(slot.value())] >= 0)
+                continue; // wanted
             TLLM_CHECK_WITH_INFO(slot.value() < n, "adjustArenaLanes: id %ld in use past the new size %ld",
                 static_cast<long>(slot.value()), static_cast<long>(n));
             auto const local = pool0.localId(slot);
@@ -4179,6 +4154,74 @@ void StorageManager::adjustArenaLanes(TypedVec<PoolGroupIndex, TypedVec<PoolInde
             pool.bindPositions(logical, newPositions[pgIdx]);
         }
     }
+    return {movedBytes, numCopies, numWaves};
+}
+
+void StorageManager::relayoutLanes(TypedVec<PoolGroupIndex, std::vector<std::pair<SlotCount, SlotCount>>> const& wanted)
+{
+    auto const start = std::chrono::steady_clock::now();
+    auto& arena = static_cast<ArenaGpuCacheLevelStorage&>(*mLevels.at(kHotLevel).storage);
+    auto const windows = arena.poolWindows();
+    PoolGroupIndex const numPg = windows.size();
+    TypedVec<PoolGroupIndex, std::uint8_t> changed(numPg, 0);
+    for (PoolGroupIndex pgIdx{0}; pgIdx < numPg; ++pgIdx)
+        changed[pgIdx] = arena.inArena(pgIdx) && !wanted.at(pgIdx).empty();
+    auto const [movedBytes, numCopies, numWaves] = _relayoutLanes(windows, windows, changed, &wanted);
+    arena.bumpBindingVersion();
+    double const ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    TLLM_LOG_INFO("[coreba-lanes] repack: %zu bytes moved in %zu copies, %zu waves, %.2f ms", movedBytes, numCopies,
+        numWaves, ms);
+}
+
+void StorageManager::adjustArenaLanes(TypedVec<PoolGroupIndex, TypedVec<PoolIndex, SlotWindow>> const& newWindows,
+    TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> const* persistentPages,
+    TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> const* lockedPages,
+    TypedVec<PoolGroupIndex, ScratchSlotLockList> const* scratchSlots)
+{
+    auto const start = std::chrono::steady_clock::now();
+    auto& arena = static_cast<ArenaGpuCacheLevelStorage&>(*mLevels.at(kHotLevel).storage);
+    auto const oldWindows = arena.poolWindows();
+    PoolGroupIndex const numPg = oldWindows.size();
+    TypedVec<PoolGroupIndex, std::uint8_t> changed(numPg, 0);
+    for (PoolGroupIndex pgIdx{0}; pgIdx < numPg; ++pgIdx)
+        changed[pgIdx] = arena.inArena(pgIdx) && newWindows[pgIdx] != oldWindows[pgIdx];
+
+    // 1. A group that shrinks gives up the blocks that will not fit.
+    TypedVec<PoolGroupIndex, SlotCount> giveUp(numPg, 0);
+    bool anyShrink = false;
+    for (PoolGroupIndex pgIdx{0}; pgIdx < numPg; ++pgIdx)
+    {
+        SlotCount const oldCount = oldWindows[pgIdx][PoolIndex{0}].size();
+        SlotCount const newCount = newWindows[pgIdx][PoolIndex{0}].size();
+        if (changed[pgIdx] && newCount < oldCount)
+        {
+            giveUp[pgIdx] = oldCount - newCount;
+            anyShrink = true;
+        }
+    }
+    if (anyShrink)
+    {
+        prepareFreeSlots(kHotLevel, giveUp);
+    }
+
+    // 2. Logical windows [0, n): a shrink relocates ids >= n' below n'. Every pool of a lane group is bound, so the
+    //    relocation swaps bindings and copies nothing; step 3 puts the data in order.
+    static std::vector<SharedPtr<Page>> const kNoPages;
+    static ScratchSlotLockList const kNoScratch;
+    for (PoolGroupIndex pgIdx{0}; pgIdx < numPg; ++pgIdx)
+    {
+        if (!changed[pgIdx])
+            continue;
+        SlotWindow const from{SlotId{0}, SlotId{oldWindows[pgIdx][PoolIndex{0}].size()}};
+        SlotWindow const to{SlotId{0}, SlotId{newWindows[pgIdx][PoolIndex{0}].size()}};
+        if (from != to)
+        {
+            moveArenaWindow(kHotLevel, pgIdx, from, to, persistentPages ? (*persistentPages)[pgIdx] : kNoPages,
+                lockedPages ? (*lockedPages)[pgIdx] : kNoPages, scratchSlots ? (*scratchSlots)[pgIdx] : kNoScratch);
+        }
+    }
+
+    auto const [movedBytes, numCopies, numWaves] = _relayoutLanes(oldWindows, newWindows, changed, nullptr);
     arena.bumpBindingVersion();
     double const ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     TLLM_LOG_INFO("[coreba-lanes] adjust: %zu bytes moved in %zu copies, %zu waves, %.2f ms", movedBytes, numCopies,
