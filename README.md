@@ -22,7 +22,7 @@ TensorRT LLM
 
 <!-- Use github markdown link to link for the latest blog since the doc build has not happened yet. When the doc build is updated, it should be updated to the webpage link. -->
 
-* [11/25] DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT LLM
+* [12/01] DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT LLM
 ✨ [➡️ link](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.md)
 
 * [11/24] Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era
