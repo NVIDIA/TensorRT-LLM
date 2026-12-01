@@ -930,6 +930,79 @@ class TestReferenceHandleTransport:
         with pytest.raises(FileNotFoundError):
             ref_shm.take(handles[0])
 
+    @staticmethod
+    def _client():
+        import queue
+        from unittest.mock import MagicMock
+
+        from tensorrt_llm._torch.visual_gen.executor import DiffusionRemoteClient
+
+        client = DiffusionRemoteClient.__new__(DiffusionRemoteClient)
+        client._worker_failure = None
+        client.pending_requests = queue.Queue()
+        client._iter_stats = MagicMock()
+        client._event_loop = None
+        client._serve_wake = None
+        return client
+
+    @staticmethod
+    def _shm_paths(req):
+        from tensorrt_llm._torch.visual_gen import ref_shm
+
+        return [Path(e["handle"][ref_shm.HANDLE_KEY]) for e in req.ref_handles]
+
+    @pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="POSIX shm (/dev/shm) required")
+    def test_enqueue_failure_after_queueing_keeps_the_handles(self):
+        """A request that reached the queue will be sent: a later failure (stats)
+        must not release its shared memory."""
+        client = self._client()
+        client._iter_stats.record_enqueue.side_effect = RuntimeError("stats down")
+        req = self._request(os.urandom(4096))
+        req.refs_to_shm()
+        paths = self._shm_paths(req)
+        with pytest.raises(RuntimeError, match="stats down"):
+            client.enqueue_requests([req])
+        assert client.pending_requests.get_nowait() is req
+        assert all(p.exists() for p in paths)
+        req.refs_from_shm()  # what rank0 does
+        assert not any(p.exists() for p in paths)
+
+    @pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="POSIX shm (/dev/shm) required")
+    def test_enqueue_failure_before_queueing_releases_only_the_unqueued(self):
+        """Requests that never reached the queue release their shared memory; the
+        ones already queued keep theirs."""
+        client = self._client()
+        first, second = self._request(os.urandom(4096)), self._request(os.urandom(4096))
+        first.refs_to_shm()
+        second.refs_to_shm()
+        first_paths, second_paths = self._shm_paths(first), self._shm_paths(second)
+        real_put = client.pending_requests.put
+        puts = []
+
+        class Interrupted(BaseException):
+            pass
+
+        def put(item):
+            if puts:
+                raise Interrupted
+            puts.append(item)
+            real_put(item)
+
+        client.pending_requests.put = put
+        with pytest.raises(Interrupted):
+            client.enqueue_requests([first, second])
+        assert all(p.exists() for p in first_paths)
+        assert not any(p.exists() for p in second_paths)
+        first.refs_from_shm()
+
+        client._worker_failure = "worker died"
+        third = self._request(os.urandom(4096))
+        third.refs_to_shm()
+        third_paths = self._shm_paths(third)
+        with pytest.raises(RuntimeError, match="worker died"):
+            client.enqueue_requests([third])
+        assert not any(p.exists() for p in third_paths)
+
     def test_torch_shared_tensor_path_when_shm_is_unavailable(self, monkeypatch):
         from tensorrt_llm._torch.visual_gen import ref_shm
 

@@ -1215,14 +1215,25 @@ class DiffusionRemoteClient:
             ipc_queue.close()
 
     def enqueue_requests(self, requests: List[DiffusionRequest]) -> List[int]:
-        """Enqueue requests and return their IDs."""
-        if self._worker_failure is not None:
-            raise RuntimeError(self._worker_failure)
+        """Enqueue requests and return their IDs.
 
-        req_ids = []
-        for req in requests:
-            self.pending_requests.put(req)
-            req_ids.append(req.request_id)
+        A queued request's shared-memory reference handles belong to the
+        coordinator, which sends the request. If this raises before every
+        request is queued, the handles of the requests that did not reach the
+        queue are released here; queued requests are left intact.
+        """
+        queued = 0
+        try:
+            if self._worker_failure is not None:
+                raise RuntimeError(self._worker_failure)
+            for req in requests:
+                self.pending_requests.put(req)
+                queued += 1
+        finally:
+            for req in requests[queued:]:
+                self._discard_unsent_request(req)
+
+        req_ids = [req.request_id for req in requests]
         # Record one snapshot per enqueue so a /metrics consumer sees the
         # queued-request transitions even if the dispatcher drains the queue
         # before the next poll.
