@@ -164,6 +164,10 @@ class PhasedFmha(Fmha):
         self.context_out_head_size = attn.out_head_size(is_gen_only=False)
         self._v1_total_num_blocks_cache: Optional[tuple[object, int, int]] = None
 
+    # (manager, layer, pages): the V2 growth bound in pages, constant per manager and
+    # layer. On the class for instances built without running __init__.
+    _v2_growth_bound_cache: Optional[tuple[object, int, int]] = None
+
     def _get_total_num_blocks(
         self,
         meta: "TrtllmAttentionMetadata",
@@ -189,8 +193,20 @@ class PhasedFmha(Fmha):
             # pool can outgrow.
             impl = kv_cache_manager.impl
             current = int(impl.get_page_index_upper_bound(local_layer_idx, Role.KEY))
-            stride = int(impl.get_page_stride(local_layer_idx, Role.KEY))
-            stable = get_current_kv_pool_growth_bound_bytes() // stride
+            # This runs for every layer on each eager step, so the growth bound (fixed
+            # per manager and layer) is cached: the branch makes one binding call, as
+            # before the bound existed.
+            cached = self._v2_growth_bound_cache
+            if (
+                cached is not None
+                and cached[0] is kv_cache_manager
+                and cached[1] == local_layer_idx
+            ):
+                stable = cached[2]
+            else:
+                stride = int(impl.get_page_stride(local_layer_idx, Role.KEY))
+                stable = get_current_kv_pool_growth_bound_bytes() // stride
+                self._v2_growth_bound_cache = (kv_cache_manager, local_layer_idx, stable)
             upper_bound = max(current, stable)
             if kv_cache_manager._use_per_layer_page_tables:
                 # Per-layer tables include the layer offset and address the pool root.
