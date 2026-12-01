@@ -185,6 +185,25 @@ def _ancillary_body_ok(cid: bytes, body) -> bool:
     return False
 
 
+def png_rgb8_size(data) -> Optional[Tuple[int, int]]:
+    """(width, height) from the IHDR of a PNG the fast path may take, else None.
+
+    Reads only the signature and IHDR: a cheap pre-check before deciding to decode. A
+    non-None result does not promise that decode_png_rgb8_to_device accepts the file.
+    """
+    if not isinstance(data, (bytes, bytearray, memoryview)) or len(data) < 8 + 25:
+        return None
+    mv = memoryview(data)
+    if mv[:8] != PNG_SIGNATURE or mv[12:16] != b"IHDR" or mv[8:12] != b"\0\0\0\r":
+        return None
+    width, height, depth, ctype, _, _, interlace = struct.unpack_from(">IIBBBBB", mv, 16)
+    if (depth, ctype, interlace) != (8, 2, 0):
+        return None
+    if not (_MIN_SIDE <= width <= _MAX_SIDE and _MIN_SIDE <= height <= _MAX_SIDE):
+        return None
+    return width, height
+
+
 def parse_png_rgb8(data) -> Optional[Tuple[int, int, List[memoryview]]]:
     """(width, height, IDAT payload memoryviews) when the fast path applies, else None."""
     mv = memoryview(data)
