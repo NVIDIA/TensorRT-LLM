@@ -727,6 +727,21 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         # (bench-only knob; default OFF so serving warmup never pays the
         # MERGE lockstep sweep). Must be set identically on ALL ranks (it
         # gates collective tuning behavior).
+        # Layer-wise benchmark arms (load balancer off, per-layer dynamic EPLB, perfect router)
+        # compare only with the knob on in every arm: without it MegaMoE keeps its untuned
+        # default, and the warmup is what offers token-tile readiness to load-balanced layers.
+        # Share TLLM_AUTOTUNER_CACHE_PATH between the arms and keep one MEGAMOE_COMBINE_FORMAT
+        # on all of them: the tuned tactic depends on the combine format. Kimi K3 NVFP4 (896
+        # experts, so three helper slots per rank at DEP16 are num_slots 944), in
+        # examples/layer_wise_benchmarks:
+        #   NP=16 ./mpi_launch.sh -x MEGAMOE_COMBINE_FORMAT=16e2m1xbf16 \
+        #     -x MEGAMOE_TACTIC_AUTOTUNE=1 ./run.sh config_ctx.yaml --model $K3_NVFP4 \
+        #     --load-format AUTO --layer-indices 4,5,6,7 --tokens-per-block 64 --batch-size 1 \
+        #     --seq-len-q 8192 --moe-backend MEGAMOE_CUTEDSL --balance-method NotModified \
+        #     --moe-load-balancer eplb_per_layer_dynamic.yaml
+        # The harness's random hidden states route K3 far less evenly than text does (about
+        # 40% of the rows go to 8 experts), which the load balancer levels across ranks, not
+        # within one.
         self.tactic_autotune = os.environ.get("MEGAMOE_TACTIC_AUTOTUNE", "0") == "1"
 
         # The FP8 shared expert runs inside the fused kernel once fuse_shared_expert succeeds.

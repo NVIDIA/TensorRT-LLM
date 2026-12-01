@@ -149,16 +149,6 @@ NP=8 ./mpi_launch.sh -x MEGAMOE_COMBINE_FORMAT=16e2m1xbf16 -x ENABLE_PERFECT_ROU
 # almost no helper copies, a best case. Run this arm with replay to include the copies;
 # compare the per-layer dynamic and balanced arms end to end.
 
-# Kimi K3 NVFP4 ($K3_NVFP4: a local nvidia/Kimi-K3-NVFP4 directory) runs the same three arms
-# on MegaMoE. It has 896 experts, so three helper slots per rank at DEP16 are num_slots 944.
-# The harness's random hidden states route K3 far less evenly than text does (about 40% of
-# the rows go to 8 experts), which the load balancer can level across ranks but not within one.
-# MEGAMOE_TACTIC_AUTOTUNE=1 on every arm lets the autotuner warmup also pick the MegaMoE tactic
-# (with a load balancer its candidates include token-tile readiness); without it MegaMoE keeps
-# its untuned default. Share TLLM_AUTOTUNER_CACHE_PATH between the arms, and keep the FP4
-# combine on every arm: the tuned tactic depends on the combine format.
-NP=16 ./mpi_launch.sh -x MEGAMOE_COMBINE_FORMAT=16e2m1xbf16 -x MEGAMOE_TACTIC_AUTOTUNE=1 ./run.sh config_ctx.yaml --model $K3_NVFP4 --load-format AUTO --layer-indices 4,5,6,7 --tokens-per-block 64 --batch-size 1 --seq-len-q 8192 --moe-backend MEGAMOE_CUTEDSL --balance-method NotModified --moe-load-balancer eplb_per_layer_dynamic.yaml
-
 # Run with DeepEP A2A
 NP=4 ./mpi_launch.sh -x TRTLLM_FORCE_COMM_METHOD=DEEPEP ./run.sh config_ctx.yaml --moe-backend CUTEDSL
 NP=4 ./mpi_launch.sh -x TRTLLM_FORCE_COMM_METHOD=DEEPEP ./run.sh config_gen.yaml --moe-backend CUTEDSL
