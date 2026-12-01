@@ -137,6 +137,8 @@ def _qwen_processor_for_media(processor, kwargs, images, videos):
 
 class _QwenVLMropeCacheMixin(nn.Module):
 
+    model_config: ModelConfig[PretrainedConfig]
+
     @cached_property
     def mrope_position_deltas_cache(self) -> torch.Tensor:
         """Default for direct model use. ModelEngine supplies its own slot capacity."""

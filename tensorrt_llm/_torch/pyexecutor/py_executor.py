@@ -6854,8 +6854,8 @@ class PyExecutor:
         if (not isinstance(get_llm_scheduler(self.scheduler),
                            KVCacheV2Scheduler) or self.dist.pp_size != 1
                 or self.dist.cp_size != 1 or not supports_speculation
-                or self.max_beam_width != 1 or not runner.enabled
-                or not runner.padding_enabled):
+                or self.max_beam_width != 1 or runner is None
+                or not runner.enabled or not runner.padding_enabled):
             raise ValueError(
                 "Conditional disaggregation with attention DP requires V2 "
                 "scheduling, PP=CP=1, beam width 1, speculation disabled or "
@@ -6908,8 +6908,10 @@ class PyExecutor:
         else:
             phase = RemoteTailPhase.NONE
         self._remote_tail_phase = phase
-        get_llm_scheduler(self.scheduler).set_remote_tail_phase(
-            phase, context_ids, generation_ids)
+        set_remote_tail_phase = getattr(get_llm_scheduler(self.scheduler),
+                                        "set_remote_tail_phase", None)
+        assert callable(set_remote_tail_phase)
+        set_remote_tail_phase(phase, context_ids, generation_ids)
 
     @nvtx_range("_can_queue")
     def _can_queue(self, scheduled_batch):
@@ -11829,8 +11831,10 @@ class PyExecutor:
                 active_requests, self.request_broadcaster.rank0_now,
                 self._get_request_admission_capacity(),
                 total_num_active_requests, waiting_queue)
-            get_llm_scheduler(self.scheduler).set_gen_paused_ids(
-                preemption.paused_ids, preemption.resumed_ids)
+            set_gen_paused_ids = getattr(get_llm_scheduler(self.scheduler),
+                                         "set_gen_paused_ids", None)
+            assert callable(set_gen_paused_ids)
+            set_gen_paused_ids(preemption.paused_ids, preemption.resumed_ids)
             if self.dist.rank == 0:
                 preemption.maybe_log()
 
