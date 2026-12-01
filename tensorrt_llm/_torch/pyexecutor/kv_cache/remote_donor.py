@@ -118,19 +118,32 @@ def _physical_gpu_index(device: Optional[int]) -> int:
 
 
 def resolve_ucx_devices(devices: Optional[str], device: Optional[int] = None) -> Optional[str]:
-    """Replace ``{GPU}`` in `devices` with this rank's physical GPU index (CUDA device `device`, default the current
-    one, through CUDA_VISIBLE_DEVICES), so that "rdma_vf_rail{GPU}:1" gives each rank the rail next to its GPU."""
-    if not devices or "{" not in devices:
+    """Replace ``{GPU}`` and ``{SIBLING_GPU}`` in `devices` with this rank's physical GPU index
+    and its same-socket sibling (``phys_gpu ^ 1``), resolved through ``CUDA_VISIBLE_DEVICES`` for
+    CUDA device `device` (default: the current one).
+
+    For example, ``"rdma_vf_rail{GPU}:1"`` picks the rail next to the rank's GPU, whereas
+    ``"rdma_vf_rail{SIBLING_GPU}:1"`` picks the sibling rail on the same host NUMA socket so
+    remote KV RDMA traffic does not contend with the GPU's primary GPUDirect rail.
+    """
+    if not devices or ("{" not in devices and "}" not in devices):
         return devices
-    resolved = devices.replace("{GPU}", str(_physical_gpu_index(device)))
+    resolved = devices
+    if "{GPU}" in resolved or "{SIBLING_GPU}" in resolved:
+        phys_gpu = _physical_gpu_index(device)
+        resolved = resolved.replace("{GPU}", str(phys_gpu)).replace(
+            "{SIBLING_GPU}", str(phys_gpu ^ 1)
+        )
     if "{" in resolved or "}" in resolved:
-        raise ValueError(f"UCX devices {devices!r}: unknown token (known: {{GPU}})")
+        raise ValueError(
+            f"UCX devices {devices!r}: unknown token (known: {{GPU}}, {{SIBLING_GPU}})"
+        )
     return resolved
 
 
 def nixl_ucx_backend_params(devices: Optional[str]) -> dict:
     """The NIXL UCX backend parameters that restrict an agent to `devices` (UCX_NET_DEVICES form, e.g.
-    "mlx5_0:1,mlx5_1:1", ``{GPU}`` already resolved); empty for None.
+    "mlx5_0:1,mlx5_1:1", ``{GPU}`` and ``{SIBLING_GPU}`` already resolved); empty for None.
 
     NIXL's UCX backend reads only ``device_list``: device names split on ", ", each given port 1 (``ucx_devices``, the
     key its plugin lists, is never read). A device on another port cannot be expressed and raises."""
@@ -638,10 +651,40 @@ def _make_nixl_agent(name: str, backend_params: dict) -> "NixlTransferAgent":
     return NixlTransferAgent(config)
 
 
+def _resolve_donor_numa_node(donor: "RemoteMemDonor") -> Optional[int]:
+    """Target host NUMA node for an agent donation: explicit ``donor.numa_node`` when set,
+    otherwise the host NUMA node closest to ``donor.device`` on multi-NUMA hosts (``None`` on
+    single-socket/non-NUMA hosts or when CUDA NUMA lookup is unavailable)."""
+    if donor.numa_node is not None:
+        return donor.numa_node
+    nodes = host_numa_nodes()
+    if len(nodes) <= 1:
+        return None
+    ordinal = 0 if donor.device is None else donor.device
+    try:
+        from cuda.bindings import driver as drv
+
+        with _donor_thread_cuda(None):
+            cu_dev = _cuda_check(drv.cuDeviceGet(ordinal))
+            target_numa = host_numa_node_of(drv, cu_dev)
+    except (ImportError, OSError, RuntimeError) as error:
+        _log(f"{donor.name}: auto NUMA lookup failed ({error!r}); falling back to first touch")
+        return None
+    if target_numa not in nodes:
+        _log(
+            f"{donor.name}: auto NUMA node {target_numa} has no host memory "
+            f"(available: {nodes}); falling back to first touch"
+        )
+        return None
+    return target_numa
+
+
 class AgentDonorTransport(DonorTransport):
     """Anonymous memory registered with the donor's own transfer agent, through the ``BaseTransferAgent`` interface
     only (``make_agent``, default a NIXL agent); ``donor.<name>.desc`` holds the agent's ``AgentDesc``.
-    ``ucx_devices`` (``{GPU}`` resolved at start) selects the agent's UCX devices."""
+    ``ucx_devices`` (``{GPU}`` and ``{SIBLING_GPU}`` resolved at start) selects the agent's UCX devices. On
+    multi-NUMA hosts, memory is bound to ``donor.numa_node`` or automatically to the GPU's host NUMA node before
+    fault-in."""
 
     kind = "nixl"
     ucx_devices: Optional[str] = None
@@ -696,10 +739,13 @@ class AgentDonorTransport(DonorTransport):
             self._map.madvise(MADV_HUGEPAGE)
         except OSError:
             pass
-        if donor.numa_node is not None and not bind_to_numa_node(
-            self._address, donor.nbytes, donor.numa_node
-        ):
-            _log(f"libnuma unavailable; {donor.name} relies on first touch for NUMA placement")
+        target_numa = _resolve_donor_numa_node(donor)
+        bound_numa: Optional[int] = None
+        if target_numa is not None:
+            if bind_to_numa_node(self._address, donor.nbytes, target_numa):
+                bound_numa = target_numa
+            else:
+                _log(f"libnuma unavailable; {donor.name} relies on first touch for NUMA placement")
         # Fault every page in now: registration does not pin memory where the NIC pages on demand, and a resident
         # donation fails here rather than mid-run and never makes a remote write wait on a page fault.
         populate(self._map, self._address, donor.nbytes)
@@ -714,10 +760,15 @@ class AgentDonorTransport(DonorTransport):
             self._registered = True
         t2 = time.monotonic()
         desc = self._agent.get_local_agent_desc().serialize()
+        details = [f"map + populate {t1 - t0:.1f} s", f"register {t2 - t1:.1f} s"]
+        if bound_numa is not None:
+            details.append(f"numa={bound_numa}")
+        if backend_params:
+            details.append(f"ucx={backend_params['device_list']}")
         donor._publish(
             [("desc", desc)],
             [f"segment {self._address} {donor.nbytes}"],
-            f"map + populate {t1 - t0:.1f} s, register {t2 - t1:.1f} s",
+            ", ".join(details),
         )
 
     def release_unowned(self) -> None:
@@ -972,7 +1023,7 @@ def _donor_for(remote_config: "RemoteCacheConfig", device: Optional[int]) -> Rem
 
 def start_donation(remote_config: "RemoteCacheConfig", device: int) -> RemoteMemDonor:
     """Start donating ``remote_config.donor.size`` bytes of host memory near CUDA device `device`, in the background.
-    Every start error, ``{GPU}`` resolution included, surfaces as the donor's failure marker."""
+    Every start error, UCX device token resolution included, surfaces as the donor's failure marker."""
     donor = _donor_for(remote_config, device)
     directory = donor.directory
     donor.start_in_background()

@@ -14,6 +14,7 @@
 # limitations under the License.
 """The remote-level donor makes all of its memory resident before it publishes it. Linux only, no GPU."""
 
+import contextlib
 import ctypes
 import errno
 import gc
@@ -22,6 +23,7 @@ import os
 import shutil
 import sys
 import tempfile
+import types
 import unittest
 import weakref
 from unittest import mock
@@ -130,6 +132,73 @@ class TestUnclosedDonor(unittest.TestCase):
         del donor
         gc.collect()
         self.assertIsNone(ref())
+
+
+class TestAgentDonorPlacement(unittest.TestCase):
+    """Regression coverage for {SIBLING_GPU} rail resolution and auto-NUMA derivation."""
+
+    def test_sibling_gpu_token_resolves_to_same_socket_rail(self):
+        with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "2,3"}, clear=False):
+            self.assertEqual(
+                remote_donor.resolve_ucx_devices("rdma_vf_rail{SIBLING_GPU}:1", device=0),
+                "rdma_vf_rail3:1",
+            )
+            self.assertEqual(
+                remote_donor.resolve_ucx_devices("rdma_vf_rail{SIBLING_GPU}:1", device=1),
+                "rdma_vf_rail2:1",
+            )
+            self.assertEqual(
+                remote_donor.resolve_ucx_devices(
+                    "rdma_vf_rail{GPU}:1,rdma_vf_rail{SIBLING_GPU}:1", device=1
+                ),
+                "rdma_vf_rail3:1,rdma_vf_rail2:1",
+            )
+        with self.assertRaises(ValueError):
+            remote_donor.resolve_ucx_devices("rdma_vf_rail{RANK}:1", device=0)
+        with self.assertRaises(ValueError):
+            remote_donor.resolve_ucx_devices("rdma_vf_railGPU}:1", device=0)
+
+    def test_auto_numa_resolves_gpu_node_and_degrades_gracefully(self):
+        explicit = remote_donor.RemoteMemDonor(
+            "/tmp", 1 << 20, _RecordingTransport(), chunk_bytes=1 << 20, numa_node=1, device=0
+        )
+        self.assertEqual(remote_donor._resolve_donor_numa_node(explicit), 1)
+
+        auto = remote_donor.RemoteMemDonor(
+            "/tmp", 1 << 20, _RecordingTransport(), chunk_bytes=1 << 20, device=2
+        )
+        for single_or_none in ([0], []):
+            with mock.patch.object(remote_donor, "host_numa_nodes", return_value=single_or_none):
+                self.assertIsNone(remote_donor._resolve_donor_numa_node(auto))
+
+        fake_drv = types.SimpleNamespace(
+            CUresult=types.SimpleNamespace(CUDA_SUCCESS=0),
+            cuDeviceGet=lambda ordinal: (0, ordinal),
+        )
+        fake_bindings = types.ModuleType("cuda.bindings")
+        fake_bindings.driver = fake_drv
+        fake_cuda = types.ModuleType("cuda")
+        fake_cuda.bindings = fake_bindings
+        fake_modules = {
+            "cuda": fake_cuda,
+            "cuda.bindings": fake_bindings,
+            "cuda.bindings.driver": fake_drv,
+        }
+        with (
+            mock.patch.object(remote_donor, "host_numa_nodes", return_value=[0, 1]),
+            mock.patch.object(remote_donor, "_donor_thread_cuda", contextlib.nullcontext),
+            mock.patch.dict(sys.modules, fake_modules),
+        ):
+            with mock.patch.object(
+                remote_donor, "host_numa_node_of", side_effect=lambda _drv, dev: dev // 2
+            ):
+                self.assertEqual(remote_donor._resolve_donor_numa_node(auto), 1)
+            with mock.patch.object(remote_donor, "host_numa_node_of", return_value=99):
+                self.assertIsNone(remote_donor._resolve_donor_numa_node(auto))
+            with mock.patch.object(
+                remote_donor, "host_numa_node_of", side_effect=RuntimeError("no cuda")
+            ):
+                self.assertIsNone(remote_donor._resolve_donor_numa_node(auto))
 
 
 if __name__ == "__main__":
