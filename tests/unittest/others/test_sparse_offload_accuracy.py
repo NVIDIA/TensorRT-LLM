@@ -20,6 +20,7 @@ _HELPERS = runpy.run_path(
 assert_token_parity = _HELPERS["assert_token_parity"]
 assert_host_fetches = _HELPERS["assert_host_fetches"]
 assert_concurrent_decode = _HELPERS["assert_concurrent_decode"]
+expected_gated_schedule = _HELPERS["expected_gated_schedule"]
 make_boundary_prompts = _HELPERS["make_boundary_prompts"]
 DecodeBatchGate = _HELPERS["DecodeBatchGate"]
 
@@ -117,13 +118,21 @@ def test_concurrency_gate_rejects_an_incomplete_first_batch() -> None:
         assert_concurrent_decode(stats, min_batched_steps=128, expected_initial_batch_size=2)
 
 
-def test_concurrency_gate_requires_the_full_decode_schedule() -> None:
-    stats = [{"inflightBatchingStats": {"numGenRequests": 2}}] * 255
-    assert_concurrent_decode(stats, min_batched_steps=128, expected_batch_sizes=[2] * 255)
+@pytest.mark.parametrize(
+    ("output_lengths", "counts"),
+    [([256, 256], [2] * 255), ([512, 256], [2] * 255 + [1] * 256)],
+    ids=["equal", "mixed"],
+)
+def test_concurrency_gate_requires_the_full_decode_schedule(
+    output_lengths: list[int], counts: list[int]
+) -> None:
+    stats = [{"inflightBatchingStats": {"numGenRequests": count}} for count in counts]
+    expected = expected_gated_schedule(output_lengths)
+    assert_concurrent_decode(stats, min_batched_steps=128, expected_batch_sizes=expected)
 
     stats.insert(12, {"inflightBatchingStats": {"numGenRequests": 1}})
     with pytest.raises(AssertionError, match="Expected decode batch sizes"):
-        assert_concurrent_decode(stats, min_batched_steps=128, expected_batch_sizes=[2] * 255)
+        assert_concurrent_decode(stats, min_batched_steps=128, expected_batch_sizes=expected)
 
 
 def test_decode_gate_waits_orders_and_allows_retirement() -> None:

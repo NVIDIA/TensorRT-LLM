@@ -62,6 +62,7 @@ from .accuracy_core import (GSM8K, MMLU, QWEN3_5_4B_GSM8K_EVALUATOR_KWARGS,
                             assert_acceptance_length, get_accuracy_task)
 from .sparse_offload_accuracy import (LONGBENCH_CASES, assert_concurrent_decode,
                                       assert_host_fetches, assert_token_parity,
+                                      expected_gated_schedule,
                                       make_boundary_prompts, read_fetch_events,
                                       wait_for_fetch_events)
 
@@ -756,8 +757,8 @@ def _test_sparse_offload_long_context(
     The same prefill worker serves both generation configurations.
     Gated concurrent waves wait for all KV transfers and decode in a fixed
     request order. Paired runs must match their batch schedules and output tokens.
-    With ``require_full_decode_batch``, both requests must decode together at
-    every forced decode step.
+    With ``require_full_decode_batch``, each wave must match the exact decode
+    schedule implied by its forced output lengths.
 
     Exact comparisons use eager, deterministic TP attention. CUDA graph replay
     and request remapping remain covered by the native offload component tests.
@@ -1017,10 +1018,15 @@ def _test_sparse_offload_long_context(
                 nonlocal wave_number
                 wave_number += 1
                 prompt_lengths = [len(prompts[index]) for index in indices]
+                expected_batch_sizes = None
                 if concurrent and require_full_decode_batch:
                     assert len(set(prompt_lengths)) == len(prompt_lengths), (
                         "The decode batch gate identifies requests by prompt length"
                     )
+                    assert forced_output_lengths is not None, (
+                        "Exact decode schedules require forced output lengths")
+                    expected_batch_sizes = expected_gated_schedule(
+                        forced_output_lengths)
                 control_tmp = batch_control.with_suffix(".tmp")
                 control_tmp.write_text(
                     json.dumps({
@@ -1082,9 +1088,7 @@ def _test_sparse_offload_long_context(
                         require_retirement=len(set(lengths)) > 1,
                         expected_initial_batch_size=len(indices)
                         if use_decode_batch_gate else None,
-                        # Prefill samples the first output token.
-                        expected_batch_sizes=[len(indices)] *
-                        (output_len - 1) if require_full_decode_batch else None)
+                        expected_batch_sizes=expected_batch_sizes)
                     batch_schedules.setdefault(mode, []).append(trace)
                 return rows, stats
 

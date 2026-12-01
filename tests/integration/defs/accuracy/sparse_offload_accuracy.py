@@ -136,6 +136,17 @@ class DecodeBatchGate:
         )
 
 
+def expected_gated_schedule(output_lengths: list[int]) -> list[int]:
+    """Compute decode batch sizes after prefill samples each request's first token."""
+    decode_steps = sorted(length - 1 for length in output_lengths)
+    batch_sizes = []
+    previous_step = 0
+    for completed, step in enumerate(decode_steps):
+        batch_sizes.extend([len(decode_steps) - completed] * (step - previous_step))
+        previous_step = step
+    return batch_sizes
+
+
 def assert_concurrent_decode(
     stats: list[dict],
     *,
