@@ -24,14 +24,15 @@ class _Executor:
         self.iter_counter = 0
         self.global_rank = rank
         self.is_warmup = False
+        self.executor_request_queue = Mock(
+            spec_set=["enqueue_profile_start_request", "enqueue_profile_stop_request"]
+        )
         self.controller = profiling.ProfileController(
             rank=self.global_rank,
             current_iteration=lambda: self.iter_counter,
             is_warmup=lambda: self.is_warmup,
-            broadcast_start=lambda config: self.executor_request_queue.enqueue_profile_start_request(
-                config
-            ),
-            broadcast_stop=lambda: self.executor_request_queue.enqueue_profile_stop_request(),
+            broadcast_start=self.executor_request_queue.enqueue_profile_start_request,
+            broadcast_stop=self.executor_request_queue.enqueue_profile_stop_request,
         )
 
 
@@ -313,7 +314,7 @@ def test_runtime_api_keeps_unique_paths_and_requested_configuration(
     monkeypatch.setenv("TLLM_TORCH_PROFILE_TRACE", str(tmp_path / "environment.json"))
     executor = _Executor(rank=0)
     configs: list[dict] = []
-    executor.executor_request_queue = SimpleNamespace(enqueue_profile_start_request=configs.append)
+    executor.executor_request_queue.enqueue_profile_start_request.side_effect = configs.append
     manager = executor.controller
     expected: set[str] = set()
     with _profile_step(executor) as step:
@@ -342,7 +343,7 @@ def test_runtime_configuration_applies_only_to_its_window(
     monkeypatch.setenv("TLLM_TORCH_PROFILE_TRACE", str(tmp_path / "environment.json"))
     executor = _Executor(rank=0)
     config = {}
-    executor.executor_request_queue = SimpleNamespace(enqueue_profile_start_request=config.update)
+    executor.executor_request_queue.enqueue_profile_start_request.side_effect = config.update
     with _profile_step(executor) as step:
         executor.controller.start_profile(
             output_dir=str(tmp_path), start_step=runtime_start - 1, num_steps=2, activities=["CPU"]
@@ -378,7 +379,7 @@ def test_missed_warmup_start_preserves_environment_trace_and_allows_next_request
     executor = _Executor(rank=0)
     manager = executor.controller
     config = {}
-    executor.executor_request_queue = SimpleNamespace(enqueue_profile_start_request=config.update)
+    executor.executor_request_queue.enqueue_profile_start_request.side_effect = config.update
     with _profile_step(executor) as step:
         manager.start_profile(output_dir=str(tmp_path), start_step=1, num_steps=runtime_steps)
         manager.apply_start_config(config)
@@ -463,7 +464,7 @@ def test_warmup_keeps_queued_and_revisited_runtime_start(cpu_runtime: Mock, tmp_
     executor = _Executor(rank=0)
     manager = executor.controller
     config = {}
-    executor.executor_request_queue = SimpleNamespace(enqueue_profile_start_request=config.update)
+    executor.executor_request_queue.enqueue_profile_start_request.side_effect = config.update
     with _profile_step(executor) as step:
         executor.is_warmup = True
         manager.start_profile(

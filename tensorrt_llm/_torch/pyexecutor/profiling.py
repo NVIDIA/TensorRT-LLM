@@ -55,7 +55,7 @@ from tensorrt_llm._utils import current_cuda_stream, wait_event
 from tensorrt_llm.logger import logger
 from tensorrt_llm.metrics.logging import LoggerExposure, format_kv_pool_fields
 from tensorrt_llm.metrics.perf import PerfMetricsRecord
-from tensorrt_llm.tools.layer_wise_benchmarks import get_calibrator
+from tensorrt_llm.tools.layer_wise_benchmarks.calibrator import Calibrator, get_calibrator
 from tensorrt_llm.tools.profiler.host_profile_tools.host_profiler import get_global_profiler
 
 from .runtime_hooks import runtime_hooks_of
@@ -214,7 +214,7 @@ class ProfileController:
         # Window state owned by the executor thread inside ``iterations()``.
         self._window_open = False
         self._step = -1
-        self._calibrator = None
+        self._calibrator: Calibrator  # Assigned on entry to iterations().
         self._torch_profiler = None
         self._active_torch_trace_path: Optional[str] = None
         self._active_enable_torch_trace = False
