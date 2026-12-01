@@ -850,16 +850,15 @@ class LoraManager(object):
                         lora_weights_pointers[layer_idx][lora_module] = [
                             t_in.data_ptr(),
                             t_out.data_ptr(),
-                            0,
+                            0,  # Reserved DoRA magnitude pointer; DoRA is unsupported.
                         ]
                         retained_lora_weights.append(t_in)
                         retained_lora_weights.append(t_out)
 
-                    t_in_cpu = t_in.flatten().cpu()
-                    t_out_cpu = t_out.flatten().cpu()
-                    weights_to_concat = [t_in_cpu, t_out_cpu]
-
-                    cpp_lora_weights.append(torch.cat(weights_to_concat))
+                    cpp_lora_weights.append(
+                        torch.cat([t_in.flatten().cpu(), t_out.flatten().cpu()])
+                    )
+                    # The C++ config's final column is is_dora, always false.
                     cpp_lora_config.append(
                         torch.tensor(
                             [self.LORA_MODULE_IDS[lora_module], layer_idx, effective_rank, False],
