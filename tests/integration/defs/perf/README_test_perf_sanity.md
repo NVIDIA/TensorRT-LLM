@@ -595,6 +595,10 @@ A disaggregated test runs **four srun steps** within a single multi-node SLURM j
 
 All four srun steps share the same `srunArgs` array, but `--mpi=pmix` is added **only** to the CTX/GEN worker srun commands in `slurm_launch_draft.sh` (not in srunArgs). This prevents unwanted MPI initialization in the disagg server and benchmark processes. See the MPI/PMI section in `jenkins/scripts/perf/README.md` for details.
 
+### Single-node runs
+
+When `DISAGG_SERVING_TYPE` is not set (for example a plain `pytest` run on one node, as in the QA single-node lists), an e2e disagg test starts every role itself: each ctx and gen worker runs on its own slice of the visible GPUs (`CUDA_VISIBLE_DEVICES`), the disagg server runs alongside them, and the benchmark runs in the pytest process. The test is skipped when the node has fewer GPUs than the workers need. gen_only, ctx_only and DWDP configs still need the SLURM launcher.
+
 ## Quick Reference for AI Agents
 
 When working with perf sanity tests, use these paths:

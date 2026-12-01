@@ -13,8 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-__extra_import_path__ = ["."]
-
 import asyncio
 import csv
 import json

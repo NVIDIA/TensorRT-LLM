@@ -3551,6 +3551,11 @@ class DisaggTestCmds(NamedTuple):
     perf_metrics_output_dir: str = ""
     # DWDP group size of the ctx side, 0 when the ctx servers are separate sruns.
     dwdp_size: int = 0
+    # True when no launcher assigned this process a role (DISAGG_SERVING_TYPE
+    # unset): run_ex then starts every role on this node through run_local().
+    local_launch: bool = False
+    # Extra env for this role's worker process, e.g. its local GPU slice.
+    role_env: Dict[str, str] = {}
 
     def _hostnames_dir(self, server_idx: int) -> str:
         """Directory the disagg tasks exchange bound addresses through.
@@ -4321,6 +4326,7 @@ class DisaggTestCmds(NamedTuple):
                 worker_env = copy.deepcopy(os.environ)
                 if worker_cfg is not None:
                     worker_env.update(worker_cfg.to_env())
+                worker_env.update(self.role_env)
                 with open(server_file_path, "w") as server_ctx:
                     launch_time = time.monotonic()
                     server_proc = subprocess.Popen(
@@ -4627,6 +4633,95 @@ class DisaggTestCmds(NamedTuple):
                 leading_lines_to_skip=unmeasured_line_counts,
             )
 
+        return outputs
+
+    def _run_local_role(self, server_idx: int, errors: List[Exception]) -> None:
+        """Run one non-benchmark role; GEN roles also leave the srun log sentinels."""
+        gen_log_link = gen_sentinel = None
+        if self.disagg_serving_type.startswith("GEN_"):
+            gen_idx = self.disagg_serving_type.split("_", 1)[1]
+            gen_log_link = os.path.join(self.test_output_dir, f"gen_server_{gen_idx}.log")
+            gen_sentinel = os.path.join(self.test_output_dir, f"gen_server_{gen_idx}.done")
+            for stale in (gen_log_link, gen_sentinel):
+                if os.path.lexists(stale):
+                    os.remove(stale)
+            # The device-step-time parser reads gen_server_{i}.log, which on
+            # Slurm is the gen srun's output; locally all gen ranks write to
+            # the worker's own log.
+            os.symlink(f"trtllm-serve.{self.disagg_serving_type}.{server_idx}.log", gen_log_link)
+        try:
+            self.run_cmd(server_idx)
+        except Exception as e:  # re-raised by run_local
+            errors.append(e)
+        finally:
+            if gen_sentinel:
+                open(gen_sentinel, "w").close()
+
+    def run_local(self, server_idx: int) -> List[str]:
+        """Run every role of one server index on this node and return the outputs.
+
+        Each ctx and gen worker gets its own slice of the visible GPUs. The
+        roles run the same run_cmd paths as their Slurm steps, in threads of
+        this process, and the benchmark role runs last in the calling thread.
+        """
+        ctx_cfg, gen_cfg, disagg_cfg = self.server_configs[server_idx]
+        if disagg_cfg.benchmark_mode != "e2e" or self.dwdp_size:
+            raise ValueError(
+                "Single-node disagg runs support the e2e mode without DWDP only; "
+                "other modes need the Slurm launcher."
+            )
+        workers = [(f"CTX_{i}", ctx_cfg.gpus) for i in range(self.num_ctx_servers)]
+        workers += [(f"GEN_{i}", gen_cfg.gpus) for i in range(self.num_gen_servers)]
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+        devices = (
+            [d for d in visible.split(",") if d]
+            if visible
+            else [str(i) for i in range(get_device_count())]
+        )
+        required = sum(gpus for _, gpus in workers)
+        if required > len(devices):
+            pytest.skip(f"Single-node disagg needs {required} GPUs; this node has {len(devices)}.")
+
+        shutil.rmtree(self._hostnames_dir(server_idx), ignore_errors=True)
+        benchmark_status_file = os.path.join(
+            self.test_output_dir, f"benchmark_status.{server_idx}.txt"
+        )
+        if os.path.exists(benchmark_status_file):
+            os.remove(benchmark_status_file)
+
+        errors: List[Exception] = []
+        threads = []
+        role_cmds = []
+        start = 0
+        for role, gpus in workers:
+            role_cmds.append(
+                self._replace(
+                    disagg_serving_type=role,
+                    role_env={"CUDA_VISIBLE_DEVICES": ",".join(devices[start : start + gpus])},
+                )
+            )
+            start += gpus
+        role_cmds.append(self._replace(disagg_serving_type="DISAGG_SERVER"))
+        for cmds in role_cmds:
+            thread = threading.Thread(
+                target=cmds._run_local_role,
+                args=(server_idx, errors),
+                name=f"disagg-{cmds.disagg_serving_type}",
+                daemon=True,
+            )
+            thread.start()
+            threads.append(thread)
+        try:
+            outputs = self._replace(disagg_serving_type="BENCHMARK").run_cmd(server_idx)
+        finally:
+            # Normally written by the benchmark role; stops the other roles.
+            if not os.path.exists(benchmark_status_file):
+                with open(benchmark_status_file, "w") as status_file:
+                    status_file.write("Done")
+            for thread in threads:
+                thread.join()
+        if errors:
+            raise errors[0]
         return outputs
 
     def get_cmd_str(self, server_idx: int) -> List[str]:
@@ -5638,6 +5733,7 @@ class PerfSanityTestConfig:
         """Get commands for disaggregated server."""
         server_cmds = []
         client_cmds = {}
+        local_launch = "DISAGG_SERVING_TYPE" not in os.environ
 
         for server_idx, (ctx_config, gen_config, disagg_config) in enumerate(self.server_configs):
             numa_bind = disagg_config.numa_bind
@@ -5646,7 +5742,7 @@ class PerfSanityTestConfig:
 
             # Generate ctx server command
             ctx_cmd = ctx_config.to_cmd(test_output_dir, numa_bind, "CTX")
-            if disagg_serving_type == "CTX_0":
+            if disagg_serving_type == "CTX_0" or local_launch:
                 config_content = ctx_config.generate_extra_llm_api_config(
                     self.page_cache_release_default
                 )
@@ -5658,7 +5754,7 @@ class PerfSanityTestConfig:
 
             # Generate gen server command
             gen_cmd = gen_config.to_cmd(test_output_dir, numa_bind, "GEN")
-            if disagg_serving_type == "GEN_0":
+            if disagg_serving_type == "GEN_0" or local_launch:
                 config_content = gen_config.generate_extra_llm_api_config(
                     self.page_cache_release_default
                 )
@@ -5709,6 +5805,7 @@ class PerfSanityTestConfig:
             server_configs=list(self.server_configs),
             perf_metrics_output_dir=self.time_breakdown_dir(),
             dwdp_size=disagg_config.dwdp_size,
+            local_launch=local_launch,
         )
 
     def _get_gen_only_no_context_commands(self, output_dir: str, test_output_dir: str):
@@ -5813,7 +5910,10 @@ class PerfSanityTestConfig:
         outputs = {}
         for server_idx in range(len(commands.server_cmds)):
             try:
-                server_outputs = commands.run_cmd(server_idx)
+                if getattr(commands, "local_launch", False):
+                    server_outputs = commands.run_local(server_idx)
+                else:
+                    server_outputs = commands.run_cmd(server_idx)
                 for output in server_outputs:
                     self._check_benchmark_errors(output)
                 outputs[server_idx] = server_outputs
