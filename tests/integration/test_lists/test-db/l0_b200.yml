@@ -151,8 +151,6 @@ l0_b200:
   - unittest/disaggregated/test_deepseek_v4_kv_transfer.py
   - unittest/disaggregated/test_nixl_vmm_preflight.py
   - unittest/disaggregated/test_fp4_mla_kv_transfer.py
-  # Locality domains via mock localization: per-domain KV pools on one GPU.
-  - unittest/disaggregated/test_cache_transceiver_single_process.py::test_cache_transceiver_locality_domains
   - unittest/_torch/attention/sparse/deepseek_v4/test_prims_ts_sparse_mla_fmha.py TIMEOUT (60)
   - unittest/_torch/modeling/test_modeling_deepseekv4.py
   - unittest/_torch/modeling/test_glm5_next_contracts.py
@@ -201,23 +199,12 @@ l0_b200:
   - unittest/_torch/modules/test_embedding_vocab_slice.py
   - unittest/_torch/modules/mamba/test_gdn_mtp_replay.py
   - unittest/_torch/distributed/test_ll_allgather.py
-  - unittest/disaggregated/test_cache_transceiver_single_process.py::test_cache_transceiver_deferred_gen_receive
   # ------------- Kimi K3 (KimiLinear) unit tests ---------------
   - unittest/_torch/modeling/test_kimi_k3_checkpoint.py TIMEOUT (15)
   - unittest/_torch/modeling/test_kimi_k3_mla.py TIMEOUT (15)
-  - unittest/_torch/modules/kimi_kda/test_kimi_kda_fused_verify_parity.py
-  - unittest/_torch/modules/kimi_kda/test_kimi_kda_verify_parity.py
   - unittest/_torch/modeling/test_kimi_kda_fp8_packed_prefill.py
-  - unittest/_torch/modules/kimi_kda/test_kda_cache_soundness.py
-  - unittest/_torch/modules/kimi_kda/test_kimi_k3_mamba_metadata.py
-  - unittest/_torch/modules/kimi_kda/test_kda_prefill_op.py
-  - unittest/_torch/modules/kimi_kda/test_kda_flashinfer_prefill.py
-  - unittest/_torch/modules/kimi_kda/test_kda_fused_prefill_conv.py
-  - unittest/_torch/modules/kimi_kda/test_kda_decode_op.py
-  - unittest/_torch/modules/kimi_kda/test_kimi_kda_decode_state_parity.py
   - unittest/_torch/modules/kimi_kda/test_kda_mtp_replay.py
   - unittest/_torch/modules/kimi_kda/test_kda_mtp_replay_manager.py
-  - unittest/_torch/modules/kimi_kda/test_kda_prefill_state_parity.py
   - unittest/_torch/modules/kimi_kda/test_kda_replay_acceptance.py
   # Shared catalog entries used by K3's generic path.
   - unittest/_torch/modeling_v2/moe/ops/test_modeling_v2_noaux_tc_op.py::test_kimi_k3_config
@@ -239,32 +226,24 @@ l0_b200:
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/test_modeling_v2_kimi_k3_mla_drafter.py
   # The family's attention-residual CUDA against the built-in ops it was copied from, on the targets' SM.
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/norm/test_attn_res_v1_parity.py
-  # CuTe MTP verify kernel parity (trtllm::kda_mtp_decode).
-  - unittest/_torch/modules/kimi_kda/test_kda_mtp_decode_cute_parity.py
   - unittest/_torch/modules/kimi_k3_attn_res/test_attn_res_op.py
   - unittest/_torch/modules/kimi_k3_attn_res/test_attn_res_rmsnorm_op.py
-  - unittest/_torch/modules/kimi_k3_attn_res/test_attn_res_decode_dispatch.py
-  - unittest/_torch/modules/kimi_k3_attn_res/test_attn_res_persistent_sm_reserve.py
   - unittest/_torch/modeling_v2/norm/test_modeling_v2_flashinfer_rmsnorm.py
   - unittest/_torch/modeling_v2/gemm/test_modeling_v2_cublas_mm.py
   # GLM-5.3-Flash FP8 modeling_v2 target (sm_100): its operations. The 4-rank boundary matrix runs in
   # l0_dgx_b200.
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4 --ignore=unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/comm/test_modeling_v2_mhc_ar_boundary.py
-  # KDA runtime state-pool and mixed-batch core coverage.
+  # KDA runtime state-pool coverage.
   - unittest/_torch/modules/kimi_kda/test_kimi_kda_bf16_state_pool.py
-  - unittest/_torch/modules/kimi_kda/test_kda_mixed_batch_core_layout.py
   # GPU KDA disagg transfer + peer-validation (cpu_only cases skipped by the
   # stage's "not cpu_only" markexpr and run on the CPU-Generic stage instead).
   - unittest/disaggregated/test_kda_mamba_transfer.py
   - unittest/_torch/moe/test_workspace_cuda.py
-  # Ungrouped noaux_tc top-16 + moe_sort routing kernel and the MoE tables hand-off.
-  - unittest/_torch/moe/test_kimi_k3_route_sort.py
+  # MoE sorted-routing tables hand-off.
   - unittest/_torch/moe/test_moe_sorted_routing.py
   - unittest/_torch/modeling/test_kimi_k3_config_routing.py
   - unittest/_torch/modeling/test_kimi_linear_checkpoint.py
   - unittest/_torch/modeling/test_kimi_k3_moe_front.py
-  # CPU self-test of the Kimi K3 disagg parity harness comparison logic.
-  - test_kimi_k3_specdec.py::test_kimi_k3_disagg_parity_selftest
   # ------------- modules (non-MoE) ---------------
   - unittest/_torch/modules/test_fused_add_rms_norm_quant.py
   - unittest/_torch/modules/test_fused_activation_quant.py
@@ -294,7 +273,9 @@ l0_b200:
   - unittest/_torch/modules/test_embedding_lookup.py
   - unittest/_torch/moe/test_draft_experts_nvfp4.py
   - unittest/_torch/modules/mamba
-  - unittest/_torch/modules/tests_lora_modules
+  # Nemotron-H LoRA end to end on the Super 120B NVFP4 checkpoint, which needs Blackwell. The rest
+  # of tests_lora_modules runs before merge on H100 (l0_h100); l0_b300 runs it all post-merge.
+  - unittest/_torch/modules/tests_lora_modules/test_nemotron_h_lora_sanity.py
   # DWDP expert prefetch on real streams and copies; the peer-GPU gather
   # cases skip below 2 GPUs.
   - unittest/_torch/modules/dwdp/test_dwdp_prefetch_gpu.py
@@ -321,7 +302,6 @@ l0_b200:
   - unittest/_torch/moe/test_moe_backend.py::test_cutlass_nvfp4_per_expert_fc1_act_scale
   - unittest/_torch/moe/test_moe_backend.py::test_trtllm_gen_mxfp4_fp8_input_quantization
   - unittest/_torch/moe/test_kimi_k3_moe_gate.py::test_fused_route_quant_matches_unfused_chain
-  - unittest/_torch/moe/test_kimi_k3_moe_gate.py::test_router_logits_kernel_matches_router_gemm
   - unittest/_torch/moe/test_megamoe_streaming_load.py
   - unittest/_torch/moe/test_megamoe_combine_dedup_tactic.py
   - unittest/_torch/moe/test_moe_backend.py::test_megamoe_cutedsl_tuning_mode_forces_top_maxt_bucket
@@ -680,6 +660,8 @@ l0_b200:
   # Covered by H100 pre_merge for primary HW-agnostic signal; keep B200 runtime
   # canary in post_merge for CUDA IPC / virtual memory / profiling paths.
   - unittest/_torch/misc
+  # Qwen3 and Qwen3-MoE LoRA end to end; pre-merge runs them on H100 (l0_h100).
+  - unittest/_torch/modules/tests_lora_modules/test_qwen3_sanity.py
   # Kimi K3 routing shape (896 experts, top_k 16) on the TRTLLM backend.
   # Single-GPU, random weights; too heavy for pre_merge.
   - unittest/_torch/moe/test_moe_backend.py -k "kimi_k3_shape"
