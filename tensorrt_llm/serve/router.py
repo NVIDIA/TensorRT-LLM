@@ -52,8 +52,12 @@ COORDINATOR_FINISH_MAX_ATTEMPTS = 3
 COORDINATOR_FINISH_RETRY_DELAY_S = 0.1
 COORDINATOR_FINISH_TIMEOUT_S = 5.0
 COORDINATOR_FINISH_WORKERS = 16
+COORDINATOR_FINISH_BATCH_SIZE = 64
 COORDINATOR_FINISH_QUEUE_SIZE = 4096
 COORDINATOR_FINISH_DRAIN_TIMEOUT_S = 5.0
+# In-flight load bucket width used when balancing pinned conversation counts
+# across servers for new conversations in ConversationRouter.
+CONVERSATION_PLACEMENT_LOAD_BUCKET = 8
 # Backoff cap of a pooled /finish, which is retried until delivered (see _finish_async).
 COORDINATOR_POOLED_FINISH_MAX_RETRY_DELAY_S = 5.0
 # A fleet worker's bound on a pooled generation /select, which waits for a free seat.
@@ -575,6 +579,11 @@ class Router(ABC):
         return None
 
     @property
+    def routing_key_is_cpu_bound(self) -> bool:
+        """Whether ``routing_key()`` does CPU-bound work and should run in a thread."""
+        return True
+
+    @property
     def session(self) -> aiohttp.ClientSession:
         if not self._session:
             self._session = aiohttp.ClientSession()
@@ -874,6 +883,10 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
             await self._unregister_request(request)
 
     # ---- coordinator delegation -------------------------------------------------
+
+    @property
+    def routing_key_is_cpu_bound(self) -> bool:
+        return self._use_tokens
 
     def routing_key(self, request: OpenAIRequest) -> dict[str, int]:
         """Return the request's load weight for coordinator-side placement."""
@@ -2274,6 +2287,35 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
             return num_tokens
         return max(num_tokens - previous, self._tokens_per_block)
 
+    def _select_server_for_new_conversation(
+            self, exclude_server: Optional[str]) -> Optional[str]:
+        """Pick a server for a new conversation while balancing pinned sessions.
+
+        Groups servers within ``CONVERSATION_PLACEMENT_LOAD_BUCKET`` units of
+        the minimum in-flight load so idle-between-turns sticky sessions spread
+        evenly across servers without introducing large load skew. Call with
+        ``self._lock`` held.
+        """
+        candidates = [s for s in self._servers if s != exclude_server]
+        if not candidates:
+            return None
+        in_flights = {s: self._get_server_load(s) for s in candidates}
+        min_in_flight = min(in_flights.values())
+        scores = {
+            s: (
+                (in_flights[s] - min_in_flight) //
+                CONVERSATION_PLACEMENT_LOAD_BUCKET,
+                len(self._server_sessions.get(s, ())),
+                in_flights[s],
+            )
+            for s in candidates
+        }
+        min_score = min(scores.values())
+        tied = [s for s in candidates if scores[s] == min_score]
+        server = tied[self._rr_counter % len(tied)]
+        self._rr_counter += 1
+        return server
+
     def _place_conversation(
             self,
             conv_id: str,
@@ -2309,8 +2351,13 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
             follow = sharers <= max(1, server_share)
         if follow:
             server = self._session_table[match_id][0]
-        else:
+        elif self._follow_every_match:
             server = self._select_least_loaded(exclude_server)
+            if server is None:
+                raise ValueError(
+                    f"No available servers after excluding {exclude_server}")
+        else:
+            server = self._select_server_for_new_conversation(exclude_server)
             if server is None:
                 raise ValueError(
                     f"No available servers after excluding {exclude_server}")
@@ -2444,6 +2491,10 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
     # for a conversation_id that needs its content to be placed places nothing
     # and answers ROUTING_CONTENT_REQUIRED; the worker then repeats it with
     # content_routing_key(), so only those requests are hashed.
+
+    @property
+    def routing_key_is_cpu_bound(self) -> bool:
+        return self._follow_every_match
 
     def routing_key(self, request: OpenAIRequest):
         """The conversation_id (or None); no tokenization on the worker.
@@ -2617,6 +2668,7 @@ class CoordinatorDelegatingRouter(Router):
         from tensorrt_llm.serve.responses_utils import PeriodicLatencyLogger
         self._select_lat = PeriodicLatencyLogger(f"client.select[{role}]")
         self._finish_lat = PeriodicLatencyLogger(f"client.finish[{role}]")
+        self._batch_finish_supported = True
 
     def __getattr__(self, name):
         # servers / prepare_servers / num_prepared_servers / start_server_monitoring
@@ -2706,10 +2758,12 @@ class CoordinatorDelegatingRouter(Router):
                               request: OpenAIRequest,
                               exclude_server: Optional[str] = None,
                               req_id: Optional[int] = None) -> tuple[str, dict]:
-        # routing_key() tokenizes + block-hashes the prompt (CPU-bound for
-        # kv_cache_aware); run it in a thread so it doesn't block the fleet worker
-        # event loop driving the concurrent streams.
-        key = await asyncio.to_thread(self._local.routing_key, request)
+        # Offload routing_key() to a worker thread only for routers that perform
+        # CPU-bound work (such as tokenization or block hashing).
+        if self._local.routing_key_is_cpu_bound:
+            key = await asyncio.to_thread(self._local.routing_key, request)
+        else:
+            key = self._local.routing_key(request)
         prediction_inputs = self._output_length_inputs(request)
         if prediction_inputs is not None and isinstance(key, dict):
             key[OUTPUT_LENGTH_KEY] = prediction_inputs
@@ -2893,11 +2947,80 @@ class CoordinatorDelegatingRouter(Router):
 
     async def _finish_worker(self) -> None:
         while True:
-            req_id, success = await self._finish_queue.get()
+            first = await self._finish_queue.get()
+            if not self.pooled and self._batch_finish_supported:
+                batch = [first]
+                while len(batch) < COORDINATOR_FINISH_BATCH_SIZE:
+                    try:
+                        batch.append(self._finish_queue.get_nowait())
+                    except asyncio.QueueEmpty:
+                        break
+                try:
+                    if len(batch) == 1:
+                        await self._finish_async(*batch[0])
+                    else:
+                        await self._finish_batch_async(batch)
+                finally:
+                    for _ in batch:
+                        self._finish_queue.task_done()
+            else:
+                req_id, success = first
+                try:
+                    await self._finish_async(req_id, success)
+                finally:
+                    self._finish_queue.task_done()
+
+    async def _finish_batch_async(self, batch: list[tuple[int, bool]]) -> None:
+        """POST a batched ``/finish`` payload with retries and single-item fallback."""
+        _t0 = time.monotonic()
+        payload = msgpack.packb(
+            {
+                "role": self._role,
+                "items": [[rid, ok] for rid, ok in batch],
+            },
+            use_bin_type=True,
+        )
+        timeout_s = min(self._request_timeout_s, COORDINATOR_FINISH_TIMEOUT_S)
+        for attempt in range(1, COORDINATOR_FINISH_MAX_ATTEMPTS + 1):
             try:
-                await self._finish_async(req_id, success)
-            finally:
-                self._finish_queue.task_done()
+                async with self.session.post(
+                        f"{self._coordinator_url}/finish",
+                        data=payload,
+                        headers=_MSGPACK_HEADERS,
+                        timeout=timeout_s) as resp:
+                    if resp.status in (400, 404):
+                        self._batch_finish_supported = False
+                        for rid, ok in batch:
+                            await self._finish_async(rid, ok)
+                        return
+                    if resp.status != 200:
+                        raw_body = await resp.read()
+                        try:
+                            body = msgpack.unpackb(raw_body, raw=False)
+                        except Exception:  # noqa: BLE001
+                            body = raw_body.decode(errors="replace")
+                        error = (body.get("error", body)
+                                 if isinstance(body, dict) else body)
+                        raise _CoordinatorFinishError(
+                            resp.status,
+                            f"coordinator /finish batch returned {resp.status}: {error}"
+                        )
+                dt = time.monotonic() - _t0
+                for _ in batch:
+                    self._finish_lat.record(dt)
+                return
+            except Exception as e:  # noqa: BLE001
+                if attempt == COORDINATOR_FINISH_MAX_ATTEMPTS:
+                    logger.warning(
+                        f"CoordinatorDelegatingRouter finish batch "
+                        f"({len(batch)} items) failed after {attempt} "
+                        f"attempts: {e}")
+                    return
+                delay = COORDINATOR_FINISH_RETRY_DELAY_S * (2**(attempt - 1))
+                logger.warning(
+                    f"CoordinatorDelegatingRouter finish batch attempt "
+                    f"{attempt} failed: {e}; retrying")
+                await asyncio.sleep(delay)
 
     async def _finish_async(self, req_id: int, success: bool):
         """POST /finish with retries.

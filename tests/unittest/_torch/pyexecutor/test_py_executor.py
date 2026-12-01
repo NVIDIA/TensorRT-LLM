@@ -6238,3 +6238,121 @@ def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() 
     executor._handle_responses(emit_first_iter=False)
     assert len(executor._response_channel.responses[42]) == 2
     assert executor._terminate_request.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("kv_is_v2", "draft_kind", "has_cross_kv", "transceiver_reads", "expected"),
+    [
+        (True, None, False, None, False),
+        (True, "v2", False, False, False),
+        (False, None, False, None, True),
+        (True, "v1", False, False, True),
+        (True, None, True, False, True),
+        (True, None, False, True, True),
+    ],
+)
+def test_track_unique_tokens_contract(
+    kv_is_v2: bool,
+    draft_kind: str | None,
+    has_cross_kv: bool,
+    transceiver_reads: bool | None,
+    expected: bool,
+) -> None:
+    """Pure V2 KV managers (even with block reuse) skip C++ UniqueToken tracking,
+    while V1, cross-KV, and unique-token-reading transceivers keep it enabled."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    def _make_v2():
+        mgr = object.__new__(KVCacheManagerV2)
+        mgr.enable_block_reuse = True
+        return mgr
+
+    kv_mgr = _make_v2() if kv_is_v2 else types.SimpleNamespace(enable_block_reuse=False)
+    draft_mgr = (
+        _make_v2()
+        if draft_kind == "v2"
+        else (types.SimpleNamespace(enable_block_reuse=False) if draft_kind == "v1" else None)
+    )
+    cross_mgr = _make_v2() if has_cross_kv else None
+    transceiver = (
+        None
+        if transceiver_reads is None
+        else types.SimpleNamespace(reads_unique_tokens=transceiver_reads)
+    )
+    assert (
+        PyExecutor._should_track_unique_tokens(kv_mgr, draft_mgr, cross_mgr, transceiver)
+        is expected
+    )
+
+
+def test_stream_interval_knuth_stagger_preserves_first_final_and_spread() -> None:
+    """Knuth-hashed stream_interval staggering spreads phases across requests while
+    always emitting first-token, first-gen, and terminal responses."""
+    executor = object.__new__(PyExecutor)
+    executor.stream_interval = 16
+    executor.first_content_emit_iters = 1
+
+    phases = set()
+    # Power-of-two strided request IDs would collide under naive rid % 16.
+    for rid in range(0, 256, 8):
+        emitted = [
+            it
+            for it in range(1, 65)
+            if executor._should_emit_response(
+                types.SimpleNamespace(py_request_id=rid, py_decoding_iter=it, is_finished=False)
+            )
+        ]
+        assert emitted[0] == 1
+        mid = emitted[1:]
+        assert all(b - a == 16 for a, b in zip(mid, mid[1:]))
+        phases.add(mid[0] % 16)
+        # Terminal and first_gen_emit responses are never dropped or delayed.
+        assert executor._should_emit_response(
+            types.SimpleNamespace(py_request_id=rid, py_decoding_iter=7, is_finished=True),
+            emit_first_iter=False,
+        )
+        assert executor._should_emit_response(
+            types.SimpleNamespace(py_request_id=rid, py_decoding_iter=7, is_finished=False),
+            first_gen_emit=True,
+        )
+    assert len(phases) >= 8
+
+
+def test_rank0_io_gate_blocks_until_open_and_bypasses_when_idle() -> None:
+    """Bounded Rank-0 GIL I/O gate pauses intake while closed and bypasses on idle/shutdown."""
+    from tensorrt_llm._torch.pyexecutor.py_executor import _Rank0IoGate
+
+    executor = object.__new__(PyExecutor)
+    executor._io_gate = _Rank0IoGate(enabled=True, max_close_s=2.0)
+    executor.is_shutdown = False
+    executor.active_requests = [object()]
+    executor._fetch_may_block = False
+    executor.previous_batch = object()
+
+    executor._io_gate.close()
+    entered = threading.Event()
+    finished = threading.Event()
+
+    def _waiter() -> None:
+        entered.set()
+        executor.wait_for_io_window()
+        finished.set()
+
+    thread = threading.Thread(target=_waiter, daemon=True)
+    thread.start()
+    assert entered.wait(timeout=1.0)
+    assert not finished.wait(timeout=0.05)
+    executor._io_gate.open()
+    assert finished.wait(timeout=1.0)
+    thread.join(timeout=1.0)
+
+    # Idle, blocking-fetch, and shutdown paths bypass immediately even when closed.
+    executor._io_gate.close()
+    executor.active_requests = []
+    executor.wait_for_io_window()
+    executor.active_requests = [object()]
+    executor._fetch_may_block = True
+    executor.wait_for_io_window()
+    executor._fetch_may_block = False
+    executor.is_shutdown = True
+    executor.wait_for_io_window()
