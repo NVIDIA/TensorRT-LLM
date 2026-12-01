@@ -326,6 +326,18 @@ def test_hierarchical_fused_submit_launches_bound_scheduler_and_copy():
         broadcast.release_generation_after(3, SimpleNamespace(cuda_event=0))
 
 
+@pytest.mark.parametrize(("world", "limit"), [(4, 137), (6, 95), (8, 63), (16, 119)])
+def test_per_layer_helper_sets_are_limited_by_the_bind_budget(world: int, limit: int) -> None:
+    """A helper set per layer stops where a GPU's multicast binds run out: before Kimi K3's 92
+    MoE layers at EP8, after them at EP16."""
+    path = _TORCH_ROOT / "moe/kernels/megamoe_scheduler/geometry.py"
+    spec = importlib.util.spec_from_file_location("_scheduler_geometry_under_test", path)
+    assert spec is not None and spec.loader is not None
+    geometry = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(geometry)
+    assert geometry.per_layer_helper_set_limit(world) == limit
+
+
 @pytest.mark.parametrize(
     (
         "hidden",

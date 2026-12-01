@@ -322,6 +322,7 @@ class BreakableCUDAGraph:
         """
         stream_token = _current_stream.set(torch.cuda.current_stream())
         replay_token = _current_replay_token.set(next(_replay_token_counter))
+        index = -1
         try:
             for index, segment in enumerate(self._segments):
                 replay = self._segment_replays.get(index)

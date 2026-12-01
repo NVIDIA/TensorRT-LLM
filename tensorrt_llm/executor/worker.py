@@ -663,6 +663,7 @@ def worker_main(
                     worker.set_frontend_result_queues(frontend_result_queues)
                 else:
                     worker.set_result_queue(result_queue)
+                    worker.proxy_holds_results = True
 
                 # Send ready signal with confirmation
                 ready_msg = (ready_signal, None, worker_process_identities)

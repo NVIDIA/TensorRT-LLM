@@ -142,6 +142,8 @@ class BaseWorker(GenerationExecutor):
 
         self.engine = None
         self.result_queue: Optional[IpcQueue] = None
+        # Set by worker_main: its proxy holds every caller's GenerationResult (see submit).
+        self.proxy_holds_results = False
         self.postproc_queues: Optional[List[IpcQueue]] = None
         # Multi-frontend serving: one result lane per frontend process,
         # selected by the frontend id in client_id's top bits.
@@ -672,20 +674,22 @@ class BaseWorker(GenerationExecutor):
         logprob_params = self._get_logprob_params(request)
 
         # A prefill-only request ends after its context pass, so with many of
-        # them every batch finishes as many requests as it holds. With a result
-        # queue the proxy holds the caller's GenerationResult, and this worker
+        # them every batch finishes as many requests as it holds. Behind
+        # worker_main the proxy holds the caller's GenerationResult, and this worker
         # reads its own only to post-process responses, to compute prompt
         # logprobs or to report perf metrics, so it skips building one for such
         # a request otherwise: a request stored without a result reports no
         # perf metrics. Every other request gets its result, and so does a
-        # generation-only request, which runs no context pass here.
+        # generation-only request, which runs no context pass here. An RPC or
+        # Ray worker keeps every result: it fails its pending requests by them.
         disaggregated_params = request.disaggregated_params
         generation_only = (disaggregated_params is not None
                            and disaggregated_params.request_type
                            == "generation_only")
         result = None
         if (request.sampling_params.max_tokens != 1 or generation_only
-                or self.result_queue is None or self.postproc_queues is not None
+                or not self.proxy_holds_results
+                or self.postproc_queues is not None
                 or self.enable_postprocess_parallel
                 or logprob_params is not None
                 or request.sampling_params.return_perf_metrics):

@@ -1408,7 +1408,8 @@ set wrong has a test that catches it:
   `per_layer_resident` needs a rank hierarchy that ends in rank pairs (EP16);
   other sizes are rejected when the slot pool is built, because their pair and
   team multicast objects exceed the binding budget
-  (`geometry.per_layer_helper_sets_supported`).
+  (`geometry.per_layer_helper_sets_supported`). So does a model with more MoE
+  layers than `geometry.per_layer_helper_set_limit` (63 at EP8, 119 at EP16).
 - HALO-Q and TMA follow the native-operator path under
   `cpp/tensorrt_llm/kernels/moe/loadBalance/dynamicEplb` and
   `cpp/tensorrt_llm/thop/moe/loadBalance`. The scheduler accepts the original

@@ -1095,6 +1095,30 @@ def test_worker_enqueues_serializable_python_input_envelope(
                                    torch.ones(2, 4))
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("behind_proxy", [False, True])
+def test_only_a_worker_behind_the_proxy_stores_no_result(
+        behind_proxy: bool) -> None:
+    """An RPC or Ray worker fails its pending requests by their results."""
+    request = GenerationRequest(prompt_token_ids=[10, 11],
+                                sampling_params=SamplingParams(max_tokens=1))
+    request.set_id(7)
+    worker = MagicMock(rank=0,
+                       proxy_holds_results=behind_proxy,
+                       postproc_queues=None,
+                       enable_postprocess_parallel=False,
+                       _results={},
+                       _client_id_to_request_id={})
+    worker._get_logprob_params = MethodType(BaseWorker._get_logprob_params,
+                                            worker)
+    worker._handle_background_error = MethodType(lambda self: None, worker)
+
+    result = BaseWorker.submit(worker, request)
+
+    assert (result is None) == behind_proxy
+    assert worker._results == {7: result}
+
+
 def _llm_response(client_id: int,
                   *,
                   final: bool = True,

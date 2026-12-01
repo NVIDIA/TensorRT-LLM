@@ -650,6 +650,7 @@ class _SharedSlotPool:
         from tensorrt_llm._torch.moe.kernels.megamoe_scheduler.geometry import (
             balanced_copy_enabled,
             pair_team_objects_enabled,
+            per_layer_helper_set_limit,
             per_layer_helper_sets_supported,
         )
 
@@ -658,6 +659,7 @@ class _SharedSlotPool:
                 f"helper_slot_mode='per_layer_resident' is not supported at EP{world}; "
                 "use helper_slot_mode='shared_banks'"
             )
+        self.helper_set_limit = per_layer_helper_set_limit(world)
         self.balanced_pairs = balanced_copy_enabled(world, helper_count)
         self.pair_teams = pair_team_objects_enabled(world, helper_count)
         if world < 4:
@@ -1050,6 +1052,11 @@ class _SharedSlotPool:
         page = self.pages[-1]
         record = (index % self.records_per_page) * self.record_stride
         if self.per_layer_sets:
+            if index >= self.helper_set_limit:
+                raise ValueError(
+                    f"helper_slot_mode='per_layer_resident' holds at most {self.helper_set_limit} MoE "
+                    f"layers at EP{world}; use helper_slot_mode='shared_banks'"
+                )
             self.sets += self._create_sets(1, comm, index)
             self._bind_pair_set(index, self.sets[-1], comm)
         helper_set = self.sets[index % len(self.sets)]

@@ -1783,6 +1783,17 @@ class KimiK3MoERuntime(nn.Module):
         # Per-layer dynamic EPLB keeps the static resident experts that the checkpoint streams
         # into and plans its helper slots on the GPU in every forward.
         self._per_layer_dynamic_eplb = self.routed_experts._load_balancer_uses_replica_plan()
+        backend = self.routed_experts.backend
+        if (
+            self._per_layer_dynamic_eplb
+            and backend.replica_plan_fuses_route_quant
+            and backend.takes_router_logit_partials()
+        ):
+            # forward() writes the latent in the route's overlap; this launch would read it before.
+            raise NotImplementedError(
+                "Kimi K3 under per-layer dynamic EPLB does not support a routed backend that "
+                "quantizes its input in the routing launch."
+            )
         if self.routed_experts.layer_load_balancer is not None and not self._per_layer_dynamic_eplb:
             raise NotImplementedError(
                 "Kimi K3 packed-checkpoint streaming does not yet support "

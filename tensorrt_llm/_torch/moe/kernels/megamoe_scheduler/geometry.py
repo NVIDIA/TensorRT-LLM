@@ -12,6 +12,7 @@ __all__ = [
     "balanced_copy_enabled",
     "hierarchy_group_sizes",
     "pair_team_objects_enabled",
+    "per_layer_helper_set_limit",
     "per_layer_helper_sets_supported",
 ]
 
@@ -91,3 +92,16 @@ def per_layer_helper_sets_supported(world: int) -> bool:
     """
     sizes = hierarchy_group_sizes(world)
     return world <= MAX_PAIR_TEAM_EP or (len(sizes) > 1 and sizes[-1] == 2)
+
+
+def per_layer_helper_set_limit(world: int) -> int:
+    """How many MoE layers can each have a helper set of its own before a GPU reaches the 960
+    multicast binds of ``MAX_PAIR_TEAM_EP``.  A set binds both aliases of every ladder level above
+    the rank pairs and of the rank's own pair, and every team object the rank joins or owns: 15
+    binds at EP8, so Kimi K3's 92 layers do not fit there."""
+    sizes = hierarchy_group_sizes(world)
+    pair_ladder = len(sizes) > 1 and sizes[-1] == 2
+    binds = 2 * (len(sizes) - pair_ladder) + (2 if world >= 4 else 0)
+    if world >= 4 and (not pair_ladder or world <= MAX_PAIR_TEAM_EP):
+        binds += world - 2 + world // 2 - 1
+    return 959 // binds
