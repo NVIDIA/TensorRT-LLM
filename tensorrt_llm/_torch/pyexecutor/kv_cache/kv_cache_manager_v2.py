@@ -3657,6 +3657,7 @@ class KVCacheManagerV2(BaseResourceManager):
         self._lane_step = 0
         self._lane_next_boundary = self._lane_epoch
         self._lane_blocked_since: Optional[int] = None
+        self._lane_waiting_at_boundary = False
         self._lane_req: Dict[int, LlmRequest] = {}
         self._lane_rings: Dict[Tuple[int, int], bool] = {}  # (group, rid) -> ring
         self._lane_version: Optional[int] = None  # binding version after our last repack
@@ -3666,6 +3667,9 @@ class KVCacheManagerV2(BaseResourceManager):
             "forced": 0,
             "repack_ms": 0.0,
             "blocked": 0,
+            "kept": 0,
+            "relocated": 0,
+            "keep_fallbacks": 0,
         }
         self._lane_check_reports = 0
         if self._layer_major and not bound_pool_ids(candidate):
@@ -5175,11 +5179,64 @@ class KVCacheManagerV2(BaseResourceManager):
             return "early"
         return None
 
+    def _lane_repack_mode(self, reason: str) -> str:
+        """Hybrid repack (doc 44 §8i): scheduled boundaries only give running sequences room, so extents stay where
+        they fit (keep); early boundaries exist to make a gap and forced ones follow a ratio change (compact).
+        COREBA_LANES_REPACK=compact|keep|hybrid (default hybrid)."""
+        mode = os.environ.get("COREBA_LANES_REPACK", "hybrid")
+        if mode == "hybrid":
+            # A request waiting for a gap needs a compaction whatever triggered the boundary (with N below the early
+            # wait, scheduled boundaries come first and an early one never would).
+            waiting = self._lane_waiting_at_boundary
+            return "keep" if reason == "scheduled" and not waiting else "compact"
+        return mode
+
+    def _lane_keep_placement(
+        self, extents: "_LaneExtents", sizes: Dict[int, int], window: Optional[int]
+    ) -> Optional[Dict[int, int]]:
+        """Greedy-keep: an extent whose new size fits before the next extent's start keeps its begin (its blocks do
+        not move; a ring keeps its size too unless it must grow, since a ring's size decides its positions). The
+        others move alone to the highest free gap. None when one finds no gap (the caller compacts). May grow
+        `sizes`."""
+        n = extents.n
+        items = sorted((b, e, rid) for b, e, rid in extents.ext if rid in sizes)
+        if window is not None:
+            for b, e, rid in items:
+                sizes[rid] = max(sizes[rid], e - b)
+        placement: Dict[int, int] = {}
+        taken: List[Tuple[int, int]] = []
+        for i, (b, e, rid) in enumerate(items):
+            nxt = items[i + 1][0] if i + 1 < len(items) else n
+            prev_end = taken[-1][1] if taken else 0
+            if b >= prev_end and b + sizes[rid] <= min(nxt, n):
+                placement[rid] = b
+                taken.append((b, b + sizes[rid]))
+        kept = len(placement)
+        for b, e, rid in items:
+            if rid in placement:
+                continue
+            size, top, spot = sizes[rid], n, None
+            for tb, te in reversed(taken):
+                if top - te >= size:
+                    spot = top - size
+                    break
+                top = tb
+            if spot is None and top >= size:
+                spot = top - size
+            if spot is None:
+                return None
+            bisect.insort(taken, (spot, spot + size))
+            placement[rid] = spot
+        self._lane_stats["kept"] += kept
+        self._lane_stats["relocated"] += len(placement) - kept
+        return placement
+
     def _lane_boundary(self, reason: str) -> None:
         """Capacity boundary (doc 44 §3.3): every placed request gets room to the next boundary, extents are packed
         at the top of each lane group, and one repack puts every block at its new position."""
         t0 = time.perf_counter()
         self._lane_next_boundary = self._lane_step + self._lane_epoch
+        self._lane_waiting_at_boundary = self._lane_blocked_since is not None
         self._lane_blocked_since = None
         # A ratio change may have resized the groups.
         self._lane_group_info = None
@@ -5207,15 +5264,30 @@ class KVCacheManagerV2(BaseResourceManager):
                         short -= cut
                     if short <= 0:
                         break
-            top = extents.n
+            placement = None
+            if self._lane_repack_mode(reason) == "keep" and old[group].n == extents.n:
+                keep_sizes = dict(
+                    sizes
+                )  # keep may grow rings; a fallback compacts with the sizes checked above
+                placement = self._lane_keep_placement(old[group], keep_sizes, window)
+                if placement is None:
+                    self._lane_stats["keep_fallbacks"] += 1
+                else:
+                    sizes = keep_sizes
+            if placement is None:
+                # Compact: pack at the top in the current address order.
+                placement, top = {}, extents.n
+                for rid in rids:
+                    if rid in sizes:
+                        placement[rid] = max(0, top - sizes[rid])
+                        top = placement[rid]
             for rid in rids:
                 if rid not in sizes:
                     continue
-                begin = max(0, top - sizes[rid])
+                begin = placement[rid]
                 extents.add(begin, sizes[rid], rid)
                 ring = self._lane_rings.get((group, rid), window is not None)
                 self.kv_cache_map[rid].set_lane_placement(group, begin, sizes[rid], 0, ring)
-                top = begin
         verify = os.environ.get("COREBA_LANES_VERIFY", "0") == "1"
         if verify:
             snap = self._lane_snapshot()
