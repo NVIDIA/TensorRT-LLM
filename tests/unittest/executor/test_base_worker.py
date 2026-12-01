@@ -1123,39 +1123,46 @@ def _output(client_id, final=False):
                        client_id=client_id)
 
 
-def _ended_by_rank_failure(client_id, resubmit=True):
-    return LlmResponse(request_id=1,
+def _ended_by_rank_failure(client_id, request_id, resubmit=True):
+    """Return the RankFailureError response of the client's request ``request_id``."""
+    return LlmResponse(request_id=request_id,
                        error_msg=RankFailureError(resubmit=resubmit),
                        client_id=client_id)
 
 
 @pytest.mark.cpu_only
 def test_worker_reenqueues_unanswered_failed_request(monkeypatch):
-    """Check that a request a rank failure ended is resubmitted once if it had no response."""
+    """Check that a request a rank failure ended is resubmitted at each failure while it has no response.
+
+    A later rank failure can fail a request id again that a resubmit replaced; that error does not
+    resubmit the request a second time.
+    """
     worker, helper = _ipc_worker(monkeypatch)
     requests = {client_id: _submit(worker, client_id) for client_id in (7, 8)}
-    helper.handle_for_ipc_batched([_output(8), _ended_by_rank_failure(7)])
+    helper.handle_for_ipc_batched([_output(8), _ended_by_rank_failure(7, 100)])
     assert worker._enqueue_request.call_args_list[-1].args == (requests[7], )
     assert worker.outstanding_requests() == {102: 7, 101: 8}
     assert _sent(worker) == {8: [("output", "sampling params")]}
 
-    helper.handle_for_ipc_batched([_output(7), _ended_by_rank_failure(8)])
+    helper.handle_for_ipc_batched([_output(7), _ended_by_rank_failure(8, 101)])
     assert _sent(worker) == {
         # The first response of the resubmitted request.
         7: [("output", "sampling params")],
         8: [("output", "sampling params"), ("error", RankFailureError)],
     }
-    helper.handle_for_ipc_batched([_ended_by_rank_failure(7)])
+    helper.handle_for_ipc_batched([_ended_by_rank_failure(7, 102)])
     assert _sent(worker)[7][-1] == ("error", RankFailureError)
     assert worker._enqueue_request.call_count == 3
 
     _submit(worker, 9)
-    helper.handle_for_ipc_batched([_ended_by_rank_failure(9)])
-    # It was resubmitted already.
-    helper.handle_for_ipc_batched([_ended_by_rank_failure(9)])
-    assert _sent(worker)[9] == [("error", RankFailureError)]
-    assert worker._enqueue_request.call_count == 5
-    assert worker.outstanding_requests() == {}
+    helper.handle_for_ipc_batched([_ended_by_rank_failure(9, 103)])
+    # A second rank failure fails the replaced request id again and the resubmitted one.
+    helper.handle_for_ipc_batched(
+        [_ended_by_rank_failure(9, 103),
+         _ended_by_rank_failure(9, 104)])
+    assert 9 not in _sent(worker)
+    assert worker._enqueue_request.call_count == 6
+    assert worker.outstanding_requests() == {105: 9}
 
 
 @pytest.mark.cpu_only
@@ -1175,10 +1182,13 @@ def test_worker_reenqueues_multimodal_input(monkeypatch):
     worker._enqueue_request = Mock(side_effect=enqueue)
     request = _submit(worker, 7, multimodal_params=params)
     del request.multimodal_params
-    helper.handle_for_ipc_batched([_ended_by_rank_failure(7)])
+    helper.handle_for_ipc_batched([_ended_by_rank_failure(7, 101)])
     assert enqueued == [(params, multimodal_input)] * 2
     assert _sent(worker) == {}
     assert worker.outstanding_requests() == {102: 7}
+    helper.handle_for_ipc_batched([_ended_by_rank_failure(7, 102)])
+    assert enqueued == [(params, multimodal_input)] * 3
+    assert worker.outstanding_requests() == {103: 7}
 
 
 def _engine_request(client_id, prompt, max_tokens):
@@ -1216,7 +1226,8 @@ def test_worker_continues_streamed_request_after_rank_failure(monkeypatch):
     """Check that a streamed request a rank failure ended continues after the tokens its client has.
 
     The continuation's prompt is the prompt plus the tokens sent, it generates the tokens left, and
-    its client receives the same tokens as without the failure. It is resubmitted once.
+    its client receives the same tokens as without the failure. A second rank failure, which also
+    fails the replaced request id again, continues the continuation once more.
     """
     worker, helper = _ipc_worker(monkeypatch)
     request = _streaming_request(7, max_tokens=8, min_tokens=4)
@@ -1224,7 +1235,7 @@ def test_worker_continues_streamed_request_after_rank_failure(monkeypatch):
     sent = _stream(_engine_request(7, [10, 11, 12], 8), [20, 21, 22])
     for response in sent:
         helper.handle_for_ipc_batched([response])
-    helper.handle_for_ipc_batched([_ended_by_rank_failure(7)])
+    helper.handle_for_ipc_batched([_ended_by_rank_failure(7, 100)])
     continuation, = worker._enqueue_request.call_args.args
     params = continuation.sampling_params
     assert continuation.id == 7
@@ -1239,18 +1250,33 @@ def test_worker_continues_streamed_request_after_rank_failure(monkeypatch):
     }
     assert worker.outstanding_requests() == {101: 7}
 
+    more = _stream(
+        _engine_request(7, continuation.prompt_token_ids, params.max_tokens),
+        [23, 24])
+    for response in more:
+        helper.handle_for_ipc_batched([response])
+    helper.handle_for_ipc_batched(
+        [_ended_by_rank_failure(7, 100),
+         _ended_by_rank_failure(7, 101)])
+    second, = worker._enqueue_request.call_args.args
+    assert worker._enqueue_request.call_count == 3
+    assert second.prompt_token_ids == [10, 11, 12, 20, 21, 22, 23, 24]
+    assert (second.sampling_params.max_tokens,
+            second.sampling_params.min_tokens) == (3, 0)
+    assert _sent(worker) == {
+        7: [("output", "sampling params")] + [("output", None)] * 4
+    }
+    assert worker.outstanding_requests() == {102: 7}
+
     result = GenerationResult(request)
-    rest = _stream(_engine_request(7, continuation.prompt_token_ids,
-                                   params.max_tokens), [23, 24, 25, 26, 27],
+    rest = _stream(_engine_request(7, second.prompt_token_ids,
+                                   second.sampling_params.max_tokens),
+                   [25, 26, 27],
                    final=True)
-    for response in [*sent, *rest]:
+    for response in [*sent, *more, *rest]:
         result._handle_response(response)
     assert result.finished
     assert result.outputs[0].token_ids == [20, 21, 22, 23, 24, 25, 26, 27]
-
-    helper.handle_for_ipc_batched([_ended_by_rank_failure(7)])
-    assert _sent(worker)[7][-1] == ("error", RankFailureError)
-    assert worker._enqueue_request.call_count == 2
 
 
 @pytest.mark.cpu_only
@@ -1273,7 +1299,7 @@ def test_worker_fails_request_it_cannot_continue(monkeypatch, case):
     worker.submit(request)
     helper.handle_for_ipc_batched(
         _stream(_engine_request(7, [10, 11, 12], 8), [20]))
-    helper.handle_for_ipc_batched([_ended_by_rank_failure(7)])
+    helper.handle_for_ipc_batched([_ended_by_rank_failure(7, 100)])
     assert worker._enqueue_request.call_count == 1
     assert _sent(worker) == {
         7: [("output", "sampling params"), ("error", RankFailureError)]
@@ -1300,8 +1326,9 @@ def test_worker_ends_request_after_rank_failure(monkeypatch, case):
             worker.abort_request(7), 101)[1]
     elif case == "cancelled":
         worker.abort_request(7)
-    helper.handle_for_ipc_batched(
-        [_ended_by_rank_failure(7, resubmit=case != "waits_for_replacement")])
+    helper.handle_for_ipc_batched([
+        _ended_by_rank_failure(7, 100, resubmit=case != "waits_for_replacement")
+    ])
     if during_enqueue:
         assert worker.engine.cancel_request.call_args.args == (101, )
         assert _sent(worker) == {}
@@ -1324,7 +1351,7 @@ def test_worker_withholds_rank_failure_after_final_response(
     _submit(worker, 7)
     responses = [
         _output(7, final=True),
-        _ended_by_rank_failure(7, resubmit=resubmit)
+        _ended_by_rank_failure(7, 100, resubmit=resubmit)
     ]
     if same_batch:
         helper.handle_for_ipc_batched(responses)
@@ -1343,7 +1370,7 @@ def test_worker_fails_request_before_id_stored(monkeypatch):
 
     def enqueue(request):
         if worker._enqueue_request.call_count == 1:
-            helper.handle_for_ipc_batched([_ended_by_rank_failure(7)])
+            helper.handle_for_ipc_batched([_ended_by_rank_failure(7, 100)])
         return 99 + worker._enqueue_request.call_count
 
     worker._enqueue_request.side_effect = enqueue

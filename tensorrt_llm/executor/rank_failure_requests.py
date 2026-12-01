@@ -93,9 +93,10 @@ class RankFailureRequests:
     as it was submitted. A request that the client received output of runs as a continuation (see
     :func:`can_continue`): its prompt is the prompt plus the tokens sent, so the client receives
     only new tokens, appended to the ones it has. Any other request stops being tracked at its
-    first response, and its RankFailureError reaches the client. A resubmit stops tracking the
-    request, so it is resubmitted at most once. The RankFailureError of a request that already has
-    its final response does not reach the client either.
+    first response, and its RankFailureError reaches the client. A resubmitted request stays
+    tracked under its new request id, so each later rank failure resubmits it again. The
+    RankFailureError of a request that already has its final response, or of a request id that a
+    resubmit replaced, does not reach the client either.
     """
 
     def __init__(self, worker: "BaseWorker"):
@@ -134,17 +135,21 @@ class RankFailureRequests:
     def withhold_error(self, response: "LlmResponse") -> bool:
         """Return whether the client must not receive ``response``, an error response.
 
-        A RankFailureError is withheld if its request already has its final response, or if the
-        request is resubmitted here. Rank 0 fails the requests that were outstanding when it read
-        them, so a request may get its final response before its error. The worker handles a
-        request's responses in order, so that final response has removed the request's result by
-        the time the error arrives.
+        A RankFailureError is withheld if its request already has its final response, if a
+        resubmit replaced its request id, or if the request is resubmitted here. Rank 0 fails the
+        requests that were outstanding when it read them, so a request may get its final response
+        before its error, and a later rank failure may fail a request id again that a resubmit
+        replaced. The worker handles a request's responses in order, so that final response has
+        removed the request's result by the time the error arrives.
         """
         client_id = response.client_id
         error = response.error_msg
         if not isinstance(error, RankFailureError):
             return False
         if client_id not in self._worker._results:
+            return True
+        request_id = self._worker._client_id_to_request_id.get(client_id)
+        if request_id is not None and response.request_id != request_id:
             return True
         if not error.resubmit:
             return False
@@ -163,13 +168,14 @@ class RankFailureRequests:
         # would replace the resubmitted request's id.
         if not self._worker.resubmit(client_id, request):
             return False
+        # The resubmitted request's prompt holds the tokens sent so far.
+        tracked.request = request
+        tracked.streamed = []
         # A client cancel may run during the resubmit. abort_request stops tracking the request,
         # then reads its request id. If it read the id before the store above, it cancelled only the
         # old request and the request is no longer tracked, so cancel the new one here. If it reads
         # the id later, it cancels the new request itself.
-        cancelled = client_id not in self._tracked
-        self._tracked.pop(client_id, None)
-        if cancelled:
+        if client_id not in self._tracked:
             self._worker.abort_request(client_id)
         return True
 
