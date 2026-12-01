@@ -4328,6 +4328,7 @@ def _route_front_unfinalized(core, rows, L: _LayerWeights, router_mm) -> "_Unfin
 #: so the group agrees on every row's experts). GB300 dep8: -0.015 / -0.028 / -0.044 / -0.047 ms a
 #: step at 8 / 10 / 11 / 12 requests a rank. Read once, after load.
 DP_MOE_PACK_GATHER_ENV = "TRTLLM_QWEN4_EXP_DP_MOE_PACK_GATHER"
+DP_MOE_PACK_DEP4_ENV = "TRTLLM_QWEN4_EXP_DP_MOE_PACK_DEP4"
 #: With `DP_MOE_PACK_GATHER_ENV`: `mid` runs the owner's router on `mid_rows_mm`'s bf16 kernel (a
 #: PDL launch that streams the router weight before its wait; checked at build against the fp32
 #: product, one bf16 ulp), else the decode router. Opt-in (class S, as the router front).
@@ -4509,7 +4510,8 @@ def _dp_pack_build(core, device) -> "_DpPack | None":
     if mode not in ("", "mid"):
         raise ValueError(f"{DP_MOE_PACK_ROUTER_ENV}={mode!r}: expected unset or mid")
     why = ""
-    if core.dp_size != 8 or trip is None or trip.steps is None or not _dp_decode_rank(core, device):
+    pack_sizes = (4, 8) if _switch(DP_MOE_PACK_DEP4_ENV) else (8,)
+    if core.dp_size not in pack_sizes or trip is None or trip.steps is None or not _dp_decode_rank(core, device):
         why = (
             f"it serves a dep8 rank on SM103 on the host-index Lamport transport "
             f"({DP_MOE_COMM_ENV}=lamport_step)"
