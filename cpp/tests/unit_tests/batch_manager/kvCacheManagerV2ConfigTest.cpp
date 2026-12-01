@@ -195,6 +195,20 @@ TEST(KvCacheManagerV2ConfigTest, PartialSparseUnitsRequireIndependentSelections)
     EXPECT_NO_THROW(cache.validate(128, kMaxInFlightTokens));
 }
 
+TEST(KvCacheManagerV2ConfigTest, PartialSparseUnitsHoldOneTokenInFlight)
+{
+    // A growing unit is in flight from its first token: at four tokens a unit, history 3
+    // and capacity 5 span units 0 and 1, one more than a two-token bound counts.
+    SparseCacheConfig cache{.numSelectedBlocks = 2, .maxCachedUnits = 4, .unitTokens = 4};
+    cache.includePartialUnits = true;
+    EXPECT_EQ(cache.maxInFlightUnits(2), 1);
+    EXPECT_NO_THROW(cache.validate(128, 1));
+    EXPECT_THROW(cache.validate(128, 2), std::runtime_error);
+    // Whole units round both watermarks down, so the same span holds one unit.
+    cache.includePartialUnits = false;
+    EXPECT_NO_THROW(cache.validate(128, 2));
+}
+
 TEST(KvCacheManagerV2ConfigTest, OneLayerMayMixSparseAndDenseBuffers)
 {
     // Sparsity picks a buffer's pool and nothing above it, so an indexer and the data it

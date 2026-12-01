@@ -112,6 +112,14 @@ void SparseCacheConfig::validate(int tokensPerBlock, int maxInFlightTokens) cons
         "entirely for a layer with no fetch path");
     TLLM_CHECK_WITH_INFO(unitTokens > 0 && tokensPerBlock > 0 && tokensPerBlock % unitTokens == 0,
         "SparseCacheConfig: unitTokens must be a divisor of positive tokensPerBlock");
+    // A partial unit is in flight from its first token, so the capacity watermark rounds up to
+    // units while history rounds down: a gap of two tokens or more can then span one unit
+    // more than maxInFlightUnits() counts, and write preparation reserves a single unit per
+    // row for such a cache. One token in flight never spans more than that one unit.
+    TLLM_CHECK_WITH_INFO(!includePartialUnits || maxInFlightTokens == 1,
+        "SparseCacheConfig: include_partial_units supports sparse_max_in_flight_tokens=1 only, got %d; a "
+        "longer span can reach one unit more than the cache reserves in flight",
+        maxInFlightTokens);
     // The cache holds a full selection plus everything in flight, and those populations are
     // disjoint: selection is below the watermark, in flight is at or above it. A cache any
     // smaller leaves a step without a cell for a unit it selects or writes.

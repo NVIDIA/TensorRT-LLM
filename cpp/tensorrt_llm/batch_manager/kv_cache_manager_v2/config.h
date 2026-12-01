@@ -374,7 +374,8 @@ struct SparseCacheConfig
 
     //! Units a request can have in flight when its capacity leads its history by at most
     //! `maxInFlightTokens`. Both watermarks round down to units, so the gap spans the most
-    //! units when history sits one token short of a unit boundary.
+    //! units when history sits one token short of a unit boundary. A cache with partial units
+    //! rounds capacity up instead, which validate() allows only for a single token in flight.
     [[nodiscard]] int maxInFlightUnits(int maxInFlightTokens) const
     {
         return (maxInFlightTokens + unitTokens - 1) / unitTokens;

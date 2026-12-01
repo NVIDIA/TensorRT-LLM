@@ -4919,7 +4919,7 @@ class TestSparseDataPath(unittest.TestCase):
                 else None,
             )
 
-        def create(*layers: AttentionLayerConfig) -> None:
+        def create(*layers: AttentionLayerConfig, sparse_max_in_flight_tokens: int = 1) -> None:
             manager = KVCacheManager(
                 KVCacheManagerConfig(
                     tokens_per_block=self.TPB,
@@ -4928,6 +4928,7 @@ class TestSparseDataPath(unittest.TestCase):
                         BatchDesc(kv_caches=[KVCacheDesc(capacity=4096, history_length=0)] * 2)
                     ],
                     layers=list(layers),
+                    sparse_max_in_flight_tokens=sparse_max_in_flight_tokens,
                 )
             )
             manager.shutdown()
@@ -4954,6 +4955,13 @@ class TestSparseDataPath(unittest.TestCase):
                 with self.assertRaisesRegex(Exception, message):
                     create(*layers())
         create(layer(0, grain=4, partial=True))
+        # A growing unit is in flight from its first token, so a two-token gap can span two
+        # units where write preparation reserves one.
+        with self.assertRaisesRegex(
+            Exception, "include_partial_units supports sparse_max_in_flight_tokens=1"
+        ):
+            create(layer(0, grain=4, partial=True), sparse_max_in_flight_tokens=2)
+        create(layer(0, grain=0, partial=False), sparse_max_in_flight_tokens=2)
 
     @staticmethod
     def _pattern(size: int, seed: int) -> bytes:
