@@ -770,8 +770,19 @@ async def test_consumer_import_errors_preserve_status_and_metrics(
     assert inference.active_request_count() == 0
 
 
-@pytest.mark.parametrize("invalid_role", [False, True])
-def test_nixl_transport_does_not_construct_unused_shared_cache(monkeypatch, invalid_role):
+@pytest.mark.parametrize(
+    "transport,invalid_role,preparations,pool_capacity",
+    [
+        ("nixl", False, None, 4),
+        ("nixl", False, 1, 1),
+        ("nixl", False, 12, 8),
+        ("nixl", True, None, 4),
+        ("", False, None, None),
+    ],
+)
+def test_encoder_transport_constructs_only_selected_cache_with_bounded_agent_pool(
+    monkeypatch, transport, invalid_role, preparations, pool_capacity
+):
     from tensorrt_llm.grpc.openengine import encoder_nixl
 
     llm, _ = model()
@@ -782,19 +793,28 @@ def test_nixl_transport_does_not_construct_unused_shared_cache(monkeypatch, inva
     )
     closed = []
     cache = SimpleNamespace(endpoint="encoder.example:30001", close=lambda: closed.append(True))
+    native_cache, shared_cache = Mock(return_value=cache), Mock(return_value=cache)
     monkeypatch.setenv("TRTLLM_OPENENGINE_ENCODER_CACHE_DIR", "/unused-shared-cache")
-    monkeypatch.setenv("TRTLLM_OPENENGINE_ENCODER_TRANSFER", "nixl")
-    monkeypatch.setattr(encoder_nixl, "NixlEncoderCache", lambda *args, **kwargs: cache)
-    monkeypatch.setattr(servicer, "EncoderCache", lambda *args: pytest.fail("unused shared cache"))
+    monkeypatch.setenv("TRTLLM_OPENENGINE_ENCODER_TRANSFER", transport)
+    monkeypatch.setattr(encoder_nixl, "NixlEncoderCache", native_cache)
+    monkeypatch.setattr(servicer, "EncoderCache", shared_cache)
+    options = {} if preparations is None else {"max_media_preparations": preparations}
     if invalid_role:
         with pytest.raises(ValueError, match="supported role"):
-            servicer.OpenEngineInferenceServicer(llm, "qwen")
+            servicer.OpenEngineInferenceServicer(llm, "qwen", **options)
         assert closed == [True]
     else:
-        inference = servicer.OpenEngineInferenceServicer(llm, "qwen")
+        inference = servicer.OpenEngineInferenceServicer(llm, "qwen", **options)
         assert inference._encoder_cache is cache
         assert inference.encoder_role == "encode"
         assert not closed
+    if transport == "nixl":
+        native_cache.assert_called_once()
+        assert native_cache.call_args.kwargs["agent_pool_capacity"] == pool_capacity
+        shared_cache.assert_not_called()
+    else:
+        native_cache.assert_not_called()
+        shared_cache.assert_called_once_with("/unused-shared-cache")
 
 
 @pytest.mark.asyncio

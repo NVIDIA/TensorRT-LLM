@@ -426,9 +426,13 @@ the same gRPC listener; the producer writes to those buffers and returns
 only after native completion. Dynamo carries the opaque reference only. Metadata
 and mRoPE tensors are carried along with the image embeddings.
 
-Each send and receive owns its native agent and registrations through completion.
-Independent handoffs do not share imported peer metadata or hold the cache-state
-lock during network waits. Shutdown closes admission and drains active handoffs.
+Each send and receive exclusively owns its native registrations through completion.
+OpenEngine reuses clean idle NIXL agents by default, bounded by media-preparation
+concurrency (four by default, at most eight). Idle native progress threads consume
+CPU; provision up to one CPU core per retained agent on each engine. Independent
+handoffs do not share imported peer metadata or hold the cache-state lock during
+network waits. Shutdown closes admission, drains active handoffs, and closes idle
+agents.
 Proven pre-WRITE rejections carry `INVALID_ARGUMENT` and trailing metadata
 `trtllm-encoder-write: not-started`; consumers release their receive buffers and
 report invalid input. Unmarked failures remain uncertain, including failures from

@@ -209,6 +209,7 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                 os.environ.get("TRTLLM_OPENENGINE_ENCODER_ENDPOINT", ""),
                 os.environ.get("TRTLLM_OPENENGINE_ENCODER_MODEL_REVISION", ""),
                 request_transfer=request_transfer,
+                agent_pool_capacity=min(max_media_preparations, 8),
             )
         elif cache_directory:
             self._encoder_cache = EncoderCache(cache_directory)
