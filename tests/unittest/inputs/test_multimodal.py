@@ -557,6 +557,14 @@ class _KwargsHashFakeProcessor:
         return None
 
 
+def test_empty_image_bucket_preserves_hashing_for_next_request() -> None:
+    wrapped = create_input_processor_with_hash(_KwargsHashFakeProcessor())
+    _, empty = wrapped({"prompt": "text", "multi_modal_data": {"image": []}}, None)
+    assert "multimodal_input" not in empty
+    _, image = wrapped({"prompt": "image", "multi_modal_data": {"image": [torch.zeros(1)]}}, None)
+    assert image["multimodal_input"].multimodal_lengths == [2]
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize(
     ("modality", "caller", "decoded", "kinds"),

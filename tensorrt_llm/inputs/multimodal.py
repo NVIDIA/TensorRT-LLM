@@ -1576,16 +1576,23 @@ def find_mm_token_lengths(
 ) -> Dict[str, List[int]]:
     """Get the token lengths of each multimodal item.
 
-    Returns the total token count for each multimodal item, including any special tokens
-    (e.g., image_begin, image_end, image_break) that may be mixed with the actual
-    multimodal content tokens. This mm_token_lengths represents the full chunk from beginning
-    to end, not just pure image/video/audio tokens.
-
+    Counts include any framing tokens in the multimodal mask. For a single
+    modality without framing tokens, the processor's output embedding lengths
+    give the token counts directly.
     """
     mm_items = {
         modality: items if isinstance(items, list) else [items]
         for modality, items in mm_data.items()
     }
+    metadata = get_multimodal_item_metadata(multimodal_data)
+    if (metadata is not None and metadata.output_embedding_lengths is not None
+            and len(mm_items) == 1
+            and input_processor.get_mm_special_token_ids() is None):
+        # With no framing tokens in the MM mask, every slot takes one embedding.
+        modality, items = next(iter(mm_items.items()))
+        if metadata.item_refs == tuple(
+            (modality, i) for i in range(len(items))):
+            return {modality: list(metadata.output_embedding_lengths)}
     num_mm_tokens = {}
 
     mm_video_dict = (multimodal_data or {}).get("video") or {}
