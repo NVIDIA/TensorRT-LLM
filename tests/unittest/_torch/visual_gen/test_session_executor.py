@@ -121,8 +121,12 @@ class CountingPipeline:
     def session_capabilities(self, req):
         inputs = []
         if self.queued:
-            inputs.append(SessionInputSpec(name="controls", validator=_non_negative, queue_depth=2))
-        inputs.append(SessionInputSpec(name="camera", policy="live", default=0))
+            inputs.append(
+                SessionInputSpec(
+                    name="controls", type="int", validator=_non_negative, queue_depth=2
+                )
+            )
+        inputs.append(SessionInputSpec(name="camera", type="int", policy="live", default=0))
         return SessionCapabilities(
             inputs=tuple(inputs),
             streams=(
@@ -483,7 +487,7 @@ def test_queue_full_and_invalid_input_errors(harness):
             s.submit("controls", 1)
             s.submit("controls", 2)
             # Both slots hold an unread result, so nothing more is dispatched.
-            channel = h.client._sessions[s.request_id]
+            channel = s._channel
             _wait_until(
                 lambda: sum(m.type is ResultType.MEDIA for m in channel._results) == 2,
                 what="both slots filled",
@@ -502,16 +506,16 @@ class CrashingValidationPipeline(CountingPipeline):
     """Its input check fails with an error that is neither a ValueError nor a TypeError."""
 
     def validate_input(self, state, name, value):
-        if value == "x":
-            value.bit_length()  # AttributeError: a str has none
+        if value == 13:
+            value.strip()  # AttributeError: an int has none
 
 
 def test_input_check_that_crashes_refuses_that_input_only(harness):
     pipe = CrashingValidationPipeline(initial=False)
     with harness(pipe) as h:
         with h.open() as s:
-            with pytest.raises(ValueError, match="AttributeError.*bit_length"):
-                s.submit("controls", "x")
+            with pytest.raises(ValueError, match="AttributeError.*strip"):
+                s.submit("controls", 13)
             s.submit("controls", 1)
             with s.results() as results:
                 assert not next(results).done
@@ -522,9 +526,9 @@ def _refuse_to_load():
     raise AttributeError("Can't get attribute 'Controls' on <module '__main__'>")
 
 
-class _LoadsNowhere:
-    """Pickles, and fails to unpickle: what a class defined in the caller's
-    ``__main__`` is to a spawned worker."""
+class _LoadsNowhere(int):
+    """An int that pickles, and fails to unpickle: what a class defined in the
+    caller's ``__main__`` is to a spawned worker."""
 
     def __reduce__(self):
         return _refuse_to_load, ()
@@ -542,13 +546,38 @@ def test_value_the_worker_cannot_load_refuses_that_input_only(harness):
     assert len(pipe.advances) == 1 and pipe.closed == 1
 
 
+class _Unpicklable(int):
+    """An int that cannot be pickled."""
+
+    def __reduce__(self):
+        raise TypeError("cannot pickle '_Unpicklable' object")
+
+
+def test_value_of_another_type_is_refused_at_the_call_and_reserves_nothing(harness):
+    pipe = CountingPipeline(initial=False)
+    with harness(pipe) as h:
+        with h.open() as s:
+            sent = []
+            original = h.client.pending_requests.put
+            h.client.pending_requests.put = lambda item: (sent.append(item), original(item))[1]
+            for value in ("1", [1], torch.zeros(1)):
+                with pytest.raises(ValueError, match="input 'controls' expected type 'int'"):
+                    s.submit("controls", value)
+            with pytest.raises(ValueError, match="input 'camera' expected type 'int'"):
+                s.submit("camera", 1.5)
+            h.client.pending_requests.put = original
+            assert sent == [] and s._channel._submit is None  # nothing left the client
+            assert s.submit("controls", 1) == 0
+    assert pipe.closed == 1
+
+
 def test_value_that_cannot_be_pickled_is_refused_before_anything_is_reserved(harness):
     pipe = CountingPipeline(initial=False)
     with harness(pipe) as h:
         with h.open() as s:
             with pytest.raises(ValueError, match="cannot be serialized"):
-                s.submit("controls", threading.Lock())
-            assert h.client._sessions[s.request_id]._submit is None
+                s.submit("controls", _Unpicklable(1))
+            assert s._channel._submit is None
             assert s.submit("controls", 1) == 0  # the refused value consumed no index
     assert pipe.closed == 1
 
@@ -724,16 +753,18 @@ def test_session_hooks_run_within_the_request_scopes(harness, monkeypatch):
             s.submit("controls", 1)
             next(results)
 
-    calls = [log[i : i + 7] for i in range(0, len(log), 7)]
-    assert [call[2] for call in calls] == ["open", "advance", "close"]
+    hooks = [i for i, entry in enumerate(log) if entry in ("open", "advance", "close")]
+    assert [log[i] for i in hooks] == ["open", "advance", "close"]
+    calls = [log[i - 2 : j - 2] for i, j in zip(hooks, hooks[1:] + [len(log) + 2])]
     for call in calls:
         assert call[:2] == ["profile:begin", "window:begin"]
-        assert call[5:] == ["window:end", "profile:end"]
-    (_, (state, _)), (_, open_keep) = calls[0][3:5]
-    (_, outcome), (_, advance_keep) = calls[1][3:5]
-    assert open_keep is None  # the open returns the state, so it is kept already
-    assert isinstance(outcome, AdvanceResult) and advance_keep is state
-    assert calls[2][3:5] == [("keep", None), ("keep", None)]
+        assert call[-2:] == ["window:end", "profile:end"]
+    # Each hook's result is kept; only the advance has more to keep, the state.
+    kept = [[value for _, value in call[3:-2]] for call in calls]
+    (state, _) = kept[0][0]
+    assert len(kept[0]) == 1  # the open returns the state, so it is kept already
+    assert isinstance(kept[1][0], AdvanceResult) and kept[1][1:] == [state]
+    assert kept[2] == [None]
 
 
 def test_graphs_are_captured_at_open_only(harness):
@@ -840,7 +871,7 @@ def test_one_result_request_and_one_submit_at_a_time(harness):
             # a second request from another thread must be refused, not queued.
             t = threading.Thread(target=wait_for_result)
             t.start()
-            channel = h.client._sessions[s.request_id]
+            channel = s._channel
             _wait_until(lambda: channel._reader is not None, what="the first read's reservation")
             with pytest.raises(SessionError, match="already in progress"):
                 next(results)
@@ -966,7 +997,7 @@ def test_slots_that_fail_to_map_fail_the_open_and_free_the_worker(harness, monke
 def test_engine_shutdown_settles_a_session_the_worker_never_confirmed(harness):
     with harness(CountingPipeline(initial=False)) as h:
         s = h.open()
-        channel = h.client._sessions[s.request_id]
+        channel = s._channel
         results = s.results()
         outcome = {}
 
@@ -1138,6 +1169,18 @@ def test_async_open_timed_out_right_before_the_event_loop_exits_releases_the_req
             engine.executor = None
 
 
+def test_generate_after_a_worker_failure_is_refused_and_releases_its_payload():
+    """The failure is checked under the lock the abort drains the queue under, so
+    a request that follows it is never queued behind the drain."""
+    client = _make_client()
+    client._worker_failure = "DiffusionClient: local worker processes exited"
+    req, ref = _request_with_payload(5)
+    with pytest.raises(RuntimeError, match="worker processes exited"):
+        client.enqueue_requests([req])
+    assert req.ref_handles is None and ref.content == b"\x07" * 4096
+    assert client.pending_requests.empty()
+
+
 def test_generation_requests_queue_under_the_session_lock():
     """A session's retirement filters the queue under ``_sessions_lock``; a
     generation request enqueued meanwhile waits for it instead of landing in the
@@ -1220,9 +1263,8 @@ def test_worker_failure_raises_to_the_client_instead_of_a_terminal_result(harnes
         held = next(results)  # the initial result, a view over the worker's slot
         assert held.video is not None
         s.submit("controls", 1)  # produces a result nobody asks for
-        time.sleep(0.2)
-        channel = h.client._sessions[s.request_id]
-        assert channel.unread_media()
+        channel = s._channel
+        _wait_until(channel.unread_media, what="the unread media")
         caught = []
 
         def wait_for_result():
@@ -1266,7 +1308,7 @@ def test_worker_failure_wakes_a_parked_request(harness):
         t = threading.Thread(target=wait_for_result)
         t.start()
         time.sleep(0.1)  # nothing submitted: the request is parked in the channel
-        h.client._sessions[s.request_id].fail(RuntimeError("worker died"))
+        s._channel.fail(RuntimeError("worker died"))
         t.join(timeout=10)
         assert len(caught) == 1 and isinstance(caught[0], RuntimeError)
         s.close()
@@ -1620,6 +1662,25 @@ class _RankProcess:
         return self.stderr_path.read_text()[-2000:]
 
 
+class _RankWouldExit(BaseException):
+    """What the stubbed ``_fail_rank`` raises; not an ``Exception``, so the
+    worker's own handlers do not swallow it."""
+
+
+@pytest.fixture
+def rank_exits(monkeypatch):
+    """For a rank that runs as a thread of this process: record the calls that
+    would end the process instead of ending pytest with them."""
+    exits = []
+
+    def record(self, what, exc):
+        exits.append((what, exc))
+        raise _RankWouldExit(what)
+
+    monkeypatch.setattr(session_worker_module.SessionWorker, "_fail_rank", record)
+    return exits
+
+
 @pytest.fixture
 def start_rank(tmp_path):
     """Start rank processes that are killed when the test ends, however it ends."""
@@ -1752,7 +1813,7 @@ def test_device_error_on_one_rank_ends_the_session_on_both(start_rank, fail_rank
 
 
 @pytest.mark.parametrize("fail_phase", ["open_all", "advance_all", "close_all"])
-def test_call_that_fails_on_every_rank_ends_that_session_only(start_rank, fail_phase):
+def test_call_that_fails_on_every_rank_ends_that_session_only(start_rank, rank_exits, fail_phase):
     """Rank 0 as a thread in this process, rank 1 as a dedicated process. The
     first session's open, first advance or close raises on both; the open is
     refused, the session ends with the error, or the close is confirmed, and the
@@ -1782,6 +1843,7 @@ def test_call_that_fails_on_every_rank_ends_that_session_only(start_rank, fail_p
         if dist.is_initialized():
             dist.destroy_process_group()
 
+    assert rank_exits == [], child.stderr()
     assert "error" not in outcome, outcome
     assert child.exitcode == 0, child.stderr()
     served = _after(child.events(), "refused")
@@ -1811,7 +1873,9 @@ def test_call_that_fails_on_every_rank_ends_that_session_only(start_rank, fail_p
     assert any(isinstance(m, SessionClosed) and m.session_id == 2 for m in published)
 
 
-def test_request_rejected_in_preparation_on_every_rank_leaves_the_group_in_step(start_rank):
+def test_request_rejected_in_preparation_on_every_rank_leaves_the_group_in_step(
+    start_rank, rank_exits
+):
     """Rank 0 as a thread in this process, rank 1 as a dedicated process. Both
     reject the first request in ``prepare_request``; the open is refused to the
     client and the same two ranks then serve a session."""
@@ -1841,6 +1905,7 @@ def test_request_rejected_in_preparation_on_every_rank_leaves_the_group_in_step(
         if dist.is_initialized():
             dist.destroy_process_group()
 
+    assert rank_exits == [], child.stderr()
     assert "error" not in outcome, outcome
     assert child.exitcode == 0, child.stderr()
     rank1 = _names(child.events())
@@ -1994,13 +2059,13 @@ def test_close_async_settles_a_parked_reader(harness):
 
 def test_idle_timeout_expires_held_and_unread_media_and_keeps_its_terminal_once(harness):
     pipe = CountingPipeline(initial=True)
-    with harness(pipe, SimpleNamespace(delivery_slots=2, idle_timeout=0.2)) as h:
+    with harness(pipe, SimpleNamespace(delivery_slots=2, idle_timeout=2.0)) as h:
         s = h.open()
         results = s.results()
         held = next(results)  # initial result, a view over slot storage
         assert held.video is not None
         s.submit("controls", 1)  # one media result nobody reads
-        channel = h.client._sessions[s.request_id]
+        channel = s._channel
         _wait_until(channel.unread_media, what="the unread result")
         _wait_until(lambda: _closed(channel), what="the idle close")
         assert s.closed
@@ -2023,10 +2088,10 @@ def test_idle_timeout_after_the_terminal_reports_the_results_it_discarded(harnes
     """A finished session whose client had not read its last result when the
     idle timeout closed it: the stream ends with an error, not as complete."""
     pipe = CountingPipeline(initial=False, length=1)
-    with harness(pipe, SimpleNamespace(delivery_slots=2, idle_timeout=0.2)) as h:
+    with harness(pipe, SimpleNamespace(delivery_slots=2, idle_timeout=2.0)) as h:
         s = h.open()
         s.submit("controls", 1)  # the one advance: media, then the normal terminal
-        channel = h.client._sessions[s.request_id]
+        channel = s._channel
         _wait_until(lambda: _closed(channel), timeout=10, what="the idle close")
         results = s.results()
         terminal = next(results)  # the media is gone with the worker's buffers
@@ -2039,10 +2104,10 @@ def test_idle_timeout_after_the_terminal_reports_the_results_it_discarded(harnes
 
 def test_idle_timeout_with_nothing_unread_keeps_the_normal_terminal(harness):
     pipe = CountingPipeline(initial=False, length=1)
-    with harness(pipe, SimpleNamespace(delivery_slots=2, idle_timeout=0.2)) as h:
+    with harness(pipe, SimpleNamespace(delivery_slots=2, idle_timeout=2.0)) as h:
         s = h.open()
         s.submit("controls", 1)
-        channel = h.client._sessions[s.request_id]
+        channel = s._channel
         results = s.results()
         assert next(results).advance_index == 0  # held; only the terminal is unread
         _wait_until(lambda: _closed(channel), timeout=10, what="the idle close")
@@ -2052,11 +2117,11 @@ def test_idle_timeout_with_nothing_unread_keeps_the_normal_terminal(harness):
 
 def test_idle_timeout_before_the_terminal_counts_the_results_it_discarded(harness):
     pipe = CountingPipeline(initial=False)
-    with harness(pipe, SimpleNamespace(delivery_slots=2, idle_timeout=0.2)) as h:
+    with harness(pipe, SimpleNamespace(delivery_slots=2, idle_timeout=2.0)) as h:
         s = h.open()
         s.submit("controls", 1)
         s.submit("controls", 2)
-        channel = h.client._sessions[s.request_id]
+        channel = s._channel
         _wait_until(lambda: _closed(channel), timeout=10, what="the idle close")
         terminal = next(s.results())
         assert terminal.done
@@ -2073,7 +2138,7 @@ def test_refused_traffic_does_not_restart_the_idle_clock(harness):
     ) as h:
         opened = time.monotonic()  # no later than the worker's clock starts
         s = h.open()
-        channel = h.client._sessions[s.request_id]
+        channel = s._channel
         request_id = 100
         while not _closed(channel):
             assert time.monotonic() - opened < idle * 5, "refused traffic kept the session open"
@@ -2103,7 +2168,7 @@ def test_refused_traffic_pending_on_every_pass_does_not_hold_the_session_open(ha
         h.executor._waiting_commands = always_one_refused
         opened = time.monotonic()
         s = h.open()
-        channel = h.client._sessions[s.request_id]
+        channel = s._channel
         _wait_until(lambda: _closed(channel), timeout=idle * 10, what="the idle close")
         assert time.monotonic() - opened >= idle * 0.9
         terminal = next(s.results())
@@ -2113,13 +2178,13 @@ def test_refused_traffic_pending_on_every_pass_does_not_hold_the_session_open(ha
 def test_first_result_request_restarts_the_idle_clock(harness):
     """A request that returns no slot still sends a keep-alive: the first request
     of a session, or one after the iterator was closed."""
-    idle = 0.6
+    idle = 3.0
     with harness(
         CountingPipeline(initial=True), SimpleNamespace(delivery_slots=2, idle_timeout=idle)
     ) as h:
         s = h.open()
         opened = time.monotonic()
-        channel = h.client._sessions[s.request_id]
+        channel = s._channel
         time.sleep(idle * 0.6)
         first = next(s.results())  # first request: no slot to return, so a ping
         requested = time.monotonic()
@@ -2153,10 +2218,10 @@ def _timeout_terminal(session_id, sequence):
 
 def test_terminals_keep_empty_outputs_after_the_close(harness):
     pipe = CountingPipeline(initial=False, length=1)
-    with harness(pipe, SimpleNamespace(delivery_slots=2, idle_timeout=0.2)) as h:
+    with harness(pipe, SimpleNamespace(delivery_slots=2, idle_timeout=2.0)) as h:
         s = h.open()
         s.submit("controls", 1)  # media, then the normal terminal
-        channel = h.client._sessions[s.request_id]
+        channel = s._channel
         _wait_until(lambda: _closed(channel), what="the idle close")
         terminal = next(s.results())
         assert terminal.done and "discarded" in terminal.error
@@ -2180,10 +2245,10 @@ def _wait_for_terminal(channel):
 def test_worker_initiated_close_still_keeps_its_terminal(harness):
     """The timeout path is unchanged by the cancellation rule."""
     pipe = CountingPipeline(initial=False, length=1)
-    with harness(pipe, SimpleNamespace(delivery_slots=2, idle_timeout=0.2)) as h:
+    with harness(pipe, SimpleNamespace(delivery_slots=2, idle_timeout=2.0)) as h:
         s = h.open()
         s.submit("controls", 1)
-        channel = h.client._sessions[s.request_id]
+        channel = s._channel
         _wait_until(lambda: _closed(channel), what="the idle close")
         terminal = next(s.results())
         assert terminal.done and "idle timeout" in terminal.error
@@ -2194,7 +2259,7 @@ def test_explicit_close_after_a_timeout_close_discards_the_retained_terminal(har
         CountingPipeline(initial=True), SimpleNamespace(delivery_slots=2, idle_timeout=0.15)
     ) as h:
         s = h.open()
-        channel = h.client._sessions[s.request_id]
+        channel = s._channel
         _wait_until(lambda: _closed(channel), what="the idle close")
         assert any(m.type is ResultType.TERMINAL for m in channel._results)  # terminal retained
         s.close()  # explicit cancellation after the worker close: discard everything
@@ -2207,7 +2272,7 @@ def test_timeout_close_without_explicit_close_still_returns_its_terminal(harness
         CountingPipeline(initial=True), SimpleNamespace(delivery_slots=2, idle_timeout=0.15)
     ) as h:
         s = h.open()
-        channel = h.client._sessions[s.request_id]
+        channel = s._channel
         _wait_until(lambda: _closed(channel), what="the idle close")
         results = s.results()
         terminal = next(results)  # unread initial media dropped, the retained terminal built
@@ -2230,7 +2295,7 @@ def test_advance_refuses_while_the_initial_result_is_in_transit(harness):
         h.hold(SessionResultMessage)  # SessionOpened passes, the initial media does not
         s = h.open()
         _wait_until(lambda: h.held(SessionResultMessage), what="the held initial result")
-        assert not h.client._sessions[s.request_id].unread_media()  # nothing arrived yet
+        assert not s._channel.unread_media()  # nothing arrived yet
         with pytest.raises(SessionError, match="unread"):
             s.advance(1)
         assert h.pipeline.advances == []  # nothing was submitted
@@ -2343,7 +2408,7 @@ def test_advance_after_the_session_ended_returns_the_terminal_once_without_submi
         with h.open() as s:
             r = s.advance(1)
             assert r.advance_index == 0
-            channel = h.client._sessions[s.request_id]
+            channel = s._channel
             _wait_until(
                 lambda: any(m.type is ResultType.TERMINAL for m in channel._results),
                 what="the terminal",
@@ -2447,7 +2512,7 @@ def test_advance_takes_the_terminal_when_the_earlier_input_died_without_media(ha
     pipe = CountingPipeline(initial=False, fail_at=0)
     with harness(pipe) as h:
         with h.open() as s:
-            channel = h.client._sessions[s.request_id]
+            channel = s._channel
             assert s.submit("controls", 1) == 0  # admitted, then the advance raises
             _wait_until(lambda: _terminal_next(channel), what="the error terminal")
             # No slot is out, so the worker ends the session behind the terminal;
@@ -2495,7 +2560,9 @@ def test_capabilities_the_client_cannot_receive_refuse_the_open(harness):
         def session_capabilities(self, req):
             caps = super().session_capabilities(req)
             if req.prompt == ["unsendable"]:
-                live = SessionInputSpec(name="camera", policy="live", default=lambda: 0)
+                live = SessionInputSpec(
+                    name="camera", type="int", policy="live", default=_Unpicklable(0)
+                )
                 caps = caps.model_copy(update={"inputs": (caps.inputs[0], live)})
             return caps
 
@@ -2512,7 +2579,7 @@ def test_advance_takes_a_retained_timeout_terminal_after_the_worker_closed(harne
     pipe = CountingPipeline(initial=False)
     with harness(pipe, SimpleNamespace(delivery_slots=2, idle_timeout=0.15)) as h:
         s = h.open()
-        channel = h.client._sessions[s.request_id]
+        channel = s._channel
         _wait_until(lambda: _closed(channel), what="the idle close")
         terminal = s.advance(1)  # closed by the worker, terminal retained: delivered, not refused
         assert terminal.done and "idle timeout" in terminal.error
@@ -2525,7 +2592,7 @@ def test_advance_still_refuses_while_real_media_precedes_the_terminal(harness):
     with harness(pipe) as h:
         with h.open() as s:
             s.submit("controls", 1)  # media 0, then the normal terminal
-            channel = h.client._sessions[s.request_id]
+            channel = s._channel
             _wait_until(
                 lambda: any(m.type is ResultType.TERMINAL for m in channel._results),
                 what="terminal",
@@ -2682,7 +2749,7 @@ def test_advance_returns_the_terminal_when_the_idle_close_lands_before_its_submi
         CountingPipeline(initial=False), SimpleNamespace(delivery_slots=2, idle_timeout=0.15)
     ) as h:
         s = h.open()
-        channel = h.client._sessions[s.request_id]
+        channel = s._channel
         restore = _idle_closes_before_the_submit(s, channel)
         terminal = s.advance(1)
         restore()
@@ -2716,7 +2783,7 @@ def test_advance_async_returns_the_terminal_when_the_idle_close_lands_before_its
 def test_advance_ends_when_an_explicit_close_lands_before_its_submit(harness):
     with harness(CountingPipeline(initial=False)) as h:
         s = h.open()
-        channel = h.client._sessions[s.request_id]
+        channel = s._channel
         original = h.client.session_submit
 
         def close_then_submit(*args, **kwargs):
@@ -2734,7 +2801,7 @@ def test_advance_ends_when_an_explicit_close_lands_before_its_submit(harness):
 def test_advance_raises_the_worker_failure_when_it_lands_before_its_submit(harness):
     with harness(CountingPipeline(initial=False)) as h:
         s = h.open()
-        channel = h.client._sessions[s.request_id]
+        channel = s._channel
         original = h.client.session_submit
 
         def fail_then_submit(*args, **kwargs):
@@ -2885,7 +2952,7 @@ def test_open_succeeds_again_after_close_idle_close_and_open_failure(harness):
         s.close()
         assert h.client._sessions == {}
         s = h.open()  # idle close releases it too
-        channel = h.client._sessions[s.request_id]
+        channel = s._channel
         _wait_until(lambda: _closed(channel), what="the idle close")
         assert h.client._sessions == {}
         s = h.open()
@@ -3155,7 +3222,7 @@ def test_open_reply_dispatch_tolerates_a_cancelled_lifecycle_future():
 def test_repeated_rejected_submits_do_not_grow_staging(harness):
     with harness(CountingPipeline(initial=False)) as h:
         with h.open() as s:
-            channel = h.client._sessions[s.request_id]
+            channel = s._channel
             for _ in range(50):
                 with pytest.raises(ValueError):
                     s.submit("controls", -1)  # the worker's validator refuses it
@@ -3189,7 +3256,7 @@ def _sending_client(exc):
 def _declared(client, session_id):
     channel = client.open_session(_request(session_id))
     channel.open_succeeded(
-        {"inputs": [{"name": "x", "policy": "queued"}], "initial_result": False}, []
+        {"inputs": [{"name": "x", "type": "list", "policy": "queued"}], "initial_result": False}, []
     )
     return channel
 
@@ -3599,7 +3666,7 @@ def test_explicit_close_discards_a_queued_terminal(harness):
     pipe = CountingPipeline(initial=False, length=1)
     with harness(pipe) as h:
         s = h.open()
-        channel = h.client._sessions[s.request_id]
+        channel = s._channel
         s.submit("controls", 1)  # media 0, then the normal terminal, both unread
         _wait_until(lambda: any(m.type is ResultType.TERMINAL for m in channel._results))
         s.close()
@@ -3612,7 +3679,7 @@ def test_channel_members_are_the_ten_and_the_session_the_three(harness):
     """The state model: one authoritative member per fact, nothing duplicated."""
     with harness(CountingPipeline(initial=False)) as h:
         with h.open() as s:
-            channel = h.client._sessions[s.request_id]
+            channel = s._channel
             assert set(vars(channel)) == {
                 "session_id",
                 "_opened",
@@ -3640,7 +3707,7 @@ def _media(session_id, sequence, index):
 def _open_channel(session_id=1, lockstep=True):
     channel = SessionChannel(session_id)
     caps = {
-        "inputs": [{"name": "controls", "policy": "queued"}],
+        "inputs": [{"name": "controls", "type": "int", "policy": "queued"}],
         "initial_result": False,
         "lockstep": lockstep,
     }
@@ -3681,7 +3748,7 @@ def test_no_lost_wakeup_between_an_empty_take_and_the_notification():
 def test_public_read_sees_a_delivery_injected_between_observation_and_wait(harness):
     with harness(CountingPipeline(initial=False)) as h:
         with h.open() as s:
-            channel = h.client._sessions[s.request_id]
+            channel = s._channel
             original = channel.notification
 
             def deliver_then_wait():
@@ -3765,7 +3832,7 @@ def test_known_terminal_is_returned_without_looking_at_the_advance_value(harness
     with harness(pipe) as h:
         with h.open() as s:
             assert s.advance(1).advance_index == 0
-            channel = h.client._sessions[s.request_id]
+            channel = s._channel
             _wait_until(lambda: _terminal_next(channel), what="the terminal")
             terminal = s.advance(object())  # unsupported, oversized: irrelevant, unused
             assert terminal.done and terminal.error is None
@@ -3774,7 +3841,7 @@ def test_known_terminal_is_returned_without_looking_at_the_advance_value(harness
     pipe = CountingPipeline(initial=False)
     with harness(pipe, SimpleNamespace(delivery_slots=2, idle_timeout=0.15)) as h:
         s = h.open()
-        channel = h.client._sessions[s.request_id]
+        channel = s._channel
         _wait_until(lambda: _closed(channel), what="the idle close")
         terminal = s.advance(object())  # retained timeout terminal, value unused
         assert terminal.done and "idle timeout" in terminal.error
@@ -3784,7 +3851,7 @@ def test_rejected_advance_value_withdraws_its_reservation(harness):
     pipe = CountingPipeline(initial=False)
     with harness(pipe) as h:
         with h.open() as s:
-            channel = h.client._sessions[s.request_id]
+            channel = s._channel
             with pytest.raises(ValueError):
                 s.advance(-1)  # the worker's validator refuses it
             with pytest.raises(ValueError):
@@ -3883,7 +3950,7 @@ def test_interrupted_advance_validation_releases_both_reservations(harness):
     pipe = CountingPipeline(initial=False)
     with harness(pipe) as h:
         with h.open() as s:
-            channel = h.client._sessions[s.request_id]
+            channel = s._channel
             import tensorrt_llm._torch.visual_gen.executor as executor_module
 
             original = executor_module.SessionSubmit
@@ -3907,7 +3974,7 @@ def test_interrupted_advance_validation_releases_both_reservations(harness):
 def _worker_closes_after_the_reservation(h, s):
     """Wrap plan_advance so the idle close (terminal retained, SessionClosed
     dispatched) has landed after the submit was reserved and before it is published."""
-    channel = h.client._sessions[s.request_id]
+    channel = s._channel
     original = channel.plan_advance
 
     def reserve_then_wait_for_close(name):

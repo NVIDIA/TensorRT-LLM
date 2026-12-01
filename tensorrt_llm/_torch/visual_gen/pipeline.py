@@ -41,7 +41,7 @@ from tensorrt_llm.inputs.media_io import MediaModality
 from tensorrt_llm.llmapi.utils import StrictBaseModel
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.visual_gen.params import MediaRole
+from tensorrt_llm.visual_gen.params import MediaRole, declared_type_mismatch, is_declared_type
 
 from .cache import CacheDiTAccelerator, SeaCacheAccelerator, TeaCacheAccelerator
 from .checkpoints import WeightLoader
@@ -124,16 +124,20 @@ class SessionInputSpec(StrictBaseModel):
     A ``queued`` input supplies one value per advance and the worker waits for it;
     a ``live`` input is a state value the worker reads at each advance and never
     waits for. A queued input holds at most ``queue_depth`` values; a live one the
-    current value plus the snapshot of the advance in flight. ``validator`` runs
+    current value plus the snapshot of the advance in flight. ``type`` is one of
+    the type names ``ExtraParamSchema.type`` takes; a value of another type is
+    refused when it is submitted, and ``None`` is not checked. ``validator`` runs
     on rank 0 before admission and raises ``ValueError`` for a bad value; it is
     what bounds a value's shape and size. ``default`` is the value a live input
     holds until its first submit; a live input must declare one, and a declared
-    default, ``None`` included, passes the validator like a submitted value.
+    default, ``None`` included, passes the type check and the validator like a
+    submitted value.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     name: str
+    type: str
     policy: Literal["queued", "live"] = "queued"
     validator: Optional[Callable[[Any], None]] = None
     default: Any = None
@@ -141,6 +145,8 @@ class SessionInputSpec(StrictBaseModel):
 
     @model_validator(mode="after")
     def _check_default(self) -> "SessionInputSpec":
+        if not is_declared_type(self.type):
+            raise ValueError(f"input {self.name!r}: unknown type {self.type!r}")
         declared = "default" in self.model_fields_set
         if self.policy == "live" and not declared:
             raise ValueError(
@@ -149,6 +155,9 @@ class SessionInputSpec(StrictBaseModel):
             )
         if not declared:
             return self
+        mismatch = declared_type_mismatch(self.type, self.default)
+        if mismatch is not None:
+            raise ValueError(f"input {self.name!r}: the default is refused: {mismatch}")
         if self.validator is not None:
             try:
                 self.validator(self.default)
@@ -250,6 +259,7 @@ class SessionCapabilities(StrictBaseModel):
             "inputs": [
                 {
                     "name": s.name,
+                    "type": s.type,
                     "policy": s.policy,
                     "default": s.default,
                     "queue_depth": s.queue_depth,
@@ -407,7 +417,8 @@ class BasePipeline(nn.Module):
                     return call(*args)
                 with nccl_window_tensor_scope(anchor) as scope:
                     result = scope.escape(call(*args))
-                    scope.escape(keep)
+                    if keep is not None:
+                        scope.escape(keep)
                     return result
         finally:
             # Restored first, so closing block capture below is not undone.
@@ -829,7 +840,8 @@ class BasePipeline(nn.Module):
         self, state: object, inputs: Dict[str, Any], slot: Optional["DeliverySlot"]
     ) -> AdvanceResult:
         """One unit of work. ``inputs`` holds one value per queued input and the
-        current value of every live input. Write each produced stream into
+        current value of every live input, each of its input's declared type and
+        in host memory. Write each produced stream into
         ``slot[name].view(shape, dtype)`` and return those views in ``written``.
         Return a CUDA event recorded behind this rank's state updates and its
         last write (``None`` when all of it has completed on return) and ``done``;

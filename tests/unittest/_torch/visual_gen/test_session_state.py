@@ -47,7 +47,7 @@ def _positive(value):
 
 def lockstep_caps(initial=True, length=None):
     return SessionCapabilities(
-        inputs=(SessionInputSpec(name="controls", validator=_positive, queue_depth=2),),
+        inputs=(SessionInputSpec(name="controls", type="int", validator=_positive, queue_depth=2),),
         streams=(_video_stream(),),
         initial_result=initial,
         length=length,
@@ -58,8 +58,8 @@ def lockstep_caps(initial=True, length=None):
 def steered_caps():
     return SessionCapabilities(
         inputs=(
-            SessionInputSpec(name="controls", queue_depth=3),
-            SessionInputSpec(name="camera", policy="live", default=(0.0, 0.0)),
+            SessionInputSpec(name="controls", type="str", queue_depth=3),
+            SessionInputSpec(name="camera", type="list", policy="live", default=[0.0, 0.0]),
         ),
         streams=(
             _video_stream(),
@@ -75,9 +75,9 @@ def steered_caps():
 
 def test_capabilities_reject_bad_declarations():
     with pytest.raises(ValueError):
-        SessionInputSpec(name="x", policy="sometimes")
+        SessionInputSpec(name="x", type="int", policy="sometimes")
     with pytest.raises(ValueError):
-        SessionInputSpec(name="x", queue_depth=0)
+        SessionInputSpec(name="x", type="int", queue_depth=0)
     with pytest.raises(ValueError):
         SessionStreamSpec(
             name="v", kind="video", dtype=torch.uint8, max_shape=(1, 2), placement="pinned"
@@ -90,7 +90,7 @@ def test_capabilities_reject_bad_declarations():
         SessionCapabilities(inputs=(), streams=())
     with pytest.raises(ValueError):
         SessionCapabilities(
-            inputs=(SessionInputSpec(name="a"), SessionInputSpec(name="a")),
+            inputs=(SessionInputSpec(name="a", type="int"), SessionInputSpec(name="a", type="int")),
             streams=(_video_stream(),),
         )
     with pytest.raises(ValueError):
@@ -103,13 +103,15 @@ def test_public_form_is_picklable_and_callable_free():
     # A lambda cannot be pickled, so a validator that leaked into the public form
     # would also fail the dump below.
     caps = SessionCapabilities(
-        inputs=(SessionInputSpec(name="controls", validator=lambda v: None, queue_depth=2),),
+        inputs=(
+            SessionInputSpec(name="controls", type="int", validator=lambda v: None, queue_depth=2),
+        ),
         streams=(_video_stream(),),
         lockstep=True,
     )
     public = caps.public()
     pickle.dumps(public)
-    assert set(public["inputs"][0]) == {"name", "policy", "default", "queue_depth"}
+    assert set(public["inputs"][0]) == {"name", "type", "policy", "default", "queue_depth"}
 
     def values(node):
         if isinstance(node, dict):
@@ -151,14 +153,14 @@ def test_queued_admission_returns_consumption_index_and_bounds_the_queue():
 
 def test_live_admission_returns_next_dispatch_and_newest_wins():
     state = SessionState(1, steered_caps())
-    assert state.admit("camera", (1.0, 0.0)) == 0
-    assert state.admit("camera", (2.0, 0.0)) == 0
+    assert state.admit("camera", [1.0, 0.0]) == 0
+    assert state.admit("camera", [2.0, 0.0]) == 0
     state.admit("controls", "a")
     assert state.can_advance(free_slots=1)
     _, inputs = state.dispatch()
-    assert inputs == {"controls": "a", "camera": (2.0, 0.0)}
+    assert inputs == {"controls": "a", "camera": [2.0, 0.0]}
     # Submitted while advance 0 is in flight: observed from advance 1 on.
-    assert state.admit("camera", (3.0, 0.0)) == 1
+    assert state.admit("camera", [3.0, 0.0]) == 1
 
 
 def test_advance_condition():
@@ -278,9 +280,9 @@ def test_outcome_defaults():
 
 def test_live_input_must_declare_a_default():
     with pytest.raises(ValueError, match="needs a default"):
-        SessionInputSpec(name="camera", policy="live")
+        SessionInputSpec(name="camera", type="int", policy="live")
     # A queued input reads no default, so it may leave it out.
-    assert SessionInputSpec(name="controls").default is None
+    assert SessionInputSpec(name="controls", type="int").default is None
 
 
 def _nonnegative(value):
@@ -290,23 +292,31 @@ def _nonnegative(value):
 
 def test_declared_default_is_checked_like_a_submitted_value():
     with pytest.raises(ValueError, match="default is refused"):
-        SessionInputSpec(name="camera", policy="live", validator=_nonnegative, default=-1)
+        SessionInputSpec(
+            name="camera", type="int", policy="live", validator=_nonnegative, default=-1
+        )
     with pytest.raises(ValueError, match="default is refused"):
-        SessionInputSpec(name="camera", policy="live", validator=_nonnegative, default=None)
+        SessionInputSpec(
+            name="camera", type="int", policy="live", validator=_nonnegative, default=None
+        )
 
     def allows_none(value):
         if value is not None:
             _nonnegative(value)
 
-    spec = SessionInputSpec(name="camera", policy="live", validator=allows_none, default=None)
+    spec = SessionInputSpec(
+        name="camera", type="int", policy="live", validator=allows_none, default=None
+    )
     assert spec.default is None
 
 
 def test_valid_live_default_reaches_the_first_advance():
     caps = SessionCapabilities(
         inputs=(
-            SessionInputSpec(name="controls"),
-            SessionInputSpec(name="camera", policy="live", validator=_nonnegative, default=3),
+            SessionInputSpec(name="controls", type="int"),
+            SessionInputSpec(
+                name="camera", type="int", policy="live", validator=_nonnegative, default=3
+            ),
         ),
         streams=(_video_stream(),),
     )
@@ -456,3 +466,34 @@ def test_registered_pointer_is_the_exported_storage_pointer(monkeypatch):
     client = map_slots(pool.export_handles())
     view = make_view(client[0]["video"], (4,), torch.float32)
     assert view.data_ptr() == pool._slots[0]["video"].storage.data_ptr()
+
+
+def test_input_declares_a_known_type_and_its_default_matches_it():
+    with pytest.raises(ValueError):
+        SessionInputSpec(name="controls")  # the type is required
+    with pytest.raises(ValueError, match="unknown type 'tensor'"):
+        SessionInputSpec(name="controls", type="tensor")
+    with pytest.raises(ValueError, match="default is refused: expected type 'int'"):
+        SessionInputSpec(name="camera", type="int", policy="live", default="left")
+    spec = SessionInputSpec(
+        name="view", type="Literal['left', 'right']", policy="live", default="left"
+    )
+    assert spec.default == "left"
+    with pytest.raises(ValueError, match="default is refused: expected one of"):
+        SessionInputSpec(name="view", type="Literal['left', 'right']", policy="live", default="up")
+
+
+def test_value_of_another_type_is_refused_before_the_validator_and_none_is_not_checked():
+    seen = []
+    caps = SessionCapabilities(
+        inputs=(SessionInputSpec(name="controls", type="int", validator=seen.append),),
+        streams=(_video_stream(),),
+    )
+    state = SessionState(1, caps)
+    for value in ("1", [1], torch.zeros(1)):
+        with pytest.raises(ValueError, match="input 'controls' expected type 'int'"):
+            state.admit("controls", value)
+    assert seen == []
+    state.admit("controls", None)
+    state.admit("controls", 2)
+    assert seen == [None, 2]

@@ -25,6 +25,7 @@ from typing import Deque, Dict, Optional, Tuple
 
 import torch
 
+from tensorrt_llm.visual_gen.params import declared_type_mismatch
 from tensorrt_llm.visual_gen.session_errors import SessionEnded, SessionQueueFull
 
 from .pipeline import SessionCapabilities
@@ -68,11 +69,14 @@ class SessionState:
     def admit(self, name: str, value: object) -> int:
         """Validate and admit one value. Returns the advance index: for a queued input
         the advance that will consume the value; for a live input the next advance to
-        be dispatched. Raises ``ValueError`` (the validator),
+        be dispatched. Raises ``ValueError`` (the declared type, the validator),
         ``SessionQueueFull`` or ``SessionEnded``; a rejection changes nothing."""
         if self.ended:
             raise SessionEnded(f"session {self.session_id}: a terminal result exists")
         spec = self.capabilities.input(name)
+        mismatch = declared_type_mismatch(spec.type, value)
+        if mismatch is not None:
+            raise ValueError(f"input {name!r} {mismatch}")
         if spec.validator is not None:
             spec.validator(value)
         buffer = self.inputs[name]

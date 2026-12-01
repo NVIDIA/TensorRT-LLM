@@ -56,6 +56,7 @@ from tensorrt_llm.executor.ipc import ZeroMqQueue
 from tensorrt_llm.llmapi.utils import configure_cpu_affinity
 from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import VisualGenArgs
+from tensorrt_llm.visual_gen.params import declared_type_mismatch
 from tensorrt_llm.visual_gen.session_errors import EngineBusy, SessionEnded
 
 if TYPE_CHECKING:
@@ -1314,19 +1315,24 @@ class DiffusionRemoteClient:
     def enqueue_requests(self, requests: List[DiffusionRequest]) -> List[int]:
         """Enqueue requests and return their IDs.
 
-        While a session is opening or open on this model instance, this raises
-        ``EngineBusy`` at once and releases the requests' shared-memory payloads."""
-        if self._worker_failure is not None:
-            raise RuntimeError(self._worker_failure)
-
+        Raises ``RuntimeError`` when the workers have failed and ``EngineBusy``
+        while a session is opening or open on this model instance; either way the
+        requests' shared-memory payloads are released."""
         req_ids = []
         # Under the lock a session's retirement filters the queue under, so a
         # request never lands in the middle of that and jumps the ones before it.
+        # The abort of the worker group records its failure and drains the queue
+        # under the same lock, so a request is either drained by it or refused here.
         with self._sessions_lock:
-            if self._sessions:
+            refusal = None
+            if self._worker_failure is not None:
+                refusal = RuntimeError(self._worker_failure)
+            elif self._sessions:
+                refusal = EngineBusy(self._busy_message())
+            if refusal is not None:
                 for req in requests:
                     self._discard_unsent_request(req)
-                raise EngineBusy(self._busy_message())
+                raise refusal
             for req in requests:
                 self.pending_requests.put(req)
                 req_ids.append(req.request_id)
@@ -1751,11 +1757,13 @@ class DiffusionRemoteClient:
         """Send one value; the future resolves to the advance index or raises
         ``ValueError`` / ``SessionQueueFull`` / ``SessionEnded``. The caller must
         hand the future to ``channel.release_submit`` when done with it. A value
-        that cannot be pickled raises ``ValueError`` here and reserves nothing."""
+        that is not of the input's declared type, or cannot be pickled, raises
+        ``ValueError`` here and reserves nothing."""
         if self._worker_failure is not None:
             raise RuntimeError(self._worker_failure)
         inputs = (channel.capabilities or {}).get("inputs", [])
-        if not any(s["name"] == name for s in inputs):
+        spec = next((s for s in inputs if s["name"] == name), None)
+        if spec is None:
             raise ValueError(f"unknown input {name!r}; declared: {[s['name'] for s in inputs]}")
         if for_advance:
             # The stream decides first: a terminal at the head means nothing is
@@ -1772,6 +1780,9 @@ class DiffusionRemoteClient:
             # happens under the lock that retirement (close, abort) takes, so a
             # command is either seen by the retirement that follows or never
             # queued behind a close that came first.
+            mismatch = declared_type_mismatch(spec["type"], value)
+            if mismatch is not None:
+                raise ValueError(f"input {name!r} {mismatch}")
             try:
                 command = SessionSubmit.pack(channel.session_id, name, value)
             except Exception as exc:
@@ -1951,6 +1962,9 @@ class DiffusionRemoteClient:
             else:
                 await self._wait_for_traffic()
 
+        # The responses read in the last pass are stored by coroutines scheduled
+        # on this loop; they run before the loop is left.
+        await asyncio.sleep(0.001)
         self._fail_open_sessions(SessionEnded("the engine shut down"))
         self._cleanup_ipc()
 
@@ -2125,7 +2139,11 @@ class DiffusionRemoteClient:
                         "continuing to reap every worker with a published pid"
                     )
 
-            self.pending_requests.put(None)
+            # Under the lock a session's retirement refills the queue under, so the
+            # signal never lands ahead of the requests being put back.
+            sessions_lock = getattr(self, "_sessions_lock", None) or contextlib.nullcontext()
+            with sessions_lock:
+                self.pending_requests.put(None)
 
             if not self.background_thread.is_alive():
                 self.event_loop_ready.wait(timeout=THREAD_TIMEOUT)
