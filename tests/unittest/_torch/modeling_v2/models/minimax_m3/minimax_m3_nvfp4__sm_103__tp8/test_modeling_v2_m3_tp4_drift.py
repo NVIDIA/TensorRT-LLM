@@ -26,48 +26,20 @@ _TP4 = _M3 / "minimax_m3_nvfp4__sm_103__tp4"
 _TP8 = _M3 / "minimax_m3_nvfp4__sm_103__tp8"
 
 #: Paths relative to the target directory that are byte copies of the tp4 target's.
+#: Copies merged into the family ``ops/`` / ``kernels/`` dirs are no longer per-target files and left the list.
 #: (``ops/attention/m3_msa_attention.py`` left the list: its reference dequantizes NVFP4 pages with each target's own
 #: long-context sparse decode entry, ``m3_sparse_decode_lc`` at TP4 and ``m3_sparse_decode_lc8`` at TP8.)
 IDENTICAL_TO_TP4 = (
-    "ops/embedding_firstnorm/__init__.py",
-    "ops/embedding_firstnorm/m3_embedding_firstnorm_kernel.py",
-    "ops/embedding_firstnorm/op.py",
-    "ops/long_select.py",
-    "ops/m3_force_vec.py",
-    "ops/m3_index_score.py",
-    "ops/m3_prequant.py",
-    "ops/m3_router_gemv.py",
     "ops/m3_sampled_accept.py",
     "ops/m3_shard_accept.py",
-    "ops/m3_spec_tail.py",
-    "ops/msa_kv_update.py",
-    "ops/mx_gemv/m3_mx_gemv_kernel.py",
     "ops/triton_sparse_decode_mq.py",
     "ops/__init__.py",
     "ops/activation/__init__.py",
     "ops/attention/__init__.py",
-    "ops/attention/m3_draft_attention.py",
-    "ops/attention/m3_fp8_indexer_qk_norm_rope.py",
-    "ops/attention/m3_select_blocks.py",
-    "ops/attention/msa_kv_update.py",
     "ops/comm/__init__.py",
-    "ops/embedding/__init__.py",
-    "ops/embedding/m3_embedding.py",
     "ops/gemm/__init__.py",
-    "ops/gemm/m3_fp32_linear.py",
     "ops/moe/__init__.py",
-    "ops/moe/m3_router_gemv_fp4.py",
-    "ops/moe/m3_router_gemv.py",
-    "ops/moe/m3_router_tc.py",
-    "ops/norm/__init__.py",
-    "ops/norm/m3_embedding_firstnorm.py",
     "ops/spec/__init__.py",
-    "ops/spec/m3_capture_norm.py",
-    "ops/spec/m3_chunk_norm.py",
-    "ops/spec/m3_draft_input.py",
-    "ops/spec/m3_force_vec.py",
-    "ops/spec/m3_slot_scatter.py",
-    "ops/spec/m3_step_gather.py",
 )
 
 
