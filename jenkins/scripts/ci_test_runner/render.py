@@ -84,6 +84,8 @@ def _collect_shard_tests(
         "--",
         "--collect-only",
         "--splitting-algorithm=least_duration",
+        # Keeps the tests of one model in one shard, back to back (tests/test_common/split_by_model.py).
+        "--split-by-model",
         f"--test-list={cleaned_file}",
         "--quiet",
         f"--splits={splits}",
