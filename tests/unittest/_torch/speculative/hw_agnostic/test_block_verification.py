@@ -25,6 +25,7 @@ from tensorrt_llm._torch.speculative.block_verification import (
     counter_uniforms,
     sample_from_weights,
 )
+from tensorrt_llm.watermark import sampling as watermark_sampling
 
 # References and statistical helpers: toy prefix-conditioned models and a chi-square check.
 # A prefix table holds one next-token distribution per prefix of length 0..block, rows laid
@@ -352,6 +353,43 @@ def test_rejected_block_pads_with_minus_one_and_never_emits_a_filtered_token() -
     assert (num_accepted == 1).all()
     assert (tokens[:, 0] == 1).all()
     assert (tokens[:, 1:] == -1).all()
+
+
+@pytest.mark.cpu_only
+def test_keyed_block_target_marks_accepted_drafts_recovery_and_bonus(monkeypatch) -> None:
+    target = torch.tensor([0.2, 0.3, 0.5]).expand(3, 3, 3).clone()
+    seeds = torch.arange(9, dtype=torch.int64).view(3, 3)
+    marked = torch.tensor([[True, True, True], [True, True, True], [False, False, False]])
+    keyed = watermark_sampling.gumbel_sample_reference(target.view(-1, 3), seeds.flatten())
+    keyed = keyed.view_as(seeds).long()
+
+    def sample_reference(probs, row_seeds, active):
+        return watermark_sampling.gumbel_sample_reference(probs, row_seeds).masked_fill(~active, -1)
+
+    monkeypatch.setattr(watermark_sampling, "gumbel_sample_from_probs", sample_reference)
+
+    # Row 0 accepts both drafts. Row 1 accepts the first and recovers on
+    # the second. Row 2 opts out and keeps the same distribution as its draft.
+    drafts = keyed[:, :2].clone()
+    drafts[1, 1] = (drafts[1, 1] + 1) % 3
+    proposals = torch.nn.functional.one_hot(drafts, num_classes=3).float()
+    proposals[2] = target[2, :2]
+    uniforms = torch.full((3, 2), 0.5, dtype=torch.float64)
+    resample = torch.full((3,), 0.01, dtype=torch.float64)
+    off_tokens, off_counts = block_verify(
+        drafts[2:], proposals[2:], target[2:], uniforms[2:], resample[2:]
+    )
+
+    watermark_sampling.condition_target_probs_(target, seeds, marked)
+    tokens, counts = block_verify(drafts, proposals, target, uniforms, resample)
+
+    torch.testing.assert_close(tokens[0].long(), keyed[0])
+    torch.testing.assert_close(tokens[1, :2].long(), keyed[1, :2])
+    assert counts[:2].tolist() == [3, 2]
+    assert tokens[1, 2] == -1
+    torch.testing.assert_close(target[2], torch.tensor([0.2, 0.3, 0.5]).expand(3, 3))
+    torch.testing.assert_close(tokens[2:], off_tokens)
+    torch.testing.assert_close(counts[2:], off_counts)
 
 
 @pytest.mark.cpu_only
