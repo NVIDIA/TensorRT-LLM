@@ -501,36 +501,50 @@ def test_generation_capture_agrees_on_sequence_family(
         runner._capture_generation_cuda_graphs(Mock())
         live_graphs = []
         for prompt_len in (64, 320):
-            request = merge_helix_requests(
-                [
-                    RequestQueueItem(
-                        100,
-                        Request(
-                            input_token_ids=[1] * prompt_len,
-                            max_tokens=4,
-                            sampling_config=SamplingConfig(),
-                        ),
-                    )
-                ],
-                cp_rank=rank,
-                cp_size=len(capacities),
-                tokens_per_block=64,
-                exclude_last_generation_logits=False,
-            )[0]
-            request.add_new_token(1, 0)
-            batch = ScheduledRequests()
-            batch.generation_requests = [request]
-            for overlap in (False, True):
-                request.py_batch_idx = 0 if overlap else None
-                state = SimpleNamespace(new_tokens=torch.empty(1)) if overlap else None
-                _, _, key = cuda_runner.maybe_get_cuda_graph(
-                    batch, enable_spec_decode=False, attn_metadata=Mock(), new_tensors_device=state
+            for child_ids in ([], [101, 102]):
+                requests = merge_helix_requests(
+                    [
+                        RequestQueueItem(
+                            100,
+                            Request(
+                                input_token_ids=[1] * prompt_len,
+                                max_tokens=4,
+                                sampling_config=SamplingConfig(
+                                    num_return_sequences=1 + len(child_ids)
+                                ),
+                            ),
+                            child_req_ids=child_ids,
+                        )
+                    ],
+                    cp_rank=rank,
+                    cp_size=len(capacities),
+                    tokens_per_block=64,
+                    exclude_last_generation_logits=False,
                 )
-                expected_mode = threshold is not None and prompt_len + 1 + overlap <= threshold
-                assert (key is not None) is (expected_mode in expected_modes)
-                if key is not None:
-                    assert key.short_seq_len_mode is expected_mode
-                live_graphs.append(key is not None)
+                assert len(requests) == 1 + len(child_ids)
+                for request in requests:
+                    local_prompt_len = 64 * len(range(rank, prompt_len // 64, len(capacities)))
+                    assert request.py_prompt_len == local_prompt_len
+                    assert request.seqlen_this_rank_cp == local_prompt_len
+                    request.add_new_token(1, 0)
+                    batch = ScheduledRequests()
+                    batch.generation_requests = [request]
+                    for overlap in (False, True):
+                        request.py_batch_idx = 0 if overlap else None
+                        state = SimpleNamespace(new_tokens=torch.empty(1)) if overlap else None
+                        _, _, key = cuda_runner.maybe_get_cuda_graph(
+                            batch,
+                            enable_spec_decode=False,
+                            attn_metadata=Mock(),
+                            new_tensors_device=state,
+                        )
+                        expected_mode = (
+                            threshold is not None and prompt_len + 1 + overlap <= threshold
+                        )
+                        assert (key is not None) is (expected_mode in expected_modes)
+                        if key is not None:
+                            assert key.short_seq_len_mode is expected_mode
+                        live_graphs.append(key is not None)
         return tuple(captured_modes), tuple(live_graphs)
 
     with (
@@ -558,6 +572,7 @@ def test_generation_capture_agrees_on_backend_readiness(
 ) -> None:
     captured_ranks = []
     outcomes = []
+    submitted_votes = []
     native_graph = MagicMock()
     native_graph.pool.return_value = (1, 2)
     monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: native_graph)
@@ -602,8 +617,14 @@ def test_generation_capture_agrees_on_backend_readiness(
             yield
 
         monkeypatch.setattr(cuda_graph_runner_module, "nccl_window_graph_capture", capture)
+
+        def allgather(value: int) -> list[int]:
+            assert value == int(ready[rank])
+            submitted_votes.append(bool(value))
+            return [int(flag) for flag in ready]
+
         agreement = WarmupAgreement(
-            Mock(world_size=len(ready), allgather=lambda value: [int(flag) for flag in ready]),
+            Mock(world_size=len(ready), allgather=allgather),
             mapping,
         )
         graphs = decoder_graphs(
@@ -640,6 +661,7 @@ def test_generation_capture_agrees_on_backend_readiness(
         ), outcomes
     else:
         assert outcomes == [None] * len(ready)
+    assert submitted_votes == ([] if warmup_only else list(ready))
     assert captured_ranks == (list(range(len(ready))) if not warmup_only and all(ready) else [])
 
 
