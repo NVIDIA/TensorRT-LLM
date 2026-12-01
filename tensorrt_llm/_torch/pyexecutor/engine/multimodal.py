@@ -213,6 +213,34 @@ def use_mrope(model: nn.Module) -> bool:
     return use_mrope
 
 
+def validate_mrope_positions(
+    request: LlmRequest,
+    mrope_config: Mapping[str, torch.Tensor],
+    table_size: int,
+    max_draft_tokens: int,
+) -> None:
+    """Check all prompt axes and the furthest position a decode step may forward."""
+    # Helix decode uses global prompt positions even when this rank owns only a slice.
+    prompt_length = request.total_input_len_cp
+    positions = mrope_config.get("mrope_position_ids")
+    if positions is None:
+        first, last = 0, prompt_length - 1
+    else:
+        lowest, highest = torch.aminmax(positions)
+        first, last = int(lowest), int(highest)
+    if request.max_new_tokens > 1 or request.is_generation_only_request:
+        delta = mrope_config.get("mrope_position_deltas")
+        decode_start = prompt_length + (int(delta.item()) if delta is not None else 0)
+        # Prefill produces the first token. The final sampled token is never forwarded.
+        decode_end = decode_start + max(request.max_new_tokens - 2, 0) + max_draft_tokens
+        first, last = min(first, decode_start), max(last, decode_end)
+    if first < 0 or last >= table_size:
+        raise ValueError(
+            f"M-RoPE positions [{first}, {last}] exceed the model's rotary table "
+            f"[0, {table_size}). Check the video source clock or shorten the request."
+        )
+
+
 def mm_encoder_cache_enabled(model: nn.Module) -> bool:
     """Whether the multimodal encoder cache is active for this model."""
     return isinstance(model, MultimodalModelMixin) and model.encoder_cache_active
