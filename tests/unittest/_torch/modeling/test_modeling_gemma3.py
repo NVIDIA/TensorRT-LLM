@@ -367,6 +367,7 @@ class TestGemma3(unittest.TestCase):
             max_seq_len=max_seq_len,
             batch_size=batch_size,
             num_blocks=num_blocks)
+        self.addCleanup(kv_cache_manager.shutdown)
 
         # Context phase.
         input_ids = torch.tensor([100, 200, 300, 400, 500, 600, 700, 800],
@@ -543,6 +544,147 @@ class TestGemma3(unittest.TestCase):
                             max_failed_fraction=0.001)
                     finally:
                         capped_kv_mgr.shutdown()
+
+                    # Also verify two distinct global-layer caps (W=3 on layer 2,
+                    # W=5 on layer 5) across two packed contexts ([8, 6]) in one
+                    # forward pass, checking per-layer starts and position restart
+                    # at the first row of context 2.
+                    if config_name == "1B":
+                        multi_cfg_dict = deepcopy(GEMMA3_1B_CONFIG)
+                        multi_cfg_dict["sliding_window_pattern"] = 3
+                        multi_cfg = Gemma3TextConfig.from_dict(multi_cfg_dict)
+                        multi_model_cfg = ModelConfig(
+                            pretrained_config=multi_cfg, attn_backend=backend)
+                        multi_gemma3 = Gemma3ForCausalLM(multi_model_cfg).to(
+                            dtype).to(device)
+                        multi_weight_mapper = Gemma3HfWeightMapper()
+                        multi_weight_mapper.init_model_and_config(
+                            multi_gemma3, multi_model_cfg)
+                        multi_gemma3.load_weights(hf_gemma3.state_dict(),
+                                                  multi_weight_mapper)
+                        multi_caps = [4, 4, 3, 4, 4, 5]
+                        multi_global_layers = [
+                            layer for layer in multi_gemma3.model.layers
+                            if not layer.self_attn.is_sliding
+                        ]
+                        assert [
+                            layer.self_attn.layer_idx
+                            for layer in multi_global_layers
+                        ] == [2, 5]
+                        multi_kv_mgr = self.get_kv_cache_manager(
+                            dtype=dtype,
+                            config=multi_cfg,
+                            tokens_per_block=tokens_per_block,
+                            max_seq_len=max_seq_len,
+                            batch_size=2,
+                            num_blocks=4,
+                            max_attention_window=multi_caps)
+                        try:
+                            ctx_lens = [8, 6]
+                            multi_kv_mgr.add_dummy_requests(
+                                [1, 2], [ctx_len + 2 for ctx_len in ctx_lens])
+                            packed_ids = torch.tensor(
+                                [
+                                    100, 200, 300, 400, 500, 600, 700, 800, 110,
+                                    210, 310, 410, 510, 610
+                                ],
+                                dtype=torch.int32,
+                                device=device,
+                            )
+                            packed_pos = torch.cat([
+                                torch.arange(ctx_len, dtype=torch.int32)
+                                for ctx_len in ctx_lens
+                            ]).unsqueeze(0).to(device)
+                            packed_img_mask = torch.tensor(
+                                [
+                                    False, True, True, True, True, True, True,
+                                    False, False, True, True, True, True, False
+                                ],
+                                device=device,
+                            )
+                            packed_meta = metadata_cls(
+                                seq_lens=torch.tensor(ctx_lens,
+                                                      dtype=torch.int),
+                                num_contexts=2,
+                                kv_cache_params=KVCacheParams(
+                                    use_cache=True,
+                                    num_cached_tokens_per_seq=[0, 0],
+                                ),
+                                max_num_requests=2,
+                                max_num_tokens=8192,
+                                kv_cache_manager=multi_kv_mgr,
+                                request_ids=[1, 2],
+                                prompt_lens=ctx_lens,
+                            )
+                            packed_meta.prepare()
+                            packed_dense = multi_gemma3.forward(
+                                input_ids=packed_ids,
+                                position_ids=packed_pos,
+                                attn_metadata=packed_meta,
+                                image_token_mask=packed_img_mask,
+                                return_context_logits=True,
+                            )
+                            observed_by_layer: dict[int, torch.Tensor] = {}
+
+                            def _wrap_global(layer):
+                                orig_fwd = layer.self_attn.forward
+
+                                def _wrapped(*args, **kwargs):
+                                    observed_by_layer[
+                                        layer.self_attn.layer_idx] = kwargs.get(
+                                            "variable_window_token_starts")
+                                    return orig_fwd(*args, **kwargs)
+
+                                return _wrapped
+
+                            with patch(
+                                    "tensorrt_llm._torch.models.modeling_gemma3._MIN_COMPACT_IMAGE_MASK_EFFECTIVE_TOKENS",
+                                    1), patch.object(
+                                        multi_gemma3,
+                                        "get_attention_mask",
+                                        side_effect=AssertionError(
+                                            "Dense mask allocated")
+                                    ), patch.object(
+                                        multi_global_layers[0].self_attn,
+                                        "forward",
+                                        side_effect=_wrap_global(
+                                            multi_global_layers[0])
+                                    ), patch.object(
+                                        multi_global_layers[1].self_attn,
+                                        "forward",
+                                        side_effect=_wrap_global(
+                                            multi_global_layers[1])):
+                                packed_compact = multi_gemma3.forward(
+                                    input_ids=packed_ids,
+                                    position_ids=packed_pos,
+                                    attn_metadata=packed_meta,
+                                    image_token_mask=packed_img_mask,
+                                    return_context_logits=True,
+                                )
+                            for layer_idx, cap in ((2, 3), (5, 5)):
+                                expected_packed = torch.cat([
+                                    torch.clamp(
+                                        torch.arange(ctx_len,
+                                                     device=device,
+                                                     dtype=torch.int32) - cap +
+                                        1,
+                                        min=0,
+                                    ) for ctx_len in ctx_lens
+                                ])
+                                got = observed_by_layer[layer_idx]
+                                assert got is not None
+                                # First row of second context (index 8) restarts at 0.
+                                assert int(got[8].item()) == 0
+                                torch.testing.assert_close(got, expected_packed)
+                            self._assert_most_elems_close(
+                                actual_value=packed_compact,
+                                ref_value=packed_dense,
+                                atol=0.4,
+                                rtol=0.4,
+                                max_failed_fraction=0.001,
+                            )
+                        finally:
+                            multi_kv_mgr.shutdown()
                 # Restore the text prefill cache used by the HF decode comparison.
                 gemma3.forward(input_ids=input_ids,
                                position_ids=position_ids,
@@ -649,8 +791,6 @@ class TestGemma3(unittest.TestCase):
                                               atol=0.4,
                                               rtol=0.4,
                                               max_failed_fraction=0.001)
-
-        kv_cache_manager.shutdown()
 
     def test_gemma3_attention_mask(self):
         # Check the real routing boundary before constructing this test's model.
@@ -1993,3 +2133,32 @@ def test_eval_and_quickstart_preserve_block_reuse_defaults(tmp_path) -> None:
 
     qa_explicit_kv = captured_qa[1]["kv_cache_config"]
     assert qa_explicit_kv.enable_block_reuse is False
+
+    # 8. Production telemetry config capture requires exact KvCacheConfig type
+    #    (not a subclass) and must capture kv_cache_config fields from both
+    #    eval.main and quickstart_advanced.setup_llm without leaking the
+    #    private launcher-default marker.
+    import json
+
+    from tensorrt_llm.usage.llmapi_config import collect_llm_api_config_payloads
+
+    eval_telemetry_args = TorchLlmArgs(
+        **_capture_eval(["--model", "/tmp/dummy_model", "gsm8k"]))
+    qa_telemetry_args = TorchLlmArgs(model="/tmp/dummy_model",
+                                     kv_cache_config=shared_qa_kv)
+    qa_edited_args = TorchLlmArgs(model="/tmp/dummy_model",
+                                  kv_cache_config=assigned_explicit_true)
+    for label, telemetry_args in (
+        ("eval_omitted", eval_telemetry_args),
+        ("quickstart_omitted", qa_telemetry_args),
+        ("quickstart_edited", qa_edited_args),
+    ):
+        assert type(telemetry_args.kv_cache_config) is KvCacheConfig, label
+        cfg_json, meta_json = collect_llm_api_config_payloads(telemetry_args)
+        captured_cfg = json.loads(cfg_json)
+        captured_meta = json.loads(meta_json)
+        assert captured_meta["capture_succeeded"] is True, label
+        assert captured_cfg["kv_cache_config.enable_block_reuse"] is True, label
+        assert "kv_cache_config.free_gpu_memory_fraction" in captured_cfg, label
+        assert "_enable_block_reuse_from_launcher_default" not in cfg_json, (
+            label)
