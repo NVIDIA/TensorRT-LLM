@@ -708,7 +708,7 @@ def test_startup_explains_the_oom_errors_the_monitor_reports(error, explained):
     if explained is None:
         assert message is None
     else:
-        assert explained in message
+        assert message is not None and explained in message
         if explained == "GPU memory":
             assert "+8.00 GiB  Model (this process)" in message
             assert "-2.00 GiB  Sampler (device-wide)" in message
