@@ -18,11 +18,15 @@ class the loader resolves and the engine holds as ``model_engine.model``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Optional, Protocol
 
 if TYPE_CHECKING:
     import torch
+
+    from tensorrt_llm.mapping import Mapping
+
+    from .step_inputs import StepInputPack
 
 
 class SpecStepFold(Protocol):
@@ -150,6 +154,16 @@ class MsaRuntimePolicy:
     reuse_pool_views: bool = False
 
 
+@dataclass(frozen=True)
+class DFlashRuntimePolicy:
+    """DFlash capabilities declared by the target."""
+
+    # Whether the standalone MLA drafter stores context in KV pages for this mapping and disaggregation mode.
+    uses_paged_context: Optional[Callable[[Mapping, bool], bool]] = None
+    # The target worker can do rejection sampling over the flattened Helix TP group.
+    supports_helix_rejection_sampling: bool = False
+
+
 class KvBalancedAdmissionPlanner(Protocol):
     """Chooses the requests attention-DP KV-balanced admission admits, and their ranks.
 
@@ -194,7 +208,11 @@ class DecodePrologue(Protocol):
 
 
 class ExecutorEvents(Protocol):
-    """Points in the executor's life a model may act at."""
+    """Points in the executor's life a model may act at.
+
+    An implementation may also provide ``on_iteration(iteration)``. The overlap executor loop
+    calls it before scheduling each iteration. The hook is for host bookkeeping and must not raise.
+    """
 
     def after_warmup(self) -> None:
         """After warmup and CUDA graph capture, before the first request is served."""
@@ -210,8 +228,8 @@ class ExecutorEvents(Protocol):
 class RuntimeHooks:
     """The step-loop hooks a model opts into. All off by default."""
 
-    # Pack a decode step's small host-to-device input copies into one upload and
-    # one scatter launch, issued just before the CUDA graph replay.
+    # Pack eligible host-to-device copies on decode graph replays. The stock pack
+    # issues before or inside replay. A model pack can issue after input preparation.
     pack_step_inputs: bool = False
     # Issue the step-input pack's host copies with one parallel scatter (a program per copy) instead of the
     # serial one-CTA scatter, when their destinations do not overlap (pack_step_inputs).
@@ -230,6 +248,14 @@ class RuntimeHooks:
     # ``op(window, epoch_or_None, max_desc)``. It writes the window's host copies, then its device copies, zeroes the
     # window's header and increments the epoch, which the default prologue does with two scatter launches and a fill.
     pack_prologue_op: Optional[Callable[[torch.Tensor, Optional[torch.Tensor], int], None]] = None
+    # With pack_step_inputs, factory(device) supplies a StepInputPack once per engine.
+    # The factory owns its pack options. A subclass that skips the stock initializer
+    # must implement begin, stage, flush(in_graph=...) and discard. The runner also
+    # reads open, issue_after_prepare, parallel_scatter, in_graph, early_copy, epoch
+    # and prologue_op, and can call capture_prologue, quiesce_graph_window and on_graph_replay.
+    step_input_pack_factory: Optional[Callable[[torch.device], StepInputPack]] = field(
+        default=None, kw_only=True
+    )
     decode_prologue: Optional[DecodePrologue] = None
     executor_events: Optional[ExecutorEvents] = None
     # Skip host-to-device metadata copies whose values the destination already holds.
@@ -327,6 +353,11 @@ class RuntimeHooks:
     # separate draft model's KV cache manager is resolved from the draft model and does not use it.
     # None keeps the resolved class.
     kv_cache_manager_cls: Optional[type] = None
+    # A subclass of the attention backend class the engine resolves for the model (``attn_backend`` and the model's
+    # sparse attention parameters); the engine uses this subclass instead, and with it the subclass's metadata class
+    # (resolve_attention_backend rejects a class that is not a subclass). None keeps the resolved class.
+    attention_backend_cls: Optional[type] = None
+    dflash_policy: DFlashRuntimePolicy = DFlashRuntimePolicy()
 
     @property
     def skips_unchanged_metadata_uploads(self) -> bool:

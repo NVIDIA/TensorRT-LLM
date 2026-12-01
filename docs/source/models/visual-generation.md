@@ -59,7 +59,7 @@ Models are auto-detected from the checkpoint directory. Diffusers-format models 
 
 ### Feature Matrix
 
-| Model | FP8 blockwise | NVFP4 | TeaCache | Cache-DiT | SeaCache | CPU Offloading | CFG Parallelism | Ulysses Parallelism | Parallel VAE | CUDA Graph | torch.compile | trtllm-serve | Attention2D | Ring Attention | Tensor Parallelism\* | Text Encoder TP | SOL-Attn |
+| Model | FP8 blockwise | NVFP4 | TeaCache | Cache-DiT\*\*\* | SeaCache | CPU Offloading | CFG Parallelism | Ulysses Parallelism | Parallel VAE | CUDA Graph | torch.compile | trtllm-serve | Attention2D | Ring Attention | Tensor Parallelism\* | Text Encoder TP | SOL-Attn |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | **FLUX.1** | Yes | Yes | Yes | Yes | No | No | No | Yes | No | Yes | Yes | Yes | Yes | Yes | Yes | No | No |
 | **FLUX.2** | Yes | Yes | Yes | Yes | No | No | No | Yes | No | Yes | Yes | Yes | Yes | Yes | Yes | No | No |
@@ -81,6 +81,8 @@ Models are auto-detected from the checkpoint directory. Diffusers-format models 
 \* Wan 2.1 and Wan 2.2 (not VSA) also support a token-sharded TP layout (prototype), enabled with `parallel_config.tp_layout: token_sharded`; see [Multi-GPU Parallelism](#multi-gpu-parallelism).
 
 \*\* SeaCache on Cosmos3: single-GPU base (non-distilled) checkpoints, multi-frame video generation without audio, action or transfer controls; see [SeaCache](#seacache).
+
+\*\*\* With CUDA graphs on, Cache-DiT caches blocks only on FLUX.1 and FLUX.2, which capture each block as its own graph. Other models capture the whole transformer forward, so Cache-DiT caches nothing; disable `cuda_graph_config.enable` to use Cache-DiT with them. See [VisualGen CUDA Graphs](../features/visualgen-cuda-graph.md).
 
 SOL-Attn is a runtime sparse-attention feature of the `TRTLLM` and `CUTEDSL` backends (bfloat16 self-attention with `head_dim=128` on SM100/SM103); it needs no dedicated checkpoint. Video Sparse Attention (VSA) requires a VSA-fine-tuned checkpoint and is therefore listed as its own model, `Wan 2.1 VSA`. See [VisualGen Sparse Attention](../features/visualgen-sparse-attention.md) for both.
 
@@ -172,6 +174,8 @@ The same fields carry references over `trtllm-serve`; see [`examples/visual_gen/
 
 ## MiniMax-H3 Notes
 
+Base H3 and FastH3 use V1 by default during rollout. Set `TLLM_VISUALGEN_MODELING2_H3=1` before starting VisualGen to use V2.
+
 MiniMax-H3 parallel VAE uses independent spatial tiles via
 `parallel_config.parallel_vae_size`, with size from 1 through the world size (`tp_size * ulysses_size`).
 Tile geometry and blending follow the loaded Diffusers VAE.
@@ -192,10 +196,11 @@ are not supported. See the
   for input limits, ordering, and media dependencies.
 - MiniMax-H3 currently restricts TRTLLM attention to SM100 or SM103. This is a
   model-specific restriction, not a general VisualGen backend requirement.
+- For H3 TRTLLM attention with sparse routes, choose a block-scaled Sage recipe to quantize Q/K/V. The block-sparse runner uses the input dtype on routed calls with a per-tensor FP8 recipe. See [VisualGen quantized attention](../features/visualgen-quantized-attention.md).
 - The published [MiniMax-H3 checkpoint license](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE)
   restricts use by territory. Obtain legal approval before downloading or running the weights.
 
-- FastH3 uses the MiniMax-H3 pipeline and transformer architecture with a
+- FastH3 uses the MiniMax-H3 transformer architecture with a
   distilled 8-step V2 checkpoint. Model-specific VSA is the supported inference path
   for this checkpoint and is selected by default with the TRTLLM backend and the
   checkpoint's sparsity (80% for V2). Explicit incompatible backends
@@ -231,6 +236,48 @@ args = VisualGenArgs(model="/path/to/model", quant_config={"quant_algo": "FP8", 
 ```
 
 Omit `quant_config` for BF16/FP16 baseline.
+
+#### Layer and step exclusions
+
+Use `ignore` to keep selected Linear layers, including attention projections,
+in BF16/FP16 at every step:
+
+```yaml
+quant_config:
+  quant_algo: FP8_BLOCK_SCALES
+  dynamic: true
+  ignore: ["transformer_blocks.0.*", "transformer_blocks.2.*", "transformer_blocks.4.*"]
+```
+
+Or use `ignore_steps` to run all Linear layers without quantization at selected steps:
+
+```yaml
+quant_config:
+  quant_algo: NVFP4
+  dynamic: true
+  ignore_steps: [0, 1]
+```
+
+Nonempty layer and step exclusion lists cannot be combined. Step 0 is the first
+denoising step. In two-stage generation, numbering continues across stages:
+with 8 steps in Stage 1, `ignore_steps: [9]` selects Stage 2's second step.
+Each new generation starts at 0; indices outside the actual total step count
+raise an error.
+
+Step exclusions require a BF16/FP16 checkpoint and load-time quantization (`dynamic: true`).
+Pre-quantized checkpoints are not supported. Step exclusions cannot be combined
+with diffusion caching or runtime LoRA fusion.
+With Python `LinearQuantConfig`, a nonempty `ignore_steps` list enables load-time
+quantization automatically; without it, typed configurations retain static loading.
+They retain both BF16 and quantized Linear weights: roughly 1.5 times the BF16
+weight storage for FP8, or 1.3 times for NVFP4 including scales, before auxiliary
+buffers and loading peaks. These ratios describe weights, not total pipeline memory.
+LoRA-modified stages also retain their own changed weights.
+LTX-2 refinement follows its native LoRA precision policy: NVFP4 LoRA targets
+can use merged BF16 weights.
+
+Attention kernels use the same numbering with their own `ignore_steps` list;
+see [attention layer and step exclusions](../features/visualgen-quantized-attention.md#layer-and-step-exclusions).
 
 #### Wan VAE NVFP4
 
