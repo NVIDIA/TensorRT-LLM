@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Complete never-activated CTX cancellation through native request/result objects.
+"""Complete never-activated CTX and aggregate cancellation through native objects.
 
 The queue, fetch path and response handling are real. Admission, rank transport
 and model/resource work are controlled boundaries; these CPU tests do not
@@ -290,7 +290,7 @@ def test_queued_result_does_not_flush_unrelated_retirement(executor: PyExecutor)
     executor._terminate_request.assert_not_called()
 
 
-def test_non_context_requests_and_connector_path_are_unchanged(executor: PyExecutor) -> None:
+def test_generation_requests_and_connector_path_are_unchanged(executor: PyExecutor) -> None:
     entries = [
         RequestQueueItem(1, _request()),
         RequestQueueItem(2, _request(request_type=RequestType.REQUEST_TYPE_GENERATION_ONLY)),
@@ -306,9 +306,45 @@ def test_non_context_requests_and_connector_path_are_unchanged(executor: PyExecu
 
     executor.kv_connector_manager = None
     executor._cancel_queued_context_requests(executor.waiting_queue)
-    assert list(executor.waiting_queue) == entries[1:]
-    assert executor.canceled_req_ids == [2, 3]
+    assert list(executor.waiting_queue) == [entries[1]]
+    assert executor.canceled_req_ids == [2]
     assert len(_results(executor, 1)) == 1
+    assert len(_results(executor, 3)) == 1
+    _assert_no_resource_cleanup(executor)
+
+
+@pytest.mark.parametrize(
+    "sequences,beams,streaming", [(1, 1, False), (1, 1, True), (3, 1, False), (1, 2, False)]
+)
+def test_fetch_completes_queued_aggregate_cancel(
+    executor: PyExecutor, sequences: int, beams: int, streaming: bool
+) -> None:
+    """A never-admitted aggregate request ends every client sequence as cancelled."""
+    request_id = executor.executor_request_queue.enqueue_request(
+        _request(
+            request_type=RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION,
+            sequences=sequences,
+            beams=beams,
+            streaming=streaming,
+        )
+    )
+    executor._fetch_and_enqueue_requests(executor.waiting_queue, 0)
+    executor.executor_request_queue.enqueue_cancel_request(request_id)
+    assert executor._fetch_new_requests(executor.waiting_queue, []) == []
+
+    assert not executor.waiting_queue
+    assert executor.canceled_req_ids == []
+    responses = _results(executor, request_id)
+    assert [response.result.sequence_index for response in responses] == list(range(sequences))
+    assert [response.result.is_final for response in responses] == [False] * (sequences - 1) + [
+        True
+    ]
+    for response in responses:
+        assert response.client_id == 101
+        assert response.result.finish_reasons == [FinishReason.CANCELLED] * beams
+        assert response.result.output_token_ids == [[] for _ in range(beams)]
+        assert response.result.context_phase_params is None
+    assert request_id not in executor._response_channel.result_wait_queues
     _assert_no_resource_cleanup(executor)
 
 

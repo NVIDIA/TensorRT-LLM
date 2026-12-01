@@ -185,6 +185,15 @@ if TYPE_CHECKING:
 
 _UNBOUNDED_STATS_MAX_LEN = -1
 
+# Queued request types whose cancellation is answered before activation. GEN
+# work may already own transferred KV, so it stays on the active-request path.
+_QUEUED_CANCEL_REQUEST_TYPES = {
+    RequestType.REQUEST_TYPE_CONTEXT_ONLY:
+    LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
+    RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION:
+    LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION,
+}
+
 # Per-rank int64 words of the DSpark attention-DP agreement, all-gathered once
 # per generation step:
 #   0       an exact decision was prepared on this rank (0/1)
@@ -10477,7 +10486,7 @@ class PyExecutor:
 
     def _cancel_queued_context_requests(self,
                                         waiting_queue: WaitingQueue) -> None:
-        """Finish cancelled CTX work before admission or rank placement.
+        """Finish cancelled CTX or aggregate work before admission or placement.
 
         The executor loop serializes removal with activation. Entries already
         activated remain on the existing active-request cancellation path.
@@ -10492,8 +10501,8 @@ class PyExecutor:
         cancelled_ids = set(self.canceled_req_ids)
         cancelled_items = [
             item for item in waiting_queue
-            if item.id in cancelled_ids and item.request is not None and
-            item.request.request_type == RequestType.REQUEST_TYPE_CONTEXT_ONLY
+            if item.id in cancelled_ids and item.request is not None
+            and item.request.request_type in _QUEUED_CANCEL_REQUEST_TYPES
         ]
         if not cancelled_items:
             return
@@ -10528,7 +10537,7 @@ class PyExecutor:
                 exclude_input_from_output,
                 client_id=raw.client_id
                 if raw.client_id is not None else item.id,
-                llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
+                llm_request_type=_QUEUED_CANCEL_REQUEST_TYPES[raw.request_type],
                 return_perf_metrics=raw.output_config.return_perf_metrics,
             )
             for child_id in item.child_req_ids or ():
