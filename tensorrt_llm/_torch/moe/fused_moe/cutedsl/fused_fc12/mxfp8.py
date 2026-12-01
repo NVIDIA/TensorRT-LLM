@@ -95,7 +95,29 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
         "finalize persistent CuTe DSL grouped GEMM.",
     )
 
-    sm_support = SmSupport(allowed=frozenset({100, 103, 107}))
+    _BLACKWELL_DEPS = (
+        (
+            MoEDep.CUTEDSL_MXFP8_FUSED_FC12_BLACKWELL,
+            "the cutlass.memory / cutlass.tensor_utils submodules and Blackwell helpers",
+        ),
+    )
+    _RUBIN_DEPS = (
+        (MoEDep.CUTEDSL_RUBIN, "the Rubin helpers"),
+        (
+            MoEDep.CUTEDSL_MXFP8_FUSED_FC12_RUBIN,
+            "the cutlass.memory / cutlass.tensor_utils submodules",
+        ),
+    )
+    # Per-SM dispatch table: {sm: (op_name, required_deps, fuses_input_quant)}.
+    # Storing the op name (resolved via getattr on torch.ops.trtllm at call time)
+    # keeps module import independent of which SM ops a build registers.
+    _SM_SPECS: dict[int, tuple[str, tuple[tuple[MoEDep, str], ...], bool]] = {
+        100: ("cute_dsl_mxfp8_fused_fc12_moe_inplace_blackwell", _BLACKWELL_DEPS, False),
+        103: ("cute_dsl_mxfp8_fused_fc12_moe_inplace_blackwell", _BLACKWELL_DEPS, False),
+        107: ("cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin", _RUBIN_DEPS, True),
+    }
+
+    sm_support = SmSupport(allowed=frozenset(_SM_SPECS))
     # The kernel writes a bfloat16 output.
     supported_dtypes = BF16_ONLY
 
@@ -196,21 +218,7 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
 
         # Older Rubin CuTe DSL builds miscompile the kernel's MXFP8 path; the
         # SM100 port needs the same submodules plus the Blackwell helpers.
-        if d.env.sm == 107:
-            deps = (
-                (MoEDep.CUTEDSL_RUBIN, "the Rubin helpers"),
-                (
-                    MoEDep.CUTEDSL_MXFP8_FUSED_FC12_RUBIN,
-                    "the cutlass.memory / cutlass.tensor_utils submodules",
-                ),
-            )
-        else:
-            deps = (
-                (
-                    MoEDep.CUTEDSL_MXFP8_FUSED_FC12_BLACKWELL,
-                    "the cutlass.memory / cutlass.tensor_utils submodules and Blackwell helpers",
-                ),
-            )
+        _, deps, _ = cls._SM_SPECS[d.env.sm]
         for dep, needs in deps:
             if not d.env.has_dep(dep):
                 return _reject(
@@ -221,6 +229,12 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
                 )
 
         return MoEEligibility.ok()
+
+    @classmethod
+    def sm_fuses_input_quant(cls, sm: int) -> bool:
+        """Whether ``sm``'s fused FC12 op quantizes raw input inside its reset launch."""
+        spec = cls._SM_SPECS.get(sm)
+        return bool(spec and spec[2])
 
     # ------------------------------------------------------------------
     # Construction and weights.
@@ -325,7 +339,7 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
         SM100/SM103 the native quantizer is used directly.
         """
         return (
-            self._sm_version == 107
+            TrtllmCutedslFusedFc12Mxfp8Impl.sm_fuses_input_quant(self._sm_version)
             and x.dtype in (torch.bfloat16, torch.float16)
             and x.dim() == 2
             and x.is_contiguous()
@@ -548,11 +562,7 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
             )
 
         fc_alpha, fc1_norm_const = self._fused_fc12_constants(x.device)
-        fused_fc12_op = (
-            torch.ops.trtllm.cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin
-            if self._sm_version == 107
-            else torch.ops.trtllm.cute_dsl_mxfp8_fused_fc12_moe_inplace_blackwell
-        )
+        fused_fc12_op = getattr(torch.ops.trtllm, self._SM_SPECS[self._sm_version][0])
         # The block scales are stored int32-packed (4 UE8M0 per int32 along
         # K); the kernel reads them as a [E, N, K/32] byte matrix.
         fused_fc12_op(

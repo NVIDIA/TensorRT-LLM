@@ -19,6 +19,7 @@ from typing import Callable
 
 import pytest
 import torch
+from _torch.moe.moe_test_utils import MoeBackendType, MoeModelConfig, get_quick_skip_reason
 from utils.util import check_accuracy
 
 from tensorrt_llm._torch.autotuner import (
@@ -56,6 +57,7 @@ from tensorrt_llm._torch.moe.fused_moe.cutedsl import (
 )
 from tensorrt_llm._torch.moe.fused_moe.cutedsl.runners import _runner_tactics_match_tile_size
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_cute_dsl import CuteDslFusedMoE
+from tensorrt_llm._torch.moe.fused_moe.impl_environment import collect_moe_environment
 from tensorrt_llm._torch.moe.fused_moe.quantization import (
     MXFP8CutlassFusedMoEMethod,
     interleave_gate_and_linear,
@@ -5665,14 +5667,30 @@ _MXFP8_FUSED_FC12_CASES = [
 ]
 
 
-@pytest.mark.skipif(
-    not (
-        (get_sm_version() == 107 and IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE)
-        or (get_sm_version() in (100, 103) and IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE)
-    ),
-    reason="MXFP8 fused FC12 MoE requires Rubin (SM107) or data-center Blackwell (SM100/SM103) "
-    "with a CuTe DSL build that supports the fused FC12 kernel",
-)
+def _skip_if_mxfp8_fused_fc12_unavailable(
+    num_experts: int,
+    top_k: int,
+    hidden_size: int,
+    interm_size: int,
+    *,
+    expected_op: str | None = None,
+) -> None:
+    """Gate MXFP8 fused FC12 GPU tests via ``moe_test_utils`` (``can_implement``)."""
+    skip_reason = get_quick_skip_reason(
+        MoeBackendType.CUTEDSL,
+        QuantAlgo.MXFP8,
+        torch.bfloat16,
+        MoeModelConfig(num_experts, top_k, hidden_size, interm_size),
+    )
+    if skip_reason:
+        pytest.skip(skip_reason)
+    if expected_op is not None:
+        sm = collect_moe_environment().sm
+        actual_op = TrtllmCutedslFusedFc12Mxfp8Impl._SM_SPECS.get(sm, (None,))[0]
+        if actual_op != expected_op:
+            pytest.skip(f"Requires SM dispatched to {expected_op}, got SM{sm} ({actual_op})")
+
+
 def test_moe_module_mxfp8_chunked_forward_with_aux_stream():
     """A layer whose ``moe_max_num_tokens`` is below the batch gets an aux
     stream for chunk overlap. The persistent MXFP8 fused FC12 grid needs all
@@ -5691,6 +5709,7 @@ def test_moe_module_mxfp8_chunked_forward_with_aux_stream():
 
     num_tokens, chunk_tokens, top_k = 1024, 256, 8
     hidden_size, intermediate_size, num_experts = 2048, 1536, 64
+    _skip_if_mxfp8_fused_fc12_unavailable(num_experts, top_k, hidden_size, intermediate_size)
     dtype = torch.bfloat16
 
     mapping = Mapping()
@@ -5776,10 +5795,6 @@ def test_moe_module_mxfp8_chunked_forward_with_aux_stream():
         assert cos > 0.9999, f"cosine {cos}"
 
 
-@pytest.mark.skipif(
-    get_sm_version() != 107 or not IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE,
-    reason="MXFP8 fused FC12 MoE requires Rubin (SM107) with a CuTe DSL build that supports the fused FC12 kernel",
-)
 @pytest.mark.parametrize("swiglu_limit", [float("inf"), 0.5], ids=["nolimit", "limit0.5"])
 @pytest.mark.parametrize("tile_size", [128, 256])
 @pytest.mark.parametrize(
@@ -5797,7 +5812,23 @@ def test_mxfp8_fused_fc12_moe_rubin(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Rubin (SM107) fused MXFP8 FC1+FC2 MoE op against a float oracle."""
+    _skip_if_mxfp8_fused_fc12_unavailable(
+        num_experts,
+        top_k,
+        hidden_size,
+        interm_size,
+        expected_op="cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin",
+    )
     from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import Sm107Mxfp8FusedFc12MoeRunner
+
+    def _validate_rubin_tactics(tactics: list[tuple]) -> None:
+        assert all(
+            len(t) == 5
+            and t[0][0] == tile_size
+            and t[3] in Sm107Mxfp8FusedFc12MoeRunner.scheduler_candidates
+            for t in tactics
+        ), tactics
+        assert {t[4] for t in tactics} == {False, True}, "both weight cache policies are tuned"
 
     _run_mxfp8_fused_fc12_moe_case(
         torch.ops.trtllm.cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin,
@@ -5812,13 +5843,10 @@ def test_mxfp8_fused_fc12_moe_rubin(
         swiglu_limit,
         monkeypatch,
         is_rubin=True,
+        validate_tactics=_validate_rubin_tactics,
     )
 
 
-@pytest.mark.skipif(
-    get_sm_version() not in (100, 103) or not IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE,
-    reason="MXFP8 fused FC12 MoE (Blackwell port) requires SM100/SM103 with the CuTe DSL Blackwell helpers",
-)
 @pytest.mark.parametrize("swiglu_limit", [float("inf"), 0.5], ids=["nolimit", "limit0.5"])
 @pytest.mark.parametrize("tile_size", [128, 256])
 @pytest.mark.parametrize(
@@ -5841,7 +5869,31 @@ def test_mxfp8_fused_fc12_moe_blackwell(
     weight-streaming, L2-prefetch and sparse-gather policies (every enumerated
     tactic is run on the 16-expert shape).
     """
+    _skip_if_mxfp8_fused_fc12_unavailable(
+        num_experts,
+        top_k,
+        hidden_size,
+        interm_size,
+        expected_op="cute_dsl_mxfp8_fused_fc12_moe_inplace_blackwell",
+    )
     from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import Sm100Mxfp8FusedFc12MoeRunner
+
+    def _validate_blackwell_tactics(tactics: list[tuple]) -> None:
+        expected_policies = set(Sm100Mxfp8FusedFc12MoeRunner.policy_candidates)
+        assert all(
+            len(t) == 8
+            and t[0][0] == tile_size
+            and t[1][0] == tile_size
+            and len(t[0]) == 3
+            and len(t[1]) == 3
+            and len(t[2]) == 2
+            and t[3] in Sm100Mxfp8FusedFc12MoeRunner.scheduler_candidates
+            and t[4:] in expected_policies
+            for t in tactics
+        ), tactics
+        assert {t[4:] for t in tactics} == expected_policies, (
+            "every Blackwell policy tuple must appear in the sweep"
+        )
 
     _run_mxfp8_fused_fc12_moe_case(
         torch.ops.trtllm.cute_dsl_mxfp8_fused_fc12_moe_inplace_blackwell,
@@ -5856,6 +5908,7 @@ def test_mxfp8_fused_fc12_moe_blackwell(
         swiglu_limit,
         monkeypatch,
         is_rubin=False,
+        validate_tactics=_validate_blackwell_tactics,
     )
 
 
@@ -5873,6 +5926,7 @@ def _run_mxfp8_fused_fc12_moe_case(
     monkeypatch: pytest.MonkeyPatch,
     *,
     is_rubin: bool,
+    validate_tactics: Callable[[list[tuple]], None],
 ) -> None:
     """End-to-end check of a fused MXFP8 FC1+FC2 MoE op against a float oracle.
 
@@ -5967,13 +6021,19 @@ def _run_mxfp8_fused_fc12_moe_case(
 
     def check(out: torch.Tensor, label: str) -> None:
         out_f32 = out.float()
-        match = torch.isclose(out_f32, out_ref, rtol=1e-1, atol=1e-1).sum().item() / out_ref.numel()
+        diff = out_f32 - out_ref
+        row_diff = diff.norm(dim=1)
+        row_ref = out_ref.norm(dim=1)
+        rms_row = row_ref.square().mean().sqrt().clamp_min(1e-6)
+        row_rel = row_diff / row_ref.clamp_min(0.1 * rms_row)
+        rms_rel = (diff.norm() / (out_ref.norm() + 1e-12)).item()
         cos = torch.nn.functional.cosine_similarity(
             out_f32.flatten(), out_ref.flatten(), dim=0
         ).item()
-        assert match >= 0.95 and cos >= 0.99, (
-            f"{label}: match={match:.4f} cosine={cos:.5f} (tile_size={tile_size}, "
-            f"tokens={num_tokens}, top_k={top_k}, ep={ep_size})"
+        max_row_rel = row_rel.max().item()
+        assert rms_rel <= 0.05 and max_row_rel <= 0.25 and cos >= 0.999, (
+            f"{label}: rms_rel={rms_rel:.4f} max_row_rel={max_row_rel:.4f} cosine={cos:.5f} "
+            f"(tile_size={tile_size}, tokens={num_tokens}, top_k={top_k}, ep={ep_size})"
         )
 
     common_kwargs = dict(
@@ -5999,6 +6059,14 @@ def _run_mxfp8_fused_fc12_moe_case(
         # A negative limit disables the clamp.
         swiglu_limit=swiglu_limit if swiglu_limit != float("inf") else -1.0,
     )
+
+    def _poison_fc1_scratch(fc1_c: torch.Tensor, fc1_sfc: torch.Tensor) -> None:
+        # 0x7F is E4M3 NaN and 0xFF is UE8M0 NaN, so any unwritten FC1 scratch
+        # read back by FC2 fails accuracy instead of reusing the prior launch.
+        fc1_c.view(torch.uint8).fill_(0x7F)
+        fc1_sfc.fill_(0xFF)
+
+    monkeypatch.setattr(runner_cls, "_fc1_scratch_hook", _poison_fc1_scratch)
 
     # 1. Public op with the default tactic; the output must be pre-zeroed.
     output = torch.zeros(num_tokens, hidden_size, dtype=torch.bfloat16, device="cuda")
@@ -6165,9 +6233,8 @@ def _run_mxfp8_fused_fc12_moe_case(
     ]
     tactics = runner.get_valid_tactics(inputs, OptimizationProfile())
     assert len(tactics) > 0, f"No valid tactics for tile_size={tile_size}"
-    assert all(t[0][0] == tile_size for t in tactics), "mma_tiler_m must equal the routing tile"
-    # Both weight cache policies are tuned (element 4 in either runner's tactic).
-    assert {t[4] for t in tactics} == {False, True}, "both weight cache policies are tuned"
+    validate_tactics(tactics)
+
     failed = []
     for tactic in tactics:
         # Rubin: (mma_tiler, mma_inst, cluster, scheduler, stream_weights);
@@ -6224,6 +6291,46 @@ def test_mxfp8_fused_fc12_tactic_roundtrips_through_autotuner_cache(
     # A tactic of another length is rejected, not padded.
     for wrong in (streamed[:4], streamed + (False,)):
         with pytest.raises(ValueError, match="needs 5 elements"):
+            runner._normalize_tactic(ast.literal_eval(repr(wrong)))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.skipif(
+    not IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE,
+    reason="Needs a CuTe DSL build that supports the Blackwell MXFP8 fused FC12 kernel",
+)
+@pytest.mark.parametrize("sm", [100, 103])
+def test_blackwell_mxfp8_fused_fc12_tactic_roundtrips_through_autotuner_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    sm: int,
+) -> None:
+    """Blackwell 8-tuple tactics must survive AutoTuner JSON/repr round trips."""
+    import ast
+    import json
+
+    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import Sm100Mxfp8FusedFc12MoeRunner
+
+    monkeypatch.setattr(cute_dsl_custom_ops, "get_sm_version", lambda: sm)
+    runner = Sm100Mxfp8FusedFc12MoeRunner(64, 8, 8, 0, 128)
+    tactic = runner._default_tactic()
+    assert tactic == ((128, 128, 128), (128, 128, 64), (1, 1), "l2_atomic", True, 2, 2, True)
+    assert ast.literal_eval(repr(tactic)) == tactic
+    assert runner._normalize_tactic(json.loads(json.dumps(tactic))) == tactic
+    runner_2cta = Sm100Mxfp8FusedFc12MoeRunner(64, 8, 8, 0, 256)
+    assert runner_2cta._default_tactic() == (
+        (256, 128, 128),
+        (256, 128, 64),
+        (2, 1),
+        "l2_atomic",
+        True,
+        2,
+        2,
+        True,
+    )
+    static_tactic = ((128, 256, 128), (128, 256, 64), (1, 1), "static", False, 0, 0, False)
+    assert runner._normalize_tactic(json.loads(json.dumps(static_tactic))) == static_tactic
+    for wrong in (static_tactic[:7], static_tactic + (False,)):
+        with pytest.raises(ValueError, match="needs 8 elements"):
             runner._normalize_tactic(ast.literal_eval(repr(wrong)))
 
 
@@ -6331,27 +6438,28 @@ def test_mxfp8_moe_tuning_buckets_cover_decode_shapes(monkeypatch: pytest.Monkey
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("sm", [100, 103, 107])
 @pytest.mark.parametrize("hidden", [2048, 4096, 7168])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_mxfp8_local_input_quantization_deferred(
-    monkeypatch: pytest.MonkeyPatch, hidden: int, dtype: torch.dtype
+    monkeypatch: pytest.MonkeyPatch, sm: int, hidden: int, dtype: torch.dtype
 ) -> None:
-    """Quantization is deferred whenever ``post_quant_comm`` is False.
+    """Only SM107 defers input quantization when ``post_quant_comm`` is False.
 
     That covers no communication and a pre-quant dispatch of unquantized
-    activations; a result that is dispatched after quantization needs bytes.
+    activations; SM100/SM103 always quantize via ``mxfp8_quantize``, and a
+    result dispatched after quantization always needs bytes.
 
     The cutoff is an element count, so the largest deferred row count follows
     from the hidden size rather than being tied to one model.
     """
     impl = TrtllmCutedslFusedFc12Mxfp8Impl
-    # Only the Rubin op fuses the quantization, so the fake runs as SM107.
     backend = SimpleNamespace(
         hidden_size=hidden,
         quant_method=SimpleNamespace(
             BLOCK_SIZE=32, weight_alignment=MXFP8CutlassFusedMoEMethod.weight_alignment
         ),
-        _sm_version=107,
+        _sm_version=sm,
         FUSED_INPUT_QUANT_MAX_ELEMENTS=impl.FUSED_INPUT_QUANT_MAX_ELEMENTS,
     )
     backend._fuses_input_quant = impl._fuses_input_quant.__get__(backend)
@@ -6369,6 +6477,19 @@ def test_mxfp8_local_input_quantization_deferred(
         )
 
     monkeypatch.setattr(torch.ops.trtllm, "mxfp8_quantize", native_quantize)
+    if sm != 107:
+        for idx, rows in enumerate((0, 1, max_rows), start=1):
+            x = torch.empty((rows, hidden), dtype=dtype)
+            quantized, sf = impl.quantize_input(backend, x, post_quant_comm=False)
+            assert quantized.dtype == torch.float8_e4m3fn
+            assert sf.shape == (rows, scale_cols)
+            assert len(calls) == idx
+            assert calls[-1][0] is x and calls[-1][1:] == (
+                False,
+                MXFP8CutlassFusedMoEMethod.weight_alignment,
+            )
+        return
+
     for rows in (0, 1, max_rows):
         x = torch.empty((rows, hidden), dtype=dtype)
         raw, sf = impl.quantize_input(backend, x, post_quant_comm=False)
@@ -6391,7 +6512,7 @@ def test_mxfp8_local_input_quantization_deferred(
     assert quantized.dtype == torch.float8_e4m3fn and len(calls) == 3
 
 
-def _mxfp8_leaf_stub(monkeypatch: pytest.MonkeyPatch) -> tuple:
+def _mxfp8_leaf_stub(monkeypatch: pytest.MonkeyPatch, sm: int = 107) -> tuple:
     """A host-only MXFP8 fused FC12 leaf for ``run_moe_mxfp8``.
 
     ``run_moe_mxfp8_impl`` records its inputs instead of launching, and the
@@ -6408,7 +6529,7 @@ def _mxfp8_leaf_stub(monkeypatch: pytest.MonkeyPatch) -> tuple:
         quant_method=SimpleNamespace(BLOCK_SIZE=32),
         FUSED_INPUT_QUANT_MAX_ELEMENTS=impl.FUSED_INPUT_QUANT_MAX_ELEMENTS,
         _TUNER_KEY=impl._TUNER_KEY,
-        _sm_version=107,
+        _sm_version=sm,
     )
     leaf._fuses_input_quant = impl._fuses_input_quant.__get__(leaf)
     impl_calls, tuned = [], []
@@ -6433,34 +6554,45 @@ def _mxfp8_leaf_stub(monkeypatch: pytest.MonkeyPatch) -> tuple:
 
 
 @pytest.mark.cpu_only
-def test_mxfp8_deferred_input_runs_with_shape_only_scales(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``run_moe_mxfp8`` builds the op's scale placeholder when ``x_sf`` is None.
+@pytest.mark.parametrize("sm", [100, 103, 107])
+def test_mxfp8_deferred_input_runs_with_shape_only_scales(
+    monkeypatch: pytest.MonkeyPatch, sm: int
+) -> None:
+    """``run_moe_mxfp8`` accepts deferred ``(x, None)`` only on SM107.
 
-    A deferred ``quantize_input`` returns ``(x, None)``; the tuner and the op
-    still see a ``[num_tokens, hidden // 32]`` uint8 scale input. Missing
-    scales with E4M3 input, or scales with raw input, are rejected.
+    On SM107 it builds a ``[num_tokens, hidden // 32]`` uint8 scale placeholder;
+    on SM100/SM103 raw input without scales is rejected, while E4M3 with
+    scales runs on every SM.
     """
     impl = TrtllmCutedslFusedFc12Mxfp8Impl
-    leaf, impl_calls, tuned = _mxfp8_leaf_stub(monkeypatch)
+    leaf, impl_calls, tuned = _mxfp8_leaf_stub(monkeypatch, sm=sm)
     num_tokens, hidden, top_k = 3, leaf.hidden_size, 2
     routing = dict(
         token_selected_experts=torch.zeros((num_tokens, top_k), dtype=torch.int32),
         token_final_scales=torch.ones((num_tokens, top_k)),
     )
     x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16)
-    impl.run_moe_mxfp8(leaf, x=x, x_sf=None, **routing)
-    x_sf = tuned[0][2][3]
-    assert impl_calls[0][3] is x_sf and impl_calls[0][0] is x
-    assert x_sf.shape == (num_tokens, hidden // 32) and x_sf.dtype == torch.uint8
-
     x_q = torch.empty((num_tokens, hidden), dtype=torch.float8_e4m3fn)
+    if sm == 107:
+        impl.run_moe_mxfp8(leaf, x=x, x_sf=None, **routing)
+        x_sf = tuned[0][2][3]
+        assert impl_calls[0][3] is x_sf and impl_calls[0][0] is x
+        assert x_sf.shape == (num_tokens, hidden // 32) and x_sf.dtype == torch.uint8
+        with pytest.raises(AssertionError, match="come with E4M3 input"):
+            impl.run_moe_mxfp8(leaf, x=x, x_sf=x_sf, **routing)
+    else:
+        with pytest.raises(AssertionError, match="without block scales"):
+            impl.run_moe_mxfp8(leaf, x=x, x_sf=None, **routing)
+        x_sf = torch.empty((num_tokens, hidden // 32), dtype=torch.uint8)
+        impl.run_moe_mxfp8(leaf, x=x_q, x_sf=x_sf, **routing)
+        assert impl_calls[0][0] is x_q and impl_calls[0][3] is x_sf
+
     with pytest.raises(AssertionError, match="without block scales"):
         impl.run_moe_mxfp8(leaf, x=x_q, x_sf=None, **routing)
-    with pytest.raises(AssertionError, match="come with E4M3 input"):
-        impl.run_moe_mxfp8(leaf, x=x, x_sf=x_sf, **routing)
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("sm", [100, 103, 107])
 @pytest.mark.parametrize("over_limit", [False, True])
 @pytest.mark.parametrize(
     "enable_alltoall,moe_ep_size,top_k,dense",
@@ -6481,15 +6613,14 @@ def test_mxfp8_deferred_input_runs_with_shape_only_scales(monkeypatch: pytest.Mo
 )
 def test_mxfp8_output_past_int32_falls_back_to_memset(
     monkeypatch: pytest.MonkeyPatch,
+    sm: int,
     over_limit: bool,
     enable_alltoall: bool,
     moe_ep_size: int,
     top_k: int,
     dense: bool,
 ) -> None:
-    """The op clears the output inside its workspace reset only in the dense
-    case (no alltoall, or ep <= top_k), and only while the output fits the
-    reset kernel's Int32 extent; otherwise the leaf runs the row memset."""
+    """The leaf dispatches to the SM's op and honors dense/size zero_output rules."""
     impl = TrtllmCutedslFusedFc12Mxfp8Impl
     leaf = impl.__new__(impl)
     torch.nn.Module.__init__(leaf)
@@ -6497,7 +6628,7 @@ def test_mxfp8_output_past_int32_falls_back_to_memset(
     leaf.slot_start = 0
     leaf.num_slots = 4
     leaf.mapping = SimpleNamespace(moe_ep_size=moe_ep_size)
-    leaf._sm_version = 107
+    leaf._sm_version = sm
     leaf.act_clamp = float("inf")
     leaf.w3_w1_weight = torch.empty(0)
     leaf.w2_weight = torch.empty(0)
@@ -6507,19 +6638,23 @@ def test_mxfp8_output_past_int32_falls_back_to_memset(
     )
     memsets = []
     leaf._memset_moe_output = lambda *args: memsets.append(args)
-    op_calls = []
+    calls_by_op: dict[str, list[dict]] = {
+        "cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin": [],
+        "cute_dsl_mxfp8_fused_fc12_moe_inplace_blackwell": [],
+    }
     monkeypatch.setattr(
         torch.ops.trtllm,
         "moe_sort",
         lambda **kwargs: tuple(torch.empty(1, dtype=torch.int32) for _ in range(6)),
         raising=False,
     )
-    monkeypatch.setattr(
-        torch.ops.trtllm,
-        "cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin",
-        lambda **kwargs: op_calls.append(kwargs),
-        raising=False,
-    )
+    for op_name, calls in calls_by_op.items():
+        monkeypatch.setattr(
+            torch.ops.trtllm,
+            op_name,
+            lambda c=calls, **kwargs: c.append(kwargs),
+            raising=False,
+        )
     num_tokens, hidden = 8, 64
     moe_output = torch.empty((num_tokens, hidden), dtype=torch.bfloat16)
     limit = moe_output.numel() - 1 if over_limit else moe_output.numel()
@@ -6536,8 +6671,17 @@ def test_mxfp8_output_past_int32_falls_back_to_memset(
     )
 
     zero_in_op = dense and not over_limit
-    assert len(op_calls) == 1
-    assert op_calls[0]["zero_output"] is zero_in_op
+    expected_op = (
+        "cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin"
+        if sm == 107
+        else "cute_dsl_mxfp8_fused_fc12_moe_inplace_blackwell"
+    )
+    for op_name, calls in calls_by_op.items():
+        if op_name == expected_op:
+            assert len(calls) == 1
+            assert calls[0]["zero_output"] is zero_in_op
+        else:
+            assert not calls
     assert len(memsets) == (0 if zero_in_op else 1)
 
 

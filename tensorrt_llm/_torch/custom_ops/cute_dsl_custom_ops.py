@@ -7,7 +7,8 @@ import itertools
 import math
 import os
 from dataclasses import replace
-from typing import ClassVar, Dict, List, Optional, Sequence, Tuple, Type
+from typing import (Callable, ClassVar, Dict, List, Optional, Sequence, Tuple,
+                    Type)
 
 import torch
 
@@ -16,7 +17,7 @@ from tensorrt_llm.bindings.internal.thop import BufferKind
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.utils.fp4_utils import NVFP4_PLUS_SF_VEC_SIZE
 
-from ..._utils import get_sm_version, is_sm_100f
+from ..._utils import get_sm_version, is_blackwell_datacenter, is_sm_100f
 from ...math_utils import ceil_div, pad_up
 from ..autotuner import (AutoTuner, BuildStrategy, ConstraintSpec,
                          DistributedTuningStrategy, DynamicTensorSpec,
@@ -11375,9 +11376,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 (True, 0, 0, False),
                 (False, 0, 0, False),
             )
-            supported_sm_versions = (100, 103)
             # The FC1 SFA gather fetches 16-byte chunks of scales per row.
             fc1_k_alignment = 16 * MXFP8_FUSED_FC12_BW_SF_VEC_SIZE
+            # Optional test hook invoked after allocating (fc1_c, fc1_sfc).
+            _fc1_scratch_hook: ClassVar[Optional[Callable[
+                [torch.Tensor, torch.Tensor], None]]] = None
 
             def __init__(
                 self,
@@ -11396,11 +11399,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 swiglu_limit = float(swiglu_limit)
                 self.swiglu_limit = swiglu_limit if swiglu_limit >= 0 else float(
                     "inf")
-                if (sm_version :=
-                        get_sm_version()) not in self.supported_sm_versions:
+                if not is_blackwell_datacenter(sm_version := get_sm_version()):
                     raise ValueError(
                         f"{self.__class__.kernel_class.__name__} supports SM "
-                        f"{self.supported_sm_versions} (data-center Blackwell) "
+                        "(100, 103) (data-center Blackwell) "
                         f"only, but got SM {sm_version}")
                 if self.tile_size not in (128, 256):
                     raise ValueError(
@@ -11639,6 +11641,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 fc1_sfc = torch.empty(m * interm_size // sf_vec,
                                       dtype=fc1_sfa.dtype,
                                       device=fc1_sfa.device)
+                if (scratch_hook :=
+                        self.__class__._fc1_scratch_hook) is not None:
+                    scratch_hook(fc1_c, fc1_sfc)
                 # Per-launch zeroed workspace: FC1->FC2 readiness counters (one
                 # per 128-row M tile) and the two L2-atomic work-ID counters on
                 # their own 128 B lines.
@@ -20659,6 +20664,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 # Int32 slots per 128-byte line: the work-ID counters each
                 # take a line of their own in the per-launch workspace.
                 int32_per_line = 128 // 4
+                # Optional test hook invoked after allocating (fc1_c, fc1_sfc).
+                _fc1_scratch_hook: ClassVar[Optional[Callable[
+                    [torch.Tensor, torch.Tensor], None]]] = None
 
                 def __init__(self,
                              num_experts: int,
@@ -21027,6 +21035,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     fc1_sfc = torch.empty(m * interm_size // sf_vec,
                                           dtype=fc1_sfa.dtype,
                                           device=fc1_sfa.device)
+                    if (scratch_hook :=
+                            self.__class__._fc1_scratch_hook) is not None:
+                        scratch_hook(fc1_c, fc1_sfc)
                     # Per-launch zeroed workspace: FC1->FC2 readiness counters
                     # (one per 128-row M tile is an upper bound for every tile
                     # geometry), padded to whole 128-byte lines, then the two

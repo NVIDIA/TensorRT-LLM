@@ -1068,6 +1068,17 @@ def test_fc12_mxfp8_is_admitted_on_rubin_and_blackwell():
             id="sm100-without-blackwell-port",
         ),
         pytest.param(
+            _fc12_mxfp8_problem(),
+            _single_rank_deployment(
+                _fc12_mxfp8_environment(
+                    sm=107,
+                    deps=(MoEDep.CUTEDSL_MXFP8_FUSED_FC12_BLACKWELL.value,),
+                )
+            ),
+            MoERejectReason.DEP_MISSING,
+            id="sm107-with-only-blackwell-port",
+        ),
+        pytest.param(
             _fc12_mxfp8_problem(hidden_size=2304),
             _single_rank_deployment(_fc12_mxfp8_environment()),
             MoERejectReason.SHAPE_UNALIGNED,
@@ -1114,6 +1125,34 @@ def test_fc12_mxfp8_gate_rejections(problem, deployment, reason):
     verdict = TrtllmCutedslFusedFc12Mxfp8Impl.can_implement(problem, deployment)
     assert not verdict.eligible
     assert verdict.reject_reason is reason
+
+
+@pytest.mark.parametrize(
+    "sm, deps",
+    [
+        pytest.param(
+            100,
+            (MoEDep.CUTEDSL_MXFP8_FUSED_FC12_BLACKWELL.value,),
+            id="sm100-blackwell-only",
+        ),
+        pytest.param(
+            103,
+            (MoEDep.CUTEDSL_MXFP8_FUSED_FC12_BLACKWELL.value,),
+            id="sm103-blackwell-only",
+        ),
+        pytest.param(
+            107,
+            (MoEDep.CUTEDSL_RUBIN.value, MoEDep.CUTEDSL_MXFP8_FUSED_FC12_RUBIN.value),
+            id="sm107-rubin-only",
+        ),
+    ],
+)
+def test_fc12_mxfp8_is_eligible_with_only_sm_deps(sm, deps):
+    verdict = TrtllmCutedslFusedFc12Mxfp8Impl.can_implement(
+        _fc12_mxfp8_problem(),
+        _single_rank_deployment(_fc12_mxfp8_environment(sm=sm, deps=deps)),
+    )
+    assert verdict.eligible, verdict
 
 
 @pytest.mark.parametrize("sm", [100, 103, 107])
