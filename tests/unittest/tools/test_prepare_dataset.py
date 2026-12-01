@@ -284,7 +284,8 @@ def test_synthetic_dataset_token_generation_order(monkeypatch, rand_task_id):
     assert result.exit_code == 0, result.exception
     assert len(rows) == 3
     if rand_task_id is not None:
-        assert [row["lora_request"]["lora_int_id"] for row in rows] == [5, 3, 4]
+        assert [row["lora_request"]["lora_int_id"]
+                for row in rows] == [5, 3, 4]
 
 
 @pytest.mark.parametrize("task_id", [-1, 3])
@@ -319,3 +320,58 @@ def test_synthetic_dataset_preserves_output_on_token_error(
         assert output.read_text() == "previous dataset\n"
     else:
         assert not output.exists()
+
+
+@pytest.mark.parametrize("distribution", ["norm", "unif"])
+@pytest.mark.parametrize("task_id,rand_task_id", [(-1, None), (3, None),
+                                                  (-1, (1, 5))])
+@pytest.mark.parametrize("existing", [False, True])
+def test_synthetic_dataset_stages_file_and_matches_stdout(
+        tmp_path, distribution, task_id, rand_task_id, existing):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from click.testing import CliRunner
+
+    from tensorrt_llm.bench.dataset import prepare_synthetic_data as synthetic
+
+    output = tmp_path / "data.jsonl"
+    if existing:
+        output.write_bytes(b"previous dataset\n")
+
+    def encode(_, add_special_tokens):
+        assert not add_special_tokens
+        if existing:
+            assert output.read_bytes() == b"previous dataset\n"
+        else:
+            assert not output.exists()
+        return [0]
+
+    tokenizer = Mock(vocab_size=32)
+    tokenizer.encode.side_effect = encode
+    args = SimpleNamespace(tokenizer=tokenizer,
+                           random_seed=17,
+                           task_id=task_id,
+                           rand_task_id=rand_task_id,
+                           lora_dir="/adapters",
+                           output=None)
+    if distribution == "norm":
+        command = synthetic.token_norm_dist
+        options = [
+            "--input-mean", "4", "--input-stdev", "0", "--output-mean", "8",
+            "--output-stdev", "0"
+        ]
+    else:
+        command = synthetic.token_unif_dist
+        options = [
+            "--input-min", "4", "--input-max", "4", "--output-min", "8",
+            "--output-max", "8"
+        ]
+    options += ["--num-requests", "3"]
+    expected = CliRunner().invoke(command, options, obj=args)
+    assert expected.exit_code == 0, expected.exception
+    args.output = output
+    actual = CliRunner().invoke(command, options, obj=args)
+    assert actual.exit_code == 0, actual.exception
+    assert output.read_bytes() == expected.stdout.encode()
+    assert len(output.read_bytes().splitlines()) == 3
