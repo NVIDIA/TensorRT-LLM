@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from typing import Optional
 
 import cloudpickle
+import numpy as np
 import pytest
 import torch
 from _torch.moe.moe_test_utils import count_separate_staging
@@ -214,6 +215,9 @@ def _check_live_round(controller, layers, balancer, inputs, reference, graphs, b
         if len(new) > _NUM_EXPERTS:
             cover = mwp.is_replicated_cover(new, _NUM_EXPERTS, spr, world)
             _assert_on_all_ranks(None if cover else f"layer {i}: two copies on one rank")
+        else:
+            bijective = mwp.is_bijective_placement(new, _NUM_EXPERTS)
+            _assert_on_all_ranks(None if bijective else f"layer {i}: placement is not a bijection")
         moved = sum(a != b for a, b in zip(old, new))
         budget = 2 * (int(0.1 * len(new)) // 2)
         _assert_on_all_ranks(
@@ -389,3 +393,151 @@ def test_megamoe_placement(gens: int, draft_len: int) -> None:
     ) as executor:
         results = [executor.submit(run) for _ in range(_WORLD_SIZE)]
         assert all(result.result() is None for result in results)
+
+
+@pytest.mark.cpu_only
+def test_online_drift_rebalance_bijection_and_determinism() -> None:
+    """Online EMA + drift extrapolation rebalances faster under hot-expert drift, preserves
+    bijection/replicated-cover invariants, stays deterministic across ranks, tracks post-decay
+    increments accurately, and rejects invalid placements."""
+    ep_size, spr, num_experts = 8, 8, 64
+    spr_rep = spr + 1
+    max_swaps = 4
+
+    def make_phase_counts(hot_weights: dict[int, int], cold: int = 1) -> np.ndarray:
+        local = np.full((ep_size, 1, num_experts), cold, dtype=np.int64)
+        for rank_idx, val in hot_weights.items():
+            local[:, 0, rank_idx * spr : (rank_idx + 1) * spr] = val
+        return local
+
+    # Phase 0 concentrates load on rank 0; phase 1 drifts toward rank 3 while rank 0 cools;
+    # phase 2 completes the shift to rank 3 (evaluated out-of-sample on the placement after phase 1).
+    phases = [
+        make_phase_counts({0: 120}),
+        make_phase_counts({0: 25, 3: 65}),
+    ]
+    next_target = make_phase_counts({3: 120}).sum(axis=0)[0].astype(np.float64)
+
+    def run_sequence(cfg: mwp.OnlineDriftConfig) -> tuple[list[int], list[int], list[np.ndarray]]:
+        tracker = mwp._OnlineLoadTracker(cfg)
+        assign = list(range(num_experts))
+        rep_assign = list(range(num_experts)) + list(range(ep_size))
+        hist_local = np.zeros((ep_size, 1, num_experts), dtype=np.int64)
+        loads_seen: list[np.ndarray] = []
+        for delta_local in phases:
+            hist_local += delta_local
+            glob = hist_local.sum(axis=0)
+            tracker.observe(glob)
+            load, cur_prob = tracker.layer_load(0, num_experts, glob)
+            assert cur_prob is not None
+            loads_seen.append(load.copy())
+
+            assign, _ = mwp.plan_layer_swaps(load[assign], assign, spr, max_swaps, min_gain=0.0)
+            assert mwp.is_bijective_placement(assign, num_experts)
+
+            lam, weight = mwp._replica_inputs(load, top_k=6, cost=None, row_space=0)
+            chosen, moves = mwp.plan_layer_copy_moves(
+                lam, rep_assign, spr_rep, weight, 2 * max_swaps
+            )
+            copies = np.bincount(chosen, minlength=num_experts)
+            slot_w = weight(lam[chosen] / copies[chosen])
+            rep_assign, _ = mwp.plan_layer_swaps(
+                slot_w, chosen, spr_rep, (2 * max_swaps - moves) // 2, min_gain=0.0
+            )
+            assert mwp.is_replicated_cover(rep_assign, num_experts, spr_rep, ep_size)
+            tracker.commit_probs({0: cur_prob})
+        return assign, rep_assign, loads_seen
+
+    drift_cfg = mwp.OnlineDriftConfig(step_ema=0.5, drift_alpha=0.4)
+    static_cfg = mwp.OnlineDriftConfig(step_ema=0.0, drift_alpha=0.0)
+
+    drift_a, rep_a, loads_a = run_sequence(drift_cfg)
+    drift_b, rep_b, loads_b = run_sequence(drift_cfg)
+    static_a, _, _ = run_sequence(static_cfg)
+
+    # Strict cross-rank determinism for both effective loads and discrete placements.
+    assert drift_a == drift_b
+    assert rep_a == rep_b
+    assert all(np.array_equal(a, b) for a, b in zip(loads_a, loads_b))
+
+    # On the upcoming drifted traffic, drift-aware placement yields lower tail imbalance.
+    assert mwp._excess(next_target, drift_a, spr) < mwp._excess(next_target, static_a, spr)
+
+    # Exact post-decay snapshot sync prevents losing routes when per-rank floor rounds to zero.
+    t = mwp._OnlineLoadTracker(drift_cfg)
+    local_r = np.ones((ep_size, 1, num_experts), dtype=np.int64)
+    t.observe(local_r.sum(axis=0))
+    decayed_local = np.floor(local_r.astype(np.float64) * 0.5).astype(np.int64)
+    t.on_counters_decayed(decayed_local.sum(axis=0), decay=0.5)
+    next_local = decayed_local + np.ones((ep_size, 1, num_experts), dtype=np.int64)
+    t.observe(next_local.sum(axis=0))
+    eff, _ = t.layer_load(0, num_experts, next_local.sum(axis=0))
+    np.testing.assert_allclose(eff, np.full(num_experts, 0.5 * (0.5 * ep_size) + ep_size))
+
+    # Fail-closed validation rejects duplicate/missing experts and invalid drift bounds.
+    bad_bijection = list(range(num_experts))
+    bad_bijection[0] = bad_bijection[1]
+    assert not mwp.is_valid_placement(bad_bijection, num_experts, spr, ep_size)
+    bad_rep = list(range(num_experts)) + [0] * ep_size
+    assert not mwp.is_valid_placement(bad_rep, num_experts, spr_rep, ep_size)
+    with pytest.raises(ValueError, match="step_ema"):
+        mwp.OnlineDriftConfig(step_ema=1.0)
+    with pytest.raises(ValueError, match="drift_alpha"):
+        mwp.OnlineDriftConfig(drift_alpha=-0.1)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_count_routing_early_exit_mask_and_cuda_graph() -> None:
+    """The Triton route-counting kernel honors flag early-exit, live-row bounds, row_offset,
+    row masks, and zero-logit filtering under CUDA graph replay."""
+    rows, top_k, num_experts = 96, 6, 384
+    row_offset = 16
+    device = torch.device("cuda", 0)
+    gen = torch.Generator(device="cpu").manual_seed(2026)
+    ids = torch.randint(0, num_experts, (rows, top_k), generator=gen, dtype=torch.int32).to(device)
+    logits = torch.randn((rows, num_experts), generator=gen, dtype=torch.bfloat16).to(device)
+    logits[10:20].zero_()
+
+    hist = torch.zeros(num_experts, dtype=torch.int32, device=device)
+    flag = torch.ones(1, dtype=torch.int32, device=device)
+    bound = torch.tensor([row_offset + 64], dtype=torch.int32, device=device)
+    mask = torch.zeros(row_offset + rows, dtype=torch.int8, device=device)
+    mask[row_offset : row_offset + rows : 2] = 1
+    counters = mwp.RouteCounters(
+        hist=hist, flag=flag, bound=bound, mask=mask, row_offset=row_offset
+    )
+
+    # Warmup JIT before graph capture.
+    mwp.count_routing(ids, counters, logits)
+    torch.cuda.synchronize()
+    hist.zero_()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        mwp.count_routing(ids, counters, logits)
+
+    # Replay 1: active counting with partial bound, mask, row_offset, and zero-logit rows.
+    graph.replay()
+    torch.cuda.synchronize()
+    valid_rows = (
+        (torch.arange(rows, device=device) < 64)
+        & (mask[row_offset : row_offset + rows] != 0)
+        & (logits.abs().amax(dim=1) > 0)
+    )
+    expected = torch.bincount(ids[valid_rows].reshape(-1).long(), minlength=num_experts).to(
+        torch.int32
+    )
+    assert torch.equal(hist, expected)
+
+    # Replay 2: flag cleared -> early exit leaves counters untouched.
+    flag.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(hist, expected)
+
+    # Replay 3: flag restored but bound <= row_offset -> zero rows counted.
+    flag.fill_(1)
+    bound.fill_(row_offset)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(hist, expected)
