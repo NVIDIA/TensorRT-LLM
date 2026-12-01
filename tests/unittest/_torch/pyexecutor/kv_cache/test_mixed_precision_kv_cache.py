@@ -609,7 +609,13 @@ def test_cold_page_window_high_pages_cross_the_host_tier_unchanged(make_manager,
         from tensorrt_llm._torch.kv_cache_compression.quantization_for_cold_page.nvfp4_quantization import (
             Nvfp4ColdPageQuantizationCompression as Provider,
         )
+    else:
+        from tensorrt_llm._torch.kv_cache_compression.quantization_for_cold_page.turboquant_quantization import (
+            TurboQuantColdPageQuantizationCompression as Provider,
+        )
 
+    provider = Provider(config, pretrained_config=SimpleNamespace(model_type="qwen3"))
+    if quant == "nvfp4":
         # The provider calls the native kernels, which the spies below wrap.
         spied, encode_name, decode_name = (
             native_kvcc,
@@ -617,12 +623,6 @@ def test_cold_page_window_high_pages_cross_the_host_tier_unchanged(make_manager,
             "nvfp4_cold_page_decode",
         )
     else:
-        from tensorrt_llm._torch.kv_cache_compression.quantization_for_cold_page.turboquant_quantization import (
-            TurboQuantColdPageQuantizationCompression as Provider,
-        )
-
-    provider = Provider(config, pretrained_config=SimpleNamespace(model_type="qwen3"))
-    if quant == "turboquant":
         # The native codec looks the provider's encode and decode up per call.
         spied, encode_name, decode_name = provider, "encode_cold_pages", "decode_cold_pages"
     manager = make_manager(
