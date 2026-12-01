@@ -42,14 +42,15 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
 )
 from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager, ResourceManagerType
-from tensorrt_llm._torch.pyexecutor.scheduler import scheduler as scheduler_module
 from tensorrt_llm._torch.pyexecutor.scheduler.ctx_decoder_batch import install_ctx_decoder_batch
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
     MultimodalEagerEncoderScheduler,
     MultimodalScheduler,
+    RequestScheduler,
     ScheduledRequests,
     SchedulerOutput,
     SimpleScheduler,
+    get_llm_scheduler,
 )
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import FCFSWaitingQueue
@@ -1639,98 +1640,36 @@ def _make_v2_request(request_id, prompt_len, item_rows=()):
     )
 
 
-def test_default_wrapper_accepts_retiring_receive_probe_with_v1_scheduler() -> None:
-    scheduler = _scheduler(max_batch_size=1, max_num_tokens=10)
-    probe = Mock(return_value=True)
-    scheduler_module.get_llm_scheduler(scheduler).set_retiring_gen_receives_probe(probe)
-    request = _make_v2_request(1, 10)
-
-    assert scheduler.schedule_request([request], set()).context_requests == [request]
-    probe.assert_not_called()
-
-
-def test_wrapped_v2_uses_live_retiring_receive_probe() -> None:
-    scheduler, _ = _make_v2_multimodal_scheduler(
-        kv_capacity=0,
-        max_num_tokens=10,
-        encoder_max_num_tokens=4,
-        encoder_batch_size=1,
-    )
-    inner = scheduler.scheduler
-    inner._DEADLOCK_STALL_ITERS = 2
-    inner.kv_cache_manager.kv_connector_manager = None
-    inner.kv_cache_manager.has_pending_preemption.return_value = False
-    probe = Mock(return_value=True)
-    scheduler_module.get_llm_scheduler(scheduler).set_retiring_gen_receives_probe(probe)
-    request = _make_v2_request(1, 10)
-
-    for _ in range(inner._DEADLOCK_STALL_ITERS + 1):
-        inner._detect_deadlock([request], set(), [request], set(), made_progress=False)
-        assert inner._stalled_schedules == 0
-    assert probe.call_count >= inner._DEADLOCK_STALL_ITERS + 1
-
-    # Releasing the ownership claim must restore ordinary deadlock detection.
-    probe.return_value = False
-    inner._detect_deadlock([request], set(), [request], set(), made_progress=False)
-    assert inner._stalled_schedules == 1
-    inner._detect_deadlock([request], set(), [request], set(), made_progress=False)
-    assert inner._failed_requests == [request]
-
-
-def test_default_wrapper_accepts_async_transfer_manager_with_v1_scheduler() -> None:
-    scheduler = _scheduler(max_batch_size=1, max_num_tokens=10)
-    transfer_manager = Mock()
-    scheduler_module.get_llm_scheduler(scheduler).set_async_transfer_manager(transfer_manager)
-    request = _make_v2_request(1, 10)
-
-    assert scheduler.schedule_request([request], set()).context_requests == [request]
-    transfer_manager.has_any_inflight_requests.assert_not_called()
-
-
 @pytest.mark.parametrize("scheduler_cls", [MultimodalScheduler, MultimodalEagerEncoderScheduler])
-def test_wrapped_v2_checks_inflight_transfers(scheduler_cls) -> None:
-    scheduler, _ = _make_v2_multimodal_scheduler(
-        kv_capacity=0,
-        max_num_tokens=10,
-        encoder_max_num_tokens=4,
-        encoder_batch_size=1,
-        scheduler_cls=scheduler_cls,
+def test_multimodal_scheduler_delegates_llm_hooks(scheduler_cls: type[MultimodalScheduler]) -> None:
+    inner = Mock(spec=RequestScheduler)
+    wrapper = _scheduler(
+        max_batch_size=1, max_num_tokens=4, scheduler_cls=scheduler_cls, base_scheduler=inner
     )
-    inner = scheduler.scheduler
-    inner._DEADLOCK_STALL_ITERS = 2
-    inner.kv_cache_manager.kv_connector_manager = None
-    inner.kv_cache_manager.has_pending_preemption.return_value = False
-    transfer_manager = Mock()
-    transfer_manager.has_any_inflight_requests.return_value = True
-    scheduler_module.get_llm_scheduler(scheduler).set_async_transfer_manager(transfer_manager)
-    request = _make_v2_request(1, 10)
+    assert get_llm_scheduler(wrapper) is inner
+    assert get_llm_scheduler(inner) is inner
 
-    # Finished sends still hold KV pages until they land, so this is not a stall.
-    for _ in range(inner._DEADLOCK_STALL_ITERS + 1):
-        inner._detect_deadlock([request], set(), [request], set(), made_progress=False)
-        assert inner._stalled_schedules == 0
+    # Every public method except the shared state predicate needs wrapper behavior.
+    for name, member in vars(RequestScheduler).items():
+        if not name.startswith("_") and name != "is_request_in_schedulable_state":
+            assert getattr(scheduler_cls, name) is not member, name
 
-    transfer_manager.has_any_inflight_requests.return_value = False
-    inner._detect_deadlock([request], set(), [request], set(), made_progress=False)
-    assert inner._stalled_schedules == 1
-
-
-def test_wrapped_llm_scheduler_exposes_ctx_demote_threshold() -> None:
-    v1 = _scheduler(max_batch_size=1, max_num_tokens=10)
-    assert scheduler_module.get_llm_scheduler(v1).ctx_demote_uncached_tokens == 0
-
-    scheduler, _ = _make_v2_multimodal_scheduler(
-        kv_capacity=0,
-        max_num_tokens=10,
-        encoder_max_num_tokens=4,
-        encoder_batch_size=1,
-    )
-    scheduler.scheduler._ctx_demote_uncached_tokens = 7
-    # PyExecutor reads this to decide whether the router publishes uncached-prefill estimates.
-    assert scheduler_module.get_llm_scheduler(scheduler).ctx_demote_uncached_tokens == 7
+    for name in (
+        "release_context_admission",
+        "set_transfer_held_requests",
+        "set_disagg_transfer_admission_controller",
+        "set_retiring_gen_receives_probe",
+        "set_async_transfer_manager",
+    ):
+        argument = Mock()
+        getattr(wrapper, name)(argument)
+        getattr(inner, name).assert_called_once_with(argument)
+    assert wrapper.take_lost_kv_requests() is inner.take_lost_kv_requests.return_value
+    assert wrapper.take_decision_counters() is inner.take_decision_counters.return_value
+    assert wrapper.ctx_demote_uncached_tokens is inner.ctx_demote_uncached_tokens
 
 
-def test_wrapper_exposes_llm_scheduler_hooks() -> None:
+def test_ctx_decoder_batch_unwraps_multimodal_scheduler() -> None:
     wrapper, _ = _make_v2_multimodal_scheduler(
         kv_capacity=0, max_num_tokens=10, encoder_max_num_tokens=4, encoder_batch_size=1
     )
@@ -1748,26 +1687,7 @@ def test_wrapper_exposes_llm_scheduler_hooks() -> None:
 
     batcher = install_ctx_decoder_batch(executor)
     assert batcher is not None
-    inner = wrapper.scheduler
-    for name in (
-        "chunking_enabled",
-        "chunking_policy",
-        "ctx_demote_uncached_tokens",
-        "max_context_length",
-        "max_num_tokens",
-        "plan_context_pass",
-        "release_context_admission",
-        "set_async_transfer_manager",
-        "set_ctx_decoder_hold",
-        "set_disagg_transfer_admission_controller",
-        "set_gen_paused_ids",
-        "set_remote_tail_phase",
-        "set_retiring_gen_receives_probe",
-        "set_transfer_held_requests",
-        "take_decision_counters",
-        "take_lost_kv_requests",
-    ):
-        assert getattr(batcher.scheduler, name) == getattr(inner, name)
+    assert batcher.scheduler is wrapper.scheduler
     assert wrapper.max_num_tokens == 4 and batcher.scheduler.max_num_tokens == 10
     assert wrapper.max_batch_size == 1 and batcher.scheduler.max_num_requests == 8
 

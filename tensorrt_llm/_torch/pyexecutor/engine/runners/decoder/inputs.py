@@ -97,7 +97,6 @@ from ..common import (
     get_top_level_model,
     pad_input_tokens,
     prepare_multimodal_indices,
-    resolve_mrope_position_deltas_cache,
     ship_multimodal_indices,
     token_model_inputs,
 )
@@ -225,10 +224,14 @@ class DecoderInputBuffers(InputBuffers):
     previous_pos_id_offsets_cuda: torch.Tensor | None = None
     previous_kv_lens_offsets_cuda: torch.Tensor | None = None
     mrope_position_ids_cuda: torch.Tensor | None = None
+    mrope_deltas: torch.Tensor | None = None
 
     @classmethod
     def for_config(
-        cls, config: DecoderRunnerConfig, use_beam_search: bool
+        cls,
+        config: DecoderRunnerConfig,
+        use_beam_search: bool,
+        mrope_deltas: torch.Tensor | None = None,
     ) -> "DecoderInputBuffers":
         """Allocate the buffers ``config`` needs before warmup or graph capture."""
         base = InputBuffers.allocate(
@@ -246,6 +249,7 @@ class DecoderInputBuffers(InputBuffers):
         spec = config.is_spec_decode
         return cls(
             **{f.name: getattr(base, f.name) for f in fields(InputBuffers)},
+            mrope_deltas=mrope_deltas,
             previous_batch_indices_cuda=torch.empty(
                 (config.max_num_tokens,), dtype=torch.int, device="cuda"
             ),
@@ -359,7 +363,7 @@ class HostInputs:
     """
 
     use_mrope: bool
-    # Extra model-side cache slot reserved for CUDA graph / warmup dummy
+    # Extra engine cache slot reserved for CUDA graph / warmup dummy
     # requests, whose outputs are discarded, and for generation requests
     # that carry no MRoPE metadata at all. The cache is zero-initialized and
     # the write path only ever targets real ``py_seq_slot``s, so this slot
@@ -593,8 +597,8 @@ class DecoderInputPreparer:
         if not self._config.use_mrope or padded_requests.num_generation_requests == 0:
             return
 
-        mrope_position_deltas_cache = resolve_mrope_position_deltas_cache(self.model)
-        if mrope_position_deltas_cache is None:
+        mrope_deltas = self._buffers.mrope_deltas
+        if mrope_deltas is None:
             # The host builds the MRoPE positions from each delta, so marking the slot is
             # enough for the request to replay a CUDA graph.
             for request in padded_requests.generation_requests:
@@ -641,10 +645,10 @@ class DecoderInputPreparer:
             mrope_seed_seq_slots, dtype=torch.long, pin_memory=prefer_pinned()
         ).to(device="cuda", non_blocking=True)
         mrope_seed_deltas_tensor = torch.cat(mrope_seed_deltas, dim=0)
-        mrope_position_deltas_cache.index_copy_(
+        mrope_deltas.index_copy_(
             0,
             mrope_seed_seq_slots_tensor,
-            mrope_seed_deltas_tensor.to(dtype=mrope_position_deltas_cache.dtype),
+            mrope_seed_deltas_tensor.to(dtype=mrope_deltas.dtype),
         )
         for request in mrope_seed_requests:
             request.py_mrope_delta_cache_slot = request.py_seq_slot

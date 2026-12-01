@@ -83,7 +83,6 @@ from .modeling_qwen2vl import (
     _qwen_vision_batch,
     _qwen_vision_groups,
     _qwen_vision_item_partitions,
-    _QwenVLMropeCacheMixin,
 )
 from .modeling_utils import (
     ModelConfig,
@@ -1639,7 +1638,7 @@ class Qwen3VisionModelBase(nn.Module):
         return [encode_multimodal_by_groups(self.mm_encoder_groups, multimodal_params, self)]
 
 
-class Qwen3VLModelBase(_QwenVLMropeCacheMixin, MultimodalModelMixin, PreTrainedModel):
+class Qwen3VLModelBase(MultimodalModelMixin, PreTrainedModel):
     # mRoPE positions of prompt-embedding rows are text positions.
     supports_prompt_embeds = True
 
@@ -1748,6 +1747,7 @@ class Qwen3VLModelBase(_QwenVLMropeCacheMixin, MultimodalModelMixin, PreTrainedM
         self._supports_flash_attn = True
         super().__init__(config)
         if not disable_fuse_rope:
+            self.uses_mrope_deltas = True
             self.init_mrope_embedding(model_config)
             rotary_dim = self.rotary_emb.rotary_cos_sin.shape[-1]
             # Zero-filled so that every rank and role starts from identical
@@ -1913,13 +1913,13 @@ class Qwen3VLModelBase(_QwenVLMropeCacheMixin, MultimodalModelMixin, PreTrainedM
         position_ids: torch.Tensor,
         mrope_delta_write_seq_slots: Optional[torch.Tensor] = None,
         mrope_delta_read_seq_slots: Optional[torch.Tensor] = None,
-    ):
+    ) -> Dict[str, torch.Tensor]:
         return _prepare_qwen_vl_mrope_config(
             multimodal_params=multimodal_params,
             num_generation_requests=num_generation_requests,
             position_ids=position_ids,
             rotary_emb=self.rotary_emb,
-            mrope_position_deltas_cache=self.mrope_position_deltas_cache,
+            mrope_position_deltas_cache=self._mrope_deltas,
             mrope_rotary_cos_sin_workspace=self.mrope_rotary_cos_sin_workspace,
             mrope_delta_write_seq_slots=mrope_delta_write_seq_slots,
             mrope_delta_read_seq_slots=mrope_delta_read_seq_slots,

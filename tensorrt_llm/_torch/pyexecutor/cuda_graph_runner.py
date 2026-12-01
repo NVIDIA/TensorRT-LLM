@@ -1219,7 +1219,7 @@ class CUDAGraphRunner:
                 for request in batch.generation_requests):
             # Some MRoPE paths have no per-request delta (for example,
             # Qwen3.5 configs normalized to text-only decoding). Requests that
-            # do carry a delta must first populate the model-side cache for their
+            # do carry a delta must first populate the engine cache for their
             # current seq slot before graph replay.
             return None, None, None
         # Propagate the execution-view identity through graph lookup. Existing

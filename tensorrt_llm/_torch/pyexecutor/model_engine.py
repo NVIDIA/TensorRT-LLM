@@ -60,6 +60,7 @@ from .engine.model_setup import (
 )
 from .engine.multimodal import (
     MultimodalItemScheduler,
+    bind_mrope_delta_cache,
     check_layer_registries_in_language_model,
     is_multimodal,
     keeps_text_prefill_body,
@@ -69,11 +70,7 @@ from .engine.multimodal import (
     use_mrope,
 )
 from .engine.runners import resolve_runner_type
-from .engine.runners.common import (
-    get_speculative_model,
-    make_scheduled_inputs,
-    resolve_mrope_position_deltas_cache,
-)
+from .engine.runners.common import get_speculative_model, make_scheduled_inputs
 from .engine.runners.decoder import DecoderRunner, DecoderRunnerConfig
 from .engine.runners.encoder import EncoderConfig
 from .engine.runners.encoder_decoder import EncoderDecoderRunner, EncoderDecoderRunnerConfig
@@ -321,6 +318,7 @@ class ModelEngine:
         self.spec_samples_sharded_temperature = _spec_samples_sharded_temperature(self.model)
 
     def _init_seq_slots(self) -> None:
+        """Size the resident sequence pool and bind its M-RoPE deltas before compilation."""
         from ._util import (
             compute_max_num_sequences,
             is_disagg_enabled,
@@ -350,32 +348,19 @@ class ModelEngine:
             enable_overlap_headroom=self.enable_overlap_headroom,
             gen_preemption_headroom=self.gen_preemption_headroom,
         )
-        # The final entry is the zero delta for padding and text-only requests.
-        cache_name = "mrope_position_deltas_cache"
-        for owner in (self.model, getattr(self.model, "draft_model", None)):
-            if owner is None:
-                continue
-            workspace = getattr(owner, "mrope_rotary_cos_sin_workspace", None)
-            if workspace is None:
-                workspace = getattr(owner, cache_name, None)
-            if isinstance(workspace, torch.Tensor):
-                # A supplied model may have registered the cache as a buffer.
-                if cache_name in getattr(owner, "_buffers", {}):
-                    delattr(owner, cache_name)
-                cache = workspace.new_zeros(self.max_num_seq_slots + 1, dtype=torch.int32)
-                setattr(owner, cache_name, cache)
+        self.mrope_deltas = bind_mrope_delta_cache(self.model, self.max_num_seq_slots)
         # Seats for the generation-only requests a disaggregated worker admits
         # beyond max_batch_size to prefetch their KV (see disagg_gen_prefetch;
         # 0 unless the model or TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS asks for it).
         # Every pool sized later reads the same value. A model with M-RoPE
-        # deltas gets none, so the cache sized above still covers every seat.
+        # deltas gets none, so the pool bound above still covers every seat.
         set_model_default(runtime_hooks_of(self.model).disagg_gen_prefetch_requests)
         self.disagg_gen_prefetch_requests = resolve_disagg_gen_prefetch_requests(
             is_disagg=is_disagg_enabled(getattr(self.llm_args, "cache_transceiver_config", None)),
             enable_attention_dp=self.mapping.enable_attention_dp,
             has_pp=self.mapping.has_pp(),
             is_hybrid=declares_recurrent_state(model_config.pretrained_config),
-            has_mrope_delta_cache=resolve_mrope_position_deltas_cache(self.model) is not None,
+            has_mrope_delta_cache=self.mrope_deltas is not None,
             kv_cache_manager_is_v2=resolved_kv_cache_manager_is_v2(
                 self.llm_args.kv_cache_config,
                 self.max_beam_width,
@@ -694,6 +679,7 @@ class ModelEngine:
             iter_states=self.iter_states,
             metrics=self._metrics,
             mm_item_scheduler=self._mm_item_scheduler,
+            mrope_deltas=self.mrope_deltas,
             **runner_kwargs,
         )
 
@@ -1108,6 +1094,7 @@ class ModelEngine:
         if self.model is not None:
             release_localized_moe_weights(self.model)
         self.model = None
+        self.mrope_deltas = None
         self.input_processor = None
         release_gc()
         self._cleanup_done = True

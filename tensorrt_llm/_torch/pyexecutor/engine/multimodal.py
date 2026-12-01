@@ -202,8 +202,25 @@ def mm_item_scheduling_enabled(llm_args: TorchLlmArgs, model: nn.Module) -> bool
     return enabled
 
 
+def bind_mrope_delta_cache(model: nn.Module, num_seq_slots: int) -> torch.Tensor | None:
+    """Bind the same engine-owned delta pool to the target and any one-engine drafter."""
+    consumers = [
+        consumer
+        for consumer in (model, getattr(model, "draft_model", None))
+        if consumer is not None and getattr(consumer, "uses_mrope_deltas", False) is True
+    ]
+    if not consumers:
+        return None
+    deltas = torch.zeros(num_seq_slots + 1, dtype=torch.int32, device="cuda")
+    for consumer in consumers:
+        consumer.bind_mrope_deltas(deltas)
+    return deltas
+
+
 def use_mrope(model: nn.Module) -> bool:
-    """Whether the model's rope scaling is multimodal RoPE."""
+    """Whether decoder inputs use multimodal RoPE, including the unfused path."""
+    if getattr(model, "uses_mrope_deltas", False) is True:
+        return True
     use_mrope = False
     try:
         use_mrope = model.model_config.pretrained_config.rope_scaling["type"] == "mrope"

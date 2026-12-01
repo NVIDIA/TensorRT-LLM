@@ -1698,7 +1698,7 @@ class TestKVPagesLostToAFailedRemoteLevel:
         polled.assert_not_called()
 
     def test_the_executor_fails_lost_requests_under_the_multimodal_scheduler(self):
-        """MultimodalScheduler forwards the wrapped scheduler's lost requests to PyExecutor._schedule."""
+        """PyExecutor._schedule drains lost requests from the wrapped LLM scheduler."""
         from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import MultimodalScheduler
 
         class StopAfterLost(RuntimeError):
