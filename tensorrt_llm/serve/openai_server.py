@@ -185,6 +185,8 @@ from .kv_hints import KvHintsRequest, KvHintsRoute
 
 if TYPE_CHECKING:
     from tensorrt_llm.visual_gen import VisualGen, VisualGenParams
+    from tensorrt_llm.visual_gen.output import VisualGenOutput
+    from tensorrt_llm.visual_gen.visual_gen import VisualGenResult
 
 
 def _preprocess_in_conversation(
@@ -330,6 +332,47 @@ def _configure_parser_special_token_decoding(
         # tokens, for example ``<|open|>tools<|sep|>``. Inserting spaces here
         # changes the protocol and prevents the K3 parsers from matching it.
         sampling_params.spaces_between_special_tokens = False
+
+
+def _single_tool_call_stops(tool_parser_name: Optional[str]) -> tuple[str, ...]:
+    """The texts that end one tool call in this format; empty if it has none.
+
+    See ``BaseToolParser.single_call_stops``.
+    """
+    if not tool_parser_name:
+        return ()
+    tool_parser_cls = ToolParserFactory.parsers.get(tool_parser_name.lower())
+    if tool_parser_cls is None:
+        return ()
+    return tool_parser_cls().single_call_stops
+
+
+def _stop_after_first_tool_call(sampling_params: SamplingParams,
+                                stops: tuple[str, ...]) -> bool:
+    """End generation on the first of ``stops`` and keep it in the output.
+
+    This honours a request for at most one tool call per turn without
+    rewriting what the model wrote: ``stops`` end one call
+    (``BaseToolParser.single_call_stops``), and the tool parser needs the
+    matched text to read that call as complete. ``include_stop_str_in_output``
+    covers every stop of a request, so nothing changes when the request's
+    own stop strings or ids are to be left out of the output.
+
+    Returns:
+        Whether the stops were added.
+    """
+    client_stops = sampling_params.stop
+    if isinstance(client_stops, str):
+        client_stops = [client_stops]
+    client_stops = list(client_stops or [])
+    if ((client_stops or sampling_params.stop_token_ids)
+            and not sampling_params.include_stop_str_in_output):
+        return False
+    sampling_params.stop = client_stops + [
+        stop for stop in stops if stop not in client_stops
+    ]
+    sampling_params.include_stop_str_in_output = True
+    return True
 
 
 def _record_generator_termination(generator) -> None:
@@ -934,6 +977,8 @@ class OpenAIServer(_VideoRoutesMixin):
             await self._deregister_server()
             if self.resource_governor is not None:
                 self.resource_governor.close()
+            if self._is_visual_gen:
+                await self._shutdown_image_edit_tasks()
             self.generator.shutdown()
             # A stats read still in flight fails fast now that the executor is
             # down; the /metrics handler already treats that as no stats.
@@ -1015,6 +1060,59 @@ class OpenAIServer(_VideoRoutesMixin):
         self.media_storage_path = _resolve_media_dir()
         logger.info(f"VisualGen media storage path: {self.media_storage_path}")
         self.video_gen_tasks = {}
+        self._image_edit_tasks: set[asyncio.Task["VisualGenOutput"]] = set()
+        self._image_edit_submissions: set[
+            asyncio.Task["VisualGenResult"]] = set()
+
+    def _on_image_edit_task_done(
+            self,
+            task: "asyncio.Task[VisualGenOutput]",
+            *,
+            submission: Optional["asyncio.Task[VisualGenResult]"] = None
+    ) -> None:
+        """Retire an edit's generation task and observe any late failure."""
+        self._image_edit_tasks.discard(task)
+        if task.cancelled():
+            if submission is not None:
+                submission.add_done_callback(
+                    self._on_image_edit_submission_done)
+            return
+        error = task.exception()
+        if error is not None:
+            logger.error(f"Background image edit generation failed: {error!r}")
+
+    def _on_image_edit_submission_done(
+            self, submission: "asyncio.Task[VisualGenResult]") -> None:
+        """Observe a submission failure after its generation owner was cancelled."""
+        if submission.cancelled():
+            return
+        error = submission.exception()
+        if error is not None:
+            logger.error(f"Background image edit generation failed: {error!r}")
+
+    async def _shutdown_image_edit_tasks(self) -> None:
+        """Settle submissions, then boundedly observe cancelled result waits."""
+        observed = set()
+        while True:
+            # A cancelled await cannot stop a submitting worker. Keep its
+            # executor live until the callable returns or raises, including
+            # submissions registered by continuations while we were waiting.
+            while self._image_edit_submissions:
+                await asyncio.gather(
+                    *(asyncio.shield(task)
+                      for task in tuple(self._image_edit_submissions)),
+                    return_exceptions=True)
+            tasks = tuple(self._image_edit_tasks - observed)
+            if not tasks:
+                return
+            observed.update(tasks)
+            for task in tasks:
+                task.cancel()
+            _, pending = await asyncio.wait(tasks, timeout=1.0)
+            if pending:
+                logger.warning(
+                    f"{len(pending)} image edit generation task(s) still pending at shutdown"
+                )
 
     def _supports_image_edit(self) -> bool:
         if not self._is_visual_gen:
@@ -2530,7 +2628,33 @@ class OpenAIServer(_VideoRoutesMixin):
                              "server to be started with --tool_parser."),
                     err_type="BadRequestError",
                     status_code=HTTPStatus.BAD_REQUEST)
+            # At most one tool call per turn (also Anthropic's
+            # disable_parallel_tool_use): generation ends after the first call
+            # where the tool-call format allows it; elsewhere this is accepted
+            # and said once.
+            single_call_stops: tuple[str, ...] = ()
+            if (request.parallel_tool_calls is False and all_tools
+                    and request.tool_choice != "none"):
+                stops = _single_tool_call_stops(self.tool_parser)
+                client_stops = sampling_params.stop
+                if isinstance(client_stops, str):
+                    client_stops = [client_stops]
+                client_stops = set(client_stops or [])
+                if stops and _stop_after_first_tool_call(
+                        sampling_params, stops):
+                    # A stop the request lists itself keeps its stop reason.
+                    single_call_stops = tuple(stop for stop in stops
+                                              if stop not in client_stops)
+                else:
+                    logger.warning_once(
+                        "'parallel_tool_calls=false' is accepted but not "
+                        "enforced when the tool-call format has no text that "
+                        "ends a single call, or when the request's own stop "
+                        "strings are left out of the output; the model may "
+                        "still emit several tool calls in one turn.",
+                        key="chat_parallel_tool_calls_unenforced")
             postproc_args = ChatPostprocArgs.from_request(request)
+            postproc_args.single_call_stops = single_call_stops
             self._apply_spec_decode_stats_opt_in(postproc_args)
             # Some models' prompt-token accounting excludes trailing rendered
             # tokens (kimi_k3: the generation channel opener); the model still
@@ -3682,9 +3806,12 @@ class OpenAIServer(_VideoRoutesMixin):
                                raw_request: Request) -> Response:
         """Serve one /v1/responses request, streaming or not.
 
-        ``parallel_tool_calls=false`` and, on the non-Harmony path,
-        ``tool_choice`` values other than "auto" and "none" are accepted but
-        not enforced (logged once). ``tool_choice="none"`` skips tool parsing.
+        ``parallel_tool_calls=false`` ends generation after the first tool
+        call where the tool-call format has a text that ends one call
+        (``BaseToolParser.single_call_stops``); elsewhere, and on the Harmony
+        path, it is accepted but not enforced (logged once). So are, on the
+        non-Harmony path, ``tool_choice`` values other than "auto" and
+        "none". ``tool_choice="none"`` skips tool parsing.
         """
 
         async def create_response(
@@ -3786,13 +3913,23 @@ class OpenAIServer(_VideoRoutesMixin):
             # worker would pull KV cache from.
             self._validate_internal_disagg_request(request, raw_request)
 
+            # parallel_tool_calls=false ends generation after the first tool
+            # call where the tool-call format allows it (applied below, once
+            # the sampling params exist); elsewhere it is accepted and said
+            # once.
+            single_call_stops: tuple[str, ...] = ()
             if ("parallel_tool_calls" in request.model_fields_set
                     and request.parallel_tool_calls is False):
-                logger.warning_once(
-                    "Responses API: 'parallel_tool_calls=false' is accepted "
-                    "but not enforced; the model may still emit several tool "
-                    "calls in one turn.",
-                    key="responses_parallel_tool_calls_unenforced")
+                if not self.use_harmony:
+                    single_call_stops = _single_tool_call_stops(
+                        self.tool_parser)
+                if not single_call_stops:
+                    logger.warning_once(
+                        "Responses API: 'parallel_tool_calls=false' is "
+                        "accepted but not enforced for this tool-call format; "
+                        "the model may still emit several tool calls in one "
+                        "turn.",
+                        key="responses_parallel_tool_calls_unenforced")
             if not self.use_harmony and request.tool_choice not in ("auto",
                                                                     "none"):
                 logger.warning_once(
@@ -3849,6 +3986,11 @@ class OpenAIServer(_VideoRoutesMixin):
                     reasoning_parser_name=self.generator.args.reasoning_parser,
                     tool_parser_name=self.tool_parser,
                     has_tools=bool(request.tools))
+            if (single_call_stops and request.tools
+                    and request.tool_choice != "none"):
+                # A Responses request sets no stops of its own, so these
+                # always apply.
+                _stop_after_first_tool_call(sampling_params, single_call_stops)
 
             streaming_processor = None
             if request.stream:
@@ -4148,7 +4290,7 @@ class OpenAIServer(_VideoRoutesMixin):
         return JSONResponse(content=status.model_dump(mode="json"))
 
     async def memory_report(self) -> JSONResponse:
-        """Where each GPU worker's memory is going, as readable reports.
+        """Where each GPU worker's memory is going, as JSON records.
 
         See ``LLM.get_memory_report``. Concurrent requests share one
         in-flight gather rather than each asking every rank again.
@@ -4566,8 +4708,32 @@ class OpenAIServer(_VideoRoutesMixin):
                     f"Editing image: {image_id} with params: {params} and prompt: {request.prompt}"
                 )
                 image_edit_start = time.perf_counter()
-                output = self.generator.generate(inputs=request.prompt,
-                                                 params=params)
+
+                submission_ready = asyncio.Event()
+
+                async def _submit() -> "VisualGenResult":
+                    await submission_ready.wait()
+                    return await asyncio.to_thread(
+                        self.generator.generate_async, request.prompt, params)
+
+                submission = asyncio.create_task(_submit())
+                self._image_edit_submissions.add(submission)
+                submission.add_done_callback(
+                    self._image_edit_submissions.discard)
+                submission_ready.set()
+
+                async def _submit_and_wait() -> "VisualGenOutput":
+                    handle = await asyncio.shield(submission)
+                    return await handle.aresult()
+
+                # Keep ownership across both awaits even if the request goes
+                # away: generation cannot be cancelled, so consume its result.
+                task = asyncio.create_task(_submit_and_wait())
+                self._image_edit_tasks.add(task)
+                task.add_done_callback(
+                    functools.partial(self._on_image_edit_task_done,
+                                      submission=submission))
+                output = await asyncio.shield(task)
             except ValidationError as exc:
                 return render_visual_gen_validation_error(
                     exc, self.create_error_response)

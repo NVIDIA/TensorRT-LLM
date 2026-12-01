@@ -2563,7 +2563,7 @@ class PyExecutor:
         self._rank_reporter = RankReporter(mpi_comm().Dup(), self.dist.rank,
                                            self.dist.world_size, self.device_id)
 
-    def gather_memory_reports(self) -> list[str]:
+    def gather_memory_reports(self) -> list[dict]:
         """GPU memory reports of ranks 1..N-1, gathered by rank 0.
 
         Only rank 0 answers report requests under MPI. Without the monitor's
@@ -2579,26 +2579,30 @@ class PyExecutor:
             return []
         if self._memory_monitor_released:
             return [
-                f"rank {rank}: {RankReporter.SHUTTING_DOWN}"
+                monitor_triggers.unavailable_report(rank,
+                                                    RankReporter.SHUTTING_DOWN)
                 for rank in range(1, dist.world_size)
             ]
         token = self._memory_monitor_token
         if token is not None and not token.monitored:
             return [
-                f"rank {rank}: {monitor_providers.NOT_MONITORED}"
+                monitor_triggers.unavailable_report(
+                    rank, monitor_providers.NOT_MONITORED)
                 for rank in range(1, dist.world_size)
             ]
         if monitor_settings.full_mode_in(self.llm_args.memory_monitor_config):
             # Full mode with no reporter: _rank_reports_wanted declined it.
             return [
-                f"rank {rank}: not gathered; MPI does not provide "
-                "MPI_THREAD_MULTIPLE, which the ranks' report listeners need"
-                for rank in range(1, dist.world_size)
+                monitor_triggers.unavailable_report(
+                    rank,
+                    "not gathered; MPI does not provide MPI_THREAD_MULTIPLE, which the ranks' report listeners need"
+                ) for rank in range(1, dist.world_size)
             ]
         return [
-            f"rank {rank}: not gathered; run with memory_monitor_config.mode='full' "
-            "(or TLLM_MEM_MONITOR=1) to get every rank's report"
-            for rank in range(1, dist.world_size)
+            monitor_triggers.unavailable_report(
+                rank,
+                "not gathered; run with memory_monitor_config.mode='full' (or TLLM_MEM_MONITOR=1) to get every rank's report"
+            ) for rank in range(1, dist.world_size)
         ]
 
     def _release_memory_monitor(self) -> None:
@@ -9234,6 +9238,19 @@ class PyExecutor:
             if not 0 <= retention.decode_retention_priority <= 100:
                 raise ValueError(
                     "Decode retention priority must be between 0 and 100")
+            has_retention_duration = (
+                retention.decode_duration_ms is not None
+                or any(r.duration_ms is not None
+                       for r in retention.token_range_retention_configs))
+            if (has_retention_duration
+                    and self.kv_cache_manager.enable_block_reuse
+                    and self.dist.mapping.has_cp_helix()
+                    and self.kv_cache_transceiver is None):
+                raise ValueError(
+                    "KV cache retention duration_ms is not supported with "
+                    "block reuse under aggregated helix context parallelism: "
+                    "each CP rank would expire it on its own clock. Use "
+                    "retention priorities without a duration.")
             if (self._kv_connector_moves_kv
                     and self.kv_cache_manager.num_pools > 1):
                 raise ValueError(
