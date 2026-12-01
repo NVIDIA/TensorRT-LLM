@@ -171,20 +171,28 @@ def test_pool_view_covers_rows_a_rebalance_grows_into() -> None:
         DeepseekV4AttentionType,
     )
 
-    class _Owner:
+    class _Owner:  # weak-referenceable stand-in for TrtllmAttention
         pass
 
-    storage = torch.empty(64, 1, LATENT, dtype=torch.bfloat16, device="cuda")
-    manager = _Owner()
-    manager.live_rows = 8
-    manager.swa_pool_ptr = storage.data_ptr()
-    manager.compress_pool_ptrs = {4: storage.data_ptr()}
-    manager.pp_layers = [0]
-    manager._compress_ratios = {0: 4}
-    manager.dtype = torch.bfloat16
-    manager.enable_kv_pool_rebalance = True
-    # VMM growth keeps the base address and extends the buffer behind it.
-    manager.get_buffers = lambda layer, attn_type: storage[: manager.live_rows]
+    class _Manager:
+        """Weak-referenceable DeepseekV4CacheManager stand-in: the fields ``_pool_view`` reads."""
+
+        def __init__(self, storage: torch.Tensor) -> None:
+            self.storage = storage
+            self.live_rows = 8
+            self.swa_pool_ptr = storage.data_ptr()
+            self.compress_pool_ptrs = {4: storage.data_ptr()}
+            self.pp_layers = [0]
+            self._compress_ratios = {0: 4}
+            self.dtype = torch.bfloat16
+            self.enable_kv_pool_rebalance = True
+
+        def get_buffers(self, layer: int, attn_type: object) -> torch.Tensor:
+            # VMM growth keeps the base address and extends the buffer behind it.
+            return self.storage[: self.live_rows]
+
+    manager = _Manager(torch.empty(64, 1, LATENT, dtype=torch.bfloat16, device="cuda"))
+    storage = manager.storage
 
     fmha = PrimsTSSparseMlaFmha(_Owner())
     for attn_type, ratio in (
