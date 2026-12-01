@@ -469,16 +469,18 @@ def _ok_status():
 
 
 @pytest.mark.parametrize("sibling_succeeds", [False, True])
-def test_remote_disconnect_refreshes_peer_after_drain_without_fencing_unrelated_peers(
-    worker, task, sibling_succeeds
+def test_remote_disconnect_refreshes_peer_after_drain_and_single_flight_probe(
+    worker, task, monkeypatch, sibling_succeeds
 ):
     sender, agent = worker._sender, worker._agent
     sender._agent_failed = False
     sender._loaded_remote_agents.add("other0")
     sender._remote_agent_descriptors["other0"] = b"other"
+    now = [0.0]
+    monkeypatch.setattr(transfer, "time", SimpleNamespace(monotonic=lambda: now[0]))
     sender._recover_agent.side_effect = worker._recover_transfer_agent
 
-    # An unrelated peer stays active while the disconnected peer refreshes.
+    # An unrelated peer stays active while the disconnected peer drains and backs off.
     unrelated = SimpleNamespace(remote_name="other0")
     sibling = SimpleNamespace(remote_name="decode11")
     with sender._peer_transfers((unrelated,)):
@@ -497,147 +499,104 @@ def test_remote_disconnect_refreshes_peer_after_drain_without_fencing_unrelated_
             else:
                 sender._handle_peer_disconnect_locked("decode11", 0)
                 assert sender._peer_disconnect_failures == {"decode11": 1}
-        # Once decode11 drains, it invalidates and reloads without fencing other0.
-        agent.invalidate_remote_agent.assert_called_once_with("decode11")
-        agent.load_remote_agent.assert_called_once_with("decode11", b"peer")
+        # Queued requests during the initial 1s backoff fail fast without probing.
+        agent.invalidate_remote_agent.assert_not_called()
+        with pytest.raises(transfer._TransferNotSubmittedError):
+            submit(sender, task, 0)
         assert sender._peer_transfer_counts == {"other0": 1}
-        assert not sender._deferred_remote_agents
         assert not sender._agent_failed
         assert sender._agent_generation == 0
         agent.shutdown.assert_not_called()
 
-    agent.submit_transfer_requests.return_value = _ok_status()
+    # After backoff elapses, one probe refreshes decode11 while concurrent writes fail fast.
+    now[0] += transfer._PEER_DISCONNECT_BACKOFF_INITIAL_S
+    probe_checked = [False]
+
+    def probe_wait(*_args, **_kwargs):
+        assert "decode11" in sender._peer_probing
+        with pytest.raises(transfer._TransferNotSubmittedError, match="probing"):
+            submit(sender, task, 0)
+        # Healthy peers continue submitting while decode11 is probing.
+        assert submit(sender, task, 0, "other0") == (True, None)
+        probe_checked[0] = True
+        return True
+
+    def submit_side_effect(req):
+        if req.remote_name == "other0":
+            return _ok_status()
+        status = Mock(in_progress=False, release=Mock(return_value=True))
+        status.wait.side_effect = probe_wait
+        return status
+
+    agent.submit_transfer_requests.side_effect = submit_side_effect
     assert submit(sender, task, 0) == (True, None)
+    assert probe_checked[0]
+    agent.invalidate_remote_agent.assert_called_once_with("decode11")
+    agent.load_remote_agent.assert_called_once_with("decode11", b"peer")
+    assert not sender._deferred_remote_agents
+    assert not sender._peer_probing
     assert not sender._peer_disconnect_failures
-    assert not sender._peer_rebuild_descriptors
+    assert sender._agent_generation == 0
+    agent.shutdown.assert_not_called()
 
 
-def test_repeated_remote_disconnect_escalates_to_bounded_agent_rebuild(worker, task, monkeypatch):
+def test_repeated_remote_disconnect_uses_capped_exponential_backoff_without_rebuilding_agent(
+    worker, task, monkeypatch
+):
     sender, old = worker._sender, worker._agent
     sender._agent_failed = False
     sender._loaded_remote_agents.add("other0")
     sender._remote_agent_descriptors["other0"] = b"other"
     now = [0.0]
     monkeypatch.setattr(transfer, "time", SimpleNamespace(monotonic=lambda: now[0]))
-    receive_active = [True]
-
-    def fence_unless_receiving(fence):
-        if receive_active[0]:
-            return False
-        fence()
-        return True
-
-    sender._fence_unless_receiving = fence_unless_receiving
     sender._recover_agent.side_effect = worker._recover_transfer_agent
 
-    old.submit_transfer_requests.side_effect = lambda _req: _disconnect_status()
-
-    # Attempt 1 refreshes immediately; attempt 2 backs off 1s before refreshing.
-    assert submit(sender, task, 0) == (False, "NIXL_ERR_REMOTE_DISCONNECT")
-    assert old.invalidate_remote_agent.call_count == 1
-    assert old.load_remote_agent.call_count == 1
-    assert sender._agent_generation == 0
-
-    assert submit(sender, task, 0) == (False, "NIXL_ERR_REMOTE_DISCONNECT")
-    assert old.invalidate_remote_agent.call_count == 1
-    with pytest.raises(transfer._TransferNotSubmittedError):
-        submit(sender, task, 0)
-    now[0] += 1.1
-
-    # Attempt 3 stays peer-local while a receive is live.
-    assert submit(sender, task, 0) == (False, "NIXL_ERR_REMOTE_DISCONNECT")
-    assert sender._agent_generation == 0
-    assert not sender._agent_failed
-    old.shutdown.assert_not_called()
-
-    # Once receives drain, the next disconnect rebuilds the local agent once.
-    receive_active[0] = False
-    now[0] += 1.1
-    assert submit(sender, task, 0) == (False, "NIXL_ERR_REMOTE_DISCONNECT")
-    assert sender._agent_generation == 1
-    assert not sender._agent_failed
-    old.shutdown.assert_called_once()
-
-    replacement = worker._agent
-    assert replacement is not old
-    replacement.submit_transfer_requests.side_effect = lambda req: (
+    old.submit_transfer_requests.side_effect = lambda req: (
         _ok_status() if req.remote_name == "other0" else _disconnect_status()
     )
 
-    # Further disconnects for the same unchanged descriptor do not rebuild again,
-    # while healthy peers remain usable.
-    for _ in range(transfer._PEER_DISCONNECT_ATTEMPTS_BEFORE_RECOVERY + 1):
-        assert submit(sender, task, 1) == (False, "NIXL_ERR_REMOTE_DISCONNECT")
-        assert submit(sender, task, 1, "other0") == (True, None)
-        now[0] += 1.1
-    assert sender._agent_generation == 1
-    replacement.shutdown.assert_not_called()
+    expected_backoffs = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0]
+    for idx, expected_backoff in enumerate(expected_backoffs, start=1):
+        assert submit(sender, task, 0) == (False, "NIXL_ERR_REMOTE_DISCONNECT")
+        assert sender._peer_disconnect_failures == {"decode11": idx}
+        assert not sender._peer_probing
+        assert sender._agent_generation == 0
+        assert not sender._agent_failed
+        old.shutdown.assert_not_called()
 
-    # A successful transfer on the rebuilt agent clears the unchanged-descriptor guard,
-    # so a later independent disconnect episode can rebuild again.
-    replacement.submit_transfer_requests.side_effect = lambda _req: _ok_status()
-    assert submit(sender, task, 1) == (True, None)
-    assert "decode11" not in sender._peer_rebuild_descriptors
+        # Just before backoff expires, decode11 still fails fast while other0 stays healthy.
+        now[0] += expected_backoff - 0.1
+        with pytest.raises(transfer._TransferNotSubmittedError):
+            submit(sender, task, 0)
+        assert submit(sender, task, 0, "other0") == (True, None)
 
-    # A new descriptor from the peer also resets disconnect state without needing a transfer.
-    sender._peer_rebuild_descriptors["decode11"] = b"peer"
-    sender._peer_disconnect_failures["decode11"] = 2
+        # Once backoff expires, the next request refreshes and probes decode11.
+        now[0] += 0.2
+
+    assert old.invalidate_remote_agent.call_count == len(expected_backoffs) - 1
+    assert old.load_remote_agent.call_count == len(expected_backoffs) - 1
+    assert sender._agent_generation == 0
+    old.shutdown.assert_not_called()
+
+    # A new descriptor from the peer resets backoff and reloads immediately.
     fresh = SimpleNamespace(instance_name="decode", instance_rank=11, transfer_engine_info=b"fresh")
     monkeypatch.setattr(transfer.RankInfo, "from_bytes", Mock(return_value=fresh))
     sender._register_peer_rank(b"", [transfer.MessageType.REGISTER_RANK_INFO, b""])
     assert not sender._peer_disconnect_failures
-    assert "decode11" not in sender._peer_rebuild_descriptors
-
-    replacement.submit_transfer_requests.side_effect = lambda _req: _disconnect_status()
-    for _ in range(transfer._PEER_DISCONNECT_ATTEMPTS_BEFORE_RECOVERY):
-        assert submit(sender, task, 1) == (False, "NIXL_ERR_REMOTE_DISCONNECT")
-        now[0] += 1.1
-    assert sender._agent_generation == 2
-    replacement.shutdown.assert_called_once()
-
-
-def test_disconnect_rebuild_guard_blocks_subsequent_metadata_load_rebuild(
-    worker, task, monkeypatch
-):
-    sender, old = worker._sender, worker._agent
-    sender._agent_failed = False
-    now = [0.0]
-    monkeypatch.setattr(transfer, "time", SimpleNamespace(monotonic=lambda: now[0]))
-    sender._recover_agent.side_effect = worker._recover_transfer_agent
-    old.submit_transfer_requests.side_effect = lambda _req: _disconnect_status()
-
-    for _ in range(transfer._PEER_DISCONNECT_ATTEMPTS_BEFORE_RECOVERY):
-        assert submit(sender, task, 0) == (False, "NIXL_ERR_REMOTE_DISCONNECT")
-        now[0] += 1.1
-    assert sender._agent_generation == 1
-    assert sender._peer_rebuild_descriptors == {"decode11": b"peer"}
-
-    replacement = worker._agent
-    assert replacement is not old
-    replacement.submit_transfer_requests.side_effect = lambda _req: _disconnect_status()
-    assert submit(sender, task, 1) == (False, "NIXL_ERR_REMOTE_DISCONNECT")
-    assert "decode11" in sender._deferred_remote_agents
-
-    # Three metadata-load failures for the same unchanged descriptor must not rebuild again.
-    replacement.load_remote_agent.side_effect = RuntimeError("NIXL_ERR_INVALID_PARAM")
-    for _ in range(transfer._PEER_LOAD_ATTEMPTS_BEFORE_RECOVERY):
-        now[0] += 1.1
-        with pytest.raises(transfer._TransferNotSubmittedError):
-            submit(sender, task, 1)
-    assert sender._agent_generation == 1
-    assert not sender._agent_failed
-    replacement.shutdown.assert_not_called()
+    assert not sender._deferred_remote_agents
+    old.load_remote_agent.assert_called_with("decode11", b"fresh")
 
 
 def test_grouped_partial_success_clears_completed_peer_and_refreshes_disconnected_peer(
-    worker, task
+    worker, task, monkeypatch
 ):
     sender, agent = worker._sender, worker._agent
     sender._agent_failed = False
     sender._loaded_remote_agents.add("other0")
     sender._remote_agent_descriptors["other0"] = b"other"
     sender._peer_disconnect_failures = {"other0": 2}
-    sender._peer_rebuild_descriptors = {"other0": b"other"}
+    now = [0.0]
+    monkeypatch.setattr(transfer, "time", SimpleNamespace(monotonic=lambda: now[0]))
     sender._recover_agent.side_effect = worker._recover_transfer_agent
 
     agent.submit_transfer_requests.side_effect = lambda req: (
@@ -656,18 +615,20 @@ def test_grouped_partial_success_clears_completed_peer_and_refreshes_disconnecte
         "NIXL_ERR_REMOTE_DISCONNECT",
     )
     assert "other0" not in sender._peer_disconnect_failures
-    assert "other0" not in sender._peer_rebuild_descriptors
     assert sender._peer_disconnect_failures == {"decode11": 1}
-    agent.invalidate_remote_agent.assert_called_once_with("decode11")
-    agent.load_remote_agent.assert_called_once_with("decode11", b"peer")
+    assert sender._deferred_remote_agents["decode11"] == (
+        b"peer",
+        transfer._PEER_DISCONNECT_BACKOFF_INITIAL_S,
+    )
     assert sender._agent_generation == 0
 
 
-def test_same_peer_grouped_partial_success_preserves_disconnect_escalation(worker, task):
+def test_same_peer_grouped_partial_success_advances_disconnect_backoff(worker, task, monkeypatch):
     sender, old = worker._sender, worker._agent
     sender._agent_failed = False
     sender._peer_disconnect_failures = {"decode11": 2}
-    sender._peer_rebuild_descriptors = {}
+    now = [0.0]
+    monkeypatch.setattr(transfer, "time", SimpleNamespace(monotonic=lambda: now[0]))
     sender._recover_agent.side_effect = worker._recover_transfer_agent
 
     old.submit_transfer_requests.side_effect = [_ok_status(), _disconnect_status()]
@@ -685,31 +646,8 @@ def test_same_peer_grouped_partial_success_preserves_disconnect_escalation(worke
         False,
         "NIXL_ERR_REMOTE_DISCONNECT",
     )
-    assert sender._agent_generation == 1
-    assert not sender._agent_failed
-    assert sender._peer_rebuild_descriptors == {"decode11": b"peer"}
-    old.shutdown.assert_called_once()
-
-
-def test_sibling_success_on_fenced_generation_preserves_rebuild_guard(worker, task):
-    sender, old = worker._sender, worker._agent
-    sender._agent_failed = False
-    sender._peer_disconnect_failures = {"decode11": 2}
-    sender._peer_rebuild_descriptors = {}
-    # Defer recovery execution to model an in-flight sibling finishing before async rebuild runs.
-    sender._recover_agent = Mock()
-
-    sibling = SimpleNamespace(remote_name="decode11")
-    with sender._peer_transfers(
-        (sibling,),
-        on_release=lambda: sender._clear_peer_disconnect_failures_locked({"decode11"}, 0),
-    ):
-        old.submit_transfer_requests.return_value = _disconnect_status()
-        assert submit(sender, task, 0) == (False, "NIXL_ERR_REMOTE_DISCONNECT")
-        assert sender._agent_failed
-        assert sender._peer_rebuild_descriptors == {"decode11": b"peer"}
-    # The sibling's success finalized while generation 0 was fenced must not clear the guard.
-    assert sender._peer_rebuild_descriptors == {"decode11": b"peer"}
-    assert worker._recover_transfer_agent(0)
-    assert sender._agent_generation == 1
-    assert sender._peer_rebuild_descriptors == {"decode11": b"peer"}
+    # Member 0's success must not clear decode11's prior count before member 1 disconnects.
+    assert sender._peer_disconnect_failures == {"decode11": 3}
+    assert sender._deferred_remote_agents["decode11"] == (b"peer", 4.0)
+    assert sender._agent_generation == 0
+    old.shutdown.assert_not_called()
