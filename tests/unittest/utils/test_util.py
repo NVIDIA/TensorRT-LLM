@@ -1,4 +1,4 @@
-# Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2025-2026, NVIDIA CORPORATION. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ctypes
 from contextlib import nullcontext
 
 import pytest
@@ -64,3 +65,19 @@ def test_assert_no_cuda_sync(uut_syncs: bool):
     with ctx:
         with assert_no_cuda_sync(sync_timeout_s=0.2):
             _uut()
+
+
+@force_ampere
+def test_device_sleep_does_not_deadlock_while_holding_gil():
+    """A GIL-holding CUDA stream sync must not deadlock with device_sleep."""
+    cudart = ctypes.PyDLL("libcudart.so")
+    cudart.cudaStreamSynchronize.argtypes = [ctypes.c_void_p]
+    cudart.cudaStreamSynchronize.restype = ctypes.c_int
+
+    stream = torch.cuda.Stream()
+    sleep_ctl = DeviceSleepCtl()
+    with torch.cuda.stream(stream):
+        device_sleep(0.15, ctl=sleep_ctl, spin_s=0.01)
+        # PyDLL keeps the Python GIL held across the C call.
+        err = cudart.cudaStreamSynchronize(ctypes.c_void_p(stream.cuda_stream))
+    assert err == 0

@@ -19,6 +19,7 @@ import asyncio
 import os
 import secrets
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -43,13 +44,13 @@ INACTIVE_TIMEOUT = 2
 CHECK_STATUS_INTERVAL = 3
 
 # Readiness budgets for a disaggregated cluster when the caller passes none.
-# Pipeline parallelism on the SM100 family (SM100/SM103/SM107) enables the
-# CuTe DSL BF16 GEMM/BMM (see TorchLlmArgs.validate_cute_dsl_bf16), whose
-# autotuning JIT-compiles kernels on every rank. With cold caches, readiness of
-# the Qwen3-0.6B PP configurations then takes 350-650s on 4-8 Blackwell or
-# Rubin GPUs. Other GPUs keep the default, so a PP cluster that never comes up
-# there still fails after 300s.
+# On the SM100 family (SM100/SM103/SM107), co-located workers compile isolated
+# FlashInfer JIT modules (`sampling`, `fmha_gen`) on cold caches (~310-350s for
+# two workers); pipeline parallelism additionally enables CuTe DSL BF16
+# GEMM/BMM autotuning (350-650s on 4-8 Blackwell or Rubin GPUs). Other GPUs
+# keep the 300s default.
 DEFAULT_SERVER_START_TIMEOUT = 300
+SM100_DISAGG_SERVER_START_TIMEOUT = 600
 PP_DISAGG_SERVER_START_TIMEOUT = 900
 
 
@@ -71,16 +72,18 @@ def resolve_server_start_timeout(
 ) -> int:
     """Return the readiness budget for a disagg config.
 
-    An explicit ``server_start_timeout`` wins. Otherwise a config whose context
-    or generation workers use pipeline parallelism gets
-    ``PP_DISAGG_SERVER_START_TIMEOUT`` on an SM100-family GPU, and every other
-    case gets ``DEFAULT_SERVER_START_TIMEOUT``. ``sm_version`` defaults to the
+    An explicit ``server_start_timeout`` wins. Otherwise an SM100-family GPU
+    gets ``PP_DISAGG_SERVER_START_TIMEOUT`` for pipeline-parallel configs and
+    ``SM100_DISAGG_SERVER_START_TIMEOUT`` for non-PP configs, and every other
+    GPU gets ``DEFAULT_SERVER_START_TIMEOUT``. ``sm_version`` defaults to the
     local GPU's.
     """
     if server_start_timeout is not None:
         return server_start_timeout
-    if _uses_pipeline_parallelism(config) and is_sm_100f(sm_version):
-        return PP_DISAGG_SERVER_START_TIMEOUT
+    if is_sm_100f(sm_version):
+        if _uses_pipeline_parallelism(config):
+            return PP_DISAGG_SERVER_START_TIMEOUT
+        return SM100_DISAGG_SERVER_START_TIMEOUT
     return DEFAULT_SERVER_START_TIMEOUT
 
 
@@ -202,7 +205,7 @@ def _run_worker(
         if device != -1:
             env["CUDA_VISIBLE_DEVICES"] = str(device)
         return ProcessWrapper(
-            subprocess.Popen(cmd, env=env, stdout=stdout, stderr=stderr),
+            subprocess.Popen(cmd, env=env, stdout=stdout, stderr=stderr, start_new_session=True),
             log_file=log_file,
             log_path=log_path,
             port=port,
@@ -297,7 +300,9 @@ def run_disagg_server(
         log_file = open(log_path, "w+")
         stdout = log_file
         stderr = log_file
-    p = subprocess.Popen(cmds, env=env, stdout=stdout, stderr=stderr, cwd=cwd)
+    p = subprocess.Popen(
+        cmds, env=env, stdout=stdout, stderr=stderr, cwd=cwd, start_new_session=True
+    )
     return ProcessWrapper(p, log_file=log_file, log_path=log_path, port=port)
 
 
@@ -471,16 +476,25 @@ def terminate(*args, show_log_lines=30):
                 print(f"Failed to tail {arg.log_path}: {e}")
 
             if arg.process:
-                print(f"Killing process {arg.process.pid}")
+                pid = arg.process.pid
+                print(f"Killing process {pid}")
                 try:
-                    arg.process.kill()
+                    try:
+                        # Workers and disagg servers start in their own session
+                        # so killing the process group also reaps spawned MPI /
+                        # FlashInfer JIT descendants.
+                        os.killpg(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    except OSError:
+                        arg.process.kill()
                     arg.process.wait(timeout=10)
                     arg.process = None
                     if arg.log_file:
                         arg.log_file.close()
                         arg.log_file = None
                 except Exception as e:
-                    print(f"Failed to terminate process {arg.process.pid}: {e}")
+                    print(f"Failed to terminate process {pid}: {e}")
             else:
                 print(f"Process is None on port {arg.port}")
 

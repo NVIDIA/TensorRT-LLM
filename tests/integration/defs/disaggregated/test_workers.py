@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import copy
 import json
+import math
 import os
 import secrets
 import tempfile
@@ -482,67 +483,86 @@ class KvCacheAwareRouterTester(BasicWorkerTester):
             await self.gen_router.close()
 
     async def test_eviction(self):
-        async with await self.new_session() as session:
-            # send a dummy request for initialization
-            dummy_request = {
-                "model": self.model_name,
-                "prompt": [3] * 2000,
-                "max_tokens": 1,
-                "ignore_eos": True,
-                "temperature": 0.0,
-            }
-            assert len(self.gen_servers) == 1
-            server = self.gen_servers[0]  # only test on this server
-            server_state = self.gen_router._server_state[server]
-            await self.send_request(session, server, dummy_request)
-            # get block pool size from created event
-            events = await self.query_kv_cache_events(session, server)
-            server_state.update_with_events(events)
-            block_pool_size = None
-            for event in events:
-                if event["type"] == "created":
-                    block_pool_size = event["num_blocks_per_cache_level"][0]
-                    break
-            assert block_pool_size is not None
-            logger.info(f"Block pool size: {block_pool_size}")
-
-            # the dummy request can be reused
-            openai_request = CompletionRequest(model=self.model_name,
-                                               prompt=dummy_request["prompt"])
-            server, info = await self.gen_router.get_next_server(openai_request)
-            first_match = info["matches"][0]
-            logger.info(f"Matched blocks: {first_match}")
-            assert first_match > 0
-            await self.gen_router.finish_request(openai_request)
-
-            # flood requests until eviction
-            batch_size = 64
-            blocks_per_request = 32
-            requests = [copy.copy(dummy_request) for _ in range(batch_size)]
-            has_evicted = False
-            for i in range(0, block_pool_size // blocks_per_request * 2,
-                           batch_size):
-                logger.info(f"Flooding request {i} ~ {i + batch_size - 1}")
-                prompt_len = self.gen_router._tokens_per_block * blocks_per_request - 10
-                for j in range(batch_size):
-                    prompt = [10 + i + j] * prompt_len
-                    requests[j]["prompt"] = prompt
-                await asyncio.gather(*[
-                    self.send_request(session, server, request)
-                    for request in requests
-                ])
+        try:
+            async with await self.new_session() as session:
+                # send a dummy request for initialization
+                dummy_request = {
+                    "model": self.model_name,
+                    "prompt": [3] * 2000,
+                    "max_tokens": 1,
+                    "ignore_eos": True,
+                    "temperature": 0.0,
+                }
+                assert len(self.gen_servers) == 1
+                server = self.gen_servers[0]  # only test on this server
+                server_state = self.gen_router._server_state[server]
+                await self.send_request(session, server, dummy_request)
+                # get total block pool size across all cache tiers (GPU + Host)
                 events = await self.query_kv_cache_events(session, server)
                 server_state.update_with_events(events)
+                num_blocks_per_level = None
                 for event in events:
-                    if event["type"] == "removed":
-                        has_evicted = True
-            assert has_evicted
+                    if event["type"] == "created":
+                        num_blocks_per_level = event[
+                            "num_blocks_per_cache_level"]
+                        break
+                assert num_blocks_per_level is not None and sum(
+                    num_blocks_per_level) > 0
+                total_block_pool_size = sum(num_blocks_per_level)
+                logger.info(f"Block pool size: {total_block_pool_size} "
+                            f"(per level: {num_blocks_per_level})")
 
-            # the dummy request's reusable length decreases after eviction
-            server, info = await self.gen_router.get_next_server(openai_request)
-            logger.info(
-                f"Matched blocks: {first_match} -> {info['matches'][0]}")
-            assert info["matches"][0] < first_match
+                # the dummy request can be reused
+                openai_request = CompletionRequest(
+                    model=self.model_name, prompt=dummy_request["prompt"])
+                server, info = await self.gen_router.get_next_server(
+                    openai_request)
+                first_match = info["matches"][0]
+                logger.info(f"Matched blocks: {first_match}")
+                assert first_match > 0
+                await self.gen_router.finish_request(openai_request)
+
+                # flood requests until eviction from the last cache tier
+                batch_size = 64
+                blocks_per_request = 32
+                full_blocks_per_request = blocks_per_request - 1
+                max_flood_requests = math.ceil(total_block_pool_size * 2 /
+                                               full_blocks_per_request)
+                requests = [copy.copy(dummy_request) for _ in range(batch_size)]
+                has_evicted = False
+                matched_after_eviction = first_match
+                for i in range(0, max_flood_requests, batch_size):
+                    logger.info(f"Flooding request {i} ~ {i + batch_size - 1}")
+                    prompt_len = self.gen_router._tokens_per_block * blocks_per_request - 10
+                    for j in range(batch_size):
+                        prompt = [10 + i + j] * prompt_len
+                        requests[j]["prompt"] = prompt
+                    await asyncio.gather(*[
+                        self.send_request(session, server, request)
+                        for request in requests
+                    ])
+                    events = await self.query_kv_cache_events(session, server)
+                    server_state.update_with_events(events)
+                    for event in events:
+                        if event["type"] == "removed":
+                            has_evicted = True
+                    if has_evicted:
+                        _, info = await self.gen_router.get_next_server(
+                            openai_request)
+                        matched_after_eviction = info["matches"][0]
+                        await self.gen_router.finish_request(openai_request)
+                        if matched_after_eviction < first_match:
+                            break
+                assert has_evicted
+
+                # the dummy request's reusable length decreases after eviction
+                logger.info(
+                    f"Matched blocks: {first_match} -> {matched_after_eviction}"
+                )
+                assert matched_after_eviction < first_match
+        finally:
+            await self.ctx_router.close()
+            await self.gen_router.close()
 
 
 def prepare_qwen_model(qwen_model_root: str, llm_venv):
