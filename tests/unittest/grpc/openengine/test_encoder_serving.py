@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 import grpc
 import pytest
-from conftest import AbortError, FakeServicerContext
+from servicer_context import AbortError, FakeServicerContext
 from test_control import MODEL, _inference, _servicer
 from test_encoder import wire_request as request
 from utils.native_encoder import model, native_result
@@ -506,12 +506,16 @@ async def test_cancel_during_publish_reclaims_the_completed_cache(
     monkeypatch.setenv("TRTLLM_OPENENGINE_ENCODER_CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(encoding, "_prepare", prepared_encode)
     inference = servicer.OpenEngineInferenceServicer(llm, "qwen")
+    frontend = None
     if cancel_path == "reservation":
         from test_multimodal import _Frontend
 
-        inference._frontend = _Frontend()
-    publish = inference._encoder_cache.publish
-    discard = inference._encoder_cache.discard
+        frontend = _Frontend()
+        inference._frontend = frontend
+    cache = inference._encoder_cache
+    assert isinstance(cache, servicer.EncoderCache)
+    publish = cache.publish
+    discard = cache.discard
     entered, reclaimed = asyncio.Event(), asyncio.Event()
     release = threading.Event()
     loop = asyncio.get_running_loop()
@@ -529,8 +533,8 @@ async def test_cancel_during_publish_reclaims_the_completed_cache(
             raise OSError("output reclamation could not be confirmed")
         return removed
 
-    monkeypatch.setattr(inference._encoder_cache, "publish", delayed_publish)
-    monkeypatch.setattr(inference._encoder_cache, "discard", record_discard)
+    monkeypatch.setattr(cache, "publish", delayed_publish)
+    monkeypatch.setattr(cache, "discard", record_discard)
     req = encode_request()
 
     async def consume():
@@ -539,14 +543,15 @@ async def test_cancel_during_publish_reclaims_the_completed_cache(
     rpc = asyncio.create_task(consume())
     try:
         await asyncio.wait_for(entered.wait(), 2)
-        assert list(inference._encoder_cache.root.glob("*.safetensors"))
+        assert list(cache.root.glob("*.safetensors"))
         if cancel_path == "rpc":
             rpc.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await rpc
         else:
             if cancel_path == "reservation":
-                assert inference._frontend.reservations[0].abort()
+                assert frontend is not None
+                assert frontend.reservations[0].abort()
             else:
                 abort = (
                     lifecycle_pb2.AbortRequest(request_id=req.request_id)
@@ -563,11 +568,12 @@ async def test_cancel_during_publish_reclaims_the_completed_cache(
         release.set()
         await asyncio.gather(rpc, return_exceptions=True)
     await asyncio.wait_for(reclaimed.wait(), 2)
-    assert not list(inference._encoder_cache.root.glob("*.safetensors"))
+    assert not list(cache.root.glob("*.safetensors"))
     assert inference._encoder_cleanup_failed is (cancel_path == "discard_failure")
     assert inference.active_request_count() == 0
     if cancel_path == "reservation":
-        assert inference._frontend.reservations[0].released
+        assert frontend is not None
+        assert frontend.reservations[0].released
 
 
 @pytest.mark.asyncio

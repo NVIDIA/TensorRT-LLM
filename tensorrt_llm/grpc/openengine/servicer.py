@@ -199,26 +199,27 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
         self._llm = llm
         cache_directory = os.environ.get("TRTLLM_OPENENGINE_ENCODER_CACHE_DIR")
         self._encoder_cache = None
+        native_cache = None
         encoder_transport = os.environ.get("TRTLLM_OPENENGINE_ENCODER_TRANSFER", "")
         if encoder_transport not in ("", "nixl"):
             raise ValueError("unsupported encoder transfer backend")
         if encoder_transport == "nixl":
             from .encoder_nixl import NixlEncoderCache, request_transfer
 
-            self._encoder_cache = NixlEncoderCache(
+            native_cache = NixlEncoderCache(
                 os.environ.get("TRTLLM_OPENENGINE_ENCODER_ENDPOINT", ""),
                 os.environ.get("TRTLLM_OPENENGINE_ENCODER_MODEL_REVISION", ""),
                 request_transfer=request_transfer,
                 agent_pool_capacity=min(max_media_preparations, 8),
             )
+            self._encoder_cache = native_cache
         elif cache_directory:
             self._encoder_cache = EncoderCache(cache_directory)
         self.encoder_role = encoder_role(llm, self._encoder_cache)
-        if encoder_transport == "nixl" and (
-            not self.encoder_role
-            or (self.encoder_role == "encode" and not self._encoder_cache.endpoint)
+        if native_cache is not None and (
+            not self.encoder_role or (self.encoder_role == "encode" and not native_cache.endpoint)
         ):
-            self._encoder_cache.close()
+            native_cache.close()
             raise ValueError(
                 "NIXL encoder serving requires a supported role and a producer endpoint"
             )
@@ -523,11 +524,13 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                 lease = _PreparationLease(self._media_admission)
                 try:
                     if encoder_action == "consume":
+                        cache = self._encoder_cache
+                        assert cache is not None
                         work = local_request.preprocessing = _PreprocessingWork()
 
                         def prepare_encoder_input() -> Any:
                             nonlocal disaggregated_params
-                            inputs, disaggregated_params = self._encoder_cache.prepare(
+                            inputs, disaggregated_params = cache.prepare(
                                 native_reference(request.encoded_media),
                                 encoder_input(request),
                                 self._llm,
@@ -575,6 +578,7 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                         and isinstance(prepared_input.inputs, str)
                         and supports_token_id_mm_expansion
                     ):
+                        assert isinstance(inputs, dict)
                         inputs.pop("prompt")
                         inputs["prompt_token_ids"] = validated_ids
                     work = local_request.preprocessing = _PreprocessingWork()
@@ -722,6 +726,7 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                 return
             abort_requested = True
             try:
+                assert result_handle is not None
                 result_handle.abort()
             # Broad by design: aborting is best-effort cleanup and must never
             # propagate out of this callback.

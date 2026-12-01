@@ -25,7 +25,7 @@ import torch
 grpc = pytest.importorskip(
     "grpc", reason='gRPC runtime not installed (pip install "grpcio>=1.67.1,<2")'
 )
-from conftest import AbortError, FakeServicerContext  # noqa: E402
+from servicer_context import AbortError, FakeServicerContext  # noqa: E402
 
 import tensorrt_llm.grpc.openengine.request_mapping as request_mapping  # noqa: E402
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer  # noqa: E402
@@ -2652,7 +2652,6 @@ async def test_image_e_pd_over_grpc_uses_encoder_cache_without_downstream_fetch(
     servers = []
     channels = []
     try:
-        clients = []
         for llm in (encoder, consumer, decoder):
             server = grpc.aio.server()
             inference = OpenEngineInferenceServicer(llm, "image-model")
@@ -2666,12 +2665,8 @@ async def test_image_e_pd_over_grpc_uses_encoder_cache_without_downstream_fetch(
             servers.append(server)
             channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
             channels.append(channel)
-            stub = (
-                openengine_pb2_grpc.EncoderStub
-                if llm is encoder
-                else openengine_pb2_grpc.InferenceStub
-            )
-            clients.append(stub(channel))
+        encoder_client = openengine_pb2_grpc.EncoderStub(channels[0])
+        clients = [openengine_pb2_grpc.InferenceStub(channel) for channel in channels[1:]]
         request = generation_pb2.GenerateRequest(
             request_id="e",
             model="image-model",
@@ -2682,7 +2677,7 @@ async def test_image_e_pd_over_grpc_uses_encoder_cache_without_downstream_fetch(
         )
         from tensorrt_llm.grpc.openengine.bindings import encoding_pb2
 
-        encoded = await clients[0].Encode(
+        encoded = await encoder_client.Encode(
             encoding_pb2.EncodeRequest(
                 request_id=request.request_id,
                 model=request.model,
@@ -2695,7 +2690,7 @@ async def test_image_e_pd_over_grpc_uses_encoder_cache_without_downstream_fetch(
         request.encoded_media.CopyFrom(encoded.encoded_media)
         if request_type:
             request.extra.update({"request_type": request_type})
-        responses = [value async for value in clients[1].Generate(request, timeout=10)]
+        responses = [value async for value in clients[0].Generate(request, timeout=10)]
         if separate_prefill_decode:
             assert responses[-1].WhichOneof("event") == "prefill_ready"
             session = responses[-1].prefill_ready.kv_session
@@ -2704,7 +2699,7 @@ async def test_image_e_pd_over_grpc_uses_encoder_cache_without_downstream_fetch(
             request.ClearField("encoded_media")
             request.ClearField("extra")
             request.kv.session.CopyFrom(session)
-            responses = [value async for value in clients[2].Generate(request, timeout=10)]
+            responses = [value async for value in clients[1].Generate(request, timeout=10)]
             assert restored_state == [({"position": 5}, 6)]
             assert isinstance(decoder.generate_kwargs["inputs"], PreprocessedInputs)
         assert responses[-1].WhichOneof("event") == "finished"

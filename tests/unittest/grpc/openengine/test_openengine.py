@@ -816,9 +816,12 @@ def test_encoder_ipc_collection_is_scoped_to_healthy_cuda_nixl_consumers(
 
     from tensorrt_llm.grpc.openengine.encoder_nixl import NixlEncoderCache
 
-    cache = object.__new__(NixlEncoderCache) if nixl else SimpleNamespace()
-    cache.device = torch.device(device)
-    cache.failed = failed
+    if nixl:
+        cache = object.__new__(NixlEncoderCache)
+        cache.device = torch.device(device)
+        cache.failed = failed
+    else:
+        cache = SimpleNamespace()
     server = object.__new__(OpenEngineServer)
     server._inference = SimpleNamespace(encoder_role=role, _encoder_cache=cache)
 

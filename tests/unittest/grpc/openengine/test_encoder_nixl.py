@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import grpc
 import pytest
 import torch
-from conftest import AbortError, FakeServicerContext
+from servicer_context import AbortError, FakeServicerContext
 from test_control import _inference
 from utils.native_encoder import _cache as _native_cache
 from utils.native_encoder import _receive, _receiver, _writes, model, native_result, request

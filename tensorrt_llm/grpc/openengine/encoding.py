@@ -100,6 +100,7 @@ async def _prepare(owner, request, sampling, local_request):
         with BaseMediaIO.use_executor(owner._media_executor, on_submit=lease.track):
             inputs = await _load_prepared_input(prepared, owner._llm)
         if ids is not None and isinstance(prepared.inputs, str) and expands_ids:
+            assert isinstance(inputs, dict)
             inputs.pop("prompt")
             inputs["prompt_token_ids"] = ids
         work = local_request.preprocessing = _PreprocessingWork()
@@ -127,6 +128,8 @@ async def encode(
             raise ValueError("request_id and model must be non-empty")
         if owner.encoder_role != "encode":
             raise UnsupportedFeatureError("loaded engine is not an encoder-only worker")
+        cache = owner._encoder_cache
+        assert cache is not None
         if owner._encoder_cleanup_failed:
             await context.abort(
                 grpc.StatusCode.UNAVAILABLE, "encoder cleanup failed; restart the engine"
@@ -187,7 +190,7 @@ async def encode(
             reference = await lease.run(
                 owner._input_executor,
                 publication.run,
-                partial(owner._encoder_cache.publish, final, native_input, owner._llm),
+                partial(cache.publish, final, native_input, owner._llm),
             )
             if (
                 context.cancelled()
