@@ -23,6 +23,7 @@ from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
     MultimodalEncoderContractError,
     MultimodalModelMixin,
     _active_encoder_layout,
+    use_mrope,
 )
 from tensorrt_llm._torch.models.modeling_multimodal_utils import _concat_embeddings
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
@@ -204,6 +205,8 @@ def mm_item_scheduling_enabled(llm_args: TorchLlmArgs, model: nn.Module) -> bool
 
 def bind_mrope_delta_cache(model: nn.Module, num_seq_slots: int) -> torch.Tensor | None:
     """Bind the same engine-owned delta pool to the target and any one-engine drafter."""
+    if not use_mrope(model):
+        return None
     consumers = [
         consumer
         for consumer in (model, getattr(model, "draft_model", None))
@@ -215,19 +218,6 @@ def bind_mrope_delta_cache(model: nn.Module, num_seq_slots: int) -> torch.Tensor
     for consumer in consumers:
         consumer.bind_mrope_deltas(deltas)
     return deltas
-
-
-def use_mrope(model: nn.Module) -> bool:
-    """Whether decoder inputs use multimodal RoPE, including the unfused path."""
-    if getattr(model, "uses_mrope_deltas", False) is True:
-        return True
-    use_mrope = False
-    try:
-        use_mrope = model.model_config.pretrained_config.rope_scaling["type"] == "mrope"
-    except Exception:
-        pass
-    logger.debug(f"Detected use_mrope: {use_mrope}")
-    return use_mrope
 
 
 def mm_encoder_cache_enabled(model: nn.Module) -> bool:

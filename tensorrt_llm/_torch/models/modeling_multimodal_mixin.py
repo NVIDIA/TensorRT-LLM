@@ -18,6 +18,7 @@ import contextlib
 import copy
 import itertools
 import sys
+from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cached_property, partial, wraps
@@ -900,6 +901,13 @@ def _run_encoder_on_replica(
         return model._run_multimodal_encoder(params)
 
 
+def use_mrope(model: "torch.nn.Module | MultimodalModelMixin") -> bool:
+    """Whether the model's rope scaling is multimodal RoPE."""
+    config = getattr(getattr(model, "model_config", None), "pretrained_config", None)
+    scaling = getattr(config, "rope_scaling", None)
+    return isinstance(scaling, Mapping) and scaling.get("type") == "mrope"
+
+
 class MultimodalModelMixin:
     """Template-method mixin for PyTorch multimodal causal LM models.
 
@@ -921,8 +929,12 @@ class MultimodalModelMixin:
       `get_multimodal_item_partitions`. Undeclared models retain legacy stacked/packed inference.
     """
 
-    uses_mrope_deltas: bool = False
-    """Whether this model reads or writes per-slot deltas for fused M-RoPE."""
+    @property
+    def uses_mrope_deltas(self) -> bool:
+        """Fused M-RoPE consumes per-slot deltas; unfused M-RoPE uses explicit positions."""
+        return use_mrope(self) and not getattr(
+            self.model_config.pretrained_config, "disable_fuse_rope", False
+        )
 
     _mrope_deltas: torch.Tensor | None = None
 
