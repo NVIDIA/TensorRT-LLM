@@ -4,7 +4,7 @@
 
 from copy import copy, deepcopy
 from dataclasses import dataclass, field
-from typing import (TYPE_CHECKING, Any, Dict, Iterable, List, Optional,
+from typing import (TYPE_CHECKING, Any, Dict, Iterable, List, Literal, Optional,
                     Sequence, Union, cast)
 
 import numpy as np
@@ -966,6 +966,14 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
     """LlmRequest wraps `bindings.internal.batch_manager.LlmRequest`
     but detour some features to Python implementation"""
 
+    # Read-only property exposed by the native base class.
+    if TYPE_CHECKING:
+
+        @property
+        def kv_cache_retention_config(
+                self) -> "tllm_executor.KvCacheRetentionConfig | None":
+            ...
+
     def __init__(
             self,
             *args,
@@ -1088,6 +1096,11 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.is_cuda_graph_dummy = False
         self.py_kv_transfer_start_time = None
         self.py_kv_transfer_timed_out = False
+        # A transfer outcome ("timeout" or "error") that a session committed
+        # or the ranks' outcome vote agreed. It drives outcome accounting only,
+        # never transfer cleanup.
+        self.py_kv_transfer_committed_cause: Optional[Literal["timeout",
+                                                              "error"]] = None
         # Set once a received generation request's first token is found not
         # to end it, so the executor does not recheck it while it waits.
         self.py_first_token_checked = False
@@ -1691,6 +1704,19 @@ def get_mm_max_resident_embeddings(
                default=0)
 
 
+def needs_multimodal_item_encoding(mm_data: Optional[dict]) -> bool:
+    """Whether a request's multimodal data has raw inputs for the encoder.
+
+    Data that carries the full embedding needs no encoder work.
+    """
+    has_raw_payload = isinstance(mm_data, dict) and any(
+        isinstance(mm_data.get(modality), dict)
+        for modality in ("image", "video", "audio"))
+    has_full_embedding = (isinstance(mm_data, dict)
+                          and mm_data.get("multimodal_embedding") is not None)
+    return has_raw_payload and not has_full_embedding
+
+
 def initialize_multimodal_encoder_request(
         request: LlmRequest,
         max_num_tokens: int,
@@ -1708,12 +1734,7 @@ def initialize_multimodal_encoder_request(
     (see `get_mm_max_resident_embeddings`).
     """
     mm_data = request.py_multimodal_data
-    has_raw_payload = isinstance(mm_data, dict) and any(
-        isinstance(mm_data.get(modality), dict)
-        for modality in ("image", "video", "audio"))
-    has_full_embedding = (isinstance(mm_data, dict)
-                          and mm_data.get("multimodal_embedding") is not None)
-    needs_item_encoding = has_raw_payload and not has_full_embedding
+    needs_item_encoding = needs_multimodal_item_encoding(mm_data)
     token_lengths = (get_multimodal_encoder_token_lengths(request)
                      if needs_item_encoding else None)
     if needs_item_encoding and token_lengths is None:
