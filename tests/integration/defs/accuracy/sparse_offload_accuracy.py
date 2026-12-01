@@ -142,8 +142,9 @@ def assert_concurrent_decode(
     min_batched_steps: int,
     require_retirement: bool = False,
     expected_initial_batch_size: int | None = None,
+    expected_batch_sizes: list[int] | None = None,
 ) -> list[int]:
-    """Require sustained overlap and, optionally, decode after a request retires."""
+    """Check sustained overlap and any expected decode schedule."""
     active_counts = [
         stat.get("inflightBatchingStats", {}).get("numGenRequests", 0) for stat in stats
     ]
@@ -158,6 +159,10 @@ def assert_concurrent_decode(
     if expected_initial_batch_size is not None:
         assert trace[0] == expected_initial_batch_size, (
             f"Parity wave started with {trace[0]} of {expected_initial_batch_size} requests"
+        )
+    if expected_batch_sizes is not None:
+        assert trace == expected_batch_sizes, (
+            f"Expected decode batch sizes {expected_batch_sizes}; observed {trace}"
         )
     print(
         f"Concurrent decode evidence: {len(batched)} batched steps, retirement={require_retirement}"

@@ -117,6 +117,15 @@ def test_concurrency_gate_rejects_an_incomplete_first_batch() -> None:
         assert_concurrent_decode(stats, min_batched_steps=128, expected_initial_batch_size=2)
 
 
+def test_concurrency_gate_requires_the_full_decode_schedule() -> None:
+    stats = [{"inflightBatchingStats": {"numGenRequests": 2}}] * 255
+    assert_concurrent_decode(stats, min_batched_steps=128, expected_batch_sizes=[2] * 255)
+
+    stats.insert(12, {"inflightBatchingStats": {"numGenRequests": 1}})
+    with pytest.raises(AssertionError, match="Expected decode batch sizes"):
+        assert_concurrent_decode(stats, min_batched_steps=128, expected_batch_sizes=[2] * 255)
+
+
 def test_decode_gate_waits_orders_and_allows_retirement() -> None:
     gate = DecodeBatchGate()
     config = {"wave": 1, "expected_lengths": [24749, 4479]}

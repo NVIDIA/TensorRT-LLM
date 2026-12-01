@@ -744,6 +744,7 @@ def _test_sparse_offload_long_context(
     index_topk: int,
     unit_tokens: int,
     block_reuse: bool = False,
+    require_full_decode_batch: bool = False,
     generation_prefix: str = "",
     server_waiting_timeout: int = 1200,
 ) -> None:
@@ -753,8 +754,9 @@ def _test_sparse_offload_long_context(
     are informational. M3 also covers block-boundary continuations, repeated
     requests, and concurrent decoding with equal and unequal output lengths.
     The same prefill worker serves both generation configurations.
-    M3 concurrent waves wait for all KV transfers before the first decode step;
-    paired runs must have identical batch schedules as well as output tokens.
+    Gated concurrent waves wait for all KV transfers and decode in a fixed
+    request order. Paired runs must match their batch schedules and output tokens.
+    The FP8 V4 profile requires both requests at every forced decode step.
 
     Exact comparisons use eager, deterministic TP attention. CUDA graph replay
     and request remapping remain covered by the native offload component tests.
@@ -765,6 +767,7 @@ def _test_sparse_offload_long_context(
     """
     is_m3 = gen_server_config["sparse_attention_config"][
         "algorithm"] == "minimax_m3"
+    use_decode_batch_gate = is_m3 or require_full_decode_batch
     output_len = 384 if is_m3 else 256
     answer_len = 2048 if is_m3 else output_len
     tokens_per_block = 128
@@ -931,7 +934,7 @@ def _test_sparse_offload_long_context(
                 os.environ.get("PYTHONPATH", "")
             ]),
         }
-        if is_m3:
+        if use_decode_batch_gate:
             observer_env["TLLM_TEST_SPARSE_BATCH_CONTROL"] = str(batch_control)
         with launch_disaggregated_llm(
                 copy.deepcopy(disaggregated_server_config),
@@ -1012,18 +1015,22 @@ def _test_sparse_offload_long_context(
                      concurrent: bool = False) -> tuple[list[dict], list[dict]]:
                 nonlocal wave_number
                 wave_number += 1
+                prompt_lengths = [len(prompts[index]) for index in indices]
+                if concurrent and require_full_decode_batch:
+                    assert len(set(prompt_lengths)) == len(prompt_lengths), (
+                        "The decode batch gate identifies requests by prompt length"
+                    )
                 control_tmp = batch_control.with_suffix(".tmp")
                 control_tmp.write_text(
                     json.dumps({
                         "wave":
                         wave_number,
                         "prompt_lengths":
-                        [len(prompts[i])
-                         for i in indices] if concurrent else [],
+                        prompt_lengths if concurrent else [],
                     }))
                 control_tmp.replace(batch_control)
                 print(
-                    f"Sparse parity wave {mode}: prompt_tokens={[len(prompts[i]) for i in indices]}, "
+                    f"Sparse parity wave {mode}: prompt_tokens={prompt_lengths}, "
                     f"forced_output_lengths={forced_output_lengths}, concurrent={concurrent}"
                 )
                 _get_disagg_generation_stats(llm.serve_url)
@@ -1073,7 +1080,10 @@ def _test_sparse_offload_long_context(
                         min_batched_steps=tokens_per_block,
                         require_retirement=len(set(lengths)) > 1,
                         expected_initial_batch_size=len(indices)
-                        if is_m3 else None)
+                        if use_decode_batch_gate else None,
+                        # Prefill samples the first output token.
+                        expected_batch_sizes=[len(indices)] *
+                        (output_len - 1) if require_full_decode_batch else None)
                     batch_schedules.setdefault(mode, []).append(trace)
                 return rows, stats
 
@@ -1146,7 +1156,7 @@ def _test_sparse_offload_long_context(
                 if mode == "resident":
                     assert not read_fetch_events(
                         observer_dir), "Resident baseline used offload"
-            if is_m3:
+            if use_decode_batch_gate:
                 for index, (resident_schedule, offload_schedule) in enumerate(
                         zip(batch_schedules["resident"],
                             batch_schedules["offload"],
@@ -3139,14 +3149,16 @@ class TestDeepSeekV4Flash(LlmapiAccuracyTestHarness):
                 "num_instances": 1
             },
         }
-        _test_sparse_offload_long_context(disaggregated_server_config,
-                                          ctx_server_config,
-                                          gen_server_config,
-                                          self.MODEL_PATH,
-                                          model_name=self.MODEL_NAME,
-                                          index_topk=512,
-                                          unit_tokens=4,
-                                          block_reuse=block_reuse)
+        _test_sparse_offload_long_context(
+            disaggregated_server_config,
+            ctx_server_config,
+            gen_server_config,
+            self.MODEL_PATH,
+            model_name=self.MODEL_NAME,
+            index_topk=512,
+            unit_tokens=4,
+            block_reuse=block_reuse,
+            require_full_decode_batch=kv_dtype == "fp8")
 
 
 @pytest.mark.timeout(14400)
