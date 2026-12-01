@@ -33,6 +33,10 @@ the pipeline class plus four pieces of per-family metadata:
                             that contain multiple checkpoint formats/variants.
   * ``doc``     — short human-readable description for discovery tooling.
   * ``supports_nvfp4_vae`` — whether this family can execute an NVFP4 VAE.
+  * ``router``  — optional family router that picks the pipeline class from
+                  the config and the checkpoint directory before construction
+                  (for example a Modeling V2 target). It replaces
+                  ``resolve_variant`` of the registered class.
 
 The dataclass and the registry itself are deliberately private — users go
 through ``VisualGenArgs(model=...)``, ``VisualGen.supported_models()``,
@@ -54,6 +58,8 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 if TYPE_CHECKING:
     from .config import DiffusionPipelineConfig
     from .pipeline import BasePipeline
+
+_PipelineRouter = Callable[["DiffusionPipelineConfig", str], Type["BasePipeline"]]
 
 
 class PipelineComponent(str, Enum):
@@ -91,6 +97,7 @@ class _PipelineEntry:
     download_patterns: List[str] = field(default_factory=list)
     doc: str = ""
     supports_nvfp4_vae: bool = False
+    router: Optional[_PipelineRouter] = None
 
 
 # Keyed by Diffusers ``_class_name`` (from either manifest format). ~3-5 entries
@@ -107,6 +114,7 @@ def register_pipeline(
     download_patterns: Optional[List[str]] = None,
     doc: str = "",
     supports_nvfp4_vae: bool = False,
+    router: Optional[_PipelineRouter] = None,
 ) -> Callable[[Type["BasePipeline"]], Type["BasePipeline"]]:
     """Register a pipeline class with optional per-family metadata.
 
@@ -141,6 +149,7 @@ def register_pipeline(
             download_patterns=list(download_patterns or []),
             doc=doc,
             supports_nvfp4_vae=supports_nvfp4_vae,
+            router=router,
         )
         logger.debug(f"Registered pipeline: {name} -> {cls.__name__}")
         return cls
@@ -173,9 +182,13 @@ class AutoPipeline:
         AutoPipeline._validate_vae_quantization(config, class_name, entry)
         pipeline_class = entry.pipeline_cls
 
-        # Let the pipeline class upgrade itself to a specialised variant
-        # (e.g. LTX2Pipeline → LTX2TwoStagesPipeline) based on config.
-        pipeline_class = pipeline_class.resolve_variant(config)
+        if entry.router is not None:
+            # A family router (e.g. a Modeling V2 target) picks the class instead.
+            pipeline_class = entry.router(config, checkpoint_dir)
+        else:
+            # Let the pipeline class upgrade itself to a specialised variant
+            # (e.g. LTX2Pipeline → LTX2TwoStagesPipeline) based on config.
+            pipeline_class = pipeline_class.resolve_variant(config)
 
         logger.info(f"AutoPipeline: Creating {pipeline_class.__name__} from {checkpoint_dir}")
 
