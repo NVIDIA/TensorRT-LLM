@@ -160,7 +160,32 @@ set +e
 
 pytest_exit_code=0
 
-eval $pytestCommand
+if [ "${useRunTests:-false}" = "true" ]; then
+    # Single-node stages: run_tests.py renders the shard and runs regular,
+    # isolated and rerun pytest sessions, then merges the results.
+    runTestsArgs=(
+        python3 "$llmSrcNode/jenkins/scripts/run_tests.py"
+        --test-db-list "$testListPathNode"
+        --splits "${testSplits:-1}"
+        --group "${testGroup:-1}"
+        --pytest-base-cmd "$pytestCommand"
+        --stage-name "$stageName"
+        --output-dir "$jobWorkspace"
+        --working-dir "$llmSrcNode/tests/integration/defs"
+        --fail-signatures "${failSignaturesList:-}"
+    )
+    if [ -n "${testDurationsPath:-}" ]; then
+        runTestsArgs+=(--durations-path "$testDurationsPath")
+    fi
+    for target in ${pytestTargets:-}; do
+        runTestsArgs+=(--pytest-target "$target")
+    done
+    "${runTestsArgs[@]}"
+else
+    # Multi-node and perf-sanity launches: pytestCommand carries the test list,
+    # shard and trtllm-llmapi-launch, so every rank runs it as a single session.
+    eval $pytestCommand
+fi
 pytest_exit_code=$?
 echo "Rank${SLURM_PROCID} Pytest finished execution with exit code $pytest_exit_code"
 if [ "${SLURM_PROCID:-0}" -eq 0 ]; then
@@ -170,8 +195,9 @@ fi
 
 # Only single-task pytest failures are eligible for a TOT waive check. The refresh
 # also verifies report completeness; this file carries the compute-node GPU SM.
-if [ "${SLURM_PROCID:-0}" -eq 0 ] && [ "$pytest_exit_code" -eq 1 ] && \
-        [ "${SLURM_NTASKS:-1}" -eq 1 ]; then
+if [ "${SLURM_PROCID:-0}" -eq 0 ] && [ "${SLURM_NTASKS:-1}" -eq 1 ] && \
+        { [ "$pytest_exit_code" -eq 1 ] || \
+          { [ "${useRunTests:-false}" = "true" ] && [ "$pytest_exit_code" -eq 4 ]; }; }; then
     timeout 10s nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 \
         > "$jobWorkspace/tot_waive_eligible.txt" || true
 fi

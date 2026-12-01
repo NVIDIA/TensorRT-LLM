@@ -40,6 +40,7 @@ class TransferRequest(SimpleNamespace):
             is_attention_dp_dummy=False,
             is_finished=False,
             py_decoding_iter=1,
+            py_draft_tokens=[],
             py_gen_first_emitted=True,
             is_disagg_context_complete_state=False,
             is_disagg_context_transmission_state=False,
@@ -65,6 +66,10 @@ class TransferRequest(SimpleNamespace):
     @property
     def is_generation_only_request(self) -> bool:
         return not self.is_context_only_request
+
+    @property
+    def is_disagg_generation_transmission_complete(self) -> bool:
+        return self.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
 
 
 class CoordinatorHarness:
@@ -124,6 +129,7 @@ class CoordinatorHarness:
             admission_controller=admission_controller,
             is_kv_manager_v2=is_kv_manager_v2,
             defer_unready_gen_receives=defer_unready_gen_receives,
+            enable_transfer_metrics=True,
         )
 
     def send(self, *requests: TransferRequest) -> None:

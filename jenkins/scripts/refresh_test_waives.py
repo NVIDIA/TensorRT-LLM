@@ -617,6 +617,14 @@ def _jenkins_arguments() -> argparse.Namespace:
     if branch is None:
         raise ValueError("Initial TOT snapshot has no target branch")
     lists = options.get("expectedTestLists")
+    isolated_list = options.get("isolatedTestList") or options.get("isolate", "")
+    if test_db_list := options.get("testDbList"):
+        test_db_path = Path(test_db_list)
+        lists = [
+            str(test_db_path.with_stem(test_db_path.stem + suffix))
+            for suffix in ("_regular", "_isolate")
+        ]
+        isolated_list = lists[1]
     if lists is None:
         lists = [
             options[kind] for kind in ("regular", "isolate") if options.get(kind + "Count", 0) > 0
@@ -634,7 +642,7 @@ def _jenkins_arguments() -> argparse.Namespace:
         initial_waives=initial_waives,
         sm_version=int(sm_version) if sm_version is not None else None,
         expected_tests=os.pathsep.join(lists),
-        isolated_tests=options.get("isolatedTestList") or options.get("isolate", ""),
+        isolated_tests=isolated_list,
     )
 
 
