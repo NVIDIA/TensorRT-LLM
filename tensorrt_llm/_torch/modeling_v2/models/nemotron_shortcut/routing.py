@@ -159,13 +159,12 @@ def route(model_config, llm_args, compute_capability):
         raise NoTarget(
             "The checkpoint dimensions do not divide across the selected parallel groups."
         )
-    if (
-        not cfg.residual_in_fp32
-        or cfg.moe_router_bias_space != "logit"
-        or cfg.gdp_g_clamp_value is None
-        or "full_attention" in cfg.block_types
-    ):
+    if not cfg.residual_in_fp32 or cfg.moe_router_bias_space != "logit" or cfg.gdp_g_clamp_value is None:
         raise NoTarget("The decoder requires FP32 streams, logit-space routing and clamped GDP.")
+    if "full_attention" in cfg.block_types or "shortcut_moe_attn" not in cfg.block_types:
+        raise NoTarget(
+            "The decoder requires at least one shortcut_moe_attn block and no standalone full_attention blocks."
+        )
     if (
         cfg.gdp_num_heads != cfg.gdp_num_groups
         or cfg.gdp_head_dim > cfg.gdp_key_head_dim

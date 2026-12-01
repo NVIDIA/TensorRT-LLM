@@ -180,7 +180,8 @@ class ShortcutDecoder(DecoderModel):
         self.gdp_kernel = cfg.gdp_conv_kernel
         self.gdp_v = self.gdp_heads * self.gdp_dv
         self.gdp_k = self.gdp_groups * self.gdp_dk
-        self.gdp_conv = self.m * self.gdp_v + (self.m + 1) * self.gdp_k
+        self.gdp_conv_sections = [w // tp for w in cfg.gdp_conv_section_widths]
+        self.gdp_conv = sum(self.gdp_conv_sections)
         self.gdp_proj = self.gdp_v + self.gdp_conv + (self.m + 1) * self.gdp_heads
 
         self.inter = cfg.intermediate_size // tp
@@ -196,7 +197,9 @@ class ShortcutDecoder(DecoderModel):
         self.local_experts = self.num_experts // ep
         self.moe_ep_rank = mapping.moe_ep_rank
         self.expert_placements = {}
-        if getattr(model_config, "moe_load_balancer", None) is not None:
+        from tensorrt_llm._torch.modeling_v2._router_index import moe_eplb_mode
+
+        if moe_eplb_mode(model_config) is not None:
             from .expert_placement import create_placements
 
             self.expert_placements = create_placements(
@@ -661,6 +664,10 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
     @classmethod
     def get_preferred_kv_cache_manager_version(cls, pretrained_config=None):
         return "V2"
+
+    @classmethod
+    def requires_kv_cache_manager_v2(cls, pretrained_config=None):
+        return True
 
     def __init__(self, model_config):
         cfg = model_config.pretrained_config

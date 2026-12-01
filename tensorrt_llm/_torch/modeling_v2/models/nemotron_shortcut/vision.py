@@ -9,7 +9,6 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 from transformers.activations import ACT2FN
-from transformers.models.pixtral.modeling_pixtral import apply_rotary_pos_emb
 
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm.inputs.evs import compute_retention_mask
@@ -21,6 +20,19 @@ from .manifest import load_unquantized, row_window
 _VISION_PREFIX = "model.vision_tower."
 _PROJECTOR_PREFIX = "model.multi_modal_projector."
 _PIXTRAL_EPS = 1e-5
+
+
+def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+    half = x.shape[-1] // 2
+    return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+
+
+def _apply_rotary_pos_emb(
+    q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    cos = cos.unsqueeze(0)
+    sin = sin.unsqueeze(0)
+    return (q * cos) + (_rotate_half(q) * sin), (k * cos) + (_rotate_half(k) * sin)
 
 
 def fuse_video_template(projected, grid, merge_size, rate, template, text_embedding):
@@ -208,7 +220,7 @@ class ShortcutVisionFrontend(nn.Module):
             t.reshape(-1, self.num_heads, self.head_dim).transpose(0, 1)[None]
             for t in packed.chunk(3, dim=-1)
         )
-        q, k = apply_rotary_pos_emb(q, k, cosine, sine, unsqueeze_dim=0)
+        q, k = _apply_rotary_pos_emb(q, k, cosine, sine)
         # Materialize the checkpoint's BF16 probabilities in bounded query windows.
         # All patches in the same image attend to one another.
         outputs = []

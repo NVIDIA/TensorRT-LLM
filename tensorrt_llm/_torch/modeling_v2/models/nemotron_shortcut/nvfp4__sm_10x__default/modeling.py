@@ -6,7 +6,7 @@ import torch
 
 from ..decoder import ShortcutDecoder, ShortcutForCausalLM
 from ..manifest import build_manifest, excluded_prefixes
-from .ops import grouped_experts
+from .ops import grouped_quantized_experts
 from .weights import check_expert_bank_formats, load, projection_parts
 
 
@@ -74,7 +74,7 @@ class Nvfp4Decoder(ShortcutDecoder):
             return torch.cat([part.apply(x) for part in weight], dim=-1)
         return weight.apply(x)
 
-    _grouped_experts = staticmethod(grouped_experts)
+    _grouped_experts = staticmethod(grouped_quantized_experts)
 
 
 class ShortcutNvfp4ForCausalLM(ShortcutForCausalLM):

@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import gc
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -146,14 +148,15 @@ def test_verify_sparse_queries_see_only_their_own_causal_prefix(case):
         index_scales = [2]
         mixed_precision_max_seq_len = blocks * page_size
 
-        def __init__(self):
+        def __init__(self, buf):
+            self.buf = buf
             self.builds = 0
 
         def get_index_k_buffer(self, layer, head_dim):
             self.builds += 1
-            return cache
+            return self.buf
 
-    primary = Pages()
+    primary = Pages(cache)
     md = SimpleNamespace(
         kv_cache_manager=primary,
         host_kv_cache_pool_mapping=torch.tensor([[0, 0]]),
@@ -176,21 +179,32 @@ def test_verify_sparse_queries_see_only_their_own_causal_prefix(case):
     md.max_seq_len = blocks * page_size
     n_rows = int(seq_lens.sum())
     plan = state.plan(md, n_rows)
+    assert plan.sparse
+    query = cache.new_zeros(n_rows, dim)
+    query[:, 0] = 64
+    query[:, 1] = 1
     if long:
-        # Alternating target and draft KV managers must reuse each cached layout once.
-        draft = Pages()
+        # Alternating target and draft KV managers must reuse each cached layout,
+        # read each manager's own key buffer, and evict retired managers on GC.
+        draft_cache = -cache
+        draft = Pages(draft_cache)
         md.kv_cache_manager = draft
-        state.plan(md, n_rows)
+        draft_plan = state.plan(md, n_rows)
+        draft_sel = draft_plan.select(0, query)[0]
+        # Negated scores select the earliest causal prefix [0, topk) instead of the tail.
+        first_k = draft_sel[2, 0]
+        assert int(first_k.min()) == 0
         md.kv_cache_manager = primary
         state.plan(md, n_rows)
         md.kv_cache_manager = draft
         state.plan(md, n_rows)
         md.kv_cache_manager = primary
         assert primary.builds == 1 and draft.builds == 1
-    assert plan.sparse
-    query = cache.new_zeros(n_rows, dim)
-    query[:, 0] = 64
-    query[:, 1] = 1
+        draft_ref = weakref.ref(draft)
+        layout_ref = weakref.ref(state._layouts[draft])
+        del draft, draft_plan, draft_sel
+        gc.collect()
+        assert draft_ref() is None and layout_ref() is None and len(state._layouts) == 1
     selection = plan.select(0, query)[0]
     start = 0
     for b, (length, count) in enumerate(zip(kv_lens.tolist(), seq_lens.tolist())):

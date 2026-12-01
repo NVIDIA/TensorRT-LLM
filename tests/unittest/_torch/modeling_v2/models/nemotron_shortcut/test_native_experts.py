@@ -8,7 +8,7 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.ops import (
-    grouped_experts,
+    grouped_quantized_experts,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.weights import (
     Projection,
@@ -145,7 +145,7 @@ def test_expert_calibration_and_weighted_fc2_across_ep():
             _load_projection(part, parameters, checkpoint)
             banks.append(part.view(parameters))
         up, down = banks
-        ranks.append(grouped_experts(x, slots, scores, up, down, ep_rank, 16.0))
+        ranks.append(grouped_quantized_experts(x, slots, scores, up, down, ep_rank, 16.0))
     torch.testing.assert_close(ranks[0] + ranks[1], want.float().sum(1), rtol=0, atol=0)
 
 
@@ -257,12 +257,12 @@ def test_expert_graph_replay_matches_eager_after_routing_change():
     ids = torch.cat((ids, (ids + 13) % experts), dim=1)
     scores = torch.tensor([0.7, 0.3], device=device).expand(tokens, 2).contiguous()
     x = (torch.arange(tokens * width, device=device).view(tokens, width) % 29 / 8).bfloat16()
-    original = grouped_experts(x, ids, scores, mat, mat, 0, 16)
+    original = grouped_quantized_experts(x, ids, scores, mat, mat, 0, 16)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured = grouped_experts(x, ids, scores, mat, mat, 0, 16)
+        captured = grouped_quantized_experts(x, ids, scores, mat, mat, 0, 16)
     ids.copy_((ids + 7) % experts)
-    expected = grouped_experts(x, ids, scores, mat, mat, 0, 16)
+    expected = grouped_quantized_experts(x, ids, scores, mat, mat, 0, 16)
     graph.replay()
     assert not torch.equal(original, expected)
     torch.testing.assert_close(captured, expected, rtol=0, atol=0)

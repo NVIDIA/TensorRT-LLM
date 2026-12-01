@@ -116,7 +116,7 @@ def build_manifest(core):
     hd, di = core.head_dim, core.index_dim
 
     # Each rank takes the same head window from every Householder slot.
-    conv_sections = [hv_l] * core.m + [gk_l] * (core.m + 1)
+    conv_sections = core.gdp_conv_sections
     projection_sections = [hv_l, *conv_sections, *([nh] * (core.m + 1))]
 
     def segment_windows(key, widths, transform=None):

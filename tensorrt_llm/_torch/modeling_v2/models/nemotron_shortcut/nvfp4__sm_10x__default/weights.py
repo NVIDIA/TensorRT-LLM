@@ -232,7 +232,7 @@ def _check_keys(core, weights):
     kv_scale_keys = {}
     for name, entries in core.weight_manifest.items():
         if name.endswith("_qkv"):
-            required = name in core.projections or (core.nvfp4_kv and name != "mtp_qkv")
+            required = core.nvfp4_kv and name != "mtp_qkv"
             kv_scale_keys[name] = _kv_scale_keys(entries, weights, required=required)
             keys.update(kv_scale_keys[name])
         if name not in core.projections:

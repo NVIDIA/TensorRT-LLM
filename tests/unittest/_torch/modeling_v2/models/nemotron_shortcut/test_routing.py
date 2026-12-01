@@ -9,6 +9,7 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.routing import route
 from tensorrt_llm._torch.speculative.utils import update_spec_config_from_model_config
+from tensorrt_llm.functional import AllReduceStrategy
 from tensorrt_llm.llmapi.llm_args import (
     KvCacheConfig,
     LoraConfig,
@@ -33,6 +34,7 @@ def _route(
     rebalance=False,
     attn_dp=False,
     allreduce_strategy="AUTO",
+    model_allreduce_strategy=AllReduceStrategy.AUTO,
     moe_load_balancer=None,
     lora_config=None,
     capability=(10, 3),
@@ -60,6 +62,7 @@ def _route(
         spec_config=spec,
         lora_config=lora_config,
         moe_load_balancer=moe_load_balancer,
+        allreduce_strategy=model_allreduce_strategy,
         mapping=Mapping(
             world_size=world,
             tp_size=world,
@@ -175,6 +178,17 @@ def test_rejects_online_expert_placement():
     for strategy in ("UB", "LOWPRECISION"):
         with pytest.raises(NoTarget, match=f"allreduce_strategy={strategy}"):
             _route(QuantAlgo.MIXED_PRECISION, 4, 2, allreduce_strategy=strategy)
+    with pytest.raises(NoTarget, match="allreduce_strategy=UB"):
+        _route(
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            2,
+            allreduce_strategy="AUTO",
+            model_allreduce_strategy=AllReduceStrategy.UB,
+        )
+    # Attention DP and single-rank execution do not run attention-TP all-reduce.
+    _route(QuantAlgo.MIXED_PRECISION, 4, 2, attn_dp=True, allreduce_strategy="UB")
+    _route(QuantAlgo.MIXED_PRECISION, 1, 1, allreduce_strategy="UB")
 
 
 @pytest.mark.parametrize(

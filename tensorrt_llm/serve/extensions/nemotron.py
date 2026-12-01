@@ -22,7 +22,7 @@ from tensorrt_llm.serve.serving_extensions import (
 
 
 @register_serving_extension(
-    model_types=("nemotron_h", "nemotron_h_omni", "nemotron4"),
+    model_types=("nemotron_h", "nemotron_h_omni", "nemotron4", "nemotron4_text"),
     reasoning_parsers=("nemotron-v3", "nano-v3"),
 )
 class NemotronServingExtension(ServingExtension):

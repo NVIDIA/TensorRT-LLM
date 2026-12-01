@@ -115,7 +115,7 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
             return {}
         size = self.index_key_dim * torch.bfloat16.itemsize * tokens_per_block
         return {
-            local: [BufferConfig(role=Role.INDEX_KEY, size=size)]
+            local: [BufferConfig(role=Role.INDEX_KEY, size=size, coalescing_group=3)]
             for local in range(self.num_local_layers)
             if not self._is_local_mamba_layer(local)
         }

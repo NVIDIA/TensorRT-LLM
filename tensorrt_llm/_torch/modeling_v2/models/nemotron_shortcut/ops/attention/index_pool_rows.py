@@ -27,8 +27,9 @@ def _index_pool_rows_kernel(
 ):
     r = tl.program_id(0)
     j = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    tok = tl.load(indices + r.to(tl.int64) * TOPK + j)
-    valid = tok >= 0
+    in_bounds = j < TOPK
+    tok = tl.load(indices + r.to(tl.int64) * TOPK + j, mask=in_bounds, other=-1)
+    valid = in_bounds & (tok >= 0)
     b = tl.load(row_req + r).to(tl.int64)
     page = tl.where(valid, tok // TPB, 0)
     k_page = tl.load(offsets + b * offsets_b_stride + page, mask=valid, other=0)
@@ -37,8 +38,8 @@ def _index_pool_rows_kernel(
     k_row = (k_page + 2 * layer_in_pool) * TPB + within
     v_row = (v_page + 2 * layer_in_pool) * TPB + within
     base = out + r.to(tl.int64) * 2 * TOPK
-    tl.store(base + j, tl.where(valid, k_row, -1))
-    tl.store(base + TOPK + j, tl.where(valid, v_row, -1))
+    tl.store(base + j, tl.where(valid, k_row, -1), mask=in_bounds)
+    tl.store(base + TOPK + j, tl.where(valid, v_row, -1), mask=in_bounds)
 
 
 class IndexPoolRows(OpWrapper):
@@ -88,8 +89,8 @@ class IndexPoolRows(OpWrapper):
             out = torch.empty(1, n, 2, topk, dtype=torch.int32, device=indices.device)
         if n == 0:
             return out
-        block = 128 if topk % 128 == 0 else topk
-        _index_pool_rows_kernel[(n, topk // block)](
+        block = min(128, triton.next_power_of_2(topk))
+        _index_pool_rows_kernel[(n, triton.cdiv(topk, block))](
             indices,
             row_req,
             offsets,
@@ -132,7 +133,8 @@ class IndexPoolRows(OpWrapper):
             and offsets.dim() == 3
             and offsets.shape[1] == 2
             and offsets.stride(2) == 1
-            and (topk % 128 == 0 or topk & (topk - 1) == 0)
+            and topk > 0
+            and topk % 4 == 0
             and (
                 out is None
                 or (out.is_contiguous() and tuple(out.shape) == (1, indices.shape[0], 2, topk))

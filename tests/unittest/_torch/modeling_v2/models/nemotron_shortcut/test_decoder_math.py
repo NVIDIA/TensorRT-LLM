@@ -32,6 +32,73 @@ def test_branch_norm_rounds_before_applying_weight():
     torch.testing.assert_close(rms_norm(x, weight, 1e-6), expected, atol=0, rtol=0)
 
 
+@pytest.mark.cpu_only
+def test_decoder_allreduce_strategy_selection(monkeypatch):
+    from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
+    from tensorrt_llm.functional import AllReduceStrategy
+    from tensorrt_llm.mapping import Mapping
+
+    def run(strategy, *, attn_dp=False, det=False):
+        cfg = NemotronShortcutTextConfig(
+            dtype=torch.bfloat16,
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            num_attention_heads=4,
+            num_key_value_heads=1,
+            head_dim=64,
+            index_topk=16,
+            index_head_dim=64,
+            gdp_num_heads=4,
+            gdp_num_groups=4,
+            gdp_head_dim=32,
+            gdp_key_head_dim=128,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            moe_intermediate_size=64,
+            moe_shared_expert_intermediate_size=64,
+            moe_latent_size=32,
+            block_types=["shortcut_moe_attn"],
+            residual_in_fp32=True,
+            moe_router_bias_space="logit",
+            gdp_g_clamp_value=20.0,
+        )
+        mc = ModelConfig(
+            pretrained_config=cfg,
+            mapping=Mapping(
+                world_size=4, tp_size=4, moe_tp_size=2, moe_ep_size=2, enable_attention_dp=attn_dp
+            ),
+            allreduce_strategy=strategy,
+        )
+        seen = []
+
+        def fake_args(mapping, strategy=0):
+            seen.append(strategy)
+            return {"strategy": strategy, "group": list(mapping.tp_group), "process_group": None}
+
+        monkeypatch.setattr(dec_mod, "allreduce_group_args", fake_args)
+        monkeypatch.setattr(dec_mod, "force_all_reduce_deterministic", lambda: det)
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda _: SimpleNamespace(multi_processor_count=1),
+        )
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        dec_mod.ShortcutDecoder(mc)
+        return seen
+
+    assert run(AllReduceStrategy.AUTO) == [int(AllReduceStrategy.AUTO)]
+    assert run(AllReduceStrategy.MNNVL) == [int(AllReduceStrategy.AUTO)]
+    assert run(AllReduceStrategy.SYMM_MEM) == [int(AllReduceStrategy.AUTO)]
+    assert run(AllReduceStrategy.ONESHOT) == [int(AllReduceStrategy.ONESHOT)]
+    assert run(AllReduceStrategy.AUTO, attn_dp=True) == [int(AllReduceStrategy.NCCL)]
+    assert run(AllReduceStrategy.AUTO, det=True) == [int(AllReduceStrategy.NCCL)]
+    with pytest.raises(ValueError, match="allreduce_strategy=UB"):
+        run(AllReduceStrategy.UB)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA-backed GDP state")
 def test_prefill_retains_the_clamped_state():
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.gdp import _prefill

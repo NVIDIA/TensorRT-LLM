@@ -68,7 +68,7 @@ class _Pass:
     tile_sizes: torch.Tensor
     splits: int
     width: int
-    tile_rows: int
+    block_m: int
 
 
 @dataclass
@@ -172,7 +172,7 @@ class IndexPlan:
                 indices[rows],
                 None if out is None else out[:, rows],
                 work.splits,
-                work.tile_rows,
+                work.block_m,
             )
         return indices[:n] if out is None else out
 

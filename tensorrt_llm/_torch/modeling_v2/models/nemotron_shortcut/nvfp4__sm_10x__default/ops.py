@@ -9,9 +9,9 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 
-from ..moe import grouped_quantized_experts as grouped_experts
+from ..moe import grouped_quantized_experts
 
-__all__ = ["Fp8Projection", "Nvfp4Projection", "grouped_experts"]
+__all__ = ["Fp8Projection", "Nvfp4Projection", "grouped_quantized_experts"]
 
 
 @dataclass
