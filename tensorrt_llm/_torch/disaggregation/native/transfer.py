@@ -123,9 +123,10 @@ _FALLBACK_TX_WAIT_SLICE_S = 1.0
 # an overall deadline. KvCacheTransceiverV2 requires a configured transfer
 # timeout before it creates either sender or receiver sessions.
 _FALLBACK_TX_OVERALL_TIMEOUT_S = 60.0
-# Consecutive failed metadata loads or peer disconnects before the local agent is rebuilt.
+# Consecutive failed metadata loads for one peer before the local agent is rebuilt.
 _PEER_LOAD_ATTEMPTS_BEFORE_RECOVERY = 3
-_PEER_DISCONNECT_ATTEMPTS_BEFORE_RECOVERY = 3
+_PEER_DISCONNECT_BACKOFF_INITIAL_S = 1.0
+_PEER_DISCONNECT_BACKOFF_MAX_S = 60.0
 _NIXL_REMOTE_DISCONNECT_STATUS = "NIXL_ERR_REMOTE_DISCONNECT"
 _RANK_INFO_AUTH_CONTEXT = b"trtllm-rank-info-request-v1\0"
 _RANK_INFO_NONCE_BYTES = 32
@@ -904,9 +905,10 @@ class Sender(SenderBase):
         self._remote_agent_descriptors: dict[str, bytes] = {}
         self._deferred_remote_agents: dict[str, tuple[bytes, float]] = {}
         self._peer_load_failures: dict[str, int] = {}
-        self._peer_disconnect_failures: dict[str, int] = {}
-        # Peer name -> descriptor whose failed loads or disconnects already rebuilt the agent once.
+        # Peer name -> descriptor whose failed loads already rebuilt the agent once.
         self._peer_rebuild_descriptors: dict[str, bytes] = {}
+        self._peer_disconnect_failures: dict[str, int] = {}
+        self._peer_probing: set[str] = set()
         self._peer_transfer_counts: dict[str, int] = {}
         self._peer_refresh_enabled = (
             _ucx_peer_refresh_supported()
@@ -1406,13 +1408,10 @@ class Sender(SenderBase):
             )
             rebuilt_for[name] = descriptor
             failures.clear()
-            getattr(self, "_peer_disconnect_failures", {}).clear()
             recover(self._agent_generation)
             return
         getattr(self, "_peer_load_failures", {}).pop(name, None)
-        rebuilt = getattr(self, "_peer_rebuild_descriptors", {})
-        if rebuilt.get(name) != descriptor:
-            rebuilt.pop(name, None)
+        getattr(self, "_peer_rebuild_descriptors", {}).pop(name, None)
         self._remote_agent_descriptors[name] = descriptor
         self._loaded_remote_agents.add(name)
         del self._deferred_remote_agents[name]
@@ -1440,14 +1439,11 @@ class Sender(SenderBase):
         if succeeded_generation != self._agent_generation or self._agent_failed:
             return
         failures = getattr(self, "_peer_disconnect_failures", None)
-        rebuilt_for = getattr(self, "_peer_rebuild_descriptors", None)
+        if failures is None:
+            return
         for name in names:
-            if name in self._deferred_remote_agents:
-                continue
-            if failures is not None:
+            if name not in self._deferred_remote_agents:
                 failures.pop(name, None)
-            if rebuilt_for is not None:
-                rebuilt_for.pop(name, None)
 
     def _handle_peer_disconnect_locked(self, name: str, failed_generation: int) -> None:
         if (
@@ -1461,30 +1457,17 @@ class Sender(SenderBase):
         if descriptor is None:
             return
         failures = self.__dict__.setdefault("_peer_disconnect_failures", {})
-        failures[name] = failures.get(name, 0) + 1
-        rebuilt_for = self.__dict__.setdefault("_peer_rebuild_descriptors", {})
-        recover = getattr(self, "_recover_agent", None)
-        if (
-            recover is not None
-            and failures[name] >= _PEER_DISCONNECT_ATTEMPTS_BEFORE_RECOVERY
-            and rebuilt_for.get(name) != descriptor
-            and self._fence_agent_unless_receiving()
-        ):
-            logger.error(
-                f"NIXL peer {name} disconnected {failures[name]} times; rebuilding the local agent"
-            )
-            rebuilt_for[name] = descriptor
-            failures.clear()
-            getattr(self, "_peer_load_failures", {}).clear()
-            return
-        retry_at = (
-            0.0
-            if failures[name] == 1 and rebuilt_for.get(name) != descriptor
-            else time.monotonic() + 1.0
+        attempt = failures.get(name, 0) + 1
+        failures[name] = attempt
+        backoff_s = min(
+            _PEER_DISCONNECT_BACKOFF_INITIAL_S * (1 << min(attempt - 1, 16)),
+            _PEER_DISCONNECT_BACKOFF_MAX_S,
         )
-        if failures[name] == 1:
-            logger.warning(f"NIXL peer {name} disconnected; refreshing peer metadata")
-        self._deferred_remote_agents[name] = (descriptor, retry_at)
+        if attempt == 1:
+            logger.warning(
+                f"NIXL peer {name} disconnected; scheduling peer metadata refresh in {backoff_s:.1f}s"
+            )
+        self._deferred_remote_agents[name] = (descriptor, time.monotonic() + backoff_s)
 
     @contextmanager
     def _peer_transfers(
@@ -1494,13 +1477,29 @@ class Sender(SenderBase):
         on_release: Optional[Callable[[], None]] = None,
     ):
         names = {request.remote_name for request in requests}
+        probed: set[str] = set()
         with self._loaded_remote_agents_lock:
+            probing = self.__dict__.setdefault("_peer_probing", set())
+            disconnect_failures = getattr(self, "_peer_disconnect_failures", {})
             for name in names:
+                if name in probing:
+                    raise _TransferNotSubmittedError(
+                        f"NIXL peer {name} is probing after disconnect"
+                    )
                 self._load_deferred_peer_locked(name)
                 if name in self._deferred_remote_agents:
                     raise _TransferNotSubmittedError(
                         f"NIXL peer {name} is awaiting metadata refresh"
                     )
+            for name in names:
+                if disconnect_failures.get(name, 0) > 0:
+                    if self._peer_transfer_counts.get(name, 0) > 0:
+                        raise _TransferNotSubmittedError(
+                            f"NIXL peer {name} is probing after disconnect"
+                        )
+                    probed.add(name)
+            for name in probed:
+                probing.add(name)
             for name in names:
                 self._peer_transfer_counts[name] = self._peer_transfer_counts.get(name, 0) + 1
         try:
@@ -1513,6 +1512,9 @@ class Sender(SenderBase):
                     if self._peer_transfer_counts[name] == 0:
                         del self._peer_transfer_counts[name]
                         drained.append(name)
+                probing = getattr(self, "_peer_probing", None)
+                if probing is not None:
+                    probing.difference_update(probed)
                 if on_release is not None:
                     on_release()
                 for name in drained:
@@ -2861,9 +2863,6 @@ class Sender(SenderBase):
                         # Earlier failures describe a descriptor the peer replaced.
                         getattr(self, "_peer_load_failures", {}).pop(agent_name, None)
                         getattr(self, "_peer_disconnect_failures", {}).pop(agent_name, None)
-                        rebuilt = getattr(self, "_peer_rebuild_descriptors", {})
-                        if rebuilt.get(agent_name) != descriptor:
-                            rebuilt.pop(agent_name, None)
                     self._load_deferred_peer_locked(agent_name)
         logger.debug(
             f"Completed handling REGISTER_RANK_INFO for instance='{ri.instance_name}', rank={ri.instance_rank}"
@@ -6686,9 +6685,7 @@ class TransferWorker:
                                 sender._remote_agent_descriptors[name] = descriptor
                                 sender._deferred_remote_agents.pop(name, None)
                                 sender._loaded_remote_agents.add(name)
-                                rebuilt = getattr(sender, "_peer_rebuild_descriptors", {})
-                                if rebuilt.get(name) != descriptor:
-                                    rebuilt.pop(name, None)
+                                getattr(sender, "_peer_rebuild_descriptors", {}).pop(name, None)
                         descriptor = bytes(agent.get_local_agent_desc())
                         check_deadline()
                     except Exception:

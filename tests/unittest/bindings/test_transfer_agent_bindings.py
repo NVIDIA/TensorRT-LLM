@@ -765,6 +765,68 @@ class TestNixlFunctionalTransfer:
         agent_a.deregister_memory(src_descs)
         agent_b.deregister_memory(dst_descs)
 
+    def test_nixl_write_succeeds_after_invalidate_and_reload_same_descriptor(self):
+        """Test that invalidating and reloading the same peer descriptor restores WRITE."""
+        device = torch.device("cuda:0")
+
+        src_tensor = torch.arange(1024, dtype=torch.float32, device=device)
+        dst_tensor = torch.zeros(1024, dtype=torch.float32, device=device)
+
+        config_a = tab.BaseAgentConfig(
+            name="agent_a_reload", use_prog_thread=True, use_listen_thread=False
+        )
+        config_b = tab.BaseAgentConfig(
+            name="agent_b_reload", use_prog_thread=True, use_listen_thread=False
+        )
+
+        agent_a = tab.NixlTransferAgent(config_a)
+        agent_b = tab.NixlTransferAgent(config_b)
+
+        src_descs = _create_memory_descs_from_tensor(src_tensor, tab.MemoryType.VRAM)
+        dst_descs = _create_memory_descs_from_tensor(dst_tensor, tab.MemoryType.VRAM)
+        try:
+            agent_a.register_memory(src_descs)
+            agent_b.register_memory(dst_descs)
+
+            peer_desc = tab.AgentDesc.deserialize(agent_b.get_local_agent_desc().serialize())
+            agent_a.load_remote_agent("agent_b_reload", peer_desc)
+
+            req1 = tab.TransferRequest(
+                tab.TransferOp.WRITE,
+                _create_memory_descs_from_tensor(src_tensor, tab.MemoryType.VRAM),
+                _create_memory_descs_from_tensor(dst_tensor, tab.MemoryType.VRAM),
+                "agent_b_reload",
+            )
+            status1 = agent_a.submit_transfer_requests(req1)
+            assert status1.wait(timeout_ms=5000) == tab.TransferState.SUCCESS
+            assert status1.release()
+            torch.cuda.synchronize()
+            assert torch.equal(src_tensor, dst_tensor)
+
+            agent_a.invalidate_remote_agent("agent_b_reload")
+            agent_a.load_remote_agent("agent_b_reload", peer_desc)
+
+            src_tensor.add_(100.0)
+            dst_tensor.zero_()
+            torch.cuda.synchronize()
+
+            req2 = tab.TransferRequest(
+                tab.TransferOp.WRITE,
+                _create_memory_descs_from_tensor(src_tensor, tab.MemoryType.VRAM),
+                _create_memory_descs_from_tensor(dst_tensor, tab.MemoryType.VRAM),
+                "agent_b_reload",
+            )
+            status2 = agent_a.submit_transfer_requests(req2)
+            assert status2.wait(timeout_ms=5000) == tab.TransferState.SUCCESS
+            assert status2.release()
+            torch.cuda.synchronize()
+            assert torch.equal(src_tensor, dst_tensor)
+        finally:
+            agent_a.deregister_memory(src_descs)
+            agent_b.deregister_memory(dst_descs)
+            agent_a.shutdown()
+            agent_b.shutdown()
+
 
 @pytest.mark.skipif(
     not (HAS_TORCH and HAS_CUDA),
