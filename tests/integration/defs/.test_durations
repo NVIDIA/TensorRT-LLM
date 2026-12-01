@@ -1174,7 +1174,6 @@
    "test_fmha.py::test_fmha": 2603.8777826086957,
    "test_kimi_k3_specdec.py::test_kimi_k3_disagg_parity_selftest": 0.4066511490866234,
    "test_kimi_k3_specdec.py::test_kimi_k3_sa_specdec_logits_parity": 263.5002962962963,
-   "test_unittests.py::test_csa2_tensor_parallel": 61.57578991596639,
    "thirdparty/test_cmake_third_party.py::test_cmake_listfiles": 1.5084176029962546,
    "thirdparty/test_git_modules.py::test_gitmodules": 1.3784841121495326,
    "unittest/_torch/attention": 254.2390857863751,
