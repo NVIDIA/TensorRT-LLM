@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """
 Symmetric Memory AllReduce
 
@@ -134,6 +134,10 @@ class SymmetricMemoryAllReduce(nn.Module):
                 device=device,
                 dtype=self.dtype,
             )
+            from tensorrt_llm._torch.memory.monitor import providers
+
+            providers.register_component(providers.SymmMemProvider, self.buffer)
+
             # Pass group name string
             group_name_str = str(self.group.group_name)
             handle = torch_symm_mem.rendezvous(self.buffer, group_name_str)

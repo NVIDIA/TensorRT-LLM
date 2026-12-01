@@ -87,6 +87,7 @@ class PagePool:
     """
 
     __slots__ = (
+        "__weakref__",
         "_device_id",
         "_granularity",
         "_page_size",
@@ -182,6 +183,10 @@ class PagePool:
                 f"[PagePool] Allocated {num_pages} pages ({self._page_size} B each) "
                 f"for slot {slot_idx} ({self._slot_sizes[slot_idx]} bytes)"
             )
+
+        from tensorrt_llm._torch.memory.monitor import providers
+
+        providers.register_component(providers.DwdpPagePoolProvider, self)
 
     @classmethod
     def create(
@@ -393,6 +398,9 @@ class PagePool:
                 f"[PagePool] {self._num_release_failures} page handle(s) failed to "
                 "release; that memory may still be resident"
             )
+        from tensorrt_llm._torch.memory.monitor import providers
+
+        providers.unregister_providers_of(self)
         logger.debug("[PagePool] Released all page handles")
 
     def __del__(self):

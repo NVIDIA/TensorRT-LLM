@@ -43,41 +43,42 @@ def _monitor_on(monkeypatch):
     tagging.clear_claims()
 
 
-class _SymmInstance:
-    def __init__(self, nbytes):
-        self.buffer = torch.empty(nbytes, dtype=torch.uint8)
-
-
-class _AllReduce(torch.nn.Module):
-    def __init__(self, inst):
-        super().__init__()
-        self.symm_mem_allreduce = inst
-
-
 @pytest.mark.cpu_only
-def test_symm_mem_walks_the_claimed_model_and_counts_shared_buffers_once():
-    assert SymmMemProvider().available() is False, "no claimed model, nothing to walk"
+def test_symm_mem_counts_registered_shared_buffers_once(monkeypatch):
+    from types import SimpleNamespace
 
-    # Claims are weak: keep the model alive, or the provider would find no
-    # claimed model rather than one without symmetric memory.
-    unused = torch.nn.Sequential(_AllReduce(None))
-    tagging.claim_module_memory(unused, "WEIGHTS")
-    assert SymmMemProvider().available(), "the claimed model is walked"
-    assert SymmMemProvider().collect() == [], "symmetric memory not in use"
-    del unused
-    tagging.clear_claims()
+    from tensorrt_llm._torch.distributed import symm_mem_allreduce as symm
+    from tensorrt_llm._torch.memory.monitor import providers
 
-    shared = _SymmInstance(8 * MB)
-    model = torch.nn.Sequential(
-        _AllReduce(shared), _AllReduce(shared), _AllReduce(_SymmInstance(2 * MB))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (10, 0))
+    monkeypatch.setattr(symm.torch_symm_mem, "enable_symm_mem_for_group", lambda group: None)
+    monkeypatch.setattr(
+        symm.torch_symm_mem, "rendezvous", lambda *args: SimpleNamespace(multicast_ptr=1)
     )
-    tagging.claim_module_memory(model, "WEIGHTS")
-    entries = SymmMemProvider().collect()
-    assert len(entries) == 1
-    assert entries[0].size_bytes == 10 * MB
-    assert entries[0].category is Category.COMM_SYMM_MEM
-    # The allocator rounds up; the request is a lower bound.
-    assert entries[0].basis is Basis.REQUESTED
+    buffers = [torch.empty(8 * MB, dtype=torch.uint8), torch.empty(2 * MB, dtype=torch.uint8)]
+    allocations = [buffers[0], buffers[0].view(-1), buffers[1]]
+    monkeypatch.setattr(symm.torch_symm_mem, "empty", lambda *args, **kwargs: allocations.pop(0))
+    token = providers.begin_executor()
+    modules = [
+        symm.SymmetricMemoryAllReduce(
+            SimpleNamespace(tp_size=6, tp_rank=0), group=SimpleNamespace(group_name="test")
+        )
+        for _ in range(3)
+    ]
+    provider = next(p for p in default_providers() if isinstance(p, SymmMemProvider))
+    (entry,) = provider.collect()
+    assert entry.size_bytes == 10 * MB and entry.basis is Basis.REQUESTED
+    assert entry.category is Category.COMM_SYMM_MEM
+    other = providers.begin_executor()
+    ignored = torch.empty(MB, dtype=torch.uint8)
+    providers.register_component(SymmMemProvider, ignored)
+    assert provider.collect()[0].size_bytes == 10 * MB
+    providers.end_executor(other)
+    del modules, buffers
+    assert provider.collect() == []
+    providers.end_executor(token)
+    assert all(not isinstance(p, SymmMemProvider) for p in default_providers())
 
 
 def _workspace(nbytes):
@@ -89,7 +90,7 @@ def test_mcast_allreduce_counts_active_and_retired_workspaces(monkeypatch):
     from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
 
     kinds = {type(p) for p in default_providers()}
-    assert {SymmMemProvider, McastAllReduceProvider, IpcMemoryProvider} <= kinds
+    assert {McastAllReduceProvider, IpcMemoryProvider} <= kinds
 
     def workspaces(active, retired):
         monkeypatch.setattr(MNNVLAllReduce, "allreduce_mnnvl_workspaces", active)

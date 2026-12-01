@@ -23,20 +23,19 @@ total.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import Protocol
 
-from tensorrt_llm._torch.modules.dwdp.page_pool import unreleased_page_bytes
+from tensorrt_llm._torch.modules.dwdp.page_pool import PagePool, unreleased_page_bytes
 from tensorrt_llm.bindings import MemoryCounters
 
 from ..schema import Basis, Category, Entry, Placement, Source
-
-if TYPE_CHECKING:
-    from tensorrt_llm._torch.modules.dwdp.page_pool import PagePool
-    from tensorrt_llm._torch.pyexecutor.dwdp import DwdpManager
+from .components import ComponentProvider
 
 __all__ = [
     "DeepEpProvider",
-    "DwdpLocalWeightsProvider",
+    "DwdpDenseWeightsProvider",
+    "DwdpExpertWeightsProvider",
+    "DwdpUnreleasedPagesProvider",
     "DwdpPagePoolProvider",
     "MemoryCountersProvider",
 ]
@@ -93,60 +92,39 @@ class DeepEpProvider:
         ]
 
 
-def _dwdp_manager() -> DwdpManager | None:
-    """The process's DWDP manager, or None without DWDP."""
-    # Imported on use: the executor package imports this one.
-    from tensorrt_llm._torch.pyexecutor.dwdp import get_global_dwdp_manager
-
-    return get_global_dwdp_manager()
-
-
-class DwdpPagePoolProvider:
-    """DWDP page pool.
-
-    Reads ``held_pages``, the handles the pool owns now, not ``num_pages``,
-    which keeps its value after ``release()`` has handed every page back.
-
-    Page handles whose release raised may still be mapped after their pool
-    is gone. Their bytes are listed separately for diagnosis and not summed:
-    whether the GPU still backs them is unknown, and if it does they are
-    already inside the process's NVML figure.
-    """
+class DwdpPagePoolProvider(ComponentProvider[PagePool]):
+    """Physical backing of the live handles, including partially released pools."""
 
     name = "dwdp_page_pool"
     category = Category.DWDP_PAGES
 
-    @staticmethod
-    def _pool() -> PagePool | None:
-        manager = _dwdp_manager()
-        weight_manager = manager.weight_manager if manager is not None else None
-        if weight_manager is None:
-            return None
-        return weight_manager.weight_buffer.page_pool
+    def collect(self) -> list[Entry]:
+        return [
+            Entry(
+                category=Category.DWDP_PAGES,
+                size_bytes=sum(pool.held_pages(slot) for slot in range(pool.num_slots))
+                * pool.page_size,
+                source=Source.COMPONENT,
+                placement=Placement.NON_TORCH,
+                basis=Basis.PHYSICAL_BACKING,
+                owner="dwdp.PagePool",
+            )
+            for pool in self.members()
+        ]
 
-    @staticmethod
-    def _unreleased() -> int:
-        return unreleased_page_bytes()
+
+class DwdpUnreleasedPagesProvider:
+    """Failed releases remain diagnostic even after the owning pool is destroyed."""
+
+    name = "dwdp_unreleased_pages"
+    category = Category.DWDP_PAGES
 
     def available(self) -> bool:
-        return self._pool() is not None or self._unreleased() > 0
+        return unreleased_page_bytes() > 0
 
     def collect(self) -> list[Entry]:
         entries = []
-        pool = self._pool()
-        if pool is not None:
-            held = sum(pool.held_pages(slot) for slot in range(pool.num_slots))
-            entries.append(
-                Entry(
-                    category=Category.DWDP_PAGES,
-                    size_bytes=held * pool.page_size,
-                    source=Source.COMPONENT,
-                    placement=Placement.NON_TORCH,
-                    basis=Basis.PHYSICAL_BACKING,
-                    owner="dwdp.PagePool",
-                )
-            )
-        unreleased = self._unreleased()
+        unreleased = unreleased_page_bytes()
         if unreleased:
             entries.append(
                 Entry(
@@ -163,35 +141,14 @@ class DwdpPagePoolProvider:
         return entries
 
 
-class DwdpLocalWeightsProvider:
-    """This rank's own DWDP weight shards.
+class _LocalWeights(Protocol):
+    @property
+    def local_bytes_outside_torch(self) -> int: ...
 
-    DWDP moves each rank's expert chunks and dense shards out of PyTorch into
-    fabric handles it creates itself, which peers then import. Only the
-    local handles are counted: an imported handle is a peer's memory.
-    """
 
-    name = "dwdp_local_weights"
+class _DwdpWeightsProvider(ComponentProvider[_LocalWeights]):
     category = Category.WEIGHTS
-
-    @staticmethod
-    def _sources() -> list[tuple[str, int]]:
-        parts = []
-        manager = _dwdp_manager()
-        weight_manager = manager.weight_manager if manager is not None else None
-        if weight_manager is not None:
-            parts.append(("DWDP expert shards", weight_manager.local_bytes_outside_torch))
-        # Imported on use, like the DWDP manager above.
-        from tensorrt_llm._torch.modules.dwdp.dense.manager import get_global_dense_dwdp_manager
-
-        dense_manager = get_global_dense_dwdp_manager()
-        dense = dense_manager.dense if dense_manager is not None else None
-        if dense is not None:
-            parts.append(("DWDP dense shards", dense.local_bytes_outside_torch))
-        return parts
-
-    def available(self) -> bool:
-        return any(size for _, size in self._sources())
+    owner: str
 
     def collect(self) -> list[Entry]:
         return [
@@ -201,12 +158,22 @@ class DwdpLocalWeightsProvider:
                 source=Source.COMPONENT,
                 placement=Placement.NON_TORCH,
                 basis=Basis.PHYSICAL_BACKING,
-                owner=owner,
+                owner=self.owner,
                 note="this rank's shards, in local fabric handles",
             )
-            for owner, size in self._sources()
-            if size
+            for component in self.members()
+            if (size := component.local_bytes_outside_torch)
         ]
+
+
+class DwdpExpertWeightsProvider(_DwdpWeightsProvider):
+    name = "dwdp_expert_weights"
+    owner = "DWDP expert shards"
+
+
+class DwdpDenseWeightsProvider(_DwdpWeightsProvider):
+    name = "dwdp_dense_weights"
+    owner = "DWDP dense shards"
 
 
 class MemoryCountersProvider:

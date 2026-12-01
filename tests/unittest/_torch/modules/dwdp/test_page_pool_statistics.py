@@ -125,24 +125,19 @@ def test_slot_count_survives_release():
 
 
 def test_monitor_reports_held_pages_and_lists_failed_releases_apart(monkeypatch, pool, unreleased):
-    from tensorrt_llm._torch.memory.monitor.providers.misc import DwdpPagePoolProvider
+    from tensorrt_llm._torch.memory.monitor import providers
+    from tensorrt_llm._torch.memory.monitor.providers.misc import DwdpUnreleasedPagesProvider
     from tensorrt_llm._torch.memory.monitor.schema import Basis
 
-    provider = DwdpPagePoolProvider()
-    monkeypatch.setattr(provider, "_pool", lambda: pool)
-
+    provider = next(
+        p for p in providers.default_providers() if isinstance(p, providers.DwdpPagePoolProvider)
+    )
     (entry,) = provider.collect()
     assert entry.basis is Basis.PHYSICAL_BACKING and entry.size_bytes > 0
 
     _fail_every(monkeypatch, 1)
     pool.release()
-    held, failed = provider.collect()
-    assert held.size_bytes == 0, "released pages are no longer held"
-    # Whether the GPU still backs these is unknown, so they are listed, not summed.
+    assert provider.collect() == []
+    (failed,) = DwdpUnreleasedPagesProvider().collect()
     assert failed.size_bytes == unreleased() > 0
     assert failed.counts_toward_total is False
-
-    # The pool is dropped after release in production; the failed bytes stay visible.
-    monkeypatch.setattr(provider, "_pool", lambda: None)
-    assert provider.available()
-    assert [e.size_bytes for e in provider.collect()] == [unreleased()]

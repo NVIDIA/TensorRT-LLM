@@ -118,6 +118,7 @@ class DWDPWeightManager:
     """
 
     __slots__ = (
+        "__weakref__",
         "_weight_buffer",
         "_peer_views",
         "_peer_ranges",
@@ -308,6 +309,10 @@ class DWDPWeightManager:
             f"tma={self._use_tma}, "
             f"batched={self._use_batched_prefetch}"
         )
+
+        from tensorrt_llm._torch.memory.monitor import providers
+
+        providers.register_component(providers.DwdpExpertWeightsProvider, self)
 
     @property
     def weight_buffer(self) -> WeightBuffer:
@@ -755,6 +760,9 @@ class DWDPWeightManager:
             self._batched_copy_plans.clear()
             # Gather plans hold raw pointers into the VA just unmapped.
             self._gather_plans.clear()
+            from tensorrt_llm._torch.memory.monitor import providers
+
+            providers.unregister_providers_of(self)
             self._released = True
 
     def __del__(self) -> None:

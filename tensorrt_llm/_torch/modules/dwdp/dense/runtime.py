@@ -250,6 +250,10 @@ class DenseDWDP:
             f"next-pass prefetch {'on' if self._prefetch_next_pass else 'off'}"
         )
 
+        from tensorrt_llm._torch.memory.monitor import providers
+
+        providers.register_component(providers.DwdpDenseWeightsProvider, self)
+
     # ------------------------------------------------------------------
     # Introspection
     # ------------------------------------------------------------------
@@ -676,6 +680,9 @@ class DenseDWDP:
                 store.release()
             except Exception as exc:  # every teardown step runs; the first failure is raised below
                 failures.append(("release the row store", exc))
+        from tensorrt_llm._torch.memory.monitor import providers
+
+        providers.unregister_providers_of(self)
         if failures:
             for step, exc in failures[1:]:
                 logger.error(f"{LOG_PREFIX} release: {step} also failed: {exc!r}")

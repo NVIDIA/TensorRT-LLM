@@ -34,38 +34,23 @@ import torch
 
 from tensorrt_llm._ipc_utils import IpcMemory
 
-from ..claims import claimed_modules
 from ..schema import Basis, Category, Entry, Placement, Source
+from .components import ComponentProvider
 from .native import optional_trtllm_op
 
 __all__ = ["IpcMemoryProvider", "McastAllReduceProvider", "NcclWindowProvider", "SymmMemProvider"]
 
 
-class SymmMemProvider:
-    """``SymmetricMemoryAllReduce`` buffers, found by walking the model.
-
-    Each instance belongs to an ``AllReduce`` submodule and there is no
-    registry, so this reuses the model the weights were claimed from. torch
-    symmetric memory bypasses the caching allocator, so these buffers are in
-    device usage but not in ``memory_reserved()``.
-    """
+class SymmMemProvider(ComponentProvider[torch.Tensor]):
+    """Requested bytes of live symmetric all-reduce buffers, deduplicated by address."""
 
     name = "comm.symm_mem"
     category = Category.COMM_SYMM_MEM
 
-    def available(self) -> bool:
-        return bool(claimed_modules())
-
     def collect(self) -> list[Entry]:
-        buffers: dict[int, int] = {}
-        for model in claimed_modules():
-            for module in model.modules():
-                inst = getattr(module, "symm_mem_allreduce", None)
-                buffer = getattr(inst, "buffer", None) if inst is not None else None
-                if buffer is None:
-                    continue
-                # Deduplicated by address: modules may share an instance.
-                buffers[buffer.data_ptr()] = buffer.numel() * buffer.element_size()
+        buffers = {
+            buffer.data_ptr(): buffer.numel() * buffer.element_size() for buffer in self.members()
+        }
         if not buffers:
             return []
         return [

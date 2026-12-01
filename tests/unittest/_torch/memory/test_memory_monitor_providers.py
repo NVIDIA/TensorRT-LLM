@@ -188,36 +188,37 @@ def test_dwdp_page_pool_reads_held_pages_and_lists_failed_releases_apart(monkeyp
     monkeypatch.setattr(page_pool, "_unreleased_bytes", 0)
     pool = _DwdpPool()
     provider = DwdpPagePoolProvider()
-    monkeypatch.setattr(provider, "_pool", lambda: pool)
+    provider.add(pool)
     (entry,) = provider.collect()
     # 8 configured pages * 16 MiB = 128 MiB would be invented out of nothing.
     assert entry.size_bytes == 0
     assert entry.basis is Basis.PHYSICAL_BACKING
 
     monkeypatch.setattr(page_pool, "_unreleased_bytes", 3 * MB)
-    held, failed = provider.collect()
+    from tensorrt_llm._torch.memory.monitor.providers.misc import DwdpUnreleasedPagesProvider
+
+    (failed,) = DwdpUnreleasedPagesProvider().collect()
     assert failed.size_bytes == 3 * MB and failed.counts_toward_total is False, (
         "pages that failed to release may or may not be resident, so they are not summed"
     )
 
 
-def test_dwdp_local_weight_shards_are_weights(monkeypatch):
+def test_dwdp_local_weight_shards_are_weights():
     """Each rank's own DWDP shards live in fabric handles outside PyTorch."""
-    from tensorrt_llm._torch.memory.monitor.providers import misc
-    from tensorrt_llm._torch.modules.dwdp.dense import manager as dense_manager
+    from tensorrt_llm._torch.memory.monitor import providers
 
-    provider = misc.DwdpLocalWeightsProvider()
-    monkeypatch.setattr(misc, "_dwdp_manager", lambda: None)
-    monkeypatch.setattr(dense_manager, "get_global_dense_dwdp_manager", lambda: None)
-    assert not provider.available() and provider.collect() == [], "no DWDP, no row"
+    class Shards:
+        def __init__(self, size):
+            self.local_bytes_outside_torch = size
 
-    experts = types.SimpleNamespace(
-        weight_manager=types.SimpleNamespace(local_bytes_outside_torch=96 * MB)
-    )
-    dense = types.SimpleNamespace(dense=types.SimpleNamespace(local_bytes_outside_torch=32 * MB))
-    monkeypatch.setattr(misc, "_dwdp_manager", lambda: experts)
-    monkeypatch.setattr(dense_manager, "get_global_dense_dwdp_manager", lambda: dense)
-    entries = {e.owner: e for e in provider.collect()}
+    expert, dense = Shards(96 * MB), Shards(32 * MB)
+    providers.register_component(providers.DwdpExpertWeightsProvider, expert)
+    providers.register_component(providers.DwdpDenseWeightsProvider, dense)
+    kinds = (providers.DwdpExpertWeightsProvider, providers.DwdpDenseWeightsProvider)
+    sources = [p for p in providers.default_providers() if isinstance(p, kinds)]
+    entries = {e.owner: e for e in providers.collect_all(sources)}
+    providers.unregister_providers_of(expert)
+    assert [e.owner for e in providers.collect_all(sources)] == ["DWDP dense shards"]
     assert entries["DWDP expert shards"].size_bytes == 96 * MB
     assert entries["DWDP dense shards"].size_bytes == 32 * MB
     for entry in entries.values():

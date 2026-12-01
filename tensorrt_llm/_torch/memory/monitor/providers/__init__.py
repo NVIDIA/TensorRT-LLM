@@ -30,17 +30,21 @@ it is diagnosing is worse than a missing line.
 
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
+from threading import RLock
+from typing import Protocol, TypeVar, runtime_checkable
 
 from tensorrt_llm.logger import logger
 
 from .. import pools
 from ..schema import GROUP_OF, Basis, Category, Entry, Placement, Source
 from .comm import IpcMemoryProvider, McastAllReduceProvider, NcclWindowProvider, SymmMemProvider
+from .components import ComponentProvider
 from .misc import (
     DeepEpProvider,
-    DwdpLocalWeightsProvider,
+    DwdpDenseWeightsProvider,
+    DwdpExpertWeightsProvider,
     DwdpPagePoolProvider,
+    DwdpUnreleasedPagesProvider,
     MemoryCountersProvider,
 )
 from .mnnvl import MnnvlProvider
@@ -48,7 +52,8 @@ from .native import NativeMemoryProvider
 
 __all__ = [
     "DeepEpProvider",
-    "DwdpLocalWeightsProvider",
+    "DwdpExpertWeightsProvider",
+    "DwdpDenseWeightsProvider",
     "DwdpPagePoolProvider",
     "ExecutorToken",
     "IpcMemoryProvider",
@@ -68,6 +73,7 @@ __all__ = [
     "end_executor",
     "executor_monitored",
     "monitor_held",
+    "register_component",
     "register_provider",
     "unmonitored_executor_current",
     "unregister_providers_of",
@@ -82,6 +88,31 @@ class MonitorProvider(Protocol):
     def available(self) -> bool: ...
 
     def collect(self) -> list[Entry]: ...
+
+
+@runtime_checkable
+class _OwnedProvider(Protocol):
+    def describes(self, component: object) -> bool: ...
+
+
+_ComponentT = TypeVar("_ComponentT")
+_registry_lock = RLock()
+
+
+def register_component(
+    provider_type: type[ComponentProvider[_ComponentT]], component: _ComponentT
+) -> None:
+    """Register an instance with its executor's provider, without extending its lifetime."""
+    with _registry_lock:
+        if unmonitored_executor_current():
+            return
+        for owner, provider in _registered:
+            if owner is _current_executor and isinstance(provider, provider_type):
+                provider.add(component)
+                return
+        group = provider_type()
+        group.add(component)
+        register_provider(group)
 
 
 @runtime_checkable
@@ -198,7 +229,8 @@ def end_executor(token: ExecutorToken) -> None:
         return
     triggers.release_oom_reporter(owner=token)
     tagging.forget_startup_of(token)
-    _registered[:] = [(owner, p) for owner, p in _registered if owner is not token]
+    with _registry_lock:
+        _registered[:] = [(owner, p) for owner, p in _registered if owner is not token]
     _monitored = None
     pools.forget_released_tags()
 
@@ -214,30 +246,36 @@ def register_provider(provider: MonitorProvider) -> None:
     if unmonitored_executor_current():
         return
     owner = _current_executor
-    _registered[:] = [
-        (o, p) for o, p in _registered if not (o is owner and p.name == provider.name)
-    ]
-    _registered.append((owner, provider))
+    with _registry_lock:
+        _registered[:] = [
+            (o, p) for o, p in _registered if not (o is owner and p.name == provider.name)
+        ]
+        _registered.append((owner, provider))
 
 
 def unregister_providers_of(component: object) -> None:
     """Drop every provider that reads ``component``, at its release.
 
     For a component released while its executor lives on, such as the KV
-    cache the sizing pass builds and tears down. A provider says what it
-    reads through ``describes(component)``; one without it is kept.
+    cache the sizing pass builds and tears down. Grouped providers forget
+    that member. A single-owner provider is removed when it describes it.
     """
-    _registered[:] = [
-        (o, p)
-        for o, p in _registered
-        if not (callable(getattr(p, "describes", None)) and p.describes(component))
-    ]
+    with _registry_lock:
+        for _, provider in _registered:
+            if isinstance(provider, ComponentProvider):
+                provider.discard(component)
+        _registered[:] = [
+            (o, p)
+            for o, p in _registered
+            if not (isinstance(p, _OwnedProvider) and p.describes(component))
+        ]
 
 
 def clear_registered_providers() -> None:
     """Drop every registration and executor token, of every executor."""
     global _current_executor, _monitored
-    _registered.clear()
+    with _registry_lock:
+        _registered.clear()
     _current_executor = None
     _monitored = None
 
@@ -251,13 +289,11 @@ def default_providers() -> list[MonitorProvider]:
     return [
         MnnvlProvider(),
         McastAllReduceProvider(),
-        SymmMemProvider(),
         IpcMemoryProvider(),
         NcclWindowProvider(),
         NativeMemoryProvider(),
         DeepEpProvider(),
-        DwdpPagePoolProvider(),
-        DwdpLocalWeightsProvider(),
+        DwdpUnreleasedPagesProvider(),
         MemoryCountersProvider(),
         *(p for _, p in _registered),
     ]
