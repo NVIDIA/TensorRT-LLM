@@ -244,11 +244,11 @@ def BUILD_CONFIGS = [
 ]
 
 // TODO: Move common variables to an unified location
-BUILD_CORES_REQUEST = "8"
-BUILD_CORES_LIMIT = "8"
-BUILD_MEMORY_REQUEST = "48Gi"
-BUILD_MEMORY_LIMIT = "96Gi"
-BUILD_JOBS = "4"
+// TODO revert increases before merging
+BUILD_CORES_REQUEST = env.targetArch == AARCH64_TRIPLE ? "16" : "8"
+BUILD_CORES_LIMIT = env.targetArch == AARCH64_TRIPLE ? "16" : "8"
+BUILD_MEMORY_REQUEST = env.targetArch == AARCH64_TRIPLE ? "192Gi" : "48Gi"
+BUILD_JOBS = env.targetArch == AARCH64_TRIPLE ? "16" : "4"
 
 SLURM_CORES_REQUEST = "1"
 SLURM_CORES_LIMIT = "1"
@@ -4591,7 +4591,7 @@ def createKubernetesPodConfig(image, type, arch = "amd64", gpuCount = 1, modelEx
                         ephemeral-storage: 200Gi
                       limits:
                         cpu: ${BUILD_CORES_LIMIT}
-                        memory: ${BUILD_MEMORY_LIMIT}
+                        memory: ${BUILD_MEMORY_REQUEST}
                         ephemeral-storage: 200Gi
                     imagePullPolicy: Always"""
         nodeLabelPrefix = "cpu"

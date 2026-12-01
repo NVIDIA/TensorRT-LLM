@@ -170,13 +170,13 @@ def BUILD_CONFIGS = [
     (WHEEL_EXTRA_ARGS) : "--extra-cmake-vars WARNING_IS_ERROR=ON --extra-cmake-vars NIXL_ROOT=/opt/nvidia/nvda_nixl --extra-cmake-vars MOONCAKE_ROOT=/usr/local/Mooncake --extra-cmake-vars ENABLE_BOLT_COMPATIBLE=ON",
     (TARNAME) : "TensorRT-LLM-GH200.tar.gz",
     (WHEEL_ARCHS): "90;100;103;107;120;121",
-    (BUILD_JOBS_FOR_CONFIG): "8", // TODO: Remove after fix the build OOM issue on SBSA
+    (BUILD_JOBS_FOR_CONFIG): "16",
   ],
   (CONFIG_LINUX_AARCH64_LLVM) : [
     (WHEEL_EXTRA_ARGS) : "--extra-cmake-vars WARNING_IS_ERROR=ON --extra-cmake-vars ENABLE_BOLT_COMPATIBLE=ON -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CUDA_HOST_COMPILER=clang -DCMAKE_LINKER_TYPE=LLD",
     (TARNAME) : "llvm-TensorRT-LLM-GH200.tar.gz",
     (WHEEL_ARCHS): "90;100;103;107;120;121",
-    (BUILD_JOBS_FOR_CONFIG): "8", // TODO: Remove after fix the build OOM issue on SBSA
+    (BUILD_JOBS_FOR_CONFIG): "16",
   ],
 ]
 
@@ -223,11 +223,11 @@ def globalVars = [
 ]
 
 // TODO: Move common variables to an unified location
-BUILD_CORES_REQUEST = "8"
-BUILD_CORES_LIMIT = "8"
-BUILD_MEMORY_REQUEST = "48Gi"
-BUILD_MEMORY_LIMIT = "96Gi"
-BUILD_JOBS = "8"
+// TODO revert increases before merging
+BUILD_CORES_REQUEST = env.targetArch == AARCH64_TRIPLE ? "16" : "8"
+BUILD_CORES_LIMIT = env.targetArch == AARCH64_TRIPLE ? "16" : "8"
+BUILD_MEMORY_REQUEST = env.targetArch == AARCH64_TRIPLE ? "192Gi" : "48Gi"
+BUILD_JOBS = env.targetArch == AARCH64_TRIPLE ? "16" : "4"
 
 // FailureClassifier catalog ids that make a failed wheel build worth retrying.
 // Add an id here to retry on that failure. Each retry halves -j (down to
@@ -278,7 +278,7 @@ def createKubernetesPodConfig(image, type, arch = "amd64", stageName = null)
                         ephemeral-storage: 200Gi
                       limits:
                         cpu: ${BUILD_CORES_LIMIT}
-                        memory: ${BUILD_MEMORY_LIMIT}
+                        memory: ${BUILD_MEMORY_REQUEST}
                         ephemeral-storage: 200Gi
                     imagePullPolicy: Always"""
         nodeLabelPrefix = "cpu"
