@@ -123,13 +123,13 @@ def attach_lender(manager: "KVCacheManagerV2", *, scope: bytes, staging: Staging
         - A caller serving requests the input processor may treat differently keeps them apart with
           per-item ``multi_modal_uuids``, which names and the multimodal encoder cache both cover,
           since a name trusts the multimodal digests the input pipeline computes, as the manager's
-          own prefix reuse does. A digest covers an item's bytes, not how the input processor treats
-          them, so blocks with different KV bytes can share a name: a NumPy array and a
-          ``torch.Tensor`` with the same dtype, shape and bytes share a digest though some input
-          processors rescale only one, and a request's ``mm_processor_kwargs`` reach the processor
-          but not the digest. A ``cache_salt`` covers names but not that cache, which some models
-          keep by default and which keys an item's embedding by its digest and
-          ``mm_processor_kwargs``: salted requests can still share an embedding, so a ``cache_salt``
+          own prefix reuse does. Video digests cover the item's source timing, frame indices,
+          and processing options. A NumPy array and a tensor with the same dtype, shape and bytes
+          can share a digest though some processors rescale only one. A companion clip can also
+          affect the processor's rescaling decision. Image processing options affect the encoder
+          cache but not the image digest. A ``cache_salt`` covers names but not that cache,
+          which some models keep by default and which keys an item's embedding by its digest
+          and ``mm_processor_kwargs``: salted requests can still share an embedding, so a ``cache_salt``
           alone keeps them apart only with that cache off
           (``multimodal_config.encoder_cache_max_bytes=0``).
         - Under ``SaveHiddenStatesDecodingConfig`` a fetch restores only this manager's KV blocks,

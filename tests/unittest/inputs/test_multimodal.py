@@ -1011,6 +1011,34 @@ def test_unserializable_mm_processor_kwargs_disable_persistent_cache_keying():
     assert extra["multimodal_data"]["mm_processor_kwargs_hash"] is None
 
 
+def test_ignored_video_metadata_keeps_hashing_enabled() -> None:
+    class Processor(_KwargsHashFakeProcessor):
+        multimodal_hashing_supported = None
+
+        def get_num_tokens_per_video(self, **kwargs: object) -> int:
+            return 2
+
+    processor = Processor()
+    process = create_input_processor_with_hash(processor, encoder_cache_enabled=True)
+    inputs = {
+        "prompt": "unused",
+        "multi_modal_data": {"video": [VideoData(np.zeros((2, 4, 4, 3), np.uint8), {})]},
+        "mm_processor_kwargs": {"video_metadata": {"fps": object()}},
+    }
+    _, first = process(inputs, None)
+    inputs["mm_processor_kwargs"] = {"video_metadata": []}
+    _, second = process(inputs, None)
+    assert processor.multimodal_hashing_supported is True
+    assert first["multimodal_data"]["mm_processor_kwargs_hash"] is None
+    assert second["multimodal_data"]["mm_processor_kwargs_hash"] is None
+    assert (
+        first["multimodal_input"].multimodal_hashes != second["multimodal_input"].multimodal_hashes
+    )
+    inputs["mm_processor_kwargs"] = {}
+    _, valid = process(inputs, None)
+    assert valid["multimodal_data"]["mm_processor_kwargs_hash"] is not None
+
+
 def test_disabled_encoder_cache_skips_mm_processor_kwargs_hash():
     input_processor = create_input_processor_with_hash(_KwargsHashFakeProcessor())
 
