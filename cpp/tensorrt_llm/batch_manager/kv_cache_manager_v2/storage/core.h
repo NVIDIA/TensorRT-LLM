@@ -1749,7 +1749,7 @@ public:
         return CacheTier::HOST_MEM;
     }
 
-    //! The arena is the quota and cannot change size. Its pools count in mUnitBytes, so
+    //! The arena is the quota and cannot change size. Its pools count in the registration unit, so
     //! poolSizeGranularity(HOST_MEM) is the unit.
     [[nodiscard]] size_t roundedNumBytes(CacheTier medium) const override
     {
@@ -1781,7 +1781,6 @@ public:
 
 private:
     size_t mArenaBytes;
-    size_t mUnitBytes;
     HostMem mArena;
     bool mSplitRangeAdded = false;
 };

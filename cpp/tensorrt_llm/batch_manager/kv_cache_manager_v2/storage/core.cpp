@@ -1997,7 +1997,6 @@ ArenaHostCacheLevelStorage::ArenaHostCacheLevelStorage(TypedVec<PoolGroupIndex, 
     size_t arenaBytes, size_t unitBytes, TypedVec<PoolGroupIndex, float> const& ratioList,
     TypedVec<PoolGroupIndex, SlotCount> const& minSlots, HostMemBackingOptions const& options)
     : mArenaBytes(arenaBytes)
-    , mUnitBytes(unitBytes)
     // Committed in full now, in the background like a host pool; never resized.
     , mArena(arenaBytes, arenaBytes, HostMemBackingOptions{unitBytes, options.allowRemoteNumaFallback},
           /*waitForFill=*/false)
