@@ -11406,6 +11406,7 @@ def test_verification_and_acceptance_replay_in_a_cuda_graph() -> None:
             num_contexts=0,
             num_seqs=2,
             num_tokens=6,
+            num_ctx_tokens=0,
             is_cuda_graph=True,
             seq_lens_cuda=torch.tensor([3, 3], dtype=torch.int32, device="cuda"),
             kv_cache_manager=mgr,
