@@ -197,6 +197,7 @@ def native_batch(
         mapping=Mapping(world_size=1, tp_size=1, rank=0),
         dtype=torch_dtype_to_binding(dtype),
     )
+    # pyrefly: ignore [missing-attribute]
     manager.trtllm_gen_extra_tokens_per_block = extra_page_sizes
     try:
         num_seqs = num_contexts + num_generations

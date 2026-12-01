@@ -19,6 +19,8 @@ FA4 (``CombinedFmha``); the whole forward is compared with the VanillaAttention 
 reference, and the KV cache is checked to hold every new token (``run_backend``).
 """
 
+from typing import cast
+
 import pytest
 import torch
 from backend_case import BackendCase, _tolerances, generate_inputs, run_backend
@@ -30,6 +32,7 @@ from tensorrt_llm._torch.attention.backends.fmha.flash_attn4_kernels import (
     fa4_arch_supported,
     fa4_forward,
 )
+from tensorrt_llm._torch.attention.backends.fmha.phased import PhasedFmha
 from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIB_GROUPS, FMHA_LIBS
 
 pytestmark = [
@@ -83,7 +86,7 @@ def spies(monkeypatch):
 
     monkeypatch.setattr(FlashAttn4GenerationFmha, "run_generation", fa4_spy)
     for name in FMHA_LIB_GROUPS["fallback"]:
-        cls = FMHA_LIBS[name]
+        cls = cast(type[PhasedFmha], FMHA_LIBS[name])
         monkeypatch.setattr(cls, "run_context", phase_spy("context", cls.run_context))
         monkeypatch.setattr(cls, "run_generation", phase_spy("generation", cls.run_generation))
     return calls

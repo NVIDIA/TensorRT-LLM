@@ -24,6 +24,7 @@ from fmha_test_utils import FakeAttention, native_batch, native_forward_args
 
 from tensorrt_llm._torch.attention.backends.fmha.fallback import NATIVE_FMHA_LIBS, FallbackFmha
 from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha, FmhaPhase
+from tensorrt_llm._torch.attention.backends.fmha.phased import PhasedFmha
 from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIBS
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
@@ -99,9 +100,12 @@ def test_fallback_admits_separate_qkv_only_for_cross_and_sage(mode: str) -> None
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("is_mla", [False, True], ids=["mha", "mla"])
 def test_native_libraries_serve_the_phases_they_run(is_mla: bool) -> None:
-    served = {
-        name: (FMHA_LIBS[name].serves(is_mla, False), FMHA_LIBS[name].serves(is_mla, True))
+    libs = {
+        name: cast(type[PhasedFmha], FMHA_LIBS[name])
         for name in ("trtllm_gen", "flash_mla", "xqa", "fmha_v2", "mmha", "unfused")
+    }
+    served = {
+        name: (lib.serves(is_mla, False), lib.serves(is_mla, True)) for name, lib in libs.items()
     }
     if is_mla:
         assert served == {

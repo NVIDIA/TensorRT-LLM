@@ -3864,9 +3864,11 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
 
     def _has_fmha_lib(self, fmha_cls: type) -> bool:
         """Whether this layer enables ``fmha_cls``, alone or in the native fallback group."""
+        manager = self._fmha_manager
+        assert manager is not None
         return any(
             isinstance(fmha, (fmha_cls, FallbackFmha))
-            for fmha in self._fmha_manager.fmha_libs)
+            for fmha in manager.fmha_libs)
 
     def _is_nvfp4_output_kernel_available(
         self,
