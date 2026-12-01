@@ -22,11 +22,12 @@ import time
 import traceback
 import uuid
 import weakref
+from collections.abc import Iterable
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Lock, RLock
-from typing import (TYPE_CHECKING, Any, Dict, Iterable, List, Literal, Optional,
-                    Set, Tuple, Union)
+from typing import (TYPE_CHECKING, Any, Dict, List, Literal, Optional, Set,
+                    Tuple, Union)
 
 import torch
 
@@ -148,7 +149,8 @@ class BaseWorker(GenerationExecutor):
         self.rank = mpi_rank()
         self.global_rank = global_mpi_rank()
         # mapping: client_id -> GenerationResult
-        self._results: Dict[int, GenerationResult] = {}
+        # (None for a prefill-only request that needs no result, see submit)
+        self._results: Dict[int, Optional[GenerationResult]] = {}
         # mapping: client_id from Proxy -> request_id returned from runtime backend
         self._client_id_to_request_id: Dict[int, int] = {}
         self._results_lock = RLock()
@@ -1759,6 +1761,21 @@ class AwaitResponseHelper:
                       rsp_batch=rsp_batch)
 
         for response in packed:
+            # A packed batch has no client_id to shard by: the other ranks pack
+            # only where the leader sends straight to the proxy (worker_main).
+            assert (self.worker.frontend_result_queues is None
+                    and postproc_batches is None)
+            if self.worker._has_background_error():
+                # As for an unpacked response, the queued error answers the
+                # requests; the batch's finals are dropped with it.
+                error = str(self.worker._error_queue.get_nowait())
+                for client_id in response.client_ids:
+                    request_id = self.worker._client_id_to_request_id.get(
+                        client_id)
+                    _send_rsp(self.worker,
+                              ErrorResponse(client_id, error, request_id),
+                              rsp_batch=rsp_batch)
+                continue
             # Already in the proxy's form: see pack_final_responses.
             rsp_batch.append(response)
             for client_id in response.client_ids:
@@ -1780,7 +1797,7 @@ class AwaitResponseHelper:
 
 
 def pack_final_responses(
-        responses: Iterable[Tuple[int, Any]]) -> List[Tuple[int, Any]]:
+        responses: Iterable[tuple[int, Any]]) -> list[tuple[int, Any]]:
     """Pickle a rank's prefill-only final responses in the form the leader sends to the proxy.
 
     The leader then forwards them without loading them. Only the final response

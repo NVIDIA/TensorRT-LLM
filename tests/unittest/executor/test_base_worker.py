@@ -10,7 +10,8 @@ import warnings
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
-from threading import Event, Lock
+from queue import Queue
+from threading import Event, Lock, RLock
 from types import MethodType, ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -40,7 +41,7 @@ from tensorrt_llm.executor.result import (GenerationResult, LogProbsResult,
                                           ResponseWrapper,
                                           reduce_prompt_logprobs)
 from tensorrt_llm.executor.rpc_proxy_mixin import RpcExecutorMixin
-from tensorrt_llm.executor.utils import (RequestError,
+from tensorrt_llm.executor.utils import (ErrorResponse, RequestError,
                                          context_length_exceeded_message)
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
@@ -1244,6 +1245,7 @@ def test_other_ranks_pack_final_responses_and_the_leader_forwards_them(
         postproc_config=SimpleNamespace(num_postprocess_workers=0),
         frontend_result_queues=None,
         result_queue=SimpleNamespace(put=sent.append),
+        _has_background_error=lambda: False,
         _results={
             1: None,
             3: None,
@@ -1254,11 +1256,30 @@ def test_other_ranks_pack_final_responses_and_the_leader_forwards_them(
             3: 103,
             9: 109
         })
+    worker._results_lock = RLock()
     worker._pop_result = MethodType(BaseWorker._pop_result, worker)
 
     AwaitResponseHelper(worker).handle_for_ipc_batched([packed])
 
     assert sent == [[packed]]
+    assert worker._results == {9: None}
+    assert worker._client_id_to_request_id == {9: 109}
+
+    # A queued background error answers the requests of the next batch instead.
+    sent.clear()
+    errors = Queue()
+    errors.put(RuntimeError("background boom"))
+    worker._error_queue = errors
+    worker._has_background_error = lambda: not errors.empty()
+    worker._results = {1: None, 3: None, 9: None}
+    worker._client_id_to_request_id = {1: 101, 3: 103, 9: 109}
+
+    AwaitResponseHelper(worker).handle_for_ipc_batched([packed, packed])
+
+    assert sent == [[
+        ErrorResponse(1, "background boom", 101),
+        ErrorResponse(3, "background boom", 103), packed
+    ]]
     assert worker._results == {9: None}
     assert worker._client_id_to_request_id == {9: 109}
 
@@ -1300,6 +1321,7 @@ def test_leader_converts_compact_prompt_logprobs_of_another_rank(
         _has_background_error=lambda: False,
         _results={7: generation_result},
         _client_id_to_request_id={7: 107})
+    worker._results_lock = RLock()
     worker._pop_result = MethodType(BaseWorker._pop_result, worker)
 
     AwaitResponseHelper(worker).handle_for_ipc_batched([response])
@@ -1345,6 +1367,7 @@ def test_leader_sends_packed_finals_after_the_rest_of_a_drain(
             1: 101,
             2: 102
         })
+    worker._results_lock = RLock()
     worker._pop_result = MethodType(BaseWorker._pop_result, worker)
 
     AwaitResponseHelper(worker).handle_for_ipc_batched(drained)

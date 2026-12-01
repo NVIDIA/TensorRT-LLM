@@ -485,17 +485,24 @@ class BreakableCUDAGraphRunner:
         if self._break_graph_pool is None:
             self._break_graph_pool = torch.cuda.graph_pool_handle()
         current_stream = torch.cuda.current_stream()
-        self._capture_stream.wait_stream(current_stream)
+        # Current-stream capture has no stream before its first bucket or after clear(), and
+        # then no bucket graph either: the forward runs eagerly on the caller's stream.
+        capture_stream = (
+            self._capture_stream if self._capture_stream is not None else current_stream
+        )
+        if capture_stream != current_stream:
+            capture_stream.wait_stream(current_stream)
         self._capturing_break_graphs = True
         try:
             with (
-                torch.cuda.stream(self._capture_stream),
+                torch.cuda.stream(capture_stream),
                 discard_nccl_window_tensor_outputs(scope_inputs),
             ):
                 engine_forward()
         finally:
             self._capturing_break_graphs = False
-        current_stream.wait_stream(self._capture_stream)
+        if capture_stream != current_stream:
+            current_stream.wait_stream(capture_stream)
 
     def replay(self, num_tokens: int) -> torch.Tensor:
         if num_tokens not in self._graphs:
