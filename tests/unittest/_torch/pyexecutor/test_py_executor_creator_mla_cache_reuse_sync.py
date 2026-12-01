@@ -621,7 +621,7 @@ def test_executor_startup_releases_encoder_profile_after_failure(
         monkeypatch.setenv("TRTLLM_SKIP_KV_CACHE_ESTIMATION", "1")
     executor_model = torch.compile(model, backend="eager") if compiled_encoder else model
     if compiled_encoder:
-        assert executor_model._orig_mod is model
+        assert getattr(executor_model, "_orig_mod") is model
         assert not isinstance(executor_model, MultimodalModelMixin)
     llm_args = TorchLlmArgs(
         model="dummy",
