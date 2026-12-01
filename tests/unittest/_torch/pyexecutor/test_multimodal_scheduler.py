@@ -1361,6 +1361,7 @@ def test_mrope_storage_is_retained_for_generation_and_released_at_termination() 
     assert request.py_multimodal_data == {}
     assert tensor_ref() is None
     assert storage_ref.expired()
+    assert executor.previous_batch is not None
     assert executor.previous_batch.requests == [request]
     assert not executor._response_channel.result_wait_queues
 

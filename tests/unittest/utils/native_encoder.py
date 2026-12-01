@@ -188,7 +188,11 @@ class FakeAgent:
         self.loaded.clear()
 
 
-def _cache(endpoint="", request_transfer=None):
+class _TestNixlEncoderCache(transport.NixlEncoderCache):
+    test_agents: list[FakeAgent]
+
+
+def _cache(endpoint="", request_transfer=None, **kwargs):
     agents = []
 
     def factory(name):
@@ -196,12 +200,13 @@ def _cache(endpoint="", request_transfer=None):
         agents.append(agent)
         return agent
 
-    cache = transport.NixlEncoderCache(
+    cache = _TestNixlEncoderCache(
         endpoint,
         "a" * 40,
         device="cpu",
         agent_factory=factory,
         request_transfer=request_transfer,
+        **kwargs,
     )
     agents.clear()
     cache.test_agents = agents

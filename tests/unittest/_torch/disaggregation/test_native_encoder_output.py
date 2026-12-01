@@ -20,6 +20,7 @@ from utils.native_encoder import (
 )
 
 from tensorrt_llm._torch.disaggregation import encoder_output as oe
+from tensorrt_llm._torch.disaggregation.encoder_nixl import NixlEncoderCache
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
 
@@ -474,6 +475,7 @@ def test_configured_tensor_budget_rejects_before_taking_exports(tmp_path, monkey
     finally:
         assert oe.release_encoder_result(result)
         if backend == "nixl":
+            assert isinstance(cache, NixlEncoderCache)
             cache.close()
 
 
@@ -499,11 +501,12 @@ def test_native_handoff_accepts_deepstack_output_larger_than_64_mib(tmp_path, ba
     from utils.native_encoder import _cache, _receive
 
     producer = oe.EncoderCache(str(tmp_path)) if backend == "shared" else _cache("encoder:1")
-    consumer = (
-        producer
-        if backend == "shared"
-        else _cache(request_transfer=lambda _, ref, dest, timeout: producer.transfer(ref, dest))
-    )
+
+    def transfer(_, ref, dest, timeout):
+        assert isinstance(producer, NixlEncoderCache)
+        producer.transfer(ref, dest)
+
+    consumer = producer if backend == "shared" else _cache(request_transfer=transfer)
     tensor = torch.full((2304, 16384), 7, dtype=torch.bfloat16)
     assert tensor.numel() * tensor.element_size() > 64 * 1024 * 1024
     # Avoid requiring a large POSIX shared-memory mount for this CPU size case.
@@ -524,5 +527,7 @@ def test_native_handoff_accepts_deepstack_output_larger_than_64_mib(tmp_path, ba
     finally:
         assert oe.release_encoder_result(result)
         if backend == "nixl":
+            assert isinstance(consumer, NixlEncoderCache)
+            assert isinstance(producer, NixlEncoderCache)
             consumer.close()
             producer.close()

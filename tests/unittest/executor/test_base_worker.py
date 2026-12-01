@@ -1063,6 +1063,8 @@ def test_enqueue_transfers_media_ownership(
     item = queue.request_queue.get_nowait()
     assert item.id == request_id
     envelope = item.request
+    assert envelope is not None
+    assert envelope.inputs.multimodal_data is not None
     delta = envelope.inputs.multimodal_data["mrope_config"][
         "mrope_position_deltas"]
     tensor_ref = weakref.ref(delta)
@@ -1086,6 +1088,9 @@ def test_failed_enqueue_preserves_media_ownership(
 ) -> None:
     worker, request, queue = multimodal_enqueue_case
     original_params = request.multimodal_params
+    assert original_params is not None
+    assert original_params.multimodal_data is not None
+    assert worker.engine is not None
 
     def failing_enqueue(envelope: ExecutorRequest) -> None:
         if accept_first:
@@ -1100,8 +1105,9 @@ def test_failed_enqueue_preserves_media_ownership(
         original_params.multimodal_data["mrope_config"]
         ["mrope_position_deltas"], torch.tensor([[7]], dtype=torch.int32))
     if accept_first:
-        assert queue.request_queue.get_nowait().request.py_multimodal_data is (
-            original_params.multimodal_data)
+        queued_request = queue.request_queue.get_nowait().request
+        assert queued_request is not None
+        assert queued_request.py_multimodal_data is original_params.multimodal_data
     else:
         assert queue.request_queue.empty()
 
