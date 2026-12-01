@@ -28,12 +28,15 @@ import contextlib
 import json
 import os
 import signal
+from pathlib import Path
 from types import SimpleNamespace
+from typing import TextIO
 from unittest.mock import patch
 
 import pytest
 
 from tensorrt_llm._torch.pyexecutor.connectors import mooncake_store
+from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import master as mooncake_master
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.config import CONFIG_PATH_ENV
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.master import (
     PoolManifest,
@@ -299,3 +302,49 @@ def test_failed_manifest_publication_preserves_unvisited_paths(tmp_path):
     assert untouched.read_text() == contents
     assert occupied.is_dir()
     assert set(tmp_path.iterdir()) == {occupied, untouched}
+
+
+def test_manifest_write_failure_retracts_earlier_publications(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    published = tmp_path / "pool.json"
+    failed = tmp_path / "second-pool.json"
+    untouched = tmp_path / "unvisited.json"
+    untouched.write_text("another publisher")
+    other_staging = tmp_path / "keep.partial"
+    other_staging.write_text("unrelated")
+    manifest = PoolManifest(master_server_address="127.0.0.1:50051")
+    opened: list[Path] = []
+    real_open = open
+
+    def open_manifest(path: str, mode: str) -> TextIO:
+        handle = real_open(path, mode)
+        opened.append(Path(path))
+        if len(opened) == 2:
+            real_write = handle.write
+
+            def partial_write(record: str) -> int:
+                prefix = record[:10]
+                assert real_write(prefix) == len(prefix)
+                handle.flush()
+                assert Path(path).read_text() == prefix
+                assert not failed.exists()
+                assert json.loads(published.read_text()) == manifest.to_json()
+                raise OSError("injected partial manifest write")
+
+            monkeypatch.setattr(handle, "write", partial_write)
+        return handle
+
+    with (
+        patch.object(mooncake_master, "open", side_effect=open_manifest, create=True),
+        patch.object(os, "replace", wraps=os.replace) as replace,
+        pytest.raises(OSError, match="injected partial manifest write"),
+    ):
+        with _published_manifest(manifest, [str(published), str(failed), str(untouched)]):
+            pytest.fail("a partial write should not have yielded")
+
+    assert len(opened) == 2
+    assert [attempt.args[1] for attempt in replace.call_args_list] == [str(published)]
+    assert set(tmp_path.iterdir()) == {untouched, other_staging}
+    assert untouched.read_text() == "another publisher"
+    assert other_staging.read_text() == "unrelated"
