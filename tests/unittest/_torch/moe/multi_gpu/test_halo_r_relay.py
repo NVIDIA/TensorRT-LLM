@@ -542,6 +542,8 @@ class _Layers:
         self.last_plan = None
         # COPY of the hog cases, set by _starve_relay.
         self.starved_copy_stream = None
+        # The eager streams of the graph cases, set by _capture.
+        self.eager: list[torch.cuda.Stream] = []
         self.dead = False
 
     def routes(self, step: int, tokens: int) -> torch.Tensor:
