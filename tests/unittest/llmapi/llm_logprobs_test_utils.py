@@ -7,9 +7,9 @@ from typing import Optional
 import torch
 
 from tensorrt_llm import LLM
-from tensorrt_llm.llmapi import KvCacheConfig
 from tensorrt_llm.sampling_params import SamplingParams
 
+from .llm_test_utils import global_kvcache_config, global_kvcache_config_no_reuse
 from .model_paths import llama_model_path
 
 
@@ -22,13 +22,10 @@ def return_logprobs_llm_kwargs(streaming: bool = False) -> dict:
     Returns:
         Keyword arguments for ``LLM``.
     """
-    kv_cache_args_extra = {}
-    if streaming:
-        # need this so that context_logits / prompt_logprobs are not dropped
-        # in the 2nd reuse of llm.generate() in streaming mode
-        kv_cache_args_extra["enable_block_reuse"] = False
     return dict(
-        kv_cache_config=KvCacheConfig(free_gpu_memory_fraction=0.4, **kv_cache_args_extra),
+        # Streaming needs block reuse off, so that context_logits /
+        # prompt_logprobs are not dropped in the 2nd reuse of llm.generate().
+        kv_cache_config=global_kvcache_config_no_reuse if streaming else global_kvcache_config,
         gather_generation_logits=True,
     )
 

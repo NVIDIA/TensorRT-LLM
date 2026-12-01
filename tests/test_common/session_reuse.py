@@ -193,6 +193,11 @@ class _ReusableSession:
 
     Everything else delegates to the real ``MpiPoolSession``. ``shutdown_abort``
     marks the pool dead so a crashed pool is never handed out again.
+
+    ``shutdown()`` retires the pool instead when a test failed while it was
+    checked out: a class- or module-scoped LLM holds its pool across tests and
+    returns it only at the scope's last teardown, after the failure fence in
+    ``session_reuse_hooks`` has run, so the fence cannot reach it.
     """
 
     def __init__(self, real, cache):
@@ -200,6 +205,7 @@ class _ReusableSession:
         self._cache = cache
         self._dead = False
         self._released = False
+        self._failed_items_at_acquire = cache.failed_items
 
     def __getattr__(self, name):
         # Only fires for names NOT set on the wrapper (plain attribute reads
@@ -212,6 +218,15 @@ class _ReusableSession:
         if self._dead or self._released:
             return
         self._released = True
+        if self._cache.failed_items > self._failed_items_at_acquire:
+            # The pool may carry worker-side state the health probe cannot
+            # see (the failure fence's reason): never hand it out again.
+            print(
+                "[session-reuse] retiring pool: a test failed while it was checked out",
+                flush=True,
+            )
+            self._cache._retire(self._real)
+            return
         self._cache._release(self._real)
 
     def shutdown_abort(self, *args, **kwargs):
@@ -230,6 +245,9 @@ class SessionReuseCache:
         self._pools = {}  # n_workers -> MpiPoolSession
         self._patched = set()
         self._suspended = False
+        # Failed test reports so far (session_reuse_hooks counts them): a pool
+        # checked out across a failure is retired at shutdown, not cached.
+        self.failed_items = 0
 
     @property
     def enabled(self) -> bool:

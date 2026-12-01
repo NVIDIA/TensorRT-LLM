@@ -126,6 +126,9 @@ _FAILED_ITEMS: set = set()
 def pytest_runtest_logreport(report):
     if report.failed:
         _FAILED_ITEMS.add(report.nodeid)
+        # Pools still checked out (a class- or module-scoped LLM's) miss the
+        # drain below; the count makes them retire when they are returned.
+        REUSE.failed_items += 1
 
 
 def pytest_runtest_logfinish(nodeid, location):
