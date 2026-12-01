@@ -2294,6 +2294,32 @@ class NemotronHMultimodalInputProcessor(
             num_tokens_per_frame_lst.append(num_tokens_per_frame)
         return num_tokens_per_frame_lst
 
+    def call_with_token_ids(
+        self, inputs: TextPrompt, sampling_params: SamplingParams
+    ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
+        media = inputs["multi_modal_data"]
+        if (
+            media.get("image") is not None
+            and media.get("video") is not None
+            and media.get("audio") is None
+        ):
+            # Images and video frames share a feature token. Expand their distinct
+            # placeholders in the caller's prompt, keeping the IDs for tiling.
+            prompt = self.tokenizer.decode(inputs["prompt_token_ids"], skip_special_tokens=False)
+            items = sorted(
+                (match.start(), modality, i)
+                for modality, marker in (
+                    ("image", self.img_context_token),
+                    ("video", self.video_context_token),
+                )
+                for i, match in enumerate(re.finditer(re.escape(marker), prompt))
+            )
+            order = [{"modality": modality, "index": i} for _, modality, i in items]
+            return self.call_with_text_prompt(
+                {**inputs, "prompt": prompt, "mm_item_order": order}, sampling_params
+            )
+        return super().call_with_token_ids(inputs, sampling_params)
+
     @torch.inference_mode()
     def call_with_text_prompt(
         self, inputs: TextPrompt, sampling_params: SamplingParams
