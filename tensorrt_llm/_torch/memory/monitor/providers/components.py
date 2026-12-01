@@ -30,7 +30,8 @@ class ComponentProvider(Generic[T], ABC):
     name: str
     category: Category
 
-    def __init__(self) -> None:
+    def __init__(self, device_index: int = 0) -> None:
+        self.device_index = device_index
         self._members: WeakValueDictionary[int, T] = WeakValueDictionary()
         self._lock = RLock()
 

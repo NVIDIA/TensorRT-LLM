@@ -186,7 +186,7 @@ class PagePool:
 
         from tensorrt_llm._torch.memory.monitor import providers
 
-        providers.register_component(providers.DwdpPagePoolProvider, self)
+        providers.register_component(providers.DwdpPagePoolProvider, self, device_id)
 
     @classmethod
     def create(

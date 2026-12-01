@@ -212,13 +212,18 @@ def test_dwdp_local_weight_shards_are_weights():
             self.local_bytes_outside_torch = size
 
     expert, dense = Shards(96 * MB), Shards(32 * MB)
-    providers.register_component(providers.DwdpExpertWeightsProvider, expert)
-    providers.register_component(providers.DwdpDenseWeightsProvider, dense)
+    providers.register_component(providers.DwdpExpertWeightsProvider, expert, 0)
+    providers.register_component(providers.DwdpDenseWeightsProvider, dense, 0)
+    other = Shards(55 * MB)
+    providers.register_component(providers.DwdpExpertWeightsProvider, other, 1)
     kinds = (providers.DwdpExpertWeightsProvider, providers.DwdpDenseWeightsProvider)
     sources = [p for p in providers.default_providers() if isinstance(p, kinds)]
-    entries = {e.owner: e for e in providers.collect_all(sources)}
+    entries = {e.owner: e for e in providers.collect_all(sources, device_index=0)}
+    assert [e.size_bytes for e in providers.collect_all(sources, device_index=1)] == [55 * MB]
     providers.unregister_providers_of(expert)
-    assert [e.owner for e in providers.collect_all(sources)] == ["DWDP dense shards"]
+    assert [e.owner for e in providers.collect_all(sources, device_index=0)] == [
+        "DWDP dense shards"
+    ]
     assert entries["DWDP expert shards"].size_bytes == 96 * MB
     assert entries["DWDP dense shards"].size_bytes == 32 * MB
     for entry in entries.values():
@@ -326,13 +331,28 @@ def test_registrations_belong_to_their_executor():
         reg.register_provider(_Kv(20))  # rebuilt by the same executor: replaces
         assert kv_sizes() == [20]
 
-        second = reg.begin_executor()
-        reg.register_provider(_Kv(30))  # an executor the monitor does not follow
-        assert kv_sizes() == [20]
+        from concurrent.futures import ThreadPoolExecutor
+
+        first_pool, second_pool = _DwdpPool(), _DwdpPool()
+
+        def build_second():
+            token = reg.begin_executor()
+            with reg.building_executor(token):
+                reg.register_provider(_Kv(30))
+                reg.register_component(DwdpPagePoolProvider, second_pool, 0)
+            return token
+
+        with reg.building_executor(first), ThreadPoolExecutor(1) as workers:
+            second = workers.submit(build_second).result()
+            reg.register_provider(_Kv(21))
+            assert kv_sizes() == [21]
+            reg.register_component(DwdpPagePoolProvider, first_pool, 0)
+        (pages,) = [p for p in reg.default_providers() if isinstance(p, DwdpPagePoolProvider)]
+        assert pages.members() == [first_pool]
 
         pools.mark_released(["kv_cache"])
         reg.end_executor(second)
-        assert kv_sizes() == [20] and pools.is_tag_released("kv_cache"), "nothing of the first's"
+        assert kv_sizes() == [21] and pools.is_tag_released("kv_cache"), "nothing of the first's"
 
         reg.end_executor(first)
         assert kv_sizes() == []

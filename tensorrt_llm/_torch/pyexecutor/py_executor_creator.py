@@ -1743,9 +1743,10 @@ def create_py_executor(
     monitor_token = _begin_monitor(llm_args)
     model_engine_slot: list[Optional[ModelEngine]] = [None]
     try:
-        with _monitor_startup_scope(
-                monitor_token.monitored), monitor_executor_initialization(
-                ), _StartupTimer("executor_creation") as startup_timer:
+        with monitor_providers.building_executor(
+                monitor_token), _monitor_startup_scope(
+                    monitor_token.monitored), monitor_executor_initialization(
+                    ), _StartupTimer("executor_creation") as startup_timer:
             py_executor = _create_py_executor_impl(
                 _startup_timer=startup_timer,
                 _model_engine_slot=model_engine_slot,

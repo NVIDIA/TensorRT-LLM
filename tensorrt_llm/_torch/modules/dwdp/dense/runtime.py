@@ -250,10 +250,6 @@ class DenseDWDP:
             f"next-pass prefetch {'on' if self._prefetch_next_pass else 'off'}"
         )
 
-        from tensorrt_llm._torch.memory.monitor import providers
-
-        providers.register_component(providers.DwdpDenseWeightsProvider, self)
-
     # ------------------------------------------------------------------
     # Introspection
     # ------------------------------------------------------------------

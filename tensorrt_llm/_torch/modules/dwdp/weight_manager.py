@@ -312,7 +312,9 @@ class DWDPWeightManager:
 
         from tensorrt_llm._torch.memory.monitor import providers
 
-        providers.register_component(providers.DwdpExpertWeightsProvider, self)
+        providers.register_component(
+            providers.DwdpExpertWeightsProvider, self, weight_buffer.device_id
+        )
 
     @property
     def weight_buffer(self) -> WeightBuffer:

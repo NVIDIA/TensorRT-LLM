@@ -269,7 +269,7 @@ def capture(
         tag_map = get_frozen_map()
         by_tag, sites = live_attribution(tag_map, segments)
         pool_rows: dict[str, list[dict]] = {}
-        entries = collect_all(pool_rows=pool_rows) + _tag_entries(by_tag)
+        entries = collect_all(pool_rows=pool_rows, device_index=device_index) + _tag_entries(by_tag)
     if (
         tag in ("startup_complete", "startup_failed")
         and tag_map.supported

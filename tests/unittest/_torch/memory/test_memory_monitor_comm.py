@@ -72,7 +72,7 @@ def test_symm_mem_counts_registered_shared_buffers_once(monkeypatch):
     assert entry.category is Category.COMM_SYMM_MEM
     other = providers.begin_executor()
     ignored = torch.empty(MB, dtype=torch.uint8)
-    providers.register_component(SymmMemProvider, ignored)
+    providers.register_component(SymmMemProvider, ignored, 0)
     assert provider.collect()[0].size_bytes == 10 * MB
     providers.end_executor(other)
     del modules, buffers
