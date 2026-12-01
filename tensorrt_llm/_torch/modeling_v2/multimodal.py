@@ -19,7 +19,8 @@ from tensorrt_llm._torch.models.checkpoints.model_hooks import call_load_weights
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import EncoderGroup, MultimodalModelMixin
 from tensorrt_llm._torch.models.modeling_multimodal_utils import _is_mm_disagg
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
-from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES, has_multimodal_input
+from tensorrt_llm.inputs.multimodal import select_multimodal_inputs
+from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -176,12 +177,14 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
         groups = []
         if model_config.has_local_mm_encoder:
             for name, spec in self.mm_encoder_specs.items():
+                tower_config = getattr(composite, f"{name}_config", composite)
+                if tower_config is None:
+                    continue
                 kwargs = {}
                 if self.supported_encoder_attention_backends[name]:
                     kwargs["model_config"] = (
                         model_config.copy_with().with_encoder_attention_backend(name)
                     )
-                tower_config = getattr(composite, f"{name}_config", composite)
                 tower = spec.cls(tower_config, self.llm.model_config.torch_dtype, **kwargs)
                 self.mm_encoders[name] = tower
                 groups.append(EncoderGroup(spec.modalities, tower, tower.build_batched_input))
@@ -259,7 +262,7 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
         self, multimodal_params: Sequence[MultimodalParams], num_context_requests: int
     ) -> Sequence[MultimodalParams]:
         context_params = super().select_multimodal_params(multimodal_params, num_context_requests)
-        return [param for param in context_params if has_multimodal_input(param.multimodal_data)]
+        return select_multimodal_inputs(context_params)
 
     def validate_request(self, request: LlmRequest) -> None:
         """Check the decoder vocabulary before the towers validate the prompt."""
@@ -270,7 +273,7 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
                 raise ValueError("Token ID out of range")
         elif not request.check_token_id_range(num_embeddings):
             raise ValueError("Token ID out of range")
-        if not self.model_config.has_local_mm_encoder:
+        if request.is_generation_only_request or not self.model_config.has_local_mm_encoder:
             return
         if request.py_multimodal_data:
             media = {m for m in MEDIA_MODALITIES if request.py_multimodal_data.get(m) is not None}

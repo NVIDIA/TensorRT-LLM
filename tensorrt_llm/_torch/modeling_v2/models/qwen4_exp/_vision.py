@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch import nn
 
-from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.modeling_v2.multimodal import MultimodalModelForCausalLM
 from tensorrt_llm._torch.models.modeling_multimodal_encoder import MultimodalEncoderMixin
 from tensorrt_llm._torch.models.modeling_multimodal_utils import (
@@ -373,13 +372,3 @@ def check_item_order(grids, metadata, data, merge_unit: int) -> int:
                 f"{len(grid)}"
             )
     return other_tokens
-
-
-def check_vision_deployment(model_config, llm_args) -> None:
-    mm_config = llm_args.multimodal_config
-    if mm_config is None or model_config.disable_mm_encoder or model_config.mm_encoder_only:
-        return
-    if mm_config.encoder_cuda_graph:
-        raise NoTarget(
-            "multimodal_config.encoder_cuda_graph: the vision tower has no encoder CUDA graph"
-        )
