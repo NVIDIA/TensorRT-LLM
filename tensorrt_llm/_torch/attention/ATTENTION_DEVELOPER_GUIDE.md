@@ -427,9 +427,12 @@ workspace, page-table KV metadata, and prefill/decode wrapper state.
 Its dense HELIX generation path carries rank-local KV lengths and ownership,
 with manager-owned prefix translation for sliding windows. It admits one beam,
 one query token per request, and no speculative decoding or custom generation
-masks. FlashInfer returns compact base-2 LSE through
-`AttentionForwardArgs.softmax_stats`; HELIX postprocessing selects that format
-with `softmax_stats_is_lse` rather than constructing synthetic max/sum pairs.
+masks. FlashInfer publishes compact base-2 LSE through
+`AttentionForwardArgs.softmax_stats` only when the caller supplies the
+pair-capacity `softmax_stats_tensor`. Without that buffer, the backend may
+compute LSE internally, but `softmax_stats` returns `None`. HELIX
+postprocessing selects the compact format with `softmax_stats_is_lse`
+rather than constructing synthetic max/sum pairs.
 
 **Sparse metadata** families extend the base backend metadata with
 sparse-specific runtime state (indexer buffers, routing state, side-cache

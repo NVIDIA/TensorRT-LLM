@@ -129,6 +129,14 @@ def test_helix_trtllm_rank_local_capture(manager_version: int, max_tokens: int,
             assert dummy.total_input_len_cp >= minimum_global_history
             pages = manager.get_batch_cache_indices([dummy.py_request_id])[0]
             assert len(pages) * page_size < max_seq_len
+            expected_visible = sum(
+                (position // page_size) % cp_size == rank
+                for position in range(dummy.total_input_len_cp))
+            owns_query = (rank == 0 if manager_version == 1 else
+                          (dummy.total_input_len_cp // page_size) %
+                          cp_size == rank)
+            expected_visible += int(owns_query)
+            assert 0 < expected_visible <= len(pages) * page_size
             cache = manager.get_buffers(0, kv_layout="HND")
             cache[:, 0].zero_()
             cache[:, 1].fill_(1)
@@ -184,6 +192,7 @@ def test_helix_trtllm_rank_local_capture(manager_version: int, max_tokens: int,
                                                None,
                                                metadata,
                                                forward_args=args)
+                statistics.fill_(float("nan"))
                 graph.replay()
                 longest_output = output[longest_index:longest_index + 1]
                 longest_statistics = statistics[longest_index:longest_index + 1]
@@ -193,6 +202,17 @@ def test_helix_trtllm_rank_local_capture(manager_version: int, max_tokens: int,
                                            rtol=1e-2)
                 assert torch.isfinite(longest_statistics).all()
                 assert torch.all(longest_statistics[..., 1] > 0)
+                torch.testing.assert_close(longest_statistics[..., 0],
+                                           torch.zeros_like(
+                                               longest_statistics[..., 0]),
+                                           atol=0,
+                                           rtol=0)
+                torch.testing.assert_close(longest_statistics[..., 1],
+                                           torch.full_like(
+                                               longest_statistics[..., 1],
+                                               expected_visible),
+                                           atol=1e-4,
+                                           rtol=1e-4)
 
         controls = Mock(spec_set=[
             "enabled", "is_warmup_only", "short_long_seq_len_threshold",

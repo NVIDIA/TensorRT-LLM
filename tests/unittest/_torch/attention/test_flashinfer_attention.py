@@ -73,6 +73,7 @@ class _HelixCase:
     batch_size: int = 1
     fp8_cache: bool = False
     backend: str = "fa2"
+    update_ownership: bool = True
 
 
 def _helix_log_normalizer(forward_args: AttentionForwardArgs) -> torch.Tensor:
@@ -99,6 +100,9 @@ def _helix_log_normalizer(forward_args: AttentionForwardArgs) -> torch.Tensor:
                  id="no-pages"),
     pytest.param(_HelixCase(rank=0, position=31, query_length=3),
                  id="grouped-query-unsupported"),
+    pytest.param(_HelixCase(
+        rank=0, position=31, query_length=3, update_ownership=False),
+                 id="grouped-query-without-ownership-unsupported"),
     pytest.param(_HelixCase(rank=0, position=64, speculative=True),
                  id="speculative-single-query-unsupported"),
     pytest.param(_HelixCase(rank=0, position=64, fp8_cache=True),
@@ -160,6 +164,7 @@ def test_helix_generation_statistics(scenario: _HelixCase) -> None:
                                               is_gen=not scenario.empty_cache)
         assert requests is not None
         cache = manager.get_buffers(0, kv_layout=kv_layout)
+        assert cache is not None
         if kv_layout == "NHD":
             cache = cache.transpose(2, 3)
         cache.copy_(
@@ -220,15 +225,24 @@ def test_helix_generation_statistics(scenario: _HelixCase) -> None:
         )
         if capture_graph:
             metadata = metadata.create_cuda_graph_metadata(batch_size)
-        metadata.update_helix_param(
-            [position] * batch_size, [not any(ownership)] * batch_size,
-            helix_owned_new_tokens=([0] *
-                                    batch_size if query_length > 1 else None))
+        if scenario.update_ownership:
+            metadata.update_helix_param(
+                [position] * batch_size, [not any(ownership)] * batch_size,
+                helix_owned_new_tokens=([0] * batch_size
+                                        if query_length > 1 else None))
         with model_extra_attrs({}):
             if query_length > 1 or scenario.speculative:
-                with pytest.raises(NotImplementedError,
-                                   match="single-token queries"):
+                cache_before_prepare = cache.clone()
+                with mock.patch.object(
+                        manager, "get_batch_cache_indices_flat",
+                        side_effect=AssertionError("page-table lookup reached")) as page_table, \
+                        pytest.raises(NotImplementedError, match="single-token queries"):
                     metadata.prepare()
+                page_table.assert_not_called()
+                torch.testing.assert_close(cache,
+                                           cache_before_prepare,
+                                           atol=0,
+                                           rtol=0)
                 return
             metadata.prepare()
         if scenario.empty_cache:
@@ -293,6 +307,8 @@ def test_helix_generation_statistics(scenario: _HelixCase) -> None:
                                            metadata,
                                            forward_args=forward_args)
             query.add_(0.125)
+            key.add_(0.25)
+            value.sub_(0.5)
             next_position = position + query_length
             owns_next = (next_position // page_size) % 2 == rank
             count = local_before + sum(ownership)
@@ -1095,6 +1111,128 @@ def test_helix_v1_unmodified_warmup_window(
                                            rtol=1e-4)
             finally:
                 torch.cuda.synchronize()
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available()
+         and flashinfer.utils.is_sm100a_supported(torch.device("cuda"))),
+    reason="Requires FlashInfer TRTLLM-Gen device support")
+@pytest.mark.parametrize("windows", [(None, ), (None, 31)],
+                         ids=["single-plan", "deferred-plans"])
+@torch.inference_mode()
+def test_non_vswa_trtllm_decode_graph_refresh(
+        windows: tuple[Optional[int], ...]) -> None:
+    page_size, head_dim, num_heads = 32, 128, 4
+    manager = KVCacheManagerV2(
+        KvCacheConfig(max_tokens=512, enable_block_reuse=False),
+        tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=head_dim,
+        tokens_per_block=page_size,
+        max_seq_len=128,
+        max_batch_size=2,
+        mapping=Mapping(),
+        dtype=tensorrt_llm.bindings.DataType.BF16)
+    try:
+        assert manager.add_dummy_requests([0, 1], [64, 96],
+                                          is_gen=True) is not None
+        page_ids = manager.get_batch_cache_indices([0, 1])
+        assert set(page_ids[0]).isdisjoint(page_ids[1])
+        cache = manager.get_buffers(0, kv_layout="HND")
+        assert cache is not None
+        cache[:, 0].zero_()
+        histories = []
+        for request_index, pages in enumerate(page_ids):
+            history = (torch.arange(
+                len(pages) * page_size, device="cuda", dtype=torch.float32) *
+                       0.03125 + 1 + request_index * 2)
+            histories.append(history)
+            for page_offset, page_id in enumerate(pages):
+                cache[page_id, 1].copy_(
+                    history[page_offset * page_size:(page_offset + 1) *
+                            page_size].view(1, page_size, 1))
+        metadata = FlashInferAttentionMetadata(
+            seq_lens=torch.ones(1, dtype=torch.int32),
+            num_contexts=0,
+            request_ids=[0],
+            max_num_requests=1,
+            max_num_tokens=1,
+            kv_cache_manager=manager,
+            kv_cache_params=KVCacheParams(
+                use_cache=True,
+                num_cached_tokens_per_seq=[63])).create_cuda_graph_metadata(1)
+        assert metadata.kv_cache_params is not None
+        assert metadata._vswa_layer_to_pool is None
+        attention = FlashInferAttention(layer_idx=0,
+                                        num_heads=num_heads,
+                                        num_kv_heads=1,
+                                        head_dim=head_dim,
+                                        flashinfer_backend="trtllm-gen")
+        query = torch.zeros((1, num_heads * head_dim),
+                            dtype=torch.bfloat16,
+                            device="cuda")
+        key = torch.zeros((1, head_dim), dtype=torch.bfloat16, device="cuda")
+        value = torch.full_like(key, 7)
+
+        def run_attention() -> list[torch.Tensor]:
+            return [
+                attention.forward(query,
+                                  key,
+                                  value,
+                                  metadata,
+                                  forward_args=AttentionForwardArgs(
+                                      attention_window_size=window))
+                for window in windows
+            ]
+
+        with model_extra_attrs({}):
+            metadata.prepare()
+            run_attention()
+            assert len(metadata._plan_params_to_wrappers) == len(windows)
+            table_addresses = []
+            for wrappers in metadata._plan_params_to_wrappers.values():
+                decode = wrappers.decode_wrapper
+                assert decode is not None and decode._backend == "trtllm-gen"
+                assert decode._block_tables is not None
+                table_addresses.append(decode._block_tables.data_ptr())
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                outputs = run_attention()
+            for request_id, visible, append_value in [(1, 96, 9), (0, 33, 11)]:
+                metadata.request_ids = [request_id]
+                metadata.kv_cache_params.num_cached_tokens_per_seq = [
+                    visible - 1
+                ]
+                value.fill_(append_value)
+                metadata.prepare()
+                graph.replay()
+                histories[request_id][visible - 1] = append_value
+                for window, output in zip(windows, outputs):
+                    start = 0 if window is None else max(
+                        0, visible - window - 1)
+                    expected = histories[request_id][start:visible].mean()
+                    torch.testing.assert_close(output.float(),
+                                               expected.expand_as(output),
+                                               atol=1e-2,
+                                               rtol=1e-2)
+                for table_address, wrappers in zip(
+                        table_addresses,
+                        metadata._plan_params_to_wrappers.values()):
+                    decode = wrappers.decode_wrapper
+                    assert decode is not None
+                    assert decode._block_tables is not None
+                    assert decode._kv_lens_buffer is not None
+                    assert decode._block_tables.data_ptr() == table_address
+                    pages = page_ids[request_id][:(visible + page_size - 1) //
+                                                 page_size]
+                    torch.testing.assert_close(
+                        decode._block_tables[:, :len(pages)],
+                        torch.tensor([pages], dtype=torch.int32, device="cuda"))
+                    assert decode._kv_lens_buffer[:1].item() == visible
+    finally:
+        torch.cuda.synchronize()
+        manager.shutdown()
 
 
 @pytest.mark.cpu_only

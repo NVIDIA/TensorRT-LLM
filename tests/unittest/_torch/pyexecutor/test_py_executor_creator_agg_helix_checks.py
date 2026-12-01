@@ -105,7 +105,12 @@ def test_flashinfer_helix_rejected_before_model_preparation(
     ids=["no-helix", "trtllm", "single-beam", "unavailable-fallback"],
 )
 def test_flashinfer_helix_startup_guard_keeps_supported_paths(
-    backend: str, cp_size: int, beam_width: int, available: bool, tmp_path
+    backend: str,
+    cp_size: int,
+    beam_width: int,
+    available: bool,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     LlamaConfig().save_pretrained(tmp_path)
     args = TorchLlmArgs(
@@ -116,6 +121,9 @@ def test_flashinfer_helix_startup_guard_keeps_supported_paths(
         kv_cache_config=KvCacheConfig(tokens_per_block=32),
         max_beam_width=beam_width,
     )
+    if not available:
+        monkeypatch.setattr(py_executor_creator, "IS_FLASHINFER_AVAILABLE", False)
+        monkeypatch.delattr(py_executor_creator, "FlashInferAttention", raising=False)
     with (
         patch.object(backend_utils, "IS_FLASHINFER_AVAILABLE", available),
         patch.object(

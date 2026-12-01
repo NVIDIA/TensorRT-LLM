@@ -2029,12 +2029,14 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         # would force a sync per step. These logical block counts describe committed history, not
         # all pages that the KV manager has reserved for fixed-width speculative appends.
         helix_runtime_host = None
-        if helix_generation and self._helix_inactive_host is not None:
+        if helix_generation:
+            assert self.seq_lens_kv is not None
             if (self.kv_cache_manager.max_draft_len > 0
                     or not np.all(self.seq_lens_kv.numpy() == 1)):
                 raise NotImplementedError(
                     "FlashInfer HELIX generation supports single-beam, non-speculative single-token queries."
                 )
+            assert self._helix_inactive_host is not None
             cached = np.asarray(num_cached_tokens_per_seq, dtype=np.int32)
             inactive = np.asarray(self._helix_inactive_host, dtype=np.bool_)
             kv_lens_host = cached + ~inactive
@@ -2278,11 +2280,17 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         self._debug_validate_page_table(kv_lens_host, logical_num_blocks,
                                         num_blocks)
 
+        active_wrappers = [
+            pp for pp in self._plan_params_to_wrappers
+            if pp.attention_mask_data is None
+        ]
+        defer_plan = len(active_wrappers) > 1
+
         # CUDA graph + trtllm-gen: update _block_tables and _kv_lens_buffer
         # so the trtllm-gen decode kernel uses current page indices.
-        if (self.is_cuda_graph and self._vswa_layer_to_pool is not None
-                and self._vswa_pool_indices_cache is not None
-                and self.num_generations > 0):
+        if (self.is_cuda_graph and self.num_generations > 0
+                and (defer_plan or self._vswa_layer_to_pool is not None
+                     or self._is_separate_kv_draft_view)):
             decode_blocks = num_blocks[self.num_contexts:]
             for plan_params, wrappers in self._plan_params_to_wrappers.items():
                 if plan_params.attention_mask_data is not None:
@@ -2291,9 +2299,9 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 block_tables = getattr(decode_wrapper, '_block_tables', None)
                 if block_tables is None:
                     continue
-                pool_id = plan_params.kv_pool_id
-                if pool_id is None:
-                    continue
+                host_pool_indices = self._host_pool_indices.get(
+                    plan_params.kv_pool_id, self._host_paged_kv_indices)
+                assert host_pool_indices is not None
                 batch_size, table_width = block_tables.shape
                 rows = min(batch_size, self.num_generations)
                 num_blocks_per_row = decode_blocks[:rows]
@@ -2327,7 +2335,6 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 # `arange`, `gather`, `where`, `zero`, and copy kernels on every decode step.
                 host_table = host_block_tables[:update_rows, :update_width]
                 host_table.zero_()
-                host_pool_indices = self._host_pool_indices[pool_id]
                 # Pool indices are flattened as context blocks followed by each generation request's
                 # blocks.
                 source_offset = self.num_context_blocks
@@ -2367,11 +2374,6 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         # Defer ordinary multi-wrapper plans to forward_impl; single-wrapper
         # models still plan eagerly because forward_impl cannot plan during
         # graph capture.
-        active_wrappers = [
-            pp for pp in self._plan_params_to_wrappers
-            if pp.attention_mask_data is None
-        ]
-        defer_plan = len(active_wrappers) > 1
         if not (self._is_separate_kv_draft_view and self.is_cuda_graph):
             self._refresh_fa2_cuda_graph_plans()
             self._clean_cached_plans(defer_plan=defer_plan)
