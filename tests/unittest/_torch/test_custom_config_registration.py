@@ -338,10 +338,17 @@ def test_inkling2_text_config_keeps_layout_in_step_with_later_assignments():
         text.local_layer_ids = [0, 6]
     assert text.local_layer_ids == [0, 2]
     assert text.layer_types[:3] == ["sliding_attention", "full_attention", "sliding_attention"]
-    # Shrinking the model keeps the explicit sliding-window layers it still has.
+    # Shrinking the model keeps the explicit sliding-window layers it still has, and growing it
+    # back restores the others.
     text.num_hidden_layers = 2
-    assert text.local_layer_ids == [0]
+    assert text.local_layer_ids == [0, 2]
     assert text.layer_types == ["sliding_attention", "full_attention"]
+    text.num_hidden_layers = 4
+    assert text.global_layer_ids == [1, 3]
+    # Ids given after a shrink are checked against the smaller model.
+    text.num_hidden_layers = 2
+    with pytest.raises(ValueError, match="outside the 2 decoder layers"):
+        text.local_layer_ids = [0, 2]
 
 
 def test_inkling2_text_config_shrinks_with_the_checkpoints_explicit_layout():
@@ -350,12 +357,14 @@ def test_inkling2_text_config_shrinks_with_the_checkpoints_explicit_layout():
     released = [i for i in range(48) if i % 6 != 5]
     text = Inkling2TextConfig(num_hidden_layers=48, local_layer_ids=released)
     text.num_hidden_layers = 2
-    assert text.local_layer_ids == [0, 1]
     assert text.layer_types == ["sliding_attention", "sliding_attention"]
+    # Growing it back restores the released split, 40 sliding-window and 8 global layers.
+    text.num_hidden_layers = 48
+    assert text.local_layer_ids == released
+    assert text.global_layer_ids == [i for i in range(48) if i % 6 == 5]
     shrunk = Inkling2TextConfig.from_dict(
         {"num_hidden_layers": 48, "local_layer_ids": released}, num_hidden_layers=6
     )
-    assert shrunk.local_layer_ids == [0, 1, 2, 3, 4]
     assert shrunk.global_layer_ids == [5]
 
 

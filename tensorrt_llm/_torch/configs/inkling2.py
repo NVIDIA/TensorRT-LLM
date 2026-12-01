@@ -81,25 +81,24 @@ class Inkling2TextConfig(PretrainedConfig):
 
     def __setattr__(self, key, value):
         if key in _DERIVATION_SOURCES and "layer_types" in self.__dict__:
-            fields = {**self.__dict__, key: value}
-            if key == "num_hidden_layers" and fields["local_layer_ids"] is not None:
-                # A smaller model (the `model_kwargs` shrink idiom) keeps the explicit
-                # sliding-window layers it still has; an explicit `local_layer_ids` outside the
-                # layers is still refused.
-                fields["local_layer_ids"] = [i for i in fields["local_layer_ids"] if int(i) < value]
             # Validate against the new values before anything changes, then keep the derived
-            # attributes in step with their sources.
-            derived = self._derived(fields)
+            # attributes in step with their sources. Only newly given ids are checked against the
+            # layer count: a smaller model (the `model_kwargs` shrink idiom) keeps the explicit ids
+            # of the layers it no longer has, so growing it back restores them.
+            derived = self._derived(
+                {**self.__dict__, key: value}, check_ids=key == "local_layer_ids"
+            )
             super().__setattr__(key, value)
             self.__dict__.update(derived)
         else:
             super().__setattr__(key, value)
 
     @staticmethod
-    def _derived(fields) -> dict:
+    def _derived(fields, *, check_ids: bool = True) -> dict:
         """The engine-facing attributes for the source values in `fields`.
 
-        Explicit `local_layer_ids` are kept (sorted) and must name existing layers; unset ones stay
+        Explicit `local_layer_ids` are kept as given (sorted); the layer types use the ones below
+        `num_hidden_layers`. With `check_ids`, an id outside the layers is refused. Unset ids stay
         unset, so the released pattern follows a later change of `num_hidden_layers`.
         """
         num_layers = fields["num_hidden_layers"]
@@ -110,7 +109,7 @@ class Inkling2TextConfig(PretrainedConfig):
         else:
             local_layer_ids = sorted(int(i) for i in fields["local_layer_ids"])
             out_of_range = [i for i in local_layer_ids if not 0 <= i < num_layers]
-            if out_of_range:
+            if out_of_range and check_ids:
                 raise ValueError(
                     f"local_layer_ids {out_of_range} are outside the {num_layers} decoder layers"
                 )
