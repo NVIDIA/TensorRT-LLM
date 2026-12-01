@@ -296,7 +296,8 @@ class VisionTower(nn.Module, VisionInputs):
         if self._w is not None:
             return
         self._w = _vision_views(self.w, self.depth)
-        self.warm_up()
+        if self._w.pos.is_cuda:
+            self.warm_up()
 
     def warm_up(self) -> None:
         """Run the tower once per `WARM_UP_GRIDS` grid on zero pixels, so every JIT kernel it
