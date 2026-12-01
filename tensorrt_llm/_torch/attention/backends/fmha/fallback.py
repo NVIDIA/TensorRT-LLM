@@ -75,24 +75,6 @@ def _legacy_forward_args(
     return AttentionForwardArgs(**values)
 
 
-# Mirrors of the C++ `fmhas()` priorities, which own the selection order. They agree phase by
-# phase with the registry order, which serves both variants: fmha_v2 serves no MHA generation
-# and XQA no context phase.
-_MHA_LIBRARIES: tuple[type[NativeFmha], ...] = (
-    TrtllmGenFmha,
-    FmhaV2Fmha,
-    XqaFmha,
-    MmhaFmha,
-    UnfusedFmha,
-)
-_MLA_LIBRARIES: tuple[type[NativeFmha], ...] = (
-    TrtllmGenFmha,
-    FlashMlaFmha,
-    XqaFmha,
-    FmhaV2Fmha,
-)
-
-
 class _FlatAttention(SimpleNamespace):
     """The flat arguments of `FallbackFmha.attention` under the attention layer's attribute names."""
 

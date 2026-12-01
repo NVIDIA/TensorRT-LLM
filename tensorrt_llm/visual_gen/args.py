@@ -109,8 +109,8 @@ class QuantAttentionConfig(StrictBaseModel):
         status="prototype",
         description=(
             "Subtract the per-channel V mean before quantizing V and add it back to the output. "
-            "SageAttention only; applied where the attention runs on the PrimTS kernels, while "
-            "the trtllm-gen kernels quantize V without it."
+            "SageAttention only; requires the PrimTS kernels, and attention calls they cannot "
+            "serve raise an error."
         ),
     )
     vc_attention: bool = Field(

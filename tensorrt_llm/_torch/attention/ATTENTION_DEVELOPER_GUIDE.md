@@ -840,7 +840,8 @@ The FMHA package is split by role:
   library.
 - The native op's libraries live one per module (`fmha/trtllm_gen.py`,
   `flash_mla.py`, `xqa.py`, `fmha_v2.py`, `mmha.py`, `unfused.py`);
-  `fmha/fallback.py` holds the checks they share and the wrapper over them.
+  `NativeFmha` in `fmha/native.py` holds the checks they share, and
+  `fmha/fallback.py` holds the wrapper over them.
 - `fmha/registry.py` owns `TLLM_FMHA_LIBS` parsing and library ordering.
 
 ##### 3.2.2.7 FP4 MLA
@@ -1054,20 +1055,19 @@ chunk alone: the cached prefix is dropped from attention and then overwritten
 by the chunk's write-back, which turns a missing kernel into a plausible wrong
 answer rather than an error.
 
-`UnfusedFmha::isSupported()` refuses a non-cross paged-context request with an
-error, so an unsupported configuration fails when the first context call is
-selected (normally during warmup), not at op construction. The check uses the exact Q/KV/output precision, mask type and
+`UnfusedFmha::isSupported()` declines a non-cross paged-context request with a
+warning, so no library serves the call and `TrtllmAttention.forward` raises
+when the first context call is selected (normally during warmup), not at op
+construction. The selection uses the exact Q/KV/output precision, mask type and
 page size.
 
-The refusal has three distinct causes, each with its own message, and the
-distinction matters when triaging:
+The error names the configured features and the device's SM. It covers three
+causes, and the distinction matters when triaging:
 
 - Relative position embedding (T5-style self attention). Neither fused context
   library builds a runner for it, so no build carries a fused kernel for it. This is an unsupported feature
   combination: disable chunked prefill, KV block reuse and speculative
-  decoding for the model. The message says so and does not point at the
-  build's architecture list, because no architecture list can supply the
-  kernel.
+  decoding for the model; no architecture list can supply the kernel.
 - The kernel set genuinely has no kernel for that combination (precision,
   head size, page size, mask).
 - The build's `--cuda_architectures` does not name the SM of the device it is
@@ -1076,9 +1076,6 @@ distinction matters when triaging:
   the trtllm-gen cubin table out, so such a build carries no kernels for that
   SM at all. Check the architecture list first.
 
-The last two share one message ("requires a fused context FMHA kernel, and this
-build has none").
-
 Cross attention is exempt from this self-attention check. Its unfused path
 builds K and V from the encoder output (`params.cross_kv`) rather than from a
 cached prefix, so it is correct whenever the encoder output is supplied, which
@@ -1086,7 +1083,7 @@ is the case on the first decoder context step and on every generation step.
 The exception is the later chunks of a chunked decoder prefill: the executor
 marks the encoder output consumed after the first chunk, the cross layer then
 passes no K/V, and the op must read the cross KV cache instead. Only the fused
-kernel can do that, so `UnfusedFmha::runContext()` refuses a cross-attention
+kernel can do that, so `UnfusedFmha::isSupported()` declines a cross-attention
 call without `cross_kv`.
 
 `thop.fused_context_fmha_kernel_exists(head_size, kv_cache_dtype,

@@ -13,10 +13,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import re
+from pathlib import Path
+
 import pytest
 
 from tensorrt_llm._torch.attention.backends.fmha import registry
 from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha
+
+_ROOT = Path(__file__).resolve().parents[4]
+_NATIVE_MEMBERS = {
+    "mTrtllmGen": "trtllm_gen",
+    "mFlashMla": "flash_mla",
+    "mXqa": "xqa",
+    "mFmhaV2": "fmha_v2",
+    "mMmha": "mmha",
+    "mUnfused": "unfused",
+}
 
 PRIMS_TS = "prims_ts"
 PRIMS_TS_BLOCK_SPARSE = "prims_ts_block_sparse"
@@ -148,7 +161,6 @@ def test_fallback_group_names_the_native_libraries(monkeypatch: pytest.MonkeyPat
 @pytest.mark.parametrize("is_mla", [False, True], ids=["mha", "mla"])
 @pytest.mark.parametrize("is_gen", [False, True], ids=["context", "generation"])
 def test_registry_order_matches_native_priority(is_mla: bool, is_gen: bool) -> None:
-    from tensorrt_llm._torch.attention.backends.fmha import fallback
     from tensorrt_llm._torch.attention.backends.fmha.fmha_v2 import FmhaV2Fmha
 
     def serving(libraries):
@@ -159,8 +171,15 @@ def test_registry_order_matches_native_priority(is_mla: bool, is_gen: bool) -> N
             if lib.serves(is_mla, is_gen) and not (lib is FmhaV2Fmha and is_gen and not is_mla)
         ]
 
-    native_libraries = fallback._MLA_LIBRARIES if is_mla else fallback._MHA_LIBRARIES
-    native_priority = list(native_libraries)
+    variant = "MLA" if is_mla else "MHA"
+    source = (_ROOT / "cpp/tensorrt_llm/thop/attentionVariant.h").read_text()
+    match = re.search(
+        rf"std::array<PhasedFmha<{variant}>\*, \d+> fmhas\(\) const\s*\{{\s*return \{{([^}}]*)\}};",
+        source,
+    )
+    assert match, f"No {variant} fmhas() in attentionVariant.h"
+    members = re.findall(r"(m\w+)\.get\(\)", match.group(1))
+    native_priority = [registry.FMHA_LIBS[_NATIVE_MEMBERS[member]] for member in members]
     registry_order = [registry.FMHA_LIBS[name] for name in registry.FMHA_LIB_GROUPS["fallback"]]
     assert serving(registry_order) == serving(native_priority)
 
