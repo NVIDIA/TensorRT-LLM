@@ -157,7 +157,7 @@ def _create_dummy_hf_moe_lora_adapter(
 def test_dora_is_rejected(
     tmp_path: Path, dtype: torch.dtype, is_moe: bool, use_dora: bool | None
 ) -> None:
-    """Reject DoRA metadata or magnitude weights before touching CUDA or registering an adapter."""
+    """Reject a DoRA adapter before its CUDA operations or registration."""
     if is_moe:
         _create_dummy_hf_moe_lora_adapter(tmp_path, dtype=dtype)
         model_config = MockModelConfig(
@@ -203,6 +203,45 @@ def test_dora_is_rejected(
     assert not manager.cpp_lora_config
     assert not manager.lora_weights
     assert not manager.lora_weights_pointers_list
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("use_dora", [True, False], ids=["config", "magnitude-only"])
+def test_dora_rejection_preserves_earlier_adapters(tmp_path: Path, use_dora: bool) -> None:
+    """Config rejection precedes all loading; weight rejection preserves earlier registrations."""
+    good_dir = tmp_path / "good"
+    dora_dir = tmp_path / "dora"
+    good_dir.mkdir()
+    dora_dir.mkdir()
+    _create_dummy_hf_lora_adapter(good_dir, num_layers=1)
+    _create_dummy_hf_lora_adapter(dora_dir, num_layers=1, use_dora=True)
+    config_path = dora_dir / "adapter_config.json"
+    config = json.loads(config_path.read_text())
+    config["use_dora"] = use_dora
+    config_path.write_text(json.dumps(config))
+
+    model_config = MockModelConfig()
+    manager = LoraManager(
+        mapping=Mapping(world_size=1, rank=0, tp_size=1),
+        model_config=model_config,
+        cpp_peft_cache_manager=MagicMock(),
+    )
+    with (
+        patch.object(torch.Tensor, "cuda", lambda tensor: tensor),
+        patch.object(torch.cuda, "get_device_capability", return_value=(8, 0)),
+        patch("tensorrt_llm._torch.peft.lora.manager.supports_native_fp8_lora", return_value=False),
+        pytest.raises(NotImplementedError, match="DoRA adapters are not supported"),
+    ):
+        manager.load_from_hf([str(good_dir), str(dora_dir)], model_config, uids=["good", "dora"])
+
+    expected_uids = set() if use_dora else {"good"}
+    assert manager.num_lora_adapters == len(expected_uids)
+    assert set(manager.cpp_lora_weights) == expected_uids
+    assert set(manager.cpp_lora_config) == expected_uids
+    assert set(manager.lora_weights_pointers_list) == expected_uids
+    assert not manager.lora_weights
+    if not use_dora:
+        assert manager.uid_to_low_ranks("good") == {0: {"attn_q": 8, "attn_k": 8, "attn_v": 8}}
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")

@@ -523,6 +523,11 @@ class LoraManager(object):
         Note that when an adapter was already loaded before this call, it would not be
         included in the returned list of UIDs.
 
+        All adapter configs are checked for DoRA before loading weights. Weight-level
+        DoRA validation runs per adapter, before that adapter's CUDA operations and
+        registration. If loading an adapter fails, adapters loaded earlier in the
+        same call remain registered.
+
         Lora config of https://huggingface.co/hfl/chinese-alpaca-2-lora-7b.
 
         {
