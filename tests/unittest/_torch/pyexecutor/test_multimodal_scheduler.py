@@ -52,7 +52,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Sched
 from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import FCFSWaitingQueue
 from tensorrt_llm._torch.tensor_lru_cache import TensorLRUCache
 from tensorrt_llm.bindings import LlmRequestState
-from tensorrt_llm.bindings.executor import FinishReason
+from tensorrt_llm.bindings.executor import FinishReason, Request, RequestType
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalEncoderProgress,
@@ -1158,20 +1158,20 @@ def _executor_for_mm_admission(active_requests, *, max_batch_size=8, max_num_tok
     )
 
 
-def _waiting_item(request_id, costs=None):
-    multimodal_data = None
+def _waiting_item(
+    request_id, costs=None, request_type=RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION
+):
+    request = Request(input_token_ids=[1, 2, 3], max_tokens=1, type=request_type)
     if costs is not None:
-        multimodal_data = {
+        request.py_multimodal_data = {
+            "image": {"pixel_values": torch.zeros(len(costs), 1)},
             MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
                 item_refs=[("image", item_idx) for item_idx in range(len(costs))],
                 encoder_token_lengths=costs,
                 output_embedding_lengths=[1] * len(costs),
             ),
         }
-    return RequestQueueItem(
-        request_id,
-        make_llm_request(request_id, multimodal_data=multimodal_data),
-    )
+    return RequestQueueItem(request_id, request)
 
 
 def test_mm_admission_does_not_charge_ready_active_request():
@@ -1255,12 +1255,16 @@ def test_mm_admission_passes_malformed_metadata_to_validation():
 
 
 def test_mm_admission_respects_encoder_batch_size():
-    waiting = FCFSWaitingQueue([_waiting_item(1, [1, 1]), _waiting_item(2, [1])])
+    generation = _waiting_item(3, [1], RequestType.REQUEST_TYPE_GENERATION_ONLY)
+    waiting = FCFSWaitingQueue([generation, _waiting_item(1, [1, 1]), _waiting_item(2, [1])])
     executor = _executor_for_mm_admission([], max_batch_size=1)
+    executor._mm_encoder_work_possible = False
+    executor._open_mm_encoder_step_for([generation])
+    assert not executor._mm_encoder_work_possible
 
     admitted, _ = executor._pop_from_waiting_queue(waiting, 0)
 
-    assert [item.id for item in admitted] == [1]
+    assert [item.id for item in admitted] == [3, 1]
     assert [item.id for item in waiting] == [2]
 
 

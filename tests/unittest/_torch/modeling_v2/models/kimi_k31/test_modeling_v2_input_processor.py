@@ -149,21 +149,17 @@ def test_prompts_with_other_modalities_are_refused():
         "kimi_k31_pro_mxfp4__sm_103__tep",
         "kimi_k31_pro_mxfp4__sm_103__dep",
         "kimi_k31_pro_mxfp4__sm_10x__default",
+        "kimi_k31_pro_nvfp4__sm_10x__default",
     ],
 )
-def test_generation_only_image_request_needs_no_local_tower(target: str) -> None:
+def test_only_context_media_need_a_local_tower(target: str) -> None:
     modeling = import_module(f"tensorrt_llm._torch.modeling_v2.models.kimi_k31.{target}.modeling")
     image = MultimodalParams(multimodal_data={"image": _payload((1, 2, 2))})
-    request = SimpleNamespace(
-        py_multimodal_data=image.multimodal_data, is_generation_only_request=True
-    )
-
-    modeling.validate_image_request(None, request)
+    positions = MultimodalParams(multimodal_data={"mrope_config": {}})
+    assert modeling.image_embeddings(None, [positions, image], num_contexts=1) == []
     assert modeling.image_embeddings(None, [image], num_contexts=0) == []
-
-    request.is_generation_only_request = False
-    with pytest.raises(ValueError, match="no vision tower"):
-        modeling.validate_image_request(None, request)
+    with pytest.raises(NotImplementedError, match="no vision tower"):
+        modeling.image_embeddings(None, [image], num_contexts=1)
 
 
 # ---------------------------------------------------------------------------

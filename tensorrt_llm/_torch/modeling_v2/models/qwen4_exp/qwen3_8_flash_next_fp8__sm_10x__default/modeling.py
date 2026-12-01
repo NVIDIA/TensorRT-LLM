@@ -90,7 +90,6 @@ from __future__ import annotations
 import contextlib
 import math
 import os
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
@@ -266,7 +265,7 @@ if TYPE_CHECKING:
 from tensorrt_llm._torch.modeling_v2.multimodal import MultimodalEncoderSpec
 
 from .. import ple_host_table as _ple_host
-from .._vision import QwenMultimodalModel, QwenTokenEmbedding, check_vision_deployment
+from .._vision import QwenMultimodalModel, QwenTokenEmbedding
 from . import pool as _pool
 from . import vision as _vision
 from . import weights as _weights
@@ -4134,8 +4133,7 @@ def _pad_window(num_tokens: int, rows: int) -> int:
     return rows // 2 if num_tokens > rows // 2 else 0
 
 
-@dataclass(slots=True)
-class _PrefillStep:
+class _PrefillStep(NamedTuple):
     """One step's host-side state, built fresh by `PrefillTarget.prepare` and read by the breaks.
 
     `num_tokens` is the batch's rows `n`, `physical_tokens` the `T` the forward runs over (`n` or
@@ -7029,7 +7027,6 @@ class ModelingV2Qwen38FlashNextFp8Sm10xDefault(
                 f"kv_cache_config.max_attention_window={windows}; the target implements no "
                 "sliding window: every attention layer's window is max_seq_len"
             )
-        check_vision_deployment(model_config, llm_args)
         kv_cache_quant_algo = engine_kv_cache_quant_algo(model_config, llm_args)
         if kv_cache_quant_algo not in (None, QuantAlgo.FP8, QuantAlgo.NVFP4):
             raise NoTarget(

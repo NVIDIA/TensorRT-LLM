@@ -25,7 +25,8 @@ from blake3 import blake3
 from tensorrt_llm._utils import maybe_pin_memory
 from tensorrt_llm.inputs.multimodal_data import (MEDIA_MODALITIES,
                                                  BaseModalityData, VideoData,
-                                                 _hash_serialized_item)
+                                                 _hash_serialized_item,
+                                                 has_multimodal_input)
 from tensorrt_llm.logger import logger
 
 # Default hasher
@@ -1391,6 +1392,14 @@ class MultimodalParams:
     def has_content(self) -> bool:
         """Check if this object contains any multimodal data."""
         return bool(self.multimodal_input or self.multimodal_data)
+
+
+def select_multimodal_inputs(
+        params: Sequence[MultimodalParams]) -> list[MultimodalParams]:
+    """Select forward inputs carrying media or embeddings, skipping position metadata alone."""
+    return [
+        param for param in params if has_multimodal_input(param.multimodal_data)
+    ]
 
 
 def _validate_media_io_kwargs(media_io_kwargs: Optional[_Mapping]) -> None:

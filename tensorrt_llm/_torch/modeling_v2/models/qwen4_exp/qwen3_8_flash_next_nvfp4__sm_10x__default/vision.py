@@ -383,7 +383,7 @@ class VisionTower(nn.Module, VisionInputs):
             # The q|k prefix of each packed row, rotated in place; v is never addressed.
             qkv_heads = torch.reshape(qkv, [num_patches, 3 * self.heads, self.head_dim])
             vision_rope_2d_packed_qk(qkv_heads[:, : 2 * self.heads], cos, sin)
-            thop_attention(
+            attn_out = thop_attention(
                 q=qkv,
                 output=attn_out,
                 workspace=workspace,
@@ -405,5 +405,4 @@ class VisionTower(nn.Module, VisionInputs):
             layer_norm(h, V.m_n_w, V.m_n_b, VISION_NORM_EPS), [-1, self.merge_dim]
         )
         # The erf GELU (`nn.GELU()`); within one bf16 ulp of tanh, hence a separate entry.
-        mlp = cublas_mm(merged, V.m_fc1, V.m_fc1_b)
-        return cublas_mm(gelu_erf(mlp), V.m_fc2, V.m_fc2_b)
+        return cublas_mm(gelu_erf(cublas_mm(merged, V.m_fc1, V.m_fc1_b)), V.m_fc2, V.m_fc2_b)
