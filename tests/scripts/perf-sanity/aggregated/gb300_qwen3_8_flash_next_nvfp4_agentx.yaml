@@ -2,13 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 metadata:
-  model_name: qwen3.8_flash_next_nvfp4_agentx
+  model_name: qwen3.8_flash_next_fp4
   supported_gpus: [GB300]
 hardware:
   gpus_per_node: 1
 server_configs:
 - name: tp1_mtp3_agentx_con1
-  model_name: qwen3.8_flash_next_nvfp4_agentx
+  model_name: qwen3.8_flash_next_fp4
   server_env_var: >-
     TRTLLM_QWEN4_EXP_PLE_HOST_OFFLOAD=1
     TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3
