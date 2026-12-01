@@ -83,11 +83,16 @@ def test_release_mode_does_not_fall_back_past_newer_unsuccessful_release(monkeyp
 
     assert find_plc_build.find_plc_build(JENKINS_BASE, COMMIT, scan_mode="release") is None
 
-    # Newer unsuccessful builds from other scan modes or container-only scans do not shadow it.
+    # Newer unsuccessful builds from other commits, scan modes, or container-only scans do not
+    # shadow it.
     builds[0] = _make_build(105, result=newer_result, scan_mode="pre_merge")
     builds.insert(
         0,
         _make_build(106, result=newer_result, scan_mode="release", run_source_code_scanning=False),
+    )
+    builds.insert(
+        0,
+        _make_build(107, result=newer_result, ref="b" * 40, scan_mode="release"),
     )
     assert (
         find_plc_build.find_plc_build(JENKINS_BASE, COMMIT, scan_mode="release")
@@ -98,6 +103,7 @@ def test_release_mode_does_not_fall_back_past_newer_unsuccessful_release(monkeyp
 def test_pre_merge_mode_reuses_pre_merge_unstable_and_ignores_release(monkeypatch):
     pre_merge_unstable = _make_build(101, result="UNSTABLE", scan_mode="pre_merge")
     builds = [
+        _make_build(104, result="FAILURE", scan_mode="pre_merge"),
         _make_build(102, result="SUCCESS", scan_mode="release"),
         pre_merge_unstable,
     ]
@@ -108,7 +114,7 @@ def test_pre_merge_mode_reuses_pre_merge_unstable_and_ignores_release(monkeypatc
         == pre_merge_unstable
     )
 
-    pre_merge_success = _make_build(103, result="SUCCESS", scan_mode="pre_merge")
+    pre_merge_success = _make_build(105, result="SUCCESS", scan_mode="pre_merge")
     builds.insert(0, pre_merge_success)
     assert (
         find_plc_build.find_plc_build(JENKINS_BASE, COMMIT, scan_mode="pre_merge")
