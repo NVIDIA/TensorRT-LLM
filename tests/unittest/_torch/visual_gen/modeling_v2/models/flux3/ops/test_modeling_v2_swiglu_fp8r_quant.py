@@ -1,13 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the swiglu_fp8r_quant entry. Cells against the reference in a stated band;
-the exactness claim on its own: bitwise silu_and_mul followed by warp_fp8_per_token_quant."""
+the exactness claim on its own: bitwise silu_and_mul followed by the exact per-token FP8R quantize."""
 
 import zlib
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.flux3.ops.quantization.fp8r_quantize import (  # noqa: E501
+    fp8r_quantize,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.flux3.ops.quantization.swiglu_fp8r_quant import (  # noqa: E501
     swiglu_fp8r_quant as op,
 )
@@ -47,10 +50,10 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
 
 
 @pytest.mark.parametrize("m", [4096, 16384])
-def test_bitwise_silu_and_mul_then_warp_quant(m) -> None:
+def test_bitwise_silu_and_mul_then_fp8r_quantize(m) -> None:
     x = _x(m, 9216, seed=m)
     data, scales = op(x)
     h = torch.ops.trtllm.silu_and_mul(x)
-    want_data, want_scales = torch.ops.trtllm.warp_fp8_per_token_quant(h, 1e-12)
+    want_data, want_scales = fp8r_quantize.reference(h)
     assert torch.equal(data.view(torch.uint8), want_data.view(torch.uint8))
     assert torch.equal(scales, want_scales.reshape(-1))

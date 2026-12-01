@@ -18,6 +18,7 @@ _ROOT = pathlib.Path(__file__).resolve().parents[7] / "tensorrt_llm/_torch/visua
 _VG = "tensorrt_llm._torch.visual_gen"
 _PF = f"{_VG}.models.flux3.pipeline_flux3"
 _TARGET = "models/flux3/flux3_klein_nvfp4__sm_120__tp1"
+_FAST_VAE = f"{_VG}.models.flux3.fast_vae"
 
 #: V1 model / backend exceptions: (V2 caller, V1 module, symbol) -> why it is reused.
 V1_EXCEPTIONS = {
@@ -66,6 +67,9 @@ V1_EXCEPTIONS = {
     (f"{_TARGET}/text_encoder.py", _PF, "TEXT_PAD_MULTIPLE"): "prompt window multiple",
     (f"{_TARGET}/text_encoder.py", _PF, "padded_text_length"): "prompt window length",
     (f"{_TARGET}/text_encoder.py", _PF, "trim_for_text"): "Qwen3-VL trimming",
+    (f"{_TARGET}/pipeline.py", _FAST_VAE, "build_flux3_vae"): "the FLUX 3 VAE modes; fp8 here",
+    (f"{_TARGET}/pipeline.py", _FAST_VAE, "Flux3VAE"): "the mode-independent VAE interface",
+    (f"{_TARGET}/pipeline.py", _FAST_VAE, "DEFAULT_VAE_MODE"): "V1's default mode, replaced",
     (
         "models/flux3/routing.py",
         _PF,

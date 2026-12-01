@@ -32,7 +32,7 @@ class SwigluFp8rQuant(OpWrapper):
     Metadata consumed: none. content_mode_blocks.image.0 only.
 
     Numerics: bitwise silu_and_mul (its Triton expression a * sigmoid(a) * b, BF16 out)
-    followed by warp_fp8_per_token_quant. Against `reference` (torch's sigmoid) a BF16
+    followed by the per-token FP8R quantize. Against `reference` (torch's sigmoid) a BF16
     value can differ by one ulp and move a code.
     """
 

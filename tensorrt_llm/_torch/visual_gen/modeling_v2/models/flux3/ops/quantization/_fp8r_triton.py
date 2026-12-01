@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Triton per-token E4M3 quantizers of the FP8 row-wise block (content_mode_blocks.image.0),
-both the warp_fp8_per_token_quant recipe: ``scale = max(amax / 448, 1e-12)`` with a
+both the per-token FP8R recipe: ``scale = max(amax / 448, 1e-12)`` with a
 round-to-nearest division, ``q = clamp(x / scale, +-448)`` rounded to E4M3.
 
 * `one_pass_fp8_quant`: one program per row, the row in registers (attn_out's input at

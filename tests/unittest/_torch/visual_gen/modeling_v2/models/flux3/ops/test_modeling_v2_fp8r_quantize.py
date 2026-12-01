@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the fp8r_quantize entry: both kernels bitwise the reference (the per-token
-E4M3 recipe with exact division), and the one-pass kernel bitwise warp_fp8_per_token_quant."""
+E4M3 recipe with exact division), and the one-pass kernel bitwise the reference at every shape."""
 
 import zlib
 
@@ -42,9 +42,11 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     assert torch.equal(data.view(torch.uint8), ref_data.view(torch.uint8))
 
 
-def test_one_pass_bitwise_warp_quant() -> None:
-    x = _x(16384, 3072, seed=1)
+@pytest.mark.parametrize("m,k", [(4096, 3072), (16384, 3072), (300, 9216)])
+def test_every_shape_is_the_exact_recipe(m, k) -> None:
+    """One kernel at every row count and width: bitwise the exact-division reference."""
+    x = _x(m, k, seed=m + k)
     data, scales = op(x)
-    want_data, want_scales = torch.ops.trtllm.warp_fp8_per_token_quant(x.reshape(-1, 3072), 1e-12)
+    want_data, want_scales = op.reference(x)
     assert torch.equal(data.view(torch.uint8), want_data.view(torch.uint8))
-    assert torch.equal(scales, want_scales.reshape(-1))
+    assert torch.equal(scales, want_scales)
