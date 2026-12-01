@@ -32,6 +32,7 @@ from tensorrt_llm.inputs.registry import (
     ExtraProcessedInputs,
     MultimodalPlaceholderMetadata,
 )
+from tensorrt_llm.inputs.tokenization import tokenize_prompt
 from tensorrt_llm.sampling_params import SamplingParams
 
 _VIDEO_PLACEHOLDER = "<nemo:video>"
@@ -124,6 +125,7 @@ class ShortcutInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         if isinstance(config, NemotronShortcutTextConfig):
             config = config.get_media_config()
         super().__init__(model_path, config, tokenizer, trust_remote_code, **kwargs)
+        self.multimodal_hashing_supported = True
         self.video_pruning_rate = video_pruning_rate or 0.0
         self._supports_video = getattr(config, "video_temporal_patch_size", None) == 1
         if self.video_pruning_rate and "video" not in self.supported_modalities:
@@ -398,11 +400,11 @@ class ShortcutInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         return ids, {"multimodal_data": payload}
 
     def _encode_media_prompt(self, pieces, sampling_params):
-        options = {}
-        if sampling_params.truncate_prompt_tokens is not None:
-            options.update(truncation=True, max_length=sampling_params.truncate_prompt_tokens)
-        return self.tokenizer.encode(
-            "".join(pieces), add_special_tokens=sampling_params.add_special_tokens, **options
+        return tokenize_prompt(
+            self.tokenizer,
+            "".join(pieces),
+            add_special_tokens=sampling_params.add_special_tokens,
+            truncate_prompt_tokens=sampling_params.truncate_prompt_tokens,
         )
 
     def get_mm_max_tokens_per_item(

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Select the default text generation target for the checkpoint precision and mapping."""
 
+import os
+
 import torch
 
 from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
@@ -11,6 +13,7 @@ from ..._router_index import (
     NoTarget,
     engine_kv_cache_quant_algo,
     input_processor_for,
+    moe_eplb_mode,
     recurrent_state_specs,
     routes,
 )
@@ -87,6 +90,12 @@ def route(model_config, llm_args, compute_capability):
             "and NVFP4 pages."
         )
     cache = llm_args.kv_cache_config
+    if cache.enable_kv_pool_rebalance:
+        raise NoTarget(
+            "Nemotron Shortcut binds its GDP state and NVFP4 K/V page views once, at the pool "
+            "sizes they start with, and a rebalance can grow the pools past them; set "
+            "kv_cache_config.enable_kv_pool_rebalance=False."
+        )
     if (
         effective_mamba_ssm_cache_dtype(model_config, cache.mamba_ssm_cache_dtype) != torch.float32
         or cache.mamba_ssm_stochastic_rounding
@@ -103,6 +112,24 @@ def route(model_config, llm_args, compute_capability):
         or mapping.is_multi_node()
     ):
         raise NoTarget("The text decoder requires single-node attention TP or DP with MoE TP/EP.")
+    if os.getenv("FORCE_DETERMINISTIC", "0") == "1":
+        if mapping.enable_attention_dp and mapping.world_size > 2:
+            raise NoTarget(
+                "FORCE_DETERMINISTIC=1 does not support attention DP over more than two ranks."
+            )
+        if model_config.lora_config is not None:
+            raise NoTarget("FORCE_DETERMINISTIC=1 does not support LoRA adapters.")
+        lb = model_config.moe_load_balancer
+        if lb is not None:
+            if (
+                moe_eplb_mode(model_config) == "online"
+                or getattr(lb, "layer_updates_per_iter", 0) > 0
+            ):
+                raise NoTarget("FORCE_DETERMINISTIC=1 does not support online expert placement.")
+            if lb.num_slots is not None and lb.num_slots > cfg.n_routed_experts:
+                raise NoTarget(
+                    "FORCE_DETERMINISTIC=1 does not support replicated expert placement slots."
+                )
     tp = 1 if mapping.enable_attention_dp else mapping.tp_size
     if (
         cfg.num_attention_heads % tp

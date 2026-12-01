@@ -9,7 +9,7 @@ from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutConfig
 from tensorrt_llm.inputs.registry import register_input_processor
 
 from .input_processor import PLACEHOLDER_METADATA, ShortcutInputProcessor
-from .vision import ShortcutVisionFrontend
+from .vision import ShortcutVisionFrontend, axial_cos_sin_table
 
 
 class _TokenEmbeddings:
@@ -62,6 +62,13 @@ class ShortcutMedia:
     def load_weights(self, weights, *args, **kwargs):
         super().load_weights(weights, *args, **kwargs)
         self.vision.load_weights(weights)
+
+    def cache_derived_state(self):
+        super().cache_derived_state()
+        with torch.device(self.vision.w["patch"].device):
+            self.vision.rotary_table = axial_cos_sin_table(
+                self.vision.side, self.vision.head_dim, self.vision.theta
+            )
 
     def forward(
         self,

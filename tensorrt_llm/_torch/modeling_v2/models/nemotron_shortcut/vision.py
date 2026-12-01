@@ -201,8 +201,6 @@ class ShortcutVisionFrontend(nn.Module):
             )
         for name, tensors in entries.items():
             load_unquantized(self.w[name], tensors, weights)
-        with torch.device(self.w["patch"].device):
-            self.rotary_table = axial_cos_sin_table(self.side, self.head_dim, self.theta)
 
     def _attention(self, x, prefix, cosine, sine):
         packed = F.linear(x, self.w[prefix + "qkv"])

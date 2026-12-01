@@ -106,6 +106,41 @@ def test_image_grid_and_rgb_compositing(processor: ShortcutInputProcessor) -> No
     with pytest.raises(ValueError, match="Unsupported Shortcut media"):
         processor({"prompt": "", "multi_modal_data": {"video": []}}, SamplingParams())
 
+    # Hashing stays enabled after a bad request, skips empty lists, and handles bare tensors.
+    process = create_input_processor_with_hash(processor)
+    with pytest.raises(ValueError, match="corresponding prompt placeholder"):
+        process(
+            {"prompt": "<nemo:img>", "multi_modal_data": {"image": [transparent, opaque]}},
+            SamplingParams(),
+        )
+    assert processor.multimodal_hashing_supported is True
+    assert process(
+        {"prompt": "<end>", "multi_modal_data": {"image": []}},
+        SamplingParams(add_special_tokens=False),
+    ) == process({"prompt": "<end>"}, SamplingParams(add_special_tokens=False))
+    _, bare = process(
+        {"prompt": "<nemo:img>", "multi_modal_data": {"image": torch.zeros(3, 4, 4)}},
+        SamplingParams(),
+    )
+    _, img_a = process(
+        {"prompt": "<nemo:img>", "multi_modal_data": {"image": Image.new("RGB", (4, 4), (0, 0, 0))}},
+        SamplingParams(),
+    )
+    _, img_b = process(
+        {"prompt": "<nemo:img>", "multi_modal_data": {"image": Image.new("RGB", (4, 4), (9, 9, 9))}},
+        SamplingParams(),
+    )
+    assert bare["multimodal_input"].multimodal_hashes
+    assert img_a["multimodal_input"].multimodal_hashes != img_b["multimodal_input"].multimodal_hashes
+
+    # Truncation runs on a private tokenizer copy without mutating the shared backend.
+    truncated, _ = processor(
+        {"prompt": "<end> <end> <end>"},
+        SamplingParams(add_special_tokens=False, truncate_prompt_tokens=2),
+    )
+    assert len(truncated) == 2
+    assert processor.tokenizer.tokenizer.backend_tokenizer.truncation is None
+
 
 def test_patch_order_follows_learned_merge(processor: ShortcutInputProcessor) -> None:
     image = torch.arange(64, dtype=torch.float32).view(1, 8, 8) / 64

@@ -144,6 +144,7 @@ def test_verify_sparse_queries_see_only_their_own_causal_prefix(case):
     class Pages:
         layer_offsets = {0: 0}
         index_scales = [2]
+        mixed_precision_max_seq_len = blocks * page_size
 
         def get_index_k_buffer(self, layer, head_dim):
             return cache
@@ -158,7 +159,7 @@ def test_verify_sparse_queries_see_only_their_own_causal_prefix(case):
         kv_lens_cuda_runtime=kv_lens.cuda(),
         num_seqs=batch,
         max_num_sequences=batch,
-        max_seq_len=blocks * page_size,
+        max_seq_len=topk if long else blocks * page_size,
         num_contexts=num_contexts,
         num_ctx_tokens=int(seq_lens[0]) if num_contexts else 0,
         max_total_draft_tokens=width - 1,
@@ -167,6 +168,7 @@ def test_verify_sparse_queries_see_only_their_own_causal_prefix(case):
         topk, [0], torch.cuda.get_device_properties(0).multi_processor_count, index_dim=dim
     )
     state.bind(md, cache.device)
+    md.max_seq_len = blocks * page_size
     n_rows = int(seq_lens.sum())
     plan = state.plan(md, n_rows)
     assert plan.sparse

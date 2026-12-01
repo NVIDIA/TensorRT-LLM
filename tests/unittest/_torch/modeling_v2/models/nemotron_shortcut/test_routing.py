@@ -9,7 +9,13 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.routing import route
 from tensorrt_llm._torch.speculative.utils import update_spec_config_from_model_config
-from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MTPDecodingConfig, TorchLlmArgs
+from tensorrt_llm.llmapi.llm_args import (
+    KvCacheConfig,
+    LoraConfig,
+    MoeLoadBalancerConfig,
+    MTPDecodingConfig,
+    TorchLlmArgs,
+)
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -24,12 +30,17 @@ def _route(
     *,
     state="auto",
     stochastic=False,
+    rebalance=False,
+    attn_dp=False,
+    moe_load_balancer=None,
+    lora_config=None,
     capability=(10, 3),
     spec=None,
     settings=None,
     **recipe,
 ):
     text = NemotronShortcutTextConfig(
+        architectures=[NemotronShortcutTextConfig.causal_lm_architecture],
         dtype=torch.bfloat16,
         num_attention_heads=8,
         index_topk=2048,
@@ -46,8 +57,14 @@ def _route(
     model = ModelConfig(
         pretrained_config=text,
         spec_config=spec,
+        lora_config=lora_config,
+        moe_load_balancer=moe_load_balancer,
         mapping=Mapping(
-            world_size=world, tp_size=world, moe_tp_size=moe_tp, moe_ep_size=world // moe_tp
+            world_size=world,
+            tp_size=world,
+            moe_tp_size=moe_tp,
+            moe_ep_size=world // moe_tp,
+            enable_attention_dp=attn_dp,
         ),
         quant_config=QuantConfig(quant_algo=quant, **recipe),
     )
@@ -57,6 +74,7 @@ def _route(
         kv_cache_config=KvCacheConfig(
             mamba_ssm_cache_dtype=state,
             mamba_ssm_stochastic_rounding=stochastic,
+            enable_kv_pool_rebalance=rebalance,
         ),
     )
     return route(model, args, capability)
@@ -138,3 +156,29 @@ def test_requires_qualified_gpu():
 def test_sm100_rejects_weights_that_exceed_hbm(quant, world):
     with pytest.raises(NoTarget, match="Super checkpoint requires"):
         _route(quant, world, 1, capability=(10, 0))
+
+
+def test_rejects_kv_pool_rebalance():
+    with pytest.raises(NoTarget, match="enable_kv_pool_rebalance=False"):
+        _route(QuantAlgo.MIXED_PRECISION, 4, 2, rebalance=True)
+
+
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        ({"attn_dp": True}, "attention DP over more than two ranks"),
+        ({"lora_config": LoraConfig(lora_target_modules=["attn_q"])}, "LoRA"),
+        (
+            {"moe_load_balancer": MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=1)},
+            "online expert placement",
+        ),
+        (
+            {"moe_load_balancer": MoeLoadBalancerConfig(num_slots=18, layer_updates_per_iter=0)},
+            "replicated expert placement slots",
+        ),
+    ],
+)
+def test_force_deterministic_rejects_non_batch_invariant_modes(monkeypatch, overrides, match):
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    with pytest.raises(NoTarget, match=match):
+        _route(QuantAlgo.MIXED_PRECISION, 4, 2, **overrides)

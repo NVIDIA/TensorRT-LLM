@@ -265,7 +265,7 @@ class IndexState:
     def bind(self, md, device: torch.device) -> None:
         """Allocate decode buffers during profiling so KV-cache sizing accounts for the memory."""
         rows = md.max_num_sequences * (1 + (md.max_total_draft_tokens or 0))
-        width = md.max_seq_len
+        width = md.kv_cache_manager.mixed_precision_max_seq_len
         self._rows = torch.arange(rows, dtype=torch.int32, device=device)
         self._width = width
         if width <= self.topk:
