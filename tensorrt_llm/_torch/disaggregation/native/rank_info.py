@@ -87,6 +87,11 @@ class RankInfo:
     # compares global KV heads; their views reshard like the target's at any
     # attention TP.
     draft_layers_reshard_across_tp: bool = False
+    # A context server that has resized its KV pools without
+    # kv_pool_rebalance_config.allow_cross_node_disagg: a resize unmaps and
+    # remaps pool tails, which is validated for intra-node transfers only, so a
+    # generation peer on another host rejects it. Never reverts.
+    kv_pool_resized_intra_node_only: bool = False
 
     @property
     def tp_size_per_dp_group(self) -> int:
@@ -105,6 +110,9 @@ class RankInfo:
         if not self.draft_layers_reshard_across_tp:
             # Only a hosting manager's peers need the field.
             data.pop("draft_layers_reshard_across_tp")
+        if not self.kv_pool_resized_intra_node_only:
+            # Preserve the wire shape for servers that have not resized.
+            data.pop("kv_pool_resized_intra_node_only")
         data["attention"] = self.attention.to_dict() if self.attention is not None else None
         data["aux_meta"] = self.aux_meta.to_dict() if self.aux_meta is not None else None
         data["page_table"] = self.page_table.to_dict() if self.page_table is not None else None

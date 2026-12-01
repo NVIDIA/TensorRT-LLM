@@ -368,6 +368,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     # Helix GEN idle probe; _init_sync_policy sets the instance value.
     _gen_idle_probe: bool = False
     _gen_deferred_receives: int = 0
+    # kv_pool_rebalance_config.allow_cross_node_disagg, as the last drain passed it.
+    _kv_pool_rebalance_allow_cross_node: bool = False
     _pending_rank_info_admissions: Optional[dict[int, tuple[LlmRequest, Optional[str]]]] = None
     _rank_info_start_failures: Optional[dict[int, LlmRequest]] = None
 
@@ -1696,6 +1698,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         return self._transfer_worker.has_registered_with_peers
 
     def kv_pool_rebalance_veto_reason(self, allow_cross_node: bool = False) -> Optional[str]:
+        # The drain asks this before every resize; end_kv_pool_resize publishes it.
+        self._kv_pool_rebalance_allow_cross_node = allow_cross_node
         reason = super().kv_pool_rebalance_veto_reason(allow_cross_node)
         if reason is not None:
             return reason
@@ -1729,7 +1733,9 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         self._transfer_worker.begin_kv_pool_resize()
 
     def end_kv_pool_resize(self) -> None:
-        self._transfer_worker.end_kv_pool_resize()
+        self._transfer_worker.end_kv_pool_resize(
+            intra_node_only=not self._kv_pool_rebalance_allow_cross_node
+        )
         self._page_table = self._transfer_worker.page_table
 
     def _build_prefill_extent(

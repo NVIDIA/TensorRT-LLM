@@ -4714,6 +4714,7 @@ class Receiver(ReceiverBase):
                 )
                 self._registrar.validate_draft_layers_compatible(sender_info)
                 self._registrar.validate_view_head_geometry(sender_info)
+                self._registrar.validate_resized_peer_host(sender_info)
             except ValueError as e:
                 msg = (
                     f"context peer at '{info_endpoint}' is incompatible: {e} "
@@ -6756,8 +6757,12 @@ class TransferWorker:
             if pools is not None:
                 self._kv_segments = {base: [] for base in pools}
 
-    def end_kv_pool_resize(self) -> None:
+    def end_kv_pool_resize(self, intra_node_only: bool = True) -> None:
         """Rebuild the local page table and re-register the KV pools.
+
+        ``intra_node_only`` (no ``allow_cross_node_disagg``) publishes in this
+        rank's RankInfo that it has resized, so generation peers on other hosts
+        that register from now on reject it.
 
         Must run after every ``begin_kv_pool_resize``, whether or not
         ``adjust()`` succeeded. Base addresses survive a resize and only
@@ -6775,6 +6780,8 @@ class TransferWorker:
         self._peer_registrar.replace_self_extractor(self._kv_extractor)
         self._register_kv_cache()
         self._rank_info.transfer_engine_info = bytes(self._agent.get_local_agent_desc())
+        if intra_node_only:
+            self._rank_info.kv_pool_resized_intra_node_only = True
 
     @property
     def has_registered_with_peers(self) -> bool:
