@@ -45,7 +45,6 @@ the equivalent `LLM()` example. Aggregated, after replacing `<DRAFTER_CHECKPOINT
 in a copy of the recipe and placing the bundled JSON beside it:
 
 ```bash
-export TRTLLM_SKIP_KV_CACHE_ESTIMATION=1
 trtllm-serve /path/to/checkpoint \
   --config beam-nvfp4-dflash2-fp8kv-aggregated.yaml \
   --chat_template /path/to/checkpoint/chat_template.jinja \
@@ -59,9 +58,8 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 ```
 
 The curated recipes specify an explicit `kv_cache_config.max_tokens` budget.
-Their deployment procedure uses `TRTLLM_SKIP_KV_CACHE_ESTIMATION=1` with that budget;
-this is a recipe-specific execution setting, not a requirement of all Beam serving.
-Follow the guide's environment settings when reproducing those recipes. Baseline
+Aggregated serving can use the default startup estimator. The deployment guide reports
+the observed pool sizes and the environment settings used for disaggregated serving and GSM8K. Baseline
 BF16 KV startup and DFlash2/FP8 KV startup are distinct qualification cases.
 
 Set `stream` to `true` for streaming. Analysis-channel text is returned as

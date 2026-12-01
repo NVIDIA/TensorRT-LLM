@@ -116,7 +116,7 @@ Export these in the shell that starts each `trtllm-serve` worker. The MPI sessio
 
 | Variable | Value | Purpose |
 |---|---|---|
-| `TRTLLM_SKIP_KV_CACHE_ESTIMATION` | `1` | Skip the startup profiling pass used to estimate KV capacity. The qualified recipes use the available device memory and the configured token cap. |
+| `TRTLLM_SKIP_KV_CACHE_ESTIMATION` | Unset for aggregated serving, `1` for the qualified disaggregated launch | Setting this to `1` skips the startup profiling pass used to estimate KV capacity. |
 | `TRTLLM_MODELING_V2_KV_CACHE_SCALES` | `<KV_SCALES>` (optional) | Overrides the recipe file for this process. The worker validates the selected table during argument processing and checks that all ranks agree at model load. |
 | `TLLM_LOG_LEVEL` | `info` (optional) | Shows the rank logs used in [Verify the deployment](#verify-the-deployment). |
 
@@ -132,20 +132,20 @@ All three recipes use the same limits:
 | KV-cache sizing limit (`kv_cache_config.max_tokens`) | 4,456,448 | The worker uses this limit to size the shared KV cache. Full-length concurrency depends on the capacity of each attention pool. |
 
 - `kv_cache_config.max_tokens` caps the shared cache across requests. Setting it leaves the
-  startup profiling pass enabled unless the skip flag is set. The qualified recipes use
-  the skip flag to reproduce the sizing path used for the capacities below.
+  startup profiling pass enabled unless the skip flag is set. The published disaggregated and GSM8K qualification runs used
+  `TRTLLM_SKIP_KV_CACHE_ESTIMATION=1`.
 - `max_seq_len` bounds the prompt plus all generated tokens, including reasoning tokens. A
   configured capacity is not a claim of evaluated accuracy at that length.
 - With chunked prefill disabled, a prompt must fit `max_num_tokens` in one step.
-- In the qualified four-GB300 aggregated run, startup reported a device KV quota of
-  21.79 GiB per rank and 32 tokens per block. Replaying that build's allocator with the
-  logged settings gives the initial capacities below. Each pool serves a different set
-  of layers, so spare blocks in one pool cannot be counted toward another pool's capacity.
+- In two aggregated launches on the same four GB300s, the server reached readiness in
+  178 s with profiling enabled and 166 s with profiling skipped. Both launches allocated
+  the same three pools on each rank, totaling 23,420,387,328 bytes per rank at 32 tokens
+  per block. Each pool serves a different set of layers and has its own capacity.
 
   | Attention pool | Layers | Blocks per rank | Token positions |
   |---|---:|---:|---:|
-  | Target, full attention | 9 | 52,792 | 1,689,344 |
-  | Target, 512-token sliding window | 43 | 11,097 | 355,104 |
+  | Target, full attention | 9 | 53,020 | 1,696,640 |
+  | Target, 512-token sliding window | 43 | 11,049 | 353,568 |
   | Drafter, 4,096-token sliding window | 5 | 95,436 | 3,053,952 |
 
   A 69,632-token request needs 2,176 full-attention blocks. With no shared prefix, that
@@ -165,8 +165,6 @@ workers. Copy the aggregated recipe and replace `<DRAFTER_CHECKPOINT>` in it wit
 directory.
 
 ```bash
-export TRTLLM_SKIP_KV_CACHE_ESTIMATION=1
-
 trtllm-serve <TARGET_CHECKPOINT> \
   --config beam-nvfp4-dflash2-fp8kv-aggregated.yaml \
   --chat_template <TARGET_CHECKPOINT>/chat_template.jinja \
@@ -233,10 +231,6 @@ checkpoint's tokenizer applies its chat template, and the registered `beam_harmo
 splits the reply:
 
 ```python
-import os
-
-os.environ["TRTLLM_SKIP_KV_CACHE_ESTIMATION"] = "1"
-
 from tensorrt_llm import LLM, SamplingParams
 from tensorrt_llm.llmapi import DFlashDecodingConfig, KvCacheConfig
 from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
@@ -491,7 +485,7 @@ Set `beam_kv_cache_scale_file` to the absolute path on the worker when supplying
 arguments through Dynamo.
 Start from the curated engine configs so the private router key stays out of Dynamo's engine arguments. The commands
 below call the three prepared files `beam-dynamo-aggregated.yaml`, `beam-dynamo-disagg-ctx.yaml` and
-`beam-dynamo-disagg-gen.yaml`. From the repository root, export the serving environment
+`beam-dynamo-disagg-gen.yaml`. To reproduce the qualified Dynamo runs, export this setting
 before starting each worker.
 
 ```bash
@@ -609,7 +603,7 @@ python examples/llm-api/eval_gsm8k.py \
 ```
 
 With a server that the evaluator launches, owns and stops (managed mode; the aggregated recipe
-with `<DRAFTER_CHECKPOINT>` replaced, as for the aggregated launch):
+with `<DRAFTER_CHECKPOINT>` replaced). The command sets the same skip flag as the GSM8K qualification run:
 
 ```bash
 python examples/llm-api/eval_gsm8k.py \

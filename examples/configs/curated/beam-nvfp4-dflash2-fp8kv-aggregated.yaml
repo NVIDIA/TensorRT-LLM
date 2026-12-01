@@ -5,7 +5,6 @@
 # aggregated serving on one node of four GB300 GPUs. Steps, inputs, limits and requests:
 # docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md
 #
-#   export TRTLLM_SKIP_KV_CACHE_ESTIMATION=1
 #   trtllm-serve <TARGET_CHECKPOINT> --config beam-nvfp4-dflash2-fp8kv-aggregated.yaml \
 #     --chat_template <TARGET_CHECKPOINT>/chat_template.jinja
 #
