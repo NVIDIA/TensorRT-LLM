@@ -494,8 +494,12 @@ class _Manager:
         }
 
 
-def _worker(monkeypatch, mgr):
+def _worker(monkeypatch, mgr, pool_memory_descs=None):
+    """A TransferWorker after startup: its pools are registered whole."""
     monkeypatch.setattr(transfer, "_KV_REG_SEGMENT_BYTES", _SEG)
+    monkeypatch.setattr(
+        transfer, "get_unique_pool_memory_descs", pool_memory_descs or _pool_memory_descs
+    )
     monkeypatch.setattr(transfer, "build_page_table_from_manager", lambda m: m.page_table())
     monkeypatch.setattr(transfer, "KVRegionExtractorV1", lambda page_table: page_table)
     monkeypatch.setenv("TLLM_KV_INCREMENTAL_REGISTRATION", "1")
@@ -511,6 +515,22 @@ def _worker(monkeypatch, mgr):
     w._kv_segments = None
     w._register_kv_cache()
     return w
+
+
+def _segmented_worker(monkeypatch, mgr):
+    """A TransferWorker after its first resize, which switched it to segments."""
+    w = _worker(monkeypatch, mgr)
+    _resize(w, mgr, mgr.num_slots)
+    return w
+
+
+def _check_whole(w, mgr):
+    """Every pool registered whole, as without rebalancing; no segments."""
+    assert w._kv_segments is None
+    lengths = mgr.lengths()
+    registered = [r for _, ranges in w._agent.live.values() for r in ranges]
+    assert sorted(registered) == sorted(lengths.items())
+    assert {id(d) for d in w._kv_registered_mem} == set(w._agent.live)
 
 
 def _check_segments(w, lengths):
@@ -569,7 +589,7 @@ def _resize(w, mgr, new_slots, adjust_ok=True):
 )
 def test_incremental_registration_tracks_resizes(monkeypatch, steps):
     mgr = _Manager((64, 48))
-    w = _worker(monkeypatch, mgr)
+    w = _segmented_worker(monkeypatch, mgr)
     _check_segments(w, mgr.lengths())
     for new_slots, adjust_ok in steps:
         _resize(w, mgr, new_slots, adjust_ok)
@@ -577,7 +597,7 @@ def test_incremental_registration_tracks_resizes(monkeypatch, steps):
 
 def test_incremental_registration_without_plan_reregisters_all(monkeypatch):
     mgr = _Manager((64, 48), with_plan=False)
-    w = _worker(monkeypatch, mgr)
+    w = _segmented_worker(monkeypatch, mgr)
     first = len(w._agent.registrations)
     _resize(w, mgr, (90, 30))
     # No plan: begin drops every segment, end registers each pool from 0.
@@ -589,7 +609,7 @@ def test_incremental_registration_without_plan_reregisters_all(monkeypatch):
 def test_incremental_registration_kept_segments_not_reregistered(monkeypatch):
     # Every pool ends mid-unit: 65 * 96, 65 * 160 and 47 * 256 bytes.
     mgr = _Manager((65, 47))
-    w = _worker(monkeypatch, mgr)
+    w = _segmented_worker(monkeypatch, mgr)
     old_lengths = mgr.lengths()
     first = len(w._agent.registrations)
     _resize(w, mgr, (128, 96))
@@ -600,6 +620,52 @@ def test_incremental_registration_kept_segments_not_reregistered(monkeypatch):
         assert old_len % _SEG
         tail_start = old_len - old_len % _SEG
         assert all(addr >= base + tail_start for addr, _ in new if base <= addr < base + 0x100000)
+
+
+def test_registration_is_whole_until_the_first_resize(monkeypatch):
+    """A server that never rebalances registers its pools as on main; the first resize
+    drops that registration and registers the pools in segments from then on."""
+    mgr = _Manager((64, 48))
+    w = _worker(monkeypatch, mgr)
+    _check_whole(w, mgr)
+    mgr.impl.planned_slot_counts = [90, 30]
+    w.begin_kv_pool_resize()
+    assert not w._agent.live and not w._kv_registered_mem and not w._registered_mem
+    assert w._kv_segments == {base: [] for base in mgr.lengths()}
+    mgr.num_slots = [90, 30]
+    mgr._sync()
+    w.end_kv_pool_resize()
+    _check_segments(w, mgr.lengths())
+    assert not w._kv_registered_mem
+
+
+@pytest.mark.parametrize("reason", ["pure_python_agent", "disabled"])
+def test_whole_pool_registration_when_segments_do_not_apply(monkeypatch, reason):
+    """Under the pure-Python agent, or with TLLM_KV_INCREMENTAL_REGISTRATION=0, every
+    resize drops and redoes the whole-pool registration."""
+    mgr = _Manager((64, 48))
+    w = _worker(monkeypatch, mgr)
+    if reason == "pure_python_agent":
+        monkeypatch.setattr(transfer, "use_pure_python_transfer_agent", lambda: True)
+    else:
+        monkeypatch.setenv("TLLM_KV_INCREMENTAL_REGISTRATION", "0")
+    for new_slots in [(90, 30), (40, 70)]:
+        mgr.impl.planned_slot_counts = list(new_slots)
+        w.begin_kv_pool_resize()
+        assert not w._agent.live
+        mgr.num_slots = list(new_slots)
+        mgr._sync()
+        w.end_kv_pool_resize()
+        _check_whole(w, mgr)
+
+
+def test_pure_python_agent_cannot_rebalance(monkeypatch):
+    x = object.__new__(KvCacheTransceiverV2)
+    x._enable_pipelined_transfer = False
+    x._fp4_mla_bridge_enabled = False
+    assert x.kv_pool_rebalance_unsupported_reason() is None
+    monkeypatch.setattr(transceiver_mod, "use_pure_python_transfer_agent", lambda: True)
+    assert "pure-Python NIXL agent" in x.kv_pool_rebalance_unsupported_reason()
 
 
 def _pool_memory_descs(page_table, device_id, memory_type=None):
@@ -619,7 +685,6 @@ def _pool_memory_descs(page_table, device_id, memory_type=None):
 
 def test_host_pools_fall_back_to_whole_pool_registration(monkeypatch):
     """With a pool in host memory, every pool is registered whole, one entry per memory type."""
-    monkeypatch.setattr(transfer, "get_unique_pool_memory_descs", _pool_memory_descs)
     mgr = _Manager((64, 48), host_pool_groups={1})
     w = _worker(monkeypatch, mgr)
 
@@ -722,10 +787,9 @@ def test_localized_pools_fall_back_to_whole_pool_registration(monkeypatch):
         seen.append([pool.mapped_ranges for pg in page_table.pool_groups for pool in pg.pools])
         return _pool_memory_descs(page_table, device_id, memory_type)
 
-    monkeypatch.setattr(transfer, "get_unique_pool_memory_descs", descs)
     mgr = _Manager((64, 48), localized_pool_groups={0})
     assert transfer._paged_kv_pools(mgr.page_table()) is None
-    w = _worker(monkeypatch, mgr)
+    w = _worker(monkeypatch, mgr, descs)
 
     def check():
         assert w._kv_segments is None

@@ -567,18 +567,13 @@ def _native_transfer_manager(
 @pytest.mark.timeout(180)
 @pytest.mark.parametrize("dtype", [DataType.BF16, DataType.FP8, DataType.NVFP4])
 @pytest.mark.parametrize("tokens_per_block", [128, 256])
-def test_deepseek_v4_native_sparse_host_transfer(
-    dtype: DataType, tokens_per_block: int, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_deepseek_v4_native_sparse_host_transfer(dtype: DataType, tokens_per_block: int) -> None:
     """NIXL writes V4 compressed KV/scales to host and all other roles to GPU.
 
     Uses the production V4 layout builder, native KVCM allocations, and the
     sender's registration, mapping, grouping, and submission. Raw byte checks
     include partial pages and repeated requests reusing the same pools.
     """
-    # Whole-pool registration: the VRAM-only context worker would otherwise
-    # register its pools incrementally, which this stand-in does not model.
-    monkeypatch.setenv("TLLM_KV_INCREMENTAL_REGISTRATION", "0")
     from cuda.bindings import runtime as cudart
     from test_sparse_kv_transfer import _rank_info, _sender_and_meta
 

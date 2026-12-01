@@ -6218,7 +6218,16 @@ _KV_REG_SEGMENT_BYTES = 64 << 20
 
 
 def _incremental_kv_registration_enabled() -> bool:
-    return os.environ.get("TLLM_KV_INCREMENTAL_REGISTRATION", "1") != "0"
+    """Whether a server that resizes its KV pools may register them in segments.
+
+    Only the C++ NIXL wrapper splits transfer descriptors at registered-region
+    boundaries; the pure-Python agent hands whole-slot descriptors to NIXL, and a
+    slot that straddles two segments is covered by neither.
+    """
+    return (
+        os.environ.get("TLLM_KV_INCREMENTAL_REGISTRATION", "1") != "0"
+        and not use_pure_python_transfer_agent()
+    )
 
 
 def _paged_kv_pools(page_table: KVCachePageTable) -> Optional[Dict[int, tuple]]:
@@ -6761,14 +6770,11 @@ class TransferWorker:
         if self._kv_segments is not None:
             self._register_kv_tails()
             return
-        # An arena (copy-based rebalancing) is registered as one region below: its pools all start at the arena base
-        # and never resize, so per-pool segments would overlap and buy nothing.
-        if self._gpu_arena_extent() is None and _incremental_kv_registration_enabled():
-            pools = _paged_kv_pools(self._rank_info.page_table)
-            if pools is not None:
-                self._kv_segments = {base: [] for base in pools}
-                self._register_kv_tails()
-                return
+        # Whole pools, as without rebalancing; the first resize switches to
+        # segments where they apply (begin_kv_pool_resize). An arena (copy-based
+        # rebalancing) is registered as one region below: its pools all start at
+        # the arena base and never resize, so per-pool segments would overlap and
+        # buy nothing.
         arena = self._gpu_arena_extent()
         if arena is not None:
             # Bound pools are addressed with their own slot ids, translated in
@@ -6802,8 +6808,9 @@ class TransferWorker:
     #
     # NIXL registration costs ~280 us per physical chunk of a pool, and the
     # ranks of a node serialize on it, so re-registering every pool made a
-    # rebalance cost 250-600 ms. Instead each pool is registered as segments of
-    # _KV_REG_SEGMENT_BYTES; a resize drops only the segments that reach past
+    # rebalance cost 250-600 ms. So from its first resize on, a server registers
+    # each pool as segments of _KV_REG_SEGMENT_BYTES (a server that never
+    # resizes keeps the whole-pool registration); a resize drops only the segments that reach past
     # the pool's planned length (before adjust() unmaps them) and then registers
     # [end of the last kept segment, new length). Pools never move, so kept
     # segments stay valid; NIXL keys regions by base address and splits
@@ -6886,7 +6893,10 @@ class TransferWorker:
         ``Receiver.has_registered_with_peers``).
 
         With incremental registration only the segments reaching past a pool's
-        planned length are dropped; without a plan, every segment is.
+        planned length are dropped; without a plan, every segment is. The first
+        resize drops the whole-pool registration made at startup and, where
+        segments apply (``_incremental_kv_registration_enabled`` and
+        ``_paged_kv_pools``), has ``end_kv_pool_resize`` register in segments.
         """
         if self.kv_pool_layout_fixed:
             # Copy-based rebalancing: the registered arena is neither unmapped nor resized.
@@ -6902,6 +6912,10 @@ class TransferWorker:
         for reg in regs:
             self._registered_mem.remove(reg)
             self._agent.deregister_memory(reg)
+        if _incremental_kv_registration_enabled():
+            pools = _paged_kv_pools(self._rank_info.page_table)
+            if pools is not None:
+                self._kv_segments = {base: [] for base in pools}
 
     def end_kv_pool_resize(self) -> None:
         """Rebuild the local page table and re-register the KV pools.

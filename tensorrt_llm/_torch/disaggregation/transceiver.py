@@ -1690,6 +1690,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             return "pipelined prefill transfer is enabled"
         if self._fp4_mla_bridge_enabled:
             return "the FP4 MLA ownership bridge is enabled"
+        if use_pure_python_transfer_agent():
+            # Its transfer descriptors are not split at registered-region
+            # boundaries, so the segmented re-registration a resize uses does
+            # not cover them; that agent with V2's VMM pools is not validated.
+            return "the pure-Python NIXL agent (TRTLLM_USE_PY_NIXL_KVCACHE=1) is in use"
         return None
 
     def kv_pool_layout_shared_with_peers(self) -> bool:
