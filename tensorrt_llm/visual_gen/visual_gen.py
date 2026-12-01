@@ -36,6 +36,7 @@ from tensorrt_llm.visual_gen.params import (
     validate_visual_gen_params,
 )
 from tensorrt_llm.visual_gen.session import VisualGenSession
+from tensorrt_llm.visual_gen.session_errors import EngineBusy
 
 __all__ = [
     "VisualGen",
@@ -184,8 +185,9 @@ class VisualGenResult:
         # exception carrying the detail in its message: ``ValueError`` for
         # client errors (unusable reference content, conditioning bounds) —
         # uniform with the synchronous parameter validation at
-        # ``generate_async`` entry — ``MemoryError`` for capacity, and
-        # ``RuntimeError`` for anything unclassified. For batches, return the
+        # ``generate_async`` entry — ``MemoryError`` for capacity, ``EngineBusy``
+        # when a session holds the model instance, and ``RuntimeError`` for
+        # anything unclassified. For batches, return the
         # list as-is so callers iterate per-item ``error``.
         if self._batch_size is None and isinstance(self._resolved, VisualGenOutput):
             if self._resolved.error is not None:
@@ -195,6 +197,8 @@ class VisualGenResult:
                     raise ValueError(message)
                 if error_type == "capacity":
                     raise MemoryError(message)
+                if error_type == "busy":
+                    raise EngineBusy(self._resolved.error)
                 raise RuntimeError(message)
         return self._resolved
 
@@ -374,6 +378,7 @@ class VisualGen:
         Raises:
             NotImplementedError: ``params`` is a list (per-item parameters
                 are not yet supported).
+            EngineBusy: A streaming session holds this model instance.
         """
         return self.generate_async(inputs=inputs, params=params).result(timeout=None)
 
@@ -396,6 +401,7 @@ class VisualGen:
 
         Raises:
             ValueError: ``inputs`` is empty or contains non-strings.
+            EngineBusy: A streaming session holds this model instance.
             NotImplementedError: ``params`` is a list.
         """
         if isinstance(params, list):
@@ -502,11 +508,13 @@ class VisualGen:
         it runs.
 
         Blocks until the worker has initialized the session. Behind an ordinary
-        ``generate()`` it waits as any request does; while another session is open
-        on this model instance it raises without waiting. Raises ``ValueError`` when
-        the pipeline does not support sessions, or when it refuses the request and
-        reports the request as the cause; ``MemoryError`` when it lacks the
-        capacity; ``RuntimeError`` for any other failure to open.
+        ``generate()`` it waits as any request does. From the moment it is called
+        until the session has closed, the model instance takes no other work: a
+        second ``open_session`` and ``generate()`` raise ``EngineBusy`` without
+        waiting. Raises ``ValueError`` when the pipeline does not support sessions,
+        or when it refuses the request and reports the request as the cause;
+        ``MemoryError`` when it lacks the capacity; ``RuntimeError`` for any other
+        failure to open.
         """
         request = self._session_request(prompt, params)
         channel = self.executor.open_session(request)

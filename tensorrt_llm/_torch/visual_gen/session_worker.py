@@ -579,12 +579,12 @@ class SessionWorker:
                 SessionOpened(
                     message.request.request_id,
                     error=f"session {session.session_id} is open on this model instance",
-                    error_type="capacity",
+                    error_type="busy",
                 )
             )
             return None
         # The model instance accepts nothing else while a session is open: a
-        # generation request gets the same capacity refusal a second open gets.
+        # generation request gets the same busy refusal a second open gets.
         if self.executor._refuse_request(
             message, f"session {session.session_id} is open on this model instance"
         ):

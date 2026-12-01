@@ -71,6 +71,7 @@ from tensorrt_llm._torch.visual_gen.session_worker import SessionExit, SessionWo
 from tensorrt_llm._torch.visual_gen.slot_pool import SlotPool
 from tensorrt_llm.visual_gen.session import VisualGenSession
 from tensorrt_llm.visual_gen.session_errors import (
+    EngineBusy,
     SessionEnded,
     SessionError,
     SessionLeaseExpired,
@@ -2722,11 +2723,30 @@ def test_second_open_is_refused_at_once_and_the_first_session_stays_usable(harne
     with harness(CountingPipeline(initial=False)) as h:
         with h.open() as s:
             t0 = time.monotonic()
-            with pytest.raises(MemoryError, match="session 1 is open"):
+            with pytest.raises(EngineBusy, match="session 1 is open"):
                 h.client.open_session(_request(2))
             assert time.monotonic() - t0 < 1.0
             assert list(h.client._sessions) == [1]
             assert s.advance(1).advance_index == 0
+
+
+def test_generate_is_refused_at_once_while_a_session_is_open_and_served_after_it(harness):
+    with harness(CountingPipeline(initial=False)) as h:
+        with h.open() as s:
+            released = []
+            original = h.client._discard_unsent_request
+            h.client._discard_unsent_request = lambda req: (released.append(req), original(req))[1]
+            req, ref = _request_with_payload(2)
+            t0 = time.monotonic()
+            with pytest.raises(EngineBusy, match="session 1 is open"):
+                h.client.enqueue_requests([req])
+            assert time.monotonic() - t0 < 1.0
+            h.client._discard_unsent_request = original
+            assert released == [req] and req.ref_handles is None
+            assert h.client.pending_requests.empty()  # nothing was sent to the worker
+            assert s.advance(1).advance_index == 0
+        h.client._iter_stats = SimpleNamespace(record_enqueue=lambda queued: None)
+        assert h.client.enqueue_requests([_request(3)]) == [3]
 
 
 def test_second_open_async_is_refused_at_once(harness):
@@ -2736,7 +2756,7 @@ def test_second_open_async_is_refused_at_once(harness):
             channel = h.client.open_session(_request(1))
             await channel.wait_open_async()
             s = VisualGenSession(h.client, channel)
-            with pytest.raises(MemoryError):
+            with pytest.raises(EngineBusy):
                 await h.client.open_session_async(_request(2))
             assert (await s.advance_async(1)).advance_index == 0
             await s.close_async()
@@ -2751,7 +2771,7 @@ def test_second_open_is_refused_while_the_worker_is_inside_an_advance(harness):
         s = h.open()
         s.submit("controls", 1)  # the worker is now parked inside advance 0
         t0 = time.monotonic()
-        with pytest.raises(MemoryError):
+        with pytest.raises(EngineBusy):
             h.client.open_session(_request(2))
         assert time.monotonic() - t0 < 1.0  # no round trip to the busy worker
         pipe.advance_gate.set()
@@ -2789,7 +2809,7 @@ def test_generate_behind_a_close_is_refused_not_dropped(harness):
         assert _close_with_a_message_behind_it(h, pipe, _request(9)) is SessionExit.CLOSE
         _wait_until(lambda: any(r.request_id == 9 for r in h.responses), what="the refusal")
         answer = next(r for r in h.responses if r.request_id == 9)
-        assert answer.error_type == "capacity" and "is open" in answer.error_msg
+        assert answer.error_type == "busy" and "is open" in answer.error_msg
 
 
 def test_competing_opens_admit_exactly_one(harness):
@@ -2801,7 +2821,7 @@ def test_competing_opens_admit_exactly_one(harness):
             barrier.wait()
             try:
                 outcomes.append(h.client.open_session(_request(i)))
-            except MemoryError as exc:
+            except EngineBusy as exc:
                 outcomes.append(exc)
 
         threads = [threading.Thread(target=attempt, args=(i,)) for i in range(1, 5)]
@@ -2843,7 +2863,7 @@ def test_rejected_open_releases_the_request_payload(harness):
             original = h.client._discard_unsent_request
             h.client._discard_unsent_request = lambda req: (released.append(req), original(req))[1]
             req = _request(2)
-            with pytest.raises(MemoryError):
+            with pytest.raises(EngineBusy):
                 h.client.open_session(req)
             h.client._discard_unsent_request = original
             assert released == [req]
@@ -2862,16 +2882,17 @@ def test_worker_refuses_an_open_and_a_generate_while_a_session_is_open(harness):
             s.submit("controls", 1)  # makes the worker service its socket
             _wait_until(
                 lambda: any(isinstance(r, SessionOpened) and r.session_id == 7 for r in replies),
-                what="the capacity reply",
+                what="the busy reply",
             )
             refused = next(r for r in replies if isinstance(r, SessionOpened) and r.session_id == 7)
-            assert refused.error_type == "capacity" and "is open" in refused.error
+            assert refused.error_type == "busy" and "is open" in refused.error
+            assert isinstance(refused.exception(), EngineBusy)
             _wait_until(
                 lambda: any(r.request_id == 8 for r in h.responses), what="the generate's refusal"
             )
             answer = next(r for r in h.responses if r.request_id == 8)
             assert isinstance(answer, DiffusionResponse)
-            assert answer.error_type == "capacity" and "is open" in answer.error_msg
+            assert answer.error_type == "busy" and "is open" in answer.error_msg
             h.client._dispatch_session_reply = original
             assert next(s.results()).advance_index == 0
             assert h.pipeline.opened == 1
@@ -2951,7 +2972,7 @@ def test_rejected_second_open_consumes_its_real_payload(harness):
     with harness(CountingPipeline(initial=False)) as h:
         with h.open():
             req, ref = _request_with_payload(2)
-            with pytest.raises(MemoryError):
+            with pytest.raises(EngineBusy):
                 h.client.open_session(req)
             assert req.ref_handles is None and ref.content == b"\x07" * 4096
 

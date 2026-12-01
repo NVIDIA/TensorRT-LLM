@@ -12,14 +12,23 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The errors a streaming session raises to its caller."""
+"""The errors streaming sessions raise.
+
+A session's own failures, and the refusal of work on a model instance that a
+session holds.
+"""
 
 __all__ = [
+    "EngineBusy",
     "SessionEnded",
     "SessionError",
     "SessionLeaseExpired",
     "SessionQueueFull",
 ]
+
+
+class EngineBusy(Exception):
+    """A session holds the model instance; retry once that session has closed."""
 
 
 class SessionError(RuntimeError):

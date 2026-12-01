@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import torch
 
-from tensorrt_llm.visual_gen.session_errors import SessionEnded, SessionQueueFull
+from tensorrt_llm.visual_gen.session_errors import EngineBusy, SessionEnded, SessionQueueFull
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.visual_gen.executor import DiffusionRequest
@@ -121,7 +121,7 @@ class SessionReply:
 class SessionOpened(SessionReply):
     """The answer to ``SessionOpen``: the declared capabilities and one shared-memory
     handle per slot per stream, or ``error`` with the executor-wide failure class
-    (``"client"``, ``"capacity"`` or ``None``, as on ``DiffusionResponse``)."""
+    (``"client"``, ``"capacity"``, ``"busy"`` or ``None``, as on ``DiffusionResponse``)."""
 
     capabilities: Optional[Dict[str, Any]] = None
     slots: Optional[List[SlotHandles]] = None  # indexed by slot id
@@ -132,10 +132,13 @@ class SessionOpened(SessionReply):
 
     def exception(self) -> Optional[Exception]:
         """What ``open_session`` raises for this reply: ``ValueError`` when the
-        request is at fault, ``MemoryError`` for lack of capacity, ``RuntimeError``
-        otherwise; ``None`` when the session opened."""
+        request is at fault, ``MemoryError`` for lack of capacity, ``EngineBusy``
+        when another session holds the model instance, ``RuntimeError`` otherwise;
+        ``None`` when the session opened."""
         if self.error is None:
             return None
+        if self.error_type == "busy":
+            return EngineBusy(self.error)
         kind = {"client": ValueError, "capacity": MemoryError}.get(self.error_type, RuntimeError)
         return kind(f"Session open failed: {self.error}")
 

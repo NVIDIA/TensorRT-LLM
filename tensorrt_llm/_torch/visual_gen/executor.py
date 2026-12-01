@@ -56,7 +56,7 @@ from tensorrt_llm.executor.ipc import ZeroMqQueue
 from tensorrt_llm.llmapi.utils import configure_cpu_affinity
 from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import VisualGenArgs
-from tensorrt_llm.visual_gen.session_errors import SessionEnded
+from tensorrt_llm.visual_gen.session_errors import EngineBusy, SessionEnded
 
 if TYPE_CHECKING:
     from tensorrt_llm.visual_gen.params import VisualGenParams
@@ -462,7 +462,8 @@ class DiffusionResponse:
         error_type: Failure class when ``error_msg`` is set: ``"client"``
             (unusable request content → 400 / ``ValueError``), ``"capacity"``
             (valid request does not fit the deployment → 503 /
-            ``MemoryError``), or ``None`` for unclassified runtime failures
+            ``MemoryError``), ``"busy"`` (a session holds the model instance →
+            ``EngineBusy``), or ``None`` for unclassified runtime failures
             (500 / ``RuntimeError``).
         generation: Wall-clock time the executor measured around request
             preparation and the engine's inference call (host
@@ -925,14 +926,14 @@ class DiffusionExecutor:
             self._wait_for_message(remaining)
 
     def _refuse_request(self, message: Any, error: str) -> bool:
-        """Rank 0: answer a generation request with a capacity refusal that says
+        """Rank 0: answer a generation request with a busy refusal that says
         ``error``. The payload is taken so its shared memory is released. Returns
         ``False``, with nothing done, when ``message`` is not a generation request."""
         if not isinstance(message, DiffusionRequest):
             return False
         message.refs_from_shm()
         self.response_queue.put(
-            DiffusionResponse(request_id=message.request_id, error_msg=error, error_type="capacity")
+            DiffusionResponse(request_id=message.request_id, error_msg=error, error_type="busy")
         )
         return True
 
@@ -1311,7 +1312,10 @@ class DiffusionRemoteClient:
             ipc_queue.close()
 
     def enqueue_requests(self, requests: List[DiffusionRequest]) -> List[int]:
-        """Enqueue requests and return their IDs."""
+        """Enqueue requests and return their IDs.
+
+        While a session is opening or open on this model instance, this raises
+        ``EngineBusy`` at once and releases the requests' shared-memory payloads."""
         if self._worker_failure is not None:
             raise RuntimeError(self._worker_failure)
 
@@ -1319,6 +1323,10 @@ class DiffusionRemoteClient:
         # Under the lock a session's retirement filters the queue under, so a
         # request never lands in the middle of that and jumps the ones before it.
         with self._sessions_lock:
+            if self._sessions:
+                for req in requests:
+                    self._discard_unsent_request(req)
+                raise EngineBusy(self._busy_message())
             for req in requests:
                 self.pending_requests.put(req)
                 req_ids.append(req.request_id)
@@ -1689,13 +1697,17 @@ class DiffusionRemoteClient:
 
     # ------------------------------------------------------------------ sessions
 
+    def _busy_message(self) -> str:
+        """Names the session that holds this model instance; ``_sessions_lock`` held."""
+        return f"session {next(iter(self._sessions))} is open on this model instance"
+
     def open_session(self, request: DiffusionRequest) -> SessionChannel:
         """Send ``SessionOpen``; the caller waits through ``channel.wait_open`` (or
         its async form) until the worker has opened it.
 
         One session per model instance: while another session is opening or open
         (its entry stays in ``_sessions`` until its close is confirmed or its open
-        failed), this raises ``MemoryError`` at once, without a round trip to a
+        failed), this raises ``EngineBusy`` at once, without a round trip to a
         worker that may be busy, and releases the request's shared-memory
         payload."""
         channel = SessionChannel(request.request_id)
@@ -1708,12 +1720,8 @@ class DiffusionRemoteClient:
                 self._discard_unsent_request(request)
                 raise RuntimeError(self._worker_failure)
             if self._sessions:
-                open_id = next(iter(self._sessions))
                 self._discard_unsent_request(request)
-                raise MemoryError(
-                    f"session {open_id} is open on this model instance; close it before "
-                    "opening another"
-                )
+                raise EngineBusy(self._busy_message())
             self._sessions[request.request_id] = channel
             self.pending_requests.put(SessionOpen(request))
         return channel
