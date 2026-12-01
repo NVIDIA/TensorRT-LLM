@@ -95,12 +95,40 @@ def test_scores_follow_their_request_not_the_batch_order(monkeypatch):
     assert silent.py_result.log_probs is None
 
 
-def test_a_step_without_scores_ends_only_the_requests_that_asked(monkeypatch):
-    """When the forward published no scores, the requests that asked are ended with the reason logged, the
-    others (and the sample state) are unaffected, and nothing raises out of sample_async."""
+def test_a_step_without_scores_ends_only_the_requests_that_asked():
+    """When the forward published no scores, the copy returns the ids of the requests that asked instead of
+    raising, and update_requests ends exactly those requests while the others continue normally."""
     sampler = SpecSampler.__new__(SpecSampler)
+    sampler.max_seq_len = 1000
+    sampler.draft_len = DRAFT_LEN
+    sampler.max_accepted_path_len = WIDTH
     asking, silent = _request(1, slot=0, logprobs=True), _request(2, slot=1, logprobs=False)
     scores, unscored = sampler._copy_target_logprobs_to_host(
         {UNAVAILABLE_KEY: "ragged verification windows are not supported"}, [asking, silent], 0
     )
     assert scores is None and unscored == [1]
+
+    new_tokens = torch.zeros(WIDTH, SLOTS, 1, dtype=torch.int32)
+    new_tokens[:2, :2, 0] = torch.tensor([[4, 5], [6, 7]])
+    new_tokens_lens = torch.zeros(SLOTS, dtype=torch.int32)
+    new_tokens_lens[:2] = 2
+    host = SampleStateTensorsSpec(
+        new_tokens=new_tokens,
+        new_tokens_lens=new_tokens_lens,
+        next_draft_tokens=torch.zeros(SLOTS, DRAFT_LEN, dtype=torch.int32),
+    )
+    sampler.update_requests(
+        SampleStateSpec(
+            requests=[asking, silent],
+            device=host,
+            host=host,
+            sampler_event=SimpleNamespace(synchronize=lambda: None),
+            runtime_draft_len=DRAFT_LEN,
+            draft_lens=[DRAFT_LEN] * 2,
+            unscored_request_ids=unscored,
+        )
+    )
+    assert asking.state == LlmRequestState.GENERATION_COMPLETE
+    assert asking.py_result.log_probs is None
+    assert silent.state == LlmRequestState.GENERATION_IN_PROGRESS
+    assert silent.get_last_tokens(0) == 7

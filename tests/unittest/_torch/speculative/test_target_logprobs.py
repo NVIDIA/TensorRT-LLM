@@ -255,3 +255,48 @@ def test_a_fully_masked_row_scores_zero_on_every_path(vocab):
         logits, tokens, lens, divisor, num_contexts=1, width=1, col_base=0, vocab_size=vocab
     )
     assert combine_shard_stats(stats, divisor, 1, 1).item() == 0.0
+
+
+@pytest.mark.parametrize("vocab", [4096, 151936], ids=["single_pass", "split"])
+def test_a_captured_graph_scores_whatever_its_divisors_hold_at_replay(vocab):
+    """A graph is captured while no request asks (every divisor 0), yet its replays must score the requests that
+    ask afterwards: the divisors are device buffers updated in place, and the capture step still publishes."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.speculative.target_logprobs import OUTPUT_KEY, publish_target_logprobs
+
+    torch.manual_seed(4)
+    batch, width = 2, 3
+    logits = torch.randn(batch * width, vocab, device="cuda") * 4
+    tokens = torch.randint(0, vocab, (batch, width), dtype=torch.int32, device="cuda")
+    lens = torch.tensor([width, 2], dtype=torch.int32, device="cuda")
+    divisors = torch.zeros(batch, device="cuda")
+    metadata = SimpleNamespace(
+        request_logprob_divisors=divisors,
+        is_ragged_verify=False,
+        can_hold_logprob_request=True,
+        is_cuda_graph=True,
+        has_logprob_request=False,
+    )
+    outputs = {"new_tokens": tokens, "new_tokens_lens": lens}
+    publish_target_logprobs(outputs, logits, metadata, 0)  # warm up (compiles outside the capture)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        publish_target_logprobs(outputs, logits, metadata, 0)
+    scores = outputs[OUTPUT_KEY]
+
+    def reference(divisor_values):
+        out = torch.zeros(batch, width, dtype=torch.float64)
+        for b in range(batch):
+            if divisor_values[b] == 0:
+                continue
+            for j in range(int(lens[b])):
+                scaled = logits[b * width + j].double().cpu() / divisor_values[b]
+                out[b, j] = scaled[int(tokens[b, j])] - torch.logsumexp(scaled, dim=0)
+        return out
+
+    for values in ([0.0, 0.0], [1.0, 0.7], [0.0, 0.0]):
+        divisors.copy_(torch.tensor(values))
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(scores.cpu().double(), reference(values), atol=2e-4, rtol=1e-5)
