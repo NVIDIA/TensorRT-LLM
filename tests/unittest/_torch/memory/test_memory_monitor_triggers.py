@@ -281,6 +281,18 @@ def test_torch_observer_only_records(armed, monkeypatch):
     clock[0] += mod._FAILED_ALLOCATION_WINDOW_S - mod._MAX_RECENT_FAILURES + 1
     assert mod._failed_allocation_of(mod._armed, ninth) is not None
 
+    # A formatted explicit-cause traceback naming two retained sizes matches both
+    # blocks independently and therefore withholds ambiguous attribution.
+    reset()
+    _oom(mod)
+    mod._on_out_of_memory(0, 2 << 30, 80 << 30, 0)
+    chained_tb = (
+        f"Traceback (most recent call last):\n{_TORCH_OOM}\n"
+        "\nThe above exception was the direct cause of the following exception:\n\n"
+        f"Traceback (most recent call last):\n{_TORCH_OOM.replace('1.00 GiB', '2.00 GiB')}"
+    )
+    assert mod._failed_allocation_of(mod._armed, *mod._allocation_messages(chained_tb)) is None
+
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("broken", ["is_device_oom", "_failed_allocation_of", "report_now"])

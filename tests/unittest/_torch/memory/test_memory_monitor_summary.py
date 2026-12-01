@@ -314,6 +314,26 @@ def test_activations_of_the_failing_step_are_not_called_held_memory():
     assert "serving.py:leak" in text.split("Suggestion:")[1]
     assert "TLLM_MEM_MONITOR_STACKS=1" not in text
 
+    # Rank sites by delta above baseline, not absolute current size: site A grew
+    # by 1 GiB (8 -> 9 GiB) while site B grew by 3 GiB (0 -> 3 GiB).
+    frame = _typical(process=32 * GIB, reserved=14 * GIB, live=13 * GIB)
+    baseline = {**_baseline(), Group.TORCH_UNATTRIBUTED: 8 * GIB}
+    text = "\n".join(
+        render_summary(
+            frame,
+            group_totals(frame),
+            baseline=baseline,
+            baseline_sites={"site_a.py:grow": 8 * GIB},
+            advice=advice,
+            headline="OUT OF MEMORY",
+            startup_report=StartupReport(MemoryPlan(8 * GIB, 1 * GIB), None, None),
+            unattributed_sites={"site_a.py:grow": 9 * GIB, "site_b.py:new": 3 * GIB},
+        )
+    )
+    suggestion = text.split("Suggestion:")[1]
+    assert "site_b.py:new" in suggestion and "3.00 GiB" in suggestion
+    assert "site_a.py:grow" not in suggestion
+
     # Without a failure, growth is named only when the part beyond the
     # activations is large.
     assert "Suggestion" not in summary(2 * GIB, activation=4 * GIB), "within activations"

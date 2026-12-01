@@ -969,10 +969,15 @@ def _allocation_messages(error: BaseException | str) -> Iterator[str]:
     that preceded an unrelated fallback failure, even on the same device.
     """
     if isinstance(error, str):
-        # Python's formatted traceback includes the already handled exception first.
-        yield error.rpartition(
+        # Python's formatted traceback includes handled implicit contexts first
+        # and separates explicit causes with a distinct banner. Split explicit
+        # cause blocks so matching checks every cause, not just the first regex hit.
+        tail = error.rpartition(
             "\nDuring handling of the above exception, another exception occurred:\n"
         )[2]
+        yield from tail.split(
+            "\nThe above exception was the direct cause of the following exception:\n"
+        )
         return
     seen: set[int] = set()
     current: BaseException | None = error
