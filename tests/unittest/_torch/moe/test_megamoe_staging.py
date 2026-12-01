@@ -276,6 +276,7 @@ def test_rubin_glm_buckets_read_the_kernel_properties_by_name(monkeypatch):
         act_beta=None,
         _use_in_kernel_fc2_reduce=lambda max_T: False,
         combine_format="bf16",
+        _combine_format_min_tokens=0,
         _genphase_direct_input_buckets=set(),
         _padding_drop_buckets=set(),
         dtype=torch.bfloat16,
@@ -286,6 +287,7 @@ def test_rubin_glm_buckets_read_the_kernel_properties_by_name(monkeypatch):
     )
     # The generic allocator plans the ladder from the runner's own kernel query.
     rubin = megamoe.RubinMegaMoE
+    backend._combine_format_for = lambda max_T: rubin._combine_format_for(backend, max_T)
     backend._bucket_kernel_kwargs = lambda max_T: rubin._bucket_kernel_kwargs(backend, max_T)
     backend._query_bucket_kernel_properties = lambda max_T: (
         rubin._query_bucket_kernel_properties(backend, max_T)
@@ -328,6 +330,7 @@ def test_rubin_generation_buckets_issue_before_launch_before_the_kernel(
         apply_topk_in_fc1=True,
         act_clamp=None,
         combine_format="bf16",
+        _combine_format_min_tokens=0,
     ).items():
         setattr(backend, name, value)
     weights = SimpleNamespace(
