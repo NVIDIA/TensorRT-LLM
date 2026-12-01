@@ -99,6 +99,120 @@ def test_decoder_allreduce_strategy_selection(monkeypatch):
         run(AllReduceStrategy.UB)
 
 
+@pytest.mark.cpu_only
+def test_build_manifest_reassembles_every_rank_shard(monkeypatch):
+    from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.manifest import (
+        build_manifest,
+        load_unquantized,
+    )
+    from tensorrt_llm.mapping import Mapping
+
+    cfg = NemotronShortcutTextConfig(
+        dtype=torch.bfloat16,
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=64,
+        index_topk=16,
+        index_head_dim=64,
+        gdp_num_heads=4,
+        gdp_num_groups=4,
+        gdp_head_dim=32,
+        gdp_key_head_dim=128,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=64,
+        moe_shared_expert_intermediate_size=64,
+        moe_latent_size=32,
+        block_types=["shortcut_moe_attn", "shortcut_moe_gdp"],
+        residual_in_fp32=True,
+        moe_router_bias_space="logit",
+        gdp_g_clamp_value=20.0,
+    )
+    monkeypatch.setattr(dec_mod, "allreduce_group_args", lambda m, strategy=0: {})
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(multi_processor_count=1),
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    p0 = "model.language_model.layers.0."
+    p1 = "model.language_model.layers.1."
+    conv_total = sum(cfg.gdp_conv_section_widths)
+    full_weights = {
+        p0 + "self_attn.o_proj.weight": torch.arange(64 * 256, dtype=torch.bfloat16).view(64, 256),
+        p1 + "mixer.conv1d.weight": torch.arange(conv_total * 4, dtype=torch.bfloat16).view(
+            conv_total, 1, 4
+        ),
+        p0 + "moe.shared_experts.up_proj.weight": torch.arange(64 * 64, dtype=torch.bfloat16).view(
+            64, 64
+        ),
+        p0 + "moe.experts.up_proj": torch.arange(4 * 64 * 32, dtype=torch.bfloat16).view(4, 64, 32),
+        p0 + "moe.experts.down_proj": torch.arange(4 * 32 * 64, dtype=torch.bfloat16).view(
+            4, 32, 64
+        ),
+    }
+
+    decoders = []
+    manifests = []
+    for rank in range(4):
+        mc = ModelConfig(
+            pretrained_config=cfg,
+            mapping=Mapping(world_size=4, rank=rank, tp_size=4, moe_tp_size=2, moe_ep_size=2),
+        )
+        d = dec_mod.ShortcutDecoder(mc)
+        decoders.append(d)
+        manifests.append(build_manifest(d))
+
+    # Reassemble TP4 col/row shards, segmented GDP conv1d, and EP2 x MoE-TP2 3D expert banks.
+    o_shards, su_shards, conv_shards = [], [], []
+    exp_up, exp_down = {}, {}
+    for d, man in zip(decoders, manifests):
+        o_dst = torch.empty_like(d.w["l0_o"])
+        load_unquantized(o_dst, man["l0_o"], full_weights)
+        o_shards.append(o_dst)
+        su_dst = torch.empty_like(d.w["l0_shared_up"])
+        load_unquantized(su_dst, man["l0_shared_up"], full_weights)
+        su_shards.append(su_dst)
+        c_dst = torch.empty_like(d.w["l1_gdp_conv"])
+        load_unquantized(c_dst, man["l1_gdp_conv"], full_weights)
+        conv_shards.append(c_dst)
+        eu_dst = torch.empty_like(d.w["l0_experts_up"])
+        load_unquantized(eu_dst, man["l0_experts_up"], full_weights)
+        ed_dst = torch.empty_like(d.w["l0_experts_down"])
+        load_unquantized(ed_dst, man["l0_experts_down"], full_weights)
+        key = (d.slices["moe_ep_rank"], d.slices["moe_tp_rank"])
+        exp_up[key], exp_down[key] = eu_dst, ed_dst
+
+    torch.testing.assert_close(
+        torch.cat(o_shards, dim=1), full_weights[p0 + "self_attn.o_proj.weight"]
+    )
+    torch.testing.assert_close(
+        torch.cat(su_shards, dim=0), full_weights[p0 + "moe.shared_experts.up_proj.weight"]
+    )
+    # Reassemble each segmented GDP conv section across the 4 TP ranks.
+    rebuilt_sections = []
+    offset = 0
+    for width in decoders[0].gdp_conv_sections:
+        rebuilt_sections.append(torch.cat([c[offset : offset + width] for c in conv_shards], dim=0))
+        offset += width
+    torch.testing.assert_close(
+        torch.cat(rebuilt_sections, dim=0), full_weights[p1 + "mixer.conv1d.weight"].squeeze(1)
+    )
+    for ep_rank in range(2):
+        up_full = torch.cat([exp_up[(ep_rank, 0)], exp_up[(ep_rank, 1)]], dim=1)
+        down_full = torch.cat([exp_down[(ep_rank, 0)], exp_down[(ep_rank, 1)]], dim=2)
+        sl = slice(ep_rank * 2, (ep_rank + 1) * 2)
+        torch.testing.assert_close(up_full, full_weights[p0 + "moe.experts.up_proj"][sl])
+        torch.testing.assert_close(down_full, full_weights[p0 + "moe.experts.down_proj"][sl])
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA-backed GDP state")
 def test_prefill_retains_the_clamped_state():
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.gdp import _prefill

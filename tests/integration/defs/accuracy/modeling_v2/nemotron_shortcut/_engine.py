@@ -35,7 +35,7 @@ def shortcut_text_engine(checkpoint, **options):
             tensor_parallel_size=4,
             moe_tensor_parallel_size=2,
             moe_expert_parallel_size=2,
-            enable_attention_dp=False,
+            enable_attention_dp=options.pop("enable_attention_dp", False),
             **options,
         ) as llm,
     ):

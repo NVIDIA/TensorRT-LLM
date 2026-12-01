@@ -124,6 +124,31 @@ def test_gdp_verify_promotes_each_requests_accepted_prefix():
     torch.testing.assert_close(conv, serial.conv, rtol=0, atol=0)
     torch.testing.assert_close(temporal, serial.temporal, rtol=1e-5, atol=1e-6)
 
+    # Single-token decode must agree with resumed 1-token prefill on output and state.
+    dec_cache = SimpleNamespace(conv=original_conv.clone(), temporal=original_temporal.clone())
+    pre_cache = SimpleNamespace(conv=original_conv.clone(), temporal=original_temporal.clone())
+    step0 = tokens[:, 0].contiguous()
+    dec_out = mix(step0, dec_cache, slots)
+    starts = torch.arange(batch + 1, device=device, dtype=torch.int32)
+    pre_md = SimpleNamespace(
+        num_contexts=batch,
+        num_ctx_tokens=batch,
+        seq_lens=torch.ones(batch, dtype=torch.int32),
+        mamba_metadata=SimpleNamespace(
+            state_indices=slots,
+            query_start_loc=starts,
+            query_start_loc_long=starts.long(),
+            has_initial_states=torch.ones(batch, device=device, dtype=torch.bool),
+        ),
+        kv_cache_manager=SimpleNamespace(mamba_layer_cache=lambda _: pre_cache),
+    )
+    pre_out = gdp_mixer(core, layer, step0, pre_md, 0)
+    torch.testing.assert_close(dec_out, pre_out, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(dec_cache.conv[slots], pre_cache.conv[slots], rtol=0, atol=0)
+    torch.testing.assert_close(
+        dec_cache.temporal[slots], pre_cache.temporal[slots], rtol=1e-4, atol=1e-5
+    )
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires token-sparse index kernels")
 @pytest.mark.parametrize("case", ["over_topk", "short", "short_mixed"])

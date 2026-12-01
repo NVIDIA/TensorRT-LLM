@@ -833,6 +833,9 @@ accuracy/modeling_v2/nemotron_shortcut/test_expert_placement.py::test_expert_pla
 accuracy/modeling_v2/nemotron_shortcut/test_batch_invariance.py::test_deterministic_batch_invariance[bf16]
 accuracy/modeling_v2/nemotron_shortcut/test_batch_invariance.py::test_deterministic_batch_invariance[mxfp8]
 accuracy/modeling_v2/nemotron_shortcut/test_batch_invariance.py::test_deterministic_batch_invariance[nvfp4]
+accuracy/modeling_v2/nemotron_shortcut/test_long_context.py::test_long_context_passkey[bf16]
+accuracy/modeling_v2/nemotron_shortcut/test_long_context.py::test_long_context_passkey[nvfp4]
+accuracy/modeling_v2/nemotron_shortcut/test_long_context.py::test_attention_dp_matches_tp_generation
 
 # Qwen3.8-Flash-Next-NVFP4, modeling_v2 qwen4_exp target (sm_103 and sm_107): every one-node
 # accuracy test of the target, the CI ones included, and those that run only here (tp1 without
