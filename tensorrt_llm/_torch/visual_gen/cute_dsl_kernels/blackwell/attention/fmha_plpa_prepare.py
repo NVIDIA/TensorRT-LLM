@@ -15,7 +15,7 @@
 
 # ruff: noqa: E501, E741
 
-"""Operands of the paired TEF attention kernel with FP8 P and V and unit scores, from BF16 q, k, v.
+"""Operands of the paired PLPA attention kernel with FP8 P and V and unit scores, from BF16 q, k, v.
 
 One thread packs one token row of one head: it centers the row with the head's mean, rotates
 it with the Hadamard transform and rounds it to two NVFP4 blocks,
@@ -55,10 +55,10 @@ ROWS_PER_CTA = 128
 GROUP_THREADS = 8
 # Rows per slot of the per-channel sums: one thread adds one channel of that many rows.
 CHUNK_ROWS = 64
-# TefPrepareWeightedLargest: keys and channels per thread.
+# PlpaPrepareWeightedLargest: keys and channels per thread.
 LARGEST_ROWS = 16
 LARGEST_CHANNELS = 8
-# Balanced operands (see fmha_tef.py): rows sampled per head for the pair statistics, the ridge
+# Balanced operands (see fmha_plpa.py): rows sampled per head for the pair statistics, the ridge
 # added to their covariances, the order of the rotated channels in a packed row and the scale
 # factors the query blocks choose from.
 BALANCE_TOKENS = 64
@@ -66,7 +66,7 @@ BALANCE_RIDGE = 0.04
 BALANCE_ORDER = tuple((c % 16) * 8 + c // 16 for c in range(HEAD_DIM))
 QUERY_SCALE_FITS = (0.9375, 1.0625)
 # The slot of a (KV head, 128-key tile) that the third version of the attention kernel loads
-# (fmha_tef_v3.PACKED_KV_SLOT): the key codes, the key scales, then PACKED_V_ROWS value rows of
+# (fmha_plpa_v3.PACKED_KV_SLOT): the key codes, the key scales, then PACKED_V_ROWS value rows of
 # ROWS_PER_CTA bytes. Offsets and size in bytes.
 PACKED_K_SCALES = 16384
 PACKED_V_OFFSET = PACKED_K_SCALES + 2048
@@ -380,7 +380,7 @@ class _HeadStatistics:
         return out >> 1
 
 
-class TefPrepareSums:
+class PlpaPrepareSums:
     """Per head and channel, the sum of a BF16 tensor (S, H, 128) over each chunk of
     CHUNK_ROWS rows, or with `largest` the largest magnitude. One thread per channel."""
 
@@ -421,7 +421,7 @@ class TefPrepareSums:
         last = cutlass.select_(last > num_rows, num_rows, last)
         total = Float32(0.0)
         for row in cutlass.range(first, last, 1, unroll=4):
-            value = Float32(x[(row * num_heads + head) * HEAD_DIM + channel])
+            value = Float32(x[(Int64(row) * num_heads + head) * HEAD_DIM + channel])
             if cutlass.const_expr(self.largest):
                 total = cute.arch.fmax(total, _abs(value))
             else:
@@ -431,7 +431,7 @@ class TefPrepareSums:
             row_max[head] = Float32(0.0)
 
 
-class TefPrepareMeans(_HeadStatistics):
+class PlpaPrepareMeans(_HeadStatistics):
     """Per head and channel: the mean of the queries, the mean of the keys and the largest
     magnitude of the values, from the slots of their chunks. One CTA per head of each tensor,
     one thread per channel."""
@@ -496,7 +496,7 @@ class TefPrepareMeans(_HeadStatistics):
             )
 
 
-class TefPrepareRowMax(_HeadStatistics):
+class PlpaPrepareRowMax(_HeadStatistics):
     """Per head, the largest magnitude of the rows of a BF16 tensor (S, H, 128) after
     centering with the head's mean and rotating. One thread per row."""
 
@@ -532,14 +532,14 @@ class TefPrepareRowMax(_HeadStatistics):
         s_mean[lane] = mean[head * HEAD_DIM + lane]
         cute.arch.sync_threads()
         source_row = cutlass.select_(row < num_rows, row, num_rows - 1)
-        values = _load_row(x.iterator + (source_row * num_heads + head) * HEAD_DIM)
+        values = _load_row(x.iterator + (Int64(source_row) * num_heads + head) * HEAD_DIM)
         rotated = _hadamard([values[c] - s_mean[c] for c in range(HEAD_DIM)])
         largest = cute.arch.warp_redux_sync(_max_abs(rotated), "fmax")
         if lane % 32 == 0:
             cute.arch.atomic_fmax(row_max.iterator + head, largest)
 
 
-class TefPrepareQueries(_HeadStatistics):
+class PlpaPrepareQueries(_HeadStatistics):
     """Packs the query rows: codes, scales, score multiplier and bias seed per row."""
 
     def __init__(self, group: int, seed: bool = True, balanced: bool = False):
@@ -619,7 +619,7 @@ class TefPrepareQueries(_HeadStatistics):
         )
         # A thread past the last row packs the last row and stores only zero scales.
         source_row = cutlass.select_(valid, row, num_rows - 1)
-        src = q.iterator + (source_row * num_heads + head) * HEAD_DIM
+        src = q.iterator + (Int64(source_row) * num_heads + head) * HEAD_DIM
         values = _load_row(src)
         if cutlass.const_expr(self.balanced):
             values = _pair_transformed(values, pair_rows)
@@ -769,9 +769,9 @@ def _row_max(x: Float32) -> Float32:
     return x
 
 
-class TefPrepareBalancedQueries(_HeadStatistics):
+class PlpaPrepareBalancedQueries(_HeadStatistics):
     """Packs the query rows of balanced operands: codes, scales and score multiplier per row,
-    ROW_THREADS threads per row. Writes what `TefPrepareQueries(group, seed=False,
+    ROW_THREADS threads per row. Writes what `PlpaPrepareQueries(group, seed=False,
     balanced=True)` writes, bit for bit."""
 
     rows_per_cta = ROWS_PER_CTA // ROW_THREADS
@@ -794,7 +794,7 @@ class TefPrepareBalancedQueries(_HeadStatistics):
         problem_size: tuple[Int32, Int32],
         stream: cuda.CUstream,
     ):
-        """The arguments of `TefPrepareQueries`; q_seed is not read."""
+        """The arguments of `PlpaPrepareQueries`; q_seed is not read."""
         num_rows, num_heads = problem_size
         # Every row of the last 128-row tile gets its scales (zero past the last row).
         blocks = (num_rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA * ROW_THREADS
@@ -998,7 +998,7 @@ def _pow2_ceil_exponent(x: Float32) -> Int32:
     return exponent + cutlass.select_((bits & 0x7FFFFF) != 0, Int32(1), Int32(0))
 
 
-class TefPrepareKeys(_HeadStatistics):
+class PlpaPrepareKeys(_HeadStatistics):
     """Packs the key rows: codes and scales per row, and the row's bias for each of the
     `group` query heads that share its KV head."""
 
@@ -1067,7 +1067,7 @@ class TefPrepareKeys(_HeadStatistics):
         keys_take = self.keys_take(q_max, _float((127 + factor_exponent) << 23), head, self.group)
 
         source_row = cutlass.select_(valid, row, num_rows - 1)
-        values = _load_row(k.iterator + (source_row * num_heads + head) * HEAD_DIM)
+        values = _load_row(k.iterator + (Int64(source_row) * num_heads + head) * HEAD_DIM)
         centered = [values[c] - s_mean[c] for c in range(HEAD_DIM)]
         # The bias of the row for each query head: the head's mean query times the centered key.
         bias_words = []
@@ -1116,7 +1116,7 @@ class TefPrepareKeys(_HeadStatistics):
             _store_words(dst, [bias_words[g], bias_words[g]] + [Int32(0)] * 6)
 
 
-class TefPrepareValues(_HeadStatistics):
+class PlpaPrepareValues(_HeadStatistics):
     """Casts the value rows to E4M3 of v / v_scale * 448, v_scale the largest magnitude of a
     channel over the keys of a KV head."""
 
@@ -1153,7 +1153,7 @@ class TefPrepareValues(_HeadStatistics):
         s_scale[lane] = v_scale[head * HEAD_DIM + lane]
         cute.arch.sync_threads()
         if row < num_rows:
-            values = _load_row(v.iterator + (row * num_heads + head) * HEAD_DIM)
+            values = _load_row(v.iterator + (Int64(row) * num_heads + head) * HEAD_DIM)
             units = [values[c] / s_scale[c] * Float32(448.0) for c in range(HEAD_DIM)]
             words = [
                 _e4m3_word(units[c], units[c + 1], units[c + 2], units[c + 3])
@@ -1214,7 +1214,7 @@ def _fit_block(values, fits):
     return best[0], best[1], best[2], best[3]
 
 
-class TefPreparePairMoments:
+class PlpaPreparePairMoments:
     """Second moments of each pair of adjacent channels over up to BALANCE_TOKENS equally
     spaced rows, for each query head of a KV head's group and for the KV head's keys. One CTA
     per (KV head, member) with a thread per sampled row, which then takes one channel pair.
@@ -1272,9 +1272,9 @@ class TefPreparePairMoments:
         head = cutlass.select_(is_key, kv_head, kv_head * self.group + member)
         n = Int32(cutlass.select_(rows < BALANCE_TOKENS, rows, Int32(BALANCE_TOKENS)))
         row = cutlass.select_(lane < n, lane * rows // n, Int32(0))
-        source = (k.iterator + (row * heads + head) * HEAD_DIM).toint()
+        source = (k.iterator + (Int64(row) * heads + head) * HEAD_DIM).toint()
         source = cutlass.select_(
-            is_key, source, (q.iterator + (row * heads + head) * HEAD_DIM).toint()
+            is_key, source, (q.iterator + (Int64(row) * heads + head) * HEAD_DIM).toint()
         )
         values = _load_row(
             cute.make_ptr(cutlass.BFloat16, source, cute.AddressSpace.gmem, assumed_align=16)
@@ -1307,7 +1307,7 @@ def _pair_basis(
     group: cutlass.Constexpr, pair: Int32, kv_head: Int32, moments: cute.Tensor, basis: cute.Tensor
 ):
     """Pair `pair` of the pair transforms of balanced operands of KV head `kv_head`
-    (fmha_tef.tef_pair_basis) from the moments of `TefPreparePairMoments`: a symmetric 2 x 2
+    (fmha_plpa.plpa_pair_basis) from the moments of `PlpaPreparePairMoments`: a symmetric 2 x 2
     transform for the queries, from the query moments averaged over the group of `group`
     query heads, and its inverse for the keys. basis: FP32 (H_k, 4, 128): the query
     transform's two rows, then the key transform's."""
@@ -1400,7 +1400,7 @@ def _hadamard_warp(values, lane: Int32):
     return _times(values, Float32(1.0 / math.sqrt(HEAD_DIM)))
 
 
-class TefPrepareRotatedStatistics:
+class PlpaPrepareRotatedStatistics:
     """Per head, tile of ROWS_PER_CTA rows and rotated channel: the sum, the smallest and the
     largest value of the rotated rows of a BF16 tensor (S, H, 128). One thread per row, which
     then reduces one channel over the tile's rows."""
@@ -1473,7 +1473,7 @@ class TefPrepareRotatedStatistics:
             cute.arch.sync_threads()
         row = tile * ROWS_PER_CTA + lane
         source_row = cutlass.select_(row < num_rows, row, num_rows - 1) * row_step
-        values = _load_row(x.iterator + (source_row * num_heads + head) * HEAD_DIM)
+        values = _load_row(x.iterator + (Int64(source_row) * num_heads + head) * HEAD_DIM)
         if cutlass.const_expr(self.balanced):
             values = _pair_transformed(values, pair_rows)
         rotated = _hadamard(values)
@@ -2074,7 +2074,7 @@ class _RotatedStatisticsMMA:
         query_rows: Int32,
         scale: Float32,
     ):
-        """What TefPrepareCenters computes for KV head `kv_head`, from its CTAs' statistics and
+        """What PlpaPrepareCenters computes for KV head `kv_head`, from its CTAs' statistics and
         ends; group_sum: thread c < 128 holds the sum over the group's query heads of q_stats
         sums of channel c."""
         warp = tid // 32
@@ -2139,7 +2139,7 @@ class _RotatedStatisticsMMA:
                     q_center[(kv_head * self.group + g) * HEAD_DIM + 4 * lane + j] = plain[j]
 
 
-class TefPrepareQueryStatistics(_RotatedStatisticsMMA):
+class PlpaPrepareQueryStatistics(_RotatedStatisticsMMA):
     """Per query head and rotated channel: the sum, the smallest and the largest value of the
     (sampled) query rows of balanced operands, once through the pair transform of their KV head
     and rotated (`_RotatedStatisticsMMA`)."""
@@ -2192,11 +2192,11 @@ class TefPrepareQueryStatistics(_RotatedStatisticsMMA):
         ).launch(grid=[ctas_per_head, num_heads, 1], block=[self.threads, 1, 1], stream=stream)
 
 
-class TefPrepareKeyCenters(_RotatedStatisticsMMA):
+class PlpaPrepareKeyCenters(_RotatedStatisticsMMA):
     """The rotated statistics of the keys of balanced operands and, per KV head, the two ends of
     the products of its keys with `share` of the mean query of its group of `group` query heads
     (`_RotatedStatisticsMMA`); the last CTA of a KV head to finish then computes what
-    TefPrepareCenters computes for it."""
+    PlpaPrepareCenters computes for it."""
 
     def __init__(
         self,
@@ -2236,9 +2236,9 @@ class TefPrepareKeyCenters(_RotatedStatisticsMMA):
         stream: cuda.CUstream,
     ):
         """k: BF16 (S, H, 128); partials: FP32 (H, ctas_per_head, 3, 128); ends: FP32
-        (H, ctas_per_head, 2); q_stats: FP32 (H * group, 3, 128) as TefPrepareQueryStatistics
+        (H, ctas_per_head, 2); q_stats: FP32 (H * group, 3, 128) as PlpaPrepareQueryStatistics
         writes them; counters: Int32 (H), zero; kv_bound: zeroed at bound_offset + KV head;
-        the rest as in TefPrepareCenters. problem_size: (query rows the statistics count, query
+        the rest as in PlpaPrepareCenters. problem_size: (query rows the statistics count, query
         heads, key rows, key heads)."""
         query_rows, _, key_rows, key_heads = problem_size
         self.setup()
@@ -2322,9 +2322,9 @@ def _store_query_smem(pointer, words):
     cute.make_tensor(aligned, cute.make_layout(4)).store(fragment.load())
 
 
-class TefPrepareQueriesMMA(_HeadStatistics):
+class PlpaPrepareQueriesMMA(_HeadStatistics):
     """Packs the query rows of balanced operands (codes, scales and score multiplier per row,
-    as TefPrepareBalancedQueries up to the rounding of the rotation) with the rotation on the
+    as PlpaPrepareBalancedQueries up to the rounding of the rotation) with the rotation on the
     tensor cores: per 128-row tile X of a query head, X M^T in tensor memory, a TMEM lane per
     row and the rotated channels in packed order (16 columns per NVFP4 block). M is the
     rotation of the head's KV head (pair transform, then normalized Hadamard) with its rows in
@@ -2363,7 +2363,7 @@ class TefPrepareQueriesMMA(_HeadStatistics):
         ctas_per_head: Int32,
         stream: cuda.CUstream,
     ):
-        """The arguments of `TefPrepareBalancedQueries` (q4 and q_sf as 32-bit words); q_mean
+        """The arguments of `PlpaPrepareBalancedQueries` (q4 and q_sf as 32-bit words); q_mean
         holds the same center for the query heads of a KV head."""
         num_rows, num_heads = problem_size
         bf16 = cutlass.BFloat16
@@ -2797,7 +2797,7 @@ class TefPrepareQueriesMMA(_HeadStatistics):
             tmem.free(tmem_ptr)
 
 
-class TefPrepareKeyStatistics(TefPrepareRotatedStatistics):
+class PlpaPrepareKeyStatistics(PlpaPrepareRotatedStatistics):
     """The rotated statistics of the keys and, per KV head, the two ends of the products of
     its keys with `share` of the mean query of its group of `group` query heads."""
 
@@ -2865,7 +2865,7 @@ class TefPrepareKeyStatistics(TefPrepareRotatedStatistics):
             cute.arch.atomic_fmax(ends.iterator + head * 2 + 1, low)
 
 
-class TefPrepareQueryHeadStatistics:
+class PlpaPrepareQueryHeadStatistics:
     """From the rotated statistics of the queries: per query head and rotated channel the sum,
     the smallest and the largest value over its rows. One CTA per head; a thread per channel
     and per share of the tiles. Also resets the ends of the key products of every KV head,
@@ -2928,7 +2928,7 @@ class TefPrepareQueryHeadStatistics:
                 ends[head // self.group * 2 + channel] = Float32(-math.inf)
 
 
-class TefPrepareCenters:
+class PlpaPrepareCenters:
     """From the statistics of the query heads and the rotated statistics of the keys: per
     query head `share` of the mean query of the head's group of `group` query heads, per KV
     head the mean key, and per head the largest magnitude of its rows once centered with that
@@ -2936,7 +2936,7 @@ class TefPrepareCenters:
     times their products with the center, spans at most `bias_span`. One CTA per KV head for
     its query heads, a row of threads per head, and one for its keys, a row of threads per
     share of the tiles. Also resets the largest key bias of every KV head and sets its value
-    scales to 1e-30, the floor TefPrepareWeightedLargest raises; with `zero_bound`, also
+    scales to 1e-30, the floor PlpaPrepareWeightedLargest raises; with `zero_bound`, also
     zeroes its entry of `kv_bound` (the key bound the third version's repacking raises)."""
 
     def __init__(self, group: int, share: float, bias_span: float, zero_bound: bool = False):
@@ -3102,7 +3102,7 @@ class TefPrepareCenters:
             v_scale[kv_head * HEAD_DIM + channel] = Float32(1e-30)
 
 
-class TefPrepareFittedKeys(_HeadStatistics):
+class PlpaPrepareFittedKeys(_HeadStatistics):
     """Packs the key rows for the kernel that takes the key bias in the values: codes and
     scales per row, every block with the best of `fits` scales, and the row's bias, the
     product of the centered key and the center of the KV head's query heads."""
@@ -3194,7 +3194,7 @@ class TefPrepareFittedKeys(_HeadStatistics):
         keys_take = self.keys_take(q_max, _float((127 + factor_exponent) << 23), head, self.group)
 
         source_row = cutlass.select_(valid, row, num_rows - 1)
-        values = _load_row(k.iterator + (source_row * num_heads + head) * HEAD_DIM)
+        values = _load_row(k.iterator + (Int64(source_row) * num_heads + head) * HEAD_DIM)
         if cutlass.const_expr(self.balanced):
             values = _pair_transformed(values, pair_rows)
         centered = [values[c] - s_mean[c] for c in range(HEAD_DIM)]
@@ -3438,23 +3438,35 @@ def _fold_scale_sign(byte: Int32) -> Int32:
     return Int32(Uint32(negative) * Uint32(0x88888888))
 
 
-class TefPrepareBalancedKeys(_HeadStatistics):
+class PlpaPrepareBalancedKeys(_HeadStatistics):
     """Packs the key rows of balanced operands for the kernel that takes the key bias in the
-    values, ROW_THREADS threads per row. Writes what `TefPrepareFittedKeys(group, key_gain,
+    values, ROW_THREADS threads per row. Writes what `PlpaPrepareFittedKeys(group, key_gain,
     fits, balanced=True)` writes, bit for bit.
 
     With `packed`, the codes and scales go to the slots of the third version of the attention
     kernel instead (what its repacking makes of them, bit for bit): `codes` is the slots as
     words, (H, tiles, PACKED_KV_SLOT / 4), and `scales` gets, per (H, tile), KEY_PARTIALS words
-    of (largest scale byte << 16) | sum of the scale bytes."""
+    of (largest scale byte << 16) | sum of the scale bytes. With `wide_qk` as well, the codes
+    of a tile are 128-byte swizzled rows (the slots of the attention kernel built with wide_qk)
+    instead of 32-byte swizzled panels."""
 
     rows_per_cta = ROWS_PER_CTA // ROW_THREADS
 
-    def __init__(self, group: int, key_gain: float, fits: tuple[float, ...], packed: bool = False):
+    def __init__(
+        self,
+        group: int,
+        key_gain: float,
+        fits: tuple[float, ...],
+        packed: bool = False,
+        wide_qk: bool = False,
+    ):
+        if wide_qk and not packed:
+            raise ValueError("wide_qk requires packed")
         self.group = group
         self.key_gain = key_gain
         self.fits = fits
         self.packed = packed
+        self.wide_qk = wide_qk
 
     @cute.jit
     def __call__(
@@ -3473,7 +3485,7 @@ class TefPrepareBalancedKeys(_HeadStatistics):
         scale: Float32,
         stream: cuda.CUstream,
     ):
-        """The arguments of `TefPrepareFittedKeys`."""
+        """The arguments of `PlpaPrepareFittedKeys`."""
         num_rows, num_heads = problem_size
         # Every row of the last 128-row tile gets its scales (zero past the last row).
         blocks = (num_rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA * ROW_THREADS
@@ -3592,22 +3604,35 @@ class TefPrepareBalancedKeys(_HeadStatistics):
         in_tile = row % ROWS_PER_CTA
         tile = row // ROWS_PER_CTA
         slot = Int64(head) * tiles + tile
-        # Scale words as in TefPrepareBalancedQueries.
+        # Scale words as in PlpaPrepareBalancedQueries.
         odd = (part & 1) == 1
         atom = cutlass.select_(odd, 2 + part // 2, part // 2)
         sf_word = (in_tile % 32) * 4 + in_tile // 32 + atom * ROWS_PER_CTA
         if cutlass.const_expr(self.packed):
-            # The codes of a row go to the 32-byte swizzled panels of its tile, the sign of
-            # each scale in its block's codes; rows past the last one are zero.
+            # The codes of a row go to its tile's 32-byte swizzled panels, or with wide_qk to
+            # its 128-byte swizzled row; the sign of each scale goes into its block's codes and
+            # rows past the last one are zero.
             base = slot * (PACKED_KV_SLOT // 4)
-            code_offset = (part // 2) * 1024 + in_tile * 8 + ((part & 1) ^ ((in_tile >> 2) & 1)) * 4
+            if cutlass.const_expr(self.wide_qk):
+                row_base = base + in_tile * (HEAD_DIM // 4)
+                swizzle = in_tile & 7
+                offset0 = row_base + (part ^ swizzle) * 4
+                offset1 = row_base + ((part + 4) ^ swizzle) * 4
+            else:
+                offset0 = (
+                    base
+                    + (part // 2) * 1024
+                    + in_tile * 8
+                    + ((part & 1) ^ ((in_tile >> 2) & 1)) * 4
+                )
+                offset1 = offset0 + 2048
             for j in cutlass.range_constexpr(4):
                 code0 = codes0[j] ^ _fold_scale_sign(bytes0[j // 2])
                 code1 = codes1[j] ^ _fold_scale_sign(bytes1[j // 2])
                 codes0[j] = cutlass.select_(valid, code0, Int32(0))
                 codes1[j] = cutlass.select_(valid, code1, Int32(0))
-            _store_words(codes.iterator + base + code_offset, codes0)
-            _store_words(codes.iterator + base + code_offset + 2048, codes1)
+            _store_words(codes.iterator + offset0, codes0)
+            _store_words(codes.iterator + offset1, codes1)
             for j in cutlass.range_constexpr(2):
                 bytes0[j] = cutlass.select_(valid, _scale_magnitude(bytes0[j]), Int32(0))
                 bytes1[j] = cutlass.select_(valid, _scale_magnitude(bytes1[j]), Int32(0))
@@ -3635,7 +3660,7 @@ class TefPrepareBalancedKeys(_HeadStatistics):
             scales[slot * (ROWS_PER_CTA * 4) + sf_word] = cutlass.select_(valid, word, Int32(0))
 
 
-class TefPrepareWeightedLargest:
+class PlpaPrepareWeightedLargest:
     """Per KV head and channel, raises the value scale (FP32 (H, 128), set to its floor
     beforehand) to the largest magnitude of the values times their key's weight factor
     exp(bias - largest bias). One CTA per ROWS_PER_CTA keys: thread t reads the
@@ -3721,7 +3746,7 @@ class TefPrepareWeightedLargest:
         cute.arch.atomic_fmax(v_scale.iterator + head * HEAD_DIM + lane, total)
 
 
-class TefPrepareValueTiles:
+class PlpaPrepareValueTiles:
     """Value tiles of the kernel that takes the key bias in the values: per KV head and
     128-key tile, HEAD_DIM + SUM_ROWS rows of 128 E4M3 bytes. Row c < HEAD_DIM is channel c of
     the tile's keys, each times its key's weight factor, as v * factor / v_scale * 448; rows
@@ -3843,9 +3868,9 @@ def _value_fragment(low_rows, high_rows, gain0, gain1, scale0, scale1):
     return _zero_e4m3_nans(_e4m3_word(first[0], first[1], second[0], second[1]))
 
 
-class TefPreparePackedValueTiles:
+class PlpaPreparePackedValueTiles:
     """The value rows of the slots of the third version of the attention kernel, and the key
-    bound word of every slot: what its repacking makes of the tiles of `TefPrepareValueTiles`
+    bound word of every slot: what its repacking makes of the tiles of `PlpaPrepareValueTiles`
     and of the key scales, bit for bit. One CTA per (KV head, 128-key tile) loads the tile's
     BF16 values in bulk, encodes them from shared memory and stores its PACKED_V_ROWS rows of
     128 bytes (128-byte swizzled) in bulk."""
@@ -3867,7 +3892,7 @@ class TefPreparePackedValueTiles:
         stream: cuda.CUstream,
     ):
         """v: BF16 (S, H, 128); packed: the slots as words (H, tiles, PACKED_KV_SLOT / 4);
-        key_partials: (H, tiles, KEY_PARTIALS) words of `TefPrepareBalancedKeys(packed=True)`;
+        key_partials: (H, tiles, KEY_PARTIALS) words of `PlpaPrepareBalancedKeys(packed=True)`;
         bound: Int32, the words of the (H, tiles) slots from index `first_bound` on."""
         num_rows, num_heads = problem_size
         tile_shape = (ROWS_PER_CTA, HEAD_DIM)

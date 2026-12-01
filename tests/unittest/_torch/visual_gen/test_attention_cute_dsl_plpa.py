@@ -20,22 +20,22 @@ import math
 import pytest
 import torch
 
-from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl.fmha_tef import (
+from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl.fmha_plpa import (
     SF_UNIT,
     TILE,
     V8_SCALE,
-    TefQuantized,
-    cute_dsl_fmha_tef_fwd,
+    PlpaQuantized,
+    cute_dsl_fmha_plpa_fwd,
     nvfp4_pack,
     nvfp4_pack_pair_left,
     nvfp4_unpack,
-    tef_pack,
-    tef_pack_v3,
-    tef_prepare,
-    tef_produce,
-    tef_quantize,
+    plpa_pack,
+    plpa_pack_v3,
+    plpa_prepare,
+    plpa_produce,
+    plpa_quantize,
 )
-from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.attention.fmha_tef import (
+from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.attention.fmha_plpa import (
     EXACT_LOGIT_CAP,
     P8_SCALE,
     ROW_REFERENCE_MARGIN,
@@ -52,7 +52,7 @@ def _require_blackwell() -> None:
         pytest.skip("CUDA is required for CuTe DSL kernels.")
     major, minor = torch.cuda.get_device_capability()
     if f"sm_{major}{minor}a" not in ("sm_100a", "sm_103a"):
-        pytest.skip("The TEF attention kernel requires a Blackwell GPU.")
+        pytest.skip("The PLPA attention kernel requires a Blackwell GPU.")
 
 
 def _reference(reference: torch.Tensor, tile_max: torch.Tensor, pv_fp8: bool) -> torch.Tensor:
@@ -62,7 +62,7 @@ def _reference(reference: torch.Tensor, tile_max: torch.Tensor, pv_fp8: bool) ->
 
 
 def _model(
-    quantized: TefQuantized, exact_keys: int, exact_score_only: bool = False
+    quantized: PlpaQuantized, exact_keys: int, exact_score_only: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The kernel's arithmetic in FP32 from the logical operands.
 
@@ -133,7 +133,7 @@ def _model(
     return (out / den * v_scale).transpose(1, 2), ambiguous.squeeze(-1).transpose(1, 2)
 
 
-def _model_pair(quantized: TefQuantized) -> torch.Tensor:
+def _model_pair(quantized: PlpaQuantized) -> torch.Tensor:
     """The paired kernel's arithmetic in FP32 from the logical operands: (B, S_q, H_q, D)."""
     group = quantized.q.shape[2] // quantized.k.shape[2]
     qh = nvfp4_unpack(quantized.q_code, quantized.q_sf).transpose(1, 2)
@@ -239,13 +239,13 @@ def _total_error(a: torch.Tensor, b: torch.Tensor) -> float:
 
 
 def _run(
-    quantized: TefQuantized, exact_keys: int, dtype: torch.dtype, exact_score_only: bool = False
+    quantized: PlpaQuantized, exact_keys: int, dtype: torch.dtype, exact_score_only: bool = False
 ) -> torch.Tensor:
     """Kernel output for the quantized operands (the paired kernel when they are paired, its
     second version when they have unit scores)."""
     out = torch.full(quantized.q.shape, torch.nan, dtype=dtype, device=quantized.q.device)
-    cute_dsl_fmha_tef_fwd(
-        tef_pack(quantized),
+    cute_dsl_fmha_plpa_fwd(
+        plpa_pack(quantized),
         out,
         exact_keys=exact_keys,
         exact_score_only=exact_score_only,
@@ -261,7 +261,7 @@ def compare(
     """Run one case; returns the statistics the tests assert on."""
     torch.backends.cuda.matmul.allow_tf32 = False
     q, k, v = _inputs(kind, *shape, seed)
-    quantized = tef_quantize(q, k, v, pair, pv_fp8, unit_scores=v2)
+    quantized = plpa_quantize(q, k, v, pair, pv_fp8, unit_scores=v2)
     got = _run(quantized, exact_keys, torch.float32, exact_score_only)
     assert torch.isfinite(got).all()
     if pair:
@@ -401,7 +401,7 @@ def _assert_matches(
 def test_bf16_output_is_rounded_fp32_output(exact_keys) -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", 2, 300, 200, 4, 2, seed=1)
-    quantized = tef_quantize(q, k, v)
+    quantized = plpa_quantize(q, k, v)
     wide = _run(quantized, exact_keys, torch.float32)
     narrow = _run(quantized, exact_keys, torch.bfloat16)
     assert torch.equal(narrow, wide.bfloat16())
@@ -410,7 +410,7 @@ def test_bf16_output_is_rounded_fp32_output(exact_keys) -> None:
 def test_paired_bf16_output_is_rounded_fp32_output() -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", 2, 300, 200, 4, 2, seed=1)
-    quantized = tef_quantize(q, k, v, pair=True)
+    quantized = plpa_quantize(q, k, v, pair=True)
     wide = _run(quantized, 0, torch.float32)
     narrow = _run(quantized, 0, torch.bfloat16)
     assert torch.equal(narrow, wide.bfloat16())
@@ -427,10 +427,10 @@ def test_pairing_reduces_error() -> None:
 def test_paired_kernel_rejects_exact_keys() -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", 1, 130, 70, 1, 1, seed=2)
-    inputs = tef_pack(tef_quantize(q, k, v, pair=True))
+    inputs = plpa_pack(plpa_quantize(q, k, v, pair=True))
     out = torch.empty_like(q)
     with pytest.raises(ValueError):
-        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=1)
+        cute_dsl_fmha_plpa_fwd(inputs, out, exact_keys=1)
 
 
 def test_exact_keys_reduce_error() -> None:
@@ -457,11 +457,13 @@ def test_repeated_launches_give_identical_output(
     CTA of the persistent kernel runs several of them, with a different KV head each time."""
     _require_blackwell()
     q, k, v = _inputs("gaussian", 1, 1100, 200, 64, 8, seed=3)
-    inputs = tef_pack(tef_quantize(q, k, v, pair=pair, pv_fp8=pv_fp8))
+    inputs = plpa_pack(plpa_quantize(q, k, v, pair=pair, pv_fp8=pv_fp8))
     outputs = []
     for _ in range(3):
         out = torch.empty_like(q)
-        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=exact_keys, exact_score_only=exact_score_only)
+        cute_dsl_fmha_plpa_fwd(
+            inputs, out, exact_keys=exact_keys, exact_score_only=exact_score_only
+        )
         torch.cuda.synchronize()
         outputs.append(out)
     assert torch.equal(outputs[0], outputs[1]) and torch.equal(outputs[0], outputs[2])
@@ -473,8 +475,8 @@ def test_second_version_is_as_accurate_as_the_first(shape) -> None:
     batch, queries, keys, heads_q, heads_k = shape
     q, k, v = _inputs("gaussian", batch, queries, keys, heads_q, heads_k, seed=4)
     exact = _attention_fp64(q, k, v)
-    first = _run(tef_quantize(q, k, v, pair=True, pv_fp8=True), 0, torch.bfloat16)
-    unit = tef_quantize(q, k, v, pair=True, pv_fp8=True, unit_scores=True)
+    first = _run(plpa_quantize(q, k, v, pair=True, pv_fp8=True), 0, torch.bfloat16)
+    unit = plpa_quantize(q, k, v, pair=True, pv_fp8=True, unit_scores=True)
     second = _run(unit, 0, torch.bfloat16)
     assert torch.equal(second, _run(unit, 0, torch.bfloat16))
     first_error = _total_error(first.double(), exact)
@@ -497,12 +499,12 @@ def test_key_bias_in_values_is_as_accurate(shape, kind, slack) -> None:
     exact = _attention_fp64(q, k, v)
     outputs = []
     for bias_in_values in (False, True):
-        inputs = tef_produce(q, k, v, True, True, unit_scores=True, bias_in_values=bias_in_values)
+        inputs = plpa_produce(q, k, v, True, True, unit_scores=True, bias_in_values=bias_in_values)
         out = torch.empty_like(q)
-        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=0, v2=True)
+        cute_dsl_fmha_plpa_fwd(inputs, out, exact_keys=0, v2=True)
         torch.cuda.synchronize()
         again = torch.empty_like(q)
-        cute_dsl_fmha_tef_fwd(inputs, again, exact_keys=0, v2=True)
+        cute_dsl_fmha_plpa_fwd(inputs, again, exact_keys=0, v2=True)
         torch.cuda.synchronize()
         assert torch.equal(out, again)
         outputs.append(out)
@@ -521,12 +523,12 @@ def test_key_bias_in_values_keeps_every_key_with_a_wide_key_bias(shape) -> None:
     batch, queries, keys, heads_q, heads_k = shape
     q, k, v = _inputs("dynamic_range", batch, queries, keys, heads_q, heads_k, seed=7)
     exact = _attention_fp64(q, k, v)
-    quantized = tef_quantize(q, k, v, True, True, unit_scores=True, bias_in_values=True)
+    quantized = plpa_quantize(q, k, v, True, True, unit_scores=True, bias_in_values=True)
     assert quantized.key_digits[..., 0].min().item() >= 2.0**-6
     errors = []
-    for inputs in (tef_produce(q, k, v, True, True, unit_scores=True), tef_pack(quantized)):
+    for inputs in (plpa_produce(q, k, v, True, True, unit_scores=True), plpa_pack(quantized)):
         out = torch.empty_like(q)
-        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=0, v2=True)
+        cute_dsl_fmha_plpa_fwd(inputs, out, exact_keys=0, v2=True)
         torch.cuda.synchronize()
         assert torch.isfinite(out.float()).all()
         errors.append(_total_error(out.double(), exact))
@@ -544,13 +546,13 @@ def _second_and_third(kind, shape, seed):
     operands (balanced, key bias in the values), the third launched twice."""
     torch.backends.cuda.matmul.allow_tf32 = False
     q, k, v = _inputs(kind, *shape, seed)
-    inputs = tef_pack_v3(
-        tef_produce(q, k, v, True, True, unit_scores=True, bias_in_values=True, balanced=True)
+    inputs = plpa_pack_v3(
+        plpa_produce(q, k, v, True, True, unit_scores=True, bias_in_values=True, balanced=True)
     )
     outputs = []
     for v3 in (False, True, True):
         out = torch.full(q.shape, torch.nan, dtype=torch.float32, device=q.device)
-        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=0, v2=True, v3=v3)
+        cute_dsl_fmha_plpa_fwd(inputs, out, exact_keys=0, v2=True, v3=v3)
         torch.cuda.synchronize()
         outputs.append(out)
     return _attention_fp64(q, k, v), *outputs
@@ -589,15 +591,15 @@ def test_third_version_on_prepared_inputs(shape) -> None:
     third version's output on them is as close as the second version's."""
     _require_blackwell()
     q, k, v = _inputs("gaussian", *shape, seed=10)
-    got = tef_prepare(q, k, v, bias_in_values=True, v3=True)
-    want = tef_pack_v3(
-        tef_produce(q, k, v, True, True, unit_scores=True, bias_in_values=True, balanced=True)
+    got = plpa_prepare(q, k, v, bias_in_values=True, v3=True)
+    want = plpa_pack_v3(
+        plpa_produce(q, k, v, True, True, unit_scores=True, bias_in_values=True, balanced=True)
     )
     torch.cuda.synchronize()
     outputs = []
     for inputs in (got, want):
         out = torch.empty_like(q)
-        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=0, v2=True, v3=True)
+        cute_dsl_fmha_plpa_fwd(inputs, out, exact_keys=0, v2=True, v3=True)
         torch.cuda.synchronize()
         outputs.append(out.float())
     assert torch.isfinite(outputs[0]).all()
@@ -614,17 +616,17 @@ def test_third_version_bf16_output_is_rounded_fp32_output(shape) -> None:
     row past the last query is written."""
     _require_blackwell()
     q, k, v = _inputs("gaussian", *shape, seed=11)
-    inputs = tef_pack_v3(
-        tef_produce(q, k, v, True, True, unit_scores=True, bias_in_values=True, balanced=True)
+    inputs = plpa_pack_v3(
+        plpa_produce(q, k, v, True, True, unit_scores=True, bias_in_values=True, balanced=True)
     )
     wide = torch.empty(q.shape, dtype=torch.float32, device=q.device)
-    cute_dsl_fmha_tef_fwd(inputs, wide, exact_keys=0, v2=True, v3=True)
+    cute_dsl_fmha_plpa_fwd(inputs, wide, exact_keys=0, v2=True, v3=True)
     batch, queries = q.shape[:2]
     # One batch: rows behind the output in the same buffer must keep their value.
     rows = queries + (300 if batch == 1 else 0)
     buffer = torch.full((batch, rows, *q.shape[2:]), 7.0, dtype=q.dtype, device=q.device)
     narrow = buffer[:, :queries]
-    cute_dsl_fmha_tef_fwd(inputs, narrow, exact_keys=0, v2=True, v3=True)
+    cute_dsl_fmha_plpa_fwd(inputs, narrow, exact_keys=0, v2=True, v3=True)
     torch.cuda.synchronize()
     assert torch.equal(narrow, wide.bfloat16())
     assert (buffer[:, queries:] == 7.0).all()
@@ -634,26 +636,26 @@ def test_third_version_needs_repacked_inputs() -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", 1, 130, 70, 2, 1, seed=2)
     out = torch.empty_like(q)
-    inputs = tef_produce(q, k, v, True, True, unit_scores=True, bias_in_values=True)
+    inputs = plpa_produce(q, k, v, True, True, unit_scores=True, bias_in_values=True)
     with pytest.raises(ValueError):
-        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=0, v2=True, v3=True)
+        cute_dsl_fmha_plpa_fwd(inputs, out, exact_keys=0, v2=True, v3=True)
     with pytest.raises(ValueError):
-        tef_pack_v3(tef_produce(q, k, v, True, True, unit_scores=True))
+        plpa_pack_v3(plpa_produce(q, k, v, True, True, unit_scores=True))
     with pytest.raises(ValueError):
-        tef_pack_v3(inputs)
+        plpa_pack_v3(inputs)
     with pytest.raises(ValueError):
-        tef_prepare(q, k, v, v3=True)
+        plpa_prepare(q, k, v, v3=True)
     # The third version's preparation is always the balanced one.
-    assert tef_prepare(q, k, v, True, v3=True, balanced=False).balanced
+    assert plpa_prepare(q, k, v, True, v3=True, balanced=False).balanced
 
 
 def test_key_bias_in_values_needs_the_second_version() -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", 1, 130, 70, 2, 1, seed=2)
     with pytest.raises(ValueError):
-        tef_quantize(q, k, v, pair=True, pv_fp8=True, bias_in_values=True)
+        plpa_quantize(q, k, v, pair=True, pv_fp8=True, bias_in_values=True)
     with pytest.raises(ValueError):
-        tef_quantize(q, k, v, pair=True, unit_scores=True, bias_in_values=True)
+        plpa_quantize(q, k, v, pair=True, unit_scores=True, bias_in_values=True)
 
 
 def test_versions_reject_each_others_inputs() -> None:
@@ -661,9 +663,9 @@ def test_versions_reject_each_others_inputs() -> None:
     q, k, v = _inputs("gaussian", 1, 130, 70, 1, 1, seed=2)
     out = torch.empty_like(q)
     for unit_scores in (False, True):
-        inputs = tef_pack(tef_quantize(q, k, v, pair=True, pv_fp8=True, unit_scores=unit_scores))
+        inputs = plpa_pack(plpa_quantize(q, k, v, pair=True, pv_fp8=True, unit_scores=unit_scores))
         with pytest.raises(ValueError):
-            cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=0, v2=not unit_scores)
+            cute_dsl_fmha_plpa_fwd(inputs, out, exact_keys=0, v2=not unit_scores)
 
 
 _E2M1_VALUES = (
@@ -705,8 +707,8 @@ def test_prepare_kernels_match_the_torch_producer(shape) -> None:
     _require_blackwell()
     batch, queries, keys, heads_q, heads_k = shape
     q, k, v = _inputs("gaussian", batch, queries, keys, heads_q, heads_k, seed=5)
-    want = tef_produce(q, k, v, True, True, unit_scores=True)
-    got = tef_prepare(q, k, v)
+    want = plpa_produce(q, k, v, True, True, unit_scores=True)
+    got = plpa_prepare(q, k, v)
     torch.cuda.synchronize()
     assert got.pair and got.pv_fp8 and got.unit_scores
     assert _differing(_code_values(got.q4), _code_values(want.q4)) < 1e-3
@@ -731,7 +733,7 @@ def test_prepare_kernels_match_the_torch_producer(shape) -> None:
     outputs = []
     for inputs in (got, want):
         out = torch.empty_like(q)
-        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=0, v2=True)
+        cute_dsl_fmha_plpa_fwd(inputs, out, exact_keys=0, v2=True)
         torch.cuda.synchronize()
         outputs.append(out.float())
     assert torch.isfinite(outputs[0]).all()
@@ -754,10 +756,10 @@ def test_prepare_kernels_with_key_bias_in_values_match_the_torch_producer(
     _require_blackwell()
     batch, queries, keys, heads_q, heads_k = shape
     q, k, v = _inputs(kind, batch, queries, keys, heads_q, heads_k, seed=5)
-    want = tef_produce(
+    want = plpa_produce(
         q, k, v, True, True, unit_scores=True, bias_in_values=True, balanced=balanced
     )
-    got = tef_prepare(q, k, v, bias_in_values=True, balanced=balanced)
+    got = plpa_prepare(q, k, v, bias_in_values=True, balanced=balanced)
     torch.cuda.synchronize()
     assert got.pair and got.pv_fp8 and got.unit_scores and got.bias_in_values
     assert got.v4.shape == want.v4.shape
@@ -776,7 +778,7 @@ def test_prepare_kernels_with_key_bias_in_values_match_the_torch_producer(
     outputs = []
     for inputs in (got, want):
         out = torch.empty_like(q)
-        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=0, v2=True)
+        cute_dsl_fmha_plpa_fwd(inputs, out, exact_keys=0, v2=True)
         torch.cuda.synchronize()
         outputs.append(out.float())
     assert torch.isfinite(outputs[0]).all()
@@ -798,10 +800,10 @@ def test_balanced_operands_are_about_as_accurate(shape, kind, slack) -> None:
     exact = _attention_fp64(q, k, v)
     errors = []
     for v3 in (False, True):
-        inputs = tef_prepare(q, k, v, bias_in_values=True, v3=v3)
+        inputs = plpa_prepare(q, k, v, bias_in_values=True, v3=v3)
         assert inputs.balanced == v3
         out = torch.empty_like(q)
-        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=0, v2=True, v3=v3)
+        cute_dsl_fmha_plpa_fwd(inputs, out, exact_keys=0, v2=True, v3=v3)
         torch.cuda.synchronize()
         assert torch.isfinite(out.float()).all()
         errors.append(_total_error(out.double(), exact))
@@ -812,15 +814,15 @@ def test_balanced_operands_need_the_key_bias_in_the_values() -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", 1, 130, 70, 2, 1, seed=2)
     with pytest.raises(ValueError):
-        tef_quantize(q, k, v, True, True, unit_scores=True, balanced=True)
+        plpa_quantize(q, k, v, True, True, unit_scores=True, balanced=True)
     with pytest.raises(ValueError):
-        tef_prepare(q, k, v, balanced=True)
+        plpa_prepare(q, k, v, balanced=True)
 
 
 def test_prepare_kernels_with_key_bias_in_values_are_repeatable() -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", 1, 1100, 200, 64, 8, seed=6)
-    first, second = (tef_prepare(q, k, v, bias_in_values=True) for _ in range(2))
+    first, second = (plpa_prepare(q, k, v, bias_in_values=True) for _ in range(2))
     torch.cuda.synchronize()
     for name in ("q4", "q_sf", "k4", "k_sf", "v4", "q_mult", "v_scale"):
         assert torch.equal(getattr(first, name), getattr(second, name)), name
@@ -842,8 +844,8 @@ def test_prepare_writes_the_slots_of_the_third_version(shape, kind) -> None:
     the bytes that repacking the balanced operands gives."""
     _require_blackwell()
     q, k, v = _inputs(kind, *shape, seed=13)
-    want = tef_pack_v3(tef_prepare(q, k, v, bias_in_values=True, balanced=True))
-    got = tef_prepare(q, k, v, bias_in_values=True, v3=True)
+    want = plpa_pack_v3(plpa_prepare(q, k, v, bias_in_values=True, balanced=True))
+    got = plpa_prepare(q, k, v, bias_in_values=True, v3=True)
     torch.cuda.synchronize()
     for name in ("q4", "q_sf", "q_mult", "v_scale", "packed_kv", "kv_bound"):
         assert torch.equal(getattr(got, name), getattr(want, name)), name
@@ -851,7 +853,7 @@ def test_prepare_writes_the_slots_of_the_third_version(shape, kind) -> None:
         assert getattr(got, name).numel() == 1, name
     out = torch.empty_like(q)
     with pytest.raises(ValueError):
-        cute_dsl_fmha_tef_fwd(got, out, exact_keys=0, v2=True)
+        cute_dsl_fmha_plpa_fwd(got, out, exact_keys=0, v2=True)
 
 
 @pytest.mark.parametrize(
@@ -862,13 +864,13 @@ def test_prepare_packs_queries_on_tensor_cores(shape, monkeypatch) -> None:
     coefficients are rounded to two BF16 values each: the same operands as from the kernel
     that rotates on the CUDA cores, up to rare changes of a code or a scale."""
     _require_blackwell()
-    from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl import fmha_tef
+    from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl import fmha_plpa
 
     q, k, v = _inputs("gaussian", *shape, seed=12)
-    want = tef_prepare(q, k, v, bias_in_values=True, v3=True)
+    want = plpa_prepare(q, k, v, bias_in_values=True, v3=True)
     torch.cuda.synchronize()
-    monkeypatch.setattr(fmha_tef, "QUERY_PACK_MIN_TILES", 0)
-    got, again = (tef_prepare(q, k, v, bias_in_values=True, v3=True) for _ in range(2))
+    monkeypatch.setattr(fmha_plpa, "QUERY_PACK_MIN_TILES", 0)
+    got, again = (plpa_prepare(q, k, v, bias_in_values=True, v3=True) for _ in range(2))
     torch.cuda.synchronize()
     for name in ("q4", "q_sf", "q_mult"):
         assert torch.equal(getattr(got, name), getattr(again, name)), name
@@ -884,17 +886,57 @@ def test_prepare_packs_queries_on_tensor_cores(shape, monkeypatch) -> None:
     outputs = []
     for inputs in (got, want):
         out = torch.empty_like(q)
-        cute_dsl_fmha_tef_fwd(inputs, out, exact_keys=0, v2=True, v3=True)
+        cute_dsl_fmha_plpa_fwd(inputs, out, exact_keys=0, v2=True, v3=True)
         torch.cuda.synchronize()
         outputs.append(out.float())
     assert torch.isfinite(outputs[0]).all()
     assert _differing(outputs[0], outputs[1]) < 2e-2
 
 
+@pytest.mark.parametrize(
+    "shape",
+    [(1, 1100, 200, 64, 8), (2, 300, 520, 4, 2), (1, 70, 1, 2, 1), (1, 257, 129, 6, 2)],
+    ids=lambda s: "x".join(map(str, s)),
+)
+@pytest.mark.parametrize("producer", ["prepare", "pack"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_wide_score_product_gives_identical_output(shape, producer, dtype, monkeypatch) -> None:
+    """On sm_103 large problems run the third version with the 96-channel score product on
+    K codes stored as 128-byte swizzled rows: the same output, bit for bit."""
+    _require_blackwell()
+    from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl import fmha_plpa
+
+    if fmha_plpa._get_gpu_arch(torch.device("cuda")) != fmha_plpa.WIDE_QK_ARCH:
+        pytest.skip("The 96-channel score product requires sm_103.")
+    q, k, v = _inputs("gaussian", *shape, seed=14)
+
+    def run():
+        if producer == "prepare":
+            inputs = plpa_prepare(q, k, v, bias_in_values=True, v3=True)
+        else:
+            inputs = plpa_pack_v3(
+                plpa_produce(
+                    q, k, v, True, True, unit_scores=True, bias_in_values=True, balanced=True
+                )
+            )
+        out = torch.full(q.shape, torch.nan, dtype=dtype, device=q.device)
+        cute_dsl_fmha_plpa_fwd(inputs, out, exact_keys=0, v2=True, v3=True)
+        torch.cuda.synchronize()
+        return inputs, out
+
+    narrow_inputs, narrow = run()
+    monkeypatch.setattr(fmha_plpa, "WIDE_QK_MIN_WORK", 0.0)
+    wide_inputs, wide = run()
+    assert not narrow_inputs.wide_qk and wide_inputs.wide_qk
+    assert torch.equal(wide_inputs.kv_bound, narrow_inputs.kv_bound)
+    assert torch.isfinite(wide.float()).all()
+    assert torch.equal(wide, narrow)
+
+
 def test_prepare_kernels_are_repeatable() -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", 1, 1100, 200, 64, 8, seed=6)
-    first, second = tef_prepare(q, k, v), tef_prepare(q, k, v)
+    first, second = plpa_prepare(q, k, v), plpa_prepare(q, k, v)
     torch.cuda.synchronize()
     for name in ("q4", "q_sf", "k4", "k_sf", "v4", "q_mult", "v_scale"):
         assert torch.equal(getattr(first, name), getattr(second, name)), name
@@ -906,25 +948,25 @@ def test_prepare_rejects_other_inputs() -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", 1, 130, 70, 2, 1, seed=2)
     with pytest.raises(ValueError):
-        tef_prepare(q.float(), k, v)
+        plpa_prepare(q.float(), k, v)
     with pytest.raises(ValueError):
-        tef_prepare(q, k, v[:, :60])
+        plpa_prepare(q, k, v[:, :60])
     with pytest.raises(ValueError):
-        tef_prepare(q[:, :, :1], k.repeat(1, 1, 2, 1), v.repeat(1, 1, 2, 1))
+        plpa_prepare(q[:, :, :1], k.repeat(1, 1, 2, 1), v.repeat(1, 1, 2, 1))
 
 
 def test_unit_scores_need_pairing() -> None:
     q, k, v = _inputs("gaussian", 1, 130, 70, 1, 1, seed=2)
     with pytest.raises(ValueError):
-        tef_quantize(q, k, v, pv_fp8=True, unit_scores=True)
+        plpa_quantize(q, k, v, pv_fp8=True, unit_scores=True)
 
 
 def test_output_rows_beyond_the_problem_are_untouched() -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", 1, 130, 70, 1, 1, seed=2)
-    inputs = tef_pack(tef_quantize(q, k, v))
+    inputs = plpa_pack(plpa_quantize(q, k, v))
     guard = torch.full((3, 130, 1, 128), -7.0, dtype=torch.bfloat16, device="cuda")
-    cute_dsl_fmha_tef_fwd(inputs, guard[1:2], exact_keys=1)
+    cute_dsl_fmha_plpa_fwd(inputs, guard[1:2], exact_keys=1)
     torch.cuda.synchronize()
     assert (guard[0] == -7).all() and (guard[2] == -7).all()
     assert torch.isfinite(guard[1].float()).all()

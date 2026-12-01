@@ -28,8 +28,8 @@
 
 # ruff: noqa: I001, E501, F841, E712, E741
 
-"""Second version of the TEF attention kernel (Blackwell), launched for the paired variant
-with P and V in E4M3. It computes what fmha_tef.py computes for that variant.
+"""Second version of the PLPA attention kernel (Blackwell), launched for the paired variant
+with P and V in E4M3. It computes what fmha_plpa.py computes for that variant.
 
 Full attention for head_dim 128 with both products on NVFP4 tensor cores.
 
@@ -567,7 +567,7 @@ def _f16_lanes_sum(first, second) -> Float32:
     )
 
 
-class BlackwellTefAttentionForwardV2:
+class BlackwellPlpaAttentionForwardV2:
     arch_str: str = "sm_100"
 
     def __init__(

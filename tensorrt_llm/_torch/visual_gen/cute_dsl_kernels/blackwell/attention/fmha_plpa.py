@@ -482,7 +482,7 @@ def _f16_lanes_sum(first, second) -> Float32:
     )
 
 
-class BlackwellTefAttentionForward:
+class BlackwellPlpaAttentionForward:
     arch_str: str = "sm_100"
 
     def __init__(

@@ -28,8 +28,8 @@
 
 # ruff: noqa: I001, E501, F841, E712, E741
 
-"""Third version of the TEF attention kernel (Blackwell). It computes what the second version
-(fmha_tef_v2.py) computes for paired inputs with P and V in E4M3 and the key bias in the values;
+"""Third version of the PLPA attention kernel (Blackwell). It computes what the second version
+(fmha_plpa_v2.py) computes for paired inputs with P and V in E4M3 and the key bias in the values;
 the other variants described below are carried over from the second version and are not
 launched in this one.
 
@@ -37,12 +37,13 @@ What differs from the second version for those inputs:
 
 - K and V come from per (batch, KV head, 128-key tile) slots that `launch_pack_kv` (end of
   this file) fills before the launch: the key codes with the sign of each scale folded in, the
-  scale magnitudes, and the first 136 value rows, swizzled in 32-byte panels. One bulk copy
+  scale magnitudes, and the first 136 value rows. V uses 128-byte swizzled rows; K uses 32-byte
+  swizzled panels, or 128-byte swizzled rows with wide_qk. One bulk copy
   loads a slot; K and V tiles share one ring of slots.
 - With `kv_multicast`, the two CTAs of a cluster work on consecutive work tiles of the same KV
   head and the first CTA loads every slot into both.
 - The Q scale factors and row multipliers must be non-negative and finite (as the producers
-  in fmha_tef.py make them): the kernel applies them as they are.
+  in fmha_plpa.py make them): the kernel applies them as they are.
 - A warp whose rows have bounded scores (from the Q scale sums, the largest K scale of the KV
   head and |q_mult|) keeps its row reference in E4M3-code units and forms each weight code as
   an affine function of the score, rounded to nearest; other warps take the general path.
@@ -551,6 +552,163 @@ def _pv_sw128_with_sums(
     )
 
 
+def _pv_smem_sw128_with_sums(
+    o_addr: Int32, p_addr: Int32, v_addr: Int32, accumulate: Int32, idesc: int
+) -> None:
+    """Multiply shared-memory probability and value tiles in SW128 layout."""
+    high = (1024 >> 4) | (1 << 14) | (2 << 29)
+    cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .pred e, acc;\n"
+        "  .reg .b32 lo, hi, id, a_lo;\n"
+        "  .reg .b64 desc, a_desc;\n"
+        "  shr.u32 lo, {$r2}, 4;\n"
+        "  and.b32 lo, lo, 16383;\n"
+        "  or.b32 lo, lo, 65536;\n"
+        "  shr.u32 a_lo, {$r1}, 4;\n"
+        "  and.b32 a_lo, a_lo, 16383;\n"
+        "  or.b32 a_lo, a_lo, 65536;\n"
+        f"  mov.b32 hi, {high};\n"
+        "  mov.b64 a_desc, {a_lo, hi};\n"
+        "  mov.b64 desc, {lo, hi};\n"
+        f"  mov.b32 id, {idesc};\n"
+        "  setp.ne.b32 acc, {$r3}, 0;\n"
+        "  elect.sync _|e, -1;\n"
+        "  @e tcgen05.mma.cta_group::1.kind::f8f6f4.collector::a::discard"
+        " [{$r0}], a_desc, desc, id, acc;\n"
+        "}",
+        read_only_args=[o_addr, p_addr, v_addr, accumulate],
+    )
+
+
+def _pv_sw128_four_phases(
+    o_addr: Int32, p_addr: Int32, v_addr: Int32, accumulate: Int32, idesc: int
+) -> None:
+    """Issue four 32-key PV phases from the same SW128 probability and value tiles."""
+    high = (1024 >> 4) | (1 << 14) | (2 << 29)
+    assembly = [
+        "{",
+        "  .reg .pred issuer, acc;",
+        "  .reg .b32 a_lo, b_lo, hi, id;",
+        "  .reg .b64 a_desc, b_desc;",
+        "  shr.u32 a_lo, {$r1}, 4;",
+        "  and.b32 a_lo, a_lo, 16383;",
+        "  or.b32 a_lo, a_lo, 65536;",
+        "  shr.u32 b_lo, {$r2}, 4;",
+        "  and.b32 b_lo, b_lo, 16383;",
+        "  or.b32 b_lo, b_lo, 65536;",
+        f"  mov.b32 hi, {high};",
+        f"  mov.b32 id, {idesc};",
+        "  setp.ne.b32 acc, {$r3}, 0;",
+        "  elect.sync _|issuer, -1;",
+    ]
+    for phase in range(4):
+        if phase == 1:
+            assembly.append("  setp.eq.b32 acc, 0, 0;")
+        if phase > 0:
+            assembly.extend(("  add.u32 a_lo, a_lo, 2;", "  add.u32 b_lo, b_lo, 2;"))
+        assembly.extend(
+            (
+                "  mov.b64 a_desc, {a_lo, hi};",
+                "  mov.b64 b_desc, {b_lo, hi};",
+                "  @issuer tcgen05.mma.cta_group::1.kind::f8f6f4.collector::a::discard"
+                " [{$r0}], a_desc, b_desc, id, acc;",
+            )
+        )
+    assembly.append("}")
+    cute.arch.inline_ptx("\n".join(assembly), read_only_args=[o_addr, p_addr, v_addr, accumulate])
+
+
+def _qk_sw128_ultra(score: Int32, q_addr: Int32, k_addr: Int32, q_sf: Int32, k_sf: Int32) -> None:
+    """Accumulate K=96, K=96 and K=64 from TMEM queries and SW128 keys."""
+    # Each SW128 row fits the 48B, 48B and 32B phases in the same swizzle box.
+    # The Ultra descriptors use absolute LBO pointing back to the aligned row-box base.
+    descriptor_hi = (1024 >> 4) | (1 << 14) | (2 << 29)
+    ultra_descriptor_hi = descriptor_hi | (1 << 20)
+    # E2M1 operands, UE4M3 scales, M=N=128, K-major. IDs select SF bytes in each word.
+    idesc = (1 << 7) | (1 << 10) | ((TILE >> 3) << 17) | ((TILE >> 7) << 27)
+    ultra_idesc = idesc | (1 << 31)
+    shifted_sf_idesc = ultra_idesc | (2 << 4) | (2 << 29)
+    final_phase = (1 << 16) | (96 >> 4)
+    cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .pred elected, overwrite, accumulate;\n"
+        "  .reg .b32 k_base, k_wrap, k_lo, hi, id, sf_a, sf_b, q_phase;\n"
+        "  .reg .b64 k_desc;\n"
+        "  shr.u32 k_base, {$r2}, 4;\n"
+        "  and.b32 k_base, k_base, 16383;\n"
+        "  shl.b32 k_wrap, k_base, 16;\n"
+        "  or.b32 k_lo, k_base, k_wrap;\n"
+        f"  mov.b32 hi, 0x{ultra_descriptor_hi:08x};\n"
+        "  mov.b64 k_desc, {k_lo, hi};\n"
+        f"  mov.b32 id, 0x{ultra_idesc:08x};\n"
+        "  setp.ne.u32 overwrite, 0, 0;\n"
+        "  setp.eq.u32 accumulate, 0, 0;\n"
+        "  elect.sync _|elected, -1;\n"
+        "  @elected tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16"
+        " [{$r0}], [{$r1}], k_desc, id, [{$r3}], [{$r4}], overwrite;\n"
+        "  add.u32 k_lo, k_lo, 3;\n"
+        "  mov.b64 k_desc, {k_lo, hi};\n"
+        f"  mov.b32 id, 0x{shifted_sf_idesc:08x};\n"
+        "  add.u32 q_phase, {$r1}, 12;\n"
+        "  add.u32 sf_a, {$r3}, 4;\n"
+        "  add.u32 sf_b, {$r4}, 4;\n"
+        "  @elected tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16"
+        " [{$r0}], [q_phase], k_desc, id, [sf_a], [sf_b], accumulate;\n"
+        f"  add.u32 k_lo, k_base, {final_phase};\n"
+        f"  mov.b32 hi, 0x{descriptor_hi:08x};\n"
+        "  mov.b64 k_desc, {k_lo, hi};\n"
+        f"  mov.b32 id, 0x{idesc:08x};\n"
+        "  add.u32 q_phase, {$r1}, 24;\n"
+        "  add.u32 sf_a, {$r3}, 12;\n"
+        "  add.u32 sf_b, {$r4}, 12;\n"
+        "  @elected tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16"
+        " [{$r0}], [q_phase], k_desc, id, [sf_a], [sf_b], accumulate;\n"
+        "}",
+        read_only_args=[score, q_addr, k_addr, q_sf, k_sf],
+    )
+
+
+def _stage_queries_in_tmem(destination: Int32, source: Int32) -> None:
+    """Retain a 128-row FP4 query tile in TMEM across all key tiles."""
+    descriptor_high = (1024 >> 4) | (1 << 14) | (2 << 29)
+    assembly = [
+        "{",
+        "  .reg .pred elected;",
+        "  .reg .b32 lo, hi, tmem;",
+        "  .reg .b64 desc;",
+        "  shr.u32 lo, {$r1}, 4;",
+        "  and.b32 lo, lo, 16383;",
+        "  or.b32 lo, lo, 65536;",
+        f"  mov.b32 hi, {descriptor_high};",
+        "  mov.b32 tmem, {$r0};",
+        "  elect.sync _|elected, -1;",
+    ]
+    for part in range(4):
+        if part > 0:
+            assembly.extend(("  add.u32 lo, lo, 2;", "  add.u32 tmem, tmem, 8;"))
+        assembly.extend(
+            (
+                "  mov.b64 desc, {lo, hi};",
+                "  @elected tcgen05.cp.cta_group::1.128x256b [tmem], desc;",
+            )
+        )
+    assembly.append("}")
+    cute.arch.inline_ptx("\n".join(assembly), read_only_args=[destination, source])
+
+
+@cute.jit
+def _store_probabilities_smem(base, row, packed):
+    """Write eight per-row vectors to a K-major SW128 tile."""
+    row_start = Int32(base.toint()) + row * TILE
+    for vector in cutlass.range_constexpr(8):
+        address = row_start + (vector ^ (row & 7)) * 16
+        cute.arch.inline_ptx(
+            "st.shared.v4.b32 [{$r0}], {{$r1}, {$r2}, {$r3}, {$r4}};",
+            read_only_args=[address, *(packed[vector * 4 + i] for i in range(4))],
+        )
+
+
 def _add_f16_pairs(a: Int32, b: Int32) -> Int32:
     """Element-wise sum of two words of two FP16 values."""
     return cute.arch.inline_ptx(
@@ -803,7 +961,7 @@ def _f16_lanes_sum(first, second) -> Float32:
     )
 
 
-class BlackwellTefAttentionForwardV3:
+class BlackwellPlpaAttentionForwardV3:
     arch_str: str = "sm_100"
 
     def __init__(
@@ -818,6 +976,7 @@ class BlackwellTefAttentionForwardV3:
         kv_multicast: bool = True,
         tail_config=None,
         pack_query_tail: bool = False,
+        wide_qk: bool = False,
         *,
         problem_size: Tuple[int, int, int, int, int],
     ):
@@ -839,6 +998,10 @@ class BlackwellTefAttentionForwardV3:
         :param pv_fp8: P and V are FP8 (E4M3) and the PV product is a dense FP8 product.
         :param exact_score_only: with exact_keys = 1 and pv_fp8, the exact key keeps its exact
             score in P and its value row goes through the PV product like every other key.
+        :param wide_qk: for sm_103. The packed K codes are 128-byte swizzled rows
+            (`launch_pack_kv(wide_qk=True)`), the query codes of a stage stay in tensor memory
+            for all its key tiles, the score product is two 96-channel and one 64-channel
+            block-scaled FP4 products, and P goes to the PV product through shared memory.
         :param tc_bias: the tensor core adds k_bias to the scores (as the BF16 product of
             q_seed and k_bias16) instead of the softmax threads.
         """
@@ -1022,6 +1185,9 @@ class BlackwellTefAttentionForwardV3:
 
         self.q_stage = 2
         self.kv_paired = self.local_pv_carry
+        if wide_qk and not self.kv_paired:
+            raise ValueError("wide_qk requires the packed K/V slots")
+        self.wide_qk = wide_qk
         self.kv_multicast = self.kv_paired and self.is_persistent and kv_multicast
         # K and V tiles alternate in one ring and a slot is free once both product warps have
         # released it: with four slots the V tile of a PV product is in flight before the
@@ -1268,17 +1434,20 @@ class BlackwellTefAttentionForwardV3:
         )
 
         if cutlass.const_expr(self.kv_paired):
-            qk_sw32 = tcgen05.make_smem_layout_atom(
-                tcgen05.SmemLayoutAtomKind.K_SW32, self.fp4_dtype
+            qk_swizzle = tcgen05.make_smem_layout_atom(
+                tcgen05.SmemLayoutAtomKind.K_SW128
+                if self.wide_qk
+                else tcgen05.SmemLayoutAtomKind.K_SW32,
+                self.fp4_dtype,
             )
             qk_m, qk_n, qk_k = self.qk_mma_tiler
             q_shape = qk_tiled_mma.partition_shape_A((qk_m, qk_k))
             k_shape = qk_tiled_mma.partition_shape_B((qk_n, qk_k))
             q_smem_layout_staged = tcgen05.tile_to_mma_shape(
-                qk_sw32, cute.append(q_shape, self.q_stage), order=(1, 2, 3)
+                qk_swizzle, cute.append(q_shape, self.q_stage), order=(1, 2, 3)
             )
             k_smem_layout_staged = tcgen05.tile_to_mma_shape(
-                qk_sw32, cute.append(k_shape, self.kv_stage), order=(1, 2, 3)
+                qk_swizzle, cute.append(k_shape, self.kv_stage), order=(1, 2, 3)
             )
         else:
             q_smem_layout_staged = sm100_utils.make_smem_layout_a(
@@ -2097,8 +2266,13 @@ class BlackwellTefAttentionForwardV3:
 
         qk_thr_mma = qk_tiled_mma.get_slice(0)
         pv_thr_mma = pv_tiled_mma.get_slice(0)
-        tSrQ = qk_thr_mma.make_fragment_A(sQ)
-        tSrK = qk_thr_mma.make_fragment_B(sK)
+        tSrQ, tSrK, qk_code_bases = None, None, None
+        if cutlass.const_expr(self.wide_qk):
+            q_codes = cute.recast_ptr(storage.sQ.data_ptr(), dtype=cutlass.Uint8)
+            qk_code_bases = (Int32(q_codes.toint()), Int32(kv_base.toint()))
+        else:
+            tSrQ = qk_thr_mma.make_fragment_A(sQ)
+            tSrK = qk_thr_mma.make_fragment_B(sK)
         tOrV = None
         if cutlass.const_expr(not self.bias_in_values):
             tOrV = pv_thr_mma.make_fragment_B(sV)
@@ -2313,9 +2487,10 @@ class BlackwellTefAttentionForwardV3:
                 tmem_base = Int32(tmem_ptr.toint())
                 pv_addrs0 = (
                     tmem_base + self.tmem_o0_offset,
-                    tmem_base + self.tmem_p0_offset,
+                    qk_code_bases[0] if self.wide_qk else tmem_base + self.tmem_p0_offset,
                     Int32((kv_base + PACKED_V_OFFSET).toint()),
                     p_tail_base,
+                    Int32(10),
                 )
             if cutlass.const_expr(self.shared_s and not self.bias_in_values):
                 ones_lane = cute.arch.thread_idx()[0] % self.threads_per_warp
@@ -2336,10 +2511,7 @@ class BlackwellTefAttentionForwardV3:
                     pv_tiled_mma,
                     bias_tiled_mma,
                     pv_addrs0,
-                    storage.sQ.data_ptr(),
-                    storage.sQSF.data_ptr(),
-                    mQMult,
-                    seqlen_q,
+                    qk_code_bases,
                 ),
                 (
                     tSrQ,
@@ -2410,9 +2582,12 @@ class BlackwellTefAttentionForwardV3:
                 tmem_base = Int32(tmem_ptr.toint())
                 pv_addrs1 = (
                     tmem_base + self.tmem_o1_offset,
-                    tmem_base + self.tmem_p1_offset,
+                    qk_code_bases[0] + PACKED_K_BYTES
+                    if self.wide_qk
+                    else tmem_base + self.tmem_p1_offset,
                     Int32((kv_base + PACKED_V_OFFSET).toint()),
                     p_tail_base + 1 if self.split_p else None,
+                    Int32(11),
                 )
             if cutlass.const_expr(self.shared_s and not self.bias_in_values):
                 ones_lane = cute.arch.thread_idx()[0] % self.threads_per_warp
@@ -2433,10 +2608,7 @@ class BlackwellTefAttentionForwardV3:
                     pv_tiled_mma,
                     bias_tiled_mma,
                     pv_addrs1,
-                    storage.sQ.data_ptr(),
-                    storage.sQSF.data_ptr(),
-                    mQMult,
-                    seqlen_q,
+                    qk_code_bases,
                 ),
                 (
                     tSrQ,
@@ -2491,6 +2663,7 @@ class BlackwellTefAttentionForwardV3:
                     tOtO0,
                     q_sf_tensor,
                     head_bounds,
+                    cute.recast_ptr(storage.sQ.data_ptr(), dtype=cutlass.Uint8),
                 ),
                 (mma_si_consumer, si_corr_producer, pi_mma_producer, load_kb_consumer),
                 (si_inplace_producer, si_inplace_consumer),
@@ -2927,10 +3100,7 @@ class BlackwellTefAttentionForwardV3:
             pv_tiled_mma,
             bias_tiled_mma,
             pv_addrs,
-            q_codes,
-            q_scales,
-            q_mult,
-            seqlen_q,
+            qk_code_bases,
         ) = mma_args
         tSrQ, tSrK, tSrSeed, tSrBias, tOrV, tCtQSF, tCtKSF, tStSi, tOtOi, tOrPi = tensor_args
         (
@@ -2959,7 +3129,7 @@ class BlackwellTefAttentionForwardV3:
             else:
                 load_q_consumer.advance()
                 q_handle = load_q_consumer.wait_and_advance()
-            tSrQi = tSrQ[None, None, None, q_handle.index]
+            tSrQi = tSrQ[None, None, None, q_handle.index] if not self.wide_qk else None
             tSrSeedi = tSrSeed[None, None, None, q_handle.index] if self.bias_product else None
             k_handle = load_kv_consumer.wait_and_advance()
             mma_s_producer, qk_gate, other_done = self.mma_qk_stage(
@@ -2968,7 +3138,7 @@ class BlackwellTefAttentionForwardV3:
                 qk_tiled_mma,
                 (
                     tSrQi,
-                    tSrK[None, None, None, k_handle.index],
+                    tSrK[None, None, None, k_handle.index] if not self.wide_qk else None,
                     tStSi,
                     tSrSeedi,
                     tSrBias[None, None, None, k_handle.index] if self.bias_product else None,
@@ -2976,6 +3146,7 @@ class BlackwellTefAttentionForwardV3:
                 ),
                 (tCtQSF, tCtKSF, q_handle.index, k_handle.index),
                 (mma_s_producer, qk_gate, other_done),
+                qk_code_bases,
             )
             previous_k_handle = k_handle
             if cutlass.const_expr(not self.kv_paired):
@@ -2988,7 +3159,7 @@ class BlackwellTefAttentionForwardV3:
                     qk_tiled_mma,
                     (
                         tSrQi,
-                        tSrK[None, None, None, k_handle.index],
+                        tSrK[None, None, None, k_handle.index] if not self.wide_qk else None,
                         tStSi,
                         tSrSeedi,
                         tSrBias[None, None, None, k_handle.index] if self.bias_product else None,
@@ -2996,6 +3167,7 @@ class BlackwellTefAttentionForwardV3:
                     ),
                     (tCtQSF, tCtKSF, q_handle.index, k_handle.index),
                     (mma_s_producer, qk_gate, other_done),
+                    qk_code_bases,
                 )
                 if cutlass.const_expr(not self.shared_s):
                     k_handle.release()
@@ -3030,7 +3202,7 @@ class BlackwellTefAttentionForwardV3:
                     qk_tiled_mma,
                     (
                         tSrQi,
-                        tSrK[None, None, None, k_handle.index],
+                        tSrK[None, None, None, k_handle.index] if not self.wide_qk else None,
                         tStSi,
                         tSrSeedi,
                         tSrBias[None, None, None, k_handle.index] if self.bias_product else None,
@@ -3038,10 +3210,12 @@ class BlackwellTefAttentionForwardV3:
                     ),
                     (tCtQSF, tCtKSF, q_handle.index, k_handle.index),
                     (mma_s_producer, qk_gate, other_done),
+                    qk_code_bases,
                 )
                 if cutlass.const_expr(not self.shared_s):
                     k_handle.release()
-            q_handle.release()
+            if cutlass.const_expr(not self.wide_qk):
+                q_handle.release()
             for _ in cutlass.range(0, more, 1, unroll=1):
                 if cutlass.const_expr(self.kv_paired):
                     v_handle = previous_k_handle
@@ -3085,8 +3259,15 @@ class BlackwellTefAttentionForwardV3:
             if cutlass.const_expr(self.local_pv_carry):
                 epilogue_handle.commit()
             v_handle.release()
+            if cutlass.const_expr(self.wide_qk):
+                # The stage's P tile lives in the smem of its query codes until the last PV product.
+                q_handle.release()
             tile_sched.advance_to_next_work()
             work_tile = tile_sched.get_current_work()
+
+        if cutlass.const_expr(self.wide_qk and stage == 0):
+            # Softmax stage 1 primes this barrier and publishes a final score-drained signal.
+            cute.arch.inline_ptx("barrier.cta.sync 8, 160;")
 
     @cute.jit
     def mma_qk_stage(
@@ -3097,6 +3278,7 @@ class BlackwellTefAttentionForwardV3:
         tensor_args: Tuple,
         scale_args: Tuple,
         pipeline_args: Tuple,
+        qk_code_bases,
     ):
         """The QK product of one key tile of one stage: the bias product, which opens the
         accumulator, then one product per scale-factor chunk as its chunk arrives."""
@@ -3123,7 +3305,10 @@ class BlackwellTefAttentionForwardV3:
                 cute.copy(copy_q, sq[(None, None, None, None, q_index)], dq)
             if cutlass.const_expr(not self.bias_in_values or stage == 0):
                 cute.copy(copy_k, sk[(None, None, None, None, k_index)], dk)
-            qk_gate.wait_and_advance()
+            if cutlass.const_expr(self.wide_qk):
+                cute.arch.inline_ptx(f"barrier.cta.sync {8 + stage}, 160;")
+            else:
+                qk_gate.wait_and_advance()
             if cutlass.const_expr(self.bias_in_values):
                 _tmem_acquire()
             if cutlass.const_expr(not self.bias_in_values):
@@ -3137,19 +3322,33 @@ class BlackwellTefAttentionForwardV3:
             qk_gate.wait_and_advance()
             cute.copy(copy_q, sq[(None, None, None, None, q_index)], dq)
             cute.copy(copy_k, sk[(None, None, None, None, k_index)], dk)
-        for c in cutlass.range_constexpr(self.qk_sf_chunks):
-            if cutlass.const_expr(not self.own_sf):
-                qk_gate.wait_and_advance()
-            kphase = (None, None, c)
-            # Without a bias product the first chunk opens the accumulator.
-            qk_tiled_mma.set(tcgen05.Field.ACCUMULATE, not self.bias_in_values or c != 0)
-            cute.gemm(
-                qk_tiled_mma,
-                tStSi,
-                [tSrQi[kphase], tCtQSF[kphase]],
-                [tSrK[kphase], tCtKSF[kphase]],
-                tStSi,
+        if cutlass.const_expr(self.wide_qk):
+            q_base, k_base = qk_code_bases
+            score_addr = Int32(tStSi.iterator.toint())
+            q_addr = score_addr + (self.tmem_p0_offset if stage == 0 else self.tmem_p1_offset)
+            if cutlass.const_expr(first_k_tile):
+                _stage_queries_in_tmem(q_addr, q_base + q_index * PACKED_K_BYTES)
+            _qk_sw128_ultra(
+                score_addr,
+                q_addr,
+                k_base + k_index * PACKED_KV_SLOT,
+                Int32(tCtQSF.iterator.toint()),
+                Int32(tCtKSF.iterator.toint()),
             )
+        else:
+            for c in cutlass.range_constexpr(self.qk_sf_chunks):
+                if cutlass.const_expr(not self.own_sf):
+                    qk_gate.wait_and_advance()
+                kphase = (None, None, c)
+                # Without a bias product the first chunk opens the accumulator.
+                qk_tiled_mma.set(tcgen05.Field.ACCUMULATE, not self.bias_in_values or c != 0)
+                cute.gemm(
+                    qk_tiled_mma,
+                    tStSi,
+                    [tSrQi[kphase], tCtQSF[kphase]],
+                    [tSrK[kphase], tCtKSF[kphase]],
+                    tStSi,
+                )
         mma_si_producer.commit()
         mma_si_producer.advance()
         return mma_si_producer, qk_gate, other_done
@@ -3176,12 +3375,16 @@ class BlackwellTefAttentionForwardV3:
         if cutlass.const_expr(not self.local_pv_carry):
             oi_handle = mma_corr_producer.acquire_and_advance()
             mma_corr_producer.advance()
-        pi_handle = pi_mma_consumer.wait_and_advance()
+        if cutlass.const_expr(self.wide_qk):
+            cute.arch.inline_ptx("barrier.cta.sync {$r0}, 160;", read_only_args=[raw_args[0][4]])
+            pi_handle = pi_mma_consumer.wait_and_advance(cutlass.Boolean(True))
+        else:
+            pi_handle = pi_mma_consumer.wait_and_advance()
         if cutlass.const_expr(self.bias_in_values):
             _tmem_acquire()
         num_kphases = cute.size(tOrPi, mode=[2])
         if cutlass.const_expr(self.bias_in_values):
-            (o_addr, p_addr, stages_addr, p_tail_barrier), v_index = raw_args
+            (o_addr, p_addr, stages_addr, p_tail_barrier, _), v_index = raw_args
             keys = TILE // num_kphases
             if cutlass.const_expr(self.split_p and (TILE != 128 or num_kphases != 4)):
                 raise ValueError("Split P requires four 32-key PV phases")
@@ -3198,24 +3401,30 @@ class BlackwellTefAttentionForwardV3:
             first = _select_i32(whether_acc, 1, 0)
             if cutlass.const_expr(self.kv_paired and (keys != 32 or num_kphases != 4)):
                 raise ValueError("Packed V requires four 32-key PV phases")
-            for kphase_idx in cutlass.range_constexpr(num_kphases):
-                issue_phase = True
-                if cutlass.const_expr(
-                    terminal_phases is not None and kphase_idx >= self.last_pv_phases
-                ):
-                    issue_phase = kphase_idx < terminal_phases
-                if issue_phase:
-                    if cutlass.const_expr(self.split_p and kphase_idx == 2):
-                        cute.arch.mbarrier_wait(p_tail_barrier, pi_handle.count & Int32(1))
-                        _tmem_acquire()
-                    phase_p = p_addr + kphase_idx * (keys // 4)
-                    phase_acc = first if kphase_idx == 0 else Int32(1)
-                    if cutlass.const_expr(self.kv_paired):
-                        phase_v = v_addr + kphase_idx * keys
-                        _pv_sw128_with_sums(o_addr, phase_p, phase_v, phase_acc, idesc)
-                    else:
-                        phase_v = v_addr + kphase_idx * keys
-                        _pv_with_sums(o_addr, phase_p, phase_v, phase_v + 16, phase_acc, idesc)
+            if cutlass.const_expr(self.wide_qk and not self.split_p and terminal_phases is None):
+                _pv_sw128_four_phases(o_addr, p_addr, v_addr, first, idesc)
+            else:
+                for kphase_idx in cutlass.range_constexpr(num_kphases):
+                    issue_phase = True
+                    if cutlass.const_expr(
+                        terminal_phases is not None and kphase_idx >= self.last_pv_phases
+                    ):
+                        issue_phase = kphase_idx < terminal_phases
+                    if issue_phase:
+                        if cutlass.const_expr(self.split_p and kphase_idx == 2):
+                            cute.arch.mbarrier_wait(p_tail_barrier, pi_handle.count & Int32(1))
+                            _tmem_acquire()
+                        phase_p = p_addr + kphase_idx * (keys if self.wide_qk else keys // 4)
+                        phase_acc = first if kphase_idx == 0 else Int32(1)
+                        if cutlass.const_expr(self.wide_qk):
+                            phase_v = v_addr + kphase_idx * keys
+                            _pv_smem_sw128_with_sums(o_addr, phase_p, phase_v, phase_acc, idesc)
+                        elif cutlass.const_expr(self.kv_paired):
+                            phase_v = v_addr + kphase_idx * keys
+                            _pv_sw128_with_sums(o_addr, phase_p, phase_v, phase_acc, idesc)
+                        else:
+                            phase_v = v_addr + kphase_idx * keys
+                            _pv_with_sums(o_addr, phase_p, phase_v, phase_v + 16, phase_acc, idesc)
         elif cutlass.const_expr(self.shared_s):
             (o_addr, p_addr, stages_addr, ones_addr), v_index = raw_args
             keys = TILE // num_kphases
@@ -3366,6 +3575,17 @@ class BlackwellTefAttentionForwardV3:
         return mma_corr_producer, pi_mma_consumer, o_ready_consumer
 
     @cute.jit
+    def signal_score_read(self, stage, producer):
+        """The softmax warps of `stage` have their scores in registers."""
+        if cutlass.const_expr(self.wide_qk):
+            # Four softmax warps release their scores to the next product warp.
+            cute.arch.inline_ptx(
+                "barrier.cta.arrive {$r0}, 160;", read_only_args=[Int32(9 - stage)]
+            )
+        else:
+            producer.commit()
+
+    @cute.jit
     def softmax_step(
         self,
         stage: int,
@@ -3411,6 +3631,7 @@ class BlackwellTefAttentionForwardV3:
             sPSF_words,
             rP_kept,
             p_tail_barrier,
+            p_smem,
         ) = tensor_args
         n = self.exact_keys
         neg_inf = -Float32.inf
@@ -3419,6 +3640,7 @@ class BlackwellTefAttentionForwardV3:
         if cutlass.const_expr(self.bias_in_values):
             _tmem_acquire()
         rS = cute.make_rmem_tensor(s_shape, self.acc_dtype)
+        reduced_score_max = Float32(0.0)
         # From the second key tile on, the other stage's product warp is let go as soon as
         # the 32 columns its scale factors go to are in registers. This stage's next product
         # still follows the full load: it comes after the PV product of the P stored below.
@@ -3429,7 +3651,7 @@ class BlackwellTefAttentionForwardV3:
             cute.copy(load_tail, tLoadTail, rTail)
             cute.arch.fence_view_async_tmem_load()
             # The columns the other stage's scale factors go to are in registers.
-            qk_sf_inplace_producer.commit()
+            self.signal_score_read(stage, qk_sf_inplace_producer)
             qk_sf_inplace_producer.advance()
             rHead = cute.make_rmem_tensor(head_shape, self.acc_dtype)
             cute.copy(load_head, tLoadHead, rHead)
@@ -3442,12 +3664,21 @@ class BlackwellTefAttentionForwardV3:
             half_load, lo_score, hi_score, half_shape = lite_args
             rLo = cute.make_rmem_tensor(half_shape, self.acc_dtype)
             rHi = cute.make_rmem_tensor(half_shape, self.acc_dtype)
-            cute.copy(half_load, lo_score, rLo)
-            cute.copy(half_load, hi_score, rHi)
+            if cutlass.const_expr(self.wide_qk):
+                reduction_layout = cute.make_layout((1, half_shape[1], half_shape[2]))
+                lo_max = cute.make_rmem_tensor(reduction_layout, self.acc_dtype)
+                hi_max = cute.make_rmem_tensor(reduction_layout, self.acc_dtype)
+                cute.copy(half_load, lo_score, (rLo, lo_max))
+                cute.copy(half_load, hi_score, (rHi, hi_max))
+            else:
+                cute.copy(half_load, lo_score, rLo)
+                cute.copy(half_load, hi_score, rHi)
             cute.arch.fence_view_async_tmem_load()
             _tmem_release()
-            qk_sf_inplace_producer.commit()
+            self.signal_score_read(stage, qk_sf_inplace_producer)
             qk_sf_inplace_producer.advance()
+            if cutlass.const_expr(self.wide_qk):
+                reduced_score_max = cute.arch.fmax(lo_max[0], hi_max[0])
             for index in cutlass.range_constexpr(64):
                 rS[index] = rLo[index]
                 rS[64 + index] = rHi[index]
@@ -3458,7 +3689,7 @@ class BlackwellTefAttentionForwardV3:
                 _tmem_release()
             # S is in registers: its columns may now take the other stage's scale factors and
             # the P of this or of the other stage.
-            qk_sf_inplace_producer.commit()
+            self.signal_score_read(stage, qk_sf_inplace_producer)
             qk_sf_inplace_producer.advance()
         if cutlass.const_expr(self.bias_in_values and prepared_step not in (0, 1)):
             if (cutlass.const_expr(prepared_step == 2) or is_last_iter) and last_valid_keys < TILE:
@@ -3589,7 +3820,9 @@ class BlackwellTefAttentionForwardV3:
         # maximum is the larger of the other scores and the exact one.
         block_max = []
         tile_max = lite_max * q_mult if raw else lite_max
-        if cutlass.const_expr(self.local_pv_carry):
+        if cutlass.const_expr(self.wide_qk and prepared_step == 1):
+            tile_max = reduced_score_max
+        elif cutlass.const_expr(self.local_pv_carry):
             tile_max = _tile_max_f32x3([rS[index] for index in range(TILE)])
         elif cutlass.const_expr(not self.lite):
             for blk in cutlass.range_constexpr(TILE // SF_VEC):
@@ -3833,7 +4066,10 @@ class BlackwellTefAttentionForwardV3:
             pi_handle = pi_mma_producer.acquire_and_advance()
             if cutlass.const_expr(self.bias_in_values):
                 _tmem_acquire()
-            cute.copy(tiled_tmem_store, rP, tTMEM_STOREtP)
+            if cutlass.const_expr(self.wide_qk):
+                _store_probabilities_smem(p_smem, lane, rP_i32)
+            else:
+                cute.copy(tiled_tmem_store, rP, tTMEM_STOREtP)
             if cutlass.const_expr(self.local_pv_carry and prepared_step != 0):
                 if (cutlass.const_expr(prepared_step == 1) or kv_tile != 0) and any_row_advanced:
                     if cutlass.const_expr(self.full_range_probability):
@@ -3859,9 +4095,14 @@ class BlackwellTefAttentionForwardV3:
             cute.arch.fence_view_async_tmem_store()
             if cutlass.const_expr(self.bias_in_values):
                 _tmem_release()
-            if cutlass.const_expr(not self.pv_fp8):
+            if cutlass.const_expr(self.wide_qk or not self.pv_fp8):
                 cute.arch.fence_view_async_shared()
-            pi_handle.commit()
+            if cutlass.const_expr(self.wide_qk):
+                cute.arch.inline_ptx(
+                    "barrier.cta.arrive {$r0}, 160;", read_only_args=[Int32(10 + stage)]
+                )
+            else:
+                pi_handle.commit()
         if cutlass.const_expr(self.lite):
             # The tile of original key rows goes back once P, which depends on every load
             # of the exact dot, is stored.
@@ -4156,12 +4397,14 @@ class BlackwellTefAttentionForwardV3:
             tOtO0,
             q_sf_tensor,
             ksf_bounds,
+            q_codes_smem,
         ) = tensor_args
         mma_si_consumer, si_corr_producer, pi_mma_producer, load_kb_consumer = pipeline_args
         inplace_producer, inplace_consumer = inplace_args
         seqlen_q, seqlen_k, all_kv_tiles, scale, orig_full_ptr, orig_empty_ptr = value_args
         tile_sched, work_tile = sched_args
         global_last_keys = seqlen_k - (all_kv_tiles - 1) * TILE
+        p_smem = q_codes_smem + stage * PACKED_K_BYTES
 
         tidx, _, _ = cute.arch.thread_idx()
         thread_idx = tidx % (self.threads_per_warp * len(self.softmax0_warp_ids))
@@ -4235,7 +4478,16 @@ class BlackwellTefAttentionForwardV3:
             lo_score = cute.make_tensor(tStSi.iterator, half_score_layout)
             hi_score = cute.make_tensor(tStSi.iterator + 64, half_score_layout)
             half_coord = cute.make_tensor(tScS.iterator, cute.composition(tScS.layout, half_layout))
-            half_load = tcgen05.make_tmem_copy(full_score_atom, lo_score)
+            half_atom = full_score_atom
+            if cutlass.const_expr(self.wide_qk):
+                # The load also returns the maximum of the 64 scores of each row.
+                half_atom = cute.make_copy_atom(
+                    tcgen05.copy.LdRed32x32bOp(
+                        tcgen05.copy.Repetition(64), redOp=tcgen05.TmemLoadRedOp.MAX
+                    ),
+                    self.acc_dtype,
+                )
+            half_load = tcgen05.make_tmem_copy(half_atom, lo_score)
             half_thread = half_load.get_slice(thread_idx)
             split_load = (
                 half_load,
@@ -4280,7 +4532,7 @@ class BlackwellTefAttentionForwardV3:
         # signal each warpgroup waits for at the start of a work tile, which afterwards
         # comes from the end of the other warpgroup's previous work tile.
         if stage == 1:
-            qk_sf_inplace_producer.commit()
+            self.signal_score_read(stage, qk_sf_inplace_producer)
             if cutlass.const_expr(self.inplace_p):
                 inplace_producer.commit()
         rP_kept = None
@@ -4353,6 +4605,7 @@ class BlackwellTefAttentionForwardV3:
                 sPSF_words,
                 rP_kept,
                 p_tail_barrier,
+                p_smem,
             )
             stats_args = (Float32(0.0), -Float32.inf, Float32(0.0), -Float32.inf)
             reference_scale = Float32(0.125)
@@ -5135,6 +5388,7 @@ def _pack_kv_tma_kernel(
     heads_k: Int32,
     num_tiles: Int32,
     query_pack,
+    wide_qk: cutlass.Constexpr,
 ):
     tile, head, batch = cute.arch.block_idx()
     cute.arch.inline_ptx("griddepcontrol.launch_dependents;")
@@ -5158,6 +5412,7 @@ def _pack_kv_tma_kernel(
             tile,
             head,
             batch,
+            wide_qk,
         )
 
 
@@ -5170,7 +5425,7 @@ class _TmaPackStorage:
 
 
 @cute.jit
-def _fix_gathered_k(copy16, data, scales, row, vector):
+def _fix_gathered_k(copy16, data, scales, row, vector, wide_qk):
     group = vector >> 1
     offset = group * 512 + (row & 31) * 16 + (row >> 5) * 4 + (vector & 1) * 2
     scale_pair = cute.make_tensor(
@@ -5180,8 +5435,11 @@ def _fix_gathered_k(copy16, data, scales, row, vector):
     raw = cutlass.Uint32(scale_pair[0])
     negative = raw & ~_nan_lanes(raw) & cutlass.Uint32(0x8080)
     if negative != 0:
-        swizzled = ((vector & 1) ^ ((row >> 2) & 1)) * 16
-        target = _words16(data, group * TILE * 32 + row * 32 + swizzled)
+        if cutlass.const_expr(wide_qk):
+            target = _words16(data, row * TILE + (vector ^ (row & 7)) * 16)
+        else:
+            swizzled = ((vector & 1) ^ ((row >> 2) & 1)) * 16
+            target = _words16(data, group * TILE * 32 + row * 32 + swizzled)
         words = cute.make_rmem_tensor(4, cutlass.Uint32)
         cute.copy(copy16, target, words)
         low = ((negative >> 7) & cutlass.Uint32(1)) * cutlass.Uint32(0x88888888)
@@ -5224,6 +5482,7 @@ def _pack_gathered_kv(
     tile,
     head,
     batch,
+    wide_qk,
 ):
     thread, _, _ = cute.arch.thread_idx()
     rank = Int64(batch) * heads_k + head
@@ -5287,7 +5546,7 @@ def _pack_gathered_kv(
     first_row = thread >> 3
     for wave in cutlass.range_constexpr(TILE * 8 // PACK_THREADS):
         row = first_row + wave * (PACK_THREADS // 8)
-        _fix_gathered_k(copy16, data, scale_dest, row, vector)
+        _fix_gathered_k(copy16, data, scale_dest, row, vector, wide_qk)
         _fix_gathered_v(copy16, value_dest, row, vector)
     if thread < (PACK_V_ROWS - TILE) * 8:
         _fix_gathered_v(copy16, value_dest, first_row + TILE, vector)
@@ -5343,6 +5602,7 @@ def launch_pack_kv(
     heads_k: Int32,
     stream: cuda.CUstream,
     query_pack=None,
+    wide_qk: cutlass.Constexpr = False,
 ):
     """Repack the K and V operands of the eight-product inputs for the attention kernel.
 
@@ -5350,8 +5610,9 @@ def launch_pack_kv(
     (b, h_k, tiles * 2048) and v4 (b, h_k, 144, tiles * 128), tiles = ceil(s_k / 128). Per
     (b, h_k, tile) the slot at ((b * h_k + h_k index) * tiles + tile) * PACKED_KV_SLOT of
     `packed` holds the key codes (the sign of each scale folded into its codes), the
-    magnitudes of the key scales, and the first 136 value rows. Keys use 32-byte
-    swizzled panels and values use 128-byte swizzled rows. NaN codes and keys
+    magnitudes of the key scales, and the first 136 value rows. Values use 128-byte swizzled
+    rows; keys use 32-byte swizzled panels, or 128-byte swizzled rows with `wide_qk` (the layout
+    the attention kernel built with wide_qk reads). NaN codes and keys
     past s_k are zero. Each tile writes one `bound` word containing its largest
     scale byte and inverted index, for attention to reduce by KV head.
     `packed` must not alias the sources.
@@ -5374,7 +5635,12 @@ def launch_pack_kv(
     k_shape = k_mma.partition_shape_B((TILE, 2 * TILE))
     k_layout = cute.select(
         tcgen05.tile_to_mma_shape(
-            tcgen05.make_smem_layout_atom(tcgen05.SmemLayoutAtomKind.K_SW32, fp4),
+            tcgen05.make_smem_layout_atom(
+                tcgen05.SmemLayoutAtomKind.K_SW128
+                if wide_qk
+                else tcgen05.SmemLayoutAtomKind.K_SW32,
+                fp4,
+            ),
             cute.append(k_shape, 1),
             order=(1, 2, 3),
         ),
@@ -5434,6 +5700,7 @@ def launch_pack_kv(
         heads_k,
         num_tiles,
         query_pack,
+        wide_qk,
     ).launch(grid=[num_tiles + q_tiles, heads_k, batch], block=[PACK_THREADS, 1, 1], stream=stream)
 
 

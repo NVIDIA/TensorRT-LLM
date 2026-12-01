@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import math
+import os
 from contextlib import nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -87,6 +88,17 @@ def _cosmos3_cute_dsl_backend(quant_attention_config: Optional[Any]) -> str:
             "attention backend VANILLA."
         )
     return "CUTEDSL"
+
+
+COSMOS3_ATTENTION_ENV = "TRTLLM_COSMOS3_ATTENTION"
+
+
+def _plpa_attention_requested() -> bool:
+    """Whether the environment opts the generation attention into the PLPA Attention kernels."""
+    value = os.environ.get(COSMOS3_ATTENTION_ENV, "").strip().upper()
+    if value not in ("", "PLPA"):
+        raise ValueError(f"{COSMOS3_ATTENTION_ENV} must be unset or PLPA, got {value!r}.")
+    return value == "PLPA"
 
 
 def _resolve_cosmos3_cross_attention_backend(
@@ -874,9 +886,41 @@ class Cosmos3CrossAttention(Attention):
             getattr(self.attn, "inner_backend", None), TrtllmAttention
         )
 
+        self._plpa_attention = _plpa_attention_requested()
+        if self._plpa_attention:
+            if self._sequence_parallel or static_fp8 or head_dim != 128:
+                raise ValueError(
+                    f"{COSMOS3_ATTENTION_ENV}=PLPA needs unsharded BF16 attention with head "
+                    f"dimension 128 (sequence parallel: {self._sequence_parallel}, static FP8: "
+                    f"{static_fp8}, head dimension: {head_dim})."
+                )
+
     def apply_qk_norm(self, q: torch.Tensor, k: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """Per-head RMSNorm on 4D tensors [B, S, H, D]."""
         return self.norm_q(q), self.norm_k(k)
+
+    def _full_attention(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        timestep: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """Unsharded full attention of [B, S_q, H, D] queries over [B, S_k, H_kv, D] keys and
+        values; returns [B, S_q, H * D]."""
+        if not self._plpa_attention:
+            return self._attn_impl(
+                q, k, v, attention_mask=PredefinedAttentionMask.FULL, timestep=timestep
+            )
+        from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl.fmha_plpa import (
+            cute_dsl_fmha_plpa_fwd,
+            plpa_prepare,
+        )
+
+        out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
+        inputs = plpa_prepare(q, k, v, bias_in_values=True, v3=True)
+        cute_dsl_fmha_plpa_fwd(inputs, out, exact_keys=0, v2=True, v3=True)
+        return out.flatten(2)
 
     def _forward_with_text_prefixes(
         self,
@@ -901,12 +945,11 @@ class Cosmos3CrossAttention(Attention):
 
         if all(length == text_lens[0] for length in text_lens):
             text_len = text_lens[0]
-            return self._attn_impl(
+            return self._full_attention(
                 q,
                 torch.cat([k_und[:, :text_len], k], dim=1),
                 torch.cat([v_und[:, :text_len], v], dim=1),
-                attention_mask=PredefinedAttentionMask.FULL,
-                timestep=timestep,
+                timestep,
             )
 
         outputs = []
@@ -919,7 +962,7 @@ class Cosmos3CrossAttention(Attention):
                 else timestep
             )
             outputs.append(
-                self._attn_impl(
+                self._full_attention(
                     q[batch_idx : batch_idx + 1],
                     torch.cat(
                         [
@@ -935,8 +978,7 @@ class Cosmos3CrossAttention(Attention):
                         ],
                         dim=1,
                     ),
-                    attention_mask=PredefinedAttentionMask.FULL,
-                    timestep=timestep_batch,
+                    timestep_batch,
                 )
             )
         return torch.cat(outputs, dim=0)
@@ -1010,13 +1052,7 @@ class Cosmos3CrossAttention(Attention):
             k_all = torch.cat([k_und, k], dim=1).contiguous()
             v_all = torch.cat([v_und, v], dim=1).contiguous()
 
-            out = self._attn_impl(
-                q,
-                k_all,
-                v_all,
-                attention_mask=PredefinedAttentionMask.FULL,
-                timestep=timestep,
-            )
+            out = self._full_attention(q, k_all, v_all, timestep)
 
         return self.to_out[0](out)
 

@@ -14,9 +14,9 @@
 # limitations under the License.
 """NVFP4 attention with exact keys: producer and launcher of the CuTe DSL kernel.
 
-`tef_quantize` turns BF16 (B, S, H, D) queries, keys and values into NVFP4 operands plus
-the per-row and per-key terms of the kernel's score. `tef_pack` lays them out the way the
-kernel reads them. `cute_dsl_fmha_tef_fwd` compiles the kernel once per configuration and
+`plpa_quantize` turns BF16 (B, S, H, D) queries, keys and values into NVFP4 operands plus
+the per-row and per-key terms of the kernel's score. `plpa_pack` lays them out the way the
+kernel reads them. `cute_dsl_fmha_plpa_fwd` compiles the kernel once per configuration and
 launches it.
 
 In the paired variant every operand is two NVFP4 blocks side by side along the contracted
@@ -46,26 +46,28 @@ if _cute_dsl_import_error is None:
     from cutlass.cute import typing as cute_typing
     from cutlass.cute.runtime import from_dlpack
 
-    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.attention import fmha_tef_prepare
-    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.attention.fmha_tef import (
-        BlackwellTefAttentionForward,
+    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.attention import (
+        fmha_plpa_prepare,
     )
-    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.attention.fmha_tef_v2 import (
-        BlackwellTefAttentionForwardV2,
+    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.attention.fmha_plpa import (
+        BlackwellPlpaAttentionForward,
     )
-    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.attention.fmha_tef_v3 import (
+    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.attention.fmha_plpa_v2 import (
+        BlackwellPlpaAttentionForwardV2,
+    )
+    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.attention.fmha_plpa_v3 import (
         PACKED_KV_SLOT,
         PACKED_QUERY_ROWS_PER_HEAD,
         PARTIAL_ROW_PITCH,
-        BlackwellTefAttentionForwardV3,
+        BlackwellPlpaAttentionForwardV3,
         launch_merge_tail,
         launch_pack_kv,
         launch_pack_query_tail,
         tail_config,
     )
 
-    if fmha_tef_prepare.PACKED_KV_SLOT != PACKED_KV_SLOT:
-        raise ImportError("The TEF preparation and attention kernels disagree on the K/V slot.")
+    if fmha_plpa_prepare.PACKED_KV_SLOT != PACKED_KV_SLOT:
+        raise ImportError("The PLPA preparation and attention kernels disagree on the K/V slot.")
 
 TILE = 128
 HEAD_DIM = 128
@@ -121,8 +123,12 @@ QUERY_SCALE_FITS = (0.9375, 1.0625)
 # ceil(S_q / QUERY_SAMPLES)-th query.
 QUERY_SAMPLES = 512
 # Tiles of 128 query rows per CTA from which the queries are packed with the rotation on the
-# tensor cores (TefPrepareQueriesMMA).
+# tensor cores (PlpaPrepareQueriesMMA).
 QUERY_PACK_MIN_TILES = 16
+# Third version on sm_103: query heads x queries x keys (per batch element) from which the
+# kernel with the 96-channel score product is the faster one (measured on B300).
+WIDE_QK_ARCH = "sm_103a"
+WIDE_QK_MIN_WORK = 1.5e9
 # Key bias in the values: rows behind the value channels of a key tile; the first two hold the
 # two E4M3 digits of V8_SCALE times the key's weight factor, the others are zero.
 SUM_ROWS = 16
@@ -213,7 +219,7 @@ def nvfp4_pack_pair_right(
     return torch.cat((code0, code1), -1), torch.cat((sf0, sf1), -1)
 
 
-def tef_pair_basis(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+def plpa_pair_basis(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
     """Per KV head, the transforms of the channel pairs of balanced operands, from (S, H, D)
     BF16 queries and keys of one batch element: FP32 (H_k, 4, D). Rows 0 and 1 give the query
     transform x'[c] = x[c] * row0[c] + x[c ^ 1] * row1[c], rows 2 and 3 the key transform."""
@@ -279,7 +285,7 @@ def _hadamard(x: torch.Tensor) -> torch.Tensor:
 
 
 @dataclass(frozen=True)
-class TefQuantized:
+class PlpaQuantized:
     """Logical (one value per element) operands of the kernel.
 
     q, k:      (B, S, H, D) BF16 originals; H_q = H_k * h_r, query head h reads KV head h // h_r
@@ -327,7 +333,7 @@ class TefQuantized:
 
 
 @dataclass(frozen=True)
-class TefInputs:
+class PlpaInputs:
     """Kernel operands in their physical layout (S_kp = S_k rounded up to 128; W = D, or
     2 D with `pair`).
 
@@ -342,7 +348,7 @@ class TefInputs:
         product over the last axis is SF_UNIT**2 / q_mult times k_bias (PADDED_KEY_BIAS for
         keys >= S_k): the bias as a product the tensor core adds to the scores
     k, v_unit: (B, S_k, H_k, ORIG_PITCH) BF16, columns >= D unused
-    Everything else as in `TefQuantized`.
+    Everything else as in `PlpaQuantized`.
 
     With `pv_fp8`, v4 is (B, S_k, H_k, D) E4M3 bytes and v_sf is a one-byte placeholder.
 
@@ -353,11 +359,13 @@ class TefInputs:
     value channels over the keys, then the two digits of the keys' weight factors and zero
     rows; keys >= S_k are zero. The scores take no bias.
 
-    packed_kv and kv_bound (from `tef_pack_v3` or `tef_prepare(..., v3=True)`, inputs of the
+    packed_kv and kv_bound (from `plpa_pack_v3` or `plpa_prepare(..., v3=True)`, inputs of the
     third version of the kernel): per (batch, KV head, 128-key tile) a slot of PACKED_KV_SLOT
     bytes with that tile's K codes, K scales and value rows, and the key bound word of the slot
-    (int32). The third version reads K and V from them only: `tef_prepare(..., v3=True)` leaves
-    one-byte placeholders in k4, k_sf and v4.
+    (int32). The third version reads K and V from them only: `plpa_prepare(..., v3=True)` leaves
+    one-byte placeholders in k4, k_sf and v4. `wide_qk` says the K codes of the slots are
+    128-byte swizzled rows, which the third version built with wide_qk reads, instead of
+    32-byte swizzled panels.
     """
 
     q: torch.Tensor
@@ -385,9 +393,10 @@ class TefInputs:
     packed_q4: torch.Tensor | None = None
     packed_qsf: torch.Tensor | None = None
     balanced: bool = False
+    wide_qk: bool = False
 
 
-def tef_quantize(
+def plpa_quantize(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -396,7 +405,7 @@ def tef_quantize(
     unit_scores: bool = False,
     bias_in_values: bool = False,
     balanced: bool = False,
-) -> TefQuantized:
+) -> PlpaQuantized:
     """Quantize (B, S, H, D) queries, keys and values for the kernel.
 
     Queries and keys are centered (per query head over rows, per KV head over keys), rotated
@@ -422,7 +431,7 @@ def tef_quantize(
     the key's weight in the denominator. The keys choose their scales among KEY_SCALE_FITS.
 
     With `balanced` (on top of `bias_in_values`) the channel pairs of Q and K are transformed
-    first (`tef_pair_basis`), the rotated channels are packed in BALANCE_ORDER, the query
+    first (`plpa_pair_basis`), the rotated channels are packed in BALANCE_ORDER, the query
     blocks choose their scales among QUERY_SCALE_FITS, and the query center and the largest
     query row come from every ceil(S_q / QUERY_SAMPLES)-th query.
     """
@@ -445,7 +454,7 @@ def tef_quantize(
     qf, kf, vf = q.float(), k.float(), v.float()
     sampled = slice(None)
     if balanced:
-        basis = torch.stack([tef_pair_basis(q[b], k[b]) for b in range(batch)])
+        basis = torch.stack([plpa_pair_basis(q[b], k[b]) for b in range(batch)])
         qf = _pair_transform(qf, basis[:, :, :2].repeat_interleave(group, 1)[:, None])
         kf = _pair_transform(kf, basis[:, :, 2:][:, None])
         sampled = slice(None, None, -(-q.shape[1] // QUERY_SAMPLES))
@@ -534,7 +543,7 @@ def tef_quantize(
     if steps is not None:
         row_mult = (steps * gain).round().clamp_min(1.0)
         q_mult = row_mult * (SF_UNIT**2 / (SCORE_STEPS * math.log2(math.e)))
-    return TefQuantized(
+    return PlpaQuantized(
         q=q,
         k=k,
         v_unit=v_units.bfloat16(),
@@ -593,7 +602,7 @@ def _block_scales(sf: torch.Tensor) -> torch.Tensor:
     return sf.permute(order).contiguous().to(torch.float8_e4m3fn).view(torch.uint8)
 
 
-def tef_pack(quantized: TefQuantized) -> TefInputs:
+def plpa_pack(quantized: PlpaQuantized) -> PlpaInputs:
     """Lay the quantized operands out for the kernel."""
     num_keys = quantized.k.shape[1]
     key_pad = -num_keys % TILE
@@ -619,7 +628,7 @@ def tef_pack(quantized: TefQuantized) -> TefInputs:
     q_seed = _high_low_slots(SF_UNIT * SF_UNIT / q_mult, (0, 0, 1, 1))
     if quantized.unit_scores:
         q_mult = (q_mult * (SCORE_STEPS * math.log2(math.e) / SF_UNIT**2)).round()
-    return TefInputs(
+    return PlpaInputs(
         q=quantized.q.contiguous(),
         k=F.pad(quantized.k, (0, ORIG_PITCH - HEAD_DIM)),
         v_unit=F.pad(quantized.v_unit, (0, ORIG_PITCH - HEAD_DIM)),
@@ -644,7 +653,7 @@ def tef_pack(quantized: TefQuantized) -> TefInputs:
     )
 
 
-def tef_produce(
+def plpa_produce(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -653,13 +662,13 @@ def tef_produce(
     unit_scores: bool = False,
     bias_in_values: bool = False,
     balanced: bool = False,
-) -> TefInputs:
+) -> PlpaInputs:
     """Everything the kernel reads for (B, S, H, D) BF16 queries, keys and values.
 
     The second version of the kernel takes inputs produced with `unit_scores`, the first
     version inputs produced without. `bias_in_values` (second version only) folds the bias of
     the keys into the values, which saves the kernel one tensor-core product per key tile."""
-    return tef_pack(tef_quantize(q, k, v, pair, pv_fp8, unit_scores, bias_in_values, balanced))
+    return plpa_pack(plpa_quantize(q, k, v, pair, pv_fp8, unit_scores, bias_in_values, balanced))
 
 
 class _CacheKey(NamedTuple):
@@ -679,6 +688,7 @@ class _CacheKey(NamedTuple):
     # SMs), and whether the query tail is packed.
     problem: tuple | None = None
     packed_tail: bool = False
+    wide_qk: bool = False
 
 
 _COMPILE_CACHE: dict = {}
@@ -719,9 +729,12 @@ def _sf_table(device: torch.device) -> torch.Tensor:
     return table
 
 
-def clear_cute_dsl_fmha_tef_cache() -> None:
+def clear_cute_dsl_fmha_plpa_cache() -> None:
     """Drop all compiled kernels (for tests / teardown)."""
     _COMPILE_CACHE.clear()
+
+
+_MAX_VIEW_ELEMENTS = 2**31 - 16
 
 
 def _cute_view(tensor: torch.Tensor, element_type: Any = None):
@@ -733,6 +746,9 @@ def _cute_view(tensor: torch.Tensor, element_type: Any = None):
     flat = tensor.view(-1)
     if element_type is not None:
         flat = flat.view(torch.int8)
+    # The kernels address the tensor from its base with 64-bit offsets and never read the length,
+    # which the DSL keeps in 32 bits.
+    flat = flat[: min(flat.numel(), _MAX_VIEW_ELEMENTS)]
     view = from_dlpack(flat, assumed_align=16).mark_layout_dynamic(leading_dim=0)
     if element_type is not None:
         view.element_type = element_type
@@ -740,8 +756,8 @@ def _cute_view(tensor: torch.Tensor, element_type: Any = None):
 
 
 @torch.compiler.disable
-def cute_dsl_fmha_tef_fwd(
-    inputs: TefInputs,
+def cute_dsl_fmha_plpa_fwd(
+    inputs: PlpaInputs,
     o: torch.Tensor,
     *,
     exact_keys: int,
@@ -755,13 +771,13 @@ def cute_dsl_fmha_tef_fwd(
 
     `exact_keys` keys per query row per 128-key tile (the largest approximate scores) are
     recomputed in FP32 from the original rows; it must be 0 for paired inputs
-    (`tef_produce(..., pair=True)`). With `tc_bias` the tensor core adds the bias to the
+    (`plpa_produce(..., pair=True)`). With `tc_bias` the tensor core adds the bias to the
     scores instead of the softmax threads; by default it does whenever there are no exact
     keys or with `exact_score_only`. With `exact_score_only` (one exact key, FP8 P and V)
     the exact key keeps its exact score but its value row goes through the PV product. With
     `v2` the second version of the kernel runs: paired inputs with FP8 P and V produced with
     `unit_scores`. With `v3` (on top of `v2`) the third version runs: the same computation for
-    balanced inputs with the key bias in the values that went through `tef_pack_v3`. `o` must not alias
+    balanced inputs with the key bias in the values that went through `plpa_pack_v3`. `o` must not alias
     any input.
     """
     _check_cute_runtime_available()
@@ -786,7 +802,7 @@ def cute_dsl_fmha_tef_fwd(
         v2 and inputs.bias_in_values and inputs.balanced and inputs.packed_kv is not None
     ):
         raise ValueError(
-            "The third version takes inputs from `tef_pack_v3` or `tef_prepare(..., v3=True)` only."
+            "The third version takes inputs from `plpa_pack_v3` or `plpa_prepare(..., v3=True)` only."
         )
     if v3:
         tiles = -(-num_keys // TILE)
@@ -942,12 +958,13 @@ def cute_dsl_fmha_tef_fwd(
         _get_gpu_arch(o.device),
         (batch, num_queries, num_keys, heads_q, heads_k, sms) if v3 else None,
         packed_tail,
+        inputs.wide_qk,
     )
     compiled = _COMPILE_CACHE.get(key)
     if compiled is None:
-        logger.info(f"Compiling CuTe DSL TEF attention kernel for {key} ...")
+        logger.info(f"Compiling CuTe DSL PLPA attention kernel for {key} ...")
         if v3:
-            kernel = BlackwellTefAttentionForwardV3(
+            kernel = BlackwellPlpaAttentionForwardV3(
                 exact_keys,
                 is_persistent,
                 inputs.pair,
@@ -958,10 +975,11 @@ def cute_dsl_fmha_tef_fwd(
                 kv_multicast=kv_multicast,
                 tail_config=tail,
                 pack_query_tail=packed_tail,
+                wide_qk=inputs.wide_qk,
                 problem_size=(batch, num_queries, num_keys, heads_q, heads_k),
             )
         elif v2:
-            kernel = BlackwellTefAttentionForwardV2(
+            kernel = BlackwellPlpaAttentionForwardV2(
                 exact_keys,
                 is_persistent,
                 inputs.pair,
@@ -971,7 +989,7 @@ def cute_dsl_fmha_tef_fwd(
                 bias_in_values=inputs.bias_in_values,
             )
         else:
-            kernel = BlackwellTefAttentionForward(
+            kernel = BlackwellPlpaAttentionForward(
                 exact_keys, is_persistent, inputs.pair, inputs.pv_fp8, tc_bias, exact_score_only
             )
         compiled = (
@@ -989,8 +1007,16 @@ _PREPARE_CACHE: dict = {}
 _PACK_CACHE: dict = {}
 
 
+def _wide_qk(device: torch.device, heads_q: int, num_queries: int, num_keys: int) -> bool:
+    """Whether the third version runs with the 96-channel score product for this problem."""
+    return (
+        _get_gpu_arch(device) == WIDE_QK_ARCH
+        and heads_q * num_queries * num_keys >= WIDE_QK_MIN_WORK
+    )
+
+
 @torch.compiler.disable
-def tef_pack_v3(inputs: TefInputs) -> TefInputs:
+def plpa_pack_v3(inputs: PlpaInputs) -> PlpaInputs:
     """`inputs` (balanced operands with the key bias in the values) plus the repacked K and V
     the third version of the kernel reads (`packed_kv`, `kv_bound`); the other fields are
     shared by reference."""
@@ -1002,10 +1028,16 @@ def tef_pack_v3(inputs: TefInputs) -> TefInputs:
     batch, num_keys, heads_k, _ = inputs.k4.shape
     stream = torch.cuda.current_stream(inputs.k4.device)
     packed_kv, kv_bound = _packed_kv_buffers(batch, num_keys, heads_k, inputs.k4.device)
-    _launch_pack_kv(inputs, packed_kv, kv_bound, stream)
+    wide_qk = _wide_qk(inputs.k4.device, inputs.q4.shape[2], inputs.q4.shape[1], num_keys)
+    _launch_pack_kv(inputs, packed_kv, kv_bound, stream, wide_qk)
     packed_q4, packed_qsf = _pack_query_tail(inputs.q4, inputs.q_sf, heads_k, stream)
     return replace(
-        inputs, packed_kv=packed_kv, kv_bound=kv_bound, packed_q4=packed_q4, packed_qsf=packed_qsf
+        inputs,
+        packed_kv=packed_kv,
+        kv_bound=kv_bound,
+        packed_q4=packed_q4,
+        packed_qsf=packed_qsf,
+        wide_qk=wide_qk,
     )
 
 
@@ -1022,7 +1054,11 @@ def _packed_kv_buffers(
 
 
 def _launch_pack_kv(
-    inputs: TefInputs, packed_kv: torch.Tensor, kv_bound: torch.Tensor, stream: torch.cuda.Stream
+    inputs: PlpaInputs,
+    packed_kv: torch.Tensor,
+    kv_bound: torch.Tensor,
+    stream: torch.cuda.Stream,
+    wide_qk: bool,
 ) -> None:
     batch, num_keys, heads_k, _ = inputs.k4.shape
     device = inputs.k4.device
@@ -1037,10 +1073,10 @@ def _launch_pack_kv(
         cute_typing.Int32(heads_k),
         cuda_driver.CUstream(stream.cuda_stream),
     )
-    key = _get_gpu_arch(device)
+    key = (_get_gpu_arch(device), wide_qk)
     compiled = _PACK_CACHE.get(key)
     if compiled is None:
-        compiled = cute.compile(launch_pack_kv, *args)
+        compiled = cute.compile(launch_pack_kv, *args, None, wide_qk)
         _PACK_CACHE[key] = compiled
     compiled(*args)
 
@@ -1110,25 +1146,25 @@ def _side_stream(device: torch.device) -> torch.cuda.Stream:
 
 
 @torch.compiler.disable
-def tef_prepare(
+def plpa_prepare(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
     bias_in_values: bool = False,
     v3: bool = False,
     balanced: bool = False,
-) -> TefInputs:
+) -> PlpaInputs:
     """Operands of the second version of the kernel (paired, FP8 P and V, unit scores) from
     (B, S, H, D) BF16 queries, keys and values, produced by GPU kernels.
 
     The result holds the same operands as
-    `tef_produce(q, k, v, True, True, unit_scores=True, bias_in_values=bias_in_values)` up to
+    `plpa_produce(q, k, v, True, True, unit_scores=True, bias_in_values=bias_in_values)` up to
     rounding in the last place of the statistics; `q`, `k` and `v` are kept by reference in
     its fields for the original rows, which this variant of the attention kernel does not
     read. With `balanced` (and `bias_in_values`) the operands are those of
-    `tef_produce(..., balanced=True)`. With `v3` (and `bias_in_values`) they are balanced
+    `plpa_produce(..., balanced=True)`. With `v3` (and `bias_in_values`) they are balanced
     whatever `balanced` says and K and V are written in the layout of the third version only
-    (`packed_kv` and `kv_bound` as from `tef_pack_v3`; `k4`, `k_sf` and `v4` are one-byte
+    (`packed_kv` and `kv_bound` as from `plpa_pack_v3`; `k4`, `k_sf` and `v4` are one-byte
     placeholders).
     """
     _check_cute_runtime_available()
@@ -1153,7 +1189,7 @@ def tef_prepare(
     device = q.device
     keys_padded = num_keys + -num_keys % TILE
     queries_padded = num_queries + -num_queries % TILE
-    chunk = fmha_tef_prepare.CHUNK_ROWS
+    chunk = fmha_plpa_prepare.CHUNK_ROWS
     query_chunks, key_chunks = -(-num_queries // chunk), -(-num_keys // chunk)
 
     def empty(shape, dtype):
@@ -1218,7 +1254,8 @@ def tef_prepare(
             )
             query_tiles_per_cta = group * -(-num_queries // TILE) // query_pack_ctas
             queries_on_tensor_cores = query_tiles_per_cta >= QUERY_PACK_MIN_TILES
-        key = (group, _get_gpu_arch(device), True, balanced, v3, queries_on_tensor_cores)
+        wide_qk = v3 and _wide_qk(device, heads_q, num_queries, num_keys)
+        key = (group, _get_gpu_arch(device), True, balanced, v3, queries_on_tensor_cores, wide_qk)
         kernels = _PREPARE_CACHE.get(key)
         # Once the centers are known, the keys and the values depend on nothing the queries
         # produce: they run on a second stream, joined before returning.
@@ -1235,7 +1272,7 @@ def tef_prepare(
             # The statistics kernels of balanced operands: CTAs per head, each with its own
             # statistics to combine, at most one per SM over all heads.
             sms = torch.cuda.get_device_properties(device).multi_processor_count
-            tile_rows = fmha_tef_prepare.MMA_ROWS
+            tile_rows = fmha_plpa_prepare.MMA_ROWS
             query_ctas = max(1, min(sms // heads_q, -(-sampled // tile_rows)))
             key_ctas = max(1, min(sms // heads_k, -(-num_keys // tile_rows)))
             q_stats = empty((heads_q, query_ctas, 3, HEAD_DIM), torch.float32)
@@ -1249,7 +1286,7 @@ def tef_prepare(
             packed_kv, kv_bound = _packed_kv_buffers(batch, num_keys, heads_k, device)
             # Per (KV head, tile), what the key packing knows of the tile's key bound.
             key_partials = empty(
-                (heads_k, keys_padded // TILE, fmha_tef_prepare.KEY_PARTIALS), torch.int32
+                (heads_k, keys_padded // TILE, fmha_plpa_prepare.KEY_PARTIALS), torch.int32
             )
         for b in range(batch):
             q_size, k_size = (num_queries, heads_q), (num_keys, heads_k)
@@ -1259,7 +1296,7 @@ def tef_prepare(
             launches = (
                 (
                     "pair_moments",
-                    (lambda: fmha_tef_prepare.TefPreparePairMoments(group)) if balanced else None,
+                    (lambda: fmha_plpa_prepare.PlpaPreparePairMoments(group)) if balanced else None,
                     (
                         _cute_view(q[b]),
                         _cute_view(k[b]),
@@ -1272,9 +1309,9 @@ def tef_prepare(
                 ),
                 (
                     "statistics",
-                    (lambda: fmha_tef_prepare.TefPrepareQueryStatistics(group))
+                    (lambda: fmha_plpa_prepare.PlpaPrepareQueryStatistics(group))
                     if balanced
-                    else (lambda: fmha_tef_prepare.TefPrepareRotatedStatistics(group, balanced)),
+                    else (lambda: fmha_plpa_prepare.PlpaPrepareRotatedStatistics(group, balanced)),
                     (
                         _cute_view(q[b]),
                         _cute_view(q_stats),
@@ -1301,7 +1338,7 @@ def tef_prepare(
                     # The query statistics of balanced operands combine their tiles themselves.
                     None
                     if balanced
-                    else lambda: fmha_tef_prepare.TefPrepareQueryHeadStatistics(group),
+                    else lambda: fmha_plpa_prepare.PlpaPrepareQueryHeadStatistics(group),
                     (
                         _cute_view(q_stats),
                         _cute_view(q_head_stats),
@@ -1313,12 +1350,12 @@ def tef_prepare(
                 (
                     "key_statistics",
                     (
-                        lambda: fmha_tef_prepare.TefPrepareKeyCenters(
+                        lambda: fmha_plpa_prepare.PlpaPrepareKeyCenters(
                             group, GROUP_CENTER_SHARE, KEY_BIAS_SPAN
                         )
                     )
                     if balanced
-                    else lambda: fmha_tef_prepare.TefPrepareKeyStatistics(
+                    else lambda: fmha_plpa_prepare.PlpaPrepareKeyStatistics(
                         group, GROUP_CENTER_SHARE, balanced
                     ),
                     (
@@ -1358,7 +1395,7 @@ def tef_prepare(
                     # The key statistics of balanced operands compute the centers themselves.
                     None
                     if balanced
-                    else lambda: fmha_tef_prepare.TefPrepareCenters(
+                    else lambda: fmha_plpa_prepare.PlpaPrepareCenters(
                         group, GROUP_CENTER_SHARE, KEY_BIAS_SPAN
                     ),
                     (
@@ -1380,13 +1417,13 @@ def tef_prepare(
                 (
                     "keys",
                     (
-                        lambda: fmha_tef_prepare.TefPrepareBalancedKeys(
-                            group, PAIR_KEY_GAIN, KEY_SCALE_FITS, packed=v3
+                        lambda: fmha_plpa_prepare.PlpaPrepareBalancedKeys(
+                            group, PAIR_KEY_GAIN, KEY_SCALE_FITS, packed=v3, wide_qk=wide_qk
                         )
                     )
                     if balanced
                     else (
-                        lambda: fmha_tef_prepare.TefPrepareFittedKeys(
+                        lambda: fmha_plpa_prepare.PlpaPrepareFittedKeys(
                             group, PAIR_KEY_GAIN, KEY_SCALE_FITS
                         )
                     ),
@@ -1407,14 +1444,14 @@ def tef_prepare(
                 ),
                 (
                     "largest",
-                    lambda: fmha_tef_prepare.TefPrepareWeightedLargest(),
+                    lambda: fmha_plpa_prepare.PlpaPrepareWeightedLargest(),
                     (_cute_view(v[b]), *bias, _cute_view(v_scale[b]), k_size, side_stream),
                 ),
                 (
                     "values",
-                    (lambda: fmha_tef_prepare.TefPreparePackedValueTiles())
+                    (lambda: fmha_plpa_prepare.PlpaPreparePackedValueTiles())
                     if v3
-                    else (lambda: fmha_tef_prepare.TefPrepareValueTiles()),
+                    else (lambda: fmha_plpa_prepare.PlpaPrepareValueTiles()),
                     (
                         _cute_view(v[b]),
                         words(packed_kv.view(batch, -1)[b]),
@@ -1438,11 +1475,11 @@ def tef_prepare(
                 ),
                 (
                     "queries",
-                    (lambda: fmha_tef_prepare.TefPrepareQueriesMMA(group))
+                    (lambda: fmha_plpa_prepare.PlpaPrepareQueriesMMA(group))
                     if queries_on_tensor_cores
-                    else (lambda: fmha_tef_prepare.TefPrepareBalancedQueries(group))
+                    else (lambda: fmha_plpa_prepare.PlpaPrepareBalancedQueries(group))
                     if balanced
-                    else (lambda: fmha_tef_prepare.TefPrepareQueries(group, seed=False)),
+                    else (lambda: fmha_plpa_prepare.PlpaPrepareQueries(group, seed=False)),
                     (
                         _cute_view(q[b]),
                         words(q4[b]),
@@ -1471,7 +1508,7 @@ def tef_prepare(
                 ),
             )
             if kernels is None:
-                logger.info(f"Compiling the CuTe DSL TEF prepare kernels for {key} ...")
+                logger.info(f"Compiling the CuTe DSL PLPA prepare kernels for {key} ...")
                 kernels = {
                     name: cute.compile(make(), *args)
                     for name, make, args in launches
@@ -1490,7 +1527,7 @@ def tef_prepare(
                     side.wait_stream(main_stream)
                 kernels[name](*args)
         unused_bias = empty((batch, heads_q, keys_padded), torch.float32)
-        prepared = TefInputs(
+        prepared = PlpaInputs(
             q=q,
             k=k,
             v_unit=v,
@@ -1522,6 +1559,7 @@ def tef_prepare(
                 kv_bound=kv_bound,
                 packed_q4=packed_q4,
                 packed_qsf=packed_qsf,
+                wide_qk=wide_qk,
             )
         main_stream.wait_stream(side)
         return prepared
@@ -1531,7 +1569,7 @@ def tef_prepare(
         launches = (
             (
                 "sums",
-                lambda: fmha_tef_prepare.TefPrepareSums(False),
+                lambda: fmha_plpa_prepare.PlpaPrepareSums(False),
                 (_cute_view(q[b]), _cute_view(q_sums), _cute_view(q_row_max), q_size, stream),
             ),
             (
@@ -1541,12 +1579,12 @@ def tef_prepare(
             ),
             (
                 "largest",
-                lambda: fmha_tef_prepare.TefPrepareSums(True),
+                lambda: fmha_plpa_prepare.PlpaPrepareSums(True),
                 (_cute_view(v[b]), _cute_view(v_max), _cute_view(k_row_max), k_size, stream),
             ),
             (
                 "means",
-                lambda: fmha_tef_prepare.TefPrepareMeans(),
+                lambda: fmha_plpa_prepare.PlpaPrepareMeans(),
                 (
                     _cute_view(q_sums),
                     _cute_view(k_sums),
@@ -1560,7 +1598,7 @@ def tef_prepare(
             ),
             (
                 "row_max",
-                lambda: fmha_tef_prepare.TefPrepareRowMax(),
+                lambda: fmha_plpa_prepare.PlpaPrepareRowMax(),
                 (_cute_view(q[b]), _cute_view(q_mean), _cute_view(q_row_max), q_size, stream),
             ),
             (
@@ -1570,7 +1608,7 @@ def tef_prepare(
             ),
             (
                 "queries",
-                lambda: fmha_tef_prepare.TefPrepareQueries(group),
+                lambda: fmha_plpa_prepare.PlpaPrepareQueries(group),
                 (
                     _cute_view(q[b]),
                     words(q4[b]),
@@ -1586,7 +1624,7 @@ def tef_prepare(
             ),
             (
                 "keys",
-                lambda: fmha_tef_prepare.TefPrepareKeys(group, PAIR_KEY_GAIN, padded_bits),
+                lambda: fmha_plpa_prepare.PlpaPrepareKeys(group, PAIR_KEY_GAIN, padded_bits),
                 (
                     _cute_view(k[b]),
                     words(k4[b]),
@@ -1602,12 +1640,12 @@ def tef_prepare(
             ),
             (
                 "values",
-                lambda: fmha_tef_prepare.TefPrepareValues(),
+                lambda: fmha_plpa_prepare.PlpaPrepareValues(),
                 (_cute_view(v[b]), words(v4[b]), _cute_view(v_scale[b]), k_size, stream),
             ),
         )
         if kernels is None:
-            logger.info(f"Compiling the CuTe DSL TEF prepare kernels for {key} ...")
+            logger.info(f"Compiling the CuTe DSL PLPA prepare kernels for {key} ...")
             kernels = {
                 name: cute.compile(make(), *args)
                 for name, make, args in launches
@@ -1619,7 +1657,7 @@ def tef_prepare(
     # Operands of the variants with exact keys: allocated, never read by this one.
     unused_scales = empty((1,), torch.uint8)
     unused_bias = empty((batch, heads_q, keys_padded), torch.float32)
-    return TefInputs(
+    return PlpaInputs(
         q=q,
         k=k,
         v_unit=v,
@@ -1663,13 +1701,13 @@ def bench_prepare(
     launch: `n` exact keys per tile, or the paired variant (then `n` must be 0)."""
     if q.shape[2:] != (num_heads, head_dim) or k.shape[2:] != (num_kv_heads, head_dim):
         raise ValueError(f"Inputs q {tuple(q.shape)}, k {tuple(k.shape)} do not match the heads.")
-    inputs = tef_produce(
+    inputs = plpa_produce(
         q, k, v, pair, pv_fp8, unit_scores=v2, bias_in_values=bias_in_values, balanced=v3
     )
     if v3:
-        inputs = tef_pack_v3(inputs)
+        inputs = plpa_pack_v3(inputs)
     out = torch.empty_like(q)
-    return lambda: cute_dsl_fmha_tef_fwd(
+    return lambda: cute_dsl_fmha_plpa_fwd(
         inputs,
         out,
         exact_keys=n,
