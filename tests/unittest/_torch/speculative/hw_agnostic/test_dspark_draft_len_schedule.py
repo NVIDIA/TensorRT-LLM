@@ -253,12 +253,13 @@ def test_managed_pages_remain_complete_across_five_zero_five_draft_steps():
     model.block_size = 5
     model.write_context_windows_batched.side_effect = AssertionError("managed KV uses no ring")
 
-    def write_pages(hidden, frames, mask, pools, tables, capacities, *, main_x):
+    def write_pages(hidden, frames, mask, pools, tables, capacities, *, main_x=None, kv=None):
+        values = main_x if kv is None else kv
         for row, token in mask.nonzero().tolist():
             position = int(frames[row, token]) - 1
             page = int(tables[row, position // 32])
             assert 0 <= position < capacities[row] and page >= 0
-            pools[0][page, position % 32] = main_x[row, token]
+            pools[0][page, position % 32] = values[row, token]
 
     model.write_context_pages = Mock(side_effect=write_pages)
 

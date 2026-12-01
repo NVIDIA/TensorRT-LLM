@@ -1497,3 +1497,7 @@ class DecoderRunner(ScheduledModelRunner):
 
     def fit_ragged_verify_lens(self, *args, **kwargs):
         return self._inputs.fit_ragged_verify_lens(*args, **kwargs)
+
+    def _get_spec_worker(self):
+        """Return the initialized speculative worker, including on a wrapped model."""
+        return getattr(get_speculative_model(self._model), "spec_worker", None)
