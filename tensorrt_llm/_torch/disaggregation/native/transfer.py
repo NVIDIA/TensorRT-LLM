@@ -1475,7 +1475,9 @@ class Sender(SenderBase):
         requests: tuple[TransferRequest, ...],
         *,
         on_release: Optional[Callable[[], None]] = None,
-    ):
+    ) -> Iterator[None]:
+        """Track per-peer active transfers; ``on_release`` runs under ``_loaded_remote_agents_lock``
+        after counts and probe leases are released and before drained peers reload."""
         names = {request.remote_name for request in requests}
         probed: set[str] = set()
         with self._loaded_remote_agents_lock:
