@@ -243,8 +243,9 @@ def test_hybrid_gen_preemption_reserves_only_paused_seats(gen_engine):
 def test_injected_model_and_drafter_cover_the_executor_slots(gen_engine):
     model = torch.nn.Module()
     model.model_config = SimpleNamespace(pretrained_config=SimpleNamespace())
-    model.draft_model = torch.nn.Module()
-    for owner in (model, model.draft_model):
+    draft_model = torch.nn.Module()
+    model.draft_model = draft_model
+    for owner in (model, draft_model):
         owner.register_buffer("mrope_position_deltas_cache", torch.zeros(9), persistent=False)
 
     ModelEngine._load_model(
@@ -258,7 +259,7 @@ def test_injected_model_and_drafter_cover_the_executor_slots(gen_engine):
     ModelEngine._init_seq_slots(gen_engine)
     seats = gen_engine.max_num_seq_slots
     assert seats == 19
-    for owner in (model, model.draft_model):
+    for owner in (model, draft_model):
         cache = owner.mrope_position_deltas_cache
         assert "mrope_position_deltas_cache" not in dict(owner.named_buffers())
         cache[:seats].fill_(7)
