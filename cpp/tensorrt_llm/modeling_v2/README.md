@@ -106,7 +106,7 @@ ModelCore. Kimi K3 (`models/kimi_k3_vl/`) is an example.
 | Option | Values |
 |---|---|
 | `ARCHS` (required) | `NN`, `NNa` or `NNf`, kept only if the build requests a matching architecture. For example, `103a` builds SM103-specific code when the build includes SM103. `100f` builds family-portable code when the build includes any SM 10.x architecture from SM100 up; use it for `sm_10x` ModelCores. |
-| `DEPS` | Any of `cublas`, `cublaslt`, `cuda_driver`, `flashmla`, `internal_cutlass`, `nccl`, `trtllm_gen_fmha_interface`. |
+| `DEPS` | Any of `cublas`, `cublaslt`, `cuda_driver`, `flashmla`, `internal_cutlass`, `kernel_communication`, `nccl`, `trtllm_gen_fmha_interface`. |
 | `REQUIRES` | Any of `MULTI_DEVICE`, `NVSHMEM`. |
 
 On aarch64 builds that use Clang, code that declares `flashmla` is compiled
