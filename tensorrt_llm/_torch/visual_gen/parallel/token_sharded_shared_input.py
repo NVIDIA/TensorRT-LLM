@@ -54,9 +54,9 @@ def share_input(
 
     BF16 rows are quantized once when all projections accept the same FP8 block scales.
     In effective CE mode, every projection runs on each arriving chunk. Otherwise one NCCL
-    gather supplies all adapters. Mixed quantizers share dense BF16 and keep each module's
-    own quantization. For active LoRA, pass prequantize=False. Supply BF16 for NVFP4 users
-    so their consumer-specific scales stay local.
+    gather supplies all adapters. Mixed quantizers and split gate/up MLPs share dense BF16
+    and keep each module's own quantization and projections. For active LoRA, pass
+    prequantize=False. Supply BF16 for NVFP4 users so their consumer-specific scales stay local.
     """
     from ...modules.mlp import MLP
     from .token_sharded_modules import TokenShardedColumn, TokenShardedMLP
@@ -65,6 +65,7 @@ def share_input(
     if not consumers:
         raise ValueError("share_input requires at least one consumer")
     projections = []
+    requires_dense = False
     for index, consumer in enumerate(consumers):
         if any(consumer is previous for previous in consumers[:index]):
             raise ValueError("share_input consumers must be distinct adapters")
@@ -74,10 +75,14 @@ def share_input(
             raise ValueError("share_input consumers must belong to the same token stream")
         if isinstance(consumer, TokenShardedColumn):
             projections.append(consumer)
+        elif isinstance(consumer, MLP):
+            projections.append(consumer.up_proj)
+        elif consumer.split_gate_up:
+            # A split MLP needs both projections; no single precomputed gate/up result exists.
+            projections.append(consumer.up_proj)
+            requires_dense = True
         else:
-            projections.append(
-                consumer.up_proj if isinstance(consumer, MLP) else consumer.gate_up_proj
-            )
+            projections.append(consumer.gate_up_proj)
     width = projections[0].in_features
     if any(projection.in_features != width for projection in projections):
         raise ValueError("share_input consumers must have the same input width")
@@ -91,7 +96,11 @@ def share_input(
         raise TypeError("share_input requires BF16 rows or Fp8BlockScaledActivation")
     if payload.shape[-1] != width:
         raise ValueError("share_input activation width does not match its consumers")
-    compatible = prequantize and all(fp8_block_scale_prequant_ok(p) for p in projections)
+    compatible = (
+        prequantize
+        and not requires_dense
+        and all(fp8_block_scale_prequant_ok(p) for p in projections)
+    )
     if compatible and all(tp.uses_ce_gather(p, act) for p in projections):
         plan = tp.plan
         loc = (

@@ -1368,7 +1368,7 @@ def test_ce_reduce_scatter_probe_falls_back_on_gloo(monkeypatch):
         assert token_sharded_tp._registered_rs_state(mod, group.group_name) is None
 
 
-def _shared_adapters(monkeypatch, mode="nccl", *, mixed=False):
+def _shared_adapters(monkeypatch, mode="nccl", *, mixed=False, split_gate_up=False):
     from tensorrt_llm._torch.visual_gen.parallel import token_sharded_shared_input as shared_mod
 
     monkeypatch.setattr(token_sharded_tp, "is_sm_100f", lambda: True)
@@ -1402,15 +1402,19 @@ def _shared_adapters(monkeypatch, mode="nccl", *, mixed=False):
         bias=False,
         dtype=torch.bfloat16,
         config=ModelConfig(quant_config=quant),
+        split_gate_up=split_gate_up,
     )
     gated._can_fuse_swiglu_fp8_quant = lambda: False
-    gated._apply_activation = (
-        lambda h: torch.nn.functional.silu(h.chunk(2, -1)[0]) * h.chunk(2, -1)[1]
+    gated._apply_activation = lambda h: (
+        torch.nn.functional.silu(h.chunk(2, -1)[0]) * h.chunk(2, -1)[1]
     )
+    gated._apply_activation_2in = lambda gate, up: torch.nn.functional.silu(gate) * up
     for module in (mlp, gated):
-        up = module.up_proj if isinstance(module, MLP) else module.gate_up_proj
+        up = module.up_proj if isinstance(module, MLP) or split_gate_up else module.gate_up_proj
         _as_tp(up, TensorParallelMode.COLUMN)
         _as_tp(module.down_proj, TensorParallelMode.ROW)
+    if split_gate_up:
+        _as_tp(gated.gate_proj, TensorParallelMode.COLUMN)
     for name, module, kind in (
         ("qkv", col, "column"),
         ("mlp", mlp, "mlp"),
@@ -1483,6 +1487,48 @@ def test_shared_input_column_mlp_and_gated_mlp(mode, monkeypatch):
     again = ts.share_input(x, modules)
     assert not torch.equal(modules[0](again), outputs[0])
     assert len(calls["quantize"]) == 2
+
+
+@pytest.mark.parametrize("mode", ["nccl", "copy_engine"])
+@pytest.mark.parametrize("prequantize", [False, True])
+def test_shared_input_split_gate_up_keeps_dense_rows(
+    mode: str, prequantize: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ts, modules, calls = _shared_adapters(monkeypatch, mode, split_gate_up=True)
+    gated = modules[2]
+    assert not hasattr(gated, "gate_up_proj")
+    gated.gate_proj.weight.data.fill_(0.03125)
+    x = ((torch.arange(4 * 128).reshape(4, 128) % 9 - 4) / 8).to(torch.bfloat16)
+    # Independent NCCL gathers provide the reference for either configured shared backend.
+    with monkeypatch.context() as reference:
+        reference.setattr(ts, "uses_ce_gather", lambda *args: False)
+        expected = tuple(module(x) for module in modules)
+    for events in calls.values():
+        events.clear()
+
+    shared = ts.share_input(x, modules, prequantize=prequantize)
+    actual = tuple(module(shared) for module in modules)
+    assert all(torch.equal(got, want) for got, want in zip(actual, expected))
+    assert shared.activation.dtype == torch.bfloat16 and shared.outputs == ()
+    assert len(calls["gather"]) == 1
+    assert torch.equal(calls["gather"][0], x)
+    assert calls["quantize"] == calls["multi"] == []
+    for projection in (gated.gate_proj, gated.up_proj):
+        inputs = [value for module, value, _, _ in calls["linear"] if module is projection]
+        assert len(inputs) == 1 and inputs[0] is shared.activation
+
+
+def test_shared_input_split_gate_up_rejects_prequantized_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ts, modules, calls = _shared_adapters(monkeypatch, "copy_engine", split_gate_up=True)
+    x = Fp8BlockScaledActivation(
+        torch.zeros(4, 128, dtype=torch.float8_e4m3fn),
+        torch.zeros(4, fp8_scale_cols(128), dtype=torch.int32),
+    )
+    with pytest.raises(ValueError, match="supply BF16"):
+        ts.share_input(x, modules)
+    assert calls["gather"] == calls["quantize"] == calls["multi"] == []
 
 
 def test_shared_input_mixed_quantizers_and_lora_keep_dense_rows(monkeypatch):
