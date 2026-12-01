@@ -23,8 +23,10 @@ from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from typing import (TYPE_CHECKING, Any, ClassVar, Dict, Iterator, List, Mapping,
-                    Optional, Protocol, Tuple, Type, TypeVar, Union)
+from functools import partial
+from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, Iterator,
+                    List, Mapping, Optional, Protocol, Tuple, Type, TypeVar,
+                    Union)
 
 import numpy as np
 import torch
@@ -54,13 +56,16 @@ from .multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalInput,
                          hexdigest_to_int32, split_multimodal_embedding_items,
                          validate_mm_inputs)
 # yapf: enable
-from .multimodal_data import MEDIA_MODALITIES, _to_host, serialize_item
+from .multimodal_data import (MEDIA_MODALITIES, _to_host,
+                              serialize_item)
 from .prefix_token_cache import (OffsetTokenizer, PrefixTokenCache,
                                  create_prefix_token_cache)
 from .tokenization import tokenize_prompt
+from .video import video_sampling_options
 
 if TYPE_CHECKING:
     from ..llmapi.llm_args import PromptTokenCacheConfig
+    from .media_io import VideoFrameSelector
 
 N = TypeVar("N", bound=Type[nn.Module])
 
@@ -198,6 +203,12 @@ class BaseMultimodalInputProcessor(ABC):
     If the flag is False, the pipeline detokenizes the text prompt first and then
     processes the multimodal inputs.
     """
+
+    # Given the checkpoint's video component, request options, source count,
+    # FPS and frame budget, return ordered source indices (repeats allowed).
+    # None selects the media loader's uniform schedule.
+    select_video_frames: ClassVar[Optional[Callable[
+        [Any, dict, int, float, int], list[int]]]] = None
 
     @property
     def supported_modalities(self) -> frozenset[str]:
@@ -1265,6 +1276,47 @@ class InputProcessorRegistry:
         self._input_processors_cls_by_model_type: Dict[
             Type[nn.Module], Type[InputProcessor]] = {}
 
+    @staticmethod
+    def video_frame_selector(
+        input_processor: object,
+        mm_processor_kwargs: Optional[dict[str, Any]] = None,
+    ) -> Optional["VideoFrameSelector"]:
+        """Bind the registered input processor's rule to this checkpoint and request."""
+        if not isinstance(input_processor, BaseMultimodalInputProcessor):
+            return None
+        hook = type(input_processor).select_video_frames
+        if hook is None:
+            return None
+        component = getattr(input_processor.processor, "video_processor", None)
+        if component is None:
+            return None
+        options = video_sampling_options(mm_processor_kwargs or {})
+        if options.get("do_sample_frames") is False:
+            return None
+        # Encoded media use the clock and frame count probed from the container.
+        options.pop("video_metadata", None)
+        return partial(hook, component, options)
+
+    def processor_classes(
+        self,
+        config: PretrainedConfig,
+    ) -> tuple[Optional[type[nn.Module]], Optional[type[InputProcessor]]]:
+        """Resolve the model and its registered input processor from the checkpoint."""
+        from tensorrt_llm._torch.models import get_model_architecture
+
+        try:
+            model_cls, _ = get_model_architecture(config)
+            return model_cls, self._input_processors_cls_by_model_type.get(
+                model_cls)
+        except (RuntimeError, ConfigInputError, UnsupportedError):
+            # Modeling V2 can register a processor without a model zoo class.
+            from tensorrt_llm._torch.modeling_v2._router_index import \
+                modeling_v2_input_processor
+            processor_cls = modeling_v2_input_processor(config)
+            if processor_cls is None:
+                logger.info("Unregistered model, using DefaultInputProcessor")
+            return None, processor_cls
+
 
 INPUT_PROCESSOR_REGISTRY = InputProcessorRegistry()
 
@@ -1382,7 +1434,6 @@ def create_input_processor(
     """
     from tensorrt_llm._torch.model_config import (ModelConfig,
                                                   hf_remote_code_lock)
-    from tensorrt_llm._torch.models import get_model_architecture
 
     config = None
 
@@ -1417,20 +1468,8 @@ def create_input_processor(
             f"checkpoint_format={checkpoint_format}; skipping HF config load.")
 
     if config is not None:
-        try:
-            model_cls, _ = get_model_architecture(config)
-            input_processor_cls = INPUT_PROCESSOR_REGISTRY._input_processors_cls_by_model_type \
-                .get(model_cls)
-        except (RuntimeError, ConfigInputError,
-                UnsupportedError):  # unregistered model
-            # An architecture served only by modeling_v2 has no zoo class to
-            # key the registry by; its family declares the processor.
-            from tensorrt_llm._torch.modeling_v2._router_index import \
-                modeling_v2_input_processor
-            model_cls = None
-            input_processor_cls = modeling_v2_input_processor(config)
-            if input_processor_cls is None:
-                logger.info("Unregistered model, using DefaultInputProcessor")
+        model_cls, input_processor_cls = INPUT_PROCESSOR_REGISTRY.processor_classes(
+            config)
         if input_processor_cls is not None:
             if "vision_gpu_normalize" in kwargs:
                 kwargs["vision_gpu_normalize"] = kwargs[

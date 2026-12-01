@@ -1399,12 +1399,11 @@ def _validate_media_io_kwargs(media_io_kwargs: Optional[_Mapping]) -> None:
         return
     for modality, options in media_io_kwargs.items():
         if isinstance(options, _Mapping):
-            for key in ("format", "device"):
+            for key in ("format", "device", "select_video_frames",
+                        "decoded_memory_reserver"):
                 if key in options:
                     raise ValueError(
-                        f"media_io_kwargs.{modality}.{key} is unsupported. "
-                        "Remove this key to use the default media representation."
-                    )
+                        f"media_io_kwargs.{modality}.{key} is unsupported.")
 
 
 @dataclass

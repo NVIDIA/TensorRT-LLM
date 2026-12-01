@@ -154,6 +154,21 @@ for reuse because its forward keeps cached embeddings. A request
 that reuses the blocks of an identical attached image fails in
 `fuse_input_embeds` with a token-count mismatch.
 
+## Video frame selection
+
+A registered input processor can implement the static method
+`select_video_frames(video_processor, options, total_num_frames, source_fps, frame_budget)`.
+It returns one to `frame_budget` source indices in nondecreasing order.
+Repeated indices are allowed. The loader decodes this list and records the
+indices it actually retrieved, the source FPS, and the source frame count in
+`VideoData.metadata`. Processors use this record to assign times to the
+delivered frames.
+
+The generic `load_video()` helper selects uniform frames by default. A caller
+with model context, such as the Video-MME evaluator, binds the checkpoint's
+rule with `INPUT_PROCESSOR_REGISTRY.video_frame_selector(llm.input_processor)`
+and passes it as `select_video_frames` to `load_video()`.
+
 ## Onboarding a Model
 
 Follow [Adding a New Model](../models/adding-new-model.md) for model definition,
