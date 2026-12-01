@@ -4340,8 +4340,10 @@ class SpecWorkerBase(nn.Module, ABC):
             return torch.empty(0, dtype=torch.int32, device="cuda")
 
     def get_draft_kv_cache_manager(self, resource_manager):
-        """
-        Get the draft KV cache manager if using separate KV cache layouts.
+        """Return the manager or view used by the draft forward pass.
+
+        Prefer the registered draft manager when separate draft KV is enabled.
+        Otherwise use the target's draft view, which may be the target itself.
         """
         if self.use_separate_draft_kv_cache and resource_manager is not None:
             draft = resource_manager.get_resource_manager(

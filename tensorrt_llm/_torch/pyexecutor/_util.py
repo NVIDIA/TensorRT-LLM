@@ -2943,11 +2943,10 @@ class KvCacheCreator:
     def _private_draft_kv_reason(self) -> Optional[str]:
         """Return None for a unified layout or the reason for a private draft cache.
 
-        Disaggregated serving shares only when TRTLLM_DISAGG_SHARED_DRAFT_KV
-        is "1" or "auto". Unset, it is "auto" for a manager that hosts explicit
-        draft layers, whose separate draft pool is not transferred. Such a
-        manager's disaggregated workers must all decide alike, so a setting
-        each worker sets on its own raises here instead of falling back.
+        For an eligible disaggregated layout, "1" and "auto" select sharing
+        and "0" selects a private cache. With the setting unset, only managers
+        that host explicit draft layers select sharing. A worker-local blocker
+        raises when sharing was selected so peers cannot silently disagree.
         """
         setting = get_shared_draft_kv_setting() if self._is_disagg else None
         blocker, worker_local = self._dflash_unify_blocker_and_scope()
@@ -3128,9 +3127,8 @@ class KvCacheCreator:
                 return "retained-token mixed-precision KV cache is enabled"
             if self._llm_args.kv_cache_compression_config is not None:
                 return "KV cache compression is enabled"
-        # Specialized managers add cache roles and lifecycle protocols that an
-        # external drafter cannot yet describe. Keep their existing fallback
-        # unless the manager hosts explicit draft layer specs.
+        # The target manager must host explicit draft layers or support
+        # appending them to its own cache layout.
         if (not hosts_draft_layers
                 and not self._unified_target_manager_cls_supported()):
             return (f"the target's {self._kv_cache_manager_cls.__name__} "
@@ -6113,8 +6111,8 @@ def create_py_executor_resources(
         mamba_cache_manager = kv_cache_manager
 
     # A model that declares a disaggregated handoff contributes its semantic cache
-    # identity and the record it freezes for each finished context request. Its draft
-    # layers must share the target manager so all required pages travel together.
+    # identity and the record it freezes for each finished context request. If that
+    # handoff includes draft KV, the target manager must own those pages.
     # Generic unified DFlash uses the auxiliary record to attest the draft store.
     transfer_kwargs = {}
     cache_identity_fn = getattr(model_engine.model, "disagg_cache_identity",

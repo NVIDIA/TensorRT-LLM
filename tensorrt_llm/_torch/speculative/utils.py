@@ -879,8 +879,11 @@ def get_draft_block_width(spec_config, *, shift_label: bool = True) -> int:
 
 def get_draft_kv_cache_manager(spec_config, resource_manager):
     """
-    Return the one-model draft cache manager, including a shared draft KV view
-    when the target manager owns the draft cache storage.
+    Return the manager or view that needs separate draft request bookkeeping.
+
+    Prefer the registered draft manager. If the target exposes a distinct
+    draft view, return that view. If it exposes itself, target bookkeeping
+    already covers the draft layers, so return None.
     """
     from ..pyexecutor.resource_manager import ResourceManagerType
 
