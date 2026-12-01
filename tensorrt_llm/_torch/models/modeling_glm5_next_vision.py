@@ -26,6 +26,7 @@ version is documented in the deployment guide.
 
 import copy
 import re
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -722,7 +723,7 @@ class Glm5NextVisionModelBase(nn.Module):
         )
 
     def forward(self, multimodal_params: List[MultimodalParams]) -> List[torch.Tensor]:
-        return [encode_multimodal_by_groups(self.mm_encoder_groups, multimodal_params)]
+        return [encode_multimodal_by_groups(self.mm_encoder_groups, multimodal_params, self)]
 
 
 def _flatten_video_grid_thw(video_grid_thw: torch.Tensor) -> torch.Tensor:
@@ -877,6 +878,26 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             )["video_grid_thw"]
         grid = torch.as_tensor(video_grid_thw)
         return int(grid.prod(dim=-1).sum().item()) // self.spatial_merge_unit
+
+    def get_mm_item_metadata(
+        self,
+        prompt_token_ids: List[int],
+        multimodal_data: Dict[str, Any],
+        mm_item_order: Optional[List[Dict[str, Any]]] = None,
+    ) -> Optional[MultimodalItemMetadata]:
+        metadata = super().get_mm_item_metadata(prompt_token_ids, multimodal_data, mm_item_order)
+        if metadata is None or not metadata.item_refs:
+            return metadata
+        costs = {}
+        for modality in ("image", "video"):
+            bucket = multimodal_data.get(modality)
+            if bucket and (grid := bucket.get(f"{modality}_grid_thw")) is not None:
+                costs[modality] = grid.prod(dim=-1).tolist()
+        if all(0 <= i < len(costs.get(m, ())) for m, i in metadata.item_refs):
+            return replace(
+                metadata, encoder_token_lengths=[costs[m][i] for m, i in metadata.item_refs]
+            )
+        return metadata
 
     # -- profiling dummies ----------------------------------------------------
     def _max_grid_side(self, max_patches: int) -> int:

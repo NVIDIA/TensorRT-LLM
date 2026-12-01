@@ -1010,12 +1010,22 @@ class CSA2CacheManager(KVCacheManagerV2):
         store_index_rows(self.get_index_pages(layer_idx), slots, index, index_transform)
 
     def write_layer_rows(
-        self, layer_idx, slots, values, transform=None, *, global_rows=None, index_q=None
+        self,
+        layer_idx,
+        slots,
+        values,
+        transform=None,
+        *,
+        global_rows=None,
+        index_q=None,
+        release_after_wait=False,
     ):
         """One launch for a layer's SWA rows, its global rows and its packed index queries.
 
         ``global_rows`` is ``(owner, slots, main, index, main_transform,
         index_transform)`` for a Full layer; ``index_q`` returns ``(data, scales)``.
+        ``release_after_wait``: dependents are released after this launch's dependency wait, so
+        they may read these rows only after their own.
         """
         main = index = None
         if global_rows is not None:
@@ -1034,6 +1044,7 @@ class CSA2CacheManager(KVCacheManagerV2):
             main=main,
             index=index,
             index_q=index_q,
+            release_after_wait=release_after_wait,
         )
 
     def _get_page_index_converter(self, layer_id, role):
