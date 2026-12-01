@@ -151,6 +151,7 @@ Key files:
 - `tensorrt_llm/_torch/visual_gen/ENGINEERING_CRITERIA.md`: **Engineering criteria for any change under `tensorrt_llm/visual_gen/` or `tensorrt_llm/_torch/visual_gen/`** — API discipline, feature/test/lossy-vs-lossless requirements, examples & docs rules. Read before modifying anything in those trees.
 - `tensorrt_llm/visual_gen/`: VisualGen public Python API. **User-facing surface — before modifying anything here, pause and confirm with the user that a public API change is actually intended; do not infer it from the surrounding task.**
 - `tensorrt_llm/_torch/visual_gen/`: VisualGen internal implementation. All non-user-facing code belongs here.
+- For a new VisualGen family or feature, choose the implementation using the [VisualGen Modeling V2 guide](tensorrt_llm/_torch/visual_gen/modeling_v2/README.md).
 
 ## Anti-Patterns / Gotchas
 
@@ -205,12 +206,20 @@ See [CI overview](docs/source/developer-guide/ci-overview.md) for full details.
 
 Pass product or test Python file paths to `scripts/run_pyrefly.sh` for a file-list static
 check; pre-commit supplies these paths with `pass_filenames: true`. If none are
-eligible, the script skips the check. `--full-project` requests a scan of all
+eligible, the script skips ordinary type checking. Checker and configuration
+inputs still run registered mock checks. With no inputs the wrapper skips both
+checks.
+`--full-project` requests a scan of all
 configured Python files under `tensorrt_llm/` and `tests/`. For supplied files,
 diagnostics are filtered to added and modified lines when Git provides them and
 retained at file level otherwise.
 File-list checks print every remaining diagnostic; full-project checks save the
 report and print its absolute path.
+The pre-commit hook, direct runs, and Jenkins also check all registered mock
+interfaces, including unchanged tests. Mock diagnostics bypass diff-line and
+path/module filters. Their evidence is
+stored under `mock_interfaces` in `pyrefly_final_report.json`, with diagnostics
+also included in `result.errors`. See `tests/test_common/interface_checks.md`.
 Jenkins runs a full-project check with path/module and symbol exclusions.
 Whole-project checks always return success; file-list checks can opt into
 `--strict`. Jenkins and pre-commit checks are advisory. The `[tool.pyrefly]`
