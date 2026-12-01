@@ -20,6 +20,7 @@ from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, Trtll
 from tensorrt_llm._torch.autotuner import AutoTuner, autotune
 from tensorrt_llm._torch.distributed import Distributed
 from tensorrt_llm._torch.distributed.ops import warmup_named_allreduce_topologies
+from tensorrt_llm._torch.kernel_builder import KernelBuilder
 from tensorrt_llm._torch.memory_buffer_utils import clear_memory_buffers
 from tensorrt_llm._torch.models.modeling_utils import timing_metric
 from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
@@ -351,9 +352,14 @@ class DecoderWarmup:
         )
         # Warm here, not in AllReduce.__init__, to scope it to the LLM executor's graph capture.
         warmup_named_allreduce_topologies(self.model)
+        # Retain a partial summary when a phase raises. The memory-profiling warmup is
+        # KernelBuilder's build mode: as calls reach new shapes, ops build their kernels on
+        # worker processes before they go on, and the workers stop when the pass ends.
         try:
-            # Retain a partial summary when a phase raises.
-            with self._warmup_timer:
+            with (
+                self._warmup_timer,
+                KernelBuilder.get().warmup_pass(self._warmup_timer.purpose),
+            ):
                 return self._warmup_scheduled(resource_manager, kv_cache_manager)
         finally:
             # Serving runs on the executor's worker thread, whose padded low-M GEMM launches stage
@@ -1535,18 +1541,21 @@ class DecoderWarmup:
                                     ),
                                 )
                             ran_forward = True
+                            if synchronize_trtllm_cache:
+                                # pp_recv in AutoTuner choose_one will never be called if there
+                                # is no tuning op during the forward pass.
+                                # So we need to make an extra call to consume the previous rank's
+                                # pp_send to guarantee that the previous rank's pp_send is released.
+                                AutoTuner.get().cache_pp_recv()
+                                # Send the cache to the next PP rank before waiting for this
+                                # forward's GPU work: that work ends with the activation send to
+                                # the next rank, which may run a tuning op (such as the all-reduce
+                                # of a tied embedding) before its activation receive, and that op
+                                # waits for this cache.
+                                AutoTuner.get().cache_pp_send()
+                                # Clean the pp flag to avoid deadlock with synchronous send/recv
+                                AutoTuner.get().clean_pp_flag()
                             torch.cuda.synchronize()
-
-                if ran_forward and synchronize_trtllm_cache:
-                    # pp_recv in AutoTuner choose_one will never be called if there is no tuning op
-                    # during the forward pass.
-                    # So we need to make an extra call to consume the previous rank's pp_send to
-                    # guarantee that the previous rank's pp_send is released.
-                    AutoTuner.get().cache_pp_recv()
-                    # Send the cache after the tuning process to the next PP rank
-                    AutoTuner.get().cache_pp_send()
-                    # Clean the pp flag to avoid deadlock with synchronous send/recv
-                    AutoTuner.get().clean_pp_flag()
             return ran_forward
 
         cache_path = os.environ.get("TLLM_AUTOTUNER_CACHE_PATH", None)

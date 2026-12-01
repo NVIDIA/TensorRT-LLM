@@ -23,7 +23,7 @@ import uuid
 import weakref
 from pathlib import Path
 from queue import Empty, Queue
-from threading import Lock
+from threading import Lock, RLock
 from typing import (TYPE_CHECKING, Dict, List, Literal, Optional, Set, Tuple,
                     Union)
 
@@ -149,6 +149,7 @@ class BaseWorker(GenerationExecutor):
         self._results: Dict[int, GenerationResult] = {}
         # mapping: client_id from Proxy -> request_id returned from runtime backend
         self._client_id_to_request_id: Dict[int, int] = {}
+        self._results_lock = RLock()
         # Requests already answered with an error by _maybe_wrap_response and
         # aborted; their remaining engine responses are dropped.
         self._refused_client_ids: Set[int] = set()
@@ -406,6 +407,20 @@ class BaseWorker(GenerationExecutor):
                     self._lora_adapter_identities.setdefault(
                         adapter_id, identity)
 
+    def _max_seq_len_counts_whole_sequence(self) -> bool:
+        """Whether max_seq_len bounds the whole sequence, not a rank's share.
+
+        Helix on KVCacheManagerV2 sizes the cache in global tokens; the other
+        context-parallel layouts hold up to max_seq_len tokens on each rank.
+        """
+        mapping = getattr(self, "mapping", None)
+        if mapping is None or not mapping.has_cp_helix():
+            return False
+        from .._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
+            KVCacheManagerV2
+        return isinstance(getattr(self.engine, "kv_cache_manager", None),
+                          KVCacheManagerV2)
+
     def _enqueue_request(self,
                          request: GenerationRequest,
                          result_wait_queue=None) -> int:
@@ -499,27 +514,31 @@ class BaseWorker(GenerationExecutor):
                 else:
                     # use max_tokens if can't deduce default_max_tokens
                     return max_tokens
-            splited_prompt_len = int(prompt_len / cp_size)
+            if self._max_seq_len_counts_whole_sequence():
+                budgeted_prompt_len = prompt_len
+                max_context_length = max_seq_len
+            else:
+                # max_seq_len bounds the share of the prompt one CP rank holds.
+                budgeted_prompt_len = int(prompt_len / cp_size)
+                max_context_length = max_seq_len * cp_size
             if not self.engine.is_generation_model:
                 # The prompt runs in one forward and nothing is generated, so
                 # it may fill max_seq_len; max_tokens=1 has the request
                 # complete with that forward in every executor loop.
-                if prompt_len > max_seq_len * cp_size:
+                if prompt_len > max_context_length:
                     raise ValueError(
                         context_length_exceeded_message(
-                            max_context_length=max_seq_len * cp_size,
+                            max_context_length=max_context_length,
                             num_prompt_tokens=prompt_len))
                 return 1
-            default_max_tokens = max_seq_len - splited_prompt_len
+            default_max_tokens = max_seq_len - budgeted_prompt_len
             if default_max_tokens <= 0:
                 # Reject (never truncate): the prompt leaves no room for even
-                # one generated token. The message reports request-level
-                # totals, not per-CP-rank arithmetic: splited_prompt_len >=
-                # max_seq_len implies len(prompt_token_ids) >= max_seq_len *
-                # cp_size.
+                # one generated token. The message reports the request-level
+                # context limit, not the per-CP-rank arithmetic.
                 raise ValueError(
                     context_length_exceeded_message(
-                        max_context_length=max_seq_len * cp_size,
+                        max_context_length=max_context_length,
                         num_prompt_tokens=prompt_len))
 
             # default_max_tokens is the biggest available value
@@ -994,40 +1013,44 @@ class BaseWorker(GenerationExecutor):
         self._check_sleep_wakeup_preconditions("get_memory_status")
         return self.engine.get_memory_status()
 
-    def get_memory_report(self) -> list[str]:
-        """Explain where GPU memory is going, as readable reports.
+    def get_memory_report(self) -> list[dict]:
+        """Explain where GPU memory is going, as JSON-compatible records.
 
         Built by the GPU memory monitor (``tensorrt_llm._torch.memory.monitor``)
         in every monitor mode, including ``off``. This worker's own report comes
         first. Under the MPI executor only rank 0 is asked; it adds the other
-        ranks' reports in the monitor's full mode, and otherwise one line per
+        ranks' reports in the monitor's full mode, and otherwise one record per
         rank saying they were not gathered. A report that could not be built
-        is replaced by a line saying so.
+        has status ``unavailable`` and a reason.
         """
         from tensorrt_llm._torch.memory.monitor import current_rank
         from tensorrt_llm._torch.memory.monitor.providers import NOT_MONITORED
-        from tensorrt_llm._torch.memory.monitor.triggers import report_now
+        from tensorrt_llm._torch.memory.monitor.triggers import (
+            report_now, unavailable_report)
 
+        dist = getattr(self.engine, "dist", None)
+        rank = dist.rank if dist is not None else current_rank()
         token = getattr(self.engine, "_memory_monitor_token", None)
         if token is not None and not token.monitored:
             # Another executor in this process holds the monitor; a report
             # would describe that executor's memory.
-            dist = getattr(self.engine, "dist", None)
-            world_size = dist.world_size if dist is not None else 1
-            return [
-                f"rank {rank}: {NOT_MONITORED}" for rank in range(world_size)
-            ]
+            if dist is not None and rank == 0 and not getattr(
+                    self.engine, "_disable_mpi", False):
+                return [
+                    unavailable_report(r, NOT_MONITORED)
+                    for r in range(dist.world_size)
+                ]
+            return [unavailable_report(rank, NOT_MONITORED)]
         # Answered on an RPC thread, whose current device is not necessarily
         # the one this worker serves on; report_now selects it.
         own = report_now(tag="on_demand",
+                         rank=rank,
                          force=True,
                          device_index=getattr(self.engine, "device_id", None),
                          save=False)
         if own is None:
-            dist = getattr(self.engine, "dist", None)
-            rank = dist.rank if dist is not None else current_rank()
-            own = (f"rank {rank}: the report could not be built; "
-                   "see this rank's log")
+            own = unavailable_report(
+                rank, "the report could not be built; see this rank's log")
         reports = [own]
         gather = getattr(self.engine, "gather_memory_reports", None)
         if gather is not None:
@@ -1407,9 +1430,12 @@ class BaseWorker(GenerationExecutor):
         from .._utils import KVCacheEventSerializer
         return json.dumps(KVCacheEventSerializer.serialize(events))
 
-    def _pop_result(self, client_id: int):
-        self._results.pop(client_id, None)
-        self._client_id_to_request_id.pop(client_id, None)
+    def _pop_result(self, client_id: int) -> Optional[GenerationResult]:
+        """Retire the result and return it, or None if another path already retired it."""
+        with self._results_lock:
+            result = self._results.pop(client_id, None)
+            self._client_id_to_request_id.pop(client_id, None)
+        return result
 
     def __enter__(self):
         return self
@@ -1551,10 +1577,10 @@ class AwaitResponseHelper:
         is no point polling a dead engine.
 
         Scope: single-process worker (the path that backs ``LLM.generate``
-        and the bench async client). The IPC / proxy path tracks pending
+        and the bench async client). The classic IPC proxy tracks pending
         results on a different side of the boundary and would need a
         separate poison-pill on ``self.worker.result_queue``; that is left
-        as a follow-up consistent with the PyExecutor-side fix.
+        as a follow-up. RPC and Ray use the response stream in ``RpcWorkerMixin``.
 
         Because of that scope, this method also owns the rank-crash kill's
         delivery gate. The gate may only be set when a client verifiably
