@@ -693,7 +693,7 @@ def _dspark_block_watermark_unsupported_reason(
             or spec_config.draft_is_embedded_in_target):
         return ("Full DSpark watermarking requires a standalone drafter "
                 "checkpoint; a drafter embedded in the target is unsupported.")
-    if (spec_config.max_draft_len <= 0
+    if (spec_config.max_draft_len is None or spec_config.max_draft_len <= 0
             or spec_config.draft_len_schedule is not None
             or spec_config.max_concurrency is not None
             or spec_config.enable_confidence_scheduling):

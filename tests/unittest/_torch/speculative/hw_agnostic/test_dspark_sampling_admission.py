@@ -187,6 +187,29 @@ def test_standalone_fixed_dspark_block_watermark_is_admitted(tmp_path, monkeypat
     assert spec_utils._watermark_unsupported_reason(spec, watermark) is None
 
 
+@pytest.mark.parametrize("draft_length", [{}, {"max_draft_len": 0}], ids=["omitted", "zero"])
+def test_full_dspark_watermark_rejects_missing_or_zero_draft_length(
+    tmp_path, monkeypatch, draft_length
+):
+    """Unset and zero lengths reach the fixed-length admission error."""
+    monkeypatch.delenv("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", raising=False)
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "dspark"}))
+    spec = DSparkDecodingConfig(
+        speculative_model=str(tmp_path),
+        use_rejection_sampling=True,
+        rejection_sample_method="block",
+        **draft_length,
+    )
+    watermark = WatermarkConfig(key=7)
+    args = TorchLlmArgs.model_construct(speculative_config=spec, watermark_config=watermark)
+
+    with pytest.raises(ValueError, match="fixed positive draft length"):
+        args.validate_watermark_config()
+    assert "fixed positive draft length" in spec_utils._watermark_unsupported_reason(
+        spec, watermark
+    )
+
+
 @pytest.mark.parametrize(
     "spec_update,watermark_update,error",
     [
@@ -271,10 +294,13 @@ def test_resolved_hub_embedded_drafter_is_rejected_before_metadata(tmp_path, mon
     builder.assert_not_called()
 
 
-def test_other_speculative_modes_still_reject_block_watermarking():
+def test_other_speculative_modes_still_reject_block_watermarking(tmp_path):
     """The DSpark exception does not admit legacy recovery with another block verifier."""
     spec = Eagle3DecodingConfig(
-        max_draft_len=3, use_rejection_sampling=True, rejection_sample_method="block"
+        speculative_model=str(tmp_path),
+        max_draft_len=3,
+        use_rejection_sampling=True,
+        rejection_sample_method="block",
     )
     watermark = WatermarkConfig(key=7, algorithm="gumbel_dual_key")
     args = TorchLlmArgs.model_construct(speculative_config=spec, watermark_config=watermark)
