@@ -289,6 +289,10 @@ moves each request's KV cache over NIXL to the generation worker. The drafter's 
 travels in the same cache, in the drafter's layers, together with the drafter's context position.
 Set `TRTLLM_DISAGG_SHARED_DRAFT_KV=1` on both nodes to require the shared cache. Each worker
 checks at startup that it can provide the draft layers needed for this handoff.
+If the context worker stored no draft history for a request, the generation worker logs a warning
+and continues from the transferred target KV. Its drafter starts with empty, request-local history,
+which can reduce draft acceptance. A missing handoff record, a mismatched identity, transfer ID
+or prompt length, or a partial draft cursor still fails the request.
 
 ### Prepare the private serving configs
 

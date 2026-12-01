@@ -128,7 +128,11 @@ def encode_handoff_record(record: dict | None) -> list[int]:
     identity = str(record["identity"])
     if len(identity) < 32:
         raise ValueError("the handoff identity digest needs at least 128 bits")
-    draft = record.get("draft")
+    draft = record["draft"]
+    if draft is not None and (
+        draft["draft_ctx_len"] == _NO_VALUE or draft["next_position"] == _NO_VALUE
+    ):
+        raise ValueError("a supplied draft cursor cannot use the absent-cursor sentinel")
     words = [
         1,
         int(record["version"]),

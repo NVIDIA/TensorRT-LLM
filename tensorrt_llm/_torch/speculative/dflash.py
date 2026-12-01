@@ -2257,11 +2257,15 @@ class DFlashWorker(SpecWorkerBase):
         record = request.py_disagg_handoff
         draft = None if record is None else record["draft"]
         if draft is None or (self._ctx_buf_inited and request.prompt_len > self._max_ctx):
-            self._pending_disagg_imports.pop(request_id, None)
-            self._untrusted_disagg_contexts.add(request_id)
+            self.start_disagg_with_empty_draft_context(request_id)
             return
         self._untrusted_disagg_contexts.discard(request_id)
         self.import_disagg_context(request_id, draft["draft_ctx_len"], draft["next_position"])
+
+    def start_disagg_with_empty_draft_context(self, request_id: int) -> None:
+        """Use private draft history for a receive whose target KV has no draft cursor."""
+        self._pending_disagg_imports.pop(request_id, None)
+        self._untrusted_disagg_contexts.add(request_id)
 
     def import_disagg_context(
         self, request_id: int, draft_ctx_len: int, next_position: int

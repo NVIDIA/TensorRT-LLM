@@ -563,7 +563,7 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
 
     @property
     def transfers_draft_kv_cache(self) -> bool:
-        """Whether a disaggregated handoff must carry the drafter's context: its K/V, built
+        """Whether a disaggregated handoff can carry the drafter's context: its K/V, built
         from the target's prefill, live in the draft layers ``NUM_LAYERS..`` of the target's
         KV cache manager and move with the target's pages."""
         return self.spec_worker is not None and self.use_separate_draft_kv_cache
@@ -679,24 +679,26 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
 
         Runs on the generation worker once the transfer session completes and before the
         request is handed to generation: the record must come from a worker with this
-        identity, belong to this request's transfer and prompt and, with a drafter, describe
-        a draft context covering the whole prompt. Anything else fails the request before
-        any received state is read.
+        identity, belong to this request's transfer and prompt, and carry either a full
+        draft cursor or an explicit null. These checks also apply to target-only KV.
         """
         record = req.py_disagg_handoff
         if record is None:
             return "no context handoff record arrived with the request"
+        if not isinstance(record, dict) or "draft" not in record:
+            return "malformed context handoff record: expected an explicit draft field"
         if record.get("version") != DISAGG_HANDOFF_VERSION:
             return (
                 f"handoff record version {record.get('version')!r}, expected "
                 f"{DISAGG_HANDOFF_VERSION}"
             )
         identity = record.get("identity") or ""
-        if not identity or not self._disagg_identity_digest().startswith(identity):
+        digest = self._disagg_identity_digest()
+        if identity not in (digest, digest[:32]):
             return "the context worker's cache identity differs from this worker's"
         params = getattr(req, "context_phase_params", None)
         expected_id = None if params is None else params.req_id
-        if record.get("transfer_id") != expected_id:
+        if expected_id is None or record.get("transfer_id") != expected_id:
             return (
                 f"the record belongs to transfer {record.get('transfer_id')}, the request to "
                 f"{expected_id}"
@@ -709,9 +711,13 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
         draft = record.get("draft")
         if self.transfers_draft_kv_cache:
             if draft is None:
-                return "the context worker stored no draft context for this request"
+                return None
+            if not isinstance(draft, dict):
+                return "malformed draft-context cursor"
             if (
-                draft.get("draft_ctx_len") != req.prompt_len
+                type(draft.get("draft_ctx_len")) is not int
+                or type(draft.get("next_position")) is not int
+                or not 0 < draft["draft_ctx_len"] == req.prompt_len
                 or draft.get("next_position") != req.prompt_len
             ):
                 return (
@@ -731,11 +737,18 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
         if self.spec_worker is None:
             return
         record = req.py_disagg_handoff
-        if record is None or record.get("draft") is None:
+        if record is None or "draft" not in record:
             raise RuntimeError(
                 f"request {req.py_request_id}: no validated draft-context record to import"
             )
         draft = record["draft"]
+        if draft is None:
+            logger.warning_once(
+                "Beam received target KV without a draft cursor; starting with empty draft history.",
+                key="beam_disagg_target_kv_only",
+            )
+            self.spec_worker.start_disagg_with_empty_draft_context(req.py_request_id)
+            return
         self.spec_worker.import_disagg_context(
             req.py_request_id, draft["draft_ctx_len"], draft["next_position"]
         )

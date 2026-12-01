@@ -84,6 +84,10 @@ def test_handoff_record_round_trips_through_its_words():
     assert decode_handoff_record(words) == {**record, "identity": record["identity"][:32]}
     assert decode_handoff_record(encode_handoff_record(_record(draft=None)))["draft"] is None
     assert decode_handoff_record(encode_handoff_record(None)) is None
+    with pytest.raises(KeyError, match="draft"):
+        encode_handoff_record({key: value for key, value in record.items() if key != "draft"})
+    with pytest.raises(ValueError, match="sentinel"):
+        encode_handoff_record(_record(draft={"draft_ctx_len": -1, "next_position": -1}))
     with pytest.raises(ValueError, match="128 bits"):
         encode_handoff_record(_record(identity="abc"))
     with pytest.raises(ValueError, match="words"):
@@ -231,6 +235,24 @@ def test_a_matching_record_is_accepted_and_imported():
     assert worker.released == [11]
 
 
+def test_target_only_receive_keeps_its_draft_history_private():
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+
+    worker = object.__new__(DFlashWorker)
+    worker._pending_disagg_imports = {11: (3, 3)}
+    worker._untrusted_disagg_contexts = set()
+    model = _bare_model(worker)
+    req = _generation_request(_record(draft=None))
+    assert model.validate_disagg_generation_request(req) is None
+    model.prepare_disagg_generation_request(req)
+    peer = _generation_request(_record())
+    peer.py_request_id = 12
+    assert model.validate_disagg_generation_request(peer) is None
+    model.prepare_disagg_generation_request(peer)
+    assert worker._pending_disagg_imports == {12: (PROMPT, PROMPT)}
+    assert worker._untrusted_disagg_contexts == {11}
+
+
 def test_the_exported_record_validates_after_the_aux_encoding():
     worker = _StubWorker(export={"draft_ctx_len": PROMPT, "next_position": PROMPT})
     model = _bare_model(worker)
@@ -253,7 +275,7 @@ def test_the_exported_record_validates_after_the_aux_encoding():
         (_record(identity="f" * 64), "identity differs"),
         (_record(transfer_id=TRANSFER_ID + 1), "belongs to transfer"),
         (_record(prompt_len=PROMPT - 1), "4096-token prompt"),
-        (_record(draft=None), "stored no draft context"),
+        (_record(draft=None, transfer_id=TRANSFER_ID + 1), "belongs to transfer"),
         (_record(draft={"draft_ctx_len": PROMPT - 1, "next_position": PROMPT}), "covers 4096"),
         (_record(draft={"draft_ctx_len": PROMPT, "next_position": PROMPT + 1}), "next position"),
     ],
