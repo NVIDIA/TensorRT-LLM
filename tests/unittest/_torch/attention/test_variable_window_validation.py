@@ -185,24 +185,28 @@ def test_variable_window_attention_matches_dense_reference():
 
 
 def test_trtllm_variable_window_paged_context_and_mixed_matches_dense_reference():
+    from tensorrt_llm._torch.attention.backends.interface import AttentionRuntimeFeatures
+
     num_heads = 4
     num_kv_heads = 2
     head_dim = 128
     tokens_per_block = 32
     ctx_tokens = 7
+    ctx_prefix_tokens = 3
+    ctx_chunk_tokens = 4
     decode_prefix_tokens = 4
     dtype = torch.bfloat16
     device = torch.device("cuda:0")
 
     kv_cache_manager = KVCacheManager(
-        KvCacheConfig(max_tokens=8 * tokens_per_block, enable_block_reuse=False),
+        KvCacheConfig(max_tokens=12 * tokens_per_block, enable_block_reuse=False),
         CacheType.SELF,
         num_layers=1,
         num_kv_heads=num_kv_heads,
         head_dim=head_dim,
         tokens_per_block=tokens_per_block,
         max_seq_len=8 * tokens_per_block,
-        max_batch_size=3,
+        max_batch_size=4,
         mapping=Mapping(),
         dtype=DataType.BF16,
     )
@@ -216,8 +220,13 @@ def test_trtllm_variable_window_paged_context_and_mixed_matches_dense_reference(
             dtype=dtype,
         )
         kv_cache_manager.add_dummy_requests(
-            [1, 2, 3],
-            [decode_prefix_tokens + 1, ctx_tokens, ctx_tokens],
+            [1, 2, 3, 4],
+            [
+                decode_prefix_tokens + 1,
+                ctx_tokens,
+                ctx_tokens,
+                ctx_prefix_tokens + ctx_chunk_tokens,
+            ],
         )
 
         with torch.random.fork_rng(devices=[device]):
@@ -244,6 +253,24 @@ def test_trtllm_variable_window_paged_context_and_mixed_matches_dense_reference(
             qkv_decode = (
                 torch.randn(
                     1,
+                    (num_heads + 2 * num_kv_heads) * head_dim,
+                    dtype=dtype,
+                    device=device,
+                )
+                * 0.2
+            )
+            qkv_ctx_prefix = (
+                torch.randn(
+                    ctx_prefix_tokens,
+                    (num_heads + 2 * num_kv_heads) * head_dim,
+                    dtype=dtype,
+                    device=device,
+                )
+                * 0.2
+            )
+            qkv_ctx_chunk = (
+                torch.randn(
+                    ctx_chunk_tokens,
                     (num_heads + 2 * num_kv_heads) * head_dim,
                     dtype=dtype,
                     device=device,
@@ -318,6 +345,63 @@ def test_trtllm_variable_window_paged_context_and_mixed_matches_dense_reference(
                 attention_input_type=AttentionInputType.mixed,
                 variable_window_token_starts=starts,
                 variable_window_token_ends=ends,
+            ),
+        )
+
+        # 2b. Cached-prefix variable-window context chunk (req 4): use a fresh
+        #     attention instance with chunked_prefill=True invariant across both
+        #     the 3-token prefix prefill and the 4-token variable-window chunk
+        #     whose bounds span saved prefix KV rows (0..2) and current chunk
+        #     KV rows (3..6).
+        chunk_attention = create_attention(
+            "TRTLLM",
+            layer_idx=0,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            dtype=dtype,
+        )
+        chunk_features = AttentionRuntimeFeatures(chunked_prefill=True)
+        meta_ctx_prefix = chunk_attention.Metadata(
+            seq_lens=torch.tensor([ctx_prefix_tokens], dtype=torch.int32),
+            num_contexts=1,
+            kv_cache_params=KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[0]),
+            kv_cache_manager=kv_cache_manager,
+            request_ids=[4],
+            prompt_lens=[ctx_prefix_tokens],
+            max_num_requests=4,
+            max_num_tokens=64,
+            runtime_features=chunk_features,
+        )
+        meta_ctx_prefix.prepare()
+        chunk_attention.forward(qkv_ctx_prefix, None, None, meta_ctx_prefix)
+
+        chunk_starts = torch.tensor([0, 1, 1, 4], dtype=torch.int32, device=device)
+        chunk_ends = torch.tensor([2, 5, 5, 6], dtype=torch.int32, device=device)
+        meta_ctx_chunk = chunk_attention.Metadata(
+            seq_lens=torch.tensor([ctx_chunk_tokens], dtype=torch.int32),
+            num_contexts=1,
+            kv_cache_params=KVCacheParams(
+                use_cache=True, num_cached_tokens_per_seq=[ctx_prefix_tokens]
+            ),
+            kv_cache_manager=kv_cache_manager,
+            request_ids=[4],
+            prompt_lens=[ctx_chunk_tokens],
+            max_num_requests=4,
+            max_num_tokens=64,
+            runtime_features=chunk_features,
+        )
+        meta_ctx_chunk.prepare()
+        assert chunk_attention.supports_variable_window(meta_ctx_chunk)
+        actual_ctx_chunk = chunk_attention.forward(
+            qkv_ctx_chunk.clone(),
+            None,
+            None,
+            meta_ctx_chunk,
+            forward_args=AttentionForwardArgs(
+                attention_input_type=AttentionInputType.context_only,
+                variable_window_token_starts=chunk_starts,
+                variable_window_token_ends=chunk_ends,
             ),
         )
 
@@ -457,10 +541,20 @@ def test_trtllm_variable_window_paged_context_and_mixed_matches_dense_reference(
         kv_pos = torch.arange(ctx_tokens, device=device)
         dense_ctx_mask = (kv_pos >= starts[:, None]) & (kv_pos <= ends[:, None])
         expected_ctx = _sdpa_ref(qkv_ctx, qkv_ctx, dense_ctx_mask[None, None])
+        kv_chunk_pos = torch.arange(ctx_prefix_tokens + ctx_chunk_tokens, device=device)
+        dense_chunk_mask = (kv_chunk_pos >= chunk_starts[:, None]) & (
+            kv_chunk_pos <= chunk_ends[:, None]
+        )
+        expected_ctx_chunk = _sdpa_ref(
+            qkv_ctx_chunk,
+            torch.cat([qkv_ctx_prefix, qkv_ctx_chunk], dim=0),
+            dense_chunk_mask[None, None],
+        )
         expected_gen = _sdpa_ref(qkv_decode, torch.cat([qkv_prefill, qkv_decode], dim=0), None)
 
         torch.testing.assert_close(actual_ctx, expected_ctx, atol=0.05, rtol=0.02)
         torch.testing.assert_close(actual_mixed[:ctx_tokens], expected_ctx, atol=0.05, rtol=0.02)
         torch.testing.assert_close(actual_mixed[ctx_tokens:], expected_gen, atol=0.05, rtol=0.02)
+        torch.testing.assert_close(actual_ctx_chunk, expected_ctx_chunk, atol=0.05, rtol=0.02)
     finally:
         kv_cache_manager.shutdown()

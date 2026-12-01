@@ -236,13 +236,13 @@ def test_trtllm_supports_variable_window_declines_locality_domains():
         meta.kv_cache_block_offsets = torch.zeros((1, 1, 2, 1), dtype=torch.int32)
         meta.kv_layout = "HND"
 
-    assert meta.num_contexts == 1
-    assert meta.num_generations == 0
-    assert meta.num_ctx_tokens == 4
-    meta.locality_domain_enabled = True
-    assert not attn.supports_variable_window(meta)
-    meta.locality_domain_enabled = False
-    assert attn.supports_variable_window(meta)
+        assert meta.num_contexts == 1
+        assert meta.num_generations == 0
+        assert meta.num_ctx_tokens == 4
+        meta.locality_domain_enabled = True
+        assert not attn.supports_variable_window(meta)
+        meta.locality_domain_enabled = False
+        assert attn.supports_variable_window(meta)
 
 
 @pytest.mark.parametrize(

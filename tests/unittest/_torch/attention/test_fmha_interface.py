@@ -674,6 +674,10 @@ def test_decode_only_custom_mask_rejected_by_flashinfer_trtllm_gen_and_fmha_inte
             "tensorrt_llm._torch.attention.backends.fmha.fallback.get_sm_version",
             return_value=100,
         ),
+        patch(
+            "tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen.get_sm_version",
+            return_value=100,
+        ),
         patch.object(FlashInferTrtllmGenFmha, "_get_total_num_blocks", return_value=16),
     ):
         assert isinstance(
