@@ -288,10 +288,9 @@ def _make_reserve_creator(
     if isinstance(model, MultimodalModelMixin):
         cache_bytes = mm_encoder_output_budget_bytes or 0
         if model.encoder_cache_active:
-            cache_bytes = max(
-                cache_bytes,
-                model.model_config.multimodal_config.encoder_cache_max_bytes,
-            )
+            multimodal_config = model.model_config.multimodal_config
+            assert multimodal_config is not None
+            cache_bytes = max(cache_bytes, multimodal_config.encoder_cache_max_bytes)
         model._initialize_multimodal_encoder_cache(cache_bytes)
     item_scheduling = mm_encoder_output_budget_bytes is not None
     model_engine = _ModelEngine(

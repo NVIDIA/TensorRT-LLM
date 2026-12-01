@@ -645,6 +645,7 @@ def test_routed_composite_rejects_encoder_prefill_disaggregation(monkeypatch):
     config = _model_config()
     target = modeling_v2_resolve(config, _llm_args("require"))
     monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
+    _declined(_model_config(), match="TLLM_MULTIMODAL_DISAGGREGATED=1")
     monkeypatch.setattr(target.llm_class, "__init__", lambda *args: pytest.fail("built decoder"))
     with pytest.raises(ValueError, match="TLLM_MULTIMODAL_DISAGGREGATED"):
         target(config)
