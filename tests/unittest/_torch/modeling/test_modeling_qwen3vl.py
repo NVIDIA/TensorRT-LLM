@@ -883,8 +883,9 @@ def test_qwen3vl_breakable_inputs_preserve_fused_visual_features():
 def test_qwen3vl_cache_and_scheduler_require_local_encoder(local_encoder):
     model = Qwen3VLModel.__new__(Qwen3VLModel)
     torch.nn.Module.__init__(model)
-    model.mm_encoder = torch.nn.Identity() if local_encoder else None
-    model.model_config = ModelConfig(multimodal_config=MultimodalConfig())
+    model.model_config = ModelConfig(
+        disable_mm_encoder=not local_encoder, multimodal_config=MultimodalConfig()
+    )
     args = SimpleNamespace(
         disable_mm_encoder=False,
         multimodal_config=model.model_config.multimodal_config,
@@ -897,7 +898,7 @@ def test_qwen3vl_cache_and_scheduler_require_local_encoder(local_encoder):
 
 @pytest.mark.cpu_only
 def test_qwen4_exp_admission_rejects_non_media_item_refs():
-    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp._vision import _validate_request
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp._vision import validate_request
 
     tower = SimpleNamespace(merge=2, pixel_width=1, dtype=torch.float32)
     data = {
@@ -909,14 +910,14 @@ def test_qwen4_exp_admission_rejects_non_media_item_refs():
         ),
     }
     request = SimpleNamespace(py_multimodal_data=data, prompt_len=2)
-    _validate_request(tower, request, max_patches=4)
+    validate_request(tower, request, max_patches=4)
 
     data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
         [("image", 0), ("mrope_config", 0)], output_embedding_lengths=[1, 1]
     )
     data["multimodal_embed_mask_cumsum"] = torch.tensor([1, 2])
     with pytest.raises(ValueError, match="item_refs.*'mrope_config'"):
-        _validate_request(tower, request, max_patches=4)
+        validate_request(tower, request, max_patches=4)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

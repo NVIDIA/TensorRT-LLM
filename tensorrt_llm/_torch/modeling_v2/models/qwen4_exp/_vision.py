@@ -27,17 +27,17 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.models.modeling_multimodal_mixin import PreparedLlmInputs
     from tensorrt_llm._torch.models.modeling_qwen2vl import Qwen2VLInputProcessorBase
 
-_MEDIA_KEYS = {
+MEDIA_KEYS = {
     "image": ("pixel_values", "image_grid_thw"),
     "video": ("pixel_values_videos", "video_grid_thw"),
 }
-_POSITION_AXES = 3
+POSITION_AXES = 3
 
 # The vision kernels serve whole frames of up to 8192 merged tokens.
 VISION_CALL_MAX_PATCHES = 32768
 
 
-def _frame_calls(
+def frame_calls(
     grid: list[tuple[int, int, int]], max_rows: int
 ) -> list[list[tuple[int, int, int]]]:
     """Pack whole items, splitting long videos at the same frame boundaries as when encoded alone."""
@@ -67,7 +67,8 @@ class QwenTokenEmbedding(nn.Module):
 
     def __init__(self, weights: nn.ParameterDict) -> None:
         super().__init__()
-        # Materialization replaces the parameter in its registry. Keep a lookup, not an alias.
+        # Storing the ParameterDict here would register it as a second child module.
+        # Look up its current parameter because meta materialization replaces the original.
         self._get_weight = partial(weights.__getitem__, "embed")
         self.num_embeddings, self.embedding_dim = weights["embed"].shape
 
@@ -87,7 +88,7 @@ class QwenMultimodalModel(MultimodalModelForCausalLM):
         return {"raw_input_ids": raw_input_ids} if mm_inputs.inputs_embeds is not None else {}
 
 
-def _frame_attention_args(
+def frame_attention_args(
     grid: list[tuple[int, int, int]], device: torch.device
 ) -> dict[str, torch.Tensor | int]:
     """Each frame is one bidirectional context sequence in the packed attention call."""
@@ -114,7 +115,7 @@ def _frame_attention_args(
     )
 
 
-class _VisionInputs(MultimodalEncoderMixin):
+class VisionInputs(MultimodalEncoderMixin):
     merge: int
     patch: int
     pixel_width: int
@@ -200,7 +201,7 @@ class _VisionInputs(MultimodalEncoderMixin):
             max_num_encoder_tokens: Optional patch budget for one item.
         """
         sizes = {}
-        for modality in _MEDIA_KEYS:
+        for modality in MEDIA_KEYS:
             grid = self._dummy_grid(input_processor, modality, max_num_encoder_tokens)
             if grid is not None:
                 sizes[modality] = math.prod(grid)
@@ -230,16 +231,16 @@ class _VisionInputs(MultimodalEncoderMixin):
         """Each tower call builds its own encoder-only attention arguments from its frames."""
 
 
-def _validate_request(tower, request, max_patches: int) -> None:
+def validate_request(tower, request, max_patches: int) -> None:
     """Validate each media item's geometry, embedding length and M-RoPE prompt positions."""
     data = request.py_multimodal_data
     if not data:
         return
     grids = {}
-    for modality, (pixel_key, grid_key) in _MEDIA_KEYS.items():
+    for modality, (pixel_key, grid_key) in MEDIA_KEYS.items():
         media = data.get(modality)
         if media is not None:
-            grids[modality] = _media_grid(tower, modality, media, pixel_key, grid_key, max_patches)
+            grids[modality] = media_grid(tower, modality, media, pixel_key, grid_key, max_patches)
     if not grids:
         return
 
@@ -247,18 +248,18 @@ def _validate_request(tower, request, max_patches: int) -> None:
     if (
         mrope_ids is None
         or mrope_ids.dim() != 3
-        or tuple(mrope_ids.shape[:2]) != (_POSITION_AXES, 1)
+        or tuple(mrope_ids.shape[:2]) != (POSITION_AXES, 1)
         or mrope_ids.shape[2] != request.prompt_len
     ):
         raise ValueError(
-            f"a media request needs the [{_POSITION_AXES}, 1, {request.prompt_len}] "
+            f"a media request needs the [{POSITION_AXES}, 1, {request.prompt_len}] "
             "mrope_config.mrope_position_ids from the input processor, one position per prompt "
             f"token; got {None if mrope_ids is None else tuple(mrope_ids.shape)}"
         )
 
     metadata = get_multimodal_item_metadata(data)
     merge_unit = tower.merge**2
-    other_tokens = _check_item_order(grids, metadata, data, merge_unit)
+    other_tokens = check_item_order(grids, metadata, data, merge_unit)
 
     cumsum = data.get("multimodal_embed_mask_cumsum")
     if cumsum is not None:
@@ -271,8 +272,8 @@ def _validate_request(tower, request, max_patches: int) -> None:
             )
 
 
-def _media_grid(
-    tower: _VisionInputs,
+def media_grid(
+    tower: VisionInputs,
     modality: str,
     media: dict[str, Any],
     pixel_key: str,
@@ -327,7 +328,7 @@ def _media_grid(
     return grid
 
 
-def _check_item_order(grids, metadata, data, merge_unit: int) -> int:
+def check_item_order(grids, metadata, data, merge_unit: int) -> int:
     """Check the vision items and count placeholder tokens belonging to other towers."""
     if metadata is None or not metadata.item_refs:
         raise ValueError(f"a request carrying {sorted(grids)} needs item metadata in prompt order")
@@ -347,7 +348,7 @@ def _check_item_order(grids, metadata, data, merge_unit: int) -> int:
         if modality not in grids:
             if modality not in MEDIA_MODALITIES:
                 raise ValueError(f"item_refs names an unknown media modality {modality!r}")
-            if modality in _MEDIA_KEYS or data.get(modality) is None:
+            if modality in MEDIA_KEYS or data.get(modality) is None:
                 raise ValueError(
                     f"item_refs names {modality!r} but the request has no {modality} payload"
                 )
@@ -374,7 +375,7 @@ def _check_item_order(grids, metadata, data, merge_unit: int) -> int:
     return other_tokens
 
 
-def _check_vision_deployment(model_config, llm_args) -> None:
+def check_vision_deployment(model_config, llm_args) -> None:
     mm_config = llm_args.multimodal_config
     if mm_config is None or model_config.disable_mm_encoder or model_config.mm_encoder_only:
         return

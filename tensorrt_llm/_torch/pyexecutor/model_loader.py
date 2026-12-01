@@ -1955,9 +1955,11 @@ class ModelLoader:
         # built-in class and applied its model defaults to `llm_args`: a
         # modeling_v2 target reads the arguments as the engine will run with
         # them and never overrides those defaults.
-        config = replace(config,
-                         modeling_v2_target=modeling_v2_resolve_on_all_ranks(
-                             config, self.llm_args))
+        routed = copy.copy(config)
+        target = modeling_v2_resolve_on_all_ranks(routed, self.llm_args)
+        config = replace(
+            routed if target and not config.mm_encoder_only else config,
+            modeling_v2_target=target)
         AutoModelForCausalLM._validate_encoder_attention_backend(config)
 
         self.llm_args._validate_dflash_target(config)

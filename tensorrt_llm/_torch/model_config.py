@@ -477,6 +477,11 @@ class MoESelection:
                                                quant_config=quant_config)
 
 
+def _is_mm_disagg() -> bool:
+    """Whether the deployment uses separate multimodal encoder and prefill workers."""
+    return os.getenv("TLLM_MULTIMODAL_DISAGGREGATED") == "1"
+
+
 @dataclass(kw_only=True)
 class ModelConfig(Generic[TConfig]):
     pretrained_config: Optional[TConfig] = None
@@ -599,12 +604,11 @@ class ModelConfig(Generic[TConfig]):
     # If true, ONLY the vision encoder part of the full model is loaded/executed.
     mm_encoder_only: bool = False
 
-    # If true, the multimodal encoder of a multimodal checkpoint is NOT
-    # instantiated/loaded and the model serves text-only requests. This is
-    # opt-in per model: each model implementation must honor this flag when
-    # building its encoder (currently Mistral3 and the Qwen3-VL / Qwen3.5-VL
-    # models); a model that does not check it simply ignores the flag (no-op).
+    # Reject prefill inputs that need local media encoding. Some models also skip building the encoder.
     disable_mm_encoder: bool = False
+    # None derives the role from settings and checkpoint. True permits requests that need local encoding.
+    # Keep the worker decision when wrappers replace the checkpoint config with its text config.
+    has_local_mm_encoder: bool | None = None
 
     # Video pruning rate for VLM models (None = EVS disabled)
     video_pruning_rate: Optional[float] = None
@@ -697,6 +701,7 @@ class ModelConfig(Generic[TConfig]):
         if self._frozen:
             if key not in ('_frozen', 'extra_attrs', 'pretrained_config',
                            'quant_config', '_kv_cache_layer_specs',
+                           'has_local_mm_encoder',
                            '_mm_encoder_parallel_layout',
                            'ssm_state_pool_geometry',
                            '_preserve_kv_cache_quant_algo'):
@@ -732,6 +737,8 @@ class ModelConfig(Generic[TConfig]):
             raise ValueError(
                 "moe_backend and moe_tactic are one MoE selection: pass both "
                 f"or neither (got {sorted(changes)})")
+        if changes.get("disable_mm_encoder"):
+            changes["has_local_mm_encoder"] = False
         config = copy.copy(self)
         config._mm_encoder_parallel_layout = None
         for name, value in changes.items():
@@ -743,6 +750,16 @@ class ModelConfig(Generic[TConfig]):
         return config
 
     def __post_init__(self):
+        if self.disable_mm_encoder:
+            self.has_local_mm_encoder = False
+        elif self.has_local_mm_encoder is None:
+            configured = self.pretrained_config is None or any(
+                getattr(self.pretrained_config, key, None) is not None
+                for key in ("vision_config", "vision_tower_cfg", "audio_config",
+                            "sound_config", "embd_layer", "num_mel_bins"))
+            self.has_local_mm_encoder = configured and (self.mm_encoder_only
+                                                        or not _is_mm_disagg())
+
         # Fused expert reduction can change accumulation order between runs.
         if (os.getenv("FORCE_DETERMINISTIC", "0") == "1"
                 or os.getenv("FORCE_MOE_KERNEL_DETERMINISTIC", "0") == "1"):

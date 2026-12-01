@@ -60,7 +60,7 @@ from _validating import (  # noqa: E402,F401 — path above; fixture by name
 
 CHECKPOINT = "Qwen3.8-Flash-Next-FP8"
 
-Shell = M.ModelingV2Qwen38FlashNextFp8Sm10xDefaultForConditionalGeneration
+Shell = M.Qwen38FlashNextFp8Sm10xDefaultForConditionalGenerationV2
 
 _VISION = dict(
     deepstack_visual_indexes=[], depth=27, dtype="bfloat16", hidden_act="gelu_pytorch_tanh",
@@ -523,7 +523,7 @@ def _hf_pair(cap=None):
     def run(tower, media, references, monkeypatch):
         (px0, grid0), (px1, grid1) = media["image0"], media["image1"]
         if cap is not None:
-            assert V._frame_calls([(1, 28, 42), (1, 14, 20)], cap) == [[(1, 28, 42)], [(1, 14, 20)]]
+            assert V.frame_calls([(1, 28, 42), (1, 14, 20)], cap) == [[(1, 28, 42)], [(1, 14, 20)]]
             monkeypatch.setattr(V, "VISION_CALL_MAX_PATCHES", cap)
         with torch.inference_mode():
             out = tower(torch.cat([px0, px1]), torch.cat([grid0, grid1]))
@@ -537,7 +537,7 @@ def _hf_pair(cap=None):
 def _hf_video_in_two_calls(tower, media, references, monkeypatch):
     """The per-call ceiling lowered to one 384-patch frame: the video runs as two calls."""
     px, grid = media["video"]
-    assert V._frame_calls([(2, 16, 24)], 384) == [[(1, 16, 24)], [(1, 16, 24)]]
+    assert V.frame_calls([(2, 16, 24)], 384) == [[(1, 16, 24)], [(1, 16, 24)]]
     monkeypatch.setattr(V, "VISION_CALL_MAX_PATCHES", 384)
     with torch.inference_mode():
         out = tower(px, grid)

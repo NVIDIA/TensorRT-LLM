@@ -193,13 +193,15 @@ def test_gemma4_breakable_inputs_preserve_per_layer_token_ids(use_multimodal_emb
 @pytest.mark.parametrize(
     "vision,audio", [(True, False), (False, True), (False, False), (True, True)]
 )
-def test_gemma4_unified_encoder_cache_follows_local_projections(vision, audio):
+def test_gemma4_unified_encoder_cache_follows_configured_modalities(vision, audio):
     model = Gemma4UnifiedForConditionalGeneration.__new__(Gemma4UnifiedForConditionalGeneration)
     torch.nn.Module.__init__(model)
-    model.vision_tower = model.audio_tower = None
-    model.embed_vision = torch.nn.Identity() if vision else None
-    model.embed_audio = torch.nn.Identity() if audio else None
-    model.model_config = ModelConfig(multimodal_config=MultimodalConfig())
+    model.model_config = ModelConfig(
+        pretrained_config=SimpleNamespace(
+            vision_config={} if vision else None, audio_config={} if audio else None
+        ),
+        multimodal_config=MultimodalConfig(),
+    )
 
     assert model.encoder_cache_active == (vision or audio)
 

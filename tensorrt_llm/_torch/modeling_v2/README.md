@@ -242,10 +242,11 @@ are a small example.
 
 A vision-language target declares its decoder and its towers on
 `MultimodalModelForCausalLM`. The base constructs the decoder as `llm` and
-stores the local towers in `self.mm_encoders`, an `nn.ModuleDict` keyed by their declared names.
+stores the local towers in `self.mm_encoders`, an `nn.ModuleDict` keyed by
+their declared names. Each modality and checkpoint prefix must have one owner.
 
 ```python
-class ModelingV2MyTargetForConditionalGeneration(MultimodalModelForCausalLM):
+class MyTargetForConditionalGenerationV2(MultimodalModelForCausalLM):
     llm_class = ModelingV2MyTarget
     mm_encoder_specs = {
         "vision": MultimodalEncoderSpec(
@@ -254,33 +255,51 @@ class ModelingV2MyTargetForConditionalGeneration(MultimodalModelForCausalLM):
     }
 ```
 
-Each spec constructs a local tower with the corresponding checkpoint subconfig
-(for example, `vision_config`) and the decoder activation dtype. When the checkpoint
-has no subconfig for that encoder name, the tower receives the composite config.
+On a worker with `ModelConfig.has_local_mm_encoder`, each spec constructs a tower
+with its checkpoint subconfig (for example, `vision_config`) and the decoder
+activation dtype. A tower without a named subconfig receives the composite config.
 `weight_prefix` accepts one prefix or a tuple of disjoint prefixes for a tower
 and its projector. With `disable_mm_encoder`, the base skips tower construction
 and matching values in the weight mapping it receives. The checkpoint reader
 can still load an entire shard before calling the model.
 
-| Feature | Tower or processor contract |
-| --- | --- |
-| Chunked prefill | The processor publishes prompt embedding positions. The shared forward retrieves request embeddings and selects the active chunk. |
-| Grouped encoding | One spec defines one compatible group. Its tower's `build_batched_input(params)` packs in declared modality order, then request order. `forward(**packed)` preserves that order. The processor provides prompt-ordered `item_refs` and exact `output_embedding_lengths` for real and dummy inputs. |
-| Item scheduling | Each tower opts in with `supports_mm_encoder_item_scheduling`. The paired processor supplies costs and field partitions in `get_mm_item_metadata`, maximum item sizes, output capacity, and legal dummy inputs. A tower with tighter limits can implement `get_mm_max_tokens_per_item` and `get_dummy_mm_data` together. Both receive the processor as their first argument. |
-| Cross-request cache | Every tower declares `supports_encoder_cache` when its output is reusable by stable media and processor hashes. The mixin builds partial misses from the processor's partitions. A worker needs a local tower and a positive `encoder_cache_max_bytes` for persistent reuse. |
-| Side-stream prefetch | A tower that runs safely on the current stream declares `multimodal_data_device_paths`. The base combines paths across towers. Configure `encoder_side_stream_max_ahead` with item scheduling disabled. |
-| GPU vision normalization | Image and video towers opt in with `supports_vision_gpu_normalize`. The architecture's processor must support raw pixels with `VisionNormalization`. The packer calls `normalize_vision_pixels` after staging. |
-| Encoder attention | The model exposes each tower's `supported_encoder_attention_backends` by spec name. An empty set declares fixed attention. Configurable towers receive a private `model_config` with explicit selections applied. Use `get_encoder_attention_backend(name, default)` when the tower's default differs from the decoder's. |
+Start with the mixin's `encode_multimodal_inputs`, `prepare_multimodal_inputs`
+and `forward`. Override one only when the target has a clear reason. Together
+they batch compatible tower inputs, reuse encoder outputs across chunks and
+requests, and place each active embedding at its prompt position before calling
+the decoder. For a decoder that needs extra arguments, use
+`get_language_model_extra_forward_kwargs`. Both Qwen composites use it to pass the
+original token IDs, including media placeholder IDs, to per-layer embeddings (PLE)
+and one-model multi-token prediction (MTP).
 
-The mixin uses the decoder's `model.embed_tokens` to fuse text and media into
-`inputs_embeds`. Both Qwen composites declare `supports_multimodal_breakable_cuda_graph`
-so the runner can stage these embeddings for breakable prefill with the tower enabled.
-`get_language_model_extra_forward_kwargs` supplies the original token IDs for
-per-layer embeddings and one-model MTP, including image placeholder IDs.
-The Qwen processor supplies M-RoPE positions, item partitions and merged lengths.
+Every V2 multimodal target must pass the [CPU conformance test](../../../tests/unittest/_torch/multimodal/conformance/test_runtime_features.py).
+It checks text and multimodal embedding fusion for each declared modality,
+encoding once across prefill chunks, reuse across requests for cache-capable
+targets, and zero tower calls for text-only and generation-only requests.
 
-Composites inherit the shared forward, grouped encoder and input preparation methods.
-Subclass registration checks all three.
+Prioritize P0 for new targets, including parity with the decoder's supported
+graph modes. P1 features depend on the tower or deployment. The tier describes
+onboarding priority. Check each target's actual support before enabling a feature.
+
+| Tier | Feature | What the target supplies | Performance impact |
+| --- | --- | --- | --- |
+| P0 | Grouped encoding | Tower `build_batched_input(params)` packs in spec modality order, then request order. Tower `forward(**packed)` preserves that order. Processor `get_mm_item_metadata` supplies prompt-ordered `item_refs` and exact `output_embedding_lengths` for real and dummy inputs. | Compatible requests share a tower call. |
+| P0 | Chunked prefill | The processor identifies placeholders through `get_mm_token_ids` or the out-of-vocabulary range, framing through `get_mm_special_token_ids`, and item spans through token counts such as `get_num_tokens_per_image` and `get_num_tokens_per_video`. The default fusion uses the decoder's `model.embed_tokens`. | A chunk boundary inside an item reuses its encoded embeddings and selects only the active positions. |
+| P0 | Text-only and generation-only execution | Inherit `select_multimodal_params` and the shared forward. Honor `disable_mm_encoder` at construction and weight loading. | Text and decode steps skip tower work. Text-only workers also save tower memory. |
+| P0 | Encoder cache reuse across requests | All towers declare `supports_encoder_cache`. The processor must support stable media and preprocessing-argument hashes and supply exact per-item output lengths. For partial hits, declare `input_partitions` in `get_mm_item_metadata` or implement `build_multimodal_encoder_input` on the model. A local encoder and positive `encoder_cache_max_bytes` enable reuse. | A repeated item bypasses the tower. Partial hits encode only missing items. |
+| P0 | Item scheduling | All towers declare `supports_mm_encoder_item_scheduling` for independently encodable items. Processor hooks are `get_mm_item_metadata` (costs and partitions), `get_mm_max_tokens_per_item`, `get_max_mm_encoder_output_embeddings` and `get_dummy_mm_data`. A tower with tighter limits can override the sizing and dummy hooks together. Supply `embedding_dim` and `embedding_dtype` if cached outputs differ from text embeddings. | The scheduler batches items within the encoder budget so one large request need not monopolize a step. |
+| P0 | Media KV-cache reuse | Preserve media identity, prompt positions and token counts in the processor. | Matching prefixes reuse decoder KV blocks across turns. |
+| P0 | Breakable prefill CUDA graphs | Declare `supports_multimodal_breakable_cuda_graph` when the decoder accepts staged `inputs_embeds`. Extend `prepare_breakable_cuda_graph_inputs` for additional per-step inputs. | Preparing text or fused embeddings before replay lets both paths share one captured decoder body and save launch overhead. |
+| P0 | Decoder compilation and piecewise CUDA graphs | Inherit `apply_llm_torch_compile` to compile the decoder core. Check the decoder's supported piecewise graph modes. | Compiling only the decoder keeps variable-size tower work out of the compiled graph. |
+| P0 | uint8 media | The processor accepts the loader's uint8 pixel format and supplies model-specific media I/O defaults through `get_preferred_media_io_kwargs` if needed. | Keeping pixels in uint8 reduces host storage. |
+| P0 | Prefill-to-decode handoff | Processors with M-RoPE implement `export_decode_state` and `restore_decode_state` to preserve positions at decode. | A decode worker can continue from transferred prefill state without processing the media again. |
+| P0 | Encoder data parallelism | Build the tower with the encoder mapping and batch independently encodable items. | Replicas distribute media encoding across GPUs. |
+| P0 | Encoder attention | Each tower declares `supported_encoder_attention_backends` (empty for fixed attention). Configurable towers use `model_config.get_encoder_attention_backend(name, default)`. | A deployment can select the kernel best suited to its hardware and media lengths. |
+| P1 | Side-stream prefetch | Declare `multimodal_data_device_paths` and run safely on the current stream. Set `encoder_side_stream_max_ahead` with item scheduling disabled. | Prefetch can overlap upcoming encoder work with decoder execution. |
+| P1 | GPU vision normalization | Image and video towers and the model class registered for the architecture declare `supports_vision_gpu_normalize`. The processor supplies raw pixels with `VisionNormalization`, and the packer calls `normalize_vision_pixels` after transfer. | Transferring uint8 pixels reduces host-to-device traffic and moves normalization off the CPU. |
+| P1 | Encoder tensor parallelism | Shard tower weights and computation using the encoder mapping. | Sharding can reduce per-rank memory at the cost of communication. |
+| P1 | Encoder CUDA graphs | The tower declares `encoder_cuda_graph_modality` and implements `_build_blocks_graph_runner`. | Replaying captured tower blocks reduces launch overhead for compatible shapes. |
+| P1 | Encoder-to-prefill handoff | The processor reconstructs embeddings and their prompt layout in `build_disagg_prefill_multimodal_inputs` for a target that accepts the handoff. | A dedicated encoder worker can supply prefill embeddings and scale separately. |
 
 Modeling V2 checks admission before batching. The base accepts in-vocabulary
 prompt IDs. A target using out-of-vocabulary media sentinels needs admission
@@ -290,7 +309,7 @@ context. A generation-only request may still carry the original media.
 Composites reject attached embeddings. Other routed V2 targets accept them only
 in supported encoder/prefill disaggregated configurations. This check also applies
 to generation-only requests. M-RoPE positions alone pass these checks.
-Targets with their own tower expose it as `mm_encoder`.
+Admission reads `ModelConfig.has_local_mm_encoder` for the worker.
 
 | Media architecture | Composite | Existing encoder | Text-only targets |
 | --- | --- | --- | --- |
@@ -301,11 +320,13 @@ Targets with their own tower expose it as `mm_encoder`.
 | MiniMax-M3 | — | — | NVFP4 TP4/TP8 on sm103 and TP2/TP4/TP8 on sm107 |
 | MiniMax-M3.1-Flash (sm107) | — | DEP | TP2, TP4, TP8, TP2 context and DEP2 context |
 
-The Qwen vision towers encode inline or with side-stream prefetch. They support neither
+The Qwen processor supplies M-RoPE positions, item partitions and merged output lengths.
+Both Qwen towers support encoder caching and GPU vision normalization and encode
+inline or with side-stream prefetch. They support neither
 item scheduling nor encoder CUDA graphs. The composites reject encoder/prefill
 disaggregated mode at startup.
 
-Name a new composite `ModelingV2<Target>ForConditionalGeneration`. Its decoder
+Name a new composite `<Target>ForConditionalGenerationV2`. Its decoder
 keeps the name `ModelingV2<Target>`.
 
 ## Routing

@@ -266,7 +266,7 @@ if TYPE_CHECKING:
 from tensorrt_llm._torch.modeling_v2.multimodal import MultimodalEncoderSpec
 
 from .. import ple_host_table as _ple_host
-from .._vision import QwenMultimodalModel, QwenTokenEmbedding, _check_vision_deployment
+from .._vision import QwenMultimodalModel, QwenTokenEmbedding, check_vision_deployment
 from . import pool as _pool
 from . import vision as _vision
 from . import weights as _weights
@@ -7029,7 +7029,7 @@ class ModelingV2Qwen38FlashNextFp8Sm10xDefault(
                 f"kv_cache_config.max_attention_window={windows}; the target implements no "
                 "sliding window: every attention layer's window is max_seq_len"
             )
-        _check_vision_deployment(model_config, llm_args)
+        check_vision_deployment(model_config, llm_args)
         kv_cache_quant_algo = engine_kv_cache_quant_algo(model_config, llm_args)
         if kv_cache_quant_algo not in (None, QuantAlgo.FP8, QuantAlgo.NVFP4):
             raise NoTarget(
@@ -7263,7 +7263,7 @@ class ModelingV2Qwen38FlashNextFp8Sm10xDefault(
             warm_prefill_grouped(device, dims.local_experts)
 
 
-class ModelingV2Qwen38FlashNextFp8Sm10xDefaultForConditionalGeneration(QwenMultimodalModel):
+class Qwen38FlashNextFp8Sm10xDefaultForConditionalGenerationV2(QwenMultimodalModel):
     llm_class = ModelingV2Qwen38FlashNextFp8Sm10xDefault
     # Replicated on every rank, at the activation dtype.
     mm_encoder_specs = {

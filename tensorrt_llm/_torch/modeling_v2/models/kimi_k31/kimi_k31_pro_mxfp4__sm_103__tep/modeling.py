@@ -8068,12 +8068,6 @@ class K31DFlashWorker(
 # counted. The tower's checkpoint key prefixes are ``weights.py``'s.
 
 
-def multimodal_disaggregated() -> bool:
-    """Whether the deployment sets encoder / prefill disaggregation (``TLLM_MULTIMODAL_DISAGGREGATED``): the
-    prefill server then runs no local vision tower."""
-    return os.getenv("TLLM_MULTIMODAL_DISAGGREGATED", "0") == "1"
-
-
 #: The vision config fields this tower builds, at the only value it builds them with.
 _SUPPORTED_VARIANT = (
     ("norm_type", "rmsnorm"),
@@ -8628,7 +8622,7 @@ class K31VLWrapper(PreTrainedModel):
         # The weight loader builds MoonViT for local image prefill. A disaggregated
         # generation worker consumes the image KV from its context worker.
         self.mm_encoder: Optional[K31VisionTower] = None
-        self._skip_mm_encoder = multimodal_disaggregated() or model_config.disable_mm_encoder
+        self._skip_mm_encoder = not model_config.has_local_mm_encoder
 
         text_model_config = copy.copy(model_config)
         assert hasattr(config, "text_config"), "Kimi K3.1 config must have text_config"
