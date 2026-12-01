@@ -2529,12 +2529,6 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         if isinstance(routing_key, dict):
             conv_id = routing_key.get("conversation_id")
             content_hashes = routing_key.get("block_hashes")
-            # A compressed edge retains the entire suffix from this wire key.
-            # Check it before changing any placement or prefix-index state.
-            if content_hashes is not None and (
-                    not isinstance(content_hashes, list)
-                    or not all(type(h) is int for h in content_hashes)):
-                raise ValueError("block_hashes must be a list of integers")
             num_tokens = routing_key.get("num_tokens")
             block_tokens = routing_key.get("block_tokens")
         self._validate_servers_available()
@@ -2546,6 +2540,12 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 previous = self._conv_num_tokens.get(conv_id)
                 load = self._known_conversation_load(conv_id, num_tokens)
             elif conv_id:
+                # A new placement retains the full suffix in a compressed edge.
+                # Sticky placements above do not consume the content hashes.
+                if content_hashes is not None and (
+                        not isinstance(content_hashes, list)
+                        or not all(type(h) is int for h in content_hashes)):
+                    raise ValueError("block_hashes must be a list of integers")
                 if (content_hashes is None
                         and self._needs_content(conv_id, exclude_server)):
                     return None, {ROUTING_CONTENT_REQUIRED: True}, req_id

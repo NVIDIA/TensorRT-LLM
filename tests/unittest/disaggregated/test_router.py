@@ -2417,7 +2417,7 @@ async def test_conversation_router_content_memory_is_bounded(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("hashes", [[1, None], "123"])
+@pytest.mark.parametrize("hashes", [[1, None], "123", [True, 2, 3]])
 async def test_conversation_router_by_key_rejects_invalid_hashes(hashes):
     router = ConversationRouter(server_role=None,
                                 servers=["server1"],
@@ -2431,6 +2431,27 @@ async def test_conversation_router_by_key_rejects_invalid_hashes(hashes):
     assert 2 not in router._coord_pending
     trie = router._conv_content_trie
     assert trie.find_longest_prefix_match(key["block_hashes"]) == ("known", 3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hashes", [[1, None], "123", [True, 2, 3]])
+async def test_conversation_router_sticky_key_ignores_unused_hashes(hashes):
+    router = ConversationRouter(server_role=None,
+                                servers=["server1"],
+                                **_NEW_CONV_ARGS)
+    key = {"conversation_id": "known", "block_hashes": [1, 2, 3]}
+    await router.get_next_server_by_key(key, req_id=1)
+    await router.finish_request_by_id(1, False)
+    server, _, _ = await router.get_next_server_by_key(
+        {
+            "conversation_id": "known",
+            "block_hashes": hashes
+        }, req_id=1)
+    assert server == "server1"
+    assert router._coord_pending[1] == ("server1", 1)
+    assert router._server_content_load["server1"] == 1
+    assert router._conv_content_trie.find_longest_prefix_match(
+        key["block_hashes"]) == ("known", 3)
 
 
 @pytest.mark.asyncio
