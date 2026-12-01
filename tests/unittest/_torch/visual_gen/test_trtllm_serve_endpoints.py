@@ -249,7 +249,7 @@ class MockVisualGen:
         # ``last_params`` is the engine's snapshot; ``last_route_params`` is the
         # object the route passed in, which the route may change afterwards.
         self.last_inputs = None
-        self.last_params = None
+        self.last_params: Optional[VisualGenParams] = None
         self.last_route_params = None
         # Resolved reference bytes per slot, recorded at generation time.
         self.last_ref_bytes = {}
@@ -1231,6 +1231,8 @@ class TestImageEdit:
         )
 
         assert resp.status_code == 200
+        assert gen.last_params is not None
+        assert isinstance(gen.last_params.image_reference, list)
         assert gen.last_params.image_reference[0].format == "bytes"
         assert isinstance(gen.last_params.image_reference[0].content, bytes)
         assert gen.last_params.num_images_per_prompt == 2
@@ -1262,6 +1264,7 @@ class TestImageEdit:
         )
 
         assert resp.status_code == 200
+        assert gen.last_params is not None
         assert (gen.last_params.width, gen.last_params.height) == expected_dimensions
 
     @pytest.mark.threadleak(enabled=False)  # FileResponse spawns AnyIO worker threads
@@ -1281,6 +1284,8 @@ class TestImageEdit:
         body = resp.json()
         url = body["data"][0]["url"]
         assert "/v1/images/" in url and "/content" in url
+        assert gen.last_params is not None
+        assert isinstance(gen.last_params.image_reference, list)
         assert gen.last_params.image_reference[0].format == "bytes"
         assert isinstance(gen.last_params.image_reference[0].content, bytes)
 
@@ -1504,6 +1509,8 @@ class TestImageEdit:
         )
 
         assert resp.status_code == 200
+        assert gen.last_params is not None
+        assert isinstance(gen.last_params.image_reference, list)
         assert len(gen.last_params.image_reference) == 16
         assert len(resp.json()["data"]) == 1
         assert list(tmp_path.iterdir()) == []
@@ -1925,7 +1932,7 @@ class TestImageEdit:
                     self._event_loop.run_until_complete(self._serve())
                 finally:
                     self.pending_at_close = sum(
-                        ref() is not None and not ref().done() for ref in self.waiters
+                        (waiter := ref()) is not None and not waiter.done() for ref in self.waiters
                     )
                     self._event_loop.close()
 
