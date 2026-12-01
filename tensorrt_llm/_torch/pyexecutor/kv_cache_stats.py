@@ -187,6 +187,14 @@ class KVCacheV2IterationStatsReport:
     connector_cached_tokens: int | None = None
     storage_stats: list[dict[str, int | tuple[int, ...]]] = field(default_factory=list)
     num_conversations: int | None = None
+    # Hybrid recurrent models: prefix tokens that matched in the attention cache for requests
+    # admitted during this iteration, and how many of them were recomputed because no recurrent
+    # state snapshot covered them. None for models without recurrent layers, for a target paired
+    # with a draft KV pool (one-model MTP/Eagle3 with block reuse), whose lookups stop at the depth
+    # both pools hold, and for mixed-precision KV or a required sliding-window attention buffer
+    # (FP4-MLA, short SWA), whose lookups can stop short of the attention match.
+    prefix_matched_tokens: int | None = None
+    prefix_snapshot_lost_tokens: int | None = None
 
 
 def serialize_kv_cache_iteration_stats(stats, keys: tuple[str, ...] | None = None) -> dict:
@@ -292,6 +300,9 @@ def append_kv_cache_iteration_stats(stats_dict: dict, kv_iter_stats) -> None:
         stats_dict["kvCacheNumConversations"] = kv_iter_stats.num_conversations
     if kv_iter_stats.connector_cached_tokens is not None:
         stats_dict["iterConnectorCachedTokens"] = kv_iter_stats.connector_cached_tokens
+    if kv_iter_stats.prefix_matched_tokens is not None:
+        stats_dict["iterPrefixMatchedTokens"] = kv_iter_stats.prefix_matched_tokens
+        stats_dict["iterPrefixSnapshotLostTokens"] = kv_iter_stats.prefix_snapshot_lost_tokens
 
     stats_dict["kvCacheIterationStatsByPoolGroup"] = {
         str(pool_group_id): {
