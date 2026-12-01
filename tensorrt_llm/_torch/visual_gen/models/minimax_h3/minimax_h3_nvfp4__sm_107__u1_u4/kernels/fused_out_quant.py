@@ -16,10 +16,10 @@
 
 The attention output has no producer kernel to fuse its quantization into (the attention backend
 owns the epilogue), so the Linear re-reads the BF16 tensor through ``quantize_with_block_size``.
-That kernel runs one row per thread block with one 16-byte load per thread in flight, which on a
-Rubin-class part leaves it bound by memory-level parallelism at roughly a fifth of the HBM
-bandwidth. The kernel here computes the same bytes with the access pattern of ``fused_quant.py``:
-a tile of ``RB`` rows by ``CH`` columns per program, loaded as one contiguous block per row.
+That kernel runs one row per thread block with one 16-byte load per thread in flight, which
+leaves it bound by memory-level parallelism rather than by memory bandwidth. The kernel here
+computes the same bytes with the access pattern of ``fused_quant.py``: a tile of ``RB`` rows by
+``CH`` columns per program, loaded as one contiguous block per row.
 
 Rounding points are those of ``cvt_warp_fp16_to_fp4`` (cpp/tensorrt_llm/kernels/quantization.cuh):
 block amax over 16 columns, ``sf = e4m3(gs * (amax * rcp(6)))`` with ``rcp.approx.ftz``,

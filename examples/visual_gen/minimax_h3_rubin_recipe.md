@@ -1,21 +1,21 @@
 # MiniMax-H3 on Rubin: optimized configs and results
 
-NVIDIA VR200 (Rubin, SM 107), one node of 4 GPUs. TensorRT-LLM VisualGen. Two recipes: NVFP4 and FP8. All configurations (shipping BF16, NVFP4, and FP8) were measured out of the box at 50 sampler steps in the `feat/minimax-h3-rubin` release container (`1.4.0a0.dev202611260037`) on both VR200 (SM 107) and Blackwell GB300 (SM 103).
+NVIDIA VR200 (Rubin, SM 107), one node of 4 GPUs. TensorRT-LLM VisualGen. Two recipes: NVFP4 and FP8. All configurations (shipping BF16, NVFP4, and FP8) were verified out of the box at 50 sampler steps in the `feat/minimax-h3-rubin` release container (`1.4.0a0.dev202611260037`) on both VR200 (SM 107) and Blackwell GB300 (SM 103).
 
 ## TL;DR
 
-Two recipes serve MiniMax-H3 text-to-video-with-audio on Rubin. The NVFP4 recipe has the lowest measured latency: speedup ratio `S = 2.36×` on one GPU and `2.13×` on four over shipping BF16 at 50 sampler steps (the upstream default). It keeps the 30 Linear groups with the largest output error in BF16 and runs the other 248 block Linears in NVFP4. The FP8 recipe is the quality-first one: checkpoint `nvidia/MiniMax-H3-FP8`, static per-tensor FP8 with eight blocks keeping their main Linears in BF16. It reads `S = 2.11×` on one GPU and `2.04×` on four, with lower median LPIPS against BF16 in both cells (`0.361 / 0.374` against `0.510 / 0.525` for NVFP4). Quality at 50 steps is measured by LPIPS against BF16 (section 4.4). `S = T_base / T_new`; time reduction `Δ % = (1 − T_new / T_base) × 100`. The FP8 recipe runs a static FP8 scenario on both topologies: the SM 107 one on one GPU and the packed FP8 Ulysses one on four.
+Two recipes serve MiniMax-H3 text-to-video-with-audio on Rubin. The NVFP4 recipe has the lowest latency of the three configurations, on one GPU and on four, at 50 sampler steps (the upstream default). It keeps the 30 Linear groups with the largest output error in BF16 and runs the other 248 block Linears in NVFP4. The FP8 recipe is the quality-first one: checkpoint `nvidia/MiniMax-H3-FP8`, static per-tensor FP8 with eight blocks keeping their main Linears in BF16. It is also faster than shipping BF16 on both topologies, with lower median LPIPS against BF16 in both cells (`0.361 / 0.374` against `0.510 / 0.525` for NVFP4). Quality at 50 steps is measured by LPIPS against BF16 (section 4.4). The FP8 recipe runs a static FP8 scenario on both topologies: the SM 107 one on one GPU and the packed FP8 Ulysses one on four.
 
-| Configuration | What it is | 1 GPU: wall s (S, Δ %) | 4 GPUs: wall s (S, Δ %) | LPIPS median vs BF16 at 50 steps (1 GPU / 4 GPUs) |
-| --- | --- | ---: | ---: | ---: |
-| **NVFP4 recipe** | static NVFP4 checkpoint (`nvidia/MiniMax-H3-NVFP4`) with block scales on 248 block Linears, 30 Linear groups kept in BF16, SM 107 dense FP8 attention (`trtllm-gen-fp16sm` selected via `backend: CUDNN` + FP8 Q/K/V), fused step kernels, FP8 tiled VAE decoder | 28.06 (2.36×, 57.7 %) | 8.83 (2.13×, 53.0 %) | 0.510 / 0.525 |
-| **FP8 recipe** | static per-tensor FP8 checkpoint `nvidia/MiniMax-H3-FP8`, with eight blocks keeping their main Linears in BF16. One GPU: SM 107 static FP8 scenario (`trtllm-gen-fp16sm`, fused kernels, FP8 tiled VAE decoder). Four GPUs: four-GPU static FP8 scenario (synchronous Ulysses 4 with packed FP8 exchange; `trtllm-gen-fp16sm` on SM 107 and dense cuDNN FP8 on SM 103) | 31.41 (2.11×, 52.6 %) | 9.21 (2.04×, 50.9 %) | 0.361 / 0.374 |
-| **Shipping BF16 (baseline)** | BF16 weights, CuTeDSL attention on one GPU and FlashAttention-4 one CTA (`FA_DISABLE_2CTA=1` measured reference) on four, `torch.compile` on, CUDA graphs off | 66.29 (1.00×, 0 %) | 18.80 (1.00×, 0 %) | reference |
+| Configuration | What it is | LPIPS median vs BF16 at 50 steps (1 GPU / 4 GPUs) |
+| --- | --- | ---: |
+| **NVFP4 recipe** | static NVFP4 checkpoint (`nvidia/MiniMax-H3-NVFP4`) with block scales on 248 block Linears, 30 Linear groups kept in BF16, SM 107 dense FP8 attention (`trtllm-gen-fp16sm` selected via `backend: CUDNN` + FP8 Q/K/V), fused step kernels, FP8 tiled VAE decoder | 0.510 / 0.525 |
+| **FP8 recipe** | static per-tensor FP8 checkpoint `nvidia/MiniMax-H3-FP8`, with eight blocks keeping their main Linears in BF16. One GPU: SM 107 static FP8 scenario (`trtllm-gen-fp16sm`, fused kernels, FP8 tiled VAE decoder). Four GPUs: four-GPU static FP8 scenario (synchronous Ulysses 4 with packed FP8 exchange; `trtllm-gen-fp16sm` on SM 107 and dense cuDNN FP8 on SM 103) | 0.361 / 0.374 |
+| **Shipping BF16 (baseline)** | BF16 weights, CuTeDSL attention on one GPU and FlashAttention-4 one CTA (`FA_DISABLE_2CTA=1` measured reference) on four, `torch.compile` on, CUDA graphs off | reference |
 
-- **Workload and topology**: the 38k shape (768 × 1344, 124 frames, 5.2 s, 50 sampler steps, 38,169 tokens) on one node with 4 GPUs, defined in sections 2 and 3. The one-GPU numbers are the communication-free control. Timing uses one request (the shipped request JSON, seed 42); quality uses twelve prompts.
+- **Workload and topology**: the 38k shape (768 × 1344, 124 frames, 5.2 s, 50 sampler steps, 38,169 tokens) on one node with 4 GPUs, defined in sections 2 and 3. One GPU is the communication-free control. The latency comparison uses one request (the shipped request JSON, seed 42); quality uses twelve prompts.
 - **One branch carries both recipes**: `feat/minimax-h3-rubin` of `NVIDIA/TensorRT-LLM`. The release container built from that branch (`nvcr.io/nvidia/tensorrt-llm/release:feat-minimax-h3-rubin-1.4.0a0.dev202611260037`) carries the wheel, cuDNN, and the deployment files, so deployment needs no build. It uses the standard serving path: `trtllm-serve` with a YAML, a request JSON, and the benchmark client that ships with TensorRT-LLM (section 0).
 - **Branch state**: the scenarios are on the side branch and not merged to `main` yet; section 5.5 lists what is mirrored from pull requests and what exists only on the branch.
-- **Blackwell reference**: GB300 (4 × GB300 per node), measured in the same release container with the same request and checkpoints. On one GPU and on four-GPU NVFP4, GB300 runs the family pipeline (the SM 107 scenarios require SM 107); on four-GPU FP8, GB300 runs the four-GPU static FP8 scenario (`minimax-h3-fp8-4gpu.yaml`). On GB300, `S` is `1.78×` on one GPU and `1.60×` on four for NVFP4, and `1.54×` / `1.61×` for FP8. VR200 over GB300 is `1.61×` (1 GPU) and `1.59×` (4 GPUs) on shipping BF16, `2.15×` and `2.11×` on NVFP4, and `2.21×` and `2.03×` on FP8.
+- **Blackwell reference**: GB300 (4 × GB300 per node), verified in the same release container with the same request and checkpoints. On one GPU and on four-GPU NVFP4, GB300 runs the family pipeline (the SM 107 scenarios require SM 107); on four-GPU FP8, GB300 runs the four-GPU static FP8 scenario (`minimax-h3-fp8-4gpu.yaml`). Both recipes are faster than shipping BF16 on GB300 as well.
 
 ## Contents
 
@@ -80,9 +80,9 @@ export MODEL_FP8="$S/MiniMax-H3-FP8"
 
 ```bash
 # server environment (terminal 1)
-# CPU threads: recommended; unset, OpenMP starts one thread per core and four-GPU latency regresses ~9 %
+# CPU threads: recommended; unset, OpenMP starts one thread per core and four-GPU latency regresses
 export OMP_NUM_THREADS=8
-# used for the reported four-GPU Ulysses measurements (both NVFP4 and FP8)
+# used by the four-GPU Ulysses recipes (both NVFP4 and FP8)
 export NCCL_PROTO=Simple NCCL_MIN_CTAS=64 NCCL_MAX_CTAS=64
 # required (enforced by the resolver) for one-GPU FP8 on SM 107 only
 # export NVIDIA_TF32_OVERRIDE=0
@@ -116,7 +116,7 @@ python -m tensorrt_llm.serve.scripts.benchmark_visual_gen \
 
 Four GPUs and one GPU use the same commands. The server takes the GPUs it can see: four visible GPUs with `configs/minimax-h3-nvfp4-sm107-4gpu.yaml` (or `minimax-h3-fp8-4gpu.yaml`), one with `configs/minimax-h3-nvfp4-sm107-1gpu.yaml` (or `minimax-h3-fp8-sm107-1gpu.yaml` plus `NVIDIA_TF32_OVERRIDE=0`) and `--num-gpus 1`; there is no `mpirun` and no launcher script. On a multi-GPU node, select one GPU with `export CUDA_VISIBLE_DEVICES=0` before starting the server and skip the `NCCL_*` line. The client sends one uncounted probe request first, which absorbs first-call overhead, then the three timed requests. Add `--output-media-dir "$OUT/media/"` to save outputs.
 
-**What was and was not run.** Every command of steps 2 to 5 was verified inside the release container on one VR200 node with 4 GPUs and on one GPU (`CUDA_VISIBLE_DEVICES=0`). With step 2 (`ffmpeg`) applied in a writable container, the synchronous MP4 request returned HTTP 200 with an MP4 on four GPUs and on one. The benchmark client completed its requests as shipped; by default it uses `--response-format path` (measuring server-side encoding and returning the file locator rather than transferring MP4 bytes; pass `--response-format file --format mp4` with `ffmpeg` installed to measure MP4 byte transfer with audio). Not run: the Docker commands of step 1 (verification used a Slurm container runtime). `OMP_NUM_THREADS=8` in step 4 matters on four GPUs (leaving it unset ran ~9 % slower).
+**What was and was not run.** Every command of steps 2 to 5 was verified inside the release container on one VR200 node with 4 GPUs and on one GPU (`CUDA_VISIBLE_DEVICES=0`). With step 2 (`ffmpeg`) applied in a writable container, the synchronous MP4 request returned HTTP 200 with an MP4 on four GPUs and on one. The benchmark client completed its requests as shipped; by default it uses `--response-format path` (measuring server-side encoding and returning the file locator rather than transferring MP4 bytes; pass `--response-format file --format mp4` with `ffmpeg` installed to measure MP4 byte transfer with audio). Not run: the Docker commands of step 1 (verification used a Slurm container runtime). `OMP_NUM_THREADS=8` in step 4 matters on four GPUs (leaving it unset ran slower).
 
 ```yaml
 # examples/visual_gen/requests/minimax-h3-768x1344x124-workload.yaml
@@ -132,7 +132,7 @@ requests:
   - prompt_file: minimax-h3-768x1344x124.json   # reads only the "prompt" field from the JSON
 ```
 
-6. **Read the results.** The client prints a table of `e2e_latency` and client-observed `gen_latency` (mean, median, std, min, max, percentiles) and `--save-result` writes the same as JSON; `--save-detailed` adds server-measured phase timings per request. Compare `timings.server_gen.median` (from `--save-detailed`) against the in-process generation walls in section 4 (`gen_latency` additionally includes client submission and 0.1 s polling overhead; `e2e_latency` adds encoding and response handling).
+6. **Read the results.** The client prints a table of `e2e_latency` and client-observed `gen_latency` (mean, median, std, min, max, percentiles) and `--save-result` writes the same as JSON; `--save-detailed` adds server-measured phase timings per request. `timings.server_gen.median` (from `--save-detailed`) is the server-side generation time; `gen_latency` additionally includes client submission and 0.1 s polling overhead, and `e2e_latency` adds encoding and response handling.
 
 **Files.** All six files ship in the image under `/app/tensorrt_llm/examples/visual_gen/` and on the branch under `examples/visual_gen/`: `configs/minimax-h3-nvfp4-sm107-4gpu.yaml`, `configs/minimax-h3-nvfp4-sm107-1gpu.yaml`, `configs/minimax-h3-fp8-4gpu.yaml`, `configs/minimax-h3-fp8-sm107-1gpu.yaml`, `requests/minimax-h3-768x1344x124.json`, and `requests/minimax-h3-768x1344x124-workload.yaml`. They hold no cluster paths; the checkpoint directory is the only site-specific argument. For another size, change `width` and `height` together in **all three** files: the request JSON, `common_params` in the workload YAML, and `compilation_config.resolutions` in the server YAML (all divisible by 32) so startup warmup compiles the target shape.
 
@@ -146,18 +146,12 @@ MiniMax-H3 (text-to-video-with-audio, 50-block transformer over a packed video +
 - **NVFP4**: checkpoint `nvidia/MiniMax-H3-NVFP4`, static NVFP4 on 248 block Linears, 30 Linear groups with the largest output error kept in BF16, SM 107 dense FP8 attention (`trtllm-gen-fp16sm` default, selected via `backend: CUDNN` + FP8 Q/K/V), fused step kernels, and FP8 tiled VAE decoder. One YAML key selects all of it: `pipeline_config.visual_gen_scenario: require`.
 - **FP8 (quality first)**: checkpoint `nvidia/MiniMax-H3-FP8`, a static per-tensor FP8 export keeping eight blocks' main Linears in BF16. On one SM 107 GPU, `visual_gen_scenario: require` selects `MiniMaxH3Fp8Sm107U1Pipeline` (`trtllm-gen-fp16sm` FP8 attention, fused kernels, FP8 tiled VAE decoder; requires `NVIDIA_TF32_OVERRIDE=0` from process start). On four GPUs (SM 103 or SM 107), the same key selects `MiniMaxH3Fp8U4Pipeline` (synchronous Ulysses 4 with packed FP8 exchange; `trtllm-gen-fp16sm` with Direct FP8 output on SM 107, dense `cuDNN` FP8 on SM 103).
 
-**Headline table**: the 38k workload (768 × 1344, 124 frames, 5.2 s) on one GPU and on four, measured out of the box in the `feat/minimax-h3-rubin` release container (`1.4.0a0.dev202611260037`). Generation wall in seconds is the median of timed runs, with `S = T(BF16) / T(configuration)` and `Δ % = (1 − T(configuration) / T(BF16)) × 100` on the same topology.
+**Latency ordering.** The table gives the order on the 38k workload (768 × 1344, 124 frames, 5.2 s), verified out of the box in the `feat/minimax-h3-rubin` release container (`1.4.0a0.dev202611260037`). Latency is given as an ordering only; measure a deployment with the benchmark client of section 0.
 
-| Topology | Configuration | GB300 s (S) | VR200 (Rubin, SM 107) s (S, Δ %) | VR200 vs GB300 |
-| --- | --- | ---: | ---: | ---: |
-| 1 GPU | Shipping BF16 | 107.01 (1.00×) | 66.29 (1.00×, 0 %) | 1.61× |
-| 1 GPU | NVFP4 | 60.22 (1.78×) | 28.06 (2.36×, 57.7 %) | 2.15× |
-| 1 GPU | FP8 | 69.53 (1.54×) | 31.41 (2.11×, 52.6 %) | 2.21× |
-| 4 GPUs (U4) | Shipping BF16 (`FA4 1-CTA` reference) | 29.91 (1.00×) | 18.80 (1.00×, 0 %) | 1.59× |
-| 4 GPUs (U4) | NVFP4 | 18.65 (1.60×) | 8.83 (2.13×, 53.0 %) | 2.11× |
-| 4 GPUs (U4) | FP8 | 18.67 (1.61×\*) | 9.21 (2.04×\*, 50.9 %) | 2.03× |
-
-*\*4-GPU FP8 ran `minimax-h3-fp8-4gpu.yaml` on both platforms in its own job, paired against same-job BF16 (`18.76 s` on VR200, `30.07 s` on GB300).*
+| Platform | Latency order, on 1 GPU and on 4 GPUs (U4) |
+| --- | --- |
+| VR200 (Rubin, SM 107) | NVFP4 fastest, then FP8, then shipping BF16 |
+| GB300 | both recipes ahead of shipping BF16 |
 
 ---
 
@@ -183,7 +177,7 @@ Request file: `requests/minimax-h3-768x1344x124.json` under `examples/visual_gen
 
 ## 3. Topologies
 
-**Scope.** The deployment target is one server with 4 Rubin (VR200) GPUs: Ulysses sequence parallel 4 with parallel VAE 4, all on one node. One GPU is the communication-free control and is measured with the same request. Two-node serving is out of scope.
+**Scope.** The deployment target is one server with 4 Rubin (VR200) GPUs: Ulysses sequence parallel 4 with parallel VAE 4, all on one node. One GPU is the communication-free control and uses the same request. Two-node serving is out of scope.
 
 | Topology | Layout | Attention under Ulysses | Per-topology rule |
 | --- | --- | --- | --- |
@@ -196,31 +190,23 @@ Out of scope here: two GPUs on one node and eight GPUs across two nodes (the opt
 
 ## 4. Results detail
 
-**Protocol**: 50 sampler steps in the `feat/minimax-h3-rubin` release container (`1.4.0a0.dev202611260037`); one warm-up and timed generations per launch. `S = T_base / T_new`; `Δ % = (1 − T_new / T_base) × 100`. The wall is the pipeline generation time of an in-process run, with no HTTP and no video encode (section 0 step 6 for the server-side benchmark metric).
+**Protocol**: 50 sampler steps in the `feat/minimax-h3-rubin` release container (`1.4.0a0.dev202611260037`); one warm-up and timed generations per launch. Latency is compared as the pipeline generation time of an in-process run, with no HTTP and no video encode (section 0 step 6 for the server-side benchmark metric). Latency is given as an ordering only.
 
 ### 4.1 1 GPU (U1)
 
-| 38k, 1 GPU | Shipping BF16 s | NVFP4 s (S, Δ %) | FP8 s (S, Δ %) |
-| --- | ---: | ---: | ---: |
-| **VR200 (Rubin, SM 107)** | 66.29 | 28.06 (2.36×, 57.7 %) | 31.41 (2.11×, 52.6 %) |
+On one VR200 GPU, NVFP4 is the fastest configuration and FP8 the second; both are faster than shipping BF16.
 
-Where the time goes: attention and the quantized GEMMs carry the result; the fusions, the FP8 tiled VAE decoder, and the pre-loop changes add the rest (section 6 lists every optimization). The NVFP4 recipe runs NVFP4 GEMMs on 248 block Linears and BF16 GEMMs on the 30 groups it keeps in BF16; FP8 runs static FP8 GEMMs on 42 blocks and BF16 main Linears on 8 blocks.
+Where the time goes: attention and the quantized GEMMs carry the latency reduction; the fusions, the FP8 tiled VAE decoder, and the pre-loop changes add the rest (section 6 lists every optimization). The NVFP4 recipe runs NVFP4 GEMMs on 248 block Linears and BF16 GEMMs on the 30 groups it keeps in BF16; FP8 runs static FP8 GEMMs on 42 blocks and BF16 main Linears on 8 blocks.
 
 ### 4.2 4 GPUs, one node (U4)
 
-| 38k, 4 GPUs | Shipping BF16 s (`FA4 1-CTA` reference) | NVFP4 s (S, Δ %) | FP8 s (S, Δ %) |
-| --- | ---: | ---: | ---: |
-| **VR200 (Rubin, SM 107)** | 18.80 | 8.83 (2.13×, 53.0 %) | 9.21 (2.04×, 50.9 %) |
-
-Scaling efficiency from one GPU to four (`1-GPU wall / (4 × 4-GPU wall)`): `88.2 %` for shipping BF16, `79.4 %` for NVFP4 (`28.06 / (4 × 8.83)`), and `85.3 %` for FP8 (`31.41 / (4 × 9.21)`). The quantized configurations lose more scaling efficiency than BF16 because the Ulysses all-to-all exchange does not shrink as fast as the compute kernels.
+On four VR200 GPUs the order is the same: NVFP4, then FP8, then shipping BF16. On VR200, the quantized configurations gain less from four GPUs than BF16 does, because the Ulysses all-to-all exchange does not shrink as fast as the compute kernels.
 
 ### 4.3 Blackwell reference
 
 GB300 is the Blackwell reference: one node of 4 × GB300, with the same request, checkpoints, and release container as Rubin. On 1-GPU and 4-GPU NVFP4, GB300 runs the family pipeline (the SM 107 scenarios require SM 107); on 4-GPU FP8, GB300 runs the four-GPU static FP8 scenario (`minimax-h3-fp8-4gpu.yaml`, `MiniMaxH3Fp8U4Pipeline`).
 
-- **NVFP4 on GB300**: `60.22 s` on 1 GPU (`S = 1.78×`, `Δ 43.7 %`) and `18.65 s` on 4 GPUs (`S = 1.60×`, `Δ 37.6 %`) against shipping BF16 at `107.01 s` and `29.91 s`; median LPIPS vs BF16 is `0.445` and `0.448`.
-- **FP8 on GB300**: `69.53 s` on 1 GPU (`S = 1.54×`, `Δ 35.0 %`) and `18.67 s` on 4 GPUs (`S = 1.61×` vs same-job BF16 `30.07 s`, `Δ 37.9 %`); median LPIPS vs BF16 is `0.355` and `0.319`.
-- **VR200 over GB300**: `1.61×` (1 GPU) and `1.59×` (4 GPUs) on shipping BF16, `2.15×` and `2.11×` on NVFP4, and `2.21×` and `2.03×` on FP8. Part-to-part ratios compare different systems and carry node-to-node variance.
+Both recipes are faster than shipping BF16 on GB300, on one GPU and on four. Median LPIPS against BF16 on GB300 is in section 4.4.
 
 ### 4.4 Quality position
 
@@ -233,7 +219,7 @@ GB300 is the Blackwell reference: one node of 4 × GB300, with the same request,
 | **NVFP4** | 0.510 | 0.525 | 0.445 / 0.448 |
 | **FP8** | 0.361 | 0.374 | 0.355 / 0.319 |
 
-**Reading**: FP8 has the lower median LPIPS against BF16 in every cell (`0.361 / 0.374` on VR200 against `0.510 / 0.525` for NVFP4). Choose FP8 where closeness to BF16 matters more than speed; NVFP4 leads on latency (`28.06 s / 8.83 s` vs `31.41 s / 9.21 s`).
+**Reading**: FP8 has the lower median LPIPS against BF16 in every cell (`0.361 / 0.374` on VR200 against `0.510 / 0.525` for NVFP4). Choose FP8 where closeness to BF16 matters more than speed; NVFP4 leads on latency on VR200.
 
 **Note on SM 107 FP8 attention**: On SM 107, both optimized scenarios default to the `trtllm-gen-fp16sm` dense FP8 FMHA kernel (unit-scale FP16 softmax) for lowest latency. On certain visually sensitive prompts, this kernel can show larger perceptual drift relative to dynamic FP8 `cuDNN` attention (which is used on SM 103).
 
@@ -301,8 +287,8 @@ The scenario default is `fp8_scale_fusion: qkstatic` and needs no external scale
 | --- | --- |
 | **Integration branch** | `feat/minimax-h3-rubin` in `NVIDIA/TensorRT-LLM`, a side branch of `main`. The release container (`1.4.0a0.dev202611260037`) is built from its tip. The merge to `main` is tracked separately. |
 | **Environment** | the release image as shipped, with no wheel install, no cuDNN override on `LD_LIBRARY_PATH`, and no `PYTHONPATH` overlay; `OMP_NUM_THREADS=8`; on four GPUs `NCCL_PROTO=Simple`, `NCCL_MIN_CTAS=64`, `NCCL_MAX_CTAS=64`; `NVIDIA_TF32_OVERRIDE=0` for one-GPU FP8 on SM 107. The base image omits `ffmpeg` (section 0 step 2). |
-| **Verification** | scenario device tests on the branch; out-of-the-box timing and 12-prompt LPIPS in the release container for BF16, NVFP4, and FP8 across 1-GPU and 4-GPU VR200 and GB300 (section 4); HTTP serving verified end to end (section 0). |
-| **Not on `main`** | all of it. Open PRs mirrored on the branch include `#21089` (static NVFP4 checkpoint loading), `#21275` (FA4 2-CTA for MiniMax-H3), and `#19738` (cuDNN FP8 attention on SM 107). Branch-only additions include dense FP8 FMHA with strided inputs and skip-correction threshold, SM107a FP16-softmax FMHA cubins, pre-quantized FP8 attention inputs with packed Ulysses exchange, MiniMax-H3 specialization hooks, the NVFP4 and FP8 scenario packages (`minimax_h3_nvfp4__sm_107__u1_u4/`, `minimax_h3_fp8__sm_107__u1/`, `minimax_h3_fp8__sm_103_107__u4/`), mixed-precision checkpoint loading, docs, and tests. |
+| **Verification** | scenario device tests on the branch; out-of-the-box runs and 12-prompt LPIPS in the release container for BF16, NVFP4, and FP8 across 1-GPU and 4-GPU VR200 and GB300 (section 4); HTTP serving verified end to end (section 0). |
+| **Not on `main`** | all of it. Open pull requests mirrored on the branch include static NVFP4 checkpoint loading, FA4 2-CTA for MiniMax-H3, and cuDNN FP8 attention on SM 107. Branch-only additions include dense FP8 FMHA with strided inputs and skip-correction threshold, SM107a FP16-softmax FMHA cubins, pre-quantized FP8 attention inputs with packed Ulysses exchange, MiniMax-H3 specialization hooks, the NVFP4 and FP8 scenario packages (`minimax_h3_nvfp4__sm_107__u1_u4/`, `minimax_h3_fp8__sm_107__u1/`, `minimax_h3_fp8__sm_103_107__u4/`), mixed-precision checkpoint loading, docs, and tests. |
 | **Not used in these recipes** | sparse attention, whole-pipeline CUDA graphs, eight GPUs or two nodes. |
 
 Under `visual_gen_scenario: require`, a missing scenario admission requirement stops the launch with an error that names it rather than falling back silently to the family pipeline.
@@ -315,10 +301,10 @@ What is in the recipes and where it lives. On the branch, `visual_gen_scenario: 
 
 | Optimization | Path | What it does | Where it lives |
 | --- | --- | --- | --- |
-| **Static NVFP4 checkpoint** | NVFP4 | 248 block Linears as NVFP4 weights with static activation scales (cuBLASLt); 30 sensitive Linear groups kept in BF16 | `#21089`, ModelOpt export |
-| **Static FP8 checkpoint** | FP8 | 42 blocks' Linears as per-tensor static e4m3; 8 blocks keep main Linears in BF16 | `#21089`, ModelOpt export |
-| **Dense FP8 per-tensor attention** | Both | Q, K, V cast to e4m3; SM 107 defaults to `trtllm-gen-fp16sm` (with capability-checked Direct FP8 output on 4-GPU SM 107 FP8 blocks), SM 103 FP8 U4 runs dynamic `cuDNN` FP8 | `#19738` + branch (`denseFp8FmhaOp.cpp`, `backends/cudnn.py`) |
-| **FA4 2-CTA default (BF16 fallback)** | BF16 / fallback | 2-CTA FlashAttention-4 kernel requested by default on SM 103/SM 107 | `#21275` |
+| **Static NVFP4 checkpoint** | NVFP4 | 248 block Linears as NVFP4 weights with static activation scales (cuBLASLt); 30 sensitive Linear groups kept in BF16 | branch (static checkpoint loading), ModelOpt export |
+| **Static FP8 checkpoint** | FP8 | 42 blocks' Linears as per-tensor static e4m3; 8 blocks keep main Linears in BF16 | branch (static checkpoint loading), ModelOpt export |
+| **Dense FP8 per-tensor attention** | Both | Q, K, V cast to e4m3; SM 107 defaults to `trtllm-gen-fp16sm` (with capability-checked Direct FP8 output on 4-GPU SM 107 FP8 blocks), SM 103 FP8 U4 runs dynamic `cuDNN` FP8 | branch (`denseFp8FmhaOp.cpp`, `backends/cudnn.py`) |
+| **FA4 2-CTA default (BF16 fallback)** | BF16 / fallback | 2-CTA FlashAttention-4 kernel requested by default on SM 103/SM 107 | branch |
 | **QK-norm + RoPE + FP8 cast fusion** | Both | Single-pass norm + RoPE + FP8 quantization on the SM 107 static-Q/K path (dynamic SM 103 U4 packs quantized Q/K/V after norm/RoPE) | branch (`fused_fp8_qk.py`, `qkv_exchange.py`) |
 | **Producer-fused NVFP4 quantize & residual fold** | NVFP4 | AdaLN-norm → NVFP4 quantize, SwiGLU → NVFP4 quantize, attention-output NVFP4 quantize, and MLP residual fold as coalesced Triton kernels | branch (`fused_quant.py`, `fused_out_quant.py`) |
 | **SM 107 FP8 fused block kernels** | FP8 (SM 107) | Triton fused AdaLN+quant (`adaln.py`) and FP8/BF16 `tcgen05` fused GateUp+SwiGLU, Down+residual, and AttnOut+residual kernels | branch (`minimax_h3_fp8__sm_107__u1/`, `minimax_h3_fp8__sm_103_107__u4/`) |
@@ -339,5 +325,4 @@ What is in the recipes and where it lives. On the branch, `visual_gen_scenario: 
   - `configs/minimax-h3-fp8-4gpu.yaml`
   - `requests/minimax-h3-768x1344x124.json`
   - `requests/minimax-h3-768x1344x124-workload.yaml`
-- **Pull requests in `NVIDIA/TensorRT-LLM`**: `#21089` (static NVFP4 checkpoint loading), `#21275` (FA4 2-CTA for MiniMax-H3), `#19738` (cuDNN FP8 attention on SM 107), `#22749` (whole-block BF16 checkpoints in the static FP8 scenario), `#22814` (four-GPU static FP8 scenario and FP8 YAML files).
 - **Base model**: [MiniMaxAI/MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3).
