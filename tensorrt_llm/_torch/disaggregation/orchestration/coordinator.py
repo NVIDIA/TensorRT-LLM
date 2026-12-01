@@ -195,6 +195,14 @@ class DisaggTransferCoordinator:
             or getattr(request, "py_kv_transfer_committed_cause", None) == "timeout"
         )
 
+    @staticmethod
+    def _retired_receive_failed(request: LlmRequest) -> bool:
+        return (
+            getattr(request, "py_kv_receive_cancel_outcome", None) is ReceiveCancellation.FAILED
+            or getattr(request, "py_kv_receive_cancel_disposition", None)
+            is ReceiveCancellation.FAILED
+        )
+
     def _record_transfer_outcome(
         self, request: LlmRequest, outcome: str, *, backend_failure: bool = False
     ) -> None:
@@ -218,7 +226,7 @@ class DisaggTransferCoordinator:
         if self._has_observed_transfer_timeout(request):
             outcome = "timeout"
         elif rid in canceled_ids and outcome == "error" and not backend_failure:
-            if getattr(request, "py_kv_receive_cancel_outcome", None) is ReceiveCancellation.FAILED:
+            if self._retired_receive_failed(request):
                 # This retired peer cancellation stays uncharged after the
                 # executor consumes the client abort and delivers the error.
                 self._settled_transfer_ids.add(transfer_id)
@@ -1701,7 +1709,7 @@ class DisaggTransferCoordinator:
         if (
             retired
             and self._transfer_outcomes is not None
-            and getattr(request, "py_kv_receive_cancel_outcome", None) is ReceiveCancellation.FAILED
+            and self._retired_receive_failed(request)
         ):
             self._record_transfer_outcome(
                 request,

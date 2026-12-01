@@ -3463,6 +3463,8 @@ def test_moving_connector_preserves_agreed_receive_outcome_after_drain(
     connector = _receive_save_connector(executor, capacity_only=False)
     session, aux = _published_receive(executor, request)
     if peer_first:
+        executor.disagg._transfer_outcomes = [0, 0, 0]
+        executor.disagg._started_gen_receives[request.py_request_id] = request
         assert session.cancel_local(by_peer=True)
     _abort(executor, request)
     executor._handle_canceled_requests()
@@ -3501,6 +3503,7 @@ def test_moving_connector_preserves_agreed_receive_outcome_after_drain(
     (response,) = executor.await_responses(timeout=timedelta(0))
     assert response.error_msg is not None
     assert executor.active_requests == [healthy]
+    assert executor.disagg.transfer_outcomes == (0, 0, 0)
     connector.request_finished.assert_not_called()
     executor.resource_manager.free_resources.assert_called_once_with(request)
 
