@@ -374,9 +374,15 @@ class TrtllmAttentionMetadata(AttentionMetadata):
     helix_is_inactive_rank: Optional[torch.Tensor] = None
     helix_is_inactive_rank_cpu: Optional[torch.Tensor] = None
 
+    # Whether the Helix context slots below need the cached-KV context
+    # indptrs (enable_context_mla_with_cached_kv). Sparse MLA metadata builds
+    # its own context indptrs and opts out.
+    helix_context_slots_need_cached_kv: ClassVar[bool] = True
     # Int32 slots in each request's rank-local KV cache, one per context
     # token. -1 skips persistence; temporary Q/K still cover every token.
     helix_context_local_slots: Optional[torch.Tensor] = None
+    # Host copy of helix_context_local_slots.
+    host_helix_context_local_slots: Optional[torch.Tensor] = None
     helix_mla_chunk_plans: list[HelixMlaChunkPlan] | None = None
 
     # Per-token helix state for speculative verify groups (a 1 + draft_len
@@ -1216,10 +1222,12 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             self, cached_token_lens: Optional[torch.Tensor]) -> None:
         """Map global context positions to the cache manager's Helix pages."""
         self.helix_context_local_slots = None
+        self.host_helix_context_local_slots = None
         cache_mapping = getattr(self.kv_cache_manager, "mapping", None)
-        if (not self.enable_context_mla_with_cached_kv or self.num_contexts == 0
-                or cached_token_lens is None or cache_mapping is None
-                or not cache_mapping.has_cp_helix()):
+        if ((self.helix_context_slots_need_cached_kv
+             and not self.enable_context_mla_with_cached_kv)
+                or self.num_contexts == 0 or cached_token_lens is None
+                or cache_mapping is None or not cache_mapping.has_cp_helix()):
             return
         # Context batches run eagerly. Build once per batch on the host,
         # then share the device view across all MLA layers.
@@ -1236,8 +1244,10 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         slots = helix_local_len_tensor(positions, page, cache_mapping.cp_size,
                                        cache_mapping.cp_rank)
         slots.masked_fill_(~owned, -1)
-        self.helix_context_local_slots = maybe_pin_memory(slots.to(
-            torch.int32)).to(self.seq_lens_cuda.device, non_blocking=True)
+        self.host_helix_context_local_slots = maybe_pin_memory(
+            slots.to(torch.int32))
+        self.helix_context_local_slots = self.host_helix_context_local_slots.to(
+            self.seq_lens_cuda.device, non_blocking=True)
 
     def helix_local_len_vec(self, global_lens: torch.Tensor) -> torch.Tensor:
         """Vectorized rank-local prefix length for helix round-robin pages.

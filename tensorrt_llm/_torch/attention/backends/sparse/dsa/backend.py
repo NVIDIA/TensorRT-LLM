@@ -660,4 +660,6 @@ class DSATrtllmAttention(TrtllmAttention):
             metadata.kv_cache_manager.max_seq_len,
             beam_width,
             self.quant_mode,
+            # Helix: context tokens persist only on their owner rank.
+            None if is_generation else metadata.helix_context_local_slots,
         )

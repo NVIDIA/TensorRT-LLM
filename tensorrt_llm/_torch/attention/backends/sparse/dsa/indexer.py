@@ -1288,6 +1288,16 @@ class Indexer(nn.Module):
             total_new_kv_tokens, dtype=torch.int64, device="cpu"
         ) - cu_new_kv[:-1].repeat_interleave(new_kv_tokens)
         global_positions = indexer_params.cached_kv_tokens[req_indices] + token_offsets
+        # Helix: a context token's indexer K goes to its owner rank's local
+        # slot; other ranks skip it (-1). Context tokens lead the batch.
+        helix_ctx_slots = getattr(metadata, "host_helix_context_local_slots", None)
+        if helix_ctx_slots is not None:
+            num_helix_ctx = helix_ctx_slots.shape[0]
+            if int(new_kv_tokens[: metadata.num_contexts].sum()) != num_helix_ctx:
+                raise NotImplementedError(
+                    "Helix DSA prefill needs one indexer key per context token (no compression)"
+                )
+            global_positions[:num_helix_ctx] = helix_ctx_slots.to(torch.int64).clamp(min=0)
 
         # Block indices/pos for all kv tokens in the batch
         block_indices_in_seq = global_positions // tokens_per_block
@@ -1306,6 +1316,10 @@ class Indexer(nn.Module):
             indexer_params.quant_block_size,
             data_bytes_per_token=data_bytes_per_token,
         )
+        if helix_ctx_slots is not None:
+            skip = helix_ctx_slots < 0
+            fp8_flat_indices[:num_helix_ctx].masked_fill_(skip, -1)
+            scale_flat_indices[:num_helix_ctx].masked_fill_(skip, -1)
 
         metadata.host_slot_mapping_fp8[:total_new_kv_tokens] = fp8_flat_indices
         metadata.host_slot_mapping_scale[:total_new_kv_tokens] = scale_flat_indices
