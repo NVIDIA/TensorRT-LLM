@@ -10,7 +10,6 @@ for feature details.
 | [`quickstart_example.py`](quickstart_example.py) | Minimal VisualGen API example |
 | [`models/`](models/) | Per-model example scripts |
 | [`minimax_h3_rubin_recipe.md`](minimax_h3_rubin_recipe.md) | MiniMax-H3 on Rubin (VR200, SM 107): NVFP4 & FP8 release-container deployment guide, configs, and results |
-| [`minimax_h3_sm107_stack.md`](minimax_h3_sm107_stack.md) | Developer and settings reference for the MiniMax-H3 NVFP4 SM107 scenario (`minimax_h3_scenario` overrides) |
 | [`configs/`](configs/) | Shared `VisualGenArgs` YAMLs (used by `--visual_gen_args` and `trtllm-serve`) |
 | [`serve/`](serve/) | `trtllm-serve` usage, benchmarking, and clients |
 

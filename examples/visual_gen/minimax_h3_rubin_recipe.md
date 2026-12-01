@@ -279,7 +279,7 @@ The resolver in `tensorrt_llm/_torch/visual_gen/models/minimax_h3/scenarios.py` 
 2. **FP8, one GPU (`MiniMaxH3Fp8Sm107U1Pipeline`)**: SM 107 GPU; `NVIDIA_TF32_OVERRIDE=0` from process start; pre-quantized static per-tensor FP8 checkpoint (BF16 activations, each block's four main Linears all FP8 or all BF16 with at least one FP8 block, no main-block `attention_precision` override); `backend: CUDNN` with `qk_dtype: fp8` and `v_dtype: fp8`; `ulysses_size`, `tp_size`, and `parallel_vae_size` all 1; `torch_compile` on and whole-model CUDA graphs off; no CPU offload, runtime LoRA, diffusion cache, or `minimax_h3_scenario` overrides.
 3. **FP8, four GPUs (`MiniMaxH3Fp8U4Pipeline`)**: SM 103 or SM 107 GPUs; 4 synchronous Ulysses ranks (`ulysses_size: 4`, `tp_size: 1`, `cp_size: 1`); 56 heads of width 128; pre-quantized static per-tensor FP8 checkpoint (BF16 activations, no `attention_precision` override); dense `backend: CUDNN` with `qk_dtype: fp8` and `v_dtype: fp8`; whole-model CUDA graphs off; no CPU offload, runtime LoRA, diffusion cache, or `minimax_h3_scenario` overrides.
 
-Overrides go under `pipeline_config: {minimax_h3_scenario: {...}}`. Those fields apply to the NVFP4 scenario and default to the measured recipe, so deployment sets none of them; the FP8 scenarios accept no overrides; the full list with defaults is in [`examples/visual_gen/minimax_h3_sm107_stack.md`](minimax_h3_sm107_stack.md). The first valid selection freezes the configuration for the process, so compare variants in separate processes.
+Overrides go under `pipeline_config: {minimax_h3_scenario: {...}}`. Those fields apply to the NVFP4 scenario and default to the measured recipe, so deployment sets none of them; the FP8 scenarios accept no overrides. The first valid selection freezes the configuration for the process, so compare variants in separate processes.
 
 Environment summary: `OMP_NUM_THREADS=8` (recommended) and, on four GPUs, the three `NCCL_*` variables (section 0 step 4). FP8 on one SM 107 GPU additionally requires `NVIDIA_TF32_OVERRIDE=0`. `FA_DISABLE_2CTA=1` applies only to the four-GPU BF16 measured reference.
 
@@ -331,7 +331,7 @@ What is in the recipes and where it lives. On the branch, `visual_gen_scenario: 
 ## 7. Sources
 
 - **Code**: branch [`feat/minimax-h3-rubin`](https://github.com/NVIDIA/TensorRT-LLM/tree/feat/minimax-h3-rubin) of `NVIDIA/TensorRT-LLM`.
-- **Scenario requirements, environment, and NVFP4 override settings**: [`examples/visual_gen/minimax_h3_sm107_stack.md`](minimax_h3_sm107_stack.md) and [`tensorrt_llm/_torch/visual_gen/models/minimax_h3/scenarios.py`](../../tensorrt_llm/_torch/visual_gen/models/minimax_h3/scenarios.py).
+- **Scenario requirements**: [`tensorrt_llm/_torch/visual_gen/models/minimax_h3/scenarios.py`](../../tensorrt_llm/_torch/visual_gen/models/minimax_h3/scenarios.py).
 - **Deployment files** (under `examples/visual_gen/`):
   - `configs/minimax-h3-nvfp4-sm107-1gpu.yaml`
   - `configs/minimax-h3-nvfp4-sm107-4gpu.yaml`
