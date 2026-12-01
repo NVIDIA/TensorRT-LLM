@@ -78,9 +78,9 @@ class ServeSpec:
     timeout: int = BOOT_TIMEOUT_S
 
     @classmethod
-    def from_task(cls, task_data: Mapping[str, Any]) -> "ServeSpec":
+    def from_task(cls, task_data: Mapping[str, Any], unit: str | None = None) -> "ServeSpec":
         """Default serve settings derived from ``profile`` and bounded sequence length."""
-        level = profile_of(task_data)
+        level = profile_of(task_data, unit)
         if level in (PROFILE_SMOKE, PROFILE_BRINGUP):
             enabled = False
         elif level == PROFILE_CERTIFIED:
@@ -322,7 +322,7 @@ def run_serve_gate(
     ``boot`` is the unit's boot workload (default :func:`~.boot.resolve_boot_spec`
     over ``features``).
     """
-    spec = spec or ServeSpec.from_task(task_data)
+    spec = spec or ServeSpec.from_task(task_data, unit)
     _verdict = verdict_factory(inspect_tree(task_data))
 
     env = with_mode(environment, MODE_REQUIRE)

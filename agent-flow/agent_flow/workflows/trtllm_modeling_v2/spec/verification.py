@@ -102,6 +102,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from ..infra.compute.environment import gpus_per_node
+
 VERIFICATION_FIELD = "verification"
 
 STAGE_LANDING = "landing"
@@ -396,7 +398,7 @@ def changes(entry: Mapping[str, Any], base: Test, *, per_node: int = 0) -> Test 
     return test if test == base else replace(test, origin=ORIGIN_CHANGED)
 
 
-def declared(feature: str, name: str, entry: Mapping[str, Any]) -> Test:
+def declared(feature: str, name: str, entry: Mapping[str, Any], *, per_node: int = 0) -> Test:
     """The spec's own test ``name`` of ``feature``, from its validated entry."""
     if entry.get("deployment"):
         runner = RUN_DISAGG
@@ -415,7 +417,7 @@ def declared(feature: str, name: str, entry: Mapping[str, Any]) -> Test:
         timeout=timeout,
         origin=ORIGIN_SPEC,
     )
-    return _with_fields(base, entry)
+    return _with_fields(base, entry, per_node=per_node)
 
 
 def _with_fields(base: Test, entry: Mapping[str, Any], *, per_node: int = 0) -> Test:
@@ -470,16 +472,12 @@ def _with_fields(base: Test, entry: Mapping[str, Any], *, per_node: int = 0) -> 
     if runner == RUN_PYTEST and not fields.get("members", base.members):
         if fields.get("gang_nodes", base.gang_nodes) == 1:
             default_devices = base.devices or 1
-            if base.runner == RUN_DISAGG and not base.devices and base.members:
-                width = _member_width(base.members[0])
-                if width:
-                    if per_node and width > per_node:
-                        fields["gang_nodes"] = -(-width // per_node)
-                        default_devices = per_node
-                    elif per_node:
-                        default_devices = min(2 * width, per_node)
-                    else:
-                        default_devices = width
+            if base.feature == "disagg" and "devices" not in fields:
+                member_width = _member_width(base.members[0]) if base.members else 1
+                width = max(2, member_width)
+                default_devices = min(per_node, 2 * member_width) if per_node else width
+                if per_node:
+                    fields.setdefault("gang_nodes", -(-width // per_node))
             fields["devices"] = fields.get("devices") or default_devices
     if entry.get("prompt") is not None:
         fields["prompt"] = str(entry["prompt"])
@@ -508,18 +506,7 @@ def apply(flow: list[Test], data: Mapping[str, Any]) -> list[Test]:
     every entry that does neither.
     """
     declared_entries = entries(data)
-    env = data.get("environment") or {}
-    sizes: list[int] = []
-    if isinstance(env, Mapping):
-        top_gpn = env.get("gpus_per_node")
-        if isinstance(top_gpn, int) and not isinstance(top_gpn, bool) and top_gpn > 0:
-            sizes.append(top_gpn)
-        for session in env.get("sessions") or ():
-            if isinstance(session, Mapping):
-                sg = session.get("gpus_per_node")
-                if isinstance(sg, int) and not isinstance(sg, bool) and sg > 0:
-                    sizes.append(sg)
-    per_node = max(sizes) if sizes else 0
+    per_node = gpus_per_node(data) or 0
     out: list[Test] = []
     for test in flow:
         entry = declared_entries.get((test.feature, test.name))
@@ -546,9 +533,15 @@ def apply(flow: list[Test], data: Mapping[str, Any]) -> list[Test]:
                 "the spec's own it needs 'purpose' and 'datasets', 'pytest' or 'deployment'"
             )
         else:
-            out.append(declared(feature, name, entry))
+            out.append(declared(feature, name, entry, per_node=per_node))
     for test in out:
         where = f"{VERIFICATION_FIELD}.{test.feature}.{test.name}"
+        if (
+            test.runner == RUN_PYTEST
+            and not test.members
+            and any(MEMBER_PLACEHOLDER in node for node in test.nodes)
+        ):
+            problems.append(f"'{where}.pytest' names {MEMBER_PLACEHOLDER} without 'members'")
         if test.runner == RUN_SERVE and test.datasets != (DATASET_GENERATE,):
             problems.append(
                 f"'{where}' serves through trtllm-serve, which sends the boot prompts only: its "

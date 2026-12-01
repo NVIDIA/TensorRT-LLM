@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -59,7 +61,6 @@ def _spec(tmp_path, tests=None, **extra) -> dict:
             },
         },
         "accuracy": {
-            "reference_yaml": "x.yaml",
             "model_key": "Qwen/Qwen3-8B",
         },
     }
@@ -399,9 +400,11 @@ def test_preflight_holds_each_test_to_what_the_tree_holds(tmp_path):
     # A benchmark beyond the feature's own needs a references row for the model.
     data = _load(tmp_path, _spec(tmp_path, {"core": {"e2e": {"datasets": ["gsm8k", "mmlu"]}}}))
     with pytest.raises(preflight.SpecInconsistencyError, match="mmlu has no references row"):
-        preflight.check_tests(data, 4)
+        preflight.check_accuracy_anchors(data, world_size=4)
     _row(repo, "mmlu", 70.0)
-    assert any("mmlu references row 70" in note for note in preflight.check_tests(data, 4))
+    assert any(
+        "mmlu" in note and "= 70 " in note for note in preflight.check_accuracy_anchors(data)
+    )
 
 
 def _hooks(repo: Path) -> tuple[str, str]:
@@ -532,11 +535,12 @@ def test_a_case_is_the_features_configuration_at_the_member_and_its_datasets(tmp
     assert document["model_dir"] == "${LLM_MODELS_ROOT}/Qwen3-8B" and document["version"] == 1
 
 
-def _tree_runner():
+def _tree_runner(repo: Path = Path(__file__).resolve().parents[4]):
     """The tree's reader of ``e2e_cases.yaml``, from the checkout this test runs in."""
-    path = Path(__file__).resolve().parents[4] / e2e.RUNNER_MODULE
-    if not path.is_file():
-        pytest.skip("not inside a TensorRT-LLM checkout")
+    path = repo / e2e.RUNNER_MODULE
+    if not (repo / "tensorrt_llm").is_dir() and not path.is_file():
+        pytest.skip("standalone agent-flow checkout")
+    assert path.is_file(), f"TensorRT-LLM checkout is missing its E2E runner: {path}"
     spec = importlib.util.spec_from_file_location("mv2_tree_e2e_runner", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module  # its dataclasses look their module up by name
@@ -660,9 +664,11 @@ def test_bare_disagg_pytest_is_not_whole_model_and_does_not_wrap_in_launcher(tmp
     def fake_runner(cmd, _cwd, _timeout):
         commands.append(cmd)
         # Write a passing JUnit XML at the path requested by --junitxml=...
-        for tok in cmd.split():
+        invocation = shlex.split(cmd)
+        # The one-process launcher puts its scrub and exec inside bash -c.
+        for tok in shlex.split(invocation[invocation.index("-c") + 1]):
             if tok.startswith("--junitxml="):
-                xml_path = Path(tok.split("=", 1)[1].strip("'\""))
+                xml_path = Path(tok.split("=", 1)[1])
                 xml_path.parent.mkdir(parents=True, exist_ok=True)
                 xml_path.write_text(
                     '<testsuite tests="1" failures="0" errors="0" skipped="0">'
@@ -677,12 +683,12 @@ def test_bare_disagg_pytest_is_not_whole_model_and_does_not_wrap_in_launcher(tmp
         _environment(),
         task_data=data,
         test=disagg_test,
-        workdir=tmp_path / "work",
+        workdir=tmp_path / "work with spaces",
         runner=fake_runner,
         member="tp4",
         features=["disagg"],
     )
-    assert res.passed
+    assert res.passed, res.detail
     assert len(commands) == 1
     assert "trtllm-llmapi-launch" not in commands[0]
     assert "TLLM_WORKER_USE_SINGLE_PROCESS=1" in commands[0]
@@ -786,7 +792,9 @@ def test_a_relative_variant_is_judged_against_its_unit_only_where_both_measure_t
     assert checks["kv_fp8:long@tep4"].after == "" and checks["kv_fp8:shots@tep4"].after == ""
 
 
-def test_the_generated_files_are_written_once_and_committed_as_the_run(tmp_path):
+def test_the_generated_files_are_written_once_and_committed_as_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
@@ -835,13 +843,21 @@ def test_the_generated_files_are_written_once_and_committed_as_the_run(tmp_path)
     base_sha = subprocess.check_output(
         ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
     ).strip()
+    # The audit commit's hook uses a tool supplied by the caller's PATH.
+    tool = tmp_path / "audit-test-tool"
+    tool.write_text("#!/bin/sh\nexit 0\n")
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    hook = repo / ".git/hooks/pre-commit"
+    hook.write_text("#!/bin/sh\nexec audit-test-tool\n")
+    hook.chmod(0o755)
     subprocess.run(["git", "-C", str(repo), "add", target_extra], check=True)
     subprocess.run(
         ["git", "-C", str(repo), "commit", "-q", "-s", "-m", "edit extra check"],
         check=True,
-        env=identity,
+        env={**os.environ, **identity},
     )
-    audit = extra_checks_audit_check(repo, FAMILY, TARGET, CommitPolicy(base_ref=base_sha))
+    audit = extra_checks_audit_check(repo, FAMILY, TARGET, starting_commit=base_sha)
     assert audit is not None and audit.passed
     assert "WARNING" in audit.detail and target_extra in audit.detail
 
@@ -887,6 +903,12 @@ def test_preflight_checks_sparse_topk_exceeded_precondition(tmp_path):
     }
     vdata = _load(tmp_path, vspec)
     preflight.check_tests(vdata, 4, family=FAMILY, target_rel=TARGET)
+    vspec["verification"]["sparse_v"]["e2e"]["config"] = {
+        "sparse_attention_config": {"index_topk": None}
+    }
+    vdata = _load(tmp_path, vspec)
+    with pytest.raises(preflight.SpecInconsistencyError, match="no TopK budget"):
+        preflight.check_tests(vdata, 4, family=FAMILY, target_rel=TARGET)
 
 
 def test_editing_extra_checks_invalidates_prior_pass_and_survives_revert_in_audit(tmp_path):
@@ -910,7 +932,9 @@ def test_editing_extra_checks_invalidates_prior_pass_and_survives_revert_in_audi
     shared.write_text("def sparse_topk_exceeded(r):\n    return 'v1'\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "add", shared_extra], check=True)
     subprocess.run(
-        ["git", "-C", str(repo), "commit", "-q", "-s", "-m", "base"], check=True, env=identity
+        ["git", "-C", str(repo), "commit", "-q", "-s", "-m", "base"],
+        check=True,
+        env={**os.environ, **identity},
     )
     base_sha = subprocess.check_output(
         ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
@@ -934,11 +958,13 @@ def test_editing_extra_checks_invalidates_prior_pass_and_survives_revert_in_audi
     # Both checks pass at base_sha (v1).
     v1_digest = judge_at(check_sparse, base_sha)
     status.record(
-        "core", SimpleNamespace(name="e2e", member="tep4", passed=True, detail="ok"), marker="m1"
+        "core",
+        SimpleNamespace(name="e2e", member="tep4", passed=True, measured=80.0, detail="ok"),
+        marker="m1",
     )
     status.record(
         "core",
-        SimpleNamespace(name="sparse_long", member="tep4", passed=True, detail="ok"),
+        SimpleNamespace(name="sparse_long", member="tep4", passed=True, measured=80.0, detail="ok"),
         marker="m1",
         judge_digest=v1_digest,
     )
@@ -949,11 +975,15 @@ def test_editing_extra_checks_invalidates_prior_pass_and_survives_revert_in_audi
     shared.write_text("def sparse_topk_exceeded(r):\n    assert False\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "add", shared_extra], check=True)
     subprocess.run(
-        ["git", "-C", str(repo), "commit", "-q", "-s", "-m", "tighten"], check=True, env=identity
+        ["git", "-C", str(repo), "commit", "-q", "-s", "-m", "tighten"],
+        check=True,
+        env={**os.environ, **identity},
     )
     record_judge_edit(tmp_path / "ws", "t1", [shared_extra])
     status.record(
-        "core", SimpleNamespace(name="e2e", member="tep4", passed=True, detail="ok"), marker="m2"
+        "core",
+        SimpleNamespace(name="e2e", member="tep4", passed=True, measured=80.0, detail="ok"),
+        marker="m2",
     )
 
     # Even though sparse_long previously PASSED and core:e2e passed at m2, sparse_long is now MISSING!
@@ -965,10 +995,12 @@ def test_editing_extra_checks_invalidates_prior_pass_and_survives_revert_in_audi
     shared.write_text("def sparse_topk_exceeded(r):\n    return 'v1'\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "add", shared_extra], check=True)
     subprocess.run(
-        ["git", "-C", str(repo), "commit", "-q", "-s", "-m", "revert"], check=True, env=identity
+        ["git", "-C", str(repo), "commit", "-q", "-s", "-m", "revert"],
+        check=True,
+        env={**os.environ, **identity},
     )
     audit = extra_checks_audit_check(
-        repo, FAMILY, TARGET, CommitPolicy(base_ref=base_sha), workspace=tmp_path / "ws"
+        repo, FAMILY, TARGET, starting_commit=base_sha, workspace=tmp_path / "ws"
     )
     assert audit is not None and audit.passed
     assert "WARNING" in audit.detail and shared_extra in audit.detail
@@ -1034,12 +1066,31 @@ def test_bare_disagg_pytest_respects_session_gpus_per_node_for_wide_and_narrow_m
         features=["disagg"],
         members=["tp1"],
     )
-    spec2["environment"]["gpus_per_node"] = 4
+    # No capacity declaration: one context worker and one generation worker.
     data2 = _load(tmp_path, spec2)
     t2 = {(t.feature, t.name): t for t in contract_mod.run_tests(data2, world_size=1)}[
         ("disagg", "e2e")
     ]
     assert not t2.whole_model and t2.devices == 2 and t2.gang_nodes == 1
+
+    spec["environment"]["sessions"].insert(
+        0,
+        {
+            "name": "w",
+            "spool": str(spool / "work"),
+            "role": "work",
+            "nodes": 1,
+            "gpus_per_node": 8,
+        },
+    )
+    session_test = _test(_load(tmp_path, spec), "disagg", "e2e")
+    assert (session_test.devices, session_test.gang_nodes) == (4, 2)
+    spec["verification"]["disagg"]["e2e"].update(devices=2, nodes=1)
+    explicit = _test(_load(tmp_path, spec), "disagg", "e2e")
+    assert (explicit.devices, explicit.gang_nodes) == (2, 1)
+    spec2["verification"]["disagg"] = {"custom": {"purpose": "test the hop", "pytest": ROUTING}}
+    custom = _test(_load(tmp_path, spec2), "disagg", "custom")
+    assert (custom.devices, custom.gang_nodes) == (2, 1)
 
 
 def test_reference_lookup_first_match_and_extra_acc_spec_propagation(tmp_path):
@@ -1149,6 +1200,12 @@ def test_gate_cli_disagg_receives_staged_dataset(tmp_path, monkeypatch):
     result = run.check(disagg_test, data, "tep4", ["disagg"])
     assert result.passed
     assert seen and seen[0]["accuracy"]["dataset_path"] == "/staged/gsm8k"
+    monkeypatch.setattr(
+        datasets_mod, "wait", lambda *_: pytest.fail("explicit dataset must not wait")
+    )
+    data["accuracy"]["dataset_path"] = "/site/dataset"
+    assert run.check(disagg_test, data, "tep4", ["disagg"]).passed
+    assert seen[-1]["accuracy"]["dataset_path"] == "/site/dataset"
 
 
 def _workflow(tmp_path, data):
@@ -1729,3 +1786,400 @@ def test_bootstrap_prints_and_journals_landing_budget(tmp_path):
     contract_section = next(body for title, body in sections if title.startswith("contract:"))
     assert "stages: 3 landing" in contract_section
     assert "- warning: heavy benchmark(s) at landing" in contract_section
+
+
+def test_standalone_checkout_and_missing_tree_runner_are_distinct(tmp_path: Path) -> None:
+    with pytest.raises(pytest.skip.Exception, match="standalone"):
+        _tree_runner(tmp_path)
+    (tmp_path / "tensorrt_llm").mkdir()
+    with pytest.raises(AssertionError, match="missing its E2E runner"):
+        _tree_runner(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "score_lines", [[], [{"kind": "benchmark", "dataset": "gsm8k", "score": None, "passed": True}]]
+)
+def test_official_e2e_requires_every_score_even_if_pytest_passes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    score_lines: list[dict],
+) -> None:
+    from agent_flow.workflows.trtllm_modeling_v2.checks import check_config
+    from agent_flow.workflows.trtllm_modeling_v2.run.startup import e2e_tests
+
+    monkeypatch.setenv(e2e.DATASETS_ENV, "generate")
+    spec = _spec(tmp_path, members=["tp1"])
+    spec["environment"]["env"][e2e.DATASETS_ENV] = "generate"
+    spec["variants"] = {
+        "compact": {"env": {e2e.DATASETS_ENV: "generate", "ENGINE_FLAG": "variant"}}
+    }
+    spec["verification"] = {
+        "compact": {
+            "e2e": {
+                "env": {e2e.DATASETS_ENV: "generate", "ENGINE_FLAG": "test", "ENGINE_LOCAL": "1"},
+                "datasets": ["generate", "gsm8k", "mmlu"],
+                "extra_checks": ["shared"],
+            }
+        }
+    }
+    _hooks(Path(spec["trtllm_repo_path"]))
+    data = _load(tmp_path, spec)
+    workflow = _workflow(tmp_path, data)
+    case = next(c for c in e2e_tests.cases(workflow)["cases"] if c["feature"] == "compact")
+    assert case["env"] == {"ENGINE_FLAG": "test", "ENGINE_LOCAL": "1"}
+    parsed = _tree_runner().parse_cases(e2e.build_cases(data, "org/m", [case]))[0]
+    assert parsed["env"] == case["env"]
+
+    test = _test(data, "compact", "e2e")
+    effective = check_config.variant_spec(data, "compact", world_size=1)
+    seen: list[str] = []
+
+    def shell(command, _env, _timeout):
+        flags = dict(token.split("=", 1) for token in shlex.split(command) if "=" in token)
+        seen.append(flags[e2e.DATASETS_ENV])
+        response = e2e_answer(command)
+        lines = [{"kind": "generate", "dataset": "generate", "passed": True}, *score_lines]
+        Path(flags[e2e.RESULTS_ENV]).write_text("".join(json.dumps(line) + "\n" for line in lines))
+        return response
+
+    def run(only=()):
+        return e2e.run_e2e(
+            RunEnvironment(
+                kind="local", python="python3", world_size=1, env=effective["environment"]["env"]
+            ),
+            task_data=effective,
+            test=test,
+            member="tp1",
+            node=e2e.node_id(FAMILY, TARGET, "compact", "e2e", "tp1"),
+            workdir=tmp_path / "evidence",
+            runner=shell,
+            datasets=only,
+        )[0]
+
+    official = run()
+    assert not official.passed and official.measured is None
+    assert "no result for gsm8k, mmlu, shared" in official.detail
+    assert run(("generate",)).passed
+    assert seen == ["", "generate"]
+
+
+def test_contract_rejects_incomplete_persisted_benchmark_scores(tmp_path: Path) -> None:
+    data = _load(
+        tmp_path,
+        _spec(tmp_path, {"core": {"e2e": {"datasets": ["gsm8k", "mmlu"]}}}, members=["tp1"]),
+    )
+    contract = contract_mod.compile_contract(data, 1)
+    check = next(c for c in contract.required() if c.scores)
+    status = contract_mod.ContractStatus.load(tmp_path)
+    for measured, scores, complete in (
+        (None, {}, False),
+        (90.0, {"gsm8k": 90.0}, False),
+        (90.0, {"gsm8k": 90.0, "mmlu": 0.0}, True),
+    ):
+        result = SimpleNamespace(
+            name=check.gate,
+            member=check.member,
+            passed=True,
+            detail="ok",
+            measured=measured,
+            benchmark_scores=scores,
+        )
+        status.record(check.unit, result, marker="tree")
+        persisted = contract_mod.ContractStatus.load(tmp_path)
+        assert (check in contract_mod.evaluate(contract, persisted).passed) == complete
+        assert contract_mod.confirmed(contract, persisted, "tree") == complete
+
+    single = contract_mod.compile_contract(_load(tmp_path, _spec(tmp_path, members=["tp1"])), 1)
+    for named, complete in (({}, True), ({"mmlu": 90.0}, False), ({"gsm8k": 90.0}, True)):
+        result.benchmark_scores = named
+        status.record(check.unit, result, marker="tree")
+        assert contract_mod.evaluate(single, status).holds == complete
+        assert contract_mod.confirmed(single, status, "tree") == complete
+
+
+def test_smoke_needs_no_rows_but_a_changed_relative_benchmark_needs_its_own(tmp_path: Path) -> None:
+    spec = _spec(tmp_path, profile="smoke", members=["tp1"])
+    repo = Path(spec["trtllm_repo_path"])
+    _row(repo, "gsm8k", 80, model="other/model")
+    assert preflight.check_accuracy_anchors(_load(tmp_path, spec)) == []
+    del spec["profile"]
+    _row(repo, "gsm8k", 80)
+    _row(repo, "mmlu", 73)
+    spec["variants"] = {
+        "half": {
+            "llm_api_options": {"dtype": "float16"},
+            "accuracy": {"anchor": "relative", "discriminators": {"dtype": "float16"}},
+        }
+    }
+    spec["verification"] = {"half": {"e2e": {"datasets": ["mmlu"]}}}
+    data = _load(tmp_path, spec)
+    assert not _contract(data)["half:e2e@tp1"].after
+    with pytest.raises(preflight.PreflightError, match="unit .half.") as error:
+        preflight.check_accuracy_anchors(data)
+    assert "mmlu" in str(error.value) and "float16" in str(error.value)
+
+
+def test_delivery_checks_relative_mtp_row_used_by_standalone_case(tmp_path: Path) -> None:
+    from agent_flow.workflows.trtllm_modeling_v2.checks import delivery
+    from agent_flow.workflows.trtllm_modeling_v2.run.startup import e2e_tests
+
+    spec = _spec(tmp_path, features=["mtp"], members=["tp1"])
+    spec["variants"] = {
+        "mtp_h20": {
+            "unit": "mtp",
+            "env": {"ENGINE_MODE": "h20"},
+            "accuracy": {"anchor": "relative", "discriminators": {"extra_acc_spec": "h20"}},
+        }
+    }
+    data = _load(tmp_path, spec)
+    repo = Path(data["trtllm_repo_path"])
+    table = repo / e2e.REFERENCES_DIR / "gsm8k.yaml"
+    table.parent.mkdir(parents=True)
+    rows = [{"accuracy": 80.0}, {"accuracy": 79.0, "spec_dec_algo": "MTP"}]
+    model = spec["accuracy"]["model_key"]
+    table.write_text(yaml.safe_dump({model: rows}))
+    assert _contract(data)["mtp_h20:e2e@tp1"].after == "mtp:e2e@tp1"
+    preflight.check_accuracy_anchors(data)
+    case = next(
+        c
+        for c in _tree_runner().parse_cases(e2e_tests.cases(_workflow(tmp_path, data)))
+        if c["feature"] == "mtp_h20" and c["test"] == "e2e"
+    )
+    bench = next(b for b in case["datasets"] if b["kind"] == "benchmark")
+    assert bench["extra_acc_spec"] == "h20"
+
+    def deliver():
+        return delivery.check_accuracy_reference(repo, None, model, task_data=data)[0]
+
+    checked = deliver()
+    assert not checked.passed and "mtp_h20:gsm8k" in checked.detail and "h20" in checked.detail
+    rows.append({"accuracy": 78.0, "spec_dec_algo": "MTP", "extra_acc_spec": "h20"})
+    table.write_text(yaml.safe_dump({model: rows}))
+    assert deliver().passed
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_custom_reference_reaches_generated_case(tmp_path: Path, external: bool) -> None:
+    from agent_flow.workflows.trtllm_modeling_v2.checks import delivery
+    from agent_flow.workflows.trtllm_modeling_v2.run.startup import e2e_tests
+
+    spec = _spec(tmp_path, members=["tp1"])
+    repo = Path(spec["trtllm_repo_path"])
+    _row(repo, "gsm8k", 89.196)
+    path = (tmp_path if external else repo) / "custom.yaml"
+    model = spec["accuracy"]["model_key"]
+    row = {"accuracy": 81.092, "threshold": 79.1, "num_samples": 122}
+    path.write_text(yaml.safe_dump({model: [row]}))
+    spec["accuracy"]["reference_yaml"] = str(path) if external else path.name
+    data = _load(tmp_path, spec)
+    wf = _workflow(tmp_path, data)
+    assert "81.092" in preflight.check_accuracy_anchors(data)[0]
+    checked = delivery.check_accuracy_reference(repo, None, model, task_data=data)[0]
+    assert checked.passed and "81.092" in checked.detail
+    assert CheckRunner(wf)._reference_row("core", data, "gsm8k") == 81.092
+    case = next(c for c in _tree_runner().parse_cases(e2e_tests.cases(wf)) if c["test"] == "e2e")
+    benchmark = next(x for x in case["datasets"] if x["kind"] == "benchmark")
+    if external:
+        assert benchmark["reference_entry"] == row
+    else:
+        assert benchmark["reference_yaml"] == "custom.yaml"
+
+
+@pytest.mark.parametrize("bad_row", [{}, {"accuracy": None}])
+def test_invalid_reference_score_has_a_gate_diagnostic(tmp_path: Path, bad_row: dict) -> None:
+    from agent_flow.workflows.trtllm_modeling_v2.checks import delivery
+
+    spec = _spec(tmp_path, {"core": {"e2e": {"datasets": ["gsm8k", "mmlu"]}}})
+    repo = Path(spec["trtllm_repo_path"])
+    _row(repo, "gsm8k", 80)
+    table = repo / e2e.REFERENCES_DIR / "mmlu.yaml"
+    table.write_text(yaml.safe_dump({spec["accuracy"]["model_key"]: [bad_row]}))
+    with pytest.raises(preflight.PreflightError, match="unit .core.") as error:
+        preflight.check_accuracy_anchors(spec)
+    assert str(table) in str(error.value)
+    result = delivery.check_accuracy_reference(repo, None, "", task_data=spec)[0]
+    assert not result.passed and "core:mmlu" in result.detail
+
+
+def test_relative_protocol_and_persisted_anchor_follow_effective_kwargs(tmp_path: Path) -> None:
+    from agent_flow.workflows.trtllm_modeling_v2.run.startup import e2e_tests
+    from agent_flow.workflows.trtllm_modeling_v2.run.validation import anchors
+
+    opts = {"num_fewshot": 0}
+    spec = _spec(tmp_path, members=["tp1"])
+    spec["accuracy"]["evaluator_kwargs"] = opts
+    spec["variants"] = {
+        "compact": {"llm_api_options": {"max_batch_size": 1}, "accuracy": {"evaluator_kwargs": {}}}
+    }
+    spec["verification"] = {name: {"e2e": {"datasets": ["mmlu"]}} for name in ("core", "compact")}
+    data = _load(tmp_path, spec)
+    wf = _workflow(tmp_path, data)
+    assert not _contract(data)["compact:e2e@tp1"].after
+    cases = e2e_tests.cases(wf)["cases"]
+    protocols = {
+        c["feature"]: c["datasets"][0]["evaluator_kwargs"] for c in cases if c["test"] == "e2e"
+    }
+    assert protocols == {"core": opts, "compact": {}}
+    key = ("core", "e2e[mmlu]", "tp1")
+    assert anchors.record(wf.workspace, *key, 81.0, "tree1", protocol=opts)
+    assert anchors.measured(wf.workspace, *key, protocol={}) is None
+    assert anchors.measured(wf.workspace, *key, protocol=opts).score == 81.0
+
+
+def test_gate_cli_measures_base_without_variant_only_dataset_filter(tmp_path: Path) -> None:
+    from agent_flow.workflows.trtllm_modeling_v2.checks import check_config, gate_cli
+
+    spec = _spec(tmp_path, members=["tp1"])
+    spec["variants"] = {"compact": {"llm_api_options": {"max_batch_size": 1}}}
+    spec["verification"] = {"compact": {"e2e": {"datasets": ["gsm8k", "mmlu"]}}}
+    data = _load(tmp_path, spec)
+    path, _ = e2e.generated_paths(FAMILY, TARGET)
+    test_path = Path(data["trtllm_repo_path"]) / path
+    test_path.parent.mkdir(parents=True)
+    test_path.write_text(e2e.render_test(TARGET))
+    seen = []
+
+    def shell(command, _env, _timeout):
+        response = e2e_answer(command)
+        flags = dict(token.split("=", 1) for token in shlex.split(command) if "=" in token)
+        seen.append(flags[e2e.DATASETS_ENV])
+        if "mmlu" in seen[-1]:
+            with Path(flags[e2e.RESULTS_ENV]).open("a") as stream:
+                stream.write(
+                    json.dumps(
+                        {"kind": "benchmark", "dataset": "mmlu", "score": 80, "passed": True}
+                    )
+                    + "\n"
+                )
+        return response
+
+    args = SimpleNamespace(
+        task=tmp_path / "task.yaml",
+        workdir=tmp_path / "work",
+        timeout=None,
+        reference=[],
+        datasets="gsm8k,mmlu",
+    )
+    run = gate_cli.Run(
+        args=args,
+        declared=data,
+        environment=_environment(1),
+        runner=shell,
+        family=FAMILY,
+        target_rel=TARGET,
+        world=1,
+    )
+    result = run.check(
+        _test(data, "compact", "e2e"),
+        check_config.variant_spec(data, "compact", world_size=1),
+        "tp1",
+        [],
+    )
+    assert result.passed, result.detail
+    assert seen == ["", "gsm8k,mmlu"]
+
+
+def test_equal_or_reordered_extra_checks_run_their_own_cases(tmp_path: Path) -> None:
+    spec = _spec(tmp_path, members=["tp1"])
+    spec["verification"] = {
+        "core": {
+            name: {"purpose": name, "datasets": datasets, "extra_checks": ["ordered"]}
+            for name, datasets in (
+                ("first", ["gsm8k", "generate"]),
+                ("second", ["generate", "gsm8k"]),
+                ("third", ["gsm8k", "generate"]),
+            )
+        }
+    }
+    checks = _contract(_load(tmp_path, spec))
+    assert all(not checks[f"core:{name}@tp1"].answered_by for name in ("first", "second", "third"))
+
+
+def test_same_basename_model_roots_stage_separately(tmp_path: Path) -> None:
+    from agent_flow.workflows.trtllm_modeling_v2.run.startup import datasets
+
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    roots = []
+    for side in ("A", "B"):
+        source = tmp_path / side / "model"
+        source.mkdir(parents=True)
+        (source / "weights").write_text(side)
+        create = datasets.models_root(tmp_path / "ws", str(source), "gsm8k", str(staged))
+        assert Path(create, "weights").read_text() == side
+        assert Path(create, datasets.DIRNAME, datasets.KNOWN["gsm8k"]).resolve() == staged
+        assert datasets.models_root(tmp_path / "ws", str(source), "gsm8k", str(staged)) == create
+        roots.append(create)
+    assert roots[0] != roots[1]
+
+
+def test_only_required_serve_confirms_this_tree(tmp_path: Path) -> None:
+    from agent_flow.workflows.trtllm_modeling_v2.checks.serve import ServeSpec
+
+    spec = _spec(tmp_path, members=["tp1"], profile={"default": "standard", "core": "certified"})
+    assert ServeSpec.from_task(spec, "core").enabled
+    assert not ServeSpec.from_task(spec, "mtp").enabled
+    spec["verification"] = {"core": {"e2e": {"enabled": False}}}
+    contract = contract_mod.compile_contract(_load(tmp_path, spec), 1)
+    assert contract.confirm == "core:serve@tp1"
+    status = contract_mod.ContractStatus.load(tmp_path)
+    result = SimpleNamespace(name="serve", member="tp1", passed=True, detail="ok")
+    status.record("core", result, marker="old")
+    assert not contract_mod.confirmed(contract, status, "new")
+    status.record("core", result, marker="new")
+    assert contract_mod.confirmed(contract, status, "new")
+
+
+def test_compiled_module_scope_rejects_member_and_keeps_expanded_pytest_paths(
+    tmp_path: Path,
+) -> None:
+    from agent_flow.workflows.trtllm_modeling_v2.run.workflow import gate_inputs
+
+    node = "tests/{feature}/test_{member}.py::test_run[{member}]"
+    spec = _spec(
+        tmp_path, {"core": {"e2e": {"purpose": "run it", "pytest": node}}}, profile="smoke"
+    )
+    with pytest.raises(task_schema.TaskSchemaError, match="member.*without 'members'"):
+        contract_mod.run_tests(_load(tmp_path, spec), 4)
+    spec["verification"]["core"]["e2e"]["members"] = "all"
+    data = _load(tmp_path, spec)
+    checked = _test(data, "core", "e2e")
+    retained = gate_inputs(data, data["trtllm_repo_path"])
+    for member in ("tep4", "dep4"):
+        file = checked.node_ids(member)[0].partition("::")[0]
+        assert file == f"tests/core/test_{member}.py" and file in retained
+    del data["members"]
+    default_members = task_schema.members_for(data, "core", 8)
+    retained = gate_inputs(data, data["trtllm_repo_path"], world_size=8)
+    assert all(f"tests/core/test_{member}.py" in retained for member in default_members)
+
+
+def test_variant_dry_run_renders_options_without_writing(tmp_path: Path) -> None:
+    from rich.console import Console
+
+    from agent_flow.workflows.trtllm_modeling_v2.run.startup import e2e_tests
+
+    spec = _spec(
+        tmp_path,
+        features=["mtp"],
+        variants={
+            "compact": {
+                "unit": "mtp",
+                "llm_api_options": {
+                    "max_batch_size": 12,
+                    "speculative_config": {"num_nextn_predict_layers": 2},
+                },
+            }
+        },
+    )
+    wf = _workflow(tmp_path, _load(tmp_path, spec))
+    wf.dry_run = True
+    assert e2e_tests.write(wf, Console()) == []
+    assert not list(tmp_path.rglob("*.llm_api.yaml"))
+    assert not list(tmp_path.rglob("e2e_cases.yaml"))
+    compact_cases = {
+        c["member"]: c for c in e2e_tests.cases(wf)["cases"] if c["feature"] == "compact"
+    }
+    assert compact_cases["tep4"]["llm"]["max_batch_size"] == 12
+    assert compact_cases["dep4"]["llm"]["max_batch_size"] == 3
+    assert compact_cases["dep4"]["llm"]["speculative_config"]["max_draft_len"] == 2

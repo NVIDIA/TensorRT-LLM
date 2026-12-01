@@ -59,7 +59,6 @@ def cases(workflow) -> dict[str, Any]:
                     task_data,
                     feature,
                     world_size=world,
-                    options_dir=workflow.workspace / variants_mod.OPTIONS_DIRNAME,
                 )
                 unit = variants_mod.base_unit(task_data, feature)
             else:

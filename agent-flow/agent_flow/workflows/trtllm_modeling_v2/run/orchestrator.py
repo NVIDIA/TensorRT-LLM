@@ -580,15 +580,10 @@ class GraphOrchestrator:
             return True
         result = self.s.check(check)
         reads = self.s.narrow(result) if self.s.narrow is not None else ("", "")
-        imported = {str(c) for c in getattr(result, "imported", ()) or () if c}
-        measured_commit = (
-            next(iter(imported))
-            if len(imported) == 1
-            else (str(getattr(result, "tree_state", "") or "") or None)
-        )
-        judge = self._judge(check, measured_commit) if check.extra_checks else ""
+        commit = getattr(result, "requested_commit", "") or None
+        judge = self._judge(check, commit) if check.extra_checks else ""
         with self._status_lock:
-            self.status.record(
+            verdict = self.status.record(
                 check.unit,
                 result,
                 marker=marker,
@@ -598,7 +593,7 @@ class GraphOrchestrator:
             )
             if self._claims.get(check.key, 0) == claims:
                 self._owed.discard(check.key)
-        return bool(result.passed)
+        return verdict.passed and verdict.has_scores(check)
 
     def _answered(
         self, check: contract_mod.Check, answer: contract_mod.Check, marker: str, claims: int
@@ -615,6 +610,7 @@ class GraphOrchestrator:
                 not marker
                 or verdict is None
                 or not verdict.passed
+                or not verdict.has_scores(answer)
                 or (verdict.inputs and answer.inputs and verdict.inputs != answer.inputs)
                 or (cur_judge and verdict.judge_digest != cur_judge)
             ):
@@ -628,6 +624,7 @@ class GraphOrchestrator:
                 marker=verdict.marker,
                 imported=list(verdict.imported),
                 measured=verdict.measured if check.scores else None,
+                benchmark_scores=verdict.benchmark_scores if check.scores else {},
             )
             reads = (verdict.reads, verdict.reads_marker)
             self.status.record(

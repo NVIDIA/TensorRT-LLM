@@ -585,9 +585,7 @@ def derive_spec(
     if benchmark != DEFAULT_BENCHMARK:
         verification["core"] = {"e2e": {"datasets": ["generate", benchmark]}}
     if DISAGG_FEATURE in built:
-        verification[DISAGG_FEATURE] = {
-            "e2e": _disagg(defaults, facts, site, note, questions, checkpoint)
-        }
+        verification[DISAGG_FEATURE] = {"e2e": _disagg(defaults, site, note, questions, checkpoint)}
 
     spec: dict[str, Any] = {
         "checkpoint_path": str(checkpoint),
@@ -774,7 +772,6 @@ def disagg_layout(
 
 def _disagg(
     defaults: Mapping[str, Any],
-    facts: CheckpointFacts,
     site: Mapping[str, Any],
     note,
     questions: list[str],
@@ -784,7 +781,7 @@ def _disagg(
     raw = dict(defaults.get("disagg") or {})
     if raw:
         note("verification.disagg.e2e", dict(raw), "site")
-    if raw.get(DEPLOYMENT_FILES[0]):
+    if any(key in raw for key in DEPLOYMENT_FILES):
         entry: dict[str, Any] = {
             "deployment": {key: raw[key] for key in DEPLOYMENT_FILES if key in raw}
         }
@@ -815,21 +812,10 @@ def _disagg(
     if node_id:
         entry["pytest"] = node_id
         return entry
-    launcher = tree_anchors.resolve(site.get("trtllm_repo_path"), "disagg_launcher")
-    if launcher.found:
-        name = re.sub(r"\W|For(?:CausalLM|ConditionalGeneration)$", "", facts.architecture)
-        name = name or "Model"
-        entry["pytest"] = note(
-            "verification.disagg.e2e.pytest",
-            f"{launcher.paths[0]}::Test{name}::test_auto_dtype",
-            "default",
-        )
-    else:
-        questions.append(
-            "verification.disagg.e2e.pytest: name the node id of the disaggregated-serving "
-            "accuracy test the run will write, beside the tree's tests that serve through "
-            "`trtllm-serve disaggregated`"
-        )
+    questions.append(
+        "verification.disagg.e2e: name an existing disaggregated-serving pytest node, "
+        "or supply the config, context and generation files of its deployment"
+    )
     return entry
 
 

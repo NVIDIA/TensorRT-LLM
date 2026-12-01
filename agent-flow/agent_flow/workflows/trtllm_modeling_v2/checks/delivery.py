@@ -648,58 +648,38 @@ def check_accuracy_reference(
     task_data: Mapping[str, Any] | None = None,
     world_size: int = 1,
 ) -> list[Check]:
-    """Every recorded benchmark anchor the run gated against resolves in the tree."""
+    """Verify each reference used by delivery, including the generated standalone CI cases."""
     from ..spec.verification import DEFAULT_BENCHMARK
 
     if task_data is not None:
         from ..run.validation import contract as contract_mod
-        from ..spec import variants as variants_mod
         from . import accuracy as accuracy_checks
-        from . import check_config
 
-        tests = contract_mod.run_tests(task_data, world_size)
         checked: list[str] = []
         problems: list[str] = []
-        seen: set[tuple[str, str]] = set()
-        for test in tests:
-            if not test.benchmarks:
-                continue
-            rel_bench = contract_mod.relative_benchmark(task_data, test, tests)
-            spec = (
-                check_config.variant_spec(task_data, test.feature, world_size=world_size)
-                if variants_mod.is_variant(task_data, test.feature)
-                else task_data
-            )
-            for dataset in test.benchmarks:
-                if rel_bench and dataset == rel_bench:
-                    continue
-                pair = (test.feature, dataset)
-                if pair in seen:
-                    continue
-                seen.add(pair)
-                try:
-                    row = accuracy_checks.lookup_reference_row(spec, test.feature, dataset)
-                except (FileNotFoundError, KeyError, TypeError, ValueError) as exc:
-                    detail = (
-                        str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
-                    )
-                    problems.append(f"{test.feature}:{dataset}: {detail}")
-                else:
-                    checked.append(
-                        f"{test.feature}:{dataset} ({row.model_key} in {row.path.name} = {row.score:g})"
-                    )
-        if checked or problems:
-            return [
-                Check(
-                    name="accuracy:reference",
-                    passed=not problems,
-                    detail=(
-                        f"verified {len(checked)} reference row(s): " + "; ".join(checked)
-                        if not problems
-                        else "; ".join(problems)
-                    ),
+        for test, spec, dataset in contract_mod.benchmark_rows(
+            task_data, world_size, standalone=True
+        ):
+            try:
+                row = accuracy_checks.lookup_reference_row(
+                    spec, test.feature, dataset, deployment=test.deployment
                 )
-            ]
+                score = row.score
+            except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
+                problems.append(f"{test.feature}:{dataset}: {exc}")
+            else:
+                checked.append(
+                    f"{test.feature}:{dataset} ({row.model_key} in {row.path.name} = {score:g})"
+                )
+        return [
+            Check(
+                name="accuracy:reference",
+                passed=not problems,
+                detail="; ".join(problems)
+                if problems
+                else f"verified {len(checked)} reference row(s): " + "; ".join(checked),
+            )
+        ]
 
     ref = str(reference_yaml or "").strip() or f"{REFERENCES_DIR}/{DEFAULT_BENCHMARK}.yaml"
     path = Path(ref)
@@ -744,7 +724,7 @@ def _e2e_manifest_info(test_path: Path) -> tuple[set[str] | None, str | None, st
         return None, None, ""
     cases_path = test_path.parent / "e2e_cases.yaml"
     if not cases_path.is_file():
-        return None, None, ""
+        return None, None, f"missing case manifest: {cases_path}"
     try:
         data = yaml.safe_load(cases_path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:
@@ -769,6 +749,12 @@ def _e2e_manifest_info(test_path: Path) -> tuple[set[str] | None, str | None, st
                     break
         except (OSError, SyntaxError):
             expected_cls = None
+    if not ids or expected_cls is None:
+        return (
+            None,
+            None,
+            f"expected collected cases in {cases_path} and a test_e2e method in {test_path}",
+        )
     return ids, expected_cls, ""
 
 
@@ -843,8 +829,11 @@ def check_test_registration(repo_root: Path, accuracy_test: str) -> list[Check]:
             for stage, entry in matches:
                 if case_ids is not None:
                     matched = _E2E_CASE_SELECTOR.match(entry)
-                    if matched is None:
+                    path, sep, _ = entry.partition("::")
+                    if not sep:
                         unscoped.append(f"{yml.name}:{entry}")
+                    elif path != wanted or matched is None:
+                        invalid_selectors.append(f"{yml.name}:{entry} (invalid path or test node)")
                     else:
                         cls_name, cid = matched.group(1), matched.group(2)
                         if expected_cls and cls_name != expected_cls:

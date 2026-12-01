@@ -390,13 +390,8 @@ class Integration:
                     base=head,
                     conflicts=tuple(conflicts),
                 )
-            changed_files = tuple(
-                line.strip()
-                for line in git_checked(
-                    tree, "diff", "--name-only", f"{head}..{branch}", check=False
-                ).splitlines()
-                if line.strip()
-            )
+            history = git_checked(tree, "log", "--format=", "--name-only", f"{head}..{branch}")
+            changed_files = tuple(sorted(set(history.splitlines()) - {""}))
             merged = self._git(self.repo, "merge", "--ff-only", "--quiet", branch)
             for _ in range(LOCK_RETRIES):
                 # Another git process held the checkout's index lock for a moment.

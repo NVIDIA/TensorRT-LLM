@@ -356,8 +356,6 @@ class ExecutionStage:
         files the gates read. What an earlier process left that no check
         needs any more goes now.
         """
-        from ..workflow import gate_inputs
-
         repo = Path(str(self.workflow.task_data.get("trtllm_repo_path") or ""))
         if not (repo / ".git").exists():
             self.workflow.journal.event(
@@ -367,7 +365,7 @@ class ExecutionStage:
         snapshots = snapshots_mod.Snapshots(
             repo,
             self.workflow.workspace / snapshots_mod.SNAPSHOTS_DIRNAME,
-            cone_paths=gate_inputs(self.workflow.task_data, repo),
+            cone_paths=self.workflow._gate_inputs(repo),
             log=lambda message: self.workflow.journal.event("snapshots", message),
         )
         snapshots.prune()

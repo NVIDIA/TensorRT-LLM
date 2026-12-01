@@ -15,7 +15,7 @@ from rich.markup import escape as escape_markup
 from agent_flow.console import print_message
 
 from ...checks import accuracy as accuracy_checks
-from ...checks import check_config, disagg
+from ...checks import check_config, disagg, e2e
 from ...checks import verdict as check_result
 from ...infra.compute.environment import RunEnvironment
 from ...infra.compute.executor import (
@@ -266,7 +266,11 @@ class CheckRunner:
             with snapshots.lease(head):
                 return self._on_snapshot(pin)._gate(check, log)
         except snapshots_mod.SnapshotError as exc:
-            result = snapshots_mod.void_result(check.gate, check.member, str(exc))
+            result = replace(
+                snapshots_mod.void_result(check.gate, check.member, str(exc)),
+                requested_commit=head,
+                marker=pin.marker,
+            )
             self.journal.event("gate", result.summary())
             return result
 
@@ -287,7 +291,8 @@ class CheckRunner:
           imported (``CheckTree.settle``), a void one measured once more.
         """
         view = copy.copy(self)
-        view.task_data = pin.spec(self.task_data, pin.snapshots.tracked(pin.commit))
+        view.task_data = pin.spec(self.task_data)
+        view._tests = None
         view._member_runners = {}
         view.pin = pin
         return view
@@ -354,9 +359,7 @@ class CheckRunner:
         engine's speculative decoding (``checks/accuracy.lookup_reference_row``).
         """
         try:
-            return accuracy_checks.lookup_reference_row(
-                spec, unit, dataset, use_declared_path=False
-            ).score
+            return accuracy_checks.lookup_reference_row(spec, unit, dataset).score
         except (KeyError, OSError, TypeError, ValueError):
             return None
 
@@ -388,6 +391,7 @@ class CheckRunner:
         from ...checks import gate_cli
 
         unit, member = check.unit, check.member
+        protocol = check_config.evaluator_kwargs(spec, test.evaluator_kwargs)
         references: dict[str, float] = {}
         said: list[str] = []
         placeholders: list[str] = []
@@ -399,7 +403,9 @@ class CheckRunner:
             plausible = anchors_mod.PLAUSIBLE_ANCHOR.get(dataset)
             if row is None or plausible is None or row >= plausible:
                 continue
-            own = anchors_mod.measured(self.workspace, unit, f"{check.gate}[{dataset}]", member)
+            own = anchors_mod.measured(
+                self.workspace, unit, f"{check.gate}[{dataset}]", member, protocol=protocol
+            )
             if own is None:
                 placeholders.append(dataset)
                 continue
@@ -419,14 +425,13 @@ class CheckRunner:
         def _record_placeholders(
             result: check_result.GateResult, lines: list[dict[str, Any]]
         ) -> check_result.GateResult:
+            valid_scores = e2e.scores(line for line in lines if line.get("passed"))
             for dataset in placeholders:
-                line = next((x for x in lines if x.get("dataset") == dataset), None)
-                score = line.get("score") if line else None
+                score = valid_scores.get(dataset)
                 if (
-                    line is not None
-                    and line.get("passed")
-                    and isinstance(score, (int, float))
+                    score is not None
                     and not result.infrastructure
+                    and not (self.pin and self.pin.void())
                     and anchors_mod.record(
                         self.workspace,
                         unit,
@@ -434,6 +439,7 @@ class CheckRunner:
                         member,
                         float(score),
                         str(result.tree_state or ""),
+                        protocol=protocol,
                     )
                 ):
                     self.journal.event(
@@ -475,7 +481,15 @@ class CheckRunner:
         status = getattr(self.workflow, "_contract_status", None)
         holds = getattr(self.workflow, "_verdict_holds", None)
         verdict = contract_mod.verdict_on(status(), key, marker, holds) if status else None
-        if verdict is not None:
+        contract = self.workflow._contract
+        base_check = next((c for c in contract.checks if c.key == key), None) if contract else None
+        if (
+            verdict is not None
+            and base_check is not None
+            and not verdict.void
+            and verdict.has_scores(base_check)
+            and verdict.inputs == base_check.inputs
+        ):
             score, why = verdict.measured, verdict.detail
         else:
             unit, _, rest = key.partition(":")

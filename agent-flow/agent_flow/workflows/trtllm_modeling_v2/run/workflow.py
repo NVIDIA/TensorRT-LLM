@@ -56,7 +56,8 @@ from ..infra.compute.environment import RunEnvironment
 from ..infra.files import write_text_atomic
 from ..infra.git import CommitPolicy, git_output
 from ..spec import verification as verification_mod
-from ..spec.task_schema import load_and_validate_task_yaml
+from ..spec.task_schema import load_and_validate_task_yaml, members_for, widest_world_size
+from ..spec.variants import variants
 from . import orchestrator as orchestrator_mod
 from .execution.handoff import current_decision
 from .execution.tasks import ExecutionStage, _start_with_the_survey
@@ -75,6 +76,7 @@ from .startup import bootstrap
 from .startup import primers as primers_mod
 from .startup.bootstrap import HOST_FACTS_FILENAME, TROUBLESHOOTING_HINT
 from .validation import contract as contract_mod
+from .validation.completion import JUDGE_EDITS_FILENAME
 
 #: How many tasks run at once: the CLI's --max-parallel-tasks default.
 DEFAULT_MAX_PARALLEL_TASKS = orchestrator_mod.DEFAULT_MAX_PARALLEL_TASKS
@@ -204,6 +206,7 @@ class TrtllmModelingV2Workflow:
                 "graph.yaml",
                 "graph.proposed.yaml",
                 contract_mod.STATUS_FILENAME,
+                JUDGE_EDITS_FILENAME,
                 # A fresh survey gets its own review.
                 "survey_review.md",
             ):
@@ -635,7 +638,7 @@ class TrtllmModelingV2Workflow:
             committed = self._committed_blobs(repo, head)
             if committed is None:
                 return ""
-            keep = gate_inputs(self.task_data, repo)
+            keep = self._gate_inputs(repo)
             blobs = {
                 path: blob
                 for path, blob in committed.items()
@@ -682,7 +685,12 @@ class TrtllmModelingV2Workflow:
             return ""
         rev = commit or self._head() or None
         return e2e.extra_checks_digest(
-            repo, preflight.family, preflight.target_rel, check.extra_checks, commit=rev
+            repo,
+            preflight.family,
+            preflight.target_rel,
+            check.extra_checks,
+            commit=rev,
+            case=e2e.case_id(check.unit, check.gate, check.member),
         )
 
     def _verdict_holds(self, verdict: contract_mod.Verdict, workspace: Path | None = None) -> bool:
@@ -726,6 +734,10 @@ class TrtllmModelingV2Workflow:
 
     # ------------------------------------------------------------------ helpers
 
+    def _gate_inputs(self, repo: str | Path) -> frozenset[str]:
+        world = self.environment.world_size if self.environment else 1
+        return gate_inputs(self.task_data, repo, world_size=world)
+
     def _uncommitted_gate_inputs(self, repo: str) -> list[str] | None:
         """The files a gate reads that the checkout holds uncommitted; ``None`` when git cannot say.
 
@@ -739,7 +751,7 @@ class TrtllmModelingV2Workflow:
         )
         if dirt is None:
             return None
-        keep = gate_inputs(self.task_data, repo)
+        keep = self._gate_inputs(repo)
         return sorted(
             {
                 path
@@ -792,7 +804,7 @@ class TrtllmModelingV2Workflow:
                 yaml.safe_dump(self.task_data, sort_keys=False, allow_unicode=True),
                 encoding="utf-8",
             )
-        state = WorkflowState(task_path=str(self.task_path))
+        state = WorkflowState(task_path=str(self.task_path), starting_commit=self._head())
         self._checkpoint(state)
         return state
 
@@ -1083,7 +1095,9 @@ def gate_relevant(path: str, *, keep: Collection[str] = (), denied: Sequence[str
     return not (path.startswith(UNGATED_PREFIXES) or path.lower().endswith(UNGATED_SUFFIXES))
 
 
-def gate_inputs(task_data: Mapping[str, Any], repo: str | Path) -> frozenset[str]:
+def gate_inputs(
+    task_data: Mapping[str, Any], repo: str | Path, *, world_size: int = 1
+) -> frozenset[str]:
     """The files a check reads whole under the ungated paths, relative to the checkout.
 
     The image a multimodal boot sends when the spec names none, and every file
@@ -1107,16 +1121,33 @@ def gate_inputs(task_data: Mapping[str, Any], repo: str | Path) -> frozenset[str
             path = _in_checkout(word, root)
             if path is not None:
                 keep.add(path)
-    for entry in verification_mod.entries(task_data).values():
+    for (feature, _), entry in verification_mod.entries(task_data).items():
         nodes = entry.get("pytest")
         for node in [nodes] if isinstance(nodes, str) else nodes or ():
-            path = _in_checkout(str(node).partition("::")[0], root)
-            if path is not None:
-                keep.add(path)
+            test_file = (
+                str(node).partition("::")[0].replace(verification_mod.FEATURE_PLACEHOLDER, feature)
+            )
+            paths = [test_file]
+            if verification_mod.MEMBER_PLACEHOLDER in test_file:
+                members = entry.get("members")
+                if not members or members in ("all", ["all"]):
+                    variant = variants(task_data).get(feature)
+                    unit = (variant.get("unit") or "core") if variant is not None else feature
+                    members = (variant or {}).get("members") or members_for(
+                        task_data, unit, widest_world_size(task_data, world_size)
+                    )
+                paths = [
+                    test_file.replace(verification_mod.MEMBER_PLACEHOLDER, member)
+                    for member in ([members] if isinstance(members, str) else members)
+                ]
+            for name in paths:
+                path = _in_checkout(name, root, must_exist=False)
+                if path is not None:
+                    keep.add(path)
         deployment = entry.get("deployment")
         if isinstance(deployment, Mapping):
             for word in deployment.values():
-                path = _in_checkout(str(word), root)
+                path = _in_checkout(str(word), root, must_exist=False)
                 if path is not None:
                     keep.add(path)
     for name in (e2e.TEST_FILENAME, e2e.CASES_FILENAME, e2e.TARGET_EXTRA_CHECKS):
@@ -1126,11 +1157,11 @@ def gate_inputs(task_data: Mapping[str, Any], repo: str | Path) -> frozenset[str
     return frozenset(keep)
 
 
-def _in_checkout(name: str, root: Path) -> str | None:
+def _in_checkout(name: str, root: Path, *, must_exist: bool = True) -> str | None:
     """``name``, a path absolute or relative to ``root``, as a file in the checkout; else ``None``."""
     candidate = Path(name) if os.path.isabs(name) else root / name
     try:
-        if candidate.is_file():
+        if not must_exist or candidate.is_file():
             return candidate.resolve().relative_to(root.resolve()).as_posix()
     except (OSError, ValueError):
         pass

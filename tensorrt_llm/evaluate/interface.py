@@ -78,6 +78,7 @@ class Evaluator(ABC):
         random.seed(random_seed)
         np.random.seed(random_seed)
         torch.manual_seed(random_seed)
+        self.evaluated_samples: Optional[int] = None
         self.apply_chat_template = apply_chat_template
         self.fewshot_as_multiturn = fewshot_as_multiturn
         self.system_prompt = system_prompt
@@ -156,6 +157,7 @@ class Evaluator(ABC):
         logger.info(f"TRTLLM execution time: {elapsed_time:.3f} seconds.")
         profiler.reset("trtllm exec")
 
+        self.evaluated_samples = len(references)
         score = self.compute_score(results, references, *zip(*auxiliaries))
         return score
 

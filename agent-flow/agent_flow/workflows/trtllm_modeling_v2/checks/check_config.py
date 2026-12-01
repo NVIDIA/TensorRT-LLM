@@ -277,7 +277,19 @@ def launch_conflicts(task_data: Mapping[str, Any], unit: str | None) -> list[str
 
 
 def _unit_options(task_data: Mapping[str, Any], unit: str | None) -> dict[str, Any]:
-    return load_llm_api_options(resolve_llm_api_options(task_data.get("accuracy") or {}, unit))
+    options = load_llm_api_options(resolve_llm_api_options(task_data.get("accuracy") or {}, unit))
+    if is_variant(task_data, unit):
+        options = merge_options(
+            options, variants(task_data)[str(unit)].get("llm_api_options") or {}
+        )
+    return options
+
+
+def evaluator_kwargs(
+    spec: Mapping[str, Any], overrides: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """The effective benchmark protocol in a unit or variant spec, with its test overrides."""
+    return {**((spec.get("accuracy") or {}).get("evaluator_kwargs") or {}), **(overrides or {})}
 
 
 def merge_options(base: Mapping[str, Any], overlay: Mapping[str, Any]) -> dict[str, Any]:
@@ -313,14 +325,11 @@ def resolve_max_draft_len(accuracy: Mapping[str, Any], unit: str | None) -> int:
     the engine resolves it: ``max_draft_len``, its deprecated MTP alias
     ``num_nextn_predict_layers``, and a DSpark drafter's ``block_size``.
     """
-    options = resolve_llm_api_options(accuracy, unit)
-    if not options:
-        return 1
-    source = Path(options)
-    if not source.is_file():
-        return 1
-    data = yaml.safe_load(source.read_text(encoding="utf-8")) or {}
-    spec = data.get("speculative_config") or {}
+    options = load_llm_api_options(resolve_llm_api_options(accuracy, unit))
+    return _draft_len(options.get("speculative_config") or {})
+
+
+def _draft_len(spec: Mapping[str, Any]) -> int:
     for key in ("max_draft_len", "num_nextn_predict_layers", "block_size"):
         try:
             return max(1, int(spec[key]))
@@ -690,9 +699,7 @@ def check_configuration(
         if str(stated).lower() != algorithm.lower():
             raise ValueError(f"{unit}: {algorithm} feature conflicts with decoding_type {stated}")
         speculative["decoding_type"] = algorithm
-        speculative.setdefault(
-            "max_draft_len", resolve_max_draft_len(task_data.get("accuracy") or {}, unit)
-        )
+        speculative.setdefault("max_draft_len", _draft_len(speculative))
         if algorithm == "MTP":
             speculative.setdefault("speculative_model", str(task_data["checkpoint_path"]))
     else:
@@ -770,8 +777,7 @@ def variant_spec(
     block, ``members``) then answers for the variant's name what it answers
     for its unit, except where the variant says otherwise. With
     ``options_dir`` the unit's LLM-API YAML merged with the variant's options
-    is written there; without it (compiling the contract) the options are not
-    resolved.
+    is written there. Case generation applies the same overlay in memory.
     """
     entry = variants(data)[name]
     unit = base_unit(data, name)

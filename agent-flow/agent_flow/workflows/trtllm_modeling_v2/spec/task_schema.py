@@ -13,6 +13,7 @@ into the workspace is fully explicit.
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -1087,7 +1088,7 @@ def _resolve_spec_relative_paths(data: dict[str, Any], spec_dir: Path) -> None:
         if not isinstance(value, str) or not value.strip():
             return value
         candidate = Path(value)
-        return value if candidate.is_absolute() else str((spec_dir / candidate).resolve())
+        return value if candidate.is_absolute() else os.path.abspath(spec_dir / candidate)
 
     accuracy = data.get(ACCURACY_FIELD)
     if isinstance(accuracy, dict):
@@ -1143,6 +1144,11 @@ def load_and_validate_task_yaml(path: str | Path) -> dict[str, Any]:
     Returns the resolved mapping. Raises :class:`TaskSchemaError` with
     **every** detected problem batched into a single message.
     """
+    return validate_task(read_task_yaml(path), path)
+
+
+def read_task_yaml(path: str | Path) -> dict[str, Any]:
+    """Read the task and resolve spec-relative paths before choosing the checkout to validate."""
     task_path = Path(path)
     if not task_path.is_file():
         raise TaskSchemaError(f"task file not found: {task_path}")
@@ -1163,7 +1169,11 @@ def load_and_validate_task_yaml(path: str | Path) -> dict[str, Any]:
     # BEFORE validation, deliberately. `accuracy.llm_api_options` and
     # `verification.*.*.deployment` have existence checks that consume resolved paths.
     _resolve_spec_relative_paths(data, task_path.resolve().parent)
+    return data
 
+
+def validate_task(data: dict[str, Any], task_path: str | Path) -> dict[str, Any]:
+    """Validate and default the resolved task against its selected checkout."""
     errors: list[str] = []
 
     validate_commit_policy_block(data.get(COMMIT_POLICY_FIELD), errors)

@@ -162,11 +162,15 @@ def test_the_goal_overrides_what_the_checkpoint_and_the_site_say(tmp_path):
         defaults={"disagg": {"env": {"LLM_MODELS_ROOT": "/models"}}},
     )
     # The node id is named beside the tree's disaggregated launcher: asked for until it is found.
-    with pytest.raises(derive.DeriveError, match="verification.disagg.e2e.pytest"):
+    with pytest.raises(derive.DeriveError, match="existing disaggregated-serving pytest node"):
         _derive(tmp_path, goal, **site)
     launcher = tmp_path / "repo" / DISAGG_LAUNCHER
     launcher.parent.mkdir(parents=True)
     launcher.write_text("def launch_disaggregated_llm(config):\n    pass\n")
+    with pytest.raises(derive.DeriveError, match="existing disaggregated-serving pytest node"):
+        _derive(tmp_path, goal, clean=True, **site)
+    launcher.write_text("def test_hop():\n    pass\n")
+    site["defaults"]["disagg"]["pytest"] = f"{DISAGG_LAUNCHER}::test_hop"
     path = _derive(tmp_path, goal, clean=True, **site)
     spec = load_and_validate_task_yaml(path)
     assert spec["features"] == ["multimodal", "disagg"] and spec["arch"] == "sm_103"
@@ -185,7 +189,7 @@ def test_the_goal_overrides_what_the_checkpoint_and_the_site_say(tmp_path):
     assert spec["variants"]["kv_fp8"]["llm_api_options"] == {"kv_cache_config": {"dtype": "fp8"}}
     assert spec["verification"]["disagg"]["e2e"] == {
         "env": {"LLM_MODELS_ROOT": "/models"},
-        "pytest": f"{DISAGG_LAUNCHER}::TestNewModel::test_auto_dtype",
+        "pytest": f"{DISAGG_LAUNCHER}::test_hop",
     }
     assert "--max_seq_len=1280" in spec["runtime"]["extra_flags"]
     # The batch holds the goal's concurrency, whatever the default says.
@@ -302,3 +306,23 @@ def test_derive_family_strips_conditional_generation_and_lm_suffixes(
     architecture: str, expected: str
 ) -> None:
     assert task_schema.derive_family(architecture) == expected
+
+
+def test_derive_keeps_partial_deployment_for_schema_validation(tmp_path: Path) -> None:
+    partial = {"context": "/site/ctx.yaml", "generation": "/site/gen.yaml"}
+    questions: list[str] = []
+    entry = derive._disagg({"disagg": partial}, {}, lambda *args: args[1], questions)
+    assert not questions and entry == {"deployment": partial}
+    spec = yaml.safe_load(_site(tmp_path).read_text())
+    for key in ("defaults", "device"):
+        spec.pop(key)
+    spec.update(
+        checkpoint_path=str(_checkpoint(tmp_path)),
+        arch="sm_100",
+        parallel="tp1",
+        features=["disagg"],
+        accuracy={"model_key": "org/newmodel"},
+        verification={"disagg": {"e2e": entry}},
+    )
+    with pytest.raises(task_schema.TaskSchemaError, match="deployment.config"):
+        task_schema.load_and_validate_task_yaml(_write(tmp_path, spec))

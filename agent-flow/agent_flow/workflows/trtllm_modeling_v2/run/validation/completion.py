@@ -23,7 +23,7 @@ from ...checks import e2e, test_results
 from ...checks.accuracy import resolve_model_key
 from ...checks.delivery import Check as DeliveryCheck
 from ...checks.delivery import DeliveryReport, accuracy_test_path, verify_delivery
-from ...infra.git import DEFAULT_BASE_REFS, CommitPolicy, git_output, resolve_base
+from ...infra.git import CommitPolicy, git_output
 from ...operators.coverage import model_ops_tests_dir
 from ...spec.task_schema import (
     PROFILE_BRINGUP,
@@ -32,7 +32,7 @@ from ...spec.task_schema import (
     profile_of,
     resolve_per_unit,
 )
-from ..records.state import WorkflowState
+from ..records.state import STATE_FILENAME, WorkflowState, load_state
 from . import contract as contract_mod
 from . import requirements as requirements_mod
 from . import test_jobs
@@ -212,7 +212,6 @@ def delivery_report(workflow, *, run_tests: bool = False) -> DeliveryReport:
         workflow.task_data["trtllm_repo_path"],
         workflow._preflight.family,
         workflow._preflight.target_rel,
-        commit_policy,
         workspace=workflow.workspace,
     )
     if extra_audit is not None:
@@ -243,8 +242,8 @@ def extra_checks_audit_check(
     repo_root: str | Path,
     family: str,
     target_rel: str,
-    commit_policy: CommitPolicy | None = None,
     *,
+    starting_commit: str = "",
     workspace: Path | None = None,
 ) -> DeliveryCheck | None:
     """Report any commit in this run that modified extra-check judging files, even if later reverted."""
@@ -255,6 +254,9 @@ def extra_checks_audit_check(
     touched: set[str] = set()
     recorded_tasks: list[str] = []
     if workspace is not None:
+        state_path = Path(workspace) / STATE_FILENAME
+        if not starting_commit and state_path.is_file():
+            starting_commit = load_state(state_path).starting_commit
         audit_file = Path(workspace) / JUDGE_EDITS_FILENAME
         if audit_file.is_file():
             for line in audit_file.read_text(encoding="utf-8").splitlines():
@@ -271,23 +273,16 @@ def extra_checks_audit_check(
                     if tid and tid not in recorded_tasks:
                         recorded_tasks.append(tid)
     net_modified: set[str] = set()
-    if (root / ".git").exists():
-        candidates = (
-            (commit_policy.base_ref, *DEFAULT_BASE_REFS) if commit_policy else DEFAULT_BASE_REFS
-        )
-        base = resolve_base(root, candidates)
-        if base:
-            log_out = git_output(
-                root, "log", "--format=", "--name-only", f"{base}..HEAD", "--", *extra_files
-            )
-            if log_out:
-                touched.update(line.strip() for line in log_out.splitlines() if line.strip())
-            diff_out = git_output(root, "diff", "--name-only", f"{base}..HEAD", "--", *extra_files)
-            if diff_out:
-                net_modified.update(line.strip() for line in diff_out.splitlines() if line.strip())
+    if starting_commit and (root / ".git").exists():
+        span = f"{starting_commit}..HEAD"
+        history = git_output(root, "log", "--format=", "--name-only", span, "--", *extra_files)
+        touched.update((history or "").splitlines())
+        touched.discard("")
+        changed = git_output(root, "diff", "--name-only", span, "--", *extra_files)
+        net_modified.update((changed or "").splitlines())
     if not touched:
         return None
-    reverted = sorted(touched - net_modified)
+    reverted = sorted(touched - net_modified) if starting_commit else []
     parts = [f"WARNING: this run modified judging file(s): {', '.join(sorted(touched))}"]
     if recorded_tasks:
         parts.append(f"task(s): {', '.join(recorded_tasks)}")

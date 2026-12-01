@@ -297,7 +297,8 @@ def test_the_ci_accuracy_test_is_the_generated_e2e_test_and_test_db_is_read_by_p
     assert accuracy_test == "modeling_v2/gpt_oss/t/test_e2e.py"
     package = tmp_path / delivery.ACCURACY_TESTS_DIR / "modeling_v2" / "gpt_oss" / "t"
     package.mkdir(parents=True)
-    (package / "test_e2e.py").write_text("", encoding="utf-8")
+    (package / "test_e2e.py").write_text("class TestT:\n    def test_e2e(self, case): pass\n")
+    (package / "e2e_cases.yaml").write_text("cases: [{id: one}]\n")
     db = tmp_path / delivery.TEST_DB_DIR
     db.mkdir(parents=True)
     (db / "l0_x.yml").write_text(
@@ -307,7 +308,7 @@ def test_the_ci_accuracy_test_is_the_generated_e2e_test_and_test_db_is_read_by_p
     checks = {c.name: c.passed for c in delivery.check_test_registration(tmp_path, accuracy_test)}
     assert checks == {"tests:accuracy-file": True, "tests:test-db": False}
     (db / "l0_x.yml").write_text(
-        f"  - accuracy/{accuracy_test}::TestT::test_e2e\n", encoding="utf-8"
+        f"  - accuracy/{accuracy_test}::TestT::test_e2e[one]\n", encoding="utf-8"
     )
     checks = {c.name: c.passed for c in delivery.check_test_registration(tmp_path, accuracy_test)}
     assert checks == {"tests:accuracy-file": True, "tests:test-db": True}
@@ -360,7 +361,7 @@ def test_e2e_registration_rejects_whole_file_past_two_cases_and_reports_stages(t
         _write_db([{"condition": {"terms": {"stage": "pre_merge"}}, "tests": [unscoped]}])
         failed = {c.name: c for c in delivery.check_test_registration(tmp_path, accuracy_test)}
         assert not failed["tests:test-db"].passed
-        assert "4 cases in e2e_cases.yaml" in failed["tests:test-db"].detail
+        assert unscoped in failed["tests:test-db"].detail
 
     # Nonexistent case ID or wrong class name is rejected.
     _write_db(
@@ -1179,3 +1180,40 @@ def test_entry_contract_accepts_symbolic_archs_and_helper_built_cells(tmp_path: 
             name,
             problems,
         )
+
+
+@pytest.mark.parametrize("size", [1, 2])
+def test_small_e2e_registrations_validate_every_selector_component(
+    tmp_path: Path, size: int
+) -> None:
+    target = "modeling_v2/family/target/test_e2e.py"
+    file = tmp_path / delivery.ACCURACY_TESTS_DIR / target
+    file.parent.mkdir(parents=True)
+    file.write_text("class TestT:\n    def test_e2e(self, case): pass\n")
+    db = tmp_path / delivery.TEST_DB_DIR / "l0_test.yml"
+    db.parent.mkdir(parents=True)
+    path = f"accuracy/{target}"
+    db.write_text(f"- {path}::TestT::test_e2e[c0]\n")
+
+    def registration():
+        return next(
+            c
+            for c in delivery.check_test_registration(tmp_path, target)
+            if c.name == "tests:test-db"
+        )
+
+    assert "missing case manifest" in registration().detail and not registration().passed
+    file.with_name("e2e_cases.yaml").write_text(
+        yaml.safe_dump({"cases": [{"id": f"c{i}"} for i in range(size)]})
+    )
+    assert registration().passed
+    for selector in (
+        f"{path}::TestT::wrong[c0]",
+        f"{path}::Other::test_e2e[c0]",
+        f"{path}::TestT::test_e2e[absent]",
+        f"{path}::TestT::test_e2e",
+        f"{Path(path).parent}::TestT::test_e2e[c0]",
+    ):
+        db.write_text(f"- {selector}\n")
+        result = registration()
+        assert not result.passed and selector in result.detail
