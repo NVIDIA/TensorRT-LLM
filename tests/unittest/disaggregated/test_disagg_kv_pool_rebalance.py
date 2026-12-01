@@ -343,6 +343,74 @@ def test_transceiver_veto_reason(registered, cross_node, allow, expected):
     assert (reason is None) if expected is None else (expected in reason)
 
 
+@pytest.mark.parametrize(
+    "resized, peer_endpoint, rejected",
+    [
+        (True, "tcp://10.0.0.2:5000", True),
+        (True, "tcp://10.0.0.1:6000", False),
+        (True, "", False),
+        (False, "tcp://10.0.0.2:5000", False),
+    ],
+    ids=["resized_other_host", "resized_same_host", "resized_unknown_host", "not_resized"],
+)
+def test_generation_rejects_context_peer_resized_on_another_host(resized, peer_endpoint, rejected):
+    """A context server that has rebalanced without allow_cross_node_disagg is
+    rejected by a generation peer on another host (PeerIncompatibleError path).
+    """
+    reg = object.__new__(PeerRegistrar)
+    reg._ri = types.SimpleNamespace(self_endpoint="tcp://10.0.0.1:5000")
+    peer = types.SimpleNamespace(
+        self_endpoint=peer_endpoint, kv_pool_resized_intra_node_only=resized
+    )
+    if rejected:
+        with pytest.raises(ValueError, match="allow_cross_node_disagg"):
+            reg.validate_resized_peer_host(peer)
+    else:
+        reg.validate_resized_peer_host(peer)
+
+
+def test_rank_info_resized_flag_wire_shape():
+    """The flag travels only once set, so a server that has not resized sends the
+    same RankInfo as before.
+    """
+    from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
+
+    ri = RankInfo(
+        instance_name="ctx",
+        instance_rank=0,
+        tp_size=1,
+        tp_rank=0,
+        pp_size=1,
+        pp_rank=0,
+        layer_num_per_pp=[1],
+        sender_endpoints=[],
+        self_endpoint="tcp://10.0.0.1:5000",
+        transfer_engine_info=b"",
+    )
+    import msgpack
+
+    assert "kv_pool_resized_intra_node_only" not in msgpack.unpackb(ri.to_bytes())
+    assert not RankInfo.from_bytes(ri.to_bytes()).kv_pool_resized_intra_node_only
+    ri.kv_pool_resized_intra_node_only = True
+    assert RankInfo.from_bytes(ri.to_bytes()).kv_pool_resized_intra_node_only
+
+
+@pytest.mark.parametrize("allow", [False, True])
+def test_resize_publishes_intra_node_only_unless_allowed(allow):
+    x = object.__new__(KvCacheTransceiverV2)
+    ends = []
+    x._transfer_worker = types.SimpleNamespace(
+        has_registered_with_peers=False,
+        has_cross_node_peer=False,
+        kv_pool_layout_fixed=False,
+        page_table=None,
+        end_kv_pool_resize=lambda intra_node_only: ends.append(intra_node_only),
+    )
+    x.kv_pool_rebalance_veto_reason(allow_cross_node=allow)
+    x.end_kv_pool_resize()
+    assert ends == [not allow]
+
+
 # ---------------------------------------------------------------------------
 # CPU: the executor's resize brackets adjust() with begin/end on the transceiver
 # ---------------------------------------------------------------------------
@@ -361,7 +429,8 @@ class _ResizeXcvr:
 
 def _resize_executor(adjust, peers_failed=()):
     """A PyExecutor stand-in for _rebalance_kv_pools_now; peers_failed are other
-    ranks' adjust() failures, as the allgather returns them."""
+    ranks' adjust() failures, as the allgather returns them.
+    """
     req = types.SimpleNamespace(py_request_id=7)
     mgr = types.SimpleNamespace(
         impl=types.SimpleNamespace(
@@ -414,7 +483,8 @@ def test_resize_ends_after_out_of_pages():
 def test_failed_adjust_backs_off_on_every_rank(where):
     """The drain resets the back-off and the native cooldown starts only after an
     adjust() that completes, so an OutOfPagesError on any rank must back off, on
-    every rank alike, or each later check repeats the drain and the resize."""
+    every rank alike, or each later check repeats the drain and the resize.
+    """
     adjust = _raise(OutOfPagesError("no pages")) if where == "here" else (lambda: None)
     s, _ = _resize_executor(adjust, peers_failed=(where == "peer",))
     before = pe.time.monotonic()
@@ -647,7 +717,8 @@ def test_incremental_registration_kept_segments_not_reregistered(monkeypatch):
 
 def test_registration_is_whole_until_the_first_resize(monkeypatch):
     """A server that never rebalances registers its pools as on main; the first resize
-    drops that registration and registers the pools in segments from then on."""
+    drops that registration and registers the pools in segments from then on.
+    """
     mgr = _Manager((64, 48))
     w = _worker(monkeypatch, mgr)
     _check_whole(w, mgr)
@@ -665,7 +736,8 @@ def test_registration_is_whole_until_the_first_resize(monkeypatch):
 @pytest.mark.parametrize("reason", ["pure_python_agent", "disabled"])
 def test_whole_pool_registration_when_segments_do_not_apply(monkeypatch, reason):
     """Under the pure-Python agent, or with TLLM_KV_INCREMENTAL_REGISTRATION=0, every
-    resize drops and redoes the whole-pool registration."""
+    resize drops and redoes the whole-pool registration.
+    """
     mgr = _Manager((64, 48))
     w = _worker(monkeypatch, mgr)
     if reason == "pure_python_agent":
