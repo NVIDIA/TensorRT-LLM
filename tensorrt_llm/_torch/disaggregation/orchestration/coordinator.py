@@ -11,6 +11,7 @@ reached through the ``interfaces`` Protocols.
 import os
 import time
 import traceback
+from itertools import chain
 from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 
 from tensorrt_llm._torch.disaggregation import diagnostics as disagg_diagnostics
@@ -225,6 +226,15 @@ class DisaggTransferCoordinator:
         )
         if self._has_observed_transfer_timeout(request):
             outcome = "timeout"
+        elif (
+            outcome == "error"
+            and not backend_failure
+            and getattr(request, "py_kv_receive_cancel_outcome", None) is ReceiveCancellation.FAILED
+            and getattr(request, "py_kv_transfer_committed_cause", None) is None
+        ):
+            # A model failure can retire a never-admitted GEN on every rank.
+            # Neither retirement nor the later error sweep proves a transfer failed.
+            return
         elif rid in canceled_ids and outcome == "error" and not backend_failure:
             if self._retired_receive_failed(request):
                 # This retired peer cancellation stays uncharged after the
@@ -376,20 +386,24 @@ class DisaggTransferCoordinator:
         for request in list(self._registry.active_requests()):
             if not request.is_generation_only_request or self._vote_id(request) in canceled_ids:
                 continue
-            if request.is_disagg_generation_transmission_in_progress:
+            if request.state == LlmRequestState.DISAGG_TRANS_ERROR:
+                continue
+            group_failed = (
+                getattr(request, "py_kv_receive_cancel_outcome", None) is ReceiveCancellation.FAILED
+                and self.supports_group_receive_cancellation
+            )
+            if not group_failed and request.is_disagg_generation_transmission_in_progress:
                 self._flag_transfer_timeout(request, "generation", timeout_ms)
             if (
-                not request.py_kv_transfer_timed_out
+                not group_failed
+                and not request.py_kv_transfer_timed_out
                 and request.py_request_id not in self._peer_failed_gen_cancellations
-            ) or request.state == LlmRequestState.DISAGG_TRANS_ERROR:
+            ):
                 continue
             request_id = request.py_request_id
             # A retired group outcome is already shared by every rank; do
             # not delay its error delivery with rank-local legacy retry pacing.
-            if not (
-                self.supports_group_receive_cancellation
-                and request.py_kv_receive_cancel_outcome is ReceiveCancellation.FAILED
-            ) and poll_index < self._legacy_retire_retry.get(request_id, 0):
+            if not group_failed and poll_index < self._legacy_retire_retry.get(request_id, 0):
                 continue
             if self.request_cancellation(request, failed=True):
                 # The cancel contract proves no transfer still owns these KV
@@ -1352,29 +1366,32 @@ class DisaggTransferCoordinator:
         unpublished fences and hands each one to the normal cancellation owner.
         No collective or resource owner is introduced here.
         """
-        peer_intents = (
+        wire_intents = (
             self._transceiver.take_receive_cancellation_intents()
             if self.supports_group_receive_cancellation
             else {}
         )
-        if not peer_intents and not self._pending_gen_cancellation_intents:
+        if not wire_intents and not self._pending_gen_cancellation_intents:
             return
         candidates = {req.py_request_id: req for req in self._registry.active_requests()}
+        candidates.update((req.py_request_id, req) for req in self._deferred_gen_receives)
         candidates.update((rid, req) for rid, (req, _) in self._unpublished_gen_receives.items())
         candidates.update(self._retiring_gen_receives)
-        by_transfer_id = {
-            get_unique_rid(req): req
-            for req in candidates.values()
-            if req.is_generation_only_request
-            and req.py_disaggregated_params is not None
-            and type(req.py_disaggregated_params.disagg_request_id) is int
-            and req.py_disaggregated_params.disagg_request_id >= 0
-        }
-        for rid, failed in peer_intents.items():
-            request = by_transfer_id.get(rid)
-            if request is None or request.py_kv_receive_cancel_outcome is not None:
+        # One wire ID can name several sampling candidates. Hand off every
+        # local admission, including candidates that have not published KV.
+        for request_id, request in candidates.items():
+            if not request.is_generation_only_request or request.py_disaggregated_params is None:
                 continue
-            request_id = request.py_request_id
+            rid = request.py_disaggregated_params.disagg_request_id
+            if type(rid) is not int or rid < 0 or rid not in wire_intents:
+                continue
+            if request.py_kv_receive_cancel_outcome is not None or (
+                request.state not in _MODEL_IDLE_GEN_STATES
+                and request_id not in self._retiring_gen_receives
+                and request_id not in self._unpublished_gen_receives
+            ):
+                continue
+            failed = wire_intents[rid]
             self._pending_gen_cancellation_intents[request_id] = (
                 self._pending_gen_cancellation_intents.get(request_id, False) or failed
             )
@@ -1500,6 +1517,23 @@ class DisaggTransferCoordinator:
         """Whether receive progress agrees logical outcomes across owned participants."""
         return self._transceiver.supports_group_receive_cancellation() is True
 
+    def _take_deferred_admission_for_cancel(self, request: LlmRequest) -> None:
+        """Transfer a prepared candidate's fence without leaving a second publication path."""
+        if not self._deferred_gen_receives or not self.supports_group_receive_cancellation:
+            return
+        if self._transceiver.supports_idle_request_cancellation(request) is not True:
+            return
+        for index, candidate in enumerate(self._deferred_gen_receives):
+            if candidate is request:
+                rid = request.py_request_id
+                if rid not in self._unpublished_gen_receives:
+                    self._unpublished_gen_receives[rid] = (
+                        request,
+                        self._take_receive_fences([request]).get(rid),
+                    )
+                del self._deferred_gen_receives[index]
+                return
+
     def cancel_gen_logically(
         self, request: LlmRequest, *, prior_failure: bool = False
     ) -> ReceiveCancellation:
@@ -1515,6 +1549,7 @@ class DisaggTransferCoordinator:
         """
         if not request.is_generation_only_request or request.state not in _MODEL_IDLE_GEN_STATES:
             return ReceiveCancellation.NOT_HANDLED
+        self._take_deferred_admission_for_cancel(request)
         pending = self._unpublished_gen_receives.get(request.py_request_id)
         prior_failure = prior_failure or request.py_kv_transfer_timed_out
         if (
@@ -1646,6 +1681,7 @@ class DisaggTransferCoordinator:
         """
         failed = failed or request.py_kv_transfer_timed_out
         try:
+            self._take_deferred_admission_for_cancel(request)
             pending = self._unpublished_gen_receives.get(request.py_request_id)
             if self._transceiver.supports_no_context_gen_cancellation(request) is True:
                 # A no-context request never publishes a receive. Do not
@@ -1830,7 +1866,9 @@ class DisaggTransferCoordinator:
                 not has_candidates
                 or not any(
                     req.py_request_id != request_id and get_unique_rid(req) == transfer_id
-                    for req in self._registry.active_requests()
+                    for req in chain(
+                        self._registry.active_requests(), self._retiring_gen_receives.values()
+                    )
                 )
             ):
                 self._settled_transfer_ids.discard(transfer_id)

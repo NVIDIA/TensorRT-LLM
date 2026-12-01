@@ -24,6 +24,7 @@ class ReceiveCancellationVote:
     access_ended: bool
     timed_out: bool = False
     backend_failed: bool = False
+    peer_cancelled: bool = False
 
 
 def agree_receive_cancellation(

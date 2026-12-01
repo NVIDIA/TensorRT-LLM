@@ -34,10 +34,16 @@ Another binding must demonstrate immutable participant identity, closed admissio
 strong resource roots, access-end evidence and symmetric progress before enabling
 the same capability. This helper does not qualify another layout or runtime.
 
-Peer cancellation intent uses the existing receive-progress exchange. The
-coordinator matches its immutable transfer ID to the local request and hands off
-any unpublished CUDA fence; a missing local record is not a safe vote. Pending
-handoffs keep publication closed and retry without resetting the retirement clock.
+Peer cancellation intent uses the existing receive-progress exchange. A wire
+transfer ID identifies one vote per rank, not necessarily one local destination:
+sampling candidates can share that ID while owning different KV pages. The
+coordinator hands off each candidate's unpublished CUDA fences. Once ranks
+observe cancellation for a wire, they stop admitting its waiting candidates,
+even on a rank with no client abort. Unrelated requests can still run.
+A rank can vote safe only after the session and **every** local candidate's
+access have ended. A missing local record is not a safe vote. Handoff retries
+do not reset the retirement deadline. Once safe, each enrolled candidate gets
+the agreed outcome; a shared transfer failure is counted only once.
 Qualified group retirement must reach executor failure cleanup on the same poll
 across ranks; rank-local retry pacing must not delay an already-retired outcome.
 Requests outside this binding retain the legacy rank-aligned cancellation path.

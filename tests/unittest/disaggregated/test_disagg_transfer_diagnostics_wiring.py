@@ -110,7 +110,9 @@ def _coordinator(
 ) -> DisaggTransferCoordinator:
     return DisaggTransferCoordinator(
         transceiver=SimpleNamespace(
-            consumes_transfer_buffer=consumes_transfer_buffer, set_gen_deferred_receives=Mock()
+            consumes_transfer_buffer=consumes_transfer_buffer,
+            set_gen_deferred_receives=Mock(),
+            supports_group_receive_cancellation=lambda: False,
         ),
         transfer_manager=None,
         kv_cache_manager=None,

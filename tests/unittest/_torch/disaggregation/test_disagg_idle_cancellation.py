@@ -1989,7 +1989,7 @@ def test_cancelled_receive_shutdown_preserves_roots_until_fence_settles(
     assert not getattr(transceiver, "_shutdown_complete", False)
     assert transceiver._recv_reqs == {1: request}
     assert transceiver._send_reqs == {2: unrelated_root}
-    assert transceiver._cancelled_receive_fences[1].ready is ready
+    assert transceiver._cancelled_receive_fences[1][1].events == [ready]
     assert executor.disagg._retiring_gen_receives == {1: request}
     executor.resource_manager.free_resources.assert_not_called()
     worker.shutdown.assert_not_called()
@@ -2029,9 +2029,45 @@ def test_fatal_without_receive_poll_never_creates_a_vote(
         executor.resource_manager.free_resources.assert_called_once_with(request)
 
 
-@pytest.mark.parametrize("stage", ["pending", "failed", "deferred-admission"])
+def test_model_fatal_before_gen_admission_does_not_count_transfer(executor: PyExecutor) -> None:
+    """An unrelated model error must not become a failed KV transfer for an idle request."""
+    waiting, running = _request(1), _request(2)
+    _enable_context_first(executor, waiting)
+    running.state = LlmRequestState.GENERATION_IN_PROGRESS
+    executor.active_requests = [waiting, running]
+    executor.disagg._transfer_outcomes = [0, 0, 0]
+    message = "fatal model error on request 2"
+    executor._fatal_error = RuntimeError(message)
+    executor._handle_errors(message, requests=[running], charge_budget=False)
+    (response,) = executor._response_channel.responses[waiting.py_request_id]
+    assert response.error_msg == message
+    resources = executor.resource_manager
+    assert isinstance(resources, Mock)
+    resources.free_resources.assert_called_once_with(running)
+
+    for _ in range(2):
+        executor.disagg.poll_gen_transfers()
+    assert waiting.py_kv_receive_cancel_outcome is ReceiveCancellation.FAILED
+    assert executor.disagg.transfer_outcomes == (0, 0, 0)
+    assert executor._response_channel.responses[waiting.py_request_id] == [response]
+    assert [entry.args for entry in resources.free_resources.call_args_list] == [
+        (running,),
+        (waiting,),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("stage", "expected_errors"),
+    [
+        ("pending", 0),
+        ("failed", 0),
+        ("deferred-admission", 0),
+        ("peer-cancelled", 1),
+        ("backend-failed", 1),
+    ],
+)
 def test_fatal_gen_error_keeps_both_ranks_polling_before_shutdown(
-    monkeypatch: pytest.MonkeyPatch, stage: str
+    monkeypatch: pytest.MonkeyPatch, stage: str, expected_errors: int
 ) -> None:
     """Physical retirement survives the final error response, including on a vote-only rank."""
     group = FakeDistGroup(world_size=2, tp_size=2)
@@ -2040,6 +2076,7 @@ def test_fatal_gen_error_keeps_both_ranks_polling_before_shutdown(
     for rank, (engine, request) in enumerate(zip(engines, requests)):
         _enable_context_first(engine, request)
         engine.active_requests = [request]
+        engine.disagg._transfer_outcomes = [0, 0, 0]
         dist = group.rank(rank)
         dist.mapping = Mapping(world_size=2, rank=rank, tp_size=2)
         engine.dist = engine.disagg._dist = dist
@@ -2053,7 +2090,17 @@ def test_fatal_gen_error_keeps_both_ranks_polling_before_shutdown(
     ready = Mock(spec=["query"])
     ready.query.return_value = False
     first = engines[0].disagg
-    if stage == "deferred-admission":
+    session = None
+    if stage in ("peer-cancelled", "backend-failed"):
+        session, _ = _published_receive(engines[0], requests[0])
+        if stage == "peer-cancelled":
+            assert session.cancel_local(by_peer=True)
+        else:
+            session.process_kv_agent_result(
+                0, 0, True, AgentResult.IN_DOUBT, _KV_RESULT_REPORT_TOKEN
+            )
+            assert session.committed_failure
+    elif stage == "deferred-admission":
         # Resource preparation deferred publication; the cache manager still owns the fence.
         first._kv_cache_manager = SimpleNamespace(take_disagg_receive_ready=lambda req: ready)
     else:
@@ -2086,12 +2133,23 @@ def test_fatal_gen_error_keeps_both_ranks_polling_before_shutdown(
     (response,) = engines[0]._response_channel.responses[1]
     assert response.error_msg == "fatal model error"
 
-    ready.query.return_value = True
+    if session is None:
+        ready.query.return_value = True
+    else:
+        session.process_kv_agent_result(
+            0,
+            0,
+            True,
+            AgentResult.FAILED_QUIESCED if stage == "backend-failed" else AgentResult.SUCCESS,
+            _KV_RESULT_REPORT_TOKEN,
+        )
+        session.process_aux_agent_result(0, AgentResult.SUCCESS)
     group.run(lambda rank: engines[rank].disagg.poll_gen_transfers())
     for engine, request in zip(engines, requests):
         assert engine.should_stop_processing
         assert not engine.kv_cache_transceiver._cancelled_gen_receives
         assert request.py_kv_receive_cancel_outcome is ReceiveCancellation.FAILED
+        assert engine.disagg.transfer_outcomes == (0, expected_errors, 0)
         engine.resource_manager.free_resources.assert_called_once_with(request)
         engine.kv_cache_transceiver.prepare_shutdown()
     assert engines[0]._response_channel.responses[1] == [response]
@@ -3574,6 +3632,7 @@ def test_failed_receive_pages_remain_visible_to_scheduler(
     scheduler._DEADLOCK_STALL_ITERS = 1
 
     def stalled_pass() -> None:
+        scheduler._failed_requests = []
         scheduler._detect_deadlock(executor.active_requests, set(), [], set(), made_progress=False)
 
     if context_first:
@@ -3594,7 +3653,7 @@ def test_failed_receive_pages_remain_visible_to_scheduler(
     assert executor.canceled_req_ids == [1]
     assert not session.resources_drained()
     stalled_pass()
-    assert scheduler._stalled_schedules == 0
+    assert scheduler._failed_requests == []
     executor.resource_manager.free_resources.assert_not_called()
 
     session.process_kv_agent_result(
@@ -3616,8 +3675,8 @@ def test_failed_receive_pages_remain_visible_to_scheduler(
         vote_only = _request(3)
         _enable_context_first(executor, vote_only)
         assert executor.disagg.cancel_gen_logically(vote_only) is ReceiveCancellation.PENDING
-    with pytest.raises(RuntimeError, match="V2 scheduler deadlock"):
-        stalled_pass()
+    stalled_pass()
+    assert scheduler._failed_requests == [blocked]
 
 
 @pytest.mark.parametrize("stopped", [False, True], ids=["shutting-down", "stopped"])
@@ -3662,7 +3721,7 @@ def test_context_first_failed_fence_handoff_contains_without_release(
 
         assert executor.disagg._unpublished_gen_receives == {1: (destination, ready)}
         assert executor.disagg._pending_gen_cancellation_intents == {1: True}
-        assert transceiver._cancelled_gen_receives[1].unhanded_ready is ready
+        assert transceiver._cancelled_gen_receives[1].unhanded_ready[1] is ready
         assert transceiver._recv_reqs == {1: destination}
         assert destination.py_kv_receive_cancel_outcome is None
         assert watchdog.fatal is not None
@@ -3673,7 +3732,7 @@ def test_context_first_failed_fence_handoff_contains_without_release(
         executor._cancel_waiting_disagg_requests([])
         executor.disagg.poll_gen_transfers()
         executor._sweep_transfer_held_failures()
-        assert transceiver._cancelled_gen_receives[1].unhanded_ready is ready
+        assert transceiver._cancelled_gen_receives[1].unhanded_ready[1] is ready
         assert executor.await_responses(timeout=timedelta(0)) == []
         executor._fatal_error = RuntimeError("fatal model error")
         executor._handle_errors("fatal model error", charge_budget=False)
@@ -3681,7 +3740,7 @@ def test_context_first_failed_fence_handoff_contains_without_release(
         assert not executor.active_requests
         assert not executor.should_stop_processing
         assert executor.disagg._unpublished_gen_receives == {1: (destination, ready)}
-        assert transceiver._cancelled_gen_receives[1].unhanded_ready is ready
+        assert transceiver._cancelled_gen_receives[1].unhanded_ready[1] is ready
         executor.resource_manager.free_resources.assert_not_called()
         with pytest.raises(RuntimeError, match=r"1 cancelled GEN receives?.*transfer IDs: \[1\]"):
             transceiver.shutdown()
@@ -3866,6 +3925,7 @@ def test_one_sided_intent_wakes_the_agreed_idle_tp_receive_poll(
         _enable_context_first(engine, request)
         engine.active_requests = [request]
         engine._fatal_error = None
+        engine.disagg._transfer_outcomes = [0, 0, 0]
         dist = group.rank(rank)
         dist.mapping = Mapping(world_size=2, rank=rank, tp_size=2)
         engine.dist = engine.disagg._dist = dist
@@ -3909,6 +3969,7 @@ def test_one_sided_intent_wakes_the_agreed_idle_tp_receive_poll(
     group.run(lambda rank: engines[rank].disagg.poll_gen_transfers())
     for engine, request in zip(engines, requests):
         assert request.py_kv_receive_cancel_outcome is ReceiveCancellation.FAILED
+        assert engine.disagg.transfer_outcomes == (0, 0, 0)
         engine.resource_manager.free_resources.assert_called_once_with(request)
         assert not engine.active_requests
 
@@ -4661,7 +4722,7 @@ def test_post_vote_owner_close_refusal_enters_existing_rank_crash_protocol(
     ready = Mock(query=Mock(side_effect=[True, AssertionError("accepted fence was queried again")]))
     executor.disagg._unpublished_gen_receives[1] = (request, ready)
     assert executor.disagg.cancel_gen_logically(request) is ReceiveCancellation.PENDING
-    owner = tc._cancelled_receive_fences[1].owner
+    owner = tc._cancelled_receive_fences[1][1].owner
     monkeypatch.setattr(owner, "close", Mock(return_value=False))
     events = []
     watchdog = SimpleNamespace(deadline=17.0, cancel=lambda: events.append("cancel-watchdog"))
@@ -4692,7 +4753,7 @@ def test_post_vote_owner_close_refusal_enters_existing_rank_crash_protocol(
     ready.query.assert_called_once_with()
     owner.close.assert_called_once_with()
     assert tc._cancelled_gen_receives[1].outcome is ReceiveCancellation.CANCELLED
-    assert tc._cancelled_receive_fences[1].ready is ready
+    assert tc._cancelled_receive_fences[1][1].events == [ready]
     assert tc._recv_reqs[1] is request
     assert request.py_kv_receive_cancel_outcome is None
     executor.resource_manager.free_resources.assert_not_called()
@@ -4742,7 +4803,7 @@ def test_context_first_receive_keeps_accepted_fence_evidence(
         assert request.py_kv_receive_cancel_outcome is None
         engine.resource_manager.free_resources.assert_not_called()
     ready[0].query.assert_called_once_with()
-    first_owner = engines[0].kv_cache_transceiver._cancelled_receive_fences[1].owner
+    first_owner = engines[0].kv_cache_transceiver._cancelled_receive_fences[1][1].owner
     assert first_owner.can_retire()
 
     if fatal_after_settlement:
@@ -4772,3 +4833,471 @@ def test_context_first_receive_keeps_accepted_fence_evidence(
     assert [name for name, _ in engines[0].dist.calls] == [
         name for name, _ in engines[1].dist.calls
     ]
+
+
+def _context_first_sampling_candidates(
+    engine: PyExecutor, num_return_sequences: int = 2
+) -> list[LlmRequest]:
+    """Construct native sampling children that inherit their parent's wire ID."""
+    parent = _request(11, num_return_sequences=num_return_sequences)
+    _enable_context_first(engine, parent)
+    for sequence in range(1, num_return_sequences):
+        parent.create_child_request(parent.py_request_id + sequence)
+    return [parent, *parent.child_requests]
+
+
+@pytest.mark.parametrize("cause", ["error", "timeout"])
+def test_fatal_retirement_counts_one_transfer_for_detached_candidates(
+    monkeypatch: pytest.MonkeyPatch, cause: str
+) -> None:
+    """Fatal cleanup frees each detached candidate but counts their shared transfer only once."""
+    engine = _gen_cancel_rank(monkeypatch, FakeDistGroup(world_size=1, tp_size=1), 0)
+    parent, child = _context_first_sampling_candidates(engine)
+    engine.active_requests = [parent, child]
+    engine.disagg._transfer_outcomes = [0, 0, 0]
+    if cause == "timeout":
+        parent.py_kv_transfer_timed_out = True
+    else:
+        tc = engine.kv_cache_transceiver
+        assert isinstance(tc, KvCacheTransceiverV2)
+        tc._pending_rank_info_admissions = {parent.py_request_id: (parent, "incompatible peer")}
+
+    engine._fatal_error = RuntimeError("fatal model error")
+    engine._handle_errors("fatal model error", charge_budget=False)
+    assert not engine.active_requests
+    resources = engine.resource_manager
+    assert isinstance(resources, Mock)
+    resources.free_resources.assert_not_called()
+
+    for _ in range(2):
+        engine.disagg.reap_gen_receives()
+    released = [entry.args[0].py_request_id for entry in resources.free_resources.call_args_list]
+    assert sorted(released) == [parent.py_request_id, child.py_request_id]
+    assert all(req.py_kv_transfer_committed_cause == cause for req in (parent, child))
+    errors, timeouts = int(cause == "error"), int(cause == "timeout")
+    assert engine.disagg.transfer_outcomes == (0, errors, timeouts)
+
+    # The metrics key is reusable after both releases, independently of executor shutdown.
+    fresh = _request(99)
+    fresh.py_disaggregated_params = parent.py_disaggregated_params
+    engine.disagg._record_transfer_outcome(fresh, "success")
+    assert engine.disagg.transfer_outcomes == (1, errors, timeouts)
+
+
+def test_rank_local_parent_timeout_delivers_failure_to_each_idle_candidate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One expired wire fails both local requests on both TP ranks, without a client abort."""
+    group = FakeDistGroup(world_size=2, tp_size=2)
+    engines = [_gen_cancel_rank(monkeypatch, group, rank) for rank in range(2)]
+    sessions = []
+    healthy_requests = []
+    candidates = []
+    start = coordinator_mod.time.monotonic()
+    for engine in engines:
+        parent, child = _context_first_sampling_candidates(engine)
+        healthy = _request(99)
+        healthy.state = LlmRequestState.GENERATION_IN_PROGRESS
+        engine.active_requests = [parent, child, healthy]
+        engine.disagg._transfer_outcomes = [0, 0, 0]
+        session, _ = _published_receive(engine, parent)
+        sessions.append(session)
+        candidates.append((parent, child))
+        healthy_requests.append(healthy)
+        # Only the origin's already-admitted parent expires, never an unpublished child.
+        tc = engine.kv_cache_transceiver
+        assert isinstance(tc, KvCacheTransceiverV2)
+        tc.kv_transfer_timeout_ms = 60_000
+        parent.py_kv_transfer_start_time = start
+    origin_parent = candidates[0][0]
+    engines[0].disagg._flag_transfer_timeout(
+        origin_parent,
+        "generation",
+        60_000,
+        current_time=start + 61,
+    )
+    for _ in range(3):
+        group.run(lambda rank: engines[rank].disagg.poll_gen_transfers())
+    for engine in engines:
+        assert not engine.canceled_req_ids
+        engine.resource_manager.free_resources.assert_not_called()
+    for session in sessions:
+        session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
+        session.process_aux_agent_result(0, AgentResult.SUCCESS)
+    for _ in range(2):
+        group.run(lambda rank: engines[rank].disagg.poll_gen_transfers())
+    for engine, (parent, child), healthy in zip(engines, candidates, healthy_requests):
+        assert engine.active_requests == [healthy]
+        assert not child.py_kv_transfer_timed_out
+        assert all(
+            req.py_kv_receive_cancel_outcome is ReceiveCancellation.FAILED
+            for req in (parent, child)
+        )
+        assert engine.disagg.transfer_outcomes == (0, 0, 1)
+        released = [
+            call.args[0].py_request_id
+            for call in engine.resource_manager.free_resources.call_args_list
+        ]
+        assert sorted(released) == sorted((parent.py_request_id, child.py_request_id))
+    errors = engines[0]._await_any_response(timeout=0)
+    assert sorted(response.request_id for response in errors if response.error_msg) == [11, 12]
+
+
+@pytest.mark.parametrize("parent_has_fence", [False, True], ids=["child-fence", "both-fences"])
+def test_shared_gen_cancellation_retires_each_candidates_fence(
+    executor: PyExecutor, parent_has_fence: bool
+) -> None:
+    """Parent cancellation can finish logically while a child's local KV is still busy."""
+    parent, child = _context_first_sampling_candidates(executor)
+    healthy = _request(13)
+    healthy.state = LlmRequestState.GENERATION_IN_PROGRESS
+    executor.active_requests = [parent, child, healthy]
+    if parent_has_fence:
+        executor.disagg._unpublished_gen_receives[parent.py_request_id] = (
+            parent,
+            Mock(query=Mock(return_value=True)),
+        )
+    ready = Mock(query=Mock(return_value=False))
+    executor.disagg._unpublished_gen_receives[child.py_request_id] = (child, ready)
+    _abort(executor, parent, repeats=2)
+    assert executor._cancelled_disagg_model_request_ids() == {
+        parent.py_request_id,
+        child.py_request_id,
+    }
+    executor._cancel_waiting_disagg_requests([])
+    executor.disagg.reap_gen_receives(0)
+    executor._cancel_waiting_disagg_requests([])
+    executor._flush_pending_transfer_responses()
+    assert executor.active_requests == [healthy]
+    assert parent.is_finished_due_to_cancellation and child.is_finished_due_to_cancellation
+    assert not executor.disagg._unpublished_gen_receives
+    tc = executor.kv_cache_transceiver
+    assert isinstance(tc, KvCacheTransceiverV2)
+    assert not tc.check_gen_transfer_complete()
+    assert set(tc._cancelled_gen_receive_snapshot()) == {parent.py_request_id}
+    # Only the child holds local pages. Both the scheduler and shutdown
+    # must see them after the logical requests have left the active list.
+    tc._kv_cache_manager = SimpleNamespace(is_request_active=lambda rid: rid == child.py_request_id)
+    assert tc.has_cancelling_gen_pages()
+    tc._transfer_worker.request_shutdown = Mock()
+    tc._transfer_worker.shutdown = Mock()
+    with pytest.raises(RuntimeError, match="still await group retirement"):
+        tc.shutdown()
+    tc._transfer_worker.shutdown.assert_not_called()
+    executor.resource_manager.free_resources.assert_not_called()
+
+    ready.query.return_value = True
+    for _ in range(2):
+        executor.disagg.reap_gen_receives(0)
+    assert tc.check_gen_transfer_complete()
+    assert not tc.has_cancelling_gen_pages()
+    tc._transfer_worker._retirement_watchdog.require_retired()
+    assert parent.py_kv_receive_cancel_outcome is ReceiveCancellation.CANCELLED
+    assert child.py_kv_receive_cancel_outcome is ReceiveCancellation.CANCELLED
+    released = [call.args[0] for call in executor.resource_manager.free_resources.call_args_list]
+    assert len(released) == 2 and parent in released and child in released
+
+
+@pytest.mark.parametrize("local_vote", [False, True], ids=["new-intent", "sibling-already-voting"])
+def test_peer_gen_cancellation_closes_all_local_aliases(
+    monkeypatch: pytest.MonkeyPatch, local_vote: bool
+) -> None:
+    """One peer's wire vote closes admission on every local alias, not just the last one."""
+    group = FakeDistGroup(world_size=2, tp_size=2)
+    engines = [_gen_cancel_rank(monkeypatch, group, rank) for rank in range(2)]
+    candidates = [_context_first_sampling_candidates(engine, 3) for engine in engines]
+    for engine, requests in zip(engines, candidates):
+        # A sibling that has already entered the model is not a receive owner.
+        requests[2].state = LlmRequestState.GENERATION_IN_PROGRESS
+        engine.active_requests = requests
+    (origin, _, _), (parent, child, _) = candidates
+    peer = engines[1].disagg
+    ready = Mock(query=Mock(return_value=False))
+    admission_events = {child.py_request_id: ready}
+    take_ready = Mock(side_effect=lambda req: admission_events.pop(req.py_request_id))
+    if local_vote:
+        # Overlap preparation may still leave the child's fence in the manager.
+        peer._deferred_gen_receives.append(child)
+        peer._kv_cache_manager = SimpleNamespace(take_disagg_receive_ready=take_ready)
+        child.py_kv_transfer_timed_out = True
+        assert peer.cancel_gen_logically(parent) is ReceiveCancellation.PENDING
+    else:
+        peer._unpublished_gen_receives[child.py_request_id] = (child, ready)
+    assert engines[0].disagg.cancel_gen_logically(origin) is ReceiveCancellation.PENDING
+
+    group.run(lambda rank: engines[rank].disagg.reap_gen_receives(0))
+    assert not peer._unpublished_gen_receives
+    if local_vote:
+        take_ready.assert_called_once_with(child)
+        assert not peer._deferred_gen_receives
+        peer.start_deferred_gen_receives()
+    group.run(lambda rank: engines[rank].disagg.reap_gen_receives(0))
+    for requests in candidates:
+        assert all(req.py_kv_receive_cancel_outcome is None for req in requests)
+    ready.query.return_value = True
+    group.run(lambda rank: engines[rank].disagg.reap_gen_receives(0))
+    expected = ReceiveCancellation.FAILED if local_vote else ReceiveCancellation.CANCELLED
+    expected_cause = "timeout" if local_vote else None
+    for engine, (parent, child, running) in zip(engines, candidates):
+        for request in (parent, child):
+            assert request.py_kv_receive_cancel_outcome is expected
+            assert request.py_kv_transfer_committed_cause == expected_cause
+        assert running.py_kv_receive_cancel_outcome is None
+        assert running.py_kv_transfer_committed_cause is None
+        assert running.state == LlmRequestState.GENERATION_IN_PROGRESS
+        tc = engine.kv_cache_transceiver
+        assert isinstance(tc, KvCacheTransceiverV2)
+        assert tc.check_gen_transfer_complete()
+
+
+def test_peer_fatal_closes_gen_admission_before_scheduler_prepares_kv(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An idle TP peer must not allocate or re-prepare a cancelled wire, even without an abort."""
+    group = FakeDistGroup(world_size=2, tp_size=2)
+    engines = [_gen_cancel_rank(monkeypatch, group, rank) for rank in range(2)]
+    origin, peer = engines
+    origin.active_requests = _context_first_sampling_candidates(origin, 3)
+    parent, child, complete = _context_first_sampling_candidates(peer, 3)
+    complete.state = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
+    healthy = _request(99)
+    _enable_context_first(peer, healthy)
+    peer.active_requests = [parent, child, complete, healthy]
+    manager = Mock(
+        spec=KVCacheManagerV2,
+        enable_joint_kv_cache_reuse=False,
+        can_share_inflight_prefix=False,
+        tokens_per_block=16,
+        _has_cp_helix=False,
+        max_beam_width=1,
+        inforward_snapshot_rows=0,
+    )
+    ready = Mock(query=Mock(return_value=False))
+    manager.take_disagg_receive_ready.return_value = ready
+    peer.disagg._kv_cache_manager = peer.kv_cache_manager = manager
+    # The parent has no pages; the child's deferred admission owns the original fence.
+    peer.disagg._deferred_gen_receives.append(child)
+    origin._fatal_error = RuntimeError("rank-local model failure")
+    origin._handle_errors("rank-local model failure", charge_budget=False)
+    assert not origin.active_requests and not peer.canceled_req_ids
+    for _ in range(2):
+        group.run(lambda rank: engines[rank].disagg.reap_gen_receives())
+    manager.take_disagg_receive_ready.assert_called_once_with(child)
+    assert not peer.disagg._deferred_gen_receives
+    peer.resource_manager.free_resources.assert_not_called()
+
+    peer._first_gen_token_finish_reason = Mock(return_value=None)
+    peer._finish_gen_requests_ended_by_first_token()
+    peer._first_gen_token_finish_reason.assert_not_called()
+    peer.ctx_decoder_batcher = None
+    peer.inflight_req_ids = set()
+    peer.scheduler = KVCacheV2Scheduler(
+        max_batch_size=3,
+        max_num_tokens=32,
+        kv_cache_manager=manager,
+        scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
+        enable_prefix_aware_scheduling=False,
+    )
+    # Stop at the actual V2 allocation boundary: another call for either
+    # cancelled candidate would record work not covered by the original fence.
+    manager.prepare_disagg_gen_init.side_effect = _ReachedScheduler
+    schedule = Mock(wraps=peer.scheduler.schedule_request)
+    monkeypatch.setattr(peer.scheduler, "schedule_request", schedule)
+    for _ in range(2):
+        with pytest.raises(_ReachedScheduler):
+            peer._schedule()
+        assert schedule.call_args.args[0] == [healthy]
+        manager.prepare_disagg_gen_init.assert_called_once_with(healthy)
+        manager.prepare_disagg_gen_init.reset_mock()
+    assert not peer.canceled_req_ids and peer.active_requests == [parent, child, complete, healthy]
+    assert all(req.py_kv_receive_cancel_outcome is None for req in (parent, child, complete))
+    peer.resource_manager.free_resources.assert_not_called()
+    ready.query.return_value = True
+    group.run(lambda rank: engines[rank].disagg.reap_gen_receives())
+    assert all(
+        req.py_kv_receive_cancel_outcome is ReceiveCancellation.FAILED
+        for req in (parent, child, complete)
+    )
+    assert healthy.py_kv_receive_cancel_outcome is None
+
+
+@pytest.mark.parametrize("expires", [False, True], ids=["both-settle", "original-grace-expires"])
+@pytest.mark.parametrize("retry_handoff", [False, True], ids=["first-handoff", "retry-handoff"])
+def test_distinct_gen_fences_share_one_candidates_original_grace(
+    executor: PyExecutor, monkeypatch: pytest.MonkeyPatch, expires: bool, retry_handoff: bool
+) -> None:
+    """Another event for one candidate can reopen its proof, never its deadline or its outcome."""
+    request = _request(1)
+    _enable_context_first(executor, request)
+    tc = executor.kv_cache_transceiver
+    assert isinstance(tc, KvCacheTransceiverV2)
+    worker = tc._transfer_worker
+    clock = [0.0]
+    watchdog = RetirementWatchdog(Mock(), clock=lambda: clock[0])
+    worker._retirement_watchdog = watchdog
+    worker.create_receive_retirement = Mock(wraps=worker.create_receive_retirement)
+    first = Mock(query=Mock(side_effect=[True, AssertionError("repeated settled fence query")]))
+    second = Mock(query=Mock(return_value=False))
+    assert tc.cancel_gen_logically(request, first) is ReceiveCancellation.PENDING
+    local = tc._cancelled_gen_receive_snapshot()
+    assert local[1].access_ended
+    tc._progress_cancelled_gen_receives([local, {1: ReceiveCancellationVote(False, False)}])
+    assert not tc.check_gen_transfer_complete()
+
+    clock[0] = 0.75
+    if retry_handoff:
+        with monkeypatch.context() as fault:
+            fault.setattr(watchdog, "clock", Mock(side_effect=RuntimeError("clock unavailable")))
+            with pytest.raises(RuntimeError, match="clock unavailable"):
+                tc.cancel_gen_logically(request, second)
+        assert not tc.check_gen_transfer_complete()
+    for event in (second, first, second):
+        assert tc.cancel_gen_logically(request, event) is ReceiveCancellation.CANCELLED
+    local = tc._cancelled_gen_receive_snapshot()
+    assert not local[1].access_ended
+    tc._progress_cancelled_gen_receives([local, {1: ReceiveCancellationVote(False, True)}])
+    assert not tc.check_gen_transfer_complete()
+    assert request.py_kv_receive_cancel_outcome is None
+    worker.create_receive_retirement.assert_called_once_with(1)
+    first.query.assert_called_once_with()
+    second.query.assert_called_once_with()
+
+    clock[0] = 1.01 if expires else 0.9
+    watchdog.progress()
+    second.query.return_value = True
+    local = tc._cancelled_gen_receive_snapshot()
+    tc._progress_cancelled_gen_receives([local, {1: ReceiveCancellationVote(False, True)}])
+    if expires:
+        assert not tc.check_gen_transfer_complete()
+        assert watchdog.fatal is not None
+        assert (watchdog.fatal.started_at, watchdog.fatal.deadline) == (0.0, 1.0)
+        assert request.py_kv_receive_cancel_outcome is None
+    else:
+        assert tc.check_gen_transfer_complete()
+        watchdog.require_retired()
+        assert tc.cancel_gen_logically(request, second) is ReceiveCancellation.CANCELLED
+        # No new vote or grace may be created for disputed work after final retirement.
+        worker.fail_receive_retirement = Mock()
+        unseen = Mock(query=Mock(return_value=False))
+        with pytest.raises(RuntimeError, match="after GEN retirement"):
+            tc.cancel_gen_logically(request, unseen)
+        worker.fail_receive_retirement.assert_called_once()
+        assert worker.fail_receive_retirement.call_args.args[0] == request.py_request_id
+        assert request.py_kv_receive_cancel_outcome is ReceiveCancellation.CANCELLED
+        worker.create_receive_retirement.assert_called_once_with(1)
+
+
+@pytest.mark.parametrize(
+    ("source", "late_abort"),
+    [
+        ("peer-cancel", False),
+        ("peer-cancel", True),
+        ("backend-failure", False),
+        ("rank-info-rejected", False),
+        ("start-failure", False),
+    ],
+)
+def test_gen_failure_stops_unpublished_sampling_sibling(
+    monkeypatch: pytest.MonkeyPatch, source: str, late_abort: bool
+) -> None:
+    """A failure on one GEN rank must close the whole sampling wire before normal scheduling."""
+    group = FakeDistGroup(world_size=2, tp_size=2)
+    engines = [_gen_cancel_rank(monkeypatch, group, rank) for rank in range(2)]
+    ready = Mock(query=Mock(return_value=False))
+    requests = []
+    published: dict[int, tuple[RxSession, Mock]] = {}
+
+    def publish(rank: int, parent: LlmRequest) -> None:
+        published[rank] = _published_receive(engines[rank], parent)
+        parent.py_kv_transfer_start_time = None  # No executor timeout in these scenarios.
+
+    for rank, engine in enumerate(engines):
+        parent, child = _context_first_sampling_candidates(engine)
+        healthy = _request(99)
+        _enable_context_first(engine, healthy)
+        engine.active_requests = [parent, child, healthy]
+        requests.append((parent, child, healthy))
+        engine.disagg._transfer_outcomes = [0, 0, 0]
+        engine.disagg._started_gen_receives[parent.py_request_id] = parent
+        if source in ("rank-info-rejected", "start-failure"):
+            tc = engine.kv_cache_transceiver
+            error = "incompatible peer" if source == "rank-info-rejected" and rank == 0 else None
+            tc._pending_rank_info_admissions = {parent.py_request_id: (parent, error)}
+            parent.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+            tc._start_async_receive = (
+                Mock(side_effect=RuntimeError("failed before publication"))
+                if rank == 0
+                else lambda req, rank=rank: publish(rank, req)
+            )
+        else:
+            publish(rank, parent)
+        if rank == 1:
+            engine.disagg._unpublished_gen_receives[child.py_request_id] = (child, ready)
+
+    if source == "peer-cancel":
+        receiver = object.__new__(Receiver)
+        receiver._sessions_lock = threading.Lock()
+        receiver._sessions = {11: published[0][0]}
+        receiver._handle_cancel_session([b"CANCEL_SESSION", b"11"])
+        assert published[0][0].cancelled_by_peer and not published[1][0].cancelled_by_peer
+    elif source == "backend-failure":
+        published[0][0].process_kv_agent_result(
+            0, 0, True, AgentResult.IN_DOUBT, _KV_RESULT_REPORT_TOKEN
+        )
+        assert published[0][0].committed_failure and not published[0][0].resources_drained()
+    group.run(lambda rank: engines[rank].disagg.reap_gen_receives())
+    expected_publications = {"rank-info-rejected": set(), "start-failure": {1}}
+    assert set(published) == expected_publications.get(source, {0, 1})
+    if source == "rank-info-rejected":
+        engines[0].kv_cache_transceiver._start_async_receive.assert_not_called()
+    for engine, (_, child, healthy) in zip(engines, requests):
+        assert not engine.canceled_req_ids
+        engine.ctx_decoder_batcher = engine.kv_cache_manager = None
+        engine.inflight_req_ids = set()
+        engine.scheduler = Mock()
+        engine.scheduler.schedule_request.side_effect = _ReachedScheduler
+        with pytest.raises(_ReachedScheduler):
+            engine._schedule()
+        schedulable = engine.scheduler.schedule_request.call_args.args[0]
+        assert healthy in schedulable and child not in schedulable
+        engine.resource_manager.free_resources.assert_not_called()
+
+    for rank, (session, aux) in published.items():
+        aux.free_slot.assert_not_called()
+        result = (
+            AgentResult.FAILED_QUIESCED
+            if source == "backend-failure" and rank == 0
+            else AgentResult.SUCCESS
+        )
+        session.process_kv_agent_result(0, 0, True, result, _KV_RESULT_REPORT_TOKEN)
+        session.process_aux_agent_result(0, AgentResult.SUCCESS)
+    if late_abort:
+        for engine, (parent, _, _) in zip(engines, requests):
+            _abort(engine, parent)
+    group.run(lambda rank: engines[rank]._cancel_waiting_disagg_requests([]))
+    group.run(lambda rank: engines[rank].disagg.reap_gen_receives())
+    for engine, (_, child, _) in zip(engines, requests):
+        assert child.py_kv_receive_cancel_outcome is None
+        engine.resource_manager.free_resources.assert_not_called()
+
+    ready.query.return_value = True
+    for _ in range(3):
+        group.run(lambda rank: engines[rank].disagg.poll_gen_transfers())
+        group.run(lambda rank: engines[rank]._cancel_waiting_disagg_requests([]))
+        group.run(lambda rank: engines[rank]._flush_pending_transfer_responses())
+    for engine, (parent, child, healthy) in zip(engines, requests):
+        for request in (parent, child):
+            assert request.py_kv_receive_cancel_outcome is ReceiveCancellation.FAILED
+            assert request.py_kv_transfer_committed_cause == (
+                "peer_cancel" if source == "peer-cancel" else "error"
+            )
+            assert not request.is_finished_due_to_cancellation
+        assert engine.active_requests == [healthy]
+        assert engine.disagg.transfer_outcomes == (0, int(not late_abort), 0)
+        released = [call.args[0] for call in engine.resource_manager.free_resources.call_args_list]
+        assert len(released) == 2 and parent in released and child in released
+    for _, aux in published.values():
+        aux.free_slot.assert_called_once_with(0)
+    responses = engines[0].await_responses(timeout=timedelta(0))
+    assert {resp.request_id for resp in responses} == {11, 12}
+    assert len(responses) == 2 and all(resp.error_msg is not None for resp in responses)

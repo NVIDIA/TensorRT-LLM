@@ -11096,10 +11096,14 @@ class PyExecutor:
 
         cancelled_model_ids = self._cancelled_disagg_model_request_ids()
         excluded_model_ids = cancelled_model_ids
+        if (getattr(self, "kv_cache_transceiver", None) is not None
+                and self.disagg.supports_group_receive_cancellation is True):
+            excluded_model_ids = excluded_model_ids | self._retiring_gen_model_ids(
+                self.active_requests)
         held_failures = self._held_transfer_failures()
         if held_failures and self.dist.pp_size == 1:
             held_requests = [req for req, _ in held_failures.values()]
-            excluded_model_ids = cancelled_model_ids | {
+            excluded_model_ids = excluded_model_ids | {
                 req.py_request_id
                 for req in held_requests
             }
@@ -12195,6 +12199,7 @@ class PyExecutor:
         if not candidates:
             return
         held = self._held_transfer_failures()
+        retiring_ids = self._retiring_gen_model_ids(candidates)
         closing = []
         for req in candidates:
             # Beam search needs the sampler's beam finalization. Parked
@@ -12202,6 +12207,7 @@ class PyExecutor:
             cancel_id = (req.parent_request_id
                          if req.is_child else req.py_request_id)
             if (req.py_beam_width != 1 or id(req) in held
+                    or req.py_request_id in retiring_ids
                     or cancel_id in self.canceled_req_ids):
                 continue
             reason = self._first_gen_token_finish_reason(req)
@@ -13467,6 +13473,23 @@ class PyExecutor:
             self._handle_errors(error_msg,
                                 requests=[request],
                                 charge_budget=False)
+
+    def _retiring_gen_model_ids(self,
+                                requests: Iterable[LlmRequest]) -> set[int]:
+        """Exclude cancelled model-idle GEN candidates from admission and first-token success."""
+        tc = getattr(self, "kv_cache_transceiver", None)
+        if tc is None or self.disagg.supports_group_receive_cancellation is not True:
+            return set()
+        closed_wires = tc.closed_gen_admission_ids()
+        return {
+            req.py_request_id
+            for req in requests if req.state in (
+                LlmRequestState.DISAGG_GENERATION_INIT,
+                LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE,
+            ) and tc.supports_idle_request_cancellation(req) is True and (
+                req.py_kv_receive_cancel_outcome is not None
+                or get_unique_rid(req) in closed_wires)
+        }
 
     def _cancelled_disagg_model_request_ids(self) -> set[int]:
         """Identify qualified model work whose next scheduling is cancelled.

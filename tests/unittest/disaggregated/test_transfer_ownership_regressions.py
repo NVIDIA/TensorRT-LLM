@@ -998,6 +998,7 @@ def _legacy_cancel_transceiver(rid: int, session: RxSession) -> tuple[KvCacheTra
         py_kv_transfer_committed_cause=None,
     )
     transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
     transceiver._wait_reqs = {}
     transceiver._send_sessions = {}
     transceiver._send_reqs = {}

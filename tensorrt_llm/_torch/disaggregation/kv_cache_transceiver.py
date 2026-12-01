@@ -542,6 +542,10 @@ class KvCacheTransceiver(ABC):
         """Whether this rank must enter the shared receive poll, even without a client abort."""
         return False
 
+    def closed_gen_admission_ids(self) -> frozenset[int]:
+        """Wire IDs whose cancellation the GEN ranks saw in their latest progress vote."""
+        return frozenset()
+
     def supports_inflight_request_cancellation(self) -> bool:
         """Return True when in-flight transfers can be cancelled safely."""
         return False
