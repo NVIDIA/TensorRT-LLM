@@ -512,8 +512,14 @@ def _qsa_index_scores_fp8_ctx_tile(
 _FLAT_PROGRAMS_PER_SM = 4
 _FLAT_HEADS = 4
 _FLAT_MAX_GROUP_ROWS = 4
-_FLAT_MAX_ROWS = 256
-_FLAT_MAX_RUNS = 64
+_WIDE384_FLAT = os.environ.get("TRTLLM_QWEN4_EXP_DP_WIDE384", "").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+_FLAT_MAX_ROWS = 512 if _WIDE384_FLAT else 256
+_FLAT_MAX_RUNS = 128 if _WIDE384_FLAT else 64
 _FLAT_WARPS = 4
 #: `early`: the tiles a program prefetches into L2 before its grid-dependency wait.
 _EARLY_PF_TILES = 2
@@ -890,7 +896,7 @@ def _qsa_index_scores_flat(
         GROUP_ROWS=rows_per_request,
         BLOCK_G=max(triton.next_power_of_2(rows_per_request), 16 // heads, 1),
         BLOCK_N=_GROUP_BLOCK_N,
-        MAX_GROUPS=16 if runs <= 16 else 32 if runs <= 32 else 64,
+        MAX_GROUPS=16 if runs <= 16 else 32 if runs <= 32 else 64 if runs <= 64 else 128,
         PROGRAMS=programs,
         ROW_BY_ROW=rows_per_request > 1,
         EARLY=bool(early),
