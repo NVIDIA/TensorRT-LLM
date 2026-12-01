@@ -1217,7 +1217,7 @@ def test_non_vswa_trtllm_decode_graph_refresh(
                           visible: int, append_value: int) -> None:
             histories[request_id][visible - 1] = append_value
             for window, output in zip(windows, outputs):
-                start = 0 if window is None else max(0, visible - window - 1)
+                start = 0 if window is None else max(0, visible - window)
                 expected = histories[request_id][start:visible].mean()
                 torch.testing.assert_close(output.float(),
                                            expected.expand_as(output),
