@@ -43,7 +43,7 @@ time starting an LLM; agreement with the HF reference is covered by the end-to-e
 
 import re
 from types import SimpleNamespace
-from typing import Callable
+from typing import Any, Callable
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -535,7 +535,6 @@ def test_qwen35_vl_propagates_partial_loading_to_vision_encoder():
     model.llm.model_config = MagicMock()
     mapper = Qwen3_5MoeHfWeightMapper()
     mapper._model = model.llm
-    mapper._qwen35_config = model.llm.model_config
 
     _Qwen3_5VLModel.load_weights(
         model,
@@ -1091,7 +1090,8 @@ class _Session:
     def __init__(self, moe: bool, precision: str):
         self.config = _qwen3_config(moe)
         self.model, mapper = _make_model(self.config, precision)
-        self.loader = ModelLoader.__new__(ModelLoader)
+        # Any: the update-session methods are replaced by mocks below.
+        self.loader: Any = ModelLoader.__new__(ModelLoader)
         self.loader.weight_mapper = mapper
         self.loader._weight_load_num_threads = None
         for name in ("begin_update_weights", "finalize_update_weights", "abort_update_weights"):
@@ -1103,7 +1103,8 @@ class _Session:
             unwrap_compiled_model_for_refit=MagicMock(),
             restore_compiled_model_after_refit=MagicMock(),
         )
-        self.extension = WorkerExtension.__new__(WorkerExtension)
+        # Any: the worker sets engine and device_id on itself when it starts.
+        self.extension: Any = WorkerExtension.__new__(WorkerExtension)
         self.extension.engine = self.engine
         self.extension.device_id = torch.cuda.current_device()
 
