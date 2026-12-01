@@ -4,6 +4,7 @@
 import functools
 import math
 import random
+import threading
 import unittest
 from collections import defaultdict
 from dataclasses import dataclass
@@ -1262,6 +1263,8 @@ def test_non_vswa_trtllm_decode_graph_refresh(
                 check_outputs(initial_outputs, 0, 64, 7)
                 if allocation_fallback:
                     assert allocation_failures > 0
+                    assert not metadata.is_cuda_graph_capture_ready()
+                    assert not decode_metadata.is_cuda_graph_capture_ready()
                     for wrappers in decode_metadata._plan_params_to_wrappers.values(
                     ):
                         assert wrappers.decode_block_tables is None
@@ -1282,6 +1285,8 @@ def test_non_vswa_trtllm_decode_graph_refresh(
             if allocation_fallback:
                 set_request(0, 64, 7)
                 check_outputs(run_attention(), 0, 64, 7)
+            assert metadata.is_cuda_graph_capture_ready()
+            assert decode_metadata.is_cuda_graph_capture_ready()
             assert len(decode_metadata._plan_params_to_wrappers) == len(windows)
             table_addresses = []
             for wrappers in decode_metadata._plan_params_to_wrappers.values():
@@ -1346,6 +1351,10 @@ def test_helix_window_replan_preserves_queued_schedule(
         max_batch_size=2,
         mapping=mapping,
         dtype=tensorrt_llm.bindings.DataType.BF16)
+    stream_flag = None
+    watchdog = None
+    watchdog_tripped = threading.Event()
+    released_at_reuse = threading.Event()
     try:
         assert manager.add_dummy_requests(
             [0, 1], [position + 1 for position in positions],
@@ -1419,7 +1428,23 @@ def test_helix_window_replan_preserves_queued_schedule(
             torch.cuda.synchronize()
             gate = torch.cuda.Event()
             if pending_copy:
-                torch.cuda._sleep(1_000_000_000)
+                from cuda.bindings import driver
+
+                stream_flag = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+                (error, ) = driver.cuStreamWaitValue32(
+                    driver.CUstream(torch.cuda.current_stream().cuda_stream),
+                    driver.CUdeviceptr(stream_flag.data_ptr()), 1,
+                    driver.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_GEQ)
+                if error == driver.CUresult.CUDA_ERROR_NOT_SUPPORTED:
+                    pytest.skip("Device cannot hold a stream on a host flag")
+                assert error == driver.CUresult.CUDA_SUCCESS, error
+
+                def release_watchdog() -> None:
+                    watchdog_tripped.set()
+                    stream_flag.numpy()[0] = 1
+
+                watchdog = threading.Timer(60, release_watchdog)
+                watchdog.start()
             gate.record()
             with mock.patch.object(flashinfer,
                                    "BatchPrefillWithPagedKVCacheWrapper",
@@ -1429,17 +1454,40 @@ def test_helix_window_replan_preserves_queued_schedule(
                                           value,
                                           metadata,
                                           forward_args=forward_args)
-            if pending_copy:
-                assert not gate.query(), "Native plan must still be queued"
-            else:
+            if not pending_copy:
                 torch.cuda.synchronize()
-            prepare(metadata, [1, 0])
+            native_plan = window_wrapper.plan
+            event_synchronize = torch.cuda.Event.synchronize
+
+            def release_at_reuse() -> None:
+                if pending_copy and not released_at_reuse.is_set():
+                    assert stream_flag is not None
+                    assert not gate.query(), "Native plan must still be held"
+                    released_at_reuse.set()
+                    stream_flag.numpy()[0] = 1
+
+            def synchronize(event: torch.cuda.Event) -> None:
+                if not event.query():
+                    release_at_reuse()
+                event_synchronize(event)
+
+            def plan(*args: object, **kwargs: object) -> object:
+                result = native_plan(*args, **kwargs)
+                release_at_reuse()
+                return result
+
+            with (mock.patch.object(torch.cuda.Event, "synchronize",
+                                    synchronize),
+                  mock.patch.object(window_wrapper, "plan", side_effect=plan)):
+                prepare(metadata, [1, 0])
             second = attention.forward(query,
                                        key,
                                        value,
                                        metadata,
                                        forward_args=forward_args)
             torch.cuda.synchronize()
+            assert not watchdog_tripped.is_set()
+            assert not pending_copy or released_at_reuse.is_set()
             assert len(metadata._plan_params_to_wrappers) == 1
             assert next(iter(metadata._plan_params_to_wrappers.values())
                         ).helix_window_wrapper is window_wrapper
@@ -1453,6 +1501,11 @@ def test_helix_window_replan_preserves_queued_schedule(
                     atol=1e-2,
                     rtol=1e-2)
     finally:
+        if stream_flag is not None:
+            stream_flag.numpy()[0] = 1
+        if watchdog is not None:
+            watchdog.cancel()
+            watchdog.join()
         torch.cuda.synchronize()
         manager.shutdown()
 

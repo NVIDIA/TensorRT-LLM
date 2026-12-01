@@ -18,13 +18,19 @@ import torch
 from _torch.pyexecutor.engine.runners.decoder.utils import decoder_config, decoder_graphs
 from _torch.pyexecutor.engine_test_utils import _create_request_with_tokens, _make_request_stub
 
+import tensorrt_llm._torch.pyexecutor.cuda_graph_runner as cuda_graph_runner_module
 from tensorrt_llm._torch.attention.backends.fp4_mla import graph_resolvers
 from tensorrt_llm._torch.attention.backends.fp4_mla.graph_resolvers import (
     PackedSplitDecisions,
     kv_regime_variant,
     packed_split_variant,
 )
-from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner
+from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
+    CUDAGraphRunner,
+    CUDAGraphRunnerConfig,
+    KeyType,
+)
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import (
     DecoderCudaGraphs,
     _make_single_token_context_graph_batch,
@@ -32,10 +38,37 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import (
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import DecoderRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import WarmupAgreement
 from tensorrt_llm._torch.pyexecutor.engine.runners.encoder_decoder import EncoderDecoderRunner
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
+from tensorrt_llm._torch.pyexecutor.request_utils import merge_helix_requests
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+from tensorrt_llm.bindings.executor import Request, SamplingConfig
 from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.mapping import CpType, Mapping
+
+
+def _generation_graph_runner(mapping: Mapping, threshold: int | None) -> CUDAGraphRunner:
+    runner = CUDAGraphRunner(
+        CUDAGraphRunnerConfig(
+            use_cuda_graph=False,
+            cuda_graph_padding_enabled=False,
+            cuda_graph_batch_sizes=[1],
+            max_cuda_graph_batch_size=1,
+            max_beam_width=1,
+            max_num_tokens=1,
+            spec_config=None,
+            use_mrope=False,
+            original_max_total_draft_tokens=0,
+            enable_attention_dp=False,
+            is_encoder_decoder=False,
+            batch_size=1,
+            mapping=mapping,
+            dist=None,
+            short_long_seq_len_threshold=threshold,
+        )
+    )
+    runner.enabled = True
+    return runner
 
 
 @pytest.mark.cpu_only
@@ -409,28 +442,14 @@ def test_generation_capture_agrees_on_sequence_family(
 
     group = GatherGroup(len(capacities))
 
-    def capture_rank(rank: int) -> tuple[bool, ...]:
+    def capture_rank(rank: int) -> tuple[tuple[bool, ...], tuple[bool, ...]]:
         mapping = Mapping(
             world_size=len(capacities),
             cp_size=len(capacities),
             rank=rank,
             cp_config={"cp_type": CpType.HELIX},
         )
-        cuda_runner = Mock(
-            enabled=True,
-            is_warmup_only=False,
-            short_long_seq_len_threshold=threshold,
-            spec_config=None,
-        )
-        cuda_runner._get_seq_len_mode.side_effect = partial(
-            CUDAGraphRunner._get_seq_len_mode, cuda_runner
-        )
-        cuda_runner._max_total_seq_len.side_effect = partial(
-            CUDAGraphRunner._max_total_seq_len, cuda_runner
-        )
-        cuda_runner._total_seq_lens.side_effect = partial(
-            CUDAGraphRunner._total_seq_lens, cuda_runner
-        )
+        cuda_runner = _generation_graph_runner(mapping, threshold)
         captured_modes = []
 
         def create_request(
@@ -449,7 +468,10 @@ def test_generation_capture_agrees_on_sequence_family(
             return batch
 
         def forward(batch: ScheduledRequests, *args: object, **kwargs: object) -> None:
-            captured_modes.append(cuda_runner._get_seq_len_mode(batch))
+            key = cuda_runner.get_graph_key(batch)
+            assert key is not None
+            captured_modes.append(key.short_seq_len_mode)
+            cuda_runner.graph_metadata[key] = {"attn_metadata": object(), "spec_metadata": None}
 
         dummy_requests = Mock()
         dummy_requests.create_cuda_graph_warmup_request.side_effect = create_request
@@ -477,7 +499,39 @@ def test_generation_capture_agrees_on_sequence_family(
             forward_warmup=forward,
         )
         runner._capture_generation_cuda_graphs(Mock())
-        return tuple(captured_modes)
+        live_graphs = []
+        for prompt_len in (64, 320):
+            request = merge_helix_requests(
+                [
+                    RequestQueueItem(
+                        100,
+                        Request(
+                            input_token_ids=[1] * prompt_len,
+                            max_tokens=4,
+                            sampling_config=SamplingConfig(),
+                        ),
+                    )
+                ],
+                cp_rank=rank,
+                cp_size=len(capacities),
+                tokens_per_block=64,
+                exclude_last_generation_logits=False,
+            )[0]
+            request.add_new_token(1, 0)
+            batch = ScheduledRequests()
+            batch.generation_requests = [request]
+            for overlap in (False, True):
+                request.py_batch_idx = 0 if overlap else None
+                state = SimpleNamespace(new_tokens=torch.empty(1)) if overlap else None
+                _, _, key = cuda_runner.maybe_get_cuda_graph(
+                    batch, enable_spec_decode=False, attn_metadata=Mock(), new_tensors_device=state
+                )
+                expected_mode = threshold is not None and prompt_len + 1 + overlap <= threshold
+                assert (key is not None) is (expected_mode in expected_modes)
+                if key is not None:
+                    assert key.short_seq_len_mode is expected_mode
+                live_graphs.append(key is not None)
+        return tuple(captured_modes), tuple(live_graphs)
 
     with (
         patch.object(torch.cuda, "synchronize"),
@@ -486,7 +540,107 @@ def test_generation_capture_agrees_on_sequence_family(
         futures = [workers.submit(capture_rank, rank) for rank in range(len(capacities))]
         results = [future.result(timeout=60) for future in futures]
     assert all(result == results[0] for result in results)
-    assert set(results[0]) == expected_modes
+    assert set(results[0][0]) == expected_modes
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("ready", "warmup_only"),
+    [
+        pytest.param((False, True), False, id="rank-local-fallback"),
+        pytest.param((False, False), False, id="all-ranks-unready"),
+        pytest.param((True, True), False, id="all-ranks-ready"),
+        pytest.param((False, True), True, id="eager-profiling"),
+    ],
+)
+def test_generation_capture_agrees_on_backend_readiness(
+    monkeypatch: pytest.MonkeyPatch, ready: tuple[bool, bool], warmup_only: bool
+) -> None:
+    captured_ranks = []
+    outcomes = []
+    native_graph = MagicMock()
+    native_graph.pool.return_value = (1, 2)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: native_graph)
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: (1, 2))
+
+    for rank in range(len(ready)):
+        mapping = Mapping(
+            world_size=len(ready),
+            cp_size=len(ready),
+            rank=rank,
+            cp_config={"cp_type": CpType.HELIX},
+        )
+        cuda_runner = _generation_graph_runner(mapping, None)
+        cuda_runner.is_warmup_only = warmup_only
+        cuda_runner.shared_static_tensors = {
+            "input_ids": torch.ones(1, dtype=torch.int32),
+            "position_ids": torch.zeros(1, 1, dtype=torch.int32),
+        }
+        monkeypatch.setattr(cuda_runner, "replay", lambda *args, **kwargs: torch.ones(1))
+
+        class BackendMetadata(AttentionMetadata):
+            warmed = False
+
+            def is_cuda_graph_capture_ready(self) -> bool:
+                assert self.warmed, "Readiness must be checked after the eager forward"
+                return ready[rank]
+
+        metadata = BackendMetadata(
+            seq_lens=torch.ones(1, dtype=torch.int32),
+            num_contexts=0,
+            max_num_requests=1,
+            max_num_tokens=1,
+        )
+
+        def forward(inputs: dict[str, object]) -> torch.Tensor:
+            metadata.warmed = True
+            return torch.ones(1)
+
+        @contextlib.contextmanager
+        def capture(*args: object, **kwargs: object) -> Iterator[None]:
+            captured_ranks.append(rank)
+            yield
+
+        monkeypatch.setattr(cuda_graph_runner_module, "nccl_window_graph_capture", capture)
+        agreement = WarmupAgreement(
+            Mock(world_size=len(ready), allgather=lambda value: [int(flag) for flag in ready]),
+            mapping,
+        )
+        graphs = decoder_graphs(
+            decoder_config(), mapping=mapping, cuda_graph_runner=cuda_runner, agreement=agreement
+        )
+        key = KeyType(batch_size=1, draft_len=0)
+        inputs = {**cuda_runner.shared_static_tensors, "attn_metadata": metadata}
+        try:
+            with cuda_runner.allow_capture():
+                graphs._run(
+                    key,
+                    inputs,
+                    forward,
+                    lambda inputs: None,
+                    attn_metadata=metadata,
+                    draft_kv_cache_manager=None,
+                    moe_load_balancer=None,
+                    enable_spec_decode=False,
+                    gather_context_logits=False,
+                    position_id_offsets=None,
+                )
+        except RuntimeError as error:
+            outcomes.append(str(error))
+        else:
+            outcomes.append(None)
+        assert metadata.warmed
+        if outcomes[-1] is not None:
+            assert key not in cuda_runner.graph_metadata
+            assert key not in cuda_runner.graphs
+    if not warmup_only and not all(ready):
+        assert all(
+            error is not None and "not ready" in error and "every rank" in error
+            for error in outcomes
+        ), outcomes
+    else:
+        assert outcomes == [None] * len(ready)
+    assert captured_ranks == (list(range(len(ready))) if not warmup_only and all(ready) else [])
 
 
 @pytest.mark.cpu_only

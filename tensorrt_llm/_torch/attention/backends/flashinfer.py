@@ -454,6 +454,13 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         wrappers = self._plan_params_to_wrappers[plan_params]
         return not wrappers.is_planned
 
+    def is_cuda_graph_capture_ready(self) -> bool:
+        return (super().is_cuda_graph_capture_ready()
+                and (self._draft_metadata is None
+                     or self._draft_metadata.is_cuda_graph_capture_ready())
+                and all(wrappers.is_planned
+                        for wrappers in self._plan_params_to_wrappers.values()))
+
     def get_prefill_wrapper(
         self, plan_params: PlanParams
     ) -> flashinfer.BatchPrefillWithPagedKVCacheWrapper:

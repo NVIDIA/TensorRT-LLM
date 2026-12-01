@@ -727,6 +727,7 @@ class SparseGraphKeyTestCase(unittest.TestCase):
         sparse_config.needs_separate_short_long_cuda_graphs.return_value = True
         sparse_config.seq_len_threshold = 16
         runner = _empty_runner()
+        runner.config = _decoder_runner().config
         runner.sparse_config = sparse_config
         runner.spec_config = None
         runner.graphs = {}

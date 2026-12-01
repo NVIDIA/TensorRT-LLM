@@ -558,6 +558,12 @@ class AttentionMetadata:
 
         self.mamba_metadata.prepare(self)
 
+    def is_cuda_graph_capture_ready(self) -> bool:
+        """Whether eager warmup has prepared every backend plan for capture."""
+        cross = self.cross
+        return (cross is None or cross is self
+                or cross.is_cuda_graph_capture_ready())
+
     def create_cuda_graph_metadata(
             self,
             max_batch_size: int,

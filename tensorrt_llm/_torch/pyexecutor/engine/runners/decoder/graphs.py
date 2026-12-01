@@ -825,6 +825,9 @@ class DecoderCudaGraphs:
                     # Serving replays the timeouts current at capture.
                     capture_scope=functools.partial(moe_comm_serving_timeouts, quiet=True),
                     record_tensor_ptrs=self._capturing_in_one_pass,
+                    can_capture=lambda: self._agreement.agree_flag(
+                        attn_metadata.is_cuda_graph_capture_ready()
+                    ),
                 )
 
             if self.cuda_graph_runner.is_warmup_only:
