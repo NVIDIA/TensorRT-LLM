@@ -20,6 +20,7 @@ import sys
 from dataclasses import replace
 from typing import (
     TYPE_CHECKING,
+    Any,
     Dict,
     Iterable,
     List,
@@ -153,7 +154,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     @classmethod
     def attention_cache_geometry(
         cls,
-        pretrained_config: object,
+        pretrained_config: Any,
         *,
         num_kv_heads: int | list[int],
         head_dim: int | list[int],

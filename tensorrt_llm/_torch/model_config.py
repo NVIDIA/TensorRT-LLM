@@ -2436,6 +2436,7 @@ class ModelConfig(Generic[TConfig]):
         """
         spec = self._recurrent_state_spec()
         if spec is None:
+            assert self.pretrained_config is not None
             return self.pretrained_config.num_hidden_layers
         return sum(spec.attention_layer_mask)
 

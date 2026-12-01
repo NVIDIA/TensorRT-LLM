@@ -181,6 +181,7 @@ class TestKimiK3LoaderRouting(unittest.TestCase):
 
         spec = resolve_recurrent_state_spec(config.text_config)
 
+        self.assertIsNotNone(spec)
         self.assertEqual(spec.recurrent_layer_mask, (True, False))
         self.assertEqual(spec, resolve_recurrent_state_spec(config))
 

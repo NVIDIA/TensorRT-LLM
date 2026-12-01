@@ -19,6 +19,7 @@ from __future__ import annotations
 import sys
 from collections.abc import Sequence
 from dataclasses import replace
+from typing import Any
 
 import torch
 
@@ -97,7 +98,7 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
     @override
     def attention_cache_geometry(
         cls,
-        pretrained_config: object,
+        pretrained_config: Any,
         *,
         num_kv_heads: int | list[int],
         head_dim: int | list[int],

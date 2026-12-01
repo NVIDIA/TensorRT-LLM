@@ -10,7 +10,7 @@ import sys
 from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -1532,7 +1532,7 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
     @override
     def attention_cache_geometry(
         cls,
-        pretrained_config: object,
+        pretrained_config: Any,
         *,
         num_kv_heads: int | list[int],
         head_dim: int | list[int],

@@ -366,6 +366,7 @@ def test_qwen4_cache_manager_uses_only_qsa_index_geometry(
         is_draft=False,
     )
 
+    assert isinstance(manager, Qwen4ExpHybridCacheManager)
     assert manager._inforward_min_main_request == 65
     qsa_enabled = isinstance(sparse_config, QSASparseAttentionConfig)
     assert manager._qsa_enabled == qsa_enabled

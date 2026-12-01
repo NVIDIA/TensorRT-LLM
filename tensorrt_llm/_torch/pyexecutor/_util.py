@@ -17,7 +17,7 @@ import dataclasses
 import functools
 import os
 from contextlib import ExitStack
-from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Union
 
 import torch
 from torch.utils._pytree import tree_flatten
@@ -463,7 +463,8 @@ def get_kv_cache_manager_cls(
         model_cls = resolve_model_class(config)
         get_requires_v2 = getattr(model_cls, "requires_kv_cache_manager_v2",
                                   None)
-        if get_requires_v2 is not None and get_requires_v2(config):
+        if (model_cls is not None and get_requires_v2 is not None
+                and get_requires_v2(config)):
             # The model has no V1 route: reject any knob that would select a
             # non-V2 manager.
             model_name = model_cls.__name__
@@ -4831,7 +4832,7 @@ def _validate_recurrent_manager_cls(
 
 def _legacy_recurrent_manager_arguments(
     kv_cache_manager_cls: type,
-    config: object,
+    config: Any,
     quant_config: QuantConfig | None,
     mamba_params: MambaKVCacheParams,
     model: torch.nn.Module | None,
