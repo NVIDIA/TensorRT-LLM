@@ -245,16 +245,14 @@ every server and the proxy came up and the test's benchmark through the proxy me
 `accuracy_core`'s threshold. Its verdict names the server that did not come up and
 its log, in the same directory. `gate e2e --unit disagg` submits the job, across nodes too.
 
-*It states `pytest`:* the proof is a test the run
-writes beside the tree's own in `accuracy/test_disaggregated_serving.py`
+*It states `pytest`:* the file, class and method must exist before launch. For examples, see
+`accuracy/test_disaggregated_serving.py`
 (`launch_disaggregated_llm` starts both workers and `trtllm-serve
 disaggregated`), named by `verification.disagg.<test>.pytest`. The gate runs it from its
-pytest root as CI does, once, on one node without wrapping in `trtllm-llmapi-launch`. By
-default that is one pytest process on one node (`devices` defaults to the member's width
-capped at one node; `verification.disagg.<test>.devices` overrides it, per node). When two
-engines do not fit a node, `verification.disagg.<test>.nodes: N` runs one pytest on each of
-N nodes of one gates allocation (`MV2FLOW_JOB_NODE_RANK/HOSTS/NODES`), so the gates session
-must hold N nodes.
+pytest root as CI does. A bare pytest runs one process per allocated node and launches its own
+engines. The gate uses the gates session's GPU capacity to size the job and reserves at least
+two devices across the job by default. Set `devices` and `nodes` to specify the allocation.
+Multi-node tests receive `MV2FLOW_JOB_NODE_RANK/HOSTS/NODES`.
 The gate passes only when every test the node id selects passed on every node:
 a skip (too few devices, no `LLM_MODELS_ROOT`) fails it.
 

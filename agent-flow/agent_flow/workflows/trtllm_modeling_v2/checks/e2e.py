@@ -30,19 +30,24 @@ to it, a variant's overlay, the member's parallelism) with
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
 from dataclasses import replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 import yaml
 
 from ..infra.compute.environment import RunEnvironment
+from ..infra.git import git_output, resolve_commit
 from ..spec.task_schema import parse_parallel_segment
+from ..spec.variants import variants
 from ..spec.verification import (
     BENCHMARKS,
     DATASET_ACCEPTANCE,
@@ -53,7 +58,7 @@ from ..spec.verification import (
 )
 from . import acceptance as acceptance_checks
 from . import check_config, pytest_node
-from .accuracy import REFERENCES_DIR
+from .accuracy import REFERENCES_DIR, lookup_reference_row, reference_path, resolve_discriminators
 from .boot import chunk_probe_tokens, resolve_boot_spec
 from .check_runtime import MODE_REQUIRE, ShellRunner, default_shell_runner, gate_workdir
 from .harness import workload_io
@@ -130,38 +135,125 @@ def extra_checks_digest(
     names: Sequence[str],
     *,
     commit: str | None = None,
+    case: str | None = None,
 ) -> str:
-    """Content digest of the extra-check files governing ``names`` at ``commit`` (or on disk).
-
-    Empty when ``names`` is empty. Hashes both the target's ``extra_checks.py`` and the
-    shared ``_extra_checks.py`` so any edit—including moving a check between files or
-    fixing a module-level syntax/import error—changes the digest.
-    """
+    """Hash the judge modules selected by the generated cases and their repository imports."""
     if not names or not family or not target:
         return ""
     root = Path(repo)
-    hasher = hashlib.sha1()
-    hasher.update(json.dumps(sorted(str(n) for n in names)).encode("utf-8"))
-    for rel in extra_check_files(family, target):
-        hasher.update(b"\0" + rel.encode("utf-8") + b"\0")
-        content: bytes | None = None
-        if commit and (root / ".git").exists():
-            done = subprocess.run(
-                ["git", "-C", str(root), "show", f"{commit}:{rel}"],
-                capture_output=True,
-                check=False,
+    selected = tuple(sorted(set(names)))
+    if commit and (root / ".git").exists():
+        rev = commit if re.fullmatch(r"[0-9a-f]{7,64}", commit) else "HEAD"
+        sha = resolve_commit(root, rev) or resolve_commit(root)
+        if sha:
+            return _committed_judges(root, family, target, selected, sha, case)
+    return _judge_sources(root, family, target, selected, None, case)
+
+
+@lru_cache(maxsize=256)
+def _committed_judges(
+    root: Path, family: str, target: str, names: tuple[str, ...], sha: str, case: str | None
+) -> str:
+    return _judge_sources(root, family, target, names, sha, case)
+
+
+@lru_cache(maxsize=8)
+def _tracked_files(root: Path, sha: str) -> frozenset[str]:
+    return frozenset(
+        (git_output(root, "ls-tree", "-r", "-z", "--name-only", sha) or "").split("\0")
+    )
+
+
+def _judge_sources(
+    root: Path,
+    family: str,
+    target: str,
+    names: tuple[str, ...],
+    sha: str | None,
+    case_id: str | None,
+) -> str:
+    @lru_cache(maxsize=None)
+    def read(rel: str) -> str | None:
+        if sha:
+            return (
+                git_output(root, "show", f"{sha}:{rel}")
+                if rel in _tracked_files(root, sha)
+                else None
             )
-            if done.returncode == 0:
-                content = done.stdout
+        try:
+            return (root / rel).read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return None
+
+    candidates = extra_check_files(family, target)
+    manifest = read(generated_paths(family, target)[1])
+    paths: set[str] = set()
+    bound: set[str] = set()
+    try:
+        document = yaml.safe_load(manifest) if manifest else {}
+    except yaml.YAMLError:
+        document = {}
+    cases = document.get("cases") if isinstance(document, dict) else None
+    for case in cases if isinstance(cases, list) else ():
+        if not isinstance(case, dict) or (case_id is not None and case.get("id") != case_id):
+            continue
+        checks = case.get("extra_checks")
+        for check in checks if isinstance(checks, list) else ():
+            if not isinstance(check, dict) or not isinstance(check.get("check"), str):
+                continue
+            rel, _, name = check["check"].partition("::")
+            if name in names and rel in candidates:
+                paths.add(rel)
+                bound.add(name)
+    # Source definitions also identify judges before the manifest is generated.
+    if missing := set(names) - bound:
+        for rel in candidates:
+            source = read(rel) or ""
+            if any(re.search(rf"^def {re.escape(name)}\s*\(", source, re.M) for name in missing):
+                paths.add(rel)
+
+    digests: dict[str, str] = {}
+    while paths:
+        rel = paths.pop()
+        if rel in digests:
+            continue
+        source = read(rel)
+        digests[rel] = (
+            hashlib.sha256(source.encode()).hexdigest() if source is not None else "missing"
+        )
+        if not source:
+            continue
+        try:
+            module = ast.parse(source)
+        except (SyntaxError, ValueError):
+            continue
+        for candidate in _import_paths(module, Path(rel)):
+            if candidate not in digests and read(candidate) is not None:
+                paths.add(candidate)
+    return hashlib.sha256(json.dumps([names, digests], sort_keys=True).encode()).hexdigest()[:16]
+
+
+def _import_paths(module: ast.Module, source: Path) -> Iterable[str]:
+    """Python modules in the checkout that an import in a judge or its helpers can load."""
+    for node in ast.walk(module):
+        if not isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        roots = [Path(), source.parent]
+        if isinstance(node, ast.ImportFrom):
+            if node.level:
+                if node.level > len(source.parents):
+                    continue
+                roots = [source.parents[node.level - 1]]
+            prefix = (node.module or "").split(".") if node.module else []
+            modules = [prefix, *(prefix + [alias.name] for alias in node.names)]
         else:
-            path = root / rel
-            if path.is_file():
-                try:
-                    content = path.read_bytes()
-                except OSError:
-                    content = None
-        hasher.update(b"<missing>" if content is None else content)
-    return hasher.hexdigest()[:16]
+            modules = [alias.name.split(".") for alias in node.names]
+        for parts in modules:
+            for root in roots:
+                for index in range(1, len(parts) + 1):
+                    yield (root.joinpath(*parts[:index]) / "__init__.py").as_posix()
+                if parts and parts[-1] != "*":
+                    yield root.joinpath(*parts).with_suffix(".py").as_posix()
 
 
 def resolve_extra_checks(
@@ -262,11 +354,8 @@ def _generate(spec: Mapping[str, Any], config: Mapping[str, Any], feature: str, 
 
 def _benchmark(spec: Mapping[str, Any], name: str, test: Test) -> dict:
     """A benchmark dataset: its ``accuracy_core`` task, under the spec's protocol as ``test`` changes it."""
-    from .accuracy import resolve_discriminators
-
     accuracy = spec.get("accuracy") or {}
-    kwargs = dict(accuracy.get("evaluator_kwargs") or {})
-    kwargs.update(test.evaluator_kwargs or {})
+    kwargs = check_config.evaluator_kwargs(spec, test.evaluator_kwargs)
     disc = resolve_discriminators(accuracy, test.feature) or {}
     extra_spec = disc.get("extra_acc_spec")
     dataset = {
@@ -276,6 +365,14 @@ def _benchmark(spec: Mapping[str, Any], name: str, test: Test) -> dict:
         "extra_acc_spec": str(extra_spec) if extra_spec is not None else None,
         "evaluator_kwargs": kwargs,
     }
+    repo = Path(str(spec["trtllm_repo_path"])).resolve()
+    path = reference_path(spec, test.feature, name).resolve()
+    if path != repo / REFERENCES_DIR / f"{name}.yaml":
+        if path.is_relative_to(repo):
+            dataset["reference_yaml"] = path.relative_to(repo).as_posix()
+        else:
+            # CI may have no mount for an external table. Keep its complete scoring row.
+            dataset["reference_entry"] = lookup_reference_row(spec, test.feature, name).entry
     return dataset
 
 
@@ -374,6 +471,14 @@ def build_case(
         "sampling": sampling,
         "datasets": portable(datasets, root),
     }
+    variant_env = (variants(spec).get(feature) or {}).get("env") or {}
+    case_env = {
+        str(key): str(value)
+        for key, value in {**variant_env, **(test.env or {})}.items()
+        if key not in (DATASETS_ENV, RESULTS_ENV, REFERENCES_ENV, MODELS_ROOT_ENV)
+    }
+    if case_env:
+        case["env"] = portable(case_env, root)
     if model_name:
         case["model_name"] = model_name
     if test.extra_checks:
@@ -539,11 +644,10 @@ def run_e2e(
         **(test.env or {}),
         **(env or {}),
         RESULTS_ENV: str(results),
+        DATASETS_ENV: ",".join(datasets),
         "HF_DATASETS_OFFLINE": "1",
         "HF_HUB_OFFLINE": "1",
     }
-    if datasets:
-        variables[DATASETS_ENV] = ",".join(datasets)
     if references:
         variables[REFERENCES_ENV] = json.dumps(
             {k: float(v) for k, v in references.items()}, sort_keys=True
@@ -567,33 +671,38 @@ def run_e2e(
         launch_world=True,
     )
     lines = read_results(results)
-    if not lines:
-        return result, lines
+    measured_datasets = scores(lines)
     primary = test.benchmarks[0] if test.benchmarks else None
-    first = (
-        next(
-            (
-                line
-                for line in lines
-                if line.get("dataset") == primary and isinstance(line.get("score"), (int, float))
-            ),
-            {},
-        )
-        if primary is not None
-        else {}
+    measured = measured_datasets.get(primary) if primary else None
+    first = next(
+        (
+            line
+            for line in lines
+            if measured is not None
+            and line.get("dataset") == primary
+            and line.get("kind") == "benchmark"
+            and line.get("score") == measured
+        ),
+        {},
     )
-    measured = float(first["score"]) if isinstance(first.get("score"), (int, float)) else None
     reference, threshold = first.get("reference"), first.get("threshold")
-    detail = "; ".join(describe(line) for line in lines)
-    ran = [d for d in (*test.datasets, *test.extra_checks) if not datasets or d in datasets]
-    missing = [d for d in ran if d not in {line.get("dataset") for line in lines}]
+    detail = "; ".join(describe(line) for line in lines) if lines else result.detail
+    required = datasets or (*test.datasets, *test.extra_checks)
+    reported = {line.get("dataset") for line in lines}
+    missing = [
+        name
+        for name in required
+        if name not in (measured_datasets if name in test.benchmarks else reported)
+    ]
     if missing:
-        detail += f"; no result for {', '.join(missing)} ({result.detail})"
+        detail = "; ".join(filter(None, (detail, f"no result for {', '.join(missing)}")))
     return (
         replace(
             result,
+            passed=result.passed and not missing and all(line.get("passed") for line in lines),
             detail=detail,
             measured=measured,
+            benchmark_scores=measured_datasets,
             reference=float(reference) if isinstance(reference, (int, float)) else None,
             floor=float(threshold) if isinstance(threshold, (int, float)) else None,
             floor_rule="accuracy_core hypothesis test" if threshold is not None else "",
@@ -608,7 +717,10 @@ def scores(lines: Iterable[Mapping[str, Any]]) -> dict[str, float]:
     return {
         str(line["dataset"]): float(line["score"])
         for line in lines
-        if line.get("kind") == "benchmark" and isinstance(line.get("score"), (int, float))
+        if line.get("kind") == "benchmark"
+        and isinstance(line.get("score"), (int, float))
+        and not isinstance(line["score"], bool)
+        and math.isfinite(line["score"])
     }
 
 

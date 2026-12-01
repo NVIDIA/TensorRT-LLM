@@ -19,6 +19,7 @@ holds it beside the models (:func:`models_root`) is what the tree's own tests re
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -189,10 +190,12 @@ def models_root(workspace: Path, root: str, benchmark: str, path: str) -> str:
     repo = KNOWN[benchmark]
     if not root or not path or _holds_files(Path(root) / DIRNAME / repo):
         return root
-    overlay = Path(workspace) / DIRNAME / "models_root"
+    source = Path(root).resolve()
+    root_id = hashlib.sha256(os.fsencode(source)).hexdigest()[:16]
+    overlay = Path(workspace) / DIRNAME / "models_root" / root_id
     try:
         overlay.mkdir(parents=True, exist_ok=True)
-        for entry in Path(root).iterdir():
+        for entry in source.iterdir():
             link = overlay / entry.name
             if entry.name != DIRNAME and not link.exists():
                 link.symlink_to(entry)

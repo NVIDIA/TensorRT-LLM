@@ -39,6 +39,17 @@ ALLOCATION = "4242"
 A, B = "nodeA", "nodeB"
 #: What a deployment's client says once its servers and their proxy are up.
 UP = disagg.disagg_driver.SESSION_MARKER + ' {"started": true}\n'
+
+
+def _measurement(score: float, samples: int = 1319) -> str:
+    return (
+        disagg.disagg_driver.SESSION_MARKER
+        + " "
+        + json.dumps({"started": True, "score": score, "samples": samples})
+        + "\n"
+    )
+
+
 #: A step of one task on a job's first node: a deployment's client, a wide member's driver.
 ONE = '--mpi=none --kill-on-bad-exit=1 --nodes=1 --ntasks=1 --ntasks-per-node=1 --nodelist="${HOSTS[0]}"'
 
@@ -105,13 +116,11 @@ def test_a_served_score_is_held_to_the_threshold_the_trees_e2e_test_uses(site):
     # In a tree whose accuracy_core states GSM8K's test: alpha 0.05, sigma 50, 1319 samples.
     threshold = eval_score.hypothesis_threshold(site["trtllm_repo_path"], "GSM8K", 89.84)
     assert round(threshold.value, 2) == 86.64 and threshold.samples == 1319
-    assert eval_score.judge_score("lm-eval gsm8k average accuracy: 87.50\n", threshold)["passed"]
-    assert not eval_score.judge_score("lm-eval gsm8k average accuracy: 86.00\n", threshold)[
-        "passed"
-    ]
+    assert eval_score.judge_score(87.5, threshold)["passed"]
+    assert not eval_score.judge_score(86.0, threshold)["passed"]
     # A benchmark whose constants the tree does not state has no threshold, and does not pass.
     assert eval_score.hypothesis_threshold(site["trtllm_repo_path"], "Unknown", 50.0) is None
-    missing = eval_score.judge_score("lm-eval x average accuracy: 99.0\n", None, benchmark="x")
+    missing = eval_score.judge_score(99.0, None, benchmark="x")
     assert (
         not missing["passed"] and "states no hypothesis test constants for x" in missing["detail"]
     )
@@ -523,7 +532,7 @@ def test_a_deployment_on_one_node_is_served_and_scored_with_no_lead_and_no_step(
             runner=_answers(said, code), unit="disagg", member="tep4", test=test,
         )  # fmt: skip
 
-    result = gate(UP + "lm-eval gsm8k average accuracy: 41.70\n")
+    result = gate(_measurement(41.70))
     assert result.passed, result.detail
     assert result.detail.startswith("2 server(s) on 1 node(s) and their proxy came up; ")
     assert (result.measured, result.reference, result.samples) == (41.70, 41.77, 1319)
@@ -542,8 +551,7 @@ def test_a_deployment_on_one_node_is_served_and_scored_with_no_lead_and_no_step(
     config = yaml.safe_load((directory / "options.gen.yaml").read_text())
     assert config == dict(tensor_parallel_size=2, moe_expert_parallel_size=2, modeling_v2="require")
     assert "--servers ctx0,gen0 --timeout 120 gsm8k --num_samples 1319'" in client
-    # The unit's protocol reaches the evaluator as trtllm-eval's flags; the score is the last
-    # lm-eval line, the average.
+    # The evaluator returns its unrounded score alongside human-readable logs.
     turns = {
         **task["accuracy"],
         "evaluator_kwargs": {
@@ -553,8 +561,8 @@ def test_a_deployment_on_one_node_is_served_and_scored_with_no_lead_and_no_step(
         },
     }
     rows = "lm-eval gsm8k flexible-extract accuracy: 41.60\nlm-eval gsm8k average accuracy: 41.70\n"
-    row = gate(UP + rows, task={**task, "accuracy": turns})
-    assert row.passed and row.measured == 41.70, row.detail
+    row = gate(rows + _measurement(41.70152), task={**task, "accuracy": turns})
+    assert row.passed and row.measured == 41.70152, row.detail
     client = _lines(directory)[-1]
     assert " gsm8k --apply_chat_template --fewshot_as_multiturn --chat_template_kwargs " in client
     assert '{"enable_thinking": false}' in client
@@ -584,7 +592,7 @@ def test_a_deployment_across_nodes_is_one_step_a_server_run_once_by_the_lead(sit
         replace(resolve_environment(site, world_size=4), nodes=1),
         task_data=site,
         workdir=tmp_path / "gates",
-        runner=_answers(UP + "lm-eval gsm8k average accuracy: 41.70\n"),
+        runner=_answers(_measurement(41.70)),
         unit="disagg",
         member="tep4",
         test=test,
@@ -938,7 +946,11 @@ def test_relative_workdir_still_produces_absolute_report_and_results_paths(
     assert result.passed and len(lines) == 1 and seen
 
 
-def test_stated_disagg_uses_same_reference_discriminators_as_preflight(site, tmp_path):
+@pytest.mark.parametrize("generation_mtp, expected", [(True, 88.50), (False, 41.77)])
+@pytest.mark.parametrize("unit", ["disagg", None])
+def test_stated_disagg_uses_same_reference_discriminators_as_preflight(
+    site, tmp_path, generation_mtp, expected, unit
+):
     ref_path = tmp_path / "reference.yaml"
     ref_path.write_text(
         yaml.safe_dump(
@@ -946,21 +958,26 @@ def test_stated_disagg_uses_same_reference_discriminators_as_preflight(site, tmp
         ),
         encoding="utf-8",
     )
-    task = {**site, "features": ["mtp", "disagg"]}
+    task = {**site, "features": ["disagg"] if generation_mtp else ["mtp", "disagg"]}
+    if generation_mtp:
+        path = Path(task["verification"]["disagg"]["e2e"]["deployment"]["generation"])
+        options = yaml.safe_load(path.read_text())
+        options["speculative_config"] = {"decoding_type": "MTP"}
+        path.write_text(yaml.safe_dump(options))
     test = _disagg_test(task)
     notes = preflight.check_accuracy_anchors(task, ["core", "mtp", "disagg"])
-    assert any("accuracy anchor [disagg]:" in n and "88.5" in n for n in notes), notes
+    assert any("accuracy anchor [disagg]:" in n and f"= {expected:g} " in n for n in notes), notes
     result = disagg.run_disagg_gate(
         replace(resolve_environment(task, world_size=4), nodes=1),
         task_data=task,
         workdir=tmp_path / "gates",
-        runner=_answers(UP + "lm-eval gsm8k average accuracy: 88.40\n"),
-        unit="disagg",
+        runner=_answers(_measurement(expected)),
+        unit=unit,
         member="tep4",
         test=test,
     )
     assert result.passed, result.detail
-    assert result.reference == 88.50
+    assert result.reference == expected
 
 
 def test_verification_unifies_custom_disagg_deployments_gang_pytests_and_serve(site, tmp_path):
@@ -1023,13 +1040,18 @@ def test_verification_unifies_custom_disagg_deployments_gang_pytests_and_serve(s
         replace(resolve_environment(task, world_size=4), kind="local"),
         task_data=task,
         workdir=tmp_path / "gates",
-        runner=_answers(UP + "lm-eval mmlu average accuracy: 73.0\n"),
+        runner=_answers(_measurement(73.0, 57)),
         unit="disagg",
         member="tep4",
         test=alt_test,
     )
     assert res.passed and res.reference == 72.0 and res.name == "alt_mmlu", res.detail
-    assert res.samples == 16
+    assert res.samples == 57
+    assert res.floor == pytest.approx(
+        eval_score.hypothesis_threshold(
+            site["trtllm_repo_path"], "MMLU", 72.0, row={"num_samples": 57}
+        ).value
+    )
     client = _lines(tmp_path / "gates" / "alt_mmlu.disagg.tep4")[-1]
     assert " mmlu --apply_chat_template --num_samples 16'" in client
     # Custom gang pytest has nodes=2 and lead=False.
@@ -1038,3 +1060,52 @@ def test_verification_unifies_custom_disagg_deployments_gang_pytests_and_serve(s
     assert preflight.check_disagg_placement(task, 4) == [
         "disagg.two_node_hop: runs on 4 device(s) per node across 2 node(s)"
     ]
+
+
+@pytest.mark.parametrize(
+    "row, expected",
+    [
+        ({"accuracy": 75.0, "num_samples": 0}, "invalid threshold settings"),
+        ({"accuracy": 75.0, "num_samples": 16, "sigma": 1e200}, "invalid threshold settings"),
+        ({"accuracy": 75.0}, "missing hypothesis test constants"),
+    ],
+)
+def test_invalid_and_missing_threshold_settings_are_distinguished(
+    site, tmp_path: Path, row: dict, expected: str
+) -> None:
+    repo = Path(site["trtllm_repo_path"])
+    (repo / eval_score.ACCURACY_CORE).write_text("class GSM8K:\n    ALPHA = 0.05\n    SIGMA = 50\n")
+    (tmp_path / "reference.yaml").write_text(yaml.safe_dump({"org/model": [row]}))
+    result = disagg.run_disagg_gate(
+        resolve_environment(site, world_size=4),
+        task_data=site,
+        test=_disagg_test(site),
+        workdir=tmp_path / "gates",
+        runner=lambda *_: pytest.fail("invalid threshold launched an engine"),
+        unit="disagg",
+        member="tep4",
+    )
+    assert not result.passed and expected in result.detail
+
+
+def test_explicit_threshold_forwards_row_sample_limit_without_a_task_constant(
+    site, tmp_path: Path
+) -> None:
+    repo = Path(site["trtllm_repo_path"])
+    (repo / eval_score.ACCURACY_CORE).write_text("class GSM8K:\n    ALPHA = 0.05\n    SIGMA = 50\n")
+    row = {"accuracy": 73.0, "num_samples": 16, "threshold": 71.9295}
+    (tmp_path / "reference.yaml").write_text(yaml.safe_dump({"org/model": [row]}))
+    result = disagg.run_disagg_gate(
+        resolve_environment(site, world_size=4),
+        task_data=site,
+        test=_disagg_test(site),
+        workdir=tmp_path / "gates",
+        runner=_answers("lm-eval gsm8k average accuracy: 71.93\n" + _measurement(71.92949, 15)),
+        unit="disagg",
+        member="tep4",
+    )
+    assert not result.passed and result.measured == 71.92949 and result.samples == 15
+    assert result.floor == row["threshold"]
+    assert "--num_samples 16" in _lines(tmp_path / "gates" / "e2e.disagg.tep4")[-1]
+    del row["threshold"]
+    assert eval_score.hypothesis_threshold(repo, "GSM8K", 73.0, row=row).samples == 16

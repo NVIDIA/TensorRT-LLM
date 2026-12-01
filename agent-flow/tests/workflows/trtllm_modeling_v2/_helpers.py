@@ -143,9 +143,10 @@ def _build_repo(tmp_path: Path, *, modeling: str = _MODELING) -> Path:
     runner = root / e2e.RUNNER_MODULE
     runner.parent.mkdir(parents=True, exist_ok=True)
     runner.write_text("def load_cases(path): ...\n\n\ndef run_case(case): ...\n", encoding="utf-8")
-    generated, _ = e2e.generated_paths("gpt_oss", TARGET_REL)
+    generated, manifest = e2e.generated_paths("gpt_oss", TARGET_REL)
     (root / generated).parent.mkdir(parents=True, exist_ok=True)
     (root / generated).write_text(e2e.render_test(TARGET_REL), encoding="utf-8")
+    (root / manifest).write_text("cases: [{id: core-e2e-tp1}]\n", encoding="utf-8")
     db = root / delivery.TEST_DB_DIR
     db.mkdir(parents=True)
     listed = generated.removeprefix("tests/integration/defs/")

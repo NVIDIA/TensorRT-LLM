@@ -72,7 +72,7 @@ def _services(plan, *, decisions=None, failing=(), gpus=4):
     def check(chk):
         ran_checks.append(chk.key)
         return SimpleNamespace(name=chk.gate, member=chk.member, passed=chk.key not in failing,
-                               detail="", tree_state="")  # fmt: skip
+                               detail="", tree_state="", measured=80.0 if chk.scores else None)  # fmt: skip
 
     services = Services(
         plan=plan,
@@ -152,7 +152,7 @@ def _moving_target(plan, *, failing=lambda key, marker: False, lost=()):
             lost.remove((chk.key, marker))
             raise RuntimeError("the session was lost")
         return SimpleNamespace(name=chk.gate, member=chk.member, detail="", tree_state="",
-                               passed=not failing(chk.key, marker))  # fmt: skip
+                               passed=not failing(chk.key, marker), measured=80.0 if chk.scores else None)  # fmt: skip
 
     services = Services(
         plan=plan, work=work, check=check, free_gpus=lambda: 4, marker=lambda: f"m{len(landed)}"
@@ -380,7 +380,13 @@ def test_a_pass_stands_and_a_failure_counts_where_it_was_measured(tmp_path):
     status = c.ContractStatus.load(tmp_path)
 
     def result(check, passed):
-        return SimpleNamespace(name=check.gate, member=check.member, passed=passed, detail="")
+        return SimpleNamespace(
+            name=check.gate,
+            member=check.member,
+            passed=passed,
+            detail="",
+            measured=80.0 if check.scores else None,
+        )
 
     status.record("core", result(boot, True), marker="m1")
     status.record("core", result(benchmark, False), marker="m1")
@@ -488,7 +494,13 @@ def test_an_owed_check_that_passed_on_this_tree_is_owed_no_more(tmp_path):
     contract = c.Contract(checks=_STANDING.checks[:2], confirm=_CORE[1])
     status = c.ContractStatus.load(tmp_path)
     for check in contract.checks:
-        result = SimpleNamespace(name=check.gate, member=check.member, passed=True, detail="")
+        result = SimpleNamespace(
+            name=check.gate,
+            member=check.member,
+            passed=True,
+            detail="",
+            measured=80.0 if check.scores else None,
+        )
         status.record("core", result, marker="m1")
     # What an earlier process left: the boot owed, though it has passed on this tree since.
     (tmp_path / "planner_events.json").write_text('{"owed": ["core:boot@tp1"]}')
@@ -499,7 +511,13 @@ def test_an_owed_check_that_passed_on_this_tree_is_owed_no_more(tmp_path):
 
     def check(chk):
         ran.append(chk.key)
-        return SimpleNamespace(name=chk.gate, member=chk.member, passed=True, detail="")
+        return SimpleNamespace(
+            name=chk.gate,
+            member=chk.member,
+            passed=True,
+            detail="",
+            measured=80.0 if chk.scores else None,
+        )
 
     services = Services(
         plan=plan, work=lambda task: "UNIT_READY", check=check, free_gpus=lambda: 4,
@@ -558,7 +576,13 @@ def test_a_check_passes_by_its_own_verdict_only(tmp_path):
     status = c.ContractStatus.load(tmp_path)
 
     def result(check, passed):
-        return SimpleNamespace(name=check.gate, member=check.member, passed=passed, detail="")
+        return SimpleNamespace(
+            name=check.gate,
+            member=check.member,
+            passed=passed,
+            detail="",
+            measured=80.0 if check.scores else None,
+        )
 
     status.record("core", result(core, True), marker="m1")
     status.record("multimodal", result(multimodal, False), marker="m2")
@@ -602,7 +626,7 @@ def test_a_run_is_not_delivered_on_a_failure_it_measured(tmp_path):
         # The multimodal landing broke the text benchmark served without drafts, from then on.
         broken = chk.key in (core, multimodal) and len(landed) >= 2
         return SimpleNamespace(name=chk.gate, member=chk.member, detail="", tree_state="",
-                               passed=not broken)  # fmt: skip
+                               passed=not broken, measured=80.0 if chk.scores else None)  # fmt: skip
 
     services = Services(
         plan=plan, work=work, check=check, free_gpus=lambda: 4, marker=lambda: f"m{len(landed)}"
@@ -860,7 +884,13 @@ _CONCURRENT_KEYS = [check.key for check in _CONCURRENT_CONTRACT.checks]
 
 
 def _passed(check):
-    return SimpleNamespace(name=check.gate, member=check.member, passed=True, detail="")
+    return SimpleNamespace(
+        name=check.gate,
+        member=check.member,
+        passed=True,
+        detail="",
+        measured=80.0 if check.scores else None,
+    )
 
 
 def _concurrent_orchestrator(tmp_path, plan, work, **kw):

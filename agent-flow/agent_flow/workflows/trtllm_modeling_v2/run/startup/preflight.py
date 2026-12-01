@@ -51,10 +51,9 @@ from ...spec.task_schema import (
     gpus_per_node,
     members_for,
     parse_parallel_segment,
-    resolve_per_unit,
     widest_world_size,
 )
-from ...spec.variants import ANCHOR_RELATIVE, anchor_state, base_unit, variant_gates
+from ...spec.variants import base_unit
 from ...spec.variants import variants as variants_of
 from ..validation import contract as contract_mod
 
@@ -380,50 +379,50 @@ PLACEHOLDER_ANCHOR_MAX = 1.0
 def check_accuracy_anchors(
     task_data: Mapping[str, Any],
     units: Sequence[str] | None = None,
+    *,
+    world_size: int = 1,
 ) -> list[str]:
-    """Assert every unit's anchor ROW resolves, before any unit is built.
+    """Check each benchmark row used by the flow, under its effective feature spec.
 
-    The lookup is :func:`~.accuracy.resolve_reference`, by the spec's discriminators; the
-    e2e test's ``accuracy_core`` matches the row the engine's configuration names. Skipped rather than
-    failed: a run with no ``accuracy`` block, a unit whose block names no
-    reference file, and a reference file that is not in this checkout (a
-    note records the weaker claim). Returns notes: every resolved anchor with
-    the number it found.
+    A missing table for a base unit's primary e2e benchmark is reported as unchecked
+    until gate time. Relative benchmarks use base scores. Generate-only tests need no row.
     """
-    accuracy = dict(task_data.get("accuracy") or {})
-    if not accuracy:
-        return []
-
     notes: list[str] = []
-    for unit in units if units is not None else assembly_units(task_data):
-        benchmark = contract_mod.DEFAULT_BENCHMARK
-        e2e_entry = verification_mod.entries(task_data).get((unit, verification_mod.E2E)) or {}
-        if isinstance(e2e_entry.get("datasets"), list):
-            benchmark = next(
-                (str(d) for d in e2e_entry["datasets"] if d in verification_mod.BENCHMARKS),
-                benchmark,
-            )
-        declared = str(resolve_per_unit(accuracy, "reference_yaml", unit) or "").strip()
-        model_key = accuracy_checks.resolve_model_key(task_data, unit)
+    for test, spec, benchmark in contract_mod.benchmark_rows(task_data, world_size):
+        unit = test.feature
+        if units is not None and unit not in units:
+            continue
+        declared = str(accuracy_checks.reference_path(spec, unit, benchmark))
+        model_key = accuracy_checks.resolve_model_key(spec, unit)
         # Resolved once and passed in, so the message and the lookup cannot
         # disagree about which row was searched for. A speculator's row is the one
         # accuracy_core matches its engine's spec_dec_algo to.
         try:
-            wanted = accuracy_checks.reference_discriminators(task_data, unit)
+            wanted = accuracy_checks.reference_discriminators(
+                spec, unit, deployment=test.deployment
+            )
         except ValueError as exc:
             raise PreflightError(f"accuracy anchor for unit `{unit}`: {exc}") from exc
         try:
             row = accuracy_checks.lookup_reference_row(
-                task_data, unit, benchmark, model_key=model_key, discriminators=wanted
+                spec, unit, benchmark, model_key=model_key, discriminators=wanted or {}
             )
             score = row.score
         except FileNotFoundError as exc:
+            if (
+                test.name != verification_mod.E2E
+                or benchmark != test.benchmarks[0]
+                or variants_mod.is_variant(task_data, unit)
+            ):
+                raise SpecInconsistencyError(
+                    f"{unit}.{test.name}: {benchmark} has no references row ({exc})"
+                ) from exc
             notes.append(
                 f"accuracy anchor [{unit}]: {exc}; the row is unchecked here, and if "
                 f"it is still absent at gate time the unit dies there"
             )
             continue
-        except (KeyError, TypeError, ValueError) as exc:
+        except (KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
             # `KeyError.__str__` is `repr` of its argument, which folds the
             # multi-clause message into one escaped line: surface it as written.
             detail = str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
@@ -432,7 +431,7 @@ def check_accuracy_anchors(
                 f"ENDS this unit cannot run.\n\n"
                 f"  unit:           {unit}\n"
                 f"  benchmark:      {benchmark or '(unset)'}\n"
-                f"  reference_yaml: {declared or f'{accuracy_checks.REFERENCES_DIR}/{benchmark}.yaml'}\n"
+                f"  reference_yaml: {declared}\n"
                 f"  model_key:      {model_key}\n"
                 f"  discriminators: {dict(wanted) if wanted else '{}'}\n\n"
                 f"  {detail}\n\n"
@@ -459,7 +458,7 @@ def check_accuracy_anchors(
                 f"(e.g. 10 for GSM8K: it catches an engine that answers nothing) until a "
                 f"measured one replaces it."
             )
-        uncommitted = _uncommitted(task_data, str(row.path))
+        uncommitted = _uncommitted(spec, str(row.path))
         if uncommitted:
             raise PreflightError(
                 f"accuracy anchor for unit `{unit}`: the checkout holds {uncommitted} "
@@ -487,52 +486,29 @@ def _uncommitted(task_data: Mapping[str, Any], declared: str) -> str:
 
 
 def check_variant_anchors(task_data: Mapping[str, Any], world_size: int) -> list[str]:
-    """Every configuration variant with a benchmark has an anchor its e2e test can be judged by.
-
-    A variant that names a row of its own looks it up under the variant's name,
-    with its own ``accuracy`` overlay (``checks/check_config.variant_spec``). A
-    relative one (``spec.variants.anchor_state``) is judged against its unit's
-    benchmark at the same member, which the contract must owe.
-    """
+    """Check that each relative benchmark has a base measurement on the same member."""
     notes: list[str] = []
-    contract = None
-    all_tests: list[verification_mod.Test] | None = None
-    for name in variants_of(task_data):
-        if "accuracy" not in variant_gates(task_data, name):
-            continue
-        if anchor_state(task_data, name) == ANCHOR_RELATIVE:
-            contract = contract or contract_mod.compile_contract(task_data, world_size)
-            all_tests = (
-                all_tests
-                if all_tests is not None
-                else contract_mod.run_tests(task_data, world_size)
+    tests = contract_mod.run_tests(task_data, world_size)
+    relative = {
+        (t.feature, t.name) for t in tests if contract_mod.relative_benchmark(task_data, t, tests)
+    }
+    if not relative:
+        return notes
+    checks = contract_mod.compile_contract(task_data, world_size).checks
+    for name in dict.fromkeys(t.feature for t in tests if (t.feature, t.name) in relative):
+        own = [c for c in checks if c.unit == name and (name, c.gate) in relative]
+        alone = [c.member for c in own if not c.after]
+        if alone:
+            raise PreflightError(
+                f"configuration variant `{name}` is judged against its unit's own score "
+                f"(its anchor is relative), but the contract measures "
+                f"`{base_unit(task_data, name)}`'s benchmark at none of {', '.join(alone)}: "
+                "align their members or give the variant a recorded reference row."
             )
-            by_name = {(t.feature, t.name): t for t in all_tests}
-            own = [
-                c
-                for c in contract.checks
-                if c.unit == name
-                and c.scores
-                and (test := by_name.get((c.unit, c.gate))) is not None
-                and contract_mod.relative_benchmark(task_data, test, all_tests)
-            ]
-            alone = [c.member for c in own if not c.after]
-            if alone:
-                raise PreflightError(
-                    f"configuration variant `{name}` is judged against its unit's own score "
-                    f"(its anchor is relative), but the contract measures "
-                    f"`{base_unit(task_data, name)}`'s benchmark at none of {', '.join(alone)}: "
-                    f"run the variant's benchmark where its unit's runs (its `members`), or give "
-                    f"it a reference row of its own (`accuracy: {{anchor: recorded, "
-                    f"discriminators: ...}}`)."
-                )
-            notes.append(
-                f"accuracy anchor [{name}]: relative, {base_unit(task_data, name)}'s own score "
-                f"at {', '.join(c.member for c in own) or 'its member'}"
-            )
-            continue
-        spec = check_config.variant_spec(task_data, name, world_size=world_size)
-        notes.extend(check_accuracy_anchors(spec, [name]))
+        notes.append(
+            f"accuracy anchor [{name}]: relative, {base_unit(task_data, name)}'s own score "
+            f"at {', '.join(c.member for c in own)}"
+        )
     return notes
 
 
@@ -546,10 +522,7 @@ def check_tests(
     parametrization is not looked at, and a node that selects nothing fails when it
     runs. So is an extra check, ``f(result)`` in the target's own ``extra_checks.py``
     or the shared ``_extra_checks.py`` and not both (``checks/e2e.resolve_extra_checks``),
-    once ``family`` and ``target_rel`` say where the target is. A test of datasets needs the
-    tree's runner (``checks/e2e.RUNNER_MODULE``), and each benchmark beyond its
-    feature's own (the ``e2e`` test's primary dataset, checked by :func:`check_accuracy_anchors`)
-    a references row for the model.
+    once family and target_rel identify the target. Dataset tests require the in-tree runner.
     """
     notes: list[str] = []
     repo = str(task_data.get("trtllm_repo_path") or "")
@@ -566,11 +539,13 @@ def check_tests(
         )
     for test in tests:
         where = f"`{test.feature}.{test.name}`"
-        for node in test.nodes:
-            probe = node.replace(verification_mod.MEMBER_PLACEHOLDER, "").replace(
-                verification_mod.FEATURE_PLACEHOLDER, test.feature
-            )
-            there, said = verification_mod.defined(repo, probe)
+        nodes = dict.fromkeys(
+            node
+            for member in contract_mod.test_members(task_data, test, world_size)
+            for node in test.node_ids(member)
+        )
+        for node in nodes:
+            there, said = verification_mod.defined(repo, node)
             if there is False:
                 missing.append(f"{where}: {said}")
             elif there is None:
@@ -587,40 +562,6 @@ def check_tests(
                 problem = _check_sparse_topk_precondition(task_data, test)
                 if problem:
                     missing.append(f"{where}: extra check 'sparse_topk_exceeded': {problem}")
-        own = contract_mod.DEFAULT_BENCHMARK
-        e2e_entry = (
-            verification_mod.entries(task_data).get((test.feature, verification_mod.E2E)) or {}
-        )
-        if isinstance(e2e_entry.get("datasets"), list):
-            own = next(
-                (str(d) for d in e2e_entry["datasets"] if d in verification_mod.BENCHMARKS),
-                own,
-            )
-        eff_spec = (
-            check_config.variant_spec(task_data, test.feature, world_size=world_size)
-            if variants_mod.is_variant(task_data, test.feature)
-            else task_data
-        )
-        rel_bench = contract_mod.relative_benchmark(task_data, test, tests)
-        for dataset in test.benchmarks:
-            if dataset == own or (rel_bench and dataset == rel_bench):
-                continue
-            try:
-                row = accuracy_checks.lookup_reference_row(
-                    eff_spec, test.feature, dataset, use_declared_path=False
-                )
-            except (KeyError, OSError, TypeError, ValueError) as exc:
-                detail = str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
-                missing.append(f"{where}: {dataset} has no references row ({detail})")
-                continue
-            uncommitted = _uncommitted(eff_spec, str(row.path))
-            if uncommitted:
-                missing.append(
-                    f"{where}: {dataset} references file {uncommitted} is uncommitted; commit it "
-                    "before launch"
-                )
-                continue
-            notes.append(f"test {where}: {dataset} references row {row.score:g}")
     if missing:
         raise SpecInconsistencyError(
             "tests the run declares cannot run on the tree: "
@@ -655,9 +596,6 @@ def _check_sparse_topk_precondition(
             return True, f"sparse_attention_config.index_topk must be an integer, got {raw!r}"
         return True, ""
 
-    found, err = _read_topk(test.config)
-    if found:
-        return err
     accuracy = task_data.get("accuracy") or {}
     unit = (
         variants_mod.base_unit(task_data, test.feature)
@@ -675,7 +613,7 @@ def _check_sparse_topk_precondition(
         variant_entry = variants_mod.variants(task_data).get(test.feature) or {}
         if isinstance(variant_entry.get("llm_api_options"), Mapping):
             merged = check_config.merge_options(merged, variant_entry["llm_api_options"])
-    found, err = _read_topk(merged)
+    found, err = _read_topk(check_config.merge_options(merged, test.config or {}))
     if found:
         return err
     ckpt = task_data.get("checkpoint_path")
@@ -1089,9 +1027,8 @@ def run_preflight(
         )
 
     # The checks that only read files run before anything that touches the host.
-    units = assembly_units(task_data)
     check_checkpoint_fit(task_data, world_size)
-    notes.extend(check_accuracy_anchors(task_data, units))
+    notes.extend(check_accuracy_anchors(task_data, world_size=world_size))
     notes.extend(check_variant_anchors(task_data, world_size))
     notes.extend(check_launch_settings(task_data))
     notes.extend(check_disagg_placement(task_data, world_size))

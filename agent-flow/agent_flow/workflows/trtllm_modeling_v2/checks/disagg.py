@@ -217,14 +217,16 @@ def run_served_gate(
     _verdict = verdict_factory(inspect_tree(task_data))
     accuracy = dict(task_data.get(ACCURACY_FIELD) or {})
     benchmark = str(test.benchmarks[0] if test and test.benchmarks else DEFAULT_BENCHMARK)
-    protocol = {
-        **dict(accuracy.get("evaluator_kwargs") or {}),
-        **dict((test.evaluator_kwargs if test else None) or {}),
-    }
+    protocol = check_config.evaluator_kwargs(task_data, test.evaluator_kwargs if test else None)
     gate_name = test.gate if test is not None else GATE_NAME
     common: dict[str, Any] = dict(name=gate_name, member=member)
     try:  # before any load
-        row = lookup_reference_row(task_data, unit, benchmark)
+        row = lookup_reference_row(
+            task_data,
+            unit or (test.feature if test else GATE_NAME),
+            benchmark,
+            deployment={"generation": spec.sides[-1].options},
+        )
         reference = row.score
         nodes, layout = spec.placement()
     except (KeyError, OSError, TypeError, ValueError) as exc:
@@ -232,11 +234,17 @@ def run_served_gate(
     effective_row = dict(row.entry)
     if protocol.get("num_samples") is not None:
         effective_row["num_samples"] = protocol["num_samples"]
-    threshold = hypothesis_threshold(
-        task_data["trtllm_repo_path"], BENCHMARKS.get(benchmark, ""), reference, row=effective_row
-    )
-    if protocol.get("num_samples") is None and threshold is not None and not threshold.explicit:
-        protocol["num_samples"] = threshold.samples
+    repo = task_data["trtllm_repo_path"]
+    task = BENCHMARKS[benchmark]
+    try:
+        threshold = hypothesis_threshold(repo, task, reference, row=effective_row)
+    except ValueError as exc:
+        return _verdict(passed=False, detail=str(exc), **common)
+    if threshold is None:
+        return _verdict(
+            passed=False, detail=f"missing hypothesis test constants for {task}", **common
+        )
+    protocol["num_samples"] = threshold.samples
     arguments = eval_arguments(protocol)
     common["reference"] = reference
     model = str(task_data["checkpoint_path"])
@@ -297,15 +305,18 @@ def run_served_gate(
     if result.returncode != 0:
         return _verdict(passed=False, detail=f"{served}; {benchmark} through it: {why}", **ran)
     said = f"{served}; {benchmark} through the proxy measured"
-    raw_score = session.get("score")
-    structured_score = (
-        float(raw_score)
-        if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool)
-        else None
-    )
-    judged = judge_score(
-        combined, threshold, benchmark=benchmark, said=said, measured_override=structured_score
-    )
+    measured, samples = session.get("score"), session.get("samples")
+    if not isinstance(measured, (int, float)) or isinstance(measured, bool):
+        return _verdict(passed=False, detail=f"{served}; {benchmark} returned no score", **ran)
+    if isinstance(samples, bool) or not isinstance(samples, int) or samples < 1:
+        return _verdict(
+            passed=False, detail=f"{served}; {benchmark} returned no sample count", **ran
+        )
+    if samples != threshold.samples:
+        threshold = hypothesis_threshold(
+            repo, task, reference, row={**effective_row, "num_samples": samples}
+        )
+    judged = judge_score(measured, threshold, benchmark=benchmark, said=said)
     return _verdict(**judged, **ran)
 
 
@@ -325,7 +336,7 @@ def run_disagg_gate(
     spec = spec or (DisaggSpec.from_test(test, task_data) if test is not None else None)
     environment = replace(environment, nodes=1)  # the gate places its own servers
     gate_name = test.gate if test is not None else GATE_NAME
-    if spec is None:
+    if spec is None or not spec.sides:
         return _verdict(
             name=gate_name,
             member=member,

@@ -345,12 +345,27 @@ def _parse_generate(where: str, data: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _parse_benchmark(where: str, data: Mapping[str, Any]) -> dict[str, Any]:
-    _keys(where, data, ("name", "kind", "task"), ("extra_acc_spec", "evaluator_kwargs"))
+    _keys(
+        where,
+        data,
+        ("name", "kind", "task"),
+        ("extra_acc_spec", "evaluator_kwargs", "reference_yaml", "reference_entry"),
+    )
     task = _text(f"{where}.task", data["task"])
     if not task.isidentifier():
         raise CasesError(f"{where}.task: expected an accuracy_core task class name, got {task!r}")
     kwargs = data.get("evaluator_kwargs")
+    path = _optional_text(f"{where}.reference_yaml", data.get("reference_yaml"))
+    entry = data.get("reference_entry")
+    if path and (Path(path).is_absolute() or ".." in Path(path).parts or entry is not None):
+        raise CasesError(
+            f"{where}.reference_yaml must name a repository file and be the sole reference"
+        )
     return {
+        "reference_yaml": path,
+        "reference_entry": None
+        if entry is None
+        else dict(_mapping(f"{where}.reference_entry", entry)),
         "name": data["name"],
         "kind": "benchmark",
         "task": task,
@@ -470,7 +485,7 @@ def _parse_case(where: str, data: Any, model_name: str | None, model_dir: str) -
         where,
         data,
         ("id", "devices", "llm", "datasets"),
-        ("feature", "test", "member", "model_name", "sampling", "extra_checks"),
+        ("feature", "test", "member", "model_name", "sampling", "extra_checks", "env"),
     )
     case_id = _text(f"{where}.id", data["id"])
     if not _CASE_ID.fullmatch(case_id):
@@ -502,6 +517,16 @@ def _parse_case(where: str, data: Any, model_name: str | None, model_dir: str) -
         raise CasesError(
             f"{where}.extra_checks: name(s) {repeated} repeat a dataset's or another check's"
         )
+    env = dict(_mapping(f"{where}.env", data.get("env", {})))
+    for key, value in env.items():
+        if (
+            not isinstance(key, str)
+            or not re.fullmatch(r"[A-Za-z_]\w*", key)
+            or not isinstance(value, str)
+        ):
+            raise CasesError(f"{where}.env: expected environment variable names and string values")
+        if key in (RESULTS_ENV, REFERENCES_ENV, DATASETS_ENV, "LLM_MODELS_ROOT"):
+            raise CasesError(f"{where}.env: {key} is controlled by the test launcher")
     case_model_name = _optional_text(f"{where}.model_name", data.get("model_name")) or model_name
     if case_model_name is None and any(d["kind"] == "benchmark" for d in datasets):
         raise CasesError(f"{where}: a benchmark dataset needs `model_name` on the case or file")
@@ -513,6 +538,7 @@ def _parse_case(where: str, data: Any, model_name: str | None, model_dir: str) -
         "devices": _integer(f"{where}.devices", data["devices"], minimum=1),
         "model_name": case_model_name,
         "model_dir": model_dir,
+        "env": env,
         "llm": llm,
         "sampling": _parse_sampling(f"{where}.sampling", data.get("sampling")),
         "datasets": datasets,
@@ -1521,7 +1547,18 @@ def evaluate_benchmark(
             f"reference (accuracy_core's INTEGRATION_TEST mode)",
             score=seen.score,
         )
-    source = REFERENCES_ENV if override is not None else f"references/{task.DATASET}.yaml"
+    source = (
+        REFERENCES_ENV
+        if override is not None
+        else (
+            dataset.get("reference_yaml")
+            or (
+                "case reference_entry"
+                if dataset.get("reference_entry")
+                else f"references/{task.DATASET}.yaml"
+            )
+        )
+    )
     direction = ">=" if params.higher_is_better else "<="
     detail = (
         f"{dataset['task']} {params.metric_name} {_number(seen.score)} {direction} threshold "
@@ -1785,7 +1822,14 @@ def _run_benchmark(
 ) -> DatasetOutcome:
     from ..accuracy_core import HypothesisTestingParams, get_accuracy_task
 
-    task = get_accuracy_task(dataset["task"])(case["model_name"])
+    task_cls = get_accuracy_task(dataset["task"])
+    entries = None
+    if dataset.get("reference_yaml"):
+        with (REPO_ROOT / dataset["reference_yaml"]).open(encoding="utf-8") as stream:
+            entries = (yaml.safe_load(stream) or {}).get(case["model_name"], [])
+    elif dataset.get("reference_entry") is not None:
+        entries = [dataset["reference_entry"]]
+    task = task_cls(case["model_name"], reference=entries)
     return evaluate_benchmark(
         task,
         llm,
@@ -1823,14 +1867,24 @@ def run_case(case: Mapping[str, Any]) -> None:
     Args:
         case: One case from :func:`load_cases`.
     """
+    from ...conftest import llm_models_root
+    from ._env import scoped_env_overrides
+
+    env = expand_models_root(case.get("env", {}), llm_models_root)
+    with scoped_env_overrides(env):
+        _run_case(case, llm_models_root, env)
+
+
+def _run_case(case: Mapping[str, Any], models_root: Callable[[], str], env: dict[str, str]) -> None:
     from tensorrt_llm import LLM, SamplingParams
 
-    from ...conftest import llm_models_root
-
     references = parse_references(os.environ.get(REFERENCES_ENV))
-    expanded = select_datasets(expand_case(case, llm_models_root), os.environ.get(DATASETS_ENV))
+    expanded = select_datasets(expand_case(case, models_root), os.environ.get(DATASETS_ENV))
     base = SamplingParams(**expanded["sampling"])
-    with LLM(model=expanded["model_dir"], **expanded["llm"]) as llm:
+    options = dict(expanded["llm"])
+    if env:
+        options["env_overrides"] = {**(options.get("env_overrides") or {}), **env}
+    with LLM(model=expanded["model_dir"], **options) as llm:
         dataset_results: list[DatasetResult] = []
         lines = run_datasets(
             expanded, partial(_run_dataset, llm, expanded, base, references), dataset_results

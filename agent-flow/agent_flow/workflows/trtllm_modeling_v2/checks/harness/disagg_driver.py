@@ -127,22 +127,24 @@ def _late(signum, frame):  # noqa: ARG001
     raise SystemExit("the timeout was up before the benchmark ended")
 
 
-def score(url: str, model: str, name: str, arguments: list[str]) -> float | None:
+def score(url: str, model: str, name: str, arguments: list[str]) -> tuple[float, int]:
     """``trtllm-eval``'s command of benchmark ``name``, its ``LLM`` the endpoint at ``url``."""
     from tensorrt_llm.commands.eval import main as trtllm_eval
     from tensorrt_llm.llmapi.tokenizer import load_hf_tokenizer
     from tensorrt_llm.logger import logger
 
     logger.set_level("info")  # as `trtllm-eval` sets it: the scores are logged
+    command = trtllm_eval.commands.get(name)
+    if command is None:
+        raise ValueError(f"trtllm-eval has no command for {name!r}")
     llm = EndpointLLM(url, model, load_hf_tokenizer(model))
-    returned = trtllm_eval.commands[name].main(
-        args=arguments, prog_name=name, obj=llm, standalone_mode=False
-    )
-    return (
-        float(returned)
-        if isinstance(returned, (int, float)) and not isinstance(returned, bool)
-        else None
-    )
+    returned = command.main(args=arguments, prog_name=name, obj=llm, standalone_mode=False)
+    if not isinstance(returned, tuple) or len(returned) != 2:
+        raise ValueError(f"{name} returned no structured score and sample count")
+    measured, samples = returned
+    if not isinstance(samples, int) or isinstance(samples, bool) or samples < 1:
+        raise ValueError(f"{name} reported an invalid evaluated sample count: {samples!r}")
+    return float(measured), samples
 
 
 def run(options: argparse.Namespace) -> int:
@@ -193,11 +195,13 @@ def run(options: argparse.Namespace) -> int:
         proxy = runtime.start_server(argv, directory / "proxy.log", env)
         report.update(started=True, url="http://" + healthy("proxy"))
         signal.alarm(int(left()))
-        measured = score(
+        measured, samples = score(
             report["url"], options.model, *options.benchmark[:1], options.benchmark[1:]
         )
-        if measured is not None:
-            report["score"] = measured
+        report.update(score=measured, samples=samples)
+    except ValueError as exc:
+        report["error"] = str(exc)
+        return 1
     except SystemExit as exc:
         if not isinstance(exc.code, str):
             raise  # a signal, not a server: see runtime._terminate

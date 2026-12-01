@@ -96,6 +96,9 @@ class GateResult:
     #: verdict about the target: the workflow re-runs the gate once a session
     #: is back instead of recording it or handing it to the assembler.
     infrastructure: str = ""
+    #: Commit requested by the caller, including when no snapshot could be measured.
+    requested_commit: str = ""
+    benchmark_scores: dict[str, float] = field(default_factory=dict)
 
     def summary(self) -> str:
         """One line for the journal, carrying the numbers verbatim."""
@@ -139,6 +142,7 @@ def measured_on(
     result: GateResult,
     *,
     tree_state: str,
+    requested_commit: str = "",
     marker: str = "",
     imported: Sequence[str] = (),
     void: str = "",
@@ -152,6 +156,7 @@ def measured_on(
     """
     fields: dict[str, Any] = {
         "tree_state": tree_state,
+        "requested_commit": requested_commit,
         "marker": marker,
         "imported": tuple(imported),
         "warnings": (*result.warnings, *warnings),

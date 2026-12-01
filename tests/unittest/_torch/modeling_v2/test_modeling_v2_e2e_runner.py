@@ -2,16 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU tests of the modeling_v2 whole-model test runner, ``accuracy/modeling_v2/_e2e.py``.
 
-The runner is loaded from its file, without its package, so only its pure parts run:
-cases loading, path expansion, request building, the judgments over recorded outputs,
-the benchmark reference override, and the result lines, with fakes for the engine and
-the accuracy task.
+Most cases exercise the runner's parsing and judgments with recorded outputs. The integration
+paths use a local MMLU dataset and an engine substitute to exercise the real evaluators.
 """
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -973,3 +972,118 @@ def test_case_model_name_overrides_file_model_name():
         }
     )
     assert only_case[0]["model_name"] == "org/mtp-model"
+
+
+def test_lm_eval_counts_the_examples_each_task_actually_scored() -> None:
+    from tensorrt_llm.evaluate.lm_eval import _evaluated_samples
+
+    results = {
+        "n-samples": {
+            "large": {"original": 100, "effective": 16},
+            "small": {"original": 7, "effective": 7},
+        }
+    }
+    assert _evaluated_samples(results) == 23
+    assert _evaluated_samples({}) is None
+
+
+def test_real_mmlu_click_and_accuracy_task_use_unrounded_score_and_observed_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tqdm import tqdm
+
+    from tensorrt_llm.evaluate.mmlu import MMLU
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
+
+    monkeypatch.setattr(tqdm, "monitor_interval", 0)
+    monkeypatch.syspath_prepend(str(_REPO / "tests"))
+    monkeypatch.syspath_prepend(str(_REPO / "tests/integration"))
+    monkeypatch.setenv("LLM_MODELS_ROOT", str(tmp_path))
+    monkeypatch.setenv("INTEGRATION_TEST", "0")
+    monkeypatch.delenv("TRTLLM_ACCURACY_NO_REFERENCE", raising=False)
+    from defs.accuracy.accuracy_core import HypothesisTestingParams
+    from defs.accuracy.modeling_v2 import _e2e as runner
+
+    # Each subject contributes one question to a 16-sample request.
+    for split in ("dev", "test"):
+        (tmp_path / split).mkdir()
+        for index, subject in enumerate(MMLU.SUBJECT_TO_SUBCATEGORIES):
+            label = "A" if index < 41 else "B"
+            (tmp_path / split / f"{subject}_{split}.csv").write_text(
+                f"Question?,one,two,three,four,{label}\n" * 2, encoding="utf-8"
+            )
+
+    response = SimpleNamespace(outputs=[SimpleNamespace(text="A")])
+    llm = SimpleNamespace(
+        args=SimpleNamespace(
+            dtype="auto",
+            speculative_config=None,
+            quant_config=SimpleNamespace(quant_algo=None, kv_cache_quant_algo=None),
+        ),
+        generate_async=lambda *args, **kwargs: SimpleNamespace(result=lambda: response),
+        shutdown=lambda: None,
+    )
+    limit = 16
+    score, count = MMLU.command.main(
+        args=["--dataset_path", str(tmp_path), "--num_samples", str(limit), "--num_fewshot", "0"],
+        obj=llm,
+        standalone_mode=False,
+    )
+    assert count == 57 and score == pytest.approx(100 * 41 / 57)
+    assert score < 71.9299 < round(score, 2)
+
+    dataset = {
+        "name": "mmlu",
+        "task": "MMLU",
+        "extra_acc_spec": "h20",
+        "evaluator_kwargs": {"dataset_path": str(tmp_path), "num_samples": limit, "num_fewshot": 0},
+    }
+    row = {"accuracy": 82.0, "num_samples": 100, "threshold": 71.9299, "extra_acc_spec": "h20"}
+    case = {"model_name": "local/mmlu"}
+    monkeypatch.setattr(runner, "REPO_ROOT", tmp_path)
+    table = tmp_path / "custom.yaml"
+    llm.args.speculative_config = MTPDecodingConfig(max_draft_len=1)
+    table.write_text(
+        yaml.safe_dump({case["model_name"]: [row, {"accuracy": 82, "spec_dec_algo": "MTP"}]})
+    )
+    with pytest.raises(ValueError, match="Not registered specs"):
+        runner._run_benchmark(llm, case, {}, {**dataset, "reference_yaml": table.name})
+    row["spec_dec_algo"] = "MTP"
+    table.write_text(yaml.safe_dump({case["model_name"]: [row]}))
+    explicit = runner._run_benchmark(llm, case, {}, {**dataset, "reference_yaml": table.name})
+    assert (
+        not explicit.passed and explicit.score == score and explicit.threshold == row["threshold"]
+    )
+    assert explicit.reference == 82 and "57 samples" in explicit.detail
+    del row["threshold"]
+    statistical = runner._run_benchmark(llm, case, {}, {**dataset, "reference_entry": row})
+    expected = HypothesisTestingParams(ref_accuracy=82.0, num_samples=count)
+    assert statistical.threshold == pytest.approx(expected.threshold)
+    assert statistical.passed == (score >= expected.threshold)
+    assert "57 samples" in statistical.detail
+
+
+def test_case_env_reaches_engine_workers_and_is_restored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tensorrt_llm
+
+    monkeypatch.syspath_prepend(str(_REPO / "tests"))
+    monkeypatch.syspath_prepend(str(_REPO / "tests/integration"))
+    monkeypatch.setenv("LLM_MODELS_ROOT", str(tmp_path))
+    monkeypatch.setenv("MV2_TEST_ENGINE", "original")
+    from defs.accuracy.modeling_v2 import _e2e as runner
+
+    case = runner.parse_cases(_document())[0]
+    case["env"] = {"MV2_TEST_ENGINE": "case"}
+    case["llm"]["env_overrides"] = {"OTHER_RANK_SWITCH": "1"}
+
+    def create_engine(**kwargs):
+        assert os.environ["MV2_TEST_ENGINE"] == "case"
+        assert kwargs["env_overrides"] == {"MV2_TEST_ENGINE": "case", "OTHER_RANK_SWITCH": "1"}
+        raise RuntimeError("engine construction reached")
+
+    monkeypatch.setattr(tensorrt_llm, "LLM", create_engine)
+    with pytest.raises(RuntimeError, match="engine construction reached"):
+        runner.run_case(case)
+    assert os.environ["MV2_TEST_ENGINE"] == "original"

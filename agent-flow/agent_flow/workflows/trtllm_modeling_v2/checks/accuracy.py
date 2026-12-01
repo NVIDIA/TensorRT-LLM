@@ -11,6 +11,7 @@ The flow reads the same rows to know before the run whether one exists
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -21,6 +22,7 @@ from ..spec.derive import SPEC_DEC_ALGO
 from ..spec.task_schema import features_through, resolve_per_unit
 from ..spec.variants import base_unit, is_variant
 from ..spec.verification import DEFAULT_BENCHMARK
+from .check_config import load_llm_api_options
 
 #: Row keys ``accuracy_core`` matches a references entry on; non-discriminator metadata
 #: (``accuracy``, ``threshold``, ``alpha``, ``sigma``, ``num_samples``, ...) is ignored.
@@ -48,7 +50,13 @@ class ReferenceRow:
 
     @property
     def score(self) -> float:
-        return float(self.entry["accuracy"])
+        try:
+            score = float(self.entry["accuracy"])
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{self.path}:{self.model_key}: expected a numeric accuracy") from exc
+        if not math.isfinite(score):
+            raise ValueError(f"{self.path}:{self.model_key}: expected a finite accuracy")
+        return score
 
 
 def resolve_discriminators(
@@ -83,7 +91,9 @@ def speculation(task_data: Mapping[str, Any], feature: str) -> str | None:
     return next((algo for name, algo in SPEC_DEC_ALGO.items() if name in names), None)
 
 
-def reference_discriminators(task_data: Mapping[str, Any], feature: str) -> dict[str, Any] | None:
+def reference_discriminators(
+    task_data: Mapping[str, Any], feature: str, *, deployment: Mapping[str, str] | None = None
+) -> dict[str, Any] | None:
     """What ``feature``'s references row is matched by, as ``accuracy_core`` matches it.
 
     The spec's ``accuracy.discriminators`` for it, and the speculative decoding its
@@ -96,15 +106,25 @@ def reference_discriminators(task_data: Mapping[str, Any], feature: str) -> dict
             engine runs.
     """
     wanted = dict(resolve_discriminators(task_data.get("accuracy") or {}, feature) or {})
-    algo = speculation(task_data, feature)
-    if algo is not None:
+    if deployment:
+        generation = load_llm_api_options(deployment["generation"])
+        config = generation.get("speculative_config") or {}
+        if not isinstance(config, Mapping):
+            raise ValueError(f"{deployment['generation']}: speculative_config must be a mapping")
+        algo = config.get("decoding_type")
+        if algo == "AUTO":
+            algo = "NGram"
+    else:
+        algo = speculation(task_data, feature)
+    if algo is not None or deployment:
         declared = wanted.get("spec_dec_algo")
         if declared is not None and str(declared) != algo:
             raise ValueError(
                 f"{feature}: accuracy.discriminators names spec_dec_algo {declared!r}, but its "
                 f"engine runs {algo!r}, the spec_dec_algo accuracy_core matches its row by"
             )
-        wanted["spec_dec_algo"] = algo
+        if algo is not None:
+            wanted["spec_dec_algo"] = algo
     return wanted or None
 
 
@@ -120,11 +140,9 @@ def load_reference_entry(
 ) -> dict[str, Any]:
     """Read the matched references row for one model from TensorRT-LLM's accuracy references.
 
-    Matches by discriminator keys alone (``dtype``, ``quant_algo``, ``kv_cache_quant_algo``,
-    ``spec_dec_algo``, ``extra_acc_spec``, plus any extra keys named in ``discriminators``),
-    aligned with ``accuracy_core.get_hypothesis_testing_params``: row metadata such as
-    ``threshold`` or ``num_samples`` does not prevent a match. Raises ``KeyError`` when no
-    entry, or more than one, matches.
+    Returns the first row in file order matching the five accuracy-core discriminators.
+    Row metadata such as thresholds and sample counts does not participate in matching.
+    Raises KeyError for an unsupported discriminator or a missing match.
     """
     path = Path(reference_yaml)
     if not path.is_file():
@@ -178,15 +196,14 @@ def load_reference_score(
     )
 
 
-def _reference_path(
+def reference_path(
     task_data: Mapping[str, Any],
     unit: str | None,
     benchmark: str,
-    *,
-    use_declared_path: bool = True,
 ) -> Path:
+    """Resolve the table for this dataset under the effective unit or variant spec."""
     accuracy = dict(task_data.get("accuracy") or {})
-    declared = resolve_per_unit(accuracy, "reference_yaml", unit) if use_declared_path else None
+    declared = resolve_per_unit(accuracy, "reference_yaml", unit)
     if declared:
         declared_str = str(declared)
         declared_path = Path(declared_str)
@@ -212,7 +229,7 @@ def lookup_reference_row(
     *,
     model_key: str | None = None,
     discriminators: Mapping[str, Any] | None = None,
-    use_declared_path: bool = True,
+    deployment: Mapping[str, str] | None = None,
 ) -> ReferenceRow:
     """Resolve the references row ``accuracy_core`` matches for ``unit`` and ``benchmark``.
 
@@ -224,13 +241,13 @@ def lookup_reference_row(
     resolved_key = model_key if model_key is not None else resolve_model_key(task_data, unit)
     if discriminators is None:
         resolved_disc = (
-            reference_discriminators(task_data, unit)
+            reference_discriminators(task_data, unit, deployment=deployment)
             if unit
             else resolve_discriminators(dict(task_data.get("accuracy") or {}), None)
         )
     else:
         resolved_disc = dict(discriminators) or None
-    path = _reference_path(task_data, unit, benchmark, use_declared_path=use_declared_path)
+    path = reference_path(task_data, unit, benchmark)
     entry = load_reference_entry(path, resolved_key, discriminators=resolved_disc)
     return ReferenceRow(
         path=path,
@@ -286,6 +303,7 @@ __all__ = [
     "load_reference_score",
     "lookup_reference_row",
     "reference_discriminators",
+    "reference_path",
     "resolve_discriminators",
     "resolve_model_key",
     "resolve_reference",

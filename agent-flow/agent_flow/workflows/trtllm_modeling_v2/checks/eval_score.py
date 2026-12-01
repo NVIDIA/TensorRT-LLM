@@ -5,7 +5,7 @@
 
 The served disagg gate (``checks/disagg.py``) runs ``trtllm-eval`` through the deployment's
 proxy. It runs it under the test's protocol, its ``evaluator_kwargs`` as ``trtllm-eval``
-flags (:func:`eval_arguments`), reads the score the evaluator prints (:func:`parse_eval_score`)
+flags (:func:`eval_arguments`), reads the score and sample count returned by the evaluator
 and holds it to the threshold the tree's ``accuracy_core`` holds the same references row to
 (:func:`hypothesis_threshold`), so a score passes here exactly when it passes the e2e test.
 """
@@ -15,7 +15,6 @@ from __future__ import annotations
 import ast
 import json
 import math
-import re
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import NormalDist
@@ -24,16 +23,6 @@ from typing import Any, Mapping
 #: The tree's accuracy tasks: each states its hypothesis test's constants as class attributes.
 ACCURACY_CORE = "tests/integration/defs/accuracy/accuracy_core.py"
 _TEST_CONSTANTS = ("ALPHA", "SIGMA", "NUM_SAMPLES", "HIGHER_IS_BETTER")
-
-# ``lm-eval <task> <filter> accuracy: 90.67`` and ``lm-eval <task> average accuracy: 90.67``,
-# the two shapes ``tensorrt_llm/evaluate/lm_eval.py`` prints at the end of a run.
-_LM_EVAL_SCORE = re.compile(r"lm-eval\s+\S+\s+.*?accuracy:\s*([0-9]+(?:\.[0-9]+)?)")
-# ``MMLU weighted average accuracy: 74.98 (14042)``: MMLU does not go through lm-eval.
-_MMLU_SCORE = re.compile(r"MMLU weighted average accuracy:\s*([0-9]+(?:\.[0-9]+)?)")
-#: A line that may carry a benchmark's score: a metric's name, then a number.
-_SCORE_LIKE = re.compile(r"(?i)\b(accuracy|score|rouge\w*|exact_match|f1|pass@\d+|bleu)\b[^\n]*?\d")
-#: How many of those lines a verdict quotes, the last ones printed.
-SCORE_LINES = 8
 
 
 @dataclass(frozen=True)
@@ -100,29 +89,34 @@ def hypothesis_threshold(
     Honors per-row overrides from ``row`` (``threshold``, ``alpha``, ``sigma``, ``num_samples``,
     ``higher_is_better``), matching ``accuracy_core.get_hypothesis_testing_params``.
     """
-    constants = task_constants(repo, task)
-    overrides = row or {}
-    higher = bool(overrides.get("higher_is_better", constants.get("HIGHER_IS_BETTER", True)))
-    if overrides.get("threshold") is not None:
-        try:
-            explicit_value = float(overrides["threshold"])
-            alpha = float(overrides.get("alpha", constants.get("ALPHA", 0.05)))
-            sigma = float(overrides.get("sigma", constants.get("SIGMA", 0.0)))
-            samples = int(overrides.get("num_samples", constants.get("NUM_SAMPLES", 1)))
-        except (TypeError, ValueError):
-            return None
-        return Threshold(explicit_value, reference, alpha, sigma, samples, higher, explicit=True)
+    settings = {key.lower(): value for key, value in task_constants(repo, task).items()}
+    settings.update(row or {})
+    explicit = settings.get("threshold")
     try:
-        alpha = float(overrides.get("alpha", constants["ALPHA"]))
-        sigma = float(overrides.get("sigma", constants["SIGMA"]))
-        samples = int(overrides.get("num_samples", constants["NUM_SAMPLES"]))
-    except (KeyError, TypeError, ValueError):
+        alpha = float(settings.get("alpha", 0.05))
+        sigma = float(settings.get("sigma", 50.0))
+        samples = settings["num_samples"]
+        higher = bool(settings.get("higher_is_better", True))
+        if isinstance(samples, bool) or not isinstance(samples, int) or samples < 1:
+            raise ValueError(f"num_samples must be a positive integer, got {samples!r}")
+        if not 0 < alpha < 1 or not math.isfinite(sigma) or sigma < 0:
+            raise ValueError(
+                f"expected 0 < alpha < 1 and finite sigma >= 0, got {alpha=}, {sigma=}"
+            )
+        if explicit is None:
+            if "alpha" not in settings or "sigma" not in settings:
+                return None
+            shift = NormalDist().inv_cdf(alpha) * math.sqrt(2.0 * sigma**2 / samples)
+            value = reference + shift if higher else reference - shift
+        else:
+            value = float(explicit)
+        if not math.isfinite(value):
+            raise ValueError("non-finite threshold")
+    except KeyError:
         return None
-    if not 0.0 < alpha < 1.0 or samples < 1:
-        return None
-    shift = NormalDist().inv_cdf(alpha) * math.sqrt(2.0 * sigma**2 / samples)
-    value = reference + shift if higher else reference - shift
-    return Threshold(value, reference, alpha, sigma, samples, higher)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ValueError(f"invalid threshold settings for {task}: {exc}") from exc
+    return Threshold(value, reference, alpha, sigma, samples, higher, explicit=explicit is not None)
 
 
 def eval_arguments(evaluator_kwargs: Mapping[str, Any] | None) -> list[str]:
@@ -145,64 +139,16 @@ def eval_arguments(evaluator_kwargs: Mapping[str, Any] | None) -> list[str]:
     return out
 
 
-def parse_eval_score(output: str) -> float | None:
-    """The final score a ``trtllm-eval`` run printed; ``None`` when it printed none.
-
-    MMLU prints its own weighted average; everything else comes through lm-eval. The
-    **last** match wins: a long run also prints partial-score estimates.
-    """
-    for compiled in (_MMLU_SCORE, _LM_EVAL_SCORE):
-        for match in reversed(list(compiled.finditer(output))):
-            try:
-                return float(match.group(1))
-            except (IndexError, TypeError, ValueError):
-                continue
-    return None
-
-
-def score_lines(output: str, limit: int = SCORE_LINES) -> list[str]:
-    """The last ``limit`` distinct lines of ``output`` that look like a score, oldest first."""
-    seen: list[str] = []
-    for line in reversed(output.splitlines()):
-        text = line.strip()[:240]
-        if text and _SCORE_LIKE.search(text) and text not in seen:
-            seen.append(text)
-            if len(seen) == limit:
-                break
-    return seen[::-1]
-
-
 def judge_score(
-    output: str,
+    measured: float,
     threshold: Threshold | None,
     *,
     benchmark: str = "",
-    said: str = "measured",
-    measured_override: float | None = None,
+    said: str = "trtllm-eval measured",
 ) -> dict[str, Any]:
-    """A verdict's fields for a ``trtllm-eval`` run's ``output``: its score against ``threshold``.
-
-    The detail opens with ``said``. Prefers ``measured_override`` (full-precision structured score
-    emitted by ``disagg_driver``) over log-parsed text when available. A run that produced no
-    score, or a benchmark whose test constants ``accuracy_core`` does not state, does not pass.
-    """
-    measured = (
-        float(measured_override)
-        if isinstance(measured_override, (int, float)) and not isinstance(measured_override, bool)
-        else parse_eval_score(output)
-    )
-    if measured is None:
-        lines = score_lines(output)
-        printed = (
-            "; the lines it printed that look like a score:\n" + "\n".join(f"  {x}" for x in lines)
-            if lines
-            else "; it printed no line that looks like a score"
-        )
-        return dict(
-            passed=False,
-            detail="trtllm-eval printed no score in a form this gate reads (lm-eval's "
-            f"`accuracy:` line or MMLU's weighted average){printed}",
-        )
+    """Hold the evaluator's unrounded score to the reference row's threshold."""
+    if not math.isfinite(measured):
+        return dict(passed=False, detail=f"{said} a non-finite score")
     if threshold is None:
         return dict(
             passed=False,
@@ -229,7 +175,5 @@ __all__ = [
     "eval_arguments",
     "hypothesis_threshold",
     "judge_score",
-    "parse_eval_score",
-    "score_lines",
     "task_constants",
 ]

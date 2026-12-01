@@ -45,8 +45,9 @@ from ..spec import verification as verification_mod
 from ..spec.task_schema import (
     TaskSchemaError,
     assembly_units,
-    load_and_validate_task_yaml,
     parse_parallel_segment,
+    read_task_yaml,
+    validate_task,
     widest_world_size,
 )
 from . import boot as boot_checks
@@ -173,7 +174,7 @@ def _snapshot(args: argparse.Namespace, task_data: Mapping[str, Any]) -> Iterato
     snapshots = snapshots_mod.Snapshots(
         repo,
         args.snapshots or args.task.resolve().parent / snapshots_mod.SNAPSHOTS_DIRNAME,
-        cone_paths=gate_inputs(task_data, repo),
+        cone_paths=gate_inputs(task_data, repo, world_size=args.world_size or 1),
     )
     with snapshots.lease(commit) as tree:
         yield snapshots_mod.CheckTree(commit=commit, tree=tree, snapshots=snapshots)
@@ -220,64 +221,58 @@ def target_identity(task_data: Mapping[str, Any]) -> tuple[str, str]:
 
 def run_gate(args: argparse.Namespace) -> check_result.GateResult:
     """Resolve everything from the task and run the named test's check on the tree it measures."""
+    from ..run.validation import contract as contract_mod
     from . import disagg
 
-    task_data = load_and_validate_task_yaml(args.task)
-    declared = task_data
-    unit = args.unit
-    world = args.world_size or widest_world_size(task_data, 1)
-    test = _test(task_data, unit, args.name, world)
-    if args.timeout:
-        test = replace(test, timeout=args.timeout)
-    from ..run.validation import contract as contract_mod
-
-    members = contract_mod.test_members(task_data, test, world)
-    member = args.member or members[0]
-    if variants_mod.is_variant(task_data, unit):
-        task_data = check_config.variant_spec(
-            task_data,
-            unit,
-            world_size=world,
-            options_dir=args.workdir.resolve() / variants_mod.OPTIONS_DIRNAME,
-        )
-    size = parse_parallel_segment(member)[1] or 1
-    spec = disagg.DisaggSpec.from_test(test, task_data)
-    if spec is not None:
-        gpus = spec.device_count() or size
-    elif test.runner == verification_mod.RUN_PYTEST and not test.whole_model:
-        gpus = test.devices or size
-    else:
-        gpus = size
-    if args.devices:
-        devices = tuple(int(d) for d in args.devices.split(","))
-    elif scheduler_owns_devices(str((task_data.get("environment") or {}).get("kind", "local"))):
-        # The scheduler exports CUDA_VISIBLE_DEVICES per job; naming devices here would
-        # mask the ones it assigned and stack concurrent jobs on the same cards.
-        devices = ()
-    else:
-        devices = tuple(range(gpus))
-    environment = resolve_environment(task_data, devices=devices).at_width(size)
-    nodes, lead = disagg.job_span(task_data, test, environment.nodes)
-    if args.python:
-        environment = replace(environment, python=args.python)
-    features = (
-        [f for f in args.features.split(",") if f]
-        if args.features is not None
-        else features_for(task_data, unit)
-    )
-    family, target_rel = target_identity(declared)
-    with _snapshot(args, task_data) as pin:
+    raw = read_task_yaml(args.task)
+    with _snapshot(args, raw) as pin:
         tree = pin.tree if pin is not None else args.tree
         if pin is not None:
-            tracked = pin.snapshots.tracked(pin.commit)
-            task_data, declared = pin.spec(task_data, tracked), pin.spec(declared, tracked)
-            # Rebuild test after remapping git-tracked paths under `verification` into the snapshot.
-            test = _test(declared, unit, args.name, world)
-            if args.timeout:
-                test = replace(test, timeout=args.timeout)
+            raw = pin.spec(raw)
         elif tree is not None:
-            task_data = {**task_data, "trtllm_repo_path": str(tree.resolve())}
-            declared = {**declared, "trtllm_repo_path": str(tree.resolve())}
+            raw = {**raw, "trtllm_repo_path": str(tree.resolve())}
+        task_data = validate_task(raw, args.task)
+        declared = task_data
+        unit = args.unit
+        world = args.world_size or widest_world_size(task_data, 1)
+        test = _test(task_data, unit, args.name, world)
+        if args.timeout:
+            test = replace(test, timeout=args.timeout)
+        members = contract_mod.test_members(task_data, test, world)
+        member = args.member or members[0]
+        if variants_mod.is_variant(task_data, unit):
+            task_data = check_config.variant_spec(
+                task_data,
+                unit,
+                world_size=world,
+                options_dir=args.workdir.resolve() / variants_mod.OPTIONS_DIRNAME,
+            )
+        size = parse_parallel_segment(member)[1] or 1
+        spec = disagg.DisaggSpec.from_test(test, task_data)
+        if spec is not None:
+            gpus = spec.device_count() or size
+        elif test.runner == verification_mod.RUN_PYTEST and not test.whole_model:
+            gpus = test.devices or size
+        else:
+            gpus = size
+        if args.devices:
+            devices = tuple(int(d) for d in args.devices.split(","))
+        elif scheduler_owns_devices(str((task_data.get("environment") or {}).get("kind", "local"))):
+            # The scheduler exports CUDA_VISIBLE_DEVICES per job; naming devices here would
+            # mask the ones it assigned and stack concurrent jobs on the same cards.
+            devices = ()
+        else:
+            devices = tuple(range(gpus))
+        environment = resolve_environment(task_data, devices=devices).at_width(size)
+        nodes, lead = disagg.job_span(task_data, test, environment.nodes)
+        if args.python:
+            environment = replace(environment, python=args.python)
+        features = (
+            [f for f in args.features.split(",") if f]
+            if args.features is not None
+            else features_for(task_data, unit)
+        )
+        family, target_rel = target_identity(declared)
         # A worker's own gate run queues with the run's other checks.
         executor = select_command_executor(
             environment, name_prefix=f"gate-{args.name}", gpus=str(gpus), tree=tree,
@@ -311,10 +306,10 @@ def with_staged_dataset(
 
     accuracy = dict(spec.get("accuracy") or {})
     benchmark = str(test.benchmarks[0] if test and test.benchmarks else DEFAULT_BENCHMARK)
-    if benchmark not in datasets_mod.status(workspace):
+    if accuracy.get("dataset_path") or benchmark not in datasets_mod.status(workspace):
         return spec
     path = datasets_mod.wait(workspace, benchmark)
-    if not path or accuracy.get("dataset_path"):
+    if not path:
         return spec
     accuracy["dataset_path"] = path
     return {**spec, "accuracy": accuracy}
@@ -530,13 +525,17 @@ class Run:
                     continue
                 try:
                     row_score = accuracy_checks.lookup_reference_row(
-                        task_data, test.feature, dataset, use_declared_path=False
+                        task_data, test.feature, dataset
                     ).score
                 except (KeyError, OSError, TypeError, ValueError):
                     continue
                 if row_score < plausible:
                     own = anchors_mod.measured(
-                        self.workspace, test.feature, f"{test.name}[{dataset}]", member
+                        self.workspace,
+                        test.feature,
+                        f"{test.name}[{dataset}]",
+                        member,
+                        protocol=check_config.evaluator_kwargs(task_data, test.evaluator_kwargs),
                     )
                     if own is not None:
                         references[dataset] = own.score
@@ -566,8 +565,10 @@ class Run:
         )
         if getattr(self.args, "python", None):
             base_env = replace(base_env, python=self.args.python)
+        base_args = argparse.Namespace(**vars(self.args))
+        base_args.datasets = None
         base_run = Run(
-            args=self.args,
+            args=base_args,
             declared=self.declared,
             environment=base_env,
             runner=self.runner,

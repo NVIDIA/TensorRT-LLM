@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -130,6 +131,7 @@ class Check:
     answered_by: str = field(default="", compare=False)
     #: Names of extra-check functions judging this check (``verification``'s ``extra_checks``).
     extra_checks: tuple[str, ...] = field(default=(), compare=False)
+    benchmarks: tuple[str, ...] = field(default=(), compare=False)
 
     @property
     def key(self) -> str:
@@ -154,7 +156,7 @@ class Contract:
         return tuple(c for c in self.checks if c.stage == stage)
 
     def as_dict(self) -> dict[str, Any]:
-        sparse = ("inputs", "after", "scores", "answered_by", "extra_checks")
+        sparse = ("inputs", "after", "scores", "answered_by", "extra_checks", "benchmarks")
         out: dict[str, Any] = {
             "checks": [
                 {k: v for k, v in asdict(c).items() if k not in sparse or v} for c in self.checks
@@ -529,7 +531,6 @@ def flow_tests(
     ``serve_one_rank`` at delivery: the last unit served on one rank.
     """
     notes = notes if notes is not None else []
-    serving = serve.ServeSpec.from_task(task_data).enabled
     declared = verification_mod.entries(task_data)
     units = assembly_units(task_data)
     lean = profile_of(task_data) in (PROFILE_SMOKE, PROFILE_BRINGUP)
@@ -584,7 +585,9 @@ def flow_tests(
             E2E, unit, _PURPOSE[E2E], RUN_DATASETS, members, datasets=[GENERATE, benchmark, *drafts]
         )
         explicit_serve = declared.get((unit, SERVE))
-        if serving or (explicit_serve and explicit_serve.get("enabled") is True):
+        if serve.ServeSpec.from_task(task_data, unit).enabled or (
+            explicit_serve and explicit_serve.get("enabled") is True
+        ):
             add(
                 SERVE,
                 unit,
@@ -639,7 +642,9 @@ def flow_tests(
     if units and not lean:
         last_unit = units[-1]
         explicit_one_rank = declared.get((last_unit, SERVE_ONE_RANK))
-        if serving or (explicit_one_rank and explicit_one_rank.get("enabled") is True):
+        if serve.ServeSpec.from_task(task_data, last_unit).enabled or (
+            explicit_one_rank and explicit_one_rank.get("enabled") is True
+        ):
             single = serve.delivery_member(members_for(task_data, last_unit, world_size))
             if single is not None:
                 add(
@@ -717,6 +722,7 @@ def compile_contract(task_data: Mapping[str, Any], world_size: int) -> Contract:
                     after=after,
                     runner=test.runner,
                     scores=test.scores,
+                    benchmarks=test.benchmarks,
                     origin=test.origin,
                     extra_checks=tuple(test.extra_checks),
                 )
@@ -741,6 +747,30 @@ def compile_contract(task_data: Mapping[str, Any], world_size: int) -> Contract:
     )
 
 
+def benchmark_rows(
+    task_data: Mapping[str, Any], world_size: int, *, standalone: bool = False
+) -> Iterable[tuple[verification_mod.Test, Mapping[str, Any], str]]:
+    """Benchmark rows required by the compiled tests, including relative rows for standalone CI."""
+    tests = run_tests(task_data, world_size)
+    specs: dict[str, Mapping[str, Any]] = {}
+    seen: set[tuple[str, str, str]] = set()
+    for test in tests:
+        if not test.benchmarks:
+            continue
+        if test.feature not in specs:
+            specs[test.feature] = (
+                check_config.variant_spec(task_data, test.feature, world_size=world_size)
+                if variants_mod.is_variant(task_data, test.feature)
+                else task_data
+            )
+        relative = "" if standalone else relative_benchmark(task_data, test, tests)
+        for dataset in test.benchmarks:
+            key = (test.feature, dataset, (test.deployment or {}).get("generation", ""))
+            if dataset != relative and key not in seen:
+                seen.add(key)
+                yield test, specs[test.feature], dataset
+
+
 def relative_benchmark(
     task_data: Mapping[str, Any],
     test: verification_mod.Test,
@@ -754,7 +784,8 @@ def relative_benchmark(
     """
     feature = test.feature
     if not (
-        test.benchmarks
+        test.runner == RUN_DATASETS
+        and test.benchmarks
         and variants_mod.is_variant(task_data, feature)
         and variants_mod.anchor_state(task_data, feature) == variants_mod.ANCHOR_RELATIVE
     ):
@@ -764,19 +795,10 @@ def relative_benchmark(
     if unit_e2e is None or not unit_e2e.benchmarks:
         return ""
     first = test.benchmarks[0]
-    base_acc = dict(task_data.get("accuracy") or {})
-    base_kw = {
-        **dict(base_acc.get("evaluator_kwargs") or {}),
-        **dict(unit_e2e.evaluator_kwargs or {}),
-    }
-    variant_entry = variants_mod.variants(task_data).get(feature) or {}
-    variant_acc = dict(variant_entry.get("accuracy") or {})
-    variant_kw = {
-        **dict(base_acc.get("evaluator_kwargs") or {}),
-        **dict(variant_acc.get("evaluator_kwargs") or {}),
-        **dict(test.evaluator_kwargs or {}),
-    }
-    same_protocol = variant_kw == base_kw
+    spec = check_config.variant_spec(task_data, feature, world_size=1)
+    same_protocol = check_config.evaluator_kwargs(spec, test.evaluator_kwargs) == (
+        check_config.evaluator_kwargs(task_data, unit_e2e.evaluator_kwargs)
+    )
     return first if first == unit_e2e.benchmarks[0] and same_protocol else ""
 
 
@@ -801,7 +823,12 @@ def answering(
     every = list(tests.values())
     for index, check in enumerate(out):
         test = tests.get((check.unit, check.gate))
-        if check.runner != RUN_DATASETS or test is None or check.key in answers:
+        if (
+            check.runner != RUN_DATASETS
+            or test is None
+            or test.extra_checks
+            or check.key in answers
+        ):
             continue
         anchored = relative_benchmark(task_data, test, every)
         for other_index, other in enumerate(out):
@@ -815,7 +842,6 @@ def answering(
                 or them.settings != test.settings
                 or relative_benchmark(task_data, them, every) != anchored
                 or not set(test.datasets) <= set(them.datasets)
-                or (bool(test.extra_checks) and set(test.datasets) != set(them.datasets))
                 or bool(test.benchmarks)
                 and test.benchmarks[0] != them.benchmarks[0]
                 or (set(test.datasets) == set(them.datasets) and other_index > index)
@@ -836,8 +862,7 @@ def _confirm(checks: Sequence[Check], units: Sequence[str], variants: Sequence[s
     """The check that confirms the final tree (:attr:`Contract.confirm`).
 
     The first benchmark of the last unit that owes one, else of the last
-    variant that does; the first engine check of the last unit where the run
-    owes no benchmark at all.
+    variant that does, otherwise a required engine check or another required check.
     """
     order = {name: index for index, name in enumerate([*units, *variants])}
     scored = [c for c in checks if c.required and c.scores and c.runner == RUN_DATASETS]
@@ -846,6 +871,7 @@ def _confirm(checks: Sequence[Check], units: Sequence[str], variants: Sequence[s
         [c for c in scored if c.unit in units],
         [c for c in scored if c.unit not in units],
         engines,
+        [c for c in checks if c.required],
     ):
         if pool:
             last = max(pool, key=lambda c: order.get(c.unit, -1)).unit
@@ -889,6 +915,17 @@ class Verdict:
     measured: float | None = None
     #: Content digest of the extra-check files that judged this verdict; empty when none.
     judge_digest: str = ""
+    benchmark_scores: dict[str, float] = field(default_factory=dict)
+
+    def has_scores(self, check: Check) -> bool:
+        """Legacy single-benchmark verdicts carry the primary score in measured."""
+        if not check.scores:
+            return True
+        if _score(self.measured) is None:
+            return False
+        if not self.benchmark_scores:
+            return len(check.benchmarks) <= 1
+        return all(_score(self.benchmark_scores.get(name)) is not None for name in check.benchmarks)
 
 
 #: Fields written only when they say something.
@@ -901,6 +938,7 @@ _UNSAID: dict[str, Any] = {
     "duration_s": 0.0,
     "measured": None,
     "judge_digest": "",
+    "benchmark_scores": {},
 }
 _VERDICT_FIELDS = frozenset(f.name for f in fields(Verdict))
 
@@ -908,8 +946,9 @@ _VERDICT_FIELDS = frozenset(f.name for f in fields(Verdict))
 def _score(value: Any) -> float | None:
     """A benchmark score a gate reported; ``None`` for one it did not."""
     try:
-        return None if value is None else float(value)
-    except (TypeError, ValueError):
+        score = float(value) if value is not None and not isinstance(value, bool) else None
+        return score if score is not None and math.isfinite(score) else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -977,6 +1016,7 @@ class ContractStatus:
             duration_s=_seconds(getattr(result, "duration_s", 0.0)),
             measured=_score(getattr(result, "measured", None)),
             judge_digest=judge_digest,
+            benchmark_scores=dict(getattr(result, "benchmark_scores", {}) or {}),
         )
         self.verdicts.append(verdict)
         line = {k: v for k, v in asdict(verdict).items() if k not in _UNSAID or v != _UNSAID[k]}
@@ -1058,7 +1098,7 @@ def evaluate(
     passed, failed, missing = [], [], []
     for check in contract.required():
         verdict = latest.get(check.key)
-        if verdict is None:
+        if verdict is None or (verdict.passed and not verdict.has_scores(check)):
             missing.append(check)
         elif verdict.passed:
             passed.append(check)
@@ -1085,7 +1125,12 @@ def passed_here(
     if verdict is None or not _here(verdict, marker, holds):
         return False
     same_inputs = not verdict.inputs or not check.inputs or verdict.inputs == check.inputs
-    return same_inputs and _judge_matches(check, verdict, judge_digest) and verdict.passed
+    return (
+        same_inputs
+        and _judge_matches(check, verdict, judge_digest)
+        and verdict.passed
+        and verdict.has_scores(check)
+    )
 
 
 def confirmed(
