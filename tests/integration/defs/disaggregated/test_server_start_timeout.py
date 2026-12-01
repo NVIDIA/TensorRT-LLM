@@ -17,14 +17,22 @@
 pytest -sv disaggregated/test_server_start_timeout.py
 """
 
+import asyncio
 import os
+import select
 import subprocess
 import sys
-import time
 from unittest.mock import MagicMock
 
 import disagg_test_utils
-from disagg_test_utils import ProcessWrapper, _start_etcd, resolve_server_start_timeout, terminate
+import pytest
+from disagg_test_utils import (
+    ProcessWrapper,
+    _start_etcd,
+    resolve_server_start_timeout,
+    terminate,
+    wait_for_disagg_server_ready,
+)
 
 
 def _config(ctx_pp: int, gen_pp: int) -> dict:
@@ -35,30 +43,22 @@ def _config(ctx_pp: int, gen_pp: int) -> dict:
 
 
 def test_resolve_server_start_timeout():
-    """900s for SM100 PP, 600s for SM100 non-PP, 300s otherwise; explicit wins.
+    """900s default across GPUs; an explicit value wins.
 
-    Budgets are written out as numbers so that a change to any constant fails here.
+    Budgets are written out as numbers so that a change to the default fails here.
     """
     top_level_pp2 = {"pipeline_parallel_size": 2, "context_servers": {}, "generation_servers": {}}
-    server_pp1_overrides = {
-        "pipeline_parallel_size": 2,
-        "context_servers": {"pipeline_parallel_size": 1},
-        "generation_servers": {"pipeline_parallel_size": 1},
-    }
     # (case, config, explicit budget, SM version, expected budget)
     cases = [
         ("ctx PP2 on SM100", _config(2, 1), None, 100, 900),
         ("gen PP2 on SM103", _config(1, 2), None, 103, 900),
         ("PP4 on SM107", _config(4, 4), None, 107, 900),
-        ("PP4 on SM90", _config(4, 4), None, 90, 300),
-        ("PP4 on SM120", _config(4, 4), None, 120, 300),
-        ("no PP on SM100", _config(1, 1), None, 100, 600),
-        ("no PP on SM103", _config(1, 1), None, 103, 600),
-        ("no server sections on SM100", {}, None, 100, 600),
-        ("no PP on SM90", _config(1, 1), None, 90, 300),
+        ("PP4 on SM90", _config(4, 4), None, 90, 900),
+        ("no PP on SM100", _config(1, 1), None, 100, 900),
+        ("no PP on SM90", _config(1, 1), None, 90, 900),
+        ("no server sections", {}, None, 100, 900),
         ("top-level PP inherited", top_level_pp2, None, 100, 900),
-        ("server PP1 overrides top-level", server_pp1_overrides, None, 100, 600),
-        ("explicit below PP budget", _config(4, 4), 600, 100, 600),
+        ("explicit below default", _config(4, 4), 600, 100, 600),
         ("explicit above default", _config(1, 1), 1200, 100, 1200),
     ]
     failures = [
@@ -111,38 +111,51 @@ def test_start_etcd_rejects_foreign_health_endpoint(monkeypatch) -> None:
     owned_session.post.assert_called_once()
 
 
-def test_terminate_kills_process_group(tmp_path) -> None:
-    """terminate() must reap child processes spawned inside a worker session."""
-    child_pid_file = tmp_path / "child.pid"
-    launcher = (
-        "import pathlib, subprocess, sys, time; "
-        f"c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
-        f"pathlib.Path({str(child_pid_file)!r}).write_text(str(c.pid)); "
+def test_wait_for_disagg_server_ready_fails_fast_on_exited_process() -> None:
+    """wait_for_disagg_server_ready raises immediately when a worker crashes."""
+    exited = MagicMock()
+    exited.pid = 4242
+    exited.poll.return_value = 1
+    exited.returncode = 1
+    with pytest.raises(RuntimeError, match="exited early with code 1"):
+        asyncio.run(
+            wait_for_disagg_server_ready(port=1, timeout=900, processes=[ProcessWrapper(exited)])
+        )
+
+
+def test_terminate_kills_process_group() -> None:
+    """terminate() kills descendants even when they move to a separate process group."""
+    r_fd, w_fd = os.pipe()
+    grandchild_code = (
+        "import os, sys, time; os.setpgrp(); os.write(int(sys.argv[1]), b'R'); time.sleep(60)"
+    )
+    launcher_code = (
+        "import os, subprocess, sys, time; "
+        "w = int(sys.argv[1]); "
+        f"subprocess.Popen([sys.executable, '-c', {grandchild_code!r}, str(w)], pass_fds=(w,)); "
+        "os.close(w); "
         "time.sleep(60)"
     )
-    proc = subprocess.Popen([sys.executable, "-c", launcher], start_new_session=True)
+    proc = subprocess.Popen(
+        [sys.executable, "-c", launcher_code, str(w_fd)],
+        start_new_session=True,
+        pass_fds=(w_fd,),
+    )
+    os.close(w_fd)
     wrapper = ProcessWrapper(proc)
     try:
-        deadline = time.monotonic() + 5.0
-        while not child_pid_file.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert child_pid_file.exists(), "launcher did not spawn child process in time"
-        child_pid = int(child_pid_file.read_text().strip())
+        ready, _, _ = select.select([r_fd], [], [], 5.0)
+        assert ready, "grandchild did not signal readiness in time"
+        assert os.read(r_fd, 1) == b"R"
 
         terminate(wrapper)
         assert wrapper.process is None
 
-        # Wait briefly for kernel process reaping after SIGKILL to process group.
-        reap_deadline = time.monotonic() + 5.0
-        child_alive = True
-        while time.monotonic() < reap_deadline:
-            try:
-                os.kill(child_pid, 0)
-            except ProcessLookupError:
-                child_alive = False
-                break
-            time.sleep(0.05)
-        assert not child_alive, f"grandchild pid {child_pid} survived terminate()"
+        # EOF arrives as soon as the grandchild exits, even if still unreaped.
+        eof_ready, _, _ = select.select([r_fd], [], [], 5.0)
+        assert eof_ready, "grandchild pipe remained open after terminate()"
+        assert os.read(r_fd, 1) == b""
     finally:
+        os.close(r_fd)
         if wrapper.process is not None:
             terminate(wrapper)

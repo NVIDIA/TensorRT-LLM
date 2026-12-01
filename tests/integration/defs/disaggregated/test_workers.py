@@ -518,11 +518,15 @@ class KvCacheAwareRouterTester(BasicWorkerTester):
                 server, info = await self.gen_router.get_next_server(
                     openai_request)
                 first_match = info["matches"][0]
+                block_hashes = info["block_hashes"]
+                hash_algo = info["hash_algo"]
                 logger.info(f"Matched blocks: {first_match}")
                 assert first_match > 0
-                await self.gen_router.finish_request(openai_request)
 
-                # flood requests until eviction from the last cache tier
+                # flood requests until eviction from the last cache tier.
+                # Probe server_state.matched_tokens directly instead of calling
+                # finish_request() during flooding so no background poller races
+                # with our manual query_kv_cache_events() calls.
                 batch_size = 64
                 blocks_per_request = 32
                 full_blocks_per_request = blocks_per_request - 1
@@ -547,10 +551,8 @@ class KvCacheAwareRouterTester(BasicWorkerTester):
                         if event["type"] == "removed":
                             has_evicted = True
                     if has_evicted:
-                        _, info = await self.gen_router.get_next_server(
-                            openai_request)
-                        matched_after_eviction = info["matches"][0]
-                        await self.gen_router.finish_request(openai_request)
+                        matched_after_eviction = await server_state.matched_tokens(
+                            block_hashes, hash_algo=hash_algo)
                         if matched_after_eviction < first_match:
                             break
                 assert has_evicted
@@ -675,9 +677,10 @@ def background_workers(llm_venv, config_file: str):
 
     try:
         asyncio.run(
-            wait_for_disagg_server_ready(disagg_port,
-                                         timeout=resolve_server_start_timeout(
-                                             config, None)))
+            wait_for_disagg_server_ready(
+                disagg_port,
+                timeout=resolve_server_start_timeout(config, None),
+                processes=[*ctx_workers, *gen_workers, disagg_server]))
         ctx_urls, gen_urls = get_registered_worker_urls(disagg_port)
         assert len(ctx_urls) == num_ctx and len(gen_urls) == num_gen, (
             f"Expected {num_ctx} ctx and {num_gen} gen workers registered, "

@@ -12,12 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import ctypes
+import faulthandler
+import subprocess
+import sys
 from contextlib import nullcontext
+from pathlib import Path
 
 import pytest
 import torch
 
+import tensorrt_llm._torch.hostfunc as hostfunc_mod
+
+from . import util as util_mod
 from .util import (DeviceSleepCtl, assert_no_cuda_sync, device_sleep,
                    force_ampere)
 
@@ -70,14 +76,95 @@ def test_assert_no_cuda_sync(uut_syncs: bool):
 @force_ampere
 def test_device_sleep_does_not_deadlock_while_holding_gil():
     """A GIL-holding CUDA stream sync must not deadlock with device_sleep."""
-    cudart = ctypes.PyDLL("libcudart.so")
-    cudart.cudaStreamSynchronize.argtypes = [ctypes.c_void_p]
-    cudart.cudaStreamSynchronize.restype = ctypes.c_int
+    unittest_dir = str(Path(__file__).resolve().parents[1])
+    probe = (
+        "import ctypes, sys, torch; "
+        f"sys.path.insert(0, {unittest_dir!r}); "
+        "from utils.util import DeviceSleepCtl, device_sleep; "
+        "cudart = ctypes.PyDLL('libcudart.so'); "
+        "cudart.cudaStreamSynchronize.argtypes = [ctypes.c_void_p]; "
+        "cudart.cudaStreamSynchronize.restype = ctypes.c_int; "
+        "stream = torch.cuda.Stream(); "
+        "ctl = DeviceSleepCtl(); "
+        "ctx = torch.cuda.stream(stream); ctx.__enter__(); "
+        "device_sleep(0.15, ctl=ctl, spin_s=0.01); "
+        "err = cudart.cudaStreamSynchronize(ctypes.c_void_p(stream.cuda_stream)); "
+        "ctx.__exit__(None, None, None); "
+        "assert err == 0, f'cudaStreamSynchronize returned {err}'")
+    proc = subprocess.Popen([sys.executable, "-c", probe],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True)
+    try:
+        stdout, stderr = proc.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        pytest.fail("device_sleep deadlocked with GIL-holding CUDA stream sync")
+    assert proc.returncode == 0, f"probe failed ({proc.returncode}): {stdout}\n{stderr}"
 
-    stream = torch.cuda.Stream()
-    sleep_ctl = DeviceSleepCtl()
-    with torch.cuda.stream(stream):
-        device_sleep(0.15, ctl=sleep_ctl, spin_s=0.01)
-        # PyDLL keeps the Python GIL held across the C call.
-        err = cudart.cudaStreamSynchronize(ctypes.c_void_p(stream.cuda_stream))
-    assert err == 0
+
+@force_ampere
+def test_launch_sleep_hostfunc_rejects_cuda_graph_capture(monkeypatch):
+    """launch_sleep_hostfunc must reject CUDA graph capture before invoking bindings."""
+    called = []
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(
+        hostfunc_mod.bindings,
+        "launch_sleep_hostfunc",
+        lambda *args, **kwargs: called.append((args, kwargs)),
+    )
+    with pytest.raises(RuntimeError, match="CUDA graph capture"):
+        hostfunc_mod.launch_sleep_hostfunc(DeviceSleepCtl(), 0.1)
+    assert called == []
+
+
+@force_ampere
+@pytest.mark.parametrize(
+    ("duration_s", "spin_s"),
+    [
+        (-0.1, 0.01),
+        (float("nan"), 0.01),
+        (float("inf"), 0.01),
+        (0.1, 0.0),
+        (0.1, -0.01),
+        (0.1, float("nan")),
+        (0.1, float("inf")),
+    ],
+)
+def test_device_sleep_rejects_invalid_timings(duration_s: float, spin_s: float):
+    """Non-finite or out-of-range sleep timings must raise before enqueueing."""
+    with pytest.raises(ValueError):
+        device_sleep(duration_s, ctl=DeviceSleepCtl(), spin_s=spin_s)
+
+
+@force_ampere
+def test_assert_no_cuda_sync_cleans_up_on_exception(monkeypatch):
+    """Cleanup in assert_no_cuda_sync must run even when the guarded body raises."""
+    orig_mode = torch.cuda.get_sync_debug_mode()
+    cancelled_tracebacks = []
+    orig_cancel = faulthandler.cancel_dump_traceback_later
+
+    def _track_cancel():
+        cancelled_tracebacks.append(1)
+        orig_cancel()
+
+    created_ctls = []
+    orig_ctl_cls = DeviceSleepCtl
+
+    def _track_ctl():
+        ctl = orig_ctl_cls()
+        created_ctls.append(ctl)
+        return ctl
+
+    monkeypatch.setattr(faulthandler, "cancel_dump_traceback_later",
+                        _track_cancel)
+    monkeypatch.setattr(util_mod, "DeviceSleepCtl", _track_ctl)
+
+    with pytest.raises(ValueError, match="boom"):
+        with assert_no_cuda_sync(sync_timeout_s=0.5):
+            raise ValueError("boom")
+
+    assert torch.cuda.get_sync_debug_mode() == orig_mode
+    assert len(cancelled_tracebacks) == 1
+    assert len(created_ctls) == 1 and created_ctls[0].cancellation_requested

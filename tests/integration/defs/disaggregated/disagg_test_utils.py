@@ -28,12 +28,12 @@ import uuid
 from functools import wraps
 
 import openai
+import psutil
 import pytest
 import requests
 import yaml
 from defs.common import get_free_port_in_ci as get_free_port
 from defs.common import single_host_ucx_env
-from defs.conftest import is_sm_100f
 
 from tensorrt_llm.logger import logger
 
@@ -43,28 +43,12 @@ INACTIVE_TIMEOUT = 2
 # Check cluster status with a larger interval than inactive timeout to avoid flaky tests
 CHECK_STATUS_INTERVAL = 3
 
-# Readiness budgets for a disaggregated cluster when the caller passes none.
-# On the SM100 family (SM100/SM103/SM107), co-located workers compile isolated
-# FlashInfer JIT modules (`sampling`, `fmha_gen`) on cold caches (~310-350s for
-# two workers); pipeline parallelism additionally enables CuTe DSL BF16
-# GEMM/BMM autotuning (350-650s on 4-8 Blackwell or Rubin GPUs). Other GPUs
-# keep the 300s default.
-DEFAULT_SERVER_START_TIMEOUT = 300
-SM100_DISAGG_SERVER_START_TIMEOUT = 600
-PP_DISAGG_SERVER_START_TIMEOUT = 900
-
-
-def _uses_pipeline_parallelism(config: dict) -> bool:
-    """Whether the context or generation workers of a disagg config run with PP > 1.
-
-    A server section without its own ``pipeline_parallel_size`` inherits the
-    top-level value, as in ``build_worker_config``.
-    """
-    top_level_pp = config.get("pipeline_parallel_size", 1)
-    return any(
-        (config.get(servers) or {}).get("pipeline_parallel_size", top_level_pp) > 1
-        for servers in ("context_servers", "generation_servers")
-    )
+# Default readiness budget for disaggregated test clusters when the caller does
+# not pass an explicit timeout. Co-located workers use isolated FlashInfer JIT
+# workspaces and can compile `sampling`, `fmha_gen`, and CuTe DSL kernels from
+# cold caches; callers pass `processes` to `wait_for_disagg_server_ready` so
+# crashed workers still fail fast instead of waiting out the full budget.
+DEFAULT_SERVER_START_TIMEOUT = 900
 
 
 def resolve_server_start_timeout(
@@ -72,18 +56,12 @@ def resolve_server_start_timeout(
 ) -> int:
     """Return the readiness budget for a disagg config.
 
-    An explicit ``server_start_timeout`` wins. Otherwise an SM100-family GPU
-    gets ``PP_DISAGG_SERVER_START_TIMEOUT`` for pipeline-parallel configs and
-    ``SM100_DISAGG_SERVER_START_TIMEOUT`` for non-PP configs, and every other
-    GPU gets ``DEFAULT_SERVER_START_TIMEOUT``. ``sm_version`` defaults to the
-    local GPU's.
+    An explicit ``server_start_timeout`` wins; otherwise returns
+    ``DEFAULT_SERVER_START_TIMEOUT``.
     """
+    del config, sm_version
     if server_start_timeout is not None:
         return server_start_timeout
-    if is_sm_100f(sm_version):
-        if _uses_pipeline_parallelism(config):
-            return PP_DISAGG_SERVER_START_TIMEOUT
-        return SM100_DISAGG_SERVER_START_TIMEOUT
     return DEFAULT_SERVER_START_TIMEOUT
 
 
@@ -343,14 +321,23 @@ async def _wait_for_disagg_server_status(port, ready, min_ctx_workers=-1, min_ge
         return False
 
 
-async def wait_for_disagg_server_ready(port, timeout=DEFAULT_SERVER_START_TIMEOUT):
-    """Wait for disagg server to be ready."""
-
-    @periodic_check(timeout=timeout, interval=3)
-    async def _check():
-        return await _wait_for_disagg_server_status(port, True)
-
-    return await _check()
+async def wait_for_disagg_server_ready(port, timeout=DEFAULT_SERVER_START_TIMEOUT, processes=None):
+    """Wait for disagg server to be ready, failing fast if any child exits."""
+    start_time = time.time()
+    while time.time() - start_time < timeout:
+        for proc_wrapper in processes or ():
+            proc = (
+                proc_wrapper.process if isinstance(proc_wrapper, ProcessWrapper) else proc_wrapper
+            )
+            if proc is not None and proc.poll() is not None:
+                raise RuntimeError(
+                    f"Process {proc.pid} exited early with code {proc.returncode} "
+                    f"while waiting for disagg server on port {port}"
+                )
+        if await _wait_for_disagg_server_status(port, True):
+            return True
+        await asyncio.sleep(3)
+    raise TimeoutError(f"Timeout after {timeout}s waiting for disagg server on port {port}")
 
 
 @periodic_check(timeout=300, interval=3)
@@ -479,15 +466,26 @@ def terminate(*args, show_log_lines=30):
                 pid = arg.process.pid
                 print(f"Killing process {pid}")
                 try:
+                    descendants = []
                     try:
-                        # Workers and disagg servers start in their own session
-                        # so killing the process group also reaps spawned MPI /
-                        # FlashInfer JIT descendants.
+                        descendants = psutil.Process(pid).children(recursive=True)
+                    except psutil.Error:
+                        pass
+                    try:
+                        # Kill the session leader's process group first, then
+                        # any descendants that created their own process group.
                         os.killpg(pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
                     except OSError:
                         arg.process.kill()
+                    for child in descendants:
+                        try:
+                            child.kill()
+                        except psutil.Error:
+                            pass
+                    if descendants:
+                        psutil.wait_procs(descendants, timeout=5)
                     arg.process.wait(timeout=10)
                     arg.process = None
                     if arg.log_file:
