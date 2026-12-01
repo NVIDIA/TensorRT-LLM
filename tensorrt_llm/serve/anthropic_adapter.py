@@ -61,6 +61,7 @@ from tensorrt_llm.serve.anthropic_protocol import (
     AnthropicTextDelta,
     AnthropicThinkingBlock,
     AnthropicThinkingDelta,
+    AnthropicToolResultBlock,
     AnthropicToolUseBlock,
     AnthropicUsage,
     anthropic_sse,
@@ -394,7 +395,7 @@ def _convert_messages(request: AnthropicMessagesRequest) -> List[Dict[str, Any]]
                         },
                     }
                 )
-            elif block_type == "tool_result":
+            elif isinstance(block, AnthropicToolResultBlock):
                 flush_parts()
                 tool_result = _tool_result_content(block.content)
                 if block.is_error:
