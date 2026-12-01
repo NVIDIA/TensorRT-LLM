@@ -1603,6 +1603,12 @@ repos:
         entry: ./scripts/check_test_list.py --validate --check-duplicate-waives
         language: script
         pass_filenames: false
+    -   id: test-schedule-shards
+        name: Check that every CI stage gives each shard a test
+        entry: ./scripts/preview_test_schedule.py --check
+        language: script
+        pass_filenames: false
+        files: ^(tests/integration/test_lists/test-db/.*\.yml|jenkins/L0_Test\.groovy|scripts/preview_test_schedule\.py)$
     -   id: check-binding-stubs
         name: Verify collection binding stubs cover compiled extensions
         entry: python scripts/check_binding_stubs.py
