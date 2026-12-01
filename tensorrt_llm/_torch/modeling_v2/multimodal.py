@@ -207,10 +207,6 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
         return self.llm.model.embed_tokens
 
     @property
-    def embedding_dtype(self) -> torch.dtype:
-        return self.text_embedding_layer.weight.dtype
-
-    @property
     def dtype(self) -> torch.dtype:
         """The activation dtype. Set, not read off the first parameter, which may be a
         quantized one."""
