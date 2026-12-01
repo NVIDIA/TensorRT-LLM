@@ -250,7 +250,7 @@ class Distributed(ABC):
         return [int(v) for v in values[1:]], received
 
     @abstractmethod
-    def allgather(self, obj, root=0):
+    def allgather(self, obj, root=0, *, prefer_cpu: bool = False):
         pass
 
     @abstractmethod
@@ -282,7 +282,11 @@ class Distributed(ABC):
         return obj
 
     @abstractmethod
-    def tp_allgather(self, obj, *, small_payload: bool = False):
+    def tp_allgather(self,
+                     obj,
+                     *,
+                     small_payload: bool = False,
+                     prefer_cpu: bool = False):
         pass
 
     def allgather_ints(self, values: List[int]) -> List[List[int]]:
@@ -304,24 +308,34 @@ class Distributed(ABC):
         return result
 
     @abstractmethod
-    def cp_allgather(self, obj, *, small_payload: bool = False):
+    def cp_allgather(self,
+                     obj,
+                     *,
+                     small_payload: bool = False,
+                     prefer_cpu: bool = False):
         pass
 
-    def tp_cp_allgather(self, obj, *, small_payload: bool = False):
+    def tp_cp_allgather(self,
+                        obj,
+                        *,
+                        small_payload: bool = False,
+                        prefer_cpu: bool = False):
         """Allgather across both TP and CP dimensions.
 
         First gathers within CP group, then across TP groups, returning
         a flattened list with tp_size * cp_size entries.
         """
-        # Gather across CP dimension.
+        # Gather across CP dimension. Forward prefer_cpu only when requested so
+        # custom Distributed subclasses with the prior signature remain compatible.
+        extra = {"prefer_cpu": True} if prefer_cpu else {}
         if self.cp_size > 1:
-            obj = self.cp_allgather(obj, small_payload=small_payload)
+            obj = self.cp_allgather(obj, small_payload=small_payload, **extra)
         else:
             obj = [obj]  # Wrap to match cp_allgather output format.
 
         # Gather across TP dimension.
         if self.tp_size > 1:
-            obj = self.tp_allgather(obj, small_payload=small_payload)
+            obj = self.tp_allgather(obj, small_payload=small_payload, **extra)
         else:
             obj = [obj]  # Wrap to match tp_allgather output format.
 
@@ -827,7 +841,7 @@ class MPIDist(Distributed):
         comm = mpi_comm()
         return safe_broadcast(comm, obj, root=root, chunk_size=chunk_size)
 
-    def allgather(self, obj):
+    def allgather(self, obj, *, prefer_cpu: bool = False):
         return mpi_allgather(obj)
 
     @property
@@ -891,7 +905,8 @@ class MPIDist(Distributed):
                      obj,
                      chunk_size: int = 4 * 1024 * 1024,
                      *,
-                     small_payload: bool = False):
+                     small_payload: bool = False,
+                     prefer_cpu: bool = False):
         comm = self.cp_comm
         if small_payload:
             # mpi4py's native object allgather is cheaper for tiny payloads;
@@ -911,7 +926,8 @@ class MPIDist(Distributed):
                      obj,
                      chunk_size: int = 4 * 1024 * 1024,
                      *,
-                     small_payload: bool = False):
+                     small_payload: bool = False,
+                     prefer_cpu: bool = False):
         comm = self.tp_comm
         if small_payload:
             return comm.allgather(obj)
@@ -929,7 +945,11 @@ class MPIDist(Distributed):
         comm = self.tp_comm
         return safe_broadcast(comm, obj, root=root, chunk_size=chunk_size)
 
-    def pp_allgather(self, obj, chunk_size: int = 4 * 1024 * 1024):
+    def pp_allgather(self,
+                     obj,
+                     chunk_size: int = 4 * 1024 * 1024,
+                     *,
+                     prefer_cpu: bool = False):
         comm = self.pp_comm
         return safe_allgather(comm, obj, chunk_size=chunk_size)
 
@@ -1288,8 +1308,18 @@ class TorchDist(Distributed):
             self._cuda_obj_staging[pg] = staging
         return staging
 
+    # Persistent per-group CUDA byte staging capacity for small object
+    # collectives, pre-allocated at startup in _init_cuda_object_groups
+    # (reserving (group_size + 1) * 64 KiB per distinct warmed group on each
+    # participating rank, before KV sizing) so small gathers and error-only
+    # ADP flushes (<= 64 KiB per rank) avoid fresh CUDA wire allocations.
+    # Larger payloads keep the single-collective dynamic path so ordinary
+    # large gathers are not split into multiple collectives.
+    _CUDA_OBJ_STATIC_PAYLOAD_BYTES = 64 * 1024
+
     @staticmethod
     def _new_cuda_obj_staging(pg) -> dict:
+        cap = TorchDist._CUDA_OBJ_STATIC_PAYLOAD_BYTES
         return {
             "size_in":
             torch.empty(1, dtype=torch.int64, device="cuda"),
@@ -1297,6 +1327,10 @@ class TorchDist(Distributed):
             torch.empty(pg.size(), dtype=torch.int64, device="cuda"),
             "pinned_size":
             torch.empty(1, dtype=torch.int64, pin_memory=prefer_pinned()),
+            "payload_send":
+            torch.empty(cap, dtype=torch.uint8, device="cuda"),
+            "payload_recv":
+            torch.empty(pg.size() * cap, dtype=torch.uint8, device="cuda"),
             "pinned": {},
             # Broadcast staging (root side). Separate from the allgather
             # buffers above: the root's copies out of these are
@@ -1359,15 +1393,21 @@ class TorchDist(Distributed):
                 # Every rank sent the sentinel.  Decided by the gathered
                 # sizes, so the skipped payload round is rank-consistent.
                 return [[] for _ in range(group_size)] if decode else None
-            send = torch.empty(max_size, dtype=torch.uint8, device="cuda")
+            cap = staging["payload_send"].numel()
+            if max_size <= cap:
+                send = staging["payload_send"][:max_size]
+                recv = staging["payload_recv"][:group_size * max_size]
+            else:
+                send = torch.empty(max_size, dtype=torch.uint8, device="cuda")
+                recv = torch.empty(group_size * max_size,
+                                   dtype=torch.uint8,
+                                   device="cuda")
             if local_size:
                 send[:local_size].copy_(local)
-            recv = torch.empty(group_size * max_size,
-                               dtype=torch.uint8,
-                               device="cuda")
             dist.all_gather_into_tensor(recv, send, group=pg)
             if not decode:
-                # Buffers are freed stream-ordered; no host sync needed.
+                # Persistent buffers are reused on the single _cuda_obj_stream
+                # under _cuda_obj_lock; dynamic buffers are freed stream-ordered.
                 return None
             flat = recv.cpu()
         return [
@@ -1576,8 +1616,8 @@ class TorchDist(Distributed):
         return super().broadcast_or_none_with_header(obj, header, root=root)
 
     @log_op
-    def allgather(self, obj):
-        vote_pg = self._cuda_obj_pg("world")
+    def allgather(self, obj, *, prefer_cpu: bool = False):
+        vote_pg = None if prefer_cpu else self._cuda_obj_pg("world")
         if isinstance(obj, torch.Tensor):
             output_list = [
                 torch.empty_like(obj) for _ in range(self.world_size)
@@ -1722,8 +1762,12 @@ class TorchDist(Distributed):
         return obj
 
     @log_op
-    def tp_allgather(self, obj, *, small_payload: bool = False):
-        vote_pg = self._cuda_obj_pg("tp")
+    def tp_allgather(self,
+                     obj,
+                     *,
+                     small_payload: bool = False,
+                     prefer_cpu: bool = False):
+        vote_pg = None if prefer_cpu else self._cuda_obj_pg("tp")
         if isinstance(obj, torch.Tensor):
             if not obj.is_cuda and vote_pg is not None:
                 return self._cuda_allgather_cpu_tensor(obj, vote_pg)
@@ -1842,7 +1886,12 @@ class TorchDist(Distributed):
             return ret[0]
 
     @log_op
-    def cp_allgather(self, obj, *, small_payload: bool = False):
+    def cp_allgather(self,
+                     obj,
+                     *,
+                     small_payload: bool = False,
+                     prefer_cpu: bool = False):
+        vote_pg = None if prefer_cpu else self._cuda_obj_pg("cp")
         if isinstance(obj, torch.Tensor):
             output_list = [
                 torch.empty_like(obj)
@@ -1850,7 +1899,7 @@ class TorchDist(Distributed):
             ]
             dist.all_gather(output_list, obj, group=self.mapping.cp_group_pg)
             return output_list
-        elif (vote_pg := self._cuda_obj_pg("cp")) is not None:
+        elif vote_pg is not None:
             return self._cuda_allgather_object(obj, vote_pg)
         else:
             output_list = [None] * self.mapping.cp_group_pg.size()
@@ -1860,7 +1909,8 @@ class TorchDist(Distributed):
             return output_list
 
     @log_op
-    def pp_allgather(self, obj):
+    def pp_allgather(self, obj, *, prefer_cpu: bool = False):
+        vote_pg = None if prefer_cpu else self._cuda_obj_pg("pp")
         if isinstance(obj, torch.Tensor):
             output_list = [
                 torch.empty_like(obj)
@@ -1868,7 +1918,7 @@ class TorchDist(Distributed):
             ]
             dist.all_gather(output_list, obj, group=self.mapping.pp_group_pg)
             return output_list
-        elif (vote_pg := self._cuda_obj_pg("pp")) is not None:
+        elif vote_pg is not None:
             return self._cuda_allgather_object(obj, vote_pg)
         else:
             output_list = [None] * self.mapping.pp_group_pg.size()

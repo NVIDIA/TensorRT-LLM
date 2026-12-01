@@ -7,6 +7,7 @@ import datetime
 import itertools
 import json
 import math
+import operator
 import os
 import sys
 import threading
@@ -93,6 +94,7 @@ from ..models.modeling_multimodal_mixin import (
 from ..models.modeling_utils import DecoderModelForCausalLM
 from ..modules.decoder_layer import DecoderLayer
 from ..modules.dwdp.dense.manager import DenseDwdpManager
+from ..modules.embedding import Embedding, LMHead
 from ..moe.expert_statistic import ExpertStatistic
 from ..moe.fused_moe.moe_warmup_placement import \
     on_executor_restart as moe_warmup_placement_restart
@@ -162,7 +164,9 @@ from .runtime_hooks import ExecutorEvents, RuntimeHooks, runtime_hooks_of
 from .sampler import (AsyncWorkerMixin, Sampler, SamplerEvent, SampleState,
                       SampleStateTensors)
 from .sampler.sampler_common import SampleType
-from .sampler.sampler_features import first_stop_reason
+from .sampler.sampler_features import (embedding_bias_overflow_threshold,
+                                       first_stop_reason,
+                                       validate_embedding_bias_max_abs)
 from .scheduler import (RequestScheduler, ScheduledRequests,
                         SerializableSchedulerOutput, WaitingQueue,
                         create_waiting_queue)
@@ -923,6 +927,8 @@ class PyExecutor:
             self._num_embeddings = None
         self._embedding_bias_vocab_size: int | None = (
             self._resolve_embedding_bias_vocab_size(model))
+        self._embedding_bias_logit_dtype: torch.dtype | None = (
+            self._resolve_embedding_bias_logit_dtype(model))
 
         hooks = runtime_hooks_of(model_engine.model)
         self._execution_stream_loop_armed = hooks.loop_on_execution_stream
@@ -6783,7 +6789,7 @@ class PyExecutor:
         # The same teardown an immediate recompute pause does. Pausing alone
         # would clear py_seq_slot while SeqSlotManager still owned the slot,
         # and the next schedule would trip its assertion.
-        self._free_request_resources(request)
+        self._free_request_resources(request, preserve_embedding_bias=True)
         self._pause_recompute_request(request)
         return True
 
@@ -7412,7 +7418,8 @@ class PyExecutor:
                     self._terminate_recompute_paused_requests(scheduled_batch)
                     self._pause_recompute_paused_requests(scheduled_batch)
                 else:
-                    self._terminate_requests(scheduled_batch.paused_requests)
+                    self._terminate_requests(scheduled_batch.paused_requests,
+                                             preserve_embedding_bias=True)
                     self._pause_requests(scheduled_batch.paused_requests)
 
                 finished_requests = []
@@ -8556,7 +8563,8 @@ class PyExecutor:
                 if self._is_kv_manager_v2:
                     self._terminate_recompute_paused_requests(scheduled_batch)
                 else:
-                    self._terminate_requests(scheduled_batch.paused_requests)
+                    self._terminate_requests(scheduled_batch.paused_requests,
+                                             preserve_embedding_bias=True)
 
                 gpu_forward_events_from_perf_pool = False
                 # Per-iteration scope labels for torch.profiler. The
@@ -9055,15 +9063,19 @@ class PyExecutor:
                     f"max_new_tokens={request.max_new_tokens}, "
                     f"beam_width={request.py_beam_width}).")
 
+    _embedding_bias_vocab_size: int | None = None
+    _embedding_bias_logit_dtype: torch.dtype | None = None
+
     @staticmethod
     def _resolve_embedding_bias_vocab_size(model: object) -> int | None:
         if model is None:
             return None
-        for candidate in (
-                model,
-                getattr(model, "llm", None),
-                getattr(model, "language_model", None),
-        ):
+        candidates: list[object] = [model, getattr(model, "llm", None)]
+        try:
+            candidates.append(getattr(model, "language_model", None))
+        except NotImplementedError:
+            pass
+        for candidate in candidates:
             if candidate is None:
                 continue
             lm_head = getattr(candidate, "lm_head", None)
@@ -9071,36 +9083,102 @@ class PyExecutor:
             if isinstance(num_embeddings, int) and num_embeddings > 0:
                 return num_embeddings
         if isinstance(model, torch.nn.Module):
-            from ..modules.embedding import Embedding, LMHead
-
             for module in model.modules():
                 if isinstance(module,
                               LMHead) and not isinstance(module, Embedding):
                     num_embeddings = getattr(module, "num_embeddings", None)
                     if isinstance(num_embeddings, int) and num_embeddings > 0:
                         return num_embeddings
-        for attr in ("vocab_size", "vocab_size_padded"):
-            vocab_size = getattr(model, attr, None)
-            if isinstance(vocab_size, int) and vocab_size > 0:
-                return vocab_size
+        vocab_size = getattr(model, "vocab_size", None)
+        if isinstance(vocab_size, int) and vocab_size > 0:
+            return vocab_size
         return None
+
+    @staticmethod
+    def _resolve_embedding_bias_logit_dtype(
+            model: object) -> torch.dtype | None:
+        if model is None:
+            return None
+        candidates: list[object] = [model, getattr(model, "llm", None)]
+        try:
+            candidates.append(getattr(model, "language_model", None))
+        except NotImplementedError:
+            pass
+        for candidate in candidates:
+            if candidate is None:
+                continue
+            lm_head = getattr(candidate, "lm_head", None)
+            if lm_head is None:
+                continue
+            # Models with a logits processor (standard LogitsProcessor or custom
+            # processors such as DeepseekV4LogitsProcessor) may widen BF16 heads
+            # to FP32 at runtime; wait for runtime observation instead of guessing
+            # lm_head.weight.dtype.
+            if getattr(candidate, "logits_processor", None) is not None:
+                return None
+            output_dtype = getattr(lm_head, "output_dtype", None)
+            if isinstance(output_dtype,
+                          torch.dtype) and output_dtype.is_floating_point:
+                return output_dtype
+            weight = getattr(lm_head, "weight", None)
+            if isinstance(weight,
+                          torch.Tensor) and weight.dtype.is_floating_point:
+                return weight.dtype
+        return None
+
+    def _effective_embedding_bias_vocab_size(self) -> int | None:
+        observed = getattr(self.sampler, "_observed_vocab_size", None)
+        if isinstance(observed, int) and observed > 0:
+            return observed
+        if self._embedding_bias_vocab_size is not None:
+            return self._embedding_bias_vocab_size
+        return self._num_embeddings
+
+    def _effective_embedding_bias_logit_dtype(self) -> torch.dtype:
+        observed = getattr(self.sampler, "_observed_logit_dtype", None)
+        if isinstance(observed, torch.dtype) and observed.is_floating_point:
+            return observed
+        if self._embedding_bias_logit_dtype is not None:
+            return self._embedding_bias_logit_dtype
+        return torch.float32
 
     def _validate_embedding_bias(self, request: LlmRequest) -> None:
         embedding_bias = request.py_embedding_bias
         if embedding_bias is None:
             return
 
-        vocab_size = getattr(self, "_embedding_bias_vocab_size",
-                             self._num_embeddings)
+        vocab_size = self._effective_embedding_bias_vocab_size()
+        logit_dtype = self._effective_embedding_bias_logit_dtype()
+        overflow_threshold = embedding_bias_overflow_threshold(logit_dtype)
+        max_abs_val = 0.0
+        normalized: list[tuple[int, float]] = []
         for idx, val in embedding_bias:
-            if idx < 0 or (vocab_size is not None and idx >= vocab_size):
+            if isinstance(idx, bool):
+                raise ValueError(
+                    "Embedding bias token indices must be integers, not bool")
+            try:
+                norm_idx = operator.index(idx)
+            except TypeError as e:
+                raise ValueError(
+                    f"Embedding bias token indices must be integers, got {idx!r}"
+                ) from e
+            if norm_idx < 0 or (vocab_size is not None
+                                and norm_idx >= vocab_size):
                 if vocab_size is not None:
                     raise ValueError(
                         f"Embedding bias index must be in [0, {vocab_size - 1}]"
                     )
                 raise ValueError("Embedding bias index must be non-negative")
-            if not math.isfinite(val):
+            norm_val = float(val)
+            abs_val = abs(norm_val)
+            if not math.isfinite(norm_val) or abs_val >= overflow_threshold:
                 raise ValueError("Embedding bias values must be finite")
+            if abs_val > max_abs_val:
+                max_abs_val = abs_val
+            normalized.append((norm_idx, norm_val))
+        validate_embedding_bias_max_abs(max_abs_val,
+                                        overflow_threshold=overflow_threshold)
+        request.py_embedding_bias = tuple(normalized)
 
     def _validate_encoder_output_len(self, request: LlmRequest) -> None:
         """Reject an encoder input that no iteration can serve.
@@ -10488,8 +10566,7 @@ class PyExecutor:
             _should_exclude_last_generation_logits(),
             is_disagg=self.kv_cache_transceiver is not None,
             track_unique_tokens=self.track_unique_tokens,
-            vocab_size=getattr(self, "_embedding_bias_vocab_size",
-                               self._num_embeddings),
+            vocab_size=self._num_embeddings,
         )
         activity = getattr(self, "_conversation_activity", None)
         if activity is not None and admitted_requests:
@@ -10637,6 +10714,86 @@ class PyExecutor:
     def _should_exclude_last_generation_logits(self) -> bool:
         return self.should_exclude_last_generation_logits
 
+    def _validate_and_stage_new_requests(
+            self, new_requests_cur_rank: List[LlmRequest]) -> List[LlmRequest]:
+        """Validate and pre-stage a batch containing biased requests with rank agreement.
+
+        Entered based on the rank-invariant fetched batch *before* any local validation
+        runs, so rank-local failures (such as per-stage KV budgets, observed width, or
+        CUDA OOM during bias staging) never cause ranks to disagree on entering the vote.
+        Non-last PP ranks skip GPU bias staging; failure exchange uses host-side
+        collectives (``prefer_cpu=True``) so a GPU-OOM worker can still report failures.
+        """
+        is_sampling_rank = (not getattr(self.dist, "has_pp", False)
+                            or self.dist.is_last_pp_rank)
+        vocab_size = self._effective_embedding_bias_vocab_size()
+
+        local_failures: dict[int, str] = {}
+        staged_requests: list[LlmRequest] = []
+        for request in new_requests_cur_rank:
+            try:
+                self._validate_request(request)
+                if self._mm_encoder_item_scheduling_enabled:
+                    initialize_multimodal_encoder_request(
+                        request,
+                        max_num_tokens=self.model_engine.encoder_max_num_tokens,
+                        max_output_bytes=self.model_engine.
+                        mm_encoder_output_budget_bytes,
+                        bytes_per_encoder_embedding=(
+                            self.model_engine.bytes_per_mm_encoder_embedding),
+                        context_chunk_unit_size=getattr(
+                            self.scheduler, "context_chunk_unit_size", None))
+                if is_sampling_rank and getattr(request, "py_embedding_bias",
+                                                None):
+                    self.sampler.prepare_embedding_bias(request,
+                                                        vocab_size=vocab_size)
+                    staged_requests.append(request)
+            except Exception as e:
+                local_failures[request.py_request_id] = str(e)
+
+        if self.dist.world_size > 1:
+            if self.enable_attention_dp:
+                gathered = (self.dist.cp_allgather(local_failures,
+                                                   prefer_cpu=True)
+                            if self.dist.cp_size > 1 else [local_failures])
+                merged_cp: dict[int, str] = {}
+                for item in gathered:
+                    if item:
+                        merged_cp.update(item)
+                gathered = (self.dist.pp_allgather(merged_cp, prefer_cpu=True)
+                            if self.dist.pp_size > 1 else [merged_cp])
+            elif self.dist.pp_size > 1:
+                gathered = self.dist.allgather(local_failures, prefer_cpu=True)
+            elif self.dist.cp_size > 1:
+                gathered = self.dist.tp_cp_allgather(local_failures,
+                                                     prefer_cpu=True)
+            else:
+                gathered = self.dist.tp_allgather(local_failures,
+                                                  prefer_cpu=True)
+            merged_failures: dict[int, str] = {}
+            for item in gathered:
+                if item:
+                    merged_failures.update(item)
+        else:
+            merged_failures = local_failures
+
+        if not merged_failures:
+            return new_requests_cur_rank
+
+        # Roll back any locally staged payloads for requests rejected by any peer rank.
+        for req in staged_requests:
+            if req.py_request_id in merged_failures:
+                self.sampler.release_request(req)
+
+        accepted: list[LlmRequest] = []
+        for req in new_requests_cur_rank:
+            err = merged_failures.get(req.py_request_id)
+            if err is not None:
+                self._handle_errors(err, requests=[req], charge_budget=False)
+            else:
+                accepted.append(req)
+        return accepted
+
     def _fetch_and_activate_new_requests(self) -> List[LlmRequest]:
 
         def _respond_if_invalid(request: LlmRequest) -> bool:
@@ -10667,10 +10824,17 @@ class PyExecutor:
         new_requests_cur_rank = self._fetch_new_requests(
             self.waiting_queue, self.active_requests)
 
-        validated_requests = [
-            request for request in new_requests_cur_rank
-            if not _respond_if_invalid(request)
-        ]
+        if any(
+                getattr(req, "_has_input_embedding_bias", False)
+                or getattr(req, "py_embedding_bias", None) is not None
+                for req in new_requests_cur_rank):
+            validated_requests = PyExecutor._validate_and_stage_new_requests(
+                self, new_requests_cur_rank)
+        else:
+            validated_requests = [
+                request for request in new_requests_cur_rank
+                if not _respond_if_invalid(request)
+            ]
 
         self.active_requests.extend(validated_requests)
         if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
@@ -12954,6 +13118,25 @@ class PyExecutor:
         try:
             self.sampler.update_requests(sample_state, resource_manager)
             self._accumulate_spec_dec_stats(sample_state)
+            invalid_biases = getattr(getattr(sample_state, "host", None),
+                                     "invalid_embedding_bias_requests", None)
+            if invalid_biases:
+                sampled_requests = getattr(sample_state, "requests", None)
+                if sampled_requests is None:
+                    sched = getattr(sample_state, "scheduled_requests", None)
+                    sampled_requests = (sched.all_requests()
+                                        if sched is not None else ())
+                sampled_by_id = {
+                    req.py_request_id: req
+                    for req in sampled_requests
+                }
+                active_ids = {id(req) for req in self.active_requests}
+                for req_id, err_msg in invalid_biases:
+                    bad_req = sampled_by_id.get(req_id)
+                    if bad_req is not None and id(bad_req) in active_ids:
+                        self._handle_errors(err_msg,
+                                            requests=[bad_req],
+                                            charge_budget=False)
         except Exception as e:
             traceback.print_exc()
             error_msg = str(e)
@@ -13294,7 +13477,10 @@ class PyExecutor:
                                                     None),
                                       background=True)
 
-    def _terminate_request(self, request: LlmRequest) -> None:
+    def _terminate_request(self,
+                           request: LlmRequest,
+                           *,
+                           preserve_embedding_bias: bool = False) -> None:
         if self.disagg.defer_gen_termination(request) is True:
             return
         connector = getattr(self, "kv_connector_manager", None)
@@ -13320,9 +13506,13 @@ class PyExecutor:
                 and not request.is_dummy_request):
             self._disagg_pp_termination_handler.terminate(request)
         else:
-            self._do_terminate_request(request)
+            self._do_terminate_request(
+                request, preserve_embedding_bias=preserve_embedding_bias)
 
-    def _free_request_resources(self, request: LlmRequest) -> None:
+    def _free_request_resources(self,
+                                request: LlmRequest,
+                                *,
+                                preserve_embedding_bias: bool = False) -> None:
         """Release execution resources without removing response routing."""
         connector = getattr(self, "kv_connector_manager", None)
         if (self.enable_attention_dp and connector is not None
@@ -13330,6 +13520,8 @@ class PyExecutor:
             self._kv_connector_fail(
                 f"Attempted to release request {request.request_id} with pending DMA"
             )
+        if preserve_embedding_bias:
+            self.sampler.pause_embedding_bias(request)
         self.sampler.release_request(request)
         self.resource_manager.free_resources(request)
         if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
@@ -13353,8 +13545,12 @@ class PyExecutor:
             if release is not None:
                 release(request.py_request_id)
 
-    def _do_terminate_request(self, request: LlmRequest) -> None:
-        self._free_request_resources(request)
+    def _do_terminate_request(self,
+                              request: LlmRequest,
+                              *,
+                              preserve_embedding_bias: bool = False) -> None:
+        self._free_request_resources(
+            request, preserve_embedding_bias=preserve_embedding_bias)
         # Cancellation and request-scoped failures can terminate before the
         # normal post-prefill release point, including with a partial buffer.
         self._release_multimodal_resources(request)
@@ -13375,7 +13571,7 @@ class PyExecutor:
                                 for active_request in self.active_requests)
                             and not request.is_finished)
         if should_recompute:
-            self._free_request_resources(request)
+            self._free_request_resources(request, preserve_embedding_bias=True)
             self._pause_recompute_request(request)
         else:
             # Cancellation or failure made this request terminal while its
@@ -14280,12 +14476,15 @@ class PyExecutor:
             read_error=lambda: self._event_loop_error,
             mark_error_delivered=self._event_loop_error_delivered.set)
 
-    def _terminate_requests(
-            self, requests_to_terminate: Iterable[LlmRequest]) -> None:
+    def _terminate_requests(self,
+                            requests_to_terminate: Iterable[LlmRequest],
+                            *,
+                            preserve_embedding_bias: bool = False) -> None:
         # todo: support work with self.inflight_req_ids.
         #       Currently, self.inflight_req_ids is not updated.
         for req in requests_to_terminate:
-            self._terminate_request(req)
+            self._terminate_request(
+                req, preserve_embedding_bias=preserve_embedding_bias)
 
     def _pause_requests(self, requests_to_pause: Iterable[LlmRequest]) -> None:
         for req in requests_to_pause:
@@ -14307,7 +14506,7 @@ class PyExecutor:
                 self.inflight_req_ids.insert(request_id)
                 self._disagg_pp_termination_handler.terminate(req)
             else:
-                self._free_request_resources(req)
+                self._free_request_resources(req, preserve_embedding_bias=True)
 
     def _pause_recompute_paused_requests(
             self, scheduled_batch: ScheduledRequests) -> None:
@@ -14610,7 +14809,7 @@ class PyExecutor:
         # the request's response routing (its Ray result wait queue) and release
         # its multimodal inputs, neither of which a continuing request can lose.
         for request in requests_to_recompute:
-            self._free_request_resources(request)
+            self._free_request_resources(request, preserve_embedding_bias=True)
             self._pause_recompute_request(request)
 
         # free_resources() may register old-weight blocks for reuse. Clear the

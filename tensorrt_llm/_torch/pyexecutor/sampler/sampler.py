@@ -235,6 +235,17 @@ class Sampler(ABC, Generic[GenericSampleState]):
     def release_request(self, request: LlmRequest) -> None:
         """Release sampler-owned state before the request's slot is returned."""
 
+    def pause_embedding_bias(self, request: LlmRequest) -> None:
+        """Retain admitted embedding-bias ownership across a pause/recompute release."""
+
+    def prepare_embedding_bias(
+        self,
+        request: LlmRequest,
+        *,
+        vocab_size: int | None = None,
+    ) -> None:
+        """Pre-stage a biased request's sampler resources before batched sampling."""
+
     def get_cache_indirection(self) -> torch.Tensor | None:
         return None
 
@@ -331,6 +342,9 @@ class SampleStateTensorsHostTorch(SampleStateTensors):
     than on `SampleStateTorch`: under pipeline parallelism only this object crosses
     the ring hand-off, and a receiving rank would otherwise pair the compact buffer
     with an outer flag left at its default."""
+    invalid_embedding_bias_requests: list[tuple[int, str]] | None = None
+    """Per-request cold-admission bias rejections discovered on the sampling stage;
+    stored here so pipeline-parallel hand-off delivers them to every stage."""
 
     def finish_reasons_list(self) -> FinishReasonsList:
         """`(num_seq_slots, num_steps)`"""
@@ -360,6 +374,10 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
 
     # Text-watermark state; set by __init__ when the engine configures a watermark.
     _watermark: WatermarkHandler | None = None
+    _embedding_bias_cache: EmbeddingBiasCache | None = None
+    _observed_logit_dtype: torch.dtype | None = None
+    _observed_vocab_size: int | None = None
+    _last_invalid_embedding_bias_requests: list[tuple[int, str]] | None = None
 
     @override
     def get_cache_indirection(self) -> torch.Tensor | None:
@@ -1276,12 +1294,53 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             # path (see beam_search_sampling_batch_cba); the mode only selects
             # the done verdict computed there.
 
+    def _max_embedding_bias_rows(self) -> int:
+        return self.max_num_sequences * self.max_beam_width * self.max_tokens
+
+    @override
+    def prepare_embedding_bias(
+        self,
+        request: LlmRequest,
+        *,
+        vocab_size: int | None = None,
+    ) -> None:
+        if not getattr(request, "py_embedding_bias", None) or not torch.cuda.is_available():
+            return
+        resolved_vocab = self._observed_vocab_size or vocab_size
+        # Only bind cache._logit_dtype to an actually observed runtime logits dtype
+        # (never an unobserved static guess such as lm_head.weight.dtype when a custom
+        # logits processor widens to float32); payload storage is always float32.
+        resolved_dtype = self._observed_logit_dtype
+        if self._embedding_bias_cache is None:
+            self._embedding_bias_cache = EmbeddingBiasCache(
+                logit_dtype=resolved_dtype,
+                vocab_size=resolved_vocab,
+                max_seq_slots=self.max_num_sequences,
+                max_meta_rows=self._max_embedding_bias_rows(),
+                device=torch.device("cuda"),
+            )
+        else:
+            if self._embedding_bias_cache._vocab_size is None and resolved_vocab is not None:
+                self._embedding_bias_cache._vocab_size = resolved_vocab
+            if self._embedding_bias_cache._logit_dtype is None and resolved_dtype is not None:
+                self._embedding_bias_cache._logit_dtype = resolved_dtype
+        self._embedding_bias_cache.prepare_request(request)
+
+    @override
+    def pause_embedding_bias(self, request: LlmRequest) -> None:
+        if self._embedding_bias_cache is not None:
+            self._embedding_bias_cache.pause_request(
+                request.py_request_id,
+                seq_slot=request.py_seq_slot,
+            )
+
     @override
     def release_request(self, request: LlmRequest) -> None:
         self._finish_reasons_handler.release_request(request)
-        if self._embedding_bias_cache is not None and request.py_seq_slot is not None:
-            self._embedding_bias_cache.release_slot(
-                request.py_seq_slot, request_id=request.py_request_id
+        if self._embedding_bias_cache is not None:
+            self._embedding_bias_cache.release_request(
+                request.py_request_id,
+                seq_slot=request.py_seq_slot,
             )
         # The staged batch is reused only by the same requests on a later step, which a released
         # request never joins again; dropping it keeps it from holding the request (and the
@@ -1781,6 +1840,8 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             )
 
         sampler_event = self._record_sampler_event(side_stream_event=side_stream_event)
+        invalid_bias_reqs = self._last_invalid_embedding_bias_requests
+        self._last_invalid_embedding_bias_requests = None
         return SampleStateTorch(
             requests=requests,
             device=SampleStateTensors(new_tokens=new_tokens),
@@ -1790,6 +1851,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                 first_finish_reasons=first_finish_reasons_host,
                 logprobs_state=logprobs_state,
                 single_step_greedy=single_step_greedy,
+                invalid_embedding_bias_requests=invalid_bias_reqs,
             ),
             sampler_event=sampler_event,
             beam_history_builders=beam_history_builders,
@@ -2654,6 +2716,13 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         seq_slots_cuda = seq_slots_host.to(device="cuda", dtype=torch.int64, non_blocking=True)
         seq_lens_cuda = seq_lens_host.to(device="cuda", non_blocking=True)
 
+        # Record observed runtime logits shape/dtype (zero GPU allocation) so cold
+        # admission validates against the effective logits representation even before
+        # any biased request arrives.
+        self._observed_logit_dtype = logits_cuda.dtype
+        self._observed_vocab_size = logits_cuda.size(-1)
+        self._last_invalid_embedding_bias_requests = None
+
         # Handle embedding bias
         if any(req.py_embedding_bias for req in sampling_requests):
             if self._embedding_bias_cache is None:
@@ -2661,13 +2730,18 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                     logit_dtype=logits_cuda.dtype,
                     vocab_size=logits_cuda.size(-1),
                     max_seq_slots=self.max_num_sequences,
+                    max_meta_rows=self._max_embedding_bias_rows(),
                     device=logits_cuda.device,
                 )
+            invalid_bias_reqs: list[tuple[int, str]] = []
             self._embedding_bias_cache.apply_bias(
                 logits_cuda,
                 sampling_requests,
-                sampling_requests_metadata.req_num_steps,
+                sampling_requests_metadata.req_num_generated_tokens,
+                invalid_requests=invalid_bias_reqs,
             )
+            if invalid_bias_reqs:
+                self._last_invalid_embedding_bias_requests = invalid_bias_reqs
 
         # Apply repetition/presence/frequency penalties in place, before the greedy fast
         # path, so both greedy and grouped-sampling logits are penalized. With beam search

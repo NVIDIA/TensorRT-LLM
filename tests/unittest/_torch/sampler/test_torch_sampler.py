@@ -3432,7 +3432,9 @@ def test_embedding_bias_unbiased_sampler_step_skips_cache_allocation(
     state.sampler_event.synchronize()
     alloc_after = torch.cuda.memory_allocated()
 
-    # A dense (max_num_sequences, vocab_size) fp32 table would hold 128 MiB.
+    # A dense (max_num_sequences, vocab_size) fp32 table would hold 128 MiB, and an unbiased
+    # FULL context step must not even construct the EmbeddingBiasCache instance.
+    assert sampler._embedding_bias_cache is None
     assert alloc_after - alloc_before < 16 * 1024 * 1024
     assert state.host is not None
     assert int(state.host.new_tokens[0, 0, 0]) == 7
@@ -3489,6 +3491,13 @@ def test_embedding_bias_unbiased_sampler_step_skips_cache_allocation(
             raise RuntimeError("unexpected CUDA allocation during release")
         return real_empty(*args, **kwargs)
 
+    assert sampler._embedding_bias_cache is not None
+    cache = sampler._embedding_bias_cache
+    assert 1 in cache._slot_to_request and 2 in cache._slot_to_request
+    req_b_bias_id = cache._slot_to_request[2][1]
+    req_b_payload = cache._bias_payloads[req_b_bias_id]
+    req_b_ptrs = (req_b_payload.idx_ptr, req_b_payload.val_ptr)
+
     cleanup_executor = SimpleNamespace(
         kv_connector_manager=None,
         enable_attention_dp=False,
@@ -3499,10 +3508,19 @@ def test_embedding_bias_unbiased_sampler_step_skips_cache_allocation(
         model_engine=SimpleNamespace(release_request=Mock()),
         draft_model_engine=None,
     )
+    alloc_count_before_release = torch.cuda.memory_stats()["allocation.all.allocated"]
     with monkeypatch.context() as mp:
         mp.setattr(torch, "empty", _forbid_cuda_empty)
         PyExecutor._free_request_resources(cleanup_executor, req_a)
+    assert torch.cuda.memory_stats()["allocation.all.allocated"] == alloc_count_before_release
     cleanup_executor.resource_manager.free_resources.assert_called_once_with(req_a)
+    # Only req_a's slot is detached; req_b still points at its original cached payload.
+    assert 1 not in cache._slot_to_request
+    assert cache._slot_to_request[2] == (req_b.py_request_id, req_b_bias_id)
+    assert (
+        cache._bias_payloads[req_b_bias_id].idx_ptr,
+        cache._bias_payloads[req_b_bias_id].val_ptr,
+    ) == req_b_ptrs
 
     scheduled_survivor = ScheduledRequests()
     scheduled_survivor.generation_requests = [req_b]
@@ -3519,37 +3537,31 @@ def test_embedding_bias_unbiased_sampler_step_skips_cache_allocation(
     assert state_survivor.host is not None
     assert int(state_survivor.host.new_tokens[0, 2, 0]) == 33
 
-    with monkeypatch.context() as mp:
-        mp.setattr(torch, "empty", _forbid_cuda_empty)
-        PyExecutor._free_request_resources(cleanup_executor, req_b)
-    assert cleanup_executor.resource_manager.free_resources.call_count == 2
-
-    # A subsequent unbiased fast-greedy generation step (early return) stays sparse and accurate.
-    unbiased_gen_req = LlmRequest(
+    # Reusing slot 2 via setup_sampler_step against a live cache detaches req_b's slot binding.
+    reused_slot_req = LlmRequest(
         request_id=3,
         max_new_tokens=4,
         input_tokens=[12],
         sampling_config=SamplingConfig(SamplingParams()._get_sampling_config()),
-        seq_slot=1,
+        seq_slot=2,
         is_streaming=False,
     )
-    scheduled_gen = ScheduledRequests()
-    scheduled_gen.generation_requests = [unbiased_gen_req]
-    logits_gen = torch.zeros((1, vocab_size), dtype=torch.float32, device="cuda")
-    logits_gen[0, 7] = 5.0
-    state_gen = sampler.sample_async(
-        scheduled_gen,
-        model_outputs={"logits": logits_gen},
-        num_context_logits_prefix_sum=[0],
+    scheduled_reuse = ScheduledRequests()
+    scheduled_reuse.context_requests_last_chunk = [reused_slot_req]
+    sampler.setup_sampler_step(scheduled_reuse)
+    assert 2 not in cache._slot_to_request
+    logits_reuse = torch.zeros((1, vocab_size), dtype=torch.float32, device="cuda")
+    logits_reuse[0, 7] = 5.0
+    state_reuse = sampler.sample_async(
+        scheduled_reuse,
+        model_outputs={"logits": logits_reuse},
+        num_context_logits_prefix_sum=[0, 1],
         resource_manager=None,
     )
-    assert state_gen.sampler_event is not None
-    state_gen.sampler_event.synchronize()
-    assert state_gen.host is not None
-    assert state_gen.host.new_tokens.ndim == 1
-    assert int(state_gen.host.new_tokens[0]) == 7
-    assert state_gen.device is not None
-    assert int(state_gen.device.new_tokens[0, 1, 0]) == 7
+    assert state_reuse.sampler_event is not None
+    state_reuse.sampler_event.synchronize()
+    assert state_reuse.host is not None
+    assert int(state_reuse.host.new_tokens[0, 2, 0]) == 7
     assert torch.cuda.memory_allocated() - alloc_before < 16 * 1024 * 1024
 
 
@@ -3562,8 +3574,6 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
 
     vocab_size = 4096
     max_seq_slots = 2048
-    elem_bytes = torch.empty((), dtype=dtype).element_size()
-    entry_bytes = 4 + elem_bytes  # int32 index + logit_dtype value
 
     def _mock_request(seq_slot: int, bias: EmbeddingBias | None, request_id: int) -> LlmRequest:
         return SimpleNamespace(
@@ -3696,32 +3706,113 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
     torch.testing.assert_close(fresh_logits, fresh_expected)
     del fresh_cache, fresh_logits, fresh_expected
 
-    # 2b: failure on a miss against an already-populated cache leaves prior entries intact.
-    req_fault = _mock_request(seq_slot=10, bias=fault_bias, request_id=200)
-    with monkeypatch.context() as mp:
-        mp.setattr(torch, "empty", _make_failing_empty(fail_once=True))
-        with pytest.raises(RuntimeError, match="simulated allocation failure"):
-            _apply_and_check([req_fault], [1])
-    _apply_and_check([req_fault], [1])
+    # 2b: failure on the second of two misses against an already-populated cache leaves all
+    # prior cache metadata, live payload pointers, and logits untouched; retry then succeeds.
+    fault_bias_2: EmbeddingBias = ((23, -0.75), (105, 3.25))
+    req_fault_1 = _mock_request(seq_slot=10, bias=fault_bias, request_id=200)
+    req_fault_2 = _mock_request(seq_slot=11, bias=fault_bias_2, request_id=201)
+    two_miss_logits = torch.testing.make_tensor((2, vocab_size), dtype=dtype, device="cuda")
+    two_miss_orig = two_miss_logits.clone()
+    two_miss_expected = two_miss_logits.clone()
+    for row_i, req_i in enumerate((req_fault_1, req_fault_2)):
+        for idx, val in req_i.py_embedding_bias:
+            two_miss_expected[row_i, idx] += torch.tensor(val, dtype=dtype, device="cuda")
 
-    # Step 3: token bounds, finiteness, and row-height validation reject invalid inputs
-    # before dispatch without modifying logits.
-    for bad_bias in (
-        ((vocab_size, 1.0),),
-        ((-1, 1.0),),
-        ((5, float("nan")),),
-        ((5, float("inf")),),
-    ):
+    pre_bias_to_id = dict(cache._bias_to_id)
+    pre_total_entries = cache._total_entries
+    pre_slot_to_request = dict(cache._slot_to_request)
+    req_a_id = cache._slot_to_request[0][1]
+    req_c_id = cache._slot_to_request[2][1]
+    pre_live_ptrs = (
+        (
+            cache._bias_payloads[req_a_id].idx_ptr,
+            cache._bias_payloads[req_a_id].val_ptr,
+            cache._bias_payloads[req_a_id].length,
+        ),
+        (
+            cache._bias_payloads[req_c_id].idx_ptr,
+            cache._bias_payloads[req_c_id].val_ptr,
+            cache._bias_payloads[req_c_id].length,
+        ),
+    )
+
+    cuda_empty_calls = 0
+
+    def _fail_on_third_cuda_empty(*args, **kwargs):
+        nonlocal cuda_empty_calls
+        dev = kwargs.get("device")
+        if dev is not None and torch.device(dev).type == "cuda":
+            cuda_empty_calls += 1
+            # 1st & 2nd CUDA empty allocate req_fault_1's (idx, val); 3rd fails req_fault_2.
+            if cuda_empty_calls == 3:
+                raise RuntimeError("simulated allocation failure")
+        return real_empty(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "empty", _fail_on_third_cuda_empty)
+        with pytest.raises(RuntimeError, match="simulated allocation failure"):
+            cache.apply_bias(
+                two_miss_logits,
+                [req_fault_1, req_fault_2],
+                torch.tensor([1, 1], dtype=torch.int32),
+            )
+    assert cuda_empty_calls == 3
+    assert cache._bias_to_id == pre_bias_to_id
+    assert cache._total_entries == pre_total_entries
+    assert cache._slot_to_request == pre_slot_to_request
+    assert (
+        (
+            cache._bias_payloads[req_a_id].idx_ptr,
+            cache._bias_payloads[req_a_id].val_ptr,
+            cache._bias_payloads[req_a_id].length,
+        ),
+        (
+            cache._bias_payloads[req_c_id].idx_ptr,
+            cache._bias_payloads[req_c_id].val_ptr,
+            cache._bias_payloads[req_c_id].length,
+        ),
+    ) == pre_live_ptrs
+    torch.testing.assert_close(two_miss_logits, two_miss_orig)
+
+    cache.apply_bias(
+        two_miss_logits,
+        [req_fault_1, req_fault_2],
+        torch.tensor([1, 1], dtype=torch.int32),
+    )
+    torch.testing.assert_close(two_miss_logits, two_miss_expected)
+    del two_miss_logits, two_miss_orig, two_miss_expected
+
+    # Step 3: token bounds, type (including against an already-cached int key), target-dtype
+    # finiteness (including float32 max on bfloat16), and row-height validation reject invalid
+    # inputs before dispatch without modifying logits.
+    int_one_req = _mock_request(seq_slot=20, bias=((1, 1.0),), request_id=202)
+    _apply_and_check([int_one_req], [1])
+    bad_cases: list[tuple[EmbeddingBias, str]] = [
+        (((vocab_size, 1.0),), "Embedding bias index must be in"),
+        (((-1, 1.0),), "Embedding bias index must be in"),
+        (((5, float("nan")),), "Embedding bias values must be finite"),
+        (((5, float("inf")),), "Embedding bias values must be finite"),
+        (((5, 1e308),), "Embedding bias values must be finite"),
+        (((5.7, 1.0),), "Embedding bias token indices must be integers"),
+        (((True, 1.0),), "Embedding bias token indices must be integers"),
+        (((1.0, 1.0),), "Embedding bias token indices must be integers"),
+    ]
+    if dtype == torch.bfloat16:
+        bad_cases.append(
+            (((5, float(torch.finfo(torch.float32).max)),), "Embedding bias values must be finite")
+        )
+    for bad_bias, err_pat in bad_cases:
         logits = torch.testing.make_tensor((1, vocab_size), dtype=dtype, device="cuda")
         logits_orig = logits.clone()
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=err_pat):
             cache.apply_bias(
                 logits,
-                [_mock_request(seq_slot=21, bias=bad_bias, request_id=201)],
+                [_mock_request(seq_slot=21, bias=bad_bias, request_id=203)],
                 torch.tensor([1], dtype=torch.int32),
             )
         torch.testing.assert_close(logits, logits_orig)
         del logits, logits_orig
+    cache.release_slot(20, request_id=202)
 
     short_logits = torch.testing.make_tensor((2, vocab_size), dtype=dtype, device="cuda")
     short_logits_orig = short_logits.clone()
@@ -3735,8 +3826,11 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
     del short_logits, short_logits_orig
 
     # Step 4: turnover across 40 sequential 1000-entry biases (40,000 total entries) stays bounded
-    # tightly near budget_entries=2000; retaining all biases would require >= 40,000 * entry_bytes.
-    for slot in (0, 1, 2, 10):
+    # tightly near budget_entries=2000 plus the pre-allocated 2-slot metadata ring; payloads store
+    # (int32, float32) = 8 bytes/entry.
+    payload_entry_bytes = 4 + 4
+    meta_ring_bytes = EmbeddingBiasCache._META_RING_SLOTS * 5 * max_seq_slots * 8
+    for slot in (0, 1, 2, 10, 11):
         cache.release_slot(slot)
     for i in range(40):
         turn_bias: EmbeddingBias = tuple(((j * 3 + i) % vocab_size, 0.125) for j in range(1000))
@@ -3746,42 +3840,90 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
     gc.collect()
     torch.cuda.synchronize()
     retained_after_turnover = torch.cuda.memory_allocated() - alloc_before
-    # Allow small allocator block rounding above budget_entries * entry_bytes,
-    # still far below the 40,000 * entry_bytes needed if nothing were evicted.
-    assert retained_after_turnover <= budget_entries * entry_bytes + 16 * 1024
+    assert cache._total_entries <= budget_entries
+    # Allow small allocator block rounding above budget_entries * payload_entry_bytes + meta_ring,
+    # still far below retaining all 40,000 entries.
+    assert (
+        retained_after_turnover
+        <= budget_entries * payload_entry_bytes + meta_ring_bytes + 16 * 1024
+    )
 
-    # Step 5: oversized payload lifecycle — release_slot is allocation-free (cannot abort cleanup),
-    # immediately frees the oversized payload while keeping a surviving request intact, and
-    # drops retained memory to 0 when the last biased request finishes.
+    # Step 4b: real torch.OutOfMemoryError during upload drains inactive payloads and retries once.
+    assert len(cache._inactive_bias_ids) > 0
+    oom_req = _mock_request(seq_slot=35, bias=((77, 1.5), (88, -0.5)), request_id=450)
+    oom_logits = torch.testing.make_tensor((1, vocab_size), dtype=dtype, device="cuda")
+    oom_expected = oom_logits.clone()
+    oom_expected[0, 77] += torch.tensor(1.5, dtype=dtype, device="cuda")
+    oom_expected[0, 88] += torch.tensor(-0.5, dtype=dtype, device="cuda")
+    oom_fired = {"done": False}
+
+    def _oom_once_empty(*args, **kwargs):
+        dev = kwargs.get("device")
+        if not oom_fired["done"] and dev is not None and torch.device(dev).type == "cuda":
+            oom_fired["done"] = True
+            raise torch.OutOfMemoryError("simulated CUDA OOM")
+        return real_empty(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "empty", _oom_once_empty)
+        cache.apply_bias(oom_logits, [oom_req], torch.tensor([1], dtype=torch.int32))
+    assert oom_fired["done"]
+    assert len(cache._inactive_bias_ids) == 0
+    torch.testing.assert_close(oom_logits, oom_expected)
+    cache.release_slot(35, request_id=450)
+    del oom_logits, oom_expected
+
+    # Step 5: oversized payload lifecycle — release_slot is allocation-free (verified via both
+    # torch.empty guard and CUDA allocator allocation counter), immediately frees the oversized
+    # payload while keeping a surviving request intact, and drops retained memory to 0 when empty.
     req_big = _mock_request(seq_slot=40, bias=tuple((j, 0.25) for j in range(3500)), request_id=500)
     req_small = _mock_request(
         seq_slot=41, bias=tuple((j * 2, 0.5) for j in range(20)), request_id=501
     )
-    _apply_and_check([req_big, req_small], [1, 1])
+    # Also test a skewed batch (1 long 3500-entry bias + 16 short 4-entry biases) under the
+    # 1-D binary-search exact-tile kernel.
+    skewed_reqs = [req_big, req_small] + [
+        _mock_request(
+            seq_slot=42 + k,
+            bias=tuple(((k * 13 + j) % vocab_size, 0.125 * (j + 1)) for j in range(4)),
+            request_id=510 + k,
+        )
+        for k in range(16)
+    ]
+    _apply_and_check(skewed_reqs, [1] * len(skewed_reqs))
+    for r in skewed_reqs[2:]:
+        cache.release_slot(r.py_seq_slot, request_id=r.py_request_id)
     torch.cuda.synchronize()
-    assert torch.cuda.memory_allocated() - alloc_before >= 3520 * entry_bytes
+    assert torch.cuda.memory_allocated() - alloc_before >= 3520 * payload_entry_bytes
 
-    # Releasing req_big under forced CUDA allocation failure must succeed and immediately
-    # reclaim req_big's GPU memory without touching req_small.
+    # Releasing req_big must perform zero CUDA allocations and immediately reclaim req_big's
+    # GPU memory without touching req_small.
+    allocs_before_release = torch.cuda.memory_stats()["allocation.all.allocated"]
     with monkeypatch.context() as mp:
         mp.setattr(torch, "empty", _make_failing_empty(fail_once=False))
         cache.release_slot(40, request_id=500)
+    assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocs_before_release
     gc.collect()
     torch.cuda.synchronize()
-    assert torch.cuda.memory_allocated() - alloc_before <= 20 * entry_bytes + 4096
+    assert (
+        torch.cuda.memory_allocated() - alloc_before
+        <= 20 * payload_entry_bytes + meta_ring_bytes + 4096
+    )
     _apply_and_check([req_small], [1])
 
-    # Re-trigger oversized alone, then release under allocation fault: drops immediately to 0.
+    # Re-trigger oversized alone, then release: drops retained memory cleanly to 0 (including ring).
     cache.release_slot(41, request_id=501)
     req_big2 = _mock_request(
         seq_slot=40, bias=tuple((j, 0.25) for j in range(3500)), request_id=502
     )
     _apply_and_check([req_big2], [1])
     torch.cuda.synchronize()
-    assert torch.cuda.memory_allocated() - alloc_before >= 3500 * entry_bytes
+    assert torch.cuda.memory_allocated() - alloc_before >= 3500 * payload_entry_bytes
+    allocs_before_release2 = torch.cuda.memory_stats()["allocation.all.allocated"]
     with monkeypatch.context() as mp:
         mp.setattr(torch, "empty", _make_failing_empty(fail_once=False))
         cache.release_slot(40, request_id=502)
+    assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocs_before_release2
     gc.collect()
     torch.cuda.synchronize()
     assert torch.cuda.memory_allocated() - alloc_before == 0
@@ -3856,6 +3998,7 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
     # flag. Without record_stream(read_stream), alloc_stream recycles and overwrites the payload
     # blocks before read_stream ever runs apply_bias, corrupting stream_logits deterministically.
     import threading
+    import time
 
     from cuda.bindings import driver
 
@@ -3872,6 +4015,10 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
     )
     stream_bias: EmbeddingBias = tuple((j, 1.25) for j in range(2000))
     req_stream = _mock_request(seq_slot=0, bias=stream_bias, request_id=900)
+    # Keep a 1-entry anchor pinned on slot 7 so releasing req_stream (2000 > max_cached_entries=500)
+    # still immediately evicts req_stream's payload while keeping stream_cache._meta_ring alive
+    # across the replacement launch, exercising both payload record_stream and the ring reuse fence.
+    req_anchor = _mock_request(seq_slot=7, bias=((4095, 0.25),), request_id=899)
     stream_logits = torch.zeros((1, vocab_size), dtype=dtype, device="cuda")
     stream_expected = torch.zeros_like(stream_logits)
     for idx, val in stream_bias:
@@ -3879,21 +4026,40 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
 
     # 7a: pre-warm a 1 MiB small-pool segment and CUDA fill_ kernels on alloc_stream so Step 7c
     # never triggers cudaMalloc or lazy CUDA module loading (which synchronize the device) while
-    # read_stream is held on gate_flag == 0, then populate the payload on alloc_stream until idle.
+    # read_stream is held on gate_flag == 0, then populate the payloads on alloc_stream until idle.
     with torch.cuda.stream(alloc_stream):
         small_pool_warmup = torch.empty(262_144, dtype=torch.float32, device="cuda")
         torch.empty(1, dtype=torch.int32, device="cuda").fill_(0)
         torch.empty(1, dtype=dtype, device="cuda").fill_(-999.0)
         del small_pool_warmup
         stream_cache.apply_bias(
-            torch.zeros_like(stream_logits), [req_stream], torch.tensor([1], dtype=torch.int32)
+            torch.zeros((2, vocab_size), dtype=dtype, device="cuda"),
+            [req_stream, req_anchor],
+            torch.tensor([1, 1], dtype=torch.int32),
         )
     alloc_stream.synchronize()
+    ring_ptrs_before = [slot.buf.data_ptr() for slot in stream_cache._meta_ring]
+    assert len(ring_ptrs_before) == EmbeddingBiasCache._META_RING_SLOTS
 
-    # 7b: hold read_stream on a host-written flag (cuStreamWaitValue32), then enqueue apply_bias
-    # behind it. Always open the flag and drain both streams on every exit path.
+    # 7a2: run an initial read on read_stream so once-per-(payload, stream) recording registers
+    # read_stream on the first read, then verify a SECOND gated read on read_stream is still
+    # protected when alloc_stream releases, rebinds slot 0 on the same live ring, and poisons.
+    with torch.cuda.stream(read_stream):
+        stream_cache.apply_bias(
+            torch.zeros_like(stream_logits), [req_stream], torch.tensor([1], dtype=torch.int32)
+        )
+    read_stream.synchronize()
+
+    # 7b: inject cuStreamWaitValue32 right before the Triton kernel launch (AFTER meta_cuda.copy_
+    # completes on read_stream) so read_stream is held between copying its metadata into ring slot
+    # 0 and reading ring slot 0 in the kernel. That way disabling EITHER payload record_stream OR
+    # the ring's cross-stream reuse fence deterministically corrupts stream_logits.
+    from tensorrt_llm._torch.pyexecutor.sampler import sampler_features as sf_module
+
     gate_flag = torch.zeros(1, dtype=torch.int32, pin_memory=True)
     tripped_by_watchdog = False
+    orig_apply_sparse = sf_module.apply_sparse_embedding_bias
+    gate_armed = {"armed": True, "err": None}
 
     def _open_gate() -> None:
         gate_flag.numpy()[0] = 1
@@ -3903,35 +4069,56 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
         tripped_by_watchdog = True
         _open_gate()
 
-    (err,) = driver.cuStreamWaitValue32(
-        driver.CUstream(read_stream.cuda_stream),
-        driver.CUdeviceptr(gate_flag.data_ptr()),
-        1,
-        driver.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_GEQ,
-    )
-    if err == driver.CUresult.CUDA_ERROR_NOT_SUPPORTED:
-        pytest.skip("this device cannot hold a stream on a host flag")
-    assert err == driver.CUresult.CUDA_SUCCESS, err
+    def _gated_apply_sparse(*args, **kwargs):
+        if gate_armed["armed"]:
+            gate_armed["armed"] = False
+            (wait_err,) = driver.cuStreamWaitValue32(
+                driver.CUstream(read_stream.cuda_stream),
+                driver.CUdeviceptr(gate_flag.data_ptr()),
+                1,
+                driver.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_GEQ,
+            )
+            gate_armed["err"] = wait_err
+            if wait_err == driver.CUresult.CUDA_ERROR_NOT_SUPPORTED:
+                return
+            assert wait_err == driver.CUresult.CUDA_SUCCESS, wait_err
+        return orig_apply_sparse(*args, **kwargs)
 
     watchdog = threading.Timer(30.0, _watchdog_trip)
     watchdog.start()
     poison_bufs = []
     try:
-        with torch.cuda.stream(read_stream):
-            stream_cache.apply_bias(
-                stream_logits, [req_stream], torch.tensor([1], dtype=torch.int32)
-            )
-            read_done.record(read_stream)
-
+        with monkeypatch.context() as mp:
+            mp.setattr(sf_module, "apply_sparse_embedding_bias", _gated_apply_sparse)
+            with torch.cuda.stream(read_stream):
+                stream_cache.apply_bias(
+                    stream_logits, [req_stream], torch.tensor([1], dtype=torch.int32)
+                )
+                read_done.record(read_stream)
+        if gate_armed["err"] == driver.CUresult.CUDA_ERROR_NOT_SUPPORTED:
+            pytest.skip("this device cannot hold a stream on a host flag")
+        assert gate_armed["err"] == driver.CUresult.CUDA_SUCCESS
         assert not read_done.query(), "read_stream completed while host flag was 0"
 
-        # 7c: while read_stream is held on gate_flag == 0, release and finish executing 16 live
-        # poison allocations on the idle owning alloc_stream.
+        # 7c: while read_stream is held on gate_flag == 0, release req_stream (evicting its
+        # 2000-entry payload while req_anchor keeps the same _meta_ring alive), rebind slot 0 to
+        # req_rebind on alloc_stream, and run 16 live poison allocations on alloc_stream.
+        rebind_bias: EmbeddingBias = ((2050, 5.0), (2051, -3.0))
+        req_rebind = _mock_request(seq_slot=0, bias=rebind_bias, request_id=901)
+        rebind_logits = torch.zeros((1, vocab_size), dtype=dtype, device="cuda")
+        rebind_expected = torch.zeros_like(rebind_logits)
+        rebind_expected[0, 2050] = torch.tensor(5.0, dtype=dtype, device="cuda")
+        rebind_expected[0, 2051] = torch.tensor(-3.0, dtype=dtype, device="cuda")
         with torch.cuda.stream(alloc_stream):
             stream_cache.release_slot(req_stream.py_seq_slot, request_id=req_stream.py_request_id)
+            assert [slot.buf.data_ptr() for slot in stream_cache._meta_ring] == ring_ptrs_before
+            assert len(stream_cache._bias_payloads) == 1  # req_stream evicted, req_anchor retained
+            stream_cache.apply_bias(
+                rebind_logits, [req_rebind], torch.tensor([1], dtype=torch.int32)
+            )
             for _ in range(16):
                 poison_idx = torch.empty(2000, dtype=torch.int32, device="cuda")
-                poison_val = torch.empty(2000, dtype=dtype, device="cuda")
+                poison_val = torch.empty(2000, dtype=torch.float32, device="cuda")
                 poison_idx.fill_(0)
                 poison_val.fill_(-999.0)
                 poison_bufs.append((poison_idx, poison_val))
@@ -3947,4 +4134,1287 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
 
     assert not tripped_by_watchdog, "watchdog opened gate before test released read_stream"
     torch.testing.assert_close(stream_logits, stream_expected)
-    del stream_cache, stream_logits, stream_expected
+    torch.testing.assert_close(rebind_logits, rebind_expected)
+    assert [slot.buf.data_ptr() for slot in stream_cache._meta_ring] == ring_ptrs_before
+
+    # 7d: saturated-ring wait_event ordering with genuinely UNFINISHED readers on BOTH ring slots
+    # (no fake .query() patching and no pre-sync): hold read_stream (slot 0) and alloc_stream
+    # (slot 1) behind separate host-written cuStreamWaitValue32 flags right after meta_cuda.copy_,
+    # then enqueue third_stream so it must wait_event(slot0.done_event) with zero CUDA allocations.
+    # Disabling only current_stream.wait_event in the saturated branch corrupts sat_logits_0!
+    third_stream = torch.cuda.Stream()
+    sat_req_0 = _mock_request(seq_slot=2, bias=stream_bias, request_id=910)
+    sat_req_1 = _mock_request(seq_slot=3, bias=((2060, 7.0), (2061, -2.0)), request_id=911)
+    # Pre-upload sat_req_0 and sat_req_1 payloads so saturated-ring dispatch does zero allocations.
+    with torch.cuda.stream(alloc_stream):
+        stream_cache.apply_bias(
+            torch.zeros((2, vocab_size), dtype=dtype, device="cuda"),
+            [sat_req_0, sat_req_1],
+            torch.tensor([1, 1], dtype=torch.int32),
+        )
+    alloc_stream.synchronize()
+
+    sat_logits_0 = torch.zeros((1, vocab_size), dtype=dtype, device="cuda")
+    sat_logits_1 = torch.zeros((1, vocab_size), dtype=dtype, device="cuda")
+    sat_expected_1 = torch.zeros_like(sat_logits_1)
+    sat_expected_1[0, 2060] = torch.tensor(7.0, dtype=dtype, device="cuda")
+    sat_expected_1[0, 2061] = torch.tensor(-2.0, dtype=dtype, device="cuda")
+    busy_logits = torch.zeros((1, vocab_size), dtype=dtype, device="cuda")
+
+    sat_flag_0 = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+    sat_flag_1 = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+    sat_done_0 = torch.cuda.Event()
+    sat_done_1 = torch.cuda.Event()
+    sat_done_2 = torch.cuda.Event()
+    sat_tripped = False
+
+    def _open_sat_gates() -> None:
+        sat_flag_0.numpy()[0] = 1
+        sat_flag_1.numpy()[0] = 1
+
+    def _sat_watchdog_trip() -> None:
+        nonlocal sat_tripped
+        sat_tripped = True
+        _open_sat_gates()
+
+    def _make_single_shot_gate(target_stream: torch.cuda.Stream, flag: torch.Tensor):
+        armed = {"yes": True}
+
+        def _hook(*args, **kwargs):
+            if armed["yes"]:
+                armed["yes"] = False
+                (w_err,) = driver.cuStreamWaitValue32(
+                    driver.CUstream(target_stream.cuda_stream),
+                    driver.CUdeviceptr(flag.data_ptr()),
+                    1,
+                    driver.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_GEQ,
+                )
+                assert w_err == driver.CUresult.CUDA_SUCCESS, w_err
+            return orig_apply_sparse(*args, **kwargs)
+
+        return _hook
+
+    sat_watchdog = threading.Timer(30.0, _sat_watchdog_trip)
+    sat_watchdog.start()
+    try:
+        # Saturate ring slot 0 on read_stream (parked after meta_cuda.copy_, before kernel).
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                sf_module,
+                "apply_sparse_embedding_bias",
+                _make_single_shot_gate(read_stream, sat_flag_0),
+            )
+            with torch.cuda.stream(read_stream):
+                stream_cache.apply_bias(
+                    sat_logits_0, [sat_req_0], torch.tensor([1], dtype=torch.int32)
+                )
+                sat_done_0.record(read_stream)
+        assert not sat_done_0.query()
+
+        # Saturate ring slot 1 on alloc_stream (parked after meta_cuda.copy_, before kernel).
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                sf_module,
+                "apply_sparse_embedding_bias",
+                _make_single_shot_gate(alloc_stream, sat_flag_1),
+            )
+            with torch.cuda.stream(alloc_stream):
+                stream_cache.apply_bias(
+                    sat_logits_1, [sat_req_1], torch.tensor([1], dtype=torch.int32)
+                )
+                sat_done_1.record(alloc_stream)
+        assert not sat_done_1.query()
+        assert not stream_cache._meta_ring[0].done_event.query()
+        assert not stream_cache._meta_ring[1].done_event.query()
+
+        # Both ring slots are genuinely unfinished on GPU: enqueue third_stream without syncing
+        # either reader; it must reuse slot 0 via wait_event with ZERO CUDA allocations.
+        rows_1 = torch.tensor([1], dtype=torch.int32)
+        allocs_before_busy = torch.cuda.memory_stats()["allocation.all.allocated"]
+        with torch.cuda.stream(third_stream):
+            stream_cache.apply_bias(busy_logits, [req_rebind], rows_1)
+            sat_done_2.record(third_stream)
+        assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocs_before_busy
+        # Give third_stream time to run if wait_event were missing, then verify it is still
+        # blocked behind slot 0's reader (unless wait_event was disabled).
+        time.sleep(0.01)
+        assert not sat_done_0.query()
+        assert not sat_done_1.query()
+    finally:
+        _open_sat_gates()
+        sat_watchdog.cancel()
+        sat_watchdog.join()
+        read_stream.synchronize()
+        alloc_stream.synchronize()
+        third_stream.synchronize()
+
+    assert not sat_tripped, "watchdog opened saturated-ring gates before test released readers"
+    torch.testing.assert_close(sat_logits_0, stream_expected)
+    torch.testing.assert_close(sat_logits_1, sat_expected_1)
+    torch.testing.assert_close(busy_logits, rebind_expected)
+    del (
+        stream_cache,
+        stream_logits,
+        stream_expected,
+        rebind_logits,
+        rebind_expected,
+        busy_logits,
+        sat_logits_0,
+        sat_logits_1,
+        sat_expected_1,
+    )
+
+
+def _gloo_torchdist_prefer_cpu_worker(
+    rank: int, world_size: int, init_file: str, out_queue
+) -> None:
+    """Real 2-process Gloo TorchDist worker verifying prefer_cpu=True under CUDA OOM."""
+    import datetime
+    import os
+    from unittest import mock
+
+    os.environ["TLLM_DISABLE_MPI"] = "1"
+    os.environ["TLLM_CUDA_OBJECT_COLLECTIVES"] = "0"
+
+    import torch
+    import torch.distributed as dist
+
+    from tensorrt_llm._torch import device_mesh as device_mesh_mod
+    from tensorrt_llm._torch.distributed import communicator
+    from tensorrt_llm.mapping import Mapping
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+        timeout=datetime.timedelta(seconds=30),
+    )
+    try:
+        mapping = Mapping(world_size=world_size, tp_size=world_size, rank=rank)
+        orig_init_mesh = device_mesh_mod.init_device_mesh
+
+        def _cpu_device_mesh(_device_type, **kwargs):
+            return orig_init_mesh("cpu", **kwargs)
+
+        def _fake_setup_local_comm(self):
+            self.local_comm = dist.group.WORLD
+
+        with (
+            mock.patch.object(device_mesh_mod, "init_device_mesh", _cpu_device_mesh),
+            mock.patch.object(communicator.TorchDist, "setup_local_comm", _fake_setup_local_comm),
+            mock.patch.object(communicator, "init_pg", lambda *args, **kwargs: None),
+        ):
+            td = communicator.TorchDist(mapping)
+
+        # Populate _cuda_obj_pgs with sentinels and poison CUDA allocations so any
+        # accidental use of the CUDA object path or CUDA torch.empty fails immediately.
+        td._cuda_obj_pgs = {"world": object(), "tp": object(), "pp": object(), "cp": object()}
+        orig_empty = torch.empty
+
+        def _oom_cuda_empty(*args, **kwargs):
+            dev = kwargs.get("device")
+            if dev is not None and torch.device(dev).type == "cuda":
+                raise torch.OutOfMemoryError("injected CUDA OOM during host exchange")
+            return orig_empty(*args, **kwargs)
+
+        payload = {} if rank == 0 else {22: "rank-1 GPU OOM"}
+        resp_item = [] if rank == 0 else [(22, "rank-1 OOM error")]
+        with (
+            mock.patch.object(
+                td, "_cuda_allgather_object", side_effect=AssertionError("CUDA allgather used")
+            ),
+            mock.patch.object(torch, "empty", _oom_cuda_empty),
+        ):
+            world_res = td.allgather(payload, prefer_cpu=True)
+            tp_ag_res = td.tp_allgather(payload, prefer_cpu=True)
+
+        # Also exercise TorchDist._cuda_gather_object on this real TorchDist(mapping)
+        # instance: pre-allocate staging on CUDA just as _init_cuda_object_groups does
+        # before KV sizing, then bridge all_gather_into_tensor over the 2-process Gloo
+        # WORLD group. Small (<= 64 KiB) asymmetric payloads succeed with zero fresh CUDA
+        # allocations under injected OOM; large (> 64 KiB) payloads remain single-round
+        # (2 all_gather_into_tensor calls: size + payload) rather than chunked.
+        td._cuda_obj_pgs = {"tp": dist.group.WORLD}
+        staging = td._cuda_obj_staging_for(dist.group.WORLD)
+        assert (
+            staging["payload_send"].numel() == communicator.TorchDist._CUDA_OBJ_STATIC_PAYLOAD_BYTES
+        )
+        assert (
+            staging["payload_recv"].numel()
+            == world_size * communicator.TorchDist._CUDA_OBJ_STATIC_PAYLOAD_BYTES
+        )
+        orig_all_gather_into = dist.all_gather_into_tensor
+        ag_calls = [0]
+
+        def _gloo_bridged_all_gather_into(out_t, in_t, group=None):
+            ag_calls[0] += 1
+            in_cpu = in_t.cpu()
+            out_cpu = orig_empty(out_t.shape, dtype=out_t.dtype)
+            orig_all_gather_into(out_cpu, in_cpu, group=group)
+            out_t.copy_(out_cpu)
+
+        expected_large_str = "X" * (communicator.TorchDist._CUDA_OBJ_STATIC_PAYLOAD_BYTES + 4096)
+        large_resp = [] if rank == 0 else [(40, expected_large_str)]
+        with (
+            mock.patch.object(dist, "all_gather_into_tensor", _gloo_bridged_all_gather_into),
+            mock.patch.object(torch, "empty", _oom_cuda_empty),
+        ):
+            ag_calls[0] = 0
+            cuda_small_g = td.tp_gather(resp_item, dst=0)
+            small_rounds = ag_calls[0]
+        with mock.patch.object(dist, "all_gather_into_tensor", _gloo_bridged_all_gather_into):
+            ag_calls[0] = 0
+            cuda_large_g = td.tp_gather(large_resp, dst=0)
+            large_rounds = ag_calls[0]
+
+        assert small_rounds == 2, f"expected 2 collectives for small gather, got {small_rounds}"
+        assert large_rounds == 2, f"expected 2 collectives for >64KiB gather, got {large_rounds}"
+        if rank == 0:
+            assert cuda_large_g == [[], [(40, expected_large_str)]]
+            large_summary = (cuda_large_g[0], len(cuda_large_g[1][0][1]))
+        else:
+            assert cuda_large_g is None
+            large_summary = None
+
+        out_queue.put((rank, world_res, tp_ag_res, cuda_small_g, large_summary))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_embedding_bias_live_oom_isolated_to_incoming_request(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+):
+    """Normally initialized PyExecutor tests for live-peer OOM isolation, pre-allocated launch
+    workspace, multi-rank PP/TP admission agreement, recompute-pause retention, and cold
+    admission validation against effective logits dtype and vocabulary width."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.modules.embedding import LMHead
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.setattr(PyExecutor, "start_worker", lambda _self: None)
+    monkeypatch.setenv("TRTLLM_GPU_KEEPALIVE", "0")
+
+    sc = SamplingConfig(SamplingParams()._get_sampling_config())
+
+    def _make_req(request_id: int, seq_slot: int | None, bias) -> LlmRequest:
+        return LlmRequest(
+            request_id=request_id,
+            max_new_tokens=4,
+            input_tokens=[1, 2],
+            sampling_config=sc,
+            seq_slot=seq_slot,
+            is_streaming=False,
+            embedding_bias=bias,
+        )
+
+    def _build_executor(
+        *,
+        vocab_size: int | None = 128,
+        lm_head_dtype: torch.dtype = torch.float32,
+        with_custom_logits_processor: bool = False,
+        rank: int = 0,
+        tp_rank: int = 0,
+        tp_size: int = 1,
+        pp_size: int = 1,
+        world_size: int = 1,
+        has_pp: bool = False,
+        is_last_pp_rank: bool = True,
+        disable_mpi: bool = False,
+        allgather_fn=None,
+        tp_allgather_fn=None,
+    ) -> PyExecutor:
+        kv_manager = SimpleNamespace(
+            is_estimating_kv_cache=False,
+            event_buffer_max_size=0,
+            enable_block_reuse=False,
+            tokens_per_block=128,
+            get_kv_cache_stats=lambda: SimpleNamespace(max_num_blocks=0),
+            get_max_resource_count=lambda: 0,
+            try_complete_preemption=lambda _req: True,
+        )
+        resource_manager = SimpleNamespace(
+            resource_managers={ResourceManagerType.KV_CACHE_MANAGER: kv_manager},
+            get_request_kv_block_budgets=lambda _req: [],
+            get_resource_manager=lambda _key: None,
+            free_resources=Mock(),
+        )
+        scheduler = SimpleNamespace(
+            context_chunk_unit_size=None,
+            can_schedule=lambda *_a, **_kw: True,
+        )
+        dist = SimpleNamespace(
+            rank=rank,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            world_size=world_size,
+            pp_size=pp_size,
+            cp_size=1,
+            has_pp=has_pp,
+            is_last_pp_rank=is_last_pp_rank,
+            is_first_pp_rank=(rank == 0),
+            mapping=Mapping(world_size=world_size, rank=rank, tp_size=tp_size, pp_size=pp_size),
+            barrier=Mock(),
+            allgather=allgather_fn or (lambda x, **_kw: [x]),
+            tp_allgather=tp_allgather_fn or (lambda x, **_kw: [x]),
+        )
+        if vocab_size is None:
+            model = None
+        else:
+            model = torch.nn.Module()
+            model.lm_head = LMHead(num_embeddings=vocab_size, embedding_dim=16, dtype=lm_head_dtype)
+            if with_custom_logits_processor:
+                model.logits_processor = torch.nn.Identity()
+        engine = SimpleNamespace(
+            enable_attention_dp=False,
+            spec_config=None,
+            is_spec_decode=False,
+            enable_in_graph_sampling=False,
+            enable_overlap_headroom=False,
+            mm_encoder_item_scheduling_enabled=False,
+            spec_decode_fast_paths=False,
+            uses_torch_compile=False,
+            cuda_graph_runner=SimpleNamespace(enabled=False, padding_enabled=False),
+            model=model,
+            max_num_tokens=32,
+            encoder_max_num_tokens=None,
+            llm_args=SimpleNamespace(
+                max_stats_len=1,
+                max_num_tokens=32,
+                print_iter_log=False,
+                enable_iter_perf_stats=False,
+                enable_iter_req_stats=False,
+                iter_perf_stats_interval=1,
+                stream_interval=1,
+                return_perf_metrics=False,
+                attention_dp_config=None,
+                kv_connector_config=None,
+                batch_wait_timeout_ms=0,
+                batch_wait_timeout_iters=0,
+                batch_wait_max_tokens_ratio=0,
+                enable_client_io_during_gpu_wait=False,
+            ),
+            get_max_num_sequences=lambda: 8,
+            warmup=lambda _resources: None,
+            warmup_scope=nullcontext,
+            register_beam_histories_callable=Mock(),
+            release_request=Mock(),
+        )
+        sampler = TorchSampler(
+            TorchSampler.Args(
+                max_num_sequences=8,
+                max_draft_len=0,
+                max_total_draft_tokens=0,
+                max_seq_len=32,
+                max_beam_width=1,
+            )
+        )
+        ex = PyExecutor(
+            resource_manager,
+            scheduler,
+            engine,
+            sampler,
+            dist,
+            max_num_sequences=8,
+        )
+        ex._disable_mpi = disable_mpi
+        return ex
+
+    # Case A: live-peer OOM isolation through a normally initialized PyExecutor + real
+    # ResponseChannel, plus verified zero C++ CUDA allocations during mixed-batch apply_bias.
+    vocab_size = 128
+    executor = _build_executor(vocab_size=vocab_size, lm_head_dtype=torch.float32)
+    live_req = _make_req(100, 0, ((19, 12.0),))
+    executor._fetch_new_requests = lambda _wq, _ar: [live_req]
+    assert executor._fetch_and_activate_new_requests() == [live_req]
+
+    sched_live = ScheduledRequests()
+    sched_live.context_requests_last_chunk = [live_req]
+    executor.sampler.setup_sampler_step(sched_live)
+    logits_live = torch.zeros((1, vocab_size), dtype=torch.float32, device="cuda")
+    logits_live[0, 7] = 5.0
+    state_live = executor.sampler.sample_async(
+        sched_live,
+        model_outputs={"logits": logits_live},
+        num_context_logits_prefix_sum=[0, 1],
+        resource_manager=None,
+    )
+    assert state_live.sampler_event is not None
+    state_live.sampler_event.synchronize()
+    assert int(state_live.host.new_tokens[0, 0, 0]) == 19
+    assert executor.sampler._embedding_bias_cache is not None
+    assert len(executor.sampler._embedding_bias_cache._inactive_bias_ids) == 0
+
+    incoming_oom_req = _make_req(101, None, ((25, 12.0),))
+    incoming_dup_req = _make_req(102, 1, ((19, 12.0),))
+    executor._fetch_new_requests = lambda _wq, _ar: [incoming_oom_req, incoming_dup_req]
+    real_empty = torch.empty
+
+    def _oom_cuda_empty(*args, **kwargs):
+        dev = kwargs.get("device")
+        if dev is not None and torch.device(dev).type == "cuda":
+            raise torch.OutOfMemoryError("simulated live-pressure CUDA OOM")
+        return real_empty(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "empty", _oom_cuda_empty)
+        admitted = executor._fetch_and_activate_new_requests()
+
+    assert admitted == [incoming_dup_req]
+    assert executor.active_requests == [live_req, incoming_dup_req]
+    oom_responses = executor._await_single_response(101, timeout=1.0)
+    assert len(oom_responses) == 1
+    assert oom_responses[0].has_error()
+    assert "simulated live-pressure CUDA OOM" in oom_responses[0].error_msg
+
+    # Mixed batch of live_req + incoming_dup_req must apply bias with ZERO C++ CUDA allocations
+    # (contiguous prefix view of the pre-allocated metadata ring; no ATen temp H2D copy buffer).
+    live_req.state = LlmRequestState.GENERATION_IN_PROGRESS
+    sched_mixed = ScheduledRequests()
+    sched_mixed.context_requests_last_chunk = [incoming_dup_req]
+    sched_mixed.generation_requests = [live_req]
+    executor.sampler.setup_sampler_step(sched_mixed)
+    logits_mixed = torch.zeros((2, vocab_size), dtype=torch.float32, device="cuda")
+    logits_mixed[:, 7] = 5.0
+    rows_2 = torch.tensor([1, 1], dtype=torch.int32)
+    torch.cuda.synchronize()
+    allocs_before_mixed = torch.cuda.memory_stats()["allocation.all.allocated"]
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "empty", _oom_cuda_empty)
+        executor.sampler._embedding_bias_cache.apply_bias(
+            logits_mixed, [incoming_dup_req, live_req], rows_2
+        )
+    assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocs_before_mixed
+    torch.cuda.synchronize()
+    assert torch.all(logits_mixed[:, 19] == 12.0)
+
+    # Case B: ALL pause/recompute paths preserve admitted bias ownership even when
+    # max_cached_entries=1 (below the 2-entry payload size), so resuming onto a new slot performs
+    # zero CUDA allocations.
+    def _assert_resumes_zero_alloc(
+        pause_ex: PyExecutor, pause_r: LlmRequest, pause_action, new_slot: int
+    ) -> None:
+        cache_p = pause_ex.sampler._embedding_bias_cache
+        assert cache_p is not None
+        pause_action()
+        assert pause_r.py_request_id in cache_p._admitted_requests
+        assert len(cache_p._bias_payloads) == 1
+        pause_r.py_seq_slot = new_slot
+        logits_r = torch.zeros((1, vocab_size), dtype=torch.float32, device="cuda")
+        rows_1 = torch.tensor([1], dtype=torch.int32)
+        torch.cuda.synchronize()
+        allocs_before = torch.cuda.memory_stats()["allocation.all.allocated"]
+        with monkeypatch.context() as mp:
+            mp.setattr(torch, "empty", _oom_cuda_empty)
+            cache_p.apply_bias(logits_r, [pause_r], rows_1)
+        assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocs_before
+        torch.cuda.synchronize()
+        assert float(logits_r[0, 11]) == 8.0
+        assert float(logits_r[0, 12]) == 4.0
+
+    pause_exec = _build_executor(vocab_size=vocab_size, lm_head_dtype=torch.float32)
+    pause_exec._is_kv_manager_v2 = True
+    pause_exec.reset_prefix_cache = Mock()
+    pause_req = _make_req(200, 0, ((11, 8.0), (12, 4.0)))
+    pause_exec._fetch_new_requests = lambda _wq, _ar: [pause_req]
+    assert pause_exec._fetch_and_activate_new_requests() == [pause_req]
+    pause_cache = pause_exec.sampler._embedding_bias_cache
+    assert pause_cache is not None
+    pause_cache._max_cached_entries = 1
+    logits_p1 = torch.zeros((1, vocab_size), dtype=torch.float32, device="cuda")
+    pause_cache.apply_bias(logits_p1, [pause_req], torch.tensor([1], dtype=torch.int32))
+    torch.cuda.synchronize()
+
+    # B1: immediate V2 recompute pause
+    pause_batch = ScheduledRequests()
+    pause_batch.recompute_paused_requests = [pause_req]
+    _assert_resumes_zero_alloc(
+        pause_exec,
+        pause_req,
+        lambda: (
+            pause_exec._terminate_recompute_paused_requests(pause_batch),
+            pause_exec._pause_recompute_paused_requests(pause_batch),
+        ),
+        new_slot=2,
+    )
+    # B2: connector-completion preemption (_resume_preempted_request)
+    _assert_resumes_zero_alloc(
+        pause_exec,
+        pause_req,
+        lambda: pause_exec._resume_preempted_request(pause_req),
+        new_slot=3,
+    )
+    # B3: recompute_active_requests
+    _assert_resumes_zero_alloc(
+        pause_exec,
+        pause_req,
+        lambda: pause_exec.recompute_active_requests(),
+        new_slot=4,
+    )
+    # B4: legacy V1 pause (_terminate_requests(..., preserve_embedding_bias=True) + _pause_requests)
+    _assert_resumes_zero_alloc(
+        pause_exec,
+        pause_req,
+        lambda: (
+            pause_exec._terminate_requests([pause_req], preserve_embedding_bias=True),
+            pause_exec._pause_requests([pause_req]),
+        ),
+        new_slot=5,
+    )
+    pause_exec._free_request_resources(pause_req)
+    assert len(pause_cache._admitted_requests) == 0
+    assert len(pause_cache._slot_to_request) == 0
+
+    # B5: deferred connector load termination followed by cancellation (_finish_connector_load_termination)
+    # must NEVER retain a stale pause marker or leak the bias payload.
+    defer_exec = _build_executor(vocab_size=vocab_size, lm_head_dtype=torch.float32)
+    defer_req = _make_req(210, 0, ((11, 8.0), (12, 4.0)))
+    defer_exec._fetch_new_requests = lambda _wq, _ar: [defer_req]
+    assert defer_exec._fetch_and_activate_new_requests() == [defer_req]
+    defer_cache = defer_exec.sampler._embedding_bias_cache
+    assert defer_cache is not None
+    defer_cache._max_cached_entries = 1
+    defer_flag = {"defer": True}
+    defer_exec.kv_connector_manager = SimpleNamespace(
+        release_unstarted_prefix_loads=Mock(),
+        defer_load_termination=lambda _r: defer_flag["defer"],
+        has_pending_transfers=lambda _rid: False,
+    )
+    # Pause attempt is deferred by connector -> must not leave a stale pause marker.
+    defer_exec._terminate_requests([defer_req], preserve_embedding_bias=True)
+    assert 210 not in defer_cache._paused_requests
+    # Later cancelled instead of resumed -> terminal cleanup drops all bias refs and payloads.
+    defer_flag["defer"] = False
+    defer_exec._finish_connector_load_termination(defer_req)
+    assert defer_exec.active_requests == []
+    assert len(defer_cache._admitted_requests) == 0
+    assert len(defer_cache._slot_to_request) == 0
+    assert len(defer_cache._bias_refcounts) == 0
+    assert len(defer_cache._bias_payloads) == 0
+
+    # Case C: multi-rank agreement with simulated collectives (verifying prefer_cpu=True) and
+    # allocator-boundary OOM injection, including MPI-disabled (TorchDist), divergent local
+    # validation (KV budget and observed width), and host-side TorchDist OOM transport safety.
+    def _make_allgather(
+        rank_idx: int, barrier: threading.Barrier, slots: list[object], calls: list
+    ):
+        def _ag(obj, *, prefer_cpu: bool = False):
+            assert prefer_cpu is True, (
+                "admission failure exchange must request host-side collective"
+            )
+            calls[rank_idx] += 1
+            slots[rank_idx] = obj
+            barrier.wait()
+            res = list(slots)
+            barrier.wait()
+            return res
+
+        return _ag
+
+    # C1: PP=2 with _disable_mpi=True (TorchDist backend) + allocator-boundary OOM on rank 1 for
+    # 3-entry request 22 while 1-entry request 21 succeeds -> both ranks call allgather and agree.
+    pp_barrier = threading.Barrier(2, timeout=5.0)
+    pp_slots: list[object] = [None, None]
+    pp_calls = [0, 0]
+    pp0 = _build_executor(
+        vocab_size=vocab_size,
+        rank=0,
+        pp_size=2,
+        world_size=2,
+        has_pp=True,
+        is_last_pp_rank=False,
+        disable_mpi=True,
+        allgather_fn=_make_allgather(0, pp_barrier, pp_slots, pp_calls),
+    )
+    pp1 = _build_executor(
+        vocab_size=vocab_size,
+        rank=1,
+        pp_size=2,
+        world_size=2,
+        has_pp=True,
+        is_last_pp_rank=True,
+        disable_mpi=True,
+        allgather_fn=_make_allgather(1, pp_barrier, pp_slots, pp_calls),
+    )
+    pp0_reqs = [_make_req(21, 0, ((1, 2.0),)), _make_req(22, 1, ((2, 3.0), (3, 1.0), (4, 1.0)))]
+    pp1_reqs = [_make_req(21, 0, ((1, 2.0),)), _make_req(22, 1, ((2, 3.0), (3, 1.0), (4, 1.0)))]
+    pp0._fetch_new_requests = lambda _wq, _ar: list(pp0_reqs)
+    pp1._fetch_new_requests = lambda _wq, _ar: list(pp1_reqs)
+    failing_tid: dict[str, int | None] = {"tid": None}
+
+    def _rank1_len3_oom_empty(*args, **kwargs):
+        dev = kwargs.get("device")
+        size = args[0] if args else kwargs.get("size")
+        if (
+            threading.get_ident() == failing_tid["tid"]
+            and dev is not None
+            and torch.device(dev).type == "cuda"
+            and size == 3
+        ):
+            raise torch.OutOfMemoryError("rank-1 allocator OOM")
+        return real_empty(*args, **kwargs)
+
+    def _run_pp1():
+        failing_tid["tid"] = threading.get_ident()
+        return pp1._fetch_and_activate_new_requests()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "empty", _rank1_len3_oom_empty)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f0 = pool.submit(pp0._fetch_and_activate_new_requests)
+            f1 = pool.submit(_run_pp1)
+            a0, a1 = f0.result(), f1.result()
+    assert pp_calls == [1, 1]
+    assert [r.py_request_id for r in a0] == [21]
+    assert [r.py_request_id for r in a1] == [21]
+    assert pp0.sampler._embedding_bias_cache is None
+    assert pp1.sampler._embedding_bias_cache is not None
+    assert list(pp1.sampler._embedding_bias_cache._admitted_requests) == [21]
+    assert len(pp1.sampler._embedding_bias_cache._bias_payloads) == 1
+    pp0_resp = pp0._await_single_response(22, timeout=1.0)
+    assert len(pp0_resp) == 1 and pp0_resp[0].has_error()
+    assert "rank-1 allocator OOM" in pp0_resp[0].error_msg
+
+    # C2: TP=2 with allocator-boundary OOM on rank 1 for 3-entry req 32 -> rank 0 rolls back req 32
+    # and rank 1 retains only req 31 after real staging.
+    tp_barrier = threading.Barrier(2, timeout=5.0)
+    tp_slots: list[object] = [None, None]
+    tp_calls = [0, 0]
+    tp0 = _build_executor(
+        vocab_size=vocab_size,
+        rank=0,
+        tp_rank=0,
+        tp_size=2,
+        world_size=2,
+        tp_allgather_fn=_make_allgather(0, tp_barrier, tp_slots, tp_calls),
+    )
+    tp1 = _build_executor(
+        vocab_size=vocab_size,
+        rank=1,
+        tp_rank=1,
+        tp_size=2,
+        world_size=2,
+        tp_allgather_fn=_make_allgather(1, tp_barrier, tp_slots, tp_calls),
+    )
+    tp0_reqs = [_make_req(31, 0, ((1, 2.0),)), _make_req(32, 1, ((2, 3.0), (3, 1.0), (4, 1.0)))]
+    tp1_reqs = [_make_req(31, 0, ((1, 2.0),)), _make_req(32, 1, ((2, 3.0), (3, 1.0), (4, 1.0)))]
+    tp0._fetch_new_requests = lambda _wq, _ar: list(tp0_reqs)
+    tp1._fetch_new_requests = lambda _wq, _ar: list(tp1_reqs)
+
+    def _run_tp1():
+        failing_tid["tid"] = threading.get_ident()
+        return tp1._fetch_and_activate_new_requests()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "empty", _rank1_len3_oom_empty)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f0 = pool.submit(tp0._fetch_and_activate_new_requests)
+            f1 = pool.submit(_run_tp1)
+            t0_act, t1_act = f0.result(), f1.result()
+    assert tp_calls == [1, 1]
+    assert [r.py_request_id for r in t0_act] == [31]
+    assert [r.py_request_id for r in t1_act] == [31]
+    assert list(tp0.sampler._embedding_bias_cache._admitted_requests) == [31]
+    assert list(tp1.sampler._embedding_bias_cache._admitted_requests) == [31]
+    assert len(tp1.sampler._embedding_bias_cache._bias_payloads) == 1
+
+    # C3: divergent local width (rank 0 unknown None vs rank 1 observed 16) on index 16 -> BOTH
+    # ranks still enter the collective before filtering (no deadlock) and agree to reject req 36.
+    div_barrier = threading.Barrier(2, timeout=5.0)
+    div_slots: list[object] = [None, None]
+    div_calls = [0, 0]
+    div0 = _build_executor(
+        vocab_size=None,
+        rank=0,
+        tp_rank=0,
+        tp_size=2,
+        world_size=2,
+        tp_allgather_fn=_make_allgather(0, div_barrier, div_slots, div_calls),
+    )
+    div1 = _build_executor(
+        vocab_size=None,
+        rank=1,
+        tp_rank=1,
+        tp_size=2,
+        world_size=2,
+        tp_allgather_fn=_make_allgather(1, div_barrier, div_slots, div_calls),
+    )
+    div1.sampler._observed_vocab_size = 16
+    div0._fetch_new_requests = lambda _wq, _ar: [_make_req(36, 0, ((16, 1.0),))]
+    div1._fetch_new_requests = lambda _wq, _ar: [_make_req(36, 0, ((16, 1.0),))]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f0 = pool.submit(div0._fetch_and_activate_new_requests)
+        f1 = pool.submit(div1._fetch_and_activate_new_requests)
+        d0_act, d1_act = f0.result(), f1.result()
+    assert div_calls == [1, 1]
+    assert d0_act == [] and d1_act == []
+    assert 36 not in div0.sampler._embedding_bias_cache._admitted_requests
+    assert "must be in [0, 15]" in div0._await_single_response(36, timeout=1.0)[0].error_msg
+
+    # C4: divergent local KV budget across stages (stage 0 rejects before bias check, stage 1
+    # passes local checks and stages the bias) -> BOTH stages still enter the collective before
+    # filtering (no timeout/hang), stage 1 rolls back its staged payload, and both reject req 38.
+    kv_barrier = threading.Barrier(2, timeout=5.0)
+    kv_slots: list[object] = [None, None]
+    kv_calls = [0, 0]
+    kv0 = _build_executor(
+        vocab_size=vocab_size,
+        rank=0,
+        pp_size=2,
+        world_size=2,
+        has_pp=True,
+        is_last_pp_rank=False,
+        allgather_fn=_make_allgather(0, kv_barrier, kv_slots, kv_calls),
+    )
+    kv1 = _build_executor(
+        vocab_size=vocab_size,
+        rank=1,
+        pp_size=2,
+        world_size=2,
+        has_pp=True,
+        is_last_pp_rank=True,
+        allgather_fn=_make_allgather(1, kv_barrier, kv_slots, kv_calls),
+    )
+    kv0._validate_request_budget = Mock(side_effect=ValueError("KV capacity 2 blocks exceeded"))
+    kv0._fetch_new_requests = lambda _wq, _ar: [_make_req(38, 0, ((1, 2.0),))]
+    kv1._fetch_new_requests = lambda _wq, _ar: [_make_req(38, 0, ((1, 2.0),))]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f0 = pool.submit(kv0._fetch_and_activate_new_requests)
+        f1 = pool.submit(kv1._fetch_and_activate_new_requests)
+        k0_act, k1_act = f0.result(), f1.result()
+    assert kv_calls == [1, 1]
+    assert k0_act == [] and k1_act == []
+    assert kv1.sampler._embedding_bias_cache is not None
+    assert 38 not in kv1.sampler._embedding_bias_cache._admitted_requests
+    assert (
+        "KV capacity 2 blocks exceeded" in kv0._await_single_response(38, timeout=1.0)[0].error_msg
+    )
+
+    # C5: Real 2-process Gloo TorchDist initialized via TorchDist(mapping) with _cuda_obj_pgs
+    # populated and CUDA torch.empty raising OutOfMemoryError: prefer_cpu=True exchanges real
+    # failure dicts (allgather / tp_allgather) and ADP error payloads (tp_gather) over Gloo
+    # without touching the CUDA object path or allocating CUDA memory. Bounded parent-side
+    # wait/cleanup ensures a failing or stalled worker never hangs or leaks processes.
+    import multiprocessing as mp_mod
+    import time
+
+    ctx = mp_mod.get_context("spawn")
+    init_file = str(tmp_path / "gloo_torchdist_init")
+    out_q = ctx.Queue()
+    procs = [
+        ctx.Process(
+            target=_gloo_torchdist_prefer_cpu_worker,
+            args=(r, 2, init_file, out_q),
+        )
+        for r in range(2)
+    ]
+    started: list = []
+    gloo_results: dict[int, tuple] = {}
+    try:
+        for p in procs:
+            p.start()
+            started.append(p)
+        deadline = time.monotonic() + 60.0
+        for p in started:
+            p.join(timeout=max(0.0, deadline - time.monotonic()))
+        alive = [p.pid for p in started if p.is_alive()]
+        assert not alive, f"Gloo TorchDist worker(s) timed out: {alive}"
+        bad_exits = [(p.name, p.exitcode) for p in started if p.exitcode != 0]
+        assert not bad_exits, f"Gloo TorchDist worker(s) exited non-zero: {bad_exits}"
+        for _ in range(len(started)):
+            rank, w_res, tp_ag, c_small, c_large = out_q.get(timeout=5.0)
+            gloo_results[rank] = (w_res, tp_ag, c_small, c_large)
+    finally:
+        try:
+            for p in started:
+                if p.is_alive():
+                    p.terminate()
+            for p in started:
+                p.join(timeout=5.0)
+                if p.is_alive():
+                    p.kill()
+                    p.join(timeout=5.0)
+        finally:
+            out_q.close()
+            out_q.join_thread()
+    from tensorrt_llm._torch.distributed.communicator import TorchDist
+
+    expected_large_len = TorchDist._CUDA_OBJ_STATIC_PAYLOAD_BYTES + 4096
+    assert gloo_results[0][0] == [{}, {22: "rank-1 GPU OOM"}]
+    assert gloo_results[1][0] == [{}, {22: "rank-1 GPU OOM"}]
+    assert gloo_results[0][1] == [{}, {22: "rank-1 GPU OOM"}]
+    assert gloo_results[1][1] == [{}, {22: "rank-1 GPU OOM"}]
+    assert gloo_results[0][2] == [[], [(22, "rank-1 OOM error")]]
+    assert gloo_results[1][2] is None
+    assert gloo_results[0][3] == ([], expected_large_len)
+    assert gloo_results[1][3] is None
+
+    # C6: Rank-divergent dense-bias conversion in merge_requests: when a 2-element dense
+    # embedding_bias succeeds on Stage 0 (vocab_size=None -> py_embedding_bias populated) but
+    # fails normalization on Stage 1 (vocab_size=3 -> validation_error set, py_embedding_bias=None),
+    # _has_input_embedding_bias stays True on BOTH stages so both enter the admission collective
+    # without deadlock, Stage 0 rolls back its staged payload, and both reject the request.
+    from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
+    from tensorrt_llm._torch.pyexecutor.llm_request import executor_request_to_llm_request
+    from tensorrt_llm.bindings import executor as tllm_executor
+
+    conv_stage0 = _build_executor(
+        vocab_size=None, rank=0, pp_size=2, world_size=2, has_pp=True, is_last_pp_rank=True
+    )
+    conv_stage1 = _build_executor(
+        vocab_size=3, rank=1, pp_size=2, world_size=2, has_pp=True, is_last_pp_rank=False
+    )
+    conv_barrier = threading.Barrier(2)
+    conv_slots: list[dict[int, str] | None] = [None, None]
+
+    def _conv_allgather(rank: int):
+        def _ag(obj, *, prefer_cpu: bool = False):
+            assert prefer_cpu is True
+            conv_slots[rank] = obj
+            conv_barrier.wait(timeout=5.0)
+            return list(conv_slots)
+
+        return _ag
+
+    conv_stage0.dist.allgather = _conv_allgather(0)
+    conv_stage1.dist.allgather = _conv_allgather(1)
+    dense_exec_req = tllm_executor.Request(
+        input_token_ids=[1, 2],
+        max_tokens=1,
+        streaming=False,
+        sampling_config=tllm_executor.SamplingConfig(),
+        embedding_bias=torch.tensor([0.5, 1.5], dtype=torch.float32),
+    )
+    raw_item = RequestQueueItem(id=39, request=dense_exec_req)
+    req_stage0 = executor_request_to_llm_request(
+        39,
+        raw_item.request,
+        raw_item.child_req_ids,
+        exclude_last_generation_logits=False,
+        vocab_size=None,
+    )
+    req_stage1 = executor_request_to_llm_request(
+        39,
+        raw_item.request,
+        raw_item.child_req_ids,
+        exclude_last_generation_logits=False,
+        vocab_size=3,
+    )
+    assert req_stage0.py_embedding_bias is not None and req_stage0._has_input_embedding_bias
+    assert req_stage1.py_embedding_bias is None and req_stage1._has_input_embedding_bias
+    conv_stage0._fetch_new_requests = lambda _wq, _ar: [req_stage0]
+    conv_stage1._fetch_new_requests = lambda _wq, _ar: [req_stage1]
+    conv_out: dict[int, list] = {}
+    conv_errs: list[BaseException] = []
+
+    def _run_conv(rank: int, ex: PyExecutor):
+        try:
+            conv_out[rank] = ex._fetch_and_activate_new_requests()
+        except BaseException as exc:
+            conv_barrier.abort()
+            conv_errs.append(exc)
+
+    ct0 = threading.Thread(target=_run_conv, args=(0, conv_stage0))
+    ct1 = threading.Thread(target=_run_conv, args=(1, conv_stage1))
+    ct0.start()
+    ct1.start()
+    ct0.join(timeout=10.0)
+    ct1.join(timeout=10.0)
+    assert not conv_errs, f"dense conversion divergence failed: {conv_errs!r}"
+    assert conv_out[0] == [] and conv_out[1] == []
+    assert 39 not in conv_stage0.sampler._embedding_bias_cache._admitted_requests
+    assert (
+        "must match vocabulary size (3)"
+        in conv_stage0._await_single_response(39, timeout=1.0)[0].error_msg
+    )
+
+    # C7: ADP error-response buffer & flush preserves the standard one-argument tp_gather(responses)
+    # call on both merge=False and merge=True -> _enqueue_responses so ordinary ADP overlap traffic
+    # and existing one-argument test callbacks stay on the default transport without CPU rerouting
+    # (zero-CUDA-allocation delivery on TorchDist._cuda_gather_object is verified in Case C5 above).
+    for merge_mode in (False, True):
+        adp0 = _build_executor(vocab_size=16, rank=0, tp_size=2, world_size=2)
+        adp1 = _build_executor(vocab_size=16, rank=1, tp_size=2, world_size=2)
+        adp0.enable_attention_dp = True
+        adp1.enable_attention_dp = True
+        adp_barrier = threading.Barrier(2)
+        adp_box: list[object] = [None, None]
+
+        # Strict one-argument callback matching existing ADP unit-test doubles.
+        def _adp_tp_gather(rank: int):
+            def _tg(obj):
+                adp_box[rank] = obj
+                adp_barrier.wait(timeout=5.0)
+                return list(adp_box) if rank == 0 else None
+
+            return _tg
+
+        adp0.dist.tp_gather = _adp_tp_gather(0)
+        adp1.dist.tp_gather = _adp_tp_gather(1)
+        adp_err_req = _make_req(40, 0, ((1, 1.0),))
+        adp1._handle_errors(
+            "CUDA out of memory during admission",
+            requests=[adp_err_req],
+            charge_budget=False,
+        )
+        assert len(adp1._pending_transfer_responses) == 1
+        adp_errs: list[BaseException] = []
+
+        def _run_adp_flush(ex: PyExecutor):
+            try:
+                ex._flush_pending_transfer_responses(merge=merge_mode)
+                if merge_mode:
+                    ex._enqueue_responses([])
+            except BaseException as exc:
+                adp_barrier.abort()
+                adp_errs.append(exc)
+
+        ft0 = threading.Thread(target=_run_adp_flush, args=(adp0,))
+        ft1 = threading.Thread(target=_run_adp_flush, args=(adp1,))
+        ft0.start()
+        ft1.start()
+        ft0.join(timeout=10.0)
+        ft1.join(timeout=10.0)
+        assert not adp_errs, f"ADP flush (merge={merge_mode}) failed: {adp_errs!r}"
+        adp_resp = adp0._await_single_response(40, timeout=1.0)
+        assert len(adp_resp) == 1 and adp_resp[0].has_error()
+        assert "CUDA out of memory during admission" in adp_resp[0].error_msg
+
+    # Case D: cold admission representation handling.
+    # D1: raw BF16 LMHead (no logits_processor) rejects float32-max and index 16 at admission.
+    bf16_exec = _build_executor(vocab_size=16, lm_head_dtype=torch.bfloat16)
+    bf16_ok = _make_req(41, 0, ((5, 2.0),))
+    bf16_overflow = _make_req(42, 1, ((5, float(torch.finfo(torch.float32).max)),))
+    bf16_oob = _make_req(43, 2, ((16, 1.0),))
+    bf16_exec._fetch_new_requests = lambda _wq, _ar: [bf16_ok, bf16_overflow, bf16_oob]
+    assert bf16_exec._fetch_and_activate_new_requests() == [bf16_ok]
+    assert "must be finite" in bf16_exec._await_single_response(42, timeout=1.0)[0].error_msg
+    assert "must be in [0, 15]" in bf16_exec._await_single_response(43, timeout=1.0)[0].error_msg
+
+    # D2: BF16 LMHead + custom logits_processor (DeepseekV4 pattern returning FP32 logits) admits
+    # bias 1.0 and applies cleanly to FP32 logits on the first mixed batch without dtype mismatch.
+    ds_exec = _build_executor(
+        vocab_size=16, lm_head_dtype=torch.bfloat16, with_custom_logits_processor=True
+    )
+    ds_req = _make_req(51, 0, ((5, 10.0),))
+    ds_exec._fetch_new_requests = lambda _wq, _ar: [ds_req]
+    assert ds_exec._fetch_and_activate_new_requests() == [ds_req]
+    sched_ds = ScheduledRequests()
+    sched_ds.context_requests_last_chunk = [ds_req]
+    ds_exec.sampler.setup_sampler_step(sched_ds)
+    logits_ds = torch.zeros((1, 16), dtype=torch.float32, device="cuda")
+    state_ds = ds_exec.sampler.sample_async(
+        sched_ds,
+        model_outputs={"logits": logits_ds},
+        num_context_logits_prefix_sum=[0, 1],
+        resource_manager=None,
+    )
+    assert state_ds.sampler_event is not None
+    state_ds.sampler_event.synchronize()
+    assert int(state_ds.host.new_tokens[0, 0, 0]) == 5
+
+    # D3: cold unknown-width executor admits [valid_req(idx=5), oob_req(idx=16)]; replay the
+    # exact production overlap order (forward batch 2 -> _update_requests retires state 1 and
+    # publishes error for req 62 -> sample_async samples the already-forwarded batch 2).
+    # Even AFTER terminal retirement, sampling batch 2 must still skip req 62 cleanly without
+    # escaping ValueError while valid_req samples its exact biased token 5.
+    unk_exec = _build_executor(vocab_size=None)
+    unk_ok = _make_req(61, 0, ((5, 12.0),))
+    unk_bad = _make_req(62, 1, ((16, 12.0),))
+    unk_exec._fetch_new_requests = lambda _wq, _ar: [unk_ok, unk_bad]
+    assert unk_exec._fetch_and_activate_new_requests() == [unk_ok, unk_bad]
+    sched_unk = ScheduledRequests()
+    sched_unk.context_requests_last_chunk = [unk_ok, unk_bad]
+    unk_exec.sampler.setup_sampler_step(sched_unk)
+    logits_unk = torch.zeros((2, 16), dtype=torch.float32, device="cuda")
+    logits_unk[:, 3] = 5.0
+    state_unk_1 = unk_exec.sampler.sample_async(
+        sched_unk,
+        model_outputs={"logits": logits_unk},
+        num_context_logits_prefix_sum=[0, 1, 2],
+        resource_manager=None,
+    )
+    assert state_unk_1.sampler_event is not None
+    state_unk_1.sampler_event.synchronize()
+    assert int(state_unk_1.host.new_tokens[0, 0, 0]) == 5
+    assert state_unk_1.host.invalid_embedding_bias_requests == [
+        (62, "Embedding bias index must be in [0, 15]")
+    ]
+
+    # Production overlap step: retire state_unk_1 FIRST (delivers error response for req 62 and
+    # calls release_request), leaving req 61 active, THEN sample the already-scheduled batch 2.
+    unk_exec._update_requests(state_unk_1)
+    bad_resp = unk_exec._await_single_response(62, timeout=1.0)
+    assert len(bad_resp) == 1 and bad_resp[0].has_error()
+    assert "must be in [0, 15]" in bad_resp[0].error_msg
+    assert unk_ok in unk_exec.active_requests and unk_bad not in unk_exec.active_requests
+
+    logits_unk_2 = torch.zeros((2, 16), dtype=torch.float32, device="cuda")
+    logits_unk_2[:, 3] = 5.0
+    state_unk_2 = unk_exec.sampler.sample_async(
+        sched_unk,
+        model_outputs={"logits": logits_unk_2},
+        num_context_logits_prefix_sum=[0, 1, 2],
+        resource_manager=None,
+    )
+    assert state_unk_2.sampler_event is not None
+    state_unk_2.sampler_event.synchronize()
+    assert int(state_unk_2.host.new_tokens[0, 0, 0]) == 5
+    assert state_unk_2.host.invalid_embedding_bias_requests == [
+        (62, "Embedding bias index must be in [0, 15]")
+    ]
+    assert unk_exec.sampler._observed_vocab_size == 16
+
+    # Direct apply_bias caller omitting invalid_requests must raise the saved ValueError
+    # for a previously rejected request rather than silently succeeding.
+    logits_direct = torch.zeros((1, 16), dtype=torch.float32, device="cuda")
+    with pytest.raises(ValueError, match=r"Embedding bias index must be in \[0, 15\]"):
+        unk_exec.sampler._embedding_bias_cache.apply_bias(
+            logits_direct, [unk_bad], torch.tensor([1], dtype=torch.int32)
+        )
+
+    # Request-ID reuse after retirement (e.g., disaggregated supplied ID): admitting a distinct
+    # new request with the SAME numeric ID 62 and valid index 5 must NOT inherit the retired
+    # request's rejection, and replaying the retired state_unk_2 through _update_requests must
+    # NOT retire or fail the valid successor.
+    unk_reused = _make_req(62, 2, ((5, 12.0),))
+    unk_exec._fetch_new_requests = lambda _wq, _ar: [unk_reused]
+    assert unk_exec._fetch_and_activate_new_requests() == [unk_reused]
+    unk_exec._update_requests(state_unk_2)
+    assert unk_reused in unk_exec.active_requests
+    sched_reused = ScheduledRequests()
+    sched_reused.context_requests_last_chunk = [unk_reused]
+    unk_exec.sampler.setup_sampler_step(sched_reused)
+    logits_reused = torch.zeros((1, 16), dtype=torch.float32, device="cuda")
+    logits_reused[:, 3] = 5.0
+    state_reused = unk_exec.sampler.sample_async(
+        sched_reused,
+        model_outputs={"logits": logits_reused},
+        num_context_logits_prefix_sum=[0, 1],
+        resource_manager=None,
+    )
+    assert state_reused.sampler_event is not None
+    state_reused.sampler_event.synchronize()
+    assert state_reused.host.invalid_embedding_bias_requests is None
+    assert int(state_reused.host.new_tokens[0, 2, 0]) == 5
+
+    # D4: PP hand-off carries host.invalid_embedding_bias_requests from sampling stage (rank 1)
+    # to receiving stage (rank 0) via _broadcast_sample_state -> _update_requests, retiring the
+    # invalid request on BOTH stages BEFORE _handle_responses can publish a successful response.
+    import queue
+
+    from tensorrt_llm._torch.pyexecutor.py_executor import BatchStatePP
+    from tensorrt_llm._torch.pyexecutor.sampler.sampler import SampleStateTorch
+
+    pp_late_0 = _build_executor(
+        vocab_size=None, rank=0, pp_size=2, world_size=2, has_pp=True, is_last_pp_rank=False
+    )
+    pp_late_1 = _build_executor(
+        vocab_size=None, rank=1, pp_size=2, world_size=2, has_pp=True, is_last_pp_rank=True
+    )
+    pp_late_0.dist.prev_pp_rank = 1
+    pp_late_0.dist.next_pp_rank = 1
+    pp_late_0.dist.is_second_last_pp_rank = True
+    pp_late_0.executed_batch_response_queue = queue.Queue()
+    pp_late_0.send_handles = [None]
+    pp_late_1.dist.prev_pp_rank = 0
+    pp_late_1.dist.next_pp_rank = 0
+    pp_late_1.dist.is_second_last_pp_rank = False
+    pp_late_1.executed_batch_response_queue = queue.Queue()
+    pp_late_1.send_handles = [None]
+    wire_box: list[object] = []
+    pp_late_1.dist.isend_object = lambda obj, dest, tag: wire_box.append(obj) or None
+    pp_late_0.dist.recv_object = lambda src, tag: wire_box.pop(0)
+
+    r0_ok, r0_bad = _make_req(71, 0, ((5, 12.0),)), _make_req(72, 1, ((16, 12.0),))
+    r1_ok, r1_bad = _make_req(71, 0, ((5, 12.0),)), _make_req(72, 1, ((16, 12.0),))
+    pp_late_0.active_requests = [r0_ok, r0_bad]
+    pp_late_1.active_requests = [r1_ok, r1_bad]
+    pp_late_1.sampler.prepare_embedding_bias(r1_ok, vocab_size=None)
+    pp_late_1.sampler.prepare_embedding_bias(r1_bad, vocab_size=None)
+    sched_pp1 = ScheduledRequests()
+    sched_pp1.context_requests_last_chunk = [r1_ok, r1_bad]
+    pp_late_1.sampler.setup_sampler_step(sched_pp1)
+    logits_pp1 = torch.zeros((2, 16), dtype=torch.float32, device="cuda")
+    logits_pp1[:, 3] = 5.0
+    st_pp1 = pp_late_1.sampler.sample_async(
+        sched_pp1,
+        model_outputs={"logits": logits_pp1},
+        num_context_logits_prefix_sum=[0, 1, 2],
+        resource_manager=None,
+    )
+    st_pp1.sampler_event.synchronize()
+    sched_pp0 = ScheduledRequests()
+    sched_pp0.context_requests_last_chunk = [r0_ok, r0_bad]
+    st_pp0 = SampleStateTorch(requests=[r0_ok, r0_bad], device=None, host=None)
+    b_pp1 = BatchStatePP(sample_state=st_pp1, scheduled_requests=sched_pp1, microbatch_id=0)
+    b_pp0 = BatchStatePP(sample_state=st_pp0, scheduled_requests=sched_pp0, microbatch_id=0)
+    pp_late_1._ring_broadcast_sample_state(b_pp1)
+    pp_late_0._ring_broadcast_sample_state(b_pp0)
+    assert b_pp0.sample_state.host.invalid_embedding_bias_requests == [
+        (72, "Embedding bias index must be in [0, 15]")
+    ]
+    pp_late_1._update_requests(b_pp1.sample_state)
+    pp_late_0._update_requests(b_pp0.sample_state)
+    assert [r.py_request_id for r in pp_late_1.active_requests] == [71]
+    assert [r.py_request_id for r in pp_late_0.active_requests] == [71]
+    pp0_late_resp = pp_late_0._await_single_response(72, timeout=1.0)
+    assert len(pp0_late_resp) == 1 and pp0_late_resp[0].has_error()
+    assert "must be in [0, 15]" in pp0_late_resp[0].error_msg
+    # Subsequent _handle_responses on stage 0 publishes no success response for retired req 72.
+    pp_late_0._handle_responses()
+    assert pp_late_0._await_single_response(72, timeout=0.05) == []
+
+    # D5: Reduced-precision (FP16) rounding-before-addition and conversion-aware finiteness.
+    # (1) FP16 logits [-64.0, 0.0078125] with bias 64.015625 on token 0: rounding the bias
+    # to FP16 first produces 64.0 -> updated logits [0.0, 0.0078125] -> selects token 1
+    # (matching dense logits + bias.to(torch.float16)), whereas adding in FP32 and rounding
+    # the sum would yield [0.015625, 0.0078125] and select token 0.
+    # (2) Conversion-aware finiteness at BOTH admission (FP16 LMHead) and cold first-observed
+    # FP16 logits accepts 65505.0 (which rounds to finite FP16 65504.0) while rejecting 65520.0
+    # (which converts to FP16 inf).
+    fp16_exec = _build_executor(vocab_size=16, lm_head_dtype=torch.float16)
+    fp16_round = _make_req(81, 0, ((0, 64.015625),))
+    fp16_finite_edge = _make_req(82, 1, ((2, 65505.0),))
+    fp16_inf_edge = _make_req(83, 2, ((2, 65520.0),))
+    fp16_f32_tie_inf = _make_req(86, 3, ((2, 65519.9999999),))
+    fp16_exec._fetch_new_requests = lambda _wq, _ar: [
+        fp16_round,
+        fp16_finite_edge,
+        fp16_inf_edge,
+        fp16_f32_tie_inf,
+    ]
+    assert fp16_exec._fetch_and_activate_new_requests() == [fp16_round, fp16_finite_edge]
+    assert "must be finite" in fp16_exec._await_single_response(83, timeout=1.0)[0].error_msg
+    assert "must be finite" in fp16_exec._await_single_response(86, timeout=1.0)[0].error_msg
+    sched_fp16 = ScheduledRequests()
+    sched_fp16.context_requests_last_chunk = [fp16_round, fp16_finite_edge]
+    fp16_exec.sampler.setup_sampler_step(sched_fp16)
+    logits_fp16 = torch.full((2, 16), -100.0, dtype=torch.float16, device="cuda")
+    logits_fp16[0, 0] = -64.0
+    logits_fp16[0, 1] = 0.0078125
+    logits_fp16[1, :] = 0.0
+    dense_ref = logits_fp16.clone()
+    dense_ref[0, 0] = dense_ref[0, 0] + torch.tensor(64.015625, dtype=torch.float16, device="cuda")
+    dense_ref[1, 2] = dense_ref[1, 2] + torch.tensor(65505.0, dtype=torch.float16, device="cuda")
+    st_fp16 = fp16_exec.sampler.sample_async(
+        sched_fp16,
+        model_outputs={"logits": logits_fp16},
+        num_context_logits_prefix_sum=[0, 1, 2],
+        resource_manager=None,
+    )
+    assert st_fp16.sampler_event is not None
+    st_fp16.sampler_event.synchronize()
+    assert torch.equal(logits_fp16, dense_ref)
+    assert int(st_fp16.host.new_tokens[0, 0, 0]) == 1
+    assert int(st_fp16.host.new_tokens[0, 1, 0]) == 2
+    assert float(logits_fp16[1, 2]) == 65504.0
+
+    # Cold unknown-dtype executor receiving FP16 logits on the first step applies the exact same
+    # conversion-aware threshold: 65505.0 succeeds and selects token 2, while 65520.0 is isolated.
+    cold_fp16_exec = _build_executor(
+        vocab_size=16, lm_head_dtype=torch.float16, with_custom_logits_processor=True
+    )
+    cold_ok = _make_req(84, 0, ((2, 65505.0),))
+    cold_inf = _make_req(85, 1, ((2, 65520.0),))
+    cold_fp16_exec._fetch_new_requests = lambda _wq, _ar: [cold_ok, cold_inf]
+    assert cold_fp16_exec._fetch_and_activate_new_requests() == [cold_ok, cold_inf]
+    sched_cold_fp16 = ScheduledRequests()
+    sched_cold_fp16.context_requests_last_chunk = [cold_ok, cold_inf]
+    cold_fp16_exec.sampler.setup_sampler_step(sched_cold_fp16)
+    logits_cold_fp16 = torch.zeros((2, 16), dtype=torch.float16, device="cuda")
+    st_cold_fp16 = cold_fp16_exec.sampler.sample_async(
+        sched_cold_fp16,
+        model_outputs={"logits": logits_cold_fp16},
+        num_context_logits_prefix_sum=[0, 1, 2],
+        resource_manager=None,
+    )
+    assert st_cold_fp16.sampler_event is not None
+    st_cold_fp16.sampler_event.synchronize()
+    assert int(st_cold_fp16.host.new_tokens[0, 0, 0]) == 2
+    assert float(logits_cold_fp16[0, 2]) == 65504.0
+    assert st_cold_fp16.host.invalid_embedding_bias_requests == [
+        (85, "Embedding bias values must be finite")
+    ]
+
+    # Clean up remaining live requests.
+    executor._free_request_resources(live_req)
+    executor._free_request_resources(incoming_dup_req)
+    assert len(executor.sampler._embedding_bias_cache._admitted_requests) == 0
+    assert len(executor.sampler._embedding_bias_cache._slot_to_request) == 0
+
+
+def test_embedding_bias_beam_search_alignment():
+    """With max_beam_width > 1, apply_bias must cover all steps * beam_width rows per request."""
+    vocab_size = 64
+    sampler = TorchSampler(
+        TorchSampler.Args(
+            max_num_sequences=8,
+            max_draft_len=0,
+            max_total_draft_tokens=0,
+            max_seq_len=32,
+            max_beam_width=2,
+        )
+    )
+    beam_sc = SamplingConfig(SamplingParams(best_of=2, use_beam_search=True)._get_sampling_config())
+
+    ctx_req = LlmRequest(
+        request_id=10,
+        max_new_tokens=4,
+        input_tokens=[1, 2],
+        sampling_config=beam_sc,
+        seq_slot=0,
+        is_streaming=False,
+        embedding_bias=((5, 10.0),),
+    )
+
+    def _make_gen_req(req_id: int, slot: int, bias: EmbeddingBias | None) -> LlmRequest:
+        return LlmRequest(
+            request_id=req_id,
+            max_new_tokens=4,
+            input_tokens=[1, 2],
+            sampling_config=beam_sc,
+            seq_slot=slot,
+            is_streaming=False,
+            embedding_bias=bias,
+        )
+
+    gen_a = _make_gen_req(11, 1, ((11, 10.0),))
+    gen_b = _make_gen_req(12, 2, ((22, 10.0),))
+    gen_u = _make_gen_req(13, 3, None)
+
+    init_sched = ScheduledRequests()
+    init_sched.context_requests_last_chunk = [gen_a, gen_b, gen_u]
+    sampler.setup_sampler_step(init_sched)
+    for req in (gen_a, gen_b, gen_u):
+        req.state = LlmRequestState.GENERATION_IN_PROGRESS
+        req.add_new_tokens([3, 4])
+
+    scheduled = ScheduledRequests()
+    scheduled.context_requests_last_chunk = [ctx_req]
+    scheduled.generation_requests = [gen_a, gen_b, gen_u]
+    sampler.setup_sampler_step(scheduled)
+
+    # Row layout in logits: [ctx, gen_a_beam0, gen_a_beam1, gen_b_beam0, gen_b_beam1, gen_u_beam0, gen_u_beam1].
+    logits = torch.zeros((7, vocab_size), dtype=torch.float32, device="cuda")
+    expected = torch.zeros_like(logits)
+    expected[0, 5] = 10.0
+    expected[1:3, 11] = 10.0
+    expected[3:5, 22] = 10.0
+
+    # Exercise TorchSampler._prepare_requests_metadata + apply_bias call path directly via sample_async.
+    state = sampler.sample_async(
+        scheduled,
+        model_outputs={"logits": logits},
+        num_context_logits_prefix_sum=[0, 1],
+        resource_manager=None,
+    )
+    assert state.sampler_event is not None
+    state.sampler_event.synchronize()
+    torch.testing.assert_close(logits, expected)

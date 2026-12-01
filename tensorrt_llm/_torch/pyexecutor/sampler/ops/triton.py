@@ -874,22 +874,38 @@ def _add_sparse_embedding_bias_kernel(
     stride_logits_col,
     num_logit_rows,
     vocab_size,
+    num_biased_rows,
     row_indices_ptr,
     row_lengths_ptr,
     row_bias_idx_ptrs_ptr,
     row_bias_val_ptrs_ptr,
+    tile_prefix_sums_ptr,
     BLOCK: tl.constexpr,
 ):
-    row_i = tl.program_id(0)
-    tile_j = tl.program_id(1)
+    pid = tl.program_id(0).to(tl.int64)
+    lo = tl.full([], 0, tl.int64)
+    hi = tl.full([], num_biased_rows - 1, tl.int64)
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        if pid < tl.load(tile_prefix_sums_ptr + mid):
+            hi = mid
+        else:
+            lo = mid + 1
+    row_i = lo
+    prev_tiles = tl.where(
+        row_i > 0,
+        tl.load(tile_prefix_sums_ptr + tl.maximum(row_i - 1, 0), mask=row_i > 0, other=0),
+        0,
+    )
+    local_tile = pid - prev_tiles
     length = tl.load(row_lengths_ptr + row_i)
-    base = tile_j * BLOCK
+    base = local_tile * BLOCK
     if base >= length:
         return
     offsets = base + tl.arange(0, BLOCK)
     mask = offsets < length
     bias_idx_ptr = tl.load(row_bias_idx_ptrs_ptr + row_i).to(tl.pointer_type(tl.int32))
-    bias_val_ptr = tl.load(row_bias_val_ptrs_ptr + row_i).to(logits_ptr.dtype)
+    bias_val_ptr = tl.load(row_bias_val_ptrs_ptr + row_i).to(tl.pointer_type(tl.float32))
     token_ids = tl.load(bias_idx_ptr + offsets, mask=mask, other=0).to(tl.int64)
     values = tl.load(bias_val_ptr + offsets, mask=mask, other=0.0)
     logit_row = tl.load(row_indices_ptr + row_i).to(tl.int64)
@@ -902,7 +918,11 @@ def _add_sparse_embedding_bias_kernel(
     )
     ptrs = logits_ptr + logit_row * stride_logits_row + token_ids * stride_logits_col
     current = tl.load(ptrs, mask=in_bounds, other=0.0)
-    tl.store(ptrs, current + values.to(current.dtype), mask=in_bounds)
+    # Round each cached FP32 bias to the logits dtype before addition so
+    # reduced-precision (FP16/BF16) logits match dense logits + bias.to(logits.dtype).
+    bias_rounded = values.to(current.dtype)
+    updated = (current.to(tl.float32) + bias_rounded.to(tl.float32)).to(current.dtype)
+    tl.store(ptrs, updated, mask=in_bounds)
 
 
 def apply_sparse_embedding_bias(
@@ -912,32 +932,42 @@ def apply_sparse_embedding_bias(
     row_lengths: torch.Tensor,
     row_bias_idx_ptrs: torch.Tensor,
     row_bias_val_ptrs: torch.Tensor,
-    max_bias_len: int,
+    tile_prefix_sums: torch.Tensor,
+    total_tiles: int,
 ) -> None:
-    """Add sparse per-row embedding biases to ``logits`` in place.
+    """Add sparse per-row embedding biases to ``logits`` in place using an exact 1-D tile grid.
 
-    ``row_indices``, ``row_lengths``, ``row_bias_idx_ptrs``, and
-    ``row_bias_val_ptrs`` are contiguous 1-D int64 CUDA tensors of length
-    ``num_biased_rows``. Each biased row ``i`` adds the ``row_lengths[i]``
-    entries from the per-bias ``int32`` token-ID buffer at
-    ``row_bias_idx_ptrs[i]`` and ``logits.dtype`` value buffer at
-    ``row_bias_val_ptrs[i]`` into ``logits[row_indices[i]]``.
+    Args:
+        logits: 2-D CUDA tensor of shape ``[num_logit_rows, vocab_size]`` updated in place.
+        row_indices: 1-D contiguous ``int64`` CUDA tensor of shape ``[num_biased_rows]`` mapping
+            each biased entry to its row in ``logits``.
+        row_lengths: 1-D contiguous ``int64`` CUDA tensor of shape ``[num_biased_rows]`` giving
+            the number of sparse entries in each biased row.
+        row_bias_idx_ptrs: 1-D contiguous ``int64`` CUDA tensor of shape ``[num_biased_rows]``
+            holding device addresses of each row's ``int32`` token-ID buffer.
+        row_bias_val_ptrs: 1-D contiguous ``int64`` CUDA tensor of shape ``[num_biased_rows]``
+            holding device addresses of each row's ``float32`` bias-value buffer.
+        tile_prefix_sums: 1-D contiguous ``int64`` CUDA tensor of shape ``[num_biased_rows]``
+            containing inclusive prefix sums of ``cdiv(row_lengths[i], _SPARSE_BIAS_BLOCK)``; each
+            1-D program binary-searches this array to locate its ``(row, tile)``.
+        total_tiles: Total number of 1-D Triton programs to launch (equals ``tile_prefix_sums[-1]``).
     """
     assert logits.ndim == 2, f"Expected 2-D logits tensor, got shape {tuple(logits.shape)}"
     assert logits.is_cuda, "apply_sparse_embedding_bias requires CUDA logits"
     num_rows = row_indices.numel()
-    if num_rows == 0 or max_bias_len <= 0:
+    if num_rows == 0 or total_tiles <= 0:
         return
-    num_tiles = triton.cdiv(max_bias_len, _SPARSE_BIAS_BLOCK)
-    _add_sparse_embedding_bias_kernel[(num_rows, num_tiles)](
+    _add_sparse_embedding_bias_kernel[(total_tiles,)](
         logits,
         logits.stride(0),
         logits.stride(1),
         logits.size(0),
         logits.size(1),
+        num_rows,
         row_indices,
         row_lengths,
         row_bias_idx_ptrs,
         row_bias_val_ptrs,
+        tile_prefix_sums,
         BLOCK=_SPARSE_BIAS_BLOCK,
     )

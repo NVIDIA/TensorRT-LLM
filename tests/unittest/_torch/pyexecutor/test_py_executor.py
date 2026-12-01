@@ -733,6 +733,7 @@ def _make_admission_request(request_id: int) -> types.SimpleNamespace:
     return types.SimpleNamespace(
         request_id=request_id,
         py_disaggregated_params=None,
+        py_embedding_bias=None,
         sampling_config=None,
         kv_cache_retention_config=None,
         raise_if_validation_failed=Mock(),
@@ -5802,17 +5803,27 @@ def test_embedding_bias_admission_wrapped_model_isolates_invalid_request(
         r1_llm,
         target_vocab: int,
         max_expected_rows_per_rank: int,
-        fail_rank0_error: BaseException | None = None,
+        fail_rank0_error: Exception | None = None,
     ):
         barrier = threading.Barrier(2, timeout=5.0)
+        abort_calls = 0
+        orig_abort = barrier.abort
+
+        def _abort_barrier() -> None:
+            nonlocal abort_calls
+            abort_calls += 1
+            orig_abort()
+
+        peer_entered_wait = threading.Event()
         slots: dict[int, torch.Tensor] = {}
         gathered_holder: list[torch.Tensor] = []
         observed_rows: list[int] = []
 
-        def _real_allgather(
+        def _fake_tp2_allgather(
             tensor: torch.Tensor, mapping: Mapping, dim: int = 0, sizes: list[int] | None = None
         ) -> torch.Tensor:
             if mapping.tp_rank == 0 and fail_rank0_error is not None:
+                assert peer_entered_wait.wait(timeout=5.0), "peer did not enter collective wait"
                 raise fail_rank0_error
             assert dim == 0
             assert tensor.shape[0] > 0, "collective must not pass a zero-row empty tensor"
@@ -5825,6 +5836,8 @@ def test_embedding_bias_admission_wrapped_model_isolates_invalid_request(
                 assert tensor.shape[0] == sizes[mapping.tp_rank]
             slots[mapping.tp_rank] = tensor.detach().clone()
             observed_rows.append(tensor.shape[0])
+            if mapping.tp_rank == 1 and fail_rank0_error is not None:
+                peer_entered_wait.set()
             idx = barrier.wait()
             if idx == 0:
                 gathered_holder.clear()
@@ -5832,22 +5845,27 @@ def test_embedding_bias_admission_wrapped_model_isolates_invalid_request(
             barrier.wait()
             return gathered_holder[0].clone()
 
-        def _worker(llm_rank) -> BaseException | None:
+        def _worker(llm_rank) -> Exception | None:
             try:
                 vila_module._resize_token_embeddings(llm_rank, target_vocab)
-            except BaseException as exc:
-                barrier.abort()
+            except Exception as exc:
+                _abort_barrier()
                 return exc
             return None
 
         with monkeypatch.context() as mp:
             mp.setattr(torch, "empty", _nan_empty)
-            mp.setattr(vila_module, "allgather", _real_allgather)
+            mp.setattr(vila_module, "allgather", _fake_tp2_allgather)
             with ThreadPoolExecutor(max_workers=2) as pool:
                 f0 = pool.submit(_worker, r0_llm)
                 f1 = pool.submit(_worker, r1_llm)
                 errs = [err for err in (f0.result(), f1.result()) if err is not None]
         if errs:
+            assert abort_calls >= 1, "worker failure must explicitly call barrier.abort()"
+            assert barrier.broken, "worker failure must abort the collective barrier"
+            assert any(isinstance(err, threading.BrokenBarrierError) for err in errs), (
+                "waiting peer must be woken by BrokenBarrierError"
+            )
             primary = next(
                 (err for err in errs if not isinstance(err, threading.BrokenBarrierError)),
                 errs[0],
@@ -5947,10 +5965,23 @@ def test_embedding_bias_admission_wrapped_model_isolates_invalid_request(
     assert tp2_exp_exec._fetch_and_activate_new_requests() == [ok_7]
     assert tp2_exp_exec._handle_errors.call_args.kwargs["requests"] == [bad_8]
 
-    # Dense bias validation on wrapped model (width=8): length-2 dense bias must fail at
-    # PyExecutor._fetch_new_requests -> merge_requests -> _normalize_embedding_bias,
-    # while length-8 dense bias is normalized and admitted.
-    tp2_dense_exec = _build_real_executor(types.SimpleNamespace(llm=r0_7to8))
+    # B4: TP=2 column-parallel shrink 8 -> 7 (same shard row count 4, padding 0 -> 1):
+    # removed token 7 is masked in embed_tokens on both ranks, sparse token 7 is rejected, and
+    # dense admission on the padded wrapped head (logical width 7, physical rows 8) preserves
+    # shorter dense biases (e.g. tokenizer-sized biases from SMG gRPC), admits a 7-element dense
+    # bias on token 6, and rejects an 8-element dense bias with a nonzero value in padded slot 7.
+    r0_8to7 = _make_tp_llm(8, tp2_m0, TensorParallelMode.COLUMN)
+    r1_8to7 = _make_tp_llm(8, tp2_m1, TensorParallelMode.COLUMN)
+    vila_module._resize_token_embeddings(r0_8to7, 7)
+    vila_module._resize_token_embeddings(r1_8to7, 7)
+    assert r1_8to7.lm_head.num_embeddings == 7
+    assert r1_8to7.lm_head.padding_size == 1
+    assert r1_8to7.model.embed_tokens.vocab_end_index == 7
+    for emb in (r0_8to7.model.embed_tokens, r1_8to7.model.embed_tokens):
+        masked_tok7 = _lookup(emb, torch.tensor([7], dtype=torch.int64))
+        assert float(masked_tok7.abs().sum()) == 0.0
+
+    tp2_dense_exec = _build_real_executor(types.SimpleNamespace(llm=r0_8to7))
     tp2_dense_exec.dist.cp_config = {}
     tp2_dense_exec.dist.cp_rank = 0
     tp2_dense_exec._fetch_and_enqueue_requests = Mock()
@@ -5974,7 +6005,17 @@ def test_embedding_bias_admission_wrapped_model_isolates_invalid_request(
                         max_tokens=4,
                         streaming=False,
                         sampling_config=tllm_executor.SamplingConfig(),
-                        embedding_bias=torch.tensor([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0]),
+                        embedding_bias=torch.tensor([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0]),
+                    ),
+                ),
+                RequestQueueItem(
+                    id=52,
+                    request=tllm_executor.Request(
+                        input_token_ids=[1, 2],
+                        max_tokens=4,
+                        streaming=False,
+                        sampling_config=tllm_executor.SamplingConfig(),
+                        embedding_bias=torch.tensor([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0]),
                     ),
                 ),
             ],
@@ -5983,34 +6024,38 @@ def test_embedding_bias_admission_wrapped_model_isolates_invalid_request(
     )
     tp2_dense_exec._handle_errors = Mock()
     dense_admitted = tp2_dense_exec._fetch_and_activate_new_requests()
-    assert len(dense_admitted) == 1
-    assert dense_admitted[0].request_id == 51
-    assert dense_admitted[0].py_embedding_bias == ((7, 2.0),)
+    assert [(r.request_id, r.py_embedding_bias) for r in dense_admitted] == [
+        (50, ((1, 1.0),)),
+        (51, ((6, 2.0),)),
+    ]
     tp2_dense_exec._handle_errors.assert_called_once()
     assert (
-        "Length of embedding bias tensor must match vocabulary size (8)"
+        "Embedding bias index must be in [0, 6]"
         in (tp2_dense_exec._handle_errors.call_args.args[0])
     )
     assert [r.request_id for r in tp2_dense_exec._handle_errors.call_args.kwargs["requests"]] == [
-        50
+        52
     ]
 
-    # B4: TP=2 column-parallel shrink 8 -> 7 (same shard row count 4, padding 0 -> 1):
-    # removed token 7 is masked in embed_tokens on both ranks and rejected at admission.
-    r0_8to7 = _make_tp_llm(8, tp2_m0, TensorParallelMode.COLUMN)
-    r1_8to7 = _make_tp_llm(8, tp2_m1, TensorParallelMode.COLUMN)
-    vila_module._resize_token_embeddings(r0_8to7, 7)
-    vila_module._resize_token_embeddings(r1_8to7, 7)
-    assert r1_8to7.lm_head.num_embeddings == 7
-    assert r1_8to7.lm_head.padding_size == 1
-    assert r1_8to7.model.embed_tokens.vocab_end_index == 7
-    for emb in (r0_8to7.model.embed_tokens, r1_8to7.model.embed_tokens):
-        masked_tok7 = _lookup(emb, torch.tensor([7], dtype=torch.int64))
-        assert float(masked_tok7.abs().sum()) == 0.0
-    tp2_shr_exec = _build_real_executor(types.SimpleNamespace(llm=r0_8to7))
-    ok_6 = _make_req(40, 0, ((6, 2.0),))
-    bad_7 = _make_req(41, 1, ((7, 1.0),))
-    tp2_shr_exec._fetch_new_requests = Mock(return_value=[ok_6, bad_7])
-    tp2_shr_exec._handle_errors = Mock()
-    assert tp2_shr_exec._fetch_and_activate_new_requests() == [ok_6]
-    assert tp2_shr_exec._handle_errors.call_args.kwargs["requests"] == [bad_7]
+    # Case C: unknown vocabulary width (resolved None) still rejects negative, non-integral,
+    # bool, NaN, and float32-overflow entries per request while admitting valid finite biases.
+    unknown_exec = _build_real_executor(types.SimpleNamespace())
+    assert unknown_exec._embedding_bias_vocab_size is None
+    u_ok = _make_req(60, 0, ((42, 1.5),))
+    u_neg = _make_req(61, 1, ((-1, 1.0),))
+    u_nan = _make_req(62, 2, ((3, float("nan")),))
+    u_float_idx = _make_req(63, 3, ((5.7, 1.0),))
+    u_bool_idx = _make_req(64, 4, ((True, 1.0),))
+    u_overflow = _make_req(65, 5, ((2, 1e308),))
+    unknown_exec._fetch_new_requests = Mock(
+        return_value=[u_ok, u_neg, u_nan, u_float_idx, u_bool_idx, u_overflow]
+    )
+    unknown_exec._handle_errors = Mock()
+    assert unknown_exec._fetch_and_activate_new_requests() == [u_ok]
+    assert [call.kwargs["requests"] for call in unknown_exec._handle_errors.call_args_list] == [
+        [u_neg],
+        [u_nan],
+        [u_float_idx],
+        [u_bool_idx],
+        [u_overflow],
+    ]

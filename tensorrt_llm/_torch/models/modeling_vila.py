@@ -627,8 +627,8 @@ def _copy_resized_vocab_weights(old_module: LMHead, new_module: LMHead) -> None:
 
         # Exchange only rows whose owning TP rank changed (a single contiguous
         # slice per rank because shard width changes monotonically).
-        mig_ranges: List[Tuple[int, int]] = []
-        mig_counts: List[int] = []
+        mig_ranges: list[tuple[int, int]] = []
+        mig_counts: list[int] = []
         for rank in range(tp_size):
             r_old_start = rank * old_slice
             r_old_end = min((rank + 1) * old_slice, preserved_num)
@@ -676,6 +676,12 @@ def _copy_resized_vocab_weights(old_module: LMHead, new_module: LMHead) -> None:
             old_module.weight.data[:preserved_num, :])
 
 
+def _adopt_vocab_shape(dst: LMHead, src: LMHead) -> None:
+    dst.num_embeddings = src.num_embeddings
+    dst.out_features = src.out_features
+    dst.padding_size = src.padding_size
+
+
 def _resize_embeds(old_embeddings: Embedding, new_num_tokens: int):
     # build new embeddings
     new_embeddings = Embedding(
@@ -689,9 +695,7 @@ def _resize_embeds(old_embeddings: Embedding, new_num_tokens: int):
 
     _copy_resized_vocab_weights(old_embeddings, new_embeddings)
     old_embeddings.weight.data = new_embeddings.weight.data
-    old_embeddings.num_embeddings = new_embeddings.num_embeddings
-    old_embeddings.out_features = new_embeddings.out_features
-    old_embeddings.padding_size = new_embeddings.padding_size
+    _adopt_vocab_shape(old_embeddings, new_embeddings)
     old_embeddings.vocab_start_index = new_embeddings.vocab_start_index
     old_embeddings.vocab_end_index = new_embeddings.vocab_end_index
     if hasattr(old_embeddings,
@@ -714,9 +718,7 @@ def _resize_lm_head(old_lm_head: LMHead, new_num_tokens: int):
 
     _copy_resized_vocab_weights(old_lm_head, new_lm_head)
     old_lm_head.weight.data = new_lm_head.weight.data
-    old_lm_head.num_embeddings = new_lm_head.num_embeddings
-    old_lm_head.out_features = new_lm_head.out_features
-    old_lm_head.padding_size = new_lm_head.padding_size
+    _adopt_vocab_shape(old_lm_head, new_lm_head)
 
     return old_lm_head
 
@@ -727,10 +729,7 @@ def _resize_token_embeddings(llm, new_num_tokens: int):
     _resize_embeds(llm.model.embed_tokens, new_num_tokens)
     if has_lm_head:
         if tied:
-            llm.lm_head.weight = llm.model.embed_tokens.weight
-            llm.lm_head.num_embeddings = llm.model.embed_tokens.num_embeddings
-            llm.lm_head.out_features = llm.model.embed_tokens.out_features
-            llm.lm_head.padding_size = llm.model.embed_tokens.padding_size
+            _adopt_vocab_shape(llm.lm_head, llm.model.embed_tokens)
         else:
             _resize_lm_head(llm.lm_head, new_num_tokens)
 
