@@ -610,10 +610,10 @@ class ModelConfig(Generic[TConfig]):
     # If true, ONLY the vision encoder part of the full model is loaded/executed.
     mm_encoder_only: bool = False
 
-    # Reject prefill inputs that need local media encoding. Some models also skip building the encoder.
+    # Mark this worker as having no local encoder. Models with text-only construction skip the tower.
     disable_mm_encoder: bool = False
-    # None derives the role from settings and checkpoint. True permits requests that need local encoding.
-    # Keep the worker decision when wrappers replace the checkpoint config with its text config.
+    # Cache sizing, item scheduling, encoder profiling and V2 admission use this worker role.
+    # Derive it once from settings and checkpoint so it survives replacement with the text config.
     has_local_mm_encoder: bool | None = None
 
     # Video pruning rate for VLM models (None = EVS disabled)

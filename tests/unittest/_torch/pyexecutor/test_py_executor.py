@@ -1492,92 +1492,57 @@ def test_encoder_input_above_max_num_tokens_fails_only_that_request() -> None:
     assert kwargs == {"requests": [requests[1]], "charge_budget": False}
 
 
-@pytest.mark.parametrize(
-    "target",
-    [
-        "glm_5_3_flash_fp8__sm_10x__tp4.modeling:ModelingV2Glm53FlashFp8Sm10xTp4",
-        "glm_5_3_flash_nvfp4__sm_10x__tp4.modeling:ModelingV2Glm53FlashNvfp4Sm10xTp4",
-        "glm_5_3_flash_nvfp4__sm_100__default.modeling:ModelingV2Glm53FlashNvfp4Sm100Default",
-        "glm_5_3_flash_nvfp4__sm_100__default_mtp_fused.modeling:"
-        "ModelingV2Glm53FlashNvfp4Sm100DefaultMtpFused",
-    ],
-    ids=["fp8-tp4", "nvfp4-tp4", "default", "default-mtp-fused"],
-)
-@pytest.mark.parametrize(
-    "payload, generation_only, error",
-    [
-        (
-            {"image": {"pixel_values": torch.zeros(1)}},
-            False,
-            "no local multimodal encoder for image",
-        ),
-        (
-            {"video": {"pixel_values_videos": torch.zeros(1)}},
-            False,
-            "no local multimodal encoder for video",
-        ),
-        ({"audio": object()}, False, "no local multimodal encoder for audio"),
-        (
-            {"image": object(), "video": object()},
-            False,
-            "no local multimodal encoder for image, video",
-        ),
-        (
-            {"multimodal_embedding": torch.zeros(1, 4)},
-            False,
-            "does not accept precomputed multimodal embeddings",
-        ),
-        (
-            {"image": object(), "multimodal_embedding": torch.zeros(1, 4)},
-            True,
-            "does not accept precomputed multimodal embeddings",
-        ),
-        ({"image": None}, False, None),
-    ],
-    ids=[
-        "image",
-        "video",
-        "audio",
-        "image-and-video",
-        "attached-embeddings",
-        "generation-attached",
-        "empty-media",
-    ],
-)
-@pytest.mark.parametrize("disaggregated", [False, True], ids=["aggregated", "disaggregated"])
-def test_text_only_model_fails_only_the_media_request(
-    target: str,
-    payload: dict,
-    generation_only: bool,
-    error: str | None,
-    disaggregated: bool,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    cls = resolve_name(f"tensorrt_llm._torch.modeling_v2.models.glm5_next.{target}")
-    if disaggregated:
-        monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
-    else:
-        monkeypatch.delenv("TLLM_MULTIMODAL_DISAGGREGATED", raising=False)
+@pytest.mark.parametrize("declares_handoff", [False, True], ids=["undeclared", "declared"])
+def test_worker_without_encoder_fails_only_the_unsupported_requests(declares_handoff, monkeypatch):
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__dep.modeling import (
+        ModelingV2MiniMaxM31FlashNvfp4Sm107Dep,
+    )
+    from tensorrt_llm.inputs.multimodal import MultimodalItemMetadata, MultimodalParams
+    from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
+
+    monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
+    cls = ModelingV2MiniMaxM31FlashNvfp4Sm107Dep
     model = cls.__new__(cls)
     torch.nn.Module.__init__(model)
-    model.spec_config = None
-    model.model_config = ModelConfig(modeling_v2_target=cls, disable_mm_encoder=True)
-    media, text = [_make_admission_request(i) for i in range(2)]
-    media.is_generation_only_request = generation_only
-    media.py_multimodal_data = payload
-    text.py_multimodal_data = {"mrope_config": {"mrope_position_deltas": torch.zeros(1, 1)}}
-    executor = _make_admission_executor(model, [media, text])
+    model.model_config = ModelConfig(
+        modeling_v2_target=cls, pretrained_config=PretrainedConfig(vision_config={})
+    )
+    assert not model.model_config.has_local_mm_encoder
+    if declares_handoff:
+        model.support_mm_disagg = True
+    raw, embedded, generation, text = requests = [_make_admission_request(i) for i in range(4)]
+    embedded.py_multimodal_data = MultimodalParams.from_embeddings(
+        [torch.ones(1, 4)],
+        MultimodalItemMetadata([("image", 0)], output_embedding_lengths=[1]),
+        multimodal_positions=[0],
+        multimodal_lengths=[1],
+    ).multimodal_data
+    raw.py_multimodal_data = {
+        **embedded.py_multimodal_data,
+        "image": {"pixel_values": torch.zeros(1)},
+        "video": {"pixel_values_videos": torch.zeros(1)},
+        "audio": {"input_audio_features": torch.zeros(1)},
+    }
+    generation.is_generation_only_request = True
+    generation.py_multimodal_data = raw.py_multimodal_data
+    text.py_multimodal_data = {
+        "image": None,
+        "mrope_config": {"mrope_position_deltas": torch.zeros(1, 1)},
+    }
+    executor = _make_admission_executor(model, requests)
+    executor.model_engine.input_processor = Mock(spec=BaseMultimodalInputProcessor)
 
-    expected = [media, text] if error is None else [text]
+    expected = [embedded, generation, text] if declares_handoff else [generation, text]
     assert PyExecutor._fetch_and_activate_new_requests(executor) == expected
     assert executor.active_requests == expected
-    if error is None:
-        executor._handle_errors.assert_not_called()
-        return
-    executor._handle_errors.assert_called_once()
-    (message,), kwargs = executor._handle_errors.call_args
-    assert error in message
-    assert kwargs == {"requests": [media], "charge_budget": False}
+    errors = executor._handle_errors.call_args_list
+    rejected = [raw] if declares_handoff else [raw, embedded]
+    assert [call.kwargs for call in errors] == [
+        {"requests": [request], "charge_budget": False} for request in rejected
+    ]
+    assert "no local multimodal encoder for image, video, audio" in errors[0].args[0]
+    if not declares_handoff:
+        assert "does not accept precomputed multimodal embeddings" in errors[1].args[0]
 
 
 @pytest.mark.parametrize(
@@ -1617,16 +1582,22 @@ def test_generation_only_image_request_activated_without_local_tower(target, mon
     assert executor.active_requests == [generation]
     executor._handle_errors.assert_called_once()
     (message,), kwargs = executor._handle_errors.call_args
-    assert "no local multimodal encoder for image" in message or "runs no vision tower" in message
+    assert "no local multimodal encoder for image" in message
     assert kwargs == {"requests": [context], "charge_budget": False}
 
 
 def test_item_scheduling_skips_generation_only_raw_media() -> None:
+    from _torch.modeling_v2.test_modeling_v2_multimodal import _model
+
+    model = _model()
+    tower = model.mm_encoders["vision"]
+    tower.validate_request = Mock()
     generation, context = [_make_admission_request(i) for i in range(2)]
     generation.is_generation_only_request = True
     for request in (generation, context):
+        request.py_prompt_token_bound = 1
         request.py_multimodal_data = {"image": {"pixel_values": torch.zeros(1)}}
-    executor = _make_admission_executor(None, [generation, context])
+    executor = _make_admission_executor(model, [generation, context])
     executor._mm_encoder_item_scheduling_enabled = True
     executor.model_engine.encoder_max_num_tokens = 16
     executor.model_engine.mm_encoder_output_budget_bytes = None
@@ -1635,9 +1606,9 @@ def test_item_scheduling_skips_generation_only_raw_media() -> None:
 
     admitted = PyExecutor._fetch_and_activate_new_requests(executor)
 
+    tower.validate_request.assert_called_once_with(context)
     executor._handle_errors.assert_called_once_with(
-        "Raw multimodal payload requires multimodal_encoder_item_metadata "
-        "when item-level encoder scheduling is enabled",
+        "The input processor did not return an item record with per-item output lengths",
         requests=[context],
         charge_budget=False,
     )

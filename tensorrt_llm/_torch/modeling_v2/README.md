@@ -91,7 +91,7 @@ The class that `route` returns contains the same three parts in CamelCase, for e
 `ModelingV2DeepseekR10528Nvfp4Sm10xDefault` in
 [`r1_0528_nvfp4__sm_10x__default`](models/deepseek_v3/r1_0528_nvfp4__sm_10x__default/).
 These names are conventions, not requirements. The one rule is for a
-vision-language model, whose class name ends with `ForConditionalGeneration`
+vision-language composite, whose class name ends with `ForConditionalGenerationV2`
 (see [Multimodal targets](#multimodal-targets)).
 
 In code, a ModelCore is two classes: the `DecoderModelForCausalLM` subclass
@@ -273,6 +273,7 @@ class MyTargetForConditionalGenerationV2(MultimodalModelForCausalLM):
 On a worker with `ModelConfig.has_local_mm_encoder`, each spec constructs a tower
 with its checkpoint subconfig (for example, `vision_config`) and the decoder
 activation dtype. A tower without a named subconfig receives the composite config.
+A named subconfig set to `None` disables that tower.
 `weight_prefix` accepts one prefix or a tuple of disjoint prefixes for a tower
 and its projector. With `disable_mm_encoder`, the base skips tower construction
 and matching values in the weight mapping it receives. The checkpoint reader
@@ -287,7 +288,7 @@ the decoder. For a decoder that needs extra arguments, use
 original token IDs, including media placeholder IDs, to per-layer embeddings (PLE)
 and one-model multi-token prediction (MTP).
 
-Every V2 multimodal target must pass the [CPU conformance test](../../../tests/unittest/_torch/multimodal/conformance/test_runtime_features.py).
+Every routed V2 composite must pass the [CPU conformance test](../../../tests/unittest/_torch/multimodal/conformance/test_runtime_features.py).
 It checks text and multimodal embedding fusion for each declared modality,
 encoding once across prefill chunks, reuse across requests for cache-capable
 targets, and zero tower calls for text-only and generation-only requests.
@@ -319,12 +320,12 @@ onboarding priority. Check each target's actual support before enabling a featur
 Modeling V2 checks admission before batching. The base accepts in-vocabulary
 prompt IDs. A target using out-of-vocabulary media sentinels needs admission
 that validates them against its processor's exact IDs and placement.
-A V2 worker without a local encoder rejects raw media when it runs the request's
-context. A generation-only request may still carry the original media.
-Composites reject attached embeddings. Other routed V2 targets accept them only
-in supported encoder/prefill disaggregated configurations. This check also applies
-to generation-only requests. M-RoPE positions alone pass these checks.
-Admission reads `ModelConfig.has_local_mm_encoder` for the worker.
+For a context request, a V2 worker without a local encoder rejects raw media.
+A V2 worker, with or without a local encoder, accepts attached embeddings only
+if its model declares `support_mm_disagg`.
+The Qwen composites encode their own media and reject attached embeddings during
+prefill. M-RoPE positions alone require no encoder. Generation-only requests
+skip encoder checks. Admission reads `ModelConfig.has_local_mm_encoder` for the worker.
 
 | Media architecture | Composite | Existing encoder | Text-only targets |
 | --- | --- | --- | --- |

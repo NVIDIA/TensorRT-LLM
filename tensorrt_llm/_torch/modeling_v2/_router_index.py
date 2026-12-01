@@ -462,6 +462,17 @@ def _check_encoder_features(config: "ModelConfig", target: type) -> None:
         raise NoTarget(f"{target.__name__} does not support encoder_data_parallel_size")
     if config.disable_mm_encoder:
         return
+    if mm_config.encoder_cuda_graph:
+        unsupported = mm_config.encoder_cuda_graph.keys() - {
+            getattr(spec.cls, "encoder_cuda_graph_modality", None)
+            for name, spec in target.mm_encoder_specs.items()
+            if getattr(config.pretrained_config, f"{name}_config", config.pretrained_config)
+            is not None
+        }
+        if unsupported:
+            raise NoTarget(
+                f"{target.__name__} does not support encoder_cuda_graph for {sorted(unsupported)}"
+            )
     if mm_config.encoder_attention_backend:
         from ..model_config import _validate_encoder_attention_backend_support
 
