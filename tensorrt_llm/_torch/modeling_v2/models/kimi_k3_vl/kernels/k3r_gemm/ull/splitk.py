@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# Adapted from FlashInfer v0.7.0.post1 (Apache-2.0):
+# Adapted from FlashInfer (Apache-2.0):
 # flashinfer/gemm/kernels/dense_bf16_gemm_sm100_splitk.py
-"""FlashInfer 0.7.0.post1 ``SplitKDenseGemmKernel`` (``dense_bf16_gemm_sm100_splitk``)
+"""FlashInfer ``SplitKDenseGemmKernel`` (``dense_bf16_gemm_sm100_splitk``)
 reduced to our use (PDL, no bias) with the weight (kernel-A) TMA issued through a
 device tensor map with an L2 evict_first policy, and its synchronization fixed: the
 owner waits for the peers' ``st.async`` partials at ``.acquire.cluster``; the MMA warp

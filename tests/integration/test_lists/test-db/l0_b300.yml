@@ -293,6 +293,10 @@ l0_b300:
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/test_tp16_moetp4ep4_weights.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_mxfp4__sm_100__tp16_moetp16ep1/test_tp16_moetp16ep1_weights.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/moe/test_modeling_v2_k3r_experts.py
+  # The Kimi K3 SM107 ULL target's attn_res_fwd_ull cells (SM100 / SM103 / SM107).
+  - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/norm/test_k3_attn_res_fwd_ull.py
+  # The Kimi K3 SM107 ULL target's CUDA stacked KDA checkpoint seed tests.
+  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_nvfp4__sm_107__helix16_moetp16ep1/test_k3_ull_kda_seed_cuda.py
   - accuracy/modeling_v2/gpt_oss/gpt_oss_120b__sm_10x__default/test_accuracy.py::TestModelingV2GptOss120bSm10xDefault::test_gsm8k[tp1]
   # qwen4_exp target at tp1, pre-merge: gsm8k without speculation; one MTP engine for gsm8k
   # with its acceptance-length floor, mmmu (the vision tower) and synthetic videos; and one
