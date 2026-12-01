@@ -291,3 +291,33 @@ def test_fused_cat_fp8_mixed_contiguity(M, use_ue8m0):
         label=f"Mixed contiguity M={M}",
         use_ue8m0=use_ue8m0,
     )
+
+
+@pytest.mark.parametrize("use_ue8m0", [True, False])
+@pytest.mark.skipif(getSMVersion() < 90, reason="Requires SM >= 90")
+def test_fused_cat_fp8_fp8_max(use_ue8m0):
+    """fp8_max=14 (the FP16-accumulation range of the DSA indexer) is the 448 result times 2^-5.
+
+    14 = 448 / 32: the scale grows by exactly 32, every quantized value with |x| >= 0.5 at 448
+    is the same E4M3 value with the exponent lowered by 5, and no value exceeds 14.
+    """
+    torch.manual_seed(0)
+    pe = torch.randn(1024, 64, dtype=torch.bfloat16, device="cuda")
+    nope = torch.randn(1024, 64, dtype=torch.bfloat16, device="cuda")
+
+    fp8_full, scale_full = torch.ops.trtllm.fused_cat_fp8(pe, nope, use_ue8m0)
+    fp8_14, scale_14 = torch.ops.trtllm.fused_cat_fp8(pe, nope, use_ue8m0, 14.0)
+
+    torch.testing.assert_close(scale_14, scale_full * 32, rtol=0, atol=0)
+    assert fp8_14.float().abs().max().item() <= 14.0
+    full = fp8_full.float()
+    normal = full.abs() >= 0.5
+    assert torch.equal(fp8_14.float()[normal] * 32, full[normal])
+
+
+@pytest.mark.skipif(getSMVersion() < 90, reason="Requires SM >= 90")
+def test_fused_cat_fp8_fp8_max_out_of_range():
+    pe = torch.randn(4, 64, dtype=torch.bfloat16, device="cuda")
+    nope = torch.randn(4, 64, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(RuntimeError, match="fp8_max"):
+        torch.ops.trtllm.fused_cat_fp8(pe, nope, False, 500.0)

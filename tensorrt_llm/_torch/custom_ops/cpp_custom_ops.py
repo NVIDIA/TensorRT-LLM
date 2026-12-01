@@ -1175,7 +1175,10 @@ def _register_fake():
                                     sz, dtype=torch.float)
 
     @torch.library.register_fake("trtllm::fused_cat_fp8")
-    def _(pe: torch.Tensor, nope: torch.Tensor, use_ue8m0: bool = False):
+    def _(pe: torch.Tensor,
+          nope: torch.Tensor,
+          use_ue8m0: bool = False,
+          fp8_max: float = 448.0):
         pe_dim = pe.shape[-1]
         nope_dim = nope.shape[-1]
         head_dim = pe_dim + nope_dim

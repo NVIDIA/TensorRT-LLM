@@ -90,6 +90,14 @@ _INDEXER_MQA_LOGITS_ELEM_BUDGET = get_indexer_mqa_logits_elem_budget()
 _INDEXER_PACKED_LOGITS_ELEM_BUDGET = int(
     os.environ.get("TLLM_INDEXER_PACKED_LOGITS_ELEM_BUDGET", 1 << 28)
 )
+# Quantization range of the FP8 indexer Q and K when the indexer logits accumulate in FP16
+# (TRTLLM_DSA_INDEXER_FP16_ACC=prefill|all). An FP16 MMA accumulator adds the 128 products of a dot one
+# after another in FP16, so every partial sum has to fit FP16 (65504): with |Q|, |K| <= 14 no
+# partial sum exceeds 128 * 14 * 14 = 25088. 14 = 448 / 32: the quantized values are the
+# 448 / amax ones with the exponent lowered by 5 (values below 0.5 there round on the
+# subnormal grid), and the scales grow by 32, so the scores do not change.
+_FP16_ACC_FP8_MAX = 14.0
+_FP8_E4M3_MAX = 448.0
 # Per-device allocator pool of the eager compressed MQA logits; see _mqa_logits_pool.
 _MQA_LOGITS_POOLS: dict[int, torch.cuda.MemPool] = {}
 
@@ -955,6 +963,54 @@ class Indexer(nn.Module):
             sparse_params.use_cute_dsl_paged_mqa_logits
         )
         self.weight_scale_factor = self.softmax_scale * self.n_heads**-0.5
+        # FP16 accumulation of the FP8 indexer logits (QK dots accumulated in FP16, ReLU and
+        # weighted head sum in FP16):
+        #   TRTLLM_DSA_INDEXER_FP16_ACC=prefill  prefill logits (DeepGEMM SM100 FP16-weights kernel)
+        #   TRTLLM_DSA_INDEXER_FP16_ACC=all      prefill and decode (CuTe DSL paged kernel) logits
+        #   TRTLLM_DSA_INDEXER_FP16_ACC_LOGITS=fp32 (default) | fp16   logits dtype of those kernels
+        # In either mode Q and K are quantized to _FP16_ACC_FP8_MAX / amax so that no FP16 partial
+        # sum overflows; the scales carry the factor, so the scores do not change. Kernels that
+        # keep FP32 accumulation (decode in "prefill" mode, DeepGEMM paged, ragged verify) read
+        # the same Q and K. Inputs quantized elsewhere (projection_free) keep their range, so the
+        # mode needs this indexer to quantize them. The top-k reads FP16 logits natively or
+        # widens them to FP32 exactly.
+        fp16_acc_mode = os.environ.get("TRTLLM_DSA_INDEXER_FP16_ACC", "off")
+        fp16_acc_logits = os.environ.get("TRTLLM_DSA_INDEXER_FP16_ACC_LOGITS", "fp32")
+        if fp16_acc_mode not in ("off", "prefill", "all"):
+            raise ValueError(
+                f"TRTLLM_DSA_INDEXER_FP16_ACC must be off, prefill or all, got {fp16_acc_mode!r}"
+            )
+        if fp16_acc_logits not in ("fp32", "fp16"):
+            raise ValueError(
+                f"TRTLLM_DSA_INDEXER_FP16_ACC_LOGITS must be fp32 or fp16, got {fp16_acc_logits!r}"
+            )
+        self.indexer_fp16_acc = (
+            fp16_acc_mode != "off" and not self.use_fp4 and not projection_free and is_sm_100f()
+        )
+        self.decode_fp16_acc = (
+            self.indexer_fp16_acc and fp16_acc_mode == "all" and self.use_cute_dsl_paged_mqa_logits
+        )
+        self.fp16_acc_logits_dtype = torch.float16 if fp16_acc_logits == "fp16" else torch.float32
+        if fp16_acc_mode != "off" and not self.indexer_fp16_acc:
+            logger.warning_once(
+                f"TRTLLM_DSA_INDEXER_FP16_ACC={fp16_acc_mode} is ignored: it needs the FP8 indexer "
+                "on SM100 and Q/K quantized by this indexer (not projection_free).",
+                key="dsa_indexer_fp16_acc_ignored",
+            )
+        elif self.indexer_fp16_acc:
+            if fp16_acc_mode == "all" and not self.decode_fp16_acc:
+                logger.warning_once(
+                    "TRTLLM_DSA_INDEXER_FP16_ACC=all: the decode logits keep FP32 accumulation "
+                    "because the CuTe DSL paged MQA logits kernel is not enabled.",
+                    key="dsa_indexer_fp16_acc_decode_ignored",
+                )
+            logger.info_once(
+                f"DSA indexer: FP16 accumulation (acc/epi/out = fp16/fp16/{fp16_acc_logits}) for "
+                f"the prefill{' and decode' if self.decode_fp16_acc else ''} logits, Q/K "
+                f"quantized to {_FP16_ACC_FP8_MAX} / amax.",
+                key="dsa_indexer_fp16_acc",
+            )
+        self.fp8_max = _FP16_ACC_FP8_MAX if self.indexer_fp16_acc else _FP8_E4M3_MAX
 
         self._enable_heuristic_topk = sparse_params.enable_heuristic_topk and sm_version >= 100
         # Two-level GVR dispatch: enable_heuristic_topk selects the GVR
@@ -1953,6 +2009,17 @@ class Indexer(nn.Module):
                     max_seqlen_k=max_seqlen_k,
                     schedule_meta=schedule_meta if padded_heads == heads else None,
                 )
+        if self.indexer_fp16_acc:
+            return self._call_mqa_logits_fp16_acc(
+                q_fp8,
+                k_fp8,
+                k_scale,
+                weights,
+                cu_seqlen_ks,
+                cu_seqlen_ke,
+                clean_logits,
+                max_seqlen_k,
+            )
         with _mqa_logits_pool(q_fp8.device, max_seqlen_k):
             return fp8_mqa_logits(
                 q_fp8,
@@ -1963,6 +2030,46 @@ class Indexer(nn.Module):
                 clean_logits=clean_logits,
                 max_seqlen_k=max_seqlen_k,
             )
+
+    def _call_mqa_logits_fp16_acc(
+        self,
+        q_fp8: torch.Tensor,
+        k_fp8: torch.Tensor,
+        k_scale: torch.Tensor,
+        weights: torch.Tensor,
+        cu_seqlen_ks: torch.Tensor,
+        cu_seqlen_ke: torch.Tensor,
+        clean_logits: bool,
+        max_seqlen_k: int,
+    ) -> torch.Tensor:
+        """FP8 prefill logits with FP16 accumulation (TRTLLM_DSA_INDEXER_FP16_ACC).
+
+        FP16 weights select DeepGEMM's SM100 kernel that accumulates the QK dots in FP16 and
+        runs the ReLU / weighted head sum in FP16. The logits are FP32 or FP16
+        (TRTLLM_DSA_INDEXER_FP16_ACC_LOGITS; FP16 needs deepgemm_mqa_logits_f16_logits.patch).
+        Q and K must be quantized to _FP16_ACC_FP8_MAX / amax. The kernel takes a multiple of
+        4 query rows: padded rows get an empty key range and are dropped.
+        """
+        num_rows = q_fp8.shape[0]
+        pad = -num_rows % 4
+        if pad:
+            # F.pad has no FP8 kernel: pad the bytes.
+            q_fp8 = F.pad(q_fp8.view(torch.uint8), (0, 0, 0, 0, 0, pad)).view(q_fp8.dtype)
+            weights = F.pad(weights, (0, 0, 0, pad))
+            cu_seqlen_ks = F.pad(cu_seqlen_ks, (0, pad))
+            cu_seqlen_ke = F.pad(cu_seqlen_ke, (0, pad))
+        with _mqa_logits_pool(q_fp8.device, max_seqlen_k):
+            logits = fp8_fp4_mqa_logits(
+                (q_fp8, None),
+                (k_fp8, k_scale.reshape(-1)),
+                weights.to(torch.float16),
+                cu_seqlen_ks,
+                cu_seqlen_ke,
+                clean_logits=clean_logits,
+                max_seqlen_k=max_seqlen_k,
+                logits_dtype=self.fp16_acc_logits_dtype,
+            )
+        return logits[:num_rows]
 
     def _call_paged_mqa_logits(
         self,
@@ -2436,6 +2543,14 @@ class Indexer(nn.Module):
                         fp8_schedule_meta = metadata.scheduler_metadata_buffer_expanded
                     elif dsl_kernel_split:
                         fp8_schedule_meta = metadata.scheduler_metadata_buffer_expanded
+                    # FP16 accumulation needs Q and K within _FP16_ACC_FP8_MAX (see __init__).
+                    fp16_acc_kwargs: dict = {}
+                    if self.decode_fp16_acc:
+                        fp16_acc_kwargs = dict(
+                            acc_dtype=torch.float16,
+                            epi_dtype=torch.float16,
+                            output_dtype=self.fp16_acc_logits_dtype,
+                        )
                     logits_decode = torch.ops.trtllm.cute_dsl_fp8_paged_mqa_logits(
                         dsl_q,
                         k_cache,
@@ -2446,6 +2561,7 @@ class Indexer(nn.Module):
                         indexer_max_seq_len,
                         **gvr_emit_kwargs,
                         **dsl_split_kwargs,
+                        **fp16_acc_kwargs,
                     )
             else:
                 decode_q_scale = (
@@ -2665,7 +2781,9 @@ class Indexer(nn.Module):
         """
         if self.use_fp4:
             return torch.ops.trtllm.fused_cat_fp4(qk_pe, qk_nope)
-        fp8_out, scale = torch.ops.trtllm.fused_cat_fp8(qk_pe, qk_nope, self.scale_fmt == "ue8m0")
+        fp8_out, scale = torch.ops.trtllm.fused_cat_fp8(
+            qk_pe, qk_nope, self.scale_fmt == "ue8m0", self.fp8_max
+        )
         return fp8_out, scale
 
     def _project_k_and_weights(self, hidden_states: torch.Tensor) -> torch.Tensor:
