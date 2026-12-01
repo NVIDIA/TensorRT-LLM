@@ -194,10 +194,9 @@ class EPDVariant:
             expected_quant_algo=None,
             max_workers=16,
             attn_backend="VANILLA",
-            # Qwen3-VL VideoMME prompts can exceed 1024 tokens after visual
-            # expansion; avoid splitting a single context across vanilla
-            # SDPA chunks in the E/P handoff path.
-            max_num_tokens=2048,
+            # Eight video frames at 720p expand to over 3500 tokens. Keep
+            # those contexts in one vanilla SDPA chunk across the E/P handoff.
+            max_num_tokens=4096,
         )
 
     @classmethod
