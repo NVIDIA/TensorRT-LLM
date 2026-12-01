@@ -654,7 +654,7 @@ def _make_nixl_agent(name: str, backend_params: dict) -> "NixlTransferAgent":
 def _resolve_donor_numa_node(donor: "RemoteMemDonor") -> Optional[int]:
     """Target host NUMA node for an agent donation: explicit ``donor.numa_node`` when set,
     otherwise the host NUMA node closest to ``donor.device`` on multi-NUMA hosts (``None`` on
-    single-socket/non-NUMA hosts or when CUDA NUMA lookup is unavailable)."""
+    single-socket/non-NUMA hosts or when the GPU's host NUMA locality is unavailable)."""
     if donor.numa_node is not None:
         return donor.numa_node
     nodes = host_numa_nodes()
@@ -666,9 +666,17 @@ def _resolve_donor_numa_node(donor: "RemoteMemDonor") -> Optional[int]:
 
         with _donor_thread_cuda(None):
             cu_dev = _cuda_check(drv.cuDeviceGet(ordinal))
-            target_numa = host_numa_node_of(drv, cu_dev)
+            err, target_numa = drv.cuDeviceGetAttribute(
+                drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, cu_dev
+            )
     except (ImportError, OSError, RuntimeError) as error:
         _log(f"{donor.name}: auto NUMA lookup failed ({error!r}); falling back to first touch")
+        return None
+    if err != drv.CUresult.CUDA_SUCCESS or target_numa < 0:
+        _log(
+            f"{donor.name}: GPU {ordinal} reports no host NUMA locality "
+            f"(err={err}, node={target_numa}); falling back to first touch"
+        )
         return None
     if target_numa not in nodes:
         _log(

@@ -173,12 +173,14 @@ class TestAgentDonorPlacement(unittest.TestCase):
 
         fake_drv = types.SimpleNamespace(
             CUresult=types.SimpleNamespace(CUDA_SUCCESS=0),
+            CUdevice_attribute=types.SimpleNamespace(CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID=135),
             cuDeviceGet=lambda ordinal: (0, ordinal),
+            cuDeviceGetAttribute=lambda _attr, dev: (0, dev // 2),
         )
         fake_bindings = types.ModuleType("cuda.bindings")
-        fake_bindings.driver = fake_drv
+        setattr(fake_bindings, "driver", fake_drv)
         fake_cuda = types.ModuleType("cuda")
-        fake_cuda.bindings = fake_bindings
+        setattr(fake_cuda, "bindings", fake_bindings)
         fake_modules = {
             "cuda": fake_cuda,
             "cuda.bindings": fake_bindings,
@@ -189,16 +191,73 @@ class TestAgentDonorPlacement(unittest.TestCase):
             mock.patch.object(remote_donor, "_donor_thread_cuda", contextlib.nullcontext),
             mock.patch.dict(sys.modules, fake_modules),
         ):
-            with mock.patch.object(
-                remote_donor, "host_numa_node_of", side_effect=lambda _drv, dev: dev // 2
-            ):
-                self.assertEqual(remote_donor._resolve_donor_numa_node(auto), 1)
-            with mock.patch.object(remote_donor, "host_numa_node_of", return_value=99):
+            self.assertEqual(remote_donor._resolve_donor_numa_node(auto), 1)
+            for err, node in ((1, 0), (0, -1), (0, 99)):
+                with mock.patch.object(fake_drv, "cuDeviceGetAttribute", return_value=(err, node)):
+                    self.assertIsNone(remote_donor._resolve_donor_numa_node(auto))
+            with mock.patch.object(fake_drv, "cuDeviceGet", side_effect=RuntimeError("no cuda")):
                 self.assertIsNone(remote_donor._resolve_donor_numa_node(auto))
-            with mock.patch.object(
-                remote_donor, "host_numa_node_of", side_effect=RuntimeError("no cuda")
+
+    def test_agent_transport_binds_resolved_numa_before_populate(self):
+        directory = tempfile.mkdtemp(prefix="kvcm2_agent_numa_")
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+
+        class _Config:
+            def __init__(self):
+                self.backend_params = {}
+
+        class _FakeAgent:
+            def __init__(self, _config):
+                pass
+
+            def register_memory(self, descs):
+                pass
+
+            def deregister_memory(self, descs):
+                pass
+
+            def get_local_agent_desc(self):
+                return types.SimpleNamespace(serialize=lambda: b"desc")
+
+        binding = types.ModuleType("tensorrt_llm.tensorrt_llm_transfer_agent_binding")
+        setattr(binding, "BaseAgentConfig", _Config)
+        setattr(binding, "NixlTransferAgent", _FakeAgent)
+        setattr(binding, "MemoryDesc", lambda *args: args)
+        setattr(binding, "MemoryDescs", lambda *args: args)
+        setattr(binding, "MemoryType", types.SimpleNamespace(DRAM="DRAM"))
+
+        size = 2 << 20
+        for resolved_node in (1, None):
+            calls = []
+
+            def record_bind(address, nbytes, node):
+                calls.append(("bind", address, nbytes, node))
+                return True
+
+            def record_populate(_region, address, nbytes):
+                calls.append(("populate", address, nbytes))
+
+            transport = remote_donor.AgentDonorTransport()
+            donor = remote_donor.RemoteMemDonor(
+                directory, size, transport, chunk_bytes=size, device=2
+            )
+            with (
+                mock.patch.dict(sys.modules, {binding.__name__: binding}),
+                mock.patch.object(remote_donor, "_donor_thread_cuda", contextlib.nullcontext),
+                mock.patch.object(
+                    remote_donor, "_resolve_donor_numa_node", return_value=resolved_node
+                ),
+                mock.patch.object(remote_donor, "bind_to_numa_node", side_effect=record_bind),
+                mock.patch.object(remote_donor, "populate", side_effect=record_populate),
             ):
-                self.assertIsNone(remote_donor._resolve_donor_numa_node(auto))
+                donor.start()
+                mapped_address = transport._address
+                donor.close()
+
+            expected = [("populate", mapped_address, size)]
+            if resolved_node is not None:
+                expected.insert(0, ("bind", mapped_address, size, resolved_node))
+            self.assertEqual(calls, expected)
 
 
 if __name__ == "__main__":
