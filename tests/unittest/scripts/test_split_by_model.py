@@ -1,0 +1,136 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""``--split-by-model`` keeps one model's tests in one shard and otherwise matches least_duration."""
+
+import types
+
+import pytest
+from pytest_split import algorithms
+from test_common import split_by_model
+
+pytestmark = pytest.mark.cpu_only
+
+
+class _Item:
+    """The parts of a pytest item that pytest-split and the model lookup read."""
+
+    def __init__(self, nodeid, model=None):
+        self.nodeid = nodeid
+        self.cls = types.SimpleNamespace(MODEL_PATH=model) if model else None
+        self.callspec = None
+
+    def get_closest_marker(self, name):
+        return None
+
+    def __str__(self):
+        return f"<Function {self.nodeid.rsplit('::', 1)[-1]}>"
+
+
+def _shards(groups):
+    return [[item.nodeid for item in group.selected] for group in groups]
+
+
+def _stage(models):
+    """One item per (name, model, seconds); returns the items and their recorded durations."""
+    items = [_Item(name, model) for name, model, _ in models]
+    return items, {name: seconds for name, _, seconds in models}
+
+
+def test_tests_of_one_model_share_a_shard_back_to_back():
+    items, durations = _stage(
+        [
+            ("a.py::TestGlm::test_tp", "/models/glm", 200),
+            ("b.py::test_x", None, 200),
+            ("a.py::TestDs::test_dep", "/models/ds", 300),
+            ("b.py::test_y", None, 250),
+            ("a.py::TestGlm::test_dep", "/models/glm", 150),
+            ("b.py::test_z", None, 150),
+            ("a.py::TestDs::test_tp", "/models/ds", 100),
+            ("a.py::TestGlm::test_mtp", "/models/glm", 100),
+        ]
+    )
+    # The share is 1450 / 3 s, so each model's tests (450 s and 400 s) fit one shard.
+    groups = split_by_model.split_by_model(3, items, durations)
+    shards = _shards(groups)
+    assert sorted(sum(shards, [])) == sorted(durations)
+    for model in ("TestGlm", "TestDs"):
+        (shard,) = [s for s in shards if any(model in name for name in s)]
+        positions = [i for i, name in enumerate(shard) if model in name]
+        assert positions == list(range(positions[0], positions[0] + len(positions)))
+        assert len(positions) == sum(model in name for name in durations)
+    for group in groups:
+        selected = {item.nodeid for item in group.selected}
+        assert {item.nodeid for item in group.deselected} == set(durations) - selected
+        assert group.duration == sum(durations[name] for name in selected)
+
+
+def test_a_model_longer_than_a_share_is_cut_in_list_order():
+    items, durations = _stage(
+        [(f"a.py::TestBig::test_{i}", "/models/big", 100) for i in range(6)]
+        + [("b.py::test_small", None, 60)]
+    )
+    shards = _shards(split_by_model.split_by_model(3, items, durations))
+    # The share is 660 / 3 = 220 s, so the six 100 s tests form three pieces of two.
+    pieces = sorted(
+        [name for name in shard if "TestBig" in name] for shard in shards if "TestBig" in shard[0]
+    )
+    assert pieces == [
+        ["a.py::TestBig::test_0", "a.py::TestBig::test_1"],
+        ["a.py::TestBig::test_2", "a.py::TestBig::test_3"],
+        ["a.py::TestBig::test_4", "a.py::TestBig::test_5"],
+    ]
+
+
+def test_unrecorded_tests_count_the_mean():
+    items, durations = _stage([("a.py::test_known", None, 30), ("a.py::test_also_known", None, 10)])
+    items.append(_Item("a.py::test_new"))
+    groups = split_by_model.split_by_model(1, items, durations)
+    assert groups[0].duration == pytest.approx(30 + 10 + 20)
+
+
+def test_the_partition_does_not_depend_on_where_the_models_live():
+    spec = [
+        ("a.py::TestGlm::test_tp", "glm", 300),
+        ("b.py::test_x", None, 200),
+        ("a.py::TestDs::test_dep", "ds", 400),
+        ("a.py::TestGlm::test_dep", "glm", 200),
+        ("b.py::test_z", None, 150),
+    ]
+    first = [(name, model and f"/scratch/models/{model}", s) for name, model, s in spec]
+    second = [(name, model and f"/lustre/llm-models/{model}", s) for name, model, s in spec]
+    assert _shards(split_by_model.split_by_model(2, *_stage(first))) == _shards(
+        split_by_model.split_by_model(2, *_stage(second))
+    )
+
+
+@pytest.mark.parametrize("splits", [1, 2, 3, 5])
+def test_without_models_it_is_least_duration(splits):
+    seconds = [120, 30, 30, 75, 300, 30, 45, 5, 75, 60, 30, 210]
+    items, durations = _stage([(f"t{i % 4}.py::test_{i}", None, s) for i, s in enumerate(seconds)])
+    items.append(_Item("t9.py::test_unrecorded"))
+    expected = algorithms.LeastDurationAlgorithm()(splits, items, durations)
+    actual = split_by_model.split_by_model(splits, items, durations)
+    assert _shards(actual) == _shards(expected)
+    assert [g.duration for g in actual] == pytest.approx([g.duration for g in expected])
+
+
+def test_least_duration_is_replaced_only_under_the_option(monkeypatch):
+    monkeypatch.setattr(
+        algorithms.LeastDurationAlgorithm, "__call__", algorithms.LeastDurationAlgorithm.__call__
+    )
+    original = algorithms.LeastDurationAlgorithm.__call__
+    off = types.SimpleNamespace(getoption=lambda name, default=None: False)
+    assert not split_by_model.install_if_enabled(off)
+    assert algorithms.LeastDurationAlgorithm.__call__ is original
+
+    on = types.SimpleNamespace(getoption=lambda name, default=None: name == split_by_model.OPTION)
+    assert split_by_model.install_if_enabled(on)
+    items, durations = _stage(
+        [
+            ("a.py::TestGlm::test_tp", "/models/glm", 50),
+            ("b.py::test_x", None, 100),
+            ("a.py::TestGlm::test_dep", "/models/glm", 50),
+        ]
+    )
+    shards = _shards(algorithms.LeastDurationAlgorithm()(2, items, durations))
+    assert ["a.py::TestGlm::test_tp", "a.py::TestGlm::test_dep"] in shards

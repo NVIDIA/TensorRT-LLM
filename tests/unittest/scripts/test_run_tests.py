@@ -204,6 +204,8 @@ class RenderTestListTest(unittest.TestCase):
         self.assertEqual((regular, isolated), ([], [GVR_FILE]))
         self.assertIn("--splits=3", self.collect_command)
         self.assertIn("--group=2", self.collect_command)
+        # The CBTS shard comes from the same model-grouped least_duration split.
+        self.assertIn("--split-by-model", self.collect_command)
         for option in ("--cbts-test-list=", "--cbts-shard-result="):
             self.assertTrue(any(arg.startswith(option) for arg in self.collect_command))
 
